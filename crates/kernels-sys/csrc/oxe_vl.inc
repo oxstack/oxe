@@ -28,7 +28,7 @@
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
 
 #define OXE_VL_INLINE static inline __attribute__((always_inline))
-#define OXE_VL_MAX_LANES 8
+#define OXE_VL_MAX_LANES 16
 
 namespace {
 // Non-temporal streaming prefetch (AArch64 PRFM PLDL1STRM): streams cold weights into L1 without
@@ -148,7 +148,7 @@ void oxe_vl_q80_1lane(int n, float * s, const void * vx, const void * vy, int nc
 
 int oxe_vl_q4k_nlanes(int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
 #ifdef OXE_VL_HAVE_Q4K
-    if (nl < 1 || nl > 16 || nc <= 0) {
+    if (nl < 1 || nl > OXE_VL_MAX_LANES || nc <= 0) {
         return 0;
     }
     oxe_vl_gemv_q4_K(n, s, vx, y, nl, nc);
@@ -187,7 +187,7 @@ int oxe_vl_q80_nlanes(int n, float * const * s, const void * vx, const void * co
 
 int oxe_vl_q6k_nlanes(int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
 #ifdef OXE_VL_HAVE_Q6K
-    if (nl < 1 || nl > 16 || nc <= 0) {
+    if (nl < 1 || nl > OXE_VL_MAX_LANES || nc <= 0) {
         return 0;
     }
     oxe_vl_gemv_q6_K(n, s, vx, y, nl, nc);

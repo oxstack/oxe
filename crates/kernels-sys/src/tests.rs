@@ -1950,10 +1950,10 @@ fn vl_gemv_bitwise() {
                 }
             }
             // out of range lane counts: nothing written
-            let oob = VL_MAX_LANES + 1;
+            let oob = vl_max_lanes_for(ty) + 1;
             let mut o = vec![f32::NAN; oob * ncols];
             let outs: Vec<*mut f32> = (0..oob).map(|j| o[j * ncols..].as_mut_ptr()).collect();
-            let acts: Vec<*const u8> = (0..oob).map(|j| rowq[j * rb..].as_ptr()).collect();
+            let acts: Vec<*const u8> = (0..oob).map(|j| rowq[(j % nmax) * rb..].as_ptr()).collect();
             assert!(!unsafe { gemv_lanes_raw(ty, k, &outs, packed.as_ptr(), &acts, ncols) });
             assert!(o.iter().all(|v| v.is_nan()));
         }
@@ -3015,5 +3015,146 @@ fn vl_q4k_wide_9_to_16_lanes_bitwise() {
             .collect();
         assert!(!unsafe { gemv_q4k_lanes_raw(k, &outs, packed.as_ptr(), &act_ptrs, ncols) });
         assert!(o.iter().all(|v| v.is_nan()));
+    }
+}
+
+/// v0.5.17 Track 3: 16-lane single-unpack SMMLA parity across Q4_K, Q5_K, Q6_K, Q8_0 (and Q3_K)
+/// for T = 1, 2, 7, 8, 9, 12, 16 (0-ULP `to_bits()` vs 1-lane `gemv`) and T = 17 rejection,
+/// covering small-K (nb <= 16), large-K hoisted (nb <= 48 / 384), and fallback (nb > 48 / 384).
+#[test]
+fn v0517_vl_16lane_all_types_bitwise() {
+    let lane_counts = [1usize, 2, 7, 8, 9, 12, 16];
+    let mut seed = 0x0517_1616u64;
+    for ty in [QType::Q4K, QType::Q5K, QType::Q6K, QType::Q8_0, QType::Q3K] {
+        assert_eq!(vl_max_lanes_for(ty), 16, "{ty:?} vl_max_lanes_for != 16");
+        let at = ty.act();
+        let shapes: &[(usize, usize)] = match ty {
+            QType::Q8_0 => &[
+                (8, 512),   // nb = 16 (small)
+                (8, 2048),  // nb = 64 (small)
+                (8, 4096),  // nb = 128 (small boundary)
+                (4, 5120),  // nb = 160 (large_k)
+                (4, 10752), // nb = 336 (large_k)
+                (4, 12800), // nb = 400 > 384 (fallback)
+            ],
+            QType::Q3K => &[(8, 512), (16, 2048)],
+            _ => &[
+                (8, 512),   // nb = 2 (small)
+                (16, 2048), // nb = 8 (small, Qwen4 lm_head K=2048)
+                (16, 4096), // nb = 16 (small boundary)
+                (8, 5120),  // nb = 20 (large_k <= 48)
+                (8, 10752), // nb = 42 (large_k <= 48)
+                (8, 12800), // nb = 50 > 48 (fallback)
+            ],
+        };
+        for &(ncols, k) in shapes {
+            seed += 1;
+            let mut rng = Rng::new(seed);
+            let mut rows = random_rows(ty, ncols, k, &mut rng);
+            let rbw = ty.row_bytes(k);
+            let bb = ty.block_bytes();
+            let (lo, hi) = match ty {
+                QType::Q3K => (0, bb - 2),
+                QType::Q6K => (0, 208),
+                QType::Q8_0 => (2, bb),
+                _ => (4, bb),
+            };
+            rows[lo..hi].fill(0xff);
+            rows[rbw + lo..rbw + hi].fill(0x00);
+            let mut packed = vec![0u8; rows.len()];
+            repack(ty, &rows, &mut packed, ncols, k);
+
+            let rb = at.bytes(k);
+            let max_n = 16usize;
+            let mut x = tile_x(max_n, k, &mut rng);
+            for (i, v) in x[..k].iter_mut().enumerate() {
+                *v = if i % 2 == 0 { 3.0 } else { -3.0 };
+            }
+            let mut acts = vec![0u8; max_n * rb];
+            let mut gemv_ref = vec![0f32; max_n * ncols];
+            for r in 0..max_n {
+                quantize_act(at, &x[r * k..(r + 1) * k], &mut acts[r * rb..(r + 1) * rb]);
+                gemv(
+                    ty,
+                    k,
+                    &mut gemv_ref[r * ncols..(r + 1) * ncols],
+                    &packed,
+                    &acts[r * rb..(r + 1) * rb],
+                );
+            }
+
+            for &nl in &lane_counts {
+                let mut out = vec![f32::NAN; nl * (ncols + 1)];
+                let outs: Vec<*mut f32> = (0..nl)
+                    .map(|j| out[j * (ncols + 1)..].as_mut_ptr())
+                    .collect();
+                let act_ptrs: Vec<*const u8> = (0..nl).map(|j| acts[j * rb..].as_ptr()).collect();
+                assert!(
+                    unsafe { gemv_lanes_raw(ty, k, &outs, packed.as_ptr(), &act_ptrs, ncols) },
+                    "gemv_lanes_raw({ty:?}) returned false for nl={nl} k={k}"
+                );
+                for j in 0..nl {
+                    for c in 0..ncols {
+                        let got = out[j * (ncols + 1) + c];
+                        let r = gemv_ref[j * ncols + c];
+                        assert!(r.is_finite());
+                        assert_eq!(
+                            got.to_bits(),
+                            r.to_bits(),
+                            "v0517 0-ULP mismatch {ty:?} k={k} ncols={ncols} nl={nl} lane={j} row={c}: got={got} ref={r}"
+                        );
+                    }
+                    assert!(
+                        out[j * (ncols + 1) + ncols].is_nan(),
+                        "{ty:?} nl={nl} overwrote canary at lane={j}"
+                    );
+                }
+
+                // Also test type-specific wide wrappers for Q4_K / Q5_K / Q6_K / Q8_0.
+                if matches!(ty, QType::Q4K | QType::Q5K | QType::Q6K | QType::Q8_0) {
+                    let mut out2 = vec![f32::NAN; nl * (ncols + 1)];
+                    let outs2: Vec<*mut f32> = (0..nl)
+                        .map(|j| out2[j * (ncols + 1)..].as_mut_ptr())
+                        .collect();
+                    let ok2 = unsafe {
+                        match ty {
+                            QType::Q4K => {
+                                gemv_q4k_lanes_raw(k, &outs2, packed.as_ptr(), &act_ptrs, ncols)
+                            }
+                            QType::Q5K => {
+                                gemv_q5k_lanes_raw(k, &outs2, packed.as_ptr(), &act_ptrs, ncols)
+                            }
+                            QType::Q6K => {
+                                gemv_q6k_lanes_raw(k, &outs2, packed.as_ptr(), &act_ptrs, ncols)
+                            }
+                            QType::Q8_0 => {
+                                gemv_q80_lanes_raw(k, &outs2, packed.as_ptr(), &act_ptrs, ncols)
+                            }
+                            _ => unreachable!(),
+                        }
+                    };
+                    assert!(ok2, "typed lanes_raw({ty:?}) failed nl={nl} k={k}");
+                    for j in 0..nl {
+                        for c in 0..ncols {
+                            assert_eq!(
+                                out2[j * (ncols + 1) + c].to_bits(),
+                                gemv_ref[j * ncols + c].to_bits(),
+                                "typed 0-ULP mismatch {ty:?} k={k} nl={nl} lane={j} row={c}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // T = 17 must return false and leave outputs untouched.
+            let oob = 17usize;
+            let mut o = vec![f32::NAN; oob * ncols];
+            let outs: Vec<*mut f32> = (0..oob).map(|j| o[j * ncols..].as_mut_ptr()).collect();
+            let act_ptrs: Vec<*const u8> = (0..oob)
+                .map(|j| acts[(j % max_n) * rb..].as_ptr())
+                .collect();
+            assert!(!unsafe { gemv_lanes_raw(ty, k, &outs, packed.as_ptr(), &act_ptrs, ncols) });
+            assert!(o.iter().all(|v| v.is_nan()));
+        }
     }
 }

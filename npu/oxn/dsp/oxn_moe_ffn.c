@@ -36,6 +36,21 @@ static inline uint64_t moe_wait(dma_queue *dq, uint32_t *popped, uint32_t seq) {
     return moe_cycles() - t0;
 }
 
+/* Non-blocking UDMA completion check: refreshes hardware status via dmpoll() and drains
+ * already-completed descriptors without stalling HMX when a prefetch is still in flight. */
+static inline int moe_dma_ready(dma_queue *dq, uint32_t *popped, uint32_t seq) {
+    if (*popped > seq) return 1;
+    dma_ring *r = dq->ring0;
+    dmpoll();
+    while (*popped <= seq && r->pop_idx != r->push_idx) {
+        volatile dma_descriptor_2d *desc = &r->desc[r->pop_idx];
+        if (!desc->done) return 0;
+        dma_queue_pop_nowait(dq);
+        (*popped)++;
+    }
+    return (*popped > seq) ? 1 : 0;
+}
+
 struct moe_swiglu_rect_job {
     uint16_t       *gbuf;
     const uint16_t *ubuf;
@@ -964,6 +979,19 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
         const uint32_t w_slot = (s + w_base) & 1u;
         const uint32_t o_slot = (s + o_base) & 1u;
 
+        /* 0. Join previous step's HVX pool job (after its obuf DDR writeback was already pushed!)
+         *    before reusing sbuf[s_slot] / pjob / wbuf[w_slot]. */
+        if (pool_busy) {
+            const uint64_t d0 = moe_cycles();
+            if (t0_hvx) {
+                moe_w4a8_pipe_work(&pjob, t0_tid);
+                asm volatile("syncht" ::: "memory");
+            }
+            oxn_hvx_pool_wait(pool);
+            pool_busy = 0;
+            st->deq_pcycles += moe_cycles() - d0;
+        }
+
         /* 1. sbuf[s_slot] is free: prefetch step s+2 or next stage/expert step 0..1 */
         if (s + 2u < n_steps) {
             const uint32_t ncb = s + 2u;
@@ -1002,6 +1030,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
         pjob.unp_cols = 0u;
         pjob.comb_Cb  = 0u;
         pjob.quant    = NULL;
+        atomic_store_explicit(&pjob.comb_workers_done, 0u, memory_order_relaxed);
 
         int comb_active  = 0;
         uint32_t sc_comb = 0u;
@@ -1051,44 +1080,60 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
         }
 
         const uint32_t sc_next = comb_active ? (3u - sc_cur - sc_comb) : ((sc_cur + 1u) % 3u);
+        int defer_unp          = 0;
+        uint32_t defer_nCb     = 0u;
+        uint32_t defer_ns_slot = 0u;
+        uint32_t defer_nw_slot = 0u;
 
         if (s + 1u < n_steps) {
             const uint32_t ncb     = s + 1u;
             const uint32_t nCb     = (no - ncb * C) < C ? (no - ncb * C) : C;
             const uint32_t ns_slot = s_slot ^ 1u;
             const uint32_t nw_slot = w_slot ^ 1u;
-            st->wait_pcycles += moe_wait(dq, popped, s_seq[ns_slot]);
-            pjob.unp_wbuf     = wbuf[nw_slot];
-            pjob.unp_wt_sc    = wt_sc[sc_next];
-            pjob.unp_wt_bias2 = wt_bias2[nw_slot];
-            pjob.unp_sbuf     = sbuf[ns_slot];
-            pjob.unp_cols     = nCb;
-            pjob.unp_nkt      = nkt;
-            pjob.unp_strip    = strip;
-            pjob.unp_shift    = shift;
-            atomic_store_explicit(&pjob.next_unp, 0u, memory_order_relaxed);
+            /* Wave 12B: NEVER stall HMX waiting on s_seq[ns_slot]! If DMA already landed,
+             * unpack overlaps with HMX step s; if still in flight, launch HMX immediately so
+             * UDMA finishes during HMX step s and unpack runs right after HMX! */
+            if (moe_dma_ready(dq, popped, s_seq[ns_slot])) {
+                pjob.unp_wbuf     = wbuf[nw_slot];
+                pjob.unp_wt_sc    = wt_sc[sc_next];
+                pjob.unp_wt_bias2 = wt_bias2[nw_slot];
+                pjob.unp_sbuf     = sbuf[ns_slot];
+                pjob.unp_cols     = nCb;
+                pjob.unp_nkt      = nkt;
+                pjob.unp_strip    = strip;
+                pjob.unp_shift    = shift;
+                atomic_store_explicit(&pjob.next_unp, 0u, memory_order_relaxed);
+            } else {
+                defer_unp     = 1;
+                defer_nCb     = nCb;
+                defer_ns_slot = ns_slot;
+                defer_nw_slot = nw_slot;
+            }
         } else if (use_pool && n_steps >= 2u && next_p && next_n_steps > 0u &&
                    out_pre && out_pre->count >= 1u) {
-            const uint32_t next_w   = w_slot ^ 1u;
-            const uint32_t nCb0     = next_p->no < next_C ? next_p->no : next_C;
-            const uint32_t next_nkt = next_p->nb; /* for W4A8 next_p->nb stores K_next / 32 */
-            st->wait_pcycles += moe_wait(dq, popped, out_pre->seq[0]);
-            pjob.unp_wbuf     = wbuf[next_w];
-            pjob.unp_wt_sc    = wt_sc[sc_next];
-            pjob.unp_wt_bias2 = wt_bias2[next_w];
-            pjob.unp_sbuf     = sbuf[out_pre->slot[0]];
-            pjob.unp_cols     = nCb0;
-            pjob.unp_nkt      = next_nkt;
-            pjob.unp_strip    = next_p->strip;
-            pjob.unp_shift    = w4a8_shift_for_k(next_nkt * 32u);
-            atomic_store_explicit(&pjob.next_unp, 0u, memory_order_relaxed);
-            next_deq_pending = 1;
-            next_deq_w_slot  = next_w;
-            next_deq_sc_slot = sc_next;
+            /* Wave 12B: Only fuse next_p[0] unpack into tail HMX if DMA already landed;
+             * otherwise let HMX step n_steps-1 run immediately overlapped with next_p[0] DMA! */
+            if (moe_dma_ready(dq, popped, out_pre->seq[0])) {
+                const uint32_t next_w   = w_slot ^ 1u;
+                const uint32_t nCb0     = next_p->no < next_C ? next_p->no : next_C;
+                const uint32_t next_nkt = next_p->nb; /* for W4A8 next_p->nb stores K_next / 32 */
+                pjob.unp_wbuf     = wbuf[next_w];
+                pjob.unp_wt_sc    = wt_sc[sc_next];
+                pjob.unp_wt_bias2 = wt_bias2[next_w];
+                pjob.unp_sbuf     = sbuf[out_pre->slot[0]];
+                pjob.unp_cols     = nCb0;
+                pjob.unp_nkt      = next_nkt;
+                pjob.unp_strip    = next_p->strip;
+                pjob.unp_shift    = w4a8_shift_for_k(next_nkt * 32u);
+                atomic_store_explicit(&pjob.next_unp, 0u, memory_order_relaxed);
+                next_deq_pending = 1;
+                next_deq_w_slot  = next_w;
+                next_deq_sc_slot = sc_next;
+            }
         }
 
         if (quant_total_quads > 0u && quant_done_quads < quant_total_quads &&
-            (!quant_opt->has_raw_seq || *popped > quant_opt->raw_seq)) {
+            (!quant_opt->has_raw_seq || moe_dma_ready(dq, popped, quant_opt->raw_seq))) {
             const uint32_t rem_steps = n_steps - s;
             const uint32_t rem_quads = quant_total_quads - quant_done_quads;
             uint32_t step_quads = (rem_quads + rem_steps - 1u) / rem_steps;
@@ -1158,8 +1203,87 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             st->hmx_pcycles += moe_cycles() - h0;
         }
 
-        /* 5. Join HVX pool job and push async DDR writeback for step s-1 (or in_tail) */
-        if (pool_busy) {
+        /* 5. Wave 12B: Push async DDR writeback as soon as combine finishes (BEFORE waiting on
+         *    unpack/quant!), overlapping obuf writeback with remaining HVX work & next step! */
+        const int push_prev_obuf = (s > 0u && ddr_out != NULL);
+        const int push_tail_obuf = (s == 0u && in_tail && in_tail->valid && in_tail->ddr_out != NULL);
+        if (push_prev_obuf || push_tail_obuf) {
+            if (pool_busy) {
+                const uint64_t d0 = moe_cycles();
+                if (t0_hvx) {
+                    moe_w4a8_pipe_work(&pjob, t0_tid);
+                    asm volatile("syncht" ::: "memory");
+                    oxn_hvx_pool_wait(pool);
+                    pool_busy = 0;
+                } else {
+                    const uint32_t nw = pool->active_workers;
+                    while (atomic_load_explicit(&pjob.comb_workers_done, memory_order_acquire) < nw) {
+                    }
+                    asm volatile("syncht" ::: "memory");
+                }
+                st->deq_pcycles += moe_cycles() - d0;
+            }
+            if (push_prev_obuf) {
+                const uint32_t po_slot = ((s - 1u) + o_base) & 1u;
+                int wrc = moe_w4a8_push_obuf(dq, pushed, popped, ddr_out, obuf[po_slot],
+                                             prev_cb, C, prev_Cb, no, R, st);
+                if (wrc) {
+                    if (pool_busy) oxn_hvx_pool_wait(pool);
+                    return wrc;
+                }
+                out_seq[po_slot]   = *pushed - 1u;
+                out_valid[po_slot] = 1;
+            } else {
+                int wrc = moe_w4a8_push_obuf(dq, pushed, popped, in_tail->ddr_out, obuf[in_tail->o_slot],
+                                             in_tail->cb, in_tail->C, in_tail->Cb, in_tail->no, in_tail->R, st);
+                if (wrc) {
+                    if (pool_busy) oxn_hvx_pool_wait(pool);
+                    return wrc;
+                }
+                if (out_tail_obuf_seq) *out_tail_obuf_seq = *pushed - 1u;
+                if (out_tail_has_obuf) *out_tail_has_obuf = 1;
+            }
+        }
+
+        /* 6. If step s+1 unpack was deferred (DMA was in flight at step start), finish it now
+         *    after HMX step s has overlapped most/all of the weight fetch! */
+        if (defer_unp) {
+            if (pool_busy) {
+                const uint64_t d0 = moe_cycles();
+                if (t0_hvx) {
+                    moe_w4a8_pipe_work(&pjob, t0_tid);
+                    asm volatile("syncht" ::: "memory");
+                }
+                oxn_hvx_pool_wait(pool);
+                pool_busy = 0;
+                st->deq_pcycles += moe_cycles() - d0;
+            }
+            st->wait_pcycles += moe_wait(dq, popped, s_seq[defer_ns_slot]);
+            const uint64_t d0 = moe_cycles();
+            pjob.unp_wbuf     = wbuf[defer_nw_slot];
+            pjob.unp_wt_sc    = wt_sc[sc_next];
+            pjob.unp_wt_bias2 = wt_bias2[defer_nw_slot];
+            pjob.unp_sbuf     = sbuf[defer_ns_slot];
+            pjob.unp_cols     = defer_nCb;
+            pjob.unp_nkt      = nkt;
+            pjob.unp_strip    = strip;
+            pjob.unp_shift    = shift;
+            pjob.comb_Cb      = 0u;
+            pjob.quant        = NULL;
+            atomic_store_explicit(&pjob.next_unp, 0u, memory_order_relaxed);
+            if (use_pool) {
+                oxn_hvx_pool_submit(pool, moe_w4a8_pipe_worker, &pjob);
+                if (t0_hvx) {
+                    moe_w4a8_pipe_work(&pjob, t0_tid);
+                    asm volatile("syncht" ::: "memory");
+                }
+                oxn_hvx_pool_wait(pool);
+            } else {
+                moe_w4a8_pipe_work(&pjob, 0u);
+                asm volatile("syncht" ::: "memory");
+            }
+            st->deq_pcycles += moe_cycles() - d0;
+        } else if (pool_busy && s + 1u == n_steps) {
             const uint64_t d0 = moe_cycles();
             if (t0_hvx) {
                 moe_w4a8_pipe_work(&pjob, t0_tid);
@@ -1168,20 +1292,6 @@ static int moe_w4a8_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             oxn_hvx_pool_wait(pool);
             pool_busy = 0;
             st->deq_pcycles += moe_cycles() - d0;
-        }
-        if (s > 0u && ddr_out) {
-            const uint32_t po_slot = ((s - 1u) + o_base) & 1u;
-            int wrc = moe_w4a8_push_obuf(dq, pushed, popped, ddr_out, obuf[po_slot],
-                                         prev_cb, C, prev_Cb, no, R, st);
-            if (wrc) return wrc;
-            out_seq[po_slot]   = *pushed - 1u;
-            out_valid[po_slot] = 1;
-        } else if (s == 0u && in_tail && in_tail->valid && in_tail->ddr_out) {
-            int wrc = moe_w4a8_push_obuf(dq, pushed, popped, in_tail->ddr_out, obuf[in_tail->o_slot],
-                                         in_tail->cb, in_tail->C, in_tail->Cb, in_tail->no, in_tail->R, st);
-            if (wrc) return wrc;
-            if (out_tail_obuf_seq) *out_tail_obuf_seq = *pushed - 1u;
-            if (out_tail_has_obuf) *out_tail_has_obuf = 1;
         }
 
         prev_cb = cb;
@@ -1731,6 +1841,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             uint32_t up_raw_seq = 0u;
             int      up_has_raw = 0;
             struct moe_w4a8_prefetched dn_pre;
+            struct moe_w4a8_tail_comb  up_tail;
             rc = moe_w4a8_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
                                    act_ub[cur_a], act_sc[cur_a],
                                    w_up, K, FF, R, C_gu,
@@ -1738,35 +1849,64 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                                    gbuf, swiglu_tmp, obuf, NULL,
                                    0u, 0,
                                    &up_pre, &gate_tail, NULL, NULL,
-                                   &dn_next, &dn_pre, NULL,
+                                   &dn_next, &dn_pre, &up_tail,
                                    &up_raw_seq, &up_has_raw,
                                    NULL, st);
             if (rc) break;
 
-            /* 3. Quantize post-SwiGLU gbuf (FP16 tiles) -> mid_ub + mid_sc across 4 HVX threads! */
+            /* 3. Wave 12B: SINGLE 1-barrier HVX job fusing Up tail combine + SwiGLU (ZERO
+             *    swiglu_tmp!) + mid_ub/mid_sc quant + optional w_down[0] weight unpack! */
             {
                 const uint64_t q0 = moe_cycles();
-                struct moe_w4a8_quant_job mqj;
-                mqj.act_ub  = mid_ub;
-                mqj.act_sc  = mid_sc;
-                mqj.src     = gbuf;
-                mqj.tok_idx = NULL;
-                mqj.R           = R;
-                mqj.R64         = (R + 1u) >> 1;
-                mqj.K           = FF;
-                mqj.nkt         = nkt_ff;
-                mqj.quant_limit = mqj.R64 * 16u;
-                atomic_init(&mqj.next_quad, 0u);
+                struct moe_w4a8_up_quant_job uqj;
+                memset(&uqj, 0, sizeof(uqj));
+                int fused_dn0       = 0;
+                uint32_t dn0_w_slot = 0u;
+                uint32_t dn0_sc     = (up_tail.sc_slot + 1u) % 3u;
+                if (!dn_pre.deq_ready && dn_pre.count >= 1u &&
+                    moe_dma_ready(dq, &popped, dn_pre.seq[0])) {
+                    const uint32_t dn_Cb0 = nkt_k < C_dn ? nkt_k : C_dn;
+                    uqj.unp_wbuf     = wbuf[dn0_w_slot];
+                    uqj.unp_wt_sc    = wt_sc[dn0_sc];
+                    uqj.unp_wt_bias2 = wt_bias2[dn0_w_slot];
+                    uqj.unp_sbuf     = sbuf[dn_pre.slot[0]];
+                    uqj.unp_cols     = dn_Cb0;
+                    uqj.unp_nkt      = nkt_ff;
+                    uqj.unp_strip    = dn_strip;
+                    uqj.unp_shift    = w4a8_shift_for_k(FF);
+                    atomic_init(&uqj.next_unp, 0u);
+                    fused_dn0 = 1;
+                }
+                const size_t t_stride = (size_t)up_tail.R64 * up_tail.Cb * OXN_W8A8_OUT_BYTES;
+                uqj.tail_out0   = out_slot[up_tail.o_slot];
+                uqj.tail_out1   = uqj.tail_out0 + t_stride;
+                uqj.tail_act_sc = up_tail.act_sc;
+                uqj.tail_wt_sc  = wt_sc[up_tail.sc_slot];
+                uqj.tail_c0     = up_tail.cb * up_tail.C;
+                uqj.tail_Cb     = up_tail.valid ? up_tail.Cb : 0u;
+                uqj.tail_shift  = up_tail.shift;
+                uqj.gbuf        = gbuf;
+                uqj.mid_ub      = mid_ub;
+                uqj.mid_sc      = mid_sc;
+                uqj.R           = R;
+                uqj.R64         = (R + 1u) >> 1;
+                uqj.nkt_ff      = nkt_ff;
+                atomic_init(&uqj.next_quad, 0u);
                 if (use_pool) {
-                    oxn_hvx_pool_submit(pool, moe_w4a8_quant_worker, &mqj);
+                    oxn_hvx_pool_submit(pool, moe_w4a8_up_quant_worker, &uqj);
                     if (t0_hvx) {
-                        moe_w4a8_quant_work(&mqj);
+                        moe_w4a8_up_quant_work(&uqj);
                         asm volatile("syncht" ::: "memory");
                     }
                     oxn_hvx_pool_wait(pool);
                 } else {
-                    moe_w4a8_quant_work(&mqj);
+                    moe_w4a8_up_quant_work(&uqj);
                     asm volatile("syncht" ::: "memory");
+                }
+                if (fused_dn0) {
+                    dn_pre.deq_ready = 1u;
+                    dn_pre.w_slot    = dn0_w_slot;
+                    dn_pre.sc_slot   = dn0_sc;
                 }
                 st->deq_pcycles += moe_cycles() - q0;
             }
