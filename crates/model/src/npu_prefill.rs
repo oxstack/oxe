@@ -7864,6 +7864,12 @@ impl Prefill {
         self.ctx.act_bytes()
     }
 
+    /// Per-session output staging buffer size in bytes (`out`).
+    #[inline]
+    pub(crate) fn out_bytes(&self) -> usize {
+        self.ctx.out_bytes()
+    }
+
     /// Total Wave 10 `OXN_OP_ATTN` invocations completed (standalone + chained `Attn -> out_proj`).
     #[inline]
     pub(crate) fn attn_calls(&self) -> u64 {

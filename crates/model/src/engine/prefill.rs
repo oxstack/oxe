@@ -1184,8 +1184,25 @@ pub(crate) fn compute_dual_na(
     vk_active: bool,
     npu: Option<&crate::npu_prefill::Prefill>,
 ) -> usize {
-    let mask = if vk_active && n >= 256 { !63 } else { !31 };
-    let balanced = (n / 2) & mask;
+    let align = if vk_active && n >= 256 { 64 } else { 32 };
+    let mask = !(align - 1);
+    let mut balanced = (n / 2) & mask;
+    // Prevent `n_b = n - balanced` from crossing a 2048-token HMX staging boundary (e.g.
+    // `n = 4088` with 64-alignment: `1984 + 2104` -> `2048 + 2040`) when rounding up by one
+    // alignment quantum keeps both halves `<= max_half`!
+    if let Some(p) = npu {
+        let max_half = if arch == "minicpm5_moe" {
+            p.out_bytes() / 16384
+        } else {
+            p.max_rows() / 2
+        };
+        if max_half >= align && n.saturating_sub(balanced) > max_half {
+            let up = (balanced + align).min(n.saturating_sub(p.min_rows()));
+            if up <= max_half && n.saturating_sub(up) <= max_half {
+                balanced = up;
+            }
+        }
+    }
     if p0 == 0 && n >= 1536 {
         let biased = match arch {
             "nanbeige" => ((n * 5) / 8) & mask,
@@ -11830,10 +11847,14 @@ impl<'a> Engine<'a> {
                 );
                 self.pf_dense(pf, ts, &[op_kb, op_vb], n_b);
             }
-            if tid == 0 && sub_b_qg {
-                unsafe { npu.wait_dense_begin_unpack() };
-                if let Some(tr) = pf_tracer_mut(pf, tid) {
-                    tr.mark_hmx_dense_wait(npu.dsp_us_total());
+            if tid == 0 {
+                if sub_b_qg {
+                    unsafe { npu.wait_dense_begin_unpack() };
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_hmx_dense_wait(npu.dsp_us_total());
+                    }
+                } else {
+                    unsafe { npu.clear_unpack_slot() };
                 }
             }
             ctx.barrier();
@@ -12369,8 +12390,12 @@ impl<'a> Engine<'a> {
             ctx.barrier();
 
             // Wait & unpack uB Q(+gate/+K+V) -> launch HMX uA attn_output (act[0] already packed!)
-            if tid == 0 && sub_b_qg {
-                unsafe { npu.wait_dense_begin_unpack() };
+            if tid == 0 {
+                if sub_b_qg {
+                    unsafe { npu.wait_dense_begin_unpack() };
+                } else {
+                    unsafe { npu.clear_unpack_slot() };
+                }
             }
             ctx.barrier();
             if gate.is_some() {
