@@ -1,0 +1,283 @@
+From 53482ac924a76753d629c74254f848cc45d970ac Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Oscar=20Nordstr=C3=B6m?=
+ <13300531+n0rpan@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 20:54:24 +0100
+Subject: [PATCH] ir3: Lower reusable signed packed dots through mixed 4x8 dots
+
+On targets with mixed but no native signed dots, bias one packed
+operand by 128 per byte and subtract the dot with a constant bias.
+Select constant, preheader or shared scalar operands so folding,
+hoisting or CSE can amortize the correction. Leave saturation and
+single-use dynamic operands to the existing algebraic lowering.
+
+Exercise the NIR pass with signed byte extrema, partial words,
+wrapping and saturating accumulators, reuse and loop placement.
+Keep Vulkan feature reporting and instruction selection unchanged.
+---
+ src/freedreno/ir3/ir3_nir.c    |  83 ++++++++++++++++++++++
+ src/freedreno/ir3/ir3_nir.h    |   1 +
+ src/freedreno/ir3/meson.build  |  12 ++++
+ src/freedreno/ir3/tests/sdot.c | 121 +++++++++++++++++++++++++++++++++
+ 4 files changed, 217 insertions(+)
+ create mode 100644 src/freedreno/ir3/tests/sdot.c
+
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index b20361a..5cb70a7 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -286,6 +286,80 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
+       this_progress;                                                           \
+    })
+
++/* Prefer a constant (foldable correction), then a loop invariant, then
++ * same-block reuse. Bound the use scan even for high fan-out uniform loads.
++ * Leave isolated dots to the existing algebraic lowering.
++ */
++static unsigned
++sdot_score(nir_alu_instr *alu, unsigned i, nir_block *preheader)
++{
++   nir_def *w = alu->src[i].src.ssa;
++   if (w->num_components != 1)
++      return 0;
++
++   if (nir_src_is_const(alu->src[i].src))
++      return 3;
++   if (nir_def_instr(w)->block == preheader)
++      return 2;
++
++   unsigned budget = 8;
++   nir_foreach_use(use, w) {
++      nir_instr *instr = nir_src_use_instr(use);
++      if (instr != &alu->instr && instr->block == alu->instr.block &&
++          instr->type == nir_instr_type_alu) {
++         nir_alu_instr *other = nir_instr_as_alu(instr);
++         if (other->op == nir_op_sdot_4x8_iadd &&
++             other->def.num_components == 1 && use != &other->src[2].src)
++            return 1;
++      }
++      if (!--budget)
++         break;
++   }
++   return 0;
++}
++
++static bool
++lower_sdot(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   if (alu->op != nir_op_sdot_4x8_iadd || alu->def.num_components != 1)
++      return false;
++
++   nir_cf_node *parent = alu->instr.block->cf_node.parent;
++   while (parent && parent->type == nir_cf_node_if)
++      parent = parent->parent;
++   nir_block *preheader = parent && parent->type == nir_cf_node_loop
++      ? nir_loop_predecessor_block(nir_cf_node_as_loop(parent)) : NULL;
++
++   unsigned x = sdot_score(alu, 0, preheader);
++   unsigned y = sdot_score(alu, 1, preheader);
++   if (!x && !y)
++      return false;
++
++   unsigned i = y > x;
++   nir_def *w = alu->src[i].src.ssa;
++   b->cursor = MAX2(x, y) == 2 ? nir_after_block_before_jump(preheader)
++                               : nir_before_instr(&alu->instr);
++
++   /* NIR sudot takes the signed source first. CSE shares the correction.
++    * All adds wrap modulo 2^32. Saturating dots must clamp only after
++    * correcting the full dot and are handled by the existing lowering.
++    */
++   nir_def *bias = nir_imm_int(b, 0x80808080u);
++   nir_def *correction = nir_sudot_4x8_iadd(b, w, bias, nir_imm_int(b, 0));
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *a = nir_ssa_for_alu_src(b, alu, 1 - i);
++   nir_def *acc = nir_ssa_for_alu_src(b, alu, 2);
++   nir_def *dot = nir_sudot_4x8_iadd(b, w, nir_ixor(b, a, bias), acc);
++   nir_def_rewrite_uses(&alu->def, nir_isub(b, dot, correction));
++   return true;
++}
++
++bool
++ir3_nir_lower_sdot(nir_shader *shader)
++{
++   return nir_shader_alu_pass(shader, lower_sdot, nir_metadata_control_flow, NULL);
++}
++
+ bool
+ ir3_optimize_loop(struct ir3_compiler *compiler,
+                   struct ir3_optimize_options *options, nir_shader *s)
+@@ -344,6 +418,15 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+       if (is_compute_or_frag(s->info.stage)) {
+          progress |= OPT(s, nir_opt_phi_precision);
+       }
++      /* The first algebraic pass expands all remaining unsupported dots. */
++      if (!did_progress && s->options->has_sudot_4x8 &&
++          !s->options->has_sdot_4x8 &&
++          OPT(s, ir3_nir_lower_sdot)) {
++         OPT(s, nir_opt_dce);
++         OPT(s, nir_opt_cse);
++         progress = true;
++      }
++
+       progress |= OPT(s, nir_opt_algebraic);
+       progress |= OPT(s, nir_lower_alu);
+       progress |= OPT(s, nir_lower_pack);
+diff --git a/src/freedreno/ir3/ir3_nir.h b/src/freedreno/ir3/ir3_nir.h
+index 95817d5..5a7c851 100644
+--- a/src/freedreno/ir3/ir3_nir.h
++++ b/src/freedreno/ir3/ir3_nir.h
+@@ -18,6 +18,7 @@
+ BEGINC;
+
+ bool ir3_nir_apply_trig_workarounds(nir_shader *shader);
++bool ir3_nir_lower_sdot(nir_shader *shader);
+ bool ir3_nir_lower_imul(nir_shader *shader);
+ bool ir3_nir_lower_io_offsets(nir_shader *shader, struct ir3_compiler *c);
+ bool ir3_nir_lower_load_sample_pos(nir_shader *shader);
+diff --git a/src/freedreno/ir3/meson.build b/src/freedreno/ir3/meson.build
+index c6258e5..17290a5 100644
+--- a/src/freedreno/ir3/meson.build
++++ b/src/freedreno/ir3/meson.build
+@@ -173,3 +173,15 @@ test('ir3_delay_test',
+   ),
+   suite: ['freedreno'],
+ )
++
++test('ir3_sdot_test',
++  executable(
++    'ir3_sdot_test',
++    'tests/sdot.c',
++    link_with: libfreedreno_ir3,
++    link_args: ld_args_build_id,
++    dependencies: [idep_mesautil, idep_nir],
++    include_directories: [inc_freedreno, inc_include, inc_src],
++  ),
++  suite: ['freedreno'],
++)
+diff --git a/src/freedreno/ir3/tests/sdot.c b/src/freedreno/ir3/tests/sdot.c
+new file mode 100644
+index 0000000..8473340
+--- /dev/null
++++ b/src/freedreno/ir3/tests/sdot.c
+@@ -0,0 +1,121 @@
++/* SPDX-License-Identifier: MIT */
++#include <err.h>
++#include "ir3_nir.h"
++
++static const nir_shader_compiler_options options = {.has_sudot_4x8 = true};
++
++static void
++check_dot(uint32_t w, uint32_t a, uint32_t acc)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
++                                                   "signed dot");
++   nir_def *dot = nir_sdot_4x8_iadd(&b, nir_imm_int(&b, w), nir_imm_int(&b, a),
++                                    nir_imm_int(&b, acc));
++   nir_intrinsic_instr *store =
++      nir_store_ssbo(&b, dot, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
++   nir_def *sat = nir_sdot_4x8_iadd_sat(&b, nir_imm_int(&b, w),
++                                        nir_imm_int(&b, a), nir_imm_int(&b, acc));
++   nir_intrinsic_instr *sat_store =
++      nir_store_ssbo(&b, sat, nir_imm_int(&b, 0), nir_imm_int(&b, 4));
++   if (!ir3_nir_lower_sdot(b.shader))
++      errx(1, "constant dot not lowered");
++
++   nir_opt_dce(b.shader);
++   nir_validate_shader(b.shader, "after signed dot lowering");
++   while (nir_opt_constant_folding(b.shader))
++      ;
++
++   int64_t expected = (int32_t)acc;
++   for (unsigned i = 0; i < 32; i += 8)
++      expected += (int8_t)(w >> i) * (int8_t)(a >> i);
++
++   if (!nir_src_is_const(store->src[0]) ||
++       nir_src_as_uint(store->src[0]) != (uint32_t)expected ||
++       !nir_src_is_const(sat_store->src[0]) ||
++       nir_src_as_int(sat_store->src[0]) != CLAMP(expected, INT32_MIN, INT32_MAX))
++      errx(1, "bad result w=%08x a=%08x acc=%08x", w, a, acc);
++   ralloc_free(b.shader);
++}
++
++static void
++check_reuse(void)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
++                                                   "signed dot reuse");
++   nir_def *w = nir_load_local_invocation_index(&b);
++   nir_def *a = nir_load_subgroup_invocation(&b);
++   nir_def *zero = nir_imm_int(&b, 0);
++   nir_def *dot = nir_sdot_4x8_iadd(&b, a, w, zero);
++   nir_def *sat = nir_sdot_4x8_iadd_sat(&b, w, zero, dot);
++   nir_def *mix = nir_sudot_4x8_iadd(&b, a, w, sat);
++   if (ir3_nir_lower_sdot(b.shader))
++      errx(1, "lowered isolated, mixed or saturating dot");
++
++   nir_def *result = nir_sdot_4x8_iadd(&b, w, mix, zero);
++   nir_store_ssbo(&b, result, zero, zero);
++   if (!ir3_nir_lower_sdot(b.shader))
++      errx(1, "missed reusable operand");
++   nir_opt_dce(b.shader);
++   nir_opt_cse(b.shader);
++   nir_validate_shader(b.shader, "after sharing correction");
++
++   unsigned mixed = 0, saturated = 0;
++   nir_foreach_block(block, b.impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type != nir_instr_type_alu)
++            continue;
++         nir_op op = nir_instr_as_alu(instr)->op;
++         mixed += op == nir_op_sudot_4x8_iadd;
++         saturated += op == nir_op_sdot_4x8_iadd_sat;
++      }
++   }
++   if (mixed != 4 || saturated != 1)
++      errx(1, "expected original mixed dot, two new dots and one correction");
++   ralloc_free(b.shader);
++}
++
++static void
++check_loop(void)
++{
++   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
++                                                   "signed dot loop");
++   nir_def *w = nir_load_local_invocation_index(&b);
++   nir_loop *loop = nir_push_loop(&b);
++   nir_def *zero = nir_imm_int(&b, 0);
++   nir_def *a = nir_load_subgroup_invocation(&b);
++   nir_def *dot = nir_sdot_4x8_iadd(&b, a, w, zero);
++   nir_store_ssbo(&b, dot, zero, zero);
++   nir_jump(&b, nir_jump_break);
++   nir_pop_loop(&b, loop);
++   if (!ir3_nir_lower_sdot(b.shader))
++      errx(1, "missed invariant operand");
++   nir_opt_dce(b.shader);
++   nir_validate_shader(b.shader, "after hoisting correction");
++
++   unsigned hoisted = 0;
++   nir_foreach_instr(instr, nir_loop_predecessor_block(loop)) {
++      if (instr->type == nir_instr_type_alu &&
++          nir_instr_as_alu(instr)->op == nir_op_sudot_4x8_iadd)
++         hoisted++;
++   }
++   if (hoisted != 1)
++      errx(1, "expected one correction in the preheader");
++   ralloc_free(b.shader);
++}
++
++int
++main(void)
++{
++   glsl_type_singleton_init_or_ref();
++   check_reuse();
++   check_loop();
++   const uint32_t words[] = {0, 0x80, 0x007f80ff, 0x80808080, 0x7f7f7f7f,
++                             0xff007f80, 0x0181fe02};
++   const uint32_t acc[] = {0, INT32_MAX, 0x80000000, UINT32_MAX};
++   for (unsigned i = 0; i < ARRAY_SIZE(words); i++)
++      for (unsigned j = 0; j < ARRAY_SIZE(words); j++)
++         for (unsigned k = 0; k < ARRAY_SIZE(acc); k++)
++            check_dot(words[i], words[j], acc[k]);
++   glsl_type_singleton_decref();
++   return 0;
++}
