@@ -43,8 +43,9 @@
 .endm
 
 .macro w6_kfold four,a,b,c,d
-    ldr d16,[x9],#8
-    ldr s17,[x9],#4
+    ldr d16,[x9]
+    ldr s17,[x9,#8]
+    add x9,x9,#12
     // s0..3,m0..3 and the high-row shared nibbles.
     ushr v18.8b,v16.8b,#6
     ushr v19.8b,v17.8b,#4
@@ -61,9 +62,8 @@
 5:
     zip1 v16.16b,v16.16b,v16.16b
 .else
-    trn1 v18.2s,v16.2s,v17.2s
-    trn2 v19.2s,v16.2s,v17.2s
-    zip1 v16.2d,v18.2d,v19.2d
+    // Interleave the two scale words and then the two minimum words.
+    zip1 v16.4s,v16.4s,v17.4s
     addp v\a\().4s,v\a\().4s,v\b\().4s
     addp v\b\().4s,v\c\().4s,v\d\().4s
 .endif
@@ -116,7 +116,9 @@
 .macro w6_kblock four
     w6_kfactor \four,0
     add x7,x0,#128
+.if \four
     add x7,x7,x11,lsl #2
+.endif
     add x8,x1,#80
     add x9,x0,#32
     add x10,x1,#16
@@ -128,10 +130,10 @@
     .irp i,0,1,2,3,4,5,6,7
     clear_w6 \i
     .endr
-    prfm pldl1strm,[x7,#1152]
+    prfm pldl1strm,[x7,#768]
     w6_kstep \four,0
     w6_kstep \four,1
-    prfm pldl1strm,[x7,#1280]
+    prfm pldl1strm,[x7,#896]
     w6_kstep \four,2
     w6_kstep \four,3
     add x7,x7,#256

@@ -22,7 +22,25 @@ unsafe extern "C" {
     ) -> bool;
 }
 
+fn single(mut run: impl FnMut(), reps: usize) {
+    let mut times = [0.; 11];
+    for sample in &mut times {
+        let start = Instant::now();
+        for _ in 0..reps {
+            run();
+        }
+        *sample = start.elapsed().as_secs_f64() * 1e9 / reps as f64;
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!("{:.1} ns", times[5]);
+}
+
 fn measure(mut run: impl FnMut(bool), reps: usize) {
+    if !cfg!(draft_asm) {
+        eprint!("reference ");
+        single(|| run(false), reps);
+        return;
+    }
     let mut times = [[0.; 11]; 2];
     for i in 0..11 {
         for arm in [i % 2, 1 - i % 2] {
@@ -155,10 +173,10 @@ fn check(
             return;
         }
         assert!(expected == bits(&output), "{ty:?} {k} {nc} {nl}");
-        if bench {
-            eprint!("{ty:?} k={k} rows={nc} lanes={nl} ");
-            measure(|c| assert!(run(c)), (100000000 / (k * nc)).max(3));
-        }
+    }
+    if bench {
+        eprint!("{ty:?} k={k} rows={nc} lanes={nl} ");
+        measure(|c| assert!(run(c)), (100000000 / (k * nc)).max(3));
     }
 }
 
@@ -423,12 +441,13 @@ fn attention(bench: bool, snapshot: &mut Vec<u8>) {
                                 None,
                                 "q8={q8} hd={hd} nc={nc}"
                             );
-                            if bench {
-                                eprint!("attention len={len} q8={q8} hd={hd} nc={nc} ");
-                                measure(|c| assert!(run(u8::from(c), &valid)), 250);
-                            }
                             valid[nc - 1] = len as i32 - 1;
                             assert!(!run(1, &valid));
+                            valid[nc - 1] = len as i32;
+                        }
+                        if bench {
+                            eprint!("attention len={len} q8={q8} hd={hd} nc={nc} ");
+                            measure(|c| assert!(run(u8::from(c), &valid)), 250);
                         }
                     }
                 }
@@ -444,7 +463,7 @@ fn attention(bench: bool, snapshot: &mut Vec<u8>) {
             let mut w = vec![0.; n.next_multiple_of(4)];
             let mut out = vec![0.; hd];
             // SAFETY: n complete strided partials and four-aligned scratch length.
-            unsafe {
+            let mut merge = || unsafe {
                 oxe_attn_fmerge_f32(
                     n as _,
                     part.as_ptr(),
@@ -459,6 +478,11 @@ fn attention(bench: bool, snapshot: &mut Vec<u8>) {
                     w.as_mut_ptr(),
                 )
             };
+            merge();
+            if bench {
+                eprint!("full merge hd={hd} n={n} ");
+                single(merge, 5000);
+            }
             snapshot.extend(out.iter().flat_map(|x| x.to_le_bytes()));
             #[cfg(draft_asm)]
             {

@@ -3,7 +3,7 @@
 #ifdef KERNELS_SYS_WAVE2
 extern "C" void oxe_w6_q80_eight(const void *, const void *, float *, int, const void *);
 extern "C" void oxe_w6_q80_one(const void *, const void *, float *, int);
-extern "C" void oxe_w6_q80_four(const void *, const void *, void *, int);
+extern "C" void oxe_w6_q80_four(const void *, const void *, float *const *, int, int);
 extern "C" void oxe_w4_decode8(const void *, const float *, const void *, float *, int, int);
 #endif
 namespace {
@@ -119,21 +119,18 @@ static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, con
                                                       vld1_dup_f16((const __fp16 *)&c.d)));
             }
         }
+#ifdef KERNELS_SYS_WAVE2
+        if constexpr (Wave6) {
+            // oxe_w6_q80 bounds K to one complete tile of even length.
+            static_assert(NP == 2);
+            oxe_w6_q80_four(vx, pre, s, len, nc / 4);
+            return;
+        }
+#endif
         for (int x = 0; x < nc / 4; ++x) {
             const auto *w = (const block_q8_0x4 *)vx + size_t(x)*nb + start;
             const auto *a = pre;
             float32x4_t acc[NP][2];
-#ifdef KERNELS_SYS_WAVE2
-            if constexpr (Wave6) {
-                static_assert(NP == 2);
-                oxe_w6_q80_four(w, a, acc, len);
-                for (int p = 0; p < 2; ++p) {
-                    vst1q_f32(s[2*p] + 4*x, vuzp1q_f32(acc[p][0], acc[p][1]));
-                    vst1q_f32(s[2*p+1] + 4*x, vuzp2q_f32(acc[p][0], acc[p][1]));
-                }
-                continue;
-            }
-#endif
             if (start) {
                 for (int p = 0; p < NP; ++p) {
                     auto lo = vld1q_f32(s[2*p] + 4*x);
