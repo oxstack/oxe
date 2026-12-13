@@ -102,6 +102,7 @@ fn main() {
         cc::Build::new()
             .flag(CPU_ARCH)
             .define("KERNELS_SYS_WAVE2", None)
+            .define("KERNELS_SYS_WAVE4", None)
             .file(csrc.join("oxe_wave2.S"))
             .compile("oxe_wave2");
     }

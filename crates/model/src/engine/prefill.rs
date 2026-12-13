@@ -1222,7 +1222,7 @@ impl Pf {
                         xpack: Vec::new(),
                         xrows: Vec::new(),
                         xout: Vec::new(),
-                        kq: vec![0.0; n_ctx.max(head_chunk).max(d.ff_exp)],
+                        kq: vec![0.0; n_ctx.max(head_chunk).max(d.ff_exp).max(QK_K)],
                         p16: vec![0; n_ctx + d.head_dim],
                         wp: vec![0.0; n_ctx.max(d.n_expert)],
                         mask: vec![0.0; n_ctx],
@@ -3216,7 +3216,34 @@ impl<'a> Engine<'a> {
         p.last = t2;
     }
 
+    /// SAFETY: caller owns rows a..b of sh_act, gate/up complete.
+    unsafe fn pf_gate_pack(pf: &Pf, tile: &mut [f32], a: usize, b: usize, ff: usize) {
+        let rb = ActType::Q8K.bytes(ff);
+        // SAFETY: complete rows in this worker's group, distinct buffers.
+        unsafe {
+            kernels_sys::fused::gate_group(
+                pf.shg.s(a * ff..b * ff),
+                pf.shu.s(a * ff..b * ff),
+                pf.sh_act.s(a * rb..b * rb),
+                tile,
+                b - a,
+            );
+        }
+    }
+
     // ------------------------------------------------------------ shared building blocks
+
+    // For complete, non-final dense layers the CPU mixer and FFN always run
+    // consecutively over the same rows. Move the residual into the ordered
+    // sum-of-squares pass. Final-layer cropping/replay must see finalized x1.
+    fn defer_residual(&self, l: usize, n: usize) -> bool {
+        let d = &self.plan.desc;
+        kernels_sys::fused::enabled()
+            && l + 1 < d.n_layer
+            && n.is_multiple_of(4)
+            && matches!(&self.plan.layers[l].ffn,Ffn::Dense(f)
+                if self.only_q8k(self.ws.get(f.gate)) && self.only_q8k(self.ws.get(f.up)))
+    }
 
     /// RMS-norm rows of `src` (x or x1) into xn and quantise them for the activation types in
     /// `weights` (forward_mul_mat layout) and, if `routed`, per row with `from_float` into actr.
@@ -3240,21 +3267,40 @@ impl<'a> Engine<'a> {
         let de = d.n_embd;
         let w = self.ws.get(wnorm).f32_slice();
         let ats = self.acts_of(weights);
-        // Full groups use the interleaved GEMM layout. Only the GEMV tail
-        // accepts row-major Q8_K, and MoE routing still reads float xn.
-        let fuse_tail = !rows.n.is_multiple_of(4)
-            && routed.is_none()
+        // Routed layers also need xn for the float router.
+        let packed_only = routed.is_none()
+            && !weights.is_empty()
             && weights.iter().all(|&id| self.only_q8k(self.ws.get(id)));
+        let fuse4 = packed_only && kernels_sys::fused::enabled();
+        let add = std::ptr::eq(src, &pf.x1) && self.defer_residual(l, rows.n);
         let ng = rows.n.div_ceil(4);
         let full = rows.n - rows.n % 4;
         for g in share(pf, ts, ng, 1, ctx.tid) {
             let (a, b) = (4 * g, (4 * g + 4).min(rows.n));
+            if fuse4 && b <= full {
+                let rb = ActType::Q8K.bytes(de);
+                let span = (rows.r0 + a) * de..(rows.r0 + b) * de;
+                // SAFETY: this group owns four complete rows, including the
+                // residual destination. No other worker reads x1 until the barrier.
+                unsafe {
+                    let residual = add.then(|| &*pf.x.s(span.clone()));
+                    assert!(kernels_sys::fused::rms4(
+                        src.s(span),
+                        w,
+                        pf.act_k.s(a * rb..b * rb),
+                        &mut ts.kq,
+                        residual,
+                        d.rms_eps
+                    ));
+                }
+                continue;
+            }
             for i in a..b {
                 // SAFETY: rows a..b of xn are owned by this thread; src rows are read-only here.
                 unsafe {
                     let s = src.s((rows.r0 + i) * de..(rows.r0 + i + 1) * de);
                     let xn = pf.xn.s(i * de..(i + 1) * de);
-                    if fuse_tail && a == full {
+                    if packed_only && a == full {
                         let rb = ActType::Q8K.bytes(de);
                         let dst = pf.act_k.s(i * rb..(i + 1) * rb);
                         ops::rms_norm_mul_q8k(
@@ -3269,7 +3315,7 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            if fuse_tail && a == full {
+            if packed_only && a == full {
                 continue;
             }
             for &at in &ats {
@@ -3977,6 +4023,15 @@ impl<'a> Engine<'a> {
                         // z is still being computed in this phase: the gate is applied in [6]
                         ops::rms_norm_mul(&ts.gout, wn, o, eps);
                     } else {
+                        if kernels_sys::fused::gdn_gate(
+                            &ts.gout,
+                            wn,
+                            pf.z.s(t * di + vh * hv..t * di + (vh + 1) * hv),
+                            o,
+                            eps,
+                        ) {
+                            continue;
+                        }
                         ops::rms_norm_mul(&ts.gout, wn, &mut ts.tmpn[..hv], eps);
                         ops::silu(pf.z.s(t * di + vh * hv..t * di + (vh + 1) * hv), &mut ts.zs);
                         for j in 0..hv {
@@ -4522,6 +4577,20 @@ impl<'a> Engine<'a> {
                 // SAFETY: rows a..b of o and of the activation buffer are owned by this unit; z complete (barrier).
                 unsafe {
                     if let Some((nv, hv)) = zgate {
+                        if hv.is_multiple_of(4)
+                            && self.only_q8k(&w)
+                            && kernels_sys::fused::enabled()
+                        {
+                            let rb = ActType::Q8K.bytes(width);
+                            kernels_sys::fused::gate_group(
+                                pf.z.s(a * width..b * width),
+                                pf.o.s(a * width..b * width),
+                                pf.act_k.s(a * rb..b * rb),
+                                &mut ts.kq,
+                                b - a,
+                            );
+                            continue;
+                        }
                         for t in a..b {
                             for vh in 0..nv {
                                 ops::silu(
@@ -4550,7 +4619,12 @@ impl<'a> Engine<'a> {
             }
         }
         self.bar(ctx, pf, phq);
-        let op = self.dense(pf, n, wout, pf.o.p(0), pf.x1.p(0), de, pf.x.p(0));
+        let residual = if self.defer_residual(l, n) {
+            std::ptr::null()
+        } else {
+            pf.x.p(0)
+        };
+        let op = self.dense(pf, n, wout, pf.o.p(0), pf.x1.p(0), de, residual);
         self.pf_dense(pf, ts, &[op], n);
         self.bar(ctx, pf, phd);
         if self.trace.is_some() && ctx.tid == 0 {
@@ -4993,7 +5067,28 @@ impl<'a> Engine<'a> {
                         if trace {
                             self.ptr(l, "Qcur_normed", n * att_w, t * att_w + h * hd, qn);
                         }
-                    } else {
+                    }
+                    let c = ((h / group) * pf.ub + t) * group + h % group;
+                    if !trace
+                        && kernels_sys::fused::rope_f16(
+                            if wqn.is_some() { qn } else { src },
+                            cache,
+                            d.n_rot,
+                            d.rope_neox,
+                            pf.q16.s(c * hd..(c + 1) * hd),
+                            Some(pf.qf.s(t * att_w + h * hd..t * att_w + (h + 1) * hd)),
+                        )
+                    {
+                        if self.kv.k8() {
+                            let rb = kv8::row_bytes(hd);
+                            kv8::quant_row(
+                                pf.qf.s(t * att_w + h * hd..t * att_w + (h + 1) * hd),
+                                pf.q8.s(c * rb..(c + 1) * rb),
+                            );
+                        }
+                        continue;
+                    }
+                    if wqn.is_none() {
                         qn.copy_from_slice(src);
                     }
                     super::apply_rope_inplace(qn, d.n_rot, cache, d.rope_neox);
@@ -5003,7 +5098,6 @@ impl<'a> Engine<'a> {
                     pf.qf
                         .s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
                         .copy_from_slice(qn);
-                    let c = ((h / group) * pf.ub + t) * group + h % group;
                     ops::fp32_to_fp16(qn, pf.q16.s(c * hd..(c + 1) * hd));
                     if self.kv.k8() {
                         let rb = kv8::row_bytes(hd);
@@ -5018,7 +5112,38 @@ impl<'a> Engine<'a> {
                         if trace {
                             self.ptr(l, "Kcur_normed", n * kvw, t * kvw + kvh * hd, kn);
                         }
-                    } else {
+                    }
+                    #[cfg(feature = "f32-reference")]
+                    let keep_float = trace || self.f32_reference.is_some();
+                    #[cfg(not(feature = "f32-reference"))]
+                    let keep_float = trace;
+                    if !keep_float {
+                        let input = if wkn.is_some() { &*kn } else { &*src };
+                        let packed = if self.kv.k8() {
+                            let at = self.k8row(ai, kvh, pos);
+                            kernels_sys::fused::rope_q80(
+                                input,
+                                cache,
+                                d.n_rot,
+                                d.rope_neox,
+                                self.kcache8.at(at..at + kv8::row_bytes(hd)),
+                            )
+                        } else {
+                            let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
+                            kernels_sys::fused::rope_f16(
+                                input,
+                                cache,
+                                d.n_rot,
+                                d.rope_neox,
+                                self.kcache.at(at..at + hd),
+                                None,
+                            )
+                        };
+                        if packed {
+                            continue;
+                        }
+                    }
+                    if wkn.is_none() {
                         kn.copy_from_slice(src);
                     }
                     super::apply_rope_inplace(kn, d.n_rot, cache, d.rope_neox);
@@ -6915,11 +7040,16 @@ impl<'a> Engine<'a> {
         #[cfg(not(feature = "npu-prefill"))]
         let (npu_down, t_npu_d, _chunk_d) = (false, 0usize, 0usize);
 
+        let pack_down = self.only_q8k(&wd) && kernels_sys::fused::enabled();
         let full = n - n % 4;
         for g in share(pf, ts, n.div_ceil(4), 1, tid) {
             let (a, b) = (4 * g, (4 * g + 4).min(n));
             // SAFETY: rows a..b of shh / sh_act are owned by this thread; shg / shu read-only.
             unsafe {
+                if pack_down {
+                    Self::pf_gate_pack(pf, &mut ts.kq, a, b, ff);
+                    continue;
+                }
                 for t in a..b {
                     ops::swiglu(
                         pf.shg.s(t * ff..(t + 1) * ff),
@@ -7234,6 +7364,9 @@ impl<'a> Engine<'a> {
         }
         self.bar(ctx, pf, PH_MOE_ROUTER_SHARED);
 
+        let pack_shared = !shared_overlap
+            && self.only_q8k(self.ws.get(lt.down_shexp))
+            && kernels_sys::fused::enabled();
         // [3] routing per token; shared expert swiglu + its down activations
         let exp_bias = lt.exp_probs_b.map(|id| self.ws.get(id).f32_slice());
         for t in share(pf, ts, n, 4, tid) {
@@ -7241,32 +7374,39 @@ impl<'a> Engine<'a> {
             unsafe {
                 let lg = pf.router.s(t * ne..(t + 1) * ne);
                 let probs = pf.probs.s(t * ne..(t + 1) * ne);
-                match d.expert_gating {
-                    ExpertGating::Softmax => {
-                        ops::soft_max(lg, probs, &mut ts.wp[..ne]);
-                    }
-                    ExpertGating::Sigmoid => {
-                        ops::sigmoid(lg, probs);
-                    }
-                }
                 let ids = pf.ids.s(t * ku..(t + 1) * ku);
-                if let Some(bias) = exp_bias {
-                    for i in 0..ne {
-                        ts.wp[i] = probs[i] + bias[i];
-                    }
-                    ops::argsort_top_k(&ts.wp[..ne], ku, ids, &mut ts.iscr);
-                } else {
-                    ops::argsort_top_k(probs, ku, ids, &mut ts.iscr);
-                }
                 let w = pf.w.s(t * ku..(t + 1) * ku);
-                for j in 0..ku {
-                    w[j] = probs[ids[j] as usize];
-                }
-                if d.expert_weights_norm {
-                    let s = ops::sum(w);
-                    let s = s.min(f32::INFINITY).max(6.103515625e-5);
-                    for x in w.iter_mut() {
-                        *x /= s;
+                if !(self.trace.is_none()
+                    && exp_bias.is_none()
+                    && d.expert_weights_norm
+                    && matches!(d.expert_gating, ExpertGating::Softmax)
+                    && kernels_sys::fused::router(lg, &mut ts.wp, ids, w))
+                {
+                    match d.expert_gating {
+                        ExpertGating::Softmax => {
+                            ops::soft_max(lg, probs, &mut ts.wp[..ne]);
+                        }
+                        ExpertGating::Sigmoid => {
+                            ops::sigmoid(lg, probs);
+                        }
+                    }
+                    if let Some(bias) = exp_bias {
+                        for i in 0..ne {
+                            ts.wp[i] = probs[i] + bias[i];
+                        }
+                        ops::argsort_top_k(&ts.wp[..ne], ku, ids, &mut ts.iscr);
+                    } else {
+                        ops::argsort_top_k(probs, ku, ids, &mut ts.iscr);
+                    }
+                    for j in 0..ku {
+                        w[j] = probs[ids[j] as usize];
+                    }
+                    if d.expert_weights_norm {
+                        let s = ops::sum(w);
+                        let s = s.min(f32::INFINITY).max(6.103515625e-5);
+                        for x in w.iter_mut() {
+                            *x /= s;
+                        }
                     }
                 }
                 if d.expert_weights_scale != 0.0 && d.expert_weights_scale != 1.0 {
@@ -7275,7 +7415,7 @@ impl<'a> Engine<'a> {
                         *x *= sc;
                     }
                 }
-                if !shared_overlap {
+                if !shared_overlap && !pack_shared {
                     ops::swiglu(
                         pf.shg.s(t * ffs..(t + 1) * ffs),
                         pf.shu.s(t * ffs..(t + 1) * ffs),
@@ -7299,6 +7439,10 @@ impl<'a> Engine<'a> {
                 let (a, b) = (4 * g, (4 * g + 4).min(n));
                 // SAFETY: rows a..b owned by this thread.
                 unsafe {
+                    if pack_shared {
+                        Self::pf_gate_pack(pf, &mut ts.kq, a, b, ffs);
+                        continue;
+                    }
                     if b - a == 4 && b <= full {
                         quantize_mat4_raw(at, pf.shh.p(a * ffs), pf.sh_act.p(a * rb), ffs);
                     } else {
@@ -7472,6 +7616,17 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 let h = &mut ts.kq[..ffe];
+                if self.only_q8k(&wde)
+                    && kernels_sys::fused::gate(
+                        pf.g.s(s * ffe..(s + 1) * ffe),
+                        pf.u.s(s * ffe..(s + 1) * ffe),
+                        pf.hq.s(s * hrb..(s + 1) * hrb),
+                        h,
+                        false,
+                    )
+                {
+                    continue;
+                }
                 ops::swiglu(
                     pf.g.s(s * ffe..(s + 1) * ffe),
                     pf.u.s(s * ffe..(s + 1) * ffe),

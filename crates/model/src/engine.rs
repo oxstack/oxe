@@ -3325,11 +3325,22 @@ impl<'a> Engine<'a> {
     }
 
     #[inline(always)]
-    fn k8_from_kv(&self, ts: &mut ThreadState, kvh: usize, store: Option<usize>, kcache8: Raw<u8>) {
+    fn k8_from_kv(
+        &self,
+        ts: &mut ThreadState,
+        kvh: usize,
+        store: Option<usize>,
+        kcache8: Raw<u8>,
+        cache: &[f32],
+    ) {
         let hd = self.plan.desc.head_dim;
         let rb = kv8::row_bytes(hd);
         let q = &mut ts.kq8[kvh * rb..(kvh + 1) * rb];
-        kv8::quant_row(&ts.kn, q);
+        let d = &self.plan.desc;
+        if !kernels_sys::fused::rope_q80(&ts.kn, cache, d.n_rot, d.rope_neox, q) {
+            apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
+            kv8::quant_row(&ts.kn, q);
+        }
         if let Some(at) = store {
             // SAFETY: designated writer of this row; no reader before the next barrier.
             unsafe { kcache8.at(at..at + rb).copy_from_slice(q) };
@@ -3338,11 +3349,16 @@ impl<'a> Engine<'a> {
         ops::fp32_to_fp16(&ts.kn, &mut ts.k16[kvh * hd..(kvh + 1) * hd]);
     }
 
-    /// int8 K: quantise `kn` (normalised, roped) into slot `kvh` of `ts.kq8` (the bytes the
-    /// fused scores of this run's own row use), store it at the row `at` when `store`, and leave
-    /// in `k16[kvh]` the f16 values the first-version reads see.
-    fn k8_from(&self, ts: &mut ThreadState, kvh: usize, store: Option<usize>) {
-        self.k8_from_kv(ts, kvh, store, self.kcache8);
+    /// Preserve the rotated float row for traces. All other consumers here
+    /// read the rounded f16 cache row.
+    fn rope_half(&self, x: &mut [f32], cache: &[f32], out: &mut [u16]) {
+        let d = &self.plan.desc;
+        if self.trace.is_some()
+            || !kernels_sys::fused::rope_f16(x, cache, d.n_rot, d.rope_neox, out, None)
+        {
+            apply_rope_inplace(x, d.n_rot, cache, d.rope_neox);
+            ops::fp32_to_fp16(x, out);
+        }
     }
 
     /// Fused int8 kernels on / off (`OXE_KV8_FUSED`, read at construction): A/B and tests.
@@ -6273,6 +6289,46 @@ impl<'a> Engine<'a> {
         ts.acts.ok[0] = true;
     }
 
+    // The verify GEMVs consume independent rows. Process groups of four
+    // together, retaining the original single-row path for any remainder.
+    fn norm_lanes(&self, tss: &mut [ThreadState], wid: Tid, post: bool) -> usize {
+        if !kernels_sys::fused::enabled() {
+            return 0;
+        }
+        let n = tss.len() / 4 * 4;
+        let d = &self.plan.desc;
+        for (g, group) in tss[..n].chunks_exact_mut(4).enumerate() {
+            let [a, b, c, e] = group else { unreachable!() };
+            let src = if post {
+                // SAFETY: x1 is complete after the mixer barrier, read-only through this phase.
+                std::array::from_fn(|i| unsafe { &*self.x1.at(g * 4 + i, 0..d.n_embd) })
+            } else {
+                [
+                    a.xin.as_slice(),
+                    b.xin.as_slice(),
+                    c.xin.as_slice(),
+                    e.xin.as_slice(),
+                ]
+            };
+            assert!(kernels_sys::fused::lanes(
+                src,
+                self.w(wid).f32_slice(),
+                [
+                    &mut a.acts.q8k,
+                    &mut b.acts.q8k,
+                    &mut c.acts.q8k,
+                    &mut e.acts.q8k
+                ],
+                &mut a.xn,
+                d.rms_eps
+            ));
+            for ts in group {
+                ts.acts.ok = [true, false];
+            }
+        }
+        n
+    }
+
     fn attn_norm(&self, tss: &mut [ThreadState], lt: &LayerTensors) {
         let Mixer::Attention { q, k, v, gate, .. } = lt.mixer else {
             unreachable!()
@@ -6281,7 +6337,12 @@ impl<'a> Engine<'a> {
             .into_iter()
             .chain(gate)
             .all(|id| self.only_q8k(self.w(id)));
-        for ts in tss {
+        let done = if fused {
+            self.norm_lanes(tss, lt.attn_norm, false)
+        } else {
+            0
+        };
+        for ts in &mut tss[done..] {
             if fused {
                 self.norm_q8k(ts, None, lt.attn_norm);
             } else {
@@ -6813,10 +6874,19 @@ impl<'a> Engine<'a> {
                             &ts.gdn_out.clone(),
                         );
                     }
-                    ops::rms_norm_mul(&ts.gdn_out, wn, &mut ts.tmpn[..hv], eps);
-                    ops::silu(&ts.z[vh * hv..(vh + 1) * hv], &mut ts.zs);
                     // SAFETY: O rows of value head vh are owned by this thread.
                     let o = unsafe { self.o.at(ln, vh * hv..(vh + 1) * hv) };
+                    if kernels_sys::fused::gdn_gate(
+                        &ts.gdn_out,
+                        wn,
+                        &ts.z[vh * hv..(vh + 1) * hv],
+                        o,
+                        eps,
+                    ) {
+                        continue;
+                    }
+                    ops::rms_norm_mul(&ts.gdn_out, wn, &mut ts.tmpn[..hv], eps);
+                    ops::silu(&ts.z[vh * hv..(vh + 1) * hv], &mut ts.zs);
                     for j in 0..hv {
                         o[j] = ts.tmpn[j] * ts.zs[j];
                     }
@@ -7255,16 +7325,16 @@ impl<'a> Engine<'a> {
                 } else {
                     ts.kn.copy_from_slice(kr);
                 }
-                apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
                 if self.kv.k8() {
                     self.k8_from_kv(
                         ts,
                         kvh,
                         Some(self.k8row(ai, kvh, pos0 + local_ln)),
                         kv.kcache8,
+                        cache,
                     );
                 } else {
-                    ops::fp32_to_fp16(&ts.kn, &mut ts.k16[..hd]);
+                    self.rope_half(&mut ts.kn, cache, &mut ts.k16[..hd]);
                     let at = ai * kv_len + (kvh * self.n_ctx + pos0 + local_ln) * hd;
                     // SAFETY: designated writer of this row.
                     unsafe { kv.kcache.at(at..at + hd).copy_from_slice(&ts.k16[..hd]) };
@@ -7611,8 +7681,7 @@ impl<'a> Engine<'a> {
                         } else {
                             ts.kn.copy_from_slice(kr);
                         }
-                        apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
-                        ops::fp32_to_fp16(&ts.kn, &mut ts.k16);
+                        self.rope_half(&mut ts.kn, cache, &mut ts.k16);
                         if qheads.contains(&(kvh * group)) {
                             let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
                             // SAFETY: designated writer of this row in `seq.kv`.
@@ -7715,7 +7784,6 @@ impl<'a> Engine<'a> {
                 } else {
                     ts.kn.copy_from_slice(kr);
                 }
-                apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
                 let owner = qheads.contains(&(kvh * group));
                 if self.kv.k8() {
                     self.k8_from_kv(
@@ -7727,9 +7795,10 @@ impl<'a> Engine<'a> {
                             None
                         },
                         kv.kcache8,
+                        cache,
                     );
                 } else {
-                    ops::fp32_to_fp16(&ts.kn, &mut ts.k16[kvh * hd..(kvh + 1) * hd]);
+                    self.rope_half(&mut ts.kn, cache, &mut ts.k16[kvh * hd..(kvh + 1) * hd]);
                     if owner {
                         let at = ai * kv_len + (kvh * n_ctx + pos0 + local_ln) * hd;
                         // SAFETY: designated writer of this row; no reader in this run.
@@ -8248,8 +8317,7 @@ impl<'a> Engine<'a> {
                     } else {
                         ts.kn.copy_from_slice(kr);
                     }
-                    apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
-                    ops::fp32_to_fp16(&ts.kn, &mut ts.k16);
+                    self.rope_half(&mut ts.kn, cache, &mut ts.k16);
                     if qheads.contains(&(kvh * group)) {
                         // designated writer of this KV head's cache row at `pos`
                         let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
@@ -8583,6 +8651,10 @@ impl<'a> Engine<'a> {
                     } else {
                         qbuf.copy_from_slice(qr);
                     }
+                    if need8 == 0 {
+                        self.rope_half(qbuf, cache, &mut ts0.aq16_local[c * hd..(c + 1) * hd]);
+                        continue;
+                    }
                     apply_rope_inplace(qbuf, d.n_rot, cache, d.rope_neox);
                     ops::fp32_to_fp16(qbuf, &mut ts0.aq16_local[c * hd..(c + 1) * hd]);
                     if need8 > 0 {
@@ -8638,11 +8710,10 @@ impl<'a> Engine<'a> {
                 } else {
                     ts.kn.copy_from_slice(kr);
                 }
-                apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
                 let owner = qheads.contains(&(kvh * group));
                 if self.kv.k8() {
                     // int8: the local copy is what the cache row holds, f16(deq(quant(k)))
-                    self.k8_from(
+                    self.k8_from_kv(
                         ts,
                         kvh,
                         if owner {
@@ -8650,9 +8721,11 @@ impl<'a> Engine<'a> {
                         } else {
                             None
                         },
+                        self.kcache8,
+                        cache,
                     );
                 } else {
-                    ops::fp32_to_fp16(&ts.kn, &mut ts.k16[kvh * hd..(kvh + 1) * hd]);
+                    self.rope_half(&mut ts.kn, cache, &mut ts.k16[kvh * hd..(kvh + 1) * hd]);
                     if owner {
                         let at = ai * kv_len + (kvh * n_ctx + pos0 + ln) * hd;
                         // SAFETY: designated writer of this row; no reader in this run.
@@ -9874,6 +9947,19 @@ impl<'a> Engine<'a> {
         let lt = self.layer(l).moe();
         // SAFETY: router logits complete (MoeRouter barrier), read-only here.
         let lg = unsafe { self.router.at(ln, 0..d.n_expert) };
+        if self.trace.is_none()
+            && lt.exp_probs_b.is_none()
+            && d.expert_weights_norm
+            && matches!(d.expert_gating, ExpertGating::Softmax)
+            && kernels_sys::fused::router(
+                lg,
+                &mut ts.pwp,
+                &mut ts.ids[..d.n_expert_used],
+                &mut ts.w,
+            )
+        {
+            return 1.0;
+        }
         match d.expert_gating {
             ExpertGating::Softmax => {
                 ops::soft_max(lg, &mut ts.probs, &mut ts.pwp);
@@ -10182,8 +10268,18 @@ impl<'a> Engine<'a> {
         let nulls = [std::ptr::null(); MAX_LANES];
         for (i, &(ln, j)) in users.iter().enumerate() {
             let ts = &mut tss[ln];
-            ops::swiglu(&ts.g[..ff_exp], &ts.u[..ff_exp], &mut ts.moe_h[..ff_exp]);
-            quantize_act(down_at, &ts.moe_h[..ff_exp], &mut ts.moe_hq[..hq_bytes]);
+            if !(self.only_q8k(&wd)
+                && kernels_sys::fused::gate(
+                    &ts.g[..ff_exp],
+                    &ts.u[..ff_exp],
+                    &mut ts.moe_hq[..hq_bytes],
+                    &mut ts.moe_h,
+                    false,
+                ))
+            {
+                ops::swiglu(&ts.g[..ff_exp], &ts.u[..ff_exp], &mut ts.moe_h[..ff_exp]);
+                quantize_act(down_at, &ts.moe_h[..ff_exp], &mut ts.moe_hq[..hq_bytes]);
+            }
             ad[i] = ts.moe_hq.as_ptr();
             od[i] = self.epart.ptr_at(ln, j * ne);
         }
@@ -10777,11 +10873,15 @@ impl<'a> Engine<'a> {
                 let off = j * d.ff_exp + b * QK_K;
                 // SAFETY: unit (lane, j, b) owns h[off..off+256] and its activation block.
                 let hb = unsafe { self.h.at(ln, off..off + QK_K) };
-                ops::swiglu(&ts.g[..QK_K], &ts.u[..QK_K], hb);
                 let qoff = (j * bpe + b) * hq_blk;
                 // SAFETY: as above.
                 let qb = unsafe { self.hq.at(ln, qoff..qoff + hq_blk) };
-                quantize_act(down_at, hb, qb);
+                if !(self.only_q8k(self.w(lt.down_exps))
+                    && kernels_sys::fused::gate(&ts.g[..QK_K], &ts.u[..QK_K], qb, hb, false))
+                {
+                    ops::swiglu(&ts.g[..QK_K], &ts.u[..QK_K], hb);
+                    quantize_act(down_at, hb, qb);
+                }
             }
         }
         // quantise the shared expert's h blocks (complete since the MoeRouter barrier)
@@ -10920,7 +11020,12 @@ impl<'a> Engine<'a> {
         let wid = self.layer(l).post_norm;
         let fused = matches!(&self.layer(l).ffn, Ffn::Dense(f)
             if self.only_q8k(self.w(f.gate)) && self.only_q8k(self.w(f.up)));
-        for (ln, ts) in tss.iter_mut().enumerate() {
+        let done = if fused {
+            self.norm_lanes(tss, wid, true)
+        } else {
+            0
+        };
+        for (ln, ts) in tss.iter_mut().enumerate().skip(done) {
             // SAFETY: x1 complete (mixer barrier); read-only until the next mixer phase.
             let x1 = unsafe { self.x1.at(ln, 0..d.n_embd) };
             if fused {
@@ -10957,9 +11062,14 @@ impl<'a> Engine<'a> {
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: this thread owns h rows `rows` and their activation blocks.
             let h = unsafe { self.hsh.at(ln, rows.clone()) };
-            ops::swiglu(&ts.g[..n], &ts.u[..n], h);
             let (b0, b1) = (rows.start / QK_K, rows.end / QK_K);
             let q = unsafe { self.hsh_q.at(ln, b0 * blk..b1 * blk) };
+            if self.only_q8k(self.w(f.down))
+                && kernels_sys::fused::gate(&ts.g[..n], &ts.u[..n], q, h, false)
+            {
+                continue;
+            }
+            ops::swiglu(&ts.g[..n], &ts.u[..n], h);
             for (hb, qb) in h.chunks_exact(QK_K).zip(q.chunks_exact_mut(blk)) {
                 quantize_act(at, hb, qb);
             }
@@ -13033,6 +13143,58 @@ mod w5c_tests {
             row[i] = x;
             check(&row);
         }
+    }
+
+    /// Compare stdout from separate OXE_ASM_KERNELS=off/on builds. Keep the
+    /// same committed prefix while varying the verify width.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn wave4_engine_transcript() {
+        let dir = std::env::temp_dir().join(format!("oxe-wave4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["dense", "moe", "minicpm5"] {
+            let path = dir.join(format!("{name}.gguf"));
+            match name {
+                "dense" => crate::testkit::mini_dense_model(&path),
+                "moe" => crate::testkit::mini_model(&path),
+                _ => crate::testkit::mini_minicpm5_model(&path),
+            }
+            let (plan, ws, pool) = load_test_parts(&path, 2);
+            for kv in [KvType::F16, KvType::KV8] {
+                let eng = Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: 16,
+                        mtp: None,
+                        kv_type: Some(kv),
+                    },
+                )
+                .unwrap();
+                let record = |phase: &str, n: usize, i: usize, tok: u32, row: &[f32]| {
+                    assert!(row.iter().all(|x| x.is_finite()));
+                    println!(
+                        "wave4 {name} {kv:?} {phase} {n} {i} {tok} {:?}",
+                        row.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+                    );
+                };
+                let prompt = [3, 5, 7, 11, 13, 17, 19, 23, 29, 2, 4, 6, 8, 10, 12, 14, 16];
+                let t = eng.prefill(&pool, &prompt, 12).unwrap();
+                record("prefill", prompt.len(), 0, t, eng.logits());
+                let t = eng.step(&pool, t);
+                record("decode", 1, 0, t, eng.logits());
+                let mut inputs = prompt;
+                inputs[0] = t;
+                for n in 1..=16 {
+                    let tokens = eng.verify(&pool, &inputs[..n]);
+                    for (i, &tok) in tokens[..n].iter().enumerate() {
+                        record("verify", n, i, tok, eng.logits_lane(i));
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Run with --nocapture to compare every logit bit and greedy token across builds.
