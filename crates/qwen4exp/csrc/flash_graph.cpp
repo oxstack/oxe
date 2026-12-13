@@ -4552,6 +4552,8 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             auto *model = am_ctx->m;
             if (!write_y && model && w == model->output && wty == GGML_TYPE_Q6_K &&
                 K == 2048 && R == 248320 && t_cnt <= 16 && act_rb == 8 * 292 &&
+                // Keep the shared weight unpack for multi-lane verification.
+                (t_cnt == 1 || !g_repack_ops.vl_gemv) &&
                 g_repack_ops.plane_open && g_repack_ops.plane_close && g_repack_ops.plane_topk) {
                 std::call_once(model->plane_once, [&] {
                     model->planes = decltype(model->planes)(

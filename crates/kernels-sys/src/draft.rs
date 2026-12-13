@@ -158,4 +158,64 @@ mod tests {
             assert_eq!(got, want, "packed width {k}");
         }
     }
+
+    #[test]
+    #[ignore = "native Wave 3 timing, run with --ignored --nocapture"]
+    fn wave3_bench() {
+        use std::hint::black_box;
+        fn time(name: &str, count: u32, mut run: impl FnMut()) {
+            let mut samples = [0.; 11];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..count {
+                    run();
+                }
+                *sample = start.elapsed().as_secs_f64() * 1e9 / f64::from(count);
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!("{name} {:.2} ns", samples[5]);
+        }
+
+        let x = data(8192);
+        let w = data(2049);
+        let cache = data(130);
+        let mut y = vec![0.; 2048];
+        time("gate", 1024, || {
+            swiglu(black_box(&x[..2048]), &w, black_box(&mut y))
+        });
+        for neox in [true, false] {
+            time(if neox { "neox" } else { "interleaved" }, 8192, || {
+                let out = black_box(&mut y[..128]);
+                out.copy_from_slice(black_box(&x[..128]));
+                if !try_norm_rope(out, &w, &cache, 1e-6, neox) {
+                    crate::ops::rms_norm_mul(&x[..128], &w[..128], out, 1e-6);
+                    if neox {
+                        // SAFETY: both slices cover 128 floats.
+                        unsafe {
+                            crate::ffi::oxe_rope_neox_inplace(out.as_mut_ptr(), 128, cache.as_ptr())
+                        };
+                    } else {
+                        for (pair, cs) in out.chunks_exact_mut(2).zip(cache.chunks_exact(2)) {
+                            let (a, b) = (pair[0], pair[1]);
+                            pair[0] = a * cs[0] - b * cs[1];
+                            pair[1] = a * cs[1] + b * cs[0];
+                        }
+                    }
+                }
+                black_box(out);
+            });
+        }
+        let mut packed = vec![0; 4 * ActType::Q8K.bytes(2048)];
+        time("mat4", 256, || {
+            // SAFETY: four 2048-element inputs and four packed rows.
+            unsafe {
+                quantize_mat4(
+                    ActType::Q8K,
+                    black_box(x.as_ptr()),
+                    black_box(packed.as_mut_ptr()),
+                    2048,
+                )
+            };
+        });
+    }
 }

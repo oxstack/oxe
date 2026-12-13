@@ -98,6 +98,8 @@ class Threshold {
     std::atomic<float> floor{-INFINITY};
 
   public:
+    // Only between batches, with no active readers.
+    void reset() { floor.store(-INFINITY, std::memory_order_relaxed); }
     float exchange_max(float local) {
         float old = floor.load(std::memory_order_relaxed);
         while (old < local && !floor.compare_exchange_weak(old, local, std::memory_order_relaxed)) {
@@ -115,7 +117,13 @@ struct Lane {
 };
 struct Scratch {
     struct Bounds {
+#ifdef KERNELS_SYS_PLANE_ASM
+        // Twice the residual interval midpoint and radius. Each magnitude
+        // fits in 16 bits (3 * 16 * 128), including signed -128 inputs.
+        int16_t center[16], radius[16];
+#else
         int minus[16], plus[16];
+#endif
     };
     Bounds sums[max_lanes][max_blocks];
     int partial[max_lanes][max_blocks];
@@ -212,7 +220,7 @@ struct ScanLane {
 static_assert(sizeof(ScanLane) == 48 && offsetof(ScanLane, sums) == 32);
 extern "C" int oxe_plane_scan(const High *, const Low *, const ScanLane *, int, int, int, int, int);
 struct Endpoints { float lower, upper; };
-static_assert(sizeof(Scratch::Bounds) == 128 && sizeof(Hit) == 8);
+static_assert(sizeof(Scratch::Bounds) == 64 && sizeof(Hit) == 8);
 extern "C" Endpoints oxe_plane_interval(const High *, int, const Activation *, const Scratch::Bounds *, int *);
 extern "C" float oxe_plane_refine(const High *, int, const Activation *, const int *, const Low *);
 extern "C" void oxe_plane_insert(Hit *, int, float, int);
@@ -287,18 +295,68 @@ static bool select(const Head &w, int begin, int end, Lane *lanes, int nl, int k
             s = {};
             for (int j = 0; j < 256; j++) {
                 const int a = lane.x[b].qs[j];
+#ifdef KERNELS_SYS_PLANE_ASM
+                s.center[j / 16] += 3 * a;
+                s.radius[j / 16] += 3 * std::abs(a);
+#else
                 (a < 0 ? s.minus : s.plus)[j / 16] += 3 * a;
+#endif
             }
             // The standard ARM 8x8 kernel uses bsums for its -32 bias.
             // quantize_row_q8_K_ref leaves bsums unset on all-zero blocks.
             if (lane.x[b].d != 0)
                 for (int g = 0; g < 16; g++)
+#ifdef KERNELS_SYS_PLANE_ASM
+                    if (s.center[g] != 3 * lane.x[b].bsums[g]) return false;
+#else
                     if (s.minus[g] + s.plus[g] != 3 * lane.x[b].bsums[g]) return false;
+#endif
         }
     }
 #ifdef KERNELS_SYS_PLANE_ASM
-    // Production uses ordered partitions with local thresholds. Keep the
-    // optional seeded/shared-threshold replay on the generic scheduler.
+    // Hide random low-line latency behind the following high rows. With
+    // one unseeded lane the other partial slots are free. A stale kth
+    // score can only admit extra rows. Fill k locally before sharing.
+    if (nl == 1 && !lanes[0].count && draft < 0 && recent < 0 && k <= 2) {
+        auto &lane = lanes[0];
+        int ids[max_lanes], pending = 0;
+        auto drain = [&]() {
+            for (int i = 0; i < pending; ++i) {
+                const size_t off = size_t(ids[i]) * w.blocks;
+                float score = oxe_plane_refine(w.high + off, w.blocks, lane.x, scratch.partial[i], w.low + off);
+                if (!std::isfinite(score)) return false;
+                insert(lane.best, k, {score, ids[i]});
+            }
+            traffic.low_blocks += uint64_t(pending) * w.blocks;
+            pending = 0;
+            return true;
+        };
+        traffic.high_blocks = uint64_t(end - begin) * w.blocks;
+        constexpr float limit = std::numeric_limits<float>::max();
+        for (int base = begin; base < end;) {
+            float floor = lane.best[k - 1].score;
+            const bool seed = floor == -INFINITY;
+            if (!seed && lane.shared) floor = lane.shared->exchange_max(floor);
+            // nextafter(upper,+inf) >= floor iff upper >= predecessor(floor).
+            const float cutoff = std::nextafter(floor, -INFINITY);
+            const int stop = base + std::min(seed ? k : 32, end - base);
+            for (int id = base; id < stop; ++id) {
+                const size_t off = size_t(id) * w.blocks;
+                auto [l, u] = oxe_plane_interval(w.high + off, w.blocks, lane.x, scratch.sums[0],
+                                                 scratch.partial[pending]);
+                if (!(l > -limit && u < limit)) return false;
+                if (u < cutoff) continue;
+                for (int b = 0; b < w.blocks; ++b)
+                    __builtin_prefetch(w.low + off + b, 0, 3);
+                ids[pending++] = id;
+                if (pending == max_lanes && !drain()) return false;
+            }
+            if (!drain()) return false;
+            base = stop;
+        }
+        return true;
+    }
+    // Unshared multi-lane or watched partitions can use the assembly scan.
     if (draft < 0 && recent < 0 &&
         std::none_of(lanes, lanes + nl, [](const Lane &l) { return l.shared; })) {
         ScanLane scan[max_lanes];

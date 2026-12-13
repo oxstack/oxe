@@ -118,6 +118,10 @@ pub mod ffi {
         pub fn oxe_plane_topk(head: *const std::ffi::c_void, begin: i32, end: i32,
             acts: *const *const u8, nl: i32, k: i32, hits: *mut super::PlaneHit,
             watch: *mut super::PlaneHit, parents: *const i32, nw: i32) -> bool;
+        /// Merge all vocabulary partitions for the same query before using the top k.
+        pub fn oxe_plane_topk_global(head: *const std::ffi::c_void, begin: i32, end: i32,
+            acts: *const *const u8, nl: i32, k: i32, hits: *mut super::PlaneHit,
+            watch: *mut super::PlaneHit, parents: *const i32, nw: i32) -> bool;
         pub fn oxe_native_expert_tile(out: *mut u16, out_halfs: usize,
             src: *const u8, bytes: usize, kind: u32, k: u32, rows: u32,
             experts: u32, expert: u32, row0: u32, k0: u32) -> i32;

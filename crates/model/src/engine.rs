@@ -11442,6 +11442,8 @@ impl<'a> Engine<'a> {
             && rows.end <= w.rows
             && rows.len() >= 2
             && (1..=16).contains(&mask.count_ones())
+            // The wide Q6_K kernel shares each unpack across verify lanes.
+            && (mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0)
         {
             let head = self.planes.get_or_init(|| {
                 // SAFETY: validated packed output spans w.bytes for the lifetime of self.
@@ -11470,7 +11472,7 @@ impl<'a> Engine<'a> {
                 // SAFETY: nl <= 16 distinct Q8_K activations, two hits per lane,
                 // and one watch per child at most. No pointers retained.
                 selected = unsafe {
-                    ffi::oxe_plane_topk(
+                    ffi::oxe_plane_topk_global(
                         head.0 as *const _,
                         rows.start as i32,
                         rows.end as i32,
