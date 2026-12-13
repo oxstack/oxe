@@ -73,11 +73,9 @@ release() {
         digest=$(awk -v name="$asset" '$2 == name && NF == 2 {print $1}' SHA256SUMS)
         [ "${#digest}" = 64 ] || die 'missing or duplicate SHA256SUMS entry'
         printf '%s  %s\n' "$digest" "$asset" | sha256sum -c -
-        if command -v gh >/dev/null; then
-            gh attestation verify "$asset" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml"
-        else
-            echo 'gh unavailable. Verified SHA256SUMS only.'
-        fi
+        command -v gh >/dev/null ||
+            die 'requires GitHub CLI (gh) to verify release provenance attestation'
+        gh attestation verify "$asset" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml"
         tar -xzf "$asset" --no-same-owner "$stem/usr/bin/oxe" "$stem/usr/bin/oxe-server"
     )
     dest=$lib/$tag

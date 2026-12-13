@@ -84,6 +84,10 @@ tar czf "dist/$stem.tar.gz" "$stem"
 (cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
 attest=1 reject --no-service
 [ ! -e "$HOME/.local/bin/oxe" ]
+mv bin/gh bin/gh.disabled
+reject --no-service
+mv bin/gh.disabled bin/gh
+[ ! -e "$HOME/.local/bin/oxe" ]
 sh install.sh --no-service >out
 [ ! -e systemctl.log ]
 contains network "attestation verify $stem.tar.gz --repo oxstack/oxe --signer-workflow oxstack/oxe/.github/workflows/release.yml"
