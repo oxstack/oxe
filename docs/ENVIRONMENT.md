@@ -22,6 +22,7 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 | `OXE_SSE_KEEPALIVE_SECS` | server/src/service.rs | seconds as float, `0` = off; unset or unparsable: 15 | SSE comment interval while a request waits in the queue or prefills (`--sse-keepalive`) | option |
 | `OXE_STREAM_STALL_SECS` | server/src/service.rs | positive seconds as float; unset or invalid: 30 | stream stall timeout (`--stream-stall-timeout`) | option |
 | `OXE_FAIR_QUANTUM_MS` | server/src/fair.rs | 0..=600000 ms; unset or unparsable: 0 (off) | time slice for fair slicing between generations (`--fair-quantum-ms`) | option |
+| `OXE_BATCH_MAX_SEQS` | server/src/batch.rs, server/src/oxe_engine.rs | `auto` (default, up to 4), `off`/`1` (disabled), or `2`..=`4` | maximum concurrent sequences packed into one shared 16-lane SMMLA pass by continuous multi-slot batching (`B = 1` takes the zero-overhead single-slot fast path) | tuning |
 | `OXE_ECHO` | server/src/echo.rs | `0`, `off`, `false`, `no` disable; anything else enables; unset: on | cache-perfect echo of the exact generated token ids (`--echo`) | option |
 | `OXE_ECHO_MAX_TOKENS` | server/src/echo.rs | integer; unset or unparsable: 4194304 | echo store size limit in tokens (`--echo-max-tokens`) | option |
 | `OXE_ECHO_TTL_SECS` | server/src/echo.rs | seconds; unset or unparsable: 604800 (7 days) | echo record lifetime (`--echo-ttl-secs`) | option |

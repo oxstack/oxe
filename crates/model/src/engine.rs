@@ -296,6 +296,13 @@ struct Raw<T> {
     ptr: *mut T,
     len: usize,
 }
+impl<T> Clone for Raw<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Raw<T> {}
 // SAFETY: see the module-level ownership invariants.
 unsafe impl<T> Send for Raw<T> {}
 unsafe impl<T> Sync for Raw<T> {}
@@ -674,6 +681,178 @@ impl NanbeigeSplitVerifyMode {
     }
 }
 
+/// Maximum number of concurrent independent sequences packed into one multi-slot verify pass.
+pub const MAX_BATCH_SLOTS: usize = 4;
+
+/// Raw non-owning view of one sequence's KV + recurrent state during a synchronous `thread_run`.
+#[derive(Clone, Copy)]
+struct KvBacking {
+    kcache: Raw<u16>,
+    vcache: Raw<u16>,
+    kcache8: Raw<u8>,
+    vcache8: Raw<u8>,
+    conv_state: Raw<f32>,
+    ssm_state: Raw<f32>,
+    pos0: usize,
+    cur_slot: usize,
+}
+
+#[derive(Clone, Copy)]
+struct MultiSlotSeqMeta {
+    kv: KvBacking,
+    lane_start: usize,
+    lane_end: usize,
+}
+
+struct MultiSlotRun {
+    n_seqs: usize,
+    seqs: [MultiSlotSeqMeta; MAX_BATCH_SLOTS],
+    lane_seq: [(u8, u8); MAX_LANES],
+}
+
+/// Independent sequence KV + recurrent state for multi-slot continuous batching (`B = 2..=4`).
+/// Matches the engine's exact KV & recurrent buffer layout using demand-paged 4 KiB anonymous
+/// memory so untouched context positions consume 0 physical RAM.
+pub struct SlotKv {
+    _arena: Mapping,
+    n_ctx: usize,
+    n_att: usize,
+    kv: KvType,
+    v_stride: usize,
+    v_len: usize,
+    k8_len: usize,
+    v8_len: usize,
+    conv_len_all: usize,
+    ssm_len_all: usize,
+    n_slots: usize,
+    kcache: Raw<u16>,
+    vcache: Raw<u16>,
+    kcache8: Raw<u8>,
+    vcache8: Raw<u8>,
+    conv_state: Raw<f32>,
+    ssm_state: Raw<f32>,
+    pos: usize,
+    hw: usize,
+    cur_slot: usize,
+}
+
+// SAFETY: `SlotKv` owns `_arena` exclusively and is only accessed under `&mut` or synchronously
+// during `verify_multi_slot`.
+unsafe impl Send for SlotKv {}
+unsafe impl Sync for SlotKv {}
+
+impl Drop for SlotKv {
+    fn drop(&mut self) {
+        let base = self._arena.base() as usize;
+        let end = base.saturating_add(self._arena.len());
+        // SAFETY: SlotKv is being dropped between runs; evict any cached Vulkan host imports.
+        unsafe {
+            crate::vk_attn::evict_host_range(base, end);
+        }
+    }
+}
+
+impl SlotKv {
+    /// Current logical sequence length (tokens committed in this slot's KV).
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// High-water mark of KV positions written since the last reset.
+    #[inline]
+    pub fn hw(&self) -> usize {
+        self.hw
+    }
+
+    #[inline]
+    pub fn n_ctx(&self) -> usize {
+        self.n_ctx
+    }
+
+    #[inline]
+    fn note_kv(&mut self, end: usize) {
+        if end > self.hw {
+            self.hw = end;
+        }
+    }
+
+    #[inline]
+    fn backing(&self) -> KvBacking {
+        KvBacking {
+            kcache: self.kcache,
+            vcache: self.vcache,
+            kcache8: self.kcache8,
+            vcache8: self.vcache8,
+            conv_state: self.conv_state,
+            ssm_state: self.ssm_state,
+            pos0: self.pos,
+            cur_slot: self.cur_slot,
+        }
+    }
+
+    /// Reset this slot to an empty sequence (`pos = 0`), zeroing all touched V/recurrent state so
+    /// recycled slots can never leak data across requests or tenants.
+    pub fn reset(&mut self) {
+        let hw = self.hw.min(self.n_ctx);
+        // SAFETY: exclusive `&mut self` access between runs.
+        unsafe {
+            self.conv_state.at(0..self.conv_state.len).fill(0.0);
+            self.ssm_state.at(0..self.ssm_state.len).fill(0.0);
+            if hw > 0 && self.vcache.len > 0 {
+                for r in 0..self.vcache.len / self.v_stride {
+                    self.vcache
+                        .at(r * self.v_stride..r * self.v_stride + hw)
+                        .fill(0);
+                }
+            }
+            if hw > 0 && self.vcache8.len > 0 {
+                self.vcache8.at(0..self.vcache8.len).fill(0);
+            }
+        }
+        self.pos = 0;
+        self.hw = 0;
+        self.cur_slot = 0;
+    }
+
+    /// Reset and release physical pages (`MADV_DONTNEED`) back to the OS for idle slots.
+    pub fn release_pages(&mut self) {
+        self.pos = 0;
+        self.hw = 0;
+        self.cur_slot = 0;
+        let len = self._arena.len();
+        if len > 0 {
+            // SAFETY: advisory on our own anonymous private mapping; pages re-fault as zeros.
+            unsafe {
+                libc::madvise(
+                    self._arena.base() as *mut libc::c_void,
+                    len,
+                    libc::MADV_DONTNEED,
+                );
+            }
+        }
+    }
+}
+
+/// One sequence slot packed into a [`Engine::verify_multi_slot`] call.
+pub struct MultiSlotSeq<'a> {
+    /// Independent KV + recurrent state for this sequence, or `None` to use the engine's primary
+    /// KV/recurrent state (Slot 0).
+    pub slot: Option<&'a mut SlotKv>,
+    /// Tokens to run for this sequence at `pos0..pos0 + tokens.len()`.
+    pub tokens: &'a [u32],
+}
+
+/// Output of [`Engine::verify_multi_slot`]: greedy argmax per packed lane plus per-sequence lane
+/// slices into `argmax`, [`Engine::logits_lane`], and [`Engine::tapped_lane`].
+#[derive(Clone, Copy, Debug)]
+pub struct MultiSlotVerifyOut {
+    pub argmax: [u32; MAX_LANES],
+    pub lane_starts: [usize; MAX_BATCH_SLOTS],
+    pub lane_counts: [usize; MAX_BATCH_SLOTS],
+    pub n_seqs: usize,
+}
+
 /// What one run computes.
 struct Run<'r> {
     phases: &'r [Phase],
@@ -701,6 +880,8 @@ struct Run<'r> {
     /// Persistent output-lane offset (`hidden_tap`, `logits`, `hout`, `argmax`, `cand_val`) for
     /// Wave B of Two-Wave Split-Loop verify so Wave A lanes `0..lane_offset` remain intact.
     lane_offset: usize,
+    /// Optional multi-slot packed batch metadata (`verify_multi_slot`); `None` for `B=1` (0 overhead).
+    multi_slot: Option<&'r MultiSlotRun>,
 }
 
 /// Column padding of the decode attention scratch with OXE_DEC_ATTN_PAD=1 (elements; 13 cache
@@ -817,6 +998,7 @@ pub struct Engine<'a> {
     pub cfg: EngineConfig,
     pub n_ctx: usize,
     _state: Mapping,
+    _kv_arena: Mapping,
     x2: LBuf<f32>,
     x1: LBuf<f32>,
     o: LBuf<f32>,
@@ -1050,12 +1232,14 @@ unsafe impl Sync for Engine<'_> {}
 
 impl Drop for Engine<'_> {
     fn drop(&mut self) {
-        let base = self._state.base() as usize;
-        let end = base.saturating_add(self._state.len());
-        // SAFETY: Engine is being dropped between runs; evict any cached Vulkan host imports
-        // and persistent split-Q8 KV entries pointing into `_state` before `_state` unmaps.
-        unsafe {
-            crate::vk_attn::evict_host_range(base, end);
+        for m in [&self._state, &self._kv_arena] {
+            let base = m.base() as usize;
+            let end = base.saturating_add(m.len());
+            // SAFETY: Engine is being dropped between runs; evict any cached Vulkan host imports
+            // and persistent split-Q8 KV entries pointing into our mappings before they unmap.
+            unsafe {
+                crate::vk_attn::evict_host_range(base, end);
+            }
         }
     }
 }
@@ -1751,10 +1935,6 @@ impl<'a> Engine<'a> {
         let rope = c.lanes::<f32>(hd, lanes);
         let hout = c.lanes::<f32>(d.n_embd, lanes);
         let hin = c.lanes::<f32>(d.n_embd, lanes);
-        let conv_state = c.take::<f32>(n_slots * n_rec * conv_len);
-        let ssm_state = c.take::<f32>(n_slots * n_rec * ssm_len);
-        let kcache = c.take::<u16>(n_att * kv_len);
-        let vcache = c.take::<u16>(n_att * v_len);
         let aq16 = c.take::<u16>(lanes * att_width);
         let agate = c.take::<f32>(lanes * att_width);
         let acs = if dec_attn_pad_default() {
@@ -1769,8 +1949,6 @@ impl<'a> Engine<'a> {
             if kv.k8() { kv8_len } else { 0 },
             if kv.v8() { kv8_len } else { 0 },
         );
-        let kcache8 = c.take::<u8>(n_att * k8_len);
-        let vcache8 = c.take::<u8>(n_att * v8_len);
         let vraw = c.lanes::<f32>(if kv.v8() { d.n_head_kv * hd } else { 0 }, lanes);
         let group = d.n_head / d.n_head_kv;
         let aq8 = c.take::<u8>(if kv.k8() {
@@ -1795,9 +1973,20 @@ impl<'a> Engine<'a> {
         } else {
             fattn::ml_len(n_ctx, d.n_head_kv, group, lanes)
         });
+        // Sequence KV + recurrent state live in their own arena so `swap_slot_kv` is an O(1)
+        // memory-safe arena swap with zero overhead on `B=1`.
+        let mut c_kv = Carve { off: 0 };
+        let conv_state = c_kv.take::<f32>(n_slots * n_rec * conv_len);
+        let ssm_state = c_kv.take::<f32>(n_slots * n_rec * ssm_len);
+        let kcache = c_kv.take::<u16>(n_att * kv_len);
+        let vcache = c_kv.take::<u16>(n_att * v_len);
+        let kcache8 = c_kv.take::<u8>(n_att * k8_len);
+        let vcache8 = c_kv.take::<u8>(n_att * v8_len);
         let state = Mapping::anon(c.off, true).map_err(|e| format!("state arena: {e}"))?;
+        let kv_arena =
+            Mapping::anon(c_kv.off.max(64), true).map_err(|e| format!("kv arena: {e}"))?;
         if !kv_v_thp() && vcache.1 > 0 {
-            advise_no_thp(&state, vcache.0, vcache.1 * 2);
+            advise_no_thp(&kv_arena, vcache.0, vcache.1 * 2);
         }
         // Keep decode/verify attention scratch 4 KiB demand-paged (no 2 MiB THP bloat on untouched
         // rows/chunks when `attn_fused` runs or context < n_ctx, saving ~80-100 MiB RSS at 16 lanes).
@@ -1962,8 +2151,8 @@ impl<'a> Engine<'a> {
             v_stride,
             v_len,
             kv,
-            kcache8: Raw::new(&state, kcache8.0, kcache8.1),
-            vcache8: Raw::new(&state, vcache8.0, vcache8.1),
+            kcache8: Raw::new(&kv_arena, kcache8.0, kcache8.1),
+            vcache8: Raw::new(&kv_arena, vcache8.0, vcache8.1),
             k8_len,
             v8_len,
             kv_gen: AtomicU64::new(1),
@@ -2043,10 +2232,10 @@ impl<'a> Engine<'a> {
             rope: lf(rope),
             hout: lf(hout),
             hin: lf(hin),
-            conv_state: f(conv_state),
-            ssm_state: f(ssm_state),
-            kcache: Raw::new(&state, kcache.0, kcache.1),
-            vcache: Raw::new(&state, vcache.0, vcache.1),
+            conv_state: Raw::new(&kv_arena, conv_state.0, conv_state.1),
+            ssm_state: Raw::new(&kv_arena, ssm_state.0, ssm_state.1),
+            kcache: Raw::new(&kv_arena, kcache.0, kcache.1),
+            vcache: Raw::new(&kv_arena, vcache.0, vcache.1),
             aq16: Raw::new(&state, aq16.0, aq16.1),
             agate: Raw::new(&state, agate.0, agate.1),
             akq: Raw::new(&state, akq.0, akq.1),
@@ -2079,6 +2268,7 @@ impl<'a> Engine<'a> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(ATTN_TILED_MIN_KV),
             _state: state,
+            _kv_arena: kv_arena,
             threads: (0..n)
                 .map(|_| {
                     Box::new(UnsafeCell::new(
@@ -3055,7 +3245,8 @@ impl<'a> Engine<'a> {
 
     /// int8 V: quantise lane ln's raw V row of KV head kvh into the cache at `pos` (designated
     /// writer only; vraw complete after the AttnQkv barrier).
-    fn store_v8(&self, ln: usize, ai: usize, kvh: usize, pos: usize) {
+    #[inline(always)]
+    fn store_v8_kv(&self, ln: usize, ai: usize, kvh: usize, pos: usize, vcache8: Raw<u8>) {
         let hd = self.plan.desc.head_dim;
         let rb = kv8::row_bytes(hd);
         let at = self.v8row(ai, kvh, pos);
@@ -3064,25 +3255,34 @@ impl<'a> Engine<'a> {
         unsafe {
             kv8::quant_row(
                 self.vraw.at(ln, kvh * hd..(kvh + 1) * hd),
-                self.vcache8.at(at..at + rb),
+                vcache8.at(at..at + rb),
             )
         };
     }
 
-    /// int8 K: quantise `kn` (normalised, roped) into slot `kvh` of `ts.kq8` (the bytes the
-    /// fused scores of this run's own row use), store it at the row `at` when `store`, and leave
-    /// in `k16[kvh]` the f16 values the first-version reads see.
-    fn k8_from(&self, ts: &mut ThreadState, kvh: usize, store: Option<usize>) {
+    fn store_v8(&self, ln: usize, ai: usize, kvh: usize, pos: usize) {
+        self.store_v8_kv(ln, ai, kvh, pos, self.vcache8);
+    }
+
+    #[inline(always)]
+    fn k8_from_kv(&self, ts: &mut ThreadState, kvh: usize, store: Option<usize>, kcache8: Raw<u8>) {
         let hd = self.plan.desc.head_dim;
         let rb = kv8::row_bytes(hd);
         let q = &mut ts.kq8[kvh * rb..(kvh + 1) * rb];
         kv8::quant_row(&ts.kn, q);
         if let Some(at) = store {
             // SAFETY: designated writer of this row; no reader before the next barrier.
-            unsafe { self.kcache8.at(at..at + rb).copy_from_slice(q) };
+            unsafe { kcache8.at(at..at + rb).copy_from_slice(q) };
         }
         kv8::deq_f32(q, hd, &mut ts.kn);
         ops::fp32_to_fp16(&ts.kn, &mut ts.k16[kvh * hd..(kvh + 1) * hd]);
+    }
+
+    /// int8 K: quantise `kn` (normalised, roped) into slot `kvh` of `ts.kq8` (the bytes the
+    /// fused scores of this run's own row use), store it at the row `at` when `store`, and leave
+    /// in `k16[kvh]` the f16 values the first-version reads see.
+    fn k8_from(&self, ts: &mut ThreadState, kvh: usize, store: Option<usize>) {
+        self.k8_from_kv(ts, kvh, store, self.kcache8);
     }
 
     /// Fused int8 kernels on / off (`OXE_KV8_FUSED`, read at construction): A/B and tests.
@@ -3309,7 +3509,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Zero V^T of the target's attention layers at positions [a, b) (finite, as a fresh cache).
-    fn zero_v(&self, a: usize, b: usize) {
+    fn zero_v_kv(&self, a: usize, b: usize, vcache: Raw<u16>, vcache8: Raw<u8>) {
         if b <= a {
             return;
         }
@@ -3321,7 +3521,7 @@ impl<'a> Engine<'a> {
                 for kvh in 0..d.n_head_kv {
                     let at = self.v8row(ai, kvh, a);
                     // SAFETY: between runs; rows of the main attention layers.
-                    unsafe { self.vcache8.at(at..at + (b - a) * rb).fill(0) };
+                    unsafe { vcache8.at(at..at + (b - a) * rb).fill(0) };
                 }
             }
             return;
@@ -3330,10 +3530,130 @@ impl<'a> Engine<'a> {
         for r in 0..rows {
             // SAFETY: between runs; rows of the main attention layers.
             unsafe {
-                self.vcache
+                vcache
                     .at(r * self.v_stride + a..r * self.v_stride + b)
                     .fill(0)
             };
+        }
+    }
+
+    /// Zero V^T of the target's attention layers at positions [a, b) (finite, as a fresh cache).
+    fn zero_v(&self, a: usize, b: usize) {
+        self.zero_v_kv(a, b, self.vcache, self.vcache8);
+    }
+
+    /// Allocate an independent [`SlotKv`] with the exact KV + recurrent layout of this engine,
+    /// backed by demand-paged 4 KiB anonymous memory so untouched positions consume 0 physical RAM.
+    pub fn alloc_slot_kv(&self) -> Result<SlotKv, String> {
+        let d = &self.plan.desc;
+        let hd = d.head_dim;
+        let kv_len = if self.kv.k8() {
+            0
+        } else {
+            d.n_head_kv * self.n_ctx * hd
+        };
+        let mut c = Carve { off: 0 };
+        let conv_state = c.take::<f32>(self.n_slots * self.conv_len_all);
+        let ssm_state = c.take::<f32>(self.n_slots * self.ssm_len_all);
+        let kcache = c.take::<u16>(self.n_att * kv_len);
+        let vcache = c.take::<u16>(self.n_att * self.v_len);
+        let kcache8 = c.take::<u8>(self.n_att * self.k8_len);
+        let vcache8 = c.take::<u8>(self.n_att * self.v8_len);
+        let arena =
+            Mapping::anon(c.off.max(64), false).map_err(|e| format!("slot kv arena: {e}"))?;
+        // Keep extra batch slots 4 KiB demand-paged so short concurrent requests do not fault
+        // 2 MiB transparent hugepages for untouched positions.
+        advise_no_thp(&arena, 0, arena.len());
+        Ok(SlotKv {
+            n_ctx: self.n_ctx,
+            n_att: self.n_att,
+            kv: self.kv,
+            v_stride: self.v_stride,
+            v_len: self.v_len,
+            k8_len: self.k8_len,
+            v8_len: self.v8_len,
+            conv_len_all: self.conv_len_all,
+            ssm_len_all: self.ssm_len_all,
+            n_slots: self.n_slots,
+            kcache: Raw::new(&arena, kcache.0, kcache.1),
+            vcache: Raw::new(&arena, vcache.0, vcache.1),
+            kcache8: Raw::new(&arena, kcache8.0, kcache8.1),
+            vcache8: Raw::new(&arena, vcache8.0, vcache8.1),
+            conv_state: Raw::new(&arena, conv_state.0, conv_state.1),
+            ssm_state: Raw::new(&arena, ssm_state.0, ssm_state.1),
+            _arena: arena,
+            pos: 0,
+            hw: 0,
+            cur_slot: 0,
+        })
+    }
+
+    #[inline]
+    fn check_slot_compat(&self, slot: &SlotKv) {
+        assert_eq!(slot.n_ctx, self.n_ctx, "SlotKv n_ctx mismatch");
+        assert_eq!(slot.n_att, self.n_att, "SlotKv n_att mismatch");
+        assert_eq!(slot.kv, self.kv, "SlotKv KvType mismatch");
+        assert_eq!(slot.v_stride, self.v_stride, "SlotKv v_stride mismatch");
+        assert_eq!(slot.v_len, self.v_len, "SlotKv v_len mismatch");
+        assert_eq!(slot.k8_len, self.k8_len, "SlotKv k8_len mismatch");
+        assert_eq!(slot.v8_len, self.v8_len, "SlotKv v8_len mismatch");
+        assert_eq!(
+            slot.conv_len_all, self.conv_len_all,
+            "SlotKv conv_len_all mismatch"
+        );
+        assert_eq!(
+            slot.ssm_len_all, self.ssm_len_all,
+            "SlotKv ssm_len_all mismatch"
+        );
+        assert_eq!(slot.n_slots, self.n_slots, "SlotKv n_slots mismatch");
+    }
+
+    /// O(1) memory-safe swap of the engine's primary KV + recurrent arena with `slot` (0 bytes
+    /// copied). Used to prefill or restore an independent slot through the exact `B=1` prefill
+    /// path (CPU or Hexagon HMX NPU).
+    pub fn swap_slot_kv(&mut self, slot: &mut SlotKv) {
+        self.check_slot_compat(slot);
+        std::mem::swap(&mut self._kv_arena, &mut slot._arena);
+        std::mem::swap(&mut self.kcache, &mut slot.kcache);
+        std::mem::swap(&mut self.vcache, &mut slot.vcache);
+        std::mem::swap(&mut self.kcache8, &mut slot.kcache8);
+        std::mem::swap(&mut self.vcache8, &mut slot.vcache8);
+        std::mem::swap(&mut self.conv_state, &mut slot.conv_state);
+        std::mem::swap(&mut self.ssm_state, &mut slot.ssm_state);
+        let p = self.pos.swap(slot.pos, Relaxed);
+        slot.pos = p;
+        let h = self.hw.swap(slot.hw, Relaxed);
+        slot.hw = h;
+        let cs = self.cur_slot.swap(slot.cur_slot, Relaxed);
+        slot.cur_slot = cs;
+        self.pend[2].store(0, Relaxed);
+        self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(0);
+    }
+
+    /// Temporarily run `f` with `slot` installed as the engine's active KV + recurrent state,
+    /// always swapping back even if `f` unwinds.
+    pub fn with_slot_kv<R>(&mut self, slot: &mut SlotKv, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.swap_slot_kv(slot);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
+        self.swap_slot_kv(slot);
+        match res {
+            Ok(v) => v,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    #[inline]
+    fn primary_kv_backing(&self) -> KvBacking {
+        KvBacking {
+            kcache: self.kcache,
+            vcache: self.vcache,
+            kcache8: self.kcache8,
+            vcache8: self.vcache8,
+            conv_state: self.conv_state,
+            ssm_state: self.ssm_state,
+            pos0: self.pos.load(Relaxed),
+            cur_slot: self.cur_slot.load(Relaxed),
         }
     }
 
@@ -3856,6 +4176,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
+            multi_slot: None,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -4048,6 +4369,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
+            multi_slot: None,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -4163,6 +4485,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
+            multi_slot: None,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -4614,6 +4937,7 @@ impl<'a> Engine<'a> {
             start_at_layer: Some(d.n_blocks),
             stop_after_layer: None,
             lane_offset,
+            multi_slot: None,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -4690,6 +5014,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            multi_slot: None,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -4828,6 +5153,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            multi_slot: None,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -4968,6 +5294,182 @@ impl<'a> Engine<'a> {
         self.pend[3].store(m, Relaxed);
     }
 
+    /// Strictly-lossless multi-slot packed decode/verify (`B = 1..=MAX_BATCH_SLOTS`):
+    /// packs active tokens from `seqs` (each with its own independent [`SlotKv`] or the primary KV
+    /// when `slot == None`, and its own logical `pos0`) into ONE shared `thread_run` pass over ONE
+    /// target weight store and ONE thread team (16-lane SMMLA).
+    ///
+    /// Every sequence attends strictly to its own KV prefix (zero cross-tenant KV leakage) and
+    /// produces 0-ULP bit-identical logits/argmax to isolated `B=1` execution. Positions do not
+    /// advance until [`Engine::commit_multi_slot`].
+    pub fn verify_multi_slot<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        seqs: &mut [MultiSlotSeq<'_>],
+    ) -> MultiSlotVerifyOut {
+        #[cfg(feature = "f32-reference")]
+        assert!(
+            self.f32_reference.is_none(),
+            "f32 reference uses sequential prefill/step, not quantized verify_multi_slot"
+        );
+        let n_seqs = seqs.len();
+        assert!(
+            (1..=MAX_BATCH_SLOTS).contains(&n_seqs),
+            "verify_multi_slot expects 1..={MAX_BATCH_SLOTS} sequences, got {n_seqs}"
+        );
+        let phases = self.phases_for_pool(pool);
+        let mut toks_buf = [0u32; MAX_LANES];
+        let mut lane_starts = [0usize; MAX_BATCH_SLOTS];
+        let mut lane_counts = [0usize; MAX_BATCH_SLOTS];
+        let mut lane_seq = [(0u8, 0u8); MAX_LANES];
+        let dummy_kv = self.primary_kv_backing();
+        let mut metas = [MultiSlotSeqMeta {
+            kv: dummy_kv,
+            lane_start: 0,
+            lane_end: 0,
+        }; MAX_BATCH_SLOTS];
+        let mut primary_used = false;
+        let mut seen_arenas = [0usize; MAX_BATCH_SLOTS];
+        let mut n_arenas = 0usize;
+        let mut total_lanes = 0usize;
+
+        for (s, seq) in seqs.iter_mut().enumerate() {
+            let nl = seq.tokens.len();
+            assert!(nl >= 1, "verify_multi_slot seq {s} has 0 tokens");
+            assert!(
+                total_lanes + nl <= self.n_slots,
+                "verify_multi_slot total lanes {} exceeds engine capacity {}",
+                total_lanes + nl,
+                self.n_slots
+            );
+            let kv = match seq.slot.as_deref_mut() {
+                None => {
+                    assert!(
+                        !primary_used,
+                        "verify_multi_slot: duplicate primary slot (None)"
+                    );
+                    primary_used = true;
+                    let pos0 = self.pos.load(Relaxed);
+                    assert!(
+                        pos0 + nl <= self.n_ctx,
+                        "verify_multi_slot seq {s} context full ({} + {nl} > {})",
+                        pos0,
+                        self.n_ctx
+                    );
+                    self.note_kv(pos0 + nl);
+                    self.primary_kv_backing()
+                }
+                Some(sl) => {
+                    self.check_slot_compat(sl);
+                    let base = sl._arena.base() as usize;
+                    assert!(
+                        !seen_arenas[..n_arenas].contains(&base),
+                        "verify_multi_slot: duplicate SlotKv arena"
+                    );
+                    seen_arenas[n_arenas] = base;
+                    n_arenas += 1;
+                    let pos0 = sl.pos;
+                    assert!(
+                        pos0 + nl <= self.n_ctx,
+                        "verify_multi_slot seq {s} context full ({} + {nl} > {})",
+                        pos0,
+                        self.n_ctx
+                    );
+                    sl.note_kv(pos0 + nl);
+                    sl.backing()
+                }
+            };
+            lane_starts[s] = total_lanes;
+            lane_counts[s] = nl;
+            metas[s] = MultiSlotSeqMeta {
+                kv,
+                lane_start: total_lanes,
+                lane_end: total_lanes + nl,
+            };
+            for j in 0..nl {
+                let gln = total_lanes + j;
+                toks_buf[gln] = seq.tokens[j];
+                lane_seq[gln] = (s as u8, j as u8);
+                self.rope_init(gln, kv.pos0 + j);
+            }
+            total_lanes += nl;
+        }
+        self.pend[2].store(0, Relaxed);
+        self.reset_cand_vals();
+        let ms = MultiSlotRun {
+            n_seqs,
+            seqs: metas,
+            lane_seq,
+        };
+        let run = Run {
+            phases,
+            toks: &toks_buf[..total_lanes],
+            pos0: metas[0].kv.pos0,
+            head_mask: lanes_mask(total_lanes),
+            head_norm: self.plan.out_norm,
+            mtp: false,
+            seed: false,
+            tree: None,
+            active_lanes: AtomicUsize::new(total_lanes),
+            drop_layer: AtomicUsize::new(self.plan.desc.n_layer),
+            survivals: None,
+            start_at_layer: None,
+            stop_after_layer: None,
+            lane_offset: 0,
+            multi_slot: Some(&ms),
+        };
+        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
+        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.last_verify_drop_layer
+            .store(run.drop_layer.load(Relaxed), Relaxed);
+        let mut argmax = [u32::MAX; MAX_LANES];
+        for (ln, o) in argmax.iter_mut().enumerate().take(total_lanes) {
+            *o = self.gather_argmax(ln);
+        }
+        MultiSlotVerifyOut {
+            argmax,
+            lane_starts,
+            lane_counts,
+            n_seqs,
+        }
+    }
+
+    /// Commit `keep_counts[s]` (`1..=seqs[s].tokens.len()`) tokens for every sequence in `seqs`
+    /// after [`Engine::verify_multi_slot`]: zeroes rejected V rows in each slot's own KV cache and
+    /// advances each slot's `pos` and recurrent `cur_slot` independently.
+    pub fn commit_multi_slot(&self, seqs: &mut [MultiSlotSeq<'_>], keep_counts: &[usize]) {
+        assert_eq!(
+            seqs.len(),
+            keep_counts.len(),
+            "commit_multi_slot len mismatch"
+        );
+        for (s, (seq, &keep)) in seqs.iter_mut().zip(keep_counts.iter()).enumerate() {
+            let n = seq.tokens.len();
+            assert!(
+                keep >= 1 && keep <= n,
+                "commit_multi_slot seq {s}: keep {keep} out of 1..={n}"
+            );
+            match seq.slot.as_deref_mut() {
+                None => {
+                    let pos0 = self.pos.load(Relaxed);
+                    let cur0 = self.cur_slot.load(Relaxed);
+                    self.zero_v(pos0 + keep, pos0 + n);
+                    self.pos.store(pos0 + keep, Relaxed);
+                    self.cur_slot
+                        .store((cur0 + keep - 1) % self.n_slots, Relaxed);
+                }
+                Some(sl) => {
+                    self.check_slot_compat(sl);
+                    let pos0 = sl.pos;
+                    let cur0 = sl.cur_slot;
+                    self.zero_v_kv(pos0 + keep, pos0 + n, sl.vcache, sl.vcache8);
+                    sl.pos = pos0 + keep;
+                    sl.cur_slot = (cur0 + keep - 1) % self.n_slots;
+                }
+            }
+        }
+    }
+
     /// Run the MTP head over `toks` at positions pos0.. with input hidden states `hs` (one
     /// per lane). Writes the MTP KV at those positions; `hidden(ln)` is its h_nextn. With
     /// `head_last`, returns the argmax of the last lane's logits (else u32::MAX).
@@ -5005,6 +5507,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            multi_slot: None,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
@@ -5047,6 +5550,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            multi_slot: None,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
@@ -5098,7 +5602,7 @@ impl<'a> Engine<'a> {
                 self.layer_entry(ts, l, run.toks[ln], ln);
                 self.norm(ts, None, lt.attn_norm);
             }
-            self.attn_kv(tss, l, run.pos0, k_rows.clone(), v_rows.clone());
+            self.attn_kv(tss, l, run.pos0, k_rows.clone(), v_rows.clone(), None);
             ctx.barrier();
             self.write_k(tss, l, run.pos0, qheads.clone());
             return;
@@ -5113,6 +5617,7 @@ impl<'a> Engine<'a> {
             && self.plan.desc.n_recurrent() == 0
             && !run.mtp
             && !run.seed
+            && run.multi_slot.is_none()
             && run.lane_offset == 0
             && self.trace.is_none()
             && active >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
@@ -5167,7 +5672,7 @@ impl<'a> Engine<'a> {
                             self.layer_entry(ts, l, run.toks[ln], ln);
                         }
                     }
-                    self.rec_mix(tss, l, tid, kheads.clone());
+                    self.rec_mix(tss, l, tid, kheads.clone(), run.multi_slot);
                 }
                 (PhaseKind::RecOut, Work::RecOut { rows }) => {
                     self.mixer_out(tss, l, tid, rows.clone())
@@ -5210,6 +5715,7 @@ impl<'a> Engine<'a> {
                             qheads.clone(),
                             k_rows.clone(),
                             v_rows.clone(),
+                            run.multi_slot,
                         );
                         qkv_row_split = false;
                     }
@@ -5224,6 +5730,7 @@ impl<'a> Engine<'a> {
                             qheads.clone(),
                             k_rows.clone(),
                             v_rows.clone(),
+                            run.multi_slot,
                         );
                         qkv_row_split = false;
                     }
@@ -5252,6 +5759,7 @@ impl<'a> Engine<'a> {
                         q_rows.clone(),
                         k_rows.clone(),
                         v_rows.clone(),
+                        run.multi_slot,
                     );
                     qkv_row_split = true;
                 }
@@ -5260,8 +5768,13 @@ impl<'a> Engine<'a> {
                     if rs {
                         self.attn_qkv_post(tss, l, qheads.clone());
                     }
-                    let fused_out_rows =
-                        if active == 1 && run.tree.is_none() && self.can_fuse_attn_out(run.pos0) {
+                    if let Some(ms) = run.multi_slot {
+                        self.attn_core_multi_slot(ctx, tss, l, qheads.clone(), rs, ms);
+                    } else {
+                        let fused_out_rows = if active == 1
+                            && run.tree.is_none()
+                            && self.can_fuse_attn_out(run.pos0)
+                        {
                             match run.phases.get(pi + 1) {
                                 Some(next_p)
                                     if next_p.kind == PhaseKind::AttnOut && next_p.layer == l =>
@@ -5279,16 +5792,17 @@ impl<'a> Engine<'a> {
                         } else {
                             None
                         };
-                    self.attn_core(
-                        ctx,
-                        tss,
-                        l,
-                        run.pos0,
-                        qheads.clone(),
-                        rs,
-                        run.tree.as_ref(),
-                        fused_out_rows,
-                    )
+                        self.attn_core(
+                            ctx,
+                            tss,
+                            l,
+                            run.pos0,
+                            qheads.clone(),
+                            rs,
+                            run.tree.as_ref(),
+                            fused_out_rows,
+                        )
+                    }
                 }
                 (PhaseKind::AttnOut, Work::AttnOut { rows }) => {
                     #[cfg(feature = "npu-prefill")]
@@ -5738,7 +6252,14 @@ impl<'a> Engine<'a> {
 
     // ---------------------------------------------------------------- delta-net
 
-    fn rec_mix(&self, tss: &mut [ThreadState], l: usize, tid: usize, kheads: Range<usize>) {
+    fn rec_mix(
+        &self,
+        tss: &mut [ThreadState],
+        l: usize,
+        tid: usize,
+        kheads: Range<usize>,
+        multi_slot: Option<&MultiSlotRun>,
+    ) {
         let tg0 = if self.cfg.profile { ticks() } else { 0 };
         let d = &self.plan.desc;
         let lt = self.layer(l);
@@ -5833,21 +6354,28 @@ impl<'a> Engine<'a> {
         let wn = self.w(norm).f32_slice();
         let cur = self.cur_slot.load(Relaxed);
         for (ln, ts) in tss.iter_mut().enumerate() {
-            let dst = (cur + ln) % self.n_slots;
-            let src = if ln == 0 {
+            let (conv_state, ssm_state, cur_s, local_ln) = match multi_slot {
+                Some(ms) => {
+                    let (s, lln) = ms.lane_seq[ln];
+                    let kv = ms.seqs[s as usize].kv;
+                    (kv.conv_state, kv.ssm_state, kv.cur_slot, lln as usize)
+                }
+                None => (self.conv_state, self.ssm_state, cur, ln),
+            };
+            let dst = (cur_s + local_ln) % self.n_slots;
+            let src = if local_ln == 0 {
                 dst
             } else {
-                (cur + ln - 1) % self.n_slots
+                (cur_s + local_ln - 1) % self.n_slots
             };
             let cbase = dst * self.conv_len_all + ri * conv_len;
-            let cs = unsafe { self.conv_state.at(cbase..cbase + conv_len) };
+            let cs = unsafe { conv_state.at(cbase..cbase + conv_len) };
             if src != dst {
                 let sbase = src * self.conv_len_all + ri * conv_len;
                 for r in ranges[..nr].iter() {
                     // SAFETY: conv-state rows of our channels (both slots) are owned by this thread.
                     let from = unsafe {
-                        self.conv_state
-                            .at(sbase + r.start * (kc - 1)..sbase + r.end * (kc - 1))
+                        conv_state.at(sbase + r.start * (kc - 1)..sbase + r.end * (kc - 1))
                     };
                     cs[r.start * (kc - 1)..r.end * (kc - 1)].copy_from_slice(from);
                 }
@@ -5935,7 +6463,7 @@ impl<'a> Engine<'a> {
                     let hb = ri * ssm_len + vh * hv * hv;
                     // SAFETY: the state of value head vh (every slot) is owned by this thread.
                     let s = unsafe {
-                        self.ssm_state
+                        ssm_state
                             .at(dst * self.ssm_len_all + hb..dst * self.ssm_len_all + hb + hv * hv)
                     };
                     // the old state: this slot (lane 0), or the previous lane's slot; OD-6b bit 8 reads
@@ -5943,7 +6471,7 @@ impl<'a> Engine<'a> {
                     let mut s_in = s.as_ptr();
                     if src != dst {
                         let from = unsafe {
-                            self.ssm_state
+                            ssm_state
                                 .at(src * self.ssm_len_all + hb
                                     ..src * self.ssm_len_all + hb + hv * hv)
                         };
@@ -6110,6 +6638,7 @@ impl<'a> Engine<'a> {
         qheads: Range<usize>,
         k_rows: Range<usize>,
         v_rows: Range<usize>,
+        multi_slot: Option<&MultiSlotRun>,
     ) {
         let d = &self.plan.desc;
         let lt = self.layer(l);
@@ -6230,7 +6759,7 @@ impl<'a> Engine<'a> {
                 );
             }
         }
-        self.attn_kv(tss, l, pos0, k_rows, v_rows);
+        self.attn_kv(tss, l, pos0, k_rows, v_rows, multi_slot);
     }
 
     /// Row-split `AttnQkv` (when `n_head % nthreads != 0 && attn_gate_separate`): splits `attn_q`
@@ -6246,6 +6775,7 @@ impl<'a> Engine<'a> {
         q_rows: Range<usize>,
         k_rows: Range<usize>,
         v_rows: Range<usize>,
+        multi_slot: Option<&MultiSlotRun>,
     ) {
         let d = &self.plan.desc;
         let lt = self.layer(l);
@@ -6269,7 +6799,7 @@ impl<'a> Engine<'a> {
                 self.graw.ptr_at(ln, q_rows.start)
             });
         }
-        self.attn_kv(tss, l, pos0, k_rows, v_rows);
+        self.attn_kv(tss, l, pos0, k_rows, v_rows, multi_slot);
     }
 
     /// Post-barrier Q norm + NeoX RoPE + gate sigmoid for `AttnQkvRowSplit` (runs at the start of
@@ -6342,6 +6872,7 @@ impl<'a> Engine<'a> {
         pos0: usize,
         k_rows: Range<usize>,
         v_rows: Range<usize>,
+        multi_slot: Option<&MultiSlotRun>,
     ) {
         let d = &self.plan.desc;
         let hd = d.head_dim;
@@ -6375,12 +6906,19 @@ impl<'a> Engine<'a> {
             let ai = self.att_index[l];
             let mut h16 = [0u16; 1];
             for (ln, ts) in tss.iter_mut().enumerate() {
-                let pos = pos0 + ln;
+                let (vcache, pos) = match multi_slot {
+                    Some(ms) => {
+                        let (s, lln) = ms.lane_seq[ln];
+                        let kv = ms.seqs[s as usize].kv;
+                        (kv.vcache, kv.pos0 + lln as usize)
+                    }
+                    None => (self.vcache, pos0 + ln),
+                };
                 for (i, r) in v_rows.clone().enumerate() {
                     let (kvh, dim) = (r / hd, r % hd);
                     ops::fp32_to_fp16(&ts.tmp[i..i + 1], &mut h16);
                     // SAFETY: this thread owns V rows `v_rows` at position `pos`.
-                    unsafe { *self.vcache.ptr_at(self.vrow(ai, kvh * hd + dim) + pos) = h16[0] };
+                    unsafe { *vcache.ptr_at(self.vrow(ai, kvh * hd + dim) + pos) = h16[0] };
                 }
                 if self.trace.is_some() {
                     self.tr(
@@ -6396,8 +6934,16 @@ impl<'a> Engine<'a> {
     }
 
     /// The designated threads (owners of query head kvh*group) normalise, rope and write the K
-    /// rows of every lane at pos0 + lane (kraw complete: after the AttnQkv barrier).
-    fn write_k(&self, tss: &mut [ThreadState], l: usize, pos0: usize, qheads: Range<usize>) {
+    /// rows of lanes `ln0..ln0 + tss_s.len()` at `pos0 + local_ln` into `kv`.
+    fn write_k_kv(
+        &self,
+        tss_s: &mut [ThreadState],
+        l: usize,
+        pos0: usize,
+        qheads: Range<usize>,
+        ln0: usize,
+        kv: &KvBacking,
+    ) {
         let d = &self.plan.desc;
         let Mixer::Attention { k_norm, .. } = self.layer(l).mixer else {
             unreachable!()
@@ -6411,10 +6957,11 @@ impl<'a> Engine<'a> {
             if !qheads.contains(&(kvh * group)) {
                 continue;
             }
-            for (ln, ts) in tss.iter_mut().enumerate() {
+            for (local_ln, ts) in tss_s.iter_mut().enumerate() {
+                let gln = ln0 + local_ln;
                 // SAFETY: kraw complete (AttnQkv barrier); rope cache read-only.
-                let kr = unsafe { self.kraw.at(ln, kvh * hd..(kvh + 1) * hd) };
-                let cache = unsafe { self.rope.at(ln, 0..hd) };
+                let kr = unsafe { self.kraw.at(gln, kvh * hd..(kvh + 1) * hd) };
+                let cache = unsafe { self.rope.at(gln, 0..hd) };
                 if let Some(wkn) = wkn {
                     ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
                 } else {
@@ -6422,18 +6969,30 @@ impl<'a> Engine<'a> {
                 }
                 apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
                 if self.kv.k8() {
-                    self.k8_from(ts, kvh, Some(self.k8row(ai, kvh, pos0 + ln)));
+                    self.k8_from_kv(
+                        ts,
+                        kvh,
+                        Some(self.k8row(ai, kvh, pos0 + local_ln)),
+                        kv.kcache8,
+                    );
                 } else {
                     ops::fp32_to_fp16(&ts.kn, &mut ts.k16[..hd]);
-                    let at = ai * kv_len + (kvh * self.n_ctx + pos0 + ln) * hd;
+                    let at = ai * kv_len + (kvh * self.n_ctx + pos0 + local_ln) * hd;
                     // SAFETY: designated writer of this row.
-                    unsafe { self.kcache.at(at..at + hd).copy_from_slice(&ts.k16[..hd]) };
+                    unsafe { kv.kcache.at(at..at + hd).copy_from_slice(&ts.k16[..hd]) };
                 }
                 if self.kv.v8() {
-                    self.store_v8(ln, ai, kvh, pos0 + ln);
+                    self.store_v8_kv(gln, ai, kvh, pos0 + local_ln, kv.vcache8);
                 }
             }
         }
+    }
+
+    /// The designated threads (owners of query head kvh*group) normalise, rope and write the K
+    /// rows of every lane at pos0 + lane (kraw complete: after the AttnQkv barrier).
+    fn write_k(&self, tss: &mut [ThreadState], l: usize, pos0: usize, qheads: Range<usize>) {
+        let kv = self.primary_kv_backing();
+        self.write_k_kv(tss, l, pos0, qheads, 0, &kv);
     }
 
     /// Column of (query head h, lane ln) in the tiled-attention buffers: [kv head][lane][h in group].
@@ -6658,6 +7217,662 @@ impl<'a> Engine<'a> {
             }
         }
         true
+    }
+
+    /// Multi-slot attention (`verify_multi_slot`): each active sequence `s` reads/writes ONLY its
+    /// own [`KvBacking`] at its own `pos0` (zero cross-tenant KV leakage, 0-ULP bit-exact to `B=1`).
+    fn attn_core_multi_slot(
+        &self,
+        ctx: &mut Ctx,
+        tss: &mut [ThreadState],
+        l: usize,
+        qheads: Range<usize>,
+        qkv_row_split: bool,
+        ms: &MultiSlotRun,
+    ) {
+        let d = &self.plan.desc;
+        let nkv = d.n_head_kv;
+        let hd = d.head_dim;
+        let group = d.n_head / nkv;
+        let ai = self.att_index[l];
+        let kv_len = nkv * self.n_ctx * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let Mixer::Attention { k_norm, .. } = self.layer(l).mixer else {
+            unreachable!()
+        };
+        let wkn = k_norm.map(|id| self.w(id).f32_slice());
+
+        // When `qkv_row_split` is active and any sequence uses tiled/fused attention, pack local Q
+        // columns for all packed lanes once into `tss[0].aq16_local` / `aq8_local`.
+        if qkv_row_split {
+            let need_tiled = (0..ms.n_seqs).any(|s| {
+                let seq = &ms.seqs[s];
+                let nl_s = seq.lane_end - seq.lane_start;
+                let last_s = seq.kv.pos0 + nl_s - 1;
+                self.fused_at(last_s, nl_s) || self.tiled_at_lanes(last_s, nl_s)
+            });
+            if need_tiled {
+                for kvh in 0..nkv {
+                    self.pack_q_local_kvh(tss, l, kvh, &qheads);
+                }
+            }
+        }
+
+        // Batch K-cache writes for all short-context multi-lane sequences (`nl_s > 1`) into a
+        // single barrier per layer instead of one barrier per sequence (saves `(B-1) * n_layer`
+        // barriers/step; each sequence writes only to its own disjoint `seq.kv.kcache`).
+        let mut need_k_barrier = false;
+        for s in 0..ms.n_seqs {
+            let seq = &ms.seqs[s];
+            let ln0 = seq.lane_start;
+            let ln1 = seq.lane_end;
+            let nl_s = ln1 - ln0;
+            let pos0_s = seq.kv.pos0;
+            let last_s = pos0_s + nl_s - 1;
+            if nl_s > 1 && !(self.fused_at(last_s, nl_s) || self.tiled_at_lanes(last_s, nl_s)) {
+                self.write_k_kv(&mut tss[ln0..ln1], l, pos0_s, qheads.clone(), ln0, &seq.kv);
+                need_k_barrier = true;
+            }
+        }
+        if need_k_barrier {
+            self.ibar(ctx);
+        }
+
+        for s in 0..ms.n_seqs {
+            let seq = &ms.seqs[s];
+            let ln0 = seq.lane_start;
+            let ln1 = seq.lane_end;
+            let nl_s = ln1 - ln0;
+            let pos0_s = seq.kv.pos0;
+            let last_s = pos0_s + nl_s - 1;
+            if self.fused_at(last_s, nl_s) || self.tiled_at_lanes(last_s, nl_s) {
+                self.attn_core_tiled_for_kv(
+                    ctx,
+                    tss,
+                    l,
+                    pos0_s,
+                    qheads.clone(),
+                    qkv_row_split,
+                    ln0,
+                    nl_s,
+                    &seq.kv,
+                );
+                // Ensure every thread finishes reading shared scratch (`akq`/`ap16`/`fpart`/`vpart`)
+                // before the next sequence reuses it.
+                if s + 1 < ms.n_seqs {
+                    self.ibar(ctx);
+                }
+                continue;
+            }
+            // Short-context f16 per-head path (bit-identical to `attn_core` per-head).
+            if nl_s == 1 {
+                let ts = &mut tss[ln0];
+                let pos = pos0_s;
+                let n_kv = padded_n_kv(pos, self.n_ctx);
+                // SAFETY: rope cache read-only during the run.
+                let cache = unsafe { self.rope.at(ln0, 0..hd) };
+                let mut cur_kvh = usize::MAX;
+                for h in qheads.clone() {
+                    let kvh = h / group;
+                    if kvh != cur_kvh {
+                        cur_kvh = kvh;
+                        // SAFETY: kraw complete (AttnQkv barrier), read-only here.
+                        let kr = unsafe { self.kraw.at(ln0, kvh * hd..(kvh + 1) * hd) };
+                        if let Some(wkn) = wkn {
+                            ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
+                        } else {
+                            ts.kn.copy_from_slice(kr);
+                        }
+                        apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
+                        ops::fp32_to_fp16(&ts.kn, &mut ts.k16);
+                        if qheads.contains(&(kvh * group)) {
+                            let at = ai * kv_len + (kvh * self.n_ctx + pos) * hd;
+                            // SAFETY: designated writer of this row in `seq.kv`.
+                            unsafe {
+                                seq.kv.kcache.at(at..at + hd).copy_from_slice(&ts.k16[..hd]);
+                            }
+                        }
+                    }
+                    let kp = ts.k16.as_ptr();
+                    self.attn_head_kv(
+                        ts,
+                        l,
+                        h,
+                        kvh,
+                        ai,
+                        kv_len,
+                        pos,
+                        n_kv,
+                        scale,
+                        ln0,
+                        kp,
+                        seq.kv.kcache,
+                        seq.kv.vcache,
+                    );
+                }
+            } else {
+                for local_ln in 0..nl_s {
+                    let gln = ln0 + local_ln;
+                    let ts = &mut tss[gln];
+                    let pos = pos0_s + local_ln;
+                    let n_kv = padded_n_kv(pos, self.n_ctx);
+                    for h in qheads.clone() {
+                        let kvh = h / group;
+                        let k_last = seq
+                            .kv
+                            .kcache
+                            .ptr_at(ai * kv_len + (kvh * self.n_ctx + pos) * hd)
+                            as *const u16;
+                        self.attn_head_kv(
+                            ts,
+                            l,
+                            h,
+                            kvh,
+                            ai,
+                            kv_len,
+                            pos,
+                            n_kv,
+                            scale,
+                            gln,
+                            k_last,
+                            seq.kv.kcache,
+                            seq.kv.vcache,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tiled / fused attention for one sub-sequence (`lanes ln0..ln0+nl`) over its isolated `kv`.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_core_tiled_for_kv(
+        &self,
+        ctx: &mut Ctx,
+        tss: &mut [ThreadState],
+        l: usize,
+        pos0: usize,
+        qheads: Range<usize>,
+        qkv_row_split: bool,
+        ln0: usize,
+        nl: usize,
+        kv: &KvBacking,
+    ) {
+        let d = &self.plan.desc;
+        let lt = self.layer(l);
+        let Mixer::Attention { k_norm, .. } = lt.mixer else {
+            unreachable!()
+        };
+        let (tid, nth) = (ctx.tid, ctx.nthreads);
+        let hd = d.head_dim;
+        let nkv = d.n_head_kv;
+        let group = d.n_head / nkv;
+        let ai = self.att_index[l];
+        let kv_len = nkv * self.n_ctx * hd;
+        let n_ctx = self.n_ctx;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let wkn = k_norm.map(|id| self.w(id).f32_slice());
+        let last = pos0 + nl - 1;
+
+        for local_ln in 0..nl {
+            let gln = ln0 + local_ln;
+            let ts = &mut tss[gln];
+            // SAFETY: rope cache read-only during the run.
+            let cache = unsafe { self.rope.at(gln, 0..hd) };
+            for kvh in 0..nkv {
+                // SAFETY: kraw complete (AttnQkv barrier), read-only here.
+                let kr = unsafe { self.kraw.at(gln, kvh * hd..(kvh + 1) * hd) };
+                if let Some(wkn) = wkn {
+                    ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
+                } else {
+                    ts.kn.copy_from_slice(kr);
+                }
+                apply_rope_inplace(&mut ts.kn, d.n_rot, cache, d.rope_neox);
+                let owner = qheads.contains(&(kvh * group));
+                if self.kv.k8() {
+                    self.k8_from_kv(
+                        ts,
+                        kvh,
+                        if owner {
+                            Some(self.k8row(ai, kvh, pos0 + local_ln))
+                        } else {
+                            None
+                        },
+                        kv.kcache8,
+                    );
+                } else {
+                    ops::fp32_to_fp16(&ts.kn, &mut ts.k16[kvh * hd..(kvh + 1) * hd]);
+                    if owner {
+                        let at = ai * kv_len + (kvh * n_ctx + pos0 + local_ln) * hd;
+                        // SAFETY: designated writer of this row; no reader in this run.
+                        unsafe {
+                            kv.kcache
+                                .at(at..at + hd)
+                                .copy_from_slice(&ts.k16[kvh * hd..(kvh + 1) * hd]);
+                        }
+                    }
+                }
+                if self.kv.v8() && owner {
+                    self.store_v8_kv(gln, ai, kvh, pos0 + local_ln, kv.vcache8);
+                }
+            }
+        }
+        if self.fused_at(last, nl) {
+            return self.attn_core_fused_for_kv(ctx, tss, ai, pos0, qkv_row_split, ln0, nl, kv);
+        }
+        // [1] scores
+        let rows = last + 1;
+        let my = rows * nkv * tid / nth..rows * nkv * (tid + 1) / nth;
+        const RB: usize = 64;
+        for kvh in 0..nkv {
+            let a = my.start.max(kvh * rows).min((kvh + 1) * rows) - kvh * rows;
+            let b = my.end.max(kvh * rows).min((kvh + 1) * rows) - kvh * rows;
+            if a >= b {
+                continue;
+            }
+            let c0 = self.acol(kvh * group, ln0);
+            let kbase = ai * kv_len + kvh * n_ctx * hd;
+            let fused_k = self.kv.k8() && self.kv8_fused;
+            if fused_k {
+                let rb = kv8::row_bytes(hd);
+                let aq8_base = if qkv_row_split {
+                    tss[0].aq8_local.as_ptr()
+                } else {
+                    self.aq8.ptr_at(0) as *const u8
+                };
+                unsafe {
+                    if a < b.min(pos0) {
+                        ffi::oxe_dot_q8_tile(
+                            hd as i32,
+                            kv.kcache8.ptr_at(self.k8row(ai, kvh, a)),
+                            rb as i64,
+                            (b.min(pos0) - a) as i32,
+                            aq8_base.add(c0 * rb),
+                            rb as i64,
+                            (nl * group) as i32,
+                            self.akq.ptr_at(c0 * self.acs + a),
+                            1,
+                            self.acs as i64,
+                        );
+                    }
+                    for p in a.max(pos0)..b {
+                        let i = p - pos0;
+                        ffi::oxe_dot_q8_tile(
+                            hd as i32,
+                            tss[ln0 + i].kq8[kvh * rb..].as_ptr(),
+                            rb as i64,
+                            1,
+                            aq8_base.add((c0 + i * group) * rb),
+                            rb as i64,
+                            ((nl - i) * group) as i32,
+                            self.akq.ptr_at((c0 + i * group) * self.acs + p),
+                            1,
+                            self.acs as i64,
+                        );
+                    }
+                }
+                continue;
+            }
+            if self.kv.k8() && a < b.min(pos0) {
+                let ts0 = &mut tss[0];
+                let aq16_c0 = if qkv_row_split {
+                    unsafe { ts0.aq16_local.as_ptr().add(c0 * hd) }
+                } else {
+                    self.aq16.ptr_at(c0 * hd) as *const u16
+                };
+                unsafe {
+                    kv8::scores_q8(
+                        kv.kcache8.ptr_at(self.k8row(ai, kvh, 0)),
+                        hd,
+                        a,
+                        b.min(pos0),
+                        aq16_c0,
+                        hd,
+                        nl * group,
+                        self.akq.ptr_at(c0 * self.acs + a),
+                        self.acs,
+                        &mut ts0.kv8s,
+                        !d.has_qk_norm,
+                    );
+                }
+            }
+            let dot_fn = if d.has_qk_norm {
+                ffi::oxe_dot_f16_tile
+            } else {
+                ffi::oxe_dot_f16_tile_f32
+            };
+            let aq16_base = if qkv_row_split {
+                tss[0].aq16_local.as_ptr()
+            } else {
+                self.aq16.ptr_at(0) as *const u16
+            };
+            let mut p = if self.kv.k8() { b.min(pos0).max(a) } else { a };
+            while p < b.min(pos0) {
+                let pe = (p + RB).min(b.min(pos0));
+                unsafe {
+                    dot_fn(
+                        hd as i32,
+                        kv.kcache.ptr_at(kbase + p * hd),
+                        hd as i64,
+                        (pe - p) as i32,
+                        aq16_base.add(c0 * hd),
+                        hd as i64,
+                        (nl * group) as i32,
+                        self.akq.ptr_at(c0 * self.acs + p),
+                        1,
+                        self.acs as i64,
+                        std::ptr::null(),
+                    );
+                }
+                p = pe;
+            }
+            for p in a.max(pos0)..b {
+                let i = p - pos0;
+                unsafe {
+                    dot_fn(
+                        hd as i32,
+                        tss[ln0 + i].k16[kvh * hd..].as_ptr(),
+                        hd as i64,
+                        1,
+                        aq16_base.add((c0 + i * group) * hd),
+                        hd as i64,
+                        ((nl - i) * group) as i32,
+                        self.akq.ptr_at((c0 + i * group) * self.acs + p),
+                        1,
+                        self.acs as i64,
+                        std::ptr::null(),
+                    );
+                }
+            }
+        }
+        self.ibar(ctx);
+        // [2] softmax
+        let n32 = (last + 1).div_ceil(32) * 32;
+        let nrow = nl * d.n_head;
+        let ts0 = &mut tss[0];
+        for r in nrow * tid / nth..nrow * (tid + 1) / nth {
+            let (local_ln, h) = (r / d.n_head, r % d.n_head);
+            let pos = pos0 + local_ln;
+            let c = self.acol(h, ln0 + local_ln);
+            unsafe {
+                ffi::oxe_attn_softmax_row_f16(
+                    self.akq.ptr_at(c * self.acs),
+                    pos as i32,
+                    padded_n_kv(pos, n_ctx) as i32,
+                    scale,
+                    ts0.wp.as_mut_ptr(),
+                    ts0.mask.as_mut_ptr(),
+                    self.ap16.ptr_at(c * self.acs),
+                    n32 as i32,
+                );
+            }
+        }
+        self.ibar(ctx);
+        // [3] outputs
+        if self.kv.v8() && self.kv8_fused {
+            let ncol = nl * group;
+            let nch = n32.div_ceil(kv8::PV_CHUNK);
+            let all = n_ctx / kv8::PV_CHUNK;
+            let cap = self.lanes * group * hd;
+            let items = nkv * nch;
+            for it in items * tid / nth..items * (tid + 1) / nth {
+                let (kvh, ch) = (it / nch, it % nch);
+                let (q0, q1) = (ch * kv8::PV_CHUNK, ((ch + 1) * kv8::PV_CHUNK).min(n32));
+                let c0 = self.acol(kvh * group, ln0);
+                unsafe {
+                    kv8::pv_chunk(
+                        self.kv8_pv,
+                        kv.vcache8.ptr_at(self.v8row(ai, kvh, 0)),
+                        hd,
+                        q0,
+                        q1,
+                        self.ap16.ptr_at(c0 * self.acs),
+                        self.acs,
+                        ncol,
+                        self.vpart.ptr_at((kvh * all + ch) * cap),
+                        &mut ts0.kv8s,
+                    );
+                }
+            }
+            self.ibar(ctx);
+            for r in nkv * hd * tid / nth..nkv * hd * (tid + 1) / nth {
+                let (kvh, dd) = (r / hd, r % hd);
+                let c0 = self.acol(kvh * group, ln0);
+                for col in 0..ncol {
+                    let mut acc = 0f32;
+                    for ch in 0..nch {
+                        acc +=
+                            unsafe { *self.vpart.ptr_at((kvh * all + ch) * cap + col * hd + dd) };
+                    }
+                    let (local_ln, h) = (col / group, kvh * group + col % group);
+                    unsafe {
+                        *self.o.ptr_at(ln0 + local_ln, h * hd + dd) =
+                            acc * *self.agate.ptr_at((c0 + col) * hd + dd);
+                    }
+                }
+            }
+            return;
+        }
+        let mut nf = [0i32; MAX_LANES * 16];
+        for (c, v) in nf.iter_mut().enumerate().take(nl * group) {
+            *v = padded_n_kv(pos0 + c / group, n_ctx) as i32;
+        }
+        let my = nkv * hd * tid / nth..nkv * hd * (tid + 1) / nth;
+        let ncol = nl * group;
+        const DB: usize = 32;
+        for kvh in 0..nkv {
+            let a = my.start.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
+            let b = my.end.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
+            let c0 = self.acol(kvh * group, ln0);
+            if self.kv.v8() {
+                let mut r = a;
+                while r < b {
+                    let re = b.min((r / kv8::QK + 1) * kv8::QK);
+                    unsafe {
+                        kv8::outputs_q8(
+                            kv.vcache8.ptr_at(self.v8row(ai, kvh, 0)),
+                            hd,
+                            r,
+                            re,
+                            n32,
+                            self.ap16.ptr_at(c0 * self.acs),
+                            self.acs,
+                            ncol,
+                            ts0.kv8acc.as_mut_ptr(),
+                            &mut ts0.kv8s,
+                        );
+                    }
+                    for col in 0..ncol {
+                        let (local_ln, g) = (col / group, col % group);
+                        let h = kvh * group + g;
+                        let gc = c0 + col;
+                        for dd in r..re {
+                            unsafe {
+                                *self.o.ptr_at(ln0 + local_ln, h * hd + dd) = ts0.kv8acc
+                                    [(dd - r) * ncol + col]
+                                    * *self.agate.ptr_at(gc * hd + dd);
+                            }
+                        }
+                    }
+                    r = re;
+                }
+                continue;
+            }
+            let vbase = self.vrow(ai, kvh * hd);
+            let pb = match self.attn_out {
+                AttnOut::Pb(n) if ncol <= 64 => n,
+                _ => 0,
+            };
+            if pb > 0 && ts0.pbst.len() < DB * ncol * 4 {
+                ts0.pbst.resize(DB * ncol * 4, A16::default());
+            }
+            let mut r = a;
+            while r < b {
+                let re = (r + DB).min(b);
+                if ts0.tmp.len() < DB * ncol {
+                    ts0.tmp.resize(DB * ncol, 0.0);
+                }
+                let out = &mut ts0.tmp[..DB * ncol];
+                unsafe {
+                    if pb > 0 {
+                        ffi::oxe_dot_f16_tile_pb(
+                            n32 as i32,
+                            kv.vcache.ptr_at(vbase + r * self.v_stride),
+                            self.v_stride as i64,
+                            (re - r) as i32,
+                            self.ap16.ptr_at(c0 * self.acs),
+                            self.acs as i64,
+                            ncol as i32,
+                            out.as_mut_ptr(),
+                            ncol as i64,
+                            1,
+                            nf.as_ptr(),
+                            pb as i32,
+                            ts0.pbst.as_mut_ptr() as *mut u8,
+                        );
+                    } else {
+                        ffi::oxe_dot_f16_tile(
+                            n32 as i32,
+                            kv.vcache.ptr_at(vbase + r * self.v_stride),
+                            self.v_stride as i64,
+                            (re - r) as i32,
+                            self.ap16.ptr_at(c0 * self.acs),
+                            self.acs as i64,
+                            ncol as i32,
+                            out.as_mut_ptr(),
+                            ncol as i64,
+                            1,
+                            nf.as_ptr(),
+                        );
+                    }
+                }
+                for col in 0..ncol {
+                    let (local_ln, g) = (col / group, col % group);
+                    let h = kvh * group + g;
+                    let gc = c0 + col;
+                    for dd in r..re {
+                        unsafe {
+                            *self.o.ptr_at(ln0 + local_ln, h * hd + dd) =
+                                out[(dd - r) * ncol + col] * *self.agate.ptr_at(gc * hd + dd);
+                        }
+                    }
+                }
+                r = re;
+            }
+        }
+    }
+
+    /// Fused single-pass attention (`fattn::Fa` / `fattn::FaQ8`) for one multi-slot sequence.
+    #[allow(clippy::too_many_arguments)]
+    fn attn_core_fused_for_kv(
+        &self,
+        ctx: &mut Ctx,
+        tss: &mut [ThreadState],
+        ai: usize,
+        pos0: usize,
+        qkv_row_split: bool,
+        ln0: usize,
+        nl: usize,
+        kv: &KvBacking,
+    ) {
+        let d = &self.plan.desc;
+        let hd = d.head_dim;
+        let nkv = d.n_head_kv;
+        let group = d.n_head / nkv;
+        let (tid, nth) = (ctx.tid, ctx.nthreads);
+        if self.kv == KvType::KV8 {
+            let mut k_local = [std::ptr::null::<u8>(); MAX_LANES];
+            let mut vraw = [std::ptr::null::<f32>(); MAX_LANES];
+            for i in 0..nl {
+                k_local[i] = tss[ln0 + i].kq8.as_ptr();
+                vraw[i] = self.vraw.ptr_at(ln0 + i, 0);
+            }
+            let ts0 = &mut tss[0];
+            let rb = kv8::row_bytes(hd);
+            let q8_base = if qkv_row_split {
+                ts0.aq8_local.as_ptr()
+            } else {
+                self.aq8.ptr_at(0) as *const u8
+            };
+            let fa = fattn::FaQ8 {
+                hd,
+                nkv,
+                group,
+                nl,
+                pos0,
+                ch: self.attn_fused_ch,
+                scale: 1.0 / (hd as f32).sqrt(),
+                k: kv.kcache8.ptr_at(self.k8row(ai, 0, 0)),
+                n_ctx: self.n_ctx,
+                k_local,
+                v: kv.vcache8.ptr_at(self.v8row(ai, 0, 0)),
+                vraw,
+                // SAFETY: `ln0 * group` shifts column base cleanly to `self.acol(kvh * group, ln0)`.
+                q8: unsafe { q8_base.add(ln0 * group * rb) },
+                gate: self.agate.ptr_at(ln0 * group * hd),
+                cpk: self.lanes * group,
+                part: self.fpart.ptr_at(0),
+                ml: self.fml.ptr_at(0),
+                out: self.o.ptr_at(ln0, 0),
+                out_ls: self.o.stride,
+                fast_max_mid_chunks: 0,
+            };
+            unsafe {
+                fa.chunks_stats_tree(tid, nth, &mut ts0.fa, self.att_stats.as_ref(), None);
+            }
+            self.ibar(ctx);
+            unsafe {
+                fa.merge_tree_long_ctx(tid, nth, &mut ts0.fa, None, None);
+            }
+            return;
+        }
+        let mut k_local = [std::ptr::null::<u16>(); MAX_LANES];
+        for i in 0..nl {
+            k_local[i] = tss[ln0 + i].k16.as_ptr();
+        }
+        let ts0 = &mut tss[0];
+        let q16_base = if qkv_row_split {
+            ts0.aq16_local.as_ptr()
+        } else {
+            self.aq16.ptr_at(0) as *const u16
+        };
+        let fa = fattn::Fa {
+            hd,
+            nkv,
+            group,
+            nl,
+            pos0,
+            ch: self.attn_fused_ch,
+            scale: 1.0 / (hd as f32).sqrt(),
+            k: kv.kcache.ptr_at(ai * nkv * self.n_ctx * hd),
+            n_ctx: self.n_ctx,
+            k_local,
+            vt: kv.vcache.ptr_at(self.vrow(ai, 0)),
+            v_stride: self.v_stride,
+            // SAFETY: `ln0 * group` shifts column base cleanly to `self.acol(kvh * group, ln0)`.
+            q16: unsafe { q16_base.add(ln0 * group * hd) },
+            gate: self.agate.ptr_at(ln0 * group * hd),
+            cpk: self.lanes * group,
+            part: self.fpart.ptr_at(0),
+            ml: self.fml.ptr_at(0),
+            out: self.o.ptr_at(ln0, 0),
+            out_ls: self.o.stride,
+            fast_max_mid_chunks: 0,
+        };
+        unsafe {
+            fa.chunks_stats_kq_f32_tree(
+                tid,
+                nth,
+                &mut ts0.fa,
+                self.att_stats.as_ref(),
+                !d.has_qk_norm,
+                None,
+            );
+        }
+        self.ibar(ctx);
+        unsafe {
+            fa.merge_tree(tid, nth, &mut ts0.fa, None);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8189,10 +9404,10 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// One query head over the cache (positions < pos from the cache, `pos` from `k_last`).
+    /// One query head over `kcache`/`vcache` (positions < pos from cache, `pos` from `k_last`).
     #[allow(clippy::too_many_arguments)]
-    #[inline]
-    fn attn_head(
+    #[inline(always)]
+    fn attn_head_kv(
         &self,
         ts: &mut ThreadState,
         l: usize,
@@ -8205,6 +9420,8 @@ impl<'a> Engine<'a> {
         scale: f32,
         ln: usize,
         k_last: *const u16,
+        kcache: Raw<u16>,
+        vcache: Raw<u16>,
     ) {
         let d = &self.plan.desc;
         let hd = d.head_dim;
@@ -8228,10 +9445,10 @@ impl<'a> Engine<'a> {
         unsafe {
             head_fn(
                 ts.q[h * hd..].as_ptr(),
-                self.kcache.ptr_at(kbase),
+                kcache.ptr_at(kbase),
                 hd as i64,
                 k_last,
-                self.vcache.ptr_at(vbase),
+                vcache.ptr_at(vbase),
                 self.v_stride as i64,
                 n_kv as i32,
                 pos as i32,
@@ -8279,6 +9496,40 @@ impl<'a> Engine<'a> {
             );
             self.tr("attn_gated", Some(l), d.n_head * hd, h * hd, &o.to_vec());
         }
+    }
+
+    /// One query head over the cache (positions < pos from the cache, `pos` from `k_last`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn attn_head(
+        &self,
+        ts: &mut ThreadState,
+        l: usize,
+        h: usize,
+        kvh: usize,
+        ai: usize,
+        kv_len: usize,
+        pos: usize,
+        n_kv: usize,
+        scale: f32,
+        ln: usize,
+        k_last: *const u16,
+    ) {
+        self.attn_head_kv(
+            ts,
+            l,
+            h,
+            kvh,
+            ai,
+            kv_len,
+            pos,
+            n_kv,
+            scale,
+            ln,
+            k_last,
+            self.kcache,
+            self.vcache,
+        );
     }
 
     // ---------------------------------------------------------------- MoE
@@ -10231,7 +11482,7 @@ impl<'a> Engine<'a> {
                 }
             }
         } else {
-            self.attn_kv(tss, l, pos0, k_rows, v_rows);
+            self.attn_kv(tss, l, pos0, k_rows, v_rows, None);
         }
         true
     }
@@ -14470,6 +15721,340 @@ mod w5c_tests {
                     "Case 3 tree follow-up logits mismatch after cross-wave rewind kv={kv_type:?} nth={nth}"
                 );
             }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multi_slot_b2_and_b4_bit_exact_minicpm5_f16_and_kv8() {
+        let dir = std::env::temp_dir().join(format!("oxe-multislot-mc5-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5.gguf");
+        crate::testkit::mini_minicpm5_model(&path);
+        let g = gguf::Gguf::open(&path).unwrap();
+        let d = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let same_bits = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+
+        for kv_type in [KvType::F16, KvType::KV8] {
+            for nth in [1usize, 2, 4] {
+                let pool =
+                    sched::Pool::new(&(0..nth).collect::<Vec<_>>(), std::time::Duration::ZERO)
+                        .unwrap();
+                let plan = crate::plan::Plan::build(&g.header, &d, nth, 256).unwrap();
+                let ws = crate::weights::WeightStore::load(
+                    gguf::Gguf::open(&path).unwrap(),
+                    &plan,
+                    &crate::weights::LoadOptions {
+                        threads: nth,
+                        cache_dir: Some(dir.join(format!("cache_{kv_type:?}_{nth}"))),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let cfg = EngineConfig {
+                    n_ctx: 256,
+                    logits: true,
+                    trace: false,
+                    profile: false,
+                };
+                let make_eng = || {
+                    let mut e = Engine::with_options(
+                        &plan,
+                        &ws,
+                        cfg.clone(),
+                        EngineOptions {
+                            verify_lanes: 16,
+                            mtp: None,
+                            kv_type: Some(kv_type),
+                        },
+                    )
+                    .unwrap();
+                    e.set_hidden_tap(&[0, 1]);
+                    e
+                };
+
+                // 4 prompts of mixed lengths + mixed verify widths + partial commits + follow-ups.
+                let prompts: [&[u32]; 4] = [
+                    &[1, 5, 9],
+                    &[2, 11, 17, 23, 29, 31, 37],
+                    &[3, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48],
+                    &[6, 13, 19, 25, 33, 41, 49, 57, 7, 14, 21],
+                ];
+                let step_toks: [&[u32]; 4] = [&[10, 20, 30, 40], &[15], &[22, 33, 44], &[55, 18]];
+                let keeps = [2usize, 1, 3, 1];
+                let follow = [61u32, 52, 43, 34];
+
+                // Compute isolated B=1 reference logits, argmax, and tapped features for each slot.
+                let mut ref_g: Vec<Vec<u32>> = Vec::new();
+                let mut ref_logits: Vec<Vec<Vec<f32>>> = Vec::new();
+                let mut ref_taps: Vec<Vec<Vec<f32>>> = Vec::new();
+                let mut ref_follow_g = Vec::new();
+                let mut ref_follow_logits = Vec::new();
+                for s in 0..4 {
+                    let e = make_eng();
+                    e.prefill(&pool, prompts[s], 64);
+                    let g = e.verify(&pool, step_toks[s]);
+                    let mut gs = Vec::new();
+                    let mut ls = Vec::new();
+                    let mut ts = Vec::new();
+                    for ln in 0..step_toks[s].len() {
+                        gs.push(g[ln]);
+                        ls.push(e.logits_lane(ln).to_vec());
+                        ts.push(e.tapped_lane(ln).to_vec());
+                    }
+                    e.commit(keeps[s]);
+                    let fg = e.step(&pool, follow[s]);
+                    ref_g.push(gs);
+                    ref_logits.push(ls);
+                    ref_taps.push(ts);
+                    ref_follow_g.push(fg);
+                    ref_follow_logits.push(e.logits().to_vec());
+                }
+
+                // Packed B=4 execution sharing ONE Engine & ONE thread team.
+                let mut eng = make_eng();
+                eng.prefill(&pool, prompts[0], 64);
+                let mut s1 = eng.alloc_slot_kv().unwrap();
+                let mut s2 = eng.alloc_slot_kv().unwrap();
+                let mut s3 = eng.alloc_slot_kv().unwrap();
+                eng.with_slot_kv(&mut s1, |e| {
+                    e.prefill(&pool, prompts[1], 64);
+                });
+                eng.with_slot_kv(&mut s2, |e| {
+                    e.prefill(&pool, prompts[2], 64);
+                });
+                eng.with_slot_kv(&mut s3, |e| {
+                    e.prefill(&pool, prompts[3], 64);
+                });
+
+                {
+                    let mut seqs = [
+                        MultiSlotSeq {
+                            slot: None,
+                            tokens: step_toks[0],
+                        },
+                        MultiSlotSeq {
+                            slot: Some(&mut s1),
+                            tokens: step_toks[1],
+                        },
+                        MultiSlotSeq {
+                            slot: Some(&mut s2),
+                            tokens: step_toks[2],
+                        },
+                        MultiSlotSeq {
+                            slot: Some(&mut s3),
+                            tokens: step_toks[3],
+                        },
+                    ];
+                    let out = eng.verify_multi_slot(&pool, &mut seqs);
+                    for s in 0..4 {
+                        let ln0 = out.lane_starts[s];
+                        assert_eq!(out.lane_counts[s], step_toks[s].len());
+                        for j in 0..step_toks[s].len() {
+                            assert_eq!(
+                                out.argmax[ln0 + j],
+                                ref_g[s][j],
+                                "B=4 argmax mismatch s={s} j={j} kv={kv_type:?} nth={nth}"
+                            );
+                            assert!(
+                                same_bits(eng.logits_lane(ln0 + j), &ref_logits[s][j]),
+                                "B=4 0-ULP logits mismatch s={s} j={j} kv={kv_type:?} nth={nth}"
+                            );
+                            assert!(
+                                same_bits(eng.tapped_lane(ln0 + j), &ref_taps[s][j]),
+                                "B=4 0-ULP tap mismatch s={s} j={j} kv={kv_type:?} nth={nth}"
+                            );
+                        }
+                    }
+                    eng.commit_multi_slot(&mut seqs, &keeps);
+                }
+
+                // Follow-up packed B=4 step proves rejected V rows were cleanly zeroed per slot!
+                let f0 = [follow[0]];
+                let f1 = [follow[1]];
+                let f2 = [follow[2]];
+                let f3 = [follow[3]];
+                {
+                    let mut seqs = [
+                        MultiSlotSeq {
+                            slot: None,
+                            tokens: &f0,
+                        },
+                        MultiSlotSeq {
+                            slot: Some(&mut s1),
+                            tokens: &f1,
+                        },
+                        MultiSlotSeq {
+                            slot: Some(&mut s2),
+                            tokens: &f2,
+                        },
+                        MultiSlotSeq {
+                            slot: Some(&mut s3),
+                            tokens: &f3,
+                        },
+                    ];
+                    let out = eng.verify_multi_slot(&pool, &mut seqs);
+                    for s in 0..4 {
+                        let ln = out.lane_starts[s];
+                        assert_eq!(
+                            out.argmax[ln], ref_follow_g[s],
+                            "B=4 follow argmax mismatch s={s} kv={kv_type:?} nth={nth}"
+                        );
+                        assert!(
+                            same_bits(eng.logits_lane(ln), &ref_follow_logits[s]),
+                            "B=4 follow 0-ULP logits mismatch s={s} kv={kv_type:?} nth={nth}"
+                        );
+                    }
+                    eng.commit_multi_slot(&mut seqs, &[1, 1, 1, 1]);
+                }
+
+                // Slot recycling + zero cross-tenant leakage check on B=2!
+                s1.release_pages();
+                eng.with_slot_kv(&mut s1, |e| {
+                    e.prefill(&pool, prompts[2], 64);
+                });
+                eng.reset();
+                eng.prefill(&pool, prompts[3], 64);
+                {
+                    let mut seqs = [
+                        MultiSlotSeq {
+                            slot: None,
+                            tokens: step_toks[3],
+                        },
+                        MultiSlotSeq {
+                            slot: Some(&mut s1),
+                            tokens: step_toks[2],
+                        },
+                    ];
+                    let out = eng.verify_multi_slot(&pool, &mut seqs);
+                    for j in 0..step_toks[3].len() {
+                        assert!(
+                            same_bits(eng.logits_lane(out.lane_starts[0] + j), &ref_logits[3][j]),
+                            "B=2 recycled primary mismatch j={j} kv={kv_type:?} nth={nth}"
+                        );
+                    }
+                    for j in 0..step_toks[2].len() {
+                        assert!(
+                            same_bits(eng.logits_lane(out.lane_starts[1] + j), &ref_logits[2][j]),
+                            "B=2 recycled slot1 mismatch j={j} kv={kv_type:?} nth={nth}"
+                        );
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multi_slot_hybrid_deltanet_b2_bit_exact() {
+        let dir = std::env::temp_dir().join(format!("oxe-multislot-hyb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hybrid.gguf");
+        crate::testkit::mini_model(&path);
+        let g = gguf::Gguf::open(&path).unwrap();
+        let d = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let nth = 2usize;
+        let pool =
+            sched::Pool::new(&(0..nth).collect::<Vec<_>>(), std::time::Duration::ZERO).unwrap();
+        let plan = crate::plan::Plan::build(&g.header, &d, nth, 256).unwrap();
+        let ws = crate::weights::WeightStore::load(
+            g,
+            &plan,
+            &crate::weights::LoadOptions {
+                threads: nth,
+                cache_dir: Some(dir.join("cache")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let make_eng = || {
+            Engine::with_options(
+                &plan,
+                &ws,
+                cfg.clone(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: Some(KvType::F16),
+                },
+            )
+            .unwrap()
+        };
+        let same_bits = |a: &[f32], b: &[f32]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+
+        let p0 = [1u32, 3, 5, 7, 9];
+        let p1 = [2u32, 4, 6, 8, 10, 12, 14, 16, 18];
+        let v0 = [11u32, 22, 33];
+        let v1 = [44u32, 55];
+
+        let e0 = make_eng();
+        e0.prefill(&pool, &p0, 64);
+        e0.verify(&pool, &v0);
+        let l0_v: Vec<Vec<f32>> = (0..v0.len()).map(|i| e0.logits_lane(i).to_vec()).collect();
+        e0.commit(2);
+        e0.step(&pool, 19);
+        let l0_f = e0.logits().to_vec();
+
+        let e1 = make_eng();
+        e1.prefill(&pool, &p1, 64);
+        e1.verify(&pool, &v1);
+        let l1_v: Vec<Vec<f32>> = (0..v1.len()).map(|i| e1.logits_lane(i).to_vec()).collect();
+        e1.commit(1);
+        e1.step(&pool, 29);
+        let l1_f = e1.logits().to_vec();
+
+        let mut eng = make_eng();
+        eng.prefill(&pool, &p0, 64);
+        let mut slot1 = eng.alloc_slot_kv().unwrap();
+        eng.with_slot_kv(&mut slot1, |e| {
+            e.prefill(&pool, &p1, 64);
+        });
+        {
+            let mut seqs = [
+                MultiSlotSeq {
+                    slot: None,
+                    tokens: &v0,
+                },
+                MultiSlotSeq {
+                    slot: Some(&mut slot1),
+                    tokens: &v1,
+                },
+            ];
+            let out = eng.verify_multi_slot(&pool, &mut seqs);
+            for i in 0..v0.len() {
+                assert!(same_bits(eng.logits_lane(out.lane_starts[0] + i), &l0_v[i]));
+            }
+            for i in 0..v1.len() {
+                assert!(same_bits(eng.logits_lane(out.lane_starts[1] + i), &l1_v[i]));
+            }
+            eng.commit_multi_slot(&mut seqs, &[2, 1]);
+        }
+        {
+            let f0 = [19u32];
+            let f1 = [29u32];
+            let mut seqs = [
+                MultiSlotSeq {
+                    slot: None,
+                    tokens: &f0,
+                },
+                MultiSlotSeq {
+                    slot: Some(&mut slot1),
+                    tokens: &f1,
+                },
+            ];
+            let out = eng.verify_multi_slot(&pool, &mut seqs);
+            assert!(same_bits(eng.logits_lane(out.lane_starts[0]), &l0_f));
+            assert!(same_bits(eng.logits_lane(out.lane_starts[1]), &l1_f));
         }
         std::fs::remove_dir_all(&dir).ok();
     }

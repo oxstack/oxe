@@ -3,6 +3,7 @@
 //! until then). See archived docs/lab-notes/SERVER.md.
 
 pub mod api;
+pub mod batch;
 pub mod cache;
 pub mod echo;
 pub mod engine;

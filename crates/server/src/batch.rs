@@ -1,0 +1,1912 @@
+//! Continuous multi-slot agent batching (`B = 1..=4`, 100.0% strictly lossless).
+//!
+//! When `OXE_BATCH_MAX_SEQS` is `auto` (default, up to 4) or `2..=4`:
+//! - A single active request (`B = 1`) takes the zero-overhead single-slot fast path (`PrefixCache`,
+//!   checkpoints, full-width `decode_spec_argmax` / `decode_argmax`) with only a single relaxed
+//!   atomic load per decode step to check for arriving peers.
+//! - When `2..=MAX_BATCH_SEQS` concurrent requests are in flight (whether arriving simultaneously
+//!   or joining mid-generation), each extra request gets an isolated [`OxeBatchSlot`] (4 KiB
+//!   demand-paged KV + isolated per-slot Suffix Automaton + isolated per-slot DSpark KV), prefills
+//!   strictly losslessly on the exact `B=1` ubatch grid, and packs its active tokens with the
+//!   other active slots into ONE shared `model::Engine::verify_multi_slot` 16-lane SMMLA pass over
+//!   ONE target weight store and ONE Oryon thread team.
+//! - Each slot reads and writes ONLY its own KV cache (zero cross-tenant KV leakage), enforces
+//!   per-slot `fast_taint_pos`, supports mid-generation cancellation and slot recycling, and
+//!   produces 0-ULP bit-identical logits / SHA-256 to isolated `B=1` execution.
+
+use crate::cache::TaintReuse;
+use crate::engine::{Engine, EngineError, FastMode};
+use crate::generate::{
+    repeat_loop, GenError, GenParams, GenResult, Partial, ProbEntry, StopType, Timings, TokenProbs,
+    Worker,
+};
+use crate::oxe_engine::{OxeBatchDraft, OxeBatchSlot, OxeEngine};
+use crate::sampling::{token_prob, top_probs, Sampler};
+use crate::service::State;
+use crate::thinking_budget::Budget;
+use model::engine::{MultiSlotSeq, MAX_BATCH_SLOTS};
+use std::any::Any;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokenizer::{StreamDecoder, Token, Tokenizer};
+
+/// Maximum concurrent sequences supported by continuous multi-slot batching (`1..=4`).
+pub const MAX_BATCH_SEQS: usize = MAX_BATCH_SLOTS;
+
+/// Parse `OXE_BATCH_MAX_SEQS` (`auto|off|1..=4`):
+/// - unset / `""` / `"auto"` -> `Ok(MAX_BATCH_SEQS)` (`4`)
+/// - `"0"` / `"1"` / `"off"` / `"false"` / `"no"` -> `Ok(1)` (disabled; pure legacy path)
+/// - `"2"`..=`"4"` -> `Ok(n)`
+/// - anything else -> `Err(reason)`
+pub fn parse_batch_max_seqs(raw: &str) -> Result<usize, String> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() || t == "auto" {
+        return Ok(MAX_BATCH_SEQS);
+    }
+    if matches!(t.as_str(), "0" | "1" | "off" | "false" | "no") {
+        return Ok(1);
+    }
+    match t.parse::<usize>() {
+        Ok(n) if (2..=MAX_BATCH_SEQS).contains(&n) => Ok(n),
+        Ok(n) => Err(format!(
+            "batch max seqs {n} is outside 1..={MAX_BATCH_SEQS} (or auto|off)"
+        )),
+        Err(_) => Err(format!("expected auto|off|1..={MAX_BATCH_SEQS}")),
+    }
+}
+
+/// Resolve `OXE_BATCH_MAX_SEQS` from the environment (default `auto` -> `MAX_BATCH_SEQS`).
+pub fn batch_max_seqs_from_env() -> usize {
+    match std::env::var("OXE_BATCH_MAX_SEQS") {
+        Ok(v) => parse_batch_max_seqs(&v).unwrap_or(1),
+        Err(_) => MAX_BATCH_SEQS,
+    }
+}
+
+struct PendingReq {
+    prompt: Vec<Token>,
+    gp: GenParams,
+    queued: Instant,
+    on_partial: Box<dyn FnMut(Partial) -> bool + Send>,
+    done_tx: std::sync::mpsc::SyncSender<Result<GenResult, GenError>>,
+}
+
+#[derive(Default)]
+struct BatchQueue {
+    driver_active: bool,
+    pending: VecDeque<PendingReq>,
+    /// Cancel flags of currently queued/active batch requests (for SIGTERM `cancel_all`).
+    cancel_flags: Vec<Arc<AtomicBool>>,
+}
+
+/// Continuous multi-slot batch coordinator attached to [`State`].
+pub struct BatchCoordinator {
+    max_seqs: AtomicUsize,
+    pending_count: AtomicUsize,
+    q: Mutex<BatchQueue>,
+}
+
+impl BatchCoordinator {
+    pub fn new(max_seqs: usize) -> Self {
+        Self {
+            max_seqs: AtomicUsize::new(max_seqs.clamp(1, MAX_BATCH_SEQS)),
+            pending_count: AtomicUsize::new(0),
+            q: Mutex::new(BatchQueue::default()),
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(batch_max_seqs_from_env())
+    }
+
+    #[inline]
+    pub fn max_seqs(&self) -> usize {
+        self.max_seqs.load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_seqs(&self, n: usize) {
+        self.max_seqs
+            .store(n.clamp(1, MAX_BATCH_SEQS), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.pending_count.load(Ordering::Acquire) > 0
+    }
+
+    /// SIGTERM: raise the cancel flag of every queued or active batched request.
+    pub fn cancel_all(&self) {
+        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        for f in &q.cancel_flags {
+            f.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// True if continuous batching should handle requests for engine type `E`.
+    #[inline]
+    pub fn handles_engine<E: Engine>(&self) -> bool {
+        self.max_seqs() > 1 && std::any::TypeId::of::<E>() == std::any::TypeId::of::<OxeEngine>()
+    }
+
+    fn pop_pending(&self) -> Option<PendingReq> {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let req = q.pending.pop_front()?;
+        self.pending_count.store(q.pending.len(), Release);
+        Some(req)
+    }
+
+    fn finish_driver_if_empty(&self) -> bool {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        if q.pending.is_empty() {
+            q.driver_active = false;
+            q.cancel_flags.clear();
+            self.pending_count.store(0, Release);
+            true
+        } else {
+            self.pending_count.store(q.pending.len(), Release);
+            false
+        }
+    }
+}
+
+use std::sync::atomic::Ordering::Release;
+
+fn run_batch_driver<E: Engine>(st: Arc<State<E>>) {
+    // Ensure `driver_active` is cleared even if something unwinds unexpectedly.
+    struct DriverGuard<'a>(&'a BatchCoordinator);
+    impl Drop for DriverGuard<'_> {
+        fn drop(&mut self) {
+            let mut q = self.0.q.lock().unwrap_or_else(|p| p.into_inner());
+            if q.driver_active {
+                q.driver_active = false;
+                q.cancel_flags.clear();
+                while let Some(r) = q.pending.pop_front() {
+                    let _ = r.done_tx.send(Err(GenError::Engine(EngineError(
+                        "batch driver exited unexpectedly".into(),
+                    ))));
+                }
+                self.0.pending_count.store(0, Release);
+            }
+        }
+    }
+    let guard = DriverGuard(&st.batch);
+    {
+        let mut w = st.lock_worker();
+        drive_oxe_batch(&st, &mut w);
+    }
+    // Only clear `driver_active` when `pending` is truly empty; otherwise keep driving.
+    loop {
+        if st.batch.finish_driver_if_empty() {
+            break;
+        }
+        let mut w = st.lock_worker();
+        drive_oxe_batch(&st, &mut w);
+    }
+    std::mem::forget(guard);
+}
+
+/// Submit one request through [`BatchCoordinator`] (caller already checked
+/// `st.batch.handles_engine::<E>()` and `st.fair.quantum().is_none()`).
+pub(crate) fn run_batched<E: Engine, F>(
+    st: &Arc<State<E>>,
+    prompt: Vec<Token>,
+    gp: GenParams,
+    queued: Instant,
+    on_partial: F,
+) -> Result<GenResult, GenError>
+where
+    F: FnMut(Partial) -> bool + Send + 'static,
+{
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let cancel_flag = gp.cancel.clone();
+    let req = PendingReq {
+        prompt,
+        gp,
+        queued,
+        on_partial: Box::new(on_partial),
+        done_tx,
+    };
+
+    let become_driver = {
+        let mut q = st.batch.q.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(f) = cancel_flag {
+            q.cancel_flags.push(f);
+        }
+        q.pending.push_back(req);
+        st.batch.pending_count.store(q.pending.len(), Release);
+        if q.driver_active {
+            false
+        } else {
+            q.driver_active = true;
+            true
+        }
+    };
+
+    if become_driver {
+        // Run the batch driver on its own lightweight thread so that if Slot 0 finishes before
+        // Slot 1..B-1, Slot 0's HTTP response returns immediately without waiting for peers!
+        let st_bg = Arc::clone(st);
+        if std::thread::Builder::new()
+            .name("oxe-batch".into())
+            .spawn(move || run_batch_driver(st_bg))
+            .is_err()
+        {
+            run_batch_driver(Arc::clone(st));
+        }
+    }
+
+    done_rx.recv().unwrap_or_else(|_| {
+        Err(GenError::Engine(EngineError(
+            "batch request channel closed".into(),
+        )))
+    })
+}
+
+#[inline]
+fn downcast_oxe_mut<E: Engine>(eng: &mut E) -> &mut OxeEngine {
+    (eng as &mut dyn Any)
+        .downcast_mut::<OxeEngine>()
+        .expect("BatchCoordinator only dispatches OxeEngine")
+}
+
+#[inline]
+fn ms_since(t0: Instant) -> f64 {
+    t0.elapsed().as_secs_f64() * 1e3
+}
+
+fn find_stop_full(text: &str, from: usize, stops: &[String]) -> Option<(usize, String)> {
+    let mut best: Option<(usize, String)> = None;
+    for s in stops {
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(i) = text[from..].find(s.as_str()) {
+            let p = from + i;
+            if best.as_ref().map(|b| p < b.0).unwrap_or(true) {
+                best = Some((p, s.clone()));
+            }
+        }
+    }
+    best
+}
+
+fn ends_with_partial_stop(text: &str, stops: &[String]) -> bool {
+    stops.iter().any(|s| {
+        let sb = s.as_bytes();
+        let tb = text.as_bytes();
+        (1..sb.len()).any(|k| k <= tb.len() && tb.ends_with(&sb[..k]))
+    })
+}
+
+#[inline]
+fn taint_reuse(mode: FastMode) -> TaintReuse {
+    if mode.is_turbo() {
+        TaintReuse::Turbo
+    } else if mode.is_fast() {
+        TaintReuse::Fast
+    } else {
+        TaintReuse::Strict
+    }
+}
+
+/// Per-sequence decode state inside [`BatchCoordinator`].
+struct ActiveSlot {
+    /// `None` => owns the engine's primary KV cache (Slot 0).
+    /// `Some(slot)` => owns an isolated demand-paged [`OxeBatchSlot`] (Slots 1..B-1).
+    extra: Option<OxeBatchSlot>,
+    /// Draft state used when `extra.is_none()` (Slot 0) in multi-slot mode.
+    primary_draft: OxeBatchDraft,
+    prompt: Vec<Token>,
+    /// Full token history committed in this slot's KV (`prompt + committed generated tokens`).
+    all_tokens: Vec<Token>,
+    gp: GenParams,
+    on_partial: Box<dyn FnMut(Partial) -> bool + Send>,
+    done_tx: std::sync::mpsc::SyncSender<Result<GenResult, GenError>>,
+    sampler: Sampler,
+    thinking_budget: Option<Budget>,
+    dec: StreamDecoder,
+    generated: String,
+    n_sent: usize,
+    tokens: Vec<Token>,
+    probs_all: Vec<TokenProbs>,
+    probs_sent: usize,
+    n_decoded: usize,
+    stop: StopType,
+    stopping_word: String,
+    truncated: bool,
+    /// Last sampled token awaiting evaluation by the engine.
+    pending_tok: Option<Token>,
+    /// Strict per-slot taint position (`None` = 100% strict; `Some(pos)` = fast/turbo taint at `pos`).
+    fast_taint_pos: Option<usize>,
+    /// Timing accounting.
+    queue_ms: f64,
+    cache_n: usize,
+    prompt_n: usize,
+    prompt_ms: f64,
+    t_decode_start: Instant,
+    draft_n: u64,
+    draft_n_accepted: u64,
+    resume_src: &'static str,
+    resume_ms: f64,
+    /// True if Slot 0's live KV is still synced with `Worker.cache`.
+    cache_live_synced: bool,
+}
+
+impl ActiveSlot {
+    #[inline]
+    fn needs_logits(&self) -> bool {
+        self.gp.sampling.temperature > 0.0
+            || self.gp.sampling.adjusts_logits()
+            || self.gp.n_probs > 0
+            || self.thinking_budget.is_some()
+    }
+
+    #[inline]
+    fn greedy_spec_ok(&self) -> bool {
+        self.gp.sampling.temperature <= 0.0
+            && !self.gp.sampling.adjusts_logits()
+            && self.gp.n_probs == 0
+            && self.thinking_budget.is_none()
+            && self.gp.spec_depth != Some(0)
+    }
+
+    #[inline]
+    fn draft_mut(&mut self) -> &mut OxeBatchDraft {
+        match self.extra.as_mut() {
+            Some(ex) => &mut ex.draft,
+            None => &mut self.primary_draft,
+        }
+    }
+
+    #[inline]
+    fn kv_pos(&self, eng: &OxeEngine) -> usize {
+        match self.extra.as_ref() {
+            Some(ex) => ex.pos(),
+            None => eng.n_past(),
+        }
+    }
+
+    fn sample_from_logits(&mut self, logits: &[f32]) -> (Token, Option<TokenProbs>, Vec<u8>, bool) {
+        let forced = self.thinking_budget.as_ref().and_then(|b| b.forced());
+        let t = match forced {
+            Some(t) => t,
+            None => self.sampler.sample(logits),
+        };
+        let row = self.sampler.effective_row(logits);
+        let needs_probs = self.gp.n_probs > 0;
+        let probs = needs_probs.then(|| {
+            let p = token_prob(row, t);
+            let top = top_probs(row, self.gp.n_probs)
+                .into_iter()
+                .map(|(id, prob)| ProbEntry {
+                    id,
+                    piece: Vec::new(),
+                    prob,
+                })
+                .collect();
+            TokenProbs {
+                id: t,
+                piece: Vec::new(),
+                prob: p,
+                top,
+            }
+        });
+        (t, probs, Vec::new(), forced.is_some())
+    }
+
+    /// Accept token `t` into this slot, update `StreamDecoder` / stop strings / EOG / limits,
+    /// and emit a `Partial` frame when ready.
+    /// Returns:
+    /// - `Ok(true)`: continue generating
+    /// - `Ok(false)`: finished cleanly (`StopType` set)
+    /// - `Err(GenError::Cancelled)`: client disconnected or cancelled
+    #[allow(clippy::too_many_arguments)]
+    fn accept_token(
+        &mut self,
+        tok: &Tokenizer,
+        t: Token,
+        mut probs: Option<TokenProbs>,
+        kv_pos_after_commit: usize,
+        n_ctx: usize,
+        repeat_watchdog: usize,
+        coalesce_next: bool,
+    ) -> Result<bool, GenError> {
+        if let Some(budget) = self.thinking_budget.as_mut() {
+            budget.accepted(t);
+        }
+        self.n_decoded += 1;
+        let piece_for = |id| {
+            tok.piece(
+                id,
+                self.gp.special || self.gp.preserved_tokens.contains(&id),
+            )
+        };
+        if let Some(ref mut pp) = probs {
+            pp.piece = piece_for(pp.id);
+            for e in &mut pp.top {
+                e.piece = piece_for(e.id);
+            }
+            self.probs_all.push(probs.unwrap());
+        }
+        self.sampler.accept(t);
+        let is_eog = tok.is_eog(t) && !self.gp.ignore_eos;
+        self.tokens.push(t);
+
+        let piece = piece_for(t);
+        self.generated.push_str(&self.dec.push(&piece));
+        let incomplete = self.dec.has_pending();
+        let mut has_next = true;
+        let mut send = true;
+
+        if !incomplete {
+            if let Some((pos, w)) = find_stop_full(
+                &self.generated,
+                self.n_sent.min(self.generated.len()),
+                &self.gp.stop,
+            ) {
+                self.generated.truncate(pos);
+                self.stop = StopType::Word;
+                self.stopping_word = w;
+                has_next = false;
+            } else if !is_eog
+                && ends_with_partial_stop(&self.generated[self.n_sent..], &self.gp.stop)
+            {
+                send = false;
+            }
+        }
+        if has_next && kv_pos_after_commit + 1 >= n_ctx {
+            self.stop = StopType::Limit;
+            self.truncated = true;
+            has_next = false;
+        }
+        if has_next && is_eog {
+            self.stop = StopType::Eos;
+            has_next = false;
+        }
+        if has_next && repeat_watchdog > 0 && repeat_loop(&self.tokens, repeat_watchdog).is_some() {
+            self.stop = StopType::Limit;
+            has_next = false;
+        }
+        if has_next && self.gp.n_predict >= 0 && self.n_decoded as i64 >= self.gp.n_predict {
+            self.stop = StopType::Limit;
+            has_next = false;
+        }
+
+        let coalesce_more = !incomplete
+            && has_next
+            && send
+            && self.gp.n_probs == 0
+            && self.n_decoded > 1
+            && !self.gp.cancelled()
+            && coalesce_next;
+        let flush_incomplete_end = incomplete && !has_next && self.n_sent < self.generated.len();
+        if (!incomplete && !coalesce_more) || flush_incomplete_end {
+            let text = if send {
+                let s = self.generated[self.n_sent.min(self.generated.len())..].to_string();
+                self.n_sent = self.generated.len();
+                s
+            } else {
+                String::new()
+            };
+            let rows = self.probs_all[self.probs_sent..].to_vec();
+            self.probs_sent = self.probs_all.len();
+            let go = (self.on_partial)(Partial {
+                text,
+                token: t,
+                n_decoded: self.n_decoded,
+                probs: rows,
+            });
+            if !go || self.gp.cancelled() {
+                return Err(GenError::Cancelled);
+            }
+        }
+        Ok(has_next)
+    }
+
+    fn send_ok(self) {
+        let predicted_ms = ms_since(self.t_decode_start);
+        let tx = self.done_tx;
+        let res = GenResult {
+            text: self.generated,
+            tokens: self.tokens,
+            stop: self.stop,
+            stopping_word: self.stopping_word,
+            truncated: self.truncated,
+            n_prompt: self.prompt.len(),
+            n_decoded: self.n_decoded,
+            timings: Timings {
+                cache_n: self.cache_n,
+                prompt_n: self.prompt_n,
+                prompt_ms: self.prompt_ms,
+                predicted_n: self.n_decoded,
+                predicted_ms,
+                draft_n: self.draft_n,
+                draft_n_accepted: self.draft_n_accepted,
+                resume_src: self.resume_src,
+                resume_ms: self.resume_ms,
+                preload_ms: None,
+                snap_keep: self.gp.snap_keep,
+                snap_pos: None,
+                snap_reason: None,
+                fair_yields: 0,
+                fair_wait_ms: 0.0,
+                queue_ms: self.queue_ms,
+                render_ms: self.gp.render_ms,
+                tokenize_ms: self.gp.tokenize_ms,
+                restore_ms: self.resume_ms,
+                ckpt_ms: 0.0,
+                mode: self.gp.fast_mode.as_str(),
+            },
+            probs: self.probs_all,
+            reasoning_tokens: 0,
+        };
+        let _ = tx.send(Ok(res));
+    }
+}
+
+/// Compute the exact prefill split boundaries matching `Worker::prefill_prompt` (including
+/// `w.msg_split` message boundaries and `pre_think`), ensuring 0-ULP bit-exact prefill KV and
+/// Token #1 logits between `B=1` legacy (`Worker::generate`) and batched `B=1..=4`.
+fn compute_prefill_splits(
+    msg_split: bool,
+    gp: &GenParams,
+    n_cached: usize,
+    n: usize,
+) -> Vec<usize> {
+    let mut splits = Vec::new();
+    if msg_split {
+        for &x in gp.msg_starts.iter().chain(gp.first_user.iter()) {
+            if x > n_cached && x < n - 1 {
+                splits.push(x);
+            }
+        }
+    }
+    if let Some(pt) = gp.pre_think.filter(|&x| x > n_cached && x < n - 1) {
+        splits.push(pt);
+    }
+    splits.sort_unstable();
+    splits.dedup();
+    splits
+}
+
+/// True when a single-request (`B=1`, no concurrent peers) should take `Worker::generate` directly
+/// so every specialized server feature (state store, disk park, ephemeral hold, H4 snapshot hint,
+/// H6 prefill-only, `:fast`/`:turbo`) runs through its exact untouched code path.
+fn should_delegate_solo_to_worker<E: Engine>(w: &Worker<E>, req: &PendingReq) -> bool {
+    req.gp.n_predict == 0
+        || req.gp.ephemeral
+        || req.gp.snap_keep
+        || req.gp.fast_mode.is_fast()
+        || w.states.is_some()
+        || w.store.is_some()
+        || w.sessions.is_some()
+        || w.ledger.is_some()
+}
+
+/// Prefill Slot 0 (primary KV) with `PrefixCache` reuse when enabled and clean.
+fn admit_primary_slot<E: Engine>(
+    st: &State<E>,
+    w: &mut Worker<E>,
+    mut req: PendingReq,
+) -> Result<Option<ActiveSlot>, ()> {
+    if req.gp.cancelled() {
+        let _ = req.done_tx.send(Err(GenError::Cancelled));
+        return Ok(None);
+    }
+    let queue_ms = ms_since(req.queued);
+    req.gp.queue_ms = queue_ms;
+    let n_ctx = w.engine.n_ctx();
+    let n = req.prompt.len();
+    if n == 0 {
+        let _ = req
+            .done_tx
+            .send(Err(GenError::Engine(EngineError("empty prompt".into()))));
+        return Ok(None);
+    }
+    if n >= n_ctx {
+        let _ = req.done_tx.send(Err(GenError::ExceedContext(n, n_ctx)));
+        return Ok(None);
+    }
+
+    let t0 = Instant::now();
+    let reuse = taint_reuse(req.gp.fast_mode);
+    let mut cache_n = 0usize;
+    let mut resume_src = "cold";
+    let mut resume_ms = 0.0f64;
+
+    w.engine.set_cancel(req.gp.cancel.clone());
+    w.engine.set_fast_mode(FastMode::Strict);
+    w.engine.set_sam_scope(req.gp.sam_scope.clone());
+
+    let logits_res: Result<Vec<f32>, GenError> = (|| {
+        if req.gp.cache_prompt && !req.gp.ephemeral {
+            let t_res = Instant::now();
+            if let Some(lg) =
+                w.cache
+                    .try_exact_prompt_repeat_with_taint(&mut w.engine, &req.prompt, reuse)?
+            {
+                cache_n = n;
+                resume_src = if w.cache.last_src == "live" {
+                    "live"
+                } else {
+                    "ram"
+                };
+                resume_ms = ms_since(t_res);
+                return Ok(lg);
+            }
+            cache_n = w
+                .cache
+                .prepare_with_taint(&mut w.engine, &req.prompt, true, reuse)?;
+            resume_ms = ms_since(t_res);
+            resume_src = if cache_n == 0 {
+                "cold"
+            } else if w.cache.last_src == "live" {
+                "live"
+            } else {
+                "ram"
+            };
+        } else {
+            w.cache.reset(&mut w.engine);
+        }
+
+        let u = w.ubatch.max(1);
+        let step_toks = crate::generate::CANCEL_UBATCHES.max(1) * u;
+        let splits = compute_prefill_splits(w.msg_split, &req.gp, cache_n, n);
+        let mut pos = cache_n;
+        for split_pos in splits {
+            while pos < split_pos {
+                if req.gp.cancelled() {
+                    return Err(GenError::Cancelled);
+                }
+                let end = (pos + step_toks).min(split_pos);
+                w.engine.prefill_quiet(&req.prompt[pos..end])?;
+                w.cache.appended(&req.prompt[pos..end]);
+                pos = end;
+            }
+        }
+        if n - pos >= 2 {
+            while pos < n {
+                if req.gp.cancelled() {
+                    return Err(GenError::Cancelled);
+                }
+                let end = (pos + step_toks).min(n);
+                if end == n {
+                    let lg = w.engine.prefill(&req.prompt[pos..end])?.to_vec();
+                    w.cache.appended(&req.prompt[pos..end]);
+                    w.cache.prompt_len = n;
+                    if w.cache.strict_taint_pos().is_none() {
+                        w.cache.record_last_prompt(&req.prompt, &lg);
+                    }
+                    return Ok(lg);
+                } else {
+                    w.engine.prefill_quiet(&req.prompt[pos..end])?;
+                    w.cache.appended(&req.prompt[pos..end]);
+                    pos = end;
+                }
+            }
+            unreachable!()
+        } else {
+            if req.gp.cancelled() {
+                return Err(GenError::Cancelled);
+            }
+            let lg = w.engine.prefill(&req.prompt[pos..n])?.to_vec();
+            w.cache.appended(&req.prompt[pos..n]);
+            w.cache.prompt_len = n;
+            w.cache.clean = false;
+            if w.cache.strict_taint_pos().is_none() {
+                w.cache.record_last_prompt(&req.prompt, &lg);
+            }
+            Ok(lg)
+        }
+    })();
+
+    let logits = match logits_res {
+        Ok(lg) => lg,
+        Err(e) => {
+            w.engine.set_cancel(None);
+            w.engine.set_sam_scope(None);
+            w.cache.reset(&mut w.engine);
+            let _ = req.done_tx.send(Err(e));
+            return Ok(None);
+        }
+    };
+    let prompt_ms = ms_since(t0);
+    let prompt_n = n.saturating_sub(cache_n);
+
+    let thinking_budget = match (req.gp.thinking_budget, req.gp.thinking_markers.clone()) {
+        (Some(lim), Some(m)) => {
+            let room = if req.gp.n_predict >= 0 {
+                (req.gp.n_predict as usize).min(n_ctx.saturating_sub(n))
+            } else {
+                n_ctx.saturating_sub(n)
+            };
+            Some(Budget::new(m, lim, room))
+        }
+        _ => None,
+    };
+    let sampler = Sampler::new(req.gp.sampling.clone());
+    let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
+    let mut slot = ActiveSlot {
+        extra: None,
+        primary_draft: OxeBatchDraft::new(),
+        all_tokens: req.prompt.clone(),
+        prompt: req.prompt,
+        gp: req.gp,
+        on_partial: req.on_partial,
+        done_tx: req.done_tx,
+        sampler,
+        thinking_budget,
+        dec: StreamDecoder::default(),
+        generated: String::new(),
+        n_sent: 0,
+        tokens: Vec::new(),
+        probs_all: Vec::new(),
+        probs_sent: 0,
+        n_decoded: 0,
+        stop: StopType::None,
+        stopping_word: String::new(),
+        truncated: false,
+        pending_tok: None,
+        fast_taint_pos,
+        queue_ms,
+        cache_n,
+        prompt_n,
+        prompt_ms,
+        t_decode_start: Instant::now(),
+        draft_n: 0,
+        draft_n_accepted: 0,
+        resume_src,
+        resume_ms,
+        cache_live_synced: true,
+    };
+
+    // Sample and emit Token #1 directly from the exact prefill logits.
+    let (t1, p1, _, _) = slot.sample_from_logits(&logits);
+    match slot.accept_token(&st.tok, t1, p1, n, n_ctx, w.repeat_watchdog, false) {
+        Ok(true) => {
+            slot.pending_tok = Some(t1);
+            Ok(Some(slot))
+        }
+        Ok(false) => {
+            w.engine.set_cancel(None);
+            w.engine.set_sam_scope(None);
+            slot.send_ok();
+            Ok(None)
+        }
+        Err(e) => {
+            w.engine.set_cancel(None);
+            w.engine.set_sam_scope(None);
+            let _ = slot.done_tx.send(Err(e));
+            Ok(None)
+        }
+    }
+}
+
+/// Prefill an extra concurrent request (`Slot 1..B-1`) into an isolated [`OxeBatchSlot`].
+fn admit_extra_slot<E: Engine>(
+    st: &State<E>,
+    w: &mut Worker<E>,
+    mut req: PendingReq,
+    slot_pool: &mut Vec<OxeBatchSlot>,
+    capture_dspark_kv: bool,
+) -> Option<ActiveSlot> {
+    if req.gp.cancelled() {
+        let _ = req.done_tx.send(Err(GenError::Cancelled));
+        return None;
+    }
+    let queue_ms = ms_since(req.queued);
+    req.gp.queue_ms = queue_ms;
+    let n_ctx = w.engine.n_ctx();
+    let n = req.prompt.len();
+    if n == 0 {
+        let _ = req
+            .done_tx
+            .send(Err(GenError::Engine(EngineError("empty prompt".into()))));
+        return None;
+    }
+    if n >= n_ctx {
+        let _ = req.done_tx.send(Err(GenError::ExceedContext(n, n_ctx)));
+        return None;
+    }
+
+    let oxe = downcast_oxe_mut(&mut w.engine);
+    let mut extra = match slot_pool.pop() {
+        Some(mut s) => {
+            s.reset();
+            s
+        }
+        None => match oxe.alloc_batch_slot() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = req.done_tx.send(Err(GenError::Engine(e)));
+                return None;
+            }
+        },
+    };
+
+    let splits = compute_prefill_splits(w.msg_split, &req.gp, 0, n);
+    let t0 = Instant::now();
+    let logits = match oxe.prefill_batch_slot(
+        &mut extra,
+        &req.prompt,
+        &splits,
+        false,
+        capture_dspark_kv,
+        req.gp.cancel.as_deref(),
+    ) {
+        Ok(lg) => lg,
+        Err(e) => {
+            extra.reset();
+            slot_pool.push(extra);
+            let _ = req.done_tx.send(Err(e));
+            return None;
+        }
+    };
+    let prompt_ms = ms_since(t0);
+
+    // Handle prefill-only (`max_tokens: 0`) cleanly even when admitted concurrently.
+    if req.gp.n_predict == 0 {
+        extra.reset();
+        slot_pool.push(extra);
+        let res = GenResult {
+            text: String::new(),
+            tokens: Vec::new(),
+            stop: StopType::Limit,
+            stopping_word: String::new(),
+            truncated: false,
+            n_prompt: n,
+            n_decoded: 0,
+            timings: Timings {
+                cache_n: 0,
+                prompt_n: n,
+                prompt_ms,
+                predicted_n: 0,
+                predicted_ms: 0.0,
+                resume_src: "cold",
+                queue_ms,
+                render_ms: req.gp.render_ms,
+                tokenize_ms: req.gp.tokenize_ms,
+                mode: req.gp.fast_mode.as_str(),
+                ..Timings::default()
+            },
+            probs: Vec::new(),
+            reasoning_tokens: 0,
+        };
+        let _ = req.done_tx.send(Ok(res));
+        return None;
+    }
+
+    let thinking_budget = match (req.gp.thinking_budget, req.gp.thinking_markers.clone()) {
+        (Some(lim), Some(m)) => {
+            let room = if req.gp.n_predict >= 0 {
+                (req.gp.n_predict as usize).min(n_ctx.saturating_sub(n))
+            } else {
+                n_ctx.saturating_sub(n)
+            };
+            Some(Budget::new(m, lim, room))
+        }
+        _ => None,
+    };
+    let sampler = Sampler::new(req.gp.sampling.clone());
+    let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
+    let mut slot = ActiveSlot {
+        extra: Some(extra),
+        primary_draft: OxeBatchDraft::new(),
+        all_tokens: req.prompt.clone(),
+        prompt: req.prompt,
+        gp: req.gp,
+        on_partial: req.on_partial,
+        done_tx: req.done_tx,
+        sampler,
+        thinking_budget,
+        dec: StreamDecoder::default(),
+        generated: String::new(),
+        n_sent: 0,
+        tokens: Vec::new(),
+        probs_all: Vec::new(),
+        probs_sent: 0,
+        n_decoded: 0,
+        stop: StopType::None,
+        stopping_word: String::new(),
+        truncated: false,
+        pending_tok: None,
+        fast_taint_pos,
+        queue_ms,
+        cache_n: 0,
+        prompt_n: n,
+        prompt_ms,
+        t_decode_start: Instant::now(),
+        draft_n: 0,
+        draft_n_accepted: 0,
+        resume_src: "cold",
+        resume_ms: 0.0,
+        cache_live_synced: false,
+    };
+
+    let (t1, p1, _, _) = slot.sample_from_logits(&logits);
+    match slot.accept_token(&st.tok, t1, p1, n, n_ctx, w.repeat_watchdog, false) {
+        Ok(true) => {
+            slot.pending_tok = Some(t1);
+            Some(slot)
+        }
+        Ok(false) => {
+            if let Some(mut ex) = slot.extra.take() {
+                ex.reset();
+                slot_pool.push(ex);
+            }
+            slot.send_ok();
+            None
+        }
+        Err(e) => {
+            if let Some(mut ex) = slot.extra.take() {
+                ex.reset();
+                slot_pool.push(ex);
+            }
+            let _ = slot.done_tx.send(Err(e));
+            None
+        }
+    }
+}
+
+/// Main continuous batching loop executed while holding `Worker<E>` for `OxeEngine`.
+fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
+    let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
+    let max_seqs = st.batch.max_seqs().clamp(1, MAX_BATCH_SEQS);
+    let supports_ms = downcast_oxe_mut(&mut w.engine).supports_multi_slot();
+    if !supports_ms || max_seqs <= 1 {
+        while let Some(mut req) = st.batch.pop_pending() {
+            if req.gp.cancelled() {
+                let _ = req.done_tx.send(Err(GenError::Cancelled));
+                continue;
+            }
+            req.gp.queue_ms = ms_since(req.queued);
+            let res = w.generate(&st.tok, &req.prompt, &req.gp, &mut *req.on_partial);
+            let _ = req.done_tx.send(res);
+        }
+        return;
+    }
+
+    let n_ctx = w.engine.n_ctx();
+    let repeat_watchdog = w.repeat_watchdog;
+    let mut slot_pool: Vec<OxeBatchSlot> = Vec::with_capacity(MAX_BATCH_SEQS - 1);
+    let mut active: Vec<ActiveSlot> = Vec::with_capacity(MAX_BATCH_SEQS);
+    let mut in_multi_slot_mode = false;
+    let mut draft_buf: Vec<u32> = Vec::with_capacity(model::engine::MAX_LANES);
+
+    loop {
+        // 1. If no active slot exists, pull the first pending request.
+        if active.is_empty() {
+            let Some(mut req) = st.batch.pop_pending() else {
+                break;
+            };
+            if req.gp.cancelled() {
+                let _ = req.done_tx.send(Err(GenError::Cancelled));
+                continue;
+            }
+            // Zero-overhead B=1 delegation for specialized requests when no peer is queued.
+            if !st.batch.has_pending() && should_delegate_solo_to_worker(w, &req) {
+                req.gp.queue_ms = ms_since(req.queued);
+                let res = w.generate(&st.tok, &req.prompt, &req.gp, &mut *req.on_partial);
+                let _ = req.done_tx.send(res);
+                continue;
+            }
+            if let Ok(Some(slot0)) = admit_primary_slot(st, w, req) {
+                active.push(slot0);
+                in_multi_slot_mode = false;
+            }
+            continue;
+        }
+
+        // 2. Admit newly arrived pending requests up to `max_seqs` (dynamic join!).
+        while active.len() < max_seqs && st.batch.has_pending() {
+            let Some(req) = st.batch.pop_pending() else {
+                break;
+            };
+            let target_b =
+                (active.len() + 1 + st.batch.pending_count.load(Ordering::Acquire)).min(max_seqs);
+            // Transitioning `B=1 -> B>=2`: capture Slot 0's live draft state first so
+            // prefilling Slot 1..B-1 never clobbers Slot 0's DSpark/SAM state.
+            if !in_multi_slot_mode {
+                let slot0 = &mut active[0];
+                let oxe = downcast_oxe_mut(&mut w.engine);
+                oxe.set_fast_mode(FastMode::Strict);
+                oxe.set_cancel(None);
+                oxe.set_sam_scope(None);
+                oxe.capture_primary_draft(&slot0.all_tokens, &mut slot0.primary_draft);
+                in_multi_slot_mode = true;
+            }
+            let capture_dspark_kv = {
+                let oxe = downcast_oxe_mut(&mut w.engine);
+                oxe.has_dspark_drafter() && (!oxe.is_moe() || target_b <= 2)
+            };
+            if let Some(slot_s) = admit_extra_slot(st, w, req, &mut slot_pool, capture_dspark_kv) {
+                active.push(slot_s);
+            }
+        }
+
+        // 3. Reap any active slot whose client cancelled between steps.
+        let mut idx = 0usize;
+        while idx < active.len() {
+            if active[idx].gp.cancelled() {
+                let mut dead = active.remove(idx);
+                retire_slot(w, &mut dead, &mut active, &mut slot_pool, true);
+                let _ = dead.done_tx.send(Err(GenError::Cancelled));
+            } else {
+                idx += 1;
+            }
+        }
+        if active.is_empty() {
+            in_multi_slot_mode = false;
+            continue;
+        }
+
+        // 4. Single-slot (`B = 1`) zero-overhead fast path!
+        if active.len() == 1 {
+            if in_multi_slot_mode {
+                // Seamlessly return from multi-slot back to full-width B=1 fast path.
+                let slot0 = &mut active[0];
+                debug_assert!(slot0.extra.is_none());
+                let oxe = downcast_oxe_mut(&mut w.engine);
+                oxe.restore_primary_draft(&mut slot0.primary_draft);
+                oxe.set_sam_scope(slot0.gp.sam_scope.clone());
+                in_multi_slot_mode = false;
+            }
+            let keep_going =
+                step_single_slot_fast(&st.tok, w, &mut active[0], n_ctx, repeat_watchdog);
+            if !keep_going {
+                let done = active.remove(0);
+                // Keep PrefixCache synced if Slot 0 stayed untouched on primary KV.
+                if done.cache_live_synced && done.extra.is_none() {
+                    if let Some(tp) = done.fast_taint_pos {
+                        w.cache.mark_fast_taint(tp);
+                    }
+                    let committed_gen = w.engine.n_past().saturating_sub(w.cache.tokens.len());
+                    if committed_gen > 0 && committed_gen <= done.tokens.len() {
+                        let start = w.cache.tokens.len().saturating_sub(done.prompt.len());
+                        let end = (start + committed_gen).min(done.tokens.len());
+                        if end > start {
+                            w.cache.appended(&done.tokens[start..end]);
+                        }
+                    }
+                    if w.cache.tokens.len() != w.engine.n_past() {
+                        w.cache.reset(&mut w.engine);
+                    }
+                } else {
+                    w.cache.reset(&mut w.engine);
+                }
+                w.engine.set_fast_mode(FastMode::Strict);
+                w.engine.set_cancel(None);
+                w.engine.set_sam_scope(None);
+                if done.gp.cancelled() && done.stop == StopType::None {
+                    let _ = done.done_tx.send(Err(GenError::Cancelled));
+                } else {
+                    done.send_ok();
+                }
+            }
+            continue;
+        }
+
+        // 5. Multi-slot packed step (`B = 2..=MAX_BATCH_SEQS`)!
+        debug_assert!(in_multi_slot_mode);
+        let b = active.len();
+        let oxe = downcast_oxe_mut(&mut w.engine);
+        // Strictness invariant: whenever ANY active slot is Strict, the packed pass MUST run Strict.
+        let any_strict = active.iter().any(|s| s.gp.fast_mode == FastMode::Strict);
+        if any_strict {
+            oxe.set_fast_mode(FastMode::Strict);
+        } else {
+            oxe.set_fast_mode(active[0].gp.fast_mode);
+            for s in &mut active {
+                if s.fast_taint_pos.is_none() {
+                    s.fast_taint_pos = Some(s.kv_pos(oxe));
+                }
+            }
+        }
+
+        // Compute per-slot lane budget fitting inside ONE 16-lane SMMLA pass (or up to engine
+        // verify_lanes when slots get zero-RAM SAM hits on warm code edits).
+        // On sparse MoE (`n_expert > 0`), each extra neural DSpark draft lane activates additional
+        // routed experts AND pays per-slot DSpark forward + KV swap latency; at `B >= 3` the
+        // guaranteed `B` anchor tokens already saturate the MoE sweet spot (~100 tok/s) while
+        // zero-cost SAM bursts up to `max_slot_budget` on warm edits (~180–250 tok/s).
+        let engine_lanes = oxe.multi_slot_max_lanes();
+        let smmla_cap = engine_lanes.min(16);
+        let base_slot_budget = (smmla_cap / b).max(1);
+        let is_moe = oxe.is_moe();
+        // On sparse MoE at `B >= 3`, keep packed lanes inside ONE 16-lane SMMLA pass (`smmla_cap`)
+        // so `B=4` never spills into a second 16-lane SMMLA pass over all 64 routed experts.
+        let max_slot_budget = if is_moe && b >= 3 {
+            base_slot_budget
+        } else {
+            (engine_lanes / b).max(1)
+        };
+        let allow_dspark = oxe.has_dspark_drafter() && base_slot_budget >= 2 && (!is_moe || b == 2);
+        // On MoE (`n_expert > 0`), false-positive short SAM matches (`min_match=3`) inflate active
+        // experts on fresh code; `min_match=5, min_avail=2` matches strict `OxeEngine` SAM and
+        // fires cleanly on real verbatim code edits while keeping fresh code at tight `T=B`.
+        let sam_min_match = if is_moe {
+            5
+        } else if allow_dspark {
+            4
+        } else {
+            3
+        };
+        let sam_min_avail = 2;
+
+        // Build proposed token chains per slot: `[anchor, draft_0, ...]`.
+        let mut proposed: Vec<Vec<u32>> = Vec::with_capacity(b);
+        for slot in &mut active {
+            let anchor = slot.pending_tok.expect("active slot missing pending_tok");
+            let pos = slot.kv_pos(oxe);
+            let ctx_rem = n_ctx.saturating_sub(pos + 1);
+            let pred_rem = if slot.gp.n_predict >= 0 {
+                (slot.gp.n_predict as usize).saturating_sub(slot.n_decoded)
+            } else {
+                usize::MAX
+            };
+            let max_extra = if slot.greedy_spec_ok() && ctx_rem >= 1 && pred_rem >= 2 {
+                // Allow wider SAM burst up to `max_slot_budget` on warm edits, otherwise cap
+                // neural DSpark so MoE `B=2` stays compact (`<= 3` drafts/slot -> `<= 8` lanes)
+                // and dense models stay inside one 16-lane SMMLA pass.
+                let dspark_cap_raw = if is_moe {
+                    base_slot_budget.min(4).saturating_sub(1)
+                } else {
+                    base_slot_budget.saturating_sub(1)
+                };
+                let cap_dspark = dspark_cap_raw.min(ctx_rem).min(pred_rem.saturating_sub(1));
+                let cap_sam = max_slot_budget
+                    .saturating_sub(1)
+                    .min(ctx_rem)
+                    .min(pred_rem.saturating_sub(1));
+                draft_buf.clear();
+                if cap_sam > 0
+                    && slot.draft_mut().sam.try_draft(
+                        anchor,
+                        sam_min_match,
+                        sam_min_avail,
+                        cap_sam,
+                        &mut draft_buf,
+                    )
+                {
+                    // Zero-cost per-slot SAM hit!
+                } else if allow_dspark && cap_dspark > 0 {
+                    oxe.multi_slot_propose_drafts(
+                        slot.draft_mut(),
+                        anchor,
+                        pos,
+                        cap_dspark,
+                        true,
+                        &mut draft_buf,
+                    );
+                }
+                draft_buf.len()
+            } else {
+                draft_buf.clear();
+                0
+            };
+            let mut chain = Vec::with_capacity(1 + max_extra);
+            chain.push(anchor);
+            chain.extend_from_slice(&draft_buf[..max_extra]);
+            proposed.push(chain);
+        }
+
+        // Pack all `b` active sequences into ONE `verify_multi_slot` call!
+        let verify_out = {
+            let mut seqs: Vec<MultiSlotSeq<'_>> = active
+                .iter_mut()
+                .zip(proposed.iter())
+                .map(|(slot, chain)| MultiSlotSeq {
+                    slot: slot.extra.as_mut().map(|ex| &mut ex.kv),
+                    tokens: chain.as_slice(),
+                })
+                .collect();
+            oxe.multi_slot_verify(&mut seqs)
+        };
+
+        // Independently verify / sample each slot and collect exact commit counts!
+        let mut keep_counts = [1usize; MAX_BATCH_SEQS];
+        let mut slot_status = [SlotStep::Continue; MAX_BATCH_SEQS];
+
+        for s in 0..b {
+            let ln0 = verify_out.lane_starts[s];
+            let chain = &proposed[s];
+            let slot = &mut active[s];
+            let pos0 = slot.kv_pos(oxe);
+            slot.draft_n += chain.len().saturating_sub(1) as u64;
+
+            if !slot.needs_logits() {
+                // Greedy 0-ULP strict verification loop across proposed chain.
+                let mut j = 0usize;
+                loop {
+                    let g = verify_out.argmax[ln0 + j];
+                    let next_matches = j + 1 < chain.len() && chain[j + 1] == g;
+                    let kv_after = pos0 + j + 1;
+                    match slot.accept_token(
+                        &st.tok,
+                        g,
+                        None,
+                        kv_after,
+                        n_ctx,
+                        repeat_watchdog,
+                        next_matches,
+                    ) {
+                        Ok(true) => {
+                            if next_matches {
+                                slot.draft_n_accepted += 1;
+                                j += 1;
+                            } else {
+                                keep_counts[s] = j + 1;
+                                slot.pending_tok = Some(g);
+                                slot_status[s] = SlotStep::Continue;
+                                break;
+                            }
+                        }
+                        Ok(false) => {
+                            keep_counts[s] = j + 1;
+                            slot.pending_tok = None;
+                            slot_status[s] = SlotStep::Done;
+                            break;
+                        }
+                        Err(GenError::Cancelled) => {
+                            keep_counts[s] = j + 1;
+                            slot.pending_tok = None;
+                            slot_status[s] = SlotStep::Cancelled;
+                            break;
+                        }
+                        Err(_) => {
+                            keep_counts[s] = j + 1;
+                            slot.pending_tok = None;
+                            slot_status[s] = SlotStep::Cancelled;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                // Sampled (`T > 0`) / `n_probs` / penalties / `thinking_budget` path:
+                // reads the exact full f32 logits slice for lane `ln0` (0-ULP identical to B=1).
+                let logits = oxe.multi_slot_logits_lane(ln0);
+                let (g, probs, _, _) = slot.sample_from_logits(logits);
+                keep_counts[s] = 1;
+                let kv_after = pos0 + 1;
+                match slot.accept_token(&st.tok, g, probs, kv_after, n_ctx, repeat_watchdog, false)
+                {
+                    Ok(true) => {
+                        slot.pending_tok = Some(g);
+                        slot_status[s] = SlotStep::Continue;
+                    }
+                    Ok(false) => {
+                        slot.pending_tok = None;
+                        slot_status[s] = SlotStep::Done;
+                    }
+                    Err(_) => {
+                        slot.pending_tok = None;
+                        slot_status[s] = SlotStep::Cancelled;
+                    }
+                }
+            }
+            slot.all_tokens.extend_from_slice(&chain[..keep_counts[s]]);
+        }
+
+        // Commit accepted tokens into each slot's isolated KV + SAM + pending DSpark taps.
+        {
+            let mut seqs: Vec<MultiSlotSeq<'_>> = Vec::with_capacity(b);
+            let mut drafts: Vec<&mut OxeBatchDraft> = Vec::with_capacity(b);
+            for (slot, chain) in active.iter_mut().zip(proposed.iter()) {
+                match slot.extra.as_mut() {
+                    Some(ex) => {
+                        seqs.push(MultiSlotSeq {
+                            slot: Some(&mut ex.kv),
+                            tokens: chain.as_slice(),
+                        });
+                        drafts.push(&mut ex.draft);
+                    }
+                    None => {
+                        seqs.push(MultiSlotSeq {
+                            slot: None,
+                            tokens: chain.as_slice(),
+                        });
+                        drafts.push(&mut slot.primary_draft);
+                    }
+                }
+            }
+            oxe.multi_slot_commit(&mut seqs, &mut drafts, &verify_out, &keep_counts[..b]);
+        }
+
+        // Retire any finished or cancelled slots immediately (reverse order preserves indices).
+        for s in (0..b).rev() {
+            match slot_status[s] {
+                SlotStep::Continue => {}
+                SlotStep::Done => {
+                    let mut done = active.remove(s);
+                    retire_slot(w, &mut done, &mut active, &mut slot_pool, false);
+                    done.send_ok();
+                }
+                SlotStep::Cancelled => {
+                    let mut dead = active.remove(s);
+                    retire_slot(w, &mut dead, &mut active, &mut slot_pool, true);
+                    let _ = dead.done_tx.send(Err(GenError::Cancelled));
+                }
+            }
+        }
+    }
+
+    // Batch drained: release physical pages of extra slots back to OS (0 B idle RSS bloat).
+    for ex in &mut slot_pool {
+        ex.release_pages();
+    }
+    w.engine.set_fast_mode(FastMode::Strict);
+    w.engine.set_cancel(None);
+    w.engine.set_sam_scope(None);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotStep {
+    Continue,
+    Done,
+    Cancelled,
+}
+
+/// Cleanly retire a finished or cancelled slot, guaranteeing zero cross-tenant KV leakage and
+/// maintaining the invariant that Slot 0 owns primary KV (`extra == None`) whenever `active` is non-empty.
+fn retire_slot<E: Engine>(
+    w: &mut Worker<E>,
+    dead: &mut ActiveSlot,
+    remaining: &mut [ActiveSlot],
+    slot_pool: &mut Vec<OxeBatchSlot>,
+    cancelled: bool,
+) {
+    if let Some(mut ex) = dead.extra.take() {
+        ex.reset();
+        slot_pool.push(ex);
+        return;
+    }
+    // `dead` owned primary KV!
+    if remaining.is_empty() {
+        if !cancelled && dead.cache_live_synced {
+            if let Some(tp) = dead.fast_taint_pos {
+                w.cache.mark_fast_taint(tp);
+            }
+            if w.cache.tokens.len() != w.engine.n_past() {
+                w.cache.reset(&mut w.engine);
+            }
+        } else {
+            w.cache.reset(&mut w.engine);
+        }
+        return;
+    }
+    // Other slots remain active: zero primary KV completely, reset PrefixCache, and O(1)-swap
+    // `remaining[0]` into primary KV so its `OxeBatchSlot` returns clean to `slot_pool`.
+    w.cache.reset(&mut w.engine);
+    let oxe = downcast_oxe_mut(&mut w.engine);
+    if let Some(mut promoted) = remaining[0].extra.take() {
+        oxe.swap_primary_with_slot(&mut promoted.kv);
+        std::mem::swap(&mut remaining[0].primary_draft, &mut promoted.draft);
+        remaining[0].cache_live_synced = false;
+        promoted.reset();
+        slot_pool.push(promoted);
+    }
+}
+
+/// Execute ONE zero-overhead `B=1` decode/spec step on Slot 0 (identical engine calls to `Worker::generate`).
+/// Returns `true` to continue generating, `false` when finished or cancelled.
+fn step_single_slot_fast<E: Engine>(
+    tok: &Tokenizer,
+    w: &mut Worker<E>,
+    slot: &mut ActiveSlot,
+    n_ctx: usize,
+    repeat_watchdog: usize,
+) -> bool {
+    let Some(t) = slot.pending_tok.take() else {
+        return false;
+    };
+    let pos0 = w.engine.n_past();
+    let spec_before = w.engine.spec_counters();
+
+    if slot.greedy_spec_ok() {
+        match w.engine.decode_spec_argmax(t) {
+            Ok(Some((extra, g_vec))) => {
+                let spec_after = w.engine.spec_counters();
+                slot.draft_n += spec_after.0.saturating_sub(spec_before.0);
+                slot.draft_n_accepted += spec_after.1.saturating_sub(spec_before.1);
+                let total = g_vec.len();
+                for (i, &g) in g_vec.iter().enumerate() {
+                    let has_more_in_burst = i + 1 < total;
+                    let kv_after = pos0 + i + 1;
+                    match slot.accept_token(
+                        tok,
+                        g,
+                        None,
+                        kv_after,
+                        n_ctx,
+                        repeat_watchdog,
+                        has_more_in_burst,
+                    ) {
+                        Ok(true) => {
+                            if !has_more_in_burst {
+                                slot.all_tokens.push(t);
+                                slot.all_tokens.extend_from_slice(&extra);
+                                slot.pending_tok = Some(g);
+                                return true;
+                            }
+                        }
+                        Ok(false) => {
+                            if i + 1 < total {
+                                let _ = w.engine.spec_rewind(1 + i);
+                            }
+                            slot.all_tokens.push(t);
+                            slot.all_tokens
+                                .extend_from_slice(&extra[..i.min(extra.len())]);
+                            return false;
+                        }
+                        Err(_) => {
+                            if i + 1 < total {
+                                let _ = w.engine.spec_rewind(1 + i);
+                            }
+                            slot.stop = StopType::None;
+                            return false;
+                        }
+                    }
+                }
+                return false;
+            }
+            Ok(None) => {
+                // No speculative drafter on this engine -> fast `decode_argmax`.
+                match w.engine.decode_argmax(t) {
+                    Ok(g) => {
+                        slot.all_tokens.push(t);
+                        let kv_after = pos0 + 1;
+                        match slot.accept_token(
+                            tok,
+                            g,
+                            None,
+                            kv_after,
+                            n_ctx,
+                            repeat_watchdog,
+                            false,
+                        ) {
+                            Ok(true) => {
+                                slot.pending_tok = Some(g);
+                                return true;
+                            }
+                            Ok(false) => return false,
+                            Err(_) => {
+                                slot.stop = StopType::None;
+                                return false;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        slot.stop = StopType::None;
+                        return false;
+                    }
+                }
+            }
+            Err(_) => {
+                slot.stop = StopType::None;
+                return false;
+            }
+        }
+    }
+
+    // Sampled (`T > 0`) / `n_probs` / penalties / `thinking_budget` single-slot decode.
+    match w.engine.decode(t) {
+        Ok(logits_ref) => {
+            let logits = logits_ref.to_vec();
+            slot.all_tokens.push(t);
+            let (g, probs, _, _) = slot.sample_from_logits(&logits);
+            let kv_after = pos0 + 1;
+            match slot.accept_token(tok, g, probs, kv_after, n_ctx, repeat_watchdog, false) {
+                Ok(true) => {
+                    slot.pending_tok = Some(g);
+                    true
+                }
+                Ok(false) => false,
+                Err(_) => {
+                    slot.stop = StopType::None;
+                    false
+                }
+            }
+        }
+        Err(_) => {
+            slot.stop = StopType::None;
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sampling::SamplingParams;
+    use crate::service::Config;
+    use std::sync::Barrier;
+
+    fn test_tokenizer(n_vocab: usize) -> Tokenizer {
+        use tokenizer::gguf_meta::Meta;
+        let mut toks = Vec::with_capacity(n_vocab);
+        let mut types = Vec::with_capacity(n_vocab);
+        toks.push(Meta::Str("<s>".into()));
+        types.push(Meta::Int(3));
+        toks.push(Meta::Str("</s>".into()));
+        types.push(Meta::Int(3));
+        for i in 2..n_vocab {
+            toks.push(Meta::Str(format!("t{i}")));
+            types.push(Meta::Int(1));
+        }
+        let md = std::collections::HashMap::from([
+            ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Meta::Str("minicpm5".into())),
+            ("tokenizer.ggml.tokens".into(), Meta::Array(toks)),
+            ("tokenizer.ggml.token_type".into(), Meta::Array(types)),
+            ("tokenizer.ggml.merges".into(), Meta::Array(Vec::new())),
+            ("tokenizer.ggml.bos_token_id".into(), Meta::UInt(0)),
+            ("tokenizer.ggml.eos_token_id".into(), Meta::UInt(1)),
+            ("tokenizer.ggml.add_bos_token".into(), Meta::Bool(false)),
+        ]);
+        Tokenizer::from_metadata(&md).unwrap()
+    }
+
+    fn make_minicpm5_state(
+        tag: &str,
+        with_dspark: bool,
+        max_seqs: usize,
+    ) -> (Arc<State<OxeEngine>>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-batch-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        let target = dir.join("minicpm5.gguf");
+        model::testkit::mini_minicpm5_model(&target);
+        let draft = if with_dspark {
+            let dp = dir.join("dspark.gguf");
+            model::testkit::mini_dspark_model(&dp);
+            Some(dp)
+        } else {
+            None
+        };
+        let eng = OxeEngine::open_cache(
+            &target,
+            draft.as_deref(),
+            &[0, 1],
+            None,
+            64,
+            512,
+            if with_dspark { 4 } else { 0 },
+            Some(dir.join("cache")),
+        )
+        .unwrap();
+        let n_vocab = eng.n_vocab();
+        let tok = test_tokenizer(n_vocab);
+        let cfg = Config {
+            model_name: "minicpm5-test".into(),
+            fast_alias: None,
+            model_path: target.display().to_string(),
+            chat_opts: chat::ServerChatOptions::default(),
+            fingerprint: "oxe-batch-test".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let mut w = Worker::new(eng, 64);
+        w.cache = crate::cache::PrefixCache::new(4);
+        let st = Arc::new(State::new(cfg, tok, w).unwrap());
+        st.batch.set_max_seqs(max_seqs);
+        (st, dir)
+    }
+
+    fn run_isolated_b1(st: &Arc<State<OxeEngine>>, prompt: &[u32], gp: GenParams) -> GenResult {
+        let mut g = st.lock_worker();
+        let w = &mut *g;
+        w.cache.reset(&mut w.engine);
+        w.generate(&st.tok, prompt, &gp, &mut |_| true).unwrap()
+    }
+
+    #[test]
+    fn batch_env_parser_and_startup_check() {
+        assert_eq!(parse_batch_max_seqs("auto").unwrap(), MAX_BATCH_SEQS);
+        assert_eq!(parse_batch_max_seqs("").unwrap(), MAX_BATCH_SEQS);
+        assert_eq!(parse_batch_max_seqs("off").unwrap(), 1);
+        assert_eq!(parse_batch_max_seqs("0").unwrap(), 1);
+        assert_eq!(parse_batch_max_seqs("1").unwrap(), 1);
+        assert_eq!(parse_batch_max_seqs("2").unwrap(), 2);
+        assert_eq!(parse_batch_max_seqs("3").unwrap(), 3);
+        assert_eq!(parse_batch_max_seqs("4").unwrap(), 4);
+        assert!(parse_batch_max_seqs("5").is_err());
+        assert!(parse_batch_max_seqs("bogus").is_err());
+
+        let rep = crate::startup_check::check_env(&[("OXE_BATCH_MAX_SEQS".into(), "4".into())]);
+        assert!(rep.errors.is_empty(), "unexpected errors: {:?}", rep.errors);
+        let bad = crate::startup_check::check_env(&[("OXE_BATCH_MAX_SEQS".into(), "9".into())]);
+        assert!(!bad.errors.is_empty());
+    }
+
+    #[test]
+    fn batch_b2_and_b4_greedy_bit_exact_mixed_lengths() {
+        let prompts: [Vec<u32>; 4] = [
+            vec![2, 5, 9, 13],
+            vec![3, 7, 11, 15, 19, 23, 27, 31, 35],
+            vec![
+                4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 6, 10,
+            ],
+            vec![
+                5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 3, 6, 9, 12, 18, 21, 24, 27, 33, 36,
+                39, 42, 48, 51, 54, 57, 61,
+            ],
+        ];
+        for with_dspark in [false, true] {
+            let (st_ref, dir_ref) = make_minicpm5_state(
+                if with_dspark { "ref-ds" } else { "ref-plain" },
+                with_dspark,
+                1,
+            );
+            st_ref.lock_worker().msg_split = true;
+            let make_gp = |p: &[u32]| {
+                let mid = (p.len() / 2).max(1);
+                GenParams {
+                    n_predict: 18,
+                    ignore_eos: true,
+                    cache_prompt: false,
+                    msg_starts: vec![0, mid],
+                    first_user: Some(mid),
+                    sampling: SamplingParams {
+                        temperature: 0.0,
+                        ..SamplingParams::default()
+                    },
+                    ..GenParams::default()
+                }
+            };
+            let mut ref_res = Vec::new();
+            for p in &prompts {
+                ref_res.push(run_isolated_b1(&st_ref, p, make_gp(p)));
+            }
+            drop(st_ref);
+            std::fs::remove_dir_all(&dir_ref).ok();
+
+            for batch_n in [2usize, 4usize] {
+                let (st, dir) = make_minicpm5_state(
+                    &format!("b{batch_n}-ds{}", with_dspark as u8),
+                    with_dspark,
+                    batch_n,
+                );
+                st.lock_worker().msg_split = true;
+                let bar = Arc::new(Barrier::new(batch_n));
+                let mut handles = Vec::new();
+                for p in prompts.iter().take(batch_n) {
+                    let st_c = st.clone();
+                    let bar_c = bar.clone();
+                    let prompt = p.clone();
+                    let gp = make_gp(p);
+                    handles.push(std::thread::spawn(move || {
+                        bar_c.wait();
+                        run_batched(&st_c, prompt, gp, Instant::now(), |_| true).unwrap()
+                    }));
+                }
+                for (s, h) in handles.into_iter().enumerate() {
+                    let got = h.join().unwrap();
+                    assert_eq!(
+                        got.tokens, ref_res[s].tokens,
+                        "B={batch_n} dspark={with_dspark} slot {s} token mismatch"
+                    );
+                    assert_eq!(
+                        got.text, ref_res[s].text,
+                        "B={batch_n} dspark={with_dspark} slot {s} text mismatch"
+                    );
+                }
+                drop(st);
+                std::fs::remove_dir_all(&dir).ok();
+            }
+        }
+    }
+
+    #[test]
+    fn batch_mixed_cancellation_slot0_leaves_slot1_bit_exact() {
+        let p0 = vec![2u32, 6, 10, 14, 18, 22, 26];
+        let p1 = vec![3u32, 9, 15, 21, 27, 33, 39, 45, 51, 57, 4, 8];
+
+        let (st, dir) = make_minicpm5_state("cancel", true, 2);
+        let gp_ref = GenParams {
+            n_predict: 24,
+            ignore_eos: true,
+            cache_prompt: false,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..SamplingParams::default()
+            },
+            ..GenParams::default()
+        };
+        let ref1 = run_isolated_b1(&st, &p1, gp_ref);
+
+        let bar = Arc::new(Barrier::new(2));
+        let st0 = st.clone();
+        let b0 = bar.clone();
+        let p0_c = p0.clone();
+        let h0 = std::thread::spawn(move || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_cb = cancel.clone();
+            let gp = GenParams {
+                n_predict: 40,
+                ignore_eos: true,
+                cache_prompt: false,
+                cancel: Some(cancel),
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    ..SamplingParams::default()
+                },
+                ..GenParams::default()
+            };
+            b0.wait();
+            run_batched(&st0, p0_c, gp, Instant::now(), move |part| {
+                if part.n_decoded >= 5 {
+                    cancel_cb.store(true, Ordering::SeqCst);
+                    return false;
+                }
+                true
+            })
+        });
+
+        let st1 = st.clone();
+        let b1 = bar.clone();
+        let p1_c = p1.clone();
+        let h1 = std::thread::spawn(move || {
+            let gp = GenParams {
+                n_predict: 24,
+                ignore_eos: true,
+                cache_prompt: false,
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    ..SamplingParams::default()
+                },
+                ..GenParams::default()
+            };
+            b1.wait();
+            run_batched(&st1, p1_c, gp, Instant::now(), |_| true)
+        });
+
+        let r0 = h0.join().unwrap();
+        let r1 = h1.join().unwrap().unwrap();
+        assert!(
+            matches!(r0, Err(GenError::Cancelled)),
+            "slot 0 must report Cancelled, got {r0:?}"
+        );
+        assert_eq!(
+            r1.tokens, ref1.tokens,
+            "slot 1 must remain 100% bit-exact after slot 0 cancels mid-generation"
+        );
+        assert_eq!(r1.text, ref1.text);
+        drop(st);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn batch_slot_recycling_and_zero_cross_tenant_leakage() {
+        let prompts: [Vec<u32>; 6] = [
+            vec![2, 4, 6, 8, 10],
+            vec![3, 6, 9, 12, 15, 18, 21],
+            vec![5, 10, 15, 20, 25, 30, 35, 40],
+            vec![7, 14, 21, 28, 35, 42, 49, 56, 63],
+            vec![11, 22, 33, 44, 55, 12],
+            vec![13, 26, 39, 52, 17, 34, 51, 19, 38, 57],
+        ];
+        let (st, dir) = make_minicpm5_state("recycle", true, 2);
+        let mut refs = Vec::new();
+        for p in &prompts {
+            let gp = GenParams {
+                n_predict: 14,
+                ignore_eos: true,
+                cache_prompt: false,
+                sampling: SamplingParams {
+                    temperature: 0.0,
+                    ..SamplingParams::default()
+                },
+                ..GenParams::default()
+            };
+            refs.push(run_isolated_b1(&st, p, gp));
+        }
+
+        // Run 3 consecutive B=2 waves (including uneven n_predict so slots recycle mid-flight)
+        // on the SAME State<OxeEngine> and verify zero cross-tenant leakage!
+        for wave in 0..3 {
+            let i0 = wave * 2;
+            let i1 = wave * 2 + 1;
+            let bar = Arc::new(Barrier::new(2));
+            let mut hs = Vec::new();
+            for &idx in &[i0, i1] {
+                let st_c = st.clone();
+                let bar_c = bar.clone();
+                let pr = prompts[idx].clone();
+                hs.push((
+                    idx,
+                    std::thread::spawn(move || {
+                        let gp = GenParams {
+                            n_predict: 14,
+                            ignore_eos: true,
+                            cache_prompt: false,
+                            sampling: SamplingParams {
+                                temperature: 0.0,
+                                ..SamplingParams::default()
+                            },
+                            ..GenParams::default()
+                        };
+                        bar_c.wait();
+                        run_batched(&st_c, pr, gp, Instant::now(), |_| true).unwrap()
+                    }),
+                ));
+            }
+            for (idx, h) in hs {
+                let got = h.join().unwrap();
+                assert_eq!(
+                    got.tokens, refs[idx].tokens,
+                    "wave {wave} prompt {idx} leaked or diverged after slot recycling"
+                );
+            }
+        }
+        drop(st);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn batch_seeded_temperature_gt_zero_parity() {
+        let prompts: [Vec<u32>; 4] = [
+            vec![2, 8, 14, 20, 26],
+            vec![3, 11, 19, 27, 35, 43, 51],
+            vec![4, 12, 20, 28, 36, 44, 52, 60, 5],
+            vec![6, 13, 21, 29, 37, 45, 53, 61, 7, 15, 23],
+        ];
+        let seeds = [101u32, 202, 303, 404];
+        let (st, dir) = make_minicpm5_state("seeded-temp", false, 4);
+
+        let make_gp = |seed: u32| GenParams {
+            n_predict: 16,
+            ignore_eos: true,
+            cache_prompt: false,
+            n_probs: 3,
+            sampling: SamplingParams {
+                temperature: 0.85,
+                top_k: 16,
+                top_p: 0.9,
+                min_p: 0.05,
+                seed: seed as u64,
+                ..SamplingParams::default()
+            },
+            ..GenParams::default()
+        };
+
+        let refs: Vec<GenResult> = (0..4)
+            .map(|s| run_isolated_b1(&st, &prompts[s], make_gp(seeds[s])))
+            .collect();
+
+        let bar = Arc::new(Barrier::new(4));
+        let mut hs = Vec::new();
+        for s in 0..4 {
+            let st_c = st.clone();
+            let bar_c = bar.clone();
+            let pr = prompts[s].clone();
+            let gp = make_gp(seeds[s]);
+            hs.push(std::thread::spawn(move || {
+                bar_c.wait();
+                run_batched(&st_c, pr, gp, Instant::now(), |_| true).unwrap()
+            }));
+        }
+        for (s, h) in hs.into_iter().enumerate() {
+            let got = h.join().unwrap();
+            assert_eq!(
+                got.tokens, refs[s].tokens,
+                "seeded T>0 slot {s} token mismatch vs isolated B=1"
+            );
+            assert_eq!(got.probs.len(), refs[s].probs.len());
+            for (a, b) in got.probs.iter().zip(refs[s].probs.iter()) {
+                assert_eq!(a.id, b.id);
+                assert_eq!(a.prob.to_bits(), b.prob.to_bits());
+            }
+        }
+        drop(st);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

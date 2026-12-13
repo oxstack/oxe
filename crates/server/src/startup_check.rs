@@ -232,6 +232,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_DEFAULT_MAX_TOKENS", Kind::Uint(0, 1 << 30)),
     // v0.2.0 fair time-slicing between generations (fair.rs; 0 = off)
     ("OXE_FAIR_QUANTUM_MS", Kind::Uint(0, 600_000)),
+    // v0.5.19 continuous multi-slot agent batching (batch.rs; auto|off|1..=4)
+    ("OXE_BATCH_MAX_SEQS", Kind::Check(check_batch_max_seqs)),
     ("OXE_PREFILL_QUIET", Kind::Bool01),
     ("OXE_TIMING_DIAG_WARMUP", Kind::Uint(0, u64::MAX)),
     // Flash (lane G v0.1.3): F123 hot-resident protection in batched prefill ops (default off)
@@ -383,6 +385,11 @@ fn check_mtp_guard(v: &str) -> Result<(), String> {
 /// `OXE_TURBO_SKIP_MOE` form check (see `generate::parse_turbo_skip_moe`).
 fn check_turbo_skip_moe(v: &str) -> Result<(), String> {
     crate::generate::parse_turbo_skip_moe(v).map(|_| ())
+}
+
+/// `OXE_BATCH_MAX_SEQS` form check (see `batch::parse_batch_max_seqs`).
+fn check_batch_max_seqs(v: &str) -> Result<(), String> {
+    crate::batch::parse_batch_max_seqs(v).map(|_| ())
 }
 
 /// Parse an unsigned integer the way a user writes a mask or a count: decimal, or 0x-hex.
