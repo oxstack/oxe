@@ -274,6 +274,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_DSPARK_SAM", Kind::Any),
     ("OXE_DSPARK_TRACE", Kind::Any),
     ("OXE_DSPARK_TREE", Kind::Any),
+    (
+        "OXE_EPISODIC_DRAFT",
+        Kind::Word(&["auto", "on", "off", "1", "0", "true", "false", "yes", "no"]),
+    ),
     ("OXE_NANBEIGE_SPEC", Kind::Any),
     ("OXE_NANBEIGE_SPLIT_VERIFY", Kind::Any),
     ("OXE_SAM_TREE_MIN_MATCH", Kind::Any),
@@ -327,6 +331,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_TEST_N_GEN", Kind::Any),
     ("OXE_TEST_TARGET_GGUF", Kind::Any),
     ("OXE_TEST_THREADS", Kind::Any),
+    // v0.5.19 `:turbo`-only Skip-Token MoE prefill (`auto|off|<keep_pct>` in 1..=99)
+    ("OXE_TURBO_SKIP_MOE", Kind::Check(check_turbo_skip_moe)),
     ("OXE_URING_SQPOLL", Kind::Any),
     ("OXE_VK_ATTN", Kind::Any),
     ("OXE_VK_VERIFY", Kind::Any),
@@ -372,6 +378,11 @@ const KNOWN: &[(&str, Kind)] = &[
 /// `OXE_MTP_GUARD` form check (see `mtp_guard::parse`).
 fn check_mtp_guard(v: &str) -> Result<(), String> {
     crate::mtp_guard::parse(v).map(|_| ())
+}
+
+/// `OXE_TURBO_SKIP_MOE` form check (see `generate::parse_turbo_skip_moe`).
+fn check_turbo_skip_moe(v: &str) -> Result<(), String> {
+    crate::generate::parse_turbo_skip_moe(v).map(|_| ())
 }
 
 /// Parse an unsigned integer the way a user writes a mask or a count: decimal, or 0x-hex.

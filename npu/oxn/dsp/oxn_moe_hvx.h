@@ -887,17 +887,19 @@ static inline HVX_VectorPair oxn_moe_sigmoid_hf_pair(HVX_Vector g0, HVX_Vector g
     const HVX_Vector v_fc00    = Q6_Vh_vsplat_R(0xfc00u);
     const HVX_Vector v_03ff    = Q6_Vh_vsplat_R(0x03ffu);
     const HVX_Vector c0        = Q6_Vh_vsplat_R(0x3c00u); /* 1.0 == 15 << 10 */
+    int32_t k_r4 = 2554, k_r3 = -8885, k_r2 = 14286, k_r1 = -16156, k_r0 = 16384;
+    asm volatile("" : "+r"(k_r4), "+r"(k_r3), "+r"(k_r2), "+r"(k_r1), "+r"(k_r0));
     const HVX_Vector v_exp14   = Q6_Vh_vsplat_R(0x3800u); /* 14 << 10 */
     const HVX_Vector vzero     = Q6_V_vzero();
     const HVX_Vector c3        = Q6_Vh_vsplat_R(2375);
     const HVX_Vector c2        = Q6_Vh_vsplat_R(7616);
     const HVX_Vector c1        = Q6_Vh_vsplat_R(22777);
     /* Chebyshev Q15 deg-4 for 0.5 / (1 + e) on e in [0, 1] -> r_q14 in [8192, 16384] */
-    const HVX_Vector r4        = Q6_Vh_vsplat_R(2554);
-    const HVX_Vector r3        = Q6_Vh_vsplat_R(-8885);
-    const HVX_Vector r2        = Q6_Vh_vsplat_R(14286);
-    const HVX_Vector r1        = Q6_Vh_vsplat_R(-16156);
-    const HVX_Vector r0        = Q6_Vh_vsplat_R(16384);
+    const HVX_Vector r4        = Q6_Vh_vsplat_R(k_r4);
+    const HVX_Vector r3        = Q6_Vh_vsplat_R(k_r3);
+    const HVX_Vector r2        = Q6_Vh_vsplat_R(k_r2);
+    const HVX_Vector r1        = Q6_Vh_vsplat_R(k_r1);
+    const HVX_Vector r0        = Q6_Vh_vsplat_R(k_r0);
 
     /* y = max(-|g| * log2(e), -16.0) in [-16.0, 0.0] */
     HVX_Vector y0  = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_vor_VV(g0, sign_mask), log2e_hf)), c_lo);

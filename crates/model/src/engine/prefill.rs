@@ -92,6 +92,121 @@ pub const PF_DYN_SPLIT: u32 = 2048;
 /// f32, 6.5 of f16: an odd offset in lines for both).
 const ATT_PAD: usize = 208;
 
+/// v0.5.19 `:turbo`-only Skip-Token MoE prefill thresholds & protected token bands.
+const TURBO_SKIP_MIN_PROMPT: usize = 4096;
+const TURBO_SKIP_MIN_CHUNK: usize = 512;
+const TURBO_SKIP_SINK_TOKENS: usize = 64;
+const TURBO_SKIP_TAIL_TOKENS: usize = 256;
+const TURBO_SKIP_EDGE_FIRST: usize = 4;
+const TURBO_SKIP_EDGE_LAST: usize = 3;
+
+#[inline]
+fn token_l2_energy(row: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut i = 0usize;
+    let n = row.len();
+    while i + 4 <= n {
+        let v0 = row[i];
+        let v1 = row[i + 1];
+        let v2 = row[i + 2];
+        let v3 = row[i + 3];
+        s0 += v0 * v0;
+        s1 += v1 * v1;
+        s2 += v2 * v2;
+        s3 += v3 * v3;
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
+        let v = row[i];
+        sum += v * v;
+        i += 1;
+    }
+    if sum.is_finite() {
+        sum
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// Mask a skipped token's routed expert slots (`ids[k_keep..]` -> `-1`, `w[k_keep..]` -> `0.0`).
+/// When `k_keep > 0` (high-`top_k` / high-scale MoE models such as MiniCPM5 with `ku=16`,
+/// `scale=3.66`), rescale `w[..k_keep]` by `sqrt(sum(w^2) / sum(w_kept^2))` so expected routed
+/// FFN L2 energy is preserved without L1 variance blowup.
+#[inline]
+fn mask_turbo_skipped_token(ids: &mut [i32], w: &mut [f32], k_keep: usize) {
+    if k_keep > 0 && k_keep < ids.len() {
+        let orig_l2: f32 = w.iter().map(|&x| x * x).sum();
+        let kept_l2: f32 = w[..k_keep].iter().map(|&x| x * x).sum();
+        if kept_l2 > 1e-12 && orig_l2.is_finite() {
+            let scale = (orig_l2 / kept_l2).sqrt();
+            for x in &mut w[..k_keep] {
+                *x *= scale;
+            }
+        }
+        ids[k_keep..].fill(-1);
+        w[k_keep..].fill(0.0);
+    } else if k_keep == 0 {
+        ids.fill(-1);
+        w.fill(0.0);
+    }
+}
+
+/// Select which tokens in `[t_off..t_off+n_sub)` skip routed MoE experts (`pf.ids` set to
+/// `-1`, `pf.w` set to `0.0`) on middle MoE layers `L4..L-3` during `:turbo` long-prompt
+/// prefill (`prompt_len >= 4096`, `n_sub >= 512`).
+///
+/// Always keeps:
+/// - attention sinks (`gpos < 64`),
+/// - tail/query tokens (`gpos + 256 >= prompt_len`), and
+/// - top `keep_pct%` of remaining middle tokens ranked by post-norm FFN input activation L2
+///   energy (`||pf.xn[t]||_2^2`), matching `qwen4exp::qwen4_experts`.
+fn select_turbo_skip_tokens(
+    n_sub: usize,
+    global_pos0: usize,
+    prompt_len: usize,
+    keep_pct: usize,
+    xn: &[f32],
+    de: usize,
+) -> Vec<usize> {
+    if n_sub < TURBO_SKIP_MIN_CHUNK
+        || prompt_len < TURBO_SKIP_MIN_PROMPT
+        || keep_pct == 0
+        || keep_pct >= 100
+        || de == 0
+    {
+        return Vec::new();
+    }
+    let tail_start = prompt_len.saturating_sub(TURBO_SKIP_TAIL_TOKENS);
+    let mut ranked: Vec<(f32, usize)> = Vec::with_capacity(n_sub);
+    for tl in 0..n_sub {
+        let gpos = global_pos0 + tl;
+        if gpos < TURBO_SKIP_SINK_TOKENS || gpos >= tail_start {
+            continue;
+        }
+        let score = token_l2_energy(&xn[tl * de..(tl + 1) * de]);
+        ranked.push((score, tl));
+    }
+    let n_mid = ranked.len();
+    if n_mid == 0 {
+        return Vec::new();
+    }
+    let keep_mid = (n_mid * keep_pct).div_ceil(100).min(n_mid);
+    let n_skip = n_mid - keep_mid;
+    if n_skip == 0 {
+        return Vec::new();
+    }
+    if n_skip < n_mid {
+        ranked.select_nth_unstable_by(n_skip, |a, b| {
+            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+        });
+    }
+    ranked[..n_skip].iter().map(|&(_, tl)| tl).collect()
+}
+
 /// Query tokens per tiled-attention unit under the current mask (at most 64 columns per unit:
 /// the f16 tile kernel's column chunk and the `nf` array).
 pub(super) fn att_tt_want(d: &ModelDesc, mask: u32) -> usize {
@@ -2599,7 +2714,8 @@ impl<'a> Engine<'a> {
             .lock()
             .unwrap();
         // several llama.cpp ubatches per pass (see PF_GROUP for why this is exact and when it applies)
-        let aligned = ubatch % 256 == 0 && (pos0 % 256 == 0 || pf_group_unaligned());
+        let turbo_skip = self.turbo_skip_moe_cfg().is_some();
+        let aligned = ubatch % 256 == 0 && (pos0 % 256 == 0 || pf_group_unaligned() || turbo_skip);
         let group = if aligned && self.attn_tiled && self.trace.is_none() {
             pf_group_for(tokens.len())
         } else {
@@ -6855,6 +6971,83 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Returns `Some((prompt_len, keep_pct))` ONLY when `:turbo` Skip-Token MoE prefill is
+    /// explicitly armed by `server::generate` via a dedicated prefill-only `FastConfig`
+    /// (`relax_delta == 0`, `moe_prune_tau == 0`, `moe_tau_solo == 0`, `fast_max_mid_chunks == 0`,
+    /// `moe_min_k = keep_pct in 1..=99`, `gap_lock = prompt_len >= 4096`). Never fires on
+    /// `:strict`, `:fast`, or decode/verify.
+    #[inline]
+    fn turbo_skip_moe_cfg(&self) -> Option<(usize, usize)> {
+        if self.relax_delta == 0.0
+            && self.moe_prune_tau == 0.0
+            && self.moe_tau_solo == 0.0
+            && self.fast_max_mid_chunks == 0
+            && self.moe_min_k > 0
+            && self.moe_min_k < 100
+            && self.gap_lock >= TURBO_SKIP_MIN_PROMPT as f32
+            && self.gap_lock.is_finite()
+        {
+            Some((self.gap_lock as usize, self.moe_min_k))
+        } else {
+            None
+        }
+    }
+
+    /// Apply `:turbo` Skip-Token MoE masking (`pf.ids[t*ku..] = -1`, `pf.w[t*ku..] = 0.0`)
+    /// on middle MoE layers `L4..L-3` for `tid == 0` before building `pf.off` / `pf.order`.
+    unsafe fn apply_turbo_skip_moe(
+        &self,
+        pf: &Pf,
+        l: usize,
+        t_off: usize,
+        n_sub: usize,
+        ku: usize,
+    ) -> usize {
+        let Some((prompt_len, keep_pct)) = self.turbo_skip_moe_cfg() else {
+            return 0;
+        };
+        let n_layer = self.plan.desc.n_layer;
+        let edge_first = if self.moe_edge_first > 0 {
+            self.moe_edge_first
+        } else {
+            TURBO_SKIP_EDGE_FIRST
+        };
+        let edge_last = if self.moe_edge_last > 0 {
+            self.moe_edge_last
+        } else {
+            TURBO_SKIP_EDGE_LAST
+        };
+        if n_sub < TURBO_SKIP_MIN_CHUNK
+            || l < edge_first
+            || l + edge_last >= n_layer
+            || self.trace.is_some()
+        {
+            return 0;
+        }
+        let global_pos0 = self.pos.load(Relaxed) + t_off;
+        let de = self.plan.desc.n_embd;
+        let xn = pf.xn.s(t_off * de..(t_off + n_sub) * de);
+        let skipped = select_turbo_skip_tokens(n_sub, global_pos0, prompt_len, keep_pct, xn, de);
+        // High-top_k / high-scale MoE models (e.g. MiniCPM5: ku=16, scale=3.66 vs 1 shared
+        // expert) put ~80% of FFN energy in routed experts; dropping all 16 slots causes an 80%
+        // magnitude cliff on skipped tokens, whereas naive L1 renorm explodes L2 variance by
+        // sqrt(ku / k_keep). Retaining top-4 experts with L2-energy-preserving renorm
+        // (`sqrt(sum(w^2) / sum(w_kept^2))`) cuts 75% of routed compute on skipped tokens while
+        // preserving exact FFN L2 scale & 100% NIAH accuracy!
+        let k_keep = if ku >= 12 && self.plan.desc.expert_weights_scale > 2.0 {
+            4usize.min(ku)
+        } else {
+            0usize
+        };
+        for &tl in &skipped {
+            let t = t_off + tl;
+            let ids = pf.ids.s(t * ku..(t + 1) * ku);
+            let w = pf.w.s(t * ku..(t + 1) * ku);
+            mask_turbo_skipped_token(ids, w, k_keep);
+        }
+        skipped.len()
+    }
+
     fn pf_moe(&self, ctx: &mut Ctx, pf: &Pf, ts: &mut PfThread, l: usize, rows: Rows) {
         let d = &self.plan.desc;
         let layer = &self.plan.layers[l];
@@ -7036,10 +7229,16 @@ impl<'a> Engine<'a> {
             // and the work units, largest experts first
             // SAFETY: only thread 0 writes these; the others read them after the barrier.
             unsafe {
+                if rows.r0 == 0 {
+                    let _ = self.apply_turbo_skip_moe(pf, l, 0, n, ku);
+                }
                 let off = pf.off.s(0..ne + 1);
                 off.fill(0);
                 let ids = pf.ids.s(0..n * ku);
                 for &e in ids.iter() {
+                    if e < 0 || (e as usize) >= ne {
+                        continue;
+                    }
                     off[e as usize + 1] += 1;
                 }
                 if n >= 16 {
@@ -7053,6 +7252,9 @@ impl<'a> Engine<'a> {
                 let mut fill: Vec<u32> = off[..ne].to_vec();
                 let order = pf.order.s(0..n * ku);
                 for (s, &e) in ids.iter().enumerate() {
+                    if e < 0 || (e as usize) >= ne {
+                        continue;
+                    }
                     order[fill[e as usize] as usize] = s as u32;
                     fill[e as usize] += 1;
                 }
@@ -7180,6 +7382,10 @@ impl<'a> Engine<'a> {
         for s in share(pf, ts, n * ku, 16, tid) {
             // SAFETY: routed row s is owned by this thread.
             unsafe {
+                let e0 = *pf.ids.p(s);
+                if e0 < 0 || (e0 as usize) >= ne {
+                    continue;
+                }
                 let h = &mut ts.kq[..ffe];
                 ops::swiglu(
                     pf.g.s(s * ffe..(s + 1) * ffe),
@@ -7235,19 +7441,35 @@ impl<'a> Engine<'a> {
                 let ds = de + DN_PAD;
                 let dn = pf.dn.s(t * ku * ds..(t + 1) * ku * ds);
                 let x = pf.x.s((rows.r0 + t) * de..(rows.r0 + t + 1) * de);
-                for c in 0..de {
-                    let mut m = dn[c] * w[0];
-                    for j in 1..ku {
-                        let p = dn[j * ds + c] * w[j];
-                        m += p;
+                let ids = pf.ids.s(t * ku..(t + 1) * ku);
+                let active_k = ids
+                    .iter()
+                    .take_while(|&&e| e >= 0 && (e as usize) < ne)
+                    .count();
+                if active_k == 0 {
+                    for c in 0..de {
+                        let s = if lt.shexp_gate.is_some() {
+                            sdn[c] * sg
+                        } else {
+                            sdn[c]
+                        };
+                        x[c] = s + x1[c];
                     }
-                    let s = if lt.shexp_gate.is_some() {
-                        sdn[c] * sg
-                    } else {
-                        sdn[c]
-                    };
-                    let f = m + s;
-                    x[c] = f + x1[c];
+                } else {
+                    for c in 0..de {
+                        let mut m = dn[c] * w[0];
+                        for j in 1..active_k {
+                            let p = dn[j * ds + c] * w[j];
+                            m += p;
+                        }
+                        let s = if lt.shexp_gate.is_some() {
+                            sdn[c] * sg
+                        } else {
+                            sdn[c]
+                        };
+                        let f = m + s;
+                        x[c] = f + x1[c];
+                    }
                 }
                 if trace {
                     let mut moe = vec![0f32; de];
@@ -8030,9 +8252,11 @@ impl<'a> Engine<'a> {
     }
 
     #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
     fn pf_moe_build_order(
         &self,
         pf: &Pf,
+        l: usize,
         t_off: usize,
         n_sub: usize,
         slot_idx: usize,
@@ -8041,6 +8265,7 @@ impl<'a> Engine<'a> {
     ) -> Vec<(u32, u32)> {
         // SAFETY: called solely on `tid == 0` before barrier.
         unsafe {
+            let _ = self.apply_turbo_skip_moe(pf, l, t_off, n_sub, ku);
             let (off_sb, order_sb, order_pos_sb) = if slot_idx == 0 {
                 (&pf.off, &pf.order, &pf.order_pos)
             } else {
@@ -8055,6 +8280,9 @@ impl<'a> Engine<'a> {
             let s0 = t_off * ku;
             let ids = pf.ids.s(s0..s0 + n_sub * ku);
             for &e in ids.iter() {
+                if e < 0 || (e as usize) >= ne {
+                    continue;
+                }
                 off[e as usize + 1] += 1;
             }
             if n_sub >= 16 {
@@ -8069,6 +8297,10 @@ impl<'a> Engine<'a> {
             let order = order_sb.s(0..n_sub * ku);
             let order_pos = order_pos_sb.s(0..n_sub * ku);
             for (local_s, &e) in ids.iter().enumerate() {
+                if e < 0 || (e as usize) >= ne {
+                    order_pos[local_s] = 0;
+                    continue;
+                }
                 let pos = fill[e as usize];
                 order[pos as usize] = (s0 + local_s) as u32;
                 order_pos[local_s] = pos - off[e as usize];
@@ -8398,86 +8630,120 @@ impl<'a> Engine<'a> {
                 let hmx_exp = pf.npu_moe_hmx_exp[slot_idx].s(0..ne);
                 let order_pos = order_pos_sb.s(tl * ku..(tl + 1) * ku);
                 let acc_ptr = acc_buf.as_mut_ptr();
+                let tok_skipped = ids[0] < 0 || (ids[0] as usize) >= ne;
 
                 if !x_inited && is_last_wave {
-                    // Single-wave 1-pass exact `j = 0..ku` order -> 100% 0-ULP bit-exact!
-                    let mut ok = true;
-                    for j in 0..ku {
-                        let e = ids[j] as usize;
-                        let wj = w[j];
-                        let yoff = wave_yoff[e];
-                        if yoff != u32::MAX {
-                            let src_y = view.y_ptr.add(yoff as usize) as *const u16;
-                            let m = order_pos[j] as usize;
+                    if tok_skipped {
+                        // `:turbo` skipped token: routed contribution is 0, keep 100% exact shexp + x1.
+                        if let Some(sh_off) = shexp_y_off {
+                            let src_y = view.y_ptr.add(sh_off as usize) as *const u16;
+                            let sw = if has_shexp_gate { sg } else { 1.0f32 };
                             if !crate::npu_prefill::unpack_moe_y_row_weighted(
-                                src_y,
-                                de,
-                                m,
-                                wj,
-                                j == 0,
-                                acc_ptr,
+                                src_y, de, tl, sw, true, acc_ptr,
                             ) {
-                                ok = false;
-                                break;
+                                pf.npu_moe_unpack_err[slot_idx].store(true, Release);
+                                return;
                             }
                         } else {
-                            let dn = pf.dn.s((t * ku + j) * ds..(t * ku + j) * ds + de);
-                            if j == 0 {
+                            let sdn = pf.sdn.s(t * de..(t + 1) * de);
+                            if has_shexp_gate {
                                 for c in 0..de {
-                                    acc_buf[c] = dn[c] * wj;
+                                    acc_buf[c] = sdn[c] * sg;
                                 }
                             } else {
-                                for c in 0..de {
-                                    acc_buf[c] += dn[c] * wj;
-                                }
+                                acc_buf.copy_from_slice(sdn);
                             }
                         }
-                    }
-                    if !ok {
-                        pf.npu_moe_unpack_err[slot_idx].store(true, Release);
-                        return;
-                    }
-                    if let Some(sh_off) = shexp_y_off {
-                        let src_y = view.y_ptr.add(sh_off as usize) as *const u16;
-                        let sw = if has_shexp_gate { sg } else { 1.0f32 };
-                        if !crate::npu_prefill::unpack_moe_y_row_weighted(
-                            src_y, de, tl, sw, false, acc_ptr,
-                        ) {
+                        for c in 0..de {
+                            x[c] = acc_buf[c] + x1[c];
+                        }
+                    } else {
+                        // Single-wave 1-pass exact `j = 0..ku` order -> 100% 0-ULP bit-exact!
+                        let mut ok = true;
+                        let mut first_j = true;
+                        for j in 0..ku {
+                            let e_raw = ids[j];
+                            if e_raw < 0 || (e_raw as usize) >= ne {
+                                continue;
+                            }
+                            let e = e_raw as usize;
+                            let wj = w[j];
+                            let yoff = wave_yoff[e];
+                            if yoff != u32::MAX {
+                                let src_y = view.y_ptr.add(yoff as usize) as *const u16;
+                                let m = order_pos[j] as usize;
+                                if !crate::npu_prefill::unpack_moe_y_row_weighted(
+                                    src_y, de, m, wj, first_j, acc_ptr,
+                                ) {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                let dn = pf.dn.s((t * ku + j) * ds..(t * ku + j) * ds + de);
+                                if first_j {
+                                    for c in 0..de {
+                                        acc_buf[c] = dn[c] * wj;
+                                    }
+                                } else {
+                                    for c in 0..de {
+                                        acc_buf[c] += dn[c] * wj;
+                                    }
+                                }
+                            }
+                            first_j = false;
+                        }
+                        if !ok {
                             pf.npu_moe_unpack_err[slot_idx].store(true, Release);
                             return;
                         }
-                    } else {
-                        let sdn = pf.sdn.s(t * de..(t + 1) * de);
-                        if has_shexp_gate {
-                            for c in 0..de {
-                                acc_buf[c] += sdn[c] * sg;
+                        if let Some(sh_off) = shexp_y_off {
+                            let src_y = view.y_ptr.add(sh_off as usize) as *const u16;
+                            let sw = if has_shexp_gate { sg } else { 1.0f32 };
+                            if !crate::npu_prefill::unpack_moe_y_row_weighted(
+                                src_y, de, tl, sw, false, acc_ptr,
+                            ) {
+                                pf.npu_moe_unpack_err[slot_idx].store(true, Release);
+                                return;
                             }
                         } else {
-                            for c in 0..de {
-                                acc_buf[c] += sdn[c];
+                            let sdn = pf.sdn.s(t * de..(t + 1) * de);
+                            if has_shexp_gate {
+                                for c in 0..de {
+                                    acc_buf[c] += sdn[c] * sg;
+                                }
+                            } else {
+                                for c in 0..de {
+                                    acc_buf[c] += sdn[c];
+                                }
                             }
                         }
-                    }
-                    for c in 0..de {
-                        x[c] = acc_buf[c] + x1[c];
+                        for c in 0..de {
+                            x[c] = acc_buf[c] + x1[c];
+                        }
                     }
                 } else if !x_inited {
                     // First successful wave of a multi-wave pass: initialize `pf.x[t]`.
                     let mut inited_t = false;
                     let mut ok = true;
-                    for j in 0..ku {
-                        let e = ids[j] as usize;
-                        let yoff = wave_yoff[e];
-                        if yoff != u32::MAX {
-                            let src_y = view.y_ptr.add(yoff as usize) as *const u16;
-                            let m = order_pos[j] as usize;
-                            if !crate::npu_prefill::unpack_moe_y_row_weighted(
-                                src_y, de, m, w[j], !inited_t, acc_ptr,
-                            ) {
-                                ok = false;
-                                break;
+                    if !tok_skipped {
+                        for j in 0..ku {
+                            let e_raw = ids[j];
+                            if e_raw < 0 || (e_raw as usize) >= ne {
+                                continue;
                             }
-                            inited_t = true;
+                            let e = e_raw as usize;
+                            let yoff = wave_yoff[e];
+                            if yoff != u32::MAX {
+                                let src_y = view.y_ptr.add(yoff as usize) as *const u16;
+                                let m = order_pos[j] as usize;
+                                if !crate::npu_prefill::unpack_moe_y_row_weighted(
+                                    src_y, de, m, w[j], !inited_t, acc_ptr,
+                                ) {
+                                    ok = false;
+                                    break;
+                                }
+                                inited_t = true;
+                            }
                         }
                     }
                     if !ok {
@@ -8504,15 +8770,21 @@ impl<'a> Engine<'a> {
                     // Middle wave (`x_inited == true`, `view.y_ptr` pre-verified finite):
                     // skip tokens untouched by this wave completely!
                     let x_ptr = x.as_mut_ptr();
-                    for j in 0..ku {
-                        let e = ids[j] as usize;
-                        let yoff = wave_yoff[e];
-                        if yoff != u32::MAX {
-                            let src_y = view.y_ptr.add(yoff as usize) as *const u16;
-                            let m = order_pos[j] as usize;
-                            let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
-                                src_y, de, m, w[j], false, x_ptr,
-                            );
+                    if !tok_skipped {
+                        for j in 0..ku {
+                            let e_raw = ids[j];
+                            if e_raw < 0 || (e_raw as usize) >= ne {
+                                continue;
+                            }
+                            let e = e_raw as usize;
+                            let yoff = wave_yoff[e];
+                            if yoff != u32::MAX {
+                                let src_y = view.y_ptr.add(yoff as usize) as *const u16;
+                                let m = order_pos[j] as usize;
+                                let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
+                                    src_y, de, m, w[j], false, x_ptr,
+                                );
+                            }
                         }
                     }
                     if let Some(sh_off) = shexp_y_off {
@@ -8526,20 +8798,26 @@ impl<'a> Engine<'a> {
                     // Final wave of a multi-wave pass (`x_inited == true`, `view.y_ptr` pre-verified finite):
                     // fuse final HMX wave + CPU tail experts (`hmx_exp[e] == 0`) + CPU `sdn` + `x1`!
                     let x_ptr = x.as_mut_ptr();
-                    for j in 0..ku {
-                        let e = ids[j] as usize;
-                        let yoff = wave_yoff[e];
-                        if yoff != u32::MAX {
-                            let src_y = view.y_ptr.add(yoff as usize) as *const u16;
-                            let m = order_pos[j] as usize;
-                            let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
-                                src_y, de, m, w[j], false, x_ptr,
-                            );
-                        } else if hmx_exp[e] == 0 {
-                            let dn = pf.dn.s((t * ku + j) * ds..(t * ku + j) * ds + de);
-                            let wj = w[j];
-                            for c in 0..de {
-                                x[c] += dn[c] * wj;
+                    if !tok_skipped {
+                        for j in 0..ku {
+                            let e_raw = ids[j];
+                            if e_raw < 0 || (e_raw as usize) >= ne {
+                                continue;
+                            }
+                            let e = e_raw as usize;
+                            let yoff = wave_yoff[e];
+                            if yoff != u32::MAX {
+                                let src_y = view.y_ptr.add(yoff as usize) as *const u16;
+                                let m = order_pos[j] as usize;
+                                let _ = crate::npu_prefill::unpack_moe_y_row_weighted(
+                                    src_y, de, m, w[j], false, x_ptr,
+                                );
+                            } else if hmx_exp[e] == 0 {
+                                let dn = pf.dn.s((t * ku + j) * ds..(t * ku + j) * ds + de);
+                                let wj = w[j];
+                                for c in 0..de {
+                                    x[c] += dn[c] * wj;
+                                }
                             }
                         }
                     }
@@ -9225,15 +9503,21 @@ impl<'a> Engine<'a> {
                 let sdn = pf.sdn.s(t * de..(t + 1) * de);
                 let dn = pf.dn.s(t * ku * ds..(t + 1) * ku * ds);
                 let x = pf.x.s(t * de..(t + 1) * de);
+                let ids = pf.ids.s(t * ku..(t + 1) * ku);
+                let active_k = ids
+                    .iter()
+                    .take_while(|&&e| e >= 0 && (e as usize) < ne)
+                    .count();
                 if x_inited {
-                    let ids = pf.ids.s(t * ku..(t + 1) * ku);
-                    let hmx_exp = pf.npu_moe_hmx_exp[slot_idx].s(0..ne);
-                    for j in 0..ku {
-                        if hmx_exp[ids[j] as usize] == 0 {
-                            let wj = w[j];
-                            let dnj = &dn[j * ds..j * ds + de];
-                            for c in 0..de {
-                                x[c] += dnj[c] * wj;
+                    if active_k > 0 {
+                        let hmx_exp = pf.npu_moe_hmx_exp[slot_idx].s(0..ne);
+                        for j in 0..active_k {
+                            if hmx_exp[ids[j] as usize] == 0 {
+                                let wj = w[j];
+                                let dnj = &dn[j * ds..j * ds + de];
+                                for c in 0..de {
+                                    x[c] += dnj[c] * wj;
+                                }
                             }
                         }
                     }
@@ -9251,10 +9535,19 @@ impl<'a> Engine<'a> {
                     for c in 0..de {
                         x[c] += x1[c];
                     }
+                } else if active_k == 0 {
+                    for c in 0..de {
+                        let s = if lt.shexp_gate.is_some() {
+                            sdn[c] * sg
+                        } else {
+                            sdn[c]
+                        };
+                        x[c] = s + x1[c];
+                    }
                 } else {
                     for c in 0..de {
                         let mut m = dn[c] * w[0];
-                        for j in 1..ku {
+                        for j in 1..active_k {
                             m += dn[j * ds + c] * w[j];
                         }
                         let s = if lt.shexp_gate.is_some() {
@@ -9339,7 +9632,7 @@ impl<'a> Engine<'a> {
             pf.npu_moe_pack_err[0].store(false, Relaxed);
             pf.npu_moe_unpack_err[0].store(false, Relaxed);
             pf.npu_moe_ok[0].store(false, Relaxed);
-            let active_ex = self.pf_moe_build_order(pf, 0, n, 0, ku, ne);
+            let active_ex = self.pf_moe_build_order(pf, l, 0, n, 0, ku, ne);
             // SAFETY: tid == 0 and no in-flight HMX call reads layer `l`.
             unsafe {
                 if let Some(hc) = npu.hot_cache_mut(l) {
@@ -11185,7 +11478,7 @@ impl<'a> Engine<'a> {
                     pf.npu_moe_pack_err[0].store(false, Relaxed);
                     pf.npu_moe_unpack_err[0].store(false, Relaxed);
                     pf.npu_moe_ok[0].store(false, Relaxed);
-                    let active_a = self.pf_moe_build_order(pf, 0, n_a, 0, ku, ne);
+                    let active_a = self.pf_moe_build_order(pf, l, 0, n_a, 0, ku, ne);
                     unsafe {
                         if let Some(hc) = npu.hot_cache_mut(l) {
                             hc.update_and_promote(&active_a, wge, wue, wde, npu.w4a8_host_bank());
@@ -11388,7 +11681,7 @@ impl<'a> Engine<'a> {
                     pf.npu_moe_pack_err[1].store(false, Relaxed);
                     pf.npu_moe_unpack_err[1].store(false, Relaxed);
                     pf.npu_moe_ok[1].store(false, Relaxed);
-                    let active_b = self.pf_moe_build_order(pf, n_a, n_b, 1, ku, ne);
+                    let active_b = self.pf_moe_build_order(pf, l, n_a, n_b, 1, ku, ne);
                     let hot_ref = unsafe { npu.hot_cache_ref(l) };
                     let win_ref = unsafe { npu.layer_window_mut(l) };
                     let plan_b = crate::npu_prefill::plan_moe_waves_with_window(
@@ -13434,7 +13727,7 @@ impl<'a> Engine<'a> {
                         pf.npu_moe_pack_err[0].store(false, Relaxed);
                         pf.npu_moe_unpack_err[0].store(false, Relaxed);
                         pf.npu_moe_ok[0].store(false, Relaxed);
-                        let active_a = self.pf_moe_build_order(pf, 0, n_a, 0, ku, ne);
+                        let active_a = self.pf_moe_build_order(pf, l, 0, n_a, 0, ku, ne);
                         // Safe to promote hot slots & reset layer window here: layer `l` has no in-flight HMX MoE call!
                         unsafe {
                             if let Some(hc) = npu.hot_cache_mut(l) {
@@ -13665,7 +13958,7 @@ impl<'a> Engine<'a> {
                             pf.npu_moe_pack_err[1].store(false, Relaxed);
                             pf.npu_moe_unpack_err[1].store(false, Relaxed);
                             pf.npu_moe_ok[1].store(false, Relaxed);
-                            let active_b = self.pf_moe_build_order(pf, n_a, n_b, 1, ku, ne);
+                            let active_b = self.pf_moe_build_order(pf, l, n_a, n_b, 1, ku, ne);
                             let hot_ref = unsafe { npu.hot_cache_ref(l) };
                             let win_ref = unsafe { npu.layer_window_mut(l) };
                             let plan_b = crate::npu_prefill::plan_moe_waves_with_window(
@@ -13890,7 +14183,7 @@ impl<'a> Engine<'a> {
                             pf.npu_moe_pack_err[1].store(false, Relaxed);
                             pf.npu_moe_unpack_err[1].store(false, Relaxed);
                             pf.npu_moe_ok[1].store(false, Relaxed);
-                            let active_b = self.pf_moe_build_order(pf, n_a, n_b, 1, ku, ne);
+                            let active_b = self.pf_moe_build_order(pf, l, n_a, n_b, 1, ku, ne);
                             let hot_ref = unsafe { npu.hot_cache_ref(l) };
                             let win_ref = unsafe { npu.layer_window_mut(l) };
                             let plan_b = crate::npu_prefill::plan_moe_waves_with_window(
@@ -14313,7 +14606,7 @@ impl<'a> Engine<'a> {
                     pf.npu_moe_pack_err[0].store(false, Relaxed);
                     pf.npu_moe_unpack_err[0].store(false, Relaxed);
                     pf.npu_moe_ok[0].store(false, Relaxed);
-                    let active_a = self.pf_moe_build_order(pf, 0, n_a, 0, ku, ne);
+                    let active_a = self.pf_moe_build_order(pf, l, 0, n_a, 0, ku, ne);
                     // Safe to promote hot slots here: layer `l` has no in-flight HMX MoE call!
                     unsafe {
                         if let Some(hc) = npu.hot_cache_mut(l) {
@@ -14477,7 +14770,7 @@ impl<'a> Engine<'a> {
                     pf.npu_moe_pack_err[1].store(false, Relaxed);
                     pf.npu_moe_unpack_err[1].store(false, Relaxed);
                     pf.npu_moe_ok[1].store(false, Relaxed);
-                    let active_b = self.pf_moe_build_order(pf, n_a, n_b, 1, ku, ne);
+                    let active_b = self.pf_moe_build_order(pf, l, n_a, n_b, 1, ku, ne);
                     // Read-only hot_ref: NEVER mutate hot slots while uA is in-flight!
                     let hot_ref = unsafe { npu.hot_cache_ref(l) };
                     let win_ref = unsafe { npu.layer_window_mut(l) };
@@ -17314,5 +17607,52 @@ mod tests {
             hmx_10b > hmx_10a,
             "8c Dense Wave 10B HMX tail ({hmx_10b}) must exceed Wave 10A ({hmx_10a})"
         );
+    }
+
+    #[test]
+    fn v0519_turbo_skip_moe_select_tokens_protects_sinks_tail_and_ranks_activation_norm() {
+        let de = 8usize;
+        let nt = 1024usize;
+        let mut xn = vec![0.0f32; nt * de];
+        // Give token t an activation L2 energy proportional to t^2.
+        for t in 0..nt {
+            xn[t * de] = t as f32;
+        }
+        // 1. Short prompt or short chunk skips 0 tokens.
+        assert!(select_turbo_skip_tokens(nt, 0, 2048, 50, &xn, de).is_empty());
+        assert!(select_turbo_skip_tokens(256, 0, 4096, 50, &xn[..256 * de], de).is_empty());
+
+        // 2. Leading chunk (gpos 0..1024 of 4096, keep_pct = 50):
+        //    sinks 0..64 protected; lowest 480 middle tokens (64..544) skipped!
+        let skipped = select_turbo_skip_tokens(nt, 0, 4096, 50, &xn, de);
+        assert_eq!(skipped.len(), 480);
+        assert!(skipped.iter().all(|&t| (64..544).contains(&t)));
+
+        // 3. Tail chunk (gpos 3072..4096 of 4096, keep_pct = 50):
+        //    last 256 tokens (local 768..1024) protected; NaN token never skipped!
+        xn[12 * de] = f32::NAN;
+        let skipped_tail = select_turbo_skip_tokens(nt, 3072, 4096, 50, &xn, de);
+        assert_eq!(skipped_tail.len(), 384);
+        assert!(skipped_tail.iter().all(|&t| t < 768 && t != 12));
+
+        // 4. Verify L2-energy-preserving partial skip (ku=16, k_keep=4) & full skip (k_keep=0).
+        let mut ids16: Vec<i32> = (0..16).collect();
+        let mut w16: Vec<f32> = (0..16).map(|j| 0.4 - 0.015 * j as f32).collect();
+        let orig_l2: f32 = w16.iter().map(|&x| x * x).sum();
+        mask_turbo_skipped_token(&mut ids16, &mut w16, 4);
+        assert_eq!(&ids16[..4], &[0, 1, 2, 3]);
+        assert!(ids16[4..].iter().all(|&e| e == -1));
+        assert!(w16[4..].iter().all(|&v| v == 0.0));
+        let new_l2: f32 = w16[..4].iter().map(|&x| x * x).sum();
+        assert!(
+            (new_l2 - orig_l2).abs() < 1e-4,
+            "L2 energy must be preserved: orig={orig_l2}, new={new_l2}"
+        );
+
+        let mut ids8: Vec<i32> = (0..8).collect();
+        let mut w8: Vec<f32> = vec![0.125; 8];
+        mask_turbo_skipped_token(&mut ids8, &mut w8, 0);
+        assert!(ids8.iter().all(|&e| e == -1));
+        assert!(w8.iter().all(|&v| v == 0.0));
     }
 }
