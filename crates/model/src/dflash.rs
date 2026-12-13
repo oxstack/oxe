@@ -13440,13 +13440,7 @@ fn dot_f16_tile_f32_compat(
 
 fn softmax_weights(logits: &[f32], temp: f32, p: &mut Vec<f32>) {
     let inv_t = 1.0 / temp;
-    let mut max_v = f32::NEG_INFINITY;
-    for &v in logits {
-        let s = v * inv_t;
-        if s > max_v {
-            max_v = s;
-        }
-    }
+    let max_v = kernels_sys::draft::scaled_max(logits, inv_t);
     p.clear();
     if max_v.is_finite() {
         p.extend(logits.iter().map(|&v| ((v * inv_t) - max_v).exp()));
@@ -13463,40 +13457,19 @@ fn softmax_probs(logits: &[f32], temp: f32) -> Vec<f32> {
     softmax_weights(logits, temp, &mut p);
     let sum: f64 = p.iter().map(|&w| f64::from(w)).sum();
     let inv = (1.0 / sum) as f32;
-    for v in &mut p {
-        *v *= inv;
-    }
+    kernels_sys::draft::normalize(&mut p, inv);
     p
 }
 
 fn sample_softmax(logits: &[f32], temp: f32, u: f32) -> u32 {
     let probs = softmax_probs(logits, temp);
-    let mut acc = 0.0f32;
-    for (i, &p) in probs.iter().enumerate() {
-        acc += p;
-        if u < acc {
-            return i as u32;
-        }
-    }
-    (probs.len() - 1) as u32
+    kernels_sys::draft::cdf(&probs, probs.len(), u) as u32
 }
 
 fn sample_residual(probs: &[f32], exclude: usize, u: f32) -> u32 {
     let rem = (1.0 - probs[exclude]).max(1e-12);
     let target = u * rem;
-    let mut acc = 0.0f32;
-    let mut last = 0usize;
-    for (i, &p) in probs.iter().enumerate() {
-        if i == exclude {
-            continue;
-        }
-        last = i;
-        acc += p;
-        if target < acc {
-            return i as u32;
-        }
-    }
-    last as u32
+    kernels_sys::draft::cdf(probs, exclude, target) as u32
 }
 
 // ===========================================================================
@@ -17771,6 +17744,9 @@ fn extract_topk_two_ranges(
     r1: std::ops::Range<usize>,
     dst: &mut [(u32, f32)],
 ) {
+    if kernels_sys::draft::try_top16(row, [r0.clone(), r1.clone()], dst) {
+        return;
+    }
     let k = dst.len();
     dst.fill((u32::MAX, f32::NEG_INFINITY));
     if k == 0 {
@@ -17779,7 +17755,12 @@ fn extract_topk_two_ranges(
     let mut min_val = f32::NEG_INFINITY;
     let mut min_idx = 0usize;
     let mut scan = |range: std::ops::Range<usize>| {
-        for idx in range {
+        let mut idx = range.start;
+        while idx < range.end {
+            idx += kernels_sys::draft::above(&row[idx..range.end], min_val);
+            if idx == range.end {
+                break;
+            }
             let v = row[idx];
             if v > min_val {
                 dst[min_idx] = (idx as u32, v);
@@ -17794,6 +17775,7 @@ fn extract_topk_two_ranges(
                 min_val = new_min;
                 min_idx = new_pos;
             }
+            idx += 1;
         }
     };
     scan(r0);
@@ -21111,6 +21093,80 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wave4_sampling_boundaries_and_topk_slots() {
+        let mut row: Vec<_> = (0..1031).map(|i| ((i * 73) % 59) as f32 - 29.).collect();
+        for n in [1, 3, 4, 7, 8, 9, 17, 257, 1031] {
+            let logits = &row[..n];
+            let temp = 0.83f32;
+            let inv = 1. / temp;
+            let max = logits
+                .iter()
+                .map(|&v| v * inv)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut expected: Vec<_> = logits.iter().map(|&v| (v * inv - max).exp()).collect();
+            let norm = (1. / expected.iter().map(|&v| v as f64).sum::<f64>()) as f32;
+            for v in &mut expected {
+                *v *= norm;
+            }
+            let p = softmax_probs(logits, temp);
+            assert!(p
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            for skip in [0, n / 2, n - 1, n] {
+                for u in [0., 0.125, 0.5, f32::from_bits(1f32.to_bits() - 1), 1.] {
+                    let target = if skip == n {
+                        u
+                    } else {
+                        u * (1. - p[skip]).max(1e-12)
+                    };
+                    let mut last = 0;
+                    let mut acc = 0.;
+                    for (i, &v) in p.iter().enumerate() {
+                        if i == skip {
+                            continue;
+                        }
+                        last = i;
+                        acc += v;
+                        if target < acc {
+                            break;
+                        }
+                    }
+                    let got = if skip == n {
+                        sample_softmax(logits, temp, u)
+                    } else {
+                        sample_residual(&p, skip, u)
+                    };
+                    assert_eq!(got as usize, last);
+                }
+            }
+        }
+        row[7] = f32::NAN;
+        row[13] = -0.;
+        row[14] = 0.;
+        for k in [1, 4, 15, 16, 17, 32] {
+            for end in [0, 7, 16, 23, 1031] {
+                let mut want = vec![(u32::MAX, f32::NEG_INFINITY); k];
+                let mut got = want.clone();
+                let (a, b) = (0..end / 2, end / 2 + 1..end);
+                for i in a.clone().chain(b.clone()) {
+                    let mut slot = 0;
+                    for j in 1..k {
+                        if want[j].1 < want[slot].1 {
+                            slot = j;
+                        }
+                    }
+                    if row[i] > want[slot].1 {
+                        want[slot] = (i as u32, row[i]);
+                    }
+                }
+                extract_topk_two_ranges(&row, a, b, &mut got);
+                assert_eq!(got, want);
             }
         }
     }

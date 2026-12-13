@@ -6,7 +6,11 @@ unsafe extern "C" {
     fn oxe_w3_neox(x: *mut f32, w: *const f32, cache: *const f32, n: usize, eps: f32);
     fn oxe_w3_interleaved(x: *mut f32, w: *const f32, cache: *const f32, n: usize, eps: f32);
     fn oxe_w3_gate(gate: *const f32, up: *const f32, y: *mut f32, n: usize);
-    fn oxe_w3_mat4(x: *const f32, y: *mut u8, k: usize);
+    fn oxe_w4_scaled_max(x: *const f32, n: usize, scale: f32) -> f32;
+    fn oxe_w4_normalize(x: *mut f32, n: usize, scale: f32);
+    fn oxe_w4_top16(x: *const f32, n: usize, base: usize, scores: *mut f32, ids: *mut u32);
+    fn oxe_w4_above(x: *const f32, n: usize, floor: f32) -> usize;
+    fn oxe_w4_cdf(x: *const f32, n: usize, exclude: usize, target: f32) -> usize;
 }
 
 #[cfg(draft_asm)]
@@ -51,11 +55,111 @@ pub fn swiglu(gate: &[f32], up: &[f32], y: &mut [f32]) {
 #[inline]
 pub unsafe fn quantize_mat4(at: ActType, x: *const f32, out: *mut u8, k: usize) {
     #[cfg(draft_asm)]
-    if at == ActType::Q8K && k > 0 && k % 256 == 0 && enabled() {
-        // SAFETY: each group of four blocks writes exactly 4 * 292 bytes.
-        return unsafe { oxe_w3_mat4(x, out, k) };
+    if !enabled() {
+        // Keep the process-level draft bypass even in an assembly build.
+        let reference = match at {
+            ActType::Q8K => crate::ffi::oxe_ref_quantize_mat_q8_K_4x8,
+            ActType::Q8_0 => crate::ffi::ggml_quantize_mat_q8_0_4x8,
+        };
+        // SAFETY: same four-row input and output layout as quantize_mat4_raw.
+        return unsafe { reference(x, out, k as i64) };
     }
     unsafe { crate::quantize_mat4_raw(at, x, out, k) }
+}
+
+pub fn scaled_max(logits: &[f32], scale: f32) -> f32 {
+    #[cfg(draft_asm)]
+    if enabled() {
+        // SAFETY: reads at most len elements, including the scalar tail.
+        let max = unsafe { oxe_w4_scaled_max(logits.as_ptr(), logits.len(), scale) };
+        // Preserve the first signed zero on a tie.
+        if max != 0.0 {
+            return max;
+        }
+    }
+    logits.iter().fold(f32::NEG_INFINITY, |m, &v| {
+        let s = v * scale;
+        if s > m {
+            s
+        } else {
+            m
+        }
+    })
+}
+
+pub fn normalize(p: &mut [f32], inv: f32) {
+    #[cfg(draft_asm)]
+    if enabled() {
+        // SAFETY: the slice is exclusive and the kernel handles the tail.
+        return unsafe { oxe_w4_normalize(p.as_mut_ptr(), p.len(), inv) };
+    }
+    for v in p {
+        *v *= inv;
+    }
+}
+
+/// Try the 16-slot selector with separate arrays so no tuple layout crosses FFI.
+pub fn try_top16(row: &[f32], ranges: [std::ops::Range<usize>; 2], dst: &mut [(u32, f32)]) -> bool {
+    #[cfg(draft_asm)]
+    if dst.len() == 16 && row.len() <= u32::MAX as usize && enabled() {
+        let mut scores = [f32::NEG_INFINITY; 16];
+        let mut ids = [u32::MAX; 16];
+        for range in ranges {
+            if range.is_empty() {
+                continue;
+            }
+            let base = range.start;
+            let x = &row[range];
+            // SAFETY: both arrays have 16 slots, and the slice bounds every load.
+            unsafe {
+                oxe_w4_top16(
+                    x.as_ptr(),
+                    x.len(),
+                    base,
+                    scores.as_mut_ptr(),
+                    ids.as_mut_ptr(),
+                )
+            };
+        }
+        for i in 0..16 {
+            dst[i] = (ids[i], scores[i]);
+        }
+        return true;
+    }
+    #[cfg(not(draft_asm))]
+    let _ = (row, ranges, dst);
+    false
+}
+
+/// First score strictly above the changing top-k floor, or the slice length.
+pub fn above(row: &[f32], floor: f32) -> usize {
+    #[cfg(draft_asm)]
+    if enabled() && row.len() >= 8 {
+        // SAFETY: full groups and a bounded scalar tail, read-only.
+        return unsafe { oxe_w4_above(row.as_ptr(), row.len(), floor) };
+    }
+    row.iter().position(|&x| x > floor).unwrap_or(row.len())
+}
+
+/// Ordered f32 inverse CDF. Passing len excludes no token.
+pub fn cdf(p: &[f32], exclude: usize, target: f32) -> usize {
+    #[cfg(draft_asm)]
+    if enabled() {
+        // SAFETY: scans [0,min(exclude,len)) and, if present, (exclude,len).
+        return unsafe { oxe_w4_cdf(p.as_ptr(), p.len(), exclude, target) };
+    }
+    let mut sum = 0.;
+    let mut last = 0;
+    for (i, &v) in p.iter().enumerate() {
+        if i != exclude {
+            last = i;
+            sum += v;
+            if target < sum {
+                break;
+            }
+        }
+    }
+    last
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]
@@ -153,7 +257,9 @@ mod tests {
             // SAFETY: four contiguous rows, full packed capacity and guard bytes.
             unsafe {
                 quantize_mat4(ActType::Q8K, x.as_ptr(), got.as_mut_ptr(), k);
-                crate::quantize_mat4_raw(ActType::Q8K, x.as_ptr(), want.as_mut_ptr(), k);
+                // The off path rounds the product before FCVTNS. Generic
+                // ggml can instead contract its magic-bias addition.
+                crate::ffi::oxe_ref_quantize_mat_q8_K_4x8(x.as_ptr(), want.as_mut_ptr(), k as i64);
             }
             assert_eq!(got, want, "packed width {k}");
         }

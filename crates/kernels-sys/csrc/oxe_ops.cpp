@@ -40,6 +40,18 @@ using PvTile = void(int, const uint8_t *, int64_t, const float *, int64_t, float
 PvTile oxe_w2_pv4, oxe_w2_pv8;
 #endif
 
+#if defined(KERNELS_SYS_WAVE4_KV) && !defined(NO_ASM_KERNELS)
+#define OXE_W4_KV
+void oxe_w4_merge(int, const float *, int64_t, const float *, const float *, float *, int, float);
+void oxe_w4_chunk4(const float *, int64_t, ggml_fp16_t *, int64_t, int, float *, float *, float);
+void oxe_w4_probs(const uint16_t *, int64_t, float *, int64_t, int);
+void oxe_w4_half4(int, const ggml_fp16_t *, int64_t, int, const ggml_fp16_t *, int64_t, float *, int64_t);
+void oxe_w4_wide4(int, const ggml_fp16_t *, int64_t, int, const ggml_fp16_t *, int64_t, float *, int64_t);
+void oxe_w4_qk8(int64_t, const uint8_t *, int64_t, const void *, const float *, float *, int64_t);
+void oxe_w4_pv4(int, const uint8_t *, int64_t, const float *, int64_t, float *, int64_t);
+void oxe_w4_pv8(int, const uint8_t *, int64_t, const float *, int64_t, float *, int64_t);
+#endif
+
 // ggml_compute_forward_rms_norm_f32 (one row), unfused: y = x * scale
 void oxe_rms_norm_f32(const float * x, float * y, int64_t ne00, float eps) {
 #ifdef KERNELS_SYS_WAVE2_ENABLED
@@ -943,6 +955,17 @@ void oxe_attn_head_f16_f32(const float * q, const ggml_fp16_t * k, int64_t k_str
 void oxe_dot_f16_tile_f32(int n, const ggml_fp16_t * x, int64_t xs, int nx, const ggml_fp16_t * y, int64_t ys, int ny,
                           float * out, int64_t ox, int64_t oy, const int * n_full) {
     (void) n_full;
+#ifdef OXE_W4_KV
+    if (n > 0 && n % 8 == 0 && nx >= 4 && ny % 4 == 0 && ox == 1) {
+        const int rows = nx & ~3;
+        for (int c = 0; c < ny; c += 4)
+            oxe_w4_wide4(n, x, xs, rows, y + c * ys, ys, out + c * oy, oy);
+        if (rows == nx) return;
+        x += rows * xs;
+        out += rows;
+        nx -= rows;
+    }
+#endif
     if (n % 8 != 0) {
         for (int r = 0; r < nx; r++) {
             for (int c = 0; c < ny; c++) {
@@ -980,6 +1003,14 @@ void oxe_dot_f16_tile_f32(int n, const ggml_fp16_t * x, int64_t xs, int nx, cons
 // beyond n (see the tail rule above); x rows must be readable up to max(n_full).
 void oxe_dot_f16_tile(int n, const ggml_fp16_t * x, int64_t xs, int nx, const ggml_fp16_t * y, int64_t ys, int ny,
                       float * out, int64_t ox, int64_t oy, const int * n_full) {
+#ifdef OXE_W4_KV
+    // A padded tail can change negative zero. Keep the reference fixup there.
+    if (!n_full && n > 0 && n % 32 == 0 && nx > 0 && ny % 4 == 0 && ox == 1) {
+        for (int c = 0; c < ny; c += 4)
+            oxe_w4_half4(n, x, xs, nx, y + c * ys, ys, out + c * oy, oy);
+        return;
+    }
+#endif
     if (n % 32 != 0) {
         // ggml's scalar leftover path; not used by the engine (n is a multiple of 32 there)
         for (int r = 0; r < nx; r++) {
@@ -1247,20 +1278,29 @@ void oxe_attn_softmax_row_f16(const float * kq, int pos, int n_kv, float scale, 
 // independent of the thread count.
 // ---------------------------------------------------------------------------------------------
 
-// One (KV head, position chunk) work item. s: unscaled scores [col][ss] (f32; overwritten).
-// nvalid[c]: column c's valid prefix of the chunk (0..len; masked positions are not read).
-// len % 32 == 0: V^T rows vt + d*v_stride are read on [0, len) (finite beyond the valid prefix;
-// those weights are +0). len_full (>= len, % 32 == 0): the dot length the result must equal
-// (oxe_dot_f16_tile's tail rule; V^T rows readable and finite up to it): the full chunk, so a
-// column's partial does not depend on how far the run's last lane reaches (batch invariance).
-// p16: ncol*len halves of scratch. Writes the partial
-// out[c*hd + d] = sum_p f16(exp(scale*s[c][p] - m_c)) * V[p][d] (f16 accumulation, one chunk),
-// m[c] = max_p scale*s[c][p] (-inf when nvalid[c] == 0) and l[c] = sum_p f16(...) in f32 (0 then):
-// ml[c] = m, ml[ncol + c] = l.
-void oxe_attn_fchunk_f16(float * s, int64_t ss, int ncol, const int * nvalid, int len, int len_full, float scale,
-                         const ggml_fp16_t * vt, int64_t v_stride, int hd, ggml_fp16_t * p16, float * out,
-                         float * ml) {
-    for (int c = 0; c < ncol; c++) {
+// Both KV formats use the same half-rounded probabilities and ordered sum.
+static inline void oxe_chunk_weights(const float * s, int64_t ss, int ncol, const int * nvalid,
+                                     int len, float scale, ggml_fp16_t * p16, float * ml) {
+    int c0 = 0;
+#ifdef OXE_W4_KV
+    // The assembly uses a single rounding for scale*x - max. Check the
+    // compiler's NEON contraction policy once, including custom CXXFLAGS.
+    // (1 + 2^-23)^2 - (1 + 2^-22) is 2^-46 fused and zero unfused.
+    static const bool fused = [] {
+        volatile float input = 0x1.000002p0f;
+        const float32x4_t x = vdupq_n_f32(input);
+        const float32x4_t m = vdupq_n_f32(0x1.000004p0f);
+        return vgetq_lane_f32(vsubq_f32(vmulq_n_f32(x, input), m), 0) != 0.0f;
+    }();
+    if (fused && ncol >= 4 && len > 0 && len % 4 == 0) {
+        for (; c0 < (ncol & ~3); c0 += 4) {
+            if (nvalid[c0] < len || nvalid[c0 + 1] < len || nvalid[c0 + 2] < len || nvalid[c0 + 3] < len)
+                break;
+            oxe_w4_chunk4(s + c0 * ss, ss, p16 + (int64_t) c0 * len, len, len, ml + c0, ml + ncol + c0, scale);
+        }
+    }
+#endif
+    for (int c = c0; c < ncol; c++) {
         const float * x = s + (int64_t) c * ss;
         ggml_fp16_t * p = p16 + (int64_t) c * len;
         const int nv = std::min(std::max(nvalid[c], 0), len);
@@ -1315,6 +1355,22 @@ void oxe_attn_fchunk_f16(float * s, int64_t ss, int ncol, const int * nvalid, in
         ml[c] = m;
         ml[ncol + c] = l;
     }
+}
+
+// One (KV head, position chunk) work item. s: unscaled scores [col][ss] (f32; overwritten).
+// nvalid[c]: column c's valid prefix of the chunk (0..len; masked positions are not read).
+// len % 32 == 0: V^T rows vt + d*v_stride are read on [0, len) (finite beyond the valid prefix;
+// those weights are +0). len_full (>= len, % 32 == 0): the dot length the result must equal
+// (oxe_dot_f16_tile's tail rule; V^T rows readable and finite up to it): the full chunk, so a
+// column's partial does not depend on how far the run's last lane reaches (batch invariance).
+// p16: ncol*len halves of scratch. Writes the partial
+// out[c*hd + d] = sum_p f16(exp(scale*s[c][p] - m_c)) * V[p][d] (f16 accumulation, one chunk),
+// m[c] = max_p scale*s[c][p] (-inf when nvalid[c] == 0) and l[c] = sum_p f16(...) in f32 (0 then):
+// ml[c] = m, ml[ncol + c] = l.
+void oxe_attn_fchunk_f16(float * s, int64_t ss, int ncol, const int * nvalid, int len, int len_full, float scale,
+                         const ggml_fp16_t * vt, int64_t v_stride, int hd, ggml_fp16_t * p16, float * out,
+                         float * ml) {
+    oxe_chunk_weights(s, ss, ncol, nvalid, len, scale, p16, ml);
     int nf[256];
     const bool tail = len_full > len && ncol <= 256;
     for (int c = 0; tail && c < ncol; c++) {
@@ -1356,6 +1412,13 @@ void oxe_attn_fmerge_f32(int nch, const float * part, int64_t ps, const float * 
     }
     const float inv = 1.0f / lsum;
     int d = d0;
+#ifdef OXE_W4_KV
+    if (nch > 0 && d0 >= 0 && d1 > d0 && d1 - d0 >= 16) {
+        const int count = (d1 - d0) & ~15;
+        oxe_w4_merge(nch, part + d, ps, w, gate + d, out + d, count, inv);
+        d += count;
+    }
+#endif
     for (; d < d1 && (d & 3); d++) {
         float acc = 0.0f;
         for (int c = 0; c < nch; c++) {
@@ -1614,6 +1677,15 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                     }
                 }
             }
+#ifdef OXE_W4_KV
+            if (nr == 4 && ox == 1 && cg_cnt % 2 == 0 && cg_base + cg_cnt <= ny / 4) {
+                for (int cg = 0; cg < cg_cnt; cg += 2) {
+                    oxe_w4_qk8(nb, xr[0], xs, y_qs[cg * nb], y_dy[cg * nb],
+                               out + r0 + (cg_base + cg) * 4 * oy, oy);
+                }
+                continue;
+            }
+#endif
             // When cg_cnt > 2 (ny >= 12: verify batches T=4..32), pack the 4 x rows ONCE outside
             // the cg loop (1.1 KiB in L1D) so every column tile reuses pre-packed SMMLA x operands.
             if (cg_cnt > 2) {
@@ -2053,6 +2125,9 @@ static const uint8_t oxe_q8_tbl[32] = {255, 255, 255, 0, 255, 255, 255, 1, 255, 
 // weights [p][wst] (d * prob, exact in f32). Stores the first nst columns.
 static inline void oxe_pv_q8_fp_tile8(int np, const uint8_t * b, int64_t vs, const float * w, int64_t wst, float * out,
                                       int64_t os, int nst) {
+#ifdef OXE_W4_KV
+    if (np > 0 && nst == 8) return oxe_w4_pv8(np, b, vs, w, wst, out, os);
+#endif
 #ifdef KERNELS_SYS_WAVE2_ENABLED
     if (np > 0 && nst > 0) return oxe_w2_pv8(np, b, vs, w, wst, out, os, nst);
 #endif
@@ -2092,6 +2167,9 @@ static inline void oxe_pv_q8_fp_tile8(int np, const uint8_t * b, int64_t vs, con
 // The same for 16 dims x 4 columns (the last column group when round_up(ncol, 4) % 8 == 4).
 static inline void oxe_pv_q8_fp_tile4(int np, const uint8_t * b, int64_t vs, const float * w, int64_t wst, float * out,
                                       int64_t os, int nst) {
+#ifdef OXE_W4_KV
+    if (np > 0 && nst == 4) return oxe_w4_pv4(np, b, vs, w, wst, out, os);
+#endif
 #ifdef KERNELS_SYS_WAVE2_ENABLED
     if (np > 0 && nst > 0) return oxe_w2_pv4(np, b, vs, w, wst, out, os, nst);
 #endif
@@ -2381,7 +2459,14 @@ void oxe_pv_q8_fast(int hd, const uint8_t * v, int64_t vs, int p0, int p1, const
         }
         const uint8_t * v0 = v + (int64_t) p0 * vs;
         if (n_active == np) {
-            for (int c = 0; c < ncol; c++) {
+            int first = 0;
+#ifdef OXE_W4_KV
+            if (np % 4 == 0) {
+                for (; first <= ncol - 4; first += 4)
+                    oxe_w4_probs(prob + first * ps + p0, ps, pf + first, nc4, np);
+            }
+#endif
+            for (int c = first; c < ncol; c++) {
                 const uint16_t * pc = prob + (int64_t) c * ps + p0;
                 int p = 0;
                 for (; p + 4 <= np; p += 4) {
@@ -2533,61 +2618,7 @@ void oxe_attn_fchunk_q8_ex(float * s, int64_t ss, int ncol, const int * nvalid, 
                            const uint8_t * const * v_local, int local_off, int n_local,
                            int64_t vs, int hd, ggml_fp16_t * p16, void * pv_scr,
                            float * out, float * ml, int pv_bits, int pin_head, int pin_tail) {
-    for (int c = 0; c < ncol; c++) {
-        const float * x = s + (int64_t) c * ss;
-        ggml_fp16_t * p = p16 + (int64_t) c * len;
-        const int nv = std::min(std::max(nvalid[c], 0), len);
-        float m = -INFINITY;
-        float l = 0.0f;
-        int i = 0;
-        if (nv > 0) {
-            // 2-pass fused softmax (bit-identical to scale + max + soft_max + f16 convert, zero stores to s):
-            // Pass 1: read-only scaled max over [0, nv).
-            float32x4_t vmax0 = vdupq_n_f32(-INFINITY);
-            float32x4_t vmax1 = vdupq_n_f32(-INFINITY);
-            int j = 0;
-            for (; j + 7 < nv; j += 8) {
-                vmax0 = vmaxq_f32(vmax0, vmulq_n_f32(vld1q_f32(x + j + 0), scale));
-                vmax1 = vmaxq_f32(vmax1, vmulq_n_f32(vld1q_f32(x + j + 4), scale));
-            }
-            float32x4_t vmax = vmaxq_f32(vmax0, vmax1);
-            for (; j + 3 < nv; j += 4) {
-                vmax = vmaxq_f32(vmax, vmulq_n_f32(vld1q_f32(x + j), scale));
-            }
-            m = vmaxvq_f32(vmax);
-            for (; j < nv; j++) {
-                const float v = x[j] * scale;
-                if (v > m) {
-                    m = v;
-                }
-            }
-            // Pass 2: exp(scale*x - m) -> f16 weights + exact f32 sum of those f16 weights.
-#ifdef KERNELS_SYS_WAVE2_ENABLED
-            i = nv & ~3;
-            if (i) l = chunk_weights(x, p, i / 4, scale, m);
-#else
-            const float32x4_t vm = vdupq_n_f32(m);
-            float32x4_t acc = vdupq_n_f32(0.0f);
-            for (; i + 3 < nv; i += 4) {
-                const float32x4_t val = ggml_v_expf(vsubq_f32(vmulq_n_f32(vld1q_f32(x + i), scale), vm));
-                const float16x4_t h = vcvt_f16_f32(val);
-                vst1_f16((__fp16 *) (p + i), h);
-                acc = vaddq_f32(acc, vcvt_f32_f16(h));
-            }
-            l = vaddvq_f32(acc);
-#endif
-            for (; i < nv; i++) {
-                const __fp16 h = (__fp16) expf(x[i] * scale - m);
-                memcpy(p + i, &h, 2);
-                l += (float) h;
-            }
-        }
-        for (; i < len; i++) {
-            p[i] = 0;
-        }
-        ml[c] = m;
-        ml[ncol + c] = l;
-    }
+    oxe_chunk_weights(s, ss, ncol, nvalid, len, scale, p16, ml);
     if (n_cached > 0) {
         if (pv_bits == 16 || pv_bits == 8) {
             oxe_pv_q8_int_pinned(hd, v_cached, vs, 0, n_cached, p16, len, ncol, out, pv_scr, pv_bits, pin_head,
