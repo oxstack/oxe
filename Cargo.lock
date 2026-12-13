@@ -428,6 +428,7 @@ version = "0.5.18"
 dependencies = [
  "memmap2",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -748,7 +749,9 @@ dependencies = [
  "oxe-supervisor",
  "oxn",
  "sched",
+ "serde",
  "serde_json",
+ "sha2",
  "tokenizer",
  "tokio",
  "toml_edit",

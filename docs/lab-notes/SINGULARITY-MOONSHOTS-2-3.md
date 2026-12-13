@@ -98,8 +98,13 @@ From the repository root, with the Rust toolchain and GCC installed:
 cargo fmt --check
 python3 -I tools/ci/scan_tree.py
 cargo test --locked -p gguf --test env_documented
-cargo test --locked --workspace --no-fail-fast
+cargo test --locked -p model -p kernels-sys --lib -- cohort_kv exact_delta
 ```
+
+Run `cargo test --locked --workspace --no-fail-fast` on native ARM64.
+The unfiltered suite also invokes ARM-only kernels. For example, on
+x86_64 the existing image-dit float attention test reaches the
+`i8g_fattn_qk_f32` stub and aborts.
 
 For Linux ARM64 QEMU, put an Arm GNU toolchain supporting the repo's
 `+nosme` flag and qemu-aarch64 on PATH. Use the toolchain's matching
@@ -137,7 +142,7 @@ cargo test --locked -p model -p kernels-sys --lib -- cohort_kv exact_delta
 taskset -c "$cpu" cargo test --release --locked -p model --lib cohort_kv::tests::bench_cohort -- --ignored --exact --nocapture
 ```
 
-Use Python 3.11+ and a scratch directory outside the repository. The
+Use Python 3.12+ and a scratch directory outside the repository. The
 script checks both input hashes before mapping weights. Run on the same
 core, then repeat with other thresholds to find the local crossover.
 
