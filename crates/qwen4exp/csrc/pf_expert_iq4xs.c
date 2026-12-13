@@ -95,6 +95,12 @@ void pf_expert_iq4xs_rows(int64_t ne00, const void * vx, int64_t nrows, const in
     }
 }
 
+#ifdef FG_WAVE4
+_Static_assert(sizeof(block_iq4_xs) == 136 && sizeof(block_q8_K) == 292, "IQ4_XS decode strides");
+extern void oxe_w4_iq4xs(const block_iq4_xs *, const block_iq4_xs *, const block_iq4_xs *,
+                         const block_iq4_xs *, const block_q8_K *, int64_t, const int8_t *, float *);
+#endif
+
 // Multi-lane GEMV for raw IQ4_XS (nl in 1..=4):
 // - nl == 1: 4-row unrolled GEMV sharing each Q8_K activation block across 4 independent rows (4x fewer
 //   activation loads and higher IPC on wide OoO ARM64 cores).
@@ -115,6 +121,12 @@ void pf_expert_iq4xs_vl(int64_t ne00, const void * vx, int64_t nrows, const void
             const block_iq4_xs * r1 = bx + (r + 1) * nb;
             const block_iq4_xs * r2 = bx + (r + 2) * nb;
             const block_iq4_xs * r3 = bx + (r + 3) * nb;
+#ifdef FG_WAVE4
+            if (nb > 0) {
+                oxe_w4_iq4xs(r0, r1, r2, r3, y0, nb, kvalues_iq4nl, dst + r);
+                continue;
+            }
+#endif
             float sf0 = 0.0f, sf1 = 0.0f, sf2 = 0.0f, sf3 = 0.0f;
             for (int64_t ibl = 0; ibl < nb; ++ibl) {
                 if (ibl + 1 < nb) {

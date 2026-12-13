@@ -2,7 +2,7 @@
 // hand us up to eight running sums and d_w*d_x products in registers,
 // and emit its own vmlsq (fused on Clang, separate on GCC) for the bias.
 // v16..23 are independent integer dots, v24..29 packed/unpacked weights,
-// v30..31 X. Each k step visits all active dots before reusing any.
+// v30..31 X for low nibbles, v28..31 X for high nibbles. Each k step visits all active dots before reusing any.
 // X is [4 sub-block pairs][8 k steps][NP token pairs][16 bytes].
 template <int NP>
 OXE_VL_INLINE void oxe_q4k_dot_wide(const uint8_t *w, const int8_t *x, const int16_t *sc,
@@ -38,13 +38,41 @@ OXE_VL_INLINE void oxe_q4k_dot_wide(const uint8_t *w, const int8_t *x, const int
         smmla v23.4s, \weight, v31.16b
         .endif
         .endm
+        // Once all low nibbles have retired, four consecutive
+        // registers are available for the next four activation pairs.
+        .macro high weight
+        ld1 {v28.16b-v31.16b}, [%[x]], #64
+        smmla v16.4s, \weight, v28.16b
+        smmla v17.4s, \weight, v29.16b
+        smmla v18.4s, \weight, v30.16b
+        smmla v19.4s, \weight, v31.16b
+        .if %c[np] == 5
+        ldr q28, [%[x]], #16
+        .elseif %c[np] == 6
+        ldp q28, q29, [%[x]], #32
+        .elseif %c[np] == 7
+        ld1 {v28.16b-v30.16b}, [%[x]], #48
+        .else
+        ld1 {v28.16b-v31.16b}, [%[x]], #64
+        .endif
+        smmla v20.4s, \weight, v28.16b
+        .if %c[np] >= 6
+        smmla v21.4s, \weight, v29.16b
+        .endif
+        .if %c[np] >= 7
+        smmla v22.4s, \weight, v30.16b
+        .endif
+        .if %c[np] == 8
+        smmla v23.4s, \weight, v31.16b
+        .endif
+        .endm
         .macro active op, reg, idx
         .if \idx < %c[np]
         .ifc \op,movi
         movi \reg, #0
         .else
         .ifc \op,mul
-        mul \reg, \reg, v24.4s
+        mul \reg, \reg, v29.4s
         .else
         scvtf \reg, \reg
         .endif
@@ -62,8 +90,8 @@ OXE_VL_INLINE void oxe_q4k_dot_wide(const uint8_t *w, const int8_t *x, const int
         active \op, v23.4s, 7
         .endm
         .macro accumulate
-        ldr d24, [x10], #8
-        sshll v24.4s, v24.4h, #0
+        ldr d29, [x10], #8
+        sshll v29.4s, v29.4h, #0
         each_dot mul
         each_dot scvtf
         fmla %0.4s, %[d0].4s, v16.4s
@@ -102,18 +130,19 @@ OXE_VL_INLINE void oxe_q4k_dot_wide(const uint8_t *w, const int8_t *x, const int
         ushr v27.16b, v27.16b, #4
         dots v28.16b, (32 * %c[np])
         dots v29.16b, (48 * %c[np])
-        ushr v28.16b, v24.16b, #4
+        ushr v24.16b, v24.16b, #4
+        add %[x], %[x], #(64 * %c[np])
         accumulate
         each_dot movi
-        dots v28.16b, (64 * %c[np])
-        dots v25.16b, (80 * %c[np])
-        dots v26.16b, (96 * %c[np])
-        dots v27.16b, (112 * %c[np])
+        high v24.16b
+        high v25.16b
+        high v26.16b
+        high v27.16b
         accumulate
-        add %[x], %[x], #(128 * %c[np])
         add %[w], %[w], #256
         subs w9, w9, #1
         b.ne 1b
+        .purgem high
         .purgem dots
         .purgem active
         .purgem each_dot
@@ -140,37 +169,48 @@ OXE_VL_INLINE void oxe_q4k_dot_narrow(const uint8_t *w, const int8_t *x, const i
     float32x4_t a[4] = {};
     for (int p = 0; p < NP; ++p) a[p] = acc[p];
     asm volatile(R"(
-        .macro pair offset, i, lo, hi
+        // Keep the next three packed weights in v8..10 while the
+        // current low/high SMMLA chains consume paired activations.
+        .macro pair i, lo, hi, next_lo, next_hi
         .if \i < %c[np]
-        ldp q27, q28, [%[x], #((\offset * %c[np] + \i) * 32)]
-        smmla \lo, v25.16b, v27.16b
-        smmla \hi, v24.16b, v28.16b
+        .if \i + 1 < %c[np]
+        ld1 {v12.16b-v15.16b}, [%[x]], #64
+        .else
+        ldp q12, q13, [%[x]], #32
+        .endif
+        smmla \lo, v25.16b, v12.16b
+        smmla \hi, v24.16b, v13.16b
+        .if \i + 1 < %c[np]
+        smmla \next_lo, v25.16b, v14.16b
+        smmla \next_hi, v24.16b, v15.16b
+        .endif
         .endif
         .endm
-        .macro step offset
-        ldr q24, [%[w], #(64 * \offset)]
-        and v25.16b, v24.16b, v26.16b
-        ushr v24.16b, v24.16b, #4
-        pair \offset, 0, v16.4s, v20.4s
-        pair \offset, 1, v17.4s, v21.4s
-        pair \offset, 2, v18.4s, v22.4s
-        pair \offset, 3, v19.4s, v23.4s
+        .macro step packed
+        and v25.16b, \packed, v26.16b
+        ushr v24.16b, \packed, #4
+        pair 0, v16.4s, v20.4s, v17.4s, v21.4s
+        pair 2, v18.4s, v22.4s, v19.4s, v23.4s
         .endm
         movi v26.16b, #15
         mov w9, #4
     1:
+        ldr q24, [%[w]]
         ldr q29, [%[sc]], #16
+        ldr q8, [%[w], #64]
         .irp i,16,17,18,19,20,21,22,23
         .if ((\i - 16) & 3) < %c[np]
         movi v\i\().4s, #0
         .endif
         .endr
-        step 0
+        step v24.16b
+        ldr q9, [%[w], #128]
         sshll v30.4s, v29.4h, #0
-        step 1
+        step v8.16b
+        ldr q10, [%[w], #192]
         sshll2 v31.4s, v29.8h, #0
-        step 2
-        step 3
+        step v9.16b
+        step v10.16b
         .macro scale i, lo, hi
         .if \i < %c[np]
         mul \lo, \lo, v30.4s
@@ -196,7 +236,6 @@ OXE_VL_INLINE void oxe_q4k_dot_narrow(const uint8_t *w, const int8_t *x, const i
         .if %c[np] >= 4
         fmla %3.4s, %[d3].4s, v19.4s
         .endif
-        add %[x], %[x], #(128 * %c[np])
         add %[w], %[w], #256
         fmla %0.4s, %[d0].4s, v20.4s
         .if %c[np] >= 2
@@ -218,7 +257,7 @@ OXE_VL_INLINE void oxe_q4k_dot_narrow(const uint8_t *w, const int8_t *x, const i
           [x] "+&r"(x), [w] "+&r"(w), [sc] "+&r"(sc)
         : [np] "i"(NP), [d0] "w"(vld1q_f32(d[0])), [d1] "w"(vld1q_f32(d[NP > 1 ? 1 : 0])),
           [d2] "w"(vld1q_f32(d[NP > 2 ? 2 : 0])), [d3] "w"(vld1q_f32(d[NP > 3 ? 3 : 0]))
-        : "x9", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+        : "x9", "v8", "v9", "v10", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
           "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "cc", "memory");
     for (int p = 0; p < NP; ++p) acc[p] = a[p];
 }

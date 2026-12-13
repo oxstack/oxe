@@ -93,6 +93,7 @@ entry oxe_w3_mat4
     absmax16
     subs w6,w6,#1
     b.ne 3b
+.macro pack_mat4
     fmax v0.4s,v0.4s,v1.4s
     fmax v2.4s,v2.4s,v3.4s
     fmax v0.4s,v0.4s,v2.4s
@@ -136,12 +137,14 @@ entry oxe_w3_mat4
 8:
     ldp q0,q1,[x4],#32
     ldp q2,q3,[x4],#32
-    .irp i,0,1,2,3
-    fmul v\i\().4s,v\i\().4s,v28.s[0]
-    .endr
-    .irp i,0,1,2,3
-    fcvtns v\i\().4s,v\i\().4s
-    .endr
+    fmul v0.4s,v0.4s,v28.s[0]
+    fmul v1.4s,v1.4s,v28.s[0]
+    fmul v2.4s,v2.4s,v28.s[0]
+    fmul v3.4s,v3.4s,v28.s[0]
+    fcvtns v0.4s,v0.4s
+    fcvtns v1.4s,v1.4s
+    fcvtns v2.4s,v2.4s
+    fcvtns v3.4s,v3.4s
     sqxtn v4.4h,v0.4s
     sqxtn v5.4h,v2.4s
     sqxtn2 v4.8h,v1.4s
@@ -158,6 +161,9 @@ entry oxe_w3_mat4
     add x7,x7,#24
     subs w8,w8,#1
     b.ne 7b
+.endm
+
+    pack_mat4
     add x3,x3,#1
     cmp x3,#4
     b.lo 2b

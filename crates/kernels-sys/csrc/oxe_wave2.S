@@ -27,31 +27,47 @@ entry quantize_row_q8_0
     ldp q4, q5, [x0, #64]
     ldp q6, q7, [x0, #96]
     add x0, x0, #128
-    .irp i,0,1,2,3,4,5,6,7
-    fabs v2\i\().4s, v\i\().4s
-    .endr
-    fmax v20.4s, v20.4s, v21.4s
-    fmax v22.4s, v22.4s, v23.4s
+.macro pack_q80
+    fabs v24.4s, v0.4s
+    fabs v25.4s, v1.4s
+    fabs v26.4s, v2.4s
+    fabs v27.4s, v3.4s
+    fabs v28.4s, v4.4s
+    fabs v29.4s, v5.4s
     fmax v24.4s, v24.4s, v25.4s
     fmax v26.4s, v26.4s, v27.4s
-    fmax v20.4s, v20.4s, v22.4s
+    fabs v25.4s, v6.4s
+    fabs v27.4s, v7.4s
+    fmax v28.4s, v28.4s, v29.4s
     fmax v24.4s, v24.4s, v26.4s
-    fmax v20.4s, v20.4s, v24.4s
-    fmaxv s20, v20.4s
-    fdiv s20, s20, s30
-    fcmp s20, #0.0
+    fmax v25.4s, v25.4s, v27.4s
+    fmax v28.4s, v28.4s, v25.4s
+    fmax v24.4s, v24.4s, v28.4s
+    fmaxv s24, v24.4s
+    fdiv s24, s24, s30
+    fcmp s24, #0.0
     b.eq 2f
-    fdiv s21, s31, s20
+    fdiv s25, s31, s24
 2:
-    fcsel s21, s20, s21, eq
-    fcvt h20, s20
-    str h20, [x1], #2
-    .irp i,0,1,2,3,4,5,6,7
-    fmul v\i\().4s, v\i\().4s, v21.s[0]
-    .endr
-    .irp i,0,1,2,3,4,5,6,7
-    fcvtns v\i\().4s, v\i\().4s
-    .endr
+    fcsel s25, s24, s25, eq
+    fcvt h24, s24
+    str h24, [x1], #2
+    fmul v0.4s, v0.4s, v25.s[0]
+    fmul v1.4s, v1.4s, v25.s[0]
+    fmul v2.4s, v2.4s, v25.s[0]
+    fmul v3.4s, v3.4s, v25.s[0]
+    fmul v4.4s, v4.4s, v25.s[0]
+    fmul v5.4s, v5.4s, v25.s[0]
+    fmul v6.4s, v6.4s, v25.s[0]
+    fmul v7.4s, v7.4s, v25.s[0]
+    fcvtns v0.4s, v0.4s
+    fcvtns v1.4s, v1.4s
+    fcvtns v2.4s, v2.4s
+    fcvtns v3.4s, v3.4s
+    fcvtns v4.4s, v4.4s
+    fcvtns v5.4s, v5.4s
+    fcvtns v6.4s, v6.4s
+    fcvtns v7.4s, v7.4s
     uzp1 v0.8h, v0.8h, v1.8h
     uzp1 v2.8h, v2.8h, v3.8h
     uzp1 v4.8h, v4.8h, v5.8h
@@ -59,6 +75,9 @@ entry quantize_row_q8_0
     uzp1 v0.16b, v0.16b, v2.16b
     uzp1 v4.16b, v4.16b, v6.16b
     stp q0, q4, [x1], #32
+.endm
+
+    pack_q80
     subs x2, x2, #1
     b.ne 1b
 3:
@@ -177,6 +196,7 @@ entry oxe_w2_q8k
     subs w4, w4, #1
     b.ne 2b
 .Lreduce:
+.macro pack_q8k
     fmax v0.4s, v0.4s, v1.4s
     fmax v2.4s, v2.4s, v3.4s
     fmax v0.4s, v0.4s, v2.4s
@@ -196,11 +216,11 @@ entry oxe_w2_q8k
     uzp1 v2.8h, v2.8h, v3.8h
     xtn v2.8b, v2.8h
     fmov x5, d2
-    cbnz x5, .Lfound
+    cbnz x5, .Lfound\@
     cmp x4, x3
     b.lo 3b
     b 4f
-.Lfound:
+.Lfound\@:
     rbit x5, x5
     clz x5, x5
     sub x4, x4, #32
@@ -216,20 +236,23 @@ entry oxe_w2_q8k
     ldp q0, q1, [x0]
     ldp q2, q3, [x0, #32]
     add x0, x0, #64
-    .irp i,4,5,6,7
-    mov v\i\().16b, v29.16b
-    .endr
+    mov v4.16b, v29.16b
+    mov v5.16b, v29.16b
+    mov v6.16b, v29.16b
+    mov v7.16b, v29.16b
     fmla v4.4s, v0.4s, v28.s[0]
     fmla v5.4s, v1.4s, v28.s[0]
     fmla v6.4s, v2.4s, v28.s[0]
     fmla v7.4s, v3.4s, v28.s[0]
     // Extract mantissa minus 0x400000, then saturate to signed bytes.
-    .irp i,4,5,6,7
-    and v\i\().16b, v\i\().16b, v25.16b
-    .endr
-    .irp i,4,5,6,7
-    sub v\i\().4s, v\i\().4s, v27.4s
-    .endr
+    and v4.16b, v4.16b, v25.16b
+    and v5.16b, v5.16b, v25.16b
+    and v6.16b, v6.16b, v25.16b
+    and v7.16b, v7.16b, v25.16b
+    sub v4.4s, v4.4s, v27.4s
+    sub v5.4s, v5.4s, v27.4s
+    sub v6.4s, v6.4s, v27.4s
+    sub v7.4s, v7.4s, v27.4s
     sqxtn v0.4h, v4.4s
     sqxtn2 v0.8h, v5.4s
     sqxtn v1.4h, v6.4s
@@ -247,9 +270,18 @@ entry oxe_w2_q8k
     movi v0.4s, #0
     str wzr, [x1]
     add x4, x1, #4
-    .irp i,0,32,64,96,128,160,192,224,256
-    stp q0, q0, [x4, #\i]
-    .endr
+    stp q0, q0, [x4, #0]
+    stp q0, q0, [x4, #32]
+    stp q0, q0, [x4, #64]
+    stp q0, q0, [x4, #96]
+    stp q0, q0, [x4, #128]
+    stp q0, q0, [x4, #160]
+    stp q0, q0, [x4, #192]
+    stp q0, q0, [x4, #224]
+    stp q0, q0, [x4, #256]
+.endm
+
+    pack_q8k
 8:
     add x1, x1, #292
     subs x2, x2, #1
@@ -420,11 +452,9 @@ finish ggml_vec_dot_q8_0_q8_0_generic
 
 // Four K positions by 1..4 queries. Keep K live across columns.
 // x0 blocks, x1 K, x2 K stride, x3 Q, x4 Q stride, x5 out, x6/x7 float strides.
-.macro score acc
-    ldr h26, [x12], #2
-    ldp q0, q1, [x12]
-    sub x12, x12, #2
-    add x12, x12, x4
+.macro score acc, query
+    ldr h26, [\query], #2
+    ldp q0, q1, [\query], #32
     fcvt s26, h26
     movi v2.4s, #0
     movi v3.4s, #0
@@ -453,6 +483,9 @@ entry oxe_w2_qk\cols
     add x9, x1, x2
     add x10, x9, x2
     add x11, x10, x2
+    add x13, x3, x4
+    add x14, x13, x4
+    add x15, x14, x4
     prfm pldl1keep, [x1, x2, lsl #3]
     movi v28.4s, #0
     movi v29.4s, #0
@@ -469,17 +502,15 @@ entry oxe_w2_qk\cols
     ldp q20, q21, [x10], #32
     ldp q22, q23, [x11], #32
     fcvtl v24.4s, v24.4h
-    mov x12, x3
-    add x3, x3, #34
-    score 28
+    score 28, x3
     .if \cols >= 2
-    score 29
+    score 29, x13
     .endif
     .if \cols >= 3
-    score 30
+    score 30, x14
     .endif
     .if \cols >= 4
-    score 31
+    score 31, x15
     .endif
     subs w0, w0, #1
     b.ne 1b
@@ -541,16 +572,14 @@ entry oxe_w2_pv\cols
 1:
     prfm pldl1keep, [x1, x2, lsl #3]
 .if \cols == 4
-    ldr q5, [x1]
-    ldr q6, [x3]
+    ld1 {v5.16b}, [x1], x2
+    ld1 {v6.4s}, [x3], x4
     sxtl2 v4.8h, v5.16b
 .else
-    ldr d5, [x1]
-    ldp q6, q7, [x3]
+    ld1 {v5.8b}, [x1], x2
+    ld1 {v6.4s,v7.4s}, [x3], x4
 .endif
     sxtl v5.8h, v5.8b
-    add x1, x1, x2
-    add x3, x3, x4
     sxtl v0.4s, v5.4h
     sxtl2 v1.4s, v5.8h
 .if \cols == 4
@@ -786,5 +815,9 @@ entry oxe_w2_soft_exp
     fmov d0, d31
 finish oxe_w2_soft_exp
 #include "oxe_wave3_loops.S"
+#ifdef KERNELS_SYS_WAVE4
+#include "oxe_wave4_fused.S"
+#endif
+#include "oxe_wave4_oryon.S"
 #endif
 .section .note.GNU-stack,"",%progbits

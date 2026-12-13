@@ -15,9 +15,8 @@ OXE_VL_INLINE void oxe_q4k_decode_block(const block_q4_Kx8 &w, const int8_t *x,
     const uint8x16_t last = {8,9,10,11,8,9,10,11,20,21,22,23,20,21,22,23};
     const int8x16_t shift = {0,0,0,0,-4,-4,-4,-4,0,0,0,0,-4,-4,-4,-4};
     asm volatile(R"(
-        .macro step off
-        ldp q18, q19, [%[q], #\off]
-        ldp q20, q21, [%[q], #(\off + 32)]
+        .macro step
+        ld1 {v18.16b-v21.16b}, [%[q]], #64
         ld1r {v26.2d}, [%[x]], #8
         ld1r {v27.2d}, [%[y]], #8
         and v22.16b, v18.16b, v28.16b
@@ -44,16 +43,16 @@ OXE_VL_INLINE void oxe_q4k_decode_block(const block_q4_Kx8 &w, const int8_t *x,
         .irp r,v10.4s,v11.4s,v12.4s,v13.4s,v14.4s,v15.4s,v16.4s,v17.4s
         movi \r, #0
         .endr
-        ldr q30, [%[s]]
-        ldr d31, [%[s], #16]
-        step 0
+        ldr q30, [%[s]], #16
+        ldr d31, [%[s]], #8
+        step
         tbl v18.16b, {v30.16b,v31.16b}, %[first].16b
         tbl v31.16b, {v30.16b,v31.16b}, %[last].16b
         ushr v19.16b, v18.16b, #6
         ushl v31.16b, v31.16b, %[shift].16b
         and v30.16b, v18.16b, v29.16b
         sli v31.16b, v19.16b, #4
-        step 64
+        step
         trn1 v18.4s, v30.4s, v31.4s
         trn2 v31.4s, v30.4s, v31.4s
         ushll v20.8h, v31.8b, #0
@@ -64,9 +63,8 @@ OXE_VL_INLINE void oxe_q4k_decode_block(const block_q4_Kx8 &w, const int8_t *x,
         smlal2 %3.4s, v20.8h, %[bs].h[0]
         smlal %2.4s, v21.4h, %[bs].h[1]
         smlal2 %3.4s, v21.8h, %[bs].h[1]
-        step 128
-        step 192
-        add %[q], %[q], #256
+        step
+        step
         addp v10.4s, v10.4s, v11.4s
         addp v12.4s, v12.4s, v13.4s
         addp v14.4s, v14.4s, v15.4s
@@ -84,7 +82,6 @@ OXE_VL_INLINE void oxe_q4k_decode_block(const block_q4_Kx8 &w, const int8_t *x,
         scvtf v14.4s, v14.4s
         scvtf v16.4s, v16.4s
         ext %[bs].16b, %[bs].16b, %[bs].16b, #4
-        add %[s], %[s], #24
         fmla %0.4s, %[d0].4s, v10.4s
         fmla %1.4s, %[d1].4s, v12.4s
         add %[x], %[x], #32

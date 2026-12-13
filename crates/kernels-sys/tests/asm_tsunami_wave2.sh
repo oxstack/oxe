@@ -24,7 +24,7 @@ build() {
     "${c[@]}" "${flags[@]}" "${defs[@]}" -c csrc/oxe_wave2.S -o "$p.S.o"
     "$gnu-objdump" -d "$p.S.o" >"$p.dis"
     if [[ $mode == on ]]; then
-        test "$(grep -c -E '^[[:xdigit:]]+ <[^.]+>:$' "$p.dis")" -eq 17
+        test "$(grep -c -E '^[[:xdigit:]]+ <[^.]+>:$' "$p.dis")" -eq 26
         if grep -E '\b(w?sp|x29)\b|\bbl(r)?\b' "$p.dis"; then exit 1; fi
     else
         ! grep -q 'Disassembly of section' "$p.dis" || exit 1
@@ -52,5 +52,5 @@ for cc in gcc clang; do
         test "$(wc -c <"$p.out")" -eq 15792010
     done
     cmp "$d/$cc-off.out" "$d/$cc-on.out"
-    echo "$cc bitwise match, 17 leaf kernels, no stack access"
+    echo "$cc bitwise match, 26 leaf kernels, no stack access"
 done

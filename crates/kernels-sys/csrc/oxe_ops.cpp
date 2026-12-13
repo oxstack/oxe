@@ -20,6 +20,18 @@ extern "C" {
 void oxe_w2_rms(const float *, const float *, float *, int64_t, float);
 void oxe_w2_rope(float *, float *, const float *, int);
 void oxe_w2_silu(const float *, const float *, float *, int);
+using F16Steps = void(const __fp16 *const *, const __fp16 *const *, float16x8_t *, int64_t, int64_t, int);
+F16Steps oxe_w4_f16_1, oxe_w4_f16_2;
+// GCC contracts vsub(vmul(x, scale), max) in the production build.
+// Clang rounds the product first. Select here so mixed CC/CXX builds
+// follow the compiler that builds the intrinsics fallback.
+using ChunkWeights = float(const float *, ggml_fp16_t *, int, float, float);
+ChunkWeights oxe_w4_weights, oxe_w4_weights_split;
+#ifdef __clang__
+static constexpr auto chunk_weights = oxe_w4_weights_split;
+#else
+static constexpr auto chunk_weights = oxe_w4_weights;
+#endif
 double oxe_w2_soft_exp(const float *, float *, int, float);
 int oxe_w2_top1(const float *, int);
 using QkTile = void(int, const uint8_t *, int64_t, const uint8_t *, int64_t, float *, int64_t, int64_t);
@@ -764,6 +776,14 @@ static inline float oxe_f16_reduce(float16x8_t a0, float16x8_t a1, float16x8_t a
 template <int R, int C>
 static inline void oxe_tile_steps(int i0, int i1, const __fp16 * const * xr, const __fp16 * const * yc,
                                   float16x8_t * st, int rs) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if constexpr (R == 4 && C <= 2) {
+        if (i1 > i0 && (i1 - i0) % 32 == 0) {
+            auto tile = C == 1 ? oxe_w4_f16_1 : oxe_w4_f16_2;
+            return tile(xr, yc, st, int64_t(rs) * 16, int64_t(i0) * 2, (i1 - i0) / 32);
+        }
+    }
+#endif
     for (int j = 0; j < 4; j++) {
         float16x8_t a[R][C];
         for (int r = 0; r < R; r++) {
@@ -1269,6 +1289,10 @@ void oxe_attn_fchunk_f16(float * s, int64_t ss, int ncol, const int * nvalid, in
                 }
             }
             // Pass 2: exp(scale*x - m) -> f16 weights + exact f32 sum of those f16 weights.
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+            i = nv & ~3;
+            if (i) l = chunk_weights(x, p, i / 4, scale, m);
+#else
             const float32x4_t vm = vdupq_n_f32(m);
             float32x4_t acc = vdupq_n_f32(0.0f);
             for (; i + 3 < nv; i += 4) {
@@ -1278,6 +1302,7 @@ void oxe_attn_fchunk_f16(float * s, int64_t ss, int ncol, const int * nvalid, in
                 acc = vaddq_f32(acc, vcvt_f32_f16(h));
             }
             l = vaddvq_f32(acc);
+#endif
             for (; i < nv; i++) {
                 const __fp16 h = (__fp16) expf(x[i] * scale - m);
                 memcpy(p + i, &h, 2);
@@ -1375,6 +1400,10 @@ static inline float oxe_q8_d(const uint8_t * b) {
 }
 
 }  // namespace
+
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+#include "oxe_qk8_asm.inc"
+#endif
 
 extern "C" {
 
@@ -1626,6 +1655,11 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                     float32x4_t acc10 = zf, acc11 = zf;
                     float32x4_t acc20 = zf, acc21 = zf;
                     float32x4_t acc30 = zf, acc31 = zf;
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+                    oxe_qk8<true>(nb, x01_buf, x23_buf, x_dx, nullptr,
+                        y_qs[cg * nb], y_qs[(cg + 1) * nb], y_dy[cg * nb], y_dy[(cg + 1) * nb],
+                        acc00, acc01, acc10, acc11, acc20, acc21, acc30, acc31);
+#else
                     for (int ib = 0; ib < nb; ib++) {
                         const int slot0 = cg * nb + ib;
                         const int slot1 = (cg + 1) * nb + ib;
@@ -1658,6 +1692,7 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                         acc30 = vfmaq_f32(acc30, vcvtq_f32_s32(vcombine_s32(vget_high_s32(m10), vget_high_s32(m11))), vmulq_n_f32(dy0, x_dx[ib][3]));
                         acc31 = vfmaq_f32(acc31, vcvtq_f32_s32(vcombine_s32(vget_high_s32(m12), vget_high_s32(m13))), vmulq_n_f32(dy1, x_dx[ib][3]));
                     }
+#endif
                     const float32x4_t ra0[4] = {acc00, acc10, acc20, acc30};
                     const float32x4_t ra1[4] = {acc01, acc11, acc21, acc31};
                     for (int r = 0; r < nr; r++) {
@@ -1715,6 +1750,11 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                 float32x4_t acc10 = zf, acc11 = zf;
                 float32x4_t acc20 = zf, acc21 = zf;
                 float32x4_t acc30 = zf, acc31 = zf;
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+                oxe_qk8<false>(nb, xr[0], xr[1], xr[2], xr[3],
+                    y_qs[cg * nb], y_qs[(cg + 1) * nb], y_dy[cg * nb], y_dy[(cg + 1) * nb],
+                    acc00, acc01, acc10, acc11, acc20, acc21, acc30, acc31);
+#else
                 for (int ib = 0; ib < nb; ib++) {
                     const int slot0 = cg * nb + ib;
                     const int slot1 = (cg + 1) * nb + ib;
@@ -1773,6 +1813,7 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                     acc30 = vfmaq_f32(acc30, vcvtq_f32_s32(vcombine_s32(vget_high_s32(m10), vget_high_s32(m11))), vmulq_n_f32(dy0, dx3));
                     acc31 = vfmaq_f32(acc31, vcvtq_f32_s32(vcombine_s32(vget_high_s32(m12), vget_high_s32(m13))), vmulq_n_f32(dy1, dx3));
                 }
+#endif
                 const float32x4_t ra0[4] = {acc00, acc10, acc20, acc30};
                 const float32x4_t ra1[4] = {acc01, acc11, acc21, acc31};
                 for (int r = 0; r < nr; r++) {
@@ -2521,6 +2562,10 @@ void oxe_attn_fchunk_q8_ex(float * s, int64_t ss, int ncol, const int * nvalid, 
                 }
             }
             // Pass 2: exp(scale*x - m) -> f16 weights + exact f32 sum of those f16 weights.
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+            i = nv & ~3;
+            if (i) l = chunk_weights(x, p, i / 4, scale, m);
+#else
             const float32x4_t vm = vdupq_n_f32(m);
             float32x4_t acc = vdupq_n_f32(0.0f);
             for (; i + 3 < nv; i += 4) {
@@ -2530,6 +2575,7 @@ void oxe_attn_fchunk_q8_ex(float * s, int64_t ss, int ncol, const int * nvalid, 
                 acc = vaddq_f32(acc, vcvt_f32_f16(h));
             }
             l = vaddvq_f32(acc);
+#endif
             for (; i < nv; i++) {
                 const __fp16 h = (__fp16) expf(x[i] * scale - m);
                 memcpy(p + i, &h, 2);
