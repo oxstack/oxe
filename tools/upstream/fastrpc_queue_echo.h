@@ -10,6 +10,7 @@
  * The lead is at most 64 tickets. Retire before ticket wrap.
  */
 enum { DEPTH = 64, BYTES = 112, ECHO = 1, STOP = 2, MAX_TICKET = 65536 };
+#define QUEUE_READY UINT32_MAX
 struct line {
 	_Alignas(128) uint32_t ticket;
 	uint32_t version, op, size;
@@ -50,6 +51,10 @@ static inline int echo_epoch(void *buf, size_t len, const struct service_ops *op
 
 	if (len != sizeof(*r) || !buf || (uintptr_t)buf % _Alignof(struct ring))
 		return -1;
+	/* The producer must see this before writing into the output mapping. */
+	if (ops->expired(ops->clock))
+		return -1;
+	ops->publish(&r->slots[0].reply, QUEUE_READY);
 	for (uint32_t t = 1; t <= MAX_TICKET; t++) {
 		struct slot *s = &r->slots[(t - 1) % DEPTH];
 		struct line *in = &s->request, *out = &s->reply;

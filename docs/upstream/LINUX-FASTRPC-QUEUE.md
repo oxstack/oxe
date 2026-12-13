@@ -29,7 +29,14 @@ tools/upstream/validate_fastrpc_queue.sh --probe /dev/fastrpc-cdsp
 
 Offline runs eight threaded epochs over host shared memory and checks ring
 reuse, lengths 1–112, a full ring, malformed descriptors, stale tickets,
-expiry and STOP. It prints no device timings. Probe uses QUERY only. Exit 0
+expiry and STOP. The wrapper also builds a [mock ioctl test](../../tools/upstream/test_fastrpc_queue.c)
+using a Linux memfd and GNU ld or LLD's `--wrap=ioctl`. This exercises the
+live client with queue support, both stock fallback paths, corrupt echoes,
+missing readiness, an unexpected ticket and a failed RUN. It checks that
+the transferred descriptor is closed and the fd count restored after each
+case. Mock timings are discarded. These checks exercise only userspace.
+
+Probe uses QUERY only. Exit 0
 means the requested check passed. Exit 77 means unavailable, including a
 missing node, ENOTTY (unknown ioctl) or EOPNOTSUPP (platform gate). Exit 1
 means a failure such as permission denial or corrupt data. Exit 2 means bad
@@ -141,7 +148,11 @@ and any firmware callbacks still cost time.
    mapping offset or command to execute in the kernel.
 3. The example uses 64 slots of two 128-byte lines. Each line starts with
    little-endian u32 ticket, version, operation and length, then 112 inline
-   bytes. Start at ticket 1, slot (ticket − 1) modulo 64. Write payload and
+   bytes. After entering method 2, the service publishes UINT32_MAX in
+   slot zero's reply ticket. The producer must acquire this ready signal
+   before touching the request lines. If it never arrives, discard the
+   epoch. The first completion replaces the signal with ticket 1.
+   Use slot (ticket − 1) modulo 64. Write payload and
    metadata before publishing the ticket. Acquire the matching reply before
    reading it or reusing the slot. Never exceed 64 outstanding tickets.
    One producer writes requests and one service writes replies. STOP has

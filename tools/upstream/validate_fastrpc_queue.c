@@ -168,12 +168,29 @@ static void *serve(void *arg)
 	return NULL;
 }
 
+static int wait_ticket(struct worker *w, struct line *reply, uint32_t previous, uint32_t target)
+{
+	for (;;) {
+		uint32_t seen = acquire(reply);
+		if (seen == target)
+			return 0;
+		if (seen != previous || expired(&w->deadline))
+			return 1;
+		/* STOP can be published between the first load and thread exit. */
+		if (atomic_load(&w->done))
+			return acquire(reply) != target;
+	}
+}
+
 static int exchange(struct worker *w, uint32_t t, uint32_t n, uint64_t *ns)
 {
 	struct slot *s = &w->ring->slots[(t - 1) % DEPTH];
 	struct line *req = &s->request, *reply = &s->reply;
 	uint32_t op = n ? ECHO : STOP;
+	uint32_t previous = t > DEPTH ? t - DEPTH : (t == 1 ? QUEUE_READY : 0);
 	uint8_t input[BYTES];
+	if (expired(&w->deadline) || atomic_load(&w->done))
+		return 1;
 	pattern(input, t);
 	uint64_t start = now();
 	req->version = 1;
@@ -181,13 +198,8 @@ static int exchange(struct worker *w, uint32_t t, uint32_t n, uint64_t *ns)
 	req->size = n;
 	memcpy(req->data, input, n);
 	publish(req, t);
-	while (acquire(reply) != t) {
-		if (expired(&w->deadline) || atomic_load(&w->done)) {
-			if (acquire(reply) != t)
-				return 1;
-			break;
-		}
-	}
+	if (wait_ticket(w, reply, previous, t))
+		return 1;
 	uint8_t output[BYTES];
 	memcpy(output, reply->data, n);
 	*ns = now() - start;
@@ -238,6 +250,10 @@ static int queue_test(int fd, uint32_t handle)
 	}
 	if (pthread_create(&thread, NULL, serve, &w))
 		goto unmap;
+	if (wait_ticket(&w, &r->slots[0].reply, 0, QUEUE_READY)) {
+		fprintf(stderr, "service readiness failed\n");
+		goto join;
+	}
 	for (; t <= WARM + TRIALS; t++) {
 		uint32_t n = fd < 0 ? 1 + t % BYTES : BYTES;
 		if (exchange(&w, t, n, &elapsed))
