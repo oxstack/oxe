@@ -1,6 +1,9 @@
 // Standalone B2 transaction differential test, fixture v1. No model weights.
 // g++ -std=c++17 -O2 -ffp-contract=off verify_suspend.cpp -o /tmp/b2
 // Cross: add -static -march=armv8.6-a+i8mm+dotprod, run qemu-aarch64 -cpu max.
+#ifdef NDEBUG
+#error "B2 differential checks require assertions"
+#endif
 #include "../csrc/verify_suspend.inc"
 #include <algorithm>
 #include <array>
@@ -17,10 +20,23 @@ using Row = std::array<float, 5>;
 struct State {
     float conv[3]{}, matrix[2][2]{}, kv[4]{};
 };
+#ifdef B2_SAMPLER
+struct Cursor {
+    uint64_t rng = 7283 ^ UINT64_C(0x9E3779B97F4A7C15);
+    int32_t token = 2;
+    uint32_t counts[5]{};
+};
+struct Logits {
+    float values[5];
+};
+static_assert(sizeof(Cursor) == 32 && sizeof(Logits) == 20);
+extern "C" Cursor b2_draw(Cursor, Logits, bool, int32_t);
+#else
 struct Cursor {
     uint32_t seed = 7283;
     int token = 2;
 };
+#endif
 struct Snapshot {
     State layer[40];
     Cursor cursor;
@@ -54,7 +70,14 @@ float step(State & s, float x, int l, int pos) {
 
 Row logits(float x, int pos) { return {x, .1f - x, -.0f, .01f * (pos % 17), .06f}; }
 
-void draw(Cursor & c, const Row & row, bool sample) {
+// -2 selects the ordinary scalar sampler. -1 is a verified bonus row.
+void draw(Cursor & c, const Row & row, bool sample, int proposal = -2) {
+#ifdef B2_SAMPLER
+    Logits logits;
+    std::copy(row.begin(), row.end(), logits.values);
+    c = b2_draw(c, logits, sample, proposal);
+#else
+    (void)proposal;
     if (!sample) {
         c.token = int(std::max_element(row.begin(), row.end()) - row.begin());
         return;
@@ -71,6 +94,7 @@ void draw(Cursor & c, const Row & row, bool sample) {
             return;
         }
     assert(false);
+#endif
 }
 
 Row scalar(Snapshot & s, bool sample) {
@@ -136,7 +160,7 @@ struct Fixture {
             rng[i] = i ? rng[i - 1] : before.cursor;
             assert(rng[i].token == input[i]);
             rows[i] = logits(residual(i)[0], before.pos + i);
-            draw(rng[i], rows[i], sample);
+            draw(rng[i], rows[i], sample, i + 1 < width ? input[i + 1] : -1);
             if (i + 1 < width && rng[i].token != input[i + 1]) return i + 1;
         }
         match = end < width;
@@ -317,6 +341,133 @@ static void check_gdn() {
 }
 #endif
 
+#ifdef B2_IO
+#include <chrono>
+#include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+constexpr int slot_bytes = 1769472;
+
+// Linux O_DIRECT fixture. Each slot has a unique aligned extent. Blocking
+// reads make the measured interval fully exposed. There are no background
+// workers, no synthetic sleep and no inference timing claims.
+struct DiskFixture : Fixture {
+    int fd, misses, issued;
+    void * page;
+    Clock::time_point begin_time;
+    int64_t queue[8][2];
+
+    int64_t ns() const {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin_time).count();
+    }
+
+    bool dry_routes(int, int i, int (&ids)[8]) const {
+        // Same 24/48/56 union and lane ordering as adaptive_controls.
+        const int t = i + 8 - lane;
+        const int base = t < 8 ? (t % 3) * 8 : t < 12 ? (t - 5) * 8 : 8 + (t % 2) * 8;
+        for (int j = 0; j < 8; ++j) ids[j] = base + j;
+        return true;
+    }
+    bool resident(int l, int e) const {
+        return l != miss || e < 24 || e >= 24 + misses;
+    }
+    bool layer(int l, int first, int end) {
+        if (l == miss) {
+            for (int i = first; i < end; ++i) {
+                int ids[8];
+                dry_routes(l, i, ids);
+                for (int e : ids) {
+                    if (resident(l, e)) continue;
+                    assert(issued < misses);
+                    queue[issued][0] = ns();
+                    if (pread(fd, page, slot_bytes, off_t(e - 24) * slot_bytes) != slot_bytes) {
+                        std::perror("B2 direct read");
+                        std::exit(1);
+                    }
+                    queue[issued++][1] = ns();
+                }
+            }
+        }
+        return Fixture::layer(l, first, end);
+    }
+};
+
+int disk_test(const char * path) {
+    auto storage = std::make_unique<DiskFixture>();
+    auto & f = *storage;
+    f.fd = open(path, O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (f.fd < 0) {
+        std::perror("B2 open");
+        return 1;
+    }
+    if (posix_memalign(&f.page, 4096, slot_bytes)) return 1;
+    std::memset(f.page, 0, slot_bytes);
+    VerifySuspend<DiskFixture> tx(f);
+    int trial, misses, kept, arm;
+    while (std::scanf("%d%d%d%d", &trial, &misses, &kept, &arm) == 4) {
+        assert(trial >= 0 && trial < 30 && misses >= 1 && misses <= 8);
+        assert((kept == 8 || kept == 16) && arm >= 0 && arm < 3);
+        f.live = Snapshot{};
+        f.live.pos += trial;
+        f.sample = true;
+        f.lane = 8;
+        f.miss = 32;
+        f.misses = misses;
+        f.issued = 0;
+        Snapshot expected = f.live;
+        const int accepted = trial % 2 ? 16 : 8;
+        for (int i = 0; i < accepted; ++i) {
+            f.input[i] = expected.cursor.token;
+            scalar(expected, true);
+        }
+        if (accepted == 8) std::fill_n(f.input + 8, 8, expected.cursor.token ^ 1);
+        f.begin_time = Clock::now();
+        if (arm == 2) {
+            auto id = tx.begin(16, 8);
+            assert(tx.finish_lead(id) && !f.issued);
+            if (tx.needs_resume(id)) assert(tx.resume(id));
+            assert(tx.available(id) == accepted && tx.commit(id, accepted));
+        } else {
+            // The adaptive arm has already evaluated all lower layers
+            // before the cold decision. Recompute them on a surviving tail.
+            const int width = arm == 1 ? kept : 16;
+            assert(f.open(16, 8));
+            for (int l = 0; l < 40; ++l) assert(f.layer(l, 0, l < f.miss ? 16 : width));
+            bool match = false;
+            int k = f.head_and_walk(0, width, match);
+            assert(f.publish(k));
+            if (match) {
+                assert(k == 8);
+                std::copy_n(f.input + 8, 8, f.input);
+                f.lane = 0;
+                assert(f.open(8, 8));
+                for (int l = 0; l < 40; ++l) assert(f.layer(l, 0, 8));
+                assert(f.head_and_walk(0, 8, match) == 8 && f.publish(8));
+            }
+        }
+        const auto wall = f.ns();
+        same(expected, f.live);
+        assert(f.issued == ((accepted == 16 || arm == 0 || (arm == 1 && kept == 16)) ? misses : 0));
+        std::printf("%lld", (long long)wall);
+        for (int i = 0; i < f.issued; ++i)
+            std::printf(" %lld %lld", (long long)f.queue[i][0], (long long)f.queue[i][1]);
+        std::puts("");
+    }
+    std::free(f.page);
+    close(f.fd);
+    return 0;
+}
+} // namespace
+#endif
+
+#ifdef B2_IO
+int main(int argc, char ** argv) {
+    return argc == 2 ? disk_test(argv[1]) : 1;
+}
+#else
 int main() {
 #ifdef __aarch64__
     assert(getauxval(AT_HWCAP) & HWCAP_ASIMDDP);
@@ -329,3 +480,4 @@ int main() {
     check(true);
 #endif
 }
+#endif
