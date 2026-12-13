@@ -2050,7 +2050,10 @@ fn q4k_1lane_bitwise_matches_ggml() {
         (64, 2048),
         (32, 4096),
         (16, 8192),
-        (16, 10240), // exercises !use_pre fallback (nb = 40 > 32)
+        (16, 33 * 256),
+        (16, 10240),
+        (8, 64 * 256),
+        (8, 65 * 256), // direct loads beyond the last intrinsics staging boundary
     ] {
         let mut rng = Rng::new(0x41a0_0000 ^ (k as u64) ^ ((ncols as u64) << 20));
         let mut rows = random_rows(QType::Q4K, ncols, k, &mut rng);
@@ -2857,10 +2860,23 @@ fn v0511_q6k_vl_nlanes_1_to_16_bit_exact_vs_scalar() {
         (32, 2048),
         (16, 10_752), // Nanbeige ffn_down nb = 42 (<= MAX_PRE_NB)
         (16, 13_312), // nb = 52 (> MAX_PRE_NB -> exercises !use_pre fallback)
+        (8, 16 * 256),
+        (8, 17 * 256),
+        (8, 48 * 256),
+        (8, 49 * 256),
     ] {
         seed += 1;
         let mut rng = Rng::new(seed);
         let mut rows = random_rows(ty, ncols, k, &mut rng);
+        let edge_scales = matches!(k / 256, 16 | 17 | 48 | 49);
+        if edge_scales {
+            let scales = [0x0001u16, 0x8001, 0x8000, 0x0000, 0xbc00, 0x83ff];
+            for (b, block) in rows.chunks_exact_mut(ty.block_bytes()).enumerate() {
+                if b % 2 == 0 {
+                    block[208..210].copy_from_slice(&scales[(b / 2) % scales.len()].to_le_bytes());
+                }
+            }
+        }
         let rbw = ty.row_bytes(k);
         // Extreme codes in rows 0 and 1 (keep f16 d field at bytes 208..210).
         rows[0..208].fill(0xff);
@@ -2879,6 +2895,12 @@ fn v0511_q6k_vl_nlanes_1_to_16_bit_exact_vs_scalar() {
         let mut gemv_ref = vec![0f32; max_n * ncols];
         for r in 0..max_n {
             quantize_act(at, &x[r * k..(r + 1) * k], &mut acts[r * rb..(r + 1) * rb]);
+            if edge_scales && r < 4 {
+                let scale = [1u32, 0x8000_0001, 0x8000_0000, 0xbf80_0000][r];
+                for block in acts[r * rb..(r + 1) * rb].chunks_exact_mut(at.bytes(256)) {
+                    block[..4].copy_from_slice(&scale.to_le_bytes());
+                }
+            }
             gemv_generic(
                 ty,
                 k,

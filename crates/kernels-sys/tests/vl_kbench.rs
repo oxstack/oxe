@@ -2,7 +2,7 @@
 //! GEMVs of a decode token, at production shapes and with the weights of a whole token streamed
 //! from memory (cold, far larger than the caches), on 8 threads split the way the engine splits rows.
 //!
-//! Per case, for 1-4 lanes (also 15 and 16 for dense Q4_K) ("columns"):
+//! Per case, for 1-4 lanes (also 15–16 for dense Q4_K and 7–8, 15–16 for Q6_K) ("columns"):
 //!   base = today's verify path: every lane runs the one-column GEMV on a ~24 KiB chunk of rows
 //!          while it is in L1 (`Engine::mv_lanes`, head: 256-row chunks);
 //!   vl   = the lane GEMV (`gemv_lanes_raw`, csrc/oxe_vl.inc): rows read and unpacked once.
@@ -141,13 +141,13 @@ fn run_case(c: &Case, nt: usize, reps: usize) -> Vec<(usize, f64, f64)> {
     let per = (c.mat_rows / nt / 8 * 8).max(8);
     let mut res = Vec::new();
     let mut sink = 0f32;
-    for nl in [1, 2, 3, 4, 15, 16] {
-        if nl > 4 && c.name != "dense" {
+    for nl in [1, 2, 3, 4, 7, 8, 15, 16] {
+        if nl > 4 && c.ty != QType::Q6K && !(c.name == "dense" && nl >= 15) {
             continue;
         }
         let mut t = [0f64; 2];
         for (mode, tm) in t.iter_mut().enumerate() {
-            if nl == 1 && mode == 1 {
+            if nl == 1 && mode == 1 && c.name != "dense" {
                 continue;
             }
             let ap = &ap;
@@ -221,6 +221,9 @@ fn run_case(c: &Case, nt: usize, reps: usize) -> Vec<(usize, f64, f64)> {
         t1 * 1e3,
         bytes / t1 / 1e9
     );
+    if c.name == "dense" {
+        println!("         1 lane: vl {:.3} ms", res[0].2 * 1e3);
+    }
     for &(nl, b, v) in &res[1..] {
         println!(
             "         {nl} lanes: base {:.3} ms = {:.2}x (+{:.2}x per lane) | vl {:.3} ms = {:.2}x (+{:.2}x per lane) | saves {:.3} ms",

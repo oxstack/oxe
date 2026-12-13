@@ -52,6 +52,7 @@ fn main() {
         && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off")
     {
         cpp.define("KERNELS_SYS_Q4K_ASM", None);
+        cpp.define("KERNELS_SYS_Q6K_ASM", None);
     }
     cpp.cpp(true)
         .include(&vendor)

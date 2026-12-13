@@ -96,6 +96,10 @@ OXE_VL_INLINE void oxe_vl_q4k_1lane_sb(const block_q4_Kx8 & wb,
     bias_acc1 = vmlal_laneq_s16(bias_acc1, vget_high_s16(mins1), bsums, 2 * SB + 1);
 }
 
+#ifdef KERNELS_SYS_Q4K_ASM
+#include "oxe_vl_q4k_decode_asm.inc"
+#endif
+
 // Dedicated 1-lane Q4_K 8x8 GEMV: hoists bsums pairwise-add and duplicated q8 pairs once per
 // call (<= 16.5 KiB in L1 for K <= 8192; noinline large-K split up to K <= 16384 / nb <= 64 with
 // zero stack bloat on nb <= 32), keeps mins/scales/bsums in NEON registers, prefetches next
@@ -162,6 +166,9 @@ OXE_VL_INLINE void oxe_vl_q4k_1lane_body(int n, float * s0, const void * vx, con
             int32x4_t bias_acc1 = vz;
             const int8_t * qs_b = y0[b].qs;
 
+#ifdef KERNELS_SYS_Q4K_ASM
+            oxe_q4k_decode_block(w[b], qs_b, bsums, sb_scale_0, sb_scale_1, acc0, acc1, bias_acc0, bias_acc1);
+#else
             if constexpr (USE_PRE) {
                 oxe_vl_q4k_1lane_sb<0>(w[b], pre.q8[b][0], qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
                 oxe_vl_q4k_1lane_sb<1>(w[b], pre.q8[b][1], qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
@@ -174,6 +181,7 @@ OXE_VL_INLINE void oxe_vl_q4k_1lane_body(int n, float * s0, const void * vx, con
                 oxe_vl_q4k_1lane_sb<3>(w[b], nullptr, qs_b, m4b, vz, sb_scale_0, sb_scale_1, bsums, acc0, acc1, bias_acc0, bias_acc1);
             }
 
+#endif
             const float32x4_t sb_min_0 = vmulq_f32(vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin)),     q8_d);
             const float32x4_t sb_min_1 = vmulq_f32(vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].dmin + 4)), q8_d);
             acc0 = vmlsq_f32(acc0, vcvtq_f32_s32(bias_acc0), sb_min_0);
@@ -197,6 +205,10 @@ static __attribute__((noinline)) void oxe_vl_q4k_1lane_fallback(int n, float * s
 }
 
 static void oxe_vl_q4k_1lane_impl(int n, float * s0, const void * vx, const void * vy0, int nc) {
+#ifdef KERNELS_SYS_Q4K_ASM
+    // LD1R consumes Q8_K directly at every K. Skip the duplicated Q8 tile.
+    oxe_vl_q4k_1lane_fallback(n, s0, vx, vy0, nc);
+#else
     const int nb = n / QK_K;
     if (nb <= 32) {
         oxe_vl_q4k_1lane_small(n, s0, vx, vy0, nc);
@@ -205,6 +217,7 @@ static void oxe_vl_q4k_1lane_impl(int n, float * s0, const void * vx, const void
     } else {
         oxe_vl_q4k_1lane_fallback(n, s0, vx, vy0, nc);
     }
+#endif
 }
 
 template <int NP, int MAX_PRE_NB, bool USE_PRE>
