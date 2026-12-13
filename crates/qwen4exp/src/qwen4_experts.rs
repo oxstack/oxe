@@ -63,6 +63,132 @@ fn moe_multiwave_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("OXE_MOE_MULTIWAVE").as_deref() != Ok("0"))
 }
 
+/// v0.5.19: `:turbo`-only Skip-Token MoE prefill thresholds & protected ranges.
+pub const TURBO_SKIP_MIN_PROMPT: usize = 4096;
+pub const TURBO_SKIP_MIN_CHUNK: usize = 512;
+pub const TURBO_SKIP_SINK_TOKENS: usize = 64;
+pub const TURBO_SKIP_TAIL_TOKENS: usize = 256;
+pub const TURBO_SKIP_EDGE_FIRST: usize = 4;
+pub const TURBO_SKIP_EDGE_LAST: usize = 3;
+
+static TURBO_SKIP_PROMPT_LEN: AtomicUsize = AtomicUsize::new(0);
+static TURBO_SKIP_CHUNK_POS0: AtomicUsize = AtomicUsize::new(0);
+static TURBO_SKIP_KEEP_PCT: AtomicUsize = AtomicUsize::new(0);
+static TURBO_SKIP_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard arming `:turbo` Skip-Token MoE prefill for one batched prefill call (`prompt_len`
+/// total tokens, starting at `chunk_pos0`, keeping top `keep_pct%` of middle tokens on middle
+/// layers `L4..L-3`). Disarms unconditionally on drop (completion, cancel, or panic).
+pub struct TurboSkipMoeGuard {
+    active: bool,
+}
+
+impl TurboSkipMoeGuard {
+    pub fn enter(prompt_len: usize, chunk_pos0: usize, keep_pct: usize) -> Self {
+        if prompt_len >= TURBO_SKIP_MIN_PROMPT && (1..=99).contains(&keep_pct) {
+            TURBO_SKIP_PROMPT_LEN.store(prompt_len, Relaxed);
+            TURBO_SKIP_CHUNK_POS0.store(chunk_pos0, Relaxed);
+            TURBO_SKIP_GEN.fetch_add(1, AcqRel);
+            TURBO_SKIP_KEEP_PCT.store(keep_pct, Release);
+            Self { active: true }
+        } else {
+            Self { active: false }
+        }
+    }
+}
+
+impl Drop for TurboSkipMoeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            TURBO_SKIP_KEEP_PCT.store(0, Release);
+            TURBO_SKIP_PROMPT_LEN.store(0, Relaxed);
+            TURBO_SKIP_CHUNK_POS0.store(0, Relaxed);
+        }
+    }
+}
+
+#[inline]
+unsafe fn token_l2_energy(x: *const f32, n: usize) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let v0 = *x.add(i);
+        let v1 = *x.add(i + 1);
+        let v2 = *x.add(i + 2);
+        let v3 = *x.add(i + 3);
+        s0 += v0 * v0;
+        s1 += v1 * v1;
+        s2 += v2 * v2;
+        s3 += v3 * v3;
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
+        let v = *x.add(i);
+        sum += v * v;
+        i += 1;
+    }
+    if sum.is_finite() {
+        sum
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// Decide which tokens in `0..nt` skip routed MoE experts (`mask[t] == 1`) vs run full routed MoE
+/// (`mask[t] == 0`). Always keeps attention sinks (`global_pos < 64`), tail/query tokens
+/// (`global_pos + 256 >= prompt_len`), and the top `keep_pct%` of remaining middle tokens ranked
+/// by `scores[t]`. Returns the number of skipped tokens.
+pub fn select_turbo_skip_mask(
+    nt: usize,
+    global_pos0: usize,
+    prompt_len: usize,
+    keep_pct: usize,
+    scores: &[f32],
+    mask: &mut Vec<u8>,
+    ranked: &mut Vec<(f32, usize)>,
+) -> usize {
+    mask.clear();
+    mask.resize(nt, 0);
+    if nt < TURBO_SKIP_MIN_CHUNK
+        || prompt_len < TURBO_SKIP_MIN_PROMPT
+        || keep_pct == 0
+        || keep_pct >= 100
+    {
+        return 0;
+    }
+    let tail_start = prompt_len.saturating_sub(TURBO_SKIP_TAIL_TOKENS);
+    ranked.clear();
+    for t in 0..nt {
+        let gpos = global_pos0 + t;
+        if gpos < TURBO_SKIP_SINK_TOKENS || gpos >= tail_start {
+            continue;
+        }
+        let sc = scores.get(t).copied().unwrap_or(f32::INFINITY);
+        let sc = if sc.is_finite() { sc } else { f32::INFINITY };
+        ranked.push((sc, t));
+    }
+    let n_mid = ranked.len();
+    if n_mid == 0 {
+        return 0;
+    }
+    let keep_mid = (n_mid * keep_pct).div_ceil(100).min(n_mid);
+    let n_skip = n_mid - keep_mid;
+    if n_skip == 0 {
+        return 0;
+    }
+    ranked.select_nth_unstable_by(n_skip, |a, b| {
+        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+    });
+    for &(_, t) in &ranked[..n_skip] {
+        mask[t] = 1;
+    }
+    n_skip
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExpertLayout {
     Raw,
@@ -2143,6 +2269,14 @@ struct Shared {
     // Schedule-inversion handshake: set by FG_EXP_BATCH_PREP_STEAL so FG_EXP_BATCH_LAUNCH skips Step 0 + b_xq.
     b_prep_layer: usize,
     b_prep_nt: usize,
+    // v0.5.19 `:turbo` Skip-Token MoE reusable per-microbatch buffers (zero allocs after warmup).
+    b_skip_mask: Vec<u8>,
+    b_skip_scores: Vec<f32>,
+    b_skip_ranked: Vec<(f32, usize)>,
+    b_skip_active: bool,
+    b_skip_zeroed: bool,
+    b_skip_gen: u64,
+    b_layer_pos_off: [usize; LAYERS],
     // Ordered 2-bank ping-pong HMX MoE waves over the deterministic top-pair prefix.
     #[cfg(feature = "npu-prefill")]
     moe_waves: Vec<MoeWave>,
@@ -3292,6 +3426,13 @@ impl Qwen4Experts {
                 spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
+                b_skip_mask: Vec::new(),
+                b_skip_scores: Vec::new(),
+                b_skip_ranked: Vec::new(),
+                b_skip_active: false,
+                b_skip_zeroed: false,
+                b_skip_gen: 0,
+                b_layer_pos_off: [0; LAYERS],
                 #[cfg(feature = "npu-prefill")]
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
@@ -6837,9 +6978,70 @@ impl Qwen4Experts {
                         if sh.b_xq.len() < nt_eff * xq_rb {
                             sh.b_xq.resize(nt_eff * xq_rb, 0);
                         }
+                        // v0.5.19 `:turbo` Skip-Token MoE (`L4..L-3`, `prompt >= 4K`, `nt >= 512`):
+                        // always keeps sinks (`gpos < 64`), tail (`gpos >= prompt_len - 256`), and
+                        // top `keep_pct%` middle tokens ranked by FFN-input L2 energy (`c.src`).
+                        // Skipped tokens still run 100% exact QKV/GDN/KV/`shexp`/residual!
+                        let keep_pct = TURBO_SKIP_KEEP_PCT.load(Acquire);
+                        let skip_active = if keep_pct > 0
+                            && nt_eff >= TURBO_SKIP_MIN_CHUNK
+                            && l >= TURBO_SKIP_EDGE_FIRST
+                            && l + TURBO_SKIP_EDGE_LAST < LAYERS
+                        {
+                            let gen = TURBO_SKIP_GEN.load(Acquire);
+                            if sh.b_skip_gen != gen {
+                                sh.b_skip_gen = gen;
+                                sh.b_layer_pos_off = [0; LAYERS];
+                            }
+                            let prompt_len = TURBO_SKIP_PROMPT_LEN.load(Relaxed);
+                            let chunk_pos0 = TURBO_SKIP_CHUNK_POS0.load(Relaxed);
+                            let local_off = sh.b_layer_pos_off[l];
+                            sh.b_layer_pos_off[l] = local_off + nt_eff;
+                            let gpos0 = chunk_pos0 + local_off;
+                            if prompt_len >= TURBO_SKIP_MIN_PROMPT && !c.src.is_null() {
+                                sh.b_skip_scores.clear();
+                                sh.b_skip_scores.reserve(nt_eff);
+                                for t in 0..nt_eff {
+                                    let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
+                                    sh.b_skip_scores.push(token_l2_energy(x, N_EMBD));
+                                }
+                                let n_skip = select_turbo_skip_mask(
+                                    nt_eff,
+                                    gpos0,
+                                    prompt_len,
+                                    keep_pct,
+                                    &sh.b_skip_scores,
+                                    &mut sh.b_skip_mask,
+                                    &mut sh.b_skip_ranked,
+                                );
+                                n_skip > 0
+                            } else {
+                                false
+                            }
+                        } else {
+                            if keep_pct > 0 {
+                                let gen = TURBO_SKIP_GEN.load(Acquire);
+                                if sh.b_skip_gen != gen {
+                                    sh.b_skip_gen = gen;
+                                    sh.b_layer_pos_off = [0; LAYERS];
+                                }
+                                if l < LAYERS {
+                                    sh.b_layer_pos_off[l] += nt_eff;
+                                }
+                            }
+                            false
+                        };
+                        let dst_is_exp = !c.dst.is_null()
+                            && c.dst_nb1 >= N_EMBD * std::mem::size_of::<f32>()
+                            && c.dst_nb2 >= TOP_K * N_EMBD * std::mem::size_of::<f32>();
+                        sh.b_skip_active = skip_active;
+                        sh.b_skip_zeroed = skip_active && !is_launch_only && dst_is_exp;
                         // Group (token, slot) by expert 0..EXPERTS using reusable pre-allocated buckets
                         sh.b_first_seen.clear();
                         for t in 0..nt_eff {
+                            if skip_active && sh.b_skip_mask[t] != 0 {
+                                continue;
+                            }
                             let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
                             for s in 0..TOP_K {
                                 let e_raw = *row.add(s);
@@ -7320,12 +7522,19 @@ impl Qwen4Experts {
                             }
                         };
 
+                        let skip_active = (*self.sh.get()).b_skip_active;
+                        let skip_zero_here = (*self.sh.get()).b_skip_zeroed;
+                        let skip_mask = &(*self.sh.get()).b_skip_mask;
+
                         #[cfg(feature = "npu-prefill")]
                         if !is_prep_steal && !(*self.sh.get()).moe_waves.is_empty() {
                             if let Some(st_x) = gather_st_x {
                                 // Pack `[nt, N_EMBD]` row-major fp16 once across all threads before
                                 // wave 0 submits (`launch_moe_wave` provides the join barrier).
                                 for t in t0..t1 {
+                                    if skip_active && skip_mask[t] != 0 {
+                                        continue;
+                                    }
                                     let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                                     if !Self::pack_moe_x_rowmajor_row(
                                         x,
@@ -7340,6 +7549,17 @@ impl Qwen4Experts {
                         }
 
                         for t in t0..t1 {
+                            if skip_active && skip_mask[t] != 0 {
+                                if skip_zero_here {
+                                    for s in 0..TOP_K {
+                                        let dst_ptr = (c.dst as *mut u8)
+                                            .add(t * c.dst_nb2 + s * c.dst_nb1)
+                                            as *mut f32;
+                                        std::ptr::write_bytes(dst_ptr, 0, N_EMBD);
+                                    }
+                                }
+                                continue;
+                            }
                             let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                             kernels_sys::quantize_row_raw(
                                 kernels_sys::ActType::Q8K,
@@ -7790,6 +8010,28 @@ impl Qwen4Experts {
                     let count = (*self.sh.get()).moe_waves.len();
                     for idx in count.saturating_sub(2)..count {
                         self.collect_moe_wave(c, &g, idx, ts);
+                    }
+                }
+                // Non-inverted async `FG_EXP_BATCH_WAIT`: zero skipped token slots in `c.dst`
+                // (in `LAUNCH`, `c.dst` was only a 1-float ordering token so zeroing was deferred).
+                if !is_tail_only {
+                    let sh = &*self.sh.get();
+                    let dst_is_exp = !c.dst.is_null()
+                        && c.dst_nb1 >= N_EMBD * std::mem::size_of::<f32>()
+                        && c.dst_nb2 >= TOP_K * N_EMBD * std::mem::size_of::<f32>();
+                    if sh.b_skip_active && !sh.b_skip_zeroed && dst_is_exp {
+                        let t0 = nt * ith / nth;
+                        let t1 = nt * (ith + 1) / nth;
+                        for t in t0..t1 {
+                            if t < sh.b_skip_mask.len() && sh.b_skip_mask[t] != 0 {
+                                for s in 0..TOP_K {
+                                    let dst_ptr = (c.dst as *mut u8)
+                                        .add(t * c.dst_nb2 + s * c.dst_nb1)
+                                        as *mut f32;
+                                    std::ptr::write_bytes(dst_ptr, 0, N_EMBD);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -9217,6 +9459,13 @@ mod mid_verify_tests {
                 spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
+                b_skip_mask: Vec::new(),
+                b_skip_scores: Vec::new(),
+                b_skip_ranked: Vec::new(),
+                b_skip_active: false,
+                b_skip_zeroed: false,
+                b_skip_gen: 0,
+                b_layer_pos_off: [0; LAYERS],
                 #[cfg(feature = "npu-prefill")]
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
@@ -10538,6 +10787,13 @@ mod tests {
                 spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
+                b_skip_mask: Vec::new(),
+                b_skip_scores: Vec::new(),
+                b_skip_ranked: Vec::new(),
+                b_skip_active: false,
+                b_skip_zeroed: false,
+                b_skip_gen: 0,
+                b_layer_pos_off: [0; LAYERS],
                 #[cfg(feature = "npu-prefill")]
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
@@ -10923,6 +11179,13 @@ mod tests {
                 spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
+                b_skip_mask: Vec::new(),
+                b_skip_scores: Vec::new(),
+                b_skip_ranked: Vec::new(),
+                b_skip_active: false,
+                b_skip_zeroed: false,
+                b_skip_gen: 0,
+                b_layer_pos_off: [0; LAYERS],
                 #[cfg(feature = "npu-prefill")]
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
@@ -11478,6 +11741,13 @@ mod tests {
                 spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
+                b_skip_mask: Vec::new(),
+                b_skip_scores: Vec::new(),
+                b_skip_ranked: Vec::new(),
+                b_skip_active: false,
+                b_skip_zeroed: false,
+                b_skip_gen: 0,
+                b_layer_pos_off: [0; LAYERS],
                 #[cfg(feature = "npu-prefill")]
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
@@ -12406,6 +12676,13 @@ mod tests {
                 spec_prefetch: SpecPrefetcher::new(),
                 b_prep_layer: usize::MAX,
                 b_prep_nt: 0,
+                b_skip_mask: Vec::new(),
+                b_skip_scores: Vec::new(),
+                b_skip_ranked: Vec::new(),
+                b_skip_active: false,
+                b_skip_zeroed: false,
+                b_skip_gen: 0,
+                b_layer_pos_off: [0; LAYERS],
                 #[cfg(feature = "npu-prefill")]
                 moe_waves: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
@@ -13901,5 +14178,61 @@ mod tests {
             out_p1, out_p2,
             "zero-repack W4a8HostBank Pass 2 must be bitwise identical to Pass 1"
         );
+    }
+
+    #[test]
+    fn v0519_turbo_skip_moe_mask_protects_sinks_tail_and_ranks_middle() {
+        let mut mask = Vec::new();
+        let mut ranked = Vec::new();
+        let scores: Vec<f32> = (0..1024).map(|i| i as f32).collect();
+
+        // 1. Short prompt (< 4096) or short chunk (< 512) -> skips 0 tokens.
+        assert_eq!(
+            select_turbo_skip_mask(1024, 0, 2048, 50, &scores, &mut mask, &mut ranked),
+            0
+        );
+        assert_eq!(
+            select_turbo_skip_mask(256, 0, 5500, 50, &scores[..256], &mut mask, &mut ranked),
+            0
+        );
+        assert!(mask.iter().all(|&m| m == 0));
+
+        // 2. Leading chunk (gpos 0..1024 of 5500, keep_pct = 50):
+        //    sinks 0..64 ALWAYS kept; of 960 middle tokens (64..1024), lowest 480 skipped, highest 480 kept!
+        let n_skip = select_turbo_skip_mask(1024, 0, 5500, 50, &scores, &mut mask, &mut ranked);
+        assert_eq!(n_skip, 480);
+        for t in 0..64 {
+            assert_eq!(mask[t], 0, "sink token {t} must never be skipped");
+        }
+        for t in 64..544 {
+            assert_eq!(mask[t], 1, "low-score middle token {t} should be skipped");
+        }
+        for t in 544..1024 {
+            assert_eq!(mask[t], 0, "high-score middle token {t} should be kept");
+        }
+
+        // 3. Tail chunk (gpos 4476..5500 of 5500, keep_pct = 50):
+        //    last 256 tokens (local 768..1024) ALWAYS kept; of 768 middle tokens, 384 skipped!
+        let mut tail_scores = scores.clone();
+        tail_scores[10] = f32::NAN; // non-finite must never be skipped
+        let n_skip_tail =
+            select_turbo_skip_mask(1024, 4476, 5500, 50, &tail_scores, &mut mask, &mut ranked);
+        assert_eq!(n_skip_tail, 384);
+        assert_eq!(mask[10], 0, "non-finite score token must never be skipped");
+        for t in 768..1024 {
+            assert_eq!(
+                mask[t], 0,
+                "tail token {t} (last 256) must never be skipped"
+            );
+        }
+
+        // 4. RAII guard arm/disarm check.
+        assert_eq!(TURBO_SKIP_KEEP_PCT.load(Acquire), 0);
+        {
+            let _g = TurboSkipMoeGuard::enter(5500, 0, 50);
+            assert_eq!(TURBO_SKIP_KEEP_PCT.load(Acquire), 50);
+            assert_eq!(TURBO_SKIP_PROMPT_LEN.load(Relaxed), 5500);
+        }
+        assert_eq!(TURBO_SKIP_KEEP_PCT.load(Acquire), 0);
     }
 }
