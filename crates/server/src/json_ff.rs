@@ -38,6 +38,10 @@ const MAX_COMPILE_STEPS: usize = 16_384;
 const MAX_ENUM_CANDIDATES: usize = 1024;
 /// Hard cap on total serialized candidate bytes across a single `enum`.
 const MAX_ENUM_BYTES: usize = 65_536;
+/// Hard cap on entries inside an object's `required` array or `properties` map.
+const MAX_OBJECT_KEYS: usize = 1024;
+/// Hard cap on total UTF-8 key bytes across an object's `required` array.
+const MAX_REQUIRED_KEY_BYTES: usize = 65_536;
 /// Hard cap on total runtime automaton states / union branch instances expanded from a schema.
 const MAX_RUNTIME_AUTOMATON_STATES: usize = 4096;
 /// Maximum JSON number total digits (prevents absurdly long numbers / non-finite f64 overflow).
@@ -409,6 +413,21 @@ fn check_numeric_siblings(val: &Json, obj: &serde_json::Map<String, Json>) -> Re
     Ok(true)
 }
 
+/// JSON Schema constraint keywords that are not enforced by this automaton and must fail closed.
+const UNSUPPORTED_CONSTRAINT_KEYWORDS: &[&str] = &[
+    "pattern",
+    "uniqueItems",
+    "minProperties",
+    "maxProperties",
+    "not",
+    "allOf",
+    "if",
+    "then",
+    "else",
+    "prefixItems",
+    "contains",
+];
+
 /// Filter `const`/`enum` candidate values against any sibling constraint keywords present on `obj`.
 fn filter_enum_candidates_with_siblings(
     raw_items: &[&Json],
@@ -416,20 +435,7 @@ fn filter_enum_candidates_with_siblings(
     ctx: &mut CompileCtx<'_>,
     depth: usize,
 ) -> Result<Vec<Vec<u8>>, String> {
-    const UNSUPPORTED_ENUM_SIBLINGS: &[&str] = &[
-        "pattern",
-        "uniqueItems",
-        "minProperties",
-        "maxProperties",
-        "not",
-        "allOf",
-        "if",
-        "then",
-        "else",
-        "prefixItems",
-        "contains",
-    ];
-    for &k in UNSUPPORTED_ENUM_SIBLINGS {
+    for &k in UNSUPPORTED_CONSTRAINT_KEYWORDS {
         if obj.contains_key(k) {
             return Err(format!(
                 "JSON schema sibling constraint \"{k}\" alongside enum/const is not supported"
@@ -535,6 +541,13 @@ fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<us
     let obj = val
         .as_object()
         .ok_or_else(|| "JSON schema must be an object or boolean".to_string())?;
+
+    // Fail closed on any unsupported structural/value constraint keywords anywhere in the schema.
+    for &k in UNSUPPORTED_CONSTRAINT_KEYWORDS {
+        if obj.contains_key(k) {
+            return Err(format!("JSON schema constraint \"{k}\" is not supported"));
+        }
+    }
 
     // `const` / `enum`: validate every candidate against any sibling constraints (including `type`,
     // `minLength`/`maxLength`, numeric bounds, `$ref`, unions, etc.)!
@@ -663,11 +676,31 @@ fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<us
                 let arr = req
                     .as_array()
                     .ok_or_else(|| "JSON schema \"required\" must be an array".to_string())?;
+                if arr.len() > MAX_OBJECT_KEYS {
+                    return Err(format!(
+                        "JSON schema \"required\" budget exceeded ({} > {MAX_OBJECT_KEYS} entries)",
+                        arr.len()
+                    ));
+                }
+                let mut seen_req: HashSet<&str> = HashSet::with_capacity(arr.len());
+                let mut req_bytes: usize = 0;
                 for r in arr {
+                    ctx.steps += 1;
+                    if ctx.steps > MAX_COMPILE_STEPS {
+                        return Err(format!(
+                            "JSON schema compilation work budget exceeded ({MAX_COMPILE_STEPS} steps)"
+                        ));
+                    }
                     let s = r
                         .as_str()
                         .ok_or_else(|| "\"required\" entries must be strings".to_string())?;
-                    if !req_names.iter().any(|x| x == s) {
+                    req_bytes = req_bytes.saturating_add(s.len());
+                    if req_bytes > MAX_REQUIRED_KEY_BYTES {
+                        return Err(format!(
+                            "JSON schema \"required\" key size exceeded limit ({MAX_REQUIRED_KEY_BYTES} bytes)"
+                        ));
+                    }
+                    if seen_req.insert(s) {
                         req_names.push(s.to_string());
                     }
                 }
@@ -686,16 +719,25 @@ fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<us
                     ),
                 };
 
+            let req_set: HashSet<&str> = req_names.iter().map(String::as_str).collect();
             let mut props = Vec::new();
+            let mut prop_names: HashSet<String> = HashSet::new();
             if let Some(pmap) = obj.get("properties") {
                 let map = pmap
                     .as_object()
                     .ok_or_else(|| "JSON schema \"properties\" must be an object".to_string())?;
+                if map.len() > MAX_OBJECT_KEYS {
+                    return Err(format!(
+                        "JSON schema \"properties\" budget exceeded ({} > {MAX_OBJECT_KEYS} entries)",
+                        map.len()
+                    ));
+                }
                 for (k, v) in map {
                     let schema = compile_node(v, ctx, depth + 1)?;
                     let mut key_colon_bytes = encode_json_string_bytes(k);
                     key_colon_bytes.push(b':');
-                    let required = req_names.iter().any(|r| r == k);
+                    let required = req_set.contains(k.as_str());
+                    prop_names.insert(k.clone());
                     props.push(PropSpec {
                         name: k.clone(),
                         key_colon_bytes,
@@ -706,7 +748,7 @@ fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<us
             }
             // Any required key not explicitly listed in `properties` is added if additionalProperties allows it.
             for r in &req_names {
-                if !props.iter().any(|p| &p.name == r) {
+                if !prop_names.contains(r.as_str()) {
                     let schema = match additional {
                         Some(Some(sub_idx)) => sub_idx,
                         Some(None) => ctx.push_node(SchemaNode::AnyValue)?,
@@ -5246,6 +5288,41 @@ mod tests {
                 "expected error mentioning {kw}, got: {err}"
             );
         }
+        // P1 Security: huge required array must be rejected immediately without O(N^2) dedup.
+        let huge_req: Vec<Json> = (0..5_000).map(|i| Json::from(format!("k{i}"))).collect();
+        let err = JsonSchema::from_value(&serde_json::json!({
+            "type": "object",
+            "required": huge_req
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("budget"),
+            "expected required budget error, got: {err}"
+        );
+
+        // P2: unsupported structural/string constraints fail closed on ordinary typed schemas.
+        for (schema, kw) in [
+            (
+                serde_json::json!({ "type": "string", "pattern": "^ok$" }),
+                "pattern",
+            ),
+            (
+                serde_json::json!({ "type": "array", "uniqueItems": true }),
+                "uniqueItems",
+            ),
+            (
+                serde_json::json!({ "type": "object", "minProperties": 1 }),
+                "minProperties",
+            ),
+            (serde_json::json!({ "not": { "type": "null" } }), "not"),
+        ] {
+            let err = JsonSchema::from_value(&schema).unwrap_err();
+            assert!(
+                err.contains(kw),
+                "expected error mentioning {kw}, got: {err}"
+            );
+        }
+
         // Still allowed when combined with enum/const!
         let bounded_enum = JsonSchema::from_value(&serde_json::json!({
             "type": "integer",

@@ -28,7 +28,7 @@ use model::engine::{MultiSlotSeq, MAX_BATCH_SLOTS};
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use tokenizer::{StreamDecoder, Token, Tokenizer};
 
@@ -77,8 +77,9 @@ struct PendingReq {
 struct BatchQueue {
     driver_active: bool,
     pending: VecDeque<PendingReq>,
-    /// Cancel flags of currently queued/active batch requests (for SIGTERM `cancel_all`).
-    cancel_flags: Vec<Arc<AtomicBool>>,
+    /// Weak cancel flags of currently queued/active batch requests (for SIGTERM `cancel_all`);
+    /// entries are dropped automatically as soon as each request returns.
+    cancel_flags: Vec<Weak<AtomicBool>>,
 }
 
 /// Continuous multi-slot batch coordinator attached to [`State`].
@@ -118,10 +119,15 @@ impl BatchCoordinator {
 
     /// SIGTERM: raise the cancel flag of every queued or active batched request.
     pub fn cancel_all(&self) {
-        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        for f in &q.cancel_flags {
-            f.store(true, Ordering::SeqCst);
-        }
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        q.cancel_flags.retain(|w| {
+            if let Some(f) = w.upgrade() {
+                f.store(true, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// True if continuous batching should handle requests for engine type `E`.
@@ -223,6 +229,23 @@ where
         .cancel
         .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
         .clone();
+    // Unregister this request's cancel flag immediately on return or unwind so `cancel_flags`
+    // stays bounded by active/queued requests even under sustained continuous traffic.
+    struct CancelRegGuard<'a> {
+        batch: &'a BatchCoordinator,
+        flag: Arc<AtomicBool>,
+    }
+    impl Drop for CancelRegGuard<'_> {
+        fn drop(&mut self) {
+            let mut q = self.batch.q.lock().unwrap_or_else(|p| p.into_inner());
+            q.cancel_flags
+                .retain(|w| w.upgrade().is_some_and(|f| !Arc::ptr_eq(&f, &self.flag)));
+        }
+    }
+    let _cancel_reg = CancelRegGuard {
+        batch: &st.batch,
+        flag: Arc::clone(&cancel_flag),
+    };
     let req = PendingReq {
         prompt,
         gp,
@@ -233,7 +256,8 @@ where
 
     let become_driver = {
         let mut q = st.batch.q.lock().unwrap_or_else(|p| p.into_inner());
-        q.cancel_flags.push(cancel_flag);
+        q.cancel_flags.retain(|w| w.strong_count() > 0);
+        q.cancel_flags.push(Arc::downgrade(&cancel_flag));
         q.pending.push_back(req);
         st.batch.pending_count.store(q.pending.len(), Release);
         if q.driver_active {
