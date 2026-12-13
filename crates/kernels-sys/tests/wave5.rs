@@ -308,6 +308,13 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
     use kernels_sys::{repack, QType};
     let ty = if q6 { QType::Q6K } else { QType::Q4K };
     let id = if q6 { GgmlType::Q6_K } else { GgmlType::Q4_K };
+    // The two dense v2 runs reuse v1 distributions 4 and 0.
+    let dense = pattern >= 9;
+    let pattern = match pattern {
+        9 => 4,
+        10 => 0,
+        p => p,
+    };
     let mut seed = 65791u32;
     let mut raw: Vec<u8> = (0..rows * ty.row_bytes(k))
         .map(|_| {
@@ -364,6 +371,37 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
             b.fill(0)
         }
     }
+    if dense && pattern == 4 {
+        // Exclude actual zero weights, including affine cancellation.
+        // Keep the separate random fixture unconstrained.
+        for b in raw.chunks_exact_mut(ty.block_bytes()) {
+            let codes = if q6 {
+                &mut b[..128]
+            } else {
+                // 1031 is prime. The minimum mantissa differs from 1031,
+                // and neither the six-bit minima nor codes contain this factor.
+                b[0] = 7;
+                b[1] = 0x20;
+                if b[2] == 7 {
+                    b[2] = 8;
+                }
+                &mut b[16..]
+            };
+            for x in codes {
+                if *x & 15 == 0 {
+                    *x |= 1;
+                }
+                if *x >> 4 == 0 {
+                    *x |= 16;
+                }
+            }
+        }
+        let mut values = vec![0.; k];
+        for row in raw.chunks_exact(ty.row_bytes(k)) {
+            kernels_sys::dequantize_row(ty, row, &mut values);
+            assert!(values.iter().all(|v| v.is_finite() && *v != 0.));
+        }
+    }
     let mut file = b"GGUF".to_vec();
     file.extend(3u32.to_le_bytes());
     file.extend(1u64.to_le_bytes());
@@ -378,8 +416,9 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
     file.resize(file.len().next_multiple_of(32), 0);
     file.extend(&raw);
     let path = std::env::temp_dir().join(format!(
-        "wave5-{}-{k}-{rows}-{bench}-{q6}-{pattern}.gguf",
-        std::process::id()
+        "wave5-{}-{:?}-{dense}-{k}-{rows}-{bench}-{q6}-{pattern}.gguf",
+        std::process::id(),
+        std::thread::current().id()
     ));
     let encoded = path.with_extension("oxe2");
     use std::io::Write;
@@ -388,17 +427,26 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
         .write_all(&file)
         .unwrap();
     drop(file);
-    Source::open(&path)
-        .unwrap()
-        .compile(std::fs::File::create_new(&encoded).unwrap())
-        .unwrap();
+    let source = Source::open(&path).unwrap();
+    let writer = std::fs::File::create_new(&encoded).unwrap();
+    if dense {
+        source.compile_dense(writer).unwrap();
+    } else {
+        source.compile(writer).unwrap();
+    }
+    drop(source);
     std::fs::remove_file(path).unwrap();
     let archive = Archive::open(&encoded).unwrap();
     std::fs::remove_file(encoded).unwrap();
     let mut packed = vec![0; raw.len()];
     repack(ty, &raw, &mut packed, rows, k);
     let mut act = vec![0; ActType::Q8K.bytes(k)];
-    quantize_act(ActType::Q8K, &data(k), &mut act);
+    let mut input = data(k);
+    if dense && !bench {
+        input[0] = -4.;
+        input[1] = 4.;
+    }
+    quantize_act(ActType::Q8K, &input, &mut act);
     let mut reference = vec![0.; rows];
     let mut y = reference.clone();
     let mut chunks = Vec::new();
@@ -447,6 +495,28 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
         y.fill(f32::NAN);
     }
     for c in &chunks {
+        if dense {
+            assert_eq!(c.index.raw(), Some(&[255][..]));
+            if !bench {
+                use gguf::oxe2::{tiles::Tiles, Chunk};
+                let mut bytes = vec![0];
+                bytes.extend(c.low.raw().unwrap());
+                let mut a = vec![0];
+                a.extend(&act);
+                let mut shifted = Chunk {
+                    rows: c.rows.clone(),
+                    low: Tiles::parse(&bytes[1..], bytes.len() - 1).unwrap(),
+                    ..*c
+                };
+                let mut result = vec![42.; c.rows.len() + 2];
+                let end = result.len() - 1;
+                assert!(stream_gemv(&shifted, &a[1..], &mut result[1..end]));
+                assert_eq!(bits(&result[1..end]), bits(&reference[c.rows.clone()]));
+                assert_eq!((result[0], result[end]), (42., 42.));
+                shifted.low = Tiles::parse(&bytes[2..], bytes.len() - 2).unwrap();
+                assert!(!stream_gemv(&shifted, &a[1..], &mut result[1..end]));
+            }
+        }
         if pattern == 1 {
             assert!(c.low.raw().is_none() || c.high.raw().is_none())
         }
@@ -454,7 +524,9 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
         let selected = gemv(c, &act, out);
         assert_eq!(
             selected,
-            pattern == 3 || ((pattern == 1 || pattern >= 5) && k == 2048 && out.len() >= 64)
+            (dense && k == 2048 && matches!(out.len(), 64 | 1024))
+                || pattern == 3
+                || ((pattern == 1 || pattern >= 5) && k == 2048 && out.len() >= 64)
         );
         if !selected {
             assert!(stream_gemv(c, &act, out));
@@ -469,13 +541,13 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
     }
     if bench {
         timed(
-            &format!("{ty:?} rows={rows} pattern={pattern}"),
+            &format!("{ty:?} rows={rows} pattern={pattern} dense={dense}"),
             if rows == 64 { 500 } else { 3 },
             || baseline(&mut reference),
             || {
                 for c in &chunks {
                     let out = &mut y[c.rows.clone()];
-                    assert!(if pattern == 3 || pattern == 1 {
+                    assert!(if dense || pattern == 3 || pattern == 1 {
                         gemv(c, &act, out)
                     } else {
                         stream_gemv(c, &act, out)
@@ -546,8 +618,22 @@ fn cross_build() {
             streaming(q6, p, 64, false, &mut record)
         }
     }
+    for q6 in [false, true] {
+        for k in [256, 512, 768, 2048, 2304] {
+            for pattern in [9, 10] {
+                streaming_at(q6, pattern, 72, false, &mut record, k);
+            }
+        }
+    }
     use std::io::Write;
     if let Some(path) = std::env::var_os("WAVE5_SNAPSHOT") {
+        for q6 in [false, true] {
+            for rows in [64, 8192, 32768] {
+                for pattern in [9, 10] {
+                    streaming(q6, pattern, rows, false, &mut record);
+                }
+            }
+        }
         std::fs::File::create_new(path)
             .unwrap()
             .write_all(&record)
@@ -608,4 +694,26 @@ fn signed_ties_and_zero_blocks() {
         1e-6
     ));
     assert_eq!(actual, reference);
+}
+
+#[test]
+fn dense6_parity() {
+    for q6 in [false, true] {
+        for k in [256, 512, 768, 2048, 2304] {
+            for pattern in [9, 10] {
+                streaming_at(q6, pattern, 72, false, &mut vec![], k);
+            }
+        }
+    }
+}
+#[test]
+#[ignore]
+fn dense6_speed() {
+    for q6 in [false, true] {
+        for rows in [64, 8192, 32768] {
+            for pattern in [9, 10] {
+                streaming(q6, pattern, rows, true, &mut vec![]);
+            }
+        }
+    }
 }

@@ -34,7 +34,7 @@ impl Kind {
         }
     }
     // Return the first low byte, nibble shift, first high byte and bit shift.
-    fn coords(self, g: usize) -> (usize, usize, usize, usize) {
+    pub(super) fn coords(self, g: usize) -> (usize, usize, usize, usize) {
         match self {
             Self::Q4 => (16 + 32 * (g / 2), 4 * (g % 2), 0, 0),
             Self::Q6 => (

@@ -42,10 +42,12 @@ No SDK headers are needed to build the server.
 ## Reproduction
 
 Use a private directory outside the checkout for the device build.
-The helper requires the open-source FastRPC headers, an attended session
+The current helper requires glslang, the open-source FastRPC headers, an attended session
 and a compatible separately built DSP skeleton. Install the helper beside
 the server before startup. Keep the normal service running on its own port.
 The harness starts a separate loopback server on port 18371 for each mode.
+See [Adreno mixed dot and DMA-BUF](ADRENO-DP4ACC-TRIPLE-PROD.md) for the
+X Elite 10+2 build and comparison against the original FP16 helper.
 
 ```bash
 set -eu

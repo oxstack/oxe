@@ -1,4 +1,5 @@
-//! OXE2 strict v1. See docs/OXE2.md. All integer fields are little endian.
+//! OXE2 strict v1 and opt-in dense v2. See docs/OXE2.md. All integer fields are little endian.
+mod dense;
 mod quant;
 pub mod tiles;
 use super::{check_bounds, parse_header, Error, Header, Result, TensorInfo};
@@ -15,6 +16,7 @@ use std::{
 use tiles::Tiles;
 
 const MAGIC: &[u8; 8] = b"OXE2\x01\0\0\0";
+const DENSE_MAGIC: &[u8; 8] = b"OXE2\x02\0\0\0";
 const PAGE: usize = 4096;
 const MAX_BLOCKS: usize = 8192;
 const MAX_HEADER: usize = 32 << 20;
@@ -125,12 +127,19 @@ impl Source {
         Sha256::digest(&self.map).into()
     }
     pub fn compile(&self, out: impl Write) -> Result<()> {
+        self.write_archive(out, false)
+    }
+    /// Opt in to v2 four-row panels for chunks without silent rows.
+    pub fn compile_dense(&self, out: impl Write) -> Result<()> {
+        self.write_archive(out, true)
+    }
+    fn write_archive(&self, out: impl Write, dense: bool) -> Result<()> {
         let mut w = Writer {
             out,
             hash: Sha256::new(),
             pos: 0,
         };
-        w.put(MAGIC)?;
+        w.put(if dense { DENSE_MAGIC } else { MAGIC })?;
         w.num(self.map.len())?;
         w.put(&self.digest())?;
         w.align()?;
@@ -140,7 +149,9 @@ impl Source {
             w.align()?;
             pos = m.start;
             for rows in m.chunks() {
-                let mut p = Planes::default();
+                let start = pos;
+                let count = rows.len();
+                let mut flags = Vec::with_capacity(count);
                 for i in rows {
                     let row = &self.map[pos..pos + m.row_bytes()];
                     pos += row.len();
@@ -150,18 +161,27 @@ impl Source {
                         let off = (self.header.data_offset + t.offset) as usize + i * len;
                         k.silent_row(&self.map[off..off + len])
                     });
-                    let flags = own as u8 | ((paired as u8) << 1);
-                    p.index.push(flags);
-                    if flags != 0 {
-                        p.cold.extend(row);
-                    } else {
-                        for b in row.chunks_exact(m.kind.size()) {
-                            m.kind.pack(b, &mut p);
+                    flags.push(own as u8 | ((paired as u8) << 1));
+                }
+                let raw = &self.map[start..pos];
+                let planes = if dense && count.is_multiple_of(4) && flags.iter().all(|&f| f == 0) {
+                    let data = m.kind.pack_dense(raw, m.blocks);
+                    [(1, vec![255]), (data.len(), data), (0, vec![]), (0, vec![])]
+                } else {
+                    let mut p = Planes::default();
+                    for (row, f) in raw.chunks_exact(m.row_bytes()).zip(flags) {
+                        p.index.push(f);
+                        if f != 0 {
+                            p.cold.extend(row);
+                        } else {
+                            for b in row.chunks_exact(m.kind.size()) {
+                                m.kind.pack(b, &mut p);
+                            }
                         }
                     }
-                }
-                let planes = [p.index, p.low, p.high, p.cold]
-                    .map(|bytes| (bytes.len(), tiles::encode(&bytes)));
+                    [p.index, p.low, p.high, p.cold]
+                        .map(|bytes| (bytes.len(), tiles::encode(&bytes)))
+                };
                 for (len, enc) in &planes {
                     w.num(*len)?;
                     w.num(enc.len())?;
@@ -244,6 +264,7 @@ pub struct Archive {
     header: Header,
     size: usize,
     stats: Stats,
+    dense: bool,
 }
 impl Archive {
     /// Validate both SHA-256 certificates and the semantic index before exposing any view.
@@ -260,7 +281,9 @@ impl Archive {
         if padding.iter().any(|b| *b != 0) {
             return Err(invalid());
         }
-        if take(&mut b, 8)? != MAGIC {
+        let magic = take(&mut b, 8)?;
+        let dense = magic == DENSE_MAGIC;
+        if !dense && magic != MAGIC {
             return Err(invalid());
         }
         let size = number(&mut b)?;
@@ -272,6 +295,7 @@ impl Archive {
             header,
             size,
             stats: Stats::default(),
+            dense,
         };
         archive.stats = archive.reconstruct(io::sink())?;
         Ok(archive)
@@ -306,14 +330,20 @@ impl Archive {
                 let limit = rows.len() * m.row_bytes();
                 let mut directory = take(&mut b, 64)?;
                 align(&mut b)?;
+                let index = plane(&mut b, &mut directory, limit)?;
+                let low_limit = if self.dense && index.raw() == Some(&[255][..]) {
+                    rows.len() * m.blocks * m.kind.dense_bytes()
+                } else {
+                    limit
+                };
                 emit(Part::Packed(Chunk {
                     name: &m.tensor.name,
                     paired: m.peer.is_some(),
                     kind: m.kind,
                     rows,
                     blocks_per_row: m.blocks,
-                    index: plane(&mut b, &mut directory, limit)?,
-                    low: plane(&mut b, &mut directory, limit)?,
+                    index,
+                    low: plane(&mut b, &mut directory, low_limit)?,
                     high: plane(&mut b, &mut directory, limit)?,
                     cold: plane(&mut b, &mut directory, limit)?,
                 }))?;
@@ -341,7 +371,29 @@ impl Archive {
                 Part::Raw(b) => b,
                 Part::Packed(c) => {
                     let pair = flags.entry(c.name.to_owned()).or_default();
-                    buffer = c.restore(&mut stats, pair)?;
+                    buffer = if self.dense && c.index.raw() == Some(&[255][..]) {
+                        if c.high.decoded_len() != 0 || c.cold.decoded_len() != 0 {
+                            return Err(invalid());
+                        }
+                        let stride = c.blocks_per_row * c.kind.size();
+                        let mut buf = vec![0; stride * c.rows.len()];
+                        c.kind.restore_dense(
+                            c.low.raw().ok_or_else(invalid)?,
+                            c.blocks_per_row,
+                            &mut buf,
+                        )?;
+                        for row in buf.chunks_exact(stride) {
+                            if c.kind.silent_row(row) {
+                                return Err(invalid());
+                            }
+                            pair.0.update([0]);
+                            pair.1.update([0]);
+                            stats.active_rows += 1;
+                        }
+                        buf
+                    } else {
+                        c.restore(&mut stats, pair)?
+                    };
                     &buffer
                 }
             };

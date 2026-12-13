@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 
-const HELP: &str = "oxe compile [--strict] MODEL.gguf --out MODEL.oxe2
+const HELP: &str = "oxe compile [--strict] [--dense] MODEL.gguf --out MODEL.oxe2
 oxe compile --verify MODEL.oxe2 [--out RESTORED.gguf]
 oxe compile MODEL.gguf --prune-report TRACE.json|TRACE.csv --out REPORT.json
 Outputs must be new files. See docs/OXE2.md for trace schema and qualification.";
@@ -31,6 +31,7 @@ fn command(args: &[String]) -> Result<()> {
     let mut output = None;
     let mut trace = None;
     let mut mode = None;
+    let mut dense = false;
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
@@ -40,12 +41,16 @@ fn command(args: &[String]) -> Result<()> {
                     trace = Some(args.next().ok_or(HELP)?);
                 }
             }
+            "--dense" if !dense => dense = true,
             "--out" if output.is_none() => output = Some(Path::new(args.next().ok_or(HELP)?)),
             _ if !arg.starts_with('-') && input.is_none() => input = Some(arg),
             _ => return Err(HELP.into()),
         }
     }
     let input = input.ok_or(HELP)?;
+    if dense && matches!(mode, Some("--verify" | "--prune-report")) {
+        return Err(HELP.into());
+    }
     if mode == Some("--verify") {
         let archive = Archive::open(input)?;
         if let Some(path) = output {
@@ -71,7 +76,11 @@ fn command(args: &[String]) -> Result<()> {
         println!("Experimental census only. Qual Board signoff required for a separately versioned oxstack model.");
     } else {
         publish(path, |file, tmp| {
-            source.compile(BufWriter::new(file))?;
+            if dense {
+                source.compile_dense(BufWriter::new(file))?;
+            } else {
+                source.compile(BufWriter::new(file))?;
+            }
             let archive = Archive::open(tmp)?;
             if archive.source_sha256() != source.digest() {
                 return Err("source changed".into());

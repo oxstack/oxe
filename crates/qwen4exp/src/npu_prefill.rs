@@ -15,7 +15,9 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use gguf::{GgmlType, TensorInfo};
 use kernels_sys::QType;
-use oxn::linear::{NpuAct, NpuConfig, NpuCtx, NpuLinear, NpuOut, WeightRows};
+use oxn::linear::{
+    MoeCompletion, MoeDispatch, NpuAct, NpuConfig, NpuCtx, NpuLinear, NpuOut, WeightRows,
+};
 use oxn::wfmt::WFmt;
 use oxn::Backend;
 
@@ -296,6 +298,8 @@ impl Drop for PrefillHmxLeaseGuard<'_> {
 }
 
 struct PdUsage {
+    #[cfg(test)]
+    invocations: AtomicUsize,
     reserved: Vec<AtomicUsize>,
     slots: Vec<AtomicUsize>,
     out_bufs: Mutex<Vec<Option<oxn::Buf>>>,
@@ -308,6 +312,8 @@ struct PdUsage {
 impl PdUsage {
     fn new(n_sessions: usize) -> Self {
         Self {
+            #[cfg(test)]
+            invocations: AtomicUsize::new(0),
             reserved: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
             slots: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
             out_bufs: Mutex::new(vec![None; n_sessions]),
@@ -397,9 +403,13 @@ impl Backend for BoundedBackend {
         Ok(b)
     }
     fn gemm(&mut self, s: usize, a: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
+        #[cfg(test)]
+        self.usage.invocations.fetch_add(1, Ordering::Relaxed);
         self.inner.gemm(s, a)
     }
     fn moe_ffn(&mut self, s: usize, a: &oxn::MoeFfnArgs) -> Result<oxn::GemmStats, String> {
+        #[cfg(test)]
+        self.usage.invocations.fetch_add(1, Ordering::Relaxed);
         self.inner.moe_ffn(s, a)
     }
     fn supports_moe_ffn(&mut self) -> bool {
@@ -418,6 +428,8 @@ impl Backend for BoundedBackend {
         self.inner.supports_moe_ffn_gather_rows()
     }
     fn hc_chain(&mut self, s: usize, a: &oxn::HcChainArgs) -> Result<oxn::GemmStats, String> {
+        #[cfg(test)]
+        self.usage.invocations.fetch_add(1, Ordering::Relaxed);
         self.inner.hc_chain(s, a)
     }
     fn supports_hc_chain(&mut self) -> bool {
@@ -433,12 +445,19 @@ impl Backend for BoundedBackend {
         self.inner.supports_gemm_native_quant()
     }
     fn batch(&mut self, s: usize, a: &oxn::BatchArgs) -> Result<oxn::GemmStats, String> {
+        #[cfg(test)]
+        self.usage.invocations.fetch_add(1, Ordering::Relaxed);
         self.inner.batch(s, a)
+    }
+    fn supports_full_pass(&mut self) -> bool {
+        self.inner.supports_full_pass()
     }
     fn supports_batch(&mut self) -> bool {
         self.inner.supports_batch()
     }
     fn gemm_w8a8(&mut self, s: usize, a: &oxn::GemmW8a8Args) -> Result<oxn::GemmStats, String> {
+        #[cfg(test)]
+        self.usage.invocations.fetch_add(1, Ordering::Relaxed);
         self.inner.gemm_w8a8(s, a)
     }
     fn supports_w8a8(&mut self) -> bool {
@@ -1267,6 +1286,7 @@ impl MoeHotSlice {
 
 enum AsyncDenseJob {
     Dense(NpuLinear, NpuAct),
+    Qsa(NpuLinear, NpuLinear, NpuAct),
     HcChain {
         down: NpuLinear,
         up: NpuLinear,
@@ -1294,12 +1314,16 @@ enum AsyncDenseJob {
 
 #[derive(Default)]
 struct AsyncSlot {
+    full_pass: bool,
+    // The QSA graph immediately follows KV/index wait with a Q launch.
+    // Valid only for the same HC mix and until any subsequent output writer.
+    pending_q: Option<(String, NpuOut)>,
     job: Option<AsyncDenseJob>,
     in_flight: bool,
     result: Option<Result<NpuOut, String>>,
-    moe_queue: VecDeque<(usize, oxn::MoeFfnArgs)>,
+    moe_queue: VecDeque<MoeDispatch>,
     moe_in_flight: usize,
-    moe_results: VecDeque<Result<oxn::GemmStats, String>>,
+    moe_results: VecDeque<MoeCompletion>,
     shutdown: bool,
 }
 
@@ -2703,7 +2727,10 @@ impl Qwen4NpuPrefill {
         Arc<AtomicUsize>,
         std::thread::JoinHandle<()>,
     ) {
-        let slot = Arc::new(Mutex::new(AsyncSlot::default()));
+        let slot = Arc::new(Mutex::new(AsyncSlot {
+            full_pass: ctx.lock().expect("new NPU context").full_pass_enabled(),
+            ..Default::default()
+        }));
         let cv = Arc::new(Condvar::new());
         let async_done = Arc::new(AtomicBool::new(true));
         let moe_ready = Arc::new(AtomicUsize::new(0));
@@ -2716,7 +2743,7 @@ impl Qwen4NpuPrefill {
             .spawn(move || loop {
                 enum Work {
                     Dense(AsyncDenseJob),
-                    Moe(usize, oxn::MoeFfnArgs),
+                    Moe(MoeDispatch),
                 }
                 let work = {
                     let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
@@ -2729,18 +2756,21 @@ impl Qwen4NpuPrefill {
                     if let Some(job) = s.job.take() {
                         Work::Dense(job)
                     } else {
-                        let (sess, args) = s
-                            .moe_queue
-                            .pop_front()
-                            .expect("moe_queue checked non-empty");
-                        Work::Moe(sess, args)
+                        Work::Moe(s.moe_queue.pop_front().expect("moe_queue non-empty"))
                     }
                 };
                 match work {
                     Work::Dense(job) => {
+                        let mut pending_q = None;
                         let res = match ctx.lock() {
                             Ok(guard) => match job {
                                 AsyncDenseJob::Dense(lin, act) => guard.run(&lin, &act),
+                                AsyncDenseJob::Qsa(kv, q, act) => {
+                                    guard.run_siblings(&kv, &q, &act).map(|(a, b)| {
+                                        pending_q = Some((q.name, b));
+                                        a
+                                    })
+                                }
                                 AsyncDenseJob::HcChain {
                                     down,
                                     up,
@@ -2817,19 +2847,20 @@ impl Qwen4NpuPrefill {
                         };
                         let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
                         s.in_flight = false;
+                        s.pending_q = pending_q;
                         s.result = Some(res);
                         done_bg.store(true, Ordering::Release);
                         cv_bg.notify_all();
                     }
-                    Work::Moe(moe_session, args) => {
+                    Work::Moe(job) => {
                         let res = match ctx.lock() {
-                            Ok(guard) => guard.run_moe_ffn(moe_session, &args),
+                            Ok(guard) => job.run(&guard),
                             Err(_) => Err("qwen4-npu: ctx mutex poisoned".into()),
                         };
                         let mut s = slot_bg.lock().expect("qwen4-npu: async_slot poisoned");
                         s.moe_in_flight = s.moe_in_flight.saturating_sub(1);
-                        s.moe_results.push_back(res);
-                        moe_bg.fetch_add(1, Ordering::Release);
+                        let ready = job.complete(res, &mut s.moe_results);
+                        moe_bg.fetch_add(ready, Ordering::Release);
                         cv_bg.notify_all();
                     }
                 }
@@ -2926,6 +2957,7 @@ impl Qwen4NpuPrefill {
             s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
         }
         s.result = None;
+        s.pending_q = None;
         s.moe_results.clear();
         self.async_done.store(true, Ordering::Release);
         self.moe_ready.store(0, Ordering::Release);
@@ -3451,7 +3483,23 @@ impl Qwen4NpuPrefill {
         Ok(slices)
     }
 
+    pub(crate) fn full_pass_enabled(&self) -> bool {
+        self.async_slot
+            .lock()
+            .expect("qwen4-npu: async_slot poisoned")
+            .full_pass
+    }
+
     pub fn launch_moe_ffn_on(&self, session: usize, args: oxn::MoeFfnArgs) -> Result<(), String> {
+        self.launch_moe_group(session, args, None)
+    }
+
+    pub(crate) fn launch_moe_group(
+        &self,
+        session: usize,
+        args: oxn::MoeFfnArgs,
+        second: Option<oxn::MoeFfnArgs>,
+    ) -> Result<(), String> {
         if self.failed.load(Ordering::Acquire) {
             return Err("qwen4-npu: fault latched".into());
         }
@@ -3460,7 +3508,12 @@ impl Qwen4NpuPrefill {
             .lock()
             .expect("qwen4-npu: async_slot poisoned");
         s.moe_in_flight += 1;
-        s.moe_queue.push_back((session, args));
+        s.moe_queue.push_back(MoeDispatch {
+            session,
+            first: args,
+            split: None,
+            next_bank: second,
+        });
         self.async_cv.notify_all();
         Ok(())
     }
@@ -3474,7 +3527,10 @@ impl Qwen4NpuPrefill {
     }
 
     pub fn wait_moe_ffn(&self) -> Result<oxn::GemmStats, String> {
-        let res = {
+        let MoeCompletion {
+            charged,
+            result: res,
+        } = {
             let mut s = self
                 .async_slot
                 .lock()
@@ -3491,7 +3547,9 @@ impl Qwen4NpuPrefill {
         };
         match res {
             Ok(st) => {
-                self.moe_calls.fetch_add(1, Ordering::Relaxed);
+                if charged {
+                    self.moe_calls.fetch_add(1, Ordering::Relaxed);
+                }
                 Ok(st)
             }
             Err(e) => {
@@ -3712,7 +3770,10 @@ impl Qwen4NpuPrefill {
             let busy = self
                 .async_slot
                 .lock()
-                .map(|s| s.in_flight || s.job.is_some() || s.result.is_some())
+                .map(|mut s| {
+                    s.pending_q = None;
+                    s.in_flight || s.job.is_some() || s.result.is_some()
+                })
                 .unwrap_or(true);
             self.qsa_attn.busy.store(busy, Ordering::Release);
             self.unpack_err.store(false, Ordering::Relaxed);
@@ -5094,6 +5155,21 @@ impl Qwen4NpuPrefill {
                     self.last_dense_session
                         .store(lin.session, Ordering::Release);
                     self.hc_out_act_hits.fetch_add(1, Ordering::Relaxed);
+                    // Only the exact HC cache hit above can consume this one-shot
+                    // view. All other dense launches drain it before reusing sess.out.
+                    if name.ends_with(".attn_q.weight") {
+                        let mut s = self
+                            .async_slot
+                            .lock()
+                            .expect("qwen4-npu: async_slot poisoned");
+                        if let Some((key, out)) = s.pending_q.take() {
+                            if key == name && s.result.is_none() && !s.in_flight {
+                                s.result = Some(Ok(out));
+                                self.async_done.store(true, Ordering::Release);
+                                return Ok(());
+                            }
+                        }
+                    }
                     self.drain_async();
                     let mut s = self
                         .async_slot
@@ -5101,7 +5177,25 @@ impl Qwen4NpuPrefill {
                         .expect("qwen4-npu: async_slot poisoned");
                     s.result = None;
                     s.in_flight = true;
-                    s.job = Some(AsyncDenseJob::Dense(lin.clone(), cached_act));
+                    let sibling = name
+                        .strip_suffix(".attn_kv_index_qk.fused")
+                        .filter(|_| s.full_pass)
+                        .and_then(|prefix| self.linears.get(&format!("{prefix}.attn_q.weight")))
+                        .filter(|q| {
+                            q.session == lin.session
+                                && q.k == k
+                                && q.kc == k
+                                && q.blobs.len() + lin.blobs.len() <= oxn::FULL_PASS_MAX
+                                && o.checked_add(q.o)
+                                    .and_then(|cols| cols.checked_mul(cached_act.lay.t_pad))
+                                    .and_then(|n| n.checked_mul(2))
+                                    .is_some_and(|bytes| bytes <= self.out_bytes)
+                        });
+                    s.job = Some(if let Some(q) = sibling {
+                        AsyncDenseJob::Qsa(lin.clone(), q.clone(), cached_act)
+                    } else {
+                        AsyncDenseJob::Dense(lin.clone(), cached_act)
+                    });
                     self.async_done.store(false, Ordering::Release);
                     self.async_cv.notify_all();
                 }
@@ -6848,15 +6942,23 @@ impl Qwen4NpuPrefill {
         let ctx = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
         let (mid_out, y_npu) = if shexp_gu.dense_fmt().is_w8a8() || shexp_down.dense_fmt().is_w8a8()
         {
-            let mid_out = ctx.hc_chain_to_act(hc_down, hc_up, &act, scale, true, &mid_act)?;
-            let y_npu = if let Some(sw_mid) =
-                self.prepare_shexp_w8a8_mid_act(shexp_gu, shexp_down, t)
-            {
-                ctx.run_swiglu_and_down(shexp_gu, shexp_down, &mid_act, &sw_mid)?
+            if let Some(sw_mid) = self.prepare_shexp_w8a8_mid_act(shexp_gu, shexp_down, t) {
+                if ctx.full_pass_enabled() && hc_down.session == shexp_gu.session {
+                    ctx.run_hc_swiglu_down(
+                        hc_down, hc_up, &act, scale, &mid_act, shexp_gu, shexp_down, &sw_mid,
+                    )?
+                } else {
+                    let mixed = ctx.hc_chain_to_act(hc_down, hc_up, &act, scale, true, &mid_act)?;
+                    (
+                        mixed,
+                        ctx.run_swiglu_and_down(shexp_gu, shexp_down, &mid_act, &sw_mid)?,
+                    )
+                }
             } else {
+                let mid_out = ctx.hc_chain_to_act(hc_down, hc_up, &act, scale, true, &mid_act)?;
                 let cross_mid =
                     self.acquire_ping_pong_act(shexp_down.session, t, shexp_down.k, shexp_down.kc)?;
-                Self::run_shexp_chain_two_step(
+                let y_npu = Self::run_shexp_chain_two_step(
                     &ctx,
                     shexp_gu,
                     shexp_down,
@@ -6864,9 +6966,9 @@ impl Qwen4NpuPrefill {
                     t,
                     &cross_mid,
                     self.shexp_w8a8_swiglu && shexp_gu.dense_fmt().is_w8a8(),
-                )?
-            };
-            (mid_out, y_npu)
+                )?;
+                (mid_out, y_npu)
+            }
         } else {
             ctx.run_hc_chain_and_shexp(
                 hc_down, hc_up, &act, scale, true, shexp_gu, shexp_down, &mid_act,
@@ -9132,6 +9234,7 @@ mod tests {
         assert!(!be_zero.supports_hc_swiglu());
         assert!(!be_zero.supports_gemm_native_quant());
         assert!(!be_zero.supports_batch());
+        assert!(!be_zero.supports_full_pass());
         assert!(!be_zero.supports_w8a8());
         assert!(!be_zero.supports_hc_out_act());
 
@@ -9148,6 +9251,7 @@ mod tests {
         assert!(be_all.supports_hc_swiglu());
         assert!(be_all.supports_gemm_native_quant());
         assert!(be_all.supports_batch());
+        assert!(be_all.supports_full_pass());
         assert!(be_all.supports_w8a8());
         assert!(be_all.supports_hc_out_act());
 
@@ -9221,6 +9325,277 @@ mod tests {
         });
         let st = ctx.run_batch_cmds(0, &[cmd]).unwrap();
         assert_eq!(st.r, 1);
+    }
+
+    #[test]
+    fn wave17_qwen4_resident_w4a8_banks() {
+        let npu = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 65536);
+        let st = npu.moe_staging().unwrap();
+        let bytes = oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, 64, 64);
+        assert!(6 * bytes <= st.w.len && st.x.len >= 4096 && st.d.len >= 256 && st.y.len >= 8192);
+        // SAFETY: separate test slots with the extents checked above. No
+        // worker reads these buffers until both banks have been initialized.
+        let [a, b] = unsafe {
+            for (n, mat) in std::slice::from_raw_parts_mut(st.w.ptr, 6 * bytes)
+                .chunks_exact_mut(bytes)
+                .enumerate()
+            {
+                let w: Vec<_> = (0..4096)
+                    .map(|i| ((i * 17 + n * 9) % 31) as f32 / 128. - 0.12)
+                    .collect();
+                oxn::wfmt::pack_moe_w4a8_from_f32(mat, &w, 64, 64);
+            }
+            for (i, v) in std::slice::from_raw_parts_mut(st.x.ptr.cast::<u16>(), 2048)
+                .iter_mut()
+                .enumerate()
+            {
+                *v = oxn::tiles::f32_to_half((i % 23) as f32 / 32. - 0.25);
+            }
+            [0u32, 1].map(|i| {
+                let d_off = i * 128;
+                st.d.ptr.add(d_off as usize).cast::<oxn::MoeDesc>().write(
+                    oxn::MoeDesc::with_wslot(
+                        0,
+                        st.w.slot,
+                        i * u32::try_from(3 * bytes).unwrap(),
+                        4096 * i,
+                        1,
+                    ),
+                );
+                oxn::MoeFfnArgs {
+                    x_slot: st.x.slot,
+                    y_slot: st.y.slot,
+                    d_slot: st.d.slot,
+                    d_off,
+                    k: 64,
+                    ff: 64,
+                    experts: 1,
+                    gate_kind: oxn::MOE_KIND_W4A8,
+                    down_kind: oxn::MOE_KIND_W4A8,
+                    flags: oxn::MOE_F_PER_EXPERT_WSLOT,
+                    ..Default::default()
+                }
+            })
+        };
+        for args in [a, b] {
+            npu.launch_moe_ffn(args).unwrap();
+            npu.wait_moe_ffn().unwrap();
+        }
+        // SAFETY: both completions have been consumed and Y is idle.
+        let reference = unsafe {
+            let y = std::slice::from_raw_parts_mut(st.y.ptr, 8192);
+            let copy = y.to_vec();
+            y.fill(0xa5);
+            copy
+        };
+        assert_ne!(&reference[..4096], &reference[4096..]);
+        assert_eq!(npu.pd_usage.invocations.swap(0, Ordering::Relaxed), 2);
+        if npu.full_pass_enabled() {
+            npu.launch_moe_group(0, a, Some(b)).unwrap();
+        } else {
+            npu.launch_moe_ffn(a).unwrap();
+            npu.launch_moe_ffn(b).unwrap();
+        }
+        npu.wait_moe_ffn().unwrap();
+        npu.wait_moe_ffn().unwrap();
+        assert_eq!(npu.moe_results_ready(), 0);
+        let calls = if npu.full_pass_enabled() { 1 } else { 2 };
+        assert_eq!(npu.pd_usage.invocations.swap(0, Ordering::Relaxed), calls);
+        assert_eq!(npu.moe_calls(), 2 + calls as u64);
+        // SAFETY: Y still belongs to this context and the worker is idle.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(st.y.ptr, 8192) },
+            reference
+        );
+        if npu.full_pass_enabled() {
+            let bad = oxn::MoeFfnArgs { experts: 0, ..b };
+            npu.launch_moe_group(0, a, Some(bad)).unwrap();
+            assert!(npu.wait_moe_ffn().is_err());
+            assert!(npu.wait_moe_ffn().is_err());
+            assert_eq!(npu.moe_results_ready(), 0);
+            assert_eq!(npu.pd_usage.invocations.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn wave17_qwen4_layer() {
+        struct Rows(usize, usize);
+        impl oxn::linear::WeightRows for Rows {
+            fn shape(&self) -> (usize, usize) {
+                (self.0, 64)
+            }
+            fn read_row(&self, r: usize, d: &mut [f32]) -> Result<(), String> {
+                for (i, x) in d.iter_mut().enumerate() {
+                    *x = ((i * 3 + r * 7 + self.1) % 23) as f32 / 128. - 0.0859375;
+                }
+                Ok(())
+            }
+        }
+        let mut npu = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 65536);
+        npu.shexp_w8a8_swiglu = true;
+        npu.hc_out_act_supported = true;
+        let ha = "blk.0.hc_attn_down.weight";
+        let hf = "blk.0.hc_ffn_down.weight";
+        let up = "blk.0.hc_attn_up.weight";
+        let kvi = "blk.0.attn_kv_index_qk.fused";
+        let q = "blk.0.attn_q.weight";
+        let gu = "blk.0.ffn_gate_up_shexp.fused";
+        let down = "blk.0.ffn_down_shexp.weight";
+        let xn: Vec<_> = (0..32 * 256).map(|i| (i % 53) as f32 / 64. - 0.4).collect();
+        let mut expected = vec![vec![0f32; 32 * 64]; 5];
+        {
+            let mut ctx = npu.ctx.lock().unwrap();
+            npu.hc_out_buf[0] = Some(ctx.alloc_aux_buf(0, 8192).unwrap());
+            for (name, o, k) in [(ha, 32, 256), (hf, 32, 256), (up, 256, 32)] {
+                let raw = make_q8_0_matrix(o, k).0;
+                npu.linears.insert(
+                    name.into(),
+                    ctx.add_linear_w8_on_session(name, &raw, o, k, None, None)
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            for (seed, name) in [kvi, q, gu, down].into_iter().enumerate() {
+                let rows = Rows(if name == gu { 128 } else { 64 }, seed);
+                npu.linears.insert(
+                    name.into(),
+                    ctx.add_linear_w8a8_rows(name, &rows, 64, true, false)
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            let act = ctx.act(0, 0, 32, 256, 256).unwrap();
+            assert!(Qwen4NpuPrefill::pack_slice(&act, 256, 32, &xn, None));
+            let lin = &npu.linears;
+            let unpack = |out: NpuOut, dst: &mut Vec<f32>| {
+                assert!(Qwen4NpuPrefill::unpack_ptr_slice(
+                    &out,
+                    64,
+                    32,
+                    dst.as_mut_ptr(),
+                    None
+                ));
+            };
+            let mix = ctx.act(0, 1, 32, 64, 64).unwrap();
+            unpack(
+                ctx.hc_chain_to_act(&lin[ha], &lin[up], &act, 0.25, true, &mix)
+                    .unwrap(),
+                &mut expected[0],
+            );
+            unpack(ctx.run(&lin[kvi], &mix).unwrap(), &mut expected[1]);
+            unpack(ctx.run(&lin[q], &mix).unwrap(), &mut expected[2]);
+            unpack(
+                ctx.hc_chain_to_act(&lin[hf], &lin[up], &act, 0.125, true, &mix)
+                    .unwrap(),
+                &mut expected[3],
+            );
+            let h = ctx.act(0, 0, 32, 64, 64).unwrap();
+            let b = lin[gu].blobs[0];
+            ctx.run_w8a8(
+                0,
+                &oxn::GemmW8a8Args {
+                    x_slot: mix.slot,
+                    w_slot: b.slot,
+                    w_off: b.off,
+                    y_slot: h.slot,
+                    t: 32,
+                    k: 64,
+                    o: 128,
+                    k_blk: 64,
+                    flags: oxn::W8A8_F_X_TILES | oxn::W8A8_F_FWHT64 | oxn::W8A8_F_SWIGLU,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            unpack(ctx.run(&lin[down], &h).unwrap(), &mut expected[4]);
+            ctx.reset_step_stats();
+        }
+        let standalone = npu.pd_usage.invocations.swap(0, Ordering::Relaxed);
+        let [mut a, mut b, mut c, mut d, mut e] = std::array::from_fn(|_| vec![0f32; 32 * 64]);
+        npu.eval_hc_chain_and_two_linears_batch(
+            ha,
+            up,
+            kvi,
+            q,
+            256,
+            32,
+            64,
+            64,
+            64,
+            32,
+            0.25,
+            &xn,
+            Some(&mut a),
+            &mut b,
+            &mut c,
+        )
+        .unwrap();
+        npu.eval_hc_chain_and_shexp_batch(
+            hf,
+            up,
+            gu,
+            down,
+            256,
+            32,
+            64,
+            64,
+            64,
+            32,
+            0.125,
+            &xn,
+            Some(&mut d),
+            &mut e,
+        )
+        .unwrap();
+        let calls = npu.pd_usage.invocations.load(Ordering::Relaxed);
+        assert_eq!(standalone, 6);
+        assert_eq!(calls, if npu.full_pass_enabled() { 2 } else { 3 });
+        if npu.full_pass_enabled() {
+            assert!(standalone >= calls * 3);
+        }
+        for (got, want) in [a, b, c, d, e].iter().zip(&expected) {
+            assert!(want.iter().any(|&v| v != 0.0));
+            assert!(got
+                .iter()
+                .zip(want)
+                .all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+        // Replay the actual graph launch/wait order on the published HC mix.
+        let mut attn = vec![0.; 32 * 64];
+        npu.eval_hc_chain_and_two_linears_batch(
+            ha,
+            up,
+            kvi,
+            q,
+            256,
+            32,
+            64,
+            64,
+            64,
+            32,
+            0.25,
+            &xn,
+            Some(&mut attn),
+            &mut vec![0.; 32 * 64],
+            &mut vec![0.; 32 * 64],
+        )
+        .unwrap();
+        npu.pd_usage.invocations.store(0, Ordering::Relaxed);
+        for (name, want) in [(kvi, &expected[1]), (q, &expected[2]), (q, &expected[2])] {
+            let mut got = vec![0f32; 32 * 64];
+            npu.launch_mt(name, 64, 64, 32, &attn, 0, 1).unwrap();
+            npu.wait_mt(name, 64, 32, got.as_mut_ptr(), 0, 1).unwrap();
+            assert!(got
+                .iter()
+                .zip(want)
+                .all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+        // The second Q must be recomputed. The pending sibling is one-shot.
+        assert_eq!(
+            npu.pd_usage.invocations.load(Ordering::Relaxed),
+            if npu.full_pass_enabled() { 2 } else { 3 }
+        );
+        eprintln!("Qwen4 standalone={standalone} calls={calls} values=10240 mismatches=0");
     }
 
     #[test]

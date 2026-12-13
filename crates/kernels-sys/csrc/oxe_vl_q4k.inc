@@ -876,3 +876,62 @@ extern "C" int oxe_delta_q4k(int n, float * const * out, const block_q4_Kx8 * we
     }
     return 1;
 }
+
+#if defined(KERNELS_SYS_WAVE2) && defined(KERNELS_SYS_Q4K_ASM)
+extern "C" {
+// The leaves use separate multiply and add/subtract for the final
+// correction. Check the actual intrinsic lowering in this translation unit.
+bool oxe_w6_split_quant() {
+    static const bool split = [] {
+        volatile float one = 0x1.000002p0f;
+        const auto x = vdupq_n_f32(one);
+        const auto m = vdupq_n_f32(0x1.000004p0f);
+        return vgetq_lane_f32(vmlsq_f32(m, x, x), 0) == 0 &&
+               vgetq_lane_f32(vmlaq_f32(vnegq_f32(m), x, x), 0) == 0;
+    }();
+    return split;
+}
+using W6K = void(const void *, const void *, float *const *, size_t, int);
+W6K oxe_w6_k0, oxe_w6_k1;
+}
+// Candidate limited to eight blocks. Bound the activation tile to 9472 bytes.
+extern "C" bool oxe_w6_q4k(int n, float *const *s, const void *vx, const void *const *vy, int nl, int nc) {
+    if (!oxe_w6_split_quant() || n <= 0 || n % 512 || n > 2048 || nc <= 0 || nc % 8 || (nl != 1 && nl != 4)) return false;
+    struct Pair {
+        float32x4_t d;
+        int16_t sums[8][4];
+        int8x16_t q[32];
+    };
+    static_assert(sizeof(Pair) == 592 && sizeof(block_q4_Kx8) == 1152);
+    Pair tile[16];
+    const int pairs = nl == 4 ? 2 : 1;
+    const int nb = n/256;
+    for (int b = 0; b < nb; ++b) {
+        for (int p = 0; p < pairs; ++p) {
+            auto &t = tile[b*pairs+p];
+            const auto &a = ((const block_q8_K *)vy[2*p])[b];
+            const auto &c = ((const block_q8_K *)vy[2*p+(nl == 4)])[b];
+            t.d = float32x4_t{a.d, c.d, a.d, c.d};
+            const auto sums = [](const block_q8_K &r) {
+                return vpaddq_s16(vld1q_s16(r.bsums), vld1q_s16(r.bsums+8));
+            };
+            const auto sa = sums(a), sc = sums(c);
+            vst4q_s16(&t.sums[0][0], {sa, sc, sa, sc});
+            for (int i = 0; i < 32; i += 2) {
+                const auto x = vld1q_s8(a.qs+8*i), y = vld1q_s8(c.qs+8*i);
+                t.q[i] = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(x),vreinterpretq_s64_s8(y)));
+                t.q[i+1] = vreinterpretq_s8_s64(vzip2q_s64(vreinterpretq_s64_s8(x),vreinterpretq_s64_s8(y)));
+            }
+        }
+    }
+    for (int i = 0; i < nc; i += 8) {
+        const auto *w = (const block_q4_Kx8 *)vx + size_t(i/8)*nb;
+        for (int j = 0; j < pairs; ++j) {
+            float *dst[4];
+            for (int l = 0; l < nl; ++l) dst[l] = s[l]+i+4*j;
+            (nl == 4 ? oxe_w6_k1 : oxe_w6_k0)(w, tile, dst, 8*j, nb);
+        }
+    }
+    return true;
+}
+#endif

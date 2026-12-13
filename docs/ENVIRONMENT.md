@@ -135,6 +135,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_NPU_ATTN_HYBRID_UA_GPU_PERMILLE` | model/src/npu_prefill.rs | integer `0..=1000`; unset: derived from `uB` split | Wave 10 `hybrid` DualPipe `uA` causal FLOP share (permille) assigned to Adreno GPU vs Hexagon HMX | tuning |
 | `OXE_NPU_ATTN_HYBRID_CPU_PERMILLE` | model/src/npu_prefill.rs | integer `0..=1000`; unset: calibrated per arch/cores | Wave 10 `hybrid` DualPipe `uB` middle causal FLOP share (permille) assigned to Oryon CPU concurrently with Adreno GPU and HMX FFN | tuning |
 | `OXE_TRIPLE_SILICON` | model/src/triple.rs, triple/src/main.rs | `auto` (default), `on`, `off` | Strict greedy 16-lane suffix drafting with the optional sibling `oxe-triple`. Auto requires conflicting continuations. On also permits unambiguous copies. Both require an attended device installation, zero cgroup swap allowance and 1 GiB available headroom (2 GiB below 112 MiB CmaFree). Off skips device checks. See [deployment and evidence](lab-notes/TRIPLE-SILICON-PROD.md). The standalone T5-E benchmark still uses `1`. | option |
+| `OXE_TRIPLE_GPU` | model/src/triple.rs, triple/src/strict/suffix.rs | `auto` (default), `staged`, `f16` | Suffix proposals only. Auto selects signed INT8 via packed mixed dot when Vulkan 1.3 reports mixed acceleration without signed acceleration. It tries the immutable Hexagon system-heap DMA-BUF first. Staged skips sharing. Both fall back to the existing FP16 ensemble. Use f16 for a control. Target verification and KV remain unchanged. | tuning |
 | `OXE_TRIPLE_AUDIT` | server/src/generate.rs | `1` enables, default off | Hash every strict plain greedy prediction row as little-endian f32 with SHA-256. Forces full rows and logs the digest. The helper also reports job count, setup time, worker overlap and peak RSS. Keep off for timing. | experiment |
 | `OXN_ATTENDED` | model/src/triple.rs, npu/oxn/host/oxn_host.c | `1` enables, default off | Permit attended FastRPC sessions. Required for device lookahead in both auto and on modes. | option |
 | `OXE_VK_ATTN` | model/src/vk_attn.rs | `0` disables; `1` or unset: `auto`/on | Adreno Vulkan GPU prefill attention offload (`GQA=4..16`, `D=128/256`); `:strict` verify stays on CPU unless `OXE_VK_VERIFY=1` | experiment |
@@ -143,6 +144,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_VK_DUAL_UB_PERMILLE` | model/src/engine/prefill.rs | integer `0..=1000` (`0` = 100% CPU, `1000` = 100% GPU); unset: calibrated per arch/cores | DualPipe `uB` (`slot 1`) causal FLOP share (permille) assigned to Adreno GPU vs Oryon CPU | tuning |
 | `OXE_VK_ZEROCOPY` | model/src/vk_attn.rs | `0` disables; `1`/`auto` or unset: on when ICD supports `VK_EXT_external_memory_host` | zero-copy host-pointer Vulkan buffer import in `vk_attn.rs` (falls back to unified staging) | experiment |
 | `OXN_POLL_MODE` | npu/oxn/host/oxn_host.c | `0` disables; `1` or unset: `10000` µs poll window; integer `1..=10000` | enables Linux FastRPC `RPC_POLL_QOS` / `FASTRPC_POLL_MODE` polling (eliminates GLINK IRQ jitter) | tuning |
+| `OXN_WAVE16_PASS` | oxn/src/linear.rs | `auto` (default), `on`, `off` | At context creation, auto and on use resident passes up to 256 commands with CAP_BATCH + CAP_FULL_PASS. Older skeletons and off retain legacy batches and individual routed waves. | performance |
 | `OXN_W8A8` | oxn/src/wfmt.rs, model/src/npu_prefill.rs, qwen4exp/src/npu_prefill.rs | `off`/`0` (default for `:strict`); `auto`, `1`/`3pass`, `2pass`, `nofwht` | enables Wave 5 / Wave 11B 45 TOPS INT8 HMX dense prefill (`OXN_OP_GEMM_W8A8` + `OXN_W8A8_F_SWIGLU`) with FWHT-64 & dynamic per-row INT8 quant; isolated in `arith_id` and `state_id` | experiment |
 | `OXN_W4A8_MOE` | oxn/src/wfmt.rs, model/src/npu_prefill.rs, qwen4exp/src/npu_prefill.rs | `off`/`0` (default); `auto`, `1`/`on`/`true` | opt-in Wave 12 Coarse-Scale W4A8 INT8xINT8 HMX MoE (`OXN_MOE_W_W4A8`, `CAP_W4A8_MOE`); default `off` keeps lossless `:strict` Wave 11A `Q4_K`/`Q5_K`/`Q6_K` MoE untouched | experiment |
 | `OXE_WEIGHTS_BACKING` | model/src/weights.rs | `mmap`, `anon`, or `auto`; default `auto` | backing memory strategy for repacked model weight buffers | tuning |
@@ -150,6 +152,11 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_PF_TRACE` | model/src/engine/prefill.rs | output path for Chrome-trace JSON; unset/empty: off (zero overhead) | records per-op HMX (`dsp_us`, RPC gap), Adreno GPU (`vk_attn`), and Oryon CPU timeline spans in DualPipe/MoE prefill | tuning |
 
 ## Flash engine (`qwen4exp`)
+
+The C++ prefill selector in `qwen4exp/csrc/qsa_union.inc` also reads
+`OXE_QSA_UNION`. The default enables the union path for eligible compact
+selectors. Set it to `0` to compare the four-token path with the mask path
+in the graph self-test. This switch is independent of assembly selection.
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
@@ -220,7 +227,7 @@ Names a `build.rs` reads, or sets with `cargo:rustc-env` for the crate to read w
 |---|---|---|---|---|
 | `OXF_GGML_PROD` | qwen4exp/build.rs | directory; default `$HOME/.cache/local-ai/snapdragon-engine/ggml-prod` | location of the production ggml archives (build panics if `lib/libggml-cpu.a` is missing) | build |
 | `OXE_GIT_COMMIT` | oxe-cli/build.rs, qwen4exp/build.rs | set by those scripts: short commit, `-dirty` suffix | engine commit recorded in reports and receipts | build |
-| `OXE_ASM_KERNELS` | kernels-sys/build.rs, qwen4exp/build.rs | `off` selects intrinsics, otherwise enabled | Build-time switch for all hand-scheduled AArch64 assembly kernels (`Q4_K`/`Q6_K`/`Q3_K`/`Q5_K`/`Q8_0`/`IQ4_XS`/`IQ3_*`/attention/GDN/QSA/drafter) on little-endian AArch64 Linux. Wave 3 GDN, QSA and draft loops, [Wave 4 fused RMSNorm, SwiGLU, RoPE, router and recurrent gates](asm-wave4.md), and Wave 4C sampling also check `off` at first use. Rebuild with `off` to disable all waves, including shared KV attention and four-row activation packing. | build |
+| `OXE_ASM_KERNELS` | kernels-sys/build.rs, qwen4exp/build.rs | `off` selects intrinsics, otherwise enabled | Build-time switch for all hand-scheduled AArch64 assembly kernels (`Q4_K`/`Q6_K`/`Q3_K`/`Q5_K`/`Q8_0`/`IQ4_XS`/`IQ3_*`/attention/GDN/QSA/drafter) on little-endian AArch64 Linux. Wave 3 GDN, QSA and draft loops, [Wave 4 fused RMSNorm, SwiGLU, RoPE, router and recurrent gates](asm-wave4.md), Wave 4C sampling and the Wave 6 Rust GEMV dispatch also check `off` at first use. Rebuild with `off` to disable all waves, including shared KV attention and four-row activation packing. | build |
 | `OXE_KERNEL_CFLAGS` | kernels-sys/src/lib.rs | set by `kernels-sys/build.rs` | compile flags of the C/C++ kernels, recorded in reports | build |
 | `OXE_INT8_GEMM_CFLAGS` | int8-gemm/src/lib.rs | set by `int8-gemm/build.rs` | compile flags of the int8 GEMM kernels, recorded in reports | build |
 | `OXF_KERNEL_CFLAGS` | qwen4exp/src/lib.rs | set by `qwen4exp/build.rs` | compile flags of the Flash kernels, recorded in receipts | build |

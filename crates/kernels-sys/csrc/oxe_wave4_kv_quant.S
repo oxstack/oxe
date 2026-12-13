@@ -578,10 +578,14 @@ quant oxe_w4_q40,4,32
     fmul v1.4s,v1.4s,v0.s[0]
     fmax v\m\().4s,v\m\().4s,v1.4s
 .endm
-.macro exp4 src,dst,m,acc
+.macro exp4 src,dst,m,acc,reg=0
     // GCC contracts scale*x - max in the NEON reference. Rounding
     // before the subtraction changes half weights at non-power-of-two scales.
+.if \reg
+    mov v7.16b,\src\().16b
+.else
     ldr q7,[\src],#16
+.endif
     mov v2.16b,v19.16b
     mov v1.16b,v\m\().16b
     fmla v1.4s,v7.4s,v0.s[0]
@@ -664,6 +668,7 @@ entry oxe_w4_chunk4
     faddp v24.4s,v24.4s,v26.4s
     str q24,[x6]
 finish oxe_w4_chunk4
+#include "oxe_wave6_attention.S"
 
 // Final online-softmax merge. Keep 16 output channels live across
 // chunks, skipping empty/underflowed chunks before reading their parts.
