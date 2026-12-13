@@ -125,6 +125,16 @@ fn strict_and_census() {
         );
         run(&dir, &["--verify", "v2.oxe2", "--out", "v2.gguf"], true);
         assert_eq!(fs::read(dir.join("v2.gguf")).unwrap(), original);
+        // This fixture has only heads and experts, with the same chunk
+        // boundaries as legacy v2. Recreate its unextended header.
+        let mut legacy = fs::read(dir.join("v2.oxe2")).unwrap();
+        legacy[48..56].fill(0);
+        let end = legacy.len() - 32;
+        let digest = Sha256::digest(&legacy[..end]);
+        legacy[end..].copy_from_slice(&digest);
+        fs::write(dir.join("legacy.oxe2"), legacy).unwrap();
+        let legacy = Archive::open(dir.join("legacy.oxe2")).unwrap();
+        assert_eq!(legacy.stats().cold_rows, 6);
         run(&dir, &["--verify", "--dense", "v2.oxe2"], false);
         let archive = Archive::open(dir.join("m.oxe2")).unwrap();
         assert_eq!(archive.stats().cold_rows, 6);
@@ -144,7 +154,13 @@ fn strict_and_census() {
         assert_eq!(fs::read(dir.join("r.gguf")).unwrap(), original);
         let a = Gguf::open(dir.join("m.gguf")).unwrap();
         let b = Gguf::open(dir.join("r.gguf")).unwrap();
+        // The x86_64 build exposes panicking FFI stubs only. Check every
+        // tensor's raw bytes there and run the native matvec on ARM.
         for t in &a.header.tensors {
+            assert_eq!(a.tensor_data(t), b.tensor_data(t));
+            if !cfg!(target_arch = "aarch64") {
+                continue;
+            }
             let ty = if t.ty.0 == 12 { QType::Q4K } else { QType::Q6K };
             assert_eq!(matvec(&a, &t.name, ty), matvec(&b, &t.name, ty));
         }
@@ -212,4 +228,196 @@ fn strict_and_census() {
         assert!(Archive::open(&bad).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn dense_serving() {
+    use gguf::oxe2::DenseImage;
+    let dir = std::env::temp_dir().join(format!("oxe2-serving-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("tiny.gguf");
+    let path = dir.join("tiny.oxe2");
+    model::testkit::mini_dense_model(&source);
+    let g = Gguf::open(&source).unwrap();
+    #[cfg(target_arch = "aarch64")]
+    let baseline = decode(&source, &dir, false);
+    run(&dir, &["--dense", "tiny.gguf", "--out", "tiny.oxe2"], true);
+    run(
+        &dir,
+        &["--verify", "tiny.oxe2", "--out", "restored.gguf"],
+        true,
+    );
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        fs::read(dir.join("restored.gguf")).unwrap()
+    );
+    let image = DenseImage::open(&path, &g).unwrap();
+    assert!(image.matrix("blk.2.ffn_gate.weight").is_none()); // Q8_0
+    assert!(image.matrix("output_norm.weight").is_none());
+    assert!(image.matrix("output.weight").is_some()); // tied head
+    for (name, ty) in [
+        ("blk.0.ffn_gate.weight", QType::Q4K),
+        ("blk.0.ffn_down.weight", QType::Q6K),
+    ] {
+        let t = g.header.tensor(name).unwrap();
+        let (k, rows) = (t.shape[0] as usize, t.shape[1] as usize);
+        let matrix = image.matrix(name).unwrap();
+        assert!(!matrix.visit(1..5, |_| unreachable!()));
+        assert!(!matrix.visit(rows..rows + 4, |_| unreachable!()));
+        let mut act = vec![0; ty.act().bytes(k)];
+        let mut out = vec![0.; rows];
+        let mut expected = out.clone();
+        if cfg!(target_arch = "aarch64") {
+            let x: Vec<_> = (0..k).map(|i| (i as f32).sin()).collect();
+            quantize_act(ty.act(), &x, &mut act);
+            let raw = g.tensor_data(t);
+            let mut packed = vec![0; raw.len()];
+            repack(ty, raw, &mut packed, rows, k);
+            gemv(ty, k, &mut expected, &packed, &act);
+        }
+        let mut count = 0;
+        assert!(matrix.visit(4..rows - 4, |chunk| {
+            count += chunk.rows.len();
+            let streamed =
+                kernels_sys::wave5::stream_gemv(&chunk, &act, &mut out[chunk.rows.clone()]);
+            assert_eq!(streamed, kernels_sys::fused::enabled());
+            true
+        }));
+        assert_eq!(count, rows - 8);
+        if kernels_sys::fused::enabled() {
+            for i in 4..rows - 4 {
+                assert_eq!(out[i].to_bits(), expected[i].to_bits(), "{name} row {i}");
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        assert_eq!(baseline, decode(&path, &dir, true));
+        assert_eq!(baseline, decode(&source, &dir, true));
+        let cache = |mode: &str, file: &str| {
+            Command::new(env!("CARGO_BIN_EXE_oxe"))
+                .current_dir(&dir)
+                .env("OXE_OXE2_SIDECAR", mode)
+                .args([
+                    "cache",
+                    "--model",
+                    file,
+                    "--cache-dir",
+                    "cache",
+                    "--threads",
+                    "1",
+                ])
+                .output()
+                .unwrap()
+        };
+        for mode in ["on", "off"] {
+            let output = cache(mode, "tiny.gguf");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                report["oxe2_matrices"].as_u64().unwrap() > 0,
+                mode == "on" && kernels_sys::fused::enabled()
+            );
+        }
+        assert!(!cache("on", "restored.gguf").status.success());
+    }
+    let mut bytes = fs::read(&source).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    let other = dir.join("other.gguf");
+    fs::write(&other, bytes).unwrap();
+    assert!(DenseImage::open(&path, &Gguf::open(&other).unwrap()).is_err());
+    #[cfg(target_arch = "aarch64")]
+    {
+        let stale = dir.join("other.oxe2");
+        fs::hard_link(&path, &stale).unwrap();
+        assert!(model::load::open(&stale, 1, 512, &Default::default()).is_err());
+        decode(&other, &dir, false);
+    }
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[52] ^= 1; // corrupt header CRC, repair outer digest
+    let n = bytes.len() - 32;
+    let digest = Sha256::digest(&bytes[..n]);
+    bytes[n..].copy_from_slice(&digest);
+    let bad = dir.join("corrupt.oxe2");
+    fs::write(&bad, bytes).unwrap();
+    assert!(Archive::open(bad).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_arch = "aarch64")]
+fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
+    use model::{
+        engine::{Engine, EngineConfig},
+        weights::LoadOptions,
+    };
+    let opt = LoadOptions {
+        cache_dir: Some(dir.join("cache")),
+        sha_from_env: false,
+        ..Default::default()
+    };
+    let loaded = model::load::open(model, 1, 512, &opt).unwrap();
+    assert_eq!(
+        loaded.ws.streaming_matrices() > 0,
+        compiled && kernels_sys::fused::enabled()
+    );
+    let engine = Engine::new(
+        &loaded.plan,
+        &loaded.ws,
+        EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        },
+    )
+    .unwrap();
+    let pool = sched::Pool::new(&[0], std::time::Duration::ZERO).unwrap();
+    let mut bits = Vec::new();
+    for token in [1, 7, 3] {
+        bits.push(engine.step(&pool, token));
+        bits.extend(engine.logits().iter().map(|v| v.to_bits()));
+    }
+    bits
+}
+
+#[test]
+fn dense_paired_experts_across_chunks() {
+    let dir = std::env::temp_dir().join(format!("oxe2-paired-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut writer = model::testkit::GgufWriter {
+        kv: vec![],
+        n_kv: 0,
+        tensors: vec![],
+    };
+    // 8192 / 12 = 682. The second expert starts inside the first 680-row chunk.
+    let names = ["blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"];
+    for (name, ty) in names
+        .into_iter()
+        .zip([gguf::GgmlType::Q4_K, gguf::GgmlType::Q6_K])
+    {
+        writer.tensor(name, &[3072, 344, 2], ty, 99);
+    }
+    writer.write(&dir.join("pair.gguf"));
+    run(&dir, &["--dense", "pair.gguf", "--out", "pair.oxe2"], true);
+    let path = dir.join("pair.oxe2");
+    let archive = Archive::open(&path).unwrap();
+    assert_eq!(archive.stats().cold_rows, 0);
+    assert_eq!(archive.stats().active_rows, 1376);
+    let g = Gguf::open(dir.join("pair.gguf")).unwrap();
+    let image = gguf::oxe2::DenseImage::open(&path, &g).unwrap();
+    for name in names {
+        let mut ranges = Vec::new();
+        assert!(image.matrix(name).unwrap().visit(672..688, |c| {
+            assert!(c.paired);
+            assert_eq!(c.low.raw().unwrap().len(), 8 * 12 * c.kind.dense_bytes());
+            ranges.push(c.rows);
+            true
+        }));
+        assert_eq!(ranges, [672..680, 680..688]);
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

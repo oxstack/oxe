@@ -12,8 +12,8 @@
 //!   3. Serves `GraphCtx::set_expert_fn`:
 //!      - Decode & MTP verify (`T <= 16`): `FETCH / UP / GATE / DOWN` using `resident_first` +
 //!        R4 NEON `gemv` / `i8mm` `gemm4` (bitwise identical to production `ggml_vec_dot`).
-//!      - Batched prefill (`T >= 17`): double-buffered waves (`pf_order`: resident experts first,
-//!        then misses in ascending file order) with per-expert dynamic work-stealing and 8x4 SMMLA
+//!      - Batched prefill: double-buffered IO, resident-first on CPU when streaming and fixed
+//!        groups for hybrid HMX/CPU. Per-expert work stealing uses 8x4 SMMLA
 //!        tiles (`pf_expert_{iq2s,iq3,iq3s}_rows`) for gate, up, AND down.
 
 mod residency;
@@ -5764,15 +5764,89 @@ impl Qwen4Experts {
         }
     }
 
+    // Only thread zero changes the staging plan, after retiring all RPCs
+    // from the previous group and before publishing the next claimed bitmap.
     #[cfg(feature = "npu-prefill")]
-    unsafe fn launch_moe_wave(&self, c: &FgExpertCall, g: &LayerGeom, idx: usize) {
+    fn plan_hmx_group(
+        sh: &mut Shared,
+        npu: &crate::npu_prefill::Qwen4NpuPrefill,
+        g: &LayerGeom,
+        l: usize,
+        nt: usize,
+        nth: usize,
+        group: usize,
+    ) -> usize {
+        sh.moe_waves.clear();
+        let Some((gk, dk, exp_bytes, is_w4a8)) = resolve_layer_moe_dispatch(g, npu) else {
+            return 0;
+        };
+        let Some(staging) = npu.moe_staging_for_layer(l) else {
+            return 0;
+        };
+        let (start, end) = sh.b_wave_bounds[group];
+        let multiwave = moe_multiwave_enabled();
+        let banks = if multiwave { 2 } else { 1 };
+        let stride = exp_bytes.div_ceil(128) * 128;
+        let sess = staging.w.session as usize;
+        if sh.moe_w_caches.len() <= sess {
+            sh.moe_w_caches
+                .resize_with(sess + 1, MoeWBankCache::default);
+        }
+        sh.moe_w_caches[sess].prepare_with_kind(staging, stride, banks, is_w4a8);
+        let gather_rows = can_use_moe_gather_rows(
+            npu.supports_moe_ffn_gather_rows(),
+            nt,
+            staging.x.len,
+            npu.vtcm_bytes(),
+            gk,
+            dk,
+        );
+        let w4a8_hot = if is_w4a8 {
+            sh.w4a8_hot.get_mut(l)
+        } else {
+            None
+        };
+        let w4a8_host_bank = if is_w4a8 {
+            sh.w4a8_host_bank.as_mut()
+        } else {
+            None
+        };
+        sh.moe_waves = plan_moe_waves_impl(
+            &sh.b_pairs[start..end],
+            &sh.b_wave_entries[group % 2],
+            staging,
+            npu.supports_moe_ffn_slab(),
+            gather_rows,
+            exp_bytes,
+            gk,
+            dk,
+            nth,
+            // A scheduling change (BATCH vs PREP/LAUNCH) cannot change
+            // the target share. Use the overlapped policy for both.
+            true,
+            multiwave,
+            Some(&sh.moe_w_caches[sess]),
+            l,
+            &sh.b_experts[start..end],
+            is_w4a8,
+            w4a8_hot,
+            w4a8_host_bank,
+        );
+
+        sh.npu_moe_staging = Some(staging);
+        sh.moe_gather_rows = gather_rows;
+        sh.moe_waves.iter().map(|w| w.locals.len()).sum()
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    unsafe fn launch_moe_wave(&self, c: &FgExpertCall, g: &LayerGeom, group: usize, idx: usize) {
         let sh = &*self.sh.get();
         let w = &sh.moe_waves[idx];
         let st = sh.npu_moe_staging.unwrap();
         let (ith, nth) = (c.ith as usize, c.nth as usize);
-        if !sh.b_w0_all_ready {
+        if group != 0 || !sh.b_w0_all_ready {
             for wi in (ith..w.locals.len()).step_by(nth) {
-                self.wait_ready(sh.b_wave_entries[0][w.locals[wi]], c);
+                self.wait_ready(sh.b_wave_entries[group % 2][w.locals[wi]], c);
             }
             self.barrier.wait(nth);
         }
@@ -5804,7 +5878,7 @@ impl Qwen4Experts {
                         let bank_ptr = bank_addr as *mut u8;
                         pack_expert_mat_to_w4a8(
                             g,
-                            sh.b_wave_entries[0][task.local].ptr,
+                            sh.b_wave_entries[group % 2][task.local].ptr,
                             bank_ptr,
                             mat,
                         );
@@ -5817,7 +5891,7 @@ impl Qwen4Experts {
                     } else {
                         pack_expert_mat_to_w4a8(
                             g,
-                            sh.b_wave_entries[0][task.local].ptr,
+                            sh.b_wave_entries[group % 2][task.local].ptr,
                             task.dst_addr as *mut u8,
                             mat,
                         );
@@ -5838,14 +5912,14 @@ impl Qwen4Experts {
                 let lo = bytes * ch / W_CHUNKS;
                 let hi = bytes * (ch + 1) / W_CHUNKS;
                 std::ptr::copy_nonoverlapping(
-                    sh.b_wave_entries[0][local].ptr.add(lo),
+                    sh.b_wave_entries[group % 2][local].ptr.add(lo),
                     st.w.ptr.add(off + lo),
                     hi - lo,
                 );
             }
         }
         if !w.gather_rows {
-            let start = sh.b_wave_bounds[0].0;
+            let start = sh.b_wave_bounds[group].0;
             let total_tiles = w.tiles.len();
             loop {
                 let ti = w.next_tile.fetch_add(1, Relaxed);
@@ -5956,6 +6030,7 @@ impl Qwen4Experts {
         &self,
         c: &FgExpertCall,
         g: &LayerGeom,
+        group: usize,
         idx: usize,
         ts: &mut ThreadScratch,
     ) {
@@ -5986,7 +6061,7 @@ impl Qwen4Experts {
             }
         }
         self.barrier.wait(nth);
-        let w0_start = sh.b_wave_bounds[0].0;
+        let start = sh.b_wave_bounds[group].0;
         if !w.failed.load(Acquire) {
             let total_tiles = w.tiles.len();
             loop {
@@ -5998,7 +6073,7 @@ impl Qwen4Experts {
                 let local = w.locals[wi];
                 if !Self::unpack_expert_y_tile(
                     st.y.ptr.add(w.y_offs[wi]).cast(),
-                    &sh.b_pairs[w0_start + local],
+                    &sh.b_pairs[start + local],
                     rt,
                     c.dst.cast(),
                     c.dst_nb1,
@@ -6013,14 +6088,14 @@ impl Qwen4Experts {
             if ith == 0 {
                 eprintln!("qwen4-npu: recomputing MoE wave {idx} on CPU");
             }
-            let entries = &sh.b_wave_entries[0];
+            let entries = &sh.b_wave_entries[group % 2];
             let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
             let aq_rb = kernels_sys::ActType::Q8K.bytes(FF_EXP);
             let xq_base = sh.b_xq.as_ptr();
             for wi in (ith..w.locals.len()).step_by(nth) {
                 let local = w.locals[wi];
                 let ent = entries[local];
-                let pairs = &sh.b_pairs[w0_start + local];
+                let pairs = &sh.b_pairs[start + local];
                 Self::run_cpu_moe_slice(c, g, ent, pairs, xq_base, xq_rb, aq_rb, ts);
             }
         }
@@ -7112,10 +7187,10 @@ impl Qwen4Experts {
                         {
                             let count = (*self.sh.get()).moe_waves.len();
                             if count > 0 {
-                                self.launch_moe_wave(c, &g, 0);
+                                self.launch_moe_wave(c, &g, 0, 0);
                             }
                             if count > 1 {
-                                self.launch_moe_wave(c, &g, 1);
+                                self.launch_moe_wave(c, &g, 0, 1);
                             }
                             if count == 0 {
                                 self.barrier.wait(nth);
@@ -7261,8 +7336,7 @@ impl Qwen4Experts {
                                 sh.b_buckets[e].push((t as u32, s as u32));
                             }
                         }
-                        // Placement may reorder CPU work, but must not decide which
-                        // experts use HMX arithmetic when its full prefix fits.
+                        // Classify for IO and hot-tier promotion before choosing compute order.
                         let pre_fetched = sh.fetched_layer == l && sh.fetched_nt == nt_eff;
                         sh.fetched_layer = usize::MAX;
                         let bypass = nt > MAX_DECODE_TOKENS && !pre_fetched;
@@ -7292,43 +7366,27 @@ impl Qwen4Experts {
                                 MAX_PROMOTES_PER_LAYER,
                             );
                         }
+                        // HMX consumes FP16 inputs and CPU uses Q8_K. Neither the set
+                        // of resident experts nor the number of available slots may
+                        // decide which arithmetic a routed pair receives. Two fixed
+                        // groups fit even the minimum 32-slot double buffer.
+                        #[cfg(feature = "npu-prefill")]
+                        let grouped = nt >= 64
+                            && self.npu.is_some_and(|p| {
+                                resolve_layer_moe_dispatch(&g, &*p).is_some()
+                                    && (*p).moe_staging_for_layer(l).is_some()
+                            });
+                        #[cfg(not(feature = "npu-prefill"))]
+                        let grouped = false;
+                        const GROUP: usize = 16;
                         let single_io_wave = pool.n == EXPERTS || sh.b_first_seen.len() <= pool.n;
                         let miss_wave = (pool.window_slots() / 2).max(8).min(pool.n / 2);
                         sh.b_experts.clear();
-                        #[cfg(feature = "npu-prefill")]
-                        let hmx_prefix = if !single_io_wave
-                            && nt >= 64
-                            && bypass
-                            && pool.window_slots() > 0
-                            && self.npu.is_some_and(|ptr| {
-                                let npu = &*ptr;
-                                npu.moe_staging_for_layer(l).is_some()
-                                    && resolve_layer_moe_dispatch(&g, npu).is_some()
-                            }) {
-                            let pct = resolve_moe_pct(
-                                std::env::var("OXE_NPU_MOE_PCT").ok().as_deref(),
-                                is_launch_only || is_prep_steal,
-                                nth,
-                            );
-                            sh.b_experts.extend_from_slice(&sh.b_first_seen);
-                            streaming_hmx_prefix(
-                                &mut sh.b_experts,
-                                &sh.b_buckets,
-                                pct,
-                                pool.n - miss_wave,
-                            )
-                        } else {
-                            0
-                        };
-                        #[cfg(not(feature = "npu-prefill"))]
-                        let hmx_prefix = 0;
-                        if single_io_wave {
+                        if grouped || single_io_wave {
+                            // Deterministic total order independent of residency / hot-tier state:
+                            // (pair_count DESC, expert_id ASC) across ALL active experts in this layer!
                             sh.b_experts.extend_from_slice(&sh.b_first_seen);
                             sort_by_pairs(&mut sh.b_experts, &sh.b_buckets);
-                        } else if hmx_prefix > 0 {
-                            // Preserve ready-first scheduling for the CPU tail.
-                            sh.b_experts[hmx_prefix..]
-                                .sort_unstable_by_key(|&e| (!pool.is_resident(e as usize), e));
                         } else {
                             sh.b_experts.clear();
                             let n_priority_fill = if bypass && pool.window_slots() > 0 {
@@ -7374,13 +7432,17 @@ impl Qwen4Experts {
                         }
                         sh.b_wave_bounds.clear();
                         if nd > 0 {
-                            if single_io_wave {
+                            if grouped {
+                                for start in (0..nd).step_by(GROUP) {
+                                    sh.b_wave_bounds.push((start, (start + GROUP).min(nd)));
+                                }
+                            } else if single_io_wave {
                                 sh.b_wave_bounds.push((0, nd));
                             } else if bypass && pool.window_slots() > 0 {
                                 // Demand the complete HMX prefix even on a cold cache.
                                 // Leave room for the next prefetch while wave zero is pinned.
                                 let n_res = sh.b_resident.len();
-                                let w0_res = n_res.max(hmx_prefix).min(pool.n - miss_wave);
+                                let w0_res = n_res.min(pool.n - miss_wave);
                                 if w0_res > 0 {
                                     sh.b_wave_bounds.push((0, w0_res));
                                 }
@@ -7474,88 +7536,20 @@ impl Qwen4Experts {
                         // Note: `pool.refresh_all_warm()` is deferred until AFTER
                         // `self.barrier.wait(nth)` below so late-arriving workers cannot observe
                         // `all_warm == true` and diverge into the single-barrier verify fast path.
-                        // Deterministic 2-bank ping-pong multi-wave HMX MoE planning over Wave 0
-                        // (membership depends ONLY on (pair_count DESC, expert_id ASC), never on
-                        // w0_ready_prefix or runtime-mutated zero-copy hot-tier slot state).
                         #[cfg(feature = "npu-prefill")]
-                        let mut npu_moe_e = 0usize;
-                        #[cfg(not(feature = "npu-prefill"))]
-                        let npu_moe_e = 0usize;
-                        #[cfg(feature = "npu-prefill")]
-                        {
-                            sh.moe_waves.clear();
+                        let npu_moe_e = {
+                            sh.moe_x_failed.store(false, Relaxed);
                             sh.npu_moe_staging = None;
                             sh.moe_gather_rows = false;
-                            sh.moe_x_failed.store(false, Relaxed);
-                            if nt >= 64 && n_waves > 0 && sh.b_wave_entries[0].len() >= 4 {
-                                if let Some(npu_ptr) = self.npu {
-                                    let npu = &*npu_ptr;
-                                    if let Some((gk, dk, exp_bytes, is_w4a8)) =
-                                        resolve_layer_moe_dispatch(&g, npu)
-                                    {
-                                        if let Some(staging) = npu.moe_staging_for_layer(l) {
-                                            let (w0_start, w0_end) = sh.b_wave_bounds[0];
-                                            let multiwave = moe_multiwave_enabled();
-                                            let banks = if multiwave { 2 } else { 1 };
-                                            let stride = exp_bytes.div_ceil(128) * 128;
-                                            let sess = staging.w.session as usize;
-                                            if sh.moe_w_caches.len() <= sess {
-                                                sh.moe_w_caches
-                                                    .resize_with(sess + 1, MoeWBankCache::default);
-                                            }
-                                            sh.moe_w_caches[sess]
-                                                .prepare_with_kind(staging, stride, banks, is_w4a8);
-                                            let gather_rows = can_use_moe_gather_rows(
-                                                npu.supports_moe_ffn_gather_rows(),
-                                                nt,
-                                                staging.x.len,
-                                                npu.vtcm_bytes(),
-                                                gk,
-                                                dk,
-                                            );
-                                            let w4a8_hot = if is_w4a8 {
-                                                sh.w4a8_hot.get_mut(l)
-                                            } else {
-                                                None
-                                            };
-                                            let w4a8_host_bank = if is_w4a8 {
-                                                sh.w4a8_host_bank.as_mut()
-                                            } else {
-                                                None
-                                            };
-                                            // Count the whole layer for the target fraction.
-                                            // The ready slice still bounds all addressable slots.
-                                            let plan_end = if hmx_prefix > 0 { nd } else { w0_end };
-                                            sh.moe_waves = plan_moe_waves_impl(
-                                                &sh.b_pairs[w0_start..plan_end],
-                                                &sh.b_wave_entries[0],
-                                                staging,
-                                                npu.supports_moe_ffn_slab(),
-                                                gather_rows,
-                                                exp_bytes,
-                                                gk,
-                                                dk,
-                                                nth,
-                                                is_launch_only || is_prep_steal,
-                                                multiwave,
-                                                Some(&sh.moe_w_caches[sess]),
-                                                l,
-                                                &sh.b_experts[w0_start..w0_end],
-                                                is_w4a8,
-                                                w4a8_hot,
-                                                w4a8_host_bank,
-                                            );
-                                            npu_moe_e =
-                                                sh.moe_waves.iter().map(|w| w.locals.len()).sum();
-                                            if npu_moe_e > 0 {
-                                                sh.npu_moe_staging = Some(staging);
-                                                sh.moe_gather_rows = gather_rows;
-                                            }
-                                        }
-                                    }
-                                }
+                            sh.moe_waves.clear();
+                            if grouped && nd > 0 {
+                                Self::plan_hmx_group(sh, &*self.npu.unwrap(), &g, l, nt, nth, 0)
+                            } else {
+                                0
                             }
-                        }
+                        };
+                        #[cfg(not(feature = "npu-prefill"))]
+                        let npu_moe_e = 0;
                         // For all-resident wave 0 during prefill (nt > 16), split only extreme hot experts
                         // (np > 96) into balanced multiple-of-8 token chunks so no single core stalls at
                         // the wave barrier without doubling weight bandwidth on medium experts.
@@ -7626,7 +7620,7 @@ impl Qwen4Experts {
                         // Cross-layer sequential cold-start prefetch: overlap Layer l+1 cold CPU-arena
                         // reads (ascending file order, Prefetch priority) with Layer l compute + Layer l+1
                         // Attention so NVMe stays continuously saturated across layer boundaries!
-                        if nt >= 64 && l + 1 < LAYERS {
+                        if nt >= 64 && l + 1 < pools.len() && l + 1 < self.geom.len() {
                             let next_g = self.geom[l + 1];
                             let next_pool = &mut pools[l + 1];
                             if next_pool.n == EXPERTS && !next_pool.all_warm {
@@ -7698,10 +7692,10 @@ impl Qwen4Experts {
                             );
                             self.io.push_batch(&mut sh.b_io_reqs);
                         }
-                        // With a fully HMX-covered ready wave there are no LPT slices.
-                        // Do not let the unsliced fallback claim HMX outputs again.
-                        let first_cpu = if sh.b_work.is_empty() { npu_moe_e } else { 0 };
-                        sh.b_next_idx.store(first_cpu, Relaxed);
+                        // An empty LPT list can mean HMX owns every expert. Never
+                        // let a ready worker recompute those slots on the CPU.
+                        sh.b_next_idx
+                            .store(if sh.b_work.is_empty() { npu_moe_e } else { 0 }, Relaxed);
                         sh.b_next_dn.store(0, Relaxed);
                         if !w0_all_ready {
                             let w0_len = sh.b_wave_entries[0].len();
@@ -7752,7 +7746,7 @@ impl Qwen4Experts {
                         #[cfg(feature = "npu-prefill")]
                         let gather_st_x: Option<*mut u16> = {
                             let sh = &*self.sh.get();
-                            if sh.moe_gather_rows && !sh.moe_waves.is_empty() {
+                            if sh.moe_gather_rows {
                                 sh.npu_moe_staging.map(|st| st.x.ptr.cast::<u16>())
                             } else {
                                 None
@@ -7764,7 +7758,7 @@ impl Qwen4Experts {
                         let skip_mask = &(*self.sh.get()).b_skip_mask;
 
                         #[cfg(feature = "npu-prefill")]
-                        if !is_prep_steal && !(*self.sh.get()).moe_waves.is_empty() {
+                        if !is_prep_steal {
                             if let Some(st_x) = gather_st_x {
                                 // Pack `[nt, N_EMBD]` row-major fp16 once across all threads before
                                 // wave 0 submits (`launch_moe_wave` provides the join barrier).
@@ -7782,7 +7776,9 @@ impl Qwen4Experts {
                                     }
                                 }
                             }
-                            self.launch_moe_wave(c, &g, 0);
+                            if !(*self.sh.get()).moe_waves.is_empty() {
+                                self.launch_moe_wave(c, &g, 0, 0);
+                            }
                         }
 
                         for t in t0..t1 {
@@ -7833,7 +7829,7 @@ impl Qwen4Experts {
 
                         #[cfg(feature = "npu-prefill")]
                         if (*self.sh.get()).moe_waves.len() > 1 {
-                            self.launch_moe_wave(c, &g, 1);
+                            self.launch_moe_wave(c, &g, 0, 1);
                         }
                     } else if is_prep_steal {
                         return;
@@ -7855,6 +7851,16 @@ impl Qwen4Experts {
                 let n_waves = (*self.sh.get()).b_n_waves;
                 let nd = (*self.sh.get()).b_experts.len();
                 let ts = &mut *self.scratch[ith % self.scratch.len()].get();
+
+                // Inverted schedules must drain multi-group work before the
+                // attention projection takes the DSP. TAIL must not run it twice.
+                #[cfg(feature = "npu-prefill")]
+                let drain_groups = n_waves > 1 && (*self.sh.get()).npu_moe_staging.is_some();
+                #[cfg(not(feature = "npu-prefill"))]
+                let drain_groups = false;
+                if is_tail_only && drain_groups {
+                    return;
+                }
 
                 // Schedule-inverted HMX_COLLECT: retire & pipeline all HMX MoE waves (stealing CPU
                 // tail slices whenever waiting for a DSP wave) so DSP is 100% free before aout_op!
@@ -7882,31 +7888,33 @@ impl Qwen4Experts {
                         };
                         for idx in 2..count {
                             steal_until_ready(idx - 2, ts);
-                            self.collect_moe_wave(c, &g, idx - 2, ts);
-                            self.launch_moe_wave(c, &g, idx);
+                            self.collect_moe_wave(c, &g, 0, idx - 2, ts);
+                            self.launch_moe_wave(c, &g, 0, idx);
                         }
                         for idx in count.saturating_sub(2)..count {
                             steal_until_ready(idx, ts);
-                            self.collect_moe_wave(c, &g, idx, ts);
+                            self.collect_moe_wave(c, &g, 0, idx, ts);
                         }
                     }
-                    return;
+                    if !drain_groups {
+                        return;
+                    }
                 }
 
                 // Non-inverted WAIT or sync BATCH: pipeline waves 2..count across the two banks;
                 // the final two RPCs overlap the CPU expert tail when n_waves == 1.
                 #[cfg(feature = "npu-prefill")]
-                if !is_tail_only {
+                if !is_tail_only && !is_hmx_collect {
                     let count = (*self.sh.get()).moe_waves.len();
                     for idx in 2..count {
-                        self.collect_moe_wave(c, &g, idx - 2, ts);
-                        self.launch_moe_wave(c, &g, idx);
+                        self.collect_moe_wave(c, &g, 0, idx - 2, ts);
+                        self.launch_moe_wave(c, &g, 0, idx);
                     }
                     // A later IO wave can evict wave zero's entries. Finish any
                     // recovery while those weights are still pinned.
                     if n_waves != 1 {
                         for idx in count.saturating_sub(2)..count {
-                            self.collect_moe_wave(c, &g, idx, ts);
+                            self.collect_moe_wave(c, &g, 0, idx, ts);
                         }
                     }
                 }
@@ -8046,6 +8054,21 @@ impl Qwen4Experts {
                 let w0_all_ready = (*self.sh.get()).b_w0_all_ready;
 
                 for w in 0..n_waves {
+                    // Entries for this group stay pinned through collect, including
+                    // failure recovery. Later groups use the same two staging banks.
+                    #[cfg(feature = "npu-prefill")]
+                    if w > 0 && drain_groups {
+                        let count = (*self.sh.get()).moe_waves.len();
+                        for i in 0..count {
+                            if i >= 2 {
+                                self.collect_moe_wave(c, &g, w, i - 2, ts);
+                            }
+                            self.launch_moe_wave(c, &g, w, i);
+                        }
+                        for i in count.saturating_sub(2)..count {
+                            self.collect_moe_wave(c, &g, w, i, ts);
+                        }
+                    }
                     let (w_start, w_end) = (&(*self.sh.get()).b_wave_bounds)[w];
                     let w_len = w_end - w_start;
                     let entries = &(&(*self.sh.get()).b_wave_entries)[w % 2];
@@ -8234,8 +8257,16 @@ impl Qwen4Experts {
                             }
                             sh.b_next_idx.store(0, Relaxed);
                             let next_len = sh.b_wave_entries[(w + 1) % 2].len();
-                            for f in &sh.b_claimed[..next_len] {
-                                f.store(0, Relaxed);
+                            #[cfg(feature = "npu-prefill")]
+                            let assigned = if drain_groups {
+                                Self::plan_hmx_group(sh, &*self.npu.unwrap(), &g, l, nt, nth, w + 1)
+                            } else {
+                                0
+                            };
+                            #[cfg(not(feature = "npu-prefill"))]
+                            let assigned = 0;
+                            for (i, f) in sh.b_claimed[..next_len].iter().enumerate() {
+                                f.store(u8::from(i < assigned), Relaxed);
                             }
                         }
                         self.barrier.wait(nth);
@@ -8246,7 +8277,7 @@ impl Qwen4Experts {
                 if !is_tail_only && n_waves == 1 {
                     let count = (*self.sh.get()).moe_waves.len();
                     for idx in count.saturating_sub(2)..count {
-                        self.collect_moe_wave(c, &g, idx, ts);
+                        self.collect_moe_wave(c, &g, 0, idx, ts);
                     }
                 }
                 // Non-inverted async `FG_EXP_BATCH_WAIT`: zero skipped token slots in `c.dst`
@@ -8366,7 +8397,7 @@ fn sort_by_pairs(ids: &mut [u32], buckets: &[Vec<(u32, u32)>]) {
 // Mirror the full-residency plan before the I/O split. Geometry can only
 // shorten this prefix. A small pool unable to hold it plus the next wave
 // retains its bounded streaming policy.
-#[cfg(feature = "npu-prefill")]
+#[cfg(all(test, feature = "npu-prefill"))]
 fn streaming_hmx_prefix(
     ids: &mut [u32],
     buckets: &[Vec<(u32, u32)>],
@@ -11328,8 +11359,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn verify_t12_and_t16_all_warm_l1_fused_and_mid_verify_lane_drop_bitwise() {
+    fn q4_fixture(n_exp: usize, nt: usize, half_scale: u8) -> (LayerGeom, Vec<u8>, Vec<f32>) {
         let gate_w = W::Q4K;
         let down_w = W::Q4K;
         let gate_qt = kernels_sys::QType::Q4K;
@@ -11363,9 +11393,9 @@ mod tests {
                     for b in 0..nb {
                         let off = r * rb + b * bb;
                         raw[off] = 0x00;
-                        raw[off + 1] = 0x34; // d = 0.25
+                        raw[off + 1] = half_scale;
                         raw[off + 2] = 0x00;
-                        raw[off + 3] = 0x30; // dmin = 0.125
+                        raw[off + 3] = half_scale - 4; // dmin = d/2
                     }
                 }
                 let mut packed = vec![0u8; raw.len()];
@@ -11373,12 +11403,8 @@ mod tests {
                 packed
             };
 
-        // 16 distinct resident experts: lanes 0..9 share experts 0..8 (giving >= 9 pairs per
-        // expert so `pairs.chunks(8)` splits into 2 chunks!), lane 9 (for T=12) or lane 10
-        // (for T=16) introduces 6 new unique experts [8..14] to trigger Mid-Verify Lane Drop.
-        const N_EXP: usize = 16;
-        let mut backing = vec![0u8; N_EXP * slot_sz];
-        for slot in 0..N_EXP {
+        let mut backing = vec![0u8; n_exp * slot_sz];
+        for slot in 0..n_exp {
             let g_p = make_repacked(gate_qt, FF_EXP, N_EMBD, &mut seed);
             let u_p = make_repacked(gate_qt, FF_EXP, N_EMBD, &mut seed);
             let d_p = make_repacked(down_qt, N_EMBD, FF_EXP, &mut seed);
@@ -11389,7 +11415,7 @@ mod tests {
                 .copy_from_slice(&d_p);
         }
 
-        let mut src = vec![0f32; MAX_DECODE_TOKENS * N_EMBD];
+        let mut src = vec![0f32; nt * N_EMBD];
         for v in &mut src {
             *v = next_f32(&mut seed) * 2.0;
         }
@@ -11405,22 +11431,26 @@ mod tests {
             slot: slot_sz,
             base_off: 0,
         }];
-        let mut pool = LayerPool::new(slot_sz, N_EXP, backing.as_mut_ptr());
-        for slot in 0..N_EXP {
+        (geom[0], backing, src)
+    }
+
+    fn test_engine(g: LayerGeom, backing: &[u8]) -> Box<Qwen4Experts> {
+        let n_exp = backing.len() / g.slot;
+        let arena = Arena::new(backing.len(), false).unwrap();
+        // SAFETY: this fresh mapping has at least backing.len() writable bytes
+        // and is owned by the engine until after its IO worker has joined.
+        unsafe { std::ptr::copy_nonoverlapping(backing.as_ptr(), arena.ptr, backing.len()) };
+        let mut pool = LayerPool::new(g.slot, n_exp, arena.ptr);
+        for slot in 0..n_exp {
             pool.map[slot] = slot as i32;
             pool.owner[slot] = slot as i32;
             pool.state[slot].store(READY, Release);
         }
-
-        let active_lanes = std::sync::atomic::AtomicI32::new(MAX_DECODE_TOKENS as i32);
-        let lane_surv = UnsafeCell::new([1.0f32; MAX_DECODE_TOKENS]);
-        let drop_enabled = AtomicU8::new(0);
-
-        let mut exp = Box::new(Qwen4Experts {
+        Box::new(Qwen4Experts {
             lowrank: None,
-            geom,
+            geom: vec![g],
             pools: UnsafeCell::new(vec![pool]),
-            _arena: None,
+            _arena: Some(arena),
             sidecar_fd: -1,
             io: Arc::new(IoQueue::new()),
             io_thread: None,
@@ -11435,9 +11465,9 @@ mod tests {
                 dec_all_ready: false,
                 dec_ids: Vec::new(),
                 dec_xq: Vec::new(),
-                t1_gate: Vec::new(),
-                t1_up: Vec::new(),
-                t1_aq: Vec::new(),
+                t1_gate: vec![0.0; TOP_K * FF_EXP],
+                t1_up: vec![0.0; TOP_K * FF_EXP],
+                t1_aq: vec![0; TOP_K * kernels_sys::ActType::Q8K.bytes(FF_EXP)],
                 b_xq: Vec::new(),
                 b_buckets: (0..EXPERTS).map(|_| Vec::new()).collect(),
                 b_first_seen: Vec::new(),
@@ -11499,12 +11529,233 @@ mod tests {
             routes: RouteCapture::default(),
             verify_unique_experts_sum: AtomicU64::new(0),
             verify_unique_experts_layers: AtomicU64::new(0),
-            quota_per_layer: N_EXP,
+            quota_per_layer: n_exp,
             hot_slots_per_layer: 0,
             hot_tier_bytes: 0,
             total_sidecar_bytes: 0,
             cache_bytes: backing.len(),
-        });
+        })
+    }
+
+    fn scheduled_outputs(
+        exp: &Qwen4Experts,
+        ids: &[i32],
+        src: &[f32],
+        phases: &[c_int],
+    ) -> Vec<f32> {
+        let nt = ids.len() / TOP_K;
+        assert_eq!(src.len(), nt * N_EMBD);
+        let mut out = vec![f32::NAN; ids.len() * N_EMBD];
+        let addr = out.as_mut_ptr() as usize;
+        let nth = 4;
+        for &kind in phases {
+            std::thread::scope(|scope| {
+                for ith in 0..nth {
+                    scope.spawn(move || {
+                        let mut order = 0.0f32;
+                        let call = FgExpertCall {
+                            router: std::ptr::null(),
+                            kind,
+                            il: 0,
+                            ith,
+                            nth,
+                            n_tokens: nt as c_int,
+                            ids: ids.as_ptr(),
+                            ids_nb1: TOP_K * 4,
+                            src: src.as_ptr(),
+                            src_nb1: N_EMBD * 4,
+                            src_nb2: N_EMBD * 4,
+                            dst: if kind == FG_EXP_BATCH_LAUNCH {
+                                &mut order
+                            } else {
+                                addr as *mut f32
+                            },
+                            dst_nb1: N_EMBD * 4,
+                            dst_nb2: TOP_K * N_EMBD * 4,
+                        };
+                        // Each worker claims disjoint output slots and joins before out is read.
+                        unsafe { exp.run(&call) };
+                    });
+                }
+            });
+        }
+        assert!(out.iter().all(|x| x.is_finite()));
+        out
+    }
+
+    fn batch_outputs(exp: &Qwen4Experts, ids: &[i32], src: &[f32]) -> Vec<f32> {
+        scheduled_outputs(exp, ids, src, &[FG_EXP_BATCH])
+    }
+
+    #[test]
+    fn q4_sidecar_half_resident_logits() {
+        check_sidecar_logits(false, 64, 32, 101);
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn q4_sidecar_hybrid_logits() {
+        check_sidecar_logits(true, 64, 32, 101);
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    #[ignore = "full 256-expert sidecar and two arenas require about 1.5 GiB"]
+    fn q4_sidecar_gate_quotas() {
+        for slots in [235, 244] {
+            check_sidecar_logits(true, EXPERTS, slots, 193);
+        }
+    }
+
+    fn check_sidecar_logits(hybrid: bool, experts: usize, slots: usize, nt: usize) {
+        use std::os::fd::IntoRawFd;
+        #[cfg(feature = "npu-prefill")]
+        let make_npu = || {
+            hybrid.then(|| {
+                crate::npu_prefill::Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 16 << 20)
+            })
+        };
+        #[cfg(feature = "npu-prefill")]
+        let (npu, cold_npu) = (make_npu(), make_npu());
+        // A hot expert (>96 pairs) exercises LPT slicing. The other slots force
+        // three or more IO waves with a half-size pool, including real misses.
+        let (g, weights, src) = q4_fixture(experts, nt, 0x08); // d = 2^-13 keeps FP16 finite
+        let ids: Vec<_> = (0..nt * TOP_K)
+            .map(|i| {
+                if i % TOP_K == 0 {
+                    0
+                } else {
+                    1 + (i % (experts - 1)) as i32
+                }
+            })
+            .collect();
+        let tmp = std::env::temp_dir().join(format!(
+            "oxe-q4-parity-{}-{hybrid}-{slots}",
+            std::process::id()
+        ));
+        let mut f = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .unwrap();
+        let mut cold = test_engine(g, &weights[..slots * g.slot]);
+        let direct = crate::uring::open_direct(&tmp);
+        std::fs::remove_file(tmp).unwrap();
+        std::io::Write::write_all(&mut f, &weights).unwrap();
+        f.sync_data().unwrap();
+        eprintln!(
+            "sidecar {slots}/{experts} hybrid={hybrid} direct={}",
+            direct.is_ok()
+        );
+        cold.sidecar_fd = direct.unwrap_or_else(|_| f.into_raw_fd());
+        cold.io_thread = Some(io::spawn(
+            Arc::clone(&cold.io),
+            IoConfig {
+                qd: 16,
+                prefetch_qd: 8,
+                cpu: None,
+            },
+        ));
+        let mut warm = test_engine(g, &weights);
+        warm.pools.get_mut()[0].all_warm = true;
+        #[cfg(feature = "npu-prefill")]
+        if let Some(npu) = npu.as_deref() {
+            warm.npu = Some(npu);
+            cold.npu = Some(cold_npu.as_deref().unwrap());
+        }
+        let reference = batch_outputs(&warm, &ids, &src);
+        let streamed = batch_outputs(&cold, &ids, &src);
+        assert!(cold.sh.get_mut().b_n_waves >= 3);
+        // Fixed router weights and an eight-row Q4_K output projection.
+        let logits = |rows: &[f32]| {
+            let mut x = vec![0.0; N_EMBD];
+            let mut xq = vec![0; kernels_sys::ActType::Q8K.bytes(N_EMBD)];
+            let mut scores = [0.0; 8];
+            let head = &weights[..8 * kernels_sys::QType::Q4K.row_bytes(N_EMBD)];
+            let mut bits = Vec::new();
+            for row in rows.chunks_exact(TOP_K * N_EMBD) {
+                x.fill(0.0);
+                for (slot, y) in row.chunks_exact(N_EMBD).enumerate() {
+                    for (v, &z) in x.iter_mut().zip(y) {
+                        *v += z * ((slot + 1) as f32 / 36.0);
+                    }
+                }
+                kernels_sys::quantize_act(kernels_sys::ActType::Q8K, &x, &mut xq);
+                kernels_sys::gemv(kernels_sys::QType::Q4K, N_EMBD, &mut scores, head, &xq);
+                assert!(scores.iter().all(|s| s.is_finite()));
+                bits.extend(scores.map(f32::to_bits));
+            }
+            bits
+        };
+        let expected = logits(&reference);
+        assert_eq!(expected.len(), nt * 8);
+        assert!(expected.windows(2).any(|w| w[0] != w[1]));
+        let check = |actual: &[f32]| {
+            assert_eq!(actual.len(), reference.len());
+            if let Some(i) = actual
+                .iter()
+                .zip(&reference)
+                .position(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                panic!("expert element {i}: {} vs {}", actual[i], reference[i]);
+            }
+            assert_eq!(logits(actual), expected);
+        };
+        check(&streamed);
+        if hybrid {
+            #[cfg(feature = "npu-prefill")]
+            {
+                let assigned = npu.as_ref().unwrap().moe_experts();
+                assert!(assigned > 0);
+                let cold_npu = cold_npu.as_ref().unwrap();
+                assert_eq!(cold_npu.moe_experts(), assigned);
+                check(&scheduled_outputs(
+                    &cold,
+                    &ids,
+                    &src,
+                    &[FG_EXP_BATCH_LAUNCH, FG_EXP_BATCH_WAIT],
+                ));
+                check(&scheduled_outputs(
+                    &cold,
+                    &ids,
+                    &src,
+                    &[
+                        FG_EXP_BATCH_PREP_STEAL,
+                        FG_EXP_BATCH_LAUNCH,
+                        FG_EXP_BATCH_HMX_COLLECT,
+                        FG_EXP_BATCH_TAIL,
+                    ],
+                ));
+                assert_eq!(cold_npu.moe_experts(), 3 * assigned);
+            }
+            return;
+        }
+        for width in [16, 1] {
+            let mut out = Vec::new();
+            for (routes, x) in ids.chunks(width * TOP_K).zip(src.chunks(width * N_EMBD)) {
+                out.extend(batch_outputs(&cold, routes, x));
+            }
+            check(&out);
+        }
+    }
+
+    #[test]
+    fn verify_t12_and_t16_all_warm_l1_fused_and_mid_verify_lane_drop_bitwise() {
+        // 16 distinct resident experts: lanes 0..9 share experts 0..8 (giving >= 9 pairs per
+        // expert so `pairs.chunks(8)` splits into 2 chunks!), lane 9 (for T=12) or lane 10
+        // (for T=16) introduces 6 new unique experts [8..14] to trigger Mid-Verify Lane Drop.
+        const N_EXP: usize = 16;
+        let (g, backing, src) = q4_fixture(N_EXP, MAX_DECODE_TOKENS, 0x34);
+        let gate_qt = kernels_sys::QType::Q4K;
+        let down_qt = gate_qt;
+        let gate_bytes = g.gate_bytes;
+        let slot_sz = g.slot;
+        let mut exp = test_engine(g, &backing);
+        let active_lanes = std::sync::atomic::AtomicI32::new(MAX_DECODE_TOKENS as i32);
+        let lane_surv = UnsafeCell::new([1.0f32; MAX_DECODE_TOKENS]);
+        let drop_enabled = AtomicU8::new(0);
+
         unsafe {
             exp.set_verify_drop_handles(
                 (&active_lanes as *const std::sync::atomic::AtomicI32)

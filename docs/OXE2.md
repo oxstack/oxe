@@ -13,9 +13,44 @@ cmp model.gguf restored.gguf
 Strict is the default. Keep inputs immutable while mapped. Output paths must be
 new. The CLI verifies a sibling file before publishing a compiled model via a
 hard link. Budget room for the archive, which can exceed the original size on
-dense data. Restore a GGUF to use the existing inference engines. This release
-provides the offline compiler and a Rust plane reader. Serving, KV reuse,
-sampling and runtime expert selection are unchanged.
+dense data. Keep the original GGUF for serving.
+
+## Serve dense weights
+
+```sh
+oxe compile --dense model.gguf --out model.oxe2
+oxe-server --engine oxe --model model.oxe2
+# Equivalent with a verified sibling
+oxe-server --engine oxe --model model.gguf
+```
+
+The explicit path selects a companion. The same-stem GGUF supplies model
+metadata, tokenizer, cache identity, and the existing native fallback for
+prefill, multi-lane verification and unsupported weights. The CLI's model
+loader accepts the same paths. Keep both files immutable while mapped.
+
+* `OXE_OXE2_SIDECAR=auto` (default) checks for a sibling on supported builds.
+  A missing file costs one existence check and triggers no model scan. An
+  invalid automatic candidate logs a warning and falls back. An explicitly
+  named image must verify.
+* `on` requires a verified v2 sibling. `off` uses only the GGUF, including
+  when the command line names its companion.
+
+Verification reads the image and the actual source GGUF, matches SHA-256
+independently of cache overrides, and checks reconstructed bytes and row
+flags. Budget for this startup I/O. The image and native cache stay file-backed.
+Linux discards validation pages in windows. A small index maps projection
+rows to offsets. There is no heap copy of the model. The native cache still
+needs disk space and the OS may retain pages from both files.
+
+Single-lane CPU projections on Linux AArch64 use Wave 6 directly from
+four-row panels with Q8_K activations. Partial chunks and flattened expert
+ranges are supported. A gap, unsupported CPU, disabled ASM, or incompatible
+floating-point contraction falls back to the original packed GEMV. Q8_0
+and other passthrough tensors keep their native path. The x86_64 build
+supports compilation and verification and retains its stub-only server.
+The Wave 6 speedups describe the kernels alone. Check the number of indexed
+projections in the `oxe2_matrices` field of `oxe cache --model model.gguf`.
 
 ## Optional dense panels (strict v2)
 
@@ -24,7 +59,16 @@ weights for the AArch64 streaming kernel. The default compiler still writes
 v1. Older readers reject v2. Verification and byte-for-byte GGUF restoration
 use the same commands for both versions.
 
-The version byte after `OXE2` is 2. A chunk with a whole number of four-row
+The little-endian version after `OXE2` is 2. New dense images carry
+`PRJ1` at byte 48 and a little-endian IEEE CRC-32 of bytes 0–51 at byte 52.
+The outer SHA-256 still covers the full header and payload. A zero extension
+selects the original v2 layout. Older readers reject the new tag. PRJ1 adds
+rank-two Q4_K/Q6_K `.weight` projections to the v1 selection, excluding
+`token_embd.weight` (the tied output alias is selected once). Chunk capacity
+rounds down to a multiple of four rows when at least four rows fit.
+A final incomplete panel uses the lossless v1 representation.
+
+A chunk with a whole number of four-row
 panels and no silent rows or silent partners uses one raw index byte
 `0xff`, a raw low plane, and empty high and cold planes. All other chunks
 use the v1 representation. A panel contains consecutive K blocks. Within
@@ -143,14 +187,18 @@ This command has no pruning or signoff override.
 ```sh
 cargo test --locked -p oxe-cli --test compile
 cargo test --locked -p gguf
+# On Linux AArch64, or with an AArch64 target and QEMU runner
+cargo test --locked -p kernels-sys --test wave5 dense6_parity
+cargo test --locked -p server --lib dense_oxe2_preserves_strict_server_state
 cargo build --locked --release -p gguf --example oxe2_tiles
 taskset -c 5 target/release/examples/oxe2_tiles
 ```
 
-The CLI test uses small synthetic MiniCPM5 MoE and Qwen4 experimental
-GGUFs. It compares complete files and every native Q4_K/Q6_K GEMV output
-bit after restoring and repacking the weights. It also checks both trace
-formats and corrupt archives with recomputed outer hashes.
+The CLI tests compile synthetic MiniCPM5 MoE, Qwen4 experimental and
+dense Qwen3.5 GGUFs. They check complete files, paired experts, stale images,
+both trace formats and corrupt archives with recomputed outer hashes.
+AArch64 tests also compare native Q4_K/Q6_K GEMV bits, strict decode
+logits and server snapshots with automatic and explicit image selection.
 
 ### Synthetic ARM64 results
 

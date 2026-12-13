@@ -1026,6 +1026,7 @@ pub struct LoadInfo {
 }
 
 pub struct WeightStore {
+    pub(crate) sidecar: Option<Box<Sidecar>>,
     pub refs: Vec<Option<WeightRef>>,
     pub arena: Mapping,
     /// Offset of the data region inside `arena` (header for file backing).
@@ -1037,6 +1038,68 @@ pub struct WeightStore {
     // CPU allocations own native expert bytes independently of any DSP session.
     // No pointer is published until every selected tensor has been staged.
     shared_experts: Vec<(Tid, oxn::shared_memory::SharedMemory)>,
+}
+
+pub(crate) struct Sidecar {
+    image: gguf::oxe2::DenseImage,
+    by_ptr: std::collections::HashMap<usize, String>,
+}
+
+fn sidecar_image(
+    g: &Gguf,
+    explicit: Option<&Path>,
+) -> Result<Option<gguf::oxe2::DenseImage>, String> {
+    let mode = std::env::var("OXE_OXE2_SIDECAR").unwrap_or_else(|_| "auto".into());
+    let required = match mode.as_str() {
+        "off" => return Ok(None),
+        "on" => true,
+        "auto" => explicit.is_some(),
+        _ => return Err("OXE_OXE2_SIDECAR must be auto, on or off".into()),
+    };
+    if !required
+        && (!kernels_sys::fused::enabled() || !g.path.extension().is_some_and(|s| s == "gguf"))
+    {
+        return Ok(None);
+    }
+    let path = explicit
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| g.path.with_extension("oxe2"));
+    if !required && !path.is_file() {
+        return Ok(None);
+    }
+    match gguf::oxe2::DenseImage::open(&path, g) {
+        Ok(image) if kernels_sys::fused::enabled() => Ok(Some(image)),
+        Ok(_) => Ok(None),
+        Err(e) if required => Err(format!("{}: {e}", path.display())),
+        Err(e) => {
+            eprintln!("load: ignoring {} ({e})", path.display());
+            Ok(None)
+        }
+    }
+}
+
+impl Sidecar {
+    pub(crate) fn gemv(
+        &self,
+        w: &WeightRef,
+        e: usize,
+        rows: std::ops::Range<usize>,
+        act: &[u8],
+        out: &mut [f32],
+    ) -> bool {
+        let Some(name) = self.by_ptr.get(&w.ptr) else {
+            return false;
+        };
+        let Some(matrix) = self.image.matrix(name) else {
+            return false;
+        };
+        // Geometry was bounded by checked_geometry when publishing the WeightRef.
+        let start = e * w.rows + rows.start;
+        matrix.visit(start..start + rows.len(), |chunk| {
+            let range = chunk.rows.start - start..chunk.rows.end - start;
+            kernels_sys::wave5::stream_gemv(&chunk, act, &mut out[range])
+        })
+    }
 }
 
 impl WeightStore {
@@ -1070,8 +1133,62 @@ impl WeightStore {
     /// Load the plan's tensors: from the cache file if present and valid, else build it
     /// from the GGUF first. The GGUF is closed (unmapped) before this returns.
     pub fn load(g: Gguf, plan: &Plan, opt: &LoadOptions) -> Result<WeightStore, String> {
+        Self::load_model(g, plan, opt, None)
+    }
+
+    pub(crate) fn load_model(
+        g: Gguf,
+        plan: &Plan,
+        opt: &LoadOptions,
+        explicit: Option<&Path>,
+    ) -> Result<Self, String> {
         Self::check_supported(plan, &g.header.tensors)?;
-        Self::load_ids(g, Self::ids(plan), Some(plan.embd), opt, "")
+        let Some(image) = sidecar_image(&g, explicit)? else {
+            return Self::load_ids(g, Self::ids(plan), Some(plan.embd), opt, "");
+        };
+        let ids = Self::ids(plan);
+        let names: Vec<_> = ids
+            .iter()
+            .filter_map(|&id| {
+                let name = &g.header.tensors[id].name;
+                image.matrix(name).map(|_| (id, name.clone()))
+            })
+            .collect();
+        if names.is_empty() {
+            return Self::load_ids(g, ids, Some(plan.embd), opt, "");
+        }
+        let mut options = opt.clone();
+        options.backing = Backing::File;
+        options.thp_collapse = false;
+        let mut store = Self::load_ids(g, ids, Some(plan.embd), &options, "")?;
+        if !options.mlock && options.fault_in.is_none() {
+            // Drop native verification faults. Prefill and non-panel rows
+            // can fault their packed pages back in on demand.
+            store.arena.advise(libc::MADV_DONTNEED);
+        }
+        let by_ptr = names
+            .into_iter()
+            .map(|(id, name)| (store.get(id).ptr, name))
+            .collect();
+        store.sidecar = Some(Box::new(Sidecar { image, by_ptr }));
+        if options.progress {
+            eprintln!(
+                "load: mapped OXE2 v2 panels for {} projections",
+                store.streaming_matrices()
+            );
+        }
+        Ok(store)
+    }
+
+    pub(crate) fn streams(&self, w: &WeightRef) -> bool {
+        self.sidecar
+            .as_ref()
+            .is_some_and(|s| s.by_ptr.contains_key(&w.ptr))
+    }
+
+    /// Number of loaded projections with at least one streaming panel.
+    pub fn streaming_matrices(&self) -> usize {
+        self.sidecar.as_ref().map_or(0, |s| s.by_ptr.len())
     }
 
     /// Load an explicit set of tensors (sorted, unique) into their own cache file
@@ -1274,6 +1391,7 @@ impl WeightStore {
             load_seconds: t0.elapsed().as_secs_f64(),
             repacked_bytes: total as u64,
             info,
+            sidecar: None,
             shared_experts: Vec::new(),
         })
     }
@@ -1892,6 +2010,7 @@ mod shared_expert_tests {
             load_seconds: 0.,
             repacked_bytes: (2 * BYTES) as u64,
             info: LoadInfo::default(),
+            sidecar: None,
             shared_experts: vec![],
         }
     }

@@ -199,6 +199,13 @@ pub trait Engine: Send + 'static {
     /// runs under `FastMode::Strict`; decode/verify sets the request's mode and always resets back
     /// to `FastMode::Strict` on completion, cancel, or error.
     fn set_fast_mode(&mut self, _mode: FastMode) {}
+    /// Limit automatic proposals to workloads measured on the current backend.
+    fn auto_horizon_eligible(&self, _short_edit: bool) -> bool {
+        false
+    }
+    /// Scope automatic proposals to one strict greedy decode slice.
+    /// Explicit horizon settings bypass this hook.
+    fn set_auto_horizon(&mut self, _enabled: bool) {}
     /// Generation only. Even an explicitly relaxed prompt stays outside this scope.
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);

@@ -15,8 +15,6 @@ def extract(name, source, start, end):
     (out / name).write_text(s[i:s.index(end, i)])
 extract("sigmoid.h", "flash_graph.cpp", "static inline float32x4_t fg_neon_sigmoid_f32x4", "// 4x unrolled")
 extract("gdn.h", "flash_fuse_gdn.inc", "#ifdef FG_TSUNAMI_D_ASM\n                static_assert(SSM_D", "                if (is_qk) {\n                    const bool is_q")
-extract("pv.h", "qsa_union.inc", "static inline float32x4_t qsa_fold_lo", "static inline void qsa_quant_q8_32")
-extract("panel.h", "qsa_union.inc", "                const float32x4_t a0 = vld1q_f32(&sc.alpha", "\n            }\n        }\n\n        // 4.")
 PY
 read -ra compiler <<< "${CXX:-c++}"
 flags=(-O3 -std=c++17 -march=armv8.4-a+i8mm+dotprod+fp16 -I"$d" -I../csrc -fno-pie)

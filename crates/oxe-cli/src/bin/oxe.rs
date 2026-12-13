@@ -305,6 +305,9 @@ impl Args {
         }
     }
     fn model(&self) -> PathBuf {
+        model::load::source_path(&self.requested_model()).into_owned()
+    }
+    fn requested_model(&self) -> PathBuf {
         PathBuf::from(
             self.get("model")
                 .unwrap_or_else(|| die("--model is required")),
@@ -559,7 +562,7 @@ fn setup(a: &Args, n_ctx: usize) -> Setup {
         allow(unused_mut)
     )]
     let mut loaded =
-        open(&a.model(), cpus.len(), n_ctx, &a.load_opts()).unwrap_or_else(|e| die(&e));
+        open(&a.requested_model(), cpus.len(), n_ctx, &a.load_opts()).unwrap_or_else(|e| die(&e));
     if let Some(mode) = a.get("shared-experts") {
         if mode != "dma" {
             die("--shared-experts only accepts dma; omit for normal file weights");
@@ -2931,6 +2934,7 @@ fn cmd_cache(a: &Args) {
     println!(
         "{}",
         json!({ "cache_path": info.cache_path, "cache_hit": info.cache_hit, "model_sha256": info.model_sha256,
+                "oxe2_matrices": s.loaded.ws.streaming_matrices(),
                 "built_seconds": info.built_seconds, "verify_seconds": info.verify_seconds,
                 "verified_tensors": info.verified_tensors, "weights_bytes": s.loaded.ws.repacked_bytes,
                 "load_phases": load_phases(info),

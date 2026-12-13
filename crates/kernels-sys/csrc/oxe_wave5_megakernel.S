@@ -96,9 +96,6 @@ finish oxe_w5_conv
 .if \count > 2
     w5_load 2,\add
 .endif
-.if \count > 3
-    w5_load 3,\add
-.endif
     ordered 0,24
 .if \count > 1
     ordered 1,25
@@ -106,9 +103,54 @@ finish oxe_w5_conv
 .if \count > 2
     ordered 2,26
 .endif
-.if \count > 3
-    ordered 3,27
+    add x8,x8,#16
+    cmp x8,x9
+.endm
+// Keep all four input pairs in registers. Zip independent rows so
+// each f64 lane still accumulates its own squares in column order.
+.macro w5_four add
+    ldr q0,[x1,x8]
+    ldr q1,[x3,x8]
+    ldr q2,[x5,x8]
+    ldr q3,[x7,x8]
+.if \add
+    ldr q4,[x2,x8]
+    ldr q5,[x4,x8]
+    ldr q6,[x6,x8]
+    ldr q7,[x15,x8]
+    fadd v0.4s,v4.4s,v0.4s
+    fadd v1.4s,v5.4s,v1.4s
+    fadd v2.4s,v6.4s,v2.4s
+    fadd v3.4s,v7.4s,v3.4s
+    str q0,[x1,x8]
+    str q1,[x3,x8]
+    str q2,[x5,x8]
+    str q3,[x7,x8]
 .endif
+    fmul v0.4s,v0.4s,v0.4s
+    fmul v1.4s,v1.4s,v1.4s
+    fmul v2.4s,v2.4s,v2.4s
+    fmul v3.4s,v3.4s,v3.4s
+    zip1 v4.4s,v0.4s,v1.4s
+    zip1 v5.4s,v2.4s,v3.4s
+    zip2 v6.4s,v0.4s,v1.4s
+    zip2 v7.4s,v2.4s,v3.4s
+    fcvtl v16.2d,v4.2s
+    fcvtl v17.2d,v5.2s
+    fcvtl2 v18.2d,v4.4s
+    fcvtl2 v19.2d,v5.4s
+    fadd v24.2d,v24.2d,v16.2d
+    fadd v26.2d,v26.2d,v17.2d
+    fadd v24.2d,v24.2d,v18.2d
+    fadd v26.2d,v26.2d,v19.2d
+    fcvtl v16.2d,v6.2s
+    fcvtl v17.2d,v7.2s
+    fcvtl2 v18.2d,v6.4s
+    fcvtl2 v19.2d,v7.4s
+    fadd v24.2d,v24.2d,v16.2d
+    fadd v26.2d,v26.2d,v17.2d
+    fadd v24.2d,v24.2d,v18.2d
+    fadd v26.2d,v26.2d,v19.2d
     add x8,x8,#16
     cmp x8,x9
 .endm
@@ -131,7 +173,7 @@ entry oxe_w5_norm
     movi v26.2d,#0
     movi v27.2d,#0
     ldr x5,[x0,#8]
-    .irp n,1,2,3,4
+    .irp n,1,2,3
     cmp x4,#\n
     b.ne 3f
     cbz x5,2f
@@ -145,9 +187,23 @@ entry oxe_w5_norm
     b .Lw5_scale
 3:
     .endr
+    ldp x1,x2,[x0]
+    ldp x3,x4,[x0,#24]
+    ldp x5,x6,[x0,#48]
+    ldp x7,x15,[x0,#72]
+    cbz x2,2f
+1:
+    w5_four 1
+    b.lo 1b
+    b .Lw5_paired
+2:
+    w5_four 0
+    b.lo 2b
+    b .Lw5_paired
 .Lw5_scale:
     ins v24.d[1],v25.d[0]
     ins v26.d[1],v27.d[0]
+.Lw5_paired:
     scvtf d1,x13
     dup v1.2d,v1.d[0]
     fdiv v24.2d,v24.2d,v1.2d

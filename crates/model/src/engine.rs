@@ -2436,6 +2436,7 @@ impl<'a> Engine<'a> {
                     && out_w.k == 2048
                     && out_w.rows == 130560
                     && out_w.n_expert == 1
+                    && !e.ws.streams(out_w)
                 {
                     // SAFETY: validated packed output spans out_w.bytes for the lifetime of `e`.
                     let head = unsafe {
@@ -6527,6 +6528,19 @@ impl<'a> Engine<'a> {
             // SAFETY: rows within the tensor (plan coverage, multiples of the row group); the
             // activation holds k values in q's activation format; out has rows.len() floats.
             unsafe {
+                if let Some(sidecar) = &self.ws.sidecar {
+                    if matches!(q, QType::Q4K | QType::Q6K)
+                        && sidecar.gemv(
+                            w,
+                            e,
+                            rows.clone(),
+                            std::slice::from_raw_parts(act, ActType::Q8K.bytes(w.k)),
+                            std::slice::from_raw_parts_mut(out, rows.len()),
+                        )
+                    {
+                        return;
+                    }
+                }
                 if self.dec_vl & VL_Q6K_ONE != 0
                     && matches!(q, QType::Q6K | QType::Q4K | QType::Q5K | QType::Q8_0)
                 {
@@ -11695,6 +11709,7 @@ impl<'a> Engine<'a> {
             && w.layout == crate::weights::Layout::Packed(QType::Q6K)
             && w.k == 2048
             && w.rows == 130560
+            && !self.ws.streams(&w)
             && w.n_expert == 1
             && rows.end <= w.rows
             && rows.len() >= 2
