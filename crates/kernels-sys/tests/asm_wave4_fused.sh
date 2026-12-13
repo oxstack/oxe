@@ -32,7 +32,10 @@ build() {
     "${prefix}gcc" "${flags[@]}" "${defs[@]}" -c csrc/oxe_wave2.S -o "$p.asm.o"
     "${OBJDUMP:-${prefix}objdump}" -d "$p.asm.o" >"$p.dis"
     if [[ $mode == on ]]; then
-        test "$(grep -Ec ' <oxe_w4_(lanes|rms4|gate4?|gdn_gate|(neox|pair)_(f16|q80)|router)>:$' "$p.dis")" -eq 10
+        # The same object also holds Wave 4B leaves. Require every fused entry by name.
+        for leaf in lanes rms4 gate gate4 neox_f16 pair_f16 neox_q80 pair_q80 router gdn_gate; do
+            grep -q " <oxe_w4_${leaf}>:$" "$p.dis"
+        done
         if grep -E '\b(w?sp|x29|bl|blr)\b' "$p.dis"; then exit 1; fi
     fi
     "${prefix}gcc" "${flags[@]}" "${defs[@]}" -c csrc/oxe_quants.c -o "$p.c.o"

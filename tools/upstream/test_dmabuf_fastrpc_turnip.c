@@ -207,7 +207,8 @@ int main(int argc, char **argv)
                                      .handleTypes = type};
     uint32_t bits = req.memoryTypeBits;
     if (!export) {
-        int h = open(heap, O_RDWR | O_CLOEXEC);
+        // The heap only handles allocation requests. The returned DMA-BUF needs write access.
+        int h = open(heap, O_RDONLY | O_CLOEXEC);
         if (h < 0)
             SYS_SKIP("open heap");
         struct dma_heap_allocation_data alloc = {.len = BYTES, .fd_flags = O_RDWR | O_CLOEXEC};
