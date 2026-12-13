@@ -7345,7 +7345,7 @@ mod imp {
                 for p in [3usize, 47, 180, p0 + 5, p0 + n_a + 7] {
                     for d in 0..QSA_HEAD_D {
                         k_f32[(g * n_kv + p) * QSA_HEAD_D + d] =
-                            q[(0 * h + g * QSA_GQA) * QSA_HEAD_D + d] * 1.4;
+                            q[g * QSA_GQA * QSA_HEAD_D + d] * 1.4;
                     }
                 }
             }

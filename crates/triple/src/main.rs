@@ -235,6 +235,9 @@ fn bench(g: &Gguf, qwen: bool, p: &Pool, head: bool) -> R<()> {
 }
 
 fn main() -> R<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--draft-v1")) {
+        return strict::serve();
+    }
     if std::env::var("OXE_TRIPLE_SILICON").as_deref() != Ok("1") {
         return Err("set OXE_TRIPLE_SILICON=1 for live lab".into());
     }

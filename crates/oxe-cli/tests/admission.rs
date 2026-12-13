@@ -357,10 +357,26 @@ fn admission_discovers_companion_draft_and_handles_auto_npu() {
     assert!(!a.windows(2).any(|w| w == ["--spec-type", "none"]));
     if model::dflash::probe_npu_device().is_some() {
         assert_eq!(value_of(&a, "--oxe-npu-prefill").as_deref(), Some("auto"));
-        assert_eq!(value_of(&a, "--ubatch-size").as_deref(), Some("1024"));
+        assert_eq!(value_of(&a, "--ubatch-size").as_deref(), Some("2048"));
     } else {
         assert_eq!(value_of(&a, "--oxe-npu-prefill"), None);
     }
+
+    let explicit = report(
+        &model_path,
+        &[
+            "--ctx",
+            "512",
+            "--oxe-npu-prefill",
+            "auto",
+            "--ubatch-size",
+            "1024",
+        ],
+    );
+    assert_eq!(
+        value_of(&words(&explicit), "--ubatch-size").as_deref(),
+        Some("1024")
+    );
 
     // Opt-out via --draft-model none or --spec-type none suppresses auto-discovery.
     let r_optout = report(&model_path, &["--ctx", "512", "--draft-model", "none"]);

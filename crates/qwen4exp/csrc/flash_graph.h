@@ -2,6 +2,9 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdbool.h>
+struct OxePlane;
+struct OxeHit;
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -224,6 +227,10 @@ typedef struct {
     void (*gemm_q5k)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
     void (*pf_gemm_q6k)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
     void (*gemm_q80)(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc);
+    struct OxePlane *(*plane_open)(const void *, size_t, int);
+    void (*plane_close)(struct OxePlane *);
+    bool (*plane_topk)(const struct OxePlane *, int, int, const void *const *, int, int,
+                       struct OxeHit *, struct OxeHit *, const int *, int);
 } fg_repack_ops;
 
 void fg_set_repack_ops(const fg_repack_ops * ops);
@@ -305,6 +312,7 @@ int fg_selftest_compact_idx(int nth);
 int fg_selftest_router_6x8(int nth, double * out4);
 
 // Evaluate one ubatch (the tokens at the next positions). logits: N_VOCAB floats of the last token.
+int fg_decode_argmax(fg_ctx * c, int32_t token, int n_threads, float * fallback, int32_t * winner);
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);
 
 // Speculative tree verification & batched top-K MTP drafting (flash_mtp.inc)

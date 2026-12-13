@@ -1035,7 +1035,20 @@ impl HiddenTap {
     }
 }
 
+// An immutable mapping shared across workers, freed after their last borrow.
+struct PlaneHead(usize);
+impl Drop for PlaneHead {
+    fn drop(&mut self) {
+        // SAFETY: unique owner of the handle returned by oxe_plane_open (null is allowed).
+        if self.0 != 0 {
+            unsafe { ffi::oxe_plane_close(self.0 as *mut _) }
+        }
+    }
+}
+
 pub struct Engine<'a> {
+    planes: std::sync::OnceLock<PlaneHead>,
+    argmax_scopes: std::sync::Arc<AtomicUsize>,
     pub plan: &'a Plan,
     ws: &'a WeightStore,
     pub cfg: EngineConfig,
@@ -2269,6 +2282,8 @@ impl<'a> Engine<'a> {
             moe_next: AtomicUsize::new(0),
             moe_fused: moe_fused_default(),
             logits: lf(logits),
+            planes: std::sync::OnceLock::new(),
+            argmax_scopes: std::sync::Arc::default(),
             argmax: LBuf {
                 raw: Raw::new(&state, argmax.0, argmax.1),
                 stride: argmax.2,
@@ -4212,6 +4227,22 @@ impl<'a> Engine<'a> {
                     .collect(),
             }
         }
+    }
+
+    /// Mark one synchronous greedy server call as consuming only argmax,
+    /// runner-up and watched candidates. While held, logits_lane is stale.
+    /// The owned guard lets the driver borrow the engine again and restores
+    /// exhaustive dispatch on every return, including speculative early exits.
+    #[must_use]
+    pub fn argmax_head_scope(&mut self) -> impl Drop + 'static {
+        struct Scope(std::sync::Arc<AtomicUsize>);
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Relaxed);
+            }
+        }
+        self.argmax_scopes.fetch_add(1, Relaxed);
+        Scope(self.argmax_scopes.clone())
     }
 
     /// Full logits of the last step (lane 0; empty unless `cfg.logits`).
@@ -11278,10 +11309,90 @@ impl<'a> Engine<'a> {
         } else {
             ([(0, 0, 0); MAX_LANES], 0, 0)
         };
+        // MiniCPM5 CPU target only. Keep draft heads, traces and every
+        // full-logit request on the original exhaustive dispatch.
+        #[cfg(feature = "npu-prefill")]
+        let alternate = self
+            .npu_prefill
+            .as_ref()
+            .is_some_and(|p| p.cpu_f32_selected(w.ptr, true));
+        #[cfg(not(feature = "npu-prefill"))]
+        let alternate = false;
+        let mut selected = false;
+        if !alternate
+            && d.arch == "minicpm5_moe"
+            && (!self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0)
+            && self.trace.is_none()
+            && !mtp
+            && draft.is_none()
+            && w.layout == crate::weights::Layout::Packed(QType::Q6K)
+            && w.k == 2048
+            && w.rows == 130560
+            && w.n_expert == 1
+            && rows.end <= w.rows
+            && rows.len() >= 2
+            && (1..=16).contains(&mask.count_ones())
+        {
+            let head = self.planes.get_or_init(|| {
+                // SAFETY: validated packed output spans w.bytes for the lifetime of self.
+                PlaneHead(unsafe {
+                    kernels_sys::open_plane_head(w.rows_ptr(0, 0), w.bytes, w.rows as i32)
+                } as usize)
+            });
+            if head.0 != 0 {
+                let mut acts = [std::ptr::null(); 16];
+                let mut dense = [0; MAX_LANES];
+                let mut nl = 0;
+                for (ln, ts) in tss.iter_mut().enumerate() {
+                    if mask & (1 << ln) != 0 {
+                        dense[ln] = nl;
+                        acts[nl] = ts.acts.get(QType::Q6K, &ts.xn);
+                        nl += 1;
+                    }
+                }
+                let mut hits = [kernels_sys::PlaneHit::default(); 32];
+                let mut watch = [kernels_sys::PlaneHit::default(); MAX_LANES];
+                let mut parents = [0; MAX_LANES];
+                for (j, &(par, _, tok)) in cand_hits[..n_cand_hits].iter().enumerate() {
+                    watch[j].id = tok as i32;
+                    parents[j] = dense[par as usize] as i32;
+                }
+                // SAFETY: nl <= 16 distinct Q8_K activations, two hits per lane,
+                // and one watch per child at most. No pointers retained.
+                selected = unsafe {
+                    ffi::oxe_plane_topk(
+                        head.0 as *const _,
+                        rows.start as i32,
+                        rows.end as i32,
+                        acts.as_ptr(),
+                        nl as i32,
+                        2,
+                        hits.as_mut_ptr(),
+                        watch.as_mut_ptr(),
+                        parents.as_ptr(),
+                        n_cand_hits as i32,
+                    )
+                };
+                if selected {
+                    self.prof_w(&w, rows.len());
+                    for ln in 0..tss.len() {
+                        if mask & (1 << ln) != 0 {
+                            let i = dense[ln] * 2;
+                            best[ln] = (hits[i].score, hits[i].id as u32);
+                            best2[ln] = (hits[i + 1].score, hits[i + 1].id as u32);
+                        }
+                    }
+                    for (j, &(_, child, _)) in cand_hits[..n_cand_hits].iter().enumerate() {
+                        self.cand_val[child as usize + lane_off]
+                            .store(watch[j].score.to_bits(), Relaxed);
+                    }
+                }
+            }
+        }
         // T=1 unchunked LM-head fast path: eliminates head_chunk=256 fragmentation (36-120x
         // redundant q8_pre hoisting + prefetch stalls per thread) and streams directly into
         // `self.logits` when enabled (zero copy, 100% bit-identical).
-        if mask != 0 && mask & (mask - 1) == 0 && !rows.is_empty() {
+        if !selected && mask != 0 && mask & (mask - 1) == 0 && !rows.is_empty() {
             let ln = mask.trailing_zeros() as usize;
             let ts = &mut tss[ln];
             let act = if w.is_f32() {
@@ -11343,7 +11454,7 @@ impl<'a> Engine<'a> {
                     r += c;
                 }
             }
-        } else {
+        } else if !selected {
             let n_mask = mask.count_ones() as usize;
             let vl_head = self.dec_vl & VL_HEAD != 0 && !w.is_f32();
             let vl_max = if vl_head {

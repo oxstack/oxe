@@ -2237,7 +2237,7 @@ mod tests {
         let mut scattered_pos = Vec::with_capacity(TOP_K);
         let stride_pools = (N_CTX / KPOOL) / N_POOLS; // 64 pools = 256 tokens apart -> 512 distinct 16 KiB pages!
         for g in 0..N_POOLS {
-            let base_tok = (g * stride_pools * KPOOL + ((g * 7) % 12) * 0) as u32;
+            let base_tok = (g * stride_pools * KPOOL) as u32;
             for k in 0..KPOOL as u32 {
                 scattered_pos.push(base_tok + k);
             }
