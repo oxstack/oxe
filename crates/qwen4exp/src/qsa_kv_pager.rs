@@ -12,18 +12,24 @@
 //! RAM hot-page Clock cache) is **mathematically 100% bit-exact (0-ULP)** to keeping all `1M`
 //! tokens of K/V in `8–19 GiB` RAM.
 //!
-//! # Page Layout
-//! Each QSA layer stores fixed-size blocks of `tokens_per_page` (default `16`) tokens in a
-//! 4 KiB-aligned page:
+//! # Sector Layout (Pool-Aligned 4 KiB Sectors + Contiguous Extent Striping)
+//! `fg_qsa_select_op` selects scattered `KPOOL = 4`-token pools across up to 1M-token contexts.
+//! Each QSA layer stores fixed-size sectors of `tokens_per_page` (default `4` = `QWEN4_KPOOL`)
+//! tokens in a single 4 KiB-aligned `O_DIRECT` sector:
 //! - `[0 .. tokens_per_page * k_row_bytes)`: contiguous K rows (exact `k_l` row format)
 //! - `[tokens_per_page * k_row_bytes .. + tokens_per_page * v_row_bytes)`: contiguous V rows
 //! - trailing zero padding up to `page_bytes = payload.next_multiple_of(4096)`
-//!   (e.g. `16` tokens × `(544 B Q8_0 K + 288 B Q4_0 V) = 13,312 B -> 16,384 B = 16 KiB`).
+//!   (e.g. `4` tokens × `(544 B Q8_0 K + 288 B Q4_0 V) = 3,328 B -> 4,096 B = 4 KiB`, cutting
+//!   scattered 1M-context NVMe read traffic `~4×` vs 16-token / 16 KiB pages while fitting `4×`
+//!   more distinct selected pools in the same bounded RAM Clock cache!).
 //!
-//! File offsets are interleaved by `(page_id, layer)`:
-//! `file_off = (page_id * n_layers + layer) * page_bytes`.
-//! This grows linearly with active context length (zero huge sparse seeks) and allows atomic
-//! `truncate_to(pos)` to reclaim NVMe space via `ftruncate`.
+//! File offsets use contiguous per-layer extent stripes of `STRIPE_SECTORS` (`32` sectors = `128`
+//! tokens = `128 KiB` per layer per stripe):
+//! `stripe = page_id / STRIPE_SECTORS; in_stripe = page_id % STRIPE_SECTORS;`
+//! `file_off = ((stripe * n_layers + layer) * STRIPE_SECTORS + in_stripe) * page_bytes`.
+//! Adjacent sector misses in the same layer coalesce into a single contiguous `io_uring READ_FIXED`
+//! op while still growing linearly with active context length and allowing atomic `truncate_to(pos)`
+//! to reclaim NVMe space via `ftruncate`.
 
 use crate::uring::Ring;
 use std::ffi::{c_int, c_void, CString};
@@ -37,15 +43,21 @@ use std::time::Instant;
 
 /// Page alignment required for `O_DIRECT` and `io_uring` `READ_FIXED`.
 pub const PAGE_ALIGN: usize = 4096;
-/// Default number of tokens packed per 4 KiB-aligned K+V page (`16` tokens = `16 KiB` for Q8_0/Q4_0).
-pub const DEFAULT_TOKENS_PER_PAGE: usize = 16;
+/// Default number of tokens packed per 4 KiB-aligned K+V sector (`4` tokens = `QWEN4_KPOOL`,
+/// `3,328 B -> 4,096 B` single 4 KiB `O_DIRECT` sector for `Q8_0` K / `Q4_0` V).
+pub const DEFAULT_TOKENS_PER_PAGE: usize = QWEN4_KPOOL;
 /// Default bounded RAM hot-page Clock cache budget when NVMe QSA paging is enabled (`256 MiB`).
 pub const DEFAULT_CACHE_BYTES: usize = 256 << 20;
 /// Default auto-activation context threshold (`64K` tokens: normal `<= 64K` contexts stay in RAM).
 pub const AUTO_ACTIVATE_MIN_CTX: usize = 65_536;
-/// Default `io_uring` gather batch depth (`128` pages × `16 KiB` = `2 MiB`, leaves generous headroom
-/// inside the default `8 MiB` `RLIMIT_MEMLOCK` alongside `ple_io` and expert streaming rings).
-pub const DEFAULT_DMA_BATCH_PAGES: usize = 128;
+/// Default `io_uring` gather batch depth (`512` sectors × `4 KiB` = `2 MiB` = one full `top-2048`
+/// QSA gather in a single batch, while leaving generous headroom inside default `8 MiB RLIMIT_MEMLOCK`).
+pub const DEFAULT_DMA_BATCH_PAGES: usize = 512;
+/// Number of consecutive sectors stored contiguously per layer inside each extent stripe
+/// (`32` sectors × `4` tokens = `128` tokens = `128 KiB` contiguous extent per layer).
+pub const STRIPE_SECTORS: u64 = 32;
+/// Maximum contiguous bytes merged into one coalesced `io_uring READ_FIXED` op (`256 KiB`).
+const MAX_COALESCE_BYTES: usize = 256 << 10;
 /// Qwen4-35B-A3B QSA constants (used for RAM budget estimates and defaults).
 pub const QWEN4_35B_QSA_LAYERS: usize = 10;
 pub const QWEN4_K_ROW_Q8_0: usize = 544; // 512 vals / 32 * 34 B
@@ -333,6 +345,10 @@ pub struct QsaPagerStats {
     pub uring_read_fixed_ops: u64,
     pub uring_read_plain_ops: u64,
     pub pread_fallback_ops: u64,
+    /// Number of physical read ops issued by `read_batch_into_dma` after adjacent-sector coalescing.
+    pub coalesced_read_ops: u64,
+    /// Number of additional adjacent sectors absorbed into coalesced contiguous read ops.
+    pub coalesced_pages_merged: u64,
     pub truncate_calls: u64,
     pub copy_row_calls: u64,
 }
@@ -410,8 +426,7 @@ impl QsaRamBudget {
         let unpaged_kv_ram_bytes = cfg.n_layers * cfg.n_ctx * (cfg.k_row_bytes + cfg.v_row_bytes);
         let unpaged_total = unpaged_kv_ram_bytes + indexer_k_bytes;
         let ram_saved_bytes = unpaged_total.saturating_sub(total_ram_bytes);
-        let nvme_max_bytes =
-            (max_pages_per_layer as u64) * (cfg.n_layers as u64) * (page_bytes as u64);
+        let nvme_max_bytes = striped_file_bytes(cfg.n_layers, max_pages_per_layer, page_bytes);
         Self {
             n_layers: cfg.n_layers,
             n_ctx: cfg.n_ctx,
@@ -879,12 +894,42 @@ impl DiskBitset {
     }
 }
 
+/// Compute the exact file offset for `(layer, page_id)` under `STRIPE_SECTORS` extent striping.
+#[inline]
+fn striped_file_offset(n_layers: usize, layer: usize, page_id: u32, page_bytes: usize) -> u64 {
+    let pid = page_id as u64;
+    let stripe = pid / STRIPE_SECTORS;
+    let in_stripe = pid % STRIPE_SECTORS;
+    let slot_idx = (stripe * (n_layers as u64) + (layer as u64)) * STRIPE_SECTORS + in_stripe;
+    slot_idx * (page_bytes as u64)
+}
+
+/// Tight upper bound (in bytes) covering all valid `(layer, pid)` with `layer < n_layers` and
+/// `pid < keep_pages`. Returns `0` when `keep_pages == 0` and exact `keep_pages * page_bytes`
+/// when `n_layers == 1`.
+#[inline]
+fn striped_file_bytes(n_layers: usize, keep_pages: usize, page_bytes: usize) -> u64 {
+    if keep_pages == 0 || n_layers == 0 {
+        return 0;
+    }
+    striped_file_offset(n_layers, n_layers - 1, (keep_pages - 1) as u32, page_bytes)
+        + page_bytes as u64
+}
+
 /// Reference to a single missed position during [`QsaKvPager::gather_selected_positions`].
 #[derive(Clone, Copy)]
 struct MissRef {
     page_id: u32,
     out_idx: usize,
     in_page: usize,
+}
+
+/// Contiguous run of adjacent missed sectors merged into a single `READ_FIXED` / `pread` op.
+#[derive(Clone, Copy)]
+struct CoalescedRun {
+    start_bi: usize,
+    count: usize,
+    file_off: u64,
 }
 
 /// Bit-exact NVMe-paged QSA KV cache with bounded RAM hot-page Clock cache and batched
@@ -909,6 +954,7 @@ pub struct QsaKvPager {
     /// Reusable scratch buffers for zero-allocation `gather_selected_positions`.
     scratch_misses: Vec<MissRef>,
     scratch_unique_pages: Vec<u32>,
+    scratch_runs: Vec<CoalescedRun>,
     stats: QsaPagerStats,
 }
 
@@ -948,7 +994,7 @@ impl QsaKvPager {
         let cache = PageClockCache::new(page_bytes, cap_pages)?;
 
         let ring = if cfg.use_io_uring {
-            let entries = (dma_batch_pages as u32 * 2).max(64).next_power_of_two();
+            let entries = (dma_batch_pages as u32).clamp(64, 512).next_power_of_two();
             // Use a thread-independent ring (`RingOpts::default()`, no `SINGLE_ISSUER | DEFER_TASKRUN`)
             // so a pager opened on the model-init thread can safely submit/reap from any Tokio
             // blocking thread under its mutex, while still registering fixed file + DMA buffer.
@@ -981,6 +1027,7 @@ impl QsaKvPager {
             nvme_file_bytes: 0,
             scratch_misses: Vec::with_capacity(2048),
             scratch_unique_pages: Vec::with_capacity(512),
+            scratch_runs: Vec::with_capacity(512),
             stats: QsaPagerStats::default(),
         })
         .map(|mut p| {
@@ -1044,7 +1091,7 @@ impl QsaKvPager {
         let ram_saved_bytes = unpaged_total.saturating_sub(total_ram_bytes);
         let max_pages_per_layer = self.cfg.n_ctx.div_ceil(self.cfg.tokens_per_page);
         let nvme_max_bytes =
-            (max_pages_per_layer as u64) * (self.cfg.n_layers as u64) * (self.page_bytes as u64);
+            striped_file_bytes(self.cfg.n_layers, max_pages_per_layer, self.page_bytes);
         QsaRamBudget {
             n_layers: self.cfg.n_layers,
             n_ctx: self.cfg.n_ctx,
@@ -1064,8 +1111,7 @@ impl QsaKvPager {
 
     #[inline]
     fn file_offset(&self, layer: usize, page_id: u32) -> u64 {
-        let slot_idx = (page_id as u64) * (self.cfg.n_layers as u64) + (layer as u64);
-        slot_idx * (self.page_bytes as u64)
+        striped_file_offset(self.cfg.n_layers, layer, page_id, self.page_bytes)
     }
 
     fn write_page_to_disk(
@@ -1377,7 +1423,8 @@ impl QsaKvPager {
     }
 
     /// Submit a single batched `io_uring` `READ_FIXED` transfer for
-    /// `scratch_unique_pages[u_off .. u_off + batch_len]` into `dma_buf[0 .. batch_len * page_bytes]`.
+    /// `scratch_unique_pages[u_off .. u_off + batch_len]` into `dma_buf[0 .. batch_len * page_bytes]`,
+    /// coalescing physically adjacent sector misses into single contiguous reads.
     fn read_batch_into_dma(
         &mut self,
         layer: usize,
@@ -1387,21 +1434,49 @@ impl QsaKvPager {
         let t0 = Instant::now();
         let pb = self.page_bytes;
         let fd = self.file.fd;
-        let n_layers = self.cfg.n_layers as u64;
+        let max_run_pages = (MAX_COALESCE_BYTES / pb).max(1);
+
+        // Coalesce physically contiguous sector misses into contiguous DMA runs.
+        // Because `scratch_unique_pages` is strictly ascending and `bi` maps linearly to
+        // `dma_buf[bi * pb]`, every contiguous file extent lands directly in its exact DMA slots!
+        self.scratch_runs.clear();
+        let mut bi = 0usize;
+        while bi < batch_len {
+            let pid0 = self.scratch_unique_pages[u_off + bi];
+            let off0 = self.file_offset(layer, pid0);
+            let mut count = 1usize;
+            while bi + count < batch_len && count < max_run_pages {
+                let next_pid = self.scratch_unique_pages[u_off + bi + count];
+                let next_off = self.file_offset(layer, next_pid);
+                if next_off != off0 + (count * pb) as u64 {
+                    break;
+                }
+                count += 1;
+            }
+            self.scratch_runs.push(CoalescedRun {
+                start_bi: bi,
+                count,
+                file_off: off0,
+            });
+            bi += count;
+        }
+        let n_runs = self.scratch_runs.len();
 
         if let Some(ref mut ring) = self.ring {
-            let mut failed_or_short: Vec<(usize, u32)> = Vec::new();
+            let mut failed_or_short: Vec<usize> = Vec::new();
             let mut queued = 0usize;
             let mut completed = 0usize;
-            while completed < batch_len {
-                while queued < batch_len && ring.sq_space() > 0 {
-                    let pid = self.scratch_unique_pages[u_off + queued];
-                    let off = ((pid as u64) * n_layers + (layer as u64)) * (pb as u64);
-                    // SAFETY: `queued < batch_len <= dma_batch_pages`, so `[ptr, ptr + pb)`
-                    // lies strictly inside `dma_buf` and stays untouched until CQE reap.
-                    let dst = unsafe { self.dma_buf.ptr.add(queued * pb) };
-                    let is_fixed = ring.is_fixed_buf_range(dst, pb as u32);
-                    let pushed = unsafe { ring.push_read(fd, dst, pb as u32, off, queued as u64) };
+            while completed < n_runs {
+                while queued < n_runs && ring.sq_space() > 0 {
+                    let run = self.scratch_runs[queued];
+                    let len_bytes = (run.count * pb) as u32;
+                    // SAFETY: `run.start_bi + run.count <= batch_len <= dma_batch_pages`, so
+                    // `[dst, dst + len_bytes)` lies strictly inside `dma_buf` and stays untouched
+                    // until CQE reap.
+                    let dst = unsafe { self.dma_buf.ptr.add(run.start_bi * pb) };
+                    let is_fixed = ring.is_fixed_buf_range(dst, len_bytes);
+                    let pushed =
+                        unsafe { ring.push_read(fd, dst, len_bytes, run.file_off, queued as u64) };
                     if !pushed {
                         break;
                     }
@@ -1415,28 +1490,27 @@ impl QsaKvPager {
                 ring.enter(true)?;
                 ring.reap(|cqe| {
                     completed += 1;
-                    let bi = cqe.user_data as usize;
-                    if cqe.res != pb as i32 {
-                        let pid = self.scratch_unique_pages[u_off + bi];
-                        failed_or_short.push((bi, pid));
+                    let ri = cqe.user_data as usize;
+                    let expected = (self.scratch_runs[ri].count * pb) as i32;
+                    if cqe.res != expected {
+                        failed_or_short.push(ri);
                     }
                 });
             }
             // Retry any short or interrupted CQE via synchronous `pread_all` (zero silent corruption).
-            for (bi, pid) in failed_or_short {
-                let off = ((pid as u64) * n_layers + (layer as u64)) * (pb as u64);
-                // SAFETY: `bi < batch_len <= dma_batch_pages`.
-                let dst = unsafe { self.dma_buf.ptr.add(bi * pb) };
-                pread_all(fd, dst, pb, off)?;
+            for ri in failed_or_short {
+                let run = self.scratch_runs[ri];
+                // SAFETY: `run.start_bi + run.count <= batch_len <= dma_batch_pages`.
+                let dst = unsafe { self.dma_buf.ptr.add(run.start_bi * pb) };
+                pread_all(fd, dst, run.count * pb, run.file_off)?;
                 self.stats.pread_fallback_ops += 1;
             }
         } else {
-            for bi in 0..batch_len {
-                let pid = self.scratch_unique_pages[u_off + bi];
-                let off = ((pid as u64) * n_layers + (layer as u64)) * (pb as u64);
-                // SAFETY: `bi < batch_len <= dma_batch_pages`.
-                let dst = unsafe { self.dma_buf.ptr.add(bi * pb) };
-                pread_all(fd, dst, pb, off)?;
+            for ri in 0..n_runs {
+                let run = self.scratch_runs[ri];
+                // SAFETY: `run.start_bi + run.count <= batch_len <= dma_batch_pages`.
+                let dst = unsafe { self.dma_buf.ptr.add(run.start_bi * pb) };
+                pread_all(fd, dst, run.count * pb, run.file_off)?;
                 self.stats.pread_fallback_ops += 1;
             }
         }
@@ -1444,6 +1518,8 @@ impl QsaKvPager {
         self.stats.miss_io_ns += t0.elapsed().as_nanos() as u64;
         self.stats.nvme_pages_read += batch_len as u64;
         self.stats.nvme_bytes_read += (batch_len * pb) as u64;
+        self.stats.coalesced_read_ops += n_runs as u64;
+        self.stats.coalesced_pages_merged += (batch_len - n_runs) as u64;
         Ok(())
     }
 
@@ -1517,8 +1593,7 @@ impl QsaKvPager {
         }
 
         // 4. Shrink the NVMe backing file to exact `keep_pages` boundary.
-        let new_file_bytes =
-            (keep_pages as u64) * (self.cfg.n_layers as u64) * (self.page_bytes as u64);
+        let new_file_bytes = striped_file_bytes(self.cfg.n_layers, keep_pages, self.page_bytes);
         if new_file_bytes < self.nvme_file_bytes || new_pos == 0 {
             self.file.truncate_bytes(new_file_bytes)?;
             self.nvme_file_bytes = new_file_bytes;
@@ -2205,5 +2280,344 @@ mod tests {
                 st.uring_read_fixed_ops
             );
         }
+    }
+
+    #[test]
+    fn v0519_qsa_4k_pool_aligned_0ulp_parity_end_to_end() {
+        assert_eq!(DEFAULT_TOKENS_PER_PAGE, QWEN4_KPOOL);
+        assert_eq!(
+            QsaKvPagerConfig::qwen4_35b(1_000_000, true).page_bytes(),
+            4096
+        );
+        assert_eq!(
+            QsaKvPagerConfig::qwen4_35b(1_000_000, false).page_bytes(),
+            8192
+        );
+
+        let dir = preferred_nvme_test_dir();
+        for &(kv_v_q4, nth) in &[(true, 1usize), (true, 4usize), (false, 4usize)] {
+            let v_row_bytes = if kv_v_q4 {
+                QWEN4_V_ROW_Q4_0
+            } else {
+                QWEN4_V_ROW_Q8_0
+            };
+            // Pool-aligned 4 KiB sectors (`tokens_per_page = 4`) with tiny 2-sector RAM cache
+            // forces >95% NVMe misses across 180 tokens (45 sectors x 2 layers = 90 sectors),
+            // exercising virtual tree tails, copy_row, checkpoint save/load, and mid-sector rewind.
+            let make_cfg = || QsaKvPagerConfig {
+                n_layers: 2,
+                n_ctx: 512,
+                k_row_bytes: QWEN4_K_ROW_Q8_0,
+                v_row_bytes,
+                tokens_per_page: DEFAULT_TOKENS_PER_PAGE,
+                cache_bytes: 0,
+                max_cached_pages: Some(2),
+                page_dir: Some(dir.clone()),
+                use_direct_io: true,
+                use_io_uring: true,
+                dma_batch_pages: DEFAULT_DMA_BATCH_PAGES,
+            };
+            let pager = QsaKvPagerBridge::open(make_cfg()).expect("open 4 KiB primary QsaKvPager");
+            let pager_load =
+                QsaKvPagerBridge::open(make_cfg()).expect("open 4 KiB load QsaKvPager");
+
+            let passed = crate::graph::selftest_qsa_nvme_pager(nth, &pager, &pager_load, kv_v_q4);
+            assert!(
+                passed,
+                "4 KiB pool-aligned 0-ULP parity failed for kv_v_q4={kv_v_q4}, nth={nth}"
+            );
+
+            let st = pager.stats();
+            eprintln!(
+                "v0519_qsa_4k_pool_aligned_0ulp_parity(kv_v_q4={kv_v_q4}, nth={nth}): \
+                 PASS 0-ULP | page_bytes={} direct={} uring={} read_fixed={} coalesced_ops={} merged={} | \
+                 evictions={} misses={} hits={} truncates={}",
+                pager.with_pager(|p| p.page_bytes()),
+                pager.with_pager(|p| p.is_direct_io()),
+                pager.with_pager(|p| p.has_io_uring()),
+                st.uring_read_fixed_ops,
+                st.coalesced_read_ops,
+                st.coalesced_pages_merged,
+                st.nvme_evictions,
+                st.page_misses,
+                st.page_hits,
+                st.truncate_calls,
+            );
+            assert!(st.nvme_evictions > 0);
+            assert!(st.truncate_calls >= 1);
+            assert!(
+                st.coalesced_pages_merged > 0,
+                "expected adjacent 4 KiB sectors to coalesce during selftest gathers"
+            );
+        }
+    }
+
+    #[test]
+    fn v0519_qsa_4k_adjacent_sector_coalescing() {
+        let dir = preferred_nvme_test_dir();
+        // Multi-layer (10 QSA layers) 4 KiB pool-aligned pager to verify striped extent coalescing!
+        let cfg = QsaKvPagerConfig {
+            n_layers: QWEN4_35B_QSA_LAYERS,
+            n_ctx: 4096,
+            k_row_bytes: QWEN4_K_ROW_Q8_0,
+            v_row_bytes: QWEN4_V_ROW_Q4_0,
+            tokens_per_page: DEFAULT_TOKENS_PER_PAGE,
+            cache_bytes: 0,
+            max_cached_pages: Some(128),
+            page_dir: Some(dir),
+            use_direct_io: true,
+            use_io_uring: true,
+            dma_batch_pages: DEFAULT_DMA_BATCH_PAGES,
+        };
+        let mut pager = QsaKvPager::open(cfg).expect("open 10-layer 4 KiB pager");
+        assert_eq!(pager.page_bytes(), 4096);
+
+        // Populate 512 tokens across all 10 layers (128 sectors/layer = 4 stripes of 32 sectors).
+        let n_tok = 512usize;
+        let positions: Vec<u32> = (0..n_tok as u32).collect();
+        for layer in 0..QWEN4_35B_QSA_LAYERS {
+            let mut k_buf = Vec::with_capacity(n_tok * QWEN4_K_ROW_Q8_0);
+            let mut v_buf = Vec::with_capacity(n_tok * QWEN4_V_ROW_Q4_0);
+            for &p in &positions {
+                k_buf.extend_from_slice(&synthetic_kv_row(layer, p, false, QWEN4_K_ROW_Q8_0));
+                v_buf.extend_from_slice(&synthetic_kv_row(layer, p, true, QWEN4_V_ROW_Q4_0));
+            }
+            pager
+                .write_rows(layer, &positions, &k_buf, &v_buf)
+                .expect("write_rows");
+        }
+        pager.flush_and_drop_cache().expect("flush_and_drop_cache");
+
+        // 1) Contiguous 16-sector run (64 tokens inside stripe 0, sectors 4..20) on layer 7:
+        //    MUST coalesce into exactly 1 single physical READ_FIXED (or pread) op!
+        let run16: Vec<u32> = (16..80).rev().collect(); // reversed order tests sorting + exact scatter!
+        let mut k_out = vec![0u8; run16.len() * QWEN4_K_ROW_Q8_0];
+        let mut v_out = vec![0u8; run16.len() * QWEN4_V_ROW_Q4_0];
+        let st0 = pager.stats();
+        pager
+            .gather_selected_positions(7, &run16, &mut k_out, &mut v_out)
+            .expect("coalesced gather");
+        let st1 = pager.stats();
+        assert_eq!(st1.nvme_pages_read - st0.nvme_pages_read, 16);
+        assert_eq!(
+            st1.coalesced_read_ops - st0.coalesced_read_ops,
+            1,
+            "16 adjacent sectors inside a stripe must coalesce into 1 single read op"
+        );
+        assert_eq!(st1.coalesced_pages_merged - st0.coalesced_pages_merged, 15);
+        if pager.has_io_uring() && pager.has_read_fixed() {
+            assert_eq!(
+                st1.uring_read_fixed_ops - st0.uring_read_fixed_ops,
+                1,
+                "expected exactly 1 io_uring READ_FIXED SQE for 16 adjacent sectors"
+            );
+        }
+        for (i, &p) in run16.iter().enumerate() {
+            assert_eq!(
+                &k_out[i * QWEN4_K_ROW_Q8_0..(i + 1) * QWEN4_K_ROW_Q8_0],
+                synthetic_kv_row(7, p, false, QWEN4_K_ROW_Q8_0).as_slice()
+            );
+            assert_eq!(
+                &v_out[i * QWEN4_V_ROW_Q4_0..(i + 1) * QWEN4_V_ROW_Q4_0],
+                synthetic_kv_row(7, p, true, QWEN4_V_ROW_Q4_0).as_slice()
+            );
+        }
+
+        // 2) Cross-stripe contiguous run (sectors 30, 31 in stripe 0 + sectors 32, 33 in stripe 1)
+        //    plus a scattered sector 90 on layer 3 -> exactly 3 physical ops (2 + 2 + 1), 100% bit-exact!
+        pager.flush_and_drop_cache().expect("drop cache");
+        let mixed: Vec<u32> = [
+            360u32, 361, 362, 363, // sector 90
+            120, 121, 122, 123, // sector 30
+            124, 125, 126, 127, // sector 31
+            128, 129, 130, 131, // sector 32 (stripe 1)
+            132, 133, 134, 135, // sector 33 (stripe 1)
+        ]
+        .to_vec();
+        let mut km = vec![0u8; mixed.len() * QWEN4_K_ROW_Q8_0];
+        let mut vm = vec![0u8; mixed.len() * QWEN4_V_ROW_Q4_0];
+        let s2 = pager.stats();
+        pager
+            .gather_selected_positions(3, &mixed, &mut km, &mut vm)
+            .expect("mixed gather");
+        let s3 = pager.stats();
+        assert_eq!(s3.nvme_pages_read - s2.nvme_pages_read, 5);
+        assert_eq!(s3.coalesced_read_ops - s2.coalesced_read_ops, 3);
+        assert_eq!(s3.coalesced_pages_merged - s2.coalesced_pages_merged, 2);
+        for (i, &p) in mixed.iter().enumerate() {
+            assert_eq!(
+                &km[i * QWEN4_K_ROW_Q8_0..(i + 1) * QWEN4_K_ROW_Q8_0],
+                synthetic_kv_row(3, p, false, QWEN4_K_ROW_Q8_0).as_slice()
+            );
+            assert_eq!(
+                &vm[i * QWEN4_V_ROW_Q4_0..(i + 1) * QWEN4_V_ROW_Q4_0],
+                synthetic_kv_row(3, p, true, QWEN4_V_ROW_Q4_0).as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn v0519_qsa_4k_vs_16k_scattered_traffic_reduction() {
+        let dir = preferred_nvme_test_dir();
+        const N_CTX: usize = 131_072; // 128K tokens
+        const TOP_K: usize = 2048; // 512 KPOOL=4 pools
+        const KPOOL: usize = 4;
+        const N_POOLS: usize = TOP_K / KPOOL;
+        const CACHE_BYTES: usize = 4 << 20; // 4 MiB RAM cache: holds 256 x 16 KiB OR 1,024 x 4 KiB pools!
+
+        let make_pager = |tpp: usize| {
+            QsaKvPager::open(QsaKvPagerConfig {
+                n_layers: 1,
+                n_ctx: N_CTX,
+                k_row_bytes: QWEN4_K_ROW_Q8_0,
+                v_row_bytes: QWEN4_V_ROW_Q4_0,
+                tokens_per_page: tpp,
+                cache_bytes: CACHE_BYTES,
+                max_cached_pages: None,
+                page_dir: Some(dir.clone()),
+                use_direct_io: true,
+                use_io_uring: true,
+                dma_batch_pages: DEFAULT_DMA_BATCH_PAGES,
+            })
+            .expect("open pager")
+        };
+
+        let mut p16 = make_pager(16);
+        let mut p4 = make_pager(DEFAULT_TOKENS_PER_PAGE);
+        assert_eq!(p16.page_bytes(), 16_384);
+        assert_eq!(p4.page_bytes(), 4_096);
+        assert_eq!(p4.cache_cap_pages(), p16.cache_cap_pages() * 4);
+
+        // Populate identical 128K context into both pagers.
+        let chunk = 2048usize;
+        let mut k_chunk = vec![0u8; chunk * QWEN4_K_ROW_Q8_0];
+        let mut v_chunk = vec![0u8; chunk * QWEN4_V_ROW_Q4_0];
+        let mut pos_chunk = vec![0u32; chunk];
+        for base in (0..N_CTX).step_by(chunk) {
+            for i in 0..chunk {
+                let p = (base + i) as u32;
+                pos_chunk[i] = p;
+                let k_row = &mut k_chunk[i * QWEN4_K_ROW_Q8_0..(i + 1) * QWEN4_K_ROW_Q8_0];
+                let v_row = &mut v_chunk[i * QWEN4_V_ROW_Q4_0..(i + 1) * QWEN4_V_ROW_Q4_0];
+                let kt = (p as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes();
+                let vt = (p as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9).to_le_bytes();
+                k_row[..8].copy_from_slice(&kt);
+                k_row[QWEN4_K_ROW_Q8_0 - 8..].copy_from_slice(&kt);
+                v_row[..8].copy_from_slice(&vt);
+                v_row[QWEN4_V_ROW_Q4_0 - 8..].copy_from_slice(&vt);
+            }
+            p16.write_rows(0, &pos_chunk, &k_chunk, &v_chunk).unwrap();
+            p4.write_rows(0, &pos_chunk, &k_chunk, &v_chunk).unwrap();
+        }
+        p16.flush_and_drop_cache().unwrap();
+        p4.flush_and_drop_cache().unwrap();
+
+        // 512 scattered KPOOL=4 pools spanning 128K context (1 pool per 256 tokens).
+        let mut scattered = Vec::with_capacity(TOP_K);
+        let stride = (N_CTX / KPOOL) / N_POOLS;
+        for g in 0..N_POOLS {
+            let base_tok = (g * stride * KPOOL) as u32;
+            for k in 0..KPOOL as u32 {
+                scattered.push(base_tok + k);
+            }
+        }
+
+        let mut k16 = vec![0u8; TOP_K * QWEN4_K_ROW_Q8_0];
+        let mut v16 = vec![0u8; TOP_K * QWEN4_V_ROW_Q4_0];
+        let mut k4 = vec![0u8; TOP_K * QWEN4_K_ROW_Q8_0];
+        let mut v4 = vec![0u8; TOP_K * QWEN4_V_ROW_Q4_0];
+
+        // Cold 100%-miss scattered gather benchmark (median of 3 runs).
+        let mut cold16_ms = Vec::new();
+        let mut cold4_ms = Vec::new();
+        let mut bytes16 = 0u64;
+        let mut bytes4 = 0u64;
+        for _ in 0..3 {
+            p16.flush_and_drop_cache().unwrap();
+            let b0 = p16.stats().nvme_bytes_read;
+            let t0 = Instant::now();
+            p16.gather_selected_positions(0, &scattered, &mut k16, &mut v16)
+                .unwrap();
+            cold16_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            bytes16 = p16.stats().nvme_bytes_read - b0;
+
+            p4.flush_and_drop_cache().unwrap();
+            let b1 = p4.stats().nvme_bytes_read;
+            let t1 = Instant::now();
+            p4.gather_selected_positions(0, &scattered, &mut k4, &mut v4)
+                .unwrap();
+            cold4_ms.push(t1.elapsed().as_secs_f64() * 1e3);
+            bytes4 = p4.stats().nvme_bytes_read - b1;
+        }
+        // 0-ULP memcmp == 0 bit-exactness between 4 KiB and 16 KiB pagers!
+        assert_eq!(k4, k16, "4 KiB vs 16 KiB K gather mismatch!");
+        assert_eq!(v4, v16, "4 KiB vs 16 KiB V gather mismatch!");
+
+        cold16_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        cold4_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let byte_ratio = bytes16 as f64 / bytes4 as f64;
+        assert!(
+            byte_ratio >= 3.95,
+            "expected >=3.95x scattered NVMe read byte reduction, got {byte_ratio:.3}x ({bytes16} vs {bytes4})"
+        );
+
+        // Repeat the same 512-pool working set with identical 4 MiB RAM cache:
+        // 16 KiB holds only 256 pools -> thrashing (0% hit rate / 8 MiB re-read)!
+        // 4 KiB holds 1,024 pools -> 100% RAM hit rate (0 bytes read from NVMe)!
+        let rb16_0 = p16.stats().nvme_bytes_read;
+        let t_w16 = Instant::now();
+        p16.gather_selected_positions(0, &scattered, &mut k16, &mut v16)
+            .unwrap();
+        let w16_ms = t_w16.elapsed().as_secs_f64() * 1e3;
+        let rb16 = p16.stats().nvme_bytes_read - rb16_0;
+
+        let rb4_0 = p4.stats().nvme_bytes_read;
+        let t_w4 = Instant::now();
+        p4.gather_selected_positions(0, &scattered, &mut k4, &mut v4)
+            .unwrap();
+        let w4_ms = t_w4.elapsed().as_secs_f64() * 1e3;
+        let rb4 = p4.stats().nvme_bytes_read - rb4_0;
+
+        assert_eq!(k4, k16);
+        assert_eq!(v4, v16);
+        assert_eq!(
+            rb4, 0,
+            "4 KiB cache (1024 pools) must keep all 512 pools hot in RAM!"
+        );
+        assert!(
+            rb16 > 0,
+            "16 KiB cache (256 pools) thrashes on 512 scattered pools"
+        );
+
+        // Contiguous 256-token gather (64 adjacent 4 KiB sectors = 256 KiB -> 1 single coalesced READ_FIXED!).
+        p4.flush_and_drop_cache().unwrap();
+        let contig: Vec<u32> = (4096..4096 + 256).collect();
+        let mut kc = vec![0u8; contig.len() * QWEN4_K_ROW_Q8_0];
+        let mut vc = vec![0u8; contig.len() * QWEN4_V_ROW_Q4_0];
+        let sc0 = p4.stats();
+        p4.gather_selected_positions(0, &contig, &mut kc, &mut vc)
+            .unwrap();
+        let sc1 = p4.stats();
+        assert_eq!(sc1.nvme_pages_read - sc0.nvme_pages_read, 64);
+        assert_eq!(sc1.coalesced_read_ops - sc0.coalesced_read_ops, 1);
+
+        eprintln!(
+            "v0519_qsa_4k_vs_16k_scattered_traffic_reduction [dir={}]:\n\
+             \tCOLD 512-pool gather: 16KiB={:.2} MiB ({:.3} ms) vs 4KiB={:.2} MiB ({:.3} ms) -> {:.2}x fewer NVMe bytes ({:.2}x faster)\n\
+             \tREPEAT 512-pool (4 MiB RAM cache): 16KiB re-read {:.2} MiB ({:.3} ms) vs 4KiB re-read {:.2} MiB ({:.3} ms, 100% RAM hit!)\n\
+             \tCONTIGUOUS 256-tok gather (4KiB): 64 sectors coalesced into {} READ_FIXED op(s) | memcmp=0 EXACT",
+            p4.backing_dir().display(),
+            bytes16 as f64 / (1024.0 * 1024.0),
+            cold16_ms[1],
+            bytes4 as f64 / (1024.0 * 1024.0),
+            cold4_ms[1],
+            byte_ratio,
+            cold16_ms[1] / cold4_ms[1].max(1e-6),
+            rb16 as f64 / (1024.0 * 1024.0),
+            w16_ms,
+            rb4 as f64 / (1024.0 * 1024.0),
+            w4_ms,
+            sc1.coalesced_read_ops - sc0.coalesced_read_ops,
+        );
     }
 }

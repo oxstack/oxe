@@ -85,6 +85,10 @@ pub struct GenParams {
     pub sam_scope: Option<crate::workspace_sam::WorkspaceSamScope>,
     /// v0.5.10: per-request precision mode (`FastMode::Strict` by default).
     pub fast_mode: FastMode,
+    /// v0.5.19: optional compiled JSON Schema for exact constrained decoding.
+    pub json_schema: Option<std::sync::Arc<crate::json_ff::JsonSchema>>,
+    /// v0.5.19: enable deterministic JSON Schema fast-forward batching (`OXE_JSON_FF`, default true).
+    pub json_ff: bool,
 }
 
 /// LONG-APPEND (v0.1.3 #7): how far a request's prompt is in the engine state. `total` is 0 until
@@ -239,6 +243,8 @@ impl Default for GenParams {
             tokenize_ms: 0.0,
             sam_scope: None,
             fast_mode: FastMode::Strict,
+            json_schema: None,
+            json_ff: crate::json_ff::fast_forward_enabled(),
         }
     }
 }
@@ -486,6 +492,10 @@ pub struct Timings {
     pub ckpt_ms: f64,
     /// v0.5.10: precision mode that ran this request (`"strict"` or `"fast"`).
     pub mode: &'static str,
+    /// v0.5.19: deterministic JSON Schema fast-forward tokens prefilled without per-token `lm_head`.
+    pub json_ff_tokens: usize,
+    /// v0.5.19: number of batched deterministic JSON Schema fast-forward prefill jumps.
+    pub json_ff_jumps: usize,
 }
 
 #[derive(Debug)]
@@ -3772,14 +3782,16 @@ impl<E: Engine> Worker<E> {
         // speculatively, consumed one by one as the loop reaches them (greedy; sampled too with
         // --mtp-sampled: the sampler draws from each row as without speculation)
         let greedy = p.sampling.temperature <= 0.0;
-        let spec_ok = greedy || self.mtp_sampled;
+        let has_json_schema = p.json_schema.is_some();
+        let spec_ok = (greedy || self.mtp_sampled) && !has_json_schema;
         // greedy fast path: nothing reads the logits row (no n_probs), so take the engine's own
         // argmax (same lowest-id tie-break as sampling::argmax) instead of copying the row
         // and scanning it again
         // OXE_SERVER_LEGACY=1 (A/B diagnostic only): the pre-fast-path loop (row copy + host argmax)
         let legacy = self.diag.legacy;
-        // penalties / logit_bias read an adjusted row: the sampler path (no engine argmax, no MTP)
-        let fast = greedy && p.n_probs == 0 && !legacy && !p.sampling.adjusts_logits();
+        // penalties / logit_bias / json_schema read an adjusted row: the sampler path (no engine argmax, no MTP)
+        let fast =
+            greedy && p.n_probs == 0 && !legacy && !p.sampling.adjusts_logits() && !has_json_schema;
         // speculation depth for this request (MTP auto-tune): see [`GenRun::depth_at`]
         let max_d = self.engine.spec_max_depth();
         // OXE_TIMING_DIAG=1: per-request split of the decode loop (ms): engine calls, logits
@@ -3866,6 +3878,9 @@ impl<E: Engine> Worker<E> {
             fair_wait_ms: 0.0,
             switch_ms: 0.0,
             no_yield: false,
+            json_state: None,
+            json_ff_tokens: 0,
+            json_ff_jumps: 0,
         })
     }
 
@@ -3890,6 +3905,130 @@ impl<E: Engine> Worker<E> {
         res
     }
 
+    /// Emit a queued canonical forced JSON token run (optionally fused with the just-emitted
+    /// `leading_tok`) and advance the engine in ONE batched `prefill` / `prefill_quiet` call
+    /// without per-token `lm_head` projections.
+    /// Returns:
+    /// - `Ok(Some(true))`: generation ended (EOG / stop word / length / context limit).
+    /// - `Ok(Some(false))`: batch prefilled and `run.logits` holds logits for the next free token.
+    /// - `Ok(None)`: no forced fast-forward run was pending.
+    fn run_json_ff_batch(
+        &mut self,
+        tok: &Tokenizer,
+        p: &GenParams,
+        run: &mut GenRun,
+        leading_tok: Option<Token>,
+        on_partial: &mut dyn FnMut(Partial) -> bool,
+    ) -> Result<Option<bool>, GenError> {
+        if !p.json_ff || p.n_probs > 0 || run.thinking_budget.is_some() {
+            return Ok(None);
+        }
+        let forced = match run.json_state.as_ref() {
+            Some(js) if js.pending_forced_len() > 0 => js.peek_forced_run(),
+            _ => return Ok(None),
+        };
+        let n_ctx = self.engine.n_ctx();
+        let piece_for = |id| tok.piece(id, p.special || p.preserved_tokens.contains(&id));
+        let mut prefill_batch: Vec<Token> = Vec::with_capacity(forced.len() + 1);
+        if let Some(lt) = leading_tok {
+            prefill_batch.push(lt);
+        }
+
+        for ft in forced {
+            if let Some(js) = run.json_state.as_mut() {
+                js.accept_token(tok, ft);
+            }
+            run.sampler.accept(ft);
+            run.n_decoded += 1;
+            run.json_ff_tokens += 1;
+            let is_eog = tok.is_eog(ft) && !p.ignore_eos;
+            run.tokens.push(ft);
+
+            let piece = piece_for(ft);
+            run.generated.push_str(&run.dec.push(&piece));
+            let incomplete = run.dec.has_pending();
+            let mut has_next = true;
+            let mut send = true;
+            if !incomplete {
+                if let Some((pos, w)) =
+                    find_stop_full(&run.generated, run.n_sent.min(run.generated.len()), &p.stop)
+                {
+                    run.generated.truncate(pos);
+                    run.stop = StopType::Word;
+                    run.stopping_word = w;
+                    has_next = false;
+                } else if !is_eog && ends_with_partial_stop(&run.generated[run.n_sent..], &p.stop) {
+                    send = false;
+                }
+            }
+            if has_next && self.engine.n_past() + prefill_batch.len() + 1 >= n_ctx {
+                run.stop = StopType::Limit;
+                run.truncated = true;
+                has_next = false;
+            }
+            if has_next && is_eog {
+                run.stop = StopType::Eos;
+                has_next = false;
+            }
+            if has_next && self.repeat_watchdog > 0 {
+                if let Some(l) = repeat_loop(&run.tokens, self.repeat_watchdog) {
+                    eprintln!("oxe-server: repetition watchdog: period-{l} loop over the last {} tokens at {} generated; stopping (finish_reason length)", (4 * l).max(16), run.n_decoded);
+                    run.stop = StopType::Limit;
+                    has_next = false;
+                }
+            }
+            if has_next && p.n_predict >= 0 && run.n_decoded as i64 >= p.n_predict {
+                run.stop = StopType::Limit;
+                has_next = false;
+            }
+            let flush_incomplete_end = incomplete && !has_next && run.n_sent < run.generated.len();
+            if !incomplete || flush_incomplete_end {
+                let text = if send {
+                    let s = run.generated[run.n_sent.min(run.generated.len())..].to_string();
+                    run.n_sent = run.generated.len();
+                    s
+                } else {
+                    String::new()
+                };
+                let go = on_partial(Partial {
+                    text,
+                    token: ft,
+                    n_decoded: run.n_decoded,
+                    probs: Vec::new(),
+                });
+                if !go || p.cancelled() {
+                    return Err(GenError::Cancelled);
+                }
+            }
+            if !has_next {
+                if !prefill_batch.is_empty() {
+                    self.engine.prefill_quiet(&prefill_batch)?;
+                    if p.fast_mode.is_fast() {
+                        self.cache.mark_fast_taint(self.cache.tokens.len());
+                    }
+                    self.cache.appended(&prefill_batch);
+                    run.json_ff_jumps += 1;
+                }
+                return Ok(Some(true));
+            }
+            prefill_batch.push(ft);
+        }
+
+        if !prefill_batch.is_empty() {
+            let row = self.engine.prefill(&prefill_batch)?;
+            if run.diag {
+                run.dg.engine(lap(&mut run.tk), run.n_decoded);
+            }
+            run.logits = row.to_vec();
+            if p.fast_mode.is_fast() {
+                self.cache.mark_fast_taint(self.cache.tokens.len());
+            }
+            self.cache.appended(&prefill_batch);
+            run.json_ff_jumps += 1;
+        }
+        Ok(Some(false))
+    }
+
     fn gen_steps_inner(
         &mut self,
         tok: &Tokenizer,
@@ -3900,9 +4039,28 @@ impl<E: Engine> Worker<E> {
     ) -> Result<bool, GenError> {
         let n_ctx = self.engine.n_ctx();
         let diag = run.diag;
+        if let Some(schema) = p.json_schema.as_ref() {
+            if run.json_state.is_none() {
+                run.json_state = Some(crate::json_ff::JsonConstrainedState::new(
+                    schema,
+                    tok,
+                    p.ignore_eos,
+                ));
+            }
+        }
         loop {
             if run.prefill_only {
                 return Ok(true);
+            }
+            // Fast-forward any leading forced JSON structural envelope (e.g. `{"tool":"` at Token #1).
+            if let Some(done) = self.run_json_ff_batch(tok, p, run, None, on_partial)? {
+                if done {
+                    return Ok(true);
+                }
+                if run.spec_q.is_empty() && want_yield() {
+                    return Ok(false);
+                }
+                continue;
             }
             if run.next_tok.is_none() {
                 if let Some(tr) = self.trace_logits.as_mut() {
@@ -3912,8 +4070,23 @@ impl<E: Engine> Worker<E> {
             let forced = run.thinking_budget.as_ref().and_then(|b| b.forced());
             let t = match (forced, run.next_tok.take()) {
                 (Some(t), _) | (None, Some(t)) => t,
-                (None, None) => run.sampler.sample(&run.logits),
+                (None, None) => {
+                    if let Some(js) = run.json_state.as_mut() {
+                        if let Some(ft) = js.peek_forced_token() {
+                            ft
+                        } else {
+                            let mut masked = run.logits.clone();
+                            js.mask_logits(&mut masked);
+                            run.sampler.sample(&masked)
+                        }
+                    } else {
+                        run.sampler.sample(&run.logits)
+                    }
+                }
             };
+            if let Some(js) = run.json_state.as_mut() {
+                js.accept_token(tok, t);
+            }
             if let Some(budget) = run.thinking_budget.as_mut() {
                 budget.accepted(t);
             }
@@ -4033,6 +4206,16 @@ impl<E: Engine> Worker<E> {
             }
             if diag {
                 run.dg.text_ms += lap(&mut run.tk);
+            }
+            // Fuse `t` + any newly forced JSON structural envelope into ONE batched `prefill`!
+            if let Some(done) = self.run_json_ff_batch(tok, p, run, Some(t), on_partial)? {
+                if done {
+                    return Ok(true);
+                }
+                if run.spec_q.is_empty() && want_yield() {
+                    return Ok(false);
+                }
+                continue;
             }
             match run.spec_q.pop_front() {
                 Some((want, row)) if want == t => {
@@ -4302,6 +4485,8 @@ impl<E: Engine> Worker<E> {
                 restore_ms: run.restore_ms,
                 ckpt_ms,
                 mode: p.fast_mode.as_str(),
+                json_ff_tokens: run.json_ff_tokens,
+                json_ff_jumps: run.json_ff_jumps,
             },
             probs: run.probs_all,
             reasoning_tokens: 0,
@@ -4374,6 +4559,10 @@ pub struct GenRun {
     switch_ms: f64,
     /// a hold failed (engine error): this run does not yield again
     no_yield: bool,
+    /// v0.5.19: active JSON Schema constrained automaton + fast-forward queue.
+    json_state: Option<crate::json_ff::JsonConstrainedState>,
+    json_ff_tokens: usize,
+    json_ff_jumps: usize,
 }
 
 impl GenRun {

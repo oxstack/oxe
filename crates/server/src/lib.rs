@@ -75,4 +75,5 @@ mod tests_v020_timings;
 #[cfg(test)]
 mod tests_thinking_budget;
 
+pub mod json_ff;
 mod thinking_budget;
