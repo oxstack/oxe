@@ -3901,15 +3901,78 @@ mod attn_device_tests {
 
         // --- Part 1: Exact DSP vs Emu parity across R=1,2,3,4,8 and multi-expert batches ---
         for &(label, k, ff, r_tiles, experts, gather) in &[
-            ("MiniCPM5_2048x512_R1_E2", 2048usize, 512usize, 1usize, 2usize, true),
-            ("MiniCPM5_2048x512_R2_E2", 2048usize, 512usize, 2usize, 2usize, true),
-            ("MiniCPM5_2048x512_R3_E2", 2048usize, 512usize, 3usize, 2usize, true),
-            ("MiniCPM5_2048x512_R4_E2", 2048usize, 512usize, 4usize, 2usize, true),
-            ("MiniCPM5_2048x512_R8_E1", 2048usize, 512usize, 8usize, 1usize, true),
-            ("MiniCPM5_2048x512_tiled", 2048usize, 512usize, 3usize, 2usize, false),
-            ("MiniCPM5_2560x1024_R3_E2", 2560usize, 1024usize, 3usize, 2usize, true),
-            ("MiniCPM5_2560x1024_R4_E2", 2560usize, 1024usize, 4usize, 2usize, true),
-            ("MiniCPM5_2560x640_R3_E1", 2560usize, 640usize, 3usize, 1usize, true),
+            (
+                "MiniCPM5_2048x512_R1_E2",
+                2048usize,
+                512usize,
+                1usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2048x512_R2_E2",
+                2048usize,
+                512usize,
+                2usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2048x512_R3_E2",
+                2048usize,
+                512usize,
+                3usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2048x512_R4_E2",
+                2048usize,
+                512usize,
+                4usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2048x512_R8_E1",
+                2048usize,
+                512usize,
+                8usize,
+                1usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2048x512_tiled",
+                2048usize,
+                512usize,
+                3usize,
+                2usize,
+                false,
+            ),
+            (
+                "MiniCPM5_2560x1024_R3_E2",
+                2560usize,
+                1024usize,
+                3usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2560x1024_R4_E2",
+                2560usize,
+                1024usize,
+                4usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2560x640_R3_E1",
+                2560usize,
+                640usize,
+                3usize,
+                1usize,
+                true,
+            ),
         ] {
             let t_rows = r_tiles * 32;
             let x_f32: Vec<f32> = (0..t_rows * k).map(|_| rand_bell()).collect();
@@ -3933,13 +3996,17 @@ mod attn_device_tests {
             let yb = dev.alloc(0, round_4k(experts * y_stride)).unwrap();
             let desc_b = experts * std::mem::size_of::<MoeDesc>();
             let idx_base = (desc_b + 63) & !63;
-            let dbuf = dev.alloc(0, round_4k(idx_base + experts * r_tiles * 64)).unwrap();
+            let dbuf = dev
+                .alloc(0, round_4k(idx_base + experts * r_tiles * 64))
+                .unwrap();
 
             let mut emu = Emu::with_moe_caps(8 << 20, 1, CAPS_ALL);
             let exb = emu.alloc(0, round_4k(t_rows * k * 2)).unwrap();
             let ewb = emu.alloc(0, round_4k(experts * exp_w)).unwrap();
             let eyb = emu.alloc(0, round_4k(experts * y_stride)).unwrap();
-            let edbuf = emu.alloc(0, round_4k(idx_base + experts * r_tiles * 64)).unwrap();
+            let edbuf = emu
+                .alloc(0, round_4k(idx_base + experts * r_tiles * 64))
+                .unwrap();
 
             let fill_pair = |xptr: *mut u8, wptr: *mut u8, dptr: *mut u8, w_slot: u32| unsafe {
                 std::ptr::copy_nonoverlapping(all_w.as_ptr(), wptr, all_w.len());
@@ -3951,10 +4018,8 @@ mod attn_device_tests {
                     let descs = std::slice::from_raw_parts_mut(dptr as *mut MoeDesc, experts);
                     for (e, desc) in descs.iter_mut().enumerate() {
                         let ioff = idx_base + e * r_tiles * 64;
-                        let idx_u16 = std::slice::from_raw_parts_mut(
-                            dptr.add(ioff) as *mut u16,
-                            t_rows,
-                        );
+                        let idx_u16 =
+                            std::slice::from_raw_parts_mut(dptr.add(ioff) as *mut u16, t_rows);
                         for (r, slot) in idx_u16.iter_mut().enumerate() {
                             // Include some padding rows to exercise GATHER_PAD paths too
                             *slot = if r + 2 >= t_rows {
@@ -4033,8 +4098,10 @@ mod attn_device_tests {
             )
             .expect("emu W4A8 parity call");
 
-            let dy = unsafe { std::slice::from_raw_parts(yb.ptr as *const u16, experts * t_rows * k) };
-            let ey = unsafe { std::slice::from_raw_parts(eyb.ptr as *const u16, experts * t_rows * k) };
+            let dy =
+                unsafe { std::slice::from_raw_parts(yb.ptr as *const u16, experts * t_rows * k) };
+            let ey =
+                unsafe { std::slice::from_raw_parts(eyb.ptr as *const u16, experts * t_rows * k) };
             let (mut dot_de, mut nd, mut ne, mut max_diff) = (0f64, 0f64, 0f64, 0f64);
             for (&a, &b) in dy.iter().zip(ey) {
                 let fa = f16_to_f32(a) as f64;
@@ -4101,17 +4168,83 @@ mod attn_device_tests {
             r_e: usize,
         }
         let cases = [
-            Case { name: "MiniCPM5_2048x512_R1_E160",  k: 2048, ff: 512,  experts: 160, r_e: 1 },
-            Case { name: "MiniCPM5_2048x512_R2_E160",  k: 2048, ff: 512,  experts: 160, r_e: 2 },
-            Case { name: "MiniCPM5_2048x512_R4_E160",  k: 2048, ff: 512,  experts: 160, r_e: 4 },
-            Case { name: "MiniCPM5_2048x512_R7_E160",  k: 2048, ff: 512,  experts: 160, r_e: 7 },
-            Case { name: "MiniCPM5_2048x512_R8_E160",  k: 2048, ff: 512,  experts: 160, r_e: 8 },
-            Case { name: "MiniCPM5_2048x512_R16_E16",  k: 2048, ff: 512,  experts: 16,  r_e: 16 },
-            Case { name: "MiniCPM5_2560x1024_R1_E160", k: 2560, ff: 1024, experts: 160, r_e: 1 },
-            Case { name: "MiniCPM5_2560x1024_R2_E160", k: 2560, ff: 1024, experts: 160, r_e: 2 },
-            Case { name: "MiniCPM5_2560x1024_R4_E160", k: 2560, ff: 1024, experts: 160, r_e: 4 },
-            Case { name: "Qwen4_2048x512_R2_E256",     k: 2048, ff: 512,  experts: 256, r_e: 2 },
-            Case { name: "Qwen4_2048x512_R4_E256",     k: 2048, ff: 512,  experts: 256, r_e: 4 },
+            Case {
+                name: "MiniCPM5_2048x512_R1_E160",
+                k: 2048,
+                ff: 512,
+                experts: 160,
+                r_e: 1,
+            },
+            Case {
+                name: "MiniCPM5_2048x512_R2_E160",
+                k: 2048,
+                ff: 512,
+                experts: 160,
+                r_e: 2,
+            },
+            Case {
+                name: "MiniCPM5_2048x512_R4_E160",
+                k: 2048,
+                ff: 512,
+                experts: 160,
+                r_e: 4,
+            },
+            Case {
+                name: "MiniCPM5_2048x512_R7_E160",
+                k: 2048,
+                ff: 512,
+                experts: 160,
+                r_e: 7,
+            },
+            Case {
+                name: "MiniCPM5_2048x512_R8_E160",
+                k: 2048,
+                ff: 512,
+                experts: 160,
+                r_e: 8,
+            },
+            Case {
+                name: "MiniCPM5_2048x512_R16_E16",
+                k: 2048,
+                ff: 512,
+                experts: 16,
+                r_e: 16,
+            },
+            Case {
+                name: "MiniCPM5_2560x1024_R1_E160",
+                k: 2560,
+                ff: 1024,
+                experts: 160,
+                r_e: 1,
+            },
+            Case {
+                name: "MiniCPM5_2560x1024_R2_E160",
+                k: 2560,
+                ff: 1024,
+                experts: 160,
+                r_e: 2,
+            },
+            Case {
+                name: "MiniCPM5_2560x1024_R4_E160",
+                k: 2560,
+                ff: 1024,
+                experts: 160,
+                r_e: 4,
+            },
+            Case {
+                name: "Qwen4_2048x512_R2_E256",
+                k: 2048,
+                ff: 512,
+                experts: 256,
+                r_e: 2,
+            },
+            Case {
+                name: "Qwen4_2048x512_R4_E256",
+                k: 2048,
+                ff: 512,
+                experts: 256,
+                r_e: 4,
+            },
         ];
 
         for c in &cases {
@@ -4166,10 +4299,8 @@ mod attn_device_tests {
                 let descs = std::slice::from_raw_parts_mut(dbuf.ptr as *mut MoeDesc, c.experts);
                 for (e, desc) in descs.iter_mut().enumerate() {
                     let ioff = idx_base + e * c.r_e * 64;
-                    let idx_u16 = std::slice::from_raw_parts_mut(
-                        dbuf.ptr.add(ioff) as *mut u16,
-                        c.r_e * 32,
-                    );
+                    let idx_u16 =
+                        std::slice::from_raw_parts_mut(dbuf.ptr.add(ioff) as *mut u16, c.r_e * 32);
                     for (r, slot) in idx_u16.iter_mut().enumerate() {
                         *slot = ((e * 13 + r) % t_tok) as u16;
                     }
