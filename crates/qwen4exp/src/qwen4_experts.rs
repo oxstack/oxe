@@ -7240,8 +7240,8 @@ impl Qwen4Experts {
                                 sh.b_buckets[e].push((t as u32, s as u32));
                             }
                         }
-                        // pf_order: deterministic (pair_count DESC, expert_id ASC) when all active experts
-                        // fit in a single IO wave (full residency); resident-first when pool must stream.
+                        // Placement may reorder CPU work, but must not decide which
+                        // experts use HMX arithmetic when its full prefix fits.
                         let pre_fetched = sh.fetched_layer == l && sh.fetched_nt == nt_eff;
                         sh.fetched_layer = usize::MAX;
                         let bypass = nt > MAX_DECODE_TOKENS && !pre_fetched;
@@ -7259,15 +7259,7 @@ impl Qwen4Experts {
                         // Longest Processing Time (LPT) ordering for resident experts: heavy experts
                         // with many routed tokens run first, light experts fill the tail -> minimizes
                         // multi-core straggler imbalance across all 40 layers.
-                        {
-                            let buckets = &sh.b_buckets;
-                            sh.b_resident.sort_unstable_by(|&a, &b| {
-                                buckets[b as usize]
-                                    .len()
-                                    .cmp(&buckets[a as usize].len())
-                                    .then_with(|| a.cmp(&b))
-                            });
-                        }
+                        sort_by_pairs(&mut sh.b_resident, &sh.b_buckets);
                         // Bounded warm-state hot-tier promotion: if a super-hot prefill expert is
                         // sitting in CPU Arena while a cold expert occupies a zero-copy rpcmem slot,
                         // swap up to MAX_PROMOTES_PER_LAYER experts before Wave 0 lookup.
@@ -7280,19 +7272,44 @@ impl Qwen4Experts {
                             );
                         }
                         let single_io_wave = pool.n == EXPERTS || sh.b_first_seen.len() <= pool.n;
+                        let miss_wave = (pool.window_slots() / 2).max(8).min(pool.n / 2);
                         sh.b_experts.clear();
-                        if single_io_wave {
-                            // Deterministic total order independent of residency / hot-tier state:
-                            // (pair_count DESC, expert_id ASC) across ALL active experts in this layer!
+                        #[cfg(feature = "npu-prefill")]
+                        let hmx_prefix = if !single_io_wave
+                            && nt >= 64
+                            && bypass
+                            && pool.window_slots() > 0
+                            && self.npu.is_some_and(|ptr| {
+                                let npu = &*ptr;
+                                npu.moe_staging_for_layer(l).is_some()
+                                    && resolve_layer_moe_dispatch(&g, npu).is_some()
+                            }) {
+                            let pct = resolve_moe_pct(
+                                std::env::var("OXE_NPU_MOE_PCT").ok().as_deref(),
+                                is_launch_only || is_prep_steal,
+                                nth,
+                            );
                             sh.b_experts.extend_from_slice(&sh.b_first_seen);
-                            let buckets = &sh.b_buckets;
-                            sh.b_experts.sort_unstable_by(|&a, &b| {
-                                buckets[b as usize]
-                                    .len()
-                                    .cmp(&buckets[a as usize].len())
-                                    .then_with(|| a.cmp(&b))
-                            });
+                            streaming_hmx_prefix(
+                                &mut sh.b_experts,
+                                &sh.b_buckets,
+                                pct,
+                                pool.n - miss_wave,
+                            )
                         } else {
+                            0
+                        };
+                        #[cfg(not(feature = "npu-prefill"))]
+                        let hmx_prefix = 0;
+                        if single_io_wave {
+                            sh.b_experts.extend_from_slice(&sh.b_first_seen);
+                            sort_by_pairs(&mut sh.b_experts, &sh.b_buckets);
+                        } else if hmx_prefix > 0 {
+                            // Preserve ready-first scheduling for the CPU tail.
+                            sh.b_experts[hmx_prefix..]
+                                .sort_unstable_by_key(|&e| (!pool.is_resident(e as usize), e));
+                        } else {
+                            sh.b_experts.clear();
                             let n_priority_fill = if bypass && pool.window_slots() > 0 {
                                 pool.empty_main_slots()
                             } else if bypass && pool.hot_n > 0 {
@@ -7339,13 +7356,10 @@ impl Qwen4Experts {
                             if single_io_wave {
                                 sh.b_wave_bounds.push((0, nd));
                             } else if bypass && pool.window_slots() > 0 {
-                                // Wave 0 = resident experts (capped so Wave 1 prefetch always has >= miss_wave
-                                // evictable slots and can never exhaust the pool when n_res == pool.n);
-                                // remaining experts stream in double-buffered Window waves of <= win_n/2
-                                // so prefill NEVER evicts the Main decode hotset.
-                                let miss_wave = (pool.window_slots() / 2).max(8).min(pool.n / 2);
+                                // Demand the complete HMX prefix even on a cold cache.
+                                // Leave room for the next prefetch while wave zero is pinned.
                                 let n_res = sh.b_resident.len();
-                                let w0_res = n_res.min(pool.n.saturating_sub(miss_wave).max(1));
+                                let w0_res = n_res.max(hmx_prefix).min(pool.n - miss_wave);
                                 if w0_res > 0 {
                                     sh.b_wave_bounds.push((0, w0_res));
                                 }
@@ -7488,8 +7502,11 @@ impl Qwen4Experts {
                                             } else {
                                                 None
                                             };
+                                            // Count the whole layer for the target fraction.
+                                            // The ready slice still bounds all addressable slots.
+                                            let plan_end = if hmx_prefix > 0 { nd } else { w0_end };
                                             sh.moe_waves = plan_moe_waves_impl(
-                                                &sh.b_pairs[w0_start..w0_end],
+                                                &sh.b_pairs[w0_start..plan_end],
                                                 &sh.b_wave_entries[0],
                                                 staging,
                                                 npu.supports_moe_ffn_slab(),
@@ -7660,7 +7677,10 @@ impl Qwen4Experts {
                             );
                             self.io.push_batch(&mut sh.b_io_reqs);
                         }
-                        sh.b_next_idx.store(0, Relaxed);
+                        // With a fully HMX-covered ready wave there are no LPT slices.
+                        // Do not let the unsliced fallback claim HMX outputs again.
+                        let first_cpu = if sh.b_work.is_empty() { npu_moe_e } else { 0 };
+                        sh.b_next_idx.store(first_cpu, Relaxed);
                         sh.b_next_dn.store(0, Relaxed);
                         if !w0_all_ready {
                             let w0_len = sh.b_wave_entries[0].len();
@@ -8316,6 +8336,44 @@ fn can_use_moe_gather_rows(
         && vtcm_bytes >= (4 << 20)
         && oxn::moe_ffn_vtcm_min(N_EMBD as u32, FF_EXP as u32, gk, dk, oxn::MOE_F_GATHER_ROWS)
             <= vtcm_bytes as u64
+}
+
+fn sort_by_pairs(ids: &mut [u32], buckets: &[Vec<(u32, u32)>]) {
+    ids.sort_unstable_by_key(|&id| (std::cmp::Reverse(buckets[id as usize].len()), id));
+}
+
+// Mirror the full-residency plan before the I/O split. Geometry can only
+// shorten this prefix. A small pool unable to hold it plus the next wave
+// retains its bounded streaming policy.
+#[cfg(feature = "npu-prefill")]
+fn streaming_hmx_prefix(
+    ids: &mut [u32],
+    buckets: &[Vec<(u32, u32)>],
+    pct: usize,
+    capacity: usize,
+) -> usize {
+    sort_by_pairs(ids, buckets);
+    let target = ids
+        .iter()
+        .map(|&id| buckets[id as usize].len())
+        .sum::<usize>()
+        * pct
+        / 100;
+    let mut count = 0;
+    let mut pairs = 0;
+    for &id in ids.iter() {
+        let n = buckets[id as usize].len();
+        if n < 4 || (count >= 4 && pairs >= target) {
+            break;
+        }
+        count += 1;
+        pairs += n;
+    }
+    if (4..=capacity).contains(&count) {
+        count
+    } else {
+        0
+    }
 }
 
 #[cfg(feature = "npu-prefill")]
@@ -11613,6 +11671,58 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn prefill_hmx_membership_survives_235_244_and_full_residency() {
+        // 250 active experts as in layer zero of the 5504-token replay.
+        // Include tied counts and hot IDs near the end of the file.
+        let buckets: Vec<Vec<_>> = (0..250)
+            .map(|e| (0..(4 + e % 32)).map(|t| (t, 0)).collect())
+            .collect();
+        let npu =
+            crate::npu_prefill::Qwen4NpuPrefill::open_for_moe_test(oxn::MOE_CAP_FFN, 32 << 20);
+        let st = npu.moe_staging().unwrap();
+        let kind = oxn::MOE_KIND_LUT4_IQ4_XS;
+        let bytes = 2 * oxn::moe_matrix_bytes(kind, FF_EXP as u32, N_EMBD as u32)
+            + oxn::moe_matrix_bytes(kind, N_EMBD as u32, FF_EXP as u32);
+        let state = AtomicU8::new(READY);
+        // Planning reads slot metadata only.
+        let entry = Entry {
+            state: &state,
+            ..Entry::EMPTY
+        };
+        let mut reference = Vec::new();
+        for (quota, rotation) in [(256, 0), (235, 37), (244, 129)] {
+            let mut ids: Vec<u32> = (0..250).collect();
+            ids.rotate_left(rotation);
+            let prefix = if quota == 256 {
+                sort_by_pairs(&mut ids, &buckets);
+                ids.len()
+            } else {
+                streaming_hmx_prefix(&mut ids, &buckets, 80, quota - 12)
+            };
+            assert!(prefix > 4);
+            let pairs: Vec<_> = ids.iter().map(|&id| buckets[id as usize].clone()).collect();
+            // First wave on a cold cache may hold exactly the prefix.
+            let ready = vec![entry; prefix];
+            let waves =
+                plan_moe_waves(&pairs, &ready, st, false, bytes, kind, kind, 12, true, true);
+            let mut members: Vec<_> = waves
+                .iter()
+                .flat_map(|w| w.locals.iter().map(|&i| ids[i]))
+                .collect();
+            members.sort_unstable();
+            if quota == 256 {
+                assert!(!members.is_empty());
+                reference = members;
+            } else {
+                assert_eq!(members.len(), prefix);
+                assert_eq!(members, reference);
+                assert_eq!(streaming_hmx_prefix(&mut ids, &buckets, 80, prefix - 1), 0);
             }
         }
     }

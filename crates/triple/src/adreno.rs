@@ -1,0 +1,420 @@
+//! One request-private Vulkan compute queue. The index is immutable, even
+//! while the CDSP reads it. Only query/result buffers change between fences.
+use super::R;
+use ash::{ext, khr, vk, Device, Entry, Instance};
+use oxn::shared_memory::SharedMemory;
+use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
+
+const DMA: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+const STORAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::STORAGE_BUFFER;
+const COMPUTE: vk::PipelineStageFlags = vk::PipelineStageFlags::COMPUTE_SHADER;
+const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/suffix.spv"));
+pub const ROWS: usize = 256;
+pub const HEADS: usize = 8;
+pub const INDEX_BYTES: usize = 67 * 4096;
+#[repr(C)]
+pub struct Output {
+    pub votes: [[f32; 64]; HEADS],
+    pub scores: [[i32; ROWS]; HEADS],
+}
+
+#[derive(Default)]
+struct Buffer {
+    handle: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped: Option<std::ptr::NonNull<u8>>,
+}
+
+struct Context {
+    _entry: Entry,
+    instance: Instance,
+}
+impl Drop for Context {
+    fn drop(&mut self) {
+        // SAFETY: the logical device, if created, has already been destroyed.
+        unsafe { self.instance.destroy_instance(None) }
+    }
+}
+
+pub enum Upload<'a> {
+    Imported(SharedMemory),
+    Staged(&'a [u8]),
+}
+
+pub struct Suffix {
+    context: Context,
+    device: Device,
+    queue: vk::Queue,
+    buffers: [Buffer; 3],
+    shared: Option<SharedMemory>,
+    sets: vk::DescriptorPool,
+    bindings: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    done: vk::Fence,
+}
+// SAFETY: all mapped addresses belong to this device. One worker owns
+// the whole queue, command buffer and fence. Submission requires &mut self.
+unsafe impl Send for Suffix {}
+
+impl Drop for Suffix {
+    fn drop(&mut self) {
+        // SAFETY: handles start null and are registered immediately, so
+        // partial construction and failed submissions use the same teardown.
+        unsafe {
+            let d = &self.device;
+            let _ = d.device_wait_idle();
+            d.destroy_fence(self.done, None);
+            d.destroy_command_pool(self.pool, None);
+            d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_pool(self.sets, None);
+            d.destroy_descriptor_set_layout(self.bindings, None);
+            for b in &self.buffers {
+                if b.mapped.is_some() {
+                    d.unmap_memory(b.memory);
+                }
+                d.destroy_buffer(b.handle, None);
+                d.free_memory(b.memory, None);
+            }
+            d.destroy_device(None);
+        }
+    }
+}
+
+fn mixed_only(feature: bool, mixed: bool, signed: bool) -> bool {
+    feature && mixed && !signed
+}
+
+impl Suffix {
+    pub fn open(upload: Upload<'_>) -> R<Self> {
+        let (shared, packed) = match upload {
+            Upload::Imported(m) if m.len() == INDEX_BYTES => (Some(m), None),
+            Upload::Staged(p) if p.len() == INDEX_BYTES => (None, Some(p)),
+            _ => return Err("suffix index size".into()),
+        };
+        // SAFETY: Vulkan 1.3 feature/extension checks precede use, all
+        // pNext chains and borrowed slices outlive the corresponding call.
+        unsafe { Self::init(shared, packed) }.map_err(|e| format!("Vulkan suffix: {e:?}"))
+    }
+
+    unsafe fn init(
+        shared: Option<SharedMemory>,
+        packed: Option<&[u8]>,
+    ) -> Result<Self, vk::Result> {
+        let entry = Entry::load().map_err(|_| vk::Result::ERROR_INCOMPATIBLE_DRIVER)?;
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+        let instance = entry.create_instance(
+            &vk::InstanceCreateInfo::default().application_info(&app),
+            None,
+        )?;
+        let context = Context {
+            _entry: entry,
+            instance,
+        };
+        let i = &context.instance;
+        let (pd, family) = i
+            .enumerate_physical_devices()?
+            .into_iter()
+            .find_map(|p| {
+                if i.get_physical_device_properties(p).api_version < vk::API_VERSION_1_3 {
+                    return None;
+                }
+                let mut idp = vk::PhysicalDeviceShaderIntegerDotProductProperties::default();
+                i.get_physical_device_properties2(
+                    p,
+                    &mut vk::PhysicalDeviceProperties2::default().push_next(&mut idp),
+                );
+                let mut feat = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default();
+                i.get_physical_device_features2(
+                    p,
+                    &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut feat),
+                );
+                if !mixed_only(
+                    feat.shader_integer_dot_product != 0,
+                    idp.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated != 0,
+                    idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0,
+                ) {
+                    return None;
+                }
+                i.get_physical_device_queue_family_properties(p)
+                    .iter()
+                    .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                    .map(|q| (p, q as u32))
+            })
+            .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+        let extensions = [
+            khr::external_memory_fd::NAME.as_ptr(),
+            ext::external_memory_dma_buf::NAME.as_ptr(),
+            ext::queue_family_foreign::NAME.as_ptr(),
+        ];
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&[1.])];
+        let mut dot = vk::PhysicalDeviceShaderIntegerDotProductFeatures::default()
+            .shader_integer_dot_product(true);
+        let mut info = vk::DeviceCreateInfo::default()
+            .push_next(&mut dot)
+            .queue_create_infos(&queues);
+        if shared.is_some() {
+            let mut props = vk::ExternalBufferProperties::default();
+            i.get_physical_device_external_buffer_properties(
+                pd,
+                &vk::PhysicalDeviceExternalBufferInfo::default()
+                    .usage(STORAGE)
+                    .handle_type(DMA),
+                &mut props,
+            );
+            if !props
+                .external_memory_properties
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+            {
+                return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE);
+            }
+            // vkCreateDevice rejects missing extensions. The caller can
+            // retry with ordinary coherent buffers and no extensions.
+            info = info.enabled_extension_names(&extensions);
+        }
+        let device = i.create_device(pd, &info, None)?;
+        let queue = device.get_device_queue(family, 0);
+        let mut s = Self {
+            context,
+            device,
+            queue,
+            buffers: Default::default(),
+            shared,
+            sets: Default::default(),
+            bindings: Default::default(),
+            layout: Default::default(),
+            pipeline: Default::default(),
+            pool: Default::default(),
+            cmd: Default::default(),
+            done: Default::default(),
+        };
+        s.prepare(pd, family)?;
+        if let Some(bytes) = packed {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                s.buffers[0].mapped.unwrap().as_ptr(),
+                INDEX_BYTES,
+            );
+        }
+        Ok(s)
+    }
+
+    unsafe fn prepare(&mut self, pd: vk::PhysicalDevice, family: u32) -> Result<(), vk::Result> {
+        let d = &self.device;
+        let i = &self.context.instance;
+        let types = i.get_physical_device_memory_properties(pd);
+        let lengths = [INDEX_BYTES, 128, size_of::<Output>()];
+        let mut desc = [vk::DescriptorBufferInfo::default(); 3];
+        for (n, b) in self.buffers.iter_mut().enumerate() {
+            let size = lengths[n] as u64;
+            let external = self.shared.as_ref().filter(|_| n == 0);
+            let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(DMA);
+            let mut ci = vk::BufferCreateInfo::default().size(size).usage(STORAGE);
+            if external.is_some() {
+                ci = ci.push_next(&mut ext);
+            }
+            b.handle = d.create_buffer(&ci, None)?;
+            let req = d.get_buffer_memory_requirements(b.handle);
+            let mut bits = req.memory_type_bits;
+            let mut ai = vk::MemoryAllocateInfo::default().allocation_size(req.size);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(b.handle);
+            let mut import = vk::ImportMemoryFdInfoKHR::default().handle_type(DMA);
+            let mut duplicate = None;
+            let mut flags =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            if let Some(memory) = external {
+                if req.size != size {
+                    return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE);
+                }
+                let fd = memory
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .map_err(|_| vk::Result::ERROR_TOO_MANY_OBJECTS)?;
+                let mut properties = vk::MemoryFdPropertiesKHR::default();
+                khr::external_memory_fd::Device::new(i, d).get_memory_fd_properties(
+                    DMA,
+                    fd.as_raw_fd(),
+                    &mut properties,
+                )?;
+                bits &= properties.memory_type_bits;
+                flags = vk::MemoryPropertyFlags::empty();
+                import.fd = fd.as_raw_fd();
+                duplicate = Some(fd);
+                ai = ai.push_next(&mut dedicated).push_next(&mut import);
+            }
+            let ty = (0..types.memory_type_count)
+                .find(|&t| {
+                    bits & (1 << t) != 0
+                        && types.memory_types[t as usize]
+                            .property_flags
+                            .contains(flags)
+                })
+                .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+            b.memory = d.allocate_memory(&ai.memory_type_index(ty), None)?;
+            if let Some(fd) = duplicate {
+                // Vulkan consumed the duplicate only on successful allocation.
+                let _ = fd.into_raw_fd();
+            } else {
+                let p = d.map_memory(b.memory, 0, size, vk::MemoryMapFlags::empty())?;
+                b.mapped = Some(
+                    std::ptr::NonNull::new(p.cast()).ok_or(vk::Result::ERROR_MEMORY_MAP_FAILED)?,
+                );
+            }
+            d.bind_buffer_memory(b.handle, b.memory, 0)?;
+            desc[n] = vk::DescriptorBufferInfo::default()
+                .buffer(b.handle)
+                .range(size);
+        }
+        let bindings = [0, 1, 2].map(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        });
+        self.bindings = d.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+            None,
+        )?;
+        let layouts = [self.bindings];
+        self.layout = d.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+            None,
+        )?;
+        let size = vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(3);
+        self.sets = d.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(1)
+                .pool_sizes(&[size]),
+            None,
+        )?;
+        let sets = d.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(self.sets)
+                .set_layouts(&layouts),
+        )?;
+        let writes = [0, 1, 2].map(|n| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(sets[0])
+                .dst_binding(n as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&desc[n]))
+        });
+        d.update_descriptor_sets(&writes, &[]);
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(CODE))
+            .map_err(|_| vk::Result::ERROR_INVALID_SHADER_NV)?;
+        let shader =
+            d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader)
+            .name(c"main");
+        let pipeline = d.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            &[vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(self.layout)],
+            None,
+        );
+        d.destroy_shader_module(shader, None);
+        self.pipeline = pipeline.map_err(|(_, err)| err)?[0];
+        self.pool = d.create_command_pool(
+            &vk::CommandPoolCreateInfo::default().queue_family_index(family),
+            None,
+        )?;
+        self.cmd = d.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.pool)
+                .command_buffer_count(1),
+        )?[0];
+        self.done = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+        d.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default())?;
+        let weight = vk::BufferMemoryBarrier::default()
+            .buffer(self.buffers[0].handle)
+            .size(INDEX_BYTES as u64);
+        if self.shared.is_some() {
+            d.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                COMPUTE,
+                Default::default(),
+                &[],
+                &[weight
+                    .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                    .dst_queue_family_index(family)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                &[],
+            );
+        }
+        let bind = vk::PipelineBindPoint::COMPUTE;
+        d.cmd_bind_pipeline(self.cmd, bind, self.pipeline);
+        d.cmd_bind_descriptor_sets(self.cmd, bind, self.layout, 0, &sets, &[]);
+        d.cmd_dispatch(self.cmd, HEADS as u32, 1, 1);
+        if self.shared.is_some() {
+            d.cmd_pipeline_barrier(
+                self.cmd,
+                COMPUTE,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                Default::default(),
+                &[],
+                &[weight
+                    .src_queue_family_index(family)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                    .src_access_mask(vk::AccessFlags::SHADER_READ)],
+                &[],
+            );
+        }
+        d.cmd_pipeline_barrier(
+            self.cmd,
+            COMPUTE,
+            vk::PipelineStageFlags::HOST,
+            Default::default(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)],
+            &[],
+            &[],
+        );
+        d.end_command_buffer(self.cmd)
+    }
+
+    pub fn run(&mut self, query: &[i8; 128]) -> R<&Output> {
+        // SAFETY: coherent non-overlapping mappings of the exact sizes
+        // above. The previous fence and exclusive borrow exclude reuse.
+        unsafe {
+            let d = &self.device;
+            std::ptr::copy_nonoverlapping(
+                query.as_ptr().cast(),
+                self.buffers[1].mapped.unwrap().as_ptr(),
+                128,
+            );
+            let cmds = [self.cmd];
+            let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            d.reset_fences(&[self.done])
+                .and_then(|_| d.queue_submit(self.queue, &submits, self.done))
+                .and_then(|_| d.wait_for_fences(&[self.done], true, u64::MAX))
+                .map_err(|e| format!("suffix dispatch: {e:?}"))?;
+            Ok(&*self.buffers[2].mapped.unwrap().as_ptr().cast::<Output>())
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn packed_dot_selection() {
+        for bits in 0..8 {
+            assert_eq!(
+                super::mixed_only(bits & 4 != 0, bits & 2 != 0, bits & 1 != 0),
+                bits == 6
+            );
+        }
+    }
+}

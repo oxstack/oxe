@@ -7,6 +7,8 @@ publish = false
 [workspace]
 
 [dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+libc = "0.2"
 gguf = { path = "../gguf" }
 model = { path = "../model", features = ["npu-device"] }
 kernels-sys = { path = "../kernels-sys" }
@@ -16,5 +18,5 @@ sched = { path = "../sched" }
 tokenizer = { path = "../tokenizer" }
 
 [features]
-# Lab only. Reserve two submission cores after the ten Oryon workers.
+# Reserve two submission cores after the ten Oryon workers.
 x-elite = []

@@ -65,6 +65,7 @@ fn input(m: usize, k: usize) -> Vec<f32> {
         .collect()
 }
 
+mod adreno;
 mod projection;
 mod reference;
 mod schedule;
@@ -256,11 +257,14 @@ fn main() -> R<()> {
         return Err("set OXE_TRIPLE_SILICON=1 for live lab".into());
     }
     let args: Vec<_> = std::env::args().collect();
+    if args.get(1).is_some_and(|v| v == "suffix-check") {
+        return strict::suffix::check();
+    }
     if args.len() == 4 && matches!(args[1].as_str(), "head-mini" | "head-qwen") {
         return strict::live(&args[2], args[1] == "head-qwen", false, Some(&args[3]));
     }
     if args.len() != 3 {
-        return Err("usage: triple MINI QWEN_SHARD1 | triple decode|conflict MINI | triple qwen QWEN_SHARD1 | triple head-mini|head-qwen MODEL NEW_DIR".into());
+        return Err("usage: triple suffix-check | triple MINI QWEN_SHARD1 | triple decode|conflict MINI | triple qwen QWEN_SHARD1 | triple head-mini|head-qwen MODEL NEW_DIR".into());
     }
     println!("cpu={CPUS:?} npu={NPU_CORE} gpu={GPU_CORE}");
     let mut dev = device()?;

@@ -1,0 +1,53 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+
+// One workgroup per suffix length. The first 16 xorshift bits of each
+// 128-bit HMX token fingerprint are the D128 attention key, exactly.
+// The HMX W8A8 matrix is [4 K blocks][8 output tiles][2112 words].
+// Each record interleaves 32 rows at word granularity, then 64 metadata
+// words. Bipolar weights quantize to +/-127. Padding rows are zero.
+layout(local_size_x = 64) in;
+layout(binding = 0, std430) readonly buffer Index {
+    int w[67584];
+    int correction[256];
+    uvec2 future[256];
+};
+layout(binding = 1, std430) readonly buffer Query { uint q[32]; };
+layout(binding = 2, std430) writeonly buffer Result {
+    float vote[512];
+    int score[2048];
+};
+shared float prob[256];
+shared uvec2 value[256];
+void main() {
+    uint h = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+    // Four rows share each query read. Inactive token positions have
+    // signed activation zero, so the same row correction serves all heads.
+    ivec4 acc;
+    for (uint j = 0; j < 4; ++j)
+        acc[j] = correction[lane + 64*j];
+    for (uint k = 0; k < 32; ++k) {
+        uint a = (k < (7-h)*4 ? 0u : q[k]) ^ 0x80808080u;
+        uint base = ((k/8)*8 + lane/32)*2112 + ((k/4)%2)*1024 + (k%4)*32 + lane%32;
+        for (uint j = 0; j < 4; ++j)
+            acc[j] += dotPacked4x8EXT(a, w[base + j*4224]);
+    }
+    // |partial| <= 128*127*(128+129), so signed addition cannot overflow.
+    // Dividing by 127 recovers the original bipolar dot. exp(score/2)
+    // ranges from exp(-64) to exp(64), including the unmasked padding
+    // rows (zero value, unit mass) of the original FP16 ensemble.
+    for (uint j = 0; j < 4; ++j) {
+        uint r = lane + 64*j;
+        score[h*256+r] = acc[j];
+        prob[r] = exp(float(acc[j]/127)*0.5);
+        value[r] = future[r];
+    }
+    barrier();
+    float v = 0.0, mass = 23.0;
+    for (uint r = 0; r < 233; ++r) {
+        float p = prob[r];
+        mass += p;
+        v += (value[r][lane/32] & (1u << (lane%32))) != 0u ? p : -p;
+    }
+    vote[h*64+lane] = v/mass;
+}

@@ -1,4 +1,4 @@
-"""Run a strict HTTP comparison on an attended X Plus. See TRIPLE-SILICON-PROD.md."""
+"""Run a strict HTTP comparison on an attended Snapdragon X. See TRIPLE-SILICON-PROD.md."""
 
 import argparse
 import hashlib
@@ -58,8 +58,10 @@ def child_ticks(proc):
     return sum(map(int, (proc / "stat").read_text().split()[15:17]))
 
 
-def run(args, mode, audit):
+def run(args, mode, audit, gpu=None):
     tag = f"{args.model}-{mode}-{'audit' if audit else 'time'}"
+    if gpu:
+        tag += "-" + gpu
     cmd = [args.server, "--ctx-size", "1024", "--port", "18371",
            "--no-idle-reprefill"]
     if args.model == "mini":
@@ -67,13 +69,17 @@ def run(args, mode, audit):
         cmd += ["--model", root / "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
                 "--draft-model", root / "MiniCPM5-15B-A2.5B-DSpark.gguf",
                 "--spec-type", "draft-dspark", "--spec-draft-n-max", "7",
-                "--oxe-cpus", "0,1,2,3,4,5"]
+                "--oxe-cpus", "0,1,2,3,4,5,6,7,8,9" if args.elite_gpu else "0,1,2,3,4,5"]
+        if args.elite_gpu:
+            cmd += ["--oxe-npu-prefill", "none"]
     else:
         root = args.models / "Qwen4-35B-A3B-GGUF/UD-Q4_K_S"
         cmd += ["--engine", "qwen4", "--model",
                 root / "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
                 "--flash-threads", "6", "--flash-threads-batch", "6"]
     env = dict(os.environ, OXE_TRIPLE_AUDIT=str(int(audit)), OXE_BATCH_MAX_SEQS="1")
+    if gpu:
+        env["OXE_TRIPLE_GPU"] = gpu
     if mode == "auto":
         env.pop("OXE_TRIPLE_SILICON", None)  # exercise the default
     else:
@@ -93,11 +99,15 @@ def run(args, mode, audit):
                 time.sleep(0.1)
             else:
                 raise TimeoutError("server startup")
-            for name, prompt in cases(args.model).items():
+            prompts = cases(args.model)
+            if args.elite_gpu:
+                prompts = {f"{name}-{i}": prompts[name] for i in range(1 if audit else 5)
+                           for name in ("late", "conflict", "repeat")}
+            for name, prompt in prompts.items():
                 prior = child_ticks(proc)
                 start = time.perf_counter()
                 res = api("completion", prompt=prompt, temperature=0, n_predict=65,
-                          return_tokens=True, cache_prompt=True, ignore_eos=True)
+                          return_tokens=True, cache_prompt=not args.elite_gpu, ignore_eos=True)
                 dt = time.perf_counter() - start
                 time.sleep(0.15)  # outside HTTP timing, allow asynchronous teardown
                 children = child_ticks(proc) - prior
@@ -127,6 +137,10 @@ def run(args, mode, audit):
             raise RuntimeError(f"no device lookahead in {path}")
         if mode == "off" and jobs:
             raise RuntimeError(f"unexpected device activity in {path}")
+        if gpu:
+            backend = "mixed-dmabuf" if gpu == "auto" else "f16"
+            if f"gpu={backend} npu_core=10 gpu_core=11" not in path.read_text():
+                raise RuntimeError(f"missing {backend} on 10+2 in {path}")
         if len(rows) != len(results):
             raise RuntimeError(f"incomplete logit trace in {path}")
         for name, row in zip(results, rows):
@@ -143,20 +157,27 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--server", type=Path, default=Path("target/release/oxe-server"))
     parser.add_argument("--models", type=Path, default=Path("/mnt/data/models"))
+    parser.add_argument("--elite-gpu", action="store_true",
+                        help="MiniCPM 10+2, compare FP16 and auto DMA-BUF against helper off")
     args = parser.parse_args()
+    if args.elite_gpu and args.model != "mini":
+        parser.error("--elite-gpu requires mini")
     group = next(line[4:] for line in Path("/proc/self/cgroup").read_text().splitlines()
                  if line.startswith("0::/"))
     if (Path("/sys/fs/cgroup") / group / "memory.swap.max").read_text().strip() != "0":
         raise RuntimeError("run in a MemorySwapMax=0 scope")
     args.output.mkdir(exist_ok=True, parents=True)
-    expected = None
+    configs = [("off", None), ("auto", None), ("on", None)]
+    if args.elite_gpu:
+        configs = [("off", None), ("auto", "f16"), ("auto", "auto")]
+    expected = {}
     for audit in (True, False):
-        for mode in ("off", "auto", "on"):
-            tokens, rows = run(args, mode, audit)
-            if expected is None:
-                expected = tokens
-            if expected != tokens:
-                raise RuntimeError(f"{mode}: token mismatch")
+        for mode, gpu in configs:
+            tokens, rows = run(args, mode, audit, gpu)
+            for key, sha in tokens.items():
+                name = key.split("-")[0] if args.elite_gpu else key
+                if expected.setdefault(name, sha) != sha:
+                    raise RuntimeError(f"{mode}: token mismatch for {key}")
             if audit:
                 if mode == "off":
                     reference = rows
