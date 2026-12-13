@@ -2,23 +2,99 @@
 
 ## Homepage
 ### Local AI on Snapdragon X
-Run large language models on Snapdragon X laptops and mini PCs. Optimized for Omarchy Linux, with up to 1 million tokens of context on Qwen4-35B-A3B using a 32 GiB system.
+Run local models on 16 GiB and 32 GiB Snapdragon X laptops and mini PCs. Optimized for Omarchy Linux.
 
 [Explore oxe](/oxe)
 
 ## Hero
-### One million tokens of context on a Snapdragon PC
-Run Qwen4-35B-A3B on a 32 GiB Snapdragon X laptop or mini PC. OXE keeps the context cache under 1 GiB of RAM by paging it to SSD. Optimized for Omarchy Linux, with an OpenAI-compatible API.
+### Run local AI on your Snapdragon PC
+Run local models on 16 GiB and 32 GiB Snapdragon X laptops and mini PCs. For Qwen4-35B-A3B, OXE keeps a 1M-token context cache under 1 GiB of RAM by paging it to SSD. Optimized for Omarchy Linux, with an OpenAI-compatible API.
 
 - [Get started](#quickstart)
 - [See the benchmarks](#benchmarks)
 
 ## Benchmarks
 ### Prompt and generation speed on Snapdragon X
-These speed tests used a 16K context on 32 GiB Snapdragon X Elite and X Plus systems. OXE and the `llama.cpp` baseline used the same model files and prompts for each comparison.
+The speed tests used Snapdragon X Elite and X Plus systems. RAM badges describe the configuration that fits each tier. Where shown, the `llama.cpp` baseline uses the same model files and prompts.
 
 ```oxe-benchmarks
 {
+  "hardwareTiers": {
+    "title": "Choose by RAM",
+    "tiers": [
+      {
+        "title": "16 GiB Snapdragon X laptops and mini PCs",
+        "detail": "Everyday coding and multitasking",
+        "capacityGiB": 16,
+        "models": [
+          {
+            "name": "MiniCPM5-15B-A2.5B",
+            "ram": {
+              "minGiB": 10.54,
+              "maxGiB": 10.54,
+              "basis": "Reported peak RSS · oxe v0.5.18"
+            },
+            "detail": "Resident weights for daily coding. Measured on 12-core X Elite at 858.7 tok/s cold prefill with opt-in W4A8 (688.1 tok/s strict W8) and 225.9 tok/s on an exact warm code edit in strict mode.",
+            "evidence": {
+              "label": "See the v0.5.18 MiniCPM5 measurements",
+              "url": "https://github.com/oxstack/oxe/blob/v0.5.18/README.md#L11-L29"
+            }
+          },
+          {
+            "name": "Nanbeige4.3-3B",
+            "ram": {
+              "minGiB": 6.51,
+              "maxGiB": 6.51,
+              "basis": "Reported peak RSS · oxe v0.5.18"
+            },
+            "detail": "A smaller resident model that leaves more room for your editor. On the published code workload, opt-in :fast reached 99.3 tok/s and strict warm code edit reached 90.2 tok/s.",
+            "evidence": {
+              "label": "See the v0.5.18 Nanbeige results",
+              "url": "https://github.com/oxstack/oxe/blob/v0.5.18/README.md#L13-L33"
+            }
+          },
+          {
+            "name": "Qwen4-35B-A3B with SSD streaming",
+            "detail": "Stream experts from NVMe to run a 35B model. The 16 GiB setup guide starts at 16K–32K context. Total RAM for the 1M-context streaming setup is still being verified.",
+            "evidence": {
+              "label": "See the 16 GiB Qwen4 setup",
+              "url": "https://github.com/oxstack/oxe/blob/v0.5.18/docs/SERVE.md#qwen4-35b-a3b-on-snapdragon"
+            }
+          }
+        ]
+      },
+      {
+        "title": "32 GiB Snapdragon X laptops and mini PCs",
+        "detail": "Full 35B model in RAM and room for long context",
+        "capacityGiB": 32,
+        "models": [
+          {
+            "name": "Qwen4-35B-A3B",
+            "ram": {
+              "minGiB": 22,
+              "maxGiB": 23,
+              "basis": "Reported engine RSS · 1M context"
+            },
+            "detail": "Keep model weights resident and page the context cache to SSD. The engine leaves roughly 9 GiB of nominal capacity for the OS and apps. Separate X Elite speed tests reached 375.0 tok/s prefill, 57.5 tok/s 5.5K-context decode, and 147.4 tok/s on a warm code edit.",
+            "evidence": {
+              "label": "See the Qwen4 memory and speed results",
+              "url": "https://github.com/oxstack/oxe/blob/v0.5.18/README.md#L13-L96"
+            }
+          }
+        ]
+      }
+    ],
+    "groups": [
+      {
+        "id": "everyday",
+        "title": "Everyday coding on 16 GiB"
+      },
+      {
+        "id": "flagship",
+        "title": "35B performance with weights in RAM"
+      }
+    ]
+  },
   "schemaVersion": 1,
   "release": "v0.5.18",
   "releaseLabel": "Measured with oxe v0.5.18",
@@ -65,6 +141,8 @@ These speed tests used a 16K context on 32 GiB Snapdragon X Elite and X Plus sys
     {
       "metric": "prefill",
       "title": "Qwen4-35B-A3B whole-prompt prefill (5.5K Rust)",
+      "buyerGroup": "flagship",
+      "ramBadge": "32 GiB resident benchmark · 16 GiB streaming option",
       "context": "Qwen4-35B-A3B UD-Q4_K_S · 5.5K-token Rust prompt · uncached whole-prompt prefill · Wave 12B Hexagon HMX (12-core X Elite / 8-core X Plus)",
       "unit": "tok/s",
       "series": [
@@ -80,21 +158,25 @@ These speed tests used a 16K context on 32 GiB Snapdragon X Elite and X Plus sys
     {
       "metric": "prefill",
       "title": "MiniCPM5-15B-A2.5B whole-prompt prefill (2.1K / 4.1K Rust)",
-      "context": "MiniCPM5-15B-A2.5B Q4_K_M · 10.54 GiB RSS · 4K-row Hexagon HMX + 100%-resident 3-PD zero-copy W4A8 MoE (12-core X Elite)",
+      "buyerGroup": "everyday",
+      "ramBadge": "Fits in 16 GiB · 10.54 GiB peak RSS",
+      "context": "MiniCPM5-15B-A2.5B Q4_K_M · 12-core Snapdragon X Elite · 4K-row Hexagon HMX strict W8 vs opt-in 100%-resident W4A8 MoE · 10.54 GiB peak RSS",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.5.18 strict W8 (4.1K, 100% bit-exact)", "value": 688.1, "highlight": true },
-        { "label": "oxe v0.5.18 W4A8 MoE (opt-in cold / 886.9 peak, 10.54 GiB RAM)", "value": 858.7 },
+        { "label": "oxe v0.5.18 W4A8 MoE (opt-in cold / 845.4 warm / 886.9 peak)", "value": 858.7, "highlight": true },
+        { "label": "oxe v0.5.18 strict W8 (4.1K, 100% bit-exact)", "value": 688.1 },
         { "label": "llama.cpp (Oryon CPU baseline)", "value": 122.7 }
       ],
       "evidence": {
         "label": "See the v0.5.18 benchmark table",
-        "url": "https://github.com/oxstack/oxe/blob/v0.5.18/README.md"
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.18/README.md#L11-L29"
       }
     },
     {
       "metric": "decode",
       "title": "MiniCPM5-15B-A2.5B warm code-edit generation",
+      "buyerGroup": "everyday",
+      "ramBadge": "Fits in 16 GiB",
       "context": "MiniCPM5-15B-A2.5B Q4_K_M · 192-token Rust refactor · exact Burst-31 + 16-lane Q4_K SMMLA (100% bit-exact SHA-256)",
       "unit": "tok/s",
       "series": [
@@ -110,6 +192,8 @@ These speed tests used a 16K context on 32 GiB Snapdragon X Elite and X Plus sys
     {
       "metric": "decode",
       "title": "Qwen4-35B-A3B warm code-edit generation",
+      "buyerGroup": "flagship",
+      "ramBadge": "32 GiB resident benchmark · 16 GiB streaming option",
       "context": "Qwen4-35B-A3B UD-Q4_K_S · 160-token Rust refactor · 16-lane single-unpack SMMLA + Tree-DFlash2 + EcoSpec + SAM-15 (12/12 bit-exact SHA-256)",
       "unit": "tok/s",
       "series": [
@@ -125,6 +209,8 @@ These speed tests used a 16K context on 32 GiB Snapdragon X Elite and X Plus sys
     {
       "metric": "decode",
       "title": "Qwen4-35B-A3B 5.5K long-context code review decode",
+      "buyerGroup": "flagship",
+      "ramBadge": "32 GiB resident benchmark · 16 GiB streaming option",
       "context": "Qwen4-35B-A3B UD-Q4_K_S · 5.5K-token Rust context · 0-ULP position-bucketed QSA + Tree-DFlash2 (12/12 bit-exact SHA-256)",
       "unit": "tok/s",
       "series": [
@@ -140,12 +226,30 @@ These speed tests used a 16K context on 32 GiB Snapdragon X Elite and X Plus sys
     {
       "metric": "decode",
       "title": "Nanbeige4.3-3B sustained code generation",
+      "buyerGroup": "everyday",
+      "ramBadge": "Fits in 16 GiB",
       "context": "Nanbeige4.3-3B Q6_K · 6.51 GiB RSS · 160-token Rust implementation · 100% lossless strict vs opt-in Loop-1 self-speculative cascade (:fast)",
       "unit": "tok/s",
       "series": [
         { "label": "oxe v0.5.18 strict (100% bit-exact)", "value": 31.3, "highlight": true },
         { "label": "oxe v0.5.18 :fast (Loop-1 cascade)", "value": 99.3 },
         { "label": "llama.cpp", "value": 14.8 }
+      ],
+      "evidence": {
+        "label": "See the v0.5.18 benchmark table",
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.18/README.md"
+      }
+    },
+    {
+      "metric": "decode",
+      "title": "Nanbeige4.3-3B warm code-edit generation",
+      "buyerGroup": "everyday",
+      "ramBadge": "Fits in 16 GiB",
+      "context": "Nanbeige4.3-3B Q6_K · 6.51 GiB RSS · 192-token Rust refactor · 100% bit-exact SHA-256 (5.6x plain autoregression)",
+      "unit": "tok/s",
+      "series": [
+        { "label": "oxe v0.5.18 strict (100% bit-exact)", "value": 90.2, "highlight": true },
+        { "label": "llama.cpp", "value": 10.2 }
       ],
       "evidence": {
         "label": "See the v0.5.18 benchmark table",
