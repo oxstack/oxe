@@ -15,6 +15,9 @@
 // per row-pair q (shifted right by 2 per sub-block), split lo/hi across p = 0..NP, and for NP == 4
 // keep accf_mem in L1 stack (loaded/stored once per block b) so inner loops stay <= 28 live Q-regs.
 
+#ifdef KERNELS_SYS_Q4K_ASM
+#include "oxe_vl_q5k_asm.inc"
+#else
 namespace {
 
 OXE_VL_INLINE void oxe_q5k_decode_scales_reg(const uint8_t * scales_in, int16x8_t & out_mins, int16x8_t & out_scales) {
@@ -472,3 +475,4 @@ static void oxe_vl_gemv_q5_K(int n, float * const * s, const void * vx, const vo
         oxe_vl_q5k_run<8>(n, s, vx, vy, nl, nc);
     }
 }
+#endif  // KERNELS_SYS_Q4K_ASM

@@ -540,7 +540,35 @@ impl OxeEngine {
                 let d = MtpDriver::new(&eng, depth)?;
                 (eng, Some(d), None, None, None)
             } else {
-                (Core::new(plan, ws, cfg)?, None, None, None, None)
+                let batch_max = crate::batch::batch_max_seqs_from_env();
+                let explicit_batch = std::env::var_os("OXE_BATCH_MAX_SEQS")
+                    .is_some_and(|v| !v.to_string_lossy().eq_ignore_ascii_case("auto"));
+                let batch_lanes =
+                    if batch_max > 1 && (plan.desc.n_recurrent() == 0 || explicit_batch) {
+                        // Allocate up to 16 lanes (one full SMMLA pass) so B=2..4 non-speculative
+                        // servers also unlock zero-RAM per-slot SAM drafting on warm code edits.
+                        (batch_max * 4)
+                            .clamp(batch_max, 16)
+                            .min(model::engine::MAX_LANES)
+                    } else {
+                        1
+                    };
+                if batch_lanes > 1 {
+                    let eng = Core::with_options_and_verify_threads(
+                        plan,
+                        ws,
+                        cfg,
+                        EngineOptions {
+                            verify_lanes: batch_lanes,
+                            mtp: None,
+                            kv_type: None,
+                        },
+                        verify_nthreads,
+                    )?;
+                    (eng, None, None, None, None)
+                } else {
+                    (Core::new(plan, ws, cfg)?, None, None, None, None)
+                }
             }
         };
         if let Some(d) = &mut dspark {
@@ -1452,6 +1480,522 @@ impl OxeEngine {
         self.dspark
             .as_ref()
             .map(|d| (d.model.materialized_kv_len(), d.model.kv_len()))
+    }
+
+    // ---- Wave 2 Track 2: Multi-Slot Continuous Batching (`B = 2..=4`) ----
+
+    /// Maximum packed lanes supported by this engine for multi-slot verify.
+    #[inline]
+    pub fn multi_slot_max_lanes(&self) -> usize {
+        self.eng.verify_lanes().min(model::engine::MAX_LANES)
+    }
+
+    /// True when this engine can pack `B >= 2` concurrent sequences into one shared weight pass.
+    #[inline]
+    pub fn supports_multi_slot(&self) -> bool {
+        self.eng.verify_lanes() >= 2
+    }
+
+    /// True when this engine has a loaded DSpark drafter that can propose multi-token drafts per
+    /// batch slot (100% lossless via strict target verification).
+    #[inline]
+    pub fn has_dspark_drafter(&self) -> bool {
+        self.dspark.is_some()
+    }
+
+    /// True when the loaded target model is a sparse Mixture-of-Experts architecture (`n_expert > 0`).
+    #[inline]
+    pub fn is_moe(&self) -> bool {
+        self.eng.plan.desc.n_expert > 0
+    }
+
+    /// Conservative estimate of physical RAM bytes an extra [`OxeBatchSlot`] will fault in for a
+    /// sequence reaching `seq_tokens` positions (target KV + optional DSpark KV buffer).
+    #[inline]
+    pub fn estimate_batch_slot_bytes(&self, seq_tokens: usize) -> usize {
+        self.eng.estimate_slot_kv_bytes(seq_tokens)
+    }
+
+    /// Allocate a fresh, isolated [`OxeBatchSlot`] (4 KiB demand-paged KV + per-slot SAM/DSpark state).
+    pub fn alloc_batch_slot(&self) -> Result<OxeBatchSlot> {
+        let kv = self.eng.alloc_slot_kv().map_err(EngineError)?;
+        Ok(OxeBatchSlot {
+            kv,
+            draft: OxeBatchDraft::new(),
+        })
+    }
+
+    /// Capture Slot 0's live SAM + materialized DSpark KV into `draft` when transitioning from
+    /// `B=1` into multi-slot `B >= 2` mode.
+    pub fn capture_primary_draft(&mut self, prompt_and_gen: &[u32], draft: &mut OxeBatchDraft) {
+        draft.reset();
+        draft.sam.extend_slice(prompt_and_gen);
+        let pos = self.eng.pos();
+        if let Some(d) = &mut self.dspark {
+            if pos <= OXE_BATCH_DSPARK_MAX_CTX {
+                let team = team_for(
+                    &self.prefill_pool,
+                    &self.pool,
+                    d.model
+                        .kv_len()
+                        .saturating_sub(d.model.materialized_kv_len())
+                        .max(1),
+                );
+                d.flush_pending(team);
+                if d.model.materialized_kv_len() == pos {
+                    draft.dspark_kv.clear();
+                    if d.write_kv_rows(0, pos, &mut draft.dspark_kv).is_ok() {
+                        draft.dspark_kv_pos = pos;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Restore Slot 0's live SAM + DSpark KV back into `self.dspark` (or sync drafters) when
+    /// returning from `B >= 2` to `B = 1` single-slot mode.
+    pub fn restore_primary_draft(&mut self, draft: &mut OxeBatchDraft) {
+        let pos = self.eng.pos();
+        if let Some(d) = &mut self.dspark {
+            if draft.dspark_kv_pos > 0
+                && draft.dspark_kv_pos + draft.dspark_pending_count == pos
+                && d.read_kv_rows(0, draft.dspark_kv_pos, &mut draft.dspark_kv.as_slice())
+                    .is_ok()
+            {
+                d.restore_snapshot(&DsparkSnapshot {
+                    kv_len: draft.dspark_kv_pos,
+                    kv_start: 0,
+                    sam_tokens: draft.sam.tokens().to_vec(),
+                });
+                if draft.dspark_pending_count > 0 {
+                    d.model.queue_target_features(
+                        &draft.dspark_pending_taps,
+                        draft.dspark_pending_pos,
+                        draft.dspark_pending_count,
+                    );
+                }
+            } else {
+                d.reset();
+            }
+        }
+        if let Some(d) = &mut self.dflash2 {
+            d.reset();
+        }
+        if let Some(d) = &mut self.mtp {
+            d.sync(&self.eng, None);
+        }
+        if let Some(d) = &mut self.nanbeige_spec {
+            d.reset();
+        }
+    }
+
+    /// Prefill `prompt` into an isolated `slot` using the EXACT same split boundaries, ubatch
+    /// chunking, and `FastMode::Strict` math as `B=1` (`Worker::prefill_prompt`), returning the
+    /// exact last-token logits (0-ULP bit-identical).
+    pub fn prefill_batch_slot(
+        &mut self,
+        slot: &mut OxeBatchSlot,
+        prompt: &[u32],
+        splits: &[usize],
+        strict_t1_tail: bool,
+        capture_dspark_kv: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<Vec<f32>, crate::generate::GenError> {
+        if prompt.is_empty() {
+            return Err(crate::generate::GenError::Engine(EngineError(
+                "empty prompt".into(),
+            )));
+        }
+        if prompt.len() > self.eng.n_ctx {
+            return Err(crate::generate::GenError::ExceedContext(
+                prompt.len(),
+                self.eng.n_ctx,
+            ));
+        }
+        if let Some(&t) = prompt.iter().find(|&&t| t as usize >= self.n_vocab) {
+            return Err(crate::generate::GenError::Engine(EngineError(format!(
+                "token {t} out of vocab"
+            ))));
+        }
+        slot.reset();
+        // Always prefill strictly lossless.
+        self.set_fast_mode(FastMode::Strict);
+        self.eng.swap_slot_kv(&mut slot.kv);
+        let res = (|| -> std::result::Result<Vec<f32>, crate::generate::GenError> {
+            // Reset drafter scratch cleanly for this isolated slot's prefill.
+            if let Some(d) = &mut self.dspark {
+                d.reset();
+            }
+            if let Some(d) = &mut self.dflash2 {
+                d.reset();
+            }
+            if let Some(d) = &mut self.nanbeige_spec {
+                d.reset();
+            }
+            if let Some(d) = &mut self.mtp {
+                d.sync(&self.eng, None);
+            }
+            let n = prompt.len();
+            let u = self.ubatch.max(1);
+            let step_toks = crate::generate::CANCEL_UBATCHES.max(1) * u;
+            let fold_tail = !strict_t1_tail;
+            let mut pos = 0usize;
+
+            fn run_quiet(
+                this: &mut OxeEngine,
+                capture_dspark_kv: bool,
+                seg: &[u32],
+            ) -> std::result::Result<(), crate::generate::GenError> {
+                if !capture_dspark_kv && this.dspark.is_some() {
+                    if seg.len() >= 2 && quiet_prefill() {
+                        let team = team_for(&this.prefill_pool, &this.pool, seg.len());
+                        this.eng.prefill_state_only(team, seg, this.ubatch);
+                    } else if seg.len() == 1 {
+                        this.eng.step(&this.pool, seg[0]);
+                    } else {
+                        let team = team_for(&this.prefill_pool, &this.pool, seg.len());
+                        this.eng.prefill(team, seg, this.ubatch);
+                    }
+                    Ok(())
+                } else {
+                    Ok(this.prefill_quiet(seg)?)
+                }
+            }
+            fn run_final(
+                this: &mut OxeEngine,
+                capture_dspark_kv: bool,
+                seg: &[u32],
+            ) -> std::result::Result<Vec<f32>, crate::generate::GenError> {
+                if !capture_dspark_kv && this.dspark.is_some() {
+                    if seg.len() == 1 {
+                        this.eng.step(&this.pool, seg[0]);
+                    } else {
+                        let team = team_for(&this.prefill_pool, &this.pool, seg.len());
+                        this.eng.prefill(team, seg, this.ubatch);
+                    }
+                    Ok(this.eng.logits().to_vec())
+                } else {
+                    Ok(this.prefill(seg)?.to_vec())
+                }
+            }
+
+            // Respect message-boundary / pre_think splits identically to `Worker::prefill_prompt`.
+            for &split_pos in splits {
+                if split_pos <= pos || split_pos >= n - 1 {
+                    continue;
+                }
+                while pos < split_pos {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err(crate::generate::GenError::Cancelled);
+                    }
+                    let end = (pos + step_toks).min(split_pos);
+                    run_quiet(self, capture_dspark_kv, &prompt[pos..end])?;
+                    pos = end;
+                }
+            }
+
+            let logits = if fold_tail && n - pos >= 2 {
+                while pos < n {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err(crate::generate::GenError::Cancelled);
+                    }
+                    let end = (pos + step_toks).min(n);
+                    if end == n {
+                        return run_final(self, capture_dspark_kv, &prompt[pos..end]);
+                    } else {
+                        run_quiet(self, capture_dspark_kv, &prompt[pos..end])?;
+                        pos = end;
+                    }
+                }
+                unreachable!()
+            } else {
+                while pos < n - 1 {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err(crate::generate::GenError::Cancelled);
+                    }
+                    let end = (pos + step_toks).min(n - 1);
+                    run_quiet(self, capture_dspark_kv, &prompt[pos..end])?;
+                    pos = end;
+                }
+                if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                    return Err(crate::generate::GenError::Cancelled);
+                }
+                run_final(self, capture_dspark_kv, &prompt[n - 1..n])?
+            };
+            Ok(logits)
+        })();
+        if res.is_ok() {
+            slot.draft.sam.extend_slice(prompt);
+            if capture_dspark_kv {
+                if let Some(d) = &mut self.dspark {
+                    let p = self.eng.pos();
+                    if p <= OXE_BATCH_DSPARK_MAX_CTX {
+                        let team = team_for(
+                            &self.prefill_pool,
+                            &self.pool,
+                            d.model
+                                .kv_len()
+                                .saturating_sub(d.model.materialized_kv_len())
+                                .max(1),
+                        );
+                        d.flush_pending(team);
+                        if d.model.materialized_kv_len() == p {
+                            slot.draft.dspark_kv.clear();
+                            if d.write_kv_rows(0, p, &mut slot.draft.dspark_kv).is_ok() {
+                                slot.draft.dspark_kv_pos = p;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.eng.swap_slot_kv(&mut slot.kv);
+        if res.is_err() {
+            slot.reset();
+        }
+        res
+    }
+
+    /// Propose up to `max_drafts` speculative draft tokens for one active batch slot using its
+    /// isolated Suffix Automaton first (`~0.005 ms`), falling back to isolated per-slot DSpark
+    /// when `allow_dspark` is true and DSpark is loaded. All drafts are strictly verified by the
+    /// target model (`0-ULP` lossless).
+    pub fn multi_slot_propose_drafts(
+        &mut self,
+        draft: &mut OxeBatchDraft,
+        anchor_tok: u32,
+        pos: usize,
+        max_drafts: usize,
+        allow_dspark: bool,
+        out_drafts: &mut Vec<u32>,
+    ) {
+        out_drafts.clear();
+        if max_drafts == 0 {
+            return;
+        }
+        // 1. Zero-RAM per-slot SAM verbatim continuation (instant on warm code edits).
+        let min_match = if self.is_moe() {
+            5
+        } else if allow_dspark && self.dspark.is_some() {
+            4
+        } else {
+            3
+        };
+        let min_avail = 2;
+        if draft
+            .sam
+            .try_draft(anchor_tok, min_match, min_avail, max_drafts, out_drafts)
+        {
+            return;
+        }
+        // 2. Per-slot DSpark draft when available and within compact KV swap window.
+        if !allow_dspark {
+            return;
+        }
+        let Some(d) = &mut self.dspark else {
+            return;
+        };
+        if draft.dspark_kv_pos == 0
+            || pos > OXE_BATCH_DSPARK_MAX_CTX
+            || draft.dspark_kv_pos + draft.dspark_pending_count != pos
+        {
+            return;
+        }
+        let k_max = max_drafts.min(d.depth).min(d.model.cfg.max_draft_tokens());
+        if k_max == 0 {
+            return;
+        }
+        if d.read_kv_rows(0, draft.dspark_kv_pos, &mut draft.dspark_kv.as_slice())
+            .is_err()
+        {
+            return;
+        }
+        d.restore_snapshot(&DsparkSnapshot {
+            kv_len: draft.dspark_kv_pos,
+            kv_start: 0,
+            sam_tokens: Vec::new(),
+        });
+        if draft.dspark_pending_count > 0 {
+            d.model.queue_target_features(
+                &draft.dspark_pending_taps,
+                draft.dspark_pending_pos,
+                draft.dspark_pending_count,
+            );
+        }
+        let (toks, _confs) = d.model.draft_block(
+            &self.pool,
+            &self.eng,
+            anchor_tok,
+            pos,
+            k_max,
+            d.conf_thresh,
+            d.conf_mode,
+        );
+        // Append only the newly materialized KV rows (`old_kv_pos..pos`).
+        let mat = d.model.materialized_kv_len();
+        if mat >= draft.dspark_kv_pos && mat == pos {
+            if mat > draft.dspark_kv_pos {
+                if d.write_kv_rows(draft.dspark_kv_pos, mat, &mut draft.dspark_kv)
+                    .is_ok()
+                {
+                    draft.dspark_kv_pos = mat;
+                    draft.dspark_pending_taps.clear();
+                    draft.dspark_pending_count = 0;
+                    draft.dspark_pending_pos = mat;
+                }
+            } else {
+                draft.dspark_pending_taps.clear();
+                draft.dspark_pending_count = 0;
+                draft.dspark_pending_pos = mat;
+            }
+        }
+        out_drafts.extend_from_slice(&toks[..toks.len().min(k_max)]);
+    }
+
+    /// Run ONE packed multi-slot verify pass over `seqs` on the optimal thread team (`16`-lane SMMLA).
+    pub fn multi_slot_verify(
+        &mut self,
+        seqs: &mut [model::engine::MultiSlotSeq<'_>],
+    ) -> model::engine::MultiSlotVerifyOut {
+        let total: usize = seqs.iter().map(|s| s.tokens.len()).sum();
+        let vteam = self
+            .eng
+            .select_verify_team_for(&self.pool, self.prefill_pool.as_ref(), total);
+        self.eng.verify_multi_slot(vteam, seqs)
+    }
+
+    /// Commit `keep_counts` per sequence after [`OxeEngine::multi_slot_verify`], recording
+    /// committed tokens into each slot's isolated SAM and queuing target hidden taps for DSpark.
+    pub fn multi_slot_commit(
+        &mut self,
+        seqs: &mut [model::engine::MultiSlotSeq<'_>],
+        drafts: &mut [&mut OxeBatchDraft],
+        out: &model::engine::MultiSlotVerifyOut,
+        keep_counts: &[usize],
+    ) {
+        let record_taps = self.dspark.is_some();
+        for s in 0..seqs.len() {
+            let keep = keep_counts[s];
+            let ln0 = out.lane_starts[s];
+            let pos0 = match seqs[s].slot.as_deref() {
+                None => self.eng.pos(),
+                Some(sl) => sl.pos(),
+            };
+            for &tok in seqs[s].tokens.iter().take(keep) {
+                drafts[s].sam.extend(tok);
+            }
+            if record_taps && drafts[s].dspark_kv_pos > 0 && pos0 + keep <= OXE_BATCH_DSPARK_MAX_CTX
+            {
+                if drafts[s].dspark_pending_count == 0 {
+                    drafts[s].dspark_pending_pos = pos0;
+                }
+                if drafts[s].dspark_pending_pos + drafts[s].dspark_pending_count == pos0 {
+                    for j in 0..keep {
+                        drafts[s]
+                            .dspark_pending_taps
+                            .extend_from_slice(self.eng.tapped_lane(ln0 + j));
+                    }
+                    drafts[s].dspark_pending_count += keep;
+                }
+            }
+            if let Some(d) = &mut self.dspark {
+                let drafted = seqs[s].tokens.len().saturating_sub(1) as u64;
+                let accepted = keep.saturating_sub(1) as u64;
+                d.stats.drafted += drafted;
+                d.stats.accepted += accepted;
+            }
+        }
+        self.eng.commit_multi_slot(seqs, keep_counts);
+    }
+
+    /// Borrow the full logits slice computed for global packed lane `ln` in the last
+    /// [`OxeEngine::multi_slot_verify`] call.
+    #[inline]
+    pub fn multi_slot_logits_lane(&self, ln: usize) -> &[f32] {
+        self.eng.logits_lane(ln)
+    }
+
+    /// Borrow the inner `model::Engine` (used by unit tests and `batch.rs` slot bookkeeping).
+    #[inline]
+    pub fn core_engine(&self) -> &Core<'static> {
+        &self.eng
+    }
+
+    /// O(1) swap of the engine's primary KV + recurrent arena with an extra [`model::engine::SlotKv`].
+    #[inline]
+    pub fn swap_primary_with_slot(&mut self, slot: &mut model::engine::SlotKv) {
+        self.eng.swap_slot_kv(slot);
+    }
+}
+
+/// Max context length at which per-slot DSpark KV swapping stays active (`<= 20 MiB`/slot);
+/// longer contexts automatically stay on zero-RAM per-slot SAM + packed multi-slot verify.
+const OXE_BATCH_DSPARK_MAX_CTX: usize = 4096;
+
+/// Isolated per-slot speculative draft state (Suffix Automaton + optional DSpark KV buffer).
+pub struct OxeBatchDraft {
+    pub sam: model::dflash::SuffixAutomaton,
+    dspark_kv: Vec<u8>,
+    dspark_kv_pos: usize,
+    dspark_pending_taps: Vec<f32>,
+    dspark_pending_pos: usize,
+    dspark_pending_count: usize,
+}
+
+impl OxeBatchDraft {
+    pub fn new() -> Self {
+        Self {
+            sam: model::dflash::SuffixAutomaton::new(),
+            dspark_kv: Vec::new(),
+            dspark_kv_pos: 0,
+            dspark_pending_taps: Vec::new(),
+            dspark_pending_pos: 0,
+            dspark_pending_count: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.sam.reset();
+        self.dspark_kv.clear();
+        self.dspark_kv_pos = 0;
+        self.dspark_pending_taps.clear();
+        self.dspark_pending_pos = 0;
+        self.dspark_pending_count = 0;
+    }
+
+    pub fn release_mem(&mut self) {
+        self.reset();
+        self.dspark_kv.shrink_to_fit();
+        self.dspark_pending_taps.shrink_to_fit();
+    }
+}
+
+impl Default for OxeBatchDraft {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Isolated extra sequence slot for multi-slot continuous batching on [`OxeEngine`].
+pub struct OxeBatchSlot {
+    pub kv: model::engine::SlotKv,
+    pub draft: OxeBatchDraft,
+}
+
+impl OxeBatchSlot {
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.kv.pos()
+    }
+
+    pub fn reset(&mut self) {
+        self.kv.reset();
+        self.draft.reset();
+    }
+
+    pub fn release_pages(&mut self) {
+        self.kv.release_pages();
+        self.draft.release_mem();
     }
 }
 

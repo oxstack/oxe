@@ -22,3 +22,4 @@ oxn = { path = "../oxn" }
 
 [dev-dependencies]
 serde_json.workspace = true
+tokenizer = { path = "../tokenizer" }

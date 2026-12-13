@@ -22,12 +22,12 @@ void pf_expert_lut4_rows(int kind, int64_t ne00, const void * vx, int64_t nrows,
                          const int8_t * xc, const float * xd, int64_t ngroups,
                          float * const * s, void * scratch);
 
-// Multi-lane GEMV/GEMM for 4-row pre-interleaved `block_lut4_r4` (`nl` in 1..=8, `nrows % 4 == 0`).
+// Multi-lane GEMV/GEMM for 4-row pre-interleaved `block_lut4_r4` (`nl` in 1..=16, `nrows % 4 == 0`).
 void pf_expert_lut4_vl(int kind, int64_t ne00, const void * vx, int64_t nrows,
                        const void * const * vy, float * const * s, int nl);
 
 // Paired gate+up multi-lane GEMV/GEMM sharing ONE L1D-resident `xp_buf` activation interleave
-// (`nl` in 1..=8, `nrows % 4 == 0`). Bitwise identical to two `pf_expert_lut4_vl` calls.
+// (`nl` in 1..=16, `nrows % 4 == 0`). Bitwise identical to two `pf_expert_lut4_vl` calls.
 void pf_expert_lut4_vl_gate_up(int kind, int64_t ne00,
                                const void * vx_gate, const void * vx_up,
                                int64_t nrows,

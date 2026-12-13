@@ -870,6 +870,9 @@ OXE_PF_INLINE void oxe_pf_q80_accum_quad(float * fq, const int32x4_t a0, const i
     vst1q_f32(fq + 12, vfmaq_f32(vld1q_f32(fq + 12), vcvtq_f32_s32(row3), vmulq_laneq_f32(b_d, a_d, 3)));
 }
 
+#if defined(KERNELS_SYS_Q4K_ASM) && !defined(NO_ASM_KERNELS)
+#include "oxe_pf_q80_asm.inc"
+#else
 OXE_PF_INLINE void oxe_pf_q80_tile_8x8(const block_q8_0x4 * a0, const block_q8_0x4 * a1,
                                        const block_q8_0x4 * b0, const block_q8_0x4 * b1,
                                        const float32x4_t ad0, const float32x4_t ad1,
@@ -903,6 +906,7 @@ OXE_PF_INLINE void oxe_pf_q80_tile_8x8(const block_q8_0x4 * a0, const block_q8_0
     oxe_pf_q80_accum_quad(f10, c20, c21, c30, c31, ad1, bd0);
     oxe_pf_q80_accum_quad(f11, c22, c23, c32, c33, ad1, bd1);
 }
+#endif
 
 OXE_PF_INLINE void oxe_pf_q80_tile_4x4(const block_q8_0x4 * a0, const block_q8_0x4 * b0,
                                        const float32x4_t ad0, const float32x4_t bd0, float * f00) {
@@ -1002,9 +1006,14 @@ static void oxe_pf_q80_dense_run(int n, float * s, size_t bs, const void * vx, c
                     for (; cq + 1 < ncq; cq += 2) {
                         const block_q8_0x4 * b0 = B + (size_t) (cq_base + cq) * nb + b;
                         const block_q8_0x4 * b1 = B + (size_t) (cq_base + cq + 1) * nb + b;
+#if defined(KERNELS_SYS_Q4K_ASM) && !defined(NO_ASM_KERNELS)
+                        oxe_pf_q80_tile_8x8_asm(a0, a1, b0, b1, ad + tq, bd + cq,
+                                                f_row0 + cq * 16, f_row1 + cq * 16);
+#else
                         oxe_pf_q80_tile_8x8(a0, a1, b0, b1, ad[tq], ad[tq + 1], bd[cq], bd[cq + 1],
                                             f_row0 + cq * 16, f_row0 + (cq + 1) * 16,
                                             f_row1 + cq * 16, f_row1 + (cq + 1) * 16);
+#endif
                     }
                     if (cq < ncq) {
                         const block_q8_0x4 * b0 = B + (size_t) (cq_base + cq) * nb + b;

@@ -1,11 +1,11 @@
 name: ci
 # Engine-only CI on GitHub-hosted runners. No self-hosted machines, no secrets, no model weights.
 #
-# aarch64 gets the real thing: ubuntu-24.04-arm in the Fedora 44 container, whose GCC 16 is the
-# compiler the vendored C kernels were bit-matched with (tools/ci/setup_toolchain.sh pins the
-# Rust side). x86_64 runs only what genuinely builds there: formatting, the target-neutral
-# workspace check (the kernel build scripts return before any compiler access off aarch64) and
-# the stub-engine server, whose model-free tests do not need the model engine.
+# Snapdragon / aarch64-only project: ubuntu-24.04-arm in the Fedora 44 container runs clippy,
+# all sharded workspace tests, and the release build with GCC 16 (the compiler the vendored C
+# kernels were bit-matched with; tools/ci/setup_toolchain.sh pins the Rust side). The memlat
+# differential suite runs natively on ubuntu-24.04-arm outside the container because bubblewrap
+# requires unprivileged user namespaces.
 #
 # The Flash engine is not built here: it links a prebuilt production ggml archive that is not in
 # this repository and does not build from a fresh clone (issue #7).
@@ -253,10 +253,10 @@ jobs:
         # objects/ELF objects, Hexagon directories. Explicit reviewed allow-lists only.
         run: python3 -I tools/ci/scan_tree.py
 
-  x86_64:
-    name: workspace check and stub server (x86_64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+  memlat:
+    name: memlat differential (aarch64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
@@ -269,7 +269,7 @@ jobs:
           { echo "target: $(uname -m)-$(uname -s)"; rustc -vV; } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Compiler and source cache key
         id: rust-key
-        run: python3 -I tools/ci/rust_cache_key.py --variant ubuntu24-x86 .
+        run: python3 -I tools/ci/rust_cache_key.py --variant ubuntu24-arm-memlat .
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         id: rust-cache
         with:
@@ -283,33 +283,14 @@ jobs:
         run: git ls-files -z | xargs -0 touch -c --
       - name: Rust cache result
         run: echo "Rust cache exact hit = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
-      - name: cargo check --workspace (no kernel is compiled here)
-        # Compiled C is absent by design on this target: kernels-sys, int8-gemm and qwen4exp return
-        # from their build scripts before cc, ld, objcopy or ar. Everything else is target-neutral
-        # Rust, including the crates that link int8-gemm.
-        run: |
-          cargo check --locked --workspace
-          echo "workspace check (x86_64): ok" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Unsupported kernel entry points refuse (model-free negative control)
-        # The stub never dereferences the null pointers; every entry point must refuse with its
-        # documented message on this target instead of returning fabricated results.
-        run: cargo test --locked -p int8-gemm --lib -- unsupported_target_refuses_every_entry_point
       - name: memlat tests (the boot-oracle differential needs bwrap, which a container cannot run)
-        # memlat is target-neutral Rust. Its differential suite runs the real command inside
-        # bubblewrap; Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor.
+        # Its differential suite runs the real command inside bubblewrap; Ubuntu 24.04 restricts
+        # unprivileged user namespaces through AppArmor.
         run: |
           "$GITHUB_WORKSPACE/tools/ci/apt_install.sh" bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --ro-bind / / true
           cargo test --locked -p oxc-memlat
-      - name: Build oxe-server (stub engine)
-        run: cargo build --release --locked -p server --bin oxe-server
-      - name: Smoke (stub engine; the model engine refuses cleanly)
-        run: ./target/release/oxe-server --help > help.txt && head -n 3 help.txt
-      - name: Server tests that need no model engine
-        run: |
-          ulimit -c 0  # no core dumps from the deliberate-abort tests (tests::panic_child)
-          cargo test --release --locked -p server --lib
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         # Only main seeds caches: PR and merge-group refs cannot share theirs.
         if: github.ref == 'refs/heads/main' && github.event_name != 'merge_group' && steps.rust-cache.outputs.cache-matched-key != format('{0}main', steps.rust-key.outputs.prefix)

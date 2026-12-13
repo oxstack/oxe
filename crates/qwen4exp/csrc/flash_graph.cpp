@@ -16,6 +16,50 @@
 // custom node that produces the [n_embd, n_used, n_tokens] down outputs (the engine's streaming
 // cache path). Everything around it (router, softmax, top-k, weights, the weighted sum) stays.
 
+#include <cmath>
+#include <cstring>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+// Keep a 4x16 tile live across the accepted path. The decay multiply must round
+// before the FMA, exactly as in fg_gdn_slab4_step. No dot products or scratch banks.
+static inline void fg_gdn_delta_replay(
+    float * out, const float * base, const float * const * keys,
+    const float * const * deltas, const float * decay, int m, int n) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    for (int row = 0; row < n; row += 4) {
+        for (int col = 0; col < n; col += 16) {
+            float32x4_t x[4][4];
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j)
+                    x[i][j] = vld1q_f32(base + (row + i) * n + col + 4 * j);
+            for (int t = 0; t < m; ++t) {
+                const float32x4_t g = vdupq_n_f32(decay[t]);
+                for (int j = 0; j < 4; ++j) {
+                    const float32x4_t k = vld1q_f32(keys[t] + col + 4 * j);
+                    for (int i = 0; i < 4; ++i)
+                        x[i][j] = vfmaq_f32(vmulq_f32(x[i][j], g), k, vdupq_n_f32(deltas[t][row + i]));
+                }
+            }
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j)
+                    vst1q_f32(out + (row + i) * n + col + 4 * j, x[i][j]);
+        }
+    }
+#else
+    for (int i = 0; i < n; ++i) {
+        for (int j = 0; j < n; ++j) {
+            float x = base[i * n + j];
+            for (int t = 0; t < m; ++t)
+                x = std::fmaf(keys[t][j], deltas[t][i], x * decay[t]);
+            out[i * n + j] = x;
+        }
+    }
+#endif
+}
+
+#ifndef FG_GDN_REPLAY_SELFTEST
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -26,6 +70,7 @@
 #include "pf_attn.h"
 #include "flash_fuse_common.h"
 #include <map>
+#include <memory>
 #include <unordered_set>
 #if defined(__linux__)
 #include <fcntl.h>
@@ -57,9 +102,7 @@ extern "C" void ggml_compute_forward_rms_norm_mul_fused(const ggml_compute_param
 extern "C" bool ggml_cpu_extra_compute_forward(ggml_compute_params *, ggml_tensor *);
 
 #include <algorithm>
-#include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <chrono>
 #include <cctype>
 #include <functional>
@@ -72,10 +115,6 @@ extern "C" bool ggml_cpu_extra_compute_forward(ggml_compute_params *, ggml_tenso
 #include <thread>
 #include <omp.h>
 #include <unordered_map>
-
-#if defined(__ARM_NEON)
-#include <arm_neon.h>
-#endif
 
 namespace {
 
@@ -470,6 +509,7 @@ struct fg_ctx {
         return &u;
     }
     int gdn_bank = 0;
+    bool gdn_delta_replay = true;
     void * s_alt_mem = nullptr;
     size_t s_alt_bytes = 0;
     float * s_alt_ptr[N_LAYER] = {};
@@ -483,7 +523,7 @@ struct fg_ctx {
     GdnOpUd gdn_ud_b[N_LAYER] = {};
     GdnOpUd gdn_ud_v[N_LAYER] = {};
     struct PendQkv {
-        std::vector<float> q, k, v, g, b;
+        std::vector<float> k, v, g, b;
         int64_t T = 0, H_k = 0, H_v = 0, S_v = 0;
     };
     PendQkv pend_qkv[N_LAYER];
@@ -520,7 +560,6 @@ struct fg_ctx {
             if (!s_l[il]) continue;
             s_alt_ptr[il] = (float *) p;
             p += layer_bytes;
-            pend_qkv[il].q.resize((size_t) MAX_VERIFY_T * SSM_KH * SSM_D, 0.0f);
             pend_qkv[il].k.resize((size_t) MAX_VERIFY_T * SSM_KH * SSM_D, 0.0f);
             pend_qkv[il].v.resize((size_t) MAX_VERIFY_T * (size_t) hv * SSM_D, 0.0f);
             pend_qkv[il].g.resize((size_t) MAX_VERIFY_T * (size_t) hv, 0.0f);
@@ -7498,7 +7537,7 @@ static inline __attribute__((always_inline)) void fg_gdn_slab4_step(
     float * mid0, float * mid1, float * mid2, float * mid3,
     const float * rin0, const float * rin1, const float * rin2, const float * rin3,
     const float * q_d, const float * k_d, const float * v_d,
-    float32x4_t vg, float beta_val, float scale, int64_t j0, int n, float * attn_out) {
+    float32x4_t vg, float beta_val, float scale, int64_t j0, int n, float * attn_out, float * delta = nullptr) {
     float32x4_t s00 = vdupq_n_f32(0.0f), s01 = vdupq_n_f32(0.0f), s02 = vdupq_n_f32(0.0f), s03 = vdupq_n_f32(0.0f);
     float32x4_t s10 = vdupq_n_f32(0.0f), s11 = vdupq_n_f32(0.0f), s12 = vdupq_n_f32(0.0f), s13 = vdupq_n_f32(0.0f);
     float32x4_t s20 = vdupq_n_f32(0.0f), s21 = vdupq_n_f32(0.0f), s22 = vdupq_n_f32(0.0f), s23 = vdupq_n_f32(0.0f);
@@ -7539,6 +7578,13 @@ static inline __attribute__((always_inline)) void fg_gdn_slab4_step(
     const float32x4_t vd1 = vdupq_n_f32((v_d[j0 + 1] - red4(s10, s11, s12, s13)) * beta_val);
     const float32x4_t vd2 = vdupq_n_f32((v_d[j0 + 2] - red4(s20, s21, s22, s23)) * beta_val);
     const float32x4_t vd3 = vdupq_n_f32((v_d[j0 + 3] - red4(s30, s31, s32, s33)) * beta_val);
+
+    if (delta) {
+        vst1q_lane_f32(delta + j0 + 0, vd0, 0);
+        vst1q_lane_f32(delta + j0 + 1, vd1, 0);
+        vst1q_lane_f32(delta + j0 + 2, vd2, 0);
+        vst1q_lane_f32(delta + j0 + 3, vd3, 0);
+    }
 
     auto store_pair = [](float * dst, float32x4_t v0, float32x4_t v1) {
 #if defined(__aarch64__)
@@ -7657,19 +7703,37 @@ static inline void fg_gdn_step_x4_from(
     }
 }
 
+// flash_mtp.inc gathers (k,v,g,b) in accepted path order for both commit and
+// rewind. Reuse v for the rounded delta, g for exp(g), and tag b outside the
+// sigmoid range. A whole layer uses one format, even for a one-node rewind.
+constexpr float GDN_DELTA_TAG = -1.0f;
+struct GdnJournal {
+    float * delta = nullptr;
+    float * decay = nullptr;
+    int64_t heads = 0;
+    float * row(int t, int n) const {
+        return delta ? delta + t * heads * n : nullptr;
+    }
+};
+
 // Row-slab fused multi-step linear GDN (S_v <= 128, m >= 1): loops j0 outer, step t inner so a
 // single 2 KiB L1D slab holds all m steps (reads s_in ONCE, streams s_out ONCE via stnp, bitwise-identical).
 static inline void fg_gdn_steps_x4_linear(
     float * s_out, const float * s_in,
     const float * const * q_ptrs, const float * const * k_ptrs, const float * const * v_ptrs,
     const float * g_vals, const float * b_vals, float * const * aout_ptrs,
-    int m, int64_t S_v) {
+    int m, int64_t S_v, GdnJournal journal = {}) {
+    if (!aout_ptrs && m > 0 && b_vals[0] == GDN_DELTA_TAG) {
+        fg_gdn_delta_replay(s_out, s_in, k_ptrs, v_ptrs, g_vals, m, (int) S_v);
+        return;
+    }
     const float scale = 1.0f / sqrtf((float) S_v);
     const int n = (int) S_v;
     const bool use_stnp = (((uintptr_t) s_out & 15u) == 0) && ((n & 7) == 0);
     float32x4_t vgs[FG_GRAPH_SLOTS];
     for (int t = 0; t < m; ++t) {
         vgs[t] = vdupq_n_f32(expf(g_vals[t]));
+        if (journal.delta) journal.decay[t * journal.heads] = vgetq_lane_f32(vgs[t], 0);
     }
     alignas(64) float cur[4][128];
     for (int64_t j0 = 0; j0 < S_v; j0 += 4) {
@@ -7697,13 +7761,13 @@ static inline void fg_gdn_steps_x4_linear(
                                         rin0, rin1, rin2, rin3,
                                         q_ptrs ? q_ptrs[t] : nullptr, k_ptrs[t], v_ptrs[t],
                                         vgs[t], b_vals[t], scale, j0, n,
-                                        aout_ptrs ? aout_ptrs[t] : nullptr);
+                                        aout_ptrs ? aout_ptrs[t] : nullptr, journal.row(t, n));
             } else {
                 fg_gdn_slab4_step<false>(row0, row1, row2, row3, cur[0], cur[1], cur[2], cur[3],
                                          rin0, rin1, rin2, rin3,
                                          q_ptrs ? q_ptrs[t] : nullptr, k_ptrs[t], v_ptrs[t],
                                          vgs[t], b_vals[t], scale, j0, n,
-                                         aout_ptrs ? aout_ptrs[t] : nullptr);
+                                         aout_ptrs ? aout_ptrs[t] : nullptr, journal.row(t, n));
             }
         }
     }
@@ -7716,13 +7780,14 @@ static inline void fg_gdn_steps_x4_tree(
     const float * const * q_ptrs, const float * const * k_ptrs, const float * const * v_ptrs,
     const float * g_vals, const float * b_vals, float * const * aout_ptrs,
     const int32_t * parent, const int32_t * branch_slot, int primary_leaf,
-    int T, int64_t S_v) {
+    int T, int64_t S_v, GdnJournal journal = {}) {
     const float scale = 1.0f / sqrtf((float) S_v);
     const int n = (int) S_v;
     const bool use_stnp = (s_out != s_in) && (((uintptr_t) s_out & 15u) == 0) && ((n & 7) == 0);
     float32x4_t vgs[FG_GRAPH_SLOTS];
     for (int t = 0; t < T; ++t) {
         vgs[t] = vdupq_n_f32(expf(g_vals[t]));
+        if (journal.delta) journal.decay[t * journal.heads] = vgetq_lane_f32(vgs[t], 0);
     }
     alignas(64) float cur[4][128];
     alignas(64) float br[FG_GRAPH_SLOTS][4][128];
@@ -7757,12 +7822,12 @@ static inline void fg_gdn_steps_x4_tree(
                 fg_gdn_slab4_step<true>(row0, row1, row2, row3, mid0, mid1, mid2, mid3,
                                         rin0, rin1, rin2, rin3,
                                         q_ptrs[t], k_ptrs[t], v_ptrs[t],
-                                        vgs[t], b_vals[t], scale, j0, n, aout_ptrs[t]);
+                                        vgs[t], b_vals[t], scale, j0, n, aout_ptrs[t], journal.row(t, n));
             } else {
                 fg_gdn_slab4_step<false>(row0, row1, row2, row3, mid0, mid1, mid2, mid3,
                                          rin0, rin1, rin2, rin3,
                                          q_ptrs[t], k_ptrs[t], v_ptrs[t],
-                                         vgs[t], b_vals[t], scale, j0, n, aout_ptrs[t]);
+                                         vgs[t], b_vals[t], scale, j0, n, aout_ptrs[t], journal.row(t, n));
                 if (is_prim && my_slot >= 0) {
                     fg_stream_store_f32(out0, row0, S_v);
                     fg_stream_store_f32(out1, row1, S_v);
@@ -8914,11 +8979,8 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             pq.S_v = S_v;
             c->pend.layer_n[il] = (int) T_eff;
         }
-        thread_local std::vector<float> branch_buf;
-        if (is_tree_gdn && c->tree.n_branch_slots > 0) {
-            const size_t need = (size_t) c->tree.n_branch_slots * state_elems;
-            if (branch_buf.size() < need) branch_buf.resize(need);
-        }
+        const bool slab = T_eff <= FG_GRAPH_SLOTS && S_v <= 128 &&
+                          (!is_tree_gdn || c->tree.n_branch_slots <= FG_GRAPH_SLOTS);
         for (int64_t hb = h0; hb < h1; ++hb) {
             const int64_t b = hb / H_v;
             const int64_t h = hb % H_v;
@@ -8933,7 +8995,11 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
             if (is_verify) {
                 const bool is_tree = is_tree_gdn;
-                if (T_eff <= FG_GRAPH_SLOTS && S_v <= 128 && (!is_tree || (T_eff <= FG_GRAPH_SLOTS && c->tree.n_branch_slots <= FG_GRAPH_SLOTS))) {
+                if (slab) {
+                    GdnJournal journal;
+                    if (T_eff > 1 && S_v == SSM_D && c->gdn_delta_replay) {
+                        journal = {pq.v.data() + h * S_v, pq.g.data() + h, H_v};
+                    }
                     const float * q_ptrs[FG_GRAPH_SLOTS];
                     const float * k_ptrs[FG_GRAPH_SLOTS];
                     const float * v_ptrs[FG_GRAPH_SLOTS];
@@ -8947,12 +9013,16 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         const float gv   = *(const float *) ((const char *) gt->data + (size_t) h * gt->nb[1] + (size_t) t * gt->nb[2] + (size_t) b * gt->nb[3]);
                         const float bv   = *(const float *) ((const char *) bt->data + (size_t) h * bt->nb[1] + (size_t) t * bt->nb[2] + (size_t) b * bt->nb[3]);
                         if (h < H_k) {
-                            std::memcpy(pq.q.data() + ((size_t) t * (size_t) H_k + (size_t) h) * (size_t) S_v, qp, (size_t) S_v * sizeof(float));
                             std::memcpy(pq.k.data() + ((size_t) t * (size_t) H_k + (size_t) h) * (size_t) S_v, kp, (size_t) S_v * sizeof(float));
                         }
-                        std::memcpy(pq.v.data() + ((size_t) t * (size_t) H_v + (size_t) h) * (size_t) S_v, vp, (size_t) S_v * sizeof(float));
-                        pq.g[(size_t) t * (size_t) H_v + (size_t) h] = gv;
-                        pq.b[(size_t) t * (size_t) H_v + (size_t) h] = bv;
+                        const size_t slot = (size_t) (t * H_v + h);
+                        if (journal.delta) {
+                            pq.b[slot] = GDN_DELTA_TAG;
+                        } else {
+                            std::memcpy(pq.v.data() + slot * S_v, vp, S_v * sizeof(float));
+                            pq.g[slot] = gv;
+                            pq.b[slot] = bv;
+                        }
                         q_ptrs[t] = qp;
                         k_ptrs[t] = kp;
                         v_ptrs[t] = vp;
@@ -8962,11 +9032,16 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                     }
                     if (is_tree) {
                         fg_gdn_steps_x4_tree(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs,
-                                             c->tree.parent, c->tree.branch_slot, c->tree.primary_leaf, (int) T_eff, S_v);
+                                             c->tree.parent, c->tree.branch_slot, c->tree.primary_leaf, (int) T_eff, S_v, journal);
                     } else {
-                        fg_gdn_steps_x4_linear(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs, (int) T_eff, S_v);
+                        fg_gdn_steps_x4_linear(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs, (int) T_eff, S_v, journal);
                     }
                 } else {
+                    thread_local std::vector<float> branch_buf;
+                    if (is_tree && c->tree.n_branch_slots > 0) {
+                        const size_t need = (size_t) c->tree.n_branch_slots * state_elems;
+                        if (branch_buf.size() < need) branch_buf.resize(need);
+                    }
                     for (int64_t t = 0; t < T_eff; ++t) {
                         const float * qp = (const float *) ((const char *) q->data  + (size_t) hk * q->nb[1]  + (size_t) t * q->nb[2]  + (size_t) b * q->nb[3]);
                         const float * kp = (const float *) ((const char *) k->data  + (size_t) hk * k->nb[1]  + (size_t) t * k->nb[2]  + (size_t) b * k->nb[3]);
@@ -8974,7 +9049,6 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         const float gv   = *(const float *) ((const char *) gt->data + (size_t) h * gt->nb[1] + (size_t) t * gt->nb[2] + (size_t) b * gt->nb[3]);
                         const float bv   = *(const float *) ((const char *) bt->data + (size_t) h * bt->nb[1] + (size_t) t * bt->nb[2] + (size_t) b * bt->nb[3]);
                         if (h < H_k) {
-                            std::memcpy(pq.q.data() + ((size_t) t * (size_t) H_k + (size_t) h) * (size_t) S_v, qp, (size_t) S_v * sizeof(float));
                             std::memcpy(pq.k.data() + ((size_t) t * (size_t) H_k + (size_t) h) * (size_t) S_v, kp, (size_t) S_v * sizeof(float));
                         }
                         std::memcpy(pq.v.data() + ((size_t) t * (size_t) H_v + (size_t) h) * (size_t) S_v, vp, (size_t) S_v * sizeof(float));
@@ -14556,6 +14630,10 @@ void fg_ctx_set_expert_fn(fg_ctx * c, fg_expert_fn fn, void * ud) {
 
 void fg_ctx_set_expert_async(fg_ctx * c, int on) {
     if (c) c->expert_async = (on != 0);
+}
+
+void fg_ctx_set_gdn_delta_replay(fg_ctx * c, int on) {
+    if (c) c->gdn_delta_replay = (on != 0);
 }
 
 void fg_ctx_set_dual_microbatch(fg_ctx * c, int on) {
@@ -20742,14 +20820,22 @@ int fg_selftest_moe_prune(int nth) {
     return ok ? 0 : 1;
 }
 
+#if defined(__ARM_NEON)
+static bool fg_test_delta_banks(int nth, bool enabled);
+#endif
+
 // Model-free C++ selftest for Part A #5 (L1/L2-Tiled Multi-Token GDN Verify Recurrence):
 // compares slab-outer linear (T=2,4,8,16), tree (T=4,8,15,16 including primary_leaf with my_slot >= 0),
 // and snapshot (T=2,4,8,16) GDN kernels against step-by-step fg_gdn_step_x4_from for bitwise exactness.
 int fg_selftest_gdn_verify_slab(int nth) {
-    (void) nth;
 #if !defined(__ARM_NEON)
+    (void) nth;
     return 0;
 #else
+    if (!fg_test_delta_banks(nth, false) || !fg_test_delta_banks(nth, true)) {
+        std::fprintf(stderr, "fg_selftest_gdn_verify_slab FAIL two-bank replay nth=%d\n", nth);
+        return 1;
+    }
     constexpr int64_t S = 128;
     constexpr size_t SE = (size_t) (S * S);
     uint32_t rng = 0x7a2c91e3u;
@@ -22304,3 +22390,155 @@ int fg_selftest_v0518_qsa_0ulp(int nth) {
 
 // T2: MTP speculative decoding (verify / commit, the head graph, restricted draft output, self-test)
 #include "flash_mtp.inc"
+
+#if defined(__ARM_NEON)
+extern "C" {
+// Exercise the production verify / commit / rewind dispatch with two value heads
+// sharing a key. Reference snapshots are test-only and use the one-token kernel.
+static bool fg_test_delta_banks(int nth, bool enabled) {
+    constexpr int N = 128, H = 2, T = FG_GRAPH_SLOTS, SE = N * N * H;
+    fg_model model{};
+    model.shape.layers = 1;
+    model.shape.value_heads = H;
+    fg_ctx c{};
+    c.m = &model;
+    fg_ctx_set_gdn_delta_replay(&c, enabled);
+    c.fresh = false;
+    std::vector<float> base(SE), ref((T + 1) * SE), att(T * H * N), expected(att.size());
+    std::vector<float> q(T * N), k(T * N), v(T * H * N), g(T * H), b(T * H);
+    uint32_t seed = 9119;
+    auto fill = [&](std::vector<float> & buf, float scale, float bias) {
+        for (auto & x : buf) {
+            seed = seed * 1664525u + 1013904223u;
+            x = (seed >> 8) * 0x1p-24f * scale + bias;
+        }
+    };
+    fill(base, 0.5f, -0.25f);
+    ggml_tensor state{}, dst{}, inputs[5]{};
+    state.data = base.data();
+    c.s_l[0] = &state;
+    c.ensure_s_alt();
+    if (!c.s_alt_mem) return false;
+    std::unique_ptr<void, decltype(&std::free)> alt(c.s_alt_mem, std::free);
+    auto & pq = c.pend_qkv[0];
+    const auto storage = [&] {
+        return std::array<const float *, 4>{pq.k.data(), pq.v.data(), pq.g.data(), pq.b.data()};
+    };
+    const auto initial = storage();
+    if (pq.v.size() != T * H * N || pq.k.size() != T * SSM_KH * N ||
+        pq.g.size() != T * H || pq.b.size() != T * H) return false;
+    dst.data = att.data();
+    c.gdn_ud_v[0] = {&c, 0, 1, 0};
+    c.pend.gdn_layers = {0};
+    c.pend.two_bank = c.pend.rewind_ok = true;
+    c.toks.reserve(T);
+    // Alternate linear and binary tree verification at each width, then
+    // ensure a one-token verify replaces any previous journal tag.
+    for (int count : {16, 16, T, T, 1}) {
+        const bool tree = count > 1 && c.gdn_bank == 1;
+        c.tree.active = tree;
+        c.tree.primary_leaf = count - 1;
+        c.tree.n_branch_slots = tree ? count / 2 : 0;
+        fill(q, 0.2f, -0.1f);
+        fill(k, 0.2f, -0.1f);
+        fill(v, 1.0f, -0.5f);
+        fill(g, -0.5f, 0.0f);
+        fill(b, 1.0f, 0.0f);
+        auto input = [&](int i, float * data, int width, int heads) {
+            auto & a = inputs[i];
+            dst.src[i] = &a;
+            a.data = data;
+            a.ne[0] = width; a.ne[1] = heads; a.ne[2] = count; a.ne[3] = 1;
+            a.nb[0] = sizeof(float); a.nb[1] = width * sizeof(float);
+            a.nb[2] = heads * a.nb[1]; a.nb[3] = count * a.nb[2];
+        };
+        input(0, q.data(), N, 1);
+        input(1, k.data(), N, 1);
+        input(2, v.data(), N, H);
+        input(3, g.data(), 1, H);
+        input(4, b.data(), 1, H);
+        const int src = c.gdn_bank;
+        std::memcpy(ref.data(), c.gdn_bank_ptr(0, src), SE * sizeof(float));
+        for (int t = 0; t < count; ++t) {
+            const int par = tree && t ? (t - 1) / 2 : t - 1;
+            c.tree.parent[t] = par;
+            c.tree.branch_slot[t] = t < c.tree.n_branch_slots ? t : -1;
+            for (int h = 0; h < H; ++h) {
+                const int slot = t * H + h;
+                fg_gdn_step_x4_from(ref.data() + (t + 1) * SE + h * N * N,
+                                    ref.data() + (par + 1) * SE + h * N * N,
+                                    q.data() + t * N, k.data() + t * N, v.data() + slot * N,
+                                    g[slot], b[slot], N, expected.data() + slot * N, true);
+            }
+        }
+        for (int ith = 0; ith < nth; ++ith) fg_gdn_x4_op(&dst, ith, nth, &c.gdn_ud_v[0]);
+        auto matches = [&](int bank, int prefix) {
+            return std::memcmp(c.gdn_bank_ptr(0, bank), ref.data() + prefix * SE, SE * sizeof(float)) == 0;
+        };
+        if (!matches(src, 0) || !matches(src ^ 1, count) ||
+            std::memcmp(att.data(), expected.data(), count * H * N * sizeof(float)) ||
+            (pq.b[0] == GDN_DELTA_TAG) != (count > 1 && enabled)) return false;
+        // Full acceptance first (bank flip), then every shorter path. Each
+        // commit starts from the preserved bank. Carry the last result forward.
+        for (int target = count - 1; target >= 0; --target) {
+            int32_t path[T];
+            int len = 0;
+            for (int t = target; t >= 0; t = c.tree.parent[t]) path[len++] = t;
+            std::reverse(path, path + len);
+            c.gdn_bank = src;
+            c.pend.active = true;
+            c.pend.n = c.pend.active_n = count;
+            c.pend.tree_mode = tree;
+            c.pend.tree_primary_leaf = count - 1;
+            if (fg_commit(&c, 0) != -2 || !matches(src, 0)) return false;
+            const int rc = tree ? fg_commit_tree(&c, path, len) : fg_commit(&c, len);
+            if (rc || !matches(c.gdn_bank, target + 1)) return false;
+            if (len > 1 && (fg_rewind(&c, len / 2) || !matches(c.gdn_bank, path[len / 2 - 1] + 1))) return false;
+            if (!matches(src, 0) || storage() != initial) return false;
+        }
+    }
+    return true;
+}
+} // extern "C"
+#endif
+#else // FG_GDN_REPLAY_SELFTEST
+#include <initializer_list>
+// The native graph build is Arm-only. Exercise the same replay kernel on host CI
+// against a scalar recurrence, with fixed storage across successive rollbacks.
+int main() {
+    constexpr int N = 128, T = 25;
+    static float base[N*N], state[N*N], got[N*N], k[T][N], d[T][N], g[T];
+    const float * keys[T], * deltas[T];
+    unsigned seed = 9119;
+    auto rnd = [&]() {
+        seed = 1664525u * seed + 1013904223u;
+        return (seed >> 8) * 0x1p-23f - 1.0f;
+    };
+    for (float & x : base) x = rnd();
+    for (int count : {16, T, 16, T}) {
+        std::memcpy(state, base, sizeof(base));
+        for (int t = 0; t <= count; ++t) {
+            fg_gdn_delta_replay(got, base, keys, deltas, g, t, N);
+            if (std::memcmp(got, state, sizeof(got))) return 1;
+            if (t == count) break;
+            keys[t] = k[t];
+            deltas[t] = d[t];
+            g[t] = std::exp(-std::fabs(rnd()));
+            const float beta = std::fabs(rnd());
+            for (float & x : k[t]) x = rnd() * 0.15f;
+            for (int i = 0; i < N; ++i) {
+                float * row = state + i * N;
+                float dot = 0;
+                for (int j = 0; j < N; ++j) {
+                    row[j] *= g[t];
+                    dot = std::fmaf(row[j], k[t][j], dot);
+                }
+                d[t][i] = (rnd() - dot) * beta;
+                for (int j = 0; j < N; ++j)
+                    row[j] = std::fmaf(k[t][j], d[t][i], row[j]);
+            }
+        }
+        fg_gdn_delta_replay(base, base, keys, deltas, g, count / 2, N);
+    }
+}
+#endif // FG_GDN_REPLAY_SELFTEST

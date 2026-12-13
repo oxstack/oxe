@@ -430,7 +430,14 @@ static inline void lut4_r4_vl_smmla_run(int8x16_t lut, int64_t nb, int64_t ng,
     }
 }
 
-static inline void lut4_r4_vl_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
+// Keep Clang from reserving the fallback's 16 KiB activation buffer in
+// the public entry points on top of the assembly path's own scratch.
+#ifdef QWEN4_LUT4_ASM
+#define LUT4_CORE static __attribute__((noinline))
+#else
+#define LUT4_CORE static inline
+#endif
+LUT4_CORE void lut4_r4_vl_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
                                          const block_lut4_r4 * bx,
                                          const block_q8_K * const y[8],
                                          float * const * s,
@@ -445,7 +452,7 @@ static inline void lut4_r4_vl_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
     lut4_r4_vl_smmla_run(lut, nb, ng, bx, y, xp_buf, use_pre, s, n_pairs, has_odd);
 }
 
-static inline void lut4_r4_vl_gate_up_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
+LUT4_CORE void lut4_r4_vl_gate_up_smmla_core(int8x16_t lut, int64_t nb, int64_t ng,
                                                  const block_lut4_r4 * bx_gate,
                                                  const block_lut4_r4 * bx_up,
                                                  const block_q8_K * const y[8],
@@ -461,6 +468,8 @@ static inline void lut4_r4_vl_gate_up_smmla_core(int8x16_t lut, int64_t nb, int6
     lut4_r4_vl_smmla_run(lut, nb, ng, bx_gate, y, xp_buf, use_pre, s_gate, n_pairs, has_odd);
     lut4_r4_vl_smmla_run(lut, nb, ng, bx_up,   y, xp_buf, use_pre, s_up,   n_pairs, has_odd);
 }
+
+#undef LUT4_CORE
 
 // Wide single-unpack SMMLA path for nl in 9..=16 (n_pairs = 5..8, optional odd lane):
 // Unpacks block_lut4_r4 nibbles & LUT ONCE per (ibl, ib32) across all 9..16 lanes, keeping
@@ -653,9 +662,43 @@ static __attribute__((noinline)) void lut4_r4_vl_gate_up_smmla_wide_core(int8x16
     lut4_r4_vl_smmla_wide_run(lut, nb, ng, bx_gate, y, xp_buf, use_pre, s_gate, n_pairs, has_odd);
     lut4_r4_vl_smmla_wide_run(lut, nb, ng, bx_up,   y, xp_buf, use_pre, s_up,   n_pairs, has_odd);
 }
+
+#ifdef QWEN4_LUT4_ASM
+_Static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, d) == 0 &&
+               offsetof(block_q8_K, qs) == 4, "pf_lut4.S Q8_K layout");
+_Static_assert(offsetof(block_lut4_r4, sc) == 16 && offsetof(block_lut4_r4, qs) == 48,
+               "pf_lut4.S weight layout");
+
+typedef void lut4_kernel(const block_lut4_r4 *, const void *, const block_q8_K * const *,
+                         float * const *, int64_t, int64_t, int, int8x16_t);
+extern void pf_lut4_pack(void *, const block_q8_K * const *, int64_t, int);
+extern void pf_lut4_decode(const block_lut4_r4 *, const block_q8_K *, float *, int64_t, int64_t, int8x16_t);
+extern lut4_kernel pf_lut4_1, pf_lut4_2, pf_lut4_3, pf_lut4_4, pf_lut4_5, pf_lut4_6, pf_lut4_7, pf_lut4_8;
+
+// Keep the existing staging bounds and share the packed activation across gate and up.
+// A duplicate last input supplies the unused SMMLA column. Only nl destinations exist.
+static __attribute__((noinline)) void lut4_asm_run(int8x16_t lut, int64_t nb, int64_t ng,
+        const block_lut4_r4 * bx, const block_lut4_r4 * up, const block_q8_K ** y,
+        float * const * s, float * const * s_up, int nl) {
+    static lut4_kernel * const kernels[] = {
+        pf_lut4_1, pf_lut4_2, pf_lut4_3, pf_lut4_4, pf_lut4_5, pf_lut4_6, pf_lut4_7, pf_lut4_8
+    };
+    const int pairs = (nl + 1) / 2;
+    lut4_kernel * kernel = kernels[pairs - 1];
+    if (nl & 1) y[nl] = y[nl - 1];
+    // Bounded by the dispatch guard (8 pairs x 16 blocks x 512 B).
+    // Pack only the active blocks so short K does not stride by 8 KiB.
+    _Alignas(64) int8_t xp[pairs][nb][512];
+    pf_lut4_pack(xp, y, nb, pairs);
+    kernel(bx, xp, y, s, nb, ng, nl, lut);
+    if (up) kernel(up, xp, y, s_up, nb, ng, nl, lut);
+}
+#endif
 #endif
 
 // Multi-lane GEMV/GEMM for 4-row pre-interleaved block_lut4_r4 (nl in 1..=16, nrows % 4 == 0):
+// Assembly uses padded pairs for nl >= 2 within the staging limits.
+// Intrinsics fallback:
 // - nl == 1: single-stream 4-row SDOT with 2-block streaming lookahead (`PRFM PLDL1STRM`).
 // - nl in 2..=8: 4-row x floor(nl/2) ARMv8.6 i8mm SMMLA tiles + exact 4-row SDOT tail for odd nl.
 // - nl in 9..=16: single-unpack wide SMMLA across all 5..8 lane pairs (+ odd SDOT tail).
@@ -668,6 +711,12 @@ void pf_expert_lut4_vl(int kind, int64_t ne00, const void * vx, int64_t nrows,
     const int8x16_t lut = lut4_load_lut(kind);
 
     if (nl == 1) {
+#if defined(QWEN4_LUT4_ASM) && defined(__ARM_FEATURE_MATMUL_INT8)
+        if (nb > 0 && ng > 0) {
+            pf_lut4_decode(bx, vy[0], s[0], nb, ng, lut);
+            return;
+        }
+#endif
         const uint8x16_t m4 = vdupq_n_u8(0x0f);
         const int32x4_t vz = vdupq_n_s32(0);
         const block_q8_K * y0 = (const block_q8_K *) vy[0];
@@ -722,6 +771,12 @@ void pf_expert_lut4_vl(int kind, int64_t ne00, const void * vx, int64_t nrows,
     for (int l = 0; l < nl; ++l) y[l] = (const block_q8_K *) vy[l];
 
 #if defined(__ARM_FEATURE_MATMUL_INT8)
+#ifdef QWEN4_LUT4_ASM
+    if (ng > 0 && nb > 0 && nb <= (nl <= 8 ? 8 : 16)) {
+        lut4_asm_run(lut, nb, ng, bx, NULL, y, s, NULL, nl);
+        return;
+    }
+#endif
     switch (nl) {
         case  2: lut4_r4_vl_smmla_core(lut, nb, ng, bx, y, s, 1, 0); return;
         case  3: lut4_r4_vl_smmla_core(lut, nb, ng, bx, y, s, 1, 1); return;
@@ -769,6 +824,12 @@ void pf_expert_lut4_vl_gate_up(int kind, int64_t ne00,
     const int8x16_t lut = lut4_load_lut(kind);
     const block_q8_K * y[16];
     for (int l = 0; l < nl; ++l) y[l] = (const block_q8_K *) vy[l];
+#ifdef QWEN4_LUT4_ASM
+    if (ng > 0 && nb > 0 && nb <= (nl <= 8 ? 8 : 16)) {
+        lut4_asm_run(lut, nb, ng, bx_gate, bx_up, y, s_gate, s_up, nl);
+        return;
+    }
+#endif
     switch (nl) {
         case  2: lut4_r4_vl_gate_up_smmla_core(lut, nb, ng, bx_gate, bx_up, y, s_gate, s_up, 1, 0); return;
         case  3: lut4_r4_vl_gate_up_smmla_core(lut, nb, ng, bx_gate, bx_up, y, s_gate, s_up, 1, 1); return;

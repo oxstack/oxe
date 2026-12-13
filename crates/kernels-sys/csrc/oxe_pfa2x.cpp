@@ -98,15 +98,104 @@ static inline void px_k8(float16x8_t (&acc)[PX_MR][2], const __fp16 * B, int64_t
     px_step<7, false>(acc, b, a + 7 * as);
 }
 
+#ifdef KERNELS_SYS_PFA2X_ASM
+// A single fold has 16 independent FP16 chains. Keep the initial multiply
+// distinct (including its sign of zero), then visit every k in order.
+// The compiler still owns the FP32 fold, rescaling and validity mask.
+template <int FOLD>
+static inline __attribute__((always_inline)) void px_fold_tile(
+        float16x8_t (&acc)[PX_MR][2], const __fp16 *B, int64_t bs, const __fp16 *A, int64_t as, int k0) {
+    const __fp16 *a = A + (int64_t) k0 * as;
+    const __fp16 *b = B + k0;
+    // B must occupy low registers for FP16 by-element instructions.
+    // Walk rows 0..3 and 4..7 independently. LD1 reads one A row.
+    // Separate outputs prevent GCC from materializing the array on the stack.
+    float16x8_t r00, r01, r10, r11, r20, r21, r30, r31;
+    float16x8_t r40, r41, r50, r51, r60, r61, r70, r71;
+    asm volatile(R"(
+        .macro rows
+        mov x9, %[b]
+        add x10, %[b], %[bs], lsl #2
+        ld1 {v0.8h}, [x9], %[bs]
+        ld1 {v4.8h}, [x10], %[bs]
+        ld1 {v1.8h}, [x9], %[bs]
+        ld1 {v5.8h}, [x10], %[bs]
+        ld1 {v2.8h}, [x9], %[bs]
+        ld1 {v6.8h}, [x10], %[bs]
+        ldr q3, [x9]
+        ldr q7, [x10]
+        add %[b], %[b], #16
+        .endm
+        .macro column op, lane
+        ld1 {v16.8h, v17.8h}, [%[a]], %[as]
+        \op %0.8h, v16.8h, v0.h[\lane]
+        \op %1.8h, v17.8h, v0.h[\lane]
+        \op %2.8h, v16.8h, v1.h[\lane]
+        \op %3.8h, v17.8h, v1.h[\lane]
+        \op %4.8h, v16.8h, v2.h[\lane]
+        \op %5.8h, v17.8h, v2.h[\lane]
+        \op %6.8h, v16.8h, v3.h[\lane]
+        \op %7.8h, v17.8h, v3.h[\lane]
+        \op %8.8h, v16.8h, v4.h[\lane]
+        \op %9.8h, v17.8h, v4.h[\lane]
+        \op %10.8h, v16.8h, v5.h[\lane]
+        \op %11.8h, v17.8h, v5.h[\lane]
+        \op %12.8h, v16.8h, v6.h[\lane]
+        \op %13.8h, v17.8h, v6.h[\lane]
+        \op %14.8h, v16.8h, v7.h[\lane]
+        \op %15.8h, v17.8h, v7.h[\lane]
+        .endm
+        .macro group first
+        rows
+        column \first, 0
+        column fmla, 1
+        column fmla, 2
+        column fmla, 3
+        column fmla, 4
+        column fmla, 5
+        column fmla, 6
+        column fmla, 7
+        .endm
+        group fmul
+        .rept %c[extra]
+        group fmla
+        .endr
+        .purgem group
+        .purgem column
+        .purgem rows
+    )"
+        : "=w"(r00), "=w"(r01), "=w"(r10), "=w"(r11),
+          "=w"(r20), "=w"(r21), "=w"(r30), "=w"(r31),
+          "=w"(r40), "=w"(r41), "=w"(r50), "=w"(r51),
+          "=w"(r60), "=w"(r61), "=w"(r70), "=w"(r71),
+          [a] "+&r"(a), [b] "+&r"(b)
+        : [as] "r"(as * sizeof(*a)), [bs] "r"(bs * sizeof(*b)), [extra] "i"(FOLD / 8 - 1)
+        : "x9", "x10", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "memory");
+    acc[0][0] = r00; acc[0][1] = r01;
+    acc[1][0] = r10; acc[1][1] = r11;
+    acc[2][0] = r20; acc[2][1] = r21;
+    acc[3][0] = r30; acc[3][1] = r31;
+    acc[4][0] = r40; acc[4][1] = r41;
+    acc[5][0] = r50; acc[5][1] = r51;
+    acc[6][0] = r60; acc[6][1] = r61;
+    acc[7][0] = r70; acc[7][1] = r71;
+}
+
+#endif
+
 // Scores: C[i][c] (f32, row stride cs) = sum over k < K of B[i][k] * A[k][c], f16 chains of FOLD.
 template <int FOLD>
 static inline void px_mk_qk(int K, const __fp16 * B, int64_t bs, const __fp16 * A, int64_t as, float * C, int64_t cs) {
     for (int k0 = 0; k0 < K; k0 += FOLD) {
         float16x8_t acc[PX_MR][2];
+#ifdef KERNELS_SYS_PFA2X_ASM
+        px_fold_tile<FOLD>(acc, B, bs, A, as, k0);
+#else
         px_k8<true>(acc, B, bs, A, as, k0);
         for (int k = k0 + 8; k < k0 + FOLD; k += 8) {
             px_k8<false>(acc, B, bs, A, as, k);
         }
+#endif
         for (int i = 0; i < PX_MR; i++) {
             float * c = C + i * cs;
             for (int h = 0; h < 2; h++) {
@@ -129,15 +218,34 @@ static inline void px_mk_pv(int K, const __fp16 * B, int64_t bs, const __fp16 * 
                             const float * alpha, const uint32_t * valid) {
     for (int k0 = 0; k0 < K; k0 += FOLD) {
         float16x8_t acc[PX_MR][2];
+#ifdef KERNELS_SYS_PFA2X_ASM
+        px_fold_tile<FOLD>(acc, B, bs, A, as, k0);
+#else
         px_k8<true>(acc, B, bs, A, as, k0);
         for (int k = k0 + 8; k < k0 + FOLD; k += 8) {
             px_k8<false>(acc, B, bs, A, as, k);
         }
+#endif
+#if defined(KERNELS_SYS_PFA2X_ASM) && defined(__GNUC__) && !defined(__clang__)
+        // Advance one row pointer. GCC otherwise hoists 32 addresses and
+        // reloads them from the stack in every fold.
+        float *row = C;
+#pragma GCC unroll 8
+        for (int i = 0; i < PX_MR; i++) {
+            if (i) row += cs;
+            asm("" : "+r"(row));
+#pragma GCC unroll 4
+            for (int q = 0; q < 4; q++) {
+                const uint32x4_t vm = vld1q_u32(valid + 4 * q);
+                const float32x4_t va = vld1q_f32(alpha + 4 * q);
+                float * c = row + 4 * q;
+#else
         for (int q = 0; q < 4; q++) {
             const uint32x4_t vm = vld1q_u32(valid + 4 * q);
             const float32x4_t va = vld1q_f32(alpha + 4 * q);
             for (int i = 0; i < PX_MR; i++) {
                 float * c = C + i * cs + 4 * q;
+#endif
                 const float32x4_t o = vld1q_f32(c);
                 float32x4_t n = k0 == 0 ? vmulq_f32(o, va) : o;
                 n = (q & 1) ? px_fold_hi(n, acc[i][q >> 1]) : px_fold_lo(n, acc[i][q >> 1]);

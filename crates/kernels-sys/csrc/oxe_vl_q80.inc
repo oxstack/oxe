@@ -16,6 +16,9 @@
 // computed as vmulq_f32(xd, wd) with xd = [d_a, d_b, d_a, d_b] (same operand order as the
 // reference's vmulq_f32(vcvt(ad), vcvt(bd))), then one vfmaq_f32 per block.
 
+#ifdef KERNELS_SYS_Q4K_ASM
+#include "oxe_vl_q80_asm.inc"
+#else
 namespace {
 
 // Dedicated 1-lane Q8_0 4x8 GEMV: hoists duplicated 8-byte activation pairs + f16->f32 scales
@@ -363,3 +366,4 @@ static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const vo
         oxe_vl_q80_run<8>(n, s, vx, vy, nl, nc);
     }
 }
+#endif  // KERNELS_SYS_Q4K_ASM

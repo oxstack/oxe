@@ -449,6 +449,28 @@ async fn answer<E: Engine>(
         Ok(b) => b,
         Err(e) => return json_resp(400, &crate::api::error_json(400, &e)),
     };
+    if method == "POST" && (path == "/v1/chat/completions" || path == "/completion") {
+        if let Some(reply) = try_handle_json_schema_request(
+            st.clone(),
+            &path,
+            &body,
+            session.clone(),
+            ephemeral,
+            mode_hdr,
+        )
+        .await
+        {
+            return match reply {
+                Reply::Json(code, v) => json_resp(code, &v),
+                Reply::Stream(rx) => Response::builder()
+                    .status(200)
+                    .header("Content-Type", "text/event-stream")
+                    .header("Cache-Control", "no-cache")
+                    .body(RBody::Chan(rx))
+                    .unwrap(),
+            };
+        }
+    }
     match handle_hints_with_key_and_mode(
         st,
         &method,
@@ -472,4 +494,524 @@ async fn answer<E: Engine>(
             .body(RBody::Chan(rx))
             .unwrap(),
     }
+}
+
+/// Tokenize a `/completion` prompt (`string`, token-ID array, or mixed array — identical to
+/// `service::State::tokenize_prompt` + `check_tokens`).
+fn tokenize_completion_prompt<E: Engine>(
+    st: &State<E>,
+    p: &serde_json::Value,
+    add_special: bool,
+) -> Result<(Vec<tokenizer::Token>, String), String> {
+    let toks = match p {
+        serde_json::Value::String(s) => st.tok.encode(s, add_special, true),
+        serde_json::Value::Array(a) => {
+            let mut out = Vec::new();
+            let mut first = true;
+            for x in a {
+                match x {
+                    serde_json::Value::Number(n) => out.push(
+                        n.as_u64()
+                            .and_then(|v| tokenizer::Token::try_from(v).ok())
+                            .ok_or("bad token")?,
+                    ),
+                    serde_json::Value::String(s) => {
+                        out.extend(st.tok.encode(s, add_special && first, true));
+                        first = false;
+                    }
+                    _ => return Err("prompt array must contain strings or token ids".into()),
+                }
+            }
+            out
+        }
+        _ => return Err("\"prompt\" must be a string or an array".into()),
+    };
+    if let Some(&bad_id) = toks.iter().find(|&&t| t as usize >= st.n_vocab) {
+        return Err(format!("token id {bad_id} out of vocab"));
+    }
+    if toks.is_empty() {
+        return Err("empty prompt".into());
+    }
+    let prompt_text = match p {
+        serde_json::Value::String(s) => s.clone(),
+        _ => st.tok.decode(&toks, true),
+    };
+    Ok((toks, prompt_text))
+}
+
+/// Run structured-output generation on a blocking thread with full cancellation & lifecycle parity
+/// (`DropCancel` on client disconnect, `st.begin_work()`, `st.preload` preemption, `st.fair`
+/// slicing, and `st.running` registration for SIGTERM shutdown cancellation).
+async fn run_structured_blocking<E: Engine, F>(
+    st: Arc<State<E>>,
+    prompt: Vec<tokenizer::Token>,
+    mut gp: crate::generate::GenParams,
+    mut on_partial: F,
+) -> Result<crate::generate::GenResult, crate::generate::GenError>
+where
+    F: FnMut(crate::generate::Partial) -> bool + Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let queued = std::time::Instant::now();
+    struct DropCancel(Arc<AtomicBool>, bool);
+    impl Drop for DropCancel {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    let flag = gp
+        .cancel
+        .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
+        .clone();
+    let mut guard = DropCancel(flag, false);
+    let work = st.begin_work();
+    if let Some(f) = st.preload.lock().unwrap().take() {
+        f.store(true, Ordering::SeqCst);
+    }
+    let r = tokio::task::spawn_blocking(move || {
+        let _work = work;
+        let mut gp = gp;
+        if st.fair.quantum().is_some() {
+            let r = crate::fair::run_sliced(&st, &prompt, &mut gp, queued, &mut on_partial);
+            if r.as_ref()
+                .is_ok_and(|r| r.timings.resume_src != "cold" && r.timings.preload_ms.is_some())
+            {
+                *st.preload_status.lock().unwrap() = serde_json::json!({"status": "used"});
+            }
+            return r;
+        }
+        let mut w = st.lock_worker();
+        if gp.cancelled() {
+            return Err(crate::generate::GenError::Cancelled);
+        }
+        gp.queue_ms = crate::generate::ms_since(queued);
+        *st.running.lock().unwrap() = gp.cancel.clone();
+        struct ClearRunning<'a>(&'a std::sync::Mutex<Option<Arc<AtomicBool>>>);
+        impl Drop for ClearRunning<'_> {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            }
+        }
+        let r = {
+            let _running = ClearRunning(&st.running);
+            w.generate(&st.tok, &prompt, &gp, &mut on_partial)
+        };
+        if w.last_resume.0 != "cold" && r.as_ref().is_ok_and(|r| r.timings.preload_ms.is_some()) {
+            *st.preload_status.lock().unwrap() = serde_json::json!({"status": "used"});
+        }
+        r
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(crate::generate::GenError::Engine(
+            crate::engine::EngineError(format!("worker panicked: {e}")),
+        ))
+    });
+    guard.1 = true;
+    r
+}
+
+/// Resolve per-request `(fast_mode, echoed_model)` identically to `service::State::resolve_request_mode`.
+fn resolve_structured_mode<E: Engine>(
+    st: &State<E>,
+    body: &serde_json::Value,
+    header_mode: Option<&str>,
+) -> (crate::engine::FastMode, String) {
+    let req_model = body.get("model").and_then(serde_json::Value::as_str);
+    let fast_alias = st
+        .cfg
+        .fast_alias
+        .as_deref()
+        .filter(|fa| !fa.is_empty() && *fa != st.cfg.model_name);
+    let turbo_alias = st
+        .turbo_alias
+        .as_deref()
+        .filter(|ta| !ta.is_empty() && *ta != st.cfg.model_name && Some(*ta) != fast_alias);
+    let matched_turbo_alias = turbo_alias.is_some_and(|ta| req_model == Some(ta));
+    let matched_fast_alias = fast_alias.is_some_and(|fa| req_model == Some(fa));
+    let body_mode = body
+        .get("oxe_mode")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body_fast = body
+        .get("oxe_fast")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let is_turbo = matched_turbo_alias
+        || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("turbo"))
+        || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("turbo"));
+    let is_fast = matched_fast_alias
+        || body_fast
+        || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"))
+        || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"));
+    let fast_mode = if is_turbo {
+        crate::engine::FastMode::Turbo(crate::engine::FastConfig::default_turbo())
+    } else if is_fast {
+        crate::engine::FastMode::NearLossless(crate::engine::FastConfig::default_near_lossless())
+    } else {
+        crate::engine::FastMode::Strict
+    };
+    let echoed = if matched_turbo_alias {
+        turbo_alias
+            .unwrap_or(st.cfg.model_name.as_str())
+            .to_string()
+    } else if matched_fast_alias {
+        fast_alias.unwrap_or(st.cfg.model_name.as_str()).to_string()
+    } else {
+        st.cfg.model_name.clone()
+    };
+    (fast_mode, echoed)
+}
+
+/// Attach per-token logprobs onto a streamed OpenAI `chat.completion.chunk` (identical to
+/// `service::attach_logprobs`).
+fn attach_chat_logprobs(
+    chunk: &mut serde_json::Value,
+    probs: &[crate::generate::TokenProbs],
+    post_sampling: bool,
+) {
+    if probs.is_empty() {
+        return;
+    }
+    if let Some(c) = chunk
+        .pointer_mut("/choices/0")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        c.insert(
+            "logprobs".into(),
+            serde_json::json!({"content": crate::api::probs_json(probs, post_sampling)}),
+        );
+    }
+}
+
+/// Format a non-cancellation generation error as an OpenAI error JSON object (identical to
+/// `service::gen_error_json`).
+fn structured_gen_error_json(e: crate::generate::GenError) -> serde_json::Value {
+    match e {
+        crate::generate::GenError::ExceedContext(np, nc) => crate::api::exceed_context_json(np, nc),
+        crate::generate::GenError::Engine(m) => crate::api::error_json(500, &m.0),
+        crate::generate::GenError::Cancelled => crate::api::error_json(500, "cancelled"),
+    }
+}
+
+/// Handle OpenAI `response_format: { "type": "json_schema", "json_schema": { "schema": ... } }`
+/// requests using the exact deterministic JSON Schema fast-forward engine (`crate::json_ff`),
+/// while leaving all other requests (`text`, `json_object`, `grammar`, etc.) on the standard
+/// `service` path untouched.
+async fn try_handle_json_schema_request<E: Engine>(
+    st: Arc<State<E>>,
+    path: &str,
+    body: &[u8],
+    session: Option<String>,
+    ephemeral: bool,
+    header_mode: Option<&str>,
+) -> Option<Reply> {
+    let b: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let rf = b.get("response_format")?;
+    let rf_type = rf
+        .as_object()
+        .and_then(|o| o.get("type"))
+        .and_then(serde_json::Value::as_str)?;
+    if rf_type != "json_schema" {
+        return None;
+    }
+
+    let is_chat = path == "/v1/chat/completions";
+    if is_chat {
+        if let Err(j) = crate::api::check_n(&b) {
+            return Some(Reply::Json(400, j));
+        }
+    }
+    let schema = match crate::json_ff::parse_response_format(rf) {
+        Ok(Some(s)) => Arc::new(s),
+        Ok(None) => return None,
+        Err(msg) => return Some(Reply::Json(400, crate::api::error_json(400, &msg))),
+    };
+    let mut gp = match crate::api::gen_params(&b, is_chat) {
+        Ok(g) => g,
+        Err(msg) => return Some(Reply::Json(400, crate::api::error_json(400, &msg))),
+    };
+    if !crate::api::has_length_field(&b) {
+        gp.n_predict = st.default_max_tokens;
+    }
+    gp.json_schema = Some(schema);
+    if gp.thinking_budget.is_some() {
+        return Some(Reply::Json(
+            400,
+            crate::api::error_json(
+                400,
+                "thinking_budget is not supported with json_schema response_format",
+            ),
+        ));
+    }
+    if let Some(ff) = b.get("json_ff").and_then(serde_json::Value::as_bool) {
+        gp.json_ff = ff;
+    }
+    let (fast_mode, model) = resolve_structured_mode(&st, &b, header_mode);
+    gp.fast_mode = fast_mode;
+    gp.ephemeral = ephemeral;
+    gp.session = session;
+
+    let (prompt, prompt_text) = if is_chat {
+        let rendered = if let Some(ref tmpl) = st.tmpl {
+            let inputs = match chat::chat_inputs(&b, &st.cfg.chat_opts, tmpl) {
+                Ok(i) => i,
+                Err(e) => {
+                    return Some(Reply::Json(
+                        400,
+                        crate::api::error_json(400, &e.to_string()),
+                    ))
+                }
+            };
+            match chat::apply(tmpl, &inputs) {
+                Ok(app) => app.prompt,
+                Err(e) => {
+                    return Some(Reply::Json(
+                        400,
+                        crate::api::error_json(400, &format!("{e:#}")),
+                    ))
+                }
+            }
+        } else {
+            let mut joined = String::new();
+            if let Some(msgs) = b.get("messages").and_then(serde_json::Value::as_array) {
+                for m in msgs {
+                    if let Some(c) = m.get("content").and_then(serde_json::Value::as_str) {
+                        joined.push_str(c);
+                        joined.push('\n');
+                    }
+                }
+            }
+            joined
+        };
+        let toks = st.tok.encode(&rendered, false, true);
+        if toks.is_empty() {
+            return Some(Reply::Json(
+                400,
+                crate::api::error_json(400, "empty prompt"),
+            ));
+        }
+        (toks, rendered)
+    } else {
+        let prompt_json = b
+            .get("prompt")
+            .cloned()
+            .unwrap_or(serde_json::Value::String(String::new()));
+        match tokenize_completion_prompt(&st, &prompt_json, true) {
+            Ok(pair) => pair,
+            Err(msg) => return Some(Reply::Json(400, crate::api::error_json(400, &msg))),
+        }
+    };
+
+    if prompt.len() >= st.n_ctx {
+        return Some(Reply::Json(
+            400,
+            crate::api::exceed_context_json(prompt.len(), st.n_ctx),
+        ));
+    }
+
+    let req_no = st.preempt_idle();
+    gp.req_no = Some(req_no);
+
+    let stream = b
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let post = b
+        .get("post_sampling_probs")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let return_tokens = b
+        .get("return_tokens")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let fingerprint = st.cfg.fingerprint.clone();
+
+    if !stream {
+        let res = run_structured_blocking(st.clone(), prompt, gp.clone(), |_| true).await;
+        return Some(match res {
+            Ok(r) => {
+                if is_chat {
+                    let meta = crate::api::ChatMeta {
+                        id: format!("chatcmpl-{}", crate::api::random_hex()),
+                        model,
+                        created: crate::api::now_secs(),
+                        fingerprint,
+                    };
+                    let msg = chat::ChatMsg {
+                        content: r.text.clone(),
+                        ..Default::default()
+                    };
+                    let mut resp = crate::api::chat_response(&meta, &msg, &r, gp.n_probs > 0, post);
+                    if r.timings.json_ff_tokens > 0 {
+                        resp["timings"]["json_ff_tokens"] =
+                            serde_json::json!(r.timings.json_ff_tokens);
+                        resp["timings"]["json_ff_jumps"] =
+                            serde_json::json!(r.timings.json_ff_jumps);
+                    }
+                    Reply::Json(200, resp)
+                } else {
+                    let mut resp = crate::api::completion_final(
+                        &model,
+                        &prompt_text,
+                        &r,
+                        false,
+                        &gp,
+                        return_tokens,
+                        post,
+                    );
+                    if r.timings.json_ff_tokens > 0 {
+                        resp["timings"]["json_ff_tokens"] =
+                            serde_json::json!(r.timings.json_ff_tokens);
+                        resp["timings"]["json_ff_jumps"] =
+                            serde_json::json!(r.timings.json_ff_jumps);
+                    }
+                    Reply::Json(200, resp)
+                }
+            }
+            Err(crate::generate::GenError::ExceedContext(np, nc)) => {
+                Reply::Json(400, crate::api::exceed_context_json(np, nc))
+            }
+            Err(crate::generate::GenError::Cancelled) => {
+                Reply::Json(499, crate::api::error_json(499, "request cancelled"))
+            }
+            Err(e) => Reply::Json(500, crate::api::error_json(500, &format!("{e:?}"))),
+        });
+    }
+
+    let (tx, rx) = mpsc::channel::<String>(256);
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    gp.cancel = Some(cancel_flag.clone());
+    let done_notify = Arc::new(tokio::sync::Notify::new());
+    {
+        let done_bg = done_notify.clone();
+        let tx_bg = tx.clone();
+        let flag_bg = cancel_flag.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = done_bg.notified() => {}
+                _ = tx_bg.closed() => {
+                    flag_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        });
+    }
+
+    let meta = crate::api::ChatMeta {
+        id: format!("chatcmpl-{}", crate::api::random_hex()),
+        model: model.clone(),
+        created: crate::api::now_secs(),
+        fingerprint,
+    };
+    let fast_sse = crate::api::ChatChunkFast::new(&meta);
+    let n_prompt = prompt.len();
+    let stall = st.stream_stall;
+    tokio::spawn(async move {
+        struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _cancel_guard = NotifyOnDrop(done_notify);
+        if is_chat
+            && !matches!(
+                tokio::time::timeout(stall, tx.send(fast_sse.sse_role_chunk())).await,
+                Ok(Ok(()))
+            )
+        {
+            return;
+        }
+        let tx2 = tx.clone();
+        let fast_sse2 = crate::api::ChatChunkFast::new(&meta);
+        let meta_cb = crate::api::ChatMeta {
+            id: meta.id.clone(),
+            model: meta.model.clone(),
+            created: meta.created,
+            fingerprint: meta.fingerprint.clone(),
+        };
+        let want_logprobs = gp.n_probs > 0;
+        let probs_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probs_sent2 = probs_sent.clone();
+        let res = run_structured_blocking(st.clone(), prompt, gp.clone(), move |part| {
+            if part.text.is_empty() && part.probs.is_empty() {
+                return true;
+            }
+            probs_sent2.fetch_add(part.probs.len(), std::sync::atomic::Ordering::Relaxed);
+            let frame = if is_chat {
+                if want_logprobs && !part.probs.is_empty() {
+                    let mut chunk = crate::api::chat_chunk(
+                        &meta_cb,
+                        serde_json::json!({"content": part.text}),
+                        None,
+                    );
+                    attach_chat_logprobs(&mut chunk, &part.probs, post);
+                    format!("data: {}\n\n", serde_json::to_string(&chunk).unwrap())
+                } else {
+                    fast_sse2.sse_text_delta("", &part.text)
+                }
+            } else {
+                let j = crate::api::completion_partial(
+                    &part.text,
+                    part.n_decoded,
+                    n_prompt,
+                    &part.probs,
+                    post,
+                );
+                format!("data: {}\n\n", serde_json::to_string(&j).unwrap())
+            };
+            crate::service::send_frame(&tx2, frame, stall)
+        })
+        .await;
+        match res {
+            Ok(r) => {
+                let sent_n = probs_sent
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(r.probs.len());
+                let final_frame = if is_chat {
+                    let mut fin = crate::api::chat_chunk(
+                        &meta,
+                        serde_json::json!({}),
+                        Some(crate::api::finish_reason(r.stop, false)),
+                    );
+                    if want_logprobs && sent_n < r.probs.len() {
+                        attach_chat_logprobs(&mut fin, &r.probs[sent_n..], post);
+                    }
+                    format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        serde_json::to_string(&fin).unwrap()
+                    )
+                } else {
+                    let mut fin = crate::api::completion_final(
+                        &model,
+                        &prompt_text,
+                        &r,
+                        true,
+                        &gp,
+                        return_tokens,
+                        post,
+                    );
+                    if sent_n < r.probs.len() {
+                        fin["completion_probabilities"] =
+                            crate::api::probs_json(&r.probs[sent_n..], post);
+                    }
+                    format!("data: {}\n\n", serde_json::to_string(&fin).unwrap())
+                };
+                let _ = tokio::time::timeout(stall, tx.send(final_frame)).await;
+            }
+            Err(crate::generate::GenError::Cancelled) => {}
+            Err(e) => {
+                let err_frame = format!(
+                    "data: {}\n\n",
+                    serde_json::to_string(&structured_gen_error_json(e)).unwrap()
+                );
+                let _ = tokio::time::timeout(stall, tx.send(err_frame)).await;
+            }
+        }
+    });
+    Some(Reply::Stream(rx))
 }

@@ -45,6 +45,7 @@ pub mod npu_prefill;
 pub mod pf_plan;
 pub mod ple_io;
 pub mod qsa_kv_pager;
+pub mod qsa_shared_scan;
 pub mod qwen4_experts;
 pub mod sidecar;
 pub mod stream;
