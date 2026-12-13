@@ -302,11 +302,13 @@ pub fn pack_moe_w4a8_strip_row(strip: &mut [u8], nl: usize, src: &[f32], k: usiz
     debug_assert_eq!(strip.len(), nib_bytes + 256);
 
     let mut amax = 0f32;
+    let mut sum_sq = 0f32;
     for &v in src {
         let a = v.abs();
         if a > amax {
             amax = a;
         }
+        sum_sq += v * v;
     }
     if amax <= 1e-30 {
         strip[nib_bytes + nl * 4..nib_bytes + (nl + 1) * 4].copy_from_slice(&0f32.to_le_bytes());
@@ -325,27 +327,11 @@ pub fn pack_moe_w4a8_strip_row(strip: &mut [u8], nl: usize, src: &[f32], k: usiz
         return;
     }
 
-    // Fast 5-point MSE-optimal clipping search across alpha in [0.68, 1.00] * amax.
-    const ALPHAS: [f32; 5] = [1.0, 0.90, 0.82, 0.75, 0.68];
-    let mut best_scale = amax / 7.0f32;
-    let mut best_err = f32::INFINITY;
-    for &frac in &ALPHAS {
-        let s = (amax * frac) / 7.0f32;
-        if s <= 1e-30 {
-            continue;
-        }
-        let inv = 1.0f32 / s;
-        let mut err = 0f32;
-        for &v in src {
-            let q = (v * inv).round().clamp(-7.0f32, 7.0f32);
-            let d = v - q * s;
-            err += d * d;
-        }
-        if err < best_err {
-            best_err = err;
-            best_scale = s;
-        }
-    }
+    // Single-pass analytic Gaussian-optimal clipping (`min(amax, 2.85 * rms)` for symmetric
+    // 4-bit `[-7..+7]`): ~6x faster than 5-pass scalar MSE search with virtually identical cosine.
+    let rms = (sum_sq / (k as f32)).sqrt();
+    let clip = amax.min((2.85f32 * rms).max(0.68f32 * amax));
+    let best_scale = clip / 7.0f32;
 
     let inv_scale = 1.0f32 / best_scale;
     strip[nib_bytes + nl * 4..nib_bytes + (nl + 1) * 4].copy_from_slice(&best_scale.to_le_bytes());

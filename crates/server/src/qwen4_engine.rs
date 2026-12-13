@@ -3028,11 +3028,18 @@ impl Qwen4Engine {
             ..FgOptions::default()
         });
         qwen4exp::graph::set_dense_gemm(true);
+        #[cfg(feature = "flash-npu")]
+        let (qsa_attn_tag, w4a8_moe_active) = npu.as_deref().map_or(("qsa-off", false), |n| {
+            (n.qsa_attn_identity(), n.moe_w4a8_active())
+        });
+        #[cfg(not(feature = "flash-npu"))]
+        let (qsa_attn_tag, w4a8_moe_active) = ("qsa-off", false);
         let has_mtp = usize::from(mtp.is_some());
         let kv_tag = if kv_v_q4 { " kv=q80k_q40v" } else { "" };
+        let w4a8_tag = if w4a8_moe_active { " w4a8_moe=1" } else { "" };
         let state_id = weights.files.iter().try_fold(
             format!(
-                "qwen4-compact-v4 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}"
+                "qwen4-compact-v4 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}{w4a8_tag}"
             ),
             |mut id, shard| {
                 let m = shard.file().metadata().ok()?;
@@ -3050,12 +3057,6 @@ impl Qwen4Engine {
                 Some(id)
             },
         );
-        #[cfg(feature = "flash-npu")]
-        let (qsa_attn_tag, w4a8_moe_active) = npu.as_deref().map_or(("qsa-off", false), |n| {
-            (n.qsa_attn_identity(), n.moe_w4a8_active())
-        });
-        #[cfg(not(feature = "flash-npu"))]
-        let (qsa_attn_tag, w4a8_moe_active) = ("qsa-off", false);
         let arith_id = format_qwen4_arith_id(
             effective_npu_mode,
             gpu_mode,

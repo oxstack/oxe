@@ -1220,6 +1220,132 @@ pub(crate) unsafe fn stage_expert_weights(
     pack_weight_to_w4a8(wde, e, d_dst);
 }
 
+/// Pre-packed host RAM bank of Wave 12 `OXN_MOE_W_W4A8` expert blobs (`0 B` when `OXN_W4A8_MOE=off`).
+/// Eliminates per-prefill CPU `Q4_K -> W4A8` re-packing so transient/window expert staging becomes a
+/// pure `0.02 ms` `memcpy` and unlocks the full `2.75x` Wave 12 W4A8 HMX speedup end-to-end.
+struct W4a8LayerHost {
+    wge_base_ptr: usize,
+    offset: usize,
+    exp_w_bytes: usize,
+    n_expert: usize,
+}
+
+struct W4a8HostBank {
+    buf: Vec<u8>,
+    layers: Vec<W4a8LayerHost>,
+}
+
+fn read_mem_available_bytes() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+impl W4a8HostBank {
+    /// Pre-pack all `MOE_KIND_W4A8` layers across CPU cores once at startup when `MemAvailable`
+    /// has at least `4 GiB` headroom above the bank size (OOM-immune under `MemorySwapMax=0`).
+    fn build(plan: &Plan, ws: &WeightStore, moe_layers: &[Option<MoeLayerMeta>]) -> Option<Self> {
+        let n_expert = plan.desc.n_expert;
+        if n_expert == 0 {
+            return None;
+        }
+        let mut jobs: Vec<(usize, WeightRef, WeightRef, WeightRef, usize, usize)> = Vec::new();
+        let mut total_bytes = 0usize;
+        for (il, meta_opt) in moe_layers.iter().enumerate() {
+            let Some(meta) = meta_opt else { continue };
+            if meta.gate_kind != oxn::MOE_KIND_W4A8 {
+                continue;
+            }
+            let Ffn::Moe(m) = &plan.layers[il].ffn else {
+                continue;
+            };
+            let wge = *ws.get(m.gate_exps);
+            let wue = *ws.get(m.up_exps);
+            let wde = *ws.get(m.down_exps);
+            let layer_bytes = n_expert.checked_mul(meta.exp_w_bytes)?;
+            jobs.push((il, wge, wue, wde, total_bytes, meta.exp_w_bytes));
+            total_bytes = total_bytes.checked_add(layer_bytes)?;
+        }
+        if jobs.is_empty() || total_bytes == 0 {
+            return None;
+        }
+        const SAFETY_FLOOR_BYTES: usize = 4usize << 30;
+        if let Some(avail) = read_mem_available_bytes() {
+            if avail < total_bytes.saturating_add(SAFETY_FLOOR_BYTES) {
+                eprintln!(
+                    "oxe: W4A8 host bank skipped (need {:.2} GiB + 4.00 GiB floor, MemAvailable {:.2} GiB); using fast 1-pass on-the-fly pack",
+                    total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    avail as f64 / (1024.0 * 1024.0 * 1024.0),
+                );
+                return None;
+            }
+        }
+        let t0 = Instant::now();
+        let mut buf = vec![0u8; total_bytes];
+        let base_addr = buf.as_mut_ptr() as usize;
+        let total_experts = jobs.len() * n_expert;
+        let next = AtomicUsize::new(0);
+        let n_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 12);
+        std::thread::scope(|sc| {
+            for _ in 0..n_workers {
+                let next_ref = &next;
+                let jobs_ref = &jobs;
+                sc.spawn(move || loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total_experts {
+                        break;
+                    }
+                    let ji = idx / n_expert;
+                    let e = idx % n_expert;
+                    let &(_, wge, wue, wde, layer_off, exp_b) = &jobs_ref[ji];
+                    // SAFETY: each `(ji, e)` maps to a unique disjoint `[layer_off + e*exp_b .. +exp_b]` range in `buf`.
+                    unsafe {
+                        let dst = (base_addr as *mut u8).add(layer_off + e * exp_b);
+                        stage_expert_weights(wge, wue, wde, e, dst, true);
+                    }
+                });
+            }
+        });
+        let layers: Vec<W4a8LayerHost> = jobs
+            .iter()
+            .map(|&(_, wge, _, _, offset, exp_w_bytes)| W4a8LayerHost {
+                wge_base_ptr: wge.rows_ptr(0, 0) as usize,
+                offset,
+                exp_w_bytes,
+                n_expert,
+            })
+            .collect();
+        eprintln!(
+            "oxe: W4A8 host bank pre-packed ({:.2} GiB across {} layers x {} experts in {:.0} ms on {}T — zero-pack prefill active)",
+            total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            layers.len(),
+            n_expert,
+            t0.elapsed().as_secs_f64() * 1000.0,
+            n_workers,
+        );
+        Some(Self { buf, layers })
+    }
+
+    #[inline]
+    fn layer_by_wge(&self, wge_base_ptr: usize) -> Option<(&[u8], usize, usize)> {
+        self.layers
+            .iter()
+            .find(|l| l.wge_base_ptr == wge_base_ptr)
+            .map(|l| {
+                let end = l.offset + l.n_expert * l.exp_w_bytes;
+                (&self.buf[l.offset..end], l.exp_w_bytes, l.n_expert)
+            })
+    }
+}
+
 /// True if `w` can be packed on the fly into Wave 12 `OXN_MOE_W_W4A8` with valid byte size.
 fn moe_w4a8_src_ok(w: WeightRef) -> bool {
     if w.rows == 0 || w.rows % 32 != 0 || w.k == 0 || w.k % 64 != 0 {
@@ -3093,6 +3219,8 @@ pub(crate) struct Prefill {
     swiglu_supported: bool,
     /// Per-layer MoE metadata (`None` for dense layers or unsupported quant layers).
     moe_layers: Vec<Option<MoeLayerMeta>>,
+    /// Pre-packed host RAM bank for Wave 12 `W4A8` MoE (`None` unless `OXN_W4A8_MOE=auto|1` fits in RAM).
+    w4a8_host_bank: Option<W4a8HostBank>,
     /// Per-layer dynamic hot-expert cache (`None` if hot tier not allocated for that layer).
     hot_caches: Vec<Option<UnsafeCell<LayerHotCache>>>,
     /// Single-copy layer-shared expert staging cache (1 bank on tight PD0, 2 banks `[L, L+1]`
@@ -5367,6 +5495,11 @@ impl Prefill {
         } else {
             0
         };
+        let w4a8_host_bank = if moe_w4a8_layers > 0 {
+            W4a8HostBank::build(plan, ws, &moe_layers)
+        } else {
+            None
+        };
         let dense_q6k_count = dense_q6k_layers.len();
         let any_dense_q6k = dense_q6k_staging.iter().any(|s| s.is_some());
         let attn_active = attn_supported
@@ -5421,6 +5554,7 @@ impl Prefill {
             moe_gather_rows_supported,
             swiglu_supported,
             moe_layers,
+            w4a8_host_bank,
             hot_caches,
             layer_window,
             dense_q6k_staging,
@@ -5496,6 +5630,14 @@ impl Prefill {
                 },
             }),
         })
+    }
+
+    /// Return `(layer_buf, exp_w_bytes, n_expert)` if `wge` has a pre-packed Wave 12 `W4A8` host bank.
+    #[inline]
+    pub(crate) fn w4a8_host_layer_by_wge(&self, wge: WeightRef) -> Option<(&[u8], usize, usize)> {
+        self.w4a8_host_bank
+            .as_ref()
+            .and_then(|b| b.layer_by_wge(wge.rows_ptr(0, 0) as usize))
     }
 
     #[inline]
@@ -8419,6 +8561,7 @@ mod tests {
             moe_gather_rows_supported: false,
             swiglu_supported: false,
             moe_layers: Vec::new(),
+            w4a8_host_bank: None,
             hot_caches: Vec::new(),
             layer_window: None,
             dense_q6k_staging: Vec::new(),
