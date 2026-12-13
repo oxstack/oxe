@@ -9966,8 +9966,12 @@ struct G {
     ggml_tensor * new_pool_idxs_b = nullptr, * new_pool_flat_b = nullptr, * new_pool_rep_b = nullptr, * new_pool_pos_b = nullptr;
     ggml_tensor * kv_wr_tok[N_LAYER] = {};
 
+    bool layer_kv_paged(int il) const {
+        return c.kv_paged && il >= 0 && il <= N_LAYER && c.qsa_layer_map[il] >= 0;
+    }
+
     ggml_tensor * emit_kv_write(ggml_tensor * kc, ggml_tensor * vc, ggml_tensor * ki, ggml_tensor * vi, int il) {
-        if (!c.kv_paged) {
+        if (!layer_kv_paged(il)) {
             ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.k_l[il], kc, ki));
             ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.v_l[il], vc, vi));
             return nullptr;
@@ -10817,7 +10821,7 @@ struct G {
             emit_kv_write(kc, vc, k_idxs, v_idxs, il);
         }
         ggml_tensor * q = q_cur;
-        if (c.kv_paged) {
+        if (layer_kv_paged(il)) {
             if (sel->type != GGML_TYPE_I32) {
                 sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1], 1, 1);
                 cb(sel, "kq_mask_qsa", il);
@@ -10978,7 +10982,7 @@ struct G {
         }
 #endif
         ggml_tensor * attn_out;
-        if (c.kv_paged) {
+        if (layer_kv_paged(il)) {
             if (sel->type != GGML_TYPE_I32) {
                 sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1], 1, 1);
             }
@@ -12546,7 +12550,7 @@ struct G {
     }
 
     ggml_tensor * build_attn_qsa_slice(ggml_tensor * q_cur, ggml_tensor * sel, const MicroSlice & s, int il) {
-        if (c.kv_paged) {
+        if (layer_kv_paged(il)) {
             if (sel->type != GGML_TYPE_I32) {
                 sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1], 1, 1);
             }
@@ -13978,6 +13982,10 @@ fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg
         if (!is_recr(il)) c->qsa_layer_map[il] = next_qsa++;
     }
     if (pager_ops && pager_ops->write_rows && pager_ops->gather_rows) {
+        if (!fg_is_qwen4_fast(*m)) {
+            delete c;
+            return nullptr;
+        }
         c->kv_paged = true;
         c->kv_pager = *pager_ops;
     }
@@ -14108,6 +14116,10 @@ void fg_ctx_free(fg_ctx * c) {
     ggml_free(c->sctx);
     ggml_backend_free(c->backend);
     delete c;
+}
+
+int fg_model_is_qwen4(const fg_model * m) {
+    return (m && fg_is_qwen4_fast(*m)) ? 1 : 0;
 }
 
 int fg_ctx_is_kv_paged(const fg_ctx * c) {

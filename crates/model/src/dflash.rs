@@ -3227,6 +3227,8 @@ impl DsparkModel {
             let npu = self.npu.as_ref().filter(|e| e.is_active());
             #[cfg(feature = "npu-prefill")]
             let npu_step_ok = std::sync::atomic::AtomicBool::new(false);
+            #[cfg(feature = "npu-prefill")]
+            let npu_live = std::sync::atomic::AtomicBool::new(npu.is_some());
 
             let kv_k_ptr = self.kv.k.as_u16_mut_ptr() as usize;
             let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
@@ -3399,7 +3401,7 @@ impl DsparkModel {
                     let qkv_same_act =
                         q_act == layer.attn_k.act_type() && q_act == layer.attn_v.act_type();
                     #[cfg(feature = "npu-prefill")]
-                    let try_npu_qkv = npu.is_some_and(|e| e.is_active());
+                    let try_npu_qkv = npu_live.load(std::sync::atomic::Ordering::Acquire);
                     #[cfg(not(feature = "npu-prefill"))]
                     let try_npu_qkv = false;
                     unsafe {
@@ -3450,6 +3452,10 @@ impl DsparkModel {
                                     .is_ok()
                             };
                             npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                            npu_live.store(
+                                npu.unwrap().is_active(),
+                                std::sync::atomic::Ordering::Release,
+                            );
                         }
                         ctx.barrier();
                         let done = npu_step_ok.load(std::sync::atomic::Ordering::Acquire);
@@ -3695,7 +3701,7 @@ impl DsparkModel {
 
                     // 2e. Attention output projection
                     #[cfg(feature = "npu-prefill")]
-                    let attn_out_npu_done = if npu.is_some_and(|e| e.is_active()) {
+                    let attn_out_npu_done = if npu_live.load(std::sync::atomic::Ordering::Acquire) {
                         if tid == 0 {
                             let ok = unsafe {
                                 npu.unwrap()
@@ -3714,6 +3720,10 @@ impl DsparkModel {
                                     .is_ok()
                             };
                             npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                            npu_live.store(
+                                npu.unwrap().is_active(),
+                                std::sync::atomic::Ordering::Release,
+                            );
                         }
                         ctx.barrier();
                         npu_step_ok.load(std::sync::atomic::Ordering::Acquire)
@@ -3762,7 +3772,7 @@ impl DsparkModel {
                     let g_act = layer.ffn_gate.act_type();
                     let gu_same_act = g_act == layer.ffn_up.act_type();
                     #[cfg(feature = "npu-prefill")]
-                    let try_npu_ffn = npu.is_some_and(|e| e.is_active());
+                    let try_npu_ffn = npu_live.load(std::sync::atomic::Ordering::Acquire);
                     #[cfg(not(feature = "npu-prefill"))]
                     let try_npu_ffn = false;
                     unsafe {
@@ -3815,6 +3825,10 @@ impl DsparkModel {
                                     .is_ok()
                             };
                             npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                            npu_live.store(
+                                npu.unwrap().is_active(),
+                                std::sync::atomic::Ordering::Release,
+                            );
                         }
                         ctx.barrier();
                         let done = npu_step_ok.load(std::sync::atomic::Ordering::Acquire);
@@ -15590,6 +15604,8 @@ impl DFlash2Model {
             let npu = self.npu.as_ref().filter(|e| e.is_active());
             #[cfg(feature = "npu-prefill")]
             let npu_step_ok = std::sync::atomic::AtomicBool::new(false);
+            #[cfg(feature = "npu-prefill")]
+            let npu_live = std::sync::atomic::AtomicBool::new(npu.is_some());
             let pred_raw = self.draft_gguf.tensor_data(&self.pred_ti);
             let succ_raw = self.draft_gguf.tensor_data(&self.succ_ti);
             let pred_ty = self.pred_ti.ty;
@@ -15772,7 +15788,7 @@ impl DFlash2Model {
                     let kv_same = k_act == layer.attn_v.act_type();
                     let qkv_same = q_act == k_act && kv_same;
                     #[cfg(feature = "npu-prefill")]
-                    let try_npu_qkv = npu.is_some_and(|e| e.is_active());
+                    let try_npu_qkv = npu_live.load(std::sync::atomic::Ordering::Acquire);
                     #[cfg(not(feature = "npu-prefill"))]
                     let try_npu_qkv = false;
                     let fuse_2cd_uniform = !try_npu_qkv && m4 == 0 && qkv_same;
@@ -15852,6 +15868,10 @@ impl DFlash2Model {
                                     .is_ok()
                             };
                             npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                            npu_live.store(
+                                npu.unwrap().is_active(),
+                                std::sync::atomic::Ordering::Release,
+                            );
                         }
                         ctx.barrier();
                         npu_step_ok.load(std::sync::atomic::Ordering::Acquire)
@@ -16156,7 +16176,7 @@ impl DFlash2Model {
 
                     // 2g. Attention output projection -> proj_out
                     #[cfg(feature = "npu-prefill")]
-                    let attn_out_npu_done = if npu.is_some_and(|e| e.is_active()) {
+                    let attn_out_npu_done = if npu_live.load(std::sync::atomic::Ordering::Acquire) {
                         if tid == 0 {
                             let ok = unsafe {
                                 npu.unwrap()
@@ -16175,6 +16195,10 @@ impl DFlash2Model {
                                     .is_ok()
                             };
                             npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                            npu_live.store(
+                                npu.unwrap().is_active(),
+                                std::sync::atomic::Ordering::Release,
+                            );
                         }
                         ctx.barrier();
                         npu_step_ok.load(std::sync::atomic::Ordering::Acquire)
@@ -16299,7 +16323,7 @@ impl DFlash2Model {
                     let g_act = layer.ffn_gate.act_type();
                     let gu_same = g_act == layer.ffn_up.act_type();
                     #[cfg(feature = "npu-prefill")]
-                    let try_npu_ffn = npu.is_some_and(|e| e.is_active());
+                    let try_npu_ffn = npu_live.load(std::sync::atomic::Ordering::Acquire);
                     #[cfg(not(feature = "npu-prefill"))]
                     let try_npu_ffn = false;
                     let fuse_2jk = !try_npu_ffn && m4 == 0 && gu_same;
@@ -16359,6 +16383,10 @@ impl DFlash2Model {
                                     .is_ok()
                             };
                             npu_step_ok.store(ok, std::sync::atomic::Ordering::Release);
+                            npu_live.store(
+                                npu.unwrap().is_active(),
+                                std::sync::atomic::Ordering::Release,
+                            );
                         }
                         ctx.barrier();
                         npu_step_ok.load(std::sync::atomic::Ordering::Acquire)

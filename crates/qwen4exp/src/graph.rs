@@ -237,6 +237,7 @@ kernel_decls! {
         kv_v_q4: c_int,
         pager_ops: *const crate::qsa_kv_pager::FgKvPagerOps,
     ) -> *mut FgCtx;
+    fn fg_model_is_qwen4(m: *const FgModel) -> c_int;
     fn fg_ctx_is_kv_paged(c: *const FgCtx) -> c_int;
     fn fg_ctx_indexer_k_bytes(c: *const FgCtx) -> usize;
     fn fg_ctx_free(c: *mut FgCtx);
@@ -1430,19 +1431,25 @@ impl GraphCtx {
     /// When `OXE_QWEN4_NVME_KV` / `OXE_QWEN4_KV_PAGE_DIR` activates NVMe QSA paging, automatically
     /// attaches a 100% bit-exact [`crate::qsa_kv_pager::QsaKvPager`] (zero overhead when off).
     pub fn try_new_kv(m: &GraphModel, n_ctx: u32, kv_v_q4: bool) -> Result<GraphCtx, String> {
-        let k_row_bytes = crate::qsa_kv_pager::QWEN4_K_ROW_Q8_0;
-        let v_row_bytes = if kv_v_q4 {
-            crate::qsa_kv_pager::QWEN4_V_ROW_Q4_0
+        // Only Qwen4-35B-A3B (`10` QSA layers, Q8_0 K / Q4_0 or Q8_0 V) matches the
+        // `QsaKvPager` geometry; Flash-Next (12 QSA layers, F16 KV) stays resident.
+        let pager_cfg = if unsafe { fg_model_is_qwen4(m.m) } != 0 {
+            let k_row_bytes = crate::qsa_kv_pager::QWEN4_K_ROW_Q8_0;
+            let v_row_bytes = if kv_v_q4 {
+                crate::qsa_kv_pager::QWEN4_V_ROW_Q4_0
+            } else {
+                crate::qsa_kv_pager::QWEN4_V_ROW_Q8_0
+            };
+            crate::qsa_kv_pager::config_from_env(
+                crate::qsa_kv_pager::QWEN4_35B_QSA_LAYERS,
+                n_ctx as usize,
+                k_row_bytes,
+                v_row_bytes,
+                None,
+            )
         } else {
-            crate::qsa_kv_pager::QWEN4_V_ROW_Q8_0
+            None
         };
-        let pager_cfg = crate::qsa_kv_pager::config_from_env(
-            crate::qsa_kv_pager::QWEN4_35B_QSA_LAYERS,
-            n_ctx as usize,
-            k_row_bytes,
-            v_row_bytes,
-            None,
-        );
         Self::try_new_kv_paged(m, n_ctx, kv_v_q4, pager_cfg)
     }
 

@@ -272,6 +272,9 @@ pub struct Stats {
     /// Effective Wave 10 HMX attention execution profile for persisted-state identity (`"off"` or
     /// `"<mode>[-v2q8]-g<gpu>-ug<ua_gpu>-c<cpu>"`).
     pub attn_identity: String,
+    /// Number of MoE layers effectively quantized to Wave 12 coarse-scale `W4A8` on NPU
+    /// (encoded into persisted-state identity so `OXN_W4A8_MOE=1` never collides with `:strict`).
+    pub moe_w4a8_layers: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -5353,6 +5356,17 @@ impl Prefill {
             );
         }
 
+        let moe_w4a8_layers = if moe.is_some() {
+            moe_layers
+                .iter()
+                .filter(|l| {
+                    l.as_ref()
+                        .is_some_and(|x| x.gate_kind == oxn::MOE_KIND_W4A8)
+                })
+                .count()
+        } else {
+            0
+        };
         let dense_q6k_count = dense_q6k_layers.len();
         let any_dense_q6k = dense_q6k_staging.iter().any(|s| s.is_some());
         let attn_active = attn_supported
@@ -5477,6 +5491,7 @@ impl Prefill {
                     moe_hot_bytes,
                     native_quant_linears,
                     attn_identity,
+                    moe_w4a8_layers,
                     ..Default::default()
                 },
             }),

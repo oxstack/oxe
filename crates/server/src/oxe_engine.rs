@@ -703,9 +703,18 @@ impl OxeEngine {
                 return Err("build with npu-device".into());
             }
         };
+        let moe_suffix = if stats.moe_w4a8_layers > 0 {
+            format!("-moew4a8-{}", stats.moe_w4a8_layers)
+        } else {
+            String::new()
+        };
         self.npu_prefill_identity = Some(format!(
-            "{}-v3-rec-{}-mask{:016x}-rows32-1024-attn-{}",
-            stats.weights_fmt, stats.recurrent_mode, stats.recurrent_mask, stats.attn_identity
+            "{}-v3-rec-{}-mask{:016x}-rows32-1024-attn-{}{}",
+            stats.weights_fmt,
+            stats.recurrent_mode,
+            stats.recurrent_mask,
+            stats.attn_identity,
+            moe_suffix,
         ));
         self.log_npu_prefill();
         Ok(())

@@ -109,6 +109,7 @@ typedef struct fg_kv_pager_ops {
 fg_ctx * fg_ctx_new(fg_model * m, uint32_t n_ctx);
 fg_ctx * fg_ctx_new_kv(fg_model * m, uint32_t n_ctx, int kv_v_q4);
 fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg_kv_pager_ops * pager_ops);
+int fg_model_is_qwen4(const fg_model * m);
 int fg_ctx_is_kv_paged(const fg_ctx * c);
 size_t fg_ctx_indexer_k_bytes(const fg_ctx * c);
 void fg_ctx_free(fg_ctx * c);
