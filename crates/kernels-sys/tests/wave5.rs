@@ -298,6 +298,9 @@ fn staging_speed() {
 }
 
 fn streaming(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Vec<u8>) {
+    streaming_at(q6, pattern, rows, bench, record, 2048)
+}
+fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Vec<u8>, k: usize) {
     use gguf::{
         oxe2::{Archive, Source},
         GgmlType,
@@ -305,8 +308,6 @@ fn streaming(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Vec<u
     use kernels_sys::{repack, QType};
     let ty = if q6 { QType::Q6K } else { QType::Q4K };
     let id = if q6 { GgmlType::Q6_K } else { GgmlType::Q4_K };
-    let k = 2048;
-
     let mut seed = 65791u32;
     let mut raw: Vec<u8> = (0..rows * ty.row_bytes(k))
         .map(|_| {
@@ -326,6 +327,10 @@ fn streaming(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Vec<u
                 b[128..192].fill(0);
                 b[192..208].fill(3)
             }
+            if pattern >= 5 {
+                b[128..192].fill(0);
+                b[192..208].iter_mut().for_each(|s| *s |= 1);
+            }
             if pattern == 2 && i % 3 == 0 {
                 b[192..199].fill(0)
             }
@@ -341,12 +346,21 @@ fn streaming(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Vec<u
                     q[4..].fill(0);
                 }
             }
+            if pattern >= 5 {
+                b[4..16].iter_mut().for_each(|s| *s |= 1);
+                for tile in b[16..].chunks_mut(16) {
+                    let pos = 4 * (pattern - 5) as usize;
+                    let word: [u8; 4] = tile[pos..pos + 4].try_into().unwrap();
+                    tile.fill(0);
+                    tile[pos..pos + 4].copy_from_slice(&word);
+                }
+            }
             if pattern == 2 && i % 3 == 0 {
                 b[4] = 0;
                 b[8] = 0
             }
         }
-        if (pattern == 2 && i < k / 256) || (pattern == 3 && (i / (k / 256)) % 8 != 0) {
+        if (pattern == 2 && i < k / 256) || (pattern == 3 && !(i / (k / 256)).is_multiple_of(8)) {
             b.fill(0)
         }
     }
@@ -364,7 +378,7 @@ fn streaming(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Vec<u
     file.resize(file.len().next_multiple_of(32), 0);
     file.extend(&raw);
     let path = std::env::temp_dir().join(format!(
-        "wave5-{}-{rows}-{bench}-{q6}-{pattern}.gguf",
+        "wave5-{}-{k}-{rows}-{bench}-{q6}-{pattern}.gguf",
         std::process::id()
     ));
     let encoded = path.with_extension("oxe2");
@@ -438,7 +452,10 @@ fn streaming(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Vec<u
         }
         let out = &mut y[c.rows.clone()];
         let selected = gemv(c, &act, out);
-        assert_eq!(selected, pattern == 3);
+        assert_eq!(
+            selected,
+            pattern == 3 || ((pattern == 1 || pattern >= 5) && k == 2048 && out.len() >= 64)
+        );
         if !selected {
             assert!(stream_gemv(c, &act, out));
         }
@@ -458,7 +475,7 @@ fn streaming(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Vec<u
             || {
                 for c in &chunks {
                     let out = &mut y[c.rows.clone()];
-                    assert!(if pattern == 3 {
+                    assert!(if pattern == 3 || pattern == 1 {
                         gemv(c, &act, out)
                     } else {
                         stream_gemv(c, &act, out)
@@ -474,6 +491,19 @@ fn archive_sweep() {
     for q6 in [false, true] {
         for p in [1, 3, 4] {
             streaming(q6, p, 32768, true, &mut vec![]);
+        }
+    }
+}
+#[test]
+fn structured_planes() {
+    if fused::enabled() {
+        for k in [256, 768, 2048, 2304] {
+            for p in 5..=8 {
+                streaming_at(false, p, 72, false, &mut vec![], k)
+            }
+            for p in [4, 5] {
+                streaming_at(true, p, 72, false, &mut vec![], k)
+            }
         }
     }
 }

@@ -193,8 +193,12 @@ pub fn gate(g: &[f32], u: &[f32], out: &mut [u8], tile: &mut [f32]) -> bool {
 /// Stream a validated archive chunk directly against one Q8_K activation.
 /// Returns false on unsupported machines or inconsistent extents. Callers
 /// must discard any partial output on failure.
-#[allow(unused_variables)]
 pub fn stream_gemv(chunk: &gguf::oxe2::Chunk<'_>, act: &[u8], out: &mut [f32]) -> bool {
+    dispatch(chunk, act, out, false)
+}
+
+#[allow(unused_variables)]
+fn dispatch(chunk: &gguf::oxe2::Chunk<'_>, act: &[u8], out: &mut [f32], selective: bool) -> bool {
     #[cfg(draft_asm)]
     if crate::fused::enabled()
         && std::arch::is_aarch64_feature_detected!("dotprod")
@@ -204,7 +208,7 @@ pub fn stream_gemv(chunk: &gguf::oxe2::Chunk<'_>, act: &[u8], out: &mut [f32]) -
         && act.len() == chunk.blocks_per_row * 292
     {
         // SAFETY: dotprod detected, stream extents checked on every read.
-        return unsafe { stream::run(chunk, act, out) }.is_some();
+        return unsafe { stream::run(chunk, act, out, selective) }.is_some();
     }
     false
 }
@@ -212,21 +216,24 @@ pub fn stream_gemv(chunk: &gguf::oxe2::Chunk<'_>, act: &[u8], out: &mut [f32]) -
 mod stream;
 
 /// Prefer streaming over resident native weights only for the measured
-/// sparse regime. A false return requests the ordinary packed GEMV.
+/// sparse regimes. A false return requests the ordinary packed GEMV.
 /// Call stream_gemv directly when no resident copy is available.
 pub fn gemv(chunk: &gguf::oxe2::Chunk<'_>, act: &[u8], out: &mut [f32]) -> bool {
     let n = chunk.blocks_per_row;
-    if n == 0
-        || n > 8192
-        || out.len() < 64
-        || chunk.index.raw().is_none()
-        || !chunk.cold.zero_runs()
-    {
+    if n == 0 || n > 8192 || out.len() < 64 || chunk.index.raw().is_none() {
         return false;
+    }
+    if chunk.cold.decoded_len() == 0 {
+        // Structured planes were measured at K=2048. Require the
+        // specialized kernel to succeed before accepting the result.
+        return n == 8 && dispatch(chunk, act, out, true);
     }
     let row = n * chunk.kind.size();
     let cold = chunk.cold.decoded_len();
-    if !cold.is_multiple_of(row) || cold / row < out.len() - out.len() / 8 {
+    if !chunk.cold.zero_runs()
+        || !cold.is_multiple_of(row)
+        || cold / row < out.len() - out.len() / 8
+    {
         return false;
     }
     stream_gemv(chunk, act, out)

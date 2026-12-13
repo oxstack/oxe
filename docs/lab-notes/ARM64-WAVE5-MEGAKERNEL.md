@@ -6,8 +6,8 @@ release build with the repository's Oryon target flags. Live Snapdragon
 X Elite 12c and X Plus 8c validation is pending.
 
 The largest staging win was 2.673× for three residual lanes. The archive
-kernel won on matrices with seven of eight rows bytewise zero. Dense
-archive GEMV still costs over twice as much as the resident native path.
+kernel won on structured bit planes and on matrices with seven of eight
+rows bytewise zero. Dense archive GEMV still trails resident native GEMV.
 These are single-core synthetic measurements. No end-to-end token rate,
 power reduction or measured DRAM traffic follows from them.
 
@@ -103,6 +103,12 @@ successive steps and widths 16, 64, 128 and 256.
 | 64 | 1538.3 → 824.7 | 1.865× |
 | 128 | 3922.2 → 2376.3 | 1.651× |
 
+A separate experiment kept a 64-wide state row in 16 registers through
+decay and rank-one update. With aligned state the full step took 922.3
+and 933.6 ns versus 827.0 and 826.8 ns for the x4 path in paired runs.
+The isolated state loop was faster for unaligned destinations. The full
+step did not establish a win there, so the experiment was removed.
+
 ## Streaming OXE2 v1
 
 The test compiles and reopens real v1 archives from deterministic synthetic
@@ -120,32 +126,45 @@ Q4_K affine correction. Only certified all-zero cold bytes with finite
 activation scales permit skipping whole rows.
 
 `wave5::gemv` is the selective entry point for callers with a native
-fallback. It requires at least 64 rows, a raw index and at least seven
-eighths of the matrix in whole-row equivalents of zero-run cold bytes.
+fallback. It requires at least 64 rows and a raw index. Chunks with at
+least seven eighths of their rows in zero-run cold storage qualify. Two
+additional cases at K=2048 qualify when cold storage is empty.
+
+- Q4_K has the same single live 32-bit word in each low tile. The reader
+  verifies the run boundaries and word masks before direct loads. Each SDOT
+  lane completes one group. The kernel gathers the corresponding activation
+  words once per block for up to 64 rows.
+- Q6_K has a dense low plane and an all-zero run-encoded high plane.
+  The kernel interleaves activation halves, hoists the zero-point correction
+  out of the row loop and prefetches the next batch of 16 rows. The explicit
+  streaming API can also merge dense high bits with TBL and shifts.
+
 A false result asks the caller to use native weights. The ordinary GGUF
 loader continues to use its resident path. The archive interface operates
-on validated chunks and does not add an archive model loader.
+on validated chunks and does not add an archive model loader. Additional
+parity cases cover four live-word positions, signed scales, partial batches
+and K=256, 768, 2048 and 2304.
 
 | Pattern | Rows | Q4_K native → stream ns | Gain | Q6_K native → stream ns | Gain |
 |---|---:|---:|---:|---:|---:|
-| 0 random codes and scales | 64 | 2248.7 → 5972.7 | 0.376× | 3432.7 → 11141.0 | 0.308× |
-| 1 structured planes | 64 | 2266.1 → 5353.4 | 0.423× | 3432.8 → 6807.3 | 0.504× |
-| 2 mixed cold groups and row | 64 | 2247.9 → 8500.2 | 0.264× | 3522.5 → 24927.6 | 0.141× |
-| 3 seven zero rows per eight | 64 | 2248.3 → 678.8 | 3.312× | 3434.6 → 1114.8 | 3.081× |
-| 4 dense active groups | 64 | 2248.0 → 4526.0 | 0.497× | 3432.8 → 8011.7 | 0.428× |
-| 1 structured planes | 32768 | 1160848.3 → 2741377.0 | 0.423× | 1800265.3 → 3498753.0 | 0.515× |
-| 3 seven zero rows per eight | 32768 | 1163473.0 → 355389.0 | 3.274× | 1787612.7 → 559570.0 | 3.195× |
-| 4 dense active groups | 32768 | 1163778.7 → 2337307.3 | 0.498× | 1794362.7 → 4109336.7 | 0.437× |
+| 0 random codes and scales | 64 | 2273.3 → 5607.4 | 0.405× | 3517.8 → 11439.4 | 0.308× |
+| 1 structured planes | 64 | 2292.3 → 2032.6 | 1.128× | 3517.9 → 2785.0 | 1.263× |
+| 2 mixed cold groups and row | 64 | 2335.4 → 8437.4 | 0.277× | 3488.2 → 24684.7 | 0.141× |
+| 3 seven zero rows per eight | 64 | 2311.1 → 682.6 | 3.386× | 3433.5 → 1094.6 | 3.137× |
+| 4 dense active groups | 64 | 2304.3 → 4727.3 | 0.487× | 3452.8 → 3996.4 | 0.864× |
+| 1 structured planes | 32768 | 1199654.3 → 1120668.3 | 1.070× | 1827488.7 → 1459071.3 | 1.253× |
+| 3 seven zero rows per eight | 32768 | 1189557.0 → 342528.0 | 3.473× | 1820794.0 → 554181.3 | 3.286× |
+| 4 dense active groups | 32768 | 1176126.3 → 2391267.0 | 0.492× | 1832933.0 → 2202669.7 | 0.832× |
 
 Pattern 1 retains the first four bytes of each 16-byte Q4 code vector
-or zeros the Q6 high plane. Only pattern 3 selected streaming automatically.
+or zeros the Q6 high plane. Patterns 1 and 3 selected streaming automatically.
 The measured speedup depends on that sparsity. The other rows force the
 streaming leaf to expose the cost of decoding the existing row-major layout.
 
 ## Repository checks on air
 
-The workspace command `cargo test --locked --workspace --exclude qwen4exp`
-reported 1,314 passed, 83 ignored and zero failures. The ten Wave 5
+On `ade0fe3`, the workspace command `cargo test --locked --workspace --exclude qwen4exp`
+reported 1,314 passed, 83 ignored and zero failures. The eleven Wave 5
 cases were also run together in release mode with ignored cases enabled.
 Formatting, the environment documentation test and the SDK tree scan passed.
 

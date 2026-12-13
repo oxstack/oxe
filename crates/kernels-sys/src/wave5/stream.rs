@@ -120,7 +120,23 @@ unsafe fn raw(kind: Kind, c: &mut Reader<'_>, a: &[u8], dx: f32, sum: f32) -> Op
 }
 
 #[target_feature(enable = "dotprod")]
-pub(super) unsafe fn run(chunk: &Chunk<'_>, act: &[u8], out: &mut [f32]) -> Option<()> {
+pub(super) unsafe fn run(
+    chunk: &Chunk<'_>,
+    act: &[u8],
+    out: &mut [f32],
+    selective: bool,
+) -> Option<()> {
+    if chunk.cold.decoded_len() == 0 {
+        let result = match chunk.kind {
+            Kind::Q4 if chunk.high.decoded_len() == 0 => compact4(chunk, act, out),
+            Kind::Q6 if chunk.high.zero_runs() => contiguous6::<true>(chunk, act, out),
+            Kind::Q6 if !selective => contiguous6::<false>(chunk, act, out),
+            _ => None,
+        };
+        if selective || result.is_some() {
+            return result;
+        }
+    }
     if chunk.cold.zero_runs()
         && (chunk.cold.decoded_len() == 0
             || act
@@ -239,7 +255,29 @@ unsafe fn fold4(d: [int32x4_t; 4]) -> int32x4_t {
 }
 
 #[inline(always)]
-unsafe fn hot4(low: Run<'_>, m: &[u8], a: &[u8; 292], dx: f32, mut acc: f32) -> f32 {
+unsafe fn hot4(low: Run<'_>, m: &[u8], a: &[u8; 292], dx: f32, acc: f32) -> f32 {
+    finish4(m, a, dx, acc, || {
+        let group = |i: usize| {
+            let w = tile(low, i);
+            let x = &a[4 + 32 * i..];
+            vaddq_s32(
+                dot(vandq_u8(w, vdupq_n_u8(15)), x),
+                dot(vshrq_n_u8::<4>(w), &x[16..]),
+            )
+        };
+        let l = fold4([group(0), group(1), group(2), group(3)]);
+        let h = fold4([group(4), group(5), group(6), group(7)]);
+        (l, h)
+    })
+}
+#[inline(always)]
+unsafe fn finish4(
+    m: &[u8],
+    a: &[u8; 292],
+    dx: f32,
+    mut acc: f32,
+    dots: impl FnOnce() -> (int32x4_t, int32x4_t),
+) -> f32 {
     let d = half([m[0], m[1]]) * dx;
     let dm = half([m[2], m[3]]) * dx;
     let first = u32::from_le_bytes(m[4..8].try_into().unwrap());
@@ -257,16 +295,7 @@ unsafe fn hot4(low: Run<'_>, m: &[u8], a: &[u8; 292], dx: f32, mut acc: f32) -> 
         sums,
         mins,
     ));
-    let group = |i: usize| {
-        let w = tile(low, i);
-        let x = &a[4 + 32 * i..];
-        vaddq_s32(
-            dot(vandq_u8(w, vdupq_n_u8(15)), x),
-            dot(vshrq_n_u8::<4>(w), &x[16..]),
-        )
-    };
-    let l = fold4([group(0), group(1), group(2), group(3)]);
-    let h = fold4([group(4), group(5), group(6), group(7)]);
+    let (l, h) = dots();
     let l = vcvtq_f32_s32(vmulq_s32(
         l,
         vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(scales))),
@@ -358,4 +387,213 @@ unsafe fn hot<const SIX: bool>(chunk: &Chunk<'_>, act: &[u8], out: &mut [f32]) -
     }
     (zero_bytes == 0 && index.is_empty() && low.remaining() == 0 && high.remaining() == 0)
         .then_some(())
+}
+
+// Q6 v1 has two 16-weight groups per low tile. Interleave the two
+// activation halves once, so one SDOT pair handles both groups.
+#[target_feature(enable = "dotprod")]
+unsafe fn contiguous6<const ZERO: bool>(
+    chunk: &Chunk<'_>,
+    act: &[u8],
+    out: &mut [f32],
+) -> Option<()> {
+    let meta = chunk.index.raw()?;
+    let low = chunk.low.raw()?;
+    let hi = if ZERO { &[][..] } else { chunk.high.raw()? };
+    let n = chunk.blocks_per_row;
+    let blocks = n.checked_mul(out.len())?;
+    if blocks > 8192
+        || meta.len() != blocks * 20 + out.len()
+        || low.len() != blocks * 128
+        || chunk.high.decoded_len() != blocks * 64
+    {
+        return None;
+    }
+    let stride = n * 20 + 1;
+    let mask = vdupq_n_u8(15);
+
+    for (batch, rows) in out.chunks_mut(16).enumerate() {
+        for (b, a) in act.as_chunks::<292>().0.iter().enumerate() {
+            let dx = f32::from_le_bytes(a[..4].try_into().unwrap());
+            let pair = |i: usize| {
+                // SAFETY: 8 pairs of 32 bytes following the activation scale.
+                let p = a.as_ptr().add(4 + 32 * i);
+                let x = vreinterpretq_u64_u8(vld1q_u8(p));
+                let y = vreinterpretq_u64_u8(vld1q_u8(p.add(16)));
+                [
+                    vreinterpretq_u8_u64(vuzp1q_u64(x, y)),
+                    vreinterpretq_u8_u64(vuzp2q_u64(x, y)),
+                ]
+            };
+            let pairs = [
+                pair(0),
+                pair(1),
+                pair(2),
+                pair(3),
+                pair(4),
+                pair(5),
+                pair(6),
+                pair(7),
+            ];
+            // Subtract the Q6_K zero point after combining each 16-code
+            // group. This correction depends only on the activation.
+            let correction = |g: usize| {
+                let x =
+                    |i: usize| vreinterpretq_s8_u8(vld1q_u8(a.as_ptr().add(4 + 64 * g + 16 * i)));
+                vshlq_n_s32::<5>(fold4([
+                    vpaddlq_s16(vpaddlq_s8(x(0))),
+                    vpaddlq_s16(vpaddlq_s8(x(1))),
+                    vpaddlq_s16(vpaddlq_s8(x(2))),
+                    vpaddlq_s16(vpaddlq_s8(x(3))),
+                ]))
+            };
+            let offsets = [correction(0), correction(1), correction(2), correction(3)];
+            for (j, y) in rows.iter_mut().enumerate() {
+                let r = batch * 16 + j;
+                let i = r * n + b;
+                if i + 16 * n < blocks {
+                    asm!("prfm pldl1keep, [{p}]",p=in(reg)low.as_ptr().add((i+16*n)*128),options(nostack,readonly));
+                    if !ZERO {
+                        asm!("prfm pldl1keep, [{p}]",p=in(reg)hi.as_ptr().add((i+16*n)*64),options(nostack,readonly));
+                    }
+                }
+                // SAFETY: all three planes consist of complete blocks. Each
+                // row begins with one flag before n 20-byte metadata records.
+                let m = meta.as_ptr().add(r * stride + 1 + b * 20);
+                if (b == 0 && *m.sub(1) != 0) || m.add(18).cast::<u16>().read_unaligned() != 0 {
+                    return None;
+                }
+                let scales = vld1q_s8(m.cast());
+                let d = half([*m.add(16), *m.add(17)]) * dx;
+                let groups = |g: usize| {
+                    let h = if ZERO {
+                        vdupq_n_u8(0)
+                    } else {
+                        vld1q_u8(hi.as_ptr().add(i * 64 + g * 16))
+                    };
+                    let two = |j: usize| {
+                        let t = 2 * g + j;
+                        let l = vld1q_u8(low.as_ptr().add(i * 128 + t * 16));
+                        let (lo, up) = if ZERO {
+                            (vandq_u8(l, mask), vshrq_n_u8::<4>(l))
+                        } else {
+                            // High bytes 0..3 and 4..7 supply four groups
+                            // of four bitslices. The second pair starts at 8.
+                            let map = [0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7];
+                            let p = vqtbl1q_u8(
+                                h,
+                                vaddq_u8(vld1q_u8(map.as_ptr()), vdupq_n_u8(8 * j as u8)),
+                            );
+                            let shifts = [0, 0, 0, 0, -2, -2, -2, -2, 0, 0, 0, 0, -2, -2, -2, -2];
+                            let u = vshlq_u8(p, vld1q_s8(shifts.as_ptr()));
+
+                            let k = vdupq_n_u8(48);
+                            (
+                                vsliq_n_u8::<4>(l, vandq_u8(u, vdupq_n_u8(3))),
+                                vorrq_u8(vshrq_n_u8::<4>(l), vandq_u8(u, k)),
+                            )
+                        };
+                        dot_pair(lo, up, pairs[t])
+                    };
+                    vsubq_s32(vpaddq_s32(two(0), two(1)), offsets[g])
+                };
+                let sl = vmovl_s8(vget_low_s8(scales));
+                let sh = vmovl_high_s8(scales);
+                let t = vmulq_s32(groups(0), vmovl_s16(vget_low_s16(sl)));
+                let t = vmlaq_s32(t, groups(1), vmovl_high_s16(sl));
+                let t = vmlaq_s32(t, groups(2), vmovl_s16(vget_low_s16(sh)));
+                let t = vmlaq_s32(t, groups(3), vmovl_high_s16(sh));
+                let acc = if b == 0 { 0. } else { *y };
+                *y = acc + d * vaddvq_s32(t) as f32;
+            }
+        }
+    }
+    Some(())
+}
+
+// A single live word per tile lets each SDOT lane finish one group.
+// Gather matching activation words once for the whole batch of rows.
+#[target_feature(enable = "dotprod")]
+unsafe fn compact4(chunk: &Chunk<'_>, act: &[u8], out: &mut [f32]) -> Option<()> {
+    let n = chunk.blocks_per_row;
+    let blocks = n.checked_mul(out.len())?;
+    let meta = chunk.index.raw()?;
+    if blocks > 8192
+        || meta.len() != blocks * 18 + out.len()
+        || chunk.low.decoded_len() != blocks * 128
+        || chunk.low.raw().is_some()
+    {
+        return None;
+    }
+    let data = chunk.low.encoded();
+    let mask = *data.first()?;
+    if !mask.is_power_of_two() {
+        return None;
+    }
+    let word = mask.trailing_zeros() as usize;
+    let mut reader = chunk.low.reader();
+    // Each complete run has 256 tiles (32 blocks) and a two-byte
+    // header. Reader rejects a shorter run before any direct loads.
+    for offset in (0..blocks).step_by(32) {
+        let count = (blocks - offset).min(32) * 8;
+        let (_, stride, map) = reader.run(count)?;
+        if stride != 4 || map[4 * word] != 0 {
+            return None;
+        }
+    }
+    for (batch, rows) in out.chunks_mut(64).enumerate() {
+        for (b, a) in act.as_chunks::<292>().0.iter().enumerate() {
+            let dx = f32::from_le_bytes(a[..4].try_into().unwrap());
+            // SAFETY: Tiles accepts four-bit masks only. The highest
+            // word ends at byte 260, before the Q8_K partial sums.
+            let gather = |i: usize| {
+                let lane = |j: usize| {
+                    a.as_ptr()
+                        .add(4 + word * 4 + i * 16 + j * 32)
+                        .cast::<u32>()
+                        .read_unaligned()
+                };
+                vreinterpretq_u8_u32(vld1q_u32([lane(0), lane(1), lane(2), lane(3)].as_ptr()))
+            };
+            let x = [gather(0), gather(1), gather(8), gather(9)];
+            for (j, y) in rows.iter_mut().enumerate() {
+                let r = batch * 64 + j;
+                let i = r * n + b;
+                let pos = r + i * 18;
+                // SAFETY: one flag per row plus 18 bytes per block,
+                // checked before iterating the complete rows.
+                let m = meta.get_unchecked(pos + 1..pos + 19);
+                if (b == 0 && *meta.get_unchecked(pos) != 0) || m[16] != 0 || m[17] != 0 {
+                    return None;
+                }
+                // SAFETY: run checks cover both 16-byte halves of block i.
+                let p = data.as_ptr().add(i * 32 + 2 * (1 + i / 32));
+                let groups = |t: usize| {
+                    let w = vld1q_u8(p.add(t * 16));
+                    dot_pair(
+                        vandq_u8(w, vdupq_n_u8(15)),
+                        vshrq_n_u8::<4>(w),
+                        [x[t * 2], x[t * 2 + 1]],
+                    )
+                };
+                *y = finish4(m, a, dx, if b == 0 { 0. } else { *y }, || {
+                    (groups(0), groups(1))
+                });
+            }
+        }
+    }
+    Some(())
+}
+
+#[inline(always)]
+unsafe fn dot_pair(lo: uint8x16_t, up: uint8x16_t, pair: [uint8x16_t; 2]) -> int32x4_t {
+    let mut dots = vdupq_n_s32(0);
+    // SAFETY: callers require dotprod and supply register operands.
+    asm!(
+        "sdot {s:v}.4s, {l:v}.16b, {x:v}.16b",
+        "sdot {s:v}.4s, {u:v}.16b, {y:v}.16b",
+        s=inout(vreg)dots,l=in(vreg)lo,u=in(vreg)up,
+        x=in(vreg)pair[0],y=in(vreg)pair[1],options(pure,nomem,nostack)
+    );
+    dots
 }
