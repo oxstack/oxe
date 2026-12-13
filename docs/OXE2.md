@@ -202,8 +202,12 @@ taskset -c 5 target/release/examples/oxe2_tiles
 The CLI tests compile synthetic MiniCPM5 MoE, Qwen4 experimental and
 dense Qwen3.5 GGUFs. They check complete files, paired experts, stale images,
 both trace formats and corrupt archives with recomputed outer hashes.
-AArch64 tests also compare native Q4_K/Q6_K GEMV bits, strict decode
-logits and server snapshots with automatic and explicit image selection.
+On both x86_64 and AArch64, a scalar test independently reads the GGUF
+blocks and mapped four-row panels and compares Q4_K and Q6_K projection
+bits with exactly representable inputs. AArch64 tests also check Wave 6
+against both the scalar calculation and native GEMV. Engine and server
+tests compare strict logits and snapshots with automatic and explicit
+image selection.
 
 ### Synthetic ARM64 results
 

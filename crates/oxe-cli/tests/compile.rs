@@ -230,6 +230,94 @@ fn strict_and_census() {
     }
 }
 
+// Portable layer check for mini_dense_model. The fixture uses binary16
+// 0x2000 (1/128) for every block scale and minimum. Small signed Q8_K
+// inputs keep every partial sum exactly representable in binary32.
+fn check_fixture_projection(chunk: &gguf::oxe2::Chunk<'_>, raw: &[u8]) {
+    use gguf::oxe2::Kind;
+    let n = chunk.blocks_per_row;
+    let mut act = vec![[0u8; 292]; n];
+    for (b, a) in act.iter_mut().enumerate() {
+        a[..4].copy_from_slice(&1f32.to_le_bytes());
+        for j in 0..16 {
+            let mut sum = 0i16;
+            for i in 0..16 {
+                let x = ((b * 11 + j * 7 + i * 5) % 9) as i8 - 4;
+                a[4 + j * 16 + i] = x as u8;
+                sum += i16::from(x);
+            }
+            a[260 + j * 2..262 + j * 2].copy_from_slice(&sum.to_le_bytes());
+        }
+    }
+    let mut asm = vec![0.; chunk.rows.len()];
+    let streamed = kernels_sys::wave5::stream_gemv(chunk, act.as_flattened(), &mut asm);
+    assert_eq!(streamed, kernels_sys::fused::enabled());
+    let panels = chunk.low.raw().unwrap();
+    let size = chunk.kind.size();
+    let stride = 4 * chunk.kind.dense_bytes();
+    for (r, row) in chunk.rows.clone().enumerate() {
+        let lane = r % 4;
+        let (mut baseline, mut panel) = (0f32, 0f32);
+        for (b, a) in act.iter().enumerate() {
+            let w = &raw[(row * n + b) * size..][..size];
+            let p = &panels[(r / 4 * n + b) * stride..][..stride];
+            let word = |i: usize| 16 * (i / 4) + 4 * lane + i % 4;
+            let scale = |bytes: &[u8]| {
+                assert_eq!(bytes[..2], [0, 0x20]);
+                1.0 / 128.0f32
+            };
+            let d = scale(&p[64 + 2 * lane..]);
+            for (i, &x) in a[4..260].iter().enumerate() {
+                let x = x as i8 as f32;
+                match chunk.kind {
+                    Kind::Q4 => {
+                        let g = i / 32;
+                        let (s, m) = if g < 4 {
+                            (w[4 + g] & 63, w[8 + g] & 63)
+                        } else {
+                            (
+                                (w[8 + g] & 15) | (w[g] >> 6 << 4),
+                                (w[8 + g] >> 4) | (w[g + 4] >> 6 << 4),
+                            )
+                        };
+                        let j = 32 * (g / 2) + i % 32;
+                        let nibble = |v: u8| ((v >> (4 * (g % 2))) & 15) as f32;
+                        baseline += x
+                            * (scale(w) * s as f32 * nibble(w[16 + j]) - scale(&w[2..]) * m as f32);
+                        panel += x
+                            * (d * p[4 * g + lane] as f32 * nibble(p[80 + word(j)])
+                                - scale(&p[72 + 2 * lane..]) * p[32 + 4 * g + lane] as f32);
+                    }
+                    Kind::Q6 => {
+                        let lo = w[64 * (i / 128) + i % 64] >> (4 * (i / 64 % 2));
+                        let hi = w[128 + 32 * (i / 128) + i % 32] >> (2 * (i / 32 % 4));
+                        let q = ((lo & 15) | ((hi & 3) << 4)) as i32 - 32;
+                        baseline += x * scale(&w[208..]) * w[192 + i / 16] as i8 as f32 * q as f32;
+                        panel += x
+                            * d
+                            * p[4 * (i / 16) + lane] as i8 as f32
+                            * p[72 + word(i)] as i8 as f32;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            baseline.to_bits(),
+            panel.to_bits(),
+            "{} row {row}",
+            chunk.name
+        );
+        if streamed {
+            assert_eq!(
+                baseline.to_bits(),
+                asm[r].to_bits(),
+                "{} row {row}",
+                chunk.name
+            );
+        }
+    }
+}
+
 #[test]
 fn dense_serving() {
     use gguf::oxe2::DenseImage;
@@ -275,6 +363,10 @@ fn dense_serving() {
             repack(ty, raw, &mut packed, rows, k);
             gemv(ty, k, &mut expected, &packed, &act);
         }
+        assert!(matrix.visit(0..rows, |chunk| {
+            check_fixture_projection(&chunk, g.tensor_data(t));
+            true
+        }));
         let mut count = 0;
         assert!(matrix.visit(4..rows - 4, |chunk| {
             count += chunk.rows.len();
