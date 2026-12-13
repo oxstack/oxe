@@ -268,9 +268,13 @@ impl QsaSharedIndexScan {
     }
 }
 
+fn exact_enabled(mode: Option<&str>) -> bool {
+    matches!(mode, None | Some("auto" | "1"))
+}
+
 #[no_mangle]
 extern "C" fn fg_qsa_exact_enabled() -> bool {
-    std::env::var("OXE_QSA_EXACT_PRUNE").as_deref() == Ok("1")
+    exact_enabled(std::env::var("OXE_QSA_EXACT_PRUNE").ok().as_deref())
 }
 
 thread_local! {
@@ -335,6 +339,16 @@ pub(super) unsafe fn graph(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exact_bounds_default_on_with_opt_out() {
+        for mode in [None, Some("auto"), Some("1")] {
+            assert!(super::exact_enabled(mode));
+        }
+        for mode in ["0", "off", "invalid"] {
+            assert!(!super::exact_enabled(Some(mode)));
+        }
+    }
+
     use super::*;
     use std::time::Instant;
 

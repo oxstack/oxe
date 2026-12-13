@@ -4,6 +4,25 @@ High-throughput CPU + Hexagon NPU inference for large mixture-of-experts GGUF mo
 Snapdragon X laptops and mini-PCs under Linux (aarch64), including native `Qwen4-35B-A3B` and
 Flash SSD-streamed MoE execution.
 
+## Quick start on Snapdragon X
+
+On **Linux aarch64** with Snapdragon X Plus or X Elite and 16 or 32 GiB RAM, install the latest stable release without sudo.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
+```
+
+The installer verifies `SHA256SUMS` and, when `gh` is installed, the GitHub release workflow attestation.
+It links `oxe` and `oxe-server` into `~/.local/bin` and enables a loopback-only user service on port 8090 with swap disabled.
+Supply your own GGUF at `~/.local/share/oxe/model.gguf` and run `systemctl --user start oxe.service` if the file was missing at install time.
+To start immediately with an existing model, use the same pipeline ending in `sh -s -- --model "/path/to/model.gguf"`.
+Place a compatible DFlash2 or DSpark companion beside it for automatic lossless speculation. Hexagon auto-detection requires the [local SDK setup](#npu-crates-and-the-hexagon-sdk) and falls back to CPU.
+
+Run `curl -fsS http://127.0.0.1:8090/v1/models` to see the strict default, `:fast` and `:turbo`.
+All three share one resident model. Only the speed modes allow approximate decoding. The installer prints a chat request for each.
+From a checkout, use `sh install.sh --check` for hardware, `--dry-run` for the unit preview, `--prefix DIR` for a custom install root or `--no-service` for binaries only.
+The installer fetches published binaries. New engine defaults take effect once included in a release.
+
 ## Snapdragon X `v0.5.18` Performance — `llama.cpp` vs `oxe` Strict (Lossless) vs `:fast` vs `:turbo`
 
 Apples-to-apples benchmark on the **exact same machine, exact same GGUF files, exact same prompts, and exact same memory cgroup** (`MemorySwapMax=0`, `--ctx-size 16384`, `--ubatch-size 2048` / `4096`, `temperature=0`, `enable_thinking=false`) across **12-core Snapdragon X Elite (`X1E80100`, 32 GiB RAM, Hexagon v73 HMX, 6-SP Adreno X1-85)** and **8-core Snapdragon X Plus (`X1P42100`, 32 GiB RAM, Hexagon v73 HMX, 2-SP Adreno X1-45)** under Linux `aarch64` with SCMI MEMLAT active:
@@ -33,7 +52,7 @@ Apples-to-apples benchmark on the **exact same machine, exact same GGUF files, e
 | | **Code-Edit Decode** *(cold / warm)* | **10.2 tok/s** | **78.8 / 90.2 tok/s** *(**5.6×** Plain, 100% bit-exact!)* | **88.0 tok/s** | **88.0 tok/s** | **8.84× / 8.84×** |
 
 > **Zero-reload side-by-side `strict` + `:fast` + `:turbo` serving:**
-> Add `fast_mode = true` to any model entry in `~/.config/oxe/models.toml` (or pass `--fast-alias <name>:fast --turbo-alias <name>:turbo` to `oxe-server`) to publish **`<model>`**, **`<model>:fast`**, and **`<model>:turbo`** in `/v1/models` from the **same resident process with 0 ms switch latency and 0 B extra RAM**. You can also override per request with HTTP header `X-Oxe-Mode: fast|turbo` or JSON `"oxe_mode": "fast"|"turbo"`.
+> The server publishes `<model>`, `<model>:fast` and `<model>:turbo` by default. Use `--fast-alias` and `--turbo-alias` to customize names. In `oxe serve`, set `fast_mode = false` or `turbo_mode = false` to suppress an automatically derived alias. You can also override per request with HTTP header `X-Oxe-Mode: fast|turbo` or JSON `"oxe_mode": "fast"|"turbo"`.
 
 ### Quality & Precision Modes (`strict` vs `:fast` vs `:turbo`)
 
@@ -199,9 +218,9 @@ tools/ci/build_ggml_prod.sh "$(mktemp -d)"
 cargo build --release --locked -p server --bin oxe-server --features flash
 ```
 
-## Quick start
+## Register and serve models manually
 
-Register a model, then serve it:
+With a binaries-only installation, register a model and serve it on port 8090.
 
 ```sh
 oxe models add            # register a GGUF file; see docs/SERVE.md

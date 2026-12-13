@@ -1,0 +1,211 @@
+#!/bin/sh
+# curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
+# Keep all side effects behind the final call so a truncated pipe cannot install.
+set -eu
+
+die() { printf 'oxe: %s\n' "$*" >&2; exit 1; }
+usage() {
+    echo 'Usage: sh install.sh [--check | --dry-run] [--prefix DIR] [--model FILE.gguf] [--no-service]'
+    echo '  --check probes hardware only. --dry-run prints the plan without network or writes.'
+    echo '  Defaults to ~/.local and ~/.local/share/oxe/model.gguf. No weights are downloaded.'
+}
+
+probe() {
+    [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ] ||
+        die 'requires Linux aarch64 on Snapdragon X'
+    silicon=$(
+        for f in /proc/device-tree/compatible /sys/firmware/devicetree/base/compatible /sys/devices/soc0/machine /sys/devices/soc0/family /proc/cpuinfo; do
+            if [ -r "$f" ]; then tr '\000' '\n' < "$f"; fi
+        done | tr '[:upper:]' '[:lower:]'
+    )
+    cores=$(getconf _NPROCESSORS_ONLN)
+    case "$silicon" in
+        *x1p*|*"snapdragon x plus"*) chip='X Plus' ;;
+        *x1e*|*"snapdragon x elite"*) chip='X Elite' ;;
+        *"snapdragon x"*) chip=X ;;
+        *) die 'Snapdragon X silicon not detected' ;;
+    esac
+    case "$cores" in
+        8) chip='X Plus'; ubatch=2048 ;;
+        12) chip='X Elite'; ubatch=4096 ;;
+        *) ubatch=2048 ;;
+    esac
+    kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    if [ "$kb" -ge 29360128 ]; then
+        tier=32; limit=28G; ctx=65536
+    elif [ "$kb" -ge 12582912 ]; then
+        tier=16; limit=13G; ctx=16384; ubatch=2048
+    else
+        die 'requires the 16 GiB or larger RAM tier'
+    fi
+    cdsp=unavailable
+    if [ -r /dev/fastrpc-cdsp ] && [ -w /dev/fastrpc-cdsp ]; then cdsp=accessible; fi
+    gpu=unavailable
+    if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+        gpu='render node accessible, Turnip unconfirmed'
+        for icd in /usr/share/vulkan/icd.d/*freedreno*json /usr/share/vulkan/icd.d/*turnip*json /etc/vulkan/icd.d/*freedreno*json; do
+            if [ -r "$icd" ]; then gpu='Turnip Vulkan ICD detected'; break; fi
+        done
+    fi
+    memlat='not detected'
+    for dev in /sys/class/devfreq/*memlat* /sys/bus/platform/drivers/*memlat*/*:* /sys/bus/scmi/drivers/*memlat*/*:*; do
+        if [ -d "$dev" ]; then memlat=active; break; fi
+    done
+    echo "Snapdragon $chip | ${cores}c | $tier GiB tier | Linux aarch64"
+    echo "Hexagon v73 CDSP $cdsp | Adreno $gpu | SCMI MEMLAT $memlat"
+}
+
+fetch() { curl -q -fsSL --proto '=https' --retry 3 --connect-timeout 15 "$@"; }
+
+release() {
+    repo=oxstack/oxe
+    url=https://github.com/$repo/releases
+    latest=$(fetch -o /dev/null -w '%{url_effective}' "$url/latest")
+    tag=${latest##*/}
+    printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die 'invalid release tag'
+    stem=oxe-$tag-linux-aarch64
+    asset=$stem.tar.gz
+    fetch -o "$tmp/SHA256SUMS" "$url/download/$tag/SHA256SUMS"
+    fetch -o "$tmp/$asset" "$url/download/$tag/$asset"
+    (
+        cd "$tmp"
+        # Never let a manifest name other files on the host.
+        digest=$(awk -v name="$asset" '$2 == name && NF == 2 {print $1}' SHA256SUMS)
+        [ "${#digest}" = 64 ] || die 'missing or duplicate SHA256SUMS entry'
+        printf '%s  %s\n' "$digest" "$asset" | sha256sum -c -
+        if command -v gh >/dev/null; then
+            gh attestation verify "$asset" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml"
+        else
+            echo 'gh unavailable. Verified SHA256SUMS only.'
+        fi
+        tar -xzf "$asset" --no-same-owner "$stem/usr/bin/oxe" "$stem/usr/bin/oxe-server"
+    )
+    dest=$lib/$tag
+    mkdir -p "$dest" "$prefix/bin"
+    for exe in oxe oxe-server; do
+        src=$tmp/$stem/usr/bin/$exe
+        [ -f "$src" ] && [ ! -L "$src" ] && [ -x "$src" ] || die "invalid $exe"
+        version=$("$src" --version) || die "cannot run $exe, check CPU and glibc compatibility"
+        [ "$version" = "$exe ${tag#v}" ] || die "version mismatch for $exe"
+    done
+    for exe in oxe oxe-server; do
+        mv -fT "$tmp/$stem/usr/bin/$exe" "$dest/$exe"
+        ln -s "$dest/$exe" "$tmp/$exe"
+        mv -fT "$tmp/$exe" "$prefix/bin/$exe"
+    done
+    echo "Installed oxe and oxe-server $tag in $dest"
+}
+
+# Quote a single systemd argument. ExecStart's ':' prefix disables dollar expansion.
+unit_arg() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g; s/^/"/; s/$/"/'
+}
+
+write_unit() {
+    cat <<UNIT
+# Managed by oxe install.sh
+[Unit]
+Description=oxe local inference
+ConditionPathExists=$(printf '%s' "$model" | sed 's/%/%%/g')
+
+[Service]
+ExecStart=:$(unit_arg "$prefix/bin/oxe-server") --model $(unit_arg "$model") $args
+MemoryMax=$limit
+MemorySwapMax=0
+TimeoutStopSec=120
+SendSIGKILL=no
+
+[Install]
+WantedBy=default.target
+UNIT
+}
+
+# Escape substitutions in the double-quoted foreground command.
+shell_escape() {
+    printf '%s' "$1" | sed 's/[\\`"$]/\\&/g'
+}
+
+examples() {
+    echo 'One resident model | strict (default), :fast (near-lossless), :turbo (max speed)'
+    for id in "$alias" "$alias:fast" "$alias:turbo"; do
+        printf "curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"%s\",\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":64}'\n" "$id"
+    done
+}
+
+main() {
+    prefix=$HOME/.local
+    model=
+    service=yes
+    mode=install
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --check|--dry-run) mode=$1 ;;
+            --prefix|--model)
+                [ -n "${2:-}" ] || die "$1 requires a path"
+                if [ "$1" = --prefix ]; then prefix=$2; else model=$2; fi
+                shift ;;
+            --no-service) service=no ;;
+            --help|-h) usage; return ;;
+            *) usage >&2; die "unknown option $1" ;;
+        esac
+        shift
+    done
+    probe
+    if [ "$mode" = --check ]; then return; fi
+    case "$prefix" in /*) ;; *) prefix=$PWD/$prefix ;; esac
+    if [ -z "$model" ]; then
+        model=$prefix/share/oxe/model.gguf
+    elif [ "$mode" = install ]; then
+        [ -f "$model" ] && [ -r "$model" ] || die "cannot read $model"
+    fi
+    case "$model" in /*) ;; *) model=$PWD/$model ;; esac
+    case "$prefix$model" in *[[:cntrl:]]*) die 'control character in path' ;; esac
+    alias=${model##*/}
+    alias=$(printf '%s' "${alias%.gguf}" | LC_ALL=C tr -c 'a-zA-Z0-9._-' '_')
+    [ -n "$alias" ] || die 'empty model name'
+    args="--alias $alias --fast-alias $alias:fast --turbo-alias $alias:turbo --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill auto"
+    lib=$prefix/lib/oxe
+    units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+    unit=$units/oxe.service
+    if [ "$mode" = --dry-run ]; then
+        echo "Would verify and install latest release into $lib and $prefix/bin"
+        if [ "$service" = yes ]; then write_unit; fi
+        examples
+        return
+    fi
+    for tool in curl tar gzip sha256sum mktemp; do command -v "$tool" >/dev/null || die "missing $tool"; done
+    if [ "$service" = yes ]; then
+        systemctl --user show-environment >/dev/null || die 'user systemd unavailable, try --no-service'
+        if [ -e "$unit" ] || [ -L "$unit" ]; then
+            grep -qx '# Managed by oxe install.sh' "$unit" || die "existing $unit, try --no-service"
+        fi
+    fi
+    for exe in oxe oxe-server; do
+        link=$prefix/bin/$exe
+        if [ -e "$link" ] || [ -L "$link" ]; then
+            case "$(readlink "$link" || :)" in "$lib"/v*/"$exe") ;; *) die "refusing to replace $link" ;; esac
+        fi
+    done
+    mkdir -p "$lib"
+    tmp=$(mktemp -d "$lib/.install.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    release
+    if [ "$service" = yes ]; then
+        mkdir -p "$units" "$prefix/share/oxe"
+        write_unit > "$tmp/oxe.service"
+        mv -fT "$tmp/oxe.service" "$unit"
+        systemctl --user daemon-reload
+        systemctl --user enable oxe.service
+        if [ -f "$model" ]; then
+            systemctl --user restart oxe.service
+            echo "Started oxe.service ($chip, $limit limit, $ctx context). Check systemctl --user status oxe.service"
+        else
+            echo "Place your GGUF at $model then run systemctl --user start oxe.service"
+        fi
+    else
+        printf 'Run "%s/bin/oxe-server" --model "%s" %s\n' "$(shell_escape "$prefix")" "$(shell_escape "$model")" "$args"
+    fi
+    examples
+}
+main "$@"

@@ -134,7 +134,7 @@ fn bad(msg: impl AsRef<str>) -> Reply {
 }
 
 impl<E: Engine> State<E> {
-    pub fn new(cfg: Config, tok: Tokenizer, mut worker: Worker<E>) -> Result<State<E>, String> {
+    pub fn new(mut cfg: Config, tok: Tokenizer, mut worker: Worker<E>) -> Result<State<E>, String> {
         let strict_tokens = crate::generate::collect_strict_tokens(&tok);
         worker.engine.set_strict_tokens(&strict_tokens);
         let lock_tiers = crate::generate::build_token_lock_tiers(&tok);
@@ -180,6 +180,9 @@ impl<E: Engine> State<E> {
             worker.engine.spec_fallback(),
         );
         let diag = worker.diag;
+        let base = &cfg.model_name;
+        cfg.fast_alias.get_or_insert_with(|| format!("{base}:fast"));
+        let turbo_alias = Some(format!("{base}:turbo"));
         Ok(State {
             diag,
             cfg,
@@ -217,7 +220,7 @@ impl<E: Engine> State<E> {
             fair: crate::fair::Fair::from_env(),
             batch: crate::batch::BatchCoordinator::from_env(),
             workspace_sam: Arc::new(crate::workspace_sam::WorkspaceSamStore::from_env()),
-            turbo_alias: None,
+            turbo_alias,
             tok_cut_cache: Mutex::new(Vec::with_capacity(TOK_CUT_CACHE_CAP)),
         })
     }
@@ -3008,7 +3011,10 @@ mod v055_idle_tool_call_tests {
             .iter()
             .map(|m| m["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, vec!["qwen4-local", "qwen4-local:fast"]);
+        assert_eq!(
+            ids,
+            vec!["qwen4-local", "qwen4-local:fast", "qwen4-local:turbo"]
+        );
 
         // 2. GET /v1/models/{id} matches both strict and :fast aliases, 404 otherwise.
         let Reply::Json(c1, m1) =
@@ -3123,7 +3129,7 @@ mod v055_idle_tool_call_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn v0511_turbo_mode_token_lock_tiers_cut_cache_and_event_driven_cancel() {
+    async fn default_mode_aliases_token_lock_tiers_cut_cache_and_event_driven_cancel() {
         let tok = synth_tokenizer();
         let eng = StubEngine::new(
             4096,
@@ -3133,7 +3139,7 @@ mod v055_idle_tool_call_tests {
         );
         let cfg = Config {
             model_name: "qwen4-local".into(),
-            fast_alias: Some("qwen4-local:fast".into()),
+            fast_alias: None,
             model_path: "/synth.gguf".into(),
             chat_opts: chat::ServerChatOptions {
                 enable_thinking: false,
@@ -3144,8 +3150,7 @@ mod v055_idle_tool_call_tests {
             idle_reprefill: false,
             engine_status: None,
         };
-        let mut st_raw = State::new(cfg, tok, Worker::new(eng, 8)).unwrap();
-        st_raw.set_turbo_alias(Some("qwen4-local:turbo".into()));
+        let st_raw = State::new(cfg, tok, Worker::new(eng, 8)).unwrap();
         // State::new must populate the 2-bit token lock tier table on the engine once at startup.
         assert_eq!(
             st_raw.worker.lock().unwrap().engine.token_lock_tiers.len(),

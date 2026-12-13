@@ -51,6 +51,8 @@ jobs:
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --no-self-update
       - name: cargo fmt --all
         run: cargo fmt --all -- --check
+      - name: Offline installer profiles and release verification
+        run: sh tools/ci/test_install.sh
 
   clippy:
     name: clippy (aarch64)

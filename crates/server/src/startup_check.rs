@@ -240,6 +240,15 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_FLASH_PF_PROTECT_HOT", Kind::Bool01),
     // Qwen4 prefill: two-microbatch CPU<->HMX pipelining (default on when NPU prefill active)
     ("OXE_DUAL_MICROBATCH", Kind::Bool01),
+    (
+        "OXE_QSA_EXACT_PRUNE",
+        Kind::Word(&["auto", "1", "0", "off"]),
+    ),
+    (
+        "OXE_GDN_DELTA_REPLAY",
+        Kind::Word(&["auto", "defer", "1", "0", "off"]),
+    ),
+    ("OXE_COW_PREFIX_POOL_MB", Kind::Uint(0, u64::MAX)),
     // v0.5.0 Qwen4 / MiniCPM5 / NPU / Vulkan / Speculative / Memory switches
     ("OXE_API_KEY", Kind::Any),
     ("OXE_ATTN_FUSED_1LANE_MIN_KV", Kind::Any),

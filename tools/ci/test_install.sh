@@ -1,0 +1,105 @@
+#!/bin/sh
+# Offline, unprivileged tests. Rewrite only the fixture copy's hardware paths.
+set -eu
+cd "$(dirname "$0")/../.."
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+export HOME="$root/home" XDG_CONFIG_HOME="$root/config" PATH="$root/bin:$PATH" root
+mkdir -p "$root/bin" "$root/proc/device-tree" "$root/dev/dri" "$root/dist"
+sed "s|/proc/|$root/proc/|g; s|/sys/|$root/sys/|g; s|/dev/fastrpc|$root/dev/fastrpc|g; s|/dev/dri|$root/dev/dri|g; s|/usr/share/vulkan|$root/usr/share/vulkan|g" install.sh > "$root/install.sh"
+cd "$root"
+cat >bin/uname <<'MOCK'
+#!/bin/sh
+case $1 in -s) echo Linux ;; -m) echo "${arch:-aarch64}" ;; esac
+MOCK
+cat >bin/getconf <<'MOCK'
+#!/bin/sh
+echo "$cores"
+MOCK
+cat >bin/curl <<'MOCK'
+#!/bin/sh
+echo "$*" >> "$root/network"
+while [ "$1" != -o ]; do shift; done
+case "$2" in
+    /dev/null) echo https://github.com/oxstack/oxe/releases/tag/v1.2.3 ;;
+    *) cp "$root/dist/${2##*/}" "$2" ;;
+esac
+MOCK
+cat >bin/gh <<'MOCK'
+#!/bin/sh
+echo "$*" >> "$root/network"
+exit "${attest:-0}"
+MOCK
+cat >bin/systemctl <<'MOCK'
+#!/bin/sh
+echo "$*" >> "$root/systemctl.log"
+MOCK
+chmod +x bin/*
+contains() { grep -Fq -- "$2" "$1" || { cat "$1"; echo "missing $2" >&2; exit 1; }; }
+reject() { if sh install.sh "$@" >out 2>&1; then echo "unexpected success $*"; exit 1; fi; }
+
+export cores=8
+echo 'MemTotal: 15500000 kB' >proc/meminfo
+printf 'qcom,x1p42100\000' >proc/device-tree/compatible
+sh install.sh --dry-run --model 'test one.gguf' --prefix "$root/my prefix" >out
+for item in 'X Plus | 8c | 16 GiB' 'CDSP unavailable' 'MEMLAT not detected' 'MemoryMax=13G' 'MemorySwapMax=0' '--ctx-size 16384' '--ubatch-size 2048' 'my prefix/bin/oxe-server' '"model":"test_one"' '"model":"test_one:fast"' '"model":"test_one:turbo"'; do
+    contains out "$item"
+done
+[ ! -e "$root/my prefix" ]
+export cores=12
+echo 'MemTotal: 31900000 kB' >proc/meminfo
+printf 'board\000qcom,x1e80100\000' >proc/device-tree/compatible
+mkdir -p sys/class/devfreq/scmi-memlat usr/share/vulkan/icd.d
+touch dev/dri/renderD128 dev/fastrpc-cdsp usr/share/vulkan/icd.d/freedreno_icd.aarch64.json
+sh install.sh --check >out
+contains out 'Turnip Vulkan ICD detected'
+contains out 'MEMLAT active'
+contains out 'CDSP accessible'
+sh install.sh --dry-run >out
+for item in 'X Elite | 12c | 32 GiB' 'MemoryMax=28G' '--ctx-size 65536' '--ubatch-size 4096' '--oxe-npu-prefill auto'; do
+    contains out "$item"
+done
+arch=x86_64 reject --check
+reject --model
+reject --model missing.gguf
+reject --unknown
+echo 'other' >proc/device-tree/compatible
+reject --dry-run
+echo 'qcom,x1e80100' >proc/device-tree/compatible
+[ ! -e "$HOME" ] && [ ! -e network ] && [ ! -e systemctl.log ] || exit 1
+
+stem=oxe-v1.2.3-linux-aarch64
+mkdir -p "$stem/usr/bin"
+for exe in oxe oxe-server; do
+    printf '#!/bin/sh\necho "%s 1.2.3"\n' "$exe" > "$stem/usr/bin/$exe"
+    chmod +x "$stem/usr/bin/$exe"
+done
+tar czf "dist/$stem.tar.gz" "$stem"
+echo 'corrupt' >dist/SHA256SUMS
+reject --no-service
+(cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
+echo bad >>"dist/$stem.tar.gz"
+reject --no-service
+tar czf "dist/$stem.tar.gz" "$stem"
+(cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
+attest=1 reject --no-service
+[ ! -e "$HOME/.local/bin/oxe" ]
+sh install.sh --no-service >out
+[ ! -e systemctl.log ]
+contains network "attestation verify $stem.tar.gz --repo oxstack/oxe --signer-workflow oxstack/oxe/.github/workflows/release.yml"
+[ "$(readlink "$HOME/.local/bin/oxe")" = "$HOME/.local/lib/oxe/v1.2.3/oxe" ]
+sh <install.sh >out
+contains out 'systemctl --user start'
+contains systemctl.log 'enable oxe.service'
+if grep -q restart systemctl.log; then exit 1; fi
+touch 'my % model.gguf'
+sh install.sh --prefix "$root/my prefix" --model 'my % model.gguf' >out
+unit=$XDG_CONFIG_HOME/systemd/user/oxe.service
+contains "$unit" 'my %% model.gguf'
+contains "$unit" 'SendSIGKILL=no'
+contains systemctl.log 'restart oxe.service'
+if command -v systemd-analyze >/dev/null; then XDG_RUNTIME_DIR="$root" systemd-analyze --user verify "$unit"; fi
+echo 'user unit' >"$unit"
+reject
+contains "$unit" 'user unit'
+echo 'installer tests passed'

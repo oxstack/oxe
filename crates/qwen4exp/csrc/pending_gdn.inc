@@ -7,6 +7,7 @@
 // After joining workers, finish() also drains heads skipped on cancellation.
 // Call finish before raw access, fork, checkpoint, restore, mode changes,
 // rewind or any decode other than the next compatible multi-row verify.
+#include <cstring>
 #include <memory>
 #include <new>
 
@@ -80,7 +81,12 @@ public:
         }
     };
 
-    // Allocate once at opt-in. On allocation failure retain eager replay.
+    static bool eligible(const char * mode, int64_t layers, int64_t heads, bool replay) {
+        return replay && layers == Layers && heads == Heads &&
+               (!mode || std::strcmp(mode, "auto") == 0 || std::strcmp(mode, "defer") == 0);
+    }
+
+    // Allocate once with the second bank. On allocation failure retain eager replay.
     bool reserve() {
         if (!arena) arena.reset(new (std::nothrow) Layer[Layers]);
         return bool(arena);

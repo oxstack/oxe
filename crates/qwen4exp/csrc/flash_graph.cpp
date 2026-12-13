@@ -579,8 +579,7 @@ struct fg_ctx {
         s_alt_bytes = total;
         char * p = (char *) mem;
         const int64_t hv = m->shape.value_heads;
-        const char * defer = std::getenv("OXE_GDN_DELTA_REPLAY");
-        if (defer && std::strcmp(defer, "defer") == 0 && n_rec == 30 && hv == 32 && gdn_delta_replay)
+        if (GdnPending::eligible(std::getenv("OXE_GDN_DELTA_REPLAY"), n_rec, hv, gdn_delta_replay))
             deferred.reserve();
         for (int il = 0; il < m->shape.layers; ++il) {
             if (!s_l[il]) continue;
@@ -14528,7 +14527,7 @@ fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg
     }
     c->p_l = ggml_new_tensor_2d(c->sctx, GGML_TYPE_F32, PLE_HIST * HC * m->shape.embedding, 1);
     ggml_set_name(c->p_l, "cache_p_l1");
-    // Opt-in only. Cap total per-context directory memory at 32 MiB.
+    // Cap total per-context directory memory at 32 MiB.
     const size_t blocks = n_ctx / KPOOL / FG_QSA_BLOCK;
     if (compact_idx && blocks >= 8 && blocks <= 8192 && fg_qsa_exact_enabled()) {
         size_t budget = 32u << 20;

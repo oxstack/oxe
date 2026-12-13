@@ -447,6 +447,15 @@ static void full(int pairs) {
 
 int main(int argc, char ** argv) {
     assert(argc == 3);
+    using Production = PendingGdn<>;
+    assert(Production::eligible(nullptr, 30, 32, true));
+    assert(Production::eligible("auto", 30, 32, true));
+    assert(Production::eligible("defer", 30, 32, true));
+    assert(!Production::eligible("1", 30, 32, true));
+    assert(!Production::eligible("off", 30, 32, true));
+    assert(!Production::eligible(nullptr, 30, 32, false));
+    assert(!Production::eligible(nullptr, 29, 32, true));
+    assert(!Production::eligible(nullptr, 30, 16, true));
 #ifdef __aarch64__
     assert(getauxval(AT_HWCAP) & HWCAP_ASIMDDP);
     assert(getauxval(AT_HWCAP2) & HWCAP2_I8MM);
