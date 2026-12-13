@@ -56,6 +56,7 @@ pub struct FgExpertCall {
     pub dst: *mut f32,
     pub dst_nb1: usize,
     pub dst_nb2: usize,
+    pub router: *const f32,
 }
 
 kernel_decls! {
@@ -1769,6 +1770,7 @@ mod tests {
         // the query through the callback
         let mut out = 0f32;
         let q = FgExpertCall {
+            router: std::ptr::null(),
             kind: FG_EXP_CAP,
             il: 0,
             ith: 0,
@@ -1810,6 +1812,7 @@ mod tests {
                     dst: *mut f32,
                     dst_nb1: usize,
                     dst_nb2: usize| FgExpertCall {
+            router: std::ptr::null(),
             kind,
             il: l as c_int,
             ith: 0,
@@ -2008,6 +2011,7 @@ mod tests {
         let nt = ids.len() / TOP_K;
         let mut dst = vec![f32::NAN; N_EMBD * TOP_K * nt];
         let c = FgExpertCall {
+            router: std::ptr::null(),
             kind: FG_EXP_BATCH,
             il: l as c_int,
             ith: 0,

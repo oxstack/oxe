@@ -2245,11 +2245,12 @@ struct Shared {
     stamp: u64,
     // Per-token decode / verify (T <= 16)
     dec_entries: Vec<Entry>, // [T * TOP_K]
-    dec_order: [u8; TOP_K],  // resident-first slot ordering for T == 1 work-stealing
-    dec_active: usize,       // active (non-pruned) expert slot count for T == 1
-    dec_all_ready: bool,     // true when all active slots of T == 1 are already READY
-    dec_ids: Vec<i32>,       // [T * TOP_K]
-    dec_xq: Vec<u8>,         // [T * q8k(N_EMBD)]
+    substitutes: Vec<(usize, usize, usize)>,
+    dec_order: [u8; TOP_K], // resident-first slot ordering for T == 1 work-stealing
+    dec_active: usize,      // active (non-pruned) expert slot count for T == 1
+    dec_all_ready: bool,    // true when all active slots of T == 1 are already READY
+    dec_ids: Vec<i32>,      // [T * TOP_K]
+    dec_xq: Vec<u8>,        // [T * q8k(N_EMBD)]
     // Fast load-balanced T == 1 decode scratch inside FG_EXP_BATCH
     t1_gate: Vec<f32>, // [TOP_K * FF_EXP]
     t1_up: Vec<f32>,   // [TOP_K * FF_EXP]
@@ -2405,6 +2406,7 @@ impl Drop for PrewarmPauseGuard {
 }
 
 pub struct Qwen4Experts {
+    lowrank: Option<crate::lowrank_experts::Bank>,
     geom: Vec<LayerGeom>,
     pools: UnsafeCell<Vec<LayerPool>>,
     _arena: Option<Arena>,
@@ -3010,6 +3012,14 @@ impl Qwen4Experts {
             .saturating_add(kv_budget_bytes)
             .saturating_add(residency::RESERVE);
         let free_for_experts = effective_avail.saturating_sub(reserve);
+        let lowrank = crate::lowrank_experts::Bank::open(
+            model_path,
+            weights,
+            free_for_experts,
+            total_sidecar_bytes,
+        );
+        let free_for_experts =
+            free_for_experts.saturating_sub(lowrank.as_ref().map_or(0, |b| b.bytes()));
         let sum_slot: usize = geom.iter().map(|g| g.slot).sum();
 
         #[cfg(feature = "npu-prefill")]
@@ -3414,6 +3424,7 @@ impl Qwen4Experts {
 
         residency::start(&geom, &pools);
         Ok(Box::new(Self {
+            lowrank,
             geom,
             pools: UnsafeCell::new(pools),
             _arena: arena,
@@ -3425,6 +3436,7 @@ impl Qwen4Experts {
             sh: UnsafeCell::new(Shared {
                 stamp: 1,
                 dec_entries: Vec::new(),
+                substitutes: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
                 dec_active: 0,
                 dec_all_ready: false,
@@ -5941,6 +5953,54 @@ impl Qwen4Experts {
         self.barrier.wait(nth);
     }
 
+    /// None restores exact dispatch. Only the generation loop opts in.
+    pub fn set_lowrank_decode(&self, turbo: Option<bool>) {
+        if let Some(bank) = &self.lowrank {
+            bank.set_mode(turbo);
+        }
+    }
+
+    // Called by the planning thread before any demand lookup. A mapped
+    // in-flight read also counts as exact, as it cannot save another read.
+    unsafe fn substitute(
+        &self,
+        c: &FgExpertCall,
+        pool: &LayerPool,
+        t: usize,
+        s: usize,
+        e: usize,
+    ) -> bool {
+        let Some(bank) = &self.lowrank else {
+            return false;
+        };
+        if c.router.is_null()
+            || c.n_tokens > 16
+            || e >= EXPERTS
+            || pool.map[e] >= 0
+            || !matches!(c.kind, FG_EXP_FETCH | FG_EXP_BATCH)
+        {
+            return false;
+        }
+        // The unified graph supplies a contiguous normalized TOP_K row per token.
+        bank.allows(c.il as usize, e, *c.router.add(t * TOP_K + s))
+    }
+
+    unsafe fn run_substitutes(&self, c: &FgExpertCall) {
+        let Some(bank) = &self.lowrank else { return };
+        // Published at the same barrier as the exact work list. Each pair
+        // owns one disjoint output slot excluded from all exact waves.
+        let tasks = &(*self.sh.get()).substitutes;
+        for &(t, s, e) in tasks.iter().skip(c.ith as usize).step_by(c.nth as usize) {
+            let x = c.src.byte_add(t * c.src_nb2);
+            let y = c.dst.byte_add(t * c.dst_nb2 + s * c.dst_nb1);
+            bank.evaluate(
+                c.il as usize * EXPERTS + e,
+                std::slice::from_raw_parts(x, N_EMBD),
+                std::slice::from_raw_parts_mut(y, N_EMBD),
+            );
+        }
+    }
+
     unsafe fn run(&self, c: &FgExpertCall) {
         if c.kind == FG_EXP_CAP {
             *c.dst = self.per_token_cap() as f32;
@@ -6008,6 +6068,10 @@ impl Qwen4Experts {
                             continue;
                         }
                         let eu = e as usize;
+                        if self.substitute(c, pool, t, s, eu) {
+                            sh.dec_entries.push(Entry::EMPTY);
+                            continue;
+                        }
                         let e_ephemeral = surv_opt.is_some()
                             && eu < EXPERTS
                             && spec_expert_is_ephemeral(pool.all_warm, pool.n, max_surv[eu]);
@@ -6288,6 +6352,7 @@ impl Qwen4Experts {
                             sh.stamp
                         };
                         sh.dec_entries.clear();
+                        sh.substitutes.clear();
                         sh.b_io_reqs.clear();
                         let row = c.ids;
                         let mut n_active = 0usize;
@@ -6299,8 +6364,13 @@ impl Qwen4Experts {
                                 sh.dec_entries.push(Entry::EMPTY);
                                 continue;
                             }
-                            n_active += 1;
                             let e = e_raw as usize;
+                            if self.substitute(c, pool, 0, s, e) {
+                                sh.substitutes.push((0, s, e));
+                                sh.dec_entries.push(Entry::EMPTY);
+                                continue;
+                            }
+                            n_active += 1;
                             if e < EXPERTS && n_routed < TOP_K {
                                 routed[n_routed] = e as u16;
                                 n_routed += 1;
@@ -6397,6 +6467,7 @@ impl Qwen4Experts {
                     let entries_ptr = (*self.sh.get()).dec_entries.as_ptr();
                     let n_active = (*self.sh.get()).dec_active;
                     let dec_order = (*self.sh.get()).dec_order;
+                    self.run_substitutes(c);
 
                     if (*self.sh.get()).dec_all_ready {
                         if ith >= n_active {
@@ -7078,6 +7149,7 @@ impl Qwen4Experts {
                         sh.b_skip_zeroed = skip_active && !is_launch_only && dst_is_exp;
                         // Group (token, slot) by expert 0..EXPERTS using reusable pre-allocated buckets
                         sh.b_first_seen.clear();
+                        sh.substitutes.clear();
                         for t in 0..nt_eff {
                             if skip_active && sh.b_skip_mask[t] != 0 {
                                 continue;
@@ -7089,6 +7161,10 @@ impl Qwen4Experts {
                                     continue;
                                 }
                                 let e = e_raw as usize;
+                                if self.substitute(c, pool, t, s, e) {
+                                    sh.substitutes.push((t, s, e));
+                                    continue;
+                                }
                                 if sh.b_buckets[e].is_empty() {
                                     sh.b_first_seen.push(e as u32);
                                 }
@@ -7540,6 +7616,9 @@ impl Qwen4Experts {
                         self.publish_verify_lanes(l, (*self.sh.get()).b_prep_nt, nt);
                     }
 
+                    if c.kind == FG_EXP_BATCH {
+                        self.run_substitutes(c);
+                    }
                     // Parallel activation quantization of input tokens for larger batches (nt > MAX_DECODE_TOKENS).
                     // - In `PREP_STEAL`: quantize `b_xq` (and pack `[nt, N_EMBD]` row-major fp16 into `st.x`
                     //   ONCE per microbatch when `moe_gather_rows`) then cooperatively steal CPU tail experts
@@ -9455,6 +9534,7 @@ mod mid_verify_tests {
             },
         );
         let exp = Box::new(Qwen4Experts {
+            lowrank: None,
             geom,
             pools: UnsafeCell::new(pools),
             _arena: Some(arena),
@@ -9466,6 +9546,7 @@ mod mid_verify_tests {
             sh: UnsafeCell::new(Shared {
                 stamp: 1,
                 dec_entries: Vec::new(),
+                substitutes: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
                 dec_active: 0,
                 dec_all_ready: false,
@@ -10783,6 +10864,7 @@ mod tests {
         }
 
         let exp = Qwen4Experts {
+            lowrank: None,
             geom,
             pools: UnsafeCell::new(vec![pool]),
             _arena: None,
@@ -10794,6 +10876,7 @@ mod tests {
             sh: UnsafeCell::new(Shared {
                 stamp: 1,
                 dec_entries: Vec::new(),
+                substitutes: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
                 dec_active: 0,
                 dec_all_ready: false,
@@ -10881,6 +10964,7 @@ mod tests {
                     for ith in 0..nth {
                         sc.spawn(move || {
                             let call = FgExpertCall {
+                                router: std::ptr::null(),
                                 kind: FG_EXP_BATCH,
                                 il: 0,
                                 ith: ith as c_int,
@@ -11175,6 +11259,7 @@ mod tests {
         let drop_enabled = AtomicU8::new(0);
 
         let mut exp = Box::new(Qwen4Experts {
+            lowrank: None,
             geom,
             pools: UnsafeCell::new(vec![pool]),
             _arena: None,
@@ -11186,6 +11271,7 @@ mod tests {
             sh: UnsafeCell::new(Shared {
                 stamp: 1,
                 dec_entries: Vec::new(),
+                substitutes: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
                 dec_active: 0,
                 dec_all_ready: false,
@@ -11382,6 +11468,7 @@ mod tests {
                             for ith in 0..nth {
                                 sc.spawn(move || {
                                     let call = FgExpertCall {
+                                        router: std::ptr::null(),
                                         kind: FG_EXP_BATCH,
                                         il: 0,
                                         ith: ith as c_int,
@@ -11737,6 +11824,7 @@ mod tests {
         pool.all_warm = true;
 
         let exp = Qwen4Experts {
+            lowrank: None,
             geom,
             pools: UnsafeCell::new(vec![pool]),
             _arena: None,
@@ -11748,6 +11836,7 @@ mod tests {
             sh: UnsafeCell::new(Shared {
                 stamp: 1,
                 dec_entries: Vec::new(),
+                substitutes: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
                 dec_active: 0,
                 dec_all_ready: false,
@@ -11837,6 +11926,7 @@ mod tests {
                     let exp_ref = &exp;
                     sc.spawn(move || {
                         let call = FgExpertCall {
+                            router: std::ptr::null(),
                             il: 0,
                             kind: FG_EXP_BATCH,
                             n_tokens: 1,
@@ -11902,6 +11992,7 @@ mod tests {
                 let exp_ref = &exp;
                 sc.spawn(move || {
                     let call = FgExpertCall {
+                        router: std::ptr::null(),
                         il: 0,
                         kind: FG_EXP_BATCH,
                         n_tokens: 4,
@@ -12672,6 +12763,7 @@ mod tests {
         let drop_enabled = AtomicU8::new(0);
 
         let mut exp = Box::new(Qwen4Experts {
+            lowrank: None,
             geom,
             pools: UnsafeCell::new(pools),
             _arena: None,
@@ -12683,6 +12775,7 @@ mod tests {
             sh: UnsafeCell::new(Shared {
                 stamp: 1,
                 dec_entries: Vec::new(),
+                substitutes: Vec::new(),
                 dec_order: [0, 1, 2, 3, 4, 5, 6, 7],
                 dec_active: 0,
                 dec_all_ready: false,
@@ -12800,6 +12893,7 @@ mod tests {
                 for ith in 0..nth {
                     sc.spawn(move || {
                         let call = FgExpertCall {
+                            router: std::ptr::null(),
                             kind: FG_EXP_BATCH,
                             il: il as c_int,
                             ith: ith as c_int,
@@ -12828,6 +12922,7 @@ mod tests {
         for t in 0..MAX_DECODE_TOKENS {
             let mut out_t1 = vec![0f32; TOP_K * N_EMBD];
             let call = FgExpertCall {
+                router: std::ptr::null(),
                 kind: FG_EXP_BATCH,
                 il: 7,
                 ith: 0,
@@ -12879,6 +12974,67 @@ mod tests {
             7,
             "second shrink at layer 15 must preserve earliest drop_layer == 7"
         );
+
+        // Reuse the populated partial cache and exact outputs to exercise the
+        // real FETCH -> BATCH callback sequence without a disk worker.
+        drop_enabled.store(0, Release);
+        exp.pools.get_mut()[0].all_warm = false;
+        exp.lowrank = Some(crate::lowrank_experts::tests::bank());
+        let mut ids = [0i32; 4 * TOP_K];
+        for row in ids.chunks_mut(TOP_K) {
+            row.copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 20]);
+        }
+        let weights = [0.08f32; 4 * TOP_K];
+        let mut dst = vec![f32::NAN; 4 * TOP_K * N_EMBD];
+        let mut call = FgExpertCall {
+            router: weights.as_ptr(),
+            il: 0,
+            kind: FG_EXP_FETCH,
+            n_tokens: 1,
+            ith: 0,
+            nth: 1,
+            src: src.as_ptr(),
+            src_nb1: N_EMBD * 4,
+            src_nb2: N_EMBD * 4,
+            ids: ids.as_ptr(),
+            ids_nb1: TOP_K * 4,
+            dst: dst.as_mut_ptr(),
+            dst_nb1: N_EMBD * 4,
+            dst_nb2: TOP_K * N_EMBD * 4,
+        };
+        exp.set_lowrank_decode(Some(false));
+        for nt in [4, 1] {
+            dst.fill(f32::NAN);
+            call.n_tokens = nt;
+            call.kind = FG_EXP_FETCH;
+            unsafe { exp.run(&call) };
+            assert_eq!(exp.pools.get_mut()[0].map[20], -1);
+            call.kind = FG_EXP_BATCH;
+            unsafe { exp.run(&call) };
+            assert_eq!(exp.pools.get_mut()[0].map[20], -1);
+            for t in 0..nt as usize {
+                let i = t * TOP_K * N_EMBD;
+                let j = i + 7 * N_EMBD;
+                assert_eq!(&dst[i..j], &out_t25[i..j]);
+                let mut expected = vec![0.0; N_EMBD];
+                exp.lowrank.as_ref().unwrap().evaluate(
+                    20,
+                    &src[t * N_EMBD..(t + 1) * N_EMBD],
+                    &mut expected,
+                );
+                assert_eq!(&dst[j..j + N_EMBD], expected);
+            }
+        }
+        // A failed certificate in turbo and a passing certificate after a
+        // strict reset both have to issue exact demand requests.
+        call.kind = FG_EXP_FETCH;
+        for (mode, e) in [(Some(true), 21), (None, 20)] {
+            exp.set_lowrank_decode(mode);
+            ids[7] = e;
+            call.ids = ids.as_ptr();
+            unsafe { exp.run(&call) };
+            assert!(exp.pools.get_mut()[0].map[e as usize] >= 0);
+        }
     }
 
     /// Speculative Layer `l+1` `ReqClass::Prefetch` for 16 GiB partial-residency decode/verify:

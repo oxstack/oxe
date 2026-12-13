@@ -869,6 +869,7 @@ dependencies = [
  "oxn",
  "sched",
  "serde_json",
+ "sha2",
  "tokenizer",
 ]
 

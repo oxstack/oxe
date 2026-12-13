@@ -53,7 +53,8 @@ fn main() {
         pf.define("QWEN4_LUT4_ASM", None)
             .define("FG_WAVE4", None)
             .file("csrc/pf_lut4.S")
-            .file("csrc/iq4xs_decode.S");
+            .file("csrc/iq4xs_decode.S")
+            .file("csrc/oxe_lowrank_asm.S");
     } else {
         pf.define("NO_ASM_KERNELS", None);
     }
