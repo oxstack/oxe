@@ -6,11 +6,13 @@
 #[path = "qsa_exact_prune.rs"]
 pub mod qsa_exact_prune;
 
+type Release<'a> = dyn FnMut(usize, &[SelectedPool]) + 'a;
+
 const D: usize = 128;
 const HEADS: usize = 4;
 const TILE: usize = 8;
-const MAX_BRANCHES: usize = 16;
-const MAX_K: usize = 2048 / 4; // IDX_TOP_K / KPOOL
+pub(crate) const MAX_BRANCHES: usize = 16;
+pub(crate) const MAX_K: usize = 2048 / 4; // IDX_TOP_K / KPOOL
 
 /// One row of pk_l, IEEE binary16 bits.
 pub type PoolKey = [u16; D];
@@ -67,6 +69,10 @@ struct Lane {
     tau: f32,
 }
 
+fn by_rank(a: &SelectedPool, b: &SelectedPool) -> std::cmp::Ordering {
+    b.score.partial_cmp(&a.score).unwrap().then(a.id.cmp(&b.id))
+}
+
 impl Lane {
     fn score_tile(&mut self, rows: &[Row], base: usize) {
         for (i, key) in rows.iter().enumerate() {
@@ -87,9 +93,7 @@ impl Lane {
         if self.best.len() >= self.k {
             // Same strict ordering as fg_qsa_emit_from_scores. A discarded
             // pool already has k better competitors, even before the suffix.
-            let (_, kth, _) = self.best.select_nth_unstable_by(self.k - 1, |a, b| {
-                b.score.partial_cmp(&a.score).unwrap().then(a.id.cmp(&b.id))
-            });
+            let (_, kth, _) = self.best.select_nth_unstable_by(self.k - 1, by_rank);
             self.tau = kth.score;
             self.best.truncate(self.k);
         }
@@ -113,7 +117,7 @@ impl QsaSharedIndexScan {
         prefix: &[PoolKey],
         branches: &[Branch<'_>],
     ) -> Result<Traffic, ScanError> {
-        self.run(prefix, branches, None, MAX_BRANCHES)
+        self.run(prefix, branches, None, MAX_BRANCHES, None)
     }
 
     fn run(
@@ -122,6 +126,7 @@ impl QsaSharedIndexScan {
         branches: &[Branch<'_>],
         directory: Option<&[qsa_exact_prune::Envelope]>,
         limit: usize,
+        release: Option<&mut Release<'_>>,
     ) -> Result<Traffic, ScanError> {
         if !(1..=limit).contains(&branches.len()) {
             return Err(ScanError::BranchCount);
@@ -150,13 +155,23 @@ impl QsaSharedIndexScan {
             }
         }
         let mut traffic = Traffic::default();
+        // Private competitors count toward exact rank, but are never paged
+        // as shared IDs. Score them first when publishing certificates.
+        let suffix_first = release.is_some();
+        if suffix_first {
+            for (b, branch) in branches.iter().enumerate() {
+                self.stream(branch.suffix, prefix.len(), b..b + 1, &mut traffic);
+            }
+        }
         if let Some(blocks) = directory {
-            self.prune(prefix, blocks, &mut traffic);
+            self.prune(prefix, blocks, &mut traffic, release);
         } else {
             self.stream(prefix, 0, 0..branches.len(), &mut traffic);
         }
         for (b, branch) in branches.iter().enumerate() {
-            self.stream(branch.suffix, prefix.len(), b..b + 1, &mut traffic);
+            if !suffix_first {
+                self.stream(branch.suffix, prefix.len(), b..b + 1, &mut traffic);
+            }
             let lane = &mut self.lanes[b];
             lane.reduce();
             lane.best.sort_unstable_by_key(|p| p.id);

@@ -31,6 +31,10 @@
 //! op while still growing linearly with active context length and allowing atomic `truncate_to(pos)`
 //! to reclaim NVMe space via `ftruncate`.
 
+#[path = "page_release.rs"]
+mod page_release;
+pub use page_release::{PageAdmission, PageRelease};
+
 use crate::uring::Ring;
 use std::ffi::{c_int, c_void, CString};
 use std::io;
@@ -629,10 +633,12 @@ fn pread_all(fd: i32, mut ptr: *mut u8, mut len: usize, mut off: u64) -> io::Res
             return Err(e);
         }
         if n == 0 {
-            // Past EOF: zero-fill the remainder (unwritten page semantics).
-            // SAFETY: `[ptr, ptr + len)` is valid mutable memory.
-            unsafe { ptr::write_bytes(ptr, 0, len) };
-            return Ok(());
+            // Unwritten pages are handled by the disk bitset. An EOF
+            // here means a known page is incomplete, never a zero row.
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short KV page",
+            ));
         }
         let nu = n as usize;
         // SAFETY: `nu <= len`.
@@ -944,6 +950,7 @@ pub struct QsaKvPager {
     /// `io_uring` ring with registered fixed file + registered `dma_buf` (`READ_FIXED`).
     /// Dropped BEFORE `dma_buf` and `file` (Rust drops fields in declaration order!).
     ring: Option<Ring>,
+    dma_failed: bool,
     dma_buf: AlignedBuf,
     cache: PageClockCache,
     on_disk: DiskBitset,
@@ -1020,6 +1027,7 @@ impl QsaKvPager {
             dma_batch_pages,
             file,
             ring,
+            dma_failed: false,
             dma_buf,
             cache,
             on_disk: DiskBitset::new(0),
@@ -1303,6 +1311,19 @@ impl QsaKvPager {
         k_out: &mut [u8],
         v_out: &mut [u8],
     ) -> io::Result<()> {
+        self.gather_staged(layer, positions, k_out, v_out, &[])
+    }
+
+    // Staged pages are sorted (page id, completed DMA slot) pairs. Consume
+    // every hot/dirty hit before publishing any clean page to the Clock.
+    fn gather_staged(
+        &mut self,
+        layer: usize,
+        positions: &[u32],
+        k_out: &mut [u8],
+        v_out: &mut [u8],
+        staged: &[(u32, usize)],
+    ) -> io::Result<()> {
         if layer >= self.cfg.n_layers {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1344,9 +1365,17 @@ impl QsaKvPager {
             let pid = (pos / tpp) as u32;
             let in_page = pos % tpp;
             let key = pack_key(layer, pid);
-            if let Some(slot) = self.cache.lookup(key) {
+            let page = if let Some(slot) = self.cache.lookup(key) {
                 self.stats.page_hits += 1;
-                let page = self.cache.slot_slice(slot);
+                Some(self.cache.slot_slice(slot))
+            } else if let Ok(i) = staged.binary_search_by_key(&pid, |p| p.0) {
+                self.stats.page_misses += 1;
+                let start = staged[i].1 * self.page_bytes;
+                Some(&self.dma_buf.as_slice()[start..start + self.page_bytes])
+            } else {
+                None
+            };
+            if let Some(page) = page {
                 let ks = in_page * kb;
                 let vs = k_page_bytes + in_page * vb;
                 k_out[out_idx * kb..(out_idx + 1) * kb].copy_from_slice(&page[ks..ks + kb]);
@@ -1366,6 +1395,9 @@ impl QsaKvPager {
             }
         }
 
+        for &(pid, bi) in staged {
+            self.cache_dma_page(layer, pid, bi)?;
+        }
         if self.scratch_misses.is_empty() {
             return Ok(());
         }
@@ -1389,7 +1421,7 @@ impl QsaKvPager {
         let mut u_off = 0usize;
         while u_off < n_unique {
             let batch_len = (n_unique - u_off).min(batch_cap);
-            self.read_batch_into_dma(layer, u_off, batch_len)?;
+            self.read_batch_into_dma(layer, u_off, batch_len, 0)?;
 
             // Scatter every requested position from the loaded DMA slots into `k_out` / `v_out`,
             // then populate the hot-page Clock cache for subsequent decode steps.
@@ -1411,26 +1443,38 @@ impl QsaKvPager {
                     miss_cursor += 1;
                 }
 
-                // Insert clean page into Clock cache (flushing any dirty victim first).
-                let slot = self.acquire_slot_with_eviction()?;
-                let dma_src = &self.dma_buf.as_slice()[dma_off..dma_off + self.page_bytes];
-                self.cache.slot_mut_slice(slot).copy_from_slice(dma_src);
-                self.cache.bind_slot(slot, pack_key(layer, pid), false);
+                self.cache_dma_page(layer, pid, bi)?;
             }
             u_off += batch_len;
         }
         Ok(())
     }
 
+    fn cache_dma_page(&mut self, layer: usize, pid: u32, bi: usize) -> io::Result<()> {
+        let slot = self.acquire_slot_with_eviction()?;
+        let off = bi * self.page_bytes;
+        let src = &self.dma_buf.as_slice()[off..off + self.page_bytes];
+        self.cache.slot_mut_slice(slot).copy_from_slice(src);
+        self.cache.bind_slot(slot, pack_key(layer, pid), false);
+        Ok(())
+    }
+
     /// Submit a single batched `io_uring` `READ_FIXED` transfer for
-    /// `scratch_unique_pages[u_off .. u_off + batch_len]` into `dma_buf[0 .. batch_len * page_bytes]`,
+    /// `scratch_unique_pages[u_off .. u_off + batch_len]` starting at DMA page `first_slot`,
     /// coalescing physically adjacent sector misses into single contiguous reads.
     fn read_batch_into_dma(
         &mut self,
         layer: usize,
         u_off: usize,
         batch_len: usize,
+        first_slot: usize,
     ) -> io::Result<()> {
+        assert!(
+            first_slot <= self.dma_batch_pages && batch_len <= self.dma_batch_pages - first_slot
+        );
+        if self.dma_failed {
+            return Err(io::Error::other("KV DMA unavailable after ring failure"));
+        }
         let t0 = Instant::now();
         let pb = self.page_bytes;
         let fd = self.file.fd;
@@ -1438,7 +1482,7 @@ impl QsaKvPager {
 
         // Coalesce physically contiguous sector misses into contiguous DMA runs.
         // Because `scratch_unique_pages` is strictly ascending and `bi` maps linearly to
-        // `dma_buf[bi * pb]`, every contiguous file extent lands directly in its exact DMA slots!
+        // `dma_buf[(first_slot + bi) * pb]`, every contiguous file extent lands directly in its exact DMA slots!
         self.scratch_runs.clear();
         let mut bi = 0usize;
         while bi < batch_len {
@@ -1454,7 +1498,7 @@ impl QsaKvPager {
                 count += 1;
             }
             self.scratch_runs.push(CoalescedRun {
-                start_bi: bi,
+                start_bi: first_slot + bi,
                 count,
                 file_off: off0,
             });
@@ -1470,7 +1514,7 @@ impl QsaKvPager {
                 while queued < n_runs && ring.sq_space() > 0 {
                     let run = self.scratch_runs[queued];
                     let len_bytes = (run.count * pb) as u32;
-                    // SAFETY: `run.start_bi + run.count <= batch_len <= dma_batch_pages`, so
+                    // SAFETY: `run.start_bi + run.count <= first_slot + batch_len <= dma_batch_pages`, so
                     // `[dst, dst + len_bytes)` lies strictly inside `dma_buf` and stays untouched
                     // until CQE reap.
                     let dst = unsafe { self.dma_buf.ptr.add(run.start_bi * pb) };
@@ -1487,7 +1531,13 @@ impl QsaKvPager {
                     }
                     queued += 1;
                 }
-                ring.enter(true)?;
+                if let Err(err) = ring.enter(true) {
+                    // An unrecoverable submit error can leave pending reads.
+                    // Retire this ring and never recycle its DMA mapping.
+                    self.dma_failed = true;
+                    self.ring = None;
+                    return Err(err);
+                }
                 ring.reap(|cqe| {
                     completed += 1;
                     let ri = cqe.user_data as usize;
@@ -1500,7 +1550,7 @@ impl QsaKvPager {
             // Retry any short or interrupted CQE via synchronous `pread_all` (zero silent corruption).
             for ri in failed_or_short {
                 let run = self.scratch_runs[ri];
-                // SAFETY: `run.start_bi + run.count <= batch_len <= dma_batch_pages`.
+                // SAFETY: `run.start_bi + run.count <= first_slot + batch_len <= dma_batch_pages`.
                 let dst = unsafe { self.dma_buf.ptr.add(run.start_bi * pb) };
                 pread_all(fd, dst, run.count * pb, run.file_off)?;
                 self.stats.pread_fallback_ops += 1;
@@ -1508,7 +1558,7 @@ impl QsaKvPager {
         } else {
             for ri in 0..n_runs {
                 let run = self.scratch_runs[ri];
-                // SAFETY: `run.start_bi + run.count <= batch_len <= dma_batch_pages`.
+                // SAFETY: `run.start_bi + run.count <= first_slot + batch_len <= dma_batch_pages`.
                 let dst = unsafe { self.dma_buf.ptr.add(run.start_bi * pb) };
                 pread_all(fd, dst, run.count * pb, run.file_off)?;
                 self.stats.pread_fallback_ops += 1;
