@@ -220,6 +220,7 @@ static void oxe_vl_q4k_1lane_impl(int n, float * s0, const void * vx, const void
 #endif
 }
 
+#ifndef KERNELS_SYS_Q4K_ASM
 template <int NP, int MAX_PRE_NB, bool USE_PRE>
 OXE_VL_INLINE void oxe_vl_q4k_run_body(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     const int        nb  = n / QK_K;
@@ -469,17 +470,17 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
     }
 }
 
-#ifdef KERNELS_SYS_Q4K_ASM
+#else
 #include "oxe_vl_q4k_asm.inc"
 #endif
 
-// Single-unpack wide fused kernel for nl = 9..16 (NP = 5..8):
+// Shared staging for assembly (2..16 lanes) and wide intrinsics (9..16 lanes):
 // Unpacks Q4_K nibbles, 6-bit scales, and mins ONCE per (b, q, sb) and executes SMMLA against
-// all NP = 5..8 lane pairs, keeping acc_q[NP] in registers and sbs_mem/accf_mem in L1 stack
-// (the assembly specialization keeps all eight scale products in registers).
+// all NP lane pairs, keeping acc_q[NP] in registers and sbs_mem/accf_mem in L1 stack
+// (the assembly specialization keeps all scale products in registers).
 template <int NP, int MAX_PRE_NB, bool USE_PRE>
 OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
-    static_assert(NP >= 5 && NP <= 8, "wide kernel is for 9..16 lanes");
+    static_assert(NP >= 1 && NP <= 8);
     const int        nb  = n / QK_K;
     const uint8x16_t m4b = vdupq_n_u8(0x0f);
     const block_q8_K * ya[NP];
@@ -494,11 +495,11 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
 #ifdef KERNELS_SYS_Q4K_ASM
-    constexpr bool use_asm = NP == 8;
+    constexpr bool use_asm = true;
 #else
     constexpr bool use_asm = false;
 #endif
-    // The 16-lane tile also computes the min correction as two matrix
+    // The assembly tile also computes the min correction as two matrix
     // products. Store the unsigned low and signed high bytes of each
     // pair's eight sums separately, without increasing the staging area.
     auto pack_sums = [](int32_t *dst, int16x8_t ba, int16x8_t bb) {
@@ -511,11 +512,22 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
             vst1q_s32(dst + 4, vreinterpretq_s32_s16(vzip2q_s16(ba, bb)));
         }
     };
-    // With eight pairs, transpose [p][k] to [k][p] in the same storage.
+    // Narrow assembly pairs low/high activations for two independent
+    // chains per token pair. Wider tiles pair adjacent tokens at each k.
     // Each LDP then feeds two independent SMMLA destinations.
+#ifdef KERNELS_SYS_Q4K_ASM
+    using Tile = int8_t[NP * 8][16];
+    constexpr auto slot = [](Tile &tile, int p, int k) {
+        const int i = NP <= 4 ? ((k % 4) * NP + p) * 2 + k / 4 : k * NP + p;
+        return tile[i];
+    };
+#else
+    using Tile = int8_t[NP][8][16];
+    constexpr auto slot = [](Tile &tile, int p, int k) { return tile[p][k]; };
+#endif
     struct EmptyPre {};
     struct HoistedPre {
-        alignas(64) int8_t      x[MAX_PRE_NB][4][NP][8][16];
+        alignas(64) Tile        x[MAX_PRE_NB][4];
         alignas(64) int32_t     bsz[MAX_PRE_NB][NP][8];
         alignas(64) float32x4_t xd[MAX_PRE_NB][NP];
     };
@@ -532,7 +544,7 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
                     const int8_t * qa = ya[p][b].qs + sb * 64;
                     const int8_t * qb = yb[p][b].qs + sb * 64;
                     for (int k = 0; k < 8; k++) {
-                        vst1q_s8(pre.x[b][sb][use_asm ? k : p][use_asm ? p : k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
+                        vst1q_s8(slot(pre.x[b][sb], p, k), oxe_vl_x(qa + 8 * k, qb + 8 * k));
                     }
                 }
             }
@@ -574,12 +586,12 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
             struct LocalStage {
                 alignas(16) float32x4_t xd[NP];
                 alignas(16) int32_t     bsz[NP][8];
-                alignas(16) int8_t      xp[4][NP][8][16];
+                alignas(16) Tile        xp[4];
             };
             typename std::conditional<USE_PRE, EmptyPre, LocalStage>::type loc;
             const float32x4_t * xd;
             const int32_t (*bsz)[8];
-            const int8_t (*xp_blk)[NP][8][16];
+            const Tile *xp_blk;
             if constexpr (USE_PRE) {
                 xd     = pre.xd[b];
                 bsz    = pre.bsz[b];
@@ -597,7 +609,7 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
                         const int8_t * qa = ya[p][b].qs + sb * 64;
                         const int8_t * qb = yb[p][b].qs + sb * 64;
                         for (int k = 0; k < 8; k++) {
-                            vst1q_s8(loc.xp[sb][use_asm ? k : p][use_asm ? p : k], oxe_vl_x(qa + 8 * k, qb + 8 * k));
+                            vst1q_s8(slot(loc.xp[sb], p, k), oxe_vl_x(qa + 8 * k, qb + 8 * k));
                         }
                     }
                 }
@@ -648,10 +660,11 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
                     vst1q_f32(sbs_mem[p], vmulq_f32(wdq_q, xd[p]));
                 }
 #ifdef KERNELS_SYS_Q4K_ASM
-                if constexpr (use_asm) {
-                    oxe_q4k_dot16(w[b].qs + 16 * q, xp_blk[0][0][0], sc_q[q][0], acc_q, sbs_mem);
-                } else
-#endif
+                if constexpr (NP <= 4)
+                    oxe_q4k_dot_narrow(w[b].qs + 16 * q, xp_blk[0][0], sc_q[q][0], acc_q, sbs_mem);
+                else
+                    oxe_q4k_dot_wide(w[b].qs + 16 * q, xp_blk[0][0], sc_q[q][0], acc_q, sbs_mem);
+#else
                 for (int sb = 0; sb < 4; sb++) {
                     const uint8_t *  q4 = w[b].qs + sb * QK_K + 16 * q;
                     const uint8x16_t v0 = vld1q_u8(q4 +   0);
@@ -687,6 +700,7 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
                         acc_q[p]               = vfmaq_f32(acc_q[p], vld1q_f32(sbs_mem[p]), f_hi);
                     }
                 }
+#endif
                 const float32x4_t wmq_q = wmq[q];
                 for (int p = 0; p < NP; p++) {
                     int32x4_t bias = vdupq_n_s32(0);
@@ -725,7 +739,7 @@ static __attribute__((noinline)) void oxe_vl_q4k_run_wide_small(int n, float * c
 
 template <int NP>
 static __attribute__((noinline)) void oxe_vl_q4k_run_wide_large_k(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
-    oxe_vl_q4k_run_wide_body<NP, 48, true>(n, s, vx, vy, nl, nc);
+    oxe_vl_q4k_run_wide_body<NP, (NP <= 4 ? 64 : 48), true>(n, s, vx, vy, nl, nc);
 }
 
 template <int NP>
@@ -738,12 +752,19 @@ static void oxe_vl_q4k_run_wide(int n, float * const * s, const void * vx, const
     const int nb = n / QK_K;
     if (nb <= 16) {
         oxe_vl_q4k_run_wide_small<NP>(n, s, vx, vy, nl, nc);
-    } else if (nb <= 48) {
+    } else if (nb <= (NP <= 4 ? 64 : 48)) {
         oxe_vl_q4k_run_wide_large_k<NP>(n, s, vx, vy, nl, nc);
     } else {
         oxe_vl_q4k_run_wide_fallback<NP>(n, s, vx, vy, nl, nc);
     }
 }
+
+#ifdef KERNELS_SYS_Q4K_ASM
+template <int NP>
+static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
+    oxe_vl_q4k_run_wide<NP>(n, s, vx, vy, nl, nc);
+}
+#endif
 
 }  // namespace
 

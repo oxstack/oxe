@@ -2,7 +2,7 @@
 //! GEMVs of a decode token, at production shapes and with the weights of a whole token streamed
 //! from memory (cold, far larger than the caches), on 8 threads split the way the engine splits rows.
 //!
-//! Per case, for 1-4 lanes (also 15–16 for dense Q4_K and 7–8, 15–16 for Q6_K) ("columns"):
+//! Dense Q4_K covers 1–16 lanes, Q6_K covers 1–4, 7–8 and 15–16, and other cases cover 1–4.
 //!   base = today's verify path: every lane runs the one-column GEMV on a ~24 KiB chunk of rows
 //!          while it is in L1 (`Engine::mv_lanes`, head: 256-row chunks);
 //!   vl   = the lane GEMV (`gemv_lanes_raw`, csrc/oxe_vl.inc): rows read and unpacked once.
@@ -141,8 +141,9 @@ fn run_case(c: &Case, nt: usize, reps: usize) -> Vec<(usize, f64, f64)> {
     let per = (c.mat_rows / nt / 8 * 8).max(8);
     let mut res = Vec::new();
     let mut sink = 0f32;
-    for nl in [1, 2, 3, 4, 7, 8, 15, 16] {
-        if nl > 4 && c.ty != QType::Q6K && !(c.name == "dense" && nl >= 15) {
+    for nl in 1..=16 {
+        let q6_tail = c.ty == QType::Q6K && matches!(nl, 7 | 8 | 15 | 16);
+        if nl > 4 && c.name != "dense" && !q6_tail {
             continue;
         }
         let mut t = [0f64; 2];

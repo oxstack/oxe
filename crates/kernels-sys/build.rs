@@ -47,10 +47,10 @@ fn main() {
     let mut cpp = cc::Build::new();
     base(&mut cpp);
     println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    let use_asm = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
-        && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off")
-    {
+        && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off");
+    if use_asm {
         cpp.define("KERNELS_SYS_Q4K_ASM", None);
         cpp.define("KERNELS_SYS_Q6K_ASM", None);
     }
@@ -67,6 +67,9 @@ fn main() {
     // ggml-cpu C++: upstream vec.cpp verbatim + the ported ops (against the upstream headers)
     let mut ops = cc::Build::new();
     base(&mut ops);
+    if use_asm {
+        ops.define("KERNELS_SYS_PFA2X_ASM", None);
+    }
     ops.cpp(true)
         .include(upstream.join("src"))
         .include(upstream.join("src/ggml-cpu"))
