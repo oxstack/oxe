@@ -111,6 +111,25 @@ Edit regressed by one step. On byte inputs code and edit tied, JSON saved
 four steps and prose took three more. The byte edit needed 187 steps
 when periodic proposals took priority and 171 after restoring SAM priority.
 
+### Direct-copy ablation
+
+Run `cargo test --locked -p model --lib tokenized_copy_ablation -- --ignored --nocapture`
+with the same tokenizer. On the original edit, periodic fallback alone
+matched baseline at 332 steps. Repair alone and both features took 333.
+Four additional 2,048-token windows gave the following results. Every
+configuration repeated its counts exactly.
+
+| Input | Steps (baseline / periodic / repair / both) | Accepted/step baseline → both | Tokens/step baseline → both | Rows baseline → both |
+|---|---:|---:|---:|---:|
+| Code, `generate.rs` | 1975 / 1975 / 1973 / 1973 | 0.0370 → 0.0380 | 1.0370 → 1.0380 | 2479 → 2447 |
+| JSON, `ornith.json` | 1521 / 1519 / 1519 / 1517 | 0.3465 → 0.3500 | 1.3465 → 1.3500 | 3672 → 3373 |
+| Prose, next README window | 1864 / 1862 / 1867 / 1865 | 0.0987 → 0.0981 | 1.0987 → 1.0981 | 3569 → 3482 |
+| Edit, `extent_tree.rs` rename | 155 / 155 / 155 / 155 | 12.2129 → 12.2129 | 13.2129 → 13.2129 | 2063 → 2063 |
+
+The combined arm saved five steps and 418 rows overall. Repair cost
+three steps on prose, two of which periodic fallback recovered. The
+second edit already exceeded 12 accepted per step at baseline.
+
 ### Route replay
 
 In `python3 -I tools/tsunami7/repair_replay.py`, combined suffix and route
@@ -201,7 +220,7 @@ times cannot establish Snapdragon throughput or absence of regressions.
 ## Checks
 
 The final targeted AArch64 run passed 18 model and 15 Flash server tests.
-The weights-dependent paired tests remain unrun. The host passed all 16
+The weights-dependent paired tests remain unrun. The host passed all 17
 focused replay and episodic tests, including the GGUF tokenizer replay.
 It also passed formatting, the SDK scan, environment documentation,
 Flash test compilation and the server library suite (315 passed, 39

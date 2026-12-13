@@ -287,14 +287,19 @@ mod tests {
 
     // Isolate the direct-copy arm on the same stream. Misses are ordinary
     // single-token steps. The target stream becomes visible only after drafting.
-    fn copy_replay(prompt: &[u32], output: &[u32], adaptive: bool) -> (usize, usize, usize) {
+    fn copy_replay(
+        prompt: &[u32],
+        output: &[u32],
+        periodic: bool,
+        repair: bool,
+    ) -> (usize, usize, usize) {
         use crate::dflash::{SuffixAutomaton, SAM_MIN_AVAIL, SAM_MIN_MATCH};
         use crate::episodic::EpisodicDraftMemory;
         let (&first, history) = prompt.split_last().unwrap();
         let mut anchor = first;
         let mut sam = SuffixAutomaton::new();
         sam.extend_slice(history);
-        let mut memory = EpisodicDraftMemory::new_with_enabled(adaptive);
+        let mut memory = EpisodicDraftMemory::new_with_enabled(repair);
         let mut draft = Vec::with_capacity(15);
         let mut steps = 0;
         let mut rows = 0;
@@ -302,7 +307,7 @@ mod tests {
         while pos < output.len() {
             let cap = 15.min(output.len() - pos - 1);
             draft.clear();
-            if !sam.try_draft(anchor, SAM_MIN_MATCH, SAM_MIN_AVAIL, cap, &mut draft) && adaptive {
+            if !sam.try_draft(anchor, SAM_MIN_MATCH, SAM_MIN_AVAIL, cap, &mut draft) && periodic {
                 periodic_copy(sam.tokens(), anchor, cap, &mut draft);
             }
             memory.filter_copy(sam.tokens(), anchor, &mut draft);
@@ -347,6 +352,53 @@ mod tests {
         });
     }
 
+    #[test]
+    #[ignore = "requires OXE_TEST_MODEL for its tokenizer"]
+    fn tokenized_copy_ablation() {
+        let tok =
+            tokenizer::Tokenizer::from_gguf(std::env::var("OXE_TEST_MODEL").unwrap()).unwrap();
+        let encode = |text: &str| tok.encode(text, false, false);
+        let original = include_str!("../../../server/src/proposal_spans.rs");
+        let other = include_str!("../../../server/src/extent_tree.rs");
+        let readme = encode(include_str!("../../../../README.md"));
+        let newline = encode("\n");
+        // Same edit that exposed the regression, followed by fresh inputs.
+        // Construct both revisions independently before cutting token windows.
+        for (name, prompt, output) in [
+            (
+                "edit",
+                encode(original),
+                encode(&original.replace("token", "target_id")),
+            ),
+            (
+                "code2",
+                newline.clone(),
+                encode(include_str!("../../../server/src/generate.rs")),
+            ),
+            (
+                "json2",
+                newline.clone(),
+                encode(include_str!("../../../../tests/fixtures/ornith.json")),
+            ),
+            ("prose2", newline, readme[2048..].to_vec()),
+            (
+                "edit2",
+                encode(other),
+                encode(&other.replace("token", "target_id")),
+            ),
+        ] {
+            let prompt = &prompt[..prompt.len().min(2048)];
+            let output = &output[..2048];
+            for (periodic, repair) in [(false, false), (true, false), (false, true), (true, true)] {
+                let counts = copy_replay(prompt, output, periodic, repair);
+                assert_eq!(counts, copy_replay(prompt, output, periodic, repair));
+                println!(
+                    "{name} periodic={periodic} repair={repair} (steps, accepted, rows) {counts:?}"
+                );
+            }
+        }
+    }
+
     fn run_corpus(n: usize, encode: impl Fn(&[u8]) -> Vec<u32>) {
         let code = include_bytes!("../../../server/src/workspace_sam.rs");
         let old = include_bytes!("../../../server/src/proposal_spans.rs");
@@ -368,9 +420,9 @@ mod tests {
             let output = &encode(output)[..n];
             let prompt = encode(prompt);
             let prompt = &prompt[..prompt.len().min(n)];
-            let old_copy = copy_replay(prompt, output, false);
-            let new_copy = copy_replay(prompt, output, true);
-            assert_eq!(new_copy, copy_replay(prompt, output, true));
+            let old_copy = copy_replay(prompt, output, false, false);
+            let new_copy = copy_replay(prompt, output, true, true);
+            assert_eq!(new_copy, copy_replay(prompt, output, true, true));
             println!("{name} direct copy (steps, accepted, rows) {old_copy:?} -> {new_copy:?}");
             let before = replay(prompt, output, false);
             let after = replay(prompt, output, true);
