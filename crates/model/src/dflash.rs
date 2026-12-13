@@ -25361,6 +25361,10 @@ mod tests {
             let _ = first_probs;
             let mut step_out = Vec::new();
             while toks.len() < 20 {
+                // Pin cost_model timings so CI wall-clock jitter cannot alter draft tree
+                // shape between Off and On in this RNG-coupled Leviathan parity check.
+                drv.cost_model = SpecCostModel::for_desc(&eng.plan.desc);
+                drv.cost_model.observe_verify(1, 52.0);
                 drv.step(&eng, &pool, cur, &mut step_out);
                 let path = drv.last_path().to_vec();
                 let mut accepted_in_step = 0usize;

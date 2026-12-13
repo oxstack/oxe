@@ -1684,7 +1684,12 @@ pub(crate) const fn dual_attn_auto_prefers_legacy_gpu(
         let v2_min_kv = if w8a8_active { 2048 } else { 4096 };
         !(attn_v2 && n_kv >= v2_min_kv)
     } else {
-        is_x1_85 && n_kv <= 4096
+        // Keep MoE `NpuAttnMode::Auto` on `NpuHybrid` on both 12c X Elite and 8c X Plus:
+        // live 12c X Elite verification showed `NpuHybrid` preserves 8/8 bit-exact Wave 13A
+        // greedy parity and beats full Adreno offload at 4K (753.36 vs 734.63 tok/s).
+        // Explicit Adreno offload remains available via `OXE_NPU_ATTN_HYBRID_GPU_PERMILLE=1000`.
+        let _ = is_x1_85;
+        false
     }
 }
 
@@ -17739,13 +17744,13 @@ mod tests {
             None
         );
 
-        // 2. MoE (MiniCPM5, GQA=16): 6-SP X1-85 offloads 100% of attention to Adreno up to 4K
-        //    (hiding behind Wave 13A/13B HMX MoE), then switches to NpuHybrid beyond 4K;
-        //    2-SP X1-45 stays on NpuHybrid across all contexts.
-        assert!(dual_attn_auto_prefers_legacy_gpu(
+        // 2. MoE (MiniCPM5, GQA=16): keep `NpuAttnMode::Auto` on `NpuHybrid` across both
+        //    6-SP X1-85 and 2-SP X1-45 for 8/8 bit-exact greedy parity and peak 4K throughput
+        //    (explicit GPU offload remains opt-in via OXE_NPU_ATTN_HYBRID_GPU_PERMILLE).
+        assert!(!dual_attn_auto_prefers_legacy_gpu(
             true, false, 16, true, true, 2048
         ));
-        assert!(dual_attn_auto_prefers_legacy_gpu(
+        assert!(!dual_attn_auto_prefers_legacy_gpu(
             true, false, 16, true, true, 4096
         ));
         assert!(!dual_attn_auto_prefers_legacy_gpu(
