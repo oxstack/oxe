@@ -18,6 +18,10 @@
 
 namespace {
 
+#ifdef KERNELS_SYS_Q6K_ASM
+#include "oxe_vl_q6k_decode_asm.inc"
+#endif
+
 static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void * vy0, int nc) {
     const int          nb      = n / QK_K;
     const uint8x16_t   m4b     = vdupq_n_u8(0x0f);
@@ -27,6 +31,7 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
     const int32x4_t    vz      = vdupq_n_s32(0);
     const block_q8_K * y0      = (const block_q8_K *) vy0;
 
+#ifndef KERNELS_SYS_Q6K_ASM
     // Hoist duplicated 8-byte activation pairs out of the nc/8 row-group loop (<= 24 KiB in L1D
     // for K <= 12288; covers Nanbeige ffn_down K = 10752, nb = 42). Each (half, sb) loads one 64B line.
     constexpr int MAX_PRE_NB = 48;
@@ -48,6 +53,7 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
         }
     }
 
+#endif
     const int ng = nc / 8;
     const block_q6_Kx8 * w_base = (const block_q6_Kx8 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
@@ -71,6 +77,9 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
             }
             int32x4_t I03 = vz;
             int32x4_t I47 = vz;
+#ifdef KERNELS_SYS_Q6K_ASM
+            oxe_q6_decode(w[b], y0[b].qs, I03, I47);
+#else
             const int8_t * qa = y0[b].qs;
             for (int half = 0; half < 2; half++) {
                 const uint8_t * ql_base = w[b].ql + half * 512;
@@ -149,6 +158,7 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
                 do_pair(0, 0);
                 do_pair(1, 128);
             }
+#endif
             const float32x4_t xd  = vdupq_n_f32(y0[b].d);
             const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));
             const float32x4_t wd1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4));

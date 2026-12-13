@@ -452,11 +452,9 @@ finish ggml_vec_dot_q8_0_q8_0_generic
 
 // Four K positions by 1..4 queries. Keep K live across columns.
 // x0 blocks, x1 K, x2 K stride, x3 Q, x4 Q stride, x5 out, x6/x7 float strides.
-.macro score acc
-    ldr h26, [x12], #2
-    ldp q0, q1, [x12]
-    sub x12, x12, #2
-    add x12, x12, x4
+.macro score acc, query
+    ldr h26, [\query], #2
+    ldp q0, q1, [\query], #32
     fcvt s26, h26
     movi v2.4s, #0
     movi v3.4s, #0
@@ -485,6 +483,9 @@ entry oxe_w2_qk\cols
     add x9, x1, x2
     add x10, x9, x2
     add x11, x10, x2
+    add x13, x3, x4
+    add x14, x13, x4
+    add x15, x14, x4
     prfm pldl1keep, [x1, x2, lsl #3]
     movi v28.4s, #0
     movi v29.4s, #0
@@ -501,17 +502,15 @@ entry oxe_w2_qk\cols
     ldp q20, q21, [x10], #32
     ldp q22, q23, [x11], #32
     fcvtl v24.4s, v24.4h
-    mov x12, x3
-    add x3, x3, #34
-    score 28
+    score 28, x3
     .if \cols >= 2
-    score 29
+    score 29, x13
     .endif
     .if \cols >= 3
-    score 30
+    score 30, x14
     .endif
     .if \cols >= 4
-    score 31
+    score 31, x15
     .endif
     subs w0, w0, #1
     b.ne 1b
@@ -573,16 +572,14 @@ entry oxe_w2_pv\cols
 1:
     prfm pldl1keep, [x1, x2, lsl #3]
 .if \cols == 4
-    ldr q5, [x1]
-    ldr q6, [x3]
+    ld1 {v5.16b}, [x1], x2
+    ld1 {v6.4s}, [x3], x4
     sxtl2 v4.8h, v5.16b
 .else
-    ldr d5, [x1]
-    ldp q6, q7, [x3]
+    ld1 {v5.8b}, [x1], x2
+    ld1 {v6.4s,v7.4s}, [x3], x4
 .endif
     sxtl v5.8h, v5.8b
-    add x1, x1, x2
-    add x3, x3, x4
     sxtl v0.4s, v5.4h
     sxtl2 v1.4s, v5.8h
 .if \cols == 4
@@ -821,5 +818,6 @@ finish oxe_w2_soft_exp
 #ifdef KERNELS_SYS_WAVE4
 #include "oxe_wave4_fused.S"
 #endif
+#include "oxe_wave4_oryon.S"
 #endif
 .section .note.GNU-stack,"",%progbits

@@ -1,5 +1,8 @@
 #include "oxe_vl_pairs_asm.inc"
 
+#ifdef KERNELS_SYS_WAVE2
+extern "C" void oxe_w4_decode8(const void *, const void *, const void *, float *, int);
+#endif
 namespace {
 static_assert(sizeof(block_q8_0x4) == 136 && sizeof(block_q8_0) == 34);
 
@@ -8,7 +11,14 @@ static_assert(sizeof(block_q8_0x4) == 136 && sizeof(block_q8_0) == 34);
 static void oxe_vl_q80_1lane_impl(int n, float *s, const void *vx, const void *vy, int nc) {
     if (n < QK8_0) return oxe_vl_zero(&s, 1, nc/4*4);
     const int nb = n / QK8_0;
-    for (int x = 0; x < nc / 4; ++x) {
+    int x = 0;
+#ifdef KERNELS_SYS_WAVE2
+    for (; x + 1 < nc / 4; x += 2) {
+        const auto *w = (const block_q8_0x4 *)vx + size_t(x) * nb;
+        oxe_w4_decode8(w, w + nb, vy, s + 4*x, nb);
+    }
+#endif
+    for (; x < nc / 4; ++x) {
         const auto *w = (const block_q8_0x4 *)vx + size_t(x) * nb;
         const auto *a = (const block_q8_0 *)vy;
         int count = nb;
@@ -100,25 +110,26 @@ static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, con
                 stp q\l, q\h, [%[acc], #(32*\p)]
                 .endm
                 .macro dot p, l, h
-                ldp q10, q11, [%[a], #(80*\p)]
-                movi v12.4s, #0
+                // Stream each 80-byte pair in two post-index loads.
+                // v12 holds X2 until the first SMMLA pair consumes X0.
+                ld1 {v10.16b-v12.16b}, [%[a]], #48
                 movi v13.4s, #0
-                ldr q14, [%[a], #(80*\p+64)]
-                smmla v12.4s, v0.16b, v10.16b
-                smmla v13.4s, v1.16b, v10.16b
-                fmul v15.4s, v14.4s, v9.4s
-                smmla v12.4s, v2.16b, v11.16b
-                smmla v13.4s, v3.16b, v11.16b
-                ldp q10, q11, [%[a], #(80*\p+32)]
-                fmul v14.4s, v14.4s, v8.4s
-                smmla v12.4s, v4.16b, v10.16b
-                smmla v13.4s, v5.16b, v10.16b
-                smmla v12.4s, v6.16b, v11.16b
-                smmla v13.4s, v7.16b, v11.16b
-                scvtf v12.4s, v12.4s
+                movi v14.4s, #0
+                smmla v13.4s, v0.16b, v10.16b
+                smmla v14.4s, v1.16b, v10.16b
+                ldp q10, q15, [%[a]], #32
+                smmla v13.4s, v2.16b, v11.16b
+                smmla v14.4s, v3.16b, v11.16b
+                fmul v11.4s, v15.4s, v8.4s
+                smmla v13.4s, v4.16b, v12.16b
+                smmla v14.4s, v5.16b, v12.16b
+                fmul v15.4s, v15.4s, v9.4s
+                smmla v13.4s, v6.16b, v10.16b
+                smmla v14.4s, v7.16b, v10.16b
                 scvtf v13.4s, v13.4s
-                fmla v\l\().4s, v12.4s, v14.4s
-                fmla v\h\().4s, v13.4s, v15.4s
+                scvtf v14.4s, v14.4s
+                fmla v\l\().4s, v13.4s, v11.4s
+                fmla v\h\().4s, v14.4s, v15.4s
                 .endm
                 cbnz %w[start], 2f
                 pairs clear
@@ -138,7 +149,6 @@ static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, con
                 prfm pldl1strm, [%[w], #664]
                 pairs dot
                 add %[w], %[w], #128
-                add %[a], %[a], #(80*%c[np])
                 subs %w[count], %w[count], #1
                 b.ne 1b
                 pairs save

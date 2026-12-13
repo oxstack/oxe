@@ -50,7 +50,10 @@ fn main() {
         && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
         && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off");
     if use_asm {
-        pf.define("QWEN4_LUT4_ASM", None).file("csrc/pf_lut4.S");
+        pf.define("QWEN4_LUT4_ASM", None)
+            .define("FG_WAVE4", None)
+            .file("csrc/pf_lut4.S")
+            .file("csrc/iq4xs_decode.S");
     } else {
         pf.define("NO_ASM_KERNELS", None);
     }
@@ -95,6 +98,7 @@ fn main() {
         println!("cargo:rustc-cfg=qsa_asm");
         graph_cc
             .define("FG_WAVE3", None)
+            .define("FG_WAVE4", None)
             .file(csrc.join("oxe_gdn_qsa_asm.S"));
     } else {
         graph_cc.define("PF_ATTN_INTRINSICS", None);
