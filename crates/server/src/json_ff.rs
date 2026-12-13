@@ -42,6 +42,8 @@ const MAX_ENUM_BYTES: usize = 65_536;
 const MAX_OBJECT_KEYS: usize = 1024;
 /// Hard cap on total UTF-8 key bytes across an object's `required` array.
 const MAX_REQUIRED_KEY_BYTES: usize = 65_536;
+/// Hard cap on total owned string/byte storage across an entire compiled schema IR.
+const MAX_SCHEMA_OWNED_BYTES: usize = 256 * 1024;
 /// Hard cap on total runtime automaton states / union branch instances expanded from a schema.
 const MAX_RUNTIME_AUTOMATON_STATES: usize = 4096;
 /// Maximum JSON number total digits (prevents absurdly long numbers / non-finite f64 overflow).
@@ -195,6 +197,8 @@ struct CompileCtx<'a> {
     ref_in_progress: Vec<String>,
     /// Total compile_node visits (bounded by `MAX_COMPILE_STEPS`).
     steps: usize,
+    /// Total owned string/byte storage accumulated in `nodes` (bounded by `MAX_SCHEMA_OWNED_BYTES`).
+    owned_bytes: usize,
 }
 
 impl<'a> CompileCtx<'a> {
@@ -205,6 +209,7 @@ impl<'a> CompileCtx<'a> {
             ref_cache: HashMap::new(),
             ref_in_progress: Vec::new(),
             steps: 0,
+            owned_bytes: 0,
         }
     }
 
@@ -212,6 +217,23 @@ impl<'a> CompileCtx<'a> {
         if self.nodes.len() >= MAX_COMPILED_NODES {
             return Err(format!(
                 "JSON schema exceeds maximum compiled node budget ({MAX_COMPILED_NODES})"
+            ));
+        }
+        let added_bytes = match &node {
+            SchemaNode::Object { props, .. } => props
+                .iter()
+                .map(|p| p.name.len().saturating_add(p.key_colon_bytes.len()))
+                .fold(0usize, usize::saturating_add),
+            SchemaNode::Enum { candidates } => candidates
+                .iter()
+                .map(Vec::len)
+                .fold(0usize, usize::saturating_add),
+            _ => 0,
+        };
+        self.owned_bytes = self.owned_bytes.saturating_add(added_bytes);
+        if self.owned_bytes > MAX_SCHEMA_OWNED_BYTES {
+            return Err(format!(
+                "JSON schema owned IR size budget exceeded ({MAX_SCHEMA_OWNED_BYTES} bytes)"
             ));
         }
         let idx = self.nodes.len();
@@ -462,9 +484,20 @@ fn filter_enum_candidates_with_siblings(
         .iter()
         .any(|&k| sibling_map.contains_key(k));
     let sibling_schema = if has_structural_sibling {
-        let sib_root = compile_node(&Json::Object(sibling_map), ctx, depth + 1)?;
+        // Compile into an isolated context sharing budgets (never cloning `ctx.nodes`).
+        let mut sib_ctx = CompileCtx {
+            root: ctx.root,
+            nodes: Vec::new(),
+            ref_cache: HashMap::new(),
+            ref_in_progress: ctx.ref_in_progress.clone(),
+            steps: ctx.steps,
+            owned_bytes: ctx.owned_bytes,
+        };
+        let sib_root = compile_node(&Json::Object(sibling_map), &mut sib_ctx, depth + 1)?;
+        ctx.steps = sib_ctx.steps;
+        ctx.owned_bytes = sib_ctx.owned_bytes;
         let s = JsonSchema {
-            nodes: ctx.nodes.clone(),
+            nodes: sib_ctx.nodes,
             root: sib_root,
         };
         s.check_runtime_union_budget()?;
@@ -881,7 +914,28 @@ fn compile_typed_object(
                 max_items,
             })
         }
-        None => ctx.push_node(SchemaNode::AnyValue),
+        None => {
+            for kw in [
+                "required",
+                "additionalProperties",
+                "minLength",
+                "maxLength",
+                "minItems",
+                "maxItems",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "multipleOf",
+            ] {
+                if obj.contains_key(kw) {
+                    return Err(format!(
+                        "JSON schema constraint \"{kw}\" requires an explicit \"type\""
+                    ));
+                }
+            }
+            ctx.push_node(SchemaNode::AnyValue)
+        }
         Some(other) => Err(format!("unsupported JSON schema type \"{other}\"")),
     }
 }
@@ -5382,6 +5436,38 @@ mod tests {
         let mask = auto.allowed_first_bytes_normalized();
         assert!((mask[(b']' >> 6) as usize] & (1u64 << (b']' & 63))) != 0);
         assert!((mask[(b'1' >> 6) as usize] & (1u64 << (b'1' & 63))) == 0);
+
+        // P1 Security: huge property key across schema IR must hit owned-bytes budget cleanly.
+        let giant_key = "x".repeat(300_000);
+        let mut big_props = serde_json::Map::new();
+        big_props.insert(giant_key, serde_json::json!({ "type": "integer" }));
+        let err = JsonSchema::from_value(&serde_json::json!({
+            "anyOf": [
+                { "type": "object", "properties": big_props },
+                { "type": "string", "enum": ["a"] }
+            ]
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("budget"),
+            "expected owned-bytes budget error: {err}"
+        );
+
+        // P2: untyped schemas with type-specific constraints must fail closed.
+        for kw in ["minLength", "maxLength", "required", "minItems", "minimum"] {
+            let val = if kw == "required" {
+                serde_json::json!(["a"])
+            } else {
+                serde_json::json!(2)
+            };
+            let mut m = serde_json::Map::new();
+            m.insert(kw.into(), val);
+            let err = JsonSchema::from_value(&Json::Object(m)).unwrap_err();
+            assert!(
+                err.contains(kw),
+                "expected untyped constraint error for {kw}, got: {err}"
+            );
+        }
 
         // Still allowed when combined with enum/const!
         let bounded_enum = JsonSchema::from_value(&serde_json::json!({

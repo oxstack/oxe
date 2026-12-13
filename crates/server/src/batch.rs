@@ -1147,7 +1147,9 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         .max_seqs()
         .clamp(1, MAX_BATCH_SEQS)
         .min(engine_max_lanes.max(1));
-    if !supports_ms || max_seqs <= 1 {
+    let worker_persistence_active =
+        w.states.is_some() || w.store.is_some() || w.sessions.is_some() || w.ledger.is_some();
+    if !supports_ms || max_seqs <= 1 || worker_persistence_active {
         while let Some(mut req) = st.batch.pop_pending() {
             if req.gp.cancelled() {
                 let _ = req.done_tx.send(Err(GenError::Cancelled));
