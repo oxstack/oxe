@@ -63,6 +63,7 @@ struct oxn_sess {
 };
 
 struct oxn_host {
+    uint64_t invoke_count;
     size_t window_limit; /* opt-in per-PD mapped VA cap; zero preserves legacy probes */
     void * lib;
     char path[PATH_MAX];
@@ -143,6 +144,7 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
     remote_arg ra[2];
     ra[0].buf.pv = &c;   ra[0].buf.nLen = sizeof c;
     ra[1].buf.pv = rsp;  ra[1].buf.nLen = sizeof *rsp;
+    __atomic_fetch_add(&h->invoke_count, 1, __ATOMIC_RELAXED);
     const double t0 = now_s();
     const int rc = h->invoke(h->s[si].handle, OXN_SC_CMD, ra);
     if (wall_s) *wall_s = now_s() - t0;
@@ -431,6 +433,8 @@ int oxn_host_open(struct oxn_host ** out, int n_sessions, char * err, size_t err
     *out = h;
     return 0;
 }
+
+uint64_t oxn_host_invoke_count(const struct oxn_host * h) { return h ? __atomic_load_n(&h->invoke_count, __ATOMIC_RELAXED) : 0; }
 
 int oxn_host_sessions(const struct oxn_host * h) { return h ? h->n : 0; }
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check the Wave 16 wire limits and count isolated HVX packets without an SDK."""
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -94,4 +95,12 @@ def inspect_hvx(work):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         check_host(Path(directory))
+        if inc := os.environ.get("FASTRPC_INC"):
+            probe = Path(directory) / "dispatch"
+            subprocess.run([
+                "cc", "-std=gnu11", "-O2", "-I", inc, "-I", ROOT / "common",
+                "-I", ROOT / "host", Path(__file__).with_name("wave16_dispatch.c"),
+                "-ldl", "-lm", "-o", probe,
+            ], check=True)
+            subprocess.run([probe], check=True)
         inspect_hvx(Path(directory))

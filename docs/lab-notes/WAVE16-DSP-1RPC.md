@@ -41,7 +41,13 @@ any output write. The emulator is functional. Its arithmetic uses CPU
 scratch and its timings cannot establish cycle accuracy or device parity.
 
 `python3 -I crates/oxn/lab/wave16_audit.py` checks the C wire bounds and
-worker coverage, then compiles isolated functions with Clang 23.1.5,
+worker coverage. With `FASTRPC_INC` pointing to the public ABI headers it
+also drives the real host validator through a local counting callback.
+A 256-command pass reached the callback once. Aliasing the command fd in
+the final output slot was rejected before another call. The callback
+does no DSP work.
+
+The audit compiles isolated functions with Clang 23.1.5,
 `-O3 -ffreestanding --target=hexagon -mv73 -mhvx -mhvx-length=128b`.
 LLVM objdump decoded all words with v73 HVX enabled.
 
@@ -54,6 +60,34 @@ The unpack steady loop covers four packed vectors in nine packets, versus
 two in five before the change. The larger prologue and drain need timing on
 short experts. K1 dropped from 65 words and 29 packets. These counts cover
 standalone probes only. K1 is a separate HVX dot path.
+
+## Reproduce the differential
+
+The larger synthetic pass uses 1,024 rows, K = 2,048, W8A8 block size
+2,048, dense FFN width 8,192 and 16 distinct W4A8 experts of width 512.
+Each expert receives 64 consecutive rows. Two sibling projections read
+the same weight prefix with different output modes. Gate/up, down and
+routed outputs have separate slots. This measures resident compute with
+fixed routing and excludes weight packing, token selection and host routing.
+
+```sh
+cargo test --locked -p oxn wave16_full_size_cpu_differential -- --ignored
+# On an attended v73 with the Wave 16 skeleton and FastRPC environment configured
+OXN_ATTENDED=1 cargo test --locked -p oxn --features device wave16_live_differential -- --ignored --nocapture
+```
+
+On this x86-64 host the full-size CPU test passed in 334.43 seconds.
+All 16,777,216 FP16 values matched the standalone reference on each of
+two replays. Replaying the dense pair and routed stage separately also
+matched. This duration includes setup and verification.
+
+Both backends compare against their own per-op outputs. The device test
+counts raw CMD attempts around every submission, checks peak kernel VTCM
+from response word 8 and prints cycle counters. It times the dense pair
+and routed command separately after warmup. Each rate uses six operations
+per row, input channel and hidden channel for the three matrix products.
+The five-sample medians use DSP elapsed time and host invoke time separately.
+Kernel counters can overlap and do not directly measure unit utilization.
 
 ## Pending on oscar-mini and Yoga
 
