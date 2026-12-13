@@ -69,8 +69,48 @@ typedef void (*fg_expert_fn)(const fg_expert_call * call, void * userdata);
 fg_model * fg_model_new(const fg_tensor_ref * refs, int n, const fg_region * regions, int n_regions, const fg_ple_params * ple);
 void fg_model_free(fg_model * m);
 
+// Optional 100% bit-exact NVMe-paged QSA KV cache callback table (v0.5.16).
+// When attached via `fg_ctx_new_kv_paged`, QSA layers keep only Indexer-K (`pk_l`) in RAM
+// while writing/gathering quantized K (`Q8_0`/`F16`) and V (`Q4_0`/`Q8_0`/`F16`) rows through
+// the Rust `QsaKvPager` (zero overhead and zero behavior change when NULL).
+typedef struct fg_kv_pager_ops {
+    int (*write_rows)(
+        int qsa_layer,
+        const uint32_t * positions,
+        const uint8_t * k_data,
+        const uint8_t * v_data,
+        size_t n_rows,
+        void * userdata);
+    int (*gather_rows)(
+        int qsa_layer,
+        const uint32_t * positions,
+        size_t n_rows,
+        uint8_t * k_out,
+        uint8_t * v_out,
+        void * userdata);
+    int (*read_range)(
+        int qsa_layer,
+        uint32_t start_pos,
+        size_t n_rows,
+        uint8_t * k_out,
+        uint8_t * v_out,
+        void * userdata);
+    int (*copy_row)(
+        int qsa_layer,
+        uint32_t src_pos,
+        uint32_t dst_pos,
+        void * userdata);
+    int (*truncate_to)(
+        uint32_t new_pos,
+        void * userdata);
+    void * userdata;
+} fg_kv_pager_ops;
+
 fg_ctx * fg_ctx_new(fg_model * m, uint32_t n_ctx);
 fg_ctx * fg_ctx_new_kv(fg_model * m, uint32_t n_ctx, int kv_v_q4);
+fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg_kv_pager_ops * pager_ops);
+int fg_ctx_is_kv_paged(const fg_ctx * c);
+size_t fg_ctx_indexer_k_bytes(const fg_ctx * c);
 void fg_ctx_free(fg_ctx * c);
 void fg_ctx_clear(fg_ctx * c);
 size_t fg_ctx_release_prefill_scratch(fg_ctx * c);
@@ -314,6 +354,11 @@ int fg_selftest_qsa_hybrid(
     int n_kv, int n_rows, int nth,
     fg_vk_qsa_submit_fn submit_fn, fg_vk_qsa_wait_fn wait_fn, void * ud,
     double * out5);
+int fg_selftest_qsa_nvme_pager(
+    int nth,
+    const fg_kv_pager_ops * pager_ops,
+    const fg_kv_pager_ops * pager_ops_load,
+    int kv_v_q4);
 
 #ifdef __cplusplus
 }

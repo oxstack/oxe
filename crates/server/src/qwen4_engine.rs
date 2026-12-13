@@ -2738,6 +2738,15 @@ impl Qwen4Engine {
         if kv_v_q4 {
             eprintln!("qwen4-kv: enabled opt-in Q4_0 V-cache (K=Q8_0, V=Q4_0)");
         }
+        if let Some(budget) = ctx.kv_pager_budget() {
+            eprintln!(
+                "qwen4-kv: enabled 100% bit-exact NVMe-paged QSA KV (n_ctx={}, idx_k={:.1} MiB, hot_cache={:.1} MiB, ram_saved={:.2} GiB)",
+                padded_ctx,
+                budget.indexer_k_bytes as f64 / (1024.0 * 1024.0),
+                budget.hot_cache_bytes as f64 / (1024.0 * 1024.0),
+                budget.ram_saved_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
         #[cfg(feature = "flash-npu")]
         if let Some(ref npu) = npu {
             let ud =
