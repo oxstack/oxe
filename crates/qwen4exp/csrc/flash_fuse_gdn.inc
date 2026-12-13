@@ -303,6 +303,12 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                     for (int64_t t = 0; t < nt; ++t) {
                         const float * xp = hbuf + t * SSM_D;
                         float * yp = out + (is_q ? L.q : L.k) + t * GDN_QK + hk * SSM_D;
+#ifdef FG_WAVE3
+                        if (fg_wave3_enabled()) {
+                            fg_w3_l2(xp, yp, eps_l2, inv_l2);
+                            continue;
+                        }
+#endif
                         const double mean = fg_neon_sum_sq_f64(xp, SSM_D) / (double) SSM_D;
                         const float scale = (1.0f / sqrtf((float) mean + eps_l2)) * inv_l2;
                         const float32x4_t vs = vdupq_n_f32(scale);

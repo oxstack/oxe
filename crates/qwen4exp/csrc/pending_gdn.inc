@@ -53,6 +53,12 @@ public:
 
         void seed(float (*slab)[128], int row) const {
 #if defined(__ARM_NEON) || defined(FG_PENDING_NATIVE)
+#ifdef FG_WAVE3
+            if (m > 0 && fg_wave3_enabled()) {
+                fg_w3_replay(committed + row * D, base + row * D, k, delta, decay, m, row, slab[0]);
+                return;
+            }
+#endif
             for (int col = 0; col < D; col += 16) {
                 float32x4_t x[4][4];
                 for (int i = 0; i < 4; ++i)

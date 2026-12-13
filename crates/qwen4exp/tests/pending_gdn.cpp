@@ -463,5 +463,6 @@ int main(int argc, char ** argv) {
     omp_set_num_threads(FULL ? std::atoi(argv[2]) : 1);
     if (FULL) full(std::atoi(argv[1]));
     else parity();
+    return 0;
 }
 #endif

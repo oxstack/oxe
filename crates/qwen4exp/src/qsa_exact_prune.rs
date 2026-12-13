@@ -54,6 +54,11 @@ impl Envelope {
         if self.state != 1 {
             return f32::INFINITY;
         }
+        #[cfg(qsa_asm)]
+        if asm_enabled() {
+            // SAFETY: both endpoints and each of the four heads contain D floats.
+            return unsafe { fg_w3_upper(&self.lo, query, &self.hi, 1. / (D as f32).sqrt()) };
+        }
         let corners: Heads = std::array::from_fn(|h| {
             std::array::from_fn(|i| {
                 if query[h][i] < 0. {
@@ -493,6 +498,28 @@ mod tests {
                 if n > 0 && kind != "edge" {
                     assert_eq!(released, bits(&reference).len());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn upper_matches_materialized_corners() {
+        let mut rng = Rng(0x497a);
+        for n in [1, 7, 31, BLOCK] {
+            let bounds = Envelope::build(&fixture(n, "random", &mut rng));
+            for mut q in queries(16, "random", &mut rng) {
+                q[0][0] = -0.;
+                let corners: Heads = std::array::from_fn(|h| {
+                    std::array::from_fn(|i| {
+                        if q[h][i] < 0. {
+                            bounds.lo[i]
+                        } else {
+                            bounds.hi[i]
+                        }
+                    })
+                });
+                let expected = score_heads(corners.each_ref(), &q);
+                assert_eq!(bounds.upper(&q).to_bits(), expected.to_bits());
             }
         }
     }
