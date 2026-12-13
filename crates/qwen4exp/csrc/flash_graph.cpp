@@ -17,6 +17,8 @@
 // cache path). Everything around it (router, softmax, top-k, weights, the weighted sum) stays.
 
 #include <cmath>
+#include <mutex>
+#include "../../kernels-sys/csrc/oxe_plane_head.h"
 #include <cstring>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -239,6 +241,8 @@ struct fg_tok_cache {
 };
 
 struct fg_model {
+    std::once_flag plane_once;
+    std::unique_ptr<OxePlane, void (*)(OxePlane *)> planes{nullptr, nullptr};
     ModelShape shape = flash_shape;
     ggml_context * ctx = nullptr;
     std::vector<ggml_backend_buffer_t> bufs;
@@ -4717,6 +4721,36 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                     if (par >= t_beg && par < t_end && tok >= r0 && tok < r0 + nc) {
                         cwatch[n_cwatch++] = {(int32_t) ln, (int32_t) (par - t_beg), (int64_t) tok - r0};
                     }
+                }
+            }
+            // Only the fused head consumes top two plus watched children. Keep
+            // the original repack for full logits and lazy fg_verify_copy_row.
+            auto *model = am_ctx->m;
+            if (!write_y && model && w == model->output && wty == GGML_TYPE_Q6_K &&
+                K == 2048 && R == 248320 && t_cnt <= 16 && act_rb == 8 * 292 &&
+                g_repack_ops.plane_open && g_repack_ops.plane_close && g_repack_ops.plane_topk) {
+                std::call_once(model->plane_once, [&] {
+                    model->planes = decltype(model->planes)(
+                        g_repack_ops.plane_open(w->data, ggml_nbytes(w), R), g_repack_ops.plane_close);
+                });
+                const void *acts[16];
+                OxeHit hits[32], watch[FG_GRAPH_SLOTS];
+                int parents[FG_GRAPH_SLOTS];
+                for (int j = 0; j < t_cnt; ++j) acts[j] = qbuf.data() + j * act_rb;
+                for (int j = 0; j < n_cwatch; ++j) {
+                    watch[j].id = int(r0 + cwatch[j].tok_rel);
+                    parents[j] = cwatch[j].par_rel;
+                }
+                if (model->planes && g_repack_ops.plane_topk(model->planes.get(), r0, r0 + nc, acts,
+                                                            t_cnt, 2, hits, watch, parents, n_cwatch)) {
+                    for (int j = 0; j < t_cnt; ++j) {
+                        am_ctx->fused_am.idx[ith][t_beg + j] = hits[2*j].id;
+                        am_ctx->fused_am.val[ith][t_beg + j] = hits[2*j].score;
+                        am_ctx->fused_am.val2[ith][t_beg + j] = hits[2*j+1].score;
+                    }
+                    for (int j = 0; j < n_cwatch; ++j)
+                        am_ctx->fused_am.cand_val[cwatch[j].ln] = watch[j].score;
+                    return;
                 }
             }
             for (int64_t s0 = 0; s0 < nc; s0 += strip_sz) {
@@ -16993,7 +17027,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     c->lane_drop_enabled = (vmode == 1 && c->lane_drop_armed != 0 && n_tokens >= 2 && n_tokens <= FG_GRAPH_SLOTS) ? 1u : 0u;
     c->lane_drop_armed = 0; // armed per-verify-call via fg_ctx_set_verify_survival
     for (int il = 0; il < N_LAYER; ++il) c->pend.layer_n[il] = n_tokens;
-    c->fused_am.active = (vmode == 1 && ext && ext->argmax_out != nullptr && !ext->logits_all && n_tokens <= FG_GRAPH_SLOTS);
+    const bool plain_am = vmode == 0 && n_tokens == 1 && ext && ext->argmax_out && logits;
+    c->fused_am.active = ((vmode == 1 || plain_am) && ext && ext->argmax_out != nullptr && !ext->logits_all && n_tokens <= FG_GRAPH_SLOTS);
     c->fused_am.done = false;
     c->fused_am.two_wave_skip_b = false;
     c->fused_am.need_all_logits = (ext && ext->logits_all != nullptr);
@@ -17241,7 +17276,16 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         c->pend.committed = 0;
         c->mtp_stats[0] += 1;
         c->mtp_stats[1] += n_active;
+    } else if (plain_am && c->fused_am.done && c->fused_am.logits_skipped) {
+        // Same single-token graph and committed KV as fg_decode. Only the
+        // head changes. Lazy snapshot export uses the saved activation.
+        int best = 0;
+        for (int th = 1; th < c->fused_am.nth; ++th)
+            if (c->fused_am.val[th][0] > c->fused_am.val[best][0]) best = th;
+        *ext->argmax_out = c->fused_am.idx[best][0];
+        c->last_verify_n = 1;
     } else if (logits) std::memcpy(logits, out->data, sizeof(float) * N_VOCAB);
+    if (plain_am) c->fused_am.active = false;
     if (dump && dump->dir) {
         const std::string d = std::string(dump->dir);
         ::mkdir(d.c_str(), 0700);
@@ -17252,6 +17296,12 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     }
     finish();
     return 0;
+}
+
+int fg_decode_argmax(fg_ctx * c, int32_t token, int n_threads, float * fallback, int32_t * winner) {
+    *winner = -1;
+    const fg_ext ext = {0, nullptr, nullptr, winner, nullptr};
+    return fg_decode_impl(c, &token, 1, n_threads, fallback, nullptr, &ext);
 }
 
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump) {

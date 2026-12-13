@@ -58,9 +58,66 @@ macro_rules! ffi_decls {
     };
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct PlaneHit {
+    pub score: f32,
+    pub id: i32,
+}
+
+fn plane_policy(mode: Option<&str>) -> bool {
+    !mode.is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false"
+        )
+    })
+}
+
+/// Both engines read the process switch once, before the first conversion.
+pub fn plane_head_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(all(
+        target_arch = "aarch64",
+        target_os = "linux",
+        target_endian = "little"
+    )) && *ENABLED.get_or_init(|| plane_policy(std::env::var("OXE_PLANE_HEAD").ok().as_deref()))
+}
+
+#[test]
+fn plane_head_default_and_opt_out() {
+    assert!(plane_policy(None));
+    assert!(plane_policy(Some("auto")));
+    for mode in ["off", " OFF ", "0", "false"] {
+        assert!(!plane_policy(Some(mode)));
+    }
+}
+
+/// Apply the shared model policy once on the first eligible CPU head call.
+///
+/// # Safety
+/// `packed` must point to `bytes` of immutable Q6_K 8x8 data. The caller owns
+/// the returned mapping and must close it after all workers have finished.
+pub unsafe extern "C" fn open_plane_head(
+    packed: *const u8,
+    bytes: usize,
+    rows: i32,
+) -> *mut std::ffi::c_void {
+    if !plane_head_enabled() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the source extent is guaranteed by the caller.
+    unsafe { ffi::oxe_plane_open(packed, bytes, rows) }
+}
+
 pub mod ffi {
     use std::os::raw::c_int;
     ffi_decls! {
+        pub fn oxe_plane_open(packed: *const u8, bytes: usize, rows: i32) -> *mut std::ffi::c_void;
+        pub fn oxe_plane_close(head: *mut std::ffi::c_void);
+        pub fn oxe_plane_topk(head: *const std::ffi::c_void, begin: i32, end: i32,
+            acts: *const *const u8, nl: i32, k: i32, hits: *mut super::PlaneHit,
+            watch: *mut super::PlaneHit, parents: *const i32, nw: i32) -> bool;
         pub fn oxe_native_expert_tile(out: *mut u16, out_halfs: usize,
             src: *const u8, bytes: usize, kind: u32, k: u32, rows: u32,
             experts: u32, expert: u32, row0: u32, k0: u32) -> i32;

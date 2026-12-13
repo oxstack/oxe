@@ -49,13 +49,15 @@ Weight traffic counts unique requested bytes in the two streams. Each low
 block is one aligned 64-byte line. The dense stream is read in full. This
 excludes activation/scratch traffic, speculative prefetch, eviction and reuse.
 Use physical memory-controller counters separately for actual LPDDR traffic.
-Do not enable dispatch on these results. Stop before assembly if median
-survival exceeds 40% or bounds alone cost >85% of the reference kernel.
+Use --cpp for the C++ baseline. Tracing also counts guest instructions
+between marker syscalls, including timer and dispatch overhead. GEMV writes
+all logits, while the plane pass includes top-k selection.
 """
 import argparse
 import csv
 import io
 import platform
+import re
 import statistics
 import subprocess
 import tempfile
@@ -64,11 +66,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def build(binary, cross, trace):
+def build(binary, cross, trace, cpp):
     arm = cross or platform.machine() == "aarch64"
     compiler = cross / "bin/aarch64-none-linux-gnu-g++" if cross else "g++"
     flags = ["-O3", "-std=gnu++17", "-fno-fast-math", "-DNDEBUG", "-pthread",
              "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
+    if arm and not cpp:
+        flags += ["-DKERNELS_SYS_PLANE_ASM", "crates/kernels-sys/csrc/oxe_plane_head_asm.S"]
     if arm:
         flags += ["-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme",
                   "-Ivendor/ggml-subset", "-Ivendor/ggml-subset/generated",
@@ -85,7 +89,17 @@ def build(binary, cross, trace):
                        cwd=ROOT, check=True)
         flags.append("-DPLANE_TRACE")
     subprocess.run([compiler, *flags, "crates/qwen4exp/tests/plane_head.cpp",
-                    "-o", binary], cwd=ROOT, check=True)
+                    "crates/kernels-sys/csrc/oxe_plane_head.cpp", "-o", binary], cwd=ROOT, check=True)
+    if arm and not cpp:
+        objdump = cross / "bin/aarch64-none-linux-gnu-objdump" if cross else "objdump"
+        for kernel in ("interval", "refine", "insert", "scan"):
+            name = "oxe_plane_" + kernel
+            asm = subprocess.check_output([objdump, "-d", "--disassemble=" + name, binary], text=True)
+            if f"<{name}>:" not in asm or re.search(r"\b(?:w?sp|x29)\b", asm):
+                raise RuntimeError(f"{name} missing or uses the stack")
+            if kernel in ("interval", "refine") and ("sdot" not in asm or "fmadd" in asm):
+                raise RuntimeError(f"unexpected dot or rounding schedule in {name}")
+        print("objdump verified all four assembly functions, no stack references")
     if trace:
         return ["qemu-aarch64", "-cpu", "max", "-plugin", plugin, binary]
     return ["qemu-aarch64-static", "-cpu", "max", binary] if cross else [binary]
@@ -134,6 +148,8 @@ def report(data, args, lines):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--production", action="store_true", help="test both production mappings (needs disk HOME)")
+    p.add_argument("--cpp", action="store_true", help="use the original C++ plane kernels")
     p.add_argument("--qemu", type=Path, help="Arm GNU toolchain root")
     p.add_argument("--trace-lines", action="store_true", help="verify ARM weight loads with a QEMU plugin")
     p.add_argument("--bench", action="store_true")
@@ -161,7 +177,10 @@ def main():
                        args.model.stat().st_size < args.offset + args.rows * args.width // 256 * 210):
         p.error("input too short for the requested shape")
     with tempfile.TemporaryDirectory() as tmp:
-        cmd = build(Path(tmp) / "plane_head", args.qemu.resolve() if args.qemu else None, args.trace_lines)
+        cmd = build(Path(tmp) / "plane_head", args.qemu.resolve() if args.qemu else None, args.trace_lines, args.cpp)
+        if args.production:
+            subprocess.run([*cmd, "production"], check=True)
+            return
         if not args.bench and not args.model and not args.trace_lines:
             subprocess.run(cmd, check=True)
             return

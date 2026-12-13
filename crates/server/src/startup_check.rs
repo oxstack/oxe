@@ -357,6 +357,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GIT_COMMIT", Kind::Any),
     ("OXE_ATTN_STATS", Kind::Any),
     ("OXE_TIMING_DIAG", Kind::Any),
+    ("OXE_TRIPLE_AUDIT", Kind::Bool01),
+    ("OXE_TRIPLE_SILICON", Kind::Word(&["auto", "on", "off"])),
     ("OXE_MTP_TRACE", Kind::Any),
     ("OXE_MTP_LOG", Kind::Any),
     ("OXE_MTP_FROM", Kind::Any),

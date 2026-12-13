@@ -1086,8 +1086,13 @@ impl OxeEngine {
     /// live SAM misses and `self.sam_scope` has a verbatim continuation (`min_match >= 6`,
     /// `min_avail >= 4`). Returns `true` if handled (populating `out` with `accepted + 1` tokens
     /// matching `DsparkDriver::step` / `DFlash2Driver::step` / `NanbeigeSpecDriver::step`).
-    fn try_ws_sam_step(&mut self, token: u32, out: &mut Vec<u32>) -> bool {
-        if self.sam_scope.is_none() {
+    fn try_ws_sam_step(
+        &mut self,
+        token: u32,
+        out: &mut Vec<u32>,
+        triple: Option<&[u32; 16]>,
+    ) -> bool {
+        if triple.is_none() && self.sam_scope.is_none() {
             return false;
         }
         let p = self.eng.pos();
@@ -1110,17 +1115,26 @@ impl OxeEngine {
                 d.depth.min(max_verify.saturating_sub(1))
             };
             let live_min_match = if self.eng.is_fast_mode() { 3 } else { 5 };
-            let Some((copy_src, match_len)) = try_workspace_sam_bypass_reanchored(
-                &d.sam,
-                p,
-                live_min_match,
-                4,
-                self.sam_scope.as_ref(),
-                &self.indent_table,
-                token,
-                sam_k_max,
-                &mut self.ws_sam_draft_buf,
-            ) else {
+            let Some((copy_src, match_len)) = (if let Some(block) = triple {
+                if sam_k_max < 15 {
+                    return false;
+                }
+                self.ws_sam_draft_buf.clear();
+                self.ws_sam_draft_buf.extend_from_slice(&block[1..]);
+                Some((model::dflash::LinearCopySource::Triple, 8))
+            } else {
+                try_workspace_sam_bypass_reanchored(
+                    &d.sam,
+                    p,
+                    live_min_match,
+                    4,
+                    self.sam_scope.as_ref(),
+                    &self.indent_table,
+                    token,
+                    sam_k_max,
+                    &mut self.ws_sam_draft_buf,
+                )
+            }) else {
                 return false;
             };
             let k = self.ws_sam_draft_buf.len();
@@ -1240,17 +1254,26 @@ impl OxeEngine {
                 d.depth.min(max_verify.saturating_sub(1))
             };
             let live_min_match = if self.eng.is_fast_mode() { 3 } else { 5 };
-            let Some((copy_src, match_len)) = try_workspace_sam_bypass_reanchored(
-                &d.sam,
-                p,
-                live_min_match,
-                4,
-                self.sam_scope.as_ref(),
-                &self.indent_table,
-                token,
-                sam_k_max,
-                &mut self.ws_sam_draft_buf,
-            ) else {
+            let Some((copy_src, match_len)) = (if let Some(block) = triple {
+                if sam_k_max < 15 {
+                    return false;
+                }
+                self.ws_sam_draft_buf.clear();
+                self.ws_sam_draft_buf.extend_from_slice(&block[1..]);
+                Some((model::dflash::LinearCopySource::Triple, 8))
+            } else {
+                try_workspace_sam_bypass_reanchored(
+                    &d.sam,
+                    p,
+                    live_min_match,
+                    4,
+                    self.sam_scope.as_ref(),
+                    &self.indent_table,
+                    token,
+                    sam_k_max,
+                    &mut self.ws_sam_draft_buf,
+                )
+            }) else {
                 return false;
             };
             let k = self.ws_sam_draft_buf.len();
@@ -2773,7 +2796,7 @@ impl Engine for OxeEngine {
             return Err(EngineError("context full".into()));
         }
         let mut out = Vec::new();
-        if self.try_ws_sam_step(token, &mut out) {
+        if self.try_ws_sam_step(token, &mut out, None) {
             let rows: Vec<Vec<f32>> = (0..out.len())
                 .map(|i| self.eng.logits_lane(i).to_vec())
                 .collect();
@@ -2898,6 +2921,7 @@ impl Engine for OxeEngine {
         if self.eng.pos() + 1 > self.eng.n_ctx {
             return Err(EngineError("context full".into()));
         }
+        let _head = self.eng.argmax_head_scope();
         self.ws_last_step = None;
         // the head's argmax (model::Engine::step): first maximum in row order, the same
         // values the logits row holds, so it equals sampling::argmax of that row
@@ -2924,6 +2948,41 @@ impl Engine for OxeEngine {
         self.observe_sam_scope(&[token]);
         Ok(next)
     }
+    fn triple_capable(&self) -> bool {
+        self.eng.verify_lanes() >= 16
+            && (self.dspark.as_ref().is_some_and(|d| d.sam_enabled)
+                || self.dflash2.as_ref().is_some_and(|d| d.sam_enabled))
+    }
+    fn decode_triple(
+        &mut self,
+        block: &[u32; 16],
+        retain: bool,
+    ) -> Result<Option<crate::engine::VerifiedBlock>> {
+        if !self.triple_capable()
+            || self.eng.is_fast_mode()
+            || block.iter().any(|&t| t as usize >= self.n_vocab)
+        {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        if !self.try_ws_sam_step(block[0], &mut out, Some(block)) {
+            return Ok(None);
+        }
+        let g = out.clone();
+        out.pop();
+        let rows = if retain {
+            (0..g.len())
+                .map(|i| self.eng.logits_lane(i).to_vec())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Some(crate::engine::VerifiedBlock {
+            extra: out,
+            winners: g,
+            rows,
+        }))
+    }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         if self.mtp.is_none()
             && self.dspark.is_none()
@@ -2938,8 +2997,9 @@ impl Engine for OxeEngine {
         if self.eng.pos() + 1 > self.eng.n_ctx {
             return Err(EngineError("context full".into()));
         }
+        let _head = self.eng.argmax_head_scope();
         let mut out = Vec::new();
-        if self.try_ws_sam_step(token, &mut out) {
+        if self.try_ws_sam_step(token, &mut out, None) {
             let g = out.clone();
             out.pop(); // the bonus token is not in the state yet
             return Ok(Some((out, g)));

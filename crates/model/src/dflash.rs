@@ -9291,13 +9291,14 @@ pub enum DraftArm {
     Plain,
 }
 
-/// Source of a `0.00 ms` [`DraftArm::LinearCopy`] burst for empirical survival calibration.
+/// Source of a [`DraftArm::LinearCopy`] burst for empirical survival calibration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinearCopySource {
     LiveSam,
     WorkspaceSam,
     ReanchoredSam,
     ToolJump,
+    Triple,
 }
 
 /// Empirical per-source & match-length survival estimator for [`DraftArm::LinearCopy`] bursts.
@@ -9309,8 +9310,8 @@ pub enum LinearCopySource {
 /// deep verbatim copy streaks stay at full width!
 #[derive(Clone, Debug)]
 pub struct CopySurvivalEstimator {
-    rate_ewma: [f32; 4],
-    obs: [u32; 4],
+    rate_ewma: [f32; 5],
+    obs: [u32; 5],
 }
 
 impl Default for CopySurvivalEstimator {
@@ -9322,9 +9323,9 @@ impl Default for CopySurvivalEstimator {
 impl CopySurvivalEstimator {
     pub fn new() -> Self {
         Self {
-            // Prior per-step continuation rate for [LiveSam, WorkspaceSam, ReanchoredSam, ToolJump].
-            rate_ewma: [0.88, 0.82, 0.78, 0.92],
-            obs: [0; 4],
+            // Prior per-step continuation rate for [LiveSam, WorkspaceSam, ReanchoredSam, ToolJump, Triple].
+            rate_ewma: [0.88, 0.82, 0.78, 0.92, 0.88],
+            obs: [0; 5],
         }
     }
 
@@ -9339,6 +9340,7 @@ impl CopySurvivalEstimator {
             LinearCopySource::WorkspaceSam => 1,
             LinearCopySource::ReanchoredSam => 2,
             LinearCopySource::ToolJump => 3,
+            LinearCopySource::Triple => 4,
         }
     }
 
@@ -9373,6 +9375,7 @@ impl CopySurvivalEstimator {
                 }
             }
             LinearCopySource::ToolJump => (0.95, 0.92),
+            LinearCopySource::Triple => (0.90, 0.89),
         }
     }
 
@@ -9455,7 +9458,10 @@ impl CopySurvivalEstimator {
     pub fn is_high_confidence_exact(&self, source: LinearCopySource, match_len: usize) -> bool {
         if !matches!(
             source,
-            LinearCopySource::LiveSam | LinearCopySource::WorkspaceSam | LinearCopySource::ToolJump
+            LinearCopySource::LiveSam
+                | LinearCopySource::WorkspaceSam
+                | LinearCopySource::ToolJump
+                | LinearCopySource::Triple
         ) {
             return false;
         }

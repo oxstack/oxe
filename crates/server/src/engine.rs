@@ -21,6 +21,14 @@ impl std::error::Error for EngineError {}
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// Target-verified linear path. Winners include the uncommitted bonus.
+/// Full rows in commit order are only retained for the logit audit.
+pub struct VerifiedBlock {
+    pub extra: Vec<u32>,
+    pub winners: Vec<u32>,
+    pub rows: Vec<Vec<f32>>,
+}
+
 /// Prefix of the error an engine returns from a prefill call it aborted on the cancel flag (state rolled back to the
 /// call's start); see `Engine::set_cancel`.
 pub const CANCELLED_MARK: &str = "[cancelled]";
@@ -275,6 +283,17 @@ pub trait Engine: Send + 'static {
         Ok(self
             .decode_spec(token)?
             .map(|(e, rows)| (e, rows.iter().map(|r| crate::sampling::argmax(r)).collect())))
+    }
+    /// A strict linear draft. The first token is already chosen by the target.
+    fn triple_capable(&self) -> bool {
+        false
+    }
+    fn decode_triple(
+        &mut self,
+        _block: &[u32; 16],
+        _retain: bool,
+    ) -> Result<Option<crate::engine::VerifiedBlock>> {
+        Ok(None)
     }
     /// Keep only the first `keep` (>= 1) tokens the last `decode_spec` appended (the
     /// server stopped early). Valid until the next engine call.

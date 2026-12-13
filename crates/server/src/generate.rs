@@ -3820,7 +3820,23 @@ impl<E: Engine> Worker<E> {
             warmup: self.diag.timing_warmup,
             ..Default::default()
         };
+        let triple = if fast
+            && !p.fast_mode.is_fast()
+            && max_d > 0
+            && (p.n_predict < 0 || p.n_predict >= 32)
+            && self.engine.triple_capable()
+        {
+            model::triple::Lookahead::new(prompt)
+        } else {
+            None
+        };
+        let audit = fast
+            && !p.fast_mode.is_fast()
+            && std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1");
+        let fast = fast && !audit;
         Ok(GenRun {
+            audit: audit.then(Default::default),
+            triple,
             t0,
             stats0,
             n_cached,
@@ -4097,6 +4113,15 @@ impl<E: Engine> Worker<E> {
                     return Ok(false);
                 }
                 continue;
+            }
+            if let Some(hash) = run.audit.as_mut() {
+                for chunk in run.logits.chunks(256) {
+                    let mut bytes = [0; 1024];
+                    for (dst, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                        dst.copy_from_slice(&value.to_le_bytes());
+                    }
+                    hash.update(&bytes[..chunk.len() * 4]);
+                }
             }
             if run.next_tok.is_none() || !run.greedy {
                 if let Some(tr) = self.trace_logits.as_mut() {
@@ -4402,7 +4427,46 @@ impl<E: Engine> Worker<E> {
                         }
                     } else {
                         let spec = if run.spec_ok && popped.is_none() && depth > 0 {
-                            if run.fast {
+                            let mut verified = None;
+                            let mut trial = None;
+                            if let Some(look) = run.triple.as_mut() {
+                                let pos = self.engine.n_past();
+                                let room = n_ctx.saturating_sub(pos);
+                                let remaining = if p.n_predict < 0 {
+                                    room
+                                } else {
+                                    room.min((p.n_predict as usize).saturating_sub(run.n_decoded))
+                                };
+                                if remaining >= 16 && depth == run.max_d {
+                                    if let Some(block) =
+                                        look.propose(&self.cache.tokens, t, remaining >= 32)
+                                    {
+                                        trial = Some(Instant::now());
+                                        verified = self.engine.decode_triple(&block, !run.fast)?;
+                                        if verified.as_ref().is_none_or(|v| v.extra.len() != 15) {
+                                            look.disable();
+                                        }
+                                    }
+                                    if !look.active() {
+                                        run.triple = None;
+                                    } else if trial.is_none() {
+                                        trial = Some(Instant::now());
+                                    }
+                                }
+                            }
+                            let result = if let Some(crate::engine::VerifiedBlock {
+                                extra: e,
+                                winners: g,
+                                rows,
+                            }) = verified
+                            {
+                                let rows = if run.fast {
+                                    g.into_iter().map(NextRow::Argmax).collect()
+                                } else {
+                                    rows.into_iter().map(NextRow::Logits).collect()
+                                };
+                                Some((e, rows))
+                            } else if run.fast {
                                 self.engine.decode_spec_argmax(t)?.map(|(e, g)| {
                                     (e, g.into_iter().map(NextRow::Argmax).collect::<Vec<_>>())
                                 })
@@ -4410,7 +4474,17 @@ impl<E: Engine> Worker<E> {
                                 self.engine.decode_spec(t)?.map(|(e, r)| {
                                     (e, r.into_iter().map(NextRow::Logits).collect::<Vec<_>>())
                                 })
+                            };
+                            if let (Some(look), Some(start)) = (run.triple.as_mut(), trial) {
+                                look.observe(
+                                    result.as_ref().map_or(1, |(e, _)| e.len() + 1),
+                                    start.elapsed(),
+                                );
+                                if !look.active() {
+                                    run.triple = None;
+                                }
                             }
+                            result
                         } else {
                             None
                         };
@@ -4477,6 +4551,14 @@ impl<E: Engine> Worker<E> {
     ) -> Result<GenResult, GenError> {
         if !run.spec_q.is_empty() {
             self.engine.spec_rewind(1 + run.spec_used)?;
+        }
+        if let Some(hash) = run.audit.take() {
+            eprintln!(
+                "oxe-triple: rows={} vocab={} sha256={}",
+                run.tokens.len(),
+                run.logits.len(),
+                hash.hex()
+            );
         }
         // the counters of earlier slices are in draft_acc (the spec0 base moves at every resume)
         let spec0 = (
@@ -4611,6 +4693,8 @@ impl<E: Engine> Worker<E> {
 /// One generation between its prefill and its end: every local of the decode loop, so the loop can
 /// stop at a token boundary and go on later with exactly the state an uninterrupted loop has.
 pub struct GenRun {
+    triple: Option<model::triple::Lookahead>,
+    audit: Option<crate::prefix_store::Sha256>,
     t0: Instant,
     stats0: crate::cache::CacheStats,
     n_cached: usize,

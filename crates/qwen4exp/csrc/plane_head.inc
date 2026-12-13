@@ -1,4 +1,4 @@
-// Experimental Q6_K output repack. Only for untransformed greedy/top-k requests.
+// Q6_K output repack. Only for untransformed greedy/top-k requests.
 // No graph registration here. The caller supplies disjoint planes instead of the
 // 8x8 repack, one scratch per worker, and its original contiguous row partition.
 // A false return invalidates ALL outputs: run the ordinary exhaustive dispatch
@@ -9,6 +9,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #if defined(__ARM_FEATURE_DOTPROD)
@@ -200,8 +201,30 @@ static inline float step(float acc, int dot, float scale) {
     return acc + product;
 }
 
+#ifdef KERNELS_SYS_PLANE_ASM
+struct ScanLane {
+    const Activation *x;
+    Hit *best, *requested;
+    int count;
+    const Scratch::Bounds *sums;
+    int *partial;
+};
+static_assert(sizeof(ScanLane) == 48 && offsetof(ScanLane, sums) == 32);
+extern "C" int oxe_plane_scan(const High *, const Low *, const ScanLane *, int, int, int, int, int);
+struct Endpoints { float lower, upper; };
+static_assert(sizeof(Scratch::Bounds) == 128 && sizeof(Hit) == 8);
+extern "C" Endpoints oxe_plane_interval(const High *, int, const Activation *, const Scratch::Bounds *, int *);
+extern "C" float oxe_plane_refine(const High *, int, const Activation *, const int *, const Low *);
+extern "C" void oxe_plane_insert(Hit *, int, float, int);
+#endif
+
 static bool interval(const High *row, int blocks, const Lane &lane, const Scratch::Bounds *sums, int *partial,
                      float &upper) {
+#ifdef KERNELS_SYS_PLANE_ASM
+    // Once an endpoint overflows, it remains nonfinite under every subsequent add.
+    auto [l, u] = oxe_plane_interval(row, blocks, lane.x, sums, partial);
+    if (!std::isfinite(l) || !std::isfinite(u)) return false;
+#else
     float l = 0, u = 0;
     for (int b = 0; b < blocks; b++) {
         const High &h = row[b];
@@ -223,11 +246,15 @@ static bool interval(const High *row, int blocks, const Lane &lane, const Scratc
         u = step(u, partial[b] + right, d);
         if (!std::isfinite(l) || !std::isfinite(u)) return false;
     }
+#endif
     upper = std::nextafter(u, INFINITY);
     return std::isfinite(upper) && std::isfinite(std::nextafter(l, -INFINITY));
 }
 
 static void insert(Hit *best, int k, Hit hit) {
+#ifdef KERNELS_SYS_PLANE_ASM
+    oxe_plane_insert(best, k, hit.score, hit.id);
+#else
     int pos = k;
     while (pos && (hit.score > best[pos - 1].score ||
                    (hit.score == best[pos - 1].score && hit.id < best[pos - 1].id))) {
@@ -235,6 +262,7 @@ static void insert(Hit *best, int k, Hit hit) {
         --pos;
     }
     if (pos < k) best[pos] = hit;
+#endif
 }
 
 // Seeds are optional draft/recent IDs. Exact ties still use earliest row,
@@ -268,6 +296,23 @@ static bool select(const Head &w, int begin, int end, Lane *lanes, int nl, int k
                     if (s.minus[g] + s.plus[g] != 3 * lane.x[b].bsums[g]) return false;
         }
     }
+#ifdef KERNELS_SYS_PLANE_ASM
+    // Production uses ordered partitions with local thresholds. Keep the
+    // optional seeded/shared-threshold replay on the generic scheduler.
+    if (draft < 0 && recent < 0 &&
+        std::none_of(lanes, lanes + nl, [](const Lane &l) { return l.shared; })) {
+        ScanLane scan[max_lanes];
+        for (int i = 0; i < nl; ++i) {
+            auto &l = lanes[i];
+            scan[i] = {l.x, l.best, l.requested, l.count, scratch.sums[i], scratch.partial[i]};
+        }
+        size_t off = size_t(begin) * w.blocks;
+        int refined = oxe_plane_scan(w.high + off, w.low + off, scan, nl, w.blocks, k, begin, end);
+        if (refined < 0) return false;
+        traffic = {uint64_t(end - begin) * w.blocks, uint64_t(refined) * w.blocks};
+        return true;
+    }
+#endif
     // With sharing, only the ordered merge of all workers is top-k.
     // Keep at least k local results to make the merge unconditional.
     float floor[max_lanes];
@@ -289,12 +334,16 @@ static bool select(const Head &w, int begin, int end, Lane *lanes, int nl, int k
         traffic.low_blocks += w.blocks;
         for (int i = 0; i < nl; i++) {
             auto &lane = lanes[i];
+#ifdef KERNELS_SYS_PLANE_ASM
+            float score = oxe_plane_refine(h, w.blocks, lane.x, scratch.partial[i], w.low + off);
+#else
             float score = 0;
             for (int b = 0; b < w.blocks; b++) {
                 const auto &x = lane.x[b];
                 int full = scratch.partial[i][b] + dot<true>(h[b], w.low + off + b, x);
                 score = step(score, full, multiplier(h[b].d, x.d));
             }
+#endif
             if (!std::isfinite(score)) return false;
             for (int j = 0; j < lane.count; j++)
                 if (id == lane.requested[j].id) lane.requested[j].score = score;
