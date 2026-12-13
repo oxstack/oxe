@@ -727,12 +727,69 @@ pub fn estimate_moe_w4a8_weight_bytes(plan: &Plan) -> usize {
         .saturating_mul(slot_b)
 }
 
+/// Estimated non-hot per-PD staging + slab-alignment overhead for MoE models (`320 MiB`:
+/// `2×32 MiB` act + `32 MiB` out + `16 MiB` attn_kv + `64 MiB` MoeStaging xyd + `16 MiB` w +
+/// `128 MiB` slab-alignment headroom).
+const MOE_PER_PD_STAGING_OVERHEAD_BYTES: usize = 320usize << 20;
+
+/// Default MiniCPM5-scale W4A8 MoE hot-tier byte footprint (`27 × 161 × 1,597,440 B ≈ 6.47 GiB`)
+/// used by [`initial_device_session_count`] when the caller does not pass an explicit W4A8 total.
+const DEFAULT_MOE_W4A8_EST_BYTES: usize = 27 * 161 * 1_597_440;
+
+/// Compute the minimum CDSP session count `ns in 1..=max_ns` for device probe:
+/// - Pure-dense models above `1.9 GiB`: `ceil(est_dense_bytes / 700 MiB)` (e.g. `4` for
+///   Nanbeige4.3-3B `Q6_K` `2.46 GiB`).
+/// - MoE models with `OXN_W4A8_MOE=auto|1` (NEVER Strict `W4a8MoeMode::Off`, which stays at `1`):
+///   picks the minimum `ns in 1..=3` such that `>= 95%` of `total_w4a8_bytes` fits zero-copy
+///   inside `ns * (HOT_TIER_PD_CAP - est_per_pd_overhead)`, bounded by safe `MemAvailable`
+///   headroom (`>= 12 GiB` for 3 PDs, `>= 10 GiB` for 2 PDs; falls back cleanly to 2 or 1 PD).
+pub fn initial_device_session_count_with_w4a8(
+    has_moe: bool,
+    est_dense_bytes: usize,
+    total_w4a8_bytes: usize,
+    w4a8_mode: oxn::wfmt::W4a8MoeMode,
+    mem_avail_bytes: Option<usize>,
+    max_ns: usize,
+) -> usize {
+    let cap_ns = max_ns.max(1);
+    if !has_moe && est_dense_bytes > DENSE_MULTI_SESSION_THRESHOLD_BYTES {
+        return est_dense_bytes
+            .div_ceil(DENSE_PER_SESSION_TARGET_BYTES)
+            .clamp(1, cap_ns);
+    }
+    if !has_moe
+        || w4a8_mode == oxn::wfmt::W4a8MoeMode::Off
+        || est_dense_bytes > (1536usize << 20)
+        || total_w4a8_bytes == 0
+    {
+        return 1;
+    }
+    let target_bytes = total_w4a8_bytes.saturating_mul(95).div_ceil(100);
+    let mut want_ns = 3usize;
+    for cand in 1..=3usize {
+        let per_pd_overhead = est_dense_bytes
+            .div_ceil(cand)
+            .saturating_add(MOE_PER_PD_STAGING_OVERHEAD_BYTES);
+        let per_pd_hot = HOT_TIER_PD_CAP.saturating_sub(per_pd_overhead);
+        if per_pd_hot.saturating_mul(cand) >= target_bytes {
+            want_ns = cand;
+            break;
+        }
+    }
+    let mem_max_ns = match mem_avail_bytes {
+        Some(m) if m >= (12usize << 30) => 3,
+        Some(m) if m >= (10usize << 30) => 2,
+        _ => 1,
+    };
+    want_ns.min(mem_max_ns).min(cap_ns).max(1)
+}
+
 /// Ordered `(n_sessions, max_blob_bytes)` CDSP fallback ladder for `model` multi-PD opens.
 ///
-/// Includes `(2, 128 MiB)` and `(2, 64 MiB)` before 3/4/5-PD so 2-PD never cliffs straight to 4-PD.
-/// For MoE models with `OXN_W4A8_MOE=auto|1` whose full W4A8 expert footprint fits cleanly across
-/// `2 × HOT_TIER_PD_CAP` with safe `MemAvailable` headroom, prefers 2-PD first so ~95–100% of W4A8
-/// experts live permanently zero-copy in `rpcmem` without regressing Strict (`OXN_W4A8_MOE=off`).
+/// Includes `(3, 128 MiB)` / `(3, 64 MiB)` and `(2, 128 MiB)` / `(2, 64 MiB)` so W4A8 MoE
+/// auto-selects the minimum `ns in 1..=3` needed for `>= 95%` (`161/161`) zero-copy `rpcmem`
+/// residency and falls back smoothly `3 -> 2 -> 1` if a multi-PD open fails, without ever
+/// changing Strict (`OXN_W4A8_MOE=off`, which stays on `1` PD).
 pub fn default_device_session_slab_plan(
     has_moe: bool,
     est_dense_bytes: usize,
@@ -740,12 +797,25 @@ pub fn default_device_session_slab_plan(
     w4a8_mode: oxn::wfmt::W4a8MoeMode,
     mem_avail_bytes: Option<usize>,
 ) -> Vec<(usize, usize)> {
-    let want_2pd_w4a8 = has_moe
-        && w4a8_mode != oxn::wfmt::W4a8MoeMode::Off
-        && est_w4a8_moe_bytes > HOT_TIER_PD_CAP
-        && est_dense_bytes.saturating_add(est_w4a8_moe_bytes) <= HOT_TIER_PD_CAP.saturating_mul(2)
-        && mem_avail_bytes.is_some_and(|m| m >= est_w4a8_moe_bytes.saturating_add(4usize << 30));
-    if want_2pd_w4a8 {
+    let want_w4a8_ns = initial_device_session_count_with_w4a8(
+        has_moe,
+        est_dense_bytes,
+        est_w4a8_moe_bytes,
+        w4a8_mode,
+        mem_avail_bytes,
+        3,
+    );
+    if has_moe && w4a8_mode != oxn::wfmt::W4a8MoeMode::Off && want_w4a8_ns >= 3 {
+        vec![
+            (3, 128 << 20),
+            (3, 64 << 20),
+            (2, 128 << 20),
+            (2, 64 << 20),
+            (1, 128 << 20),
+            (1, 64 << 20),
+            (4, 64 << 20),
+        ]
+    } else if has_moe && w4a8_mode != oxn::wfmt::W4a8MoeMode::Off && want_w4a8_ns == 2 {
         vec![
             (2, 128 << 20),
             (2, 64 << 20),
@@ -778,25 +848,20 @@ pub fn default_device_session_slab_plan(
 /// Starting CDSP session count for device probe (`ns >= 1`).
 /// - Pure-dense models above `1.9 GiB`: starts at `ceil(est_bytes / 700 MiB)` (e.g. `4` for
 ///   Nanbeige4.3-3B `Q6_K` `2.46 GiB` -> `[6, 5, 6, 5]` blocks/PD <= 800 MiB/PD, zero spills).
-/// - MoE models with `OXN_W4A8_MOE=auto|1` and safe `MemAvailable` headroom (`>= 10 GiB`):
-///   starts at `2` PDs so ~95–100% of MiniCPM5's `6.43 GiB` W4A8 experts fit zero-copy in `rpcmem`
-///   without regressing Strict (`OXN_W4A8_MOE=off`, which stays on `1` PD).
+/// - MoE models with `OXN_W4A8_MOE=auto|1`: delegates to [`initial_device_session_count_with_w4a8`]
+///   so MiniCPM5 picks `3` PDs when `MemAvailable >= 12 GiB` (`161/161` = 100% zero-copy `rpcmem`,
+///   skipping the 6.43 GiB `W4a8HostBank`), falling back to `2` (`>= 10 GiB`) or `1`, while Strict
+///   (`OXN_W4A8_MOE=off`) stays strictly at `1` PD.
 #[inline]
 pub fn initial_device_session_count(has_moe: bool, est_dense_bytes: usize, max_ns: usize) -> usize {
-    if !has_moe && est_dense_bytes > DENSE_MULTI_SESSION_THRESHOLD_BYTES {
-        est_dense_bytes
-            .div_ceil(DENSE_PER_SESSION_TARGET_BYTES)
-            .clamp(1, max_ns.max(1))
-    } else if has_moe
-        && max_ns >= 2
-        && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off
-        && est_dense_bytes <= (1536usize << 20)
-        && read_mem_available_bytes().is_some_and(|m| m >= (10usize << 30))
-    {
-        2
-    } else {
-        1
-    }
+    initial_device_session_count_with_w4a8(
+        has_moe,
+        est_dense_bytes,
+        DEFAULT_MOE_W4A8_EST_BYTES,
+        w4a8_moe_prepare_mode(),
+        read_mem_available_bytes(),
+        max_ns,
+    )
 }
 
 /// FastRPC staging buffers for `OXN_OP_MOE_FFN`.
@@ -1112,6 +1177,113 @@ pub fn pack_hot_slabs_into_bufs(
     (0, Vec::new())
 }
 
+/// Multi-slice packer into an already-allocated set of `rpcmem` slab buffers.
+///
+/// Unlike [`pack_hot_slabs_into_bufs`] (which forces every layer's hot slots to sit contiguously
+/// inside a single slab, capping `128 MiB` slabs at `floor(128 MiB / slot_bytes)` = 84 slots for
+/// MiniCPM5 W4A8), this allows each layer's `hot_n` slots to span 1 or more contiguous
+/// [`MoeHotSlice`] segments across `buf_lens` while keeping `MAX_HOT_SLAB_BYTES = 128 MiB` slabs
+/// (zero CMA risk, zero overlap, every segment 4096B-aligned).
+///
+/// Returns `(hot_n, per_layer_segments)` where `per_layer_segments[ei]` holds `(buf_idx, byte_off,
+/// slot_count)` segments whose `slot_count` values sum to `hot_n`.
+pub fn pack_hot_slabs_multi_slice(
+    layer_slot_bytes: &[usize],
+    max_slots_per_layer: usize,
+    buf_lens: &[usize],
+) -> (usize, Vec<Vec<(usize, usize, usize)>>) {
+    if layer_slot_bytes.is_empty() || max_slots_per_layer == 0 || buf_lens.is_empty() {
+        return (0, Vec::new());
+    }
+    if layer_slot_bytes.iter().any(|&b| b == 0 || b % 4096 != 0) {
+        return (0, Vec::new());
+    }
+    let sum_slot: usize = layer_slot_bytes.iter().copied().sum();
+    let total_cap: usize = buf_lens.iter().copied().sum();
+    if sum_slot == 0 || total_cap < sum_slot {
+        return (0, Vec::new());
+    }
+    let upper = (total_cap / sum_slot).min(max_slots_per_layer);
+    let mut order: Vec<usize> = (0..layer_slot_bytes.len()).collect();
+    order.sort_by(|&a, &b| {
+        layer_slot_bytes[b]
+            .cmp(&layer_slot_bytes[a])
+            .then(a.cmp(&b))
+    });
+
+    for cand in (1..=upper).rev() {
+        let mut used = vec![0usize; buf_lens.len()];
+        let mut assigns: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); layer_slot_bytes.len()];
+        let mut ok = true;
+        for &idx in &order {
+            let sb = layer_slot_bytes[idx];
+            let mut rem = cand;
+            while rem > 0 {
+                let need = match sb.checked_mul(rem) {
+                    Some(b) if b > 0 => b,
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                // 1. Prefer Best-Fit single buffer that fits all remaining `rem` slots contiguously.
+                let mut best_full: Option<(usize, usize)> = None;
+                for (bi, &cap) in buf_lens.iter().enumerate() {
+                    let free = cap.saturating_sub(used[bi]);
+                    if free >= need {
+                        let slack = free - need;
+                        if best_full.map_or(true, |(_, bs)| slack < bs) {
+                            best_full = Some((bi, slack));
+                        }
+                    }
+                }
+                if let Some((bi, _)) = best_full {
+                    let off = used[bi];
+                    used[bi] += need;
+                    assigns[idx].push((bi, off, rem));
+                    break;
+                }
+                // 2. Otherwise take the largest available whole-slot chunk across buffers
+                //    (tie-break smallest leftover slack after taking whole slots).
+                let mut best_part: Option<(usize, usize, usize)> = None;
+                for (bi, &cap) in buf_lens.iter().enumerate() {
+                    let free = cap.saturating_sub(used[bi]);
+                    let avail_here = free / sb;
+                    if avail_here > 0 {
+                        let rem_after = free - avail_here * sb;
+                        let better = match best_part {
+                            None => true,
+                            Some((_, best_slots, best_rem)) => {
+                                avail_here > best_slots
+                                    || (avail_here == best_slots && rem_after < best_rem)
+                            }
+                        };
+                        if better {
+                            best_part = Some((bi, avail_here, rem_after));
+                        }
+                    }
+                }
+                if let Some((bi, take, _)) = best_part {
+                    let off = used[bi];
+                    used[bi] += take * sb;
+                    assigns[idx].push((bi, off, take));
+                    rem -= take;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            return (cand, assigns);
+        }
+    }
+    (0, Vec::new())
+}
+
 /// Contiguous-range session assignment for physical block `blk` across `ns` CDSP sessions.
 ///
 /// Maps contiguous block ranges `[0..B0), [B0..B1), ...` to sessions `0, 1, ..., ns - 1`
@@ -1139,7 +1311,15 @@ pub(crate) struct MoeLayerMeta {
 /// Dynamic hot-expert cache state for one MoE layer (mutated only by `tid == 0` when this layer
 /// has no in-flight `OXN_OP_MOE_FFN` call).
 pub(crate) struct LayerHotCache {
-    pub slice: MoeHotSlice,
+    /// Backing FastRPC `rpcmem` slice(s) (1 slice for contiguous tiers, 2+ slices when a layer's
+    /// hot tier spans multiple `128 MiB` slabs, e.g. `161/161` MiniCPM5 W4A8 slots).
+    #[allow(dead_code)]
+    pub slices: Vec<MoeHotSlice>,
+    /// Precomputed `slot_index -> (slab_slot, slab_off, host_ptr)` table for O(1) lookup,
+    /// promotion, and parallel init across multi-slice tiers.
+    pub slot_addrs: Vec<(u32, u32, *mut u8)>,
+    /// Byte stride per expert slot (multiple of 4096).
+    pub slot_bytes: usize,
     pub shexp_in_slot0: bool,
     pub is_w4a8: bool,
     pub first_routed_slot: usize,
@@ -1154,11 +1334,40 @@ pub(crate) struct LayerHotCache {
     /// Count of W4A8 routed expert loads that had to fall back to on-the-fly packing.
     pub w4a8_repacks: u64,
 }
+// SAFETY: `slot_addrs` host pointers reference immutable FastRPC `rpcmem` slab mappings owned by
+// `NpuCtx` for the lifetime of `Prefill`, mutated only when no HMX job reads this layer.
+unsafe impl Send for LayerHotCache {}
+unsafe impl Sync for LayerHotCache {}
 
 impl LayerHotCache {
+    fn build_slot_addrs(slices: &[MoeHotSlice]) -> (Vec<(u32, u32, *mut u8)>, usize) {
+        let slot_bytes = slices.first().map_or(0, |s| s.slot_bytes);
+        let total_slots: usize = slices.iter().map(|s| s.slots).sum();
+        let mut slot_addrs = Vec::with_capacity(total_slots);
+        for sl in slices {
+            debug_assert_eq!(sl.slot_bytes, slot_bytes);
+            for i in 0..sl.slots {
+                let off = sl.slab_off as usize + i * sl.slot_bytes;
+                let ptr = if sl.ptr.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    // SAFETY: `i < sl.slots` stays strictly inside this `MoeHotSlice`.
+                    unsafe { sl.ptr.add(i * sl.slot_bytes) }
+                };
+                slot_addrs.push((sl.slab_slot, off as u32, ptr));
+            }
+        }
+        (slot_addrs, slot_bytes)
+    }
+
+    #[inline]
+    pub(crate) fn total_slots(&self) -> usize {
+        self.slot_addrs.len()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
-        slice: MoeHotSlice,
+        slices: Vec<MoeHotSlice>,
         n_expert: usize,
         shexp_in_slot0: bool,
         is_w4a8: bool,
@@ -1168,16 +1377,18 @@ impl LayerHotCache {
         shexp: Option<(WeightRef, WeightRef, WeightRef)>,
         w4a8_host: Option<&W4a8HostBank>,
     ) -> Self {
+        let (slot_addrs, slot_bytes) = Self::build_slot_addrs(&slices);
+        let total_slots = slot_addrs.len();
         let first_routed_slot = if shexp_in_slot0 { 1 } else { 0 };
-        let mut slot_to_exp = vec![-1i32; slice.slots];
+        let mut slot_to_exp = vec![-1i32; total_slots];
         let mut exp_to_slot = vec![-1i32; n_expert];
         let mut w4a8_bank_hits = 0u64;
         let mut w4a8_repacks = 0u64;
-        if shexp_in_slot0 && slice.slots > 0 {
+        if shexp_in_slot0 && total_slots > 0 {
             if let Some((wgs, wus, wds)) = shexp {
-                // SAFETY: slot 0 fits `2 * gate_bytes + down_bytes <= slice.slot_bytes`.
+                // SAFETY: slot 0 fits `2 * gate_bytes + down_bytes <= slot_bytes`.
                 unsafe {
-                    stage_expert_weights(wgs, wus, wds, 0, slice.ptr, is_w4a8);
+                    stage_expert_weights(wgs, wus, wds, 0, slot_addrs[0].2, is_w4a8);
                 }
                 slot_to_exp[0] = -2;
             }
@@ -1188,29 +1399,29 @@ impl LayerHotCache {
             None
         };
         // Pre-populate routed slots with initial experts 0.. so even pass 0 hits zero-copy.
-        let n_fill = n_expert.min(slice.slots.saturating_sub(first_routed_slot));
+        let n_fill = n_expert.min(total_slots.saturating_sub(first_routed_slot));
         let use_parallel_pack = is_w4a8 && w4a8_layer.is_none() && n_fill >= 8;
         if use_parallel_pack {
             let n_threads = std::thread::available_parallelism()
                 .map(|v| v.get())
                 .unwrap_or(4)
-                .clamp(1, 8)
+                .clamp(1, 12)
                 .min(n_fill);
             let next_idx = AtomicUsize::new(0);
-            let slice_base = slice.ptr as usize;
-            let slot_bytes = slice.slot_bytes;
+            let dst_ptrs: Vec<usize> = slot_addrs.iter().map(|&(_, _, p)| p as usize).collect();
             std::thread::scope(|sc| {
                 for _ in 0..n_threads {
                     let next_ref = &next_idx;
+                    let ptrs_ref = &dst_ptrs;
                     sc.spawn(move || loop {
                         let e = next_ref.fetch_add(1, Ordering::Relaxed);
                         if e >= n_fill {
                             break;
                         }
                         let s = first_routed_slot + e;
-                        // SAFETY: disjoint slots `s` inside `slice.slots * slice.slot_bytes`.
+                        // SAFETY: disjoint slots `s` across `slices` with `slot_bytes` capacity.
                         unsafe {
-                            let dst = (slice_base as *mut u8).add(s * slot_bytes);
+                            let dst = ptrs_ref[s] as *mut u8;
                             stage_expert_weights(wge, wue, wde, e, dst, true);
                         }
                     });
@@ -1225,11 +1436,11 @@ impl LayerHotCache {
         } else {
             let mut s = first_routed_slot;
             for e in 0..n_fill {
-                // SAFETY: slot `s` is within `slice.slots * slice.slot_bytes`.
+                // SAFETY: slot `s` is within `slot_addrs` with `slot_bytes` capacity.
                 unsafe {
-                    let dst = slice.ptr.add(s * slice.slot_bytes);
+                    let dst = slot_addrs[s].2;
                     if let Some((bank, stride, _)) =
-                        w4a8_layer.filter(|&(_, stride, ne)| e < ne && stride <= slice.slot_bytes)
+                        w4a8_layer.filter(|&(_, stride, ne)| e < ne && stride <= slot_bytes)
                     {
                         std::ptr::copy_nonoverlapping(bank.as_ptr().add(e * stride), dst, stride);
                         w4a8_bank_hits += 1;
@@ -1246,7 +1457,9 @@ impl LayerHotCache {
             }
         }
         Self {
-            slice,
+            slices,
+            slot_addrs,
+            slot_bytes,
             shexp_in_slot0,
             is_w4a8,
             first_routed_slot,
@@ -1261,7 +1474,7 @@ impl LayerHotCache {
     /// Observe routed expert counts for this pass and promote up to `MAX_HOT_SWAPS_PER_CALL`
     /// hotter non-resident experts into the coldest resident slots (pure in-RAM `memcpy`,
     /// using `w4a8_host` directly for `MOE_KIND_W4A8` so `tid == 0` never scalar-repacks!).
-    /// Must only be called when no HMX `OXN_OP_MOE_FFN` call is reading this layer's hot slice.
+    /// Must only be called when no HMX `OXN_OP_MOE_FFN` call is reading this layer's hot slices.
     pub(crate) fn update_and_promote(
         &mut self,
         active_ex: &[(u32, u32)],
@@ -1270,7 +1483,8 @@ impl LayerHotCache {
         wde: WeightRef,
         w4a8_host: Option<&W4a8HostBank>,
     ) {
-        let routed_slots = self.slice.slots.saturating_sub(self.first_routed_slot);
+        let total_slots = self.total_slots();
+        let routed_slots = total_slots.saturating_sub(self.first_routed_slot);
         if routed_slots == 0 || active_ex.is_empty() {
             return;
         }
@@ -1308,7 +1522,7 @@ impl LayerHotCache {
             let cand_score = self.freq[ei];
             // Pick the coldest resident routed slot whose score is strictly below `cand_score`.
             let mut victim_slot: Option<(usize, u64)> = None;
-            for s in self.first_routed_slot..self.slice.slots {
+            for s in self.first_routed_slot..total_slots {
                 let old_e = self.slot_to_exp[s];
                 if old_e < 0 {
                     victim_slot = Some((s, 0));
@@ -1326,11 +1540,11 @@ impl LayerHotCache {
             if old_e >= 0 {
                 self.exp_to_slot[old_e as usize] = -1;
             }
-            // SAFETY: slot `vs` is within `self.slice`, and no HMX job reads this layer right now.
+            // SAFETY: slot `vs` is within `self.slot_addrs`, and no HMX job reads this layer right now.
             unsafe {
-                let dst = self.slice.ptr.add(vs * self.slice.slot_bytes);
+                let dst = self.slot_addrs[vs].2;
                 if let Some((bank, stride, _)) =
-                    w4a8_layer.filter(|&(_, stride, ne)| ei < ne && stride <= self.slice.slot_bytes)
+                    w4a8_layer.filter(|&(_, stride, ne)| ei < ne && stride <= self.slot_bytes)
                 {
                     std::ptr::copy_nonoverlapping(bank.as_ptr().add(ei * stride), dst, stride);
                     self.w4a8_bank_hits += 1;
@@ -1351,10 +1565,9 @@ impl LayerHotCache {
     pub(crate) fn routed_wslot(&self, e: usize) -> Option<(u32, u32)> {
         let s = *self.exp_to_slot.get(e)?;
         if s >= 0 {
-            Some((
-                self.slice.slab_slot,
-                self.slice.slab_off + (s as usize * self.slice.slot_bytes) as u32,
-            ))
+            self.slot_addrs
+                .get(s as usize)
+                .map(|&(slot, off, _)| (slot, off))
         } else {
             None
         }
@@ -1362,8 +1575,8 @@ impl LayerHotCache {
 
     #[inline]
     pub(crate) fn shexp_wslot(&self) -> Option<(u32, u32)> {
-        if self.shexp_in_slot0 && self.slice.slots > 0 {
-            Some((self.slice.slab_slot, self.slice.slab_off))
+        if self.shexp_in_slot0 {
+            self.slot_addrs.first().map(|&(slot, off, _)| (slot, off))
         } else {
             None
         }
@@ -4287,7 +4500,7 @@ impl Prefill {
             && !w8a8_skip_moe_auto
             && backend.supports_w8a8();
         let kc_max = pick_dense_kc_max(plan, ws, w8a8_active);
-        let max_blob: usize = if ns == 1 || (ns == 2 && plan.desc.has_moe_ffn()) {
+        let max_blob: usize = if ns == 1 || (ns <= 3 && plan.desc.has_moe_ffn()) {
             128 << 20
         } else {
             64 << 20
@@ -5594,7 +5807,7 @@ impl Prefill {
         let mut moe_window_slots = 0usize;
         let mut moe_window_banks = 0usize;
 
-        let mut allocated_slices: Vec<(usize, MoeHotSlice)> = Vec::new();
+        let mut allocated_slices: Vec<(usize, Vec<MoeHotSlice>)> = Vec::new();
         if any_moe_staging && moe_slab_supported {
             let max_slots = plan.desc.n_expert + 1;
             let n_exp = plan.desc.n_expert;
@@ -5627,7 +5840,8 @@ impl Prefill {
                 let avail_slots = oxn::MAX_SLOTS
                     .saturating_sub(reserve_cmd_slot)
                     .saturating_sub(used_slots);
-                let max_useful_bytes = sum_slot.saturating_mul(max_slots).min(avail_bytes);
+                let total_need_bytes = sum_slot.saturating_mul(max_slots);
+                let max_useful_bytes = total_need_bytes.min(avail_bytes);
 
                 if sum_slot == 0 || avail_slots == 0 || avail_bytes < sum_slot {
                     continue;
@@ -5660,34 +5874,37 @@ impl Prefill {
                                 }
                             }
                         }
-                        let (fit_n, assigns) =
-                            pack_hot_slabs_into_bufs(&slot_bytes_vec, max_slots, &pool_lens);
+                        let (fit_n, per_layer_segs) =
+                            pack_hot_slabs_multi_slice(&slot_bytes_vec, max_slots, &pool_lens);
                         if fit_n > 0 {
                             moe_hot_slots_per_layer = moe_hot_slots_per_layer.min(fit_n);
                             moe_hot_slabs += pool_bufs.len();
                             moe_hot_bytes += pool_lens.iter().copied().sum::<usize>();
-                            for (ei, bi, off) in assigns {
+                            for (ei, segs) in per_layer_segs.into_iter().enumerate() {
                                 let (il, sb) = eligible[ei];
-                                let buf = pool_bufs[bi];
-                                // SAFETY: `off + fit_n * sb <= buf.len`.
-                                let ptr = unsafe { buf.ptr.add(off) };
-                                allocated_slices.push((
-                                    il,
-                                    MoeHotSlice {
+                                let mut slices = Vec::with_capacity(segs.len());
+                                for (bi, off, count) in segs {
+                                    let buf = pool_bufs[bi];
+                                    // SAFETY: `off + count * sb <= buf.len`.
+                                    let ptr = unsafe { buf.ptr.add(off) };
+                                    slices.push(MoeHotSlice {
                                         slab_slot: buf.slot,
                                         slab_off: off as u32,
                                         ptr,
-                                        slots: fit_n,
+                                        slots: count,
                                         slot_bytes: sb,
-                                    },
-                                ));
+                                    });
+                                }
+                                allocated_slices.push((il, slices));
                             }
                         }
                     }
                 } else {
                     // Zero-leak power-of-2 slab pool (`128 -> 64 -> 32 -> 16 MiB`):
                     // allocates concrete slabs first and NEVER discards already-mapped slabs if a
-                    // later `fastrpc_mmap` hits Purwa's per-PD IOVA ceiling!
+                    // later `fastrpc_mmap` hits Purwa's per-PD IOVA ceiling! Multi-slice packing
+                    // lets each layer span multiple 128 MiB slabs (e.g. `161/161` MiniCPM5 W4A8
+                    // slots across 3 PDs with zero CMA risk!).
                     let min_pow2 = max_layer_slot.max(4096).next_power_of_two();
                     let min_slab = (16usize << 20).max(min_pow2).min(oxn::MAX_SLOT_BYTES);
                     let mut cur_slab = MAX_HOT_SLAB_BYTES.max(min_slab).min(oxn::MAX_SLOT_BYTES);
@@ -5696,30 +5913,50 @@ impl Prefill {
                     let mut pool_bytes = 0usize;
 
                     while pool_bufs.len() < avail_slots {
-                        if pool_bytes.saturating_add(cur_slab) > avail_bytes {
-                            if cur_slab > min_slab {
-                                cur_slab = (cur_slab / 2).max(min_slab);
-                                continue;
-                            }
-                            break;
-                        }
-                        if pack_hot_slabs_into_bufs(&slot_bytes_vec, max_slots, &pool_lens).0
+                        if pack_hot_slabs_multi_slice(&slot_bytes_vec, max_slots, &pool_lens).0
                             >= max_slots
                         {
                             break;
                         }
-                        match ctx.alloc_aux_buf(s, cur_slab) {
+                        // Right-size the final power-of-2 tail slab once the pool has at least one
+                        // slab so we always probe `MAX_HOT_SLAB_BYTES` first while avoiding
+                        // over-allocating 64–96 MiB/PD of unused tail DMA memory.
+                        let mut req_slab = cur_slab;
+                        if !pool_bufs.is_empty() && cur_slab == MAX_HOT_SLAB_BYTES {
+                            let usable_pool_bytes: usize = pool_lens
+                                .iter()
+                                .map(|&l| (l / max_layer_slot) * max_layer_slot)
+                                .sum();
+                            if total_need_bytes > usable_pool_bytes {
+                                let rem_bytes = total_need_bytes - usable_pool_bytes;
+                                let tight = rem_bytes
+                                    .saturating_add(max_layer_slot)
+                                    .next_power_of_two()
+                                    .max(min_slab);
+                                if tight < req_slab {
+                                    req_slab = tight;
+                                }
+                            }
+                        }
+                        if pool_bytes.saturating_add(req_slab) > avail_bytes {
+                            if req_slab > min_slab {
+                                cur_slab = (req_slab / 2).max(min_slab);
+                                continue;
+                            }
+                            break;
+                        }
+                        match ctx.alloc_aux_buf(s, req_slab) {
                             Ok(buf) => {
                                 pool_bufs.push(buf);
-                                pool_lens.push(cur_slab);
-                                pool_bytes += cur_slab;
+                                pool_lens.push(req_slab);
+                                pool_bytes += req_slab;
                             }
                             Err(e) => {
-                                if cur_slab > min_slab {
-                                    let next_slab = (cur_slab / 2).max(min_slab);
+                                if req_slab > min_slab {
+                                    let next_slab = (req_slab / 2).max(min_slab);
                                     eprintln!(
                                         "oxe: npu-prefill hot-expert rpcmem slab ({} MiB, sess {s}) hit PD cap ({e}); stepping down to {} MiB (keeping {} slabs)",
-                                        cur_slab >> 20,
+                                        req_slab >> 20,
                                         next_slab >> 20,
                                         pool_bufs.len()
                                     );
@@ -5738,7 +5975,7 @@ impl Prefill {
 
                     if !pool_bufs.is_empty() {
                         let full_hot_n =
-                            pack_hot_slabs_into_bufs(&slot_bytes_vec, max_slots, &pool_lens).0;
+                            pack_hot_slabs_multi_slice(&slot_bytes_vec, max_slots, &pool_lens).0;
                         // Wave 9 / v0.5.18: When all experts across this session's layers cannot
                         // reside in hot slabs (`full_hot_n < max_slots`), carve a compact 1-bank
                         // (`1 × <=128` slots, reclaiming +320 MiB = +8 hot slots/layer vs 2×160!)
@@ -5757,7 +5994,7 @@ impl Prefill {
                             // Find minimal prefix of slabs needed to give every layer slot 0 (`shexp`).
                             let mut shexp_end = 0usize;
                             for k in 1..=pool_bufs.len() {
-                                if pack_hot_slabs_into_bufs(&slot_bytes_vec, 1, &pool_lens[..k]).0
+                                if pack_hot_slabs_multi_slice(&slot_bytes_vec, 1, &pool_lens[..k]).0
                                     >= 1
                                 {
                                     shexp_end = k;
@@ -5830,27 +6067,28 @@ impl Prefill {
                             hot_bufs = pool_bufs;
                             hot_lens = pool_lens;
                         }
-                        let (fit_n, assigns) =
-                            pack_hot_slabs_into_bufs(&slot_bytes_vec, max_slots, &hot_lens);
+                        let (fit_n, per_layer_segs) =
+                            pack_hot_slabs_multi_slice(&slot_bytes_vec, max_slots, &hot_lens);
                         if fit_n > 0 {
                             moe_hot_slots_per_layer = moe_hot_slots_per_layer.min(fit_n);
                             moe_hot_slabs += hot_bufs.len();
                             moe_hot_bytes += pool_bytes;
-                            for (ei, bi, off) in assigns {
+                            for (ei, segs) in per_layer_segs.into_iter().enumerate() {
                                 let (il, sb) = eligible[ei];
-                                let buf = hot_bufs[bi];
-                                // SAFETY: `off + fit_n * sb <= buf.len`.
-                                let ptr = unsafe { buf.ptr.add(off) };
-                                allocated_slices.push((
-                                    il,
-                                    MoeHotSlice {
+                                let mut slices = Vec::with_capacity(segs.len());
+                                for (bi, off, count) in segs {
+                                    let buf = hot_bufs[bi];
+                                    // SAFETY: `off + count * sb <= buf.len`.
+                                    let ptr = unsafe { buf.ptr.add(off) };
+                                    slices.push(MoeHotSlice {
                                         slab_slot: buf.slot,
                                         slab_off: off as u32,
                                         ptr,
-                                        slots: fit_n,
+                                        slots: count,
                                         slot_bytes: sb,
-                                    },
-                                ));
+                                    });
+                                }
+                                allocated_slices.push((il, slices));
                             }
                         } else {
                             // Even if total allocated pool < 1 full slot across every layer,
@@ -5871,13 +6109,13 @@ impl Prefill {
                                     let ptr = unsafe { buf.ptr.add(off) };
                                     allocated_slices.push((
                                         il,
-                                        MoeHotSlice {
+                                        vec![MoeHotSlice {
                                             slab_slot: buf.slot,
                                             slab_off: off as u32,
                                             ptr,
                                             slots: 1,
                                             slot_bytes: sb,
-                                        },
+                                        }],
                                     ));
                                     any_greedy = true;
                                 }
@@ -5916,8 +6154,14 @@ impl Prefill {
         let total_w4a8_needed_slots = moe_w4a8_layers.saturating_mul(plan.desc.n_expert + 1);
         let resident_w4a8_slots: usize = allocated_slices
             .iter()
-            .filter(|&&(il, _)| moe_layers[il].is_some_and(|x| x.gate_kind == oxn::MOE_KIND_W4A8))
-            .map(|&(_, slice)| slice.slots.min(plan.desc.n_expert + 1))
+            .filter(|(il, _)| moe_layers[*il].is_some_and(|x| x.gate_kind == oxn::MOE_KIND_W4A8))
+            .map(|(_, slices)| {
+                slices
+                    .iter()
+                    .map(|sl| sl.slots)
+                    .sum::<usize>()
+                    .min(plan.desc.n_expert + 1)
+            })
             .sum();
         let skip_w4a8_host_bank = ns >= 2
             && total_w4a8_needed_slots > 0
@@ -5928,8 +6172,14 @@ impl Prefill {
         } else {
             None
         };
+        if skip_w4a8_host_bank {
+            let pct = (resident_w4a8_slots as f64 * 100.0) / (total_w4a8_needed_slots as f64);
+            eprintln!(
+                "oxe: W4A8 hot tier {resident_w4a8_slots}/{total_w4a8_needed_slots} ({pct:.0}% resident, W4a8HostBank skipped — packing directly into rpcmem in parallel)"
+            );
+        }
 
-        for (il, slice) in allocated_slices {
+        for (il, slices) in allocated_slices {
             let m = plan.layers[il].moe();
             let meta = moe_layers[il].expect("eligible MoE layer");
             let wge = *ws.get(m.gate_exps);
@@ -5945,7 +6195,7 @@ impl Prefill {
                 None
             };
             hot_caches[il] = Some(UnsafeCell::new(LayerHotCache::new(
-                slice,
+                slices,
                 plan.desc.n_expert,
                 meta.shexp_in_slot0,
                 meta.gate_kind == oxn::MOE_KIND_W4A8,
@@ -9354,14 +9604,18 @@ mod tests {
             slot_to_exp[s] = e as i32;
             exp_to_slot[e] = s as i32;
         }
+        let slice = MoeHotSlice {
+            slab_slot: 5,
+            slab_off: 0,
+            ptr: std::ptr::null_mut(),
+            slots: 35,
+            slot_bytes: exp_w_bytes.div_ceil(4096) * 4096,
+        };
+        let (slot_addrs, slot_bytes) = LayerHotCache::build_slot_addrs(&[slice]);
         let hot = LayerHotCache {
-            slice: MoeHotSlice {
-                slab_slot: 5,
-                slab_off: 0,
-                ptr: std::ptr::null_mut(),
-                slots: 35,
-                slot_bytes: exp_w_bytes.div_ceil(4096) * 4096,
-            },
+            slices: vec![slice],
+            slot_addrs,
+            slot_bytes,
             shexp_in_slot0: true,
             is_w4a8: false,
             first_routed_slot: 1,
@@ -11320,14 +11574,18 @@ mod tests {
             slot_to_exp[s] = e as i32;
             exp_to_slot[e] = s as i32;
         }
+        let slice = MoeHotSlice {
+            slab_slot: 5,
+            slab_off: 0,
+            ptr: std::ptr::null_mut(),
+            slots: 28,
+            slot_bytes: exp_w_bytes.div_ceil(4096) * 4096,
+        };
+        let (slot_addrs, slot_bytes) = LayerHotCache::build_slot_addrs(&[slice]);
         let hot = LayerHotCache {
-            slice: MoeHotSlice {
-                slab_slot: 5,
-                slab_off: 0,
-                ptr: std::ptr::null_mut(),
-                slots: 28,
-                slot_bytes: exp_w_bytes.div_ceil(4096) * 4096,
-            },
+            slices: vec![slice],
+            slot_addrs,
+            slot_bytes,
             shexp_in_slot0: true,
             is_w4a8: false,
             first_routed_slot: 1,
@@ -15709,7 +15967,7 @@ mod tests {
             slot_bytes,
         };
         let mut hc = LayerHotCache::new(
-            slice,
+            vec![slice],
             n_expert,
             false,
             true,
@@ -15756,7 +16014,17 @@ mod tests {
             slots: hot_slots,
             slot_bytes,
         };
-        let hc_fb = LayerHotCache::new(fb_slice, n_expert, false, true, wge, wue, wde, None, None);
+        let hc_fb = LayerHotCache::new(
+            vec![fb_slice],
+            n_expert,
+            false,
+            true,
+            wge,
+            wue,
+            wde,
+            None,
+            None,
+        );
         assert_eq!(hc_fb.w4a8_bank_hits, 0);
         assert_eq!(hc_fb.w4a8_repacks, hot_slots as u64);
         for e in 0..hot_slots {
@@ -16405,7 +16673,7 @@ mod tests {
         assert!(plan_strict.contains(&(2, 128 << 20)));
         assert!(plan_strict.contains(&(2, 64 << 20)));
 
-        let plan_w4a8 = default_device_session_slab_plan(
+        let plan_w4a8_3pd = default_device_session_slab_plan(
             true,
             480 << 20,
             6400 << 20,
@@ -16413,12 +16681,35 @@ mod tests {
             Some(24 << 30),
         );
         assert_eq!(
-            plan_w4a8[0],
-            (2, 128 << 20),
-            "W4A8 auto with 6.4 GiB experts + headroom must prefer (2, 128M) first"
+            plan_w4a8_3pd[0],
+            (3, 128 << 20),
+            "W4A8 auto with MiniCPM5-sized 6.4 GiB experts + >=12 GiB headroom must prefer (3, 128M) first"
         );
         assert_eq!(
-            plan_w4a8[1],
+            plan_w4a8_3pd[1],
+            (3, 64 << 20),
+            "W4A8 3-PD must step down to (3, 64M) before falling back to 2-PD"
+        );
+        assert_eq!(
+            plan_w4a8_3pd[2],
+            (2, 128 << 20),
+            "W4A8 3-PD must fall back cleanly through (2, 128M)"
+        );
+
+        let plan_w4a8_2pd = default_device_session_slab_plan(
+            true,
+            480 << 20,
+            5000 << 20,
+            oxn::wfmt::W4a8MoeMode::Auto,
+            Some(24 << 30),
+        );
+        assert_eq!(
+            plan_w4a8_2pd[0],
+            (2, 128 << 20),
+            "W4A8 auto with 5.0 GiB experts fitting in 2 PDs must prefer (2, 128M) first"
+        );
+        assert_eq!(
+            plan_w4a8_2pd[1],
             (2, 64 << 20),
             "W4A8 2-PD must step down to (2, 64M) before falling back"
         );
@@ -16798,6 +17089,370 @@ mod tests {
             eng.dual_attn_plan_uses_npu_for_test(&prep_q6k, 0, 4096, 2048, 0, 12, true),
             "Nanbeige non-W8A8 + CAP_ATTN_V2 must activate NPU attention at p0+n = 4096"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0518_multi_slice_hot_cache_and_3pd_w4a8_100pct_resident() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::mini_minicpm5_mixed_model;
+        use crate::weights::{Backing, LoadOptions, Verify};
+
+        // 1. Verify exact MiniCPM5 W4A8 slot geometry (`n_embd = 2048`, `ff_exp = 512`):
+        //    161 slots/layer (shexp + 160 routed) x 1,597,440 B breaks past the old 84-slot
+        //    single-128-MiB-slab ceiling via `pack_hot_slabs_multi_slice`!
+        let gate_b = oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, 512, 2048);
+        let down_b = oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, 2048, 512);
+        let exp_b = 2 * gate_b + down_b;
+        let slot_b = exp_b.div_ceil(4096) * 4096;
+        assert_eq!(
+            slot_b, 1_597_440,
+            "MiniCPM5 W4A8 aligned expert slot size must be 1,597,440 B"
+        );
+        assert_eq!(MAX_HOT_SLAB_BYTES / slot_b, 84);
+
+        // Single layer across two 128 MiB slabs: old contiguous packer caps at 84, multi-slice hits 161!
+        let two_128m = [MAX_HOT_SLAB_BYTES; 2];
+        let (old_single, _) = pack_hot_slabs_into_bufs(&[slot_b], 161, &two_128m);
+        assert_eq!(
+            old_single, 84,
+            "single-slice packer is hard-capped at 84 slots inside 128 MiB"
+        );
+        let (ms_single, ms_segs) = pack_hot_slabs_multi_slice(&[slot_b], 161, &two_128m);
+        assert_eq!(
+            ms_single, 161,
+            "multi-slice packer must pack all 161/161 slots across two 128 MiB slabs"
+        );
+        assert_eq!(ms_segs.len(), 1);
+        assert_eq!(ms_segs[0], vec![(0, 0, 84), (1, 0, 77)]);
+
+        // Full 3-PD MiniCPM5 per-session geometry: 27 MoE layers split 9/9/9 across 3 PDs;
+        // 17 x 128 MiB + 1 x 64 MiB = 18 slabs (2,240 MiB <= 3,079 MiB avail, 27/32 FastRPC slots)
+        // must fit 161/161 (100.0%!) slots for every single layer with zero overlap & 4 KiB align.
+        let layers_per_pd = vec![slot_b; 9];
+        let mut pd_slabs = vec![MAX_HOT_SLAB_BYTES; 17];
+        pd_slabs.push(64usize << 20);
+        let (old_9, _) = pack_hot_slabs_into_bufs(&layers_per_pd, 161, &pd_slabs);
+        assert_eq!(old_9, 84);
+        let (ms_9, segs_9) = pack_hot_slabs_multi_slice(&layers_per_pd, 161, &pd_slabs);
+        assert_eq!(
+            ms_9, 161,
+            "3-PD MiniCPM5 session (9 MoE layers, 18 slabs = 2,240 MiB) must fit 161/161 slots"
+        );
+        assert_eq!(segs_9.len(), 9);
+        // Verify zero overlap, exact slot count per layer, and 4 KiB alignment across all slabs.
+        let mut occupied: Vec<Vec<(usize, usize)>> = vec![Vec::new(); pd_slabs.len()];
+        for (ei, segs) in segs_9.iter().enumerate() {
+            let total_slots: usize = segs.iter().map(|&(_, _, cnt)| cnt).sum();
+            assert_eq!(total_slots, 161, "layer {ei} must sum to 161 slots");
+            for &(bi, off, cnt) in segs {
+                assert_eq!(off % 4096, 0);
+                assert!(cnt > 0);
+                let end = off + cnt * slot_b;
+                assert!(end <= pd_slabs[bi]);
+                for &(a, b) in &occupied[bi] {
+                    assert!(
+                        end <= a || off >= b,
+                        "slab {bi} overlap: [{off}..{end}) vs [{a}..{b})"
+                    );
+                }
+                occupied[bi].push((off, end));
+            }
+        }
+
+        // Verify `contiguous_session_for_block` splits 28 blocks (layer 0 dense + 27 MoE) into 9/9/9.
+        let mut moe_per_pd = [0usize; 3];
+        for il in 1..28 {
+            moe_per_pd[contiguous_session_for_block(il, 28, 3)] += 1;
+        }
+        assert_eq!(moe_per_pd, [9, 9, 9]);
+
+        // 2. Verify `LayerHotCache` multi-slice parallel W4A8 init + O(1) lookup + promotion across
+        //    2 separate backing slabs (slab 10 holds 5 slots, slab 11 holds 5 slots -> 10 total).
+        let (k, ff, n_expert) = (256usize, 64usize, 12usize);
+        let m_gb = oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, ff as u32, k as u32);
+        let m_db = oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, k as u32, ff as u32);
+        let m_exp_b = 2 * m_gb + m_db;
+        let m_slot_b = m_exp_b.div_ceil(4096) * 4096;
+        let mut gate_f32 = vec![0f32; n_expert * ff * k];
+        let mut up_f32 = vec![0f32; n_expert * ff * k];
+        let mut down_f32 = vec![0f32; n_expert * k * ff];
+        for e in 0..n_expert {
+            let s = (e as f32 + 1.0) * 0.03;
+            for i in 0..ff * k {
+                gate_f32[e * ff * k + i] = ((i % 29) as f32 - 14.0) * s;
+                up_f32[e * ff * k + i] = ((i % 23) as f32 - 11.0) * s * 0.8;
+                down_f32[e * k * ff + i] = ((i % 19) as f32 - 9.0) * s * 0.6;
+            }
+        }
+        let mk_wref = |v: &[f32], rows: usize, kk: usize, ne: usize| WeightRef {
+            ptr: v.as_ptr() as usize,
+            bytes: std::mem::size_of_val(v),
+            rows,
+            k: kk,
+            n_expert: ne,
+            layout: Layout::F32,
+        };
+        let wge = mk_wref(&gate_f32, ff, k, n_expert);
+        let wue = mk_wref(&up_f32, ff, k, n_expert);
+        let wde = mk_wref(&down_f32, k, ff, n_expert);
+        let wgs = mk_wref(&gate_f32[..ff * k], ff, k, 1);
+        let wus = mk_wref(&up_f32[..ff * k], ff, k, 1);
+        let wds = mk_wref(&down_f32[..k * ff], k, ff, 1);
+        let ref_bank = W4a8HostBank::build_from_layer(wge, wue, wde, n_expert, m_exp_b);
+        let (ref_bytes, _, _) = ref_bank.layer_by_wge(wge.ptr).unwrap();
+
+        let mut slab_a = vec![0u8; 6 * m_slot_b];
+        let mut slab_b = vec![0u8; 6 * m_slot_b];
+        let slice_a = MoeHotSlice {
+            slab_slot: 10,
+            slab_off: m_slot_b as u32, // non-zero offset inside slab A
+            ptr: unsafe { slab_a.as_mut_ptr().add(m_slot_b) },
+            slots: 5,
+            slot_bytes: m_slot_b,
+        };
+        let slice_b = MoeHotSlice {
+            slab_slot: 11,
+            slab_off: 0,
+            ptr: slab_b.as_mut_ptr(),
+            slots: 5,
+            slot_bytes: m_slot_b,
+        };
+        let mut hc = LayerHotCache::new(
+            vec![slice_a, slice_b],
+            n_expert,
+            true,
+            true,
+            wge,
+            wue,
+            wde,
+            Some((wgs, wus, wds)),
+            None, // parallel direct-to-rpcmem W4A8 packing!
+        );
+        assert_eq!(hc.total_slots(), 10);
+        assert_eq!(hc.shexp_wslot(), Some((10, m_slot_b as u32)));
+        // Experts 0..4 live in slab 10 (slots 1..5), experts 4..9 live in slab 11 (slots 0..5).
+        for e in 0..9usize {
+            let (sl, off) = hc.routed_wslot(e).expect("expert must be resident");
+            let s = e + 1; // slot 0 is shexp
+            if s < 5 {
+                assert_eq!(sl, 10);
+                assert_eq!(off as usize, (1 + s) * m_slot_b);
+                assert_eq!(
+                    &slab_a[off as usize..off as usize + m_exp_b],
+                    &ref_bytes[e * m_exp_b..(e + 1) * m_exp_b],
+                    "slab A expert {e} W4A8 bytes mismatch"
+                );
+            } else {
+                assert_eq!(sl, 11);
+                assert_eq!(off as usize, (s - 5) * m_slot_b);
+                assert_eq!(
+                    &slab_b[off as usize..off as usize + m_exp_b],
+                    &ref_bytes[e * m_exp_b..(e + 1) * m_exp_b],
+                    "slab B expert {e} W4A8 bytes mismatch"
+                );
+            }
+        }
+        assert!(hc.routed_wslot(9).is_none());
+        // Promote non-resident expert 11 across the multi-slice cache and verify exact bytes!
+        hc.update_and_promote(&[(20, 11)], wge, wue, wde, Some(&ref_bank));
+        let (p_sl, p_off) = hc.routed_wslot(11).expect("expert 11 must be promoted");
+        let p_buf = if p_sl == 10 { &slab_a } else { &slab_b };
+        assert_eq!(
+            &p_buf[p_off as usize..p_off as usize + m_exp_b],
+            &ref_bytes[11 * m_exp_b..12 * m_exp_b]
+        );
+
+        // 3. Verify `initial_device_session_count_with_w4a8` and `initial_device_session_count`:
+        //    - MiniCPM5-sized W4A8 (27 * 160 * 1.523 MiB = 6.43 GiB, or 27 * 161 = 6.47 GiB) -> ns = 3!
+        //    - Strict (`W4a8MoeMode::Off`) -> ALWAYS ns = 1!
+        //    - Graceful MemAvailable fallback: >= 12 GiB -> 3, 10..12 GiB -> 2, < 10 GiB -> 1!
+        let minicpm5_w4a8_160 = 27usize * 160 * slot_b;
+        let minicpm5_w4a8_161 = 27usize * 161 * slot_b;
+        assert_eq!(
+            initial_device_session_count_with_w4a8(
+                true,
+                480 << 20,
+                minicpm5_w4a8_160,
+                oxn::wfmt::W4a8MoeMode::Auto,
+                Some(24 << 30),
+                5,
+            ),
+            3,
+            "MiniCPM5 6.43 GiB W4A8 auto with 24 GiB free must select ns = 3"
+        );
+        assert_eq!(
+            initial_device_session_count_with_w4a8(
+                true,
+                480 << 20,
+                minicpm5_w4a8_161,
+                oxn::wfmt::W4a8MoeMode::On,
+                Some(12 << 30),
+                5,
+            ),
+            3,
+            "MiniCPM5 6.47 GiB W4A8 on with 12 GiB free must select ns = 3"
+        );
+        assert_eq!(
+            initial_device_session_count_with_w4a8(
+                true,
+                480 << 20,
+                minicpm5_w4a8_161,
+                oxn::wfmt::W4a8MoeMode::Auto,
+                Some(11 << 30),
+                5,
+            ),
+            2,
+            "11 GiB MemAvailable must fall back cleanly to ns = 2"
+        );
+        assert_eq!(
+            initial_device_session_count_with_w4a8(
+                true,
+                480 << 20,
+                minicpm5_w4a8_161,
+                oxn::wfmt::W4a8MoeMode::Auto,
+                Some(8 << 30),
+                5,
+            ),
+            1,
+            "8 GiB MemAvailable must fall back cleanly to ns = 1"
+        );
+        assert_eq!(
+            initial_device_session_count_with_w4a8(
+                true,
+                480 << 20,
+                minicpm5_w4a8_161,
+                oxn::wfmt::W4a8MoeMode::Off,
+                Some(24 << 30),
+                5,
+            ),
+            1,
+            "Strict (W4A8=off) must stay on ns = 1"
+        );
+        assert_eq!(
+            initial_device_session_count_with_w4a8(
+                true,
+                480 << 20,
+                5000 << 20,
+                oxn::wfmt::W4a8MoeMode::Auto,
+                Some(24 << 30),
+                5,
+            ),
+            2,
+            "5.0 GiB W4A8 MoE fits in 2 PDs -> ns = 2"
+        );
+        // Check `initial_device_session_count` directly via `TEST_W4A8_MOE_MODE`:
+        TEST_W4A8_MOE_MODE.with(|c| c.set(Some(oxn::wfmt::W4a8MoeMode::Off)));
+        assert_eq!(initial_device_session_count(true, 480 << 20, 5), 1);
+        TEST_W4A8_MOE_MODE.with(|c| c.set(Some(oxn::wfmt::W4a8MoeMode::Auto)));
+        let auto_ns = initial_device_session_count(true, 480 << 20, 5);
+        TEST_W4A8_MOE_MODE.with(|c| c.set(None));
+        if read_mem_available_bytes().is_some_and(|m| m >= (12usize << 30)) {
+            assert_eq!(auto_ns, 3);
+        }
+
+        // 4. End-to-end 3-PD (`ns = 3`) W4A8 prepare + DualPipe prefill verifies 100% resident
+        //    hot tier, `W4a8HostBank` skipped, and exact parity against 1-PD W4A8!
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-v0518-3pd-w4a8-multislice-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_3pd_w4a8.gguf");
+        mini_minicpm5_mixed_model(&path);
+        let opt = LoadOptions {
+            cache_dir: Some(dir.clone()),
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            ..Default::default()
+        };
+        let loaded = crate::load::open(&path, 2, 512, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let g = gguf::Gguf::open(&path).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+
+        TEST_W4A8_MOE_MODE.with(|c| c.set(Some(oxn::wfmt::W4a8MoeMode::Auto)));
+        let prep3 = Prefill::prepare(
+            plan,
+            ws,
+            &g,
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 3, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 2,
+                ..Default::default()
+            },
+            pool.cpus(),
+        );
+        TEST_W4A8_MOE_MODE.with(|c| c.set(None));
+        let prep3 = prep3.expect("3-PD W4A8 Prefill::prepare must succeed");
+        assert!(prep3.moe_w4a8_active());
+        assert!(
+            prep3.w4a8_host_bank().is_none(),
+            "3-PD W4A8 100% resident must skip W4a8HostBank"
+        );
+        for (il, l) in plan.layers.iter().enumerate() {
+            if matches!(l.ffn, Ffn::Moe(_)) {
+                let hc_ref = unsafe { prep3.hot_cache_ref(il) }.expect("hot cache");
+                assert_eq!(
+                    hc_ref.total_slots(),
+                    plan.desc.n_expert + 1,
+                    "layer {il} must be 100% resident"
+                );
+            }
+        }
+        drop(prep3);
+
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..128).map(|i| ((i * 17 + 3) % 64) as u32).collect();
+        let mut eng3 = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        eng3.set_dual_microbatch(Some(true));
+        TEST_W4A8_MOE_MODE.with(|c| c.set(Some(oxn::wfmt::W4a8MoeMode::Auto)));
+        let r3 = eng3.enable_npu_prefill(
+            &g,
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 3, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 2,
+                ..Default::default()
+            },
+            pool.cpus(),
+        );
+        TEST_W4A8_MOE_MODE.with(|c| c.set(None));
+        r3.expect("3-PD W4A8 enable_npu_prefill");
+        let tok3 = eng3.prefill(&pool, &toks, 128).unwrap();
+
+        let mut eng1 = Engine::new(plan, ws, ecfg).unwrap();
+        eng1.set_dual_microbatch(Some(true));
+        TEST_W4A8_MOE_MODE.with(|c| c.set(Some(oxn::wfmt::W4a8MoeMode::Auto)));
+        let r1 = eng1.enable_npu_prefill(
+            &g,
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 2,
+                ..Default::default()
+            },
+            pool.cpus(),
+        );
+        TEST_W4A8_MOE_MODE.with(|c| c.set(None));
+        r1.expect("1-PD W4A8 enable_npu_prefill");
+        let tok1 = eng1.prefill(&pool, &toks, 128).unwrap();
+
+        assert_eq!(tok3, tok1, "3-PD vs 1-PD W4A8 top-1 mismatch");
+        let cos = cosine_sim(eng3.logits(), eng1.logits());
+        assert!(
+            cos > 0.99999,
+            "3-PD vs 1-PD W4A8 cosine {cos:.6} <= 0.99999"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
