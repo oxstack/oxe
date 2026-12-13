@@ -22,6 +22,43 @@ use oxn::Backend;
 /// Default minimum ubatch width for offloading dense prefill projections to the NPU.
 pub const DEFAULT_MIN_TOKENS: usize = 32;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_W4A8_MOE_MODE: std::cell::Cell<Option<oxn::wfmt::W4a8MoeMode>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// RAII override for `OXN_W4A8_MOE` in unit tests so parallel tests never mutate process env.
+#[cfg(test)]
+pub(crate) struct TestW4a8MoeModeGuard {
+    prev: Option<oxn::wfmt::W4a8MoeMode>,
+}
+
+#[cfg(test)]
+impl TestW4a8MoeModeGuard {
+    pub(crate) fn set(mode: oxn::wfmt::W4a8MoeMode) -> Self {
+        let prev = TEST_W4A8_MOE_MODE.with(|c| c.replace(Some(mode)));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestW4a8MoeModeGuard {
+    fn drop(&mut self) {
+        TEST_W4A8_MOE_MODE.with(|c| c.set(self.prev));
+    }
+}
+
+/// Resolve Wave 12 W4A8 MoE opt-in mode (`OXN_W4A8_MOE=off|auto|1`, default `off` for `:strict`).
+#[inline]
+pub(crate) fn w4a8_moe_prepare_mode() -> oxn::wfmt::W4a8MoeMode {
+    #[cfg(test)]
+    if let Some(mode) = TEST_W4A8_MOE_MODE.with(|c| c.get()) {
+        return mode;
+    }
+    oxn::wfmt::w4a8_moe_env_mode()
+}
+
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
 const MAX_PD_BYTES: usize = 7usize << 29;
 
@@ -280,6 +317,9 @@ impl Backend for BoundedBackend {
     }
     fn supports_moe_ffn_q6k(&mut self) -> bool {
         self.inner.supports_moe_ffn_q6k()
+    }
+    fn supports_moe_ffn_w4a8(&mut self) -> bool {
+        self.inner.supports_moe_ffn_w4a8()
     }
     fn supports_moe_ffn_gather_rows(&mut self) -> bool {
         self.inner.supports_moe_ffn_gather_rows()
@@ -1437,6 +1477,8 @@ pub struct Qwen4NpuPrefill {
     vtcm_bytes: u32,
     moe_slab_supported: bool,
     moe_gather_rows_supported: bool,
+    moe_w4a8_supported: bool,
+    moe_w4a8_active: bool,
     hc_chain_supported: bool,
     hc_pre_gated_supported: bool,
     hc_swiglu_supported: bool,
@@ -2065,6 +2107,9 @@ impl Qwen4NpuPrefill {
 
         let moe_slab_supported = ctx.supports_moe_ffn_slab();
         let moe_gather_rows_supported = ctx.supports_moe_ffn_gather_rows();
+        let moe_w4a8_supported = ctx.supports_moe_ffn_w4a8();
+        let moe_w4a8_active =
+            moe_w4a8_supported && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
         let hc_chain_supported = ctx.supports_hc_chain();
         let hc_pre_gated_env = std::env::var("OXE_NPU_HC_PRE_GATED")
             .map(|v| v != "0")
@@ -2116,10 +2161,12 @@ impl Qwen4NpuPrefill {
                 &pd_usage,
                 moe_slab_supported,
                 moe_gather_rows_supported,
+                moe_w4a8_active,
             )
         } else {
             vec![None; ns]
         };
+        let moe_w4a8_active = moe_w4a8_active && moe.iter().any(Option::is_some);
 
         // Wave 10B: Allocate 1 compact `attn_kv` staging slot per session (`8 -> 4 MiB` adaptive;
         // fits up to ~7,500 / ~3,800 tokens of Qwen4 `D=256, H_kv=2` `block_q8_0` K+V!) ONLY when
@@ -2183,6 +2230,8 @@ impl Qwen4NpuPrefill {
             vtcm_bytes,
             moe_slab_supported,
             moe_gather_rows_supported,
+            moe_w4a8_supported,
+            moe_w4a8_active,
             hc_chain_supported,
             hc_pre_gated_supported,
             hc_swiglu_supported,
@@ -2273,6 +2322,7 @@ impl Qwen4NpuPrefill {
         _pd_usage: &PdUsage,
         moe_slab_supported: bool,
         moe_gather_rows_supported: bool,
+        moe_w4a8_active: bool,
     ) -> Vec<Option<MoeStaging>> {
         let ns = ctx.sessions();
         // Per-session MoE staging tiers:
@@ -2312,13 +2362,14 @@ impl Qwen4NpuPrefill {
         }
         if !enabled_sessions.is_empty() {
             eprintln!(
-                "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sessions={:?}/{}, {} MiB staging total, fused_xyd={}, zero_copy_slab={}, gather_rows={})",
+                "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sessions={:?}/{}, {} MiB staging total, fused_xyd={}, zero_copy_slab={}, gather_rows={}, w4a8_moe={})",
                 enabled_sessions,
                 ns,
                 total_mib,
                 any_fused,
                 moe_slab_supported,
-                moe_gather_rows_supported
+                moe_gather_rows_supported,
+                moe_w4a8_active
             );
         } else {
             eprintln!("qwen4-npu: MoE staging alloc skipped ({last_err}); dense-only NPU");
@@ -2332,7 +2383,7 @@ impl Qwen4NpuPrefill {
         pd_usage: &PdUsage,
         moe_slab_supported: bool,
     ) -> Option<MoeStaging> {
-        Self::try_alloc_moe_staging_all(ctx, pd_usage, moe_slab_supported, false)
+        Self::try_alloc_moe_staging_all(ctx, pd_usage, moe_slab_supported, false, false)
             .into_iter()
             .flatten()
             .next()
@@ -2643,6 +2694,32 @@ impl Qwen4NpuPrefill {
         !self.failed.load(Ordering::Acquire)
             && self.moe.iter().any(Option::is_some)
             && self.moe_gather_rows_supported
+    }
+
+    /// True when the loaded accelerator skeleton advertises Wave 12 `CAP_W4A8_MOE`
+    /// (`OXN_MOE_W_W4A8`, `1 << 15`) and MoE staging is active.
+    pub fn supports_moe_ffn_w4a8(&self) -> bool {
+        !self.failed.load(Ordering::Acquire)
+            && self.moe.iter().any(Option::is_some)
+            && self.moe_w4a8_supported
+    }
+
+    /// True when Wave 12 `OXN_MOE_W_W4A8` MoE FFN is opted in (`OXN_W4A8_MOE=auto|1`),
+    /// supported by the loaded DSP skeleton (`CAP_W4A8_MOE`), and MoE staging is active.
+    pub fn moe_w4a8_active(&self) -> bool {
+        !self.failed.load(Ordering::Acquire)
+            && self.moe.iter().any(Option::is_some)
+            && self.moe_w4a8_active
+    }
+
+    /// Stable arithmetic identity tag for Wave 12 W4A8 MoE (`"w4a8"` when active, `"strict"`
+    /// otherwise), so W4A8 checkpoints never collide with strict Q4_K/LUT4/W8 checkpoints.
+    pub fn moe_w4a8_identity(&self) -> &'static str {
+        if self.moe_w4a8_active() {
+            "w4a8"
+        } else {
+            "strict"
+        }
     }
 
     /// Accelerator VTCM capacity in bytes (queried from the backend at init).
@@ -3459,6 +3536,9 @@ impl Qwen4NpuPrefill {
         .unwrap();
         let moe_slab_supported = ctx.supports_moe_ffn_slab();
         let moe_gather_rows_supported = ctx.supports_moe_ffn_gather_rows();
+        let moe_w4a8_supported = ctx.supports_moe_ffn_w4a8();
+        let moe_w4a8_active =
+            moe_w4a8_supported && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
         let hc_chain_supported = ctx.supports_hc_chain();
         let hc_pre_gated_supported = ctx.supports_hc_pre_gated();
         let hc_swiglu_supported = ctx.supports_hc_swiglu();
@@ -3475,6 +3555,7 @@ impl Qwen4NpuPrefill {
         } else {
             None
         };
+        let moe_w4a8_active = moe_w4a8_active && moe.is_some();
         let act_bufs = Self::collect_act_bufs(&ctx);
         let next_act_buf = (0..act_bufs.len())
             .map(|_| CacheLine(AtomicUsize::new(0)))
@@ -3504,6 +3585,8 @@ impl Qwen4NpuPrefill {
             vtcm_bytes,
             moe_slab_supported,
             moe_gather_rows_supported,
+            moe_w4a8_supported,
+            moe_w4a8_active,
             hc_chain_supported,
             hc_pre_gated_supported,
             hc_swiglu_supported,
@@ -3561,6 +3644,9 @@ impl Qwen4NpuPrefill {
         .unwrap();
         let moe_slab_supported = ctx.supports_moe_ffn_slab();
         let moe_gather_rows_supported = ctx.supports_moe_ffn_gather_rows();
+        let moe_w4a8_supported = ctx.supports_moe_ffn_w4a8();
+        let moe_w4a8_active =
+            moe_w4a8_supported && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
         let hc_chain_supported = ctx.supports_hc_chain();
         let hc_pre_gated_supported = ctx.supports_hc_pre_gated();
         let hc_swiglu_supported = ctx.supports_hc_swiglu();
@@ -3574,6 +3660,7 @@ impl Qwen4NpuPrefill {
         } else {
             None
         };
+        let moe_w4a8_active = moe_w4a8_active && moe.is_some();
         let act_bufs = Self::collect_act_bufs(&ctx);
         let next_act_buf = (0..act_bufs.len())
             .map(|_| CacheLine(AtomicUsize::new(0)))
@@ -3603,6 +3690,8 @@ impl Qwen4NpuPrefill {
             vtcm_bytes,
             moe_slab_supported,
             moe_gather_rows_supported,
+            moe_w4a8_supported,
+            moe_w4a8_active,
             hc_chain_supported,
             hc_pre_gated_supported,
             hc_swiglu_supported,
@@ -6773,6 +6862,8 @@ mod tests {
             vtcm_bytes: 8 << 20,
             moe_slab_supported: false,
             moe_gather_rows_supported: false,
+            moe_w4a8_supported: false,
+            moe_w4a8_active: false,
             hc_chain_supported: false,
             hc_pre_gated_supported: false,
             hc_swiglu_supported: false,
@@ -7018,6 +7109,9 @@ mod tests {
             .unwrap();
             let moe_slab_supported = ctx.supports_moe_ffn_slab();
             let moe_gather_rows_supported = ctx.supports_moe_ffn_gather_rows();
+            let moe_w4a8_supported = ctx.supports_moe_ffn_w4a8();
+            let moe_w4a8_active =
+                moe_w4a8_supported && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
             let hc_chain_supported = ctx.supports_hc_chain();
             let hc_pre_gated_supported = ctx.supports_hc_pre_gated();
             let hc_swiglu_supported = ctx.supports_hc_swiglu();
@@ -7056,6 +7150,8 @@ mod tests {
                 vtcm_bytes: 8 << 20,
                 moe_slab_supported,
                 moe_gather_rows_supported,
+                moe_w4a8_supported,
+                moe_w4a8_active: moe_w4a8_active && moe.is_some(),
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -7255,6 +7351,8 @@ mod tests {
             vtcm_bytes: 8 << 20,
             moe_slab_supported: false,
             moe_gather_rows_supported: false,
+            moe_w4a8_supported: false,
+            moe_w4a8_active: false,
             hc_chain_supported: false,
             hc_pre_gated_supported: false,
             hc_swiglu_supported: false,
@@ -7517,6 +7615,8 @@ mod tests {
                 vtcm_bytes: 8 << 20,
                 moe_slab_supported: false,
                 moe_gather_rows_supported: false,
+                moe_w4a8_supported: false,
+                moe_w4a8_active: false,
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -7896,6 +7996,8 @@ mod tests {
                 vtcm_bytes: 8 << 20,
                 moe_slab_supported: false,
                 moe_gather_rows_supported: false,
+                moe_w4a8_supported: false,
+                moe_w4a8_active: false,
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -8618,6 +8720,8 @@ mod tests {
                 vtcm_bytes: 8 << 20,
                 moe_slab_supported: false,
                 moe_gather_rows_supported: false,
+                moe_w4a8_supported: false,
+                moe_w4a8_active: false,
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -9065,7 +9169,7 @@ mod tests {
             .collect();
         assert!(hc_out_buf.iter().all(Option::is_some));
         let slots_before_moe = pd_usage.used_slots(0);
-        let moe = Qwen4NpuPrefill::try_alloc_moe_staging_all(&ctx, &pd_usage, true, true);
+        let moe = Qwen4NpuPrefill::try_alloc_moe_staging_all(&ctx, &pd_usage, true, true, false);
         assert!(
             moe.iter().all(Option::is_some),
             "all 3 sessions should allocate MoE staging"
@@ -9115,6 +9219,8 @@ mod tests {
             vtcm_bytes: 8 << 20,
             moe_slab_supported: true,
             moe_gather_rows_supported: true,
+            moe_w4a8_supported: false,
+            moe_w4a8_active: false,
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -9432,6 +9538,8 @@ mod tests {
             vtcm_bytes: 8 << 20,
             moe_slab_supported: true,
             moe_gather_rows_supported: true,
+            moe_w4a8_supported: false,
+            moe_w4a8_active: false,
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -9829,7 +9937,8 @@ mod tests {
                 },
             )
             .unwrap();
-            let moe = Qwen4NpuPrefill::try_alloc_moe_staging_all(&ctx, &pd_usage, true, true);
+            let moe =
+                Qwen4NpuPrefill::try_alloc_moe_staging_all(&ctx, &pd_usage, true, true, false);
             assert_eq!(moe.len(), ns);
             for (s, st_opt) in moe.iter().enumerate() {
                 let st = st_opt.expect("MoE staging should allocate");
@@ -9908,6 +10017,8 @@ mod tests {
                 vtcm_bytes: 8 << 20,
                 moe_slab_supported: false,
                 moe_gather_rows_supported: false,
+                moe_w4a8_supported: false,
+                moe_w4a8_active: false,
                 hc_chain_supported: true,
                 hc_pre_gated_supported: true,
                 hc_swiglu_supported: true,
@@ -10034,6 +10145,9 @@ mod tests {
             fn supports_moe_ffn_q6k(&mut self) -> bool {
                 self.inner.supports_moe_ffn_q6k()
             }
+            fn supports_moe_ffn_w4a8(&mut self) -> bool {
+                self.inner.supports_moe_ffn_w4a8()
+            }
             fn supports_moe_ffn_gather_rows(&mut self) -> bool {
                 self.inner.supports_moe_ffn_gather_rows()
             }
@@ -10158,6 +10272,8 @@ mod tests {
                 vtcm_bytes: 8 << 20,
                 moe_slab_supported: true,
                 moe_gather_rows_supported: true,
+                moe_w4a8_supported: false,
+                moe_w4a8_active: false,
                 hc_chain_supported: true,
                 hc_pre_gated_supported: true,
                 hc_swiglu_supported: true,
@@ -10369,6 +10485,8 @@ mod tests {
             vtcm_bytes: 8 << 20,
             moe_slab_supported: true,
             moe_gather_rows_supported: true,
+            moe_w4a8_supported: false,
+            moe_w4a8_active: false,
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -10651,6 +10769,8 @@ mod tests {
             vtcm_bytes: 8 << 20,
             moe_slab_supported: true,
             moe_gather_rows_supported: true,
+            moe_w4a8_supported: false,
+            moe_w4a8_active: false,
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -10924,6 +11044,8 @@ mod tests {
             vtcm_bytes: 8 << 20,
             moe_slab_supported: true,
             moe_gather_rows_supported: true,
+            moe_w4a8_supported: false,
+            moe_w4a8_active: false,
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -11009,5 +11131,42 @@ mod tests {
             max_abs < 0.05,
             "cross-session shexp_chain max_abs={max_abs} exceeded FP16 tolerance"
         );
+    }
+
+    #[test]
+    fn v0516_qwen4_w4a8_moe_caps_and_gating() {
+        // 1. Default (`Off`) stays strictly off even when `CAP_W4A8_MOE` is advertised.
+        {
+            let _g = TestW4a8MoeModeGuard::set(oxn::wfmt::W4a8MoeMode::Off);
+            let npu = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 16 << 20);
+            assert!(npu.supports_moe_ffn_w4a8());
+            assert!(
+                !npu.moe_w4a8_active(),
+                "OXN_W4A8_MOE=off must keep W4A8 MoE disabled"
+            );
+            assert_eq!(npu.moe_w4a8_identity(), "strict");
+        }
+
+        // 2. `Auto` and `On` activate W4A8 MoE when `CAP_W4A8_MOE` is present.
+        for mode in [oxn::wfmt::W4a8MoeMode::Auto, oxn::wfmt::W4a8MoeMode::On] {
+            let _g = TestW4a8MoeModeGuard::set(mode);
+            let npu = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 16 << 20);
+            assert!(npu.supports_moe_ffn_w4a8());
+            assert!(
+                npu.moe_w4a8_active(),
+                "OXN_W4A8_MOE={mode:?} with CAP_W4A8_MOE must activate W4A8 MoE"
+            );
+            assert_eq!(npu.moe_w4a8_identity(), "w4a8");
+
+            // Wave 11 skeleton (lacking CAP_W4A8_MOE) must fall back cleanly to strict.
+            let wave11_caps = oxn::CAPS_ALL & !oxn::CAP_W4A8_MOE;
+            let legacy = Qwen4NpuPrefill::open_for_moe_test(wave11_caps, 16 << 20);
+            assert!(!legacy.supports_moe_ffn_w4a8());
+            assert!(
+                !legacy.moe_w4a8_active(),
+                "Wave 11 skeleton without CAP_W4A8_MOE must stay on strict MoE"
+            );
+            assert_eq!(legacy.moe_w4a8_identity(), "strict");
+        }
     }
 }
