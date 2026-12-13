@@ -4466,7 +4466,7 @@ impl Qwen4Experts {
                 let wp = w_ptr.add(r0 * rb);
                 let mut i = 0usize;
                 while i < acts.len() {
-                    let n = (acts.len() - i).min(8);
+                    let n = (acts.len() - i).min(kernels_sys::VL_WIDE_MAX_LANES);
                     ffi::pf_expert_lut4_vl(
                         kind,
                         k as i64,
@@ -4482,17 +4482,18 @@ impl Qwen4Experts {
             }
             ExpertLayout::Repack8x8(qt) if acts.len() >= 2 => {
                 let wp = w_ptr.add(r0 * rb);
+                let max_vl = kernels_sys::vl_max_lanes_for(qt);
                 let mut i = 0usize;
                 let mut ok = true;
                 while i < acts.len() {
                     let rem = acts.len() - i;
-                    // Split 5 -> 3 + 2 and 6 -> 3 + 3 (avoiding a trailing 1-lane pass)
-                    let n = if rem <= kernels_sys::VL_MAX_LANES {
+                    // Avoid a trailing 1-lane pass (e.g. 17 -> 15 + 2)
+                    let n = if rem <= max_vl {
                         rem
-                    } else if rem == kernels_sys::VL_MAX_LANES + 1 {
+                    } else if rem == max_vl + 1 {
                         rem - 2
                     } else {
-                        kernels_sys::VL_MAX_LANES
+                        max_vl
                     };
                     if n >= 2 {
                         if !kernels_sys::gemv_lanes_raw(
@@ -4662,7 +4663,7 @@ impl Qwen4Experts {
         // Share the packed activation pairs across both gate and up projections when using
         // multi-token tile kernels (saves redundant packs across all 40 layers).
         if let ExpertLayout::Repack8x8(qt) = layout {
-            if np > kernels_sys::VL_MAX_LANES && kernels_sys::mmid_tile_has(qt) {
+            if np > kernels_sys::vl_max_lanes_for(qt) && kernels_sys::mmid_tile_has(qt) {
                 let nb = k / 256;
                 let need_bytes = np.div_ceil(2) * nb * kernels_sys::PF_XBLK_BYTES;
                 let need_u32 = need_bytes.div_ceil(4);
@@ -4988,7 +4989,7 @@ impl Qwen4Experts {
                 }
                 let mut i = 0usize;
                 while i < np {
-                    let n = (np - i).min(8);
+                    let n = (np - i).min(kernels_sys::VL_WIDE_MAX_LANES);
                     ffi::pf_expert_lut4_vl(
                         kind,
                         k as i64,
@@ -5007,7 +5008,7 @@ impl Qwen4Experts {
                     kernels_sys::gemv_1lane_raw(qt, k, out_ptrs[0], w_ptr, act_ptrs[0], rows);
                     return;
                 }
-                if np <= kernels_sys::VL_MAX_LANES
+                if np <= kernels_sys::vl_max_lanes_for(qt)
                     && kernels_sys::gemv_lanes_raw(qt, k, out_ptrs, w_ptr, act_ptrs, rows)
                 {
                     return;

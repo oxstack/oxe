@@ -114,8 +114,10 @@ pub(crate) const ARITH_KNOBS: &[&str] = &[
     "OXE_NPU_ATTN_HYBRID_GPU_PERMILLE",
     "OXE_NPU_ATTN_HYBRID_UA_GPU_PERMILLE",
     "OXE_NPU_ATTN_HYBRID_CPU_PERMILLE",
-    // v0.5.16 Wave 12 coarse-scale W4A8 MoE HMX (also encoded in `npu_prefill_identity` / `arith_id`).
+    // v0.5.16 Wave 12 coarse-scale W4A8 MoE HMX & v0.5.17 Wave 11B W8A8 dense HMX
+    // (also encoded in `npu_prefill_identity` / `arith_id` / `state_id`).
     "OXN_W4A8_MOE",
+    "OXN_W8A8",
     // v0.1.3 (lane A, PREFILL-LONG): the prefill attention path and the fused-attention cutoffs.
     // An engine that picks fa2 by itself (auto at 256K, no variable set) must key on its actual
     // path too: OxeEngine::arith_id appends ` pf_attn=fa2` from `Engine::pf_attn_fa2()`
