@@ -646,6 +646,32 @@ struct MtpRt<'a> {
     entry_rows: Vec<Range<usize>>,
 }
 
+/// Mode for **v0.5.17 Two-Wave Split-Loop Strict Verify** (`Arch::Nanbeige`,
+/// `OXE_NANBEIGE_SPLIT_VERIFY=auto|off|1`, default `auto`): runs Loop 1 (`0..n_blocks`, no `Head`)
+/// on all `n` lanes, then Loop 2 (`n_blocks..n_layer`) + `Head` on a causal prefix Wave A (`0..m`),
+/// early-exiting with 0-ULP bit-exact parity whenever verification rejects inside Wave A, and
+/// running Wave B only on the surviving subtree when Wave A accepts all the way into `m..n`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NanbeigeSplitVerifyMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl NanbeigeSplitVerifyMode {
+    pub fn from_env() -> Self {
+        let Ok(raw) = std::env::var("OXE_NANBEIGE_SPLIT_VERIFY") else {
+            return Self::Auto;
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Self::Auto,
+            "1" | "on" | "true" | "yes" | "force" => Self::On,
+            "0" | "off" | "false" | "no" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// What one run computes.
 struct Run<'r> {
     phases: &'r [Phase],
@@ -670,6 +696,9 @@ struct Run<'r> {
     start_at_layer: Option<usize>,
     /// Optional early exit after logical layer `stop_after_layer` (e.g., Loop-1 self-spec draft).
     stop_after_layer: Option<usize>,
+    /// Persistent output-lane offset (`hidden_tap`, `logits`, `hout`, `argmax`, `cand_val`) for
+    /// Wave B of Two-Wave Split-Loop verify so Wave A lanes `0..lane_offset` remain intact.
+    lane_offset: usize,
 }
 
 /// Column padding of the decode attention scratch with OXE_DEC_ATTN_PAD=1 (elements; 13 cache
@@ -980,6 +1009,8 @@ pub struct Engine<'a> {
     npu_verify_req: bool,
     /// v0.5.11 Nanbeige cascaded split-loop verify toggle (`false` = strict full 2-loop).
     fast_loop1_cascade: bool,
+    /// v0.5.17 100% bit-exact Two-Wave Split-Loop strict verify mode (`OXE_NANBEIGE_SPLIT_VERIFY`).
+    nanbeige_split_verify: NanbeigeSplitVerifyMode,
     /// v0.5.11 Loop-1 dead-suffix pruning margin (`1.5` default).
     loop1_prune_delta: f32,
     /// v0.5.11 Loop-1 gap12 threshold to skip Loop-2 LM head (`2.2` default; `0.0` disables).
@@ -2084,6 +2115,7 @@ impl<'a> Engine<'a> {
             moe_k_floor: 0,
             npu_verify_req: false,
             fast_loop1_cascade: false,
+            nanbeige_split_verify: NanbeigeSplitVerifyMode::from_env(),
             loop1_prune_delta: 0.0,
             loop1_skip_head_gap: 0.0,
             fast_max_mid_chunks: 0,
@@ -2349,6 +2381,35 @@ impl<'a> Engine<'a> {
     #[inline]
     pub fn fast_loop1_cascade(&self) -> bool {
         self.fast_loop1_cascade
+    }
+
+    /// Configured v0.5.17 Two-Wave Split-Loop strict verify mode (`OXE_NANBEIGE_SPLIT_VERIFY`).
+    #[inline]
+    pub fn nanbeige_split_verify(&self) -> NanbeigeSplitVerifyMode {
+        self.nanbeige_split_verify
+    }
+
+    /// Override Two-Wave Split-Loop strict verify mode for this engine instance.
+    #[inline]
+    pub fn set_nanbeige_split_verify(&mut self, mode: NanbeigeSplitVerifyMode) {
+        self.nanbeige_split_verify = mode;
+    }
+
+    /// True when attention kernel selection (`fused_at` and `tiled_at_lanes`) is invariant across
+    /// all wave sizes `1..=n` over positions `pos0..=pos0 + max_depth`, guaranteeing 0-ULP bitwise
+    /// identity between Two-Wave Split-Loop verify and single-wave full verify.
+    #[inline]
+    pub fn split_loop_attn_invariant(&self, pos0: usize, max_depth: usize, n: usize) -> bool {
+        if self.trace.is_some() || n == 0 {
+            return false;
+        }
+        let last_full = pos0 + max_depth;
+        let f_full = self.fused_at(last_full, n);
+        let t_full = self.tiled_at_lanes(last_full, n);
+        f_full == self.fused_at(pos0, 1)
+            && f_full == self.fused_at(last_full, 1)
+            && t_full == self.tiled_at_lanes(pos0, 1)
+            && t_full == self.tiled_at_lanes(last_full, 1)
     }
 
     #[inline]
@@ -3792,6 +3853,7 @@ impl<'a> Engine<'a> {
             survivals: None,
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
+            lane_offset: 0,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -3983,6 +4045,7 @@ impl<'a> Engine<'a> {
             survivals: None,
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
+            lane_offset: 0,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -4007,6 +4070,107 @@ impl<'a> Engine<'a> {
             out[ln] = (id, v1, v2, cand);
         }
         out
+    }
+
+    /// **v0.5.17 Two-Wave Split-Loop Strict Verify — Stage 1 (`Arch::Nanbeige`)**:
+    /// runs Loop 1 (`0..n_blocks`) across `tokens` (linear or tree `tree: Option<&[i32]>`)
+    /// **WITHOUT** running `output.weight` `Head` (`head_mask = 0`), leaving Loop-1 KV populated at
+    /// `pos0..pos0+n`, Loop-1 `hidden_tap` populated at lanes `0..n`, and saving exact post-Loop-1
+    /// hidden states `x2[0..n]` into `x_loop1_out` (`n * n_embd` floats). Does not advance `self.pos`.
+    /// 100% 0-ULP bit-identical to Loop 1 of single-wave [`Engine::verify`] / [`Engine::verify_tree`].
+    pub fn verify_loop1_no_head<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        tree: Option<&[i32]>,
+        x_loop1_out: &mut Vec<f32>,
+    ) {
+        #[cfg(feature = "f32-reference")]
+        assert!(
+            self.f32_reference.is_none(),
+            "f32 reference uses sequential prefill/step, not quantized verify"
+        );
+        let d = &self.plan.desc;
+        assert!(
+            d.num_loops >= 2,
+            "verify_loop1_no_head requires a looped architecture (num_loops >= 2)"
+        );
+        let phases = self.phases_for_pool(pool);
+        let n = tokens.len();
+        assert!(
+            n >= 1 && n <= self.n_slots,
+            "verify_loop1_no_head of {n} tokens (engine has {} lanes)",
+            self.n_slots
+        );
+        let spec = if let Some(p) = tree {
+            assert_eq!(
+                p.len(),
+                n,
+                "verify_loop1_no_head tree len {} != tokens len {n}",
+                p.len()
+            );
+            let s = fattn::TreeSpec::from_parents(p).expect("invalid verify_loop1_no_head tree");
+            if !s.is_all_linear() {
+                assert_eq!(
+                    d.n_recurrent(),
+                    0,
+                    "branching verify_loop1_no_head requires a pure-attention model"
+                );
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let pos = self.pos.load(Relaxed);
+        assert!(
+            pos + n <= self.n_ctx,
+            "context full ({} positions)",
+            self.n_ctx
+        );
+        self.note_kv(pos + n);
+        if let Some(ref s) = spec {
+            for ln in 0..n {
+                self.rope_init(ln, pos + s.depth[ln] as usize);
+                self.pend_parents[ln].store(s.parents[ln], Relaxed);
+            }
+        } else {
+            for ln in 0..n {
+                self.rope_init(ln, pos + ln);
+                self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
+            }
+        }
+        self.pend[0].store(pos, Relaxed);
+        self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
+        self.pend[2].store(n, Relaxed);
+        self.pend[3].store(0, Relaxed);
+        self.reset_cand_vals();
+        self.sync_quest_index_if_fast(pos);
+        let run_tree = spec.filter(|s| !s.is_all_linear());
+        let run = Run {
+            phases,
+            toks: tokens,
+            pos0: pos,
+            head_mask: 0,
+            head_norm: self.plan.out_norm,
+            mtp: false,
+            seed: false,
+            tree: run_tree,
+            active_lanes: AtomicUsize::new(n),
+            drop_layer: AtomicUsize::new(self.plan.desc.n_layer),
+            survivals: None,
+            start_at_layer: None,
+            stop_after_layer: Some(d.n_blocks - 1),
+            lane_offset: 0,
+        };
+        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
+        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        let ne = d.n_embd;
+        x_loop1_out.resize(n * ne, 0.0);
+        for ln in 0..n {
+            // SAFETY: thread_run finished; lane `ln` x2 holds exact post-Loop-1 hidden state.
+            let h = unsafe { self.x2.at(ln, 0..ne) };
+            x_loop1_out[ln * ne..(ln + 1) * ne].copy_from_slice(h);
+        }
     }
 
     /// Compact Loop-1 KV (`0..n_blocks`) and Loop-1 `hidden_tap` lanes after pruning dead suffix
@@ -4123,6 +4287,199 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// **v0.5.17 Two-Wave Split-Loop Strict Verify — Wave A -> Wave B KV & Tap Compaction**:
+    /// called when Wave A (`0..wave_a_m`) accepted path `path_a` (length `k_a`, entries `< wave_a_m`)
+    /// and matched a child `sub_orig[0] >= wave_a_m` with surviving Wave-B subtree `sub_orig[0..rem]`.
+    ///
+    /// 1. Compacts `path_a` KV rows (`pos0 + path_a[r] -> pos0 + r`) across ALL attention layers
+    ///    (Loop 1 + Loop 2) so `0..pos0 + k_a` holds the exact accepted prefix KV.
+    /// 2. Compacts `sub_orig` Loop-1 KV rows (`pos0 + sub_orig[i] -> pos0 + k_a + i`) across
+    ///    Loop-1 attention layers (`0..n_att_l1`) in ascending order (`k_a + i <= sub_orig[i]`).
+    /// 3. Zeroes all rejected V slots `pos0 + k_a + rem .. pos0 + orig_n` across ALL attention layers.
+    /// 4. Compacts `sub_orig` Loop-1 `hidden_tap` rows (`lane sub_orig[i] -> lane wave_a_m + i`)
+    ///    leaving Wave A lanes `0..wave_a_m` (`logits`, `hout`, `hidden_tap`) 100% untouched.
+    ///
+    /// Returns `pos_b0 = pos0 + k_a`, the exact KV base position for [`Engine::verify_loop2_wave`].
+    /// On a linear chain (`path_a = [0..m]`, `sub_orig = [m..n]`), performs ZERO copies and ZERO fills.
+    pub fn prepare_loop2_wave_b(
+        &self,
+        orig_n: usize,
+        wave_a_m: usize,
+        path_a: &[usize],
+        sub_orig: &[usize],
+    ) -> usize {
+        let d = &self.plan.desc;
+        assert!(
+            d.num_loops >= 2,
+            "prepare_loop2_wave_b requires a looped architecture (num_loops >= 2)"
+        );
+        assert_eq!(
+            d.n_recurrent(),
+            0,
+            "prepare_loop2_wave_b requires a pure-attention model"
+        );
+        let k_a = path_a.len();
+        let rem = sub_orig.len();
+        assert!(
+            k_a >= 1 && k_a <= wave_a_m && wave_a_m < orig_n && orig_n <= self.n_slots,
+            "prepare_loop2_wave_b invalid sizes: k_a={k_a} wave_a_m={wave_a_m} orig_n={orig_n}"
+        );
+        assert!(
+            rem >= 1 && wave_a_m + rem <= orig_n,
+            "prepare_loop2_wave_b invalid Wave-B size: rem={rem} wave_a_m={wave_a_m} orig_n={orig_n}"
+        );
+        assert_eq!(path_a[0], 0, "prepare_loop2_wave_b path_a must start at 0");
+        for r in 1..k_a {
+            assert!(
+                path_a[r] > path_a[r - 1] && path_a[r] < wave_a_m,
+                "prepare_loop2_wave_b path_a[{r}]={} out of order (< {wave_a_m})",
+                path_a[r]
+            );
+        }
+        assert!(
+            sub_orig[0] >= wave_a_m && sub_orig[0] < orig_n,
+            "prepare_loop2_wave_b sub_orig[0]={} out of {wave_a_m}..{orig_n}",
+            sub_orig[0]
+        );
+        for i in 1..rem {
+            assert!(
+                sub_orig[i] > sub_orig[i - 1] && sub_orig[i] < orig_n,
+                "prepare_loop2_wave_b sub_orig[{i}]={} not strictly increasing < {orig_n}",
+                sub_orig[i]
+            );
+        }
+
+        let pos0 = self.pos.load(Relaxed);
+        let hd = d.head_dim;
+        let nkv = d.n_head_kv;
+        let n_att = d.n_attention();
+        let n_att_l1 = (0..d.n_blocks)
+            .filter(|&l| d.layers[l] == LayerKind::Attention)
+            .count();
+        let kv_len = nkv * self.n_ctx * hd;
+        let rb = kv8::row_bytes(hd);
+        let copy_kv_pos = |ai_end: usize, src_pos: usize, dst_pos: usize| {
+            debug_assert!(src_pos > dst_pos);
+            for ai in 0..ai_end {
+                if self.kv.k8() {
+                    for kvh in 0..nkv {
+                        let sp = self.k8row(ai, kvh, src_pos);
+                        let tp = self.k8row(ai, kvh, dst_pos);
+                        // SAFETY: between runs; disjoint rows (src_pos > dst_pos).
+                        unsafe {
+                            let mut tmp = [0u8; 512];
+                            debug_assert!(rb <= tmp.len());
+                            tmp[..rb].copy_from_slice(self.kcache8.at(sp..sp + rb));
+                            self.kcache8.at(tp..tp + rb).copy_from_slice(&tmp[..rb]);
+                        }
+                    }
+                } else {
+                    for kvh in 0..nkv {
+                        let sp = ai * kv_len + (kvh * self.n_ctx + src_pos) * hd;
+                        let tp = ai * kv_len + (kvh * self.n_ctx + dst_pos) * hd;
+                        // SAFETY: between runs; disjoint rows (src_pos > dst_pos).
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                self.kcache.ptr_at(sp),
+                                self.kcache.ptr_at(tp),
+                                hd,
+                            );
+                        }
+                    }
+                }
+                if self.kv.v8() {
+                    for kvh in 0..nkv {
+                        let sp = self.v8row(ai, kvh, src_pos);
+                        let tp = self.v8row(ai, kvh, dst_pos);
+                        // SAFETY: between runs; disjoint rows (src_pos > dst_pos).
+                        unsafe {
+                            let mut tmp = [0u8; 512];
+                            debug_assert!(rb <= tmp.len());
+                            tmp[..rb].copy_from_slice(self.vcache8.at(sp..sp + rb));
+                            self.vcache8.at(tp..tp + rb).copy_from_slice(&tmp[..rb]);
+                        }
+                    }
+                } else {
+                    for rv in 0..nkv * hd {
+                        let base = self.vrow(ai, rv);
+                        // SAFETY: between runs; own V^T row.
+                        unsafe {
+                            let v = *self.vcache.ptr_at(base + src_pos);
+                            *self.vcache.ptr_at(base + dst_pos) = v;
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut kv_mutated = false;
+        // 1. Compact `path_a` across ALL attention layers (Loop 1 + Loop 2).
+        for (r, &src_ln) in path_a.iter().enumerate().skip(1) {
+            if src_ln != r {
+                if !kv_mutated {
+                    self.kv_gen.fetch_add(1, Release);
+                    self.invalidate_quest_from(pos0);
+                    kv_mutated = true;
+                }
+                copy_kv_pos(n_att, pos0 + src_ln, pos0 + r);
+            }
+        }
+        // 2. Compact `sub_orig` Loop-1 KV rows to `pos0 + k_a + i` (ascending: k_a + i <= sub_orig[i]).
+        for (i, &src_ln) in sub_orig.iter().enumerate() {
+            let dst_off = k_a + i;
+            if src_ln != dst_off {
+                if !kv_mutated {
+                    self.kv_gen.fetch_add(1, Release);
+                    self.invalidate_quest_from(pos0);
+                    kv_mutated = true;
+                }
+                copy_kv_pos(n_att_l1, pos0 + src_ln, pos0 + dst_off);
+            }
+        }
+        // 3. Zero all pruned V slots beyond `pos0 + k_a + rem .. pos0 + orig_n` across ALL layers.
+        if k_a + rem < orig_n {
+            if !kv_mutated {
+                self.kv_gen.fetch_add(1, Release);
+                self.invalidate_quest_from(pos0);
+            }
+            self.zero_v(pos0 + k_a + rem, pos0 + orig_n);
+        }
+        // 4. Compact `sub_orig` Loop-1 hidden taps to lanes `wave_a_m + i` (ascending: wave_a_m + i <= sub_orig[i]).
+        let tap_stride = self.hidden_tap.stride();
+        if tap_stride > 0 {
+            let ne = d.n_embd;
+            // SAFETY: between runs; exclusive access to hidden_tap.lane_buf.
+            let buf = unsafe { &mut *self.hidden_tap.lane_buf.get() };
+            for (i, &src_ln) in sub_orig.iter().enumerate() {
+                let dst_ln = wave_a_m + i;
+                if src_ln == dst_ln {
+                    continue;
+                }
+                for (slot, &layer_idx) in self.hidden_tap.layers.iter().enumerate() {
+                    if layer_idx < d.n_blocks {
+                        let src_off = src_ln * tap_stride + slot * ne;
+                        let dst_off = dst_ln * tap_stride + slot * ne;
+                        buf.copy_within(src_off..src_off + ne, dst_off);
+                    }
+                }
+            }
+        }
+        pos0 + k_a
+    }
+
+    /// Restore pending commit metadata after Wave B of Two-Wave Split-Loop verify has committed
+    /// `total_commit_m = k_a + k_b` contiguous accepted tokens at `pos0..pos0 + total_commit_m`,
+    /// so a subsequent [`Engine::commit`] rewind (e.g. `DFlash2Driver::rewind`) trims cleanly back
+    /// to any `1 <= keep < total_commit_m`.
+    pub fn finalize_split_loop_pend(&self, pos0: usize, orig_n: usize, total_commit_m: usize) {
+        debug_assert_eq!(self.pos.load(Relaxed), pos0 + total_commit_m);
+        debug_assert!(total_commit_m >= 1 && total_commit_m <= orig_n);
+        self.pend[0].store(pos0, Relaxed);
+        self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
+        self.pend[2].store(orig_n, Relaxed);
+        self.pend[3].store(total_commit_m, Relaxed);
+    }
+
     /// **Loop-2-Only Batched Verification** for Loop-1-Cached Self-Speculation & v0.5.11 Cascaded
     /// Split-Loop Verify (`Arch::Nanbeige`): preloads `self.x2[0..n]` from `x_loop1` (computed by
     /// [`Engine::draft_loop1_cached`] or [`Engine::verify_loop1_cached`], which already populated
@@ -4144,6 +4501,27 @@ impl<'a> Engine<'a> {
         tree: Option<&[i32]>,
         head_mask: u32,
     ) -> [u32; MAX_LANES] {
+        self.verify_loop2_wave(pool, tokens, x_loop1, tree, head_mask, None, 0, None)
+    }
+
+    /// **v0.5.17 Two-Wave Split-Loop Verify — Wave A / Wave B Loop-2 Runner (`Arch::Nanbeige`)**:
+    /// like [`Engine::verify_loop2_only`], with explicit `pos_override` (for Wave B starting at
+    /// `pos0 + k_a`), `lane_offset` (so Wave B writes persistent `hidden_tap`, `logits`, `hout`,
+    /// `argmax` into `lane_offset..lane_offset + n` without overwriting Wave A), and optional
+    /// `preserve_pend_n` (for Wave A, keeping `pend[2] = orig_n` so an early-exit commit zeroes
+    /// ALL `orig_n` Loop-1 V slots).
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_loop2_wave<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        x_loop1: &[f32],
+        tree: Option<&[i32]>,
+        head_mask: u32,
+        pos_override: Option<usize>,
+        lane_offset: usize,
+        preserve_pend_n: Option<usize>,
+    ) -> [u32; MAX_LANES] {
         #[cfg(feature = "f32-reference")]
         assert!(
             self.f32_reference.is_none(),
@@ -4152,19 +4530,19 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         assert!(
             d.num_loops >= 2,
-            "verify_loop2_only requires a looped architecture (num_loops >= 2)"
+            "verify_loop2_wave requires a looped architecture (num_loops >= 2)"
         );
         let phases = self.phases_for_pool(pool);
         let n = tokens.len();
         assert!(
-            n >= 1 && n <= self.n_slots,
-            "verify_loop2_only of {n} tokens (engine has {} lanes)",
+            n >= 1 && lane_offset + n <= self.n_slots,
+            "verify_loop2_wave of {n} tokens at lane_offset {lane_offset} (engine has {} lanes)",
             self.n_slots
         );
         let ne = d.n_embd;
         assert!(
             x_loop1.len() >= n * ne,
-            "verify_loop2_only x_loop1 len {} < {}",
+            "verify_loop2_wave x_loop1 len {} < {}",
             x_loop1.len(),
             n * ne
         );
@@ -4172,22 +4550,22 @@ impl<'a> Engine<'a> {
             assert_eq!(
                 p.len(),
                 n,
-                "verify_loop2_only tree len {} != tokens len {n}",
+                "verify_loop2_wave tree len {} != tokens len {n}",
                 p.len()
             );
-            let s = fattn::TreeSpec::from_parents(p).expect("invalid verify_loop2_only tree");
+            let s = fattn::TreeSpec::from_parents(p).expect("invalid verify_loop2_wave tree");
             if !s.is_all_linear() {
                 assert_eq!(
                     d.n_recurrent(),
                     0,
-                    "branching verify_loop2_only requires a pure-attention model"
+                    "branching verify_loop2_wave requires a pure-attention model"
                 );
             }
             Some(s)
         } else {
             None
         };
-        let pos = self.pos.load(Relaxed);
+        let pos = pos_override.unwrap_or_else(|| self.pos.load(Relaxed));
         assert!(
             pos + n <= self.n_ctx,
             "context full ({} positions)",
@@ -4211,9 +4589,10 @@ impl<'a> Engine<'a> {
                 });
             self.pend_parents[ln].store(par, Relaxed);
         }
+        let pend_n = preserve_pend_n.unwrap_or(n).max(n);
         self.pend[0].store(pos, Relaxed);
         self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
-        self.pend[2].store(n, Relaxed);
+        self.pend[2].store(pend_n, Relaxed);
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
         let eff_mask = head_mask & lanes_mask(n);
@@ -4232,13 +4611,14 @@ impl<'a> Engine<'a> {
             survivals: None,
             start_at_layer: Some(d.n_blocks),
             stop_after_layer: None,
+            lane_offset,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         let mut out = [u32::MAX; MAX_LANES];
         for (ln, o) in out.iter_mut().enumerate().take(n) {
             if eff_mask & (1u32 << ln) != 0 {
-                *o = self.gather_argmax(ln);
+                *o = self.gather_argmax(lane_offset + ln);
             }
         }
         out
@@ -4307,6 +4687,7 @@ impl<'a> Engine<'a> {
             survivals: None,
             start_at_layer: None,
             stop_after_layer: None,
+            lane_offset: 0,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -4444,6 +4825,7 @@ impl<'a> Engine<'a> {
             survivals,
             start_at_layer: None,
             stop_after_layer: None,
+            lane_offset: 0,
         };
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
@@ -4620,6 +5002,7 @@ impl<'a> Engine<'a> {
             survivals: None,
             start_at_layer: None,
             stop_after_layer: None,
+            lane_offset: 0,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
@@ -4661,6 +5044,7 @@ impl<'a> Engine<'a> {
             survivals: None,
             start_at_layer: None,
             stop_after_layer: None,
+            lane_offset: 0,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
@@ -4727,6 +5111,7 @@ impl<'a> Engine<'a> {
             && self.plan.desc.n_recurrent() == 0
             && !run.mtp
             && !run.seed
+            && run.lane_offset == 0
             && self.trace.is_none()
             && active >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
             && self
@@ -4774,7 +5159,7 @@ impl<'a> Engine<'a> {
             match (phase.kind, w) {
                 (PhaseKind::RecMix, Work::RecMix { kheads }) => {
                     if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l, tid);
+                        self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
                     } else {
                         for (ln, ts) in tss.iter_mut().enumerate() {
                             self.layer_entry(ts, l, run.toks[ln], ln);
@@ -4794,7 +5179,7 @@ impl<'a> Engine<'a> {
                     },
                 ) => {
                     if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l, tid);
+                        self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
                     } else {
                         for (ln, ts) in tss.iter_mut().enumerate() {
                             self.layer_entry(ts, l, run.toks[ln], ln);
@@ -4851,7 +5236,7 @@ impl<'a> Engine<'a> {
                     },
                 ) => {
                     if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l, tid);
+                        self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
                     } else {
                         for (ln, ts) in tss.iter_mut().enumerate() {
                             self.layer_entry(ts, l, run.toks[ln], ln);
@@ -4927,7 +5312,9 @@ impl<'a> Engine<'a> {
                         active = self.moe_gate_up(tss, l, tid, ctx.nthreads, units.clone(), run);
                     }
                 }
-                (PhaseKind::MoeDown, Work::MoeDown { rows }) => self.moe_down(tss, l, rows.clone()),
+                (PhaseKind::MoeDown, Work::MoeDown { rows }) => {
+                    self.moe_down(tss, l, rows.clone(), run.lane_offset)
+                }
                 (PhaseKind::DenseGateUp, Work::DenseGateUp { rows }) => {
                     #[cfg(feature = "npu-prefill")]
                     if npu_dense_verify && self.dense_ffn_npu_verify(ctx, tss, l, tid) {
@@ -4939,11 +5326,11 @@ impl<'a> Engine<'a> {
                     self.dense_gate_up(tss, l, tid, rows.clone());
                 }
                 (PhaseKind::DenseDown, Work::DenseDown { rows }) => {
-                    self.dense_down(tss, l, rows.clone())
+                    self.dense_down(tss, l, rows.clone(), run.lane_offset)
                 }
                 (PhaseKind::Head, Work::Head { rows }) => {
                     let xin_ready = if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l, tid);
+                        self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
                         true
                     } else {
                         false
@@ -8656,7 +9043,13 @@ impl<'a> Engine<'a> {
     /// Deterministic slot-order reduction of `self.epart` + `self.x1` directly into `ts.xin`
     /// (bit-identical to `moe_down`'s sequential reduction + `layer_entry`/`head` copy, with
     /// zero extra barrier).
-    fn moe_reduce_into_xin(&self, tss: &mut [ThreadState], l: usize, tid: usize) {
+    fn moe_reduce_into_xin(
+        &self,
+        tss: &mut [ThreadState],
+        l: usize,
+        tid: usize,
+        lane_offset: usize,
+    ) {
         let d = &self.plan.desc;
         let ne = d.n_embd;
         let k = d.n_expert_used;
@@ -8706,8 +9099,11 @@ impl<'a> Engine<'a> {
                 base += len;
             }
             if let Some(slot) = tap_slot {
-                // SAFETY: tid == 0 is the sole writer for (ln, slot) across the team.
-                unsafe { self.hidden_tap.write_lane_rows(ln, slot, 0, &ts.xin[..ne]) };
+                // SAFETY: tid == 0 is the sole writer for (ln + lane_offset, slot) across the team.
+                unsafe {
+                    self.hidden_tap
+                        .write_lane_rows(ln + lane_offset, slot, 0, &ts.xin[..ne])
+                };
             }
             if d.inter_loop_norm_after(l) {
                 let w = self.w(self.plan.out_norm).f32_slice();
@@ -8875,7 +9271,7 @@ impl<'a> Engine<'a> {
         n
     }
 
-    fn moe_down(&self, tss: &mut [ThreadState], l: usize, rows: Range<usize>) {
+    fn moe_down(&self, tss: &mut [ThreadState], l: usize, rows: Range<usize>, lane_offset: usize) {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
         let k = d.n_expert_used;
@@ -8961,8 +9357,11 @@ impl<'a> Engine<'a> {
                 x2[i] = f + x1[i]; // post_moe / l_out
             }
             if let Some(slot) = self.hidden_tap.slot(l) {
-                // SAFETY: this thread owns `rows` of lane `ln` in this phase.
-                unsafe { self.hidden_tap.write_lane_rows(ln, slot, rows.start, x2) };
+                // SAFETY: this thread owns `rows` of lane `ln + lane_offset` in this phase.
+                unsafe {
+                    self.hidden_tap
+                        .write_lane_rows(ln + lane_offset, slot, rows.start, x2)
+                };
             }
             if self.trace.is_some() {
                 let mut moe = vec![0f32; nr];
@@ -9042,7 +9441,13 @@ impl<'a> Engine<'a> {
     }
 
     /// Dense FFN, part 2: down rows `rows` of every lane, plus the residual into x2.
-    fn dense_down(&self, tss: &mut [ThreadState], l: usize, rows: Range<usize>) {
+    fn dense_down(
+        &self,
+        tss: &mut [ThreadState],
+        l: usize,
+        rows: Range<usize>,
+        lane_offset: usize,
+    ) {
         let d = &self.plan.desc;
         let nr = rows.len();
         let n = tss.len();
@@ -9070,8 +9475,11 @@ impl<'a> Engine<'a> {
                 x2[i] = ts.dtmp[i] + x1[i]; // ffn_out + residual (l_out)
             }
             if let Some(slot) = self.hidden_tap.slot(l) {
-                // SAFETY: this thread owns `rows` of lane `ln` in this phase.
-                unsafe { self.hidden_tap.write_lane_rows(ln, slot, rows.start, x2) };
+                // SAFETY: this thread owns `rows` of lane `ln + lane_offset` in this phase.
+                unsafe {
+                    self.hidden_tap
+                        .write_lane_rows(ln + lane_offset, slot, rows.start, x2)
+                };
             }
             if self.trace.is_some() {
                 self.tr(
@@ -9088,13 +9496,67 @@ impl<'a> Engine<'a> {
 
     // ---------------------------------------------------------------- head
 
+    /// Compute exact Wave-B entry probability for splitting `active` lanes at causal prefix
+    /// `0..wave_a`: sums `surv[ln]` over all lanes `ln >= wave_a` whose parent is `< wave_a`.
+    #[inline]
+    fn two_wave_head_entry_prob(
+        active: usize,
+        surv: &[f32],
+        parents: Option<&[i32]>,
+        wave_a: usize,
+    ) -> f32 {
+        surv.iter()
+            .enumerate()
+            .skip(wave_a)
+            .take(active.saturating_sub(wave_a))
+            .filter(|&(ln, _)| {
+                let parent = match parents {
+                    Some(p) => p[ln],
+                    None => (ln - 1) as i32,
+                };
+                parent >= 0 && (parent as usize) < wave_a
+            })
+            .map(|(_, &p)| p)
+            .sum()
+    }
+
+    /// **v0.5.17 Tightened Two-Wave Conditional `Head`** split selector (`T = 5..16`):
+    /// 1. Scans tightened prefixes `w in 2..=min(6, active - 1)`: picks the smallest `w` whose
+    ///    Wave-B entry probability is `<= 0.25`. On linear chains (`entry_prob(w) == surv[w]`),
+    ///    this tightens `wave_a` to `min(6, first_low_prob_lane).max(2)` whenever `surv[lane] <= 0.25`.
+    /// 2. If `surv[0..=6]` stay high (wide copy edits / medium-survival trees) and
+    ///    `active > VL_MAX_LANES`, falls back to wide `wave_a = VL_MAX_LANES` (8) when
+    ///    `entry_prob(8) <= 0.35`.
+    /// 3. Otherwise (high survival past lane 8), returns `None` (single-wave `Head`, 1 DRAM pass).
+    pub(crate) fn choose_two_wave_head_split(
+        active: usize,
+        surv: &[f32],
+        parents: Option<&[i32]>,
+    ) -> Option<usize> {
+        if active < 5 || surv.len() < active {
+            return None;
+        }
+        let tight_hi = 6usize.min(active - 1);
+        for w in 2..=tight_hi {
+            if Self::two_wave_head_entry_prob(active, surv, parents, w) <= 0.25 {
+                return Some(w);
+            }
+        }
+        if active > kernels_sys::VL_MAX_LANES
+            && Self::two_wave_head_entry_prob(active, surv, parents, kernels_sys::VL_MAX_LANES)
+                <= 0.35
+        {
+            return Some(kernels_sys::VL_MAX_LANES);
+        }
+        None
+    }
+
     /// Two-Wave Conditional `Head` for `T = 5..16` (`verify_with_survivals`):
-    /// - For `T = 9..16`: Wave A = `0..8` (`VL_MAX_LANES`), threshold `entry_prob <= 0.35`.
-    /// - For `T = 5..8`: Wave A = `0..4`, threshold `entry_prob <= 0.25`.
-    /// When `P(verified path enters Wave B) <= entry_thresh`, evaluate Wave A first, walk the
-    /// verified greedy path from root `0`, and skip Wave B (`lanes wave_a_lanes..active`) entirely
-    /// (shrinking `active_lanes` to `wave_a_lanes`) if dead. When entry probability is high, fall
-    /// through to single-wave L2-chunked `Head` so `output.weight` is read once from DRAM.
+    /// - Tightened low-survival prefix `wave_a in 2..=min(6, active - 1)` when `entry_prob <= 0.25`.
+    /// - Wide fallback `wave_a = VL_MAX_LANES` (8) for `T = 9..16` when `surv[0..=6]` stay high
+    ///   and `entry_prob(8) <= 0.35`.
+    /// - Single-wave `Head` when survival stays high (copy edits), reading `output.weight` once.
+    /// 100% bit-exact: Wave B always runs whenever the verified path crosses into `wave_a..active`.
     #[allow(clippy::too_many_arguments)]
     fn head_dispatch(
         &self,
@@ -9107,37 +9569,22 @@ impl<'a> Engine<'a> {
         active: usize,
         xin_ready: bool,
     ) {
-        let (wave_a_lanes, entry_thresh) = if active > kernels_sys::VL_MAX_LANES {
-            (kernels_sys::VL_MAX_LANES, 0.35f32)
-        } else if active >= 5 {
-            (4usize, 0.25f32)
+        let parents = run.tree.as_ref().map(|s| &s.parents[..active]);
+        let wave_a_opt = if !run.mtp && run.lane_offset == 0 {
+            run.survivals
+                .and_then(|surv| Self::choose_two_wave_head_split(active, surv, parents))
         } else {
-            (active, -1.0f32)
+            None
         };
-        let wave_a_bits = lanes_mask(wave_a_lanes);
-        let wave_a_mask = mask & wave_a_bits;
-        let wave_b_mask = mask & !wave_a_bits;
-        let use_two_wave = !run.mtp
-            && wave_a_lanes < active
-            && wave_a_mask == wave_a_bits
-            && wave_b_mask != 0
-            && run.survivals.is_some_and(|surv| {
-                let entry_prob: f32 = surv
-                    .iter()
-                    .enumerate()
-                    .skip(wave_a_lanes)
-                    .take(active.saturating_sub(wave_a_lanes))
-                    .filter(|&(ln, _)| {
-                        let parent = match &run.tree {
-                            Some(s) => s.parents[ln],
-                            None => (ln - 1) as i32,
-                        };
-                        parent >= 0 && (parent as usize) < wave_a_lanes
-                    })
-                    .map(|(_, &p)| p)
-                    .sum();
-                entry_prob <= entry_thresh
-            });
+        let (wave_a_lanes, wave_a_mask, wave_b_mask, use_two_wave) = match wave_a_opt {
+            Some(w) if w < active => {
+                let wave_a_bits = lanes_mask(w);
+                let wam = mask & wave_a_bits;
+                let wbm = mask & !wave_a_bits;
+                (w, wam, wbm, wam == wave_a_bits && wbm != 0)
+            }
+            _ => (active, mask, 0u32, false),
+        };
         if use_two_wave {
             self.head(
                 run,
@@ -9276,6 +9723,7 @@ impl<'a> Engine<'a> {
         only_mask_lanes: bool,
     ) {
         let d = &self.plan.desc;
+        let lane_off = run.lane_offset;
         for (ln, ts) in tss.iter_mut().enumerate() {
             if only_mask_lanes && mask & (1 << ln) == 0 {
                 continue;
@@ -9288,7 +9736,11 @@ impl<'a> Engine<'a> {
             self.norm(ts, None, norm);
             if tid == 0 {
                 // SAFETY: thread 0 writes h_nextn; read only between runs.
-                unsafe { self.hout.at(ln, 0..d.n_embd).copy_from_slice(&ts.xn) };
+                unsafe {
+                    self.hout
+                        .at(ln + lane_off, 0..d.n_embd)
+                        .copy_from_slice(&ts.xn)
+                };
             }
         }
         if tid == 0 && self.trace.is_some() && (!only_mask_lanes || mask & 1 != 0) {
@@ -9331,8 +9783,8 @@ impl<'a> Engine<'a> {
             let b2 = &mut best2[ln];
             if self.cfg.logits && draft.is_none() && self.trace.is_none() {
                 self.prof_w(&w, rows.len());
-                // SAFETY: this thread owns `logits[ln][rows]`; rows are a valid multiple of nr.
-                let out_slice = unsafe { self.logits.at(ln, rows.clone()) };
+                // SAFETY: this thread owns `logits[ln + lane_off][rows]`; rows are a valid multiple of nr.
+                let out_slice = unsafe { self.logits.at(ln + lane_off, rows.clone()) };
                 self.mv(
                     &w,
                     0,
@@ -9352,7 +9804,7 @@ impl<'a> Engine<'a> {
                 if cand_parent_mask & (1u32 << ln) != 0 {
                     for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                         if par as usize == ln {
-                            self.cand_val[child_ln as usize]
+                            self.cand_val[child_ln as usize + lane_off]
                                 .store(out_slice[tok - rows.start].to_bits(), Relaxed);
                         }
                     }
@@ -9377,14 +9829,18 @@ impl<'a> Engine<'a> {
                     if cand_parent_mask & (1u32 << ln) != 0 {
                         for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                             if par as usize == ln && tok >= r && tok < r + c {
-                                self.cand_val[child_ln as usize]
+                                self.cand_val[child_ln as usize + lane_off]
                                     .store(ts.tmp[tok - r].to_bits(), Relaxed);
                             }
                         }
                     }
                     if self.cfg.logits && draft.is_none() {
                         // SAFETY: this thread owns logits rows r..r+c.
-                        unsafe { self.logits.at(ln, r..r + c).copy_from_slice(&ts.tmp[..c]) };
+                        unsafe {
+                            self.logits
+                                .at(ln + lane_off, r..r + c)
+                                .copy_from_slice(&ts.tmp[..c])
+                        };
                     }
                     if self.trace.is_some() && draft.is_none() {
                         self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c].to_vec());
@@ -9421,13 +9877,13 @@ impl<'a> Engine<'a> {
                         continue;
                     }
                     ga[g] = ts.acts.get(w.qtype(), &ts.xn);
-                    // SAFETY: this thread owns `logits[ln][rows]`; lanes are distinct buffers.
-                    go[g] = unsafe { self.logits.at(ln, rows.clone()).as_mut_ptr() };
+                    // SAFETY: this thread owns `logits[ln + lane_off][rows]`; lanes are distinct buffers.
+                    go[g] = unsafe { self.logits.at(ln + lane_off, rows.clone()).as_mut_ptr() };
                     g += 1;
                 }
                 debug_assert_eq!(g, n_mask);
                 self.prof_w(&w, rows.len());
-                // SAFETY: each lane writes its own owned `logits[ln][rows]` slice; bitwise exact.
+                // SAFETY: each lane writes its own owned `logits[ln + lane_off][rows]` slice; bitwise exact.
                 let ok = unsafe {
                     match w.qtype() {
                         QType::Q4K => kernels_sys::gemv_q4k_lanes_raw(
@@ -9459,8 +9915,8 @@ impl<'a> Engine<'a> {
                         if mask & (1 << ln) == 0 {
                             continue;
                         }
-                        // SAFETY: this thread owns `logits[ln][rows]`.
-                        let out_slice = unsafe { self.logits.at(ln, rows.clone()) };
+                        // SAFETY: this thread owns `logits[ln + lane_off][rows]`.
+                        let out_slice = unsafe { self.logits.at(ln + lane_off, rows.clone()) };
                         let b = &mut best[ln];
                         let b2 = &mut best2[ln];
                         for (i, &val) in out_slice.iter().enumerate() {
@@ -9474,7 +9930,7 @@ impl<'a> Engine<'a> {
                         if cand_parent_mask & (1u32 << ln) != 0 {
                             for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                                 if par as usize == ln {
-                                    self.cand_val[child_ln as usize]
+                                    self.cand_val[child_ln as usize + lane_off]
                                         .store(out_slice[tok - rows.start].to_bits(), Relaxed);
                                 }
                             }
@@ -9572,14 +10028,18 @@ impl<'a> Engine<'a> {
                         if cand_parent_mask & (1u32 << ln) != 0 {
                             for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                                 if par as usize == ln && tok >= r && tok < r + c {
-                                    self.cand_val[child_ln as usize]
+                                    self.cand_val[child_ln as usize + lane_off]
                                         .store(ts.tmp[tok - r].to_bits(), Relaxed);
                                 }
                             }
                         }
                         if self.cfg.logits && draft.is_none() {
                             // SAFETY: this thread owns logits rows r..r+c.
-                            unsafe { self.logits.at(ln, r..r + c).copy_from_slice(&ts.tmp[..c]) };
+                            unsafe {
+                                self.logits
+                                    .at(ln + lane_off, r..r + c)
+                                    .copy_from_slice(&ts.tmp[..c])
+                            };
                         }
                         if self.trace.is_some() && draft.is_none() {
                             self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c].to_vec());
@@ -9603,9 +10063,9 @@ impl<'a> Engine<'a> {
                 Some(dh) if best2[ln].1 != u32::MAX => (best2[ln].0, dh.ids[best2[ln].1 as usize]),
                 _ => best2[ln],
             };
-            // SAFETY: argmax slots tid*16..tid*16+2 of lane ln are ours (0 B extra DRAM).
+            // SAFETY: argmax slots tid*16..tid*16+2 of lane ln + lane_off are ours (0 B extra DRAM).
             unsafe {
-                let slot = self.argmax.at(ln, tid * 16..tid * 16 + 2);
+                let slot = self.argmax.at(ln + lane_off, tid * 16..tid * 16 + 2);
                 slot[0] = b1;
                 slot[1] = b2;
             }
@@ -13589,6 +14049,426 @@ mod w5c_tests {
             );
         }
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v0517_two_wave_head_tightened_wave_a_selection_and_bit_exact() {
+        // 1. Unit-check `Engine::choose_two_wave_head_split` across low-survival prose,
+        //    very-low-survival floor, medium-survival, wide copy-edit decay, high-survival
+        //    copy-edit, and branching trees.
+        let low_prose12 = [
+            1.0f32, 0.72, 0.44, 0.22, 0.12, 0.06, 0.03, 0.02, 0.01, 0.01, 0.01, 0.01,
+        ];
+        assert_eq!(
+            Engine::choose_two_wave_head_split(12, &low_prose12, None),
+            Some(3),
+            "low-survival prose T=12 should tighten Wave A to first_low_prob_lane=3"
+        );
+
+        let very_low8 = [1.0f32, 0.20, 0.10, 0.05, 0.02, 0.01, 0.01, 0.01];
+        assert_eq!(
+            Engine::choose_two_wave_head_split(8, &very_low8, None),
+            Some(2),
+            "very-low-survival should respect floor wave_a >= 2"
+        );
+
+        let med12 = [
+            1.0f32, 0.88, 0.78, 0.68, 0.58, 0.48, 0.24, 0.18, 0.12, 0.08, 0.05, 0.03,
+        ];
+        assert_eq!(
+            Engine::choose_two_wave_head_split(12, &med12, None),
+            Some(6),
+            "medium-survival T=12 should tighten Wave A to min(6, 6) = 6"
+        );
+
+        let wide_decay12 = [
+            1.0f32, 0.90, 0.80, 0.70, 0.60, 0.50, 0.40, 0.35, 0.28, 0.27, 0.26, 0.26,
+        ];
+        assert_eq!(
+            Engine::choose_two_wave_head_split(12, &wide_decay12, None),
+            Some(kernels_sys::VL_MAX_LANES),
+            "copy-edit staying >0.25 through lane 6 and decaying at lane 8 should keep wide wave_a=8"
+        );
+
+        let high_copy12 = [
+            1.0f32, 0.96, 0.92, 0.88, 0.84, 0.80, 0.76, 0.72, 0.68, 0.64, 0.60, 0.56,
+        ];
+        assert_eq!(
+            Engine::choose_two_wave_head_split(12, &high_copy12, None),
+            None,
+            "high-survival copy edit must stay single-wave (None)"
+        );
+
+        // Branching tree: sibling 2 has surv=0.20 but lane 3 (child of 1) has surv=0.60 ->
+        // entry_prob(2) = 0.80 > 0.25, so must NOT split prematurely at 2!
+        let tree_pars = [-1i32, 0, 0, 1, 1, 2, 2, 3, 3, 5, 8, 9];
+        let tree_surv = [
+            1.0f32, 0.8, 0.2, 0.6, 0.1, 0.15, 0.05, 0.3, 0.1, 0.1, 0.05, 0.05,
+        ];
+        assert_eq!(
+            Engine::choose_two_wave_head_split(12, &tree_surv, Some(&tree_pars)),
+            Some(kernels_sys::VL_MAX_LANES),
+            "branching tree with high-prob main branch past sibling must not split prematurely"
+        );
+
+        // 2. End-to-end 0-ULP bit-exact verification on synthetic model (`nth = 1, 4`):
+        //    tightened Wave A = 3 on T=10 (skip on miss, full Wave B on hit, single-wave on high copy).
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0517-2wave-head-tight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_2wave_tight.gguf");
+        write_nanbeige_mini_model(&path, false);
+
+        let prefix = [3u32, 17, 29, 41];
+        let surv_tight10 = [1.0f32, 0.75, 0.45, 0.20, 0.10, 0.05, 0.03, 0.02, 0.01, 0.01];
+        let surv_copy10 = [1.0f32, 0.95, 0.91, 0.87, 0.83, 0.79, 0.75, 0.71, 0.67, 0.63];
+
+        for nth in [1usize, 4] {
+            let (plan, ws, pool) = load_test_parts(&path, nth);
+            let make_eng = || {
+                Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: MAX_LANES,
+                        mtp: None,
+                        kv_type: None,
+                    },
+                )
+                .unwrap()
+            };
+
+            let ref_eng = make_eng();
+            for &t in &prefix {
+                ref_eng.step(&pool, t);
+            }
+            let mut chain_hit = [0u32; 10];
+            chain_hit[0] = 7;
+            let mut cur = 7u32;
+            for slot in chain_hit.iter_mut().skip(1) {
+                cur = ref_eng.step(&pool, cur);
+                *slot = cur;
+            }
+            let mut chain_miss = chain_hit;
+            chain_miss[1] = (chain_hit[1] + 1) % 64;
+
+            // Case A: Low-survival miss -> tightened Wave A skips Wave B at active=3!
+            let eng_skip = make_eng();
+            let eng_ref = make_eng();
+            for &t in &prefix {
+                eng_skip.step(&pool, t);
+                eng_ref.step(&pool, t);
+            }
+            let (am_skip, act_skip) =
+                eng_skip.verify_with_survivals(&pool, &chain_miss, None, &surv_tight10);
+            let ref_miss = eng_ref.verify(&pool, &chain_miss);
+            assert_eq!(act_skip, 3, "tightened Two-Wave Head must stop at wave_a=3");
+            for &dropped in &am_skip[act_skip..MAX_LANES] {
+                assert_eq!(dropped, u32::MAX);
+            }
+            for ln in 0..act_skip {
+                assert_eq!(am_skip[ln], ref_miss[ln]);
+                assert!(
+                    same_bits(eng_skip.logits_lane(ln), eng_ref.logits_lane(ln)),
+                    "tight skip logits mismatch ln={ln} nth={nth}"
+                );
+            }
+
+            // Case B: Low-survival hit -> Wave A accepts into lane 3 -> Wave B runs (active=10), 0-ULP!
+            let eng_hit = make_eng();
+            let eng_ref2 = make_eng();
+            for &t in &prefix {
+                eng_hit.step(&pool, t);
+                eng_ref2.step(&pool, t);
+            }
+            let (am_hit, act_hit) =
+                eng_hit.verify_with_survivals(&pool, &chain_hit, None, &surv_tight10);
+            let ref_hit = eng_ref2.verify(&pool, &chain_hit);
+            assert_eq!(act_hit, 10, "Wave B must run when Wave A accepts all lanes");
+            for ln in 0..10 {
+                assert_eq!(am_hit[ln], ref_hit[ln]);
+                assert!(
+                    same_bits(eng_hit.logits_lane(ln), eng_ref2.logits_lane(ln)),
+                    "tight hit logits mismatch ln={ln} nth={nth}"
+                );
+            }
+
+            // Case C: High-survival copy edit miss -> stays single-wave (active=10), 0-ULP!
+            let eng_copy = make_eng();
+            for &t in &prefix {
+                eng_copy.step(&pool, t);
+            }
+            let (am_copy, act_copy) =
+                eng_copy.verify_with_survivals(&pool, &chain_miss, None, &surv_copy10);
+            assert_eq!(
+                act_copy, 10,
+                "high-survival copy edit must stay single-wave"
+            );
+            for ln in 0..10 {
+                assert_eq!(am_copy[ln], ref_miss[ln]);
+                assert!(same_bits(eng_copy.logits_lane(ln), eng_ref.logits_lane(ln)));
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v0517_split_loop_strict_wave_a_wave_b_kv_and_0ulp_parity() {
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0517-split-loop-eng-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_split_loop.gguf");
+        write_nanbeige_mini_model(&path, false);
+
+        let prefix = [3u32, 17, 29, 41, 53];
+        // Tap both Loop-1 layer 0 (< n_blocks=2) and Loop-2 layer 2 (>= n_blocks=2)!
+        let taps = [0usize, 2usize];
+
+        for kv_type in [None, Some(KvType::KV8)] {
+            for nth in [1usize, 4] {
+                let (plan, ws, pool) = load_test_parts(&path, nth);
+                assert_eq!(plan.desc.num_loops, 2);
+                assert_eq!(plan.desc.n_blocks, 2);
+                let ne = plan.desc.n_embd;
+                let make_eng = || {
+                    let mut e = Engine::with_options(
+                        &plan,
+                        &ws,
+                        cfg512(),
+                        EngineOptions {
+                            verify_lanes: MAX_LANES,
+                            mtp: None,
+                            kv_type,
+                        },
+                    )
+                    .unwrap();
+                    e.set_hidden_tap(&taps);
+                    e
+                };
+
+                // Compute ground-truth greedy continuation of 8 tokens from root=7.
+                let ref_seq = make_eng();
+                for &t in &prefix {
+                    ref_seq.step(&pool, t);
+                }
+                let mut gt = [0u32; 8];
+                let mut gt_logits: Vec<Vec<f32>> = Vec::with_capacity(8);
+                gt[0] = 7;
+                for i in 0..8 {
+                    let g = ref_seq.step(&pool, gt[i]);
+                    gt_logits.push(ref_seq.logits().to_vec());
+                    if i + 1 < 8 {
+                        gt[i + 1] = g;
+                    }
+                }
+                let follow_tok = 19u32;
+
+                // ---- Case 1: Linear chain (n=8, m=4), Wave A early exit at lane 1 ----
+                let mut lin_miss = gt;
+                lin_miss[2] = (gt[2] + 1) % 64; // diverges after accepting lane 1 (commit_m = 2)
+                let eng1 = make_eng();
+                let eng1_ref = make_eng();
+                for &t in &prefix {
+                    eng1.step(&pool, t);
+                    eng1_ref.step(&pool, t);
+                }
+                let _ref1 = eng1_ref.verify(&pool, &lin_miss);
+                let mut xl1 = Vec::new();
+                eng1.verify_loop1_no_head(&pool, &lin_miss, None, &mut xl1);
+                let g_a = eng1.verify_loop2_wave(
+                    &pool,
+                    &lin_miss[..4],
+                    &xl1[..4 * ne],
+                    None,
+                    lanes_mask(4),
+                    None,
+                    0,
+                    Some(8),
+                );
+                assert_eq!(g_a[0], lin_miss[1]);
+                assert_ne!(g_a[1], lin_miss[2]);
+                for ln in 0..2 {
+                    assert!(
+                        same_bits(eng1.logits_lane(ln), eng1_ref.logits_lane(ln)),
+                        "Case 1 Wave-A early-exit logits mismatch ln={ln}"
+                    );
+                    assert!(
+                        same_bits(eng1.tapped_lane(ln), eng1_ref.tapped_lane(ln)),
+                        "Case 1 Wave-A early-exit tap mismatch ln={ln}"
+                    );
+                }
+                eng1.commit(2);
+                eng1_ref.commit(2);
+                assert_eq!(eng1.pos(), prefix.len() + 2);
+                // Follow-up step proves Loop-1 V slots `2..8` were cleanly zeroed!
+                assert_eq!(
+                    eng1.step(&pool, follow_tok),
+                    eng1_ref.step(&pool, follow_tok)
+                );
+                assert!(
+                    same_bits(eng1.logits(), eng1_ref.logits()),
+                    "Case 1 follow-up logits mismatch after Wave-A early-exit"
+                );
+
+                // ---- Case 2: Linear chain (n=8, m=4), Wave A accepts all -> Wave B + rewind ----
+                let eng2 = make_eng();
+                let eng2_ref = make_eng();
+                for &t in &prefix {
+                    eng2.step(&pool, t);
+                    eng2_ref.step(&pool, t);
+                }
+                let pos0 = eng2.pos();
+                let ref2 = eng2_ref.verify(&pool, &gt);
+                eng2.verify_loop1_no_head(&pool, &gt, None, &mut xl1);
+                let g_a2 = eng2.verify_loop2_wave(
+                    &pool,
+                    &gt[..4],
+                    &xl1[..4 * ne],
+                    None,
+                    lanes_mask(4),
+                    None,
+                    0,
+                    Some(8),
+                );
+                for ln in 0..4 {
+                    assert_eq!(g_a2[ln], ref2[ln]);
+                }
+                let pos_b0 = eng2.prepare_loop2_wave_b(8, 4, &[0, 1, 2, 3], &[4, 5, 6, 7]);
+                assert_eq!(pos_b0, pos0 + 4);
+                let g_b2 = eng2.verify_loop2_wave(
+                    &pool,
+                    &gt[4..8],
+                    &xl1[4 * ne..8 * ne],
+                    None,
+                    lanes_mask(4),
+                    Some(pos_b0),
+                    4,
+                    None,
+                );
+                for i in 0..4 {
+                    assert_eq!(g_b2[i], ref2[4 + i]);
+                }
+                for ln in 0..8 {
+                    assert!(
+                        same_bits(eng2.logits_lane(ln), eng2_ref.logits_lane(ln)),
+                        "Case 2 linear Wave A+B logits mismatch ln={ln}"
+                    );
+                    assert!(
+                        same_bits(eng2.logits_lane(ln), &gt_logits[ln]),
+                        "Case 2 linear Wave A+B vs seq step mismatch ln={ln}"
+                    );
+                    assert!(
+                        same_bits(eng2.tapped_lane(ln), eng2_ref.tapped_lane(ln)),
+                        "Case 2 linear Wave A+B tap mismatch ln={ln}"
+                    );
+                }
+                eng2.commit(4); // commits Wave B's 4 lanes at pos_b0 = pos0 + 4 -> pos = pos0 + 8
+                eng2.finalize_split_loop_pend(pos0, 8, 8);
+                eng2_ref.commit(8);
+                assert_eq!(eng2.pos(), pos0 + 8);
+                // Rewind across Wave A / Wave B boundary (`8 -> 2`) must match single-wave rewind!
+                eng2.commit(2);
+                eng2_ref.commit(2);
+                assert_eq!(eng2.pos(), pos0 + 2);
+                assert_eq!(
+                    eng2.step(&pool, follow_tok),
+                    eng2_ref.step(&pool, follow_tok)
+                );
+                assert!(
+                    same_bits(eng2.logits(), eng2_ref.logits()),
+                    "Case 2 follow-up logits mismatch after cross-wave rewind"
+                );
+
+                // ---- Case 3: Branching tree (n=8, m=4), Wave B dead-sibling pruning + rewind ----
+                // Path `0 -> 1 -> 3 -> 6 -> 7` accepts across Wave A (`[0, 1, 3]`) into Wave B
+                // (`sub = [6, 7]`), pruning dead siblings `2, 4, 5`!
+                let tree_pars = [-1i32, 0, 0, 1, 2, 3, 3, 6];
+                let tree_toks = [
+                    gt[0],
+                    gt[1],
+                    (gt[1] + 1) % 64,
+                    gt[2],
+                    42,
+                    (gt[3] + 1) % 64,
+                    gt[3],
+                    gt[4],
+                ];
+                let eng3 = make_eng();
+                let eng3_ref = make_eng();
+                for &t in &prefix {
+                    eng3.step(&pool, t);
+                    eng3_ref.step(&pool, t);
+                }
+                let ref3 = eng3_ref.verify_tree(&pool, &tree_toks, &tree_pars);
+                eng3.verify_loop1_no_head(&pool, &tree_toks, Some(&tree_pars), &mut xl1);
+                let g_a3 = eng3.verify_loop2_wave(
+                    &pool,
+                    &tree_toks[..4],
+                    &xl1[..4 * ne],
+                    Some(&tree_pars[..4]),
+                    lanes_mask(4),
+                    None,
+                    0,
+                    Some(8),
+                );
+                assert_eq!(g_a3[0], gt[1]);
+                assert_eq!(g_a3[1], gt[2]);
+                assert_eq!(g_a3[3], gt[3]); // matches child v_root = 6 >= m = 4!
+                let path_a = [0usize, 1, 3];
+                let sub_orig = [6usize, 7];
+                let pos_b3 = eng3.prepare_loop2_wave_b(8, 4, &path_a, &sub_orig);
+                assert_eq!(pos_b3, pos0 + 3);
+                let mut sub_xl1 = Vec::with_capacity(2 * ne);
+                for &orig_ln in &sub_orig {
+                    sub_xl1.extend_from_slice(&xl1[orig_ln * ne..(orig_ln + 1) * ne]);
+                }
+                let sub_toks = [tree_toks[6], tree_toks[7]];
+                let g_b3 = eng3.verify_loop2_wave(
+                    &pool,
+                    &sub_toks,
+                    &sub_xl1,
+                    None, // surviving subtree [6, 7] is linear!
+                    lanes_mask(2),
+                    Some(pos_b3),
+                    4,
+                    None,
+                );
+                assert_eq!(g_b3[0], ref3[6]);
+                assert_eq!(g_b3[1], ref3[7]);
+                // Check 0-ULP logits AND taps across Wave A `[0, 1, 3]` and Wave B `[4, 5]` (orig `[6, 7]`)!
+                let check_pairs = [(0usize, 0usize), (1, 1), (3, 3), (4, 6), (5, 7)];
+                for &(wave_ln, orig_ln) in &check_pairs {
+                    assert!(
+                        same_bits(eng3.logits_lane(wave_ln), eng3_ref.logits_lane(orig_ln)),
+                        "Case 3 tree logits mismatch wave_ln={wave_ln} orig_ln={orig_ln} kv={kv_type:?} nth={nth}"
+                    );
+                    assert!(
+                        same_bits(eng3.tapped_lane(wave_ln), eng3_ref.tapped_lane(orig_ln)),
+                        "Case 3 tree tap mismatch wave_ln={wave_ln} orig_ln={orig_ln} kv={kv_type:?} nth={nth}"
+                    );
+                }
+                eng3.commit(2); // commits Wave B's 2 accepted tokens at pos_b3 = pos0 + 3 -> pos0 + 5
+                eng3.finalize_split_loop_pend(pos0, 8, 5);
+                eng3_ref.commit_tree(&[0, 1, 3, 6, 7]);
+                assert_eq!(eng3.pos(), pos0 + 5);
+                // Rewind across wave boundary (`5 -> 2`) and confirm 0-ULP follow-up step!
+                eng3.commit(2);
+                eng3_ref.commit(2);
+                assert_eq!(eng3.pos(), pos0 + 2);
+                assert_eq!(
+                    eng3.step(&pool, follow_tok),
+                    eng3_ref.step(&pool, follow_tok)
+                );
+                assert!(
+                    same_bits(eng3.logits(), eng3_ref.logits()),
+                    "Case 3 tree follow-up logits mismatch after cross-wave rewind kv={kv_type:?} nth={nth}"
+                );
+            }
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }
