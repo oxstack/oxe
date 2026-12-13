@@ -3444,7 +3444,13 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    fn prefill_inner(&mut self, tokens: &[u32], quiet: bool) -> Result<()> {
+    fn prefill_inner(
+        &mut self,
+        tokens: &[u32],
+        quiet: bool,
+        mut winner: Option<&mut u32>,
+    ) -> Result<()> {
+        debug_assert!(winner.is_none() || (!quiet && tokens.len() == 1));
         let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         if tokens.is_empty()
             || tokens.len() > self.context.saturating_sub(self.n_past())
@@ -3489,13 +3495,24 @@ impl Qwen4Engine {
                     let n_vocab = self.logits.len();
                     self.spec_lbuf.resize(n_vocab, 0.0);
                     let tv = std::time::Instant::now();
-                    self.ctx
-                        .verify(&ids, n_threads, &mut self.spec_lbuf, &mut self.spec_hbuf)
-                        .map_err(EngineError)?;
+                    if let Some(out) = winner {
+                        let mut am = [-1];
+                        self.ctx
+                            .verify_argmax(&ids, n_threads, &mut am, &mut self.spec_hbuf)
+                            .map_err(EngineError)?;
+                        *out = am[0] as u32;
+                        self.logits_dirty_row = Some(0);
+                    } else {
+                        self.ctx
+                            .verify(&ids, n_threads, &mut self.spec_lbuf, &mut self.spec_hbuf)
+                            .map_err(EngineError)?;
+                    }
                     self.spec_cost
                         .observe_verify(1, tv.elapsed().as_secs_f64() * 1e3);
                     self.ctx.commit(1).map_err(EngineError)?;
-                    self.logits.copy_from_slice(&self.spec_lbuf[..n_vocab]);
+                    if self.logits_dirty_row.is_none() {
+                        self.logits.copy_from_slice(&self.spec_lbuf[..n_vocab]);
+                    }
                 } else {
                     self.ctx
                         .decode_h(&ids, n_threads, &mut self.logits, &mut self.spec_hbuf)
@@ -3539,9 +3556,22 @@ impl Qwen4Engine {
                 .map_err(EngineError)?;
         } else {
             let tv = std::time::Instant::now();
-            self.ctx
-                .decode(&ids, n_threads, &mut self.logits, None)
-                .map_err(EngineError)?;
+            if let Some(out) = winner.as_deref_mut() {
+                if let Some(id) = self
+                    .ctx
+                    .decode_head_argmax(ids[0], n_threads, &mut self.logits)
+                    .map_err(EngineError)?
+                {
+                    self.logits_dirty_row = Some(0);
+                    *out = id;
+                } else {
+                    *out = crate::sampling::argmax(&self.logits);
+                }
+            } else {
+                self.ctx
+                    .decode(&ids, n_threads, &mut self.logits, None)
+                    .map_err(EngineError)?;
+            }
             if ids.len() == 1 {
                 self.spec_cost
                     .observe_verify(1, tv.elapsed().as_secs_f64() * 1e3);
@@ -3574,7 +3604,7 @@ impl Qwen4Engine {
             df.model.observe_tokens(tokens);
             df.hot_vocab.observe(tokens);
             if !quiet {
-                let g = crate::sampling::argmax(&self.logits);
+                let g = winner.map_or_else(|| crate::sampling::argmax(&self.logits), |id| *id);
                 df.model.observe_tokens(&[g]);
                 df.hot_vocab.observe(&[g]);
             }
@@ -5381,8 +5411,20 @@ impl Engine for Qwen4Engine {
             df.hot_vocab.reset();
         }
     }
+    fn decode_argmax(&mut self, token: u32) -> Result<u32> {
+        if !self._model.plane_head_eligible() {
+            return self.decode(token).map(crate::sampling::argmax);
+        }
+        let mut winner = 0;
+        self.prefill_inner(&[token], false, Some(&mut winner))?;
+        if let Some(req) = self.extent.as_mut() {
+            req.start();
+            req.commit(1, &[0], &[]);
+        }
+        Ok(winner)
+    }
     fn decode(&mut self, token: u32) -> Result<&[f32]> {
-        self.prefill_inner(&[token], false)?;
+        self.prefill_inner(&[token], false, None)?;
         if let Some(req) = self.extent.as_mut() {
             req.start();
             req.commit(1, &[0], &[]);
@@ -5391,12 +5433,12 @@ impl Engine for Qwen4Engine {
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         self.extent = None;
-        self.prefill_inner(tokens, false)?;
+        self.prefill_inner(tokens, false, None)?;
         Ok(&self.logits)
     }
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
         self.extent = None;
-        self.prefill_inner(tokens, true)
+        self.prefill_inner(tokens, true, None)
     }
     fn on_idle(&mut self) {
         let freed_scratch = self.ctx.release_prefill_scratch();

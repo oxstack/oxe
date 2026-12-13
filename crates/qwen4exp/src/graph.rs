@@ -105,6 +105,20 @@ pub struct FgRepackOps {
     pub pf_gemm_q6k:
         unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
     pub gemm_q80: unsafe extern "C" fn(c_int, *mut f32, usize, *const u8, *const u8, c_int, c_int),
+    pub plane_open: unsafe extern "C" fn(*const u8, usize, i32) -> *mut c_void,
+    pub plane_close: unsafe extern "C" fn(*mut c_void),
+    pub plane_topk: unsafe extern "C" fn(
+        *const c_void,
+        i32,
+        i32,
+        *const *const u8,
+        i32,
+        i32,
+        *mut kernels_sys::PlaneHit,
+        *mut kernels_sys::PlaneHit,
+        *const i32,
+        i32,
+    ) -> bool,
 }
 
 pub type NpuMmFn = unsafe extern "C" fn(
@@ -409,6 +423,7 @@ kernel_decls! {
     fn fg_ctx_load_compact(c: *mut FgCtx, buf: *const c_void, pos: u32) -> c_int;
     fn fg_ctx_save_recurrent(c: *const FgCtx, buf: *mut c_void);
     fn fg_ctx_restore_recurrent(c: *mut FgCtx, buf: *const c_void, pos: u32) -> c_int;
+    fn fg_decode_argmax(c: *mut FgCtx, token: i32, n_threads: c_int, fallback: *mut f32, winner: *mut i32) -> c_int;
     fn fg_decode(
         c: *mut FgCtx,
         tokens: *const i32,
@@ -983,6 +998,14 @@ impl GraphModel {
         } else {
             Err(format!("fg_model_embed_token({tok}): {rc}"))
         }
+    }
+
+    /// Preserve the regular single-token graph for every other output layout.
+    pub fn plane_head_eligible(&self) -> bool {
+        matches!(
+            self.repacked_output,
+            Some((kernels_sys::QType::Q6K, _, 2048, 248320))
+        ) && kernels_sys::plane_head_enabled()
     }
 
     /// Zero-copy view of repacked `output.weight` in `_dense_arena`, if available.
@@ -2152,6 +2175,32 @@ impl GraphCtx {
         }
     }
 
+    /// One committed decode. Some means the row is lazy, None means
+    /// the original graph wrote all logits into fallback.
+    pub fn decode_head_argmax(
+        &mut self,
+        token: i32,
+        n_threads: usize,
+        fallback: &mut [f32],
+    ) -> Result<Option<u32>, String> {
+        assert!(fallback.len() >= crate::model::N_VOCAB);
+        let mut winner = -1;
+        // SAFETY: unique context, full fallback row and one writable winner.
+        match unsafe {
+            fg_decode_argmax(
+                self.c,
+                token,
+                n_threads as c_int,
+                fallback.as_mut_ptr(),
+                &mut winner,
+            )
+        } {
+            0 => Ok(u32::try_from(winner).ok()),
+            -6 => Err(DECODE_ABORTED.to_string()),
+            r => Err(format!("fg_decode_argmax: {r}")),
+        }
+    }
+
     /// Quiet prefill ubatch: skips `head_mix` + `output.weight` when caller discards logits.
     pub fn decode_quiet(&mut self, tokens: &[i32], n_threads: usize) -> Result<(), String> {
         // SAFETY: valid context; null logits instructs fg_decode_impl to skip lm_head.
@@ -2332,6 +2381,9 @@ pub(crate) fn ensure_repack_ops() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let ops = FgRepackOps {
+            plane_open: kernels_sys::open_plane_head,
+            plane_close: kernels_sys::ffi::oxe_plane_close,
+            plane_topk: kernels_sys::ffi::oxe_plane_topk,
             repack_q4k: kernels_sys::ffi::oxe_repack_q4_K_8x8,
             repack_q5k: kernels_sys::ffi::oxe_repack_q5_K_8x8,
             repack_q6k: kernels_sys::ffi::oxe_repack_q6_K_8x8,

@@ -59,6 +59,8 @@ fn main() {
         cpp.define("KERNELS_SYS_WAVE2", None);
         cpp.define("KERNELS_SYS_Q4K_ASM", None);
         cpp.define("KERNELS_SYS_Q6K_ASM", None);
+        cpp.define("KERNELS_SYS_PLANE_ASM", None)
+            .file(csrc.join("oxe_plane_head_asm.S"));
     } else {
         cpp.define("NO_ASM_KERNELS", None);
     }
@@ -69,6 +71,7 @@ fn main() {
         .flag(CPU_ARCH)
         .flag("-std=gnu++17")
         .file(csrc.join("oxe_shim.cpp"))
+        .file(csrc.join("oxe_plane_head.cpp"))
         .file(csrc.join("oxe_native_quant.cpp"))
         .compile("oxe_ggml_cpp");
 
@@ -120,5 +123,6 @@ fn main() {
     );
     println!("cargo:rerun-if-changed={}", vendor.display());
     println!("cargo:rerun-if-changed={}", csrc.display());
+    println!("cargo:rerun-if-changed=../qwen4exp/csrc/plane_head.inc");
     println!("cargo:rustc-env=OXE_KERNEL_CFLAGS=ggml-cpu: -O3 -DNDEBUG {CPU_ARCH}; ggml-base: -O3 -DNDEBUG");
 }

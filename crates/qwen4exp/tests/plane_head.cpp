@@ -34,6 +34,10 @@ struct Region {
 };
 static Region full, high, low;
 static bool tracing;
+static uint64_t instructions;
+static void count_instruction(unsigned, void *) {
+    if (tracing) ++instructions;
+}
 static void on_read(unsigned, qemu_plugin_meminfo_t info, uint64_t addr, void *) {
     if (!tracing) return;
     unsigned bytes = 1u << qemu_plugin_mem_size_shift(info);
@@ -43,18 +47,26 @@ static void on_read(unsigned, qemu_plugin_meminfo_t info, uint64_t addr, void *)
     low.load(addr, bytes);
 }
 static void translate(qemu_plugin_tb *tb, void *) {
-    for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++)
+    for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++) {
+        qemu_plugin_register_vcpu_insn_exec_cb(qemu_plugin_tb_get_insn(tb, i), count_instruction,
+                                               QEMU_PLUGIN_CB_NO_REGS, nullptr);
         qemu_plugin_register_vcpu_mem_cb(qemu_plugin_tb_get_insn(tb, i), on_read,
                                          QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_R, nullptr);
+    }
 }
 static void marker(unsigned, int64_t, uint64_t tag, uint64_t a, uint64_t b, uint64_t c,
                    uint64_t blocks, uint64_t expected, uint64_t, uint64_t, void *) {
     if (tag != trace_tag) return;
-    if (blocks) {
+    if (tracing && a) {
+        std::fprintf(stderr, "%s instructions %llu\n", a == 1 ? "GEMV" : "planes",
+                     (unsigned long long)instructions);
+        instructions = 0;
+    } else if (blocks) {
         if (tracing || blocks > (512u << 20) / 210 || c % 64) std::abort();
         full.reset(a, blocks * 210);
         high.reset(b, blocks * 146);
         low.reset(c, blocks * 64);
+        instructions = 0;
         tracing = true;
     } else {
         if (!tracing) std::abort();
@@ -71,6 +83,7 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *, int, char **) 
 }
 #else
 #include "../csrc/plane_head.inc"
+#include "../../kernels-sys/csrc/oxe_plane_head.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -276,8 +289,8 @@ static void test() {
     uint64_t skipped = 0, checked = 0;
     int near = 0;
     for (int trial = 0; trial < 10048; trial++) {
-        const int mode = trial % 8, n = trial % 97 == 0 ? 48 : 8, nb = trial % 61 == 0 ? 8 : 1 + trial % 3;
-        const int nl = trial % 101 == 0 ? 16 : trial % 73 == 0 ? 8 : trial % 57 == 0 ? 3 : 1;
+        const int mode = trial % 8, n = trial % 97 == 0 ? 48 : 8, nb = trial < 80 || trial % 61 == 0 ? 8 : 1 + trial % 3;
+        const int nl = trial < 80 ? 1 + trial / 5 : trial % 101 == 0 ? 16 : trial % 73 == 0 ? 8 : trial % 57 == 0 ? 3 : 1;
         const int k = 1 + trial % 5;
         Fixture f(n, nb);
         for (auto &c : f.raw)
@@ -328,6 +341,12 @@ static void test() {
         }
         Traffic t;
         CHECK(plane_head::select(f.w, 0, n, lanes.data(), nl, k, *scratch, t, n - 1, trial % 2 ? n - 1 : 2));
+        for (int i = 0; i < nl; ++i) {
+            verify(scores.data() + n * i, n, lanes[i].best, k);
+            CHECK(same(scores[n*i + requests[i].id], requests[i].score));
+            requests[i].score = NAN;
+        }
+        CHECK(plane_head::select(f.w, 0, n, lanes.data(), nl, k, *scratch, t));
         CHECK(t.high_blocks == f.hi.size() && t.low_blocks <= t.high_blocks);
         skipped += (t.high_blocks - t.low_blocks) / nb;
         for (int i = 0; i < nl; i++) {
@@ -434,6 +453,9 @@ static Result replay(const Fixture &f, const Activation *x, int k, int workers, 
     auto range = [&](int i) { return (f.rows / 8 * i / workers) * 8; };
     auto full = [&] {
         parallel(workers, [&](int i) { f.exhaustive(x, scores.data(), range(i), range(i + 1)); });
+#ifdef PLANE_TRACE
+        syscall(SYS_getpid, trace_tag, 1UL, 0UL, 0UL, 0UL, 0UL);
+#endif
     };
     auto split = [&] {
         Threshold threshold;
@@ -444,6 +466,9 @@ static Result replay(const Fixture &f, const Activation *x, int k, int workers, 
         });
         for (auto h : local)
             insert(best.data(), k, h);
+#ifdef PLANE_TRACE
+        syscall(SYS_getpid, trace_tag, 2UL, 0UL, 0UL, 0UL, 0UL);
+#endif
     };
     Result r{};
 #ifdef PLANE_TRACE
@@ -480,9 +505,88 @@ static Result replay(const Fixture &f, const Activation *x, int k, int workers, 
     return r;
 }
 
+// Exercise the actual immutable mapping, including the last two packing
+// tiles. Prefix pages stay demand-zero to keep the fixture small.
+static void production() {
+    constexpr int n = 128, nb = 8;
+    Fixture f(n, nb);
+    std::mt19937 rng(43);
+    for (auto &b : f.raw) b = rng();
+    for (size_t j = 0; j < f.hi.size(); ++j) f.raw[j * 210 + 209] = 0x14;
+    f.prepare();
+    vector<Activation> x(16 * nb);
+    const void *acts[16];
+    vector<float> scores(16 * n);
+    for (auto &a : x) {
+        for (auto &v : a.qs) v = int8_t(rng());
+        sums(a);
+        a.d = -0.003f;
+    }
+    for (int i = 0; i < 16; ++i) {
+        acts[i] = &x[i * nb];
+        f.exhaustive(&x[i * nb], scores.data() + i * n, 0, n);
+    }
+    for (int rows : {130560, 248320}) {
+        size_t bytes = size_t(rows) * 1680;
+        auto *src = static_cast<uint8_t *>(mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                                                MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+        CHECK(src != MAP_FAILED);
+        int first = rows - n;
+        auto *tail = src + first * 1680;
+#ifdef __aarch64__
+        std::memcpy(tail, f.repack.data(), n * 1680);
+#else
+        // Same 8-row interleave as ggml. ARM above uses the real packer.
+        for (int i = 0; i < n; ++i)
+            for (int b = 0; b < nb; ++b) {
+                auto *raw = f.raw.data() + (i * nb + b) * 210;
+                auto *p = tail + (i / 8 * nb + b) * 1680;
+                int lane = i % 8;
+                std::memcpy(p + 2 * lane, raw + 208, 2);
+                for (int g = 0; g < 16; ++g) p[16 + 8*g + lane] = raw[192 + g];
+                for (int j = 0; j < 192; ++j)
+                    p[144 + j / 8 * 64 + 8 * lane + j % 8] = raw[j];
+            }
+#endif
+        CHECK(!oxe_plane_open(src, bytes - 1, rows));
+        auto *head = oxe_plane_open(src, bytes, rows);
+        CHECK(head);
+        CHECK(!munmap(src, bytes));
+        OxeHit best[16 * 32];
+        for (int nl = 1; nl <= 16; ++nl)
+            for (int k : {1, 2, 32}) {
+                OxeHit watch[] = {{NAN, first}, {NAN, rows - 1}, {NAN, first + 1}};
+                int parents[] = {nl - 1, 0, nl - 1};
+                CHECK(oxe_plane_topk(head, first, rows, acts, nl, k, best, watch, parents, 3));
+                for (int j = 0; j < 3; ++j)
+                    CHECK(same(watch[j].score, scores[parents[j] * n + watch[j].id - first]));
+                for (int i = 0; i < nl; ++i) {
+                    Hit local[32];
+                    for (int j = 0; j < k; ++j) {
+                        auto h = best[i*k+j];
+                        local[j] = {h.score, h.id - first};
+                    }
+                    verify(scores.data() + i*n, n, local, k);
+                }
+            }
+        CHECK(oxe_plane_topk(head, 0, rows, acts, 1, 2, best, nullptr, nullptr, 0));
+        Hit full[2] = {{0, 0}, {0, 1}};
+        for (int i = 0; i < n; ++i) insert(full, 2, {scores[i], first+i});
+        for (int i = 0; i < 2; ++i)
+            CHECK(best[i].id == full[i].id && same(best[i].score, full[i].score));
+        CHECK(!oxe_plane_topk(head, 0, rows, acts, 17, 1, best, nullptr, nullptr, 0));
+        oxe_plane_close(head);
+        printf("%d x 2048 production mapping, top-1/2/32, lanes 1..16 passed\n", rows);
+    }
+}
+
 // Args provided by plane_survival.py. Raw post-norm hidden states are read
 // in bounded batches. Shape and memory caps also apply to direct invocation.
 int main(int argc, char **argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "production")) {
+        production();
+        return 0;
+    }
     if (argc == 1) {
         test();
         return 0;

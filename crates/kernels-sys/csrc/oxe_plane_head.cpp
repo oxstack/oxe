@@ -1,0 +1,116 @@
+#include "oxe_plane_head.h"
+#include "../../qwen4exp/csrc/plane_head.inc"
+#include <cstdlib>
+#include <memory>
+#include <new>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/vfs.h>
+#include <unistd.h>
+#endif
+
+using namespace plane_head;
+struct OxePlane {
+    Head w;
+    size_t bytes;
+};
+
+#if defined(__linux__) && defined(O_TMPFILE)
+// Invert make_block_q6_Kx8 in bounded tiles. Write both streams directly
+// to an unnamed disk file. The kernel can evict clean pages even when the
+// engine has no swap. No writable mmap (ENOSPC must never deliver SIGBUS).
+static bool convert(int fd, const uint8_t *src, int rows) {
+    constexpr int tile = 64;
+    struct Tile { High hi[tile * 8]; Low lo[tile * 8]; };
+    std::unique_ptr<Tile> t(new (std::nothrow) Tile);
+    if (!t) return false;
+    for (int row = 0; row < rows; row += tile) {
+        for (int r = 0; r < tile; ++r) {
+            for (int b = 0; b < 8; ++b) {
+                const int lane = r % 8;
+                const auto *p = src + ((row + r) / 8 * 8 + b) * 1680;
+                uint8_t raw[210];
+                std::memcpy(raw + 208, p + lane * 2, 2);
+                for (int g = 0; g < 16; ++g) raw[192 + g] = p[16 + g * 8 + lane];
+                for (int g = 0; g < 24; ++g)
+                    std::memcpy(raw + g * 8, p + 144 + g * 64 + lane * 8, 8);
+                transpose<false>(raw, t->hi[r * 8 + b], t->lo[r * 8 + b], nullptr);
+            }
+        }
+        if (pwrite(fd, t->hi, sizeof(t->hi), row * 8 * sizeof(High)) != sizeof(t->hi) ||
+            pwrite(fd, t->lo, sizeof(t->lo), rows * 8 * sizeof(High) + row * 8 * sizeof(Low)) != sizeof(t->lo))
+            return false;
+    }
+    return true;
+}
+#endif
+
+OxePlane *oxe_plane_open(const void *packed, size_t bytes, int rows) {
+#if defined(__linux__) && defined(O_TMPFILE)
+    if (!packed || (rows != 130560 && rows != 248320) || bytes != size_t(rows) * 1680 || !supported())
+        return nullptr;
+    const char *home = std::getenv("HOME");
+    if (!home) return nullptr;
+    int fd = open(home, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return nullptr;
+    struct statfs fs{};
+    void *data = MAP_FAILED;
+    if (!fstatfs(fd, &fs) && fs.f_type != 0x01021994 /* tmpfs */ &&
+        convert(fd, static_cast<const uint8_t *>(packed), rows) && !fdatasync(fd))
+        data = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (data == MAP_FAILED) return nullptr;
+    auto *hi = static_cast<const High *>(data);
+    auto *lo = reinterpret_cast<const Low *>(hi + rows * 8);
+    auto *head = new (std::nothrow) OxePlane{{hi, lo, rows, 8}, bytes};
+    if (!head) munmap(data, bytes);
+    return head;
+#else
+    return nullptr;
+#endif
+}
+
+void oxe_plane_close(OxePlane *head) {
+#ifdef __linux__
+    if (head) munmap(const_cast<High *>(head->w.high), head->bytes);
+#endif
+    delete head;
+}
+
+bool oxe_plane_topk(const OxePlane *head, int begin, int end, const void *const *acts,
+                    int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw) {
+    if (!head || !acts || !hits || nl < 1 || nl > max_lanes || k < 1 || k > 256 ||
+        nw < 0 || nw > 32 || (nw && (!parents || !watch))) return false;
+    struct Work {
+        Scratch scratch;
+        Activation x[max_lanes][8];
+        Lane lanes[max_lanes];
+        Hit best[max_lanes][256], requested[32];
+    };
+    thread_local std::unique_ptr<Work> work(new (std::nothrow) Work);
+    if (!work) return false;
+    int next = 0, index[32];
+    for (int i = 0; i < nl; ++i) {
+        if (!acts[i]) return false;
+        std::memcpy(work->x[i], acts[i], sizeof(work->x[i]));
+        auto &lane = work->lanes[i];
+        lane = {work->x[i], work->best[i], work->requested + next};
+        for (int j = 0; j < nw; ++j) {
+            if (parents[j] != i) continue;
+            work->requested[next] = {0, watch[j].id};
+            index[j] = next++;
+            ++lane.count;
+        }
+    }
+    Traffic traffic;
+    if (next != nw || !plane_head::select(head->w, begin, end, work->lanes, nl, k, work->scratch, traffic))
+        return false;
+    for (int i = 0; i < nl; ++i)
+        for (int j = 0; j < k; ++j) {
+            auto h = work->best[i][j];
+            hits[i * k + j] = {h.score, h.id};
+        }
+    for (int j = 0; j < nw; ++j) watch[j].score = work->requested[index[j]].score;
+    return true;
+}

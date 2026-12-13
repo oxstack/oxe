@@ -2898,6 +2898,7 @@ impl Engine for OxeEngine {
         if self.eng.pos() + 1 > self.eng.n_ctx {
             return Err(EngineError("context full".into()));
         }
+        let _head = self.eng.argmax_head_scope();
         self.ws_last_step = None;
         // the head's argmax (model::Engine::step): first maximum in row order, the same
         // values the logits row holds, so it equals sampling::argmax of that row
@@ -2938,6 +2939,7 @@ impl Engine for OxeEngine {
         if self.eng.pos() + 1 > self.eng.n_ctx {
             return Err(EngineError("context full".into()));
         }
+        let _head = self.eng.argmax_head_scope();
         let mut out = Vec::new();
         if self.try_ws_sam_step(token, &mut out) {
             let g = out.clone();
