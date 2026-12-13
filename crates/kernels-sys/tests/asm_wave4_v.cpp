@@ -90,6 +90,19 @@ static void check(int reps) {
         }
         double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-start).count();
         fprintf(stderr, "Q%d_0 V hd=256 us/1024_rows=%.3f\n", Q4 ? 4 : 8, us/reps);
+
+        // flash_graph expands tiles into alignas(64) float vf[16][HEAD_D].
+        // Keep the misaligned single-row stress test above as well.
+        alignas(64) uint8_t rows[16][stride * 8];
+        alignas(64) float vf[16][HEAD_D];
+        for (auto &row : rows) memcpy(row, src, sizeof(row));
+        start = std::chrono::steady_clock::now();
+        for (int i = 0; i < reps; ++i)
+            for (int j = 0; j < 1024; ++j) expand<Q4>(rows[j%16], vf[j%16]);
+        us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-start).count();
+        for (auto &row : vf)
+            if (memcmp(row, out+1, sizeof(row))) abort();
+        fprintf(stderr, "Q%d_0 V hd=256 tile=16 us/1024_rows=%.3f\n", Q4 ? 4 : 8, us/reps);
     }
 }
 

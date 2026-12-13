@@ -196,11 +196,20 @@ entry oxe_w2_q8k
     subs w4, w4, #1
     b.ne 2b
 .Lreduce:
-.macro pack_q8k
+.macro pack_q8k extrema=0
+.if \extrema
+    // Negative and positive extrema already reduced. Scan only for
+    // opposite-sign ties, where the first occurrence selects the sign.
+    fneg s2,s1
+    fcmp s0,s2
+    fcsel s0,s0,s1,ge
+    b.ne 4f
+.else
     fmax v0.4s, v0.4s, v1.4s
     fmax v2.4s, v2.4s, v3.4s
     fmax v0.4s, v0.4s, v2.4s
     fmaxv s0, v0.4s
+.endif
     fcmp s0, #0.0
     b.eq 7f
     b.vs 4f
@@ -232,6 +241,37 @@ entry oxe_w2_q8k
     add x5, x1, #260
     fdiv s0, s31, s28
     str s0, [x1]
+.if \extrema
+    // For finite reciprocal scales the largest magnitude rounds to 127.
+    // The magic bias is a multiple of 256, so each low byte is the code.
+    // Keep the original saturating conversion for exceptional scales.
+    fmov w6, s28
+    ubfx w6, w6, #23, #8
+    cbz w6, 5f
+    cmp w6, #255
+    b.eq 5f
+.Lbytes\@:
+    ldp q0, q1, [x0]
+    ldp q2, q3, [x0, #32]
+    add x0, x0, #64
+    mov v4.16b, v29.16b
+    mov v5.16b, v29.16b
+    mov v6.16b, v29.16b
+    mov v7.16b, v29.16b
+    fmla v4.4s, v0.4s, v28.s[0]
+    fmla v5.4s, v1.4s, v28.s[0]
+    fmla v6.4s, v2.4s, v28.s[0]
+    fmla v7.4s, v3.4s, v28.s[0]
+    uzp1 v0.8h, v4.8h, v5.8h
+    uzp1 v1.8h, v6.8h, v7.8h
+    uzp1 v0.16b, v0.16b, v1.16b
+    saddlv h1, v0.16b
+    str q0, [x4], #16
+    str h1, [x5], #2
+    cmp x0, x3
+    b.ne .Lbytes\@
+    b 8f
+.endif
 5:
     ldp q0, q1, [x0]
     ldp q2, q3, [x0, #32]
@@ -549,6 +589,10 @@ qk 4
     subs w7, w7, #1
     b.eq 2f
 .endm
+.p2align 4
+.Lpv_extend:
+    .word 0x00ffffff,0x01ffffff,0x02ffffff,0x03ffffff
+    .word 0x04ffffff,0x05ffffff,0x06ffffff,0x07ffffff
 .macro pv cols
 entry oxe_w2_pv\cols
     movi v16.4s, #0
@@ -569,28 +613,35 @@ entry oxe_w2_pv\cols
     movi v31.4s, #0
     lsl x4, x4, #2
     lsl x6, x6, #2
-1:
-    prfm pldl1keep, [x1, x2, lsl #3]
-.if \cols == 4
-    ld1 {v5.16b}, [x1], x2
-    ld1 {v6.4s}, [x3], x4
-    sxtl2 v4.8h, v5.16b
-.else
-    ld1 {v5.8b}, [x1], x2
-    ld1 {v6.4s,v7.4s}, [x3], x4
+.if \cols == 8
+    adr x8, .Lpv_extend
+    ldp q2, q3, [x8]
 .endif
+1:
+.if \cols == 4
+    ldr q5, [x1]
+    ldr q6, [x3]
+    sxtl2 v4.8h, v5.16b
     sxtl v5.8h, v5.8b
     sxtl v0.4s, v5.4h
     sxtl2 v1.4s, v5.8h
-.if \cols == 4
     sxtl v2.4s, v4.4h
     sxtl2 v3.4s, v4.8h
-.endif
     scvtf v0.4s, v0.4s
     scvtf v1.4s, v1.4s
-.if \cols == 4
     scvtf v2.4s, v2.4s
     scvtf v3.4s, v3.4s
+.else
+    ldr d5, [x1]
+    ldp q6, q7, [x3]
+    tbl v0.16b, {v5.16b}, v2.16b
+    tbl v1.16b, {v5.16b}, v3.16b
+    scvtf v0.4s, v0.4s, #24
+    scvtf v1.4s, v1.4s, #24
+.endif
+    add x1, x1, x2
+    add x3, x3, x4
+.if \cols == 4
     pv16 16,17,18,19,0
     pv16 20,21,22,23,1
     pv16 24,25,26,27,2
@@ -743,10 +794,15 @@ finish oxe_w2_top1
     dup v22.4s, v18.s[3]
 .endm
 // v0 input, v5 output. v23..31 preserved.
-.macro exp4
+.macro exp4 cached=0
     mov v1.16b, v19.16b
+.if \cached
+    mov v2.16b, v25.16b
+    mov v3.16b, v31.16b
+.else
     dup v2.4s, v17.s[1]
     dup v3.4s, v17.s[3]
+.endif
     fmla v1.4s, v0.4s, v16.s[1]
     fsub v4.4s, v1.4s, v19.4s
     shl v1.4s, v1.4s, #23

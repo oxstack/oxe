@@ -1,0 +1,949 @@
+Snapdragon X Elite 12c (X1E80100) · 2026-12-13 · 7.3.6-47-omarchy
+Engine e0bc6eceac9327dc5d947ff00b1f5731855fe101 · MemorySwapMax=0 · USB PD online
+
+## Release server SHA-256
+
+8aeb36f54d70977b4c497609a09285069901b1dee14255294326fc618aad6959  oxe-server-off
+0102c6b9bb596bab3abf823908741c716cbcd973978bc31264a3f774df6516ec  oxe-server-on
+
+## MiniCPM5-15B-A2.5B Q4_K_M · OXE2 verification
+
+layer=0 kind=ffn types=[12, 12, 14] experts=1 silent=0 rows=8192
+layer=1 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=1 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=2 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=2 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=3 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=3 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=4 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=4 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=5 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=5 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=6 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=6 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=7 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=7 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=8 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=8 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=9 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=9 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=10 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=10 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=11 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=11 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=12 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=12 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=13 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=13 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=14 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=14 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=15 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=15 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=16 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=16 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=17 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=17 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=18 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=18 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=19 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=19 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=20 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=20 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=21 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=21 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=22 kind=ffn_exps types=[12, 12, 12] experts=160 silent=0 rows=81920
+layer=22 kind=ffn_shexp types=[12, 12, 12] experts=1 silent=0 rows=512
+layer=23 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=23 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=24 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=24 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=25 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=25 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=26 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=26 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+layer=27 kind=ffn_exps types=[12, 12, 14] experts=160 silent=0 rows=81920
+layer=27 kind=ffn_shexp types=[12, 12, 14] experts=1 silent=0 rows=512
+verify source_sha256=658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523 rows=2233856 silent=0 packed=0 image_bytes=4096 pair_bytes=5146804224 pair_saved=0 down_saved=0 ffn_bytes=8290344960 saved_bytes=0 saved_MB=0.000000 saved_pct=0.000000
+image_sha256=26a4d882b9029fc3b7fe53f84f050998cb09f043a77946ad8330e98a620c560e
+head shard=0 type=14 shape=[2048, 130560] offset=5150240
+experts=4348 f32_pairs=11138560 nonzero=11138560 mismatches=0
+
+## Qwen4-35B-A3B UD-Q4_K_S (two shards) · OXE2 verification
+
+layer=0 kind=ffn_exps types=[23, 23, 13] experts=256 silent=0 rows=131072
+layer=0 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=1 kind=ffn_exps types=[23, 23, 13] experts=256 silent=0 rows=131072
+layer=1 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=2 kind=ffn_exps types=[23, 23, 13] experts=256 silent=0 rows=131072
+layer=2 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=3 kind=ffn_exps types=[23, 23, 13] experts=256 silent=0 rows=131072
+layer=3 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=4 kind=ffn_exps types=[23, 23, 13] experts=256 silent=0 rows=131072
+layer=4 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=5 kind=ffn_exps types=[23, 23, 13] experts=256 silent=0 rows=131072
+layer=5 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=6 kind=ffn_exps types=[23, 23, 13] experts=256 silent=0 rows=131072
+layer=6 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=7 kind=ffn_exps types=[23, 23, 13] experts=256 silent=0 rows=131072
+layer=7 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=8 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=8 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=9 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=9 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=10 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=10 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=11 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=11 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=12 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=12 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=13 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=13 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=14 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=14 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=15 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=15 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=16 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=16 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=17 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=17 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=18 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=18 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=19 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=19 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=20 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=20 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=21 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=21 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=22 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=22 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=23 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=23 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=24 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=24 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=25 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=25 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=26 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=26 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=27 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=27 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=28 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=28 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=29 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=29 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=30 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=30 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=31 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=31 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=32 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=32 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=33 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=33 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=34 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=34 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=35 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=35 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=36 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=36 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=37 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=37 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=38 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=38 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=39 kind=ffn_exps types=[12, 12, 13] experts=256 silent=0 rows=131072
+layer=39 kind=ffn_shexp types=[8, 8, 8] experts=1 silent=0 rows=512
+layer=40 kind=ffn_exps types=[13, 13, 13] experts=256 silent=0 rows=131072
+layer=40 kind=ffn_shexp types=[13, 13, 13] experts=1 silent=0 rows=512
+verify source_sha256=d44eba161cd7032656b7f48d8d975848f1ef6519e85eb1ed829e5d3081a148ea rows=5394944 silent=0 packed=0 image_bytes=4096 pair_bytes=12405047296 pair_saved=0 down_saved=0 ffn_bytes=20016857088 saved_bytes=0 saved_MB=0.000000 saved_pct=0.000000
+image_sha256=9b7c313897b01ec07b20fe82350e0fb5584b5fcba85e9a778d968dfc1e414150
+head shard=0 type=14 shape=[2048, 248320] offset=21952266336
+experts=10537 f32_pairs=26974720 nonzero=26974720 mismatches=0
+
+## Turnip · gemm_bench --check
+
+device=Adreno X1-85 api=1.4.363 timestampPeriod=52.083332
+packed signed=0 mixed=1 use_mixed=1
+case                                          R      K     T     gpu_ms    wall_ms     GMAC/s     check
+signed reference                              8     33     5      0.003      0.044        0.4  0/40 bad
+mixed                                         8     33     5      0.003      0.043        0.5  0/40 bad
+signed reference                              8     31     7      0.003      0.044        0.5  0/56 bad
+mixed                                         8     31     7      0.003      0.043        0.6  0/56 bad
+signed wrap                                   8 262147     5     19.390     20.434        0.5  0/40 bad
+mixed wrap                                    8 262147     5     16.421     17.750        0.6  0/40 bad
+
+## IR3 · XOR and dot instructions from a separate --check disassembly
+
+MESA: info: @const(c12.x)	0x4f7ffffe, 0x0000ffff, 0x80808080, 0xd0d0d0d0
+MESA: info: (sy)(nop2) xor.b r6.z, (last)r6.z, c12.z
+MESA: info: dp4acc.mixed.low r4.w, (last)r6.x, r6.z, (last)r4.w
+MESA: info: @const(c12.x)	0x4f7ffffe, 0x0000ffff, 0x80808080, 0xd0d0d0d0
+MESA: info: (sy)xor.b r10.y, (last)r10.y, c12.z
+MESA: info: xor.b r10.z, (last)r10.z, c12.z
+MESA: info: xor.b r10.w, (last)r10.w, c12.z
+MESA: info: xor.b r11.x, (last)r11.x, c12.z
+MESA: info: dp4acc.mixed.low r4.w, r9.x, r10.y, (last)r4.w
+MESA: info: dp4acc.mixed.low r8.x, r9.x, r10.z, (last)r8.x
+MESA: info: dp4acc.mixed.low r8.y, r9.x, r10.w, (last)r8.y
+MESA: info: dp4acc.mixed.low r8.z, (last)r9.x, r11.x, (last)r8.z
+
+## Turnip · gemm_bench
+
+device=Adreno X1-85 api=1.4.363 timestampPeriod=52.083332
+packed signed=0 mixed=1 use_mixed=1
+case                                          R      K     T     gpu_ms    wall_ms     GMAC/s     check
+int8 dot4x8 peak (registers only)           512   2048   512      3.723      3.926      288.4  -
+fp16 vec4 fma peak (registers only)         512   2048   512     11.276     12.301       95.2  -
+int8 GEMM 1 token/invocation                512   2048   256     13.273     14.337       20.2  0/64 bad
+int8 GEMM 4 tokens/invocation               512   2048   256      4.959      6.005       54.1  0/64 bad
+int8 GEMM 4 tokens/invocation (qkv)        8192   2048   256    228.390    229.477       18.8  0/64 bad
+fp16 GEMM 1 token/invocation                512   2048   256     46.000     47.210        5.8  0/64 bad, rel 0.0e+00
+fp16 GEMM 4 tokens/invocation               512   2048   256     14.289     15.525       18.8  0/64 bad, rel 0.0e+00
+fp16 GEMM 4 tokens/invocation (qkv)        8192   2048   256    482.354    483.373        8.9  0/64 bad, rel 0.0e+00
+fp16 GEMM 4 tokens, 24-token ubatch        8192   2048    24     45.479     46.759        8.9  0/64 bad, rel 0.0e+00
+sync: empty dispatch submit->fence  median 149 us  min 52  p90 424
+
+## All-output INT8 controls · parity only, run during compilation
+
+mixed full parity
+int8 GEMM 1 token/invocation 512 2048 256 0/131072 bad
+int8 GEMM 4 tokens/invocation 512 2048 256 0/131072 bad
+int8 GEMM 4 tokens/invocation (qkv) 8192 2048 256 0/2097152 bad
+signed full parity
+int8 GEMM 1 token/invocation 512 2048 256 0/131072 bad
+int8 GEMM 4 tokens/invocation 512 2048 256 0/131072 bad
+int8 GEMM 4 tokens/invocation (qkv) 8192 2048 256 0/2097152 bad
+
+## Stock queue and original DMA-BUF probes
+
+Running tools/upstream/validate_fastrpc_queue.sh --offline
+host-only PASS: 8 epochs, lengths 1..112, wrap, full, STOP, malformed and timeout
+process fd count restored
+mock PASS: queue, stock fallback, readiness, faults, fd teardown
+status=0
+Running tools/upstream/validate_fastrpc_queue.sh --probe /dev/fastrpc-cdsp
+queue ioctl absent (stock ABI)
+process fd count restored
+status=77
+Running tools/upstream/test_dmabuf_fastrpc_turnip.sh
+open heap: Permission denied
+SKIP: open heap
+GPU Adreno X1-85 (turnip Mesa driver), /dev/dma_heap/system
+status=77
+Running tools/upstream/test_dmabuf_fastrpc_turnip.sh --export
+GPU Adreno X1-85 (turnip Mesa driver), Vulkan export
+FastRPC mapping established (no DSP kernel invoked)
+PASS: 8 x 256 CPU/GPU tile checksums, no staging buffer; FastRPC map/unmap passed; kernel bounce unverified
+status=0
+Running tools/upstream/test_dmabuf_fastrpc_turnip.sh --roundtrip
+GPU Adreno X1-85 (turnip Mesa driver), Vulkan export + reimport
+FastRPC mapping established (no DSP kernel invoked)
+PASS: 8 x 256 CPU/GPU tile checksums, no staging buffer; FastRPC map/unmap passed; kernel bounce unverified
+status=0
+Running tools/upstream/test_dmabuf_fastrpc_turnip.sh --gpu-only
+open heap: Permission denied
+SKIP: open heap
+GPU Adreno X1-85 (turnip Mesa driver), /dev/dma_heap/system
+status=77
+Running tools/upstream/test_dmabuf_fastrpc_turnip.sh --gpu-only --export
+GPU Adreno X1-85 (turnip Mesa driver), Vulkan export
+PASS: 8 x 256 CPU/GPU tile checksums, no staging buffer; FastRPC not tested; kernel bounce unverified
+status=0
+Running tools/upstream/test_dmabuf_fastrpc_turnip.sh --gpu-only --roundtrip
+GPU Adreno X1-85 (turnip Mesa driver), Vulkan export + reimport
+PASS: 8 x 256 CPU/GPU tile checksums, no staging buffer; FastRPC not tested; kernel bounce unverified
+status=0
+
+## System heap after changing only the heap open mode
+
+GPU Adreno X1-85 (turnip Mesa driver), /dev/dma_heap/system
+FastRPC mapping established (no DSP kernel invoked)
+PASS: 8 x 256 CPU/GPU tile checksums, no staging buffer; FastRPC map/unmap passed; kernel bounce unverified
+GPU Adreno X1-85 (turnip Mesa driver), /dev/dma_heap/system
+PASS: 8 x 256 CPU/GPU tile checksums, no staging buffer; FastRPC not tested; kernel bounce unverified
+
+## 112-byte echo · stock live validator
+
+queue ioctl absent (stock ABI)
+stock interrupt n=4096 bytes=112 RTT us p50=283.752 p95=588.494 p99=807.350
+stock poll n=4096 bytes=112 RTT us p50=295.679 p95=373.284 p99=391.253
+remote close 0, live status 77
+
+## 4A · 500 repetitions
+
+off
+rms4 4096              19231.0 ns/call
+residual+rms4 4096     20782.4 ns/call
+GDN gate 128             177.9 ns/call
+verify RMS 4x4096      19734.3 ns/call
+gate4 4096             10857.0 ns/call
+gate 4096               2725.3 ns/call
+neox F16 128              23.1 ns/call
+neox Q8_0 128             52.4 ns/call
+pair F16 128              31.5 ns/call
+pair Q8_0 128             58.4 ns/call
+router 256/8             752.0 ns/call
+on
+rms4 4096               7751.8 ns/call
+residual+rms4 4096      7621.1 ns/call
+GDN gate 128             174.3 ns/call
+verify RMS 4x4096       7813.8 ns/call
+gate4 4096             12207.4 ns/call
+gate 4096               3045.8 ns/call
+neox F16 128              19.4 ns/call
+neox Q8_0 128             23.8 ns/call
+pair F16 128              19.4 ns/call
+pair Q8_0 128             31.6 ns/call
+router 256/8             418.3 ns/call
+Bitwise match (6040576 bytes), ten assembly leaves, no stack accesses
+
+## 4B · 30 repetitions
+
+Bitwise match across 7626960 bytes
+off
+type=4 lanes=1 rows=8192 K=2048 us/call=347.666
+type=4 lanes=2 rows=8192 K=2048 us/call=526.205
+type=4 lanes=3 rows=8192 K=2048 us/call=791.230
+type=4 lanes=4 rows=8192 K=2048 us/call=800.551
+type=4 lanes=5 rows=8192 K=2048 us/call=908.069
+type=4 lanes=6 rows=8192 K=2048 us/call=916.038
+type=4 lanes=7 rows=8192 K=2048 us/call=1200.993
+type=4 lanes=8 rows=8192 K=2048 us/call=1212.551
+type=4 lanes=9 rows=8192 K=2048 us/call=1471.514
+type=4 lanes=10 rows=8192 K=2048 us/call=1506.195
+type=4 lanes=11 rows=8192 K=2048 us/call=1773.772
+type=4 lanes=12 rows=8192 K=2048 us/call=1784.164
+type=4 lanes=13 rows=8192 K=2048 us/call=2026.140
+type=4 lanes=14 rows=8192 K=2048 us/call=2040.130
+type=4 lanes=15 rows=8192 K=2048 us/call=2442.010
+type=4 lanes=16 rows=8192 K=2048 us/call=2447.789
+type=6 lanes=1 rows=8192 K=2048 us/call=584.405
+type=6 lanes=2 rows=8192 K=2048 us/call=844.609
+type=6 lanes=3 rows=8192 K=2048 us/call=1006.190
+type=6 lanes=4 rows=8192 K=2048 us/call=1011.936
+type=6 lanes=5 rows=8192 K=2048 us/call=1577.751
+type=6 lanes=6 rows=8192 K=2048 us/call=1590.767
+type=6 lanes=7 rows=8192 K=2048 us/call=2055.343
+type=6 lanes=8 rows=8192 K=2048 us/call=2073.430
+type=6 lanes=9 rows=8192 K=2048 us/call=1400.082
+type=6 lanes=10 rows=8192 K=2048 us/call=1407.859
+type=6 lanes=11 rows=8192 K=2048 us/call=1657.504
+type=6 lanes=12 rows=8192 K=2048 us/call=1672.452
+type=6 lanes=13 rows=8192 K=2048 us/call=1854.431
+type=6 lanes=14 rows=8192 K=2048 us/call=1865.389
+type=6 lanes=15 rows=8192 K=2048 us/call=2071.870
+type=6 lanes=16 rows=8192 K=2048 us/call=2088.045
+type=80 lanes=1 rows=8192 K=2048 us/call=285.903
+type=80 lanes=2 rows=8192 K=2048 us/call=379.529
+type=80 lanes=3 rows=8192 K=2048 us/call=455.998
+type=80 lanes=4 rows=8192 K=2048 us/call=394.550
+type=80 lanes=5 rows=8192 K=2048 us/call=571.192
+type=80 lanes=6 rows=8192 K=2048 us/call=573.949
+type=80 lanes=7 rows=8192 K=2048 us/call=750.500
+type=80 lanes=8 rows=8192 K=2048 us/call=742.844
+type=80 lanes=9 rows=8192 K=2048 us/call=981.261
+type=80 lanes=10 rows=8192 K=2048 us/call=999.212
+type=80 lanes=11 rows=8192 K=2048 us/call=1225.759
+type=80 lanes=12 rows=8192 K=2048 us/call=1242.888
+type=80 lanes=13 rows=8192 K=2048 us/call=1462.553
+type=80 lanes=14 rows=8192 K=2048 us/call=1480.034
+type=80 lanes=15 rows=8192 K=2048 us/call=1624.736
+type=80 lanes=16 rows=8192 K=2048 us/call=1631.898
+F16 hd=128 len=512 heads=1 QK_us=3.854 softmax_PV_us=2.865
+Q8_0 hd=128 len=512 heads=1 QK_us=3.646 softmax_PV_us=10.229
+F16 hd=128 len=512 heads=2 QK_us=5.038 softmax_PV_us=3.484
+Q8_0 hd=128 len=512 heads=2 QK_us=3.811 softmax_PV_us=10.590
+F16 hd=128 len=512 heads=3 QK_us=6.321 softmax_PV_us=4.425
+Q8_0 hd=128 len=512 heads=3 QK_us=3.938 softmax_PV_us=11.193
+F16 hd=128 len=512 heads=4 QK_us=7.271 softmax_PV_us=5.526
+Q8_0 hd=128 len=512 heads=4 QK_us=4.042 softmax_PV_us=10.729
+F16 hd=128 len=512 heads=5 QK_us=9.427 softmax_PV_us=7.311
+Q8_0 hd=128 len=512 heads=5 QK_us=7.203 softmax_PV_us=17.358
+F16 hd=128 len=512 heads=6 QK_us=10.580 softmax_PV_us=8.264
+Q8_0 hd=128 len=512 heads=6 QK_us=7.382 softmax_PV_us=17.936
+F16 hd=128 len=512 heads=7 QK_us=11.802 softmax_PV_us=9.443
+Q8_0 hd=128 len=512 heads=7 QK_us=7.495 softmax_PV_us=18.434
+F16 hd=128 len=512 heads=8 QK_us=13.354 softmax_PV_us=10.979
+Q8_0 hd=128 len=512 heads=8 QK_us=4.948 softmax_PV_us=18.089
+F16 hd=128 len=512 heads=9 QK_us=15.436 softmax_PV_us=12.793
+Q8_0 hd=128 len=512 heads=9 QK_us=7.245 softmax_PV_us=27.781
+F16 hd=128 len=512 heads=10 QK_us=16.708 softmax_PV_us=13.436
+Q8_0 hd=128 len=512 heads=10 QK_us=7.434 softmax_PV_us=27.943
+F16 hd=128 len=512 heads=11 QK_us=18.215 softmax_PV_us=14.587
+Q8_0 hd=128 len=512 heads=11 QK_us=7.717 softmax_PV_us=28.457
+F16 hd=128 len=512 heads=12 QK_us=19.787 softmax_PV_us=15.887
+Q8_0 hd=128 len=512 heads=12 QK_us=7.870 softmax_PV_us=28.170
+F16 hd=128 len=512 heads=13 QK_us=22.148 softmax_PV_us=17.724
+Q8_0 hd=128 len=512 heads=13 QK_us=9.804 softmax_PV_us=35.917
+F16 hd=128 len=512 heads=14 QK_us=23.401 softmax_PV_us=18.434
+Q8_0 hd=128 len=512 heads=14 QK_us=9.972 softmax_PV_us=36.288
+F16 hd=128 len=512 heads=15 QK_us=24.689 softmax_PV_us=19.847
+Q8_0 hd=128 len=512 heads=15 QK_us=10.194 softmax_PV_us=36.795
+F16 hd=128 len=512 heads=16 QK_us=26.316 softmax_PV_us=21.495
+Q8_0 hd=128 len=512 heads=16 QK_us=10.179 softmax_PV_us=36.797
+F16 GQA=4 QK hd=256 us/1024_rows=213.390
+Q8_0 GQA=4 QK hd=256 us/1024_rows=121.457
+F16 GQA=8 QK hd=256 us/1024_rows=230.625
+Q8_0 GQA=8 QK hd=256 us/1024_rows=124.154
+F16 GQA=12 QK hd=256 us/1024_rows=277.667
+Q8_0 GQA=12 QK hd=256 us/1024_rows=251.919
+F16 GQA=16 QK hd=256 us/1024_rows=363.437
+Q8_0 GQA=16 QK hd=256 us/1024_rows=292.459
+IQ4_XS M=1 rows=8192 K=2048 us/call=533.459
+Q4_0 V hd=256 us/1024_rows=21.960
+Q8_0 V hd=256 us/1024_rows=23.245
+on
+type=4 lanes=1 rows=8192 K=2048 us/call=317.490
+type=4 lanes=2 rows=8192 K=2048 us/call=429.060
+type=4 lanes=3 rows=8192 K=2048 us/call=603.557
+type=4 lanes=4 rows=8192 K=2048 us/call=606.850
+type=4 lanes=5 rows=8192 K=2048 us/call=806.480
+type=4 lanes=6 rows=8192 K=2048 us/call=816.779
+type=4 lanes=7 rows=8192 K=2048 us/call=1146.930
+type=4 lanes=8 rows=8192 K=2048 us/call=1163.585
+type=4 lanes=9 rows=8192 K=2048 us/call=1308.465
+type=4 lanes=10 rows=8192 K=2048 us/call=1320.993
+type=4 lanes=11 rows=8192 K=2048 us/call=1529.503
+type=4 lanes=12 rows=8192 K=2048 us/call=1551.715
+type=4 lanes=13 rows=8192 K=2048 us/call=1785.076
+type=4 lanes=14 rows=8192 K=2048 us/call=1798.821
+type=4 lanes=15 rows=8192 K=2048 us/call=2067.208
+type=4 lanes=16 rows=8192 K=2048 us/call=2083.094
+type=6 lanes=1 rows=8192 K=2048 us/call=534.832
+type=6 lanes=2 rows=8192 K=2048 us/call=640.873
+type=6 lanes=3 rows=8192 K=2048 us/call=737.104
+type=6 lanes=4 rows=8192 K=2048 us/call=745.280
+type=6 lanes=5 rows=8192 K=2048 us/call=881.434
+type=6 lanes=6 rows=8192 K=2048 us/call=882.104
+type=6 lanes=7 rows=8192 K=2048 us/call=1043.371
+type=6 lanes=8 rows=8192 K=2048 us/call=1049.310
+type=6 lanes=9 rows=8192 K=2048 us/call=1209.379
+type=6 lanes=10 rows=8192 K=2048 us/call=1213.091
+type=6 lanes=11 rows=8192 K=2048 us/call=1377.934
+type=6 lanes=12 rows=8192 K=2048 us/call=1374.614
+type=6 lanes=13 rows=8192 K=2048 us/call=1546.939
+type=6 lanes=14 rows=8192 K=2048 us/call=1551.975
+type=6 lanes=15 rows=8192 K=2048 us/call=1758.982
+type=6 lanes=16 rows=8192 K=2048 us/call=1770.518
+type=80 lanes=1 rows=8192 K=2048 us/call=419.748
+type=80 lanes=2 rows=8192 K=2048 us/call=296.382
+type=80 lanes=3 rows=8192 K=2048 us/call=470.863
+type=80 lanes=4 rows=8192 K=2048 us/call=471.535
+type=80 lanes=5 rows=8192 K=2048 us/call=684.205
+type=80 lanes=6 rows=8192 K=2048 us/call=682.875
+type=80 lanes=7 rows=8192 K=2048 us/call=893.314
+type=80 lanes=8 rows=8192 K=2048 us/call=894.469
+type=80 lanes=9 rows=8192 K=2048 us/call=1110.168
+type=80 lanes=10 rows=8192 K=2048 us/call=1106.920
+type=80 lanes=11 rows=8192 K=2048 us/call=1304.669
+type=80 lanes=12 rows=8192 K=2048 us/call=1303.512
+type=80 lanes=13 rows=8192 K=2048 us/call=1520.730
+type=80 lanes=14 rows=8192 K=2048 us/call=1522.011
+type=80 lanes=15 rows=8192 K=2048 us/call=1725.221
+type=80 lanes=16 rows=8192 K=2048 us/call=1731.355
+F16 hd=128 len=512 heads=1 QK_us=3.604 softmax_PV_us=2.366
+Q8_0 hd=128 len=512 heads=1 QK_us=1.719 softmax_PV_us=10.977
+F16 hd=128 len=512 heads=2 QK_us=5.464 softmax_PV_us=3.214
+Q8_0 hd=128 len=512 heads=2 QK_us=1.993 softmax_PV_us=11.606
+F16 hd=128 len=512 heads=3 QK_us=6.205 softmax_PV_us=4.479
+Q8_0 hd=128 len=512 heads=3 QK_us=2.802 softmax_PV_us=11.773
+F16 hd=128 len=512 heads=4 QK_us=7.266 softmax_PV_us=5.592
+Q8_0 hd=128 len=512 heads=4 QK_us=3.556 softmax_PV_us=11.511
+F16 hd=128 len=512 heads=5 QK_us=9.224 softmax_PV_us=7.052
+Q8_0 hd=128 len=512 heads=5 QK_us=5.266 softmax_PV_us=18.573
+F16 hd=128 len=512 heads=6 QK_us=10.771 softmax_PV_us=8.292
+Q8_0 hd=128 len=512 heads=6 QK_us=5.769 softmax_PV_us=18.854
+F16 hd=128 len=512 heads=7 QK_us=11.844 softmax_PV_us=9.380
+Q8_0 hd=128 len=512 heads=7 QK_us=6.380 softmax_PV_us=19.283
+F16 hd=128 len=512 heads=8 QK_us=13.528 softmax_PV_us=10.912
+Q8_0 hd=128 len=512 heads=8 QK_us=4.885 softmax_PV_us=18.908
+F16 hd=128 len=512 heads=9 QK_us=15.623 softmax_PV_us=12.361
+Q8_0 hd=128 len=512 heads=9 QK_us=7.620 softmax_PV_us=28.998
+F16 hd=128 len=512 heads=10 QK_us=17.111 softmax_PV_us=13.458
+Q8_0 hd=128 len=512 heads=10 QK_us=7.748 softmax_PV_us=29.085
+F16 hd=128 len=512 heads=11 QK_us=18.292 softmax_PV_us=14.938
+Q8_0 hd=128 len=512 heads=11 QK_us=7.927 softmax_PV_us=29.761
+F16 hd=128 len=512 heads=12 QK_us=20.217 softmax_PV_us=16.134
+Q8_0 hd=128 len=512 heads=12 QK_us=7.955 softmax_PV_us=29.073
+F16 hd=128 len=512 heads=13 QK_us=22.110 softmax_PV_us=17.656
+Q8_0 hd=128 len=512 heads=13 QK_us=9.984 softmax_PV_us=37.148
+F16 hd=128 len=512 heads=14 QK_us=24.084 softmax_PV_us=18.927
+Q8_0 hd=128 len=512 heads=14 QK_us=10.281 softmax_PV_us=37.544
+F16 hd=128 len=512 heads=15 QK_us=25.360 softmax_PV_us=20.287
+Q8_0 hd=128 len=512 heads=15 QK_us=10.271 softmax_PV_us=38.233
+F16 hd=128 len=512 heads=16 QK_us=26.636 softmax_PV_us=21.658
+Q8_0 hd=128 len=512 heads=16 QK_us=10.340 softmax_PV_us=37.749
+F16 GQA=4 QK hd=256 us/1024_rows=53.584
+Q8_0 GQA=4 QK hd=256 us/1024_rows=42.507
+F16 GQA=8 QK hd=256 us/1024_rows=71.101
+Q8_0 GQA=8 QK hd=256 us/1024_rows=71.365
+F16 GQA=12 QK hd=256 us/1024_rows=86.364
+Q8_0 GQA=12 QK hd=256 us/1024_rows=112.141
+F16 GQA=16 QK hd=256 us/1024_rows=120.317
+Q8_0 GQA=16 QK hd=256 us/1024_rows=139.371
+IQ4_XS M=1 rows=8192 K=2048 us/call=496.995
+Q4_0 V hd=256 us/1024_rows=22.766
+Q8_0 V hd=256 us/1024_rows=24.136
+on
+type=4 lanes=1 rows=8192 K=2048 us/call=316.063
+type=4 lanes=2 rows=8192 K=2048 us/call=429.941
+type=4 lanes=3 rows=8192 K=2048 us/call=602.202
+type=4 lanes=4 rows=8192 K=2048 us/call=606.765
+type=4 lanes=5 rows=8192 K=2048 us/call=809.567
+type=4 lanes=6 rows=8192 K=2048 us/call=820.532
+type=4 lanes=7 rows=8192 K=2048 us/call=1148.700
+type=4 lanes=8 rows=8192 K=2048 us/call=1167.004
+type=4 lanes=9 rows=8192 K=2048 us/call=1311.359
+type=4 lanes=10 rows=8192 K=2048 us/call=1329.088
+type=4 lanes=11 rows=8192 K=2048 us/call=1535.006
+type=4 lanes=12 rows=8192 K=2048 us/call=1552.720
+type=4 lanes=13 rows=8192 K=2048 us/call=1789.833
+type=4 lanes=14 rows=8192 K=2048 us/call=1798.128
+type=4 lanes=15 rows=8192 K=2048 us/call=2068.240
+type=4 lanes=16 rows=8192 K=2048 us/call=2075.488
+type=6 lanes=1 rows=8192 K=2048 us/call=518.066
+type=6 lanes=2 rows=8192 K=2048 us/call=605.621
+type=6 lanes=3 rows=8192 K=2048 us/call=729.854
+type=6 lanes=4 rows=8192 K=2048 us/call=731.398
+type=6 lanes=5 rows=8192 K=2048 us/call=878.178
+type=6 lanes=6 rows=8192 K=2048 us/call=879.783
+type=6 lanes=7 rows=8192 K=2048 us/call=1043.457
+type=6 lanes=8 rows=8192 K=2048 us/call=1048.008
+type=6 lanes=9 rows=8192 K=2048 us/call=1209.098
+type=6 lanes=10 rows=8192 K=2048 us/call=1211.992
+type=6 lanes=11 rows=8192 K=2048 us/call=1378.260
+type=6 lanes=12 rows=8192 K=2048 us/call=1379.970
+type=6 lanes=13 rows=8192 K=2048 us/call=1545.541
+type=6 lanes=14 rows=8192 K=2048 us/call=1556.928
+type=6 lanes=15 rows=8192 K=2048 us/call=1756.128
+type=6 lanes=16 rows=8192 K=2048 us/call=1774.112
+type=80 lanes=1 rows=8192 K=2048 us/call=418.784
+type=80 lanes=2 rows=8192 K=2048 us/call=329.904
+type=80 lanes=3 rows=8192 K=2048 us/call=471.632
+type=80 lanes=4 rows=8192 K=2048 us/call=476.327
+type=80 lanes=5 rows=8192 K=2048 us/call=684.816
+type=80 lanes=6 rows=8192 K=2048 us/call=683.457
+type=80 lanes=7 rows=8192 K=2048 us/call=893.048
+type=80 lanes=8 rows=8192 K=2048 us/call=893.403
+type=80 lanes=9 rows=8192 K=2048 us/call=1107.994
+type=80 lanes=10 rows=8192 K=2048 us/call=1107.234
+type=80 lanes=11 rows=8192 K=2048 us/call=1305.621
+type=80 lanes=12 rows=8192 K=2048 us/call=1303.718
+type=80 lanes=13 rows=8192 K=2048 us/call=1515.178
+type=80 lanes=14 rows=8192 K=2048 us/call=1515.397
+type=80 lanes=15 rows=8192 K=2048 us/call=1719.296
+type=80 lanes=16 rows=8192 K=2048 us/call=1717.617
+F16 hd=128 len=512 heads=1 QK_us=3.613 softmax_PV_us=2.333
+Q8_0 hd=128 len=512 heads=1 QK_us=1.719 softmax_PV_us=10.995
+F16 hd=128 len=512 heads=2 QK_us=4.656 softmax_PV_us=3.847
+Q8_0 hd=128 len=512 heads=2 QK_us=1.995 softmax_PV_us=11.408
+F16 hd=128 len=512 heads=3 QK_us=6.195 softmax_PV_us=4.458
+Q8_0 hd=128 len=512 heads=3 QK_us=2.807 softmax_PV_us=11.766
+F16 hd=128 len=512 heads=4 QK_us=7.453 softmax_PV_us=5.568
+Q8_0 hd=128 len=512 heads=4 QK_us=3.557 softmax_PV_us=11.314
+F16 hd=128 len=512 heads=5 QK_us=9.085 softmax_PV_us=7.188
+Q8_0 hd=128 len=512 heads=5 QK_us=5.271 softmax_PV_us=18.511
+F16 hd=128 len=512 heads=6 QK_us=10.748 softmax_PV_us=8.273
+Q8_0 hd=128 len=512 heads=6 QK_us=5.561 softmax_PV_us=19.219
+F16 hd=128 len=512 heads=7 QK_us=11.974 softmax_PV_us=9.399
+Q8_0 hd=128 len=512 heads=7 QK_us=6.385 softmax_PV_us=19.304
+F16 hd=128 len=512 heads=8 QK_us=13.511 softmax_PV_us=10.724
+Q8_0 hd=128 len=512 heads=8 QK_us=4.882 softmax_PV_us=19.000
+F16 hd=128 len=512 heads=9 QK_us=15.649 softmax_PV_us=12.261
+Q8_0 hd=128 len=512 heads=9 QK_us=7.568 softmax_PV_us=28.818
+F16 hd=128 len=512 heads=10 QK_us=17.011 softmax_PV_us=13.523
+Q8_0 hd=128 len=512 heads=10 QK_us=7.724 softmax_PV_us=29.110
+F16 hd=128 len=512 heads=11 QK_us=18.332 softmax_PV_us=14.929
+Q8_0 hd=128 len=512 heads=11 QK_us=7.939 softmax_PV_us=29.552
+F16 hd=128 len=512 heads=12 QK_us=20.016 softmax_PV_us=16.151
+Q8_0 hd=128 len=512 heads=12 QK_us=8.181 softmax_PV_us=29.163
+F16 hd=128 len=512 heads=13 QK_us=22.169 softmax_PV_us=17.667
+Q8_0 hd=128 len=512 heads=13 QK_us=9.981 softmax_PV_us=37.292
+F16 hd=128 len=512 heads=14 QK_us=23.991 softmax_PV_us=18.927
+Q8_0 hd=128 len=512 heads=14 QK_us=10.297 softmax_PV_us=37.571
+F16 hd=128 len=512 heads=15 QK_us=25.556 softmax_PV_us=20.177
+Q8_0 hd=128 len=512 heads=15 QK_us=10.271 softmax_PV_us=38.304
+F16 hd=128 len=512 heads=16 QK_us=26.636 softmax_PV_us=21.323
+Q8_0 hd=128 len=512 heads=16 QK_us=10.328 softmax_PV_us=37.749
+F16 GQA=4 QK hd=256 us/1024_rows=53.240
+Q8_0 GQA=4 QK hd=256 us/1024_rows=42.552
+F16 GQA=8 QK hd=256 us/1024_rows=70.876
+Q8_0 GQA=8 QK hd=256 us/1024_rows=70.995
+F16 GQA=12 QK hd=256 us/1024_rows=86.289
+Q8_0 GQA=12 QK hd=256 us/1024_rows=112.338
+F16 GQA=16 QK hd=256 us/1024_rows=120.673
+Q8_0 GQA=16 QK hd=256 us/1024_rows=139.536
+IQ4_XS M=1 rows=8192 K=2048 us/call=538.202
+Q4_0 V hd=256 us/1024_rows=18.877
+Q8_0 V hd=256 us/1024_rows=24.118
+off
+type=4 lanes=1 rows=8192 K=2048 us/call=349.834
+type=4 lanes=2 rows=8192 K=2048 us/call=528.645
+type=4 lanes=3 rows=8192 K=2048 us/call=790.792
+type=4 lanes=4 rows=8192 K=2048 us/call=799.845
+type=4 lanes=5 rows=8192 K=2048 us/call=905.776
+type=4 lanes=6 rows=8192 K=2048 us/call=918.929
+type=4 lanes=7 rows=8192 K=2048 us/call=1200.657
+type=4 lanes=8 rows=8192 K=2048 us/call=1212.228
+type=4 lanes=9 rows=8192 K=2048 us/call=1475.449
+type=4 lanes=10 rows=8192 K=2048 us/call=1503.327
+type=4 lanes=11 rows=8192 K=2048 us/call=1773.413
+type=4 lanes=12 rows=8192 K=2048 us/call=1782.012
+type=4 lanes=13 rows=8192 K=2048 us/call=2032.635
+type=4 lanes=14 rows=8192 K=2048 us/call=2040.205
+type=4 lanes=15 rows=8192 K=2048 us/call=2442.383
+type=4 lanes=16 rows=8192 K=2048 us/call=2450.928
+type=6 lanes=1 rows=8192 K=2048 us/call=583.390
+type=6 lanes=2 rows=8192 K=2048 us/call=838.949
+type=6 lanes=3 rows=8192 K=2048 us/call=1005.388
+type=6 lanes=4 rows=8192 K=2048 us/call=1016.311
+type=6 lanes=5 rows=8192 K=2048 us/call=1592.385
+type=6 lanes=6 rows=8192 K=2048 us/call=1596.022
+type=6 lanes=7 rows=8192 K=2048 us/call=2058.361
+type=6 lanes=8 rows=8192 K=2048 us/call=2058.450
+type=6 lanes=9 rows=8192 K=2048 us/call=1394.938
+type=6 lanes=10 rows=8192 K=2048 us/call=1406.802
+type=6 lanes=11 rows=8192 K=2048 us/call=1655.768
+type=6 lanes=12 rows=8192 K=2048 us/call=1672.014
+type=6 lanes=13 rows=8192 K=2048 us/call=1856.486
+type=6 lanes=14 rows=8192 K=2048 us/call=1868.103
+type=6 lanes=15 rows=8192 K=2048 us/call=2073.005
+type=6 lanes=16 rows=8192 K=2048 us/call=2094.316
+type=80 lanes=1 rows=8192 K=2048 us/call=289.044
+type=80 lanes=2 rows=8192 K=2048 us/call=327.584
+type=80 lanes=3 rows=8192 K=2048 us/call=445.696
+type=80 lanes=4 rows=8192 K=2048 us/call=446.139
+type=80 lanes=5 rows=8192 K=2048 us/call=569.473
+type=80 lanes=6 rows=8192 K=2048 us/call=571.718
+type=80 lanes=7 rows=8192 K=2048 us/call=749.297
+type=80 lanes=8 rows=8192 K=2048 us/call=741.297
+type=80 lanes=9 rows=8192 K=2048 us/call=979.815
+type=80 lanes=10 rows=8192 K=2048 us/call=997.278
+type=80 lanes=11 rows=8192 K=2048 us/call=1227.990
+type=80 lanes=12 rows=8192 K=2048 us/call=1244.204
+type=80 lanes=13 rows=8192 K=2048 us/call=1460.593
+type=80 lanes=14 rows=8192 K=2048 us/call=1480.759
+type=80 lanes=15 rows=8192 K=2048 us/call=1628.290
+type=80 lanes=16 rows=8192 K=2048 us/call=1634.783
+F16 hd=128 len=512 heads=1 QK_us=3.837 softmax_PV_us=2.510
+Q8_0 hd=128 len=512 heads=1 QK_us=3.646 softmax_PV_us=10.509
+F16 hd=128 len=512 heads=2 QK_us=5.026 softmax_PV_us=3.422
+Q8_0 hd=128 len=512 heads=2 QK_us=3.807 softmax_PV_us=10.615
+F16 hd=128 len=512 heads=3 QK_us=6.156 softmax_PV_us=4.412
+Q8_0 hd=128 len=512 heads=3 QK_us=4.141 softmax_PV_us=11.000
+F16 hd=128 len=512 heads=4 QK_us=7.488 softmax_PV_us=5.540
+Q8_0 hd=128 len=512 heads=4 QK_us=4.042 softmax_PV_us=11.136
+F16 hd=128 len=512 heads=5 QK_us=9.417 softmax_PV_us=7.521
+Q8_0 hd=128 len=512 heads=5 QK_us=7.215 softmax_PV_us=17.662
+F16 hd=128 len=512 heads=6 QK_us=10.568 softmax_PV_us=8.386
+Q8_0 hd=128 len=512 heads=6 QK_us=7.368 softmax_PV_us=18.094
+F16 hd=128 len=512 heads=7 QK_us=12.037 softmax_PV_us=9.304
+Q8_0 hd=128 len=512 heads=7 QK_us=7.691 softmax_PV_us=18.209
+F16 hd=128 len=512 heads=8 QK_us=13.146 softmax_PV_us=10.523
+Q8_0 hd=128 len=512 heads=8 QK_us=4.927 softmax_PV_us=18.276
+F16 hd=128 len=512 heads=9 QK_us=15.406 softmax_PV_us=12.703
+Q8_0 hd=128 len=512 heads=9 QK_us=7.240 softmax_PV_us=27.667
+F16 hd=128 len=512 heads=10 QK_us=16.703 softmax_PV_us=13.642
+Q8_0 hd=128 len=512 heads=10 QK_us=7.434 softmax_PV_us=27.938
+F16 hd=128 len=512 heads=11 QK_us=17.903 softmax_PV_us=14.679
+Q8_0 hd=128 len=512 heads=11 QK_us=7.721 softmax_PV_us=28.243
+F16 hd=128 len=512 heads=12 QK_us=19.705 softmax_PV_us=15.901
+Q8_0 hd=128 len=512 heads=12 QK_us=7.868 softmax_PV_us=28.134
+F16 hd=128 len=512 heads=13 QK_us=21.889 softmax_PV_us=17.629
+Q8_0 hd=128 len=512 heads=13 QK_us=9.915 softmax_PV_us=35.880
+F16 hd=128 len=512 heads=14 QK_us=23.268 softmax_PV_us=18.438
+Q8_0 hd=128 len=512 heads=14 QK_us=9.971 softmax_PV_us=36.354
+F16 hd=128 len=512 heads=15 QK_us=24.844 softmax_PV_us=19.662
+Q8_0 hd=128 len=512 heads=15 QK_us=10.097 softmax_PV_us=36.837
+F16 hd=128 len=512 heads=16 QK_us=26.344 softmax_PV_us=21.115
+Q8_0 hd=128 len=512 heads=16 QK_us=10.332 softmax_PV_us=36.594
+F16 GQA=4 QK hd=256 us/1024_rows=213.147
+Q8_0 GQA=4 QK hd=256 us/1024_rows=120.772
+F16 GQA=8 QK hd=256 us/1024_rows=230.148
+Q8_0 GQA=8 QK hd=256 us/1024_rows=124.152
+F16 GQA=12 QK hd=256 us/1024_rows=275.429
+Q8_0 GQA=12 QK hd=256 us/1024_rows=233.122
+F16 GQA=16 QK hd=256 us/1024_rows=361.322
+Q8_0 GQA=16 QK hd=256 us/1024_rows=276.941
+IQ4_XS M=1 rows=8192 K=2048 us/call=521.775
+Q4_0 V hd=256 us/1024_rows=24.149
+Q8_0 V hd=256 us/1024_rows=18.882
+
+## 4C · 5 pairs
+
+Exact match (56008492 bytes), 16 stack-free leaf kernels
+case off_ns on_ns speedup
+Q8_K 3167.5 2902.3 1.091x
+Q8_0 5130.5 2289.3 2.241x
+Q4_0 39086.8 6574.4 5.945x
+top16 48066.8 10739.3 4.476x
+scaled-max 154032.5 9642.5 15.974x
+topk-floor 38575.4 7864.9 4.905x
+residual-CDF 104313.3 105032.1 0.993x
+normalize 9664.5 7605.0 1.271x
+F16-G16-D128-M1 14709.9 10581.4 1.390x
+F16-G16-D128-M1-QK 6783.6 4807.7 1.411x
+F16-G16-D128-M1-softmaxPV 7871.7 5781.7 1.361x
+F16w-G16-D128-M1 15863.6 10939.5 1.450x
+F16w-G16-D128-M1-QK 8005.7 5159.2 1.552x
+F16w-G16-D128-M1-softmaxPV 7864.1 5781.9 1.360x
+Q8-G16-D128-M1 11647.8 10794.4 1.079x
+Q8-G16-D128-M1-QK 2584.0 2227.9 1.160x
+Q8-G16-D128-M1-softmaxPV 9060.4 8569.0 1.057x
+Q8-G8-D256-M1 10329.7 10018.8 1.031x
+Q8-G8-D256-M1-QK 2228.1 2118.7 1.052x
+Q8-G8-D256-M1-softmaxPV 8070.7 7875.6 1.025x
+merge-2x8x256 800.6 394.6 2.029x
+Q8-G4-D128-M1 3852.9 3740.7 1.030x
+Q8-G4-D128-M1-QK 1095.6 916.9 1.195x
+Q8-G4-D128-M1-softmaxPV 2760.0 2836.7 0.973x
+F16-G4-D128-M1 3944.0 2659.3 1.483x
+F16-G4-D128-M1-QK 1856.6 1220.8 1.521x
+F16-G4-D128-M1-softmaxPV 2095.1 1458.4 1.437x
+Q8-G2-D128-M1 3790.7 3436.5 1.103x
+Q8-G2-D128-M1-QK 1038.1 524.8 1.978x
+Q8-G2-D128-M1-softmaxPV 2763.0 2920.9 0.946x
+F16-G16-D128-M8 122921.6 84526.1 1.454x
+F16w-G16-D128-M8 129193.7 87208.4 1.481x
+Q8-G16-D128-M8 87026.1 82451.3 1.055x
+Q8-G8-D256-M8 78563.1 76232.4 1.031x
+Q8-G4-D128-M8 22396.8 20994.1 1.067x
+F16-G4-D128-M8 30284.6 21183.4 1.430x
+Q8-G2-D128-M8 11613.5 10755.7 1.080x
+F16-G16-D128-M16 245418.6 169156.3 1.451x
+F16w-G16-D128-M16 258456.8 174474.7 1.481x
+Q8-G16-D128-M16 197137.0 170174.9 1.158x
+Q8-G8-D256-M16 157584.6 153001.2 1.030x
+Q8-G4-D128-M16 43558.4 41270.0 1.055x
+F16-G4-D128-M16 61331.7 42235.6 1.452x
+Q8-G2-D128-M16 22360.0 21002.0 1.065x
+
+## Synthetic · shared cutoff
+
+objdump verified all four assembly functions, no stack references
+30 verified top-2 selections, 152064 x 1024, 12 workers, synthetic
+Requested weight bytes per vector, full 127,733,760, split mean 89,806,139.7, saved 29.6927%
+Low-line survival median 2.6758%, max 3.8589%, below 5% on 30 vectors
+GEMV and plane top-two SHA-256 (score f32, ID i32): 2192acc03bf8091fb7b42bd654bedbc662d4eb76e7002cadd3e09d34b0178899
+full_ms median 1.665, p95 2.041
+plane_ms median 1.416, p95 1.526
+bounds_ms median 1.357, p95 1.463
+Median paired bounds/full time 81.57%
+
+full_bytes,plane_bytes,full_ms,plane_ms,bounds_ms,full_top2,plane_top2
+127733760,89918976,2.041110,1.535793,1.443813,e05b4b43c0eb01002cde394340b10000,e05b4b43c0eb01002cde394340b10000
+127733760,89529856,1.634544,1.387824,1.462667,d5d34d43b90900001ac53343f8270000,d5d34d43b90900001ac53343f8270000
+127733760,89862144,2.065693,1.437354,1.285427,d9c94443e4810100f1b23943d20d0200,d9c94443e4810100f1b23943d20d0200
+127733760,89614336,1.727930,1.395792,1.411886,c61d3e4339690100ebe23c43775c0100,c61d3e4339690100ebe23c43775c0100
+127733760,89715456,1.737045,1.436574,1.341833,42ae4c4359d80000362d3e4325510000,42ae4c4359d80000362d3e4325510000
+127733760,89988864,1.694388,1.453449,1.326937,e19a3a439d5400003e2f3843db860000,e19a3a439d5400003e2f3843db860000
+127733760,90307584,1.640794,1.509595,1.402615,3e374243dae2000059f54143602e0200,3e374243dae2000059f54143602e0200
+127733760,90067200,1.673138,1.506730,1.462355,5ae558438f6000001fb7474365720000,5ae558438f6000001fb7474365720000
+127733760,89665280,1.673346,1.450063,1.383552,aec23d43a84c020055de37438f150000,aec23d43a84c020055de37438f150000
+127733760,89181440,1.732044,1.294073,1.259333,00265343d9ca00001cbb4943d5cf0000,00265343d9ca00001cbb4943d5cf0000
+127733760,89918208,1.656523,1.468917,1.449646,33bb3d43803d0100f2a8394357f90000,33bb3d43803d0100f2a8394357f90000
+127733760,89593600,1.576106,1.407615,1.412355,c4693c43400a00003fa73b43b99d0000,c4693c43400a00003fa73b43b99d0000
+127733760,89963520,1.632096,1.377354,1.277874,94ef4b43803f000098233443fa260200,94ef4b43803f000098233443fa260200
+127733760,89831168,1.627877,1.525949,1.289958,7a9e3843596a0100fc0f2e434d340100,7a9e3843596a0100fc0f2e434d340100
+127733760,90050304,1.681575,1.372719,1.269229,27a05843e7c40000ff9041434cd80100,27a05843e7c40000ff9041434cd80100
+127733760,89706240,1.595273,1.526366,1.364594,4ee136435cf80100db1733437dbf0100,4ee136435cf80100db1733437dbf0100
+127733760,90137088,1.608137,1.463293,1.278916,26824b43d65b01006c903b4382150200,26824b43d65b01006c903b4382150200
+127733760,89704192,1.582460,1.408345,1.295010,66c24443b80b0100c44f384379380200,66c24443b80b0100c44f384379380200
+127733760,89997824,1.685586,1.398552,1.303448,887b5143e6e6010094684543979a0000,887b5143e6e6010094684543979a0000
+127733760,89851648,1.651732,1.355635,1.288760,70be3c43f8190000794f3c4318e30000,70be3c43f8190000794f3c4318e30000
+127733760,89647616,1.895275,1.364542,1.307927,20965543391c0200e4ab324356d00000,20965543391c0200e4ab324356d00000
+127733760,89719296,1.604179,1.406886,1.361729,d2a147437076010017ec3443d30f0000,d2a147437076010017ec3443d30f0000
+127733760,89584640,1.606991,1.369334,1.242822,3afc4a432a3801006a5a3a43d1ca0100,3afc4a432a3801006a5a3a43d1ca0100
+127733760,89959936,1.534179,1.461365,1.359646,1b155943ad320000d0694243b2a20100,1b155943ad320000d0694243b2a20100
+127733760,89883392,1.667825,1.383917,1.345947,95c15643d49500004a124043a5a70100,95c15643d49500004a124043a5a70100
+127733760,89449728,1.662825,1.387250,1.353916,169f514361d00000f61442432ffe0000,169f514361d00000f61442432ffe0000
+127733760,89674752,1.723294,1.398605,1.598918,03ef4a43fe1600009c49364304080000,03ef4a43fe1600009c49364304080000
+127733760,89937408,1.699596,1.489542,1.438344,cf6d2f437cb400005eea2e4350b10000,cf6d2f437cb400005eea2e4350b10000
+127733760,89880064,1.708711,1.459542,1.442355,c3203343450d0000b6d12e434c570000,c3203343450d0000b6d12e434c570000
+127733760,89842432,1.640637,1.423292,1.368760,48f43643890a01000161364390900100,48f43643890a01000161364390900100
+
+## MiniCPM5-15B · capture SHA-256 (31 rows, first 30 used)
+
+aa4cf9337be81ca69f5052774202b7d7131a44b1e779885f431a282ac1aa1d4b
+
+## MiniCPM5-15B · shared cutoff
+
+objdump verified all four assembly functions, no stack references
+30 verified top-2 selections, 130560 x 2048, 12 workers, model
+Requested weight bytes per vector, full 219,340,800, split mean 153,343,095.5, saved 30.0891%
+Low-line survival median 1.0198%, max 5.7774%, below 5% on 29 vectors
+GEMV and plane top-two SHA-256 (score f32, ID i32): b8fce55d052ed8906a48f2fdb33ed04e08ef3c61dadd54fd7f126c6df4f668ef
+full_ms median 2.250, p95 2.868
+plane_ms median 1.702, p95 2.617
+bounds_ms median 1.667, p95 2.258
+Median paired bounds/full time 73.84%
+
+full_bytes,plane_bytes,full_ms,plane_ms,bounds_ms,full_top2,plane_top2
+219340800,152813568,2.659865,1.740014,1.745483,35b0784179e80000a21a734151420000,35b0784179e80000a21a734151420000
+219340800,152657408,2.360852,1.616679,1.660273,8a7396416800000001e66c41a1170100,8a7396416800000001e66c41a1170100
+219340800,152611328,2.216736,1.814546,1.686107,5e778b41a1170100ca9984411e000000,5e778b41a1170100ca9984411e000000
+219340800,152877056,2.287310,1.750900,1.706577,d05b77410c3f0000a20d714176010000,d05b77410c3f0000a20d714176010000
+219340800,152636928,2.274393,1.916422,1.948505,ce0095415e010000306c924176010000,ce0095415e010000306c924176010000
+219340800,152729600,2.868200,2.110798,1.753868,d4bcb54118000000badba54198040000,d4bcb54118000000badba54198040000
+219340800,153516544,2.726115,1.667045,1.715952,d023e74150000000f1db864120820100,d023e74150000000f1db864120820100
+219340800,153596928,2.219237,1.727826,1.637200,343ec9417c020000fe949f41c1f70100,343ec9417c020000fe949f41c1f70100
+219340800,153114624,2.312935,1.688763,1.668087,736dfb41e901000050619341c9070000,736dfb41e901000050619341c9070000
+219340800,154057216,2.214081,1.728712,1.664492,d499d2411d0000005754cd41903f0000,d499d2411d0000005754cd41903f0000
+219340800,156356096,2.210643,1.961370,2.267831,ee77b441084000000859b441870b0000,ee77b441084000000859b441870b0000
+219340800,154017280,2.332102,1.713295,1.667930,0868d041945d0000b978bc4121000000,0868d041945d0000b978bc4121000000
+219340800,152944128,2.295435,1.696003,1.619856,3f61cb411d25000045beb74166ce0000,3f61cb411d25000045beb74166ce0000
+219340800,153251328,2.284862,1.683087,1.602513,d69d87412f4b000059246a4117900000,d69d87412f4b000059246a4117900000
+219340800,153346048,2.213455,1.613242,1.698608,899aae413d90000058868941f0b00000,899aae413d90000058868941f0b00000
+219340800,153028096,2.204757,1.615117,1.602773,62d0ab41f0b00000a8ca8f4160990000,62d0ab41f0b00000a8ca8f4160990000
+219340800,152811008,2.178194,3.014764,1.618554,24ff984138080000faa18b4160990000,24ff984138080000faa18b4160990000
+219340800,152748544,4.169773,2.617156,1.670326,9876d6418a01000096e37b41db000000,9876d6418a01000096e37b41db000000
+219340800,153004544,2.261945,1.708660,1.671888,7dc78b410c3f00001b8b8b41a4130000,7dc78b410c3f00001b8b8b41a4130000
+219340800,152624128,2.166267,1.583137,1.593451,2464c4412f00000074308841de030000,2464c4412f00000074308841de030000
+219340800,153436672,2.226320,1.611888,1.666993,aca98341fc260100a41e7a417a6b0000,aca98341fc260100a41e7a417a6b0000
+219340800,154625024,2.179705,1.805587,1.621263,1e5caa41e6bd010037a3a54131000000,1e5caa41e6bd010037a3a54131000000
+219340800,153234432,2.191111,1.653502,1.628138,e32aa341d61d00008b578d41dbe80000,e32aa341d61d00008b578d41dbe80000
+219340800,153117184,2.174340,1.614700,1.597200,44acb8412100000017c68741f75b0000,44acb8412100000017c68741f75b0000
+219340800,153362432,2.298613,2.126058,2.258195,9c2c9241fc260100da6d7b410b910000,9c2c9241fc260100da6d7b410b910000
+219340800,152875520,2.238404,1.678139,2.157986,4af4cb41310000009570a64152a00000,4af4cb41310000009570a64152a00000
+219340800,154851328,2.290018,1.734701,1.697201,c323b641e38e000034518c416c010000,c323b641e38e000034518c416c010000
+219340800,153324544,2.203195,1.671524,1.611107,cbb2b441ff34000070ed744133000000,cbb2b441ff34000070ed744133000000
+219340800,153263104,2.274237,1.628295,1.635899,80f49141fc26010089cc614157010000,80f49141fc26010089cc614157010000
+219340800,153460224,2.116631,1.641784,1.657878,1ebcc441e6bd010072bdb84131000000,1ebcc441e6bd010072bdb84131000000
+
+## MiniCPM5-15B · local cutoff
+
+objdump verified all four assembly functions, no stack references
+30 verified top-2 selections, 130560 x 2048, 12 workers, model
+Requested weight bytes per vector, full 219,340,800, split mean 169,469,593.6, saved 22.7369%
+Low-line survival median 23.0844%, max 59.7289%, below 5% on 0 vectors
+GEMV and plane top-two SHA-256 (score f32, ID i32): b8fce55d052ed8906a48f2fdb33ed04e08ef3c61dadd54fd7f126c6df4f668ef
+full_ms median 2.217, p95 2.454
+plane_ms median 2.425, p95 2.800
+bounds_ms median 1.710, p95 1.774
+Median paired bounds/full time 76.22%
+
+full_bytes,plane_bytes,full_ms,plane_ms,bounds_ms,full_top2,plane_top2
+219340800,157010944,3.186328,2.090798,1.705847,35b0784179e80000a21a734151420000,35b0784179e80000a21a734151420000
+219340800,157111296,2.211164,1.940589,1.737514,8a7396416800000001e66c41a1170100,8a7396416800000001e66c41a1170100
+219340800,162057216,2.232986,2.450645,1.732722,5e778b41a1170100ca9984411e000000,5e778b41a1170100ca9984411e000000
+219340800,164385280,2.220330,2.248612,1.647982,d05b77410c3f0000a20d714176010000,d05b77410c3f0000a20d714176010000
+219340800,169733120,2.295644,2.462155,1.749337,ce0095415e010000306c924176010000,ce0095415e010000306c924176010000
+219340800,172133888,2.270331,2.483614,1.747358,d4bcb54118000000badba54198040000,d4bcb54118000000badba54198040000
+219340800,173160960,2.183403,2.479291,1.687514,d023e74150000000f1db864120820100,d023e74150000000f1db864120820100
+219340800,171537408,2.453666,2.567989,1.773608,343ec9417c020000fe949f41c1f70100,343ec9417c020000fe949f41c1f70100
+219340800,184666112,2.214601,2.758616,1.721732,736dfb41e901000050619341c9070000,736dfb41e901000050619341c9070000
+219340800,166235648,2.218194,2.224601,1.768452,d499d2411d0000005754cd41903f0000,d499d2411d0000005754cd41903f0000
+219340800,165540864,2.209393,2.440853,1.710639,ee77b441084000000859b441870b0000,ee77b441084000000859b441870b0000
+219340800,184044032,2.437885,2.799710,1.771889,0868d041945d0000b978bc4121000000,0868d041945d0000b978bc4121000000
+219340800,170034688,2.247935,2.417832,1.690014,3f61cb411d25000045beb74166ce0000,3f61cb411d25000045beb74166ce0000
+219340800,162865664,2.167153,2.199184,1.660638,d69d87412f4b000059246a4117900000,d69d87412f4b000059246a4117900000
+219340800,162768896,2.216320,2.209184,2.165330,899aae413d90000058868941f0b00000,899aae413d90000058868941f0b00000
+219340800,158905856,2.156111,2.084340,1.626888,62d0ab41f0b00000a8ca8f4160990000,62d0ab41f0b00000a8ca8f4160990000
+219340800,167762432,2.242987,2.368456,1.710170,24ff984138080000faa18b4160990000,24ff984138080000faa18b4160990000
+219340800,192420864,2.213872,3.069504,1.612878,9876d6418a01000096e37b41db000000,9876d6418a01000096e37b41db000000
+219340800,168070656,2.198142,2.344393,1.642826,7dc78b410c3f00001b8b8b41a4130000,7dc78b410c3f00001b8b8b41a4130000
+219340800,163065344,2.217309,2.187986,1.626888,2464c4412f00000074308841de030000,2464c4412f00000074308841de030000
+219340800,178819584,2.166215,2.507520,1.642982,aca98341fc260100a41e7a417a6b0000,aca98341fc260100a41e7a417a6b0000
+219340800,167779840,2.307310,2.248143,1.661159,1e5caa41e6bd010037a3a54131000000,1e5caa41e6bd010037a3a54131000000
+219340800,168368128,2.154393,2.433978,1.724232,e32aa341d61d00008b578d41dbe80000,e32aa341d61d00008b578d41dbe80000
+219340800,177117696,2.153455,2.583458,1.740327,44acb8412100000017c68741f75b0000,44acb8412100000017c68741f75b0000
+219340800,173295104,2.257049,2.437050,1.734650,9c2c9241fc260100da6d7b410b910000,9c2c9241fc260100da6d7b410b910000
+219340800,167545344,2.164757,2.307883,1.595950,4af4cb41310000009570a64152a00000,4af4cb41310000009570a64152a00000
+219340800,172355584,2.180278,2.483614,1.658034,c323b641e38e000034518c416c010000,c323b641e38e000034518c416c010000
+219340800,173271040,2.221112,2.431790,1.709545,cbb2b441ff34000070ed744133000000,cbb2b441ff34000070ed744133000000
+219340800,167358464,2.245799,2.338039,1.704389,80f49141fc26010089cc614157010000,80f49141fc26010089cc614157010000
+219340800,164665856,2.166476,2.043870,1.756316,1ebcc441e6bd010072bdb84131000000,1ebcc441e6bd010072bdb84131000000
+
+## Qwen4-35B-A3B · capture SHA-256 (31 rows, first 30 used)
+
+6069289da678533b9e8ce20ee1620f9b2ff4ae3edc13bfa9c1e0ac3c4e526566
+
+## Qwen4-35B-A3B · shared cutoff
+
+objdump verified all four assembly functions, no stack references
+30 verified top-2 selections, 248320 x 2048, 12 workers, model
+Requested weight bytes per vector, full 417,177,600, split mean 290,268,962.1, saved 30.4208%
+Low-line survival median 0.1665%, max 0.5722%, below 5% on 30 vectors
+GEMV and plane top-two SHA-256 (score f32, ID i32): e00791d574ca37a5df2f6709054adde1fcc4b6b948682213a6484195b16c0704
+full_ms median 5.011, p95 5.270
+plane_ms median 3.656, p95 3.978
+bounds_ms median 3.548, p95 4.360
+Median paired bounds/full time 72.47%
+
+full_bytes,plane_bytes,full_ms,plane_ms,bounds_ms,full_top2,plane_top2
+417177600,290222592,4.533474,3.012420,2.952420,cc77a541f9460000f3ec9e4164090000,cc77a541f9460000f3ec9e4164090000
+417177600,290085888,4.297327,2.965805,3.036171,43fdc2410d0000001628b441c6000000,43fdc2410d0000001628b441c6000000
+417177600,290423808,4.309983,3.062785,3.045181,b45cbe41c600000036e0784131020000,b45cbe41c600000036e0784131020000
+417177600,290358784,4.272795,3.069087,3.047369,655ab441f3040000d9d3af41ba090000,655ab441f3040000d9d3af41ba090000
+417177600,290765312,4.129825,3.079035,3.004973,73a8a94136510000641b8a418a2d0000,73a8a94136510000641b8a418a2d0000
+417177600,290459136,4.182638,3.746593,3.032212,0954c741428e0000a48e9941281f0000,0954c741428e0000a48e9941281f0000
+417177600,290283008,4.149721,2.970754,2.958566,82e3c041281f00007f66ac413c160000,82e3c041281f00007f66ac413c160000
+417177600,290158080,5.007541,4.588319,4.360140,5e95c1413c160000e2ccb5411b010000,5e95c1413c160000e2ccb5411b010000
+417177600,290374656,4.089304,3.012681,3.134088,b0fdbf411b0100002acf724153450000,b0fdbf411b0100002acf724153450000
+417177600,290280960,4.198107,2.930493,3.107213,31fdba413e010000fd7a9941e92a0000,31fdba413e010000fd7a9941e92a0000
+417177600,290109952,4.042585,3.779041,3.730394,8818c141c6000000441bb841ab020000,8818c141c6000000441bb841ab020000
+417177600,290134528,4.477849,3.562841,3.573311,932fbb4106010000f7927441dc000000,932fbb4106010000f7927441dc000000
+417177600,290347008,5.260042,3.426850,3.513049,5314b0417e030000eddb94418f4a0000,5314b0417e030000eddb94418f4a0000
+417177600,290178560,4.776497,3.918261,3.917688,bcf5bd410b000000c72b394119260000,bcf5bd410b000000c72b394119260000
+417177600,290156544,5.132386,3.894980,3.718312,b8a6b541c600000026f27a41b2010000,b8a6b541c600000026f27a41b2010000
+417177600,290110464,5.197802,3.719666,4.061439,da0cd841060100004eb646411d010000,da0cd841060100004eb646411d010000
+417177600,290415616,5.031030,3.975345,3.818469,c715ad41e92a00005f2296418f4a0000,c715ad41e92a00005f2296418f4a0000
+417177600,290227712,5.270199,3.978470,3.359454,5f4eba419b3a010028dfa84192830000,5f4eba419b3a010028dfa84192830000
+417177600,290254848,5.013947,3.475028,3.591487,92bfc441851e00005c26af4192830000,92bfc441851e00005c26af4192830000
+417177600,290115072,4.843737,3.484456,3.289974,f350c941c60000002a918541b2010000,f350c941c60000002a918541b2010000
+417177600,290098176,5.127958,3.424820,4.375817,a4d3c6410601000058034d4108000000,a4d3c6410601000058034d4108000000
+417177600,290236928,5.034260,3.485080,3.105182,f9e3a641e92a0000fe9f93418f4a0000,f9e3a641e92a0000fe9f93418f4a0000
+417177600,290284544,5.083427,3.738520,3.787791,3c1aba41776c000011f699411b000000,3c1aba41776c000011f699411b000000
+417177600,290374656,5.382023,3.746697,3.786802,3fc9ab41d4c3000073b59c41c6000000,3fc9ab41d4c3000073b59c41c6000000
+417177600,290399232,5.048843,3.799823,3.444819,5afab4410b0000005656a5413f050000,5afab4410b0000005656a5413f050000
+417177600,290244096,5.198896,3.598623,3.890032,bc70a84169540000183e864130020000,bc70a84169540000183e864130020000
+417177600,290068992,5.230772,3.853938,3.794666,7280af4108000000e07a8d410b000000,7280af4108000000e07a8d410b000000
+417177600,290263552,4.749622,3.786906,3.589821,ea31cf41851e0000badf86413f050000,ea31cf41851e0000badf86413f050000
+417177600,290081792,5.093375,3.907792,3.574820,1c27b241b2010000500fae41c6000000,1c27b241b2010000500fae41c6000000
+417177600,290554368,5.123687,3.712582,3.523518,b36eaf413e01000039db93419b120000,b36eaf413e01000039db93419b120000
+
+## Qwen4-35B-A3B · local cutoff
+
+objdump verified all four assembly functions, no stack references
+30 verified top-2 selections, 248320 x 2048, 12 workers, model
+Requested weight bytes per vector, full 417,177,600, split mean 327,906,816.0, saved 21.3987%
+Low-line survival median 28.3284%, max 43.1399%, below 5% on 0 vectors
+GEMV and plane top-two SHA-256 (score f32, ID i32): e00791d574ca37a5df2f6709054adde1fcc4b6b948682213a6484195b16c0704
+full_ms median 4.927, p95 6.228
+plane_ms median 5.216, p95 6.053
+bounds_ms median 3.500, p95 4.438
+Median paired bounds/full time 71.19%
+
+full_bytes,plane_bytes,full_ms,plane_ms,bounds_ms,full_top2,plane_top2
+417177600,314247680,5.381346,5.210720,3.824406,cc77a541f9460000f3ec9e4164090000,cc77a541f9460000f3ec9e4164090000
+417177600,325378560,5.060197,5.619629,3.993627,43fdc2410d0000001628b441c6000000,43fdc2410d0000001628b441c6000000
+417177600,315785728,4.858738,5.215564,3.415653,b45cbe41c600000036e0784131020000,b45cbe41c600000036e0784131020000
+417177600,322139648,6.037550,5.216345,4.288941,655ab441f3040000d9d3af41ba090000,655ab441f3040000d9d3af41ba090000
+417177600,311308800,6.228489,5.053635,4.437796,73a8a94136510000641b8a418a2d0000,73a8a94136510000641b8a418a2d0000
+417177600,309298176,5.116604,5.650827,3.369507,0954c741428e0000a48e9941281f0000,0954c741428e0000a48e9941281f0000
+417177600,315063808,4.930196,4.590662,3.386746,82e3c041281f00007f66ac413c160000,82e3c041281f00007f66ac413c160000
+417177600,323325440,6.476876,5.520722,3.422997,5e95c1413c160000e2ccb5411b010000,5e95c1413c160000e2ccb5411b010000
+417177600,337657344,4.960249,5.985049,3.503934,b0fdbf411b0100002acf724153450000,b0fdbf411b0100002acf724153450000
+417177600,323091456,4.924207,5.111916,3.808469,31fdba413e010000fd7a9941e92a0000,31fdba413e010000fd7a9941e92a0000
+417177600,331003392,4.952384,6.046872,3.566279,8818c141c6000000441bb841ab020000,8818c141c6000000441bb841ab020000
+417177600,338080256,4.651132,5.191136,3.681280,932fbb4106010000f7927441dc000000,932fbb4106010000f7927441dc000000
+417177600,324589056,4.934936,5.716713,4.421963,5314b0417e030000eddb94418f4a0000,5314b0417e030000eddb94418f4a0000
+417177600,343383552,4.952645,7.222871,5.000666,bcf5bd410b000000c72b394119260000,bcf5bd410b000000c72b394119260000
+417177600,344885760,5.224001,5.998018,3.435236,b8a6b541c600000026f27a41b2010000,b8a6b541c600000026f27a41b2010000
+417177600,341096448,5.532649,5.812703,3.783625,da0cd841060100004eb646411d010000,da0cd841060100004eb646411d010000
+417177600,325694464,4.597225,6.052810,3.837375,c715ad41e92a00005f2296418f4a0000,c715ad41e92a00005f2296418f4a0000
+417177600,323047424,5.127854,5.395253,3.270912,5f4eba419b3a010028dfa84192830000,5f4eba419b3a010028dfa84192830000
+417177600,331571712,4.932645,5.612858,3.334975,92bfc441851e00005c26af4192830000,92bfc441851e00005c26af4192830000
+417177600,343538176,4.918529,5.777391,3.716801,f350c941c60000002a918541b2010000,f350c941c60000002a918541b2010000
+417177600,334145024,4.831133,5.357648,3.495341,a4d3c6410601000058034d4108000000,a4d3c6410601000058034d4108000000
+417177600,323691520,4.150711,4.586235,2.952055,f9e3a641e92a0000fe9f93418f4a0000,f9e3a641e92a0000fe9f93418f4a0000
+417177600,326414336,4.063262,4.591131,3.042733,3c1aba41776c000011f699411b000000,3c1aba41776c000011f699411b000000
+417177600,328168448,4.324827,4.612850,3.067838,3fc9ab41d4c3000073b59c41c6000000,3fc9ab41d4c3000073b59c41c6000000
+417177600,340270592,4.187690,4.925041,3.598154,5afab4410b0000005656a5413f050000,5afab4410b0000005656a5413f050000
+417177600,322514944,4.176128,4.476755,3.199870,bc70a84169540000183e864130020000,bc70a84169540000183e864130020000
+417177600,339484160,4.454828,4.912800,3.034765,7280af4108000000e07a8d410b000000,7280af4108000000e07a8d410b000000
+417177600,336075264,4.464099,4.766446,2.989816,ea31cf41851e0000badf86413f050000,ea31cf41851e0000badf86413f050000
+417177600,326692864,4.155659,4.577381,3.122421,1c27b241b2010000500fae41c6000000,1c27b241b2010000500fae41c6000000
+417177600,315560448,4.113002,4.156283,3.520654,b36eaf413e01000039db93419b120000,b36eaf413e01000039db93419b120000
+
+## Installed service idle · unloaded
+
+{"loaded": null, "models": 2, "state": "stopped", "status": "ok"}
+elapsed_s=10.001597488 tick_hz=100 process_ticks=0 cgroup_usage_usec=0 process_cpu=0.000% cgroup_cpu=0.000%

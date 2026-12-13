@@ -2389,6 +2389,28 @@ impl<'a> Engine<'a> {
             // SAFETY: exclusive ownership during construction.
             unsafe { e.agate.at(0..lanes * att_width).fill(1.0) };
         }
+        // Pre-build the MiniCPM5 Q6_K bit-plane output head at model load time instead of lazily
+        // on the first generated token (which otherwise stalls request #1 by ~1 s during O_TMPFILE
+        // packing + fdatasync and skews speculative draft budgeting).
+        if d.arch == "minicpm5_moe" && e.trace.is_none() && kernels_sys::plane_head_enabled() {
+            if let Some(Some(out_w)) = e.ws.refs.get(e.plan.output) {
+                if out_w.layout == crate::weights::Layout::Packed(QType::Q6K)
+                    && out_w.k == 2048
+                    && out_w.rows == 130560
+                    && out_w.n_expert == 1
+                {
+                    // SAFETY: validated packed output spans out_w.bytes for the lifetime of `e`.
+                    let head = unsafe {
+                        kernels_sys::open_plane_head(
+                            out_w.rows_ptr(0, 0),
+                            out_w.bytes,
+                            out_w.rows as i32,
+                        )
+                    } as usize;
+                    let _ = e.planes.set(PlaneHead(head));
+                }
+            }
+        }
         Ok(e)
     }
 
