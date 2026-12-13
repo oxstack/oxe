@@ -2763,6 +2763,7 @@ mod tests {
                 on_partial: Box::new(|_| true),
                 done_tx: tx,
                 sampler: Sampler::new(crate::sampling::SamplingParams::default()),
+                guard: None,
                 thinking_budget: None,
                 dec: StreamDecoder::default(),
                 generated: String::new(),
