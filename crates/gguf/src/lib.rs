@@ -4,6 +4,7 @@
 //! (`parse_builtin`), including its handling of long arrays (> 4096 items are counted,
 //! not stored) and the data-section alignment rule. Tensor payloads are never read here.
 
+pub mod oxe2;
 pub mod qwen4;
 use memmap2::Mmap;
 use std::fmt;
@@ -296,6 +297,9 @@ fn value(c: &mut Cursor, vtype: u32, depth: u8) -> Result<Value> {
         7 => Value::Bool(b(c, 1)?[0] != 0),
         8 => Value::Str(c.string()?),
         9 => {
+            if depth >= 16 {
+                return err("metadata array nesting exceeds 16");
+            }
             let item = c.u32()?;
             let n = c.u64()?;
             if n > LONG_ARRAY {
