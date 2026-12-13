@@ -1,5 +1,9 @@
 # Qwen4 prefill tiles on AArch64
 
+The [native Oryon results](../../docs/lab-notes/ARM64-TSUNAMI-ORYON.md)
+cover the current fused 4×4 QK kernel. The 2×2 schedule and instruction
+counts below are from the original cross-compiler audit.
+
 The audit used base `668cadf`, Arm GNU GCC 14.3.1, Clang 23.1.5,
 `aarch64-none-linux-gnu-objdump -dC` 2.44 and QEMU 11.1.3 on x86-64.
 Both compilers targeted `-O3 -DNDEBUG -march=armv8.4-a+i8mm+dotprod+fp16`.
