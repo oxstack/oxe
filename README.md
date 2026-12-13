@@ -237,6 +237,12 @@ ox provider add oxe --base-url http://127.0.0.1:8090/v1 --wire chat_completions 
 `oxe-server` binds `127.0.0.1` by default, accepts only loopback `Host` names and refuses a
 non-loopback bind without an API key file (`--api-key-file` or `OXE_API_KEY_FILE`).
 
+## Upstream Snapdragon X Kernel & Toolchain Fixes
+
+[FastRPC queue RFC and validation guide](docs/upstream/LINUX-FASTRPC-QUEUE.md)
+for Snapdragon X Elite (X1E80100) and X Plus (X1P42100) covers CDSP round trips,
+Adreno X1-45/X1-85 DMA-BUF sharing and MEMLAT experiments. Hardware validation is pending.
+
 ## MEMLAT boot tool
 
 `local-ai-memlat-boot` selects and falls back between a MEMLAT device-tree overlay and the stock
