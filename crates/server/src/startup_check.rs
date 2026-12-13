@@ -274,6 +274,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_DSPARK_SAM", Kind::Any),
     ("OXE_DSPARK_TRACE", Kind::Any),
     ("OXE_DSPARK_TREE", Kind::Any),
+    (
+        "OXE_EPISODIC_DRAFT",
+        Kind::Word(&["auto", "on", "off", "1", "0", "true", "false", "yes", "no"]),
+    ),
     ("OXE_NANBEIGE_SPEC", Kind::Any),
     ("OXE_NANBEIGE_SPLIT_VERIFY", Kind::Any),
     ("OXE_SAM_TREE_MIN_MATCH", Kind::Any),
