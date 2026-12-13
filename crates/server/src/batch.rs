@@ -1566,11 +1566,12 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     .fold(0usize, usize::saturating_add);
                 (needed, reserved)
             };
-            if let Some(avail) = crate::cow_pool::headroom() {
-                let total_commitment = already_reserved_kv_bytes.saturating_add(needed_kv_bytes);
-                if avail.saturating_sub(crate::cow_pool::RESERVE) < total_commitment {
-                    break;
-                }
+            let Some(avail) = crate::cow_pool::headroom() else {
+                break;
+            };
+            let total_commitment = already_reserved_kv_bytes.saturating_add(needed_kv_bytes);
+            if avail.saturating_sub(crate::cow_pool::RESERVE) < total_commitment {
+                break;
             }
             let Some(req) = st.batch.pop_pending_non_ephemeral() else {
                 break;
