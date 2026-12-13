@@ -329,7 +329,17 @@ fn health_and_models_list_every_configured_model() {
     assert_eq!(value["object"], "list");
     let rows = value["data"].as_array().unwrap();
     let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["other", "tiny"]);
+    assert_eq!(
+        ids,
+        [
+            "other",
+            "other:fast",
+            "other:turbo",
+            "tiny",
+            "tiny:fast",
+            "tiny:turbo"
+        ]
+    );
     for row in rows {
         // `context_length` is the OpenRouter-style spelling clients like ox and Claude Code read;
         // without it they assume a 1M window. `context_window` and `max_output` stay as well.
@@ -579,12 +589,6 @@ fn sigkilled_serve_takes_the_engine_child_with_it() {
 #[test]
 fn turbo_alias_routes_to_same_child_with_zero_restart_and_forwards_oxe_headers() {
     let fixture = Fixture::new(&[("tiny", "")]);
-    let mut text = std::fs::read_to_string(&fixture.config).unwrap();
-    text = text.replace(
-        "max_output = 64\n",
-        "max_output = 64\nfast_mode = true\nturbo_mode = true\n",
-    );
-    std::fs::write(&fixture.config, text).unwrap();
     let _serve = fixture.start();
 
     let mut models = agent()

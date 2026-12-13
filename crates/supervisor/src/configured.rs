@@ -104,7 +104,7 @@ pub fn configured_local_engine(
             }
         };
         let fast_mode = match entry.get("fast_mode") {
-            None | Some(Value::Null) => false,
+            None | Some(Value::Null) => true,
             Some(v) => v.as_bool().ok_or_else(invalid)?,
         };
         let resolved_fast = explicit_fast.or_else(|| fast_mode.then(|| format!("{alias}:fast")));
@@ -117,7 +117,7 @@ pub fn configured_local_engine(
             }
         };
         let turbo_mode = match entry.get("turbo_mode") {
-            None | Some(Value::Null) => false,
+            None | Some(Value::Null) => true,
             Some(v) => v.as_bool().ok_or_else(invalid)?,
         };
         let resolved_turbo =
@@ -567,7 +567,7 @@ mod tests {
     fn fast_mode_and_fast_alias_advertise_side_by_side_without_launching() {
         let env = TestEnv::new();
         let mut local = settings();
-        local["models"]["synthetic"]["fast_mode"] = serde_json::json!(true);
+        local["models"]["synthetic"]["turbo_mode"] = serde_json::json!(false);
         let private = env.work().join("private");
         let engine =
             configured_engine(Some(&local), private.clone(), StreamOpts::default()).unwrap();
@@ -582,9 +582,7 @@ mod tests {
     #[test]
     fn turbo_mode_and_turbo_alias_advertise_side_by_side_and_forward_launch_arg() {
         let env = TestEnv::new();
-        let mut local = settings();
-        local["models"]["synthetic"]["fast_mode"] = serde_json::json!(true);
-        local["models"]["synthetic"]["turbo_mode"] = serde_json::json!(true);
+        let local = settings();
         let private = env.work().join("private");
         let engine =
             configured_engine(Some(&local), private.clone(), StreamOpts::default()).unwrap();

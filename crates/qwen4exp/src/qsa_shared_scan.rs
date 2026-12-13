@@ -18,6 +18,43 @@ pub(crate) const MAX_K: usize = 2048 / 4; // IDX_TOP_K / KPOOL
 pub type PoolKey = [u16; D];
 type Row = [f32; D];
 
+/// Four heads, each containing four little-endian GGML Q8_0 blocks.
+pub type Q8Query = [[[u8; 34]; D / 32]; HEADS];
+
+#[cfg(qsa_asm)]
+unsafe extern "C" {
+    fn fg_w3_packed(keys: *const PoolKey, query: &Heads, out: &mut [f32; 4], scale: f32);
+    fn fg_w3_scores(keys: *const Row, query: &Heads, out: *mut f32, scale: f32);
+    fn fg_w3_upper(lo: &Row, query: &Heads, hi: &Row, scale: f32) -> f32;
+    fn fg_w3_query_q8(src: &Q8Query, dst: &mut Heads);
+}
+
+#[cfg(qsa_asm)]
+fn asm_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("OXE_ASM_KERNELS").is_none_or(|v| v != "off"))
+}
+
+fn expand_q8(src: &Q8Query, dst: &mut Heads) {
+    #[cfg(qsa_asm)]
+    if asm_enabled() {
+        // SAFETY: fixed arrays cover 16 packed blocks and 512 f32 outputs.
+        return unsafe { fg_w3_query_q8(src, dst) };
+    }
+    expand_q8_scalar(src, dst);
+}
+
+fn expand_q8_scalar(src: &Q8Query, dst: &mut Heads) {
+    for (blocks, head) in src.iter().zip(dst) {
+        for (block, row) in blocks.iter().zip(head.chunks_exact_mut(32)) {
+            let d = crate::ffi::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+            for (v, &b) in row.iter_mut().zip(&block[2..]) {
+                *v = (b as i8 as f32) * d;
+            }
+        }
+    }
+}
+
 /// Match the graph build's query precision. For __ARM_FEATURE_FP16_FML
 /// supply the same once-rounded binary16 query as the graph's qh.
 /// Widening both halves before f32 FMA preserves that operation exactly.
@@ -25,6 +62,7 @@ type Row = [f32; D];
 pub enum Query<'a> {
     F32(&'a [[f32; D]; HEADS]),
     F16(&'a [PoolKey; HEADS]),
+    Q8_0(&'a Q8Query),
 }
 
 #[derive(Clone, Copy)]
@@ -75,8 +113,13 @@ fn by_rank(a: &SelectedPool, b: &SelectedPool) -> std::cmp::Ordering {
 
 impl Lane {
     fn score_tile(&mut self, rows: &[Row], base: usize) {
-        for (i, key) in rows.iter().enumerate() {
-            let score = score(key, &self.query);
+        let mut scores = [0.; TILE];
+        score_rows(rows, &self.query, &mut scores[..rows.len()]);
+        self.merge(&scores[..rows.len()], base);
+    }
+
+    fn merge(&mut self, scores: &[f32], base: usize) {
+        for (i, &score) in scores.iter().enumerate() {
             if score > f32::NEG_INFINITY {
                 self.best.push(SelectedPool {
                     id: (base + i) as u32, // combined pool count checked before scanning
@@ -151,6 +194,7 @@ impl QsaSharedIndexScan {
             lane.k = branch.top_k;
             match branch.query {
                 Query::F32(q) => lane.query.copy_from_slice(q),
+                Query::Q8_0(q) => expand_q8(q, &mut lane.query),
                 Query::F16(q) => widen(q, &mut lane.query),
             }
         }
@@ -192,10 +236,32 @@ impl QsaSharedIndexScan {
         traffic: &mut Traffic,
     ) {
         let lanes = &mut self.lanes[range];
+        let bytes = std::mem::size_of_val(keys) as u64;
+        traffic.shared_bytes += bytes;
+        traffic.independent_bytes += bytes * lanes.len() as u64;
+        #[cfg(qsa_asm)]
+        let keys = if lanes.len() == 1 && asm_enabled() {
+            let lane = &mut lanes[0];
+            let mut chunks = keys.chunks_exact(4);
+            for chunk in &mut chunks {
+                let mut scores = [0.; 4];
+                // SAFETY: four complete binary16 rows and a separate four-score output.
+                unsafe {
+                    fg_w3_packed(
+                        chunk.as_ptr(),
+                        &lane.query,
+                        &mut scores,
+                        1. / (D as f32).sqrt(),
+                    );
+                }
+                lane.merge(&scores, base);
+                base += 4;
+            }
+            chunks.remainder()
+        } else {
+            keys
+        };
         stream_tiles(keys, &mut self.tile, |chunk, rows| {
-            let bytes = std::mem::size_of_val(chunk) as u64;
-            traffic.shared_bytes += bytes;
-            traffic.independent_bytes += bytes * lanes.len() as u64;
             for lane in &mut *lanes {
                 lane.score_tile(rows, base);
             }
@@ -209,6 +275,32 @@ fn stream_tiles(keys: &[PoolKey], tile: &mut [Row], mut visit: impl FnMut(&[Pool
         let rows = &mut tile[..chunk.len()];
         widen(chunk, rows);
         visit(chunk, rows);
+    }
+}
+
+fn score_rows(rows: &[Row], query: &Heads, out: &mut [f32]) {
+    assert_eq!(rows.len(), out.len());
+    #[cfg(qsa_asm)]
+    let start = if asm_enabled() {
+        for (keys, dst) in rows.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+            // SAFETY: four complete rows, four heads and four disjoint outputs.
+            unsafe {
+                fg_w3_scores(
+                    keys.as_ptr(),
+                    query,
+                    dst.as_mut_ptr(),
+                    1. / (D as f32).sqrt(),
+                )
+            };
+        }
+        rows.len() & !3
+    } else {
+        0
+    };
+    #[cfg(not(qsa_asm))]
+    let start = 0;
+    for (key, slot) in rows[start..].iter().zip(&mut out[start..]) {
+        *slot = score(key, query);
     }
 }
 
@@ -275,9 +367,7 @@ unsafe extern "C" fn fg_qsa_shared_scores(
             for (query, &out) in heads.iter().zip(scores) {
                 // SAFETY: offset + rows.len() <= count, disjoint worker/branch stripes.
                 let dst = unsafe { std::slice::from_raw_parts_mut(out.add(offset), rows.len()) };
-                for (key, slot) in rows.iter().zip(dst) {
-                    *slot = score(key, query);
-                }
+                score_rows(rows, query, dst);
             }
             offset += rows.len();
         });
@@ -356,6 +446,11 @@ mod tests {
     fn reference(prefix: &[PoolKey], branch: Branch<'_>) -> Vec<(u32, u32)> {
         let query = match branch.query {
             Query::F32(q) => *q,
+            Query::Q8_0(q) => {
+                let mut heads = [[0.; D]; HEADS];
+                expand_q8_scalar(q, &mut heads);
+                heads
+            }
             Query::F16(q) => q.map(|head| head.map(f16_to_f32)),
         };
         let scale = 1.0 / 128.0_f32.sqrt();
@@ -413,6 +508,40 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn packed_queries_all_lane_counts() {
+        let prefix = keys(263);
+        let packed: Vec<Q8Query> = (0..16)
+            .map(|b| {
+                std::array::from_fn(|h| {
+                    std::array::from_fn(|j| {
+                        std::array::from_fn(|i| match i {
+                            0 => b,
+                            1 => 0x34 + j as u8,
+                            _ => (i * 17 + h * 31 + b as usize) as u8,
+                        })
+                    })
+                })
+            })
+            .collect();
+        let index = qsa_exact_prune::ExactPrefix::new(&prefix).unwrap();
+        let mut scan = QsaSharedIndexScan::default();
+        for n in 1..=16 {
+            let branches: Vec<_> = packed[..n]
+                .iter()
+                .map(|q| Branch {
+                    query: Query::Q8_0(q),
+                    suffix: &[],
+                    top_k: 17,
+                })
+                .collect();
+            index.scan(&mut scan, &branches).unwrap();
+            for (i, &branch) in branches.iter().enumerate() {
+                assert_eq!(bits(&scan, i), reference(&prefix, branch));
+            }
+        }
     }
 
     #[test]

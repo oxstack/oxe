@@ -54,6 +54,11 @@ impl Envelope {
         if self.state != 1 {
             return f32::INFINITY;
         }
+        #[cfg(qsa_asm)]
+        if asm_enabled() {
+            // SAFETY: both endpoints and each of the four heads contain D floats.
+            return unsafe { fg_w3_upper(&self.lo, query, &self.hi, 1. / (D as f32).sqrt()) };
+        }
         let corners: Heads = std::array::from_fn(|h| {
             std::array::from_fn(|i| {
                 if query[h][i] < 0. {
@@ -268,9 +273,13 @@ impl QsaSharedIndexScan {
     }
 }
 
+fn exact_enabled(mode: Option<&str>) -> bool {
+    matches!(mode, None | Some("auto" | "1"))
+}
+
 #[no_mangle]
 extern "C" fn fg_qsa_exact_enabled() -> bool {
-    std::env::var("OXE_QSA_EXACT_PRUNE").as_deref() == Ok("1")
+    exact_enabled(std::env::var("OXE_QSA_EXACT_PRUNE").ok().as_deref())
 }
 
 thread_local! {
@@ -335,6 +344,16 @@ pub(super) unsafe fn graph(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exact_bounds_default_on_with_opt_out() {
+        for mode in [None, Some("auto"), Some("1")] {
+            assert!(super::exact_enabled(mode));
+        }
+        for mode in ["0", "off", "invalid"] {
+            assert!(!super::exact_enabled(Some(mode)));
+        }
+    }
+
     use super::*;
     use std::time::Instant;
 
@@ -479,6 +498,28 @@ mod tests {
                 if n > 0 && kind != "edge" {
                     assert_eq!(released, bits(&reference).len());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn upper_matches_materialized_corners() {
+        let mut rng = Rng(0x497a);
+        for n in [1, 7, 31, BLOCK] {
+            let bounds = Envelope::build(&fixture(n, "random", &mut rng));
+            for mut q in queries(16, "random", &mut rng) {
+                q[0][0] = -0.;
+                let corners: Heads = std::array::from_fn(|h| {
+                    std::array::from_fn(|i| {
+                        if q[h][i] < 0. {
+                            bounds.lo[i]
+                        } else {
+                            bounds.hi[i]
+                        }
+                    })
+                });
+                let expected = score_heads(corners.each_ref(), &q);
+                assert_eq!(bounds.upper(&q).to_bits(), expected.to_bits());
             }
         }
     }

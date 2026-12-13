@@ -2916,14 +2916,17 @@ impl DsparkModel {
                                         row_base.add((2 * l) * kv_dim + kvh * hd),
                                         hd,
                                     );
-                                    if let Some(kn) = &layers[l].attn_k_norm {
-                                        rms_norm_mul_inplace(k_head, kn, eps);
-                                    }
                                     let rc = std::slice::from_raw_parts(
                                         (inj_rope_ptr as *const f32).add(t * hd),
                                         hd,
                                     );
-                                    rope_neox_apply_inplace(k_head, rc);
+                                    draft_norm_rope(
+                                        k_head,
+                                        layers[l].attn_k_norm.as_deref(),
+                                        eps,
+                                        rc,
+                                        true,
+                                    );
                                     let k_off = (l * n_head_kv + kvh) * kv_n_ctx * hd + pos * hd;
                                     let k_dst = std::slice::from_raw_parts_mut(
                                         (kv_k_ptr as *mut u16).add(k_off),
@@ -3689,20 +3692,14 @@ impl DsparkModel {
                                     (q_ptr as *mut f32).add(b * q_dim + rem_h * hd),
                                     hd,
                                 );
-                                if let Some(qn) = &layer.attn_q_norm {
-                                    rms_norm_mul_inplace(qh, qn, eps);
-                                }
-                                rope_neox_apply_inplace(qh, rc);
+                                draft_norm_rope(qh, layer.attn_q_norm.as_deref(), eps, rc, true);
                             } else {
                                 let kvh = rem_h - cfg.n_head;
                                 let kh = std::slice::from_raw_parts_mut(
                                     (k_blk_ptr as *mut f32).add(b * kv_dim + kvh * hd),
                                     hd,
                                 );
-                                if let Some(kn) = &layer.attn_k_norm {
-                                    rms_norm_mul_inplace(kh, kn, eps);
-                                }
-                                rope_neox_apply_inplace(kh, rc);
+                                draft_norm_rope(kh, layer.attn_k_norm.as_deref(), eps, rc, true);
                             }
                         }
                         idx += nth;
@@ -11464,7 +11461,7 @@ unsafe fn rms_norm_and_quantize_in_job(
                 rms_norm_mul_slice(h_row, norm_w, n_row, eps);
             }
             if let Some(act) = act_opt {
-                kernels_sys::quantize_mat4_raw(
+                kernels_sys::draft::quantize_mat4(
                     act,
                     norm_out_ptr.add(row0 * de) as *const f32,
                     act4_ptr.add(g * grp_bytes),
@@ -11525,7 +11522,7 @@ unsafe fn quantize_input_in_job(
         let grp_bytes = 4 * act_rb;
         let mut g = tid;
         while g < n_grp {
-            kernels_sys::quantize_mat4_raw(
+            kernels_sys::draft::quantize_mat4(
                 act,
                 x_ptr.add(g * 4 * k),
                 act4_ptr.add(g * grp_bytes),
@@ -11886,11 +11883,8 @@ unsafe fn inject_chunk_in_job(
             let pos = start_pos + t;
             let h_off = t * kv_dim + kvh * hd;
             let k_head = std::slice::from_raw_parts_mut(inj_k.add(h_off), hd);
-            if let Some(kn) = &layer.attn_k_norm {
-                rms_norm_mul_inplace(k_head, kn, eps);
-            }
             let rc = std::slice::from_raw_parts(inj_rope.add(t * hd), hd);
-            rope_neox_apply_inplace(k_head, rc);
+            draft_norm_rope(k_head, layer.attn_k_norm.as_deref(), eps, rc, true);
 
             let k_off = (l * n_head_kv + kvh) * kv_n_ctx * hd + pos * hd;
             let k_dst = std::slice::from_raw_parts_mut(kv_k.add(k_off), hd);
@@ -12197,7 +12191,7 @@ fn rms_norm_mul_inplace(x: &mut [f32], w: &[f32], eps: f32) {
 fn swiglu_slice(gate: &[f32], up: &[f32], out: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
     {
-        kernels_sys::ops::swiglu(gate, up, out);
+        kernels_sys::draft::swiglu(gate, up, out);
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -12305,6 +12299,17 @@ fn rope_neox_cache_init(
             cache[2 * i + 1] = theta.sin();
         }
     }
+}
+
+#[inline]
+fn draft_norm_rope(x: &mut [f32], norm: Option<&[f32]>, eps: f32, cache: &[f32], neox: bool) {
+    if let Some(w) = norm {
+        if kernels_sys::draft::try_norm_rope(x, w, cache, eps, neox) {
+            return;
+        }
+        rms_norm_mul_inplace(x, w, eps);
+    }
+    rope_apply_inplace(x, cache, neox);
 }
 
 #[inline]
@@ -15467,14 +15472,17 @@ impl DFlash2Model {
                                         row_base.add((2 * l) * kv_dim + kvh * hd),
                                         hd,
                                     );
-                                    if let Some(kn) = &layers[l].attn_k_norm {
-                                        rms_norm_mul_inplace(k_head, kn, eps);
-                                    }
                                     let rc = std::slice::from_raw_parts(
                                         (inj_rope_ptr as *const f32).add(t * hd),
                                         hd,
                                     );
-                                    rope_apply_inplace(k_head, rc, rope_neox);
+                                    draft_norm_rope(
+                                        k_head,
+                                        layers[l].attn_k_norm.as_deref(),
+                                        eps,
+                                        rc,
+                                        rope_neox,
+                                    );
                                     let k_off = (l * n_head_kv + kvh) * kv_cap * hd + slot * hd;
                                     let k_dst = std::slice::from_raw_parts_mut(
                                         (kv_k_ptr as *mut u16).add(k_off),
@@ -16448,20 +16456,26 @@ impl DFlash2Model {
                                     (q_ptr as *mut f32).add(b * q_dim + rem_h * hd),
                                     hd,
                                 );
-                                if let Some(qn) = &layer.attn_q_norm {
-                                    rms_norm_mul_inplace(qh, qn, eps);
-                                }
-                                rope_apply_inplace(qh, rc, cfg.rope_neox);
+                                draft_norm_rope(
+                                    qh,
+                                    layer.attn_q_norm.as_deref(),
+                                    eps,
+                                    rc,
+                                    cfg.rope_neox,
+                                );
                             } else {
                                 let kvh = rem_h - cfg.n_head;
                                 let kh = std::slice::from_raw_parts_mut(
                                     (k_blk_ptr as *mut f32).add(b * kv_dim + kvh * hd),
                                     hd,
                                 );
-                                if let Some(kn) = &layer.attn_k_norm {
-                                    rms_norm_mul_inplace(kh, kn, eps);
-                                }
-                                rope_apply_inplace(kh, rc, cfg.rope_neox);
+                                draft_norm_rope(
+                                    kh,
+                                    layer.attn_k_norm.as_deref(),
+                                    eps,
+                                    rc,
+                                    cfg.rope_neox,
+                                );
                             }
                         }
                         idx += nth;
@@ -17489,11 +17503,8 @@ unsafe fn inject_dflash2_chunk_in_job(
             let slot = pos % kv_cap;
             let h_off = t * kv_dim + kvh * hd;
             let k_head = std::slice::from_raw_parts_mut(inj_k.add(h_off), hd);
-            if let Some(kn) = &layer.attn_k_norm {
-                rms_norm_mul_inplace(k_head, kn, eps);
-            }
             let rc = std::slice::from_raw_parts(inj_rope.add(t * hd), hd);
-            rope_apply_inplace(k_head, rc, cfg.rope_neox);
+            draft_norm_rope(k_head, layer.attn_k_norm.as_deref(), eps, rc, cfg.rope_neox);
 
             let k_off = (l * n_head_kv + kvh) * kv_cap * hd + slot * hd;
             let k_dst = std::slice::from_raw_parts_mut(kv_k.add(k_off), hd);

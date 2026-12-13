@@ -221,7 +221,7 @@ impl Config {
                 }
             };
             let fast_mode = match table.get("fast_mode") {
-                None => false,
+                None => true,
                 Some(value) => value.as_bool().ok_or_else(|| {
                     format!(
                         "{}: models.{id}.fast_mode must be a boolean",
@@ -248,7 +248,7 @@ impl Config {
                 }
             };
             let turbo_mode = match table.get("turbo_mode") {
-                None => false,
+                None => true,
                 Some(value) => value.as_bool().ok_or_else(|| {
                     format!(
                         "{}: models.{id}.turbo_mode must be a boolean",
@@ -335,14 +335,14 @@ impl Config {
             if let Some(fast_alias) = &model.fast_alias {
                 table["fast_alias"] = toml_edit::value(fast_alias.as_str());
             }
-            if model.fast_mode {
-                table["fast_mode"] = toml_edit::value(true);
+            if !model.fast_mode {
+                table["fast_mode"] = toml_edit::value(false);
             }
             if let Some(turbo_alias) = &model.turbo_alias {
                 table["turbo_alias"] = toml_edit::value(turbo_alias.as_str());
             }
-            if model.turbo_mode {
-                table["turbo_mode"] = toml_edit::value(true);
+            if !model.turbo_mode {
+                table["turbo_mode"] = toml_edit::value(false);
             }
             models[id] = toml_edit::Item::Table(table);
         }
@@ -691,9 +691,9 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
             margin_bytes: bytes("margin_bytes")?,
         },
         fast_alias: None,
-        fast_mode: false,
+        fast_mode: true,
         turbo_alias: None,
-        turbo_mode: false,
+        turbo_mode: true,
     })
 }
 
@@ -886,7 +886,7 @@ fn import_value(value: &Value) -> Result<Config, String> {
             }
         };
         let fast_mode = match entry.get("fast_mode") {
-            None | Some(Value::Null) => false,
+            None | Some(Value::Null) => true,
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(format!("oxa.local.models.{id}.fast_mode must be a boolean")),
         };
@@ -904,7 +904,7 @@ fn import_value(value: &Value) -> Result<Config, String> {
             }
         };
         let turbo_mode = match entry.get("turbo_mode") {
-            None | Some(Value::Null) => false,
+            None | Some(Value::Null) => true,
             Some(Value::Bool(b)) => *b,
             Some(_) => {
                 return Err(format!(
