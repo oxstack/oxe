@@ -1114,3 +1114,26 @@ fn radix_prefix_cache_bit_identical_cow_fork_on_mini_oxe_engine() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn dense_oxe2_preserves_strict_server_state() {
+    let dir = std::env::temp_dir().join(format!("oxe2-server-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("tiny.gguf");
+    let image = source.with_extension("oxe2");
+    model::testkit::mini_dense_model(&source);
+    let evaluate = |path: &Path| {
+        let mut eng = engine(path, &dir.join("cache"), 0);
+        eng.prefill(&[1, 5, 2, 3]).unwrap();
+        (eng.state_id(), run(&mut eng, 4, 3))
+    };
+    let baseline = evaluate(&source);
+    gguf::oxe2::Source::open(&source)
+        .unwrap()
+        .compile_dense(std::fs::File::create_new(&image).unwrap())
+        .unwrap();
+    assert_eq!(baseline, evaluate(&image));
+    assert_eq!(baseline, evaluate(&source));
+    std::fs::remove_dir_all(dir).unwrap();
+}

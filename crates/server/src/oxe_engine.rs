@@ -274,6 +274,9 @@ impl OxeEngine {
         // MemAvailable has >= 2 GiB headroom over the weight file, promote to Backing::Anon
         // (chunked copy + MADV_HUGEPAGE -> 2 MiB AnonHugePages); else Backing::File + thp_collapse.
         // OXE_MLOCK=1 (--mlock): lock the arena, or fail to start
+        let requested = model;
+        let source = model::load::source_path(requested);
+        let model = source.as_ref();
         let (backing, thp_collapse) = model::weights::resolve_thp_backing(model)?;
         let opt = LoadOptions {
             threads: cpus.len().max(1),
@@ -284,7 +287,7 @@ impl OxeEngine {
             cache_dir,
             ..LoadOptions::default()
         };
-        let (plan, ws) = model::load::open_static(model, cpus.len(), n_ctx, &opt)?;
+        let (plan, ws) = model::load::open_static(requested, cpus.len(), n_ctx, &opt)?;
         // OXE_IDLE_SPIN_US (diagnostic): how long idle decode workers spin before sleeping
         // (default 200 us, as `oxe bench`); between tokens the server's own work decides
         // whether the team sleeps
@@ -2279,6 +2282,22 @@ impl Engine for OxeEngine {
                 "oxe-server: npu-prefill released reserved_dma_bytes={}",
                 s.reserved_dma_bytes
             );
+        }
+    }
+    fn auto_horizon_eligible(&self, short_edit: bool) -> bool {
+        short_edit
+            && self.mtp_max_depth == 7
+            && self
+                .dspark
+                .as_ref()
+                .is_some_and(|d| d.tree_enabled && d.sam_enabled)
+            && self.eng.verify_nthreads() == 8
+            && self.eng.plan.desc.n_expert > 0
+    }
+    fn set_auto_horizon(&mut self, enabled: bool) {
+        if let Some(d) = &mut self.dspark {
+            d.horizon = enabled;
+            d.episodic.set_enabled(enabled);
         }
     }
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {

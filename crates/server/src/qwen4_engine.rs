@@ -2113,6 +2113,24 @@ fn merge_history_into_dflash2_tree(
     true
 }
 
+// Two divergent SAM bursts can leave most of a 16-row verify unused.
+// Re-evaluate per source after each committed path.
+fn horizon_copy_cap(
+    history: &model::dflash::CopySurvivalEstimator,
+    source: model::dflash::LinearCopySource,
+    limit: usize,
+) -> usize {
+    use model::dflash::LinearCopySource::{LiveSam, WorkspaceSam};
+    if matches!(source, LiveSam | WorkspaceSam)
+        && history.observations(source) >= 2
+        && history.empirical_rate(source) < 0.80
+    {
+        limit.min(7)
+    } else {
+        limit
+    }
+}
+
 struct Qwen4DFlash2 {
     model: model::dflash::DFlash2Model,
     pool: sched::Pool,
@@ -2467,7 +2485,7 @@ fn format_qwen4_arith_id(
         String::new()
     };
     format!(
-        "qwen4-seg-v1 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}{w4a8_tag}{w8a8_tag}",
+        "qwen4-seg-v2 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}{w4a8_tag}{w8a8_tag}",
         std::env::consts::ARCH,
         usize::from(kv_v_q4),
     )
@@ -2490,8 +2508,16 @@ fn format_qwen4_state_id_prefix(
         String::new()
     };
     format!(
-        "qwen4-compact-v4 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}{w4a8_tag}{w8a8_tag}"
+        "qwen4-compact-v5 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}{w4a8_tag}{w8a8_tag}"
     )
+}
+
+// Server cancellation groups can contain multiple ubatches. The NPU
+// dense-causal attention test and hybrid MoE routing histogram both
+// depend on the *graph* width. Keep the same passes for ub=2048/4096.
+fn graph_passes(tokens: &[u32], npu: bool) -> std::slice::Chunks<'_, u32> {
+    let width = if npu { 2048 } else { tokens.len().max(1) };
+    tokens.chunks(width)
 }
 
 pub struct Qwen4Engine {
@@ -2521,6 +2547,8 @@ pub struct Qwen4Engine {
     spec_accepted: u64,
     spec_cost: ModeSpecCost,
     horizon: bool,
+    auto_horizon: bool,
+    route_repair_enabled: bool,
     repair: Option<route_repair::Repair>,
     extent: Option<Box<extent_tree::Request>>,
     extent_identity: Option<(u64, u64)>,
@@ -3213,6 +3241,9 @@ impl Qwen4Engine {
             spec_accepted: 0,
             spec_cost,
             horizon: horizon::enabled(),
+            auto_horizon: false,
+            route_repair_enabled: std::env::var("OXE_ROUTE_REPAIR")
+                .map_or(true, |v| matches!(v.trim(), "auto" | "1")),
             repair: None,
             extent: None,
             extent_identity,
@@ -3460,13 +3491,31 @@ impl Qwen4Engine {
         mut winner: Option<&mut u32>,
     ) -> Result<()> {
         debug_assert!(winner.is_none() || (!quiet && tokens.len() == 1));
-        let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         if tokens.is_empty()
             || tokens.len() > self.context.saturating_sub(self.n_past())
             || tokens.iter().any(|&t| t as usize >= self.n_vocab())
         {
             return Err(EngineError("invalid Qwen4 token or context extent".into()));
         }
+        let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
+        let mut passes = graph_passes(tokens, self.npu_active()).peekable();
+        while let Some(pass) = passes.next() {
+            let last = passes.peek().is_none();
+            self.prefill_pass(
+                pass,
+                quiet || !last,
+                if last { winner.take() } else { None },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn prefill_pass(
+        &mut self,
+        tokens: &[u32],
+        quiet: bool,
+        mut winner: Option<&mut u32>,
+    ) -> Result<()> {
         // Any plain decode or prefill invalidates the prior speculative verify rewind window.
         self.spec_win.invalidate();
         let cur_pos = self.ctx.pos();
@@ -3708,11 +3757,13 @@ impl Qwen4Engine {
         if let Some(req) = self.extent.as_mut() {
             req.start();
         }
-        let adaptive = self.horizon && choose.is_none() && !self.is_fast_mode_active();
+        let adaptive =
+            (self.horizon || self.auto_horizon) && choose.is_none() && !self.is_fast_mode_active();
         if !adaptive {
             self.repair = None;
         }
-        if adaptive && self.repair.is_none() && self._experts.is_some() {
+        if adaptive && self.route_repair_enabled && self.repair.is_none() && self._experts.is_some()
+        {
             if let Some(binding) = self.extent_binding(0) {
                 self.repair =
                     route_repair::Repair::new(binding, route_repair::Mode::Both, 528 * 1024);
@@ -3860,6 +3911,11 @@ impl Qwen4Engine {
                 };
                 let max_k = if adaptive || self.extent.is_some() {
                     max_k.min(budget - 1)
+                } else {
+                    max_k
+                };
+                let max_k = if adaptive && self.auto_horizon {
+                    horizon_copy_cap(&df.copy_survivals, copy_src, max_k)
                 } else {
                     max_k
                 };
@@ -4223,8 +4279,12 @@ impl Qwen4Engine {
                                     walk = par as usize;
                                 }
                                 let cap = if adaptive {
-                                    (!df.two_block_disabled_by_env && horizon::chain(budget, s7))
-                                        .then_some(budget)
+                                    // A second neural pass on the resident eight-core path
+                                    // cost more than it saved. Preserve explicit opt-in.
+                                    (!df.two_block_disabled_by_env
+                                        && (!self.auto_horizon || df.two_block_explicit)
+                                        && horizon::chain(budget, s7))
+                                    .then_some(budget)
                                 } else {
                                     ecospec_two_block_verify_cap(
                                         self.spec_cost.inner(),
@@ -5414,6 +5474,26 @@ impl Engine for Qwen4Engine {
     fn n_past(&self) -> usize {
         self.ctx.pos()
     }
+    fn auto_horizon_eligible(&self, short_edit: bool) -> bool {
+        short_edit
+            && self.threads == 8
+            && self.dflash2.as_ref().is_some_and(|df| {
+                df.max_depth == 7 && df.tree_enabled && df.sam_enabled && df.conf_thresh == 0.
+            })
+            && self
+                ._experts
+                .as_ref()
+                .is_some_and(|e| e.is_fully_resident())
+    }
+    fn set_auto_horizon(&mut self, enabled: bool) {
+        if let Some(df) = &mut self.dflash2 {
+            self.auto_horizon = enabled;
+            df.episodic.set_enabled(enabled);
+            if !enabled {
+                self.repair = None;
+            }
+        }
+    }
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);
         if let Some(exp) = &self._experts {
@@ -6295,9 +6375,52 @@ fn state_io_error(error: std::io::Error) -> EngineError {
     EngineError(format!("Qwen4 cache state: {error}"))
 }
 
+#[cfg(all(test, feature = "flash-npu"))]
+#[path = "tests_qwen4_strict_gate.rs"]
+mod qwen4_strict_gate;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizon_copy_cap_is_local_and_recovers() {
+        use model::dflash::LinearCopySource::{LiveSam, Triple, WorkspaceSam};
+        let mut h = model::dflash::CopySurvivalEstimator::new();
+        for src in [LiveSam, WorkspaceSam, Triple] {
+            h.observe(src, 15, 1);
+            assert_eq!(horizon_copy_cap(&h, src, 15), 15);
+            h.observe(src, 15, 1);
+            assert_eq!(horizon_copy_cap(&h, src, 4), 4);
+        }
+        assert_eq!(horizon_copy_cap(&h, Triple, 15), 15);
+        assert_eq!(horizon_copy_cap(&h, LiveSam, 15), 7);
+        for _ in 0..5 {
+            h.observe(LiveSam, 7, 7);
+        }
+        assert_eq!(horizon_copy_cap(&h, LiveSam, 15), 15);
+        assert_eq!(horizon_copy_cap(&h, WorkspaceSam, 15), 7);
+    }
+
+    #[test]
+    fn qwen4_npu_graph_passes_ignore_ubatch_grouping() {
+        // The default folds the final token into the last pass. Also cover
+        // the optional isolated T=1 tail and checkpoint before that token.
+        for n in [5504, 5503] {
+            let tokens = vec![0u32; n];
+            assert_eq!(graph_passes(&tokens, false).len(), 1);
+            for ub in [2048, 4096] {
+                for count in [1, crate::generate::CANCEL_UBATCHES, 4] {
+                    let passes: Vec<_> = tokens
+                        .chunks(ub * count)
+                        .flat_map(|call| graph_passes(call, true))
+                        .map(<[u32]>::len)
+                        .collect();
+                    assert_eq!(passes, [2048, 2048, n - 4096]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn prompt_lookup_propose_and_rewind() {

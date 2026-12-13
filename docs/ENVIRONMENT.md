@@ -44,6 +44,7 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 | `OXE_TIMING_DIAG` | server/src/generate.rs | any value enables; unset: off | per-request timing split on stderr | tuning |
 | `OXE_TIMING_DIAG_WARMUP` | server/src/generate.rs | integer; unset or unparsable: 16 | warm-up requests skipped by `OXE_TIMING_DIAG` | tuning |
 | `OXE_MODEL_SHA256` | server/src/prefix_store.rs, model/src/weights.rs | 64 hex digits; unset: computed with `sha256sum` and cached | model identity for the state and prefix caches; a malformed value is an error in `weights.rs` and ignored by `prefix_store.rs` | option |
+| `OXE_OXE2_SIDECAR` | model/src/weights.rs | auto (default), on, off | use a verified sibling dense v2 image, require it, or disable streaming | option |
 
 ## Model engine (`oxe` path: `model`, `server`, `oxe-cli`)
 
@@ -125,8 +126,9 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_NANBEIGE_SPLIT_VERIFY` | model/src/engine.rs | `0`/`off` (default), `auto`, or `1`/`on` | opt-in 100% 0-ULP bit-exact Two-Wave Split-Loop strict verify for 2-loop `Arch::Nanbeige` (skips Loop-2 + `lm_head` on rejected tail lanes) | experiment |
 | `OXE_LOWRANK_COLD_EXPERTS` | qwen4exp/src/lowrank_experts.rs | `off` (default), `auto` (partial RAM budget), `on` (try loading even with full budget) | [Resident INT8 sidecar](lowrank-experts.md) for cold Qwen4 decode and verify only. Fast requires low router weight, turbo waives weight threshold. Both require a passing residual certificate. Strict and prompt prefill stay exact. | experiment |
 | `OXE_MOE_FUSED` | model/src/engine.rs | `0` disables; `1` or unset: on | fused gate/up/SwiGLU/down MoE path in the `model` engine | experiment |
-| `OXE_SPEC_HORIZON` | model/src/dflash/horizon.rs | `1` enables, unset off | Strict confidence-ranked trees up to 16 lanes, optional second block and Qwen4 route repair (528 KiB budget). Enables automatic episodic memory unless explicitly disabled. | experiment |
-| `OXE_SPEC_2BLOCK` | model/src/dflash.rs | `0` disables; `1` or unset: on | enables conditional 2-block chained drafting (up to 14 drafts when `max_verify >= 12` and `S_7 >= 0.55`) | experiment |
+| `OXE_ROUTE_REPAIR` | server/src/qwen4_engine.rs | unset, `auto` or `1` follows horizon, `0` disables | Allow predecessor-aligned expert route capture and repair for strict greedy Qwen4 DFlash2 with horizon enabled. The switch cannot activate horizon by itself. | experiment |
+| `OXE_SPEC_HORIZON` | model/src/dflash/horizon.rs, server/src/generate.rs | unset or `auto`, `0` off, `1` force | Strict proposal trees up to 16 lanes, rejection filtering, periodic copies and optional Qwen4 route repair (528 KiB). Server auto requires unadjusted greedy decoding, depth seven, eight threads, episodic auto, SAM and trees. Both MoE DSpark and fully resident Qwen4 DFlash2 require ≥256 cached and 1–32 new prompt tokens. Qwen4 also requires no positive confidence override. After two observations it caps live and workspace copies at seven drafts while that source’s estimated continuation rate is below 0.80. Standalone drivers retain baseline in auto. | tuning |
+| `OXE_SPEC_2BLOCK` | model/src/dflash.rs | `0` disables, `1` enables, unset model-dependent | enables conditional 2-block chained drafting (up to 14 drafts when `max_verify >= 12` and `S_7 >= 0.55`). Qwen4 automatic horizon requires explicit `1` for chaining | experiment |
 | `OXE_SPEC_COPYRO` | model/src/dflash.rs | `1`/`true`/`on` enables; unset/`0`: off | opt-in online-bandit-gated CoPyro non-`[MASK]` draft slot seeding | experiment |
 | `OXE_STRICT_T1_TAIL` | server/src/generate.rs | `1` enables; unset: off | forces single-token verification on final decode tail steps | experiment |
 | `OXE_THP` | model/src/weights.rs | `0` disables; `1` or unset: on | `MADV_HUGEPAGE` transparent huge pages on model weight and KV buffers | tuning |
@@ -154,9 +156,9 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 ## Flash engine (`qwen4exp`)
 
 The C++ prefill selector in `qwen4exp/csrc/qsa_union.inc` also reads
-`OXE_QSA_UNION`. The default enables the union path for eligible compact
-selectors. Set it to `0` to compare the four-token path with the mask path
-in the graph self-test. This switch is independent of assembly selection.
+`OXE_QSA_UNION`. The default uses the exact verify union in 16-row prefill
+tiles for eligible compact selectors. Set it to `0` to compare with the
+four-token path. This switch is independent of assembly selection.
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
@@ -239,6 +241,8 @@ Read only by tests, ignored tests and benches, never by a serving process.
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_MODEL_QWEN4` | server/src/tests_qwen4_strict_gate.rs, server/src/qwen4_engine.rs | path to the first target GGUF shard | Qwen4 real-model parity tests | test |
+| `OXE_TEST_QWEN4_REPLAY` | server/src/tests_qwen4_strict_gate.rs | internal JSON tuple of ubatch, speculative flag and full-logit flag | passed by the Qwen4 replay parent to one child only | test |
 | `OXE_TEST_MODEL` | server/src/tests.rs | path to a model GGUF | model for server tests that need one | test |
 | `OXE_TEST_DRAFT` | server/src/tests_horizon.rs | path to matching DSpark or DFlash2 GGUF | draft for the ignored paired strict decode tests with `OXE_TEST_MODEL` | test |
 | `OXE_TEST_CPUS` | server/src/tests.rs | CPU list; default `0-7` | CPUs for those server tests | test |

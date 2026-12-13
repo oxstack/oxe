@@ -3836,6 +3836,16 @@ impl<E: Engine> Worker<E> {
         let fast = fast && !audit;
         Ok(GenRun {
             audit: audit.then(Default::default),
+            auto_horizon: !prefill_only
+                && (fast || audit)
+                && !p.fast_mode.is_fast()
+                && max_d >= 7
+                && self
+                    .engine
+                    .auto_horizon_eligible(edit_candidate(n_cached, n))
+                && std::env::var_os("OXE_SPEC_HORIZON").is_none_or(|v| v == "auto")
+                && model::episodic::episodic_draft_mode_from_env()
+                    == model::episodic::EpisodicDraftMode::Auto,
             triple,
             t0,
             stats0,
@@ -3935,7 +3945,13 @@ impl<E: Engine> Worker<E> {
         if !run.prefill_only {
             self.engine.set_decode_mode(p.fast_mode);
         }
+        if run.auto_horizon {
+            self.engine.set_auto_horizon(true);
+        }
         let res = self.gen_steps_inner(tok, p, run, on_partial, want_yield);
+        if run.auto_horizon {
+            self.engine.set_auto_horizon(false);
+        }
         self.engine.set_fast_mode(FastMode::Strict);
         res
     }
@@ -4690,11 +4706,17 @@ impl<E: Engine> Worker<E> {
     }
 }
 
+// DSpark only benefits on small edits after substantial prefix reuse.
+fn edit_candidate(cached: usize, prompt: usize) -> bool {
+    cached >= 256 && (1..=32).contains(&prompt.saturating_sub(cached))
+}
+
 /// One generation between its prefill and its end: every local of the decode loop, so the loop can
 /// stop at a token boundary and go on later with exactly the state an uninterrupted loop has.
 pub struct GenRun {
     triple: Option<model::triple::Lookahead>,
     audit: Option<crate::prefix_store::Sha256>,
+    auto_horizon: bool,
     t0: Instant,
     stats0: crate::cache::CacheStats,
     n_cached: usize,
@@ -4821,6 +4843,18 @@ mod v055_ttft_tests {
     use crate::prefix_store::PrefixStore;
     use crate::sampling::SamplingParams;
     use crate::tests_echo::synth_tokenizer;
+
+    #[test]
+    fn horizon_edit_window() {
+        assert!(edit_candidate(256, 257));
+        assert!(edit_candidate(324, 337));
+        assert!(edit_candidate(376, 391));
+        assert!(edit_candidate(256, 288));
+        assert!(!edit_candidate(0, 323));
+        assert!(!edit_candidate(255, 256));
+        assert!(!edit_candidate(256, 289));
+        assert!(!edit_candidate(256, 256));
+    }
 
     fn greedy() -> GenParams {
         GenParams {

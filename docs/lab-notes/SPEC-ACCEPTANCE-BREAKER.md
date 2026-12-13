@@ -1,7 +1,7 @@
 # Strict speculative acceptance experiment
 
 Base `519a7245ec431c1f1860fade7bbd57f290ab941e`. Enable with
-`OXE_SPEC_HORIZON=1`. Keep the default off pending paired Snapdragon measurements.
+`OXE_SPEC_HORIZON=1`. See [paired X Plus measurements](X-PLUS-WAVE5-SPEC-LIVE.md) for the subsequent server auto policy.
 
 ## Proposal path
 
