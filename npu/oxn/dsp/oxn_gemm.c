@@ -488,10 +488,17 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     }
     uint16_t * obuf[2];
     uint16_t * hbuf[2] = { NULL, NULL };
+    int dbl_obuf = 0;
     if (swiglu) {
         const uint32_t h_blk_sz = R * (C >> 1) * OXN_TB;
+        const uint64_t cur_used = (uint64_t)(p - vtcm) + (uint64_t)o_blk_sz + 2ull * h_blk_sz;
+        dbl_obuf = (q_pipe && cb_outer && cur_used + (uint64_t)o_blk_sz <= vtcm_bytes) ? 1 : 0;
         obuf[0] = (uint16_t *) p;                    p += o_blk_sz;
-        obuf[1] = obuf[0];
+        if (dbl_obuf) {
+            obuf[1] = (uint16_t *) p;                p += o_blk_sz;
+        } else {
+            obuf[1] = obuf[0];
+        }
         hbuf[0] = (uint16_t *) p;                    p += h_blk_sz;
         hbuf[1] = (uint16_t *) p;                    p += h_blk_sz;
     } else {
@@ -528,6 +535,7 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     int q_pipe_entered = 0;
     int t0_hvx         = 0;
     int deq_pending    = 0;
+    int sw_pending     = 0;
 
     struct gemm_deq_job deq_job;
     memset(&deq_job, 0, sizeof(deq_job));
@@ -545,7 +553,7 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         }                                                                                     \
         if (!dma_queue_push(dq, dma_make_data((dst), (src)), (dstr), (sstr), (rsz), (nr))) { \
             while (popped < pushed) { dma_queue_pop(dq); popped++; }                          \
-            if (deq_pending) { oxn_hvx_pool_wait(pool); deq_pending = 0; }                    \
+            if (deq_pending || sw_pending) { oxn_hvx_pool_wait(pool); deq_pending = 0; sw_pending = 0; } \
             if (t0_hvx) oxn_hvx_t0_unlock(pool);                                              \
             if (q_pipe_entered) oxn_hvx_pool_leave(pool);                                     \
             return OXN_GEMM_EDMA;                                                             \
@@ -559,7 +567,7 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         const uint32_t _pnw = q_pipe_entered ? pool->active_workers : 0u;                     \
         const uint32_t _tnw = _pnw + (t0_hvx ? 1u : 0u);                                      \
         struct gemm_swiglu_job _sj = {                                                        \
-            hbuf[(SLOT_IDX)], obuf[0], (RB_VAL), (CB_VAL) >> 1, R, C, (uint32_t)ycol,         \
+            hbuf[(SLOT_IDX)], obuf[(SLOT_IDX)], (RB_VAL), (CB_VAL) >> 1, R, C, (uint32_t)ycol, \
             _tnw ? _tnw : 1u                                                                  \
         };                                                                                    \
         if (q_pipe_entered) {                                                                 \
@@ -664,10 +672,21 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             st->deq_pcycles += oxn_cycles() - d0;
         }
 
+        struct gemm_swiglu_job async_sj;
+        memset(&async_sj, 0, sizeof(async_sj));
+        uint32_t sw_slot = 0u, sw_rb = 0u, sw_cb = 0u, sw_Rb = 0u, sw_Cb = 0u;
+
         uint32_t s = 0u;
         for (uint32_t cb = 0; cb < n_cb; cb++) {
             const uint32_t Cb = (not_ - cb * C) < C ? (not_ - cb * C) : C;
 
+            if (sw_pending) {
+                const uint64_t _s0 = oxn_cycles();
+                oxn_hvx_pool_wait(pool);
+                sw_pending = 0;
+                st->deq_pcycles += oxn_cycles() - _s0;
+                WRITE_OUT(sw_slot, sw_rb, sw_cb, sw_Rb, sw_Cb);
+            }
             if (deq_pending) {
                 const uint64_t d0 = oxn_cycles();
                 if (t0_hvx) {
@@ -723,22 +742,54 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     st->hmx_pcycles += oxn_cycles() - h0;
                 }
 
-                if (swiglu) {
-                    if (deq_pending) {
-                        const uint64_t d0 = oxn_cycles();
-                        if (t0_hvx) {
-                            gemm_deq_worker(&deq_job, 0, 1);
-                            asm volatile("syncht" ::: "memory");
-                        }
-                        oxn_hvx_pool_wait(pool);
-                        deq_pending = 0;
-                        st->deq_pcycles += oxn_cycles() - d0;
-                    }
-                    RUN_SWIGLU(s & 1u, Rb, Cb);
+                if (sw_pending) {
+                    const uint64_t _s0 = oxn_cycles();
+                    oxn_hvx_pool_wait(pool);
+                    sw_pending = 0;
+                    st->deq_pcycles += oxn_cycles() - _s0;
+                    WRITE_OUT(sw_slot, sw_rb, sw_cb, sw_Rb, sw_Cb);
                 }
 
-                WRITE_OUT(s & 1u, rb, cb, Rb, Cb);
+                if (swiglu) {
+                    if (dbl_obuf && !deq_pending && rb + 1u < n_rb) {
+                        async_sj.hbuf     = hbuf[s & 1u];
+                        async_sj.obuf     = obuf[s & 1u];
+                        async_sj.Rb       = Rb;
+                        async_sj.Ch       = Cb >> 1;
+                        async_sj.R_stride = R;
+                        async_sj.C_stride = C;
+                        async_sj.ycol     = (uint32_t)ycol;
+                        async_sj.total_nw = pool->active_workers ? pool->active_workers : 1u;
+                        oxn_hvx_pool_submit(pool, gemm_swiglu_worker, &async_sj);
+                        sw_pending = 1;
+                        sw_slot    = s & 1u;
+                        sw_rb      = rb;
+                        sw_cb      = cb;
+                        sw_Rb      = Rb;
+                        sw_Cb      = Cb;
+                    } else {
+                        if (deq_pending) {
+                            const uint64_t d0 = oxn_cycles();
+                            if (t0_hvx) {
+                                gemm_deq_worker(&deq_job, 0, 1);
+                                asm volatile("syncht" ::: "memory");
+                            }
+                            oxn_hvx_pool_wait(pool);
+                            deq_pending = 0;
+                            st->deq_pcycles += oxn_cycles() - d0;
+                        }
+                        RUN_SWIGLU(s & 1u, Rb, Cb);
+                        WRITE_OUT(s & 1u, rb, cb, Rb, Cb);
+                    }
+                } else {
+                    WRITE_OUT(s & 1u, rb, cb, Rb, Cb);
+                }
             }
+        }
+        if (sw_pending) {
+            oxn_hvx_pool_wait(pool);
+            sw_pending = 0;
+            WRITE_OUT(sw_slot, sw_rb, sw_cb, sw_Rb, sw_Cb);
         }
         if (deq_pending) { oxn_hvx_pool_wait(pool); deq_pending = 0; }
         if (pushed) st->wait_pcycles += wait_seq(dq, &popped, pushed - 1u);

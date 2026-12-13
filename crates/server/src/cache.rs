@@ -219,6 +219,9 @@ struct RadixNode<S> {
     disk_ref: Option<(String, String)>,
     pinned: bool,
     clean: bool,
+    /// True when this block was populated from KV rows at or past `fast_taint_pos`; never served
+    /// as a strict block to `StateStore` CoW restore.
+    fast_tainted: bool,
     last_used: u64,
     sessions: Vec<ParkedSession<S>>,
 }
@@ -236,6 +239,7 @@ impl<S> RadixNode<S> {
             disk_ref: None,
             pinned: false,
             clean: true,
+            fast_tainted: false,
             last_used: 0,
             sessions: Vec::new(),
         }
@@ -403,6 +407,27 @@ impl<S> RadixPrefixCache<S> {
         self.node(cur).kv_block.clone()
     }
 
+    /// Return a RAM-resident strict-clean `Arc<Vec<u8>>` KV block at `block_idx` matching the
+    /// exact `StateStore` `(chain_hash, checksum_16hex)` prefix chain `blocks[0..=block_idx]`,
+    /// with zero SHA-256 recomputation. Never returns fast-tainted blocks.
+    pub fn block_arc_by_chain(
+        &self,
+        blocks: &[(String, String)],
+        block_idx: usize,
+    ) -> Option<Arc<Vec<u8>>> {
+        let (_, want_hex) = blocks.get(block_idx)?;
+        let want_check = u64::from_str_radix(want_hex, 16).ok()?;
+        let mut cur = 0usize;
+        for (h, _) in blocks.iter().take(block_idx + 1) {
+            cur = *self.node(cur).children.get(h)?;
+        }
+        let node = self.node(cur);
+        if node.fast_tainted || node.block_check != want_check {
+            return None;
+        }
+        node.kv_block.clone()
+    }
+
     /// Return the retained NVMe `StateStore` reference `(chain_hash, content_checksum)` for
     /// `block_idx` along `tokens`'s chain (present even after RAM demotion).
     pub fn block_disk_ref(&self, tokens: &[u32], block_idx: usize) -> Option<&(String, String)> {
@@ -450,6 +475,7 @@ impl<S> RadixPrefixCache<S> {
                     disk_ref: Some(refs[k].clone()),
                     pinned: false,
                     clean: true,
+                    fast_tainted: false,
                     last_used: clock,
                     sessions: Vec::new(),
                 });
@@ -780,13 +806,18 @@ impl<S> RadixPrefixCache<S> {
     fn put_back_taken(&mut self, mut taken: TakenSession<S>, clock: u64) {
         if let ParkedKind::Radix { node_id, .. } = &mut taken.session.kind {
             let mut cur = 0usize;
-            for (h, chk, toks, arc, clean) in taken.blocks {
+            for (k, (h, chk, toks, arc, clean)) in taken.blocks.into_iter().enumerate() {
+                let blk_tainted = taken
+                    .session
+                    .fast_taint_pos
+                    .is_some_and(|t| (k + 1) * RADIX_BLOCK > t);
                 let next_id = if let Some(&cid) = self.node(cur).children.get(&h) {
                     let n = self.node_mut(cid);
                     if n.kv_block.is_none() {
                         n.kv_block = Some(arc);
                         n.block_check = chk;
                         n.clean = clean;
+                        n.fast_tainted = blk_tainted;
                     }
                     n.last_used = clock;
                     cid
@@ -802,6 +833,7 @@ impl<S> RadixPrefixCache<S> {
                         disk_ref: None,
                         pinned: false,
                         clean,
+                        fast_tainted: blk_tainted,
                         last_used: clock,
                         sessions: Vec::new(),
                     });
@@ -854,12 +886,13 @@ impl<S> RadixPrefixCache<S> {
     }
 
     /// Walk up from `start_id` toward root, demoting or pruning unpinned nodes that no longer
-    /// serve any session or resident descendant.
-    fn prune_or_demote_up(&mut self, start_id: RadixNodeId) {
+    /// serve any session or resident descendant (skipping any node id listed in `protected`).
+    fn prune_or_demote_up_except(&mut self, start_id: RadixNodeId, protected: &[RadixNodeId]) {
         let mut cur = start_id;
         while cur != 0 {
             let parent = self.node(cur).parent.expect("non-root has parent");
-            if self.node(cur).pinned
+            if protected.contains(&cur)
+                || self.node(cur).pinned
                 || !self.node(cur).sessions.is_empty()
                 || self.has_resident_descendant(cur)
             {
@@ -884,9 +917,67 @@ impl<S> RadixPrefixCache<S> {
         }
     }
 
+    /// Walk up from `start_id` toward root, demoting or pruning unpinned nodes that no longer
+    /// serve any session or resident descendant.
+    fn prune_or_demote_up(&mut self, start_id: RadixNodeId) {
+        self.prune_or_demote_up_except(start_id, &[]);
+    }
+
+    /// Demote one LRU unpinned `disk_ref`-backed orphan block or disk-backed parked session to
+    /// NVMe (preserving `disk_ref` and never touching `protected` ancestor blocks). Returns
+    /// `Some(true)` if a parked session was evicted/demoted, `Some(false)` if an orphan block was
+    /// demoted, or `None` if nothing could be demoted.
+    fn demote_one_lru_disk_backed(&mut self, protected: &[RadixNodeId]) -> Option<bool> {
+        // 1. Prefer unpinned orphan leaf blocks already backed on NVMe (`disk_ref.is_some()`).
+        let mut leaf_victim: Option<(RadixNodeId, u64)> = None;
+        for n in self.nodes.iter().flatten() {
+            if n.id == 0
+                || n.pinned
+                || n.kv_block.is_none()
+                || n.disk_ref.is_none()
+                || !n.sessions.is_empty()
+                || protected.contains(&n.id)
+                || self.has_resident_descendant(n.id)
+            {
+                continue;
+            }
+            if leaf_victim.is_none_or(|(_, u)| n.last_used < u) {
+                leaf_victim = Some((n.id, n.last_used));
+            }
+        }
+        if let Some((nid, _)) = leaf_victim {
+            self.prune_or_demote_up_except(nid, protected);
+            return Some(false);
+        }
+        // 2. Next, demote the LRU unpinned parked session whose node carries a `disk_ref` so its
+        //    blocks remain resumable from NVMe via StateStore CoW restore.
+        let mut sess_victim: Option<(RadixNodeId, usize, u64)> = None;
+        for n in self.nodes.iter().flatten() {
+            if n.id == 0 || n.disk_ref.is_none() {
+                continue;
+            }
+            for (idx, s) in n.sessions.iter().enumerate() {
+                if s.pinned {
+                    continue;
+                }
+                if sess_victim.is_none_or(|(_, _, u)| s.used < u) {
+                    sess_victim = Some((n.id, idx, s.used));
+                }
+            }
+        }
+        let (nid, idx, _) = sess_victim?;
+        self.node_mut(nid).sessions.remove(idx);
+        self.prune_or_demote_up_except(nid, protected);
+        Some(true)
+    }
+
     /// Evict one LRU session (preferring unpinned sessions; only evicting pinned sessions when
-    /// `allow_pinned` is true). Returns `(tokens, optional_mono_state)` if a session was evicted.
-    fn evict_one_session(&mut self, allow_pinned: bool) -> Option<(Vec<u32>, Option<Vec<u8>>)> {
+    /// `allow_pinned` is true), preserving any block listed in `protected`.
+    fn evict_one_session_except(
+        &mut self,
+        allow_pinned: bool,
+        protected: &[RadixNodeId],
+    ) -> Option<(Vec<u32>, Option<Vec<u8>>)> {
         let mut victim: Option<(RadixNodeId, usize, u64, bool)> = None;
         for n in self.nodes.iter().flatten() {
             for (idx, s) in n.sessions.iter().enumerate() {
@@ -910,14 +1001,17 @@ impl<S> RadixPrefixCache<S> {
             // Unpin orphaned blocks if forced eviction (e.g. budget=0 or fair slicing reserve)
             let mut cur = nid;
             while cur != 0 {
-                if !self.node(cur).sessions.is_empty() || self.has_resident_descendant(cur) {
+                if protected.contains(&cur)
+                    || !self.node(cur).sessions.is_empty()
+                    || self.has_resident_descendant(cur)
+                {
                     break;
                 }
                 self.node_mut(cur).pinned = false;
                 cur = self.node(cur).parent.expect("non-root");
             }
         }
-        self.prune_or_demote_up(nid);
+        self.prune_or_demote_up_except(nid, protected);
         let mono = match sess.kind {
             // Never spill fast-tainted monolithic states to the disk session cache.
             ParkedKind::Mono { state } if sess.fast_taint_pos.is_none() => Some(state),
@@ -926,12 +1020,25 @@ impl<S> RadixPrefixCache<S> {
         Some((sess.tokens, mono))
     }
 
-    /// Evict/demote one orphaned unpinned leaf KV block (e.g. a node whose session was already
-    /// removed or unpinned). Returns `true` if a block was freed/demoted.
-    fn evict_one_orphan_block(&mut self, allow_pinned: bool) -> bool {
+    /// Evict one LRU session (preferring unpinned sessions; only evicting pinned sessions when
+    /// `allow_pinned` is true). Returns `(tokens, optional_mono_state)` if a session was evicted.
+    fn evict_one_session(&mut self, allow_pinned: bool) -> Option<(Vec<u32>, Option<Vec<u8>>)> {
+        self.evict_one_session_except(allow_pinned, &[])
+    }
+
+    /// Evict/demote one orphaned unpinned leaf KV block (skipping `protected`).
+    fn evict_one_orphan_block_except(
+        &mut self,
+        allow_pinned: bool,
+        protected: &[RadixNodeId],
+    ) -> bool {
         let mut victim: Option<(RadixNodeId, u64, bool)> = None;
         for n in self.nodes.iter().flatten() {
-            if n.id == 0 || n.kv_block.is_none() || !n.sessions.is_empty() {
+            if n.id == 0
+                || n.kv_block.is_none()
+                || !n.sessions.is_empty()
+                || protected.contains(&n.id)
+            {
                 continue;
             }
             if n.pinned && !allow_pinned {
@@ -956,8 +1063,14 @@ impl<S> RadixPrefixCache<S> {
         if allow_pinned {
             self.node_mut(nid).pinned = false;
         }
-        self.prune_or_demote_up(nid);
+        self.prune_or_demote_up_except(nid, protected);
         true
+    }
+
+    /// Evict/demote one orphaned unpinned leaf KV block (e.g. a node whose session was already
+    /// removed or unpinned). Returns `true` if a block was freed/demoted.
+    fn evict_one_orphan_block(&mut self, allow_pinned: bool) -> bool {
+        self.evict_one_orphan_block_except(allow_pinned, &[])
     }
 
     fn parked_lengths(&self) -> Vec<usize> {
@@ -1056,6 +1169,9 @@ pub struct CacheStats {
     /// LONG-CTX: sessions parked to the disk session cache (streamed, no RAM copy)
     pub disk_parks: u64,
     pub disk_park_ms: f64,
+    /// Intermediate snapshots (`PRIO_TURN` / `PRIO_PRETHINK` / `PRIO_TAIL`) stripped during
+    /// `park_radix` under budget pressure so concurrent agent threads park without silent drop.
+    pub park_snaps_stripped: u64,
 }
 
 pub struct PrefixCache<S> {
@@ -1338,6 +1454,98 @@ impl<S> PrefixCache<S> {
     /// Current radix tree deduplication, residency, pinning, and CoW fork counters.
     pub fn radix_stats(&self) -> RadixStats {
         self.radix.stats()
+    }
+
+    /// Verified `(block_hash, checksum_16hex)` of currently live strict-clean blocks in the engine
+    /// (`<= eng_n_past / 256` and `<= fast_taint_pos / 256`), for `StateStore` delta-block CoW.
+    pub fn live_blocks_hex(&self, eng_n_past: usize) -> Vec<(String, String)> {
+        let cap_pos = self
+            .fast_taint_pos
+            .map_or(eng_n_past, |t| eng_n_past.min(t));
+        let cap = (cap_pos / RADIX_BLOCK).min(self.live_blocks.len());
+        self.live_blocks[..cap]
+            .iter()
+            .map(|lb| (lb.block_hash.clone(), format!("{:016x}", lb.check)))
+            .collect()
+    }
+
+    /// Synchronize the live engine's verified block list from `StateStore` `(chain_hash, hex_c)`
+    /// pairs (after persist, adopt, or CoW restore) so subsequent radix and `StateStore` CoW
+    /// forks skip every already-live block in 0.00 ms.
+    pub fn set_live_blocks_hex(&mut self, blocks: &[(String, String)]) {
+        self.live_blocks.clear();
+        self.live_blocks.reserve(blocks.len());
+        for (h, c) in blocks {
+            if let Ok(chk) = u64::from_str_radix(c, 16) {
+                self.live_blocks.push(LiveBlock {
+                    block_hash: h.clone(),
+                    check: chk,
+                });
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Look up a RAM-resident strict-clean `Arc<Vec<u8>>` block in the radix tree by its
+    /// `StateStore` `(chain_hash, checksum_16hex)` prefix chain.
+    pub fn radix_block_by_chain(
+        &self,
+        blocks: &[(String, String)],
+        block_idx: usize,
+    ) -> Option<Arc<Vec<u8>>> {
+        self.radix.block_arc_by_chain(blocks, block_idx)
+    }
+
+    /// Pure check: whether [`PrefixCache::prepare_for`] would reset the live engine to 0
+    /// (no usable live prefix and no parked radix hit), which lets `Worker` defer `eng.reset()`
+    /// so `StateStore::load_cancellable_cow` can CoW-skip shared live prefix blocks in place.
+    pub fn would_reset_live<E: Engine<Snapshot = S>>(
+        &self,
+        eng: &E,
+        prompt: &[u32],
+        allow_fast_taint: bool,
+    ) -> bool {
+        if prompt.is_empty() || self.tokens.is_empty() {
+            return false;
+        }
+        let lim = prompt.len() - 1;
+        let lcp = common_prefix(&self.tokens, prompt);
+        let taint_cap = if allow_fast_taint {
+            usize::MAX
+        } else {
+            self.fast_taint_pos.unwrap_or(usize::MAX)
+        };
+        let limit = lcp.min(lim).min(taint_cap);
+        if limit == self.tokens.len() {
+            return false;
+        }
+        let raw_live_snap = deepest(&self.snaps, limit);
+        let live_snap = if self.tokens.len() > 256 && raw_live_snap < 64 {
+            0
+        } else {
+            raw_live_snap
+        };
+        let can_truncate = limit > live_snap && limit >= 64 && supports_exact_kv_truncate(eng);
+        let live = if can_truncate { limit } else { live_snap };
+        if live > 0 {
+            return false;
+        }
+        self.radix
+            .longest_match(prompt, lim, allow_fast_taint)
+            .is_none_or(|m| m.pos == 0)
+    }
+
+    /// Park the currently live session (honoring `skip_park_once` / `park_budget`) WITHOUT
+    /// resetting the engine, so an immediately following `StateStore` delta-block CoW restore can
+    /// skip any leading prefix blocks still resident in `eng`.
+    pub fn park_for_cow_restore<E: Engine<Snapshot = S>>(&mut self, eng: &mut E) -> Result<()> {
+        self.clock += 1;
+        let skip_park = std::mem::take(&mut self.skip_park_once);
+        if !skip_park {
+            self.park(eng, 0)?;
+        }
+        Ok(())
     }
 
     pub fn snapshot_positions(&self) -> Vec<usize> {
@@ -1695,29 +1903,64 @@ impl<S> PrefixCache<S> {
 
     /// Park a segmented engine session (`>= 256` tokens) into the shared 256-token-block radix
     /// tree. Shared prefix blocks reuse existing `Arc<Vec<u8>>` nodes with zero copy.
+    ///
+    /// Under budget pressure (`parked_bytes + est_added + reserved > park_budget` or
+    /// `going > park_budget`), strips redundant intermediate `PRIO_TURN` / `PRIO_PRETHINK` /
+    /// `PRIO_TAIL` recurrent/GDN snapshots (keeping `head_snap` + `PRIO_QUERY` / anchors) and
+    /// demotes LRU `disk_ref`-backed blocks / runs `fit_budget` *before* ever bailing out.
     fn park_radix<E: Engine<Snapshot = S>>(&mut self, eng: &mut E, keep: usize) -> Result<()> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum StripMode {
+            KeepAll,
+            StripIntermediate,
+            KeepDeepestQuery,
+            DropAll,
+        }
+
         let n = self.tokens.len();
         let n_full = n / RADIX_BLOCK;
         let rem = n % RADIX_BLOCK;
         let row_bytes = eng.kv_row_bytes();
         let blk_bytes = RADIX_BLOCK * row_bytes;
-        let going: usize = self
+
+        let deepest_query_pos = self
             .snaps
             .iter()
-            .filter(|s| s.pos > keep)
-            .map(|s| s.bytes)
-            .sum();
+            .filter(|s| s.pos > keep && s.prio == PRIO_QUERY)
+            .map(|s| s.pos)
+            .max();
+        let snap_kept = |s: &Snap<S>, mode: StripMode| -> bool {
+            match mode {
+                StripMode::KeepAll => true,
+                StripMode::StripIntermediate => {
+                    !matches!(s.prio, PRIO_TURN | PRIO_PRETHINK | PRIO_TAIL)
+                }
+                StripMode::KeepDeepestQuery => {
+                    deepest_query_pos.is_some_and(|qp| s.pos == qp && s.prio == PRIO_QUERY)
+                }
+                StripMode::DropAll => false,
+            }
+        };
+        let going_for = |snaps: &[Snap<S>], mode: StripMode| -> usize {
+            snaps
+                .iter()
+                .filter(|s| s.pos > keep && snap_kept(s, mode))
+                .map(|s| s.bytes)
+                .sum()
+        };
 
         // Check how many prefix blocks already live in RAM so budget pre-check only charges for
-        // truly new blocks!
+        // truly new blocks, and record their node ids so making room never evicts our own prefix!
         let (_, matched_nodes, hs) = self.radix.walk_existing(&self.tokens);
         let mut already_resident = 0usize;
+        let mut protected_nodes = Vec::with_capacity(matched_nodes);
         {
             let mut cur = 0usize;
             for h in hs.iter().take(matched_nodes) {
                 let cid = self.radix.node(cur).children[h];
                 if self.radix.node(cid).kv_block.is_some() {
                     already_resident += 1;
+                    protected_nodes.push(cid);
                 }
                 cur = cid;
             }
@@ -1727,7 +1970,6 @@ impl<S> PrefixCache<S> {
         let est_head = eng
             .state_size_hint()
             .saturating_sub(n.saturating_mul(row_bytes));
-        let est_added = est_kv.saturating_add(est_head).saturating_add(going);
         let anchor_blocks = self
             .snaps
             .iter()
@@ -1735,6 +1977,62 @@ impl<S> PrefixCache<S> {
             .map(|s| s.pos / RADIX_BLOCK)
             .max()
             .unwrap_or(0);
+        let pinned_floor = if anchor_blocks > 0 {
+            0
+        } else {
+            self.radix.pinned_bytes()
+        };
+
+        let pick_strip_mode = |snaps: &[Snap<S>],
+                               base_added: usize,
+                               parked_now: usize,
+                               pinned_fl: usize,
+                               reserved: usize,
+                               budget: usize|
+         -> (StripMode, usize) {
+            let g_all = going_for(snaps, StripMode::KeepAll);
+            let need_all = base_added.saturating_add(g_all);
+            if parked_now.saturating_add(need_all).saturating_add(reserved) <= budget
+                && pinned_fl.saturating_add(need_all).saturating_add(reserved) <= budget
+            {
+                return (StripMode::KeepAll, g_all);
+            }
+            for mode in [
+                StripMode::StripIntermediate,
+                StripMode::KeepDeepestQuery,
+                StripMode::DropAll,
+            ] {
+                let g = going_for(snaps, mode);
+                let need = base_added.saturating_add(g);
+                if pinned_fl.saturating_add(need).saturating_add(reserved) <= budget {
+                    return (mode, g);
+                }
+            }
+            (StripMode::DropAll, 0)
+        };
+
+        let est_base = est_kv.saturating_add(est_head);
+        let (mut strip_mode, mut going) = pick_strip_mode(
+            &self.snaps,
+            est_base,
+            self.parked_bytes(),
+            pinned_floor,
+            self.reserved,
+            self.park_budget,
+        );
+        let est_added = est_base.saturating_add(going);
+
+        // Before bailing out under budget pressure, demote LRU disk_ref-backed blocks and run
+        // fit_budget() to make room for this session (protecting our own shared prefix nodes).
+        if self
+            .parked_bytes()
+            .saturating_add(est_added)
+            .saturating_add(self.reserved)
+            > self.park_budget
+        {
+            self.make_room_for_park(est_added, &protected_nodes);
+        }
+
         let pinned_floor = if anchor_blocks > 0 {
             0
         } else {
@@ -1871,10 +2169,38 @@ impl<S> PrefixCache<S> {
             }
         }
 
-        let actual_added = added_block_bytes
+        let actual_base = added_block_bytes
             .saturating_add(tail_kv.len())
-            .saturating_add(head_snap.len())
-            .saturating_add(going);
+            .saturating_add(head_snap.len());
+        let (final_strip, final_going) = pick_strip_mode(
+            &self.snaps,
+            actual_base,
+            self.parked_bytes(),
+            pinned_floor,
+            self.reserved,
+            self.park_budget,
+        );
+        // Never downgrade stripping below what pre-check already decided if still tight.
+        if (final_strip as u8) > (strip_mode as u8) {
+            strip_mode = final_strip;
+            going = final_going;
+        } else {
+            going = going_for(&self.snaps, strip_mode);
+        }
+        let actual_added = actual_base.saturating_add(going);
+        if self
+            .parked_bytes()
+            .saturating_add(actual_added)
+            .saturating_add(self.reserved)
+            > self.park_budget
+        {
+            self.make_room_for_park(actual_added, &protected_nodes);
+        }
+        let pinned_floor = if anchor_blocks > 0 {
+            0
+        } else {
+            self.radix.pinned_bytes()
+        };
         if pinned_floor
             .saturating_add(actual_added)
             .saturating_add(self.reserved)
@@ -1894,14 +2220,17 @@ impl<S> PrefixCache<S> {
 
         for (k, (h, plan)) in hs.into_iter().zip(plans.into_iter()).enumerate() {
             let pin_this = k < anchor_blocks;
-            let blk_clean = clean
-                && self
-                    .fast_taint_pos
-                    .is_none_or(|t| (k + 1) * RADIX_BLOCK <= t);
+            let blk_tainted = self
+                .fast_taint_pos
+                .is_some_and(|t| (k + 1) * RADIX_BLOCK > t);
+            let blk_clean = clean && !blk_tainted;
             let (nid, chk) = match plan {
                 BlockPlan::Reuse { node_id, check } => {
                     let node = self.radix.node_mut(node_id);
                     node.last_used = clock;
+                    if !blk_tainted {
+                        node.fast_tainted = false;
+                    }
                     if pin_this {
                         node.pinned = true;
                     }
@@ -1916,6 +2245,7 @@ impl<S> PrefixCache<S> {
                     node.kv_block = Some(bytes);
                     node.block_check = check;
                     node.clean = blk_clean;
+                    node.fast_tainted = blk_tainted;
                     node.last_used = clock;
                     if pin_this {
                         node.pinned = true;
@@ -1952,6 +2282,7 @@ impl<S> PrefixCache<S> {
                         disk_ref: None,
                         pinned: pin_this,
                         clean: blk_clean,
+                        fast_tainted: blk_tainted,
                         last_used: clock,
                         sessions: Vec::new(),
                     });
@@ -1970,10 +2301,17 @@ impl<S> PrefixCache<S> {
         // Record the live engine's exact verified blocks so an immediate CoW fork can skip them!
         self.live_blocks = new_live_blocks;
 
-        let (stay, go): (Vec<_>, Vec<_>) = std::mem::take(&mut self.snaps)
+        let (stay, raw_go): (Vec<_>, Vec<_>) = std::mem::take(&mut self.snaps)
             .into_iter()
             .partition(|s| s.pos <= keep);
         self.snaps = stay;
+        let raw_go_len = raw_go.len();
+        let go: Vec<_> = raw_go
+            .into_iter()
+            .filter(|s| snap_kept(s, strip_mode))
+            .collect();
+        let stripped = raw_go_len.saturating_sub(go.len());
+        self.stats.park_snaps_stripped += stripped as u64;
 
         let superseded_pin = self.radix.supersede_prefixes(&path, &self.tokens);
         let id = self.radix.alloc_session_id();
@@ -1999,15 +2337,55 @@ impl<S> PrefixCache<S> {
 
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         eprintln!(
-            "oxe-server: parked a radix session of {} tokens (+{} KiB new, {} MiB total) in {ms:.0} ms",
+            "oxe-server: parked a radix session of {} tokens (+{} KiB new, {} MiB total{}) in {ms:.0} ms",
             sess_len,
             actual_added >> 10,
-            self.parked_bytes() >> 20
+            self.parked_bytes() >> 20,
+            if stripped > 0 {
+                format!(", stripped {stripped} intermediate snaps")
+            } else {
+                String::new()
+            }
         );
         self.stats.parks += 1;
         self.stats.park_ms += ms;
         self.fit_budget();
         Ok(())
+    }
+
+    /// Reclaim RAM before parking an incoming radix session of `need` bytes:
+    /// 1. First demote/reclaim unpinned orphan blocks (which serve zero parked sessions, e.g.
+    ///    leaves just vacated by `take_session` during a thread switch!).
+    /// 2. Next demote LRU `disk_ref`-backed blocks/sessions (preserving `protected` shared prefix
+    ///    nodes).
+    /// 3. Finally run standard LRU session eviction until `parked_bytes + need + reserved <= park_budget`.
+    fn make_room_for_park(&mut self, need: usize, protected: &[RadixNodeId]) {
+        while self
+            .parked_bytes()
+            .saturating_add(need)
+            .saturating_add(self.reserved)
+            > self.park_budget
+        {
+            if self.radix.evict_one_orphan_block_except(false, protected) {
+                continue;
+            }
+            if let Some(evicted_session) = self.radix.demote_one_lru_disk_backed(protected) {
+                if evicted_session {
+                    self.stats.park_evictions += 1;
+                }
+                continue;
+            }
+            if let Some((toks, mono)) = self.radix.evict_one_session_except(false, protected) {
+                self.stats.park_evictions += 1;
+                if self.spill {
+                    if let Some(state) = mono {
+                        self.spilled.push((toks, state));
+                    }
+                }
+                continue;
+            }
+            return;
+        }
     }
 
     /// Monolithic park fallback (`< 256` tokens, non-segmented engine, or legacy `spill` mode).
@@ -2079,6 +2457,9 @@ impl<S> PrefixCache<S> {
     /// is 0 or `reserved` requires the room.
     fn fit_budget(&mut self) {
         while self.parked_bytes().saturating_add(self.reserved) > self.park_budget {
+            if self.radix.evict_one_orphan_block(false) {
+                continue;
+            }
             if let Some((toks, mono)) = self.radix.evict_one_session(false) {
                 self.stats.park_evictions += 1;
                 if self.spill {
@@ -2088,12 +2469,12 @@ impl<S> PrefixCache<S> {
                 }
                 continue;
             }
-            if self.radix.evict_one_orphan_block(false) {
-                continue;
-            }
             // Only pinned anchors remain: keep them protected unless budget == 0 or fair-slicing
             // reserved memory needs the room.
             if self.park_budget == 0 || self.reserved > 0 {
+                if self.radix.evict_one_orphan_block(true) {
+                    continue;
+                }
                 if let Some((toks, mono)) = self.radix.evict_one_session(true) {
                     self.stats.park_evictions += 1;
                     if self.spill {
@@ -2101,9 +2482,6 @@ impl<S> PrefixCache<S> {
                             self.spilled.push((toks, state));
                         }
                     }
-                    continue;
-                }
-                if self.radix.evict_one_orphan_block(true) {
                     continue;
                 }
             }
@@ -2561,5 +2939,277 @@ mod kv_truncate_tests {
         assert_eq!(pure_cache.last_src, "kv-truncate");
         assert_eq!(pure_eng.n_past(), 100);
         assert_eq!(pure_cache.fast_taint_pos, None);
+    }
+
+    /// Segmented recurrent stub simulating Qwen4-35B-A3B's large GDN recurrent snapshots
+    /// (`snap_bytes` per checkpoint, `4 B/tok` KV rows) for 3-thread 16K agentic parking tests.
+    struct HeavyRecurrentStub {
+        tokens: Vec<u32>,
+        logits: Vec<f32>,
+        snap_bytes: usize,
+        head_snap_bytes: usize,
+    }
+
+    #[derive(Clone)]
+    struct HeavySnap {
+        pos: usize,
+        tokens: Vec<u32>,
+        reported_bytes: usize,
+    }
+
+    impl HeavyRecurrentStub {
+        fn new(snap_bytes: usize, head_snap_bytes: usize) -> Self {
+            Self {
+                tokens: Vec::new(),
+                logits: vec![0.0; 64],
+                snap_bytes,
+                head_snap_bytes,
+            }
+        }
+    }
+
+    impl Engine for HeavyRecurrentStub {
+        type Snapshot = HeavySnap;
+        fn n_ctx(&self) -> usize {
+            65536
+        }
+        fn n_vocab(&self) -> usize {
+            64
+        }
+        fn n_past(&self) -> usize {
+            self.tokens.len()
+        }
+        fn reset(&mut self) {
+            self.tokens.clear();
+        }
+        fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+            self.tokens.extend_from_slice(tokens);
+            Ok(&self.logits)
+        }
+        fn snapshot(&mut self) -> Result<HeavySnap> {
+            Ok(HeavySnap {
+                pos: self.tokens.len(),
+                tokens: self.tokens.clone(),
+                reported_bytes: self.snap_bytes,
+            })
+        }
+        fn restore(&mut self, snap: &HeavySnap) -> Result<()> {
+            assert!(self.tokens.len() >= snap.pos && self.tokens[..snap.pos] == snap.tokens[..]);
+            self.tokens.truncate(snap.pos);
+            Ok(())
+        }
+        fn snapshot_bytes(s: &HeavySnap) -> usize {
+            s.reported_bytes
+        }
+        fn state_size_hint(&self) -> usize {
+            self.tokens.len() * 4 + self.head_snap_bytes
+        }
+        fn state_id(&self) -> Option<String> {
+            Some(
+                "oxe-state-v1 att=10 kv_heads=2 head_dim=256 conv=4096 ssm=65536 f16kv mtp=false"
+                    .into(),
+            )
+        }
+        fn kv_row_bytes(&self) -> usize {
+            4
+        }
+        fn kv_rows_save(&mut self, a: usize, b: usize, w: &mut dyn std::io::Write) -> Result<()> {
+            for &t in &self.tokens[a..b] {
+                w.write_all(&t.to_le_bytes())
+                    .map_err(|e| EngineError(e.to_string()))?;
+            }
+            Ok(())
+        }
+        fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn std::io::Read) -> Result<()> {
+            let mut buf = vec![0u8; (b - a) * 4];
+            r.read_exact(&mut buf)
+                .map_err(|e| EngineError(e.to_string()))?;
+            self.tokens.truncate(a);
+            self.tokens.extend(
+                buf.chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap())),
+            );
+            Ok(())
+        }
+        fn snap_save_live(&mut self, w: &mut dyn std::io::Write) -> Result<()> {
+            let mut buf = vec![0u8; self.head_snap_bytes.max(8)];
+            buf[0..8].copy_from_slice(&(self.tokens.len() as u64).to_le_bytes());
+            w.write_all(&buf).map_err(|e| EngineError(e.to_string()))
+        }
+        fn snap_load(&mut self, r: &mut dyn std::io::Read, n_pos: usize) -> Result<()> {
+            let mut buf = vec![0u8; self.head_snap_bytes.max(8)];
+            r.read_exact(&mut buf)
+                .map_err(|e| EngineError(e.to_string()))?;
+            let pos = u64::from_le_bytes(buf[0..8].try_into().unwrap()) as usize;
+            if pos != n_pos || self.tokens.len() < n_pos {
+                return Err(EngineError("heavy stub snap mismatch".into()));
+            }
+            self.tokens.truncate(n_pos);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn v0515_multi_thread_park_strips_bloated_snaps_and_fits_three_16k_threads() {
+        // Simulates 3 concurrent 16K `oxstack/oxa` agent threads sharing a 12K (48-block)
+        // system+repo prefix + 4K (16-block) unique suffix each.
+        // Scaled 1:1000 of Qwen4-35B-A3B: each GDN snapshot is 48 KiB (representing 48 MiB).
+        // With 4 PRIO_TURN + 2 PRIO_PRETHINK + 1 PRIO_TAIL + 1 PRIO_QUERY = 8 snaps (~384 KiB),
+        // `going` alone exceeds the tight 320 KiB budget unless intermediate snaps are stripped!
+        const SHARED_BLOCKS: usize = 48; // 12,288 tokens
+        const SUFFIX_BLOCKS: usize = 16; // 4,096 tokens
+        const SHARED_TOKS: usize = SHARED_BLOCKS * RADIX_BLOCK;
+        const THREAD_TOKS: usize = (SHARED_BLOCKS + SUFFIX_BLOCKS) * RADIX_BLOCK; // 16,384 tokens
+        const SNAP_BYTES: usize = 48 * 1024;
+        const HEAD_SNAP_BYTES: usize = 48 * 1024;
+
+        let shared: Vec<u32> = (1..=SHARED_TOKS as u32).collect();
+        let make_thread = |tag: u32| -> Vec<u32> {
+            let mut v = shared.clone();
+            for i in 0..(SUFFIX_BLOCKS * RADIX_BLOCK) as u32 {
+                v.push(tag * 100_000 + i + 1);
+            }
+            v
+        };
+        let thread_a = make_thread(1);
+        let thread_b = make_thread(2);
+        let thread_c = make_thread(3);
+
+        let mut eng = HeavyRecurrentStub::new(SNAP_BYTES, HEAD_SNAP_BYTES);
+        let mut cache = PrefixCache::new(12);
+        // Tight budget: ~320 KiB total RAM for ALL parked threads!
+        // Unique KV for 3 threads = (48 shared + 3*16 suffixes) * 1 KiB = 96 KiB.
+        // 2 parked threads' head_snap + PRIO_QUERY = 2 * (48 + 48) = 192 KiB.
+        // Total with intermediate-snap stripping = 96 + 192 = 288 KiB <= 320 KiB!
+        // Without stripping: a SINGLE thread's `going` = 8 * 48 KiB = 384 KiB > 320 KiB -> silent drop!
+        cache.park_budget = 320 * 1024;
+        cache.park_min = 256;
+        cache.max_turn = 4;
+        cache.max_pre = 2;
+
+        // Helper: run a thread with anchor + 4 TURN + 2 PRETHINK + 1 TAIL + 1 QUERY checkpoints.
+        let populate_thread = |cache: &mut PrefixCache<HeavySnap>,
+                               eng: &mut HeavyRecurrentStub,
+                               toks: &[u32],
+                               from: usize| {
+            let ckpts: &[(usize, u8)] = &[
+                (SHARED_TOKS, PRIO_ANCHOR),
+                (SHARED_TOKS + 512, PRIO_TURN),
+                (SHARED_TOKS + 1024, PRIO_TURN),
+                (SHARED_TOKS + 1536, PRIO_TURN),
+                (SHARED_TOKS + 2048, PRIO_TURN),
+                (SHARED_TOKS + 2560, PRIO_PRETHINK),
+                (SHARED_TOKS + 3072, PRIO_PRETHINK),
+                (SHARED_TOKS + 3328, PRIO_TAIL),
+                (SHARED_TOKS + 3584, PRIO_QUERY),
+            ];
+            let mut cur = from;
+            for &(pos, prio) in ckpts {
+                if pos > cur {
+                    eng.prefill(&toks[cur..pos]).unwrap();
+                    cache.appended(&toks[cur..pos]);
+                    cur = pos;
+                }
+                if pos == cur {
+                    cache.checkpoint_with(eng, prio, true).unwrap();
+                }
+            }
+            if cur < toks.len() {
+                eng.prefill(&toks[cur..]).unwrap();
+                cache.appended(&toks[cur..]);
+            }
+            cache.prompt_len = toks.len();
+        };
+
+        // 1. Run Thread A (16K)
+        populate_thread(&mut cache, &mut eng, &thread_a, 0);
+        assert_eq!(eng.n_past(), THREAD_TOKS);
+
+        // 2. Switch to Thread B (16K): Thread A MUST park cleanly (NOT silently dropped!)
+        let mut prompt_b = thread_b.clone();
+        prompt_b.push(999_001);
+        let n_b = cache.prepare(&mut eng, &prompt_b, true).unwrap();
+        assert_eq!(n_b, SHARED_TOKS, "Thread B reuses 12K shared anchor");
+        assert!(
+            cache.stats.parks >= 1,
+            "Thread A must park without silent drop"
+        );
+        assert!(
+            cache.stats.park_snaps_stripped >= 7,
+            "intermediate TURN/PRETHINK/TAIL snaps must be stripped under budget pressure, got {}",
+            cache.stats.park_snaps_stripped
+        );
+        populate_thread(&mut cache, &mut eng, &thread_b, n_b);
+
+        // 3. Switch to Thread C (16K): Thread B MUST also park cleanly while Thread A stays parked!
+        let mut prompt_c = thread_c.clone();
+        prompt_c.push(999_002);
+        let n_c = cache.prepare(&mut eng, &prompt_c, true).unwrap();
+        assert_eq!(n_c, SHARED_TOKS, "Thread C reuses 12K shared anchor");
+        assert_eq!(
+            cache.radix_stats().sessions,
+            2,
+            "both Thread A and Thread B must remain parked while Thread C is live (3 concurrent 16K threads!)"
+        );
+        assert!(cache.parked_bytes() <= cache.park_budget);
+        populate_thread(&mut cache, &mut eng, &thread_c, n_c);
+
+        // 4. Switch back to Thread A (continuation): instant CoW unpark skipping all 48 shared blocks!
+        let skip0 = cache.radix_stats().cow_blocks_skipped;
+        let load0 = cache.radix_stats().cow_blocks_loaded;
+        let mut prompt_a2 = thread_a.clone();
+        prompt_a2.push(999_003);
+        let n_a2 = cache.prepare(&mut eng, &prompt_a2, true).unwrap();
+        assert_eq!(n_a2, THREAD_TOKS, "Thread A resumes at full 16K from RAM");
+        assert_eq!(cache.last_src, "parked");
+        assert_eq!(
+            cache.radix_stats().cow_blocks_skipped - skip0,
+            SHARED_BLOCKS as u64,
+            "all 48 shared prefix blocks must be CoW-skipped in 0.00 ms"
+        );
+        assert_eq!(
+            cache.radix_stats().cow_blocks_loaded - load0,
+            SUFFIX_BLOCKS as u64,
+            "only the 16 divergent suffix blocks should load"
+        );
+        assert_eq!(eng.tokens, thread_a);
+        // PRIO_QUERY checkpoint survived stripping so branching at PRIO_QUERY still works!
+        assert!(
+            cache.has_snapshot_at(SHARED_TOKS + 3584),
+            "PRIO_QUERY checkpoint must be preserved when intermediate TURN/PRETHINK snaps are stripped"
+        );
+
+        // 5. Switch to Thread B (continuation) AND verify all 3 threads stay resident!
+        let skip1 = cache.radix_stats().cow_blocks_skipped;
+        let mut prompt_b2 = thread_b.clone();
+        prompt_b2.push(999_004);
+        let n_b2 = cache.prepare(&mut eng, &prompt_b2, true).unwrap();
+        assert_eq!(n_b2, THREAD_TOKS, "Thread B resumes at full 16K from RAM");
+        assert_eq!(
+            cache.radix_stats().cow_blocks_skipped - skip1,
+            SHARED_BLOCKS as u64
+        );
+        assert_eq!(eng.tokens, thread_b);
+
+        // 6. Fast-taint isolation across parked threads: taint Thread B at SHARED_TOKS + 3584,
+        //    park it by switching to Thread C, then verify a `:strict` request for Thread B clamps
+        //    at SHARED_TOKS + 3584 while a `:fast` request resumes the full 16K!
+        cache.mark_fast_taint(SHARED_TOKS + 3584);
+        let mut prompt_c2 = thread_c.clone();
+        prompt_c2.push(999_005);
+        assert_eq!(
+            cache.prepare(&mut eng, &prompt_c2, true).unwrap(),
+            THREAD_TOKS
+        );
+
+        let n_b_strict = cache
+            .prepare_for(&mut eng, &prompt_b2, true, false)
+            .unwrap();
+        assert_eq!(
+            n_b_strict,
+            SHARED_TOKS + 3584,
+            ":strict must clamp parked fast-tainted thread to <= fast_taint_pos"
+        );
+        assert_eq!(cache.fast_taint_pos, None);
     }
 }

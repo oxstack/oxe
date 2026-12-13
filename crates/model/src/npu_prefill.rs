@@ -130,6 +130,12 @@ impl NpuAttnMode {
 
 /// Zero-copy staging view into existing `act[act_buf_id]` (`Q` + optional `Gate`) and compact
 /// per-session `attn_kv` (`K`, `V`) buffers for Wave 10 `OXN_OP_ATTN = 19`.
+///
+/// When `kv_q8` is `false` (FP16 K/V), `k_ptr`/`v_ptr` hold `[hkv, kv_stride_tok, hd]` FP16 and
+/// `kv_stride_elems` is the per-head stride in FP16 elements.
+/// When `kv_q8` is `true` (Wave 10B `ATTN_F_KV_Q8`), `k_ptr`/`v_ptr` hold raw ggml `block_q8_0`
+/// rows (`oxn::attn_kv_q8_row_bytes(hd)` bytes/row) and `kv_stride_elems` is the per-head stride
+/// in **bytes** (multiple of 128).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NpuAttnStaging {
     pub session: usize,
@@ -145,6 +151,7 @@ pub(crate) struct NpuAttnStaging {
     pub v_off: u32,
     pub kv_stride_tok: usize,
     pub kv_stride_elems: u32,
+    pub kv_q8: bool,
     pub nq: usize,
     pub hq: usize,
     pub hkv: usize,
@@ -260,8 +267,10 @@ pub struct Stats {
     pub verify_calls: u64,
     /// Number of Wave 10 Hexagon HMX FlashAttention-2 (`OXN_OP_ATTN = 19`) calls executed.
     pub attn_calls: u64,
+    /// Number of Wave 10B `ATTN_F_KV_Q8` zero-dequant calls executed (subset of `attn_calls`).
+    pub attn_kv_q8_calls: u64,
     /// Effective Wave 10 HMX attention execution profile for persisted-state identity (`"off"` or
-    /// `"<mode>-g<gpu>-ug<ua_gpu>-c<cpu>"`).
+    /// `"<mode>[-v2q8]-g<gpu>-ug<ua_gpu>-c<cpu>"`).
     pub attn_identity: String,
 }
 
@@ -520,6 +529,9 @@ impl Backend for BoundedBackend {
     fn supports_w8a8(&mut self) -> bool {
         self.inner.supports_w8a8()
     }
+    fn supports_w8a8_swiglu(&mut self) -> bool {
+        self.inner.supports_w8a8_swiglu()
+    }
     fn supports_hc_out_act(&mut self) -> bool {
         self.inner.supports_hc_out_act()
     }
@@ -534,6 +546,9 @@ impl Backend for BoundedBackend {
     }
     fn supports_attn(&mut self) -> bool {
         self.inner.supports_attn()
+    }
+    fn supports_attn_v2(&mut self) -> bool {
+        self.inner.supports_attn_v2()
     }
     fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
         self.inner.set_resmode(s, hold)
@@ -2835,7 +2850,6 @@ struct AsyncSlot {
 /// Check that `(gate_up, down)` satisfy every `NpuCtx::run_swiglu_and_down` shape/session/blob rule.
 fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear) -> bool {
     if gate_up.session != down.session
-        || gate_up.dense_fmt().is_w8a8()
         || gate_up.k != gate_up.kc
         || gate_up.o != 2 * down.k
         || gate_up.o == 0
@@ -2850,18 +2864,81 @@ fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear) -> bool {
         return false;
     }
     let chunk_nt = ((2 * down.kc) / 32) as u32;
+    let is_w8a8 = gate_up.dense_fmt().is_w8a8();
     for c in 0..nchunks {
         let ot_start = (c as u32) * chunk_nt;
         let ot_end = ot_start + chunk_nt;
-        if !gate_up
-            .blobs
-            .iter()
-            .any(|b| b.chunk == 0 && b.ot0 <= ot_start && b.ot0 + b.nt >= ot_end)
-        {
+        let ok = if is_w8a8 {
+            // W8A8 records are K-block-outer (`[K/k_blk][b.nt]`), so each down K-chunk must match
+            // an exact W8A8 blob boundary.
+            gate_up
+                .blobs
+                .iter()
+                .any(|b| b.chunk == 0 && b.ot0 == ot_start && b.nt == chunk_nt)
+        } else {
+            gate_up
+                .blobs
+                .iter()
+                .any(|b| b.chunk == 0 && b.ot0 <= ot_start && b.ot0 + b.nt >= ot_end)
+        };
+        if !ok {
             return false;
         }
     }
     true
+}
+
+/// Pick the largest valid Wave 11B W8A8 `k_blk` dividing both `k` and `kc` whose VTCM footprint
+/// fits `vtcm_bytes`. When FWHT-64 rotation is enabled, prefers larger K-blocks (`2048`/`1792`/
+/// `1024`) for 64-wide HVX combine efficiency (up to 13.88 TOPS on Nanbeige/MiniCPM5) while
+/// falling back cleanly to `cfg.k_blk` (default `512`).
+fn pick_w8a8_k_blk(
+    k: usize,
+    kc: usize,
+    cfg: oxn::wfmt::W8a8Config,
+    vtcm_bytes: usize,
+    swiglu: bool,
+) -> Option<u32> {
+    if k == 0 || kc == 0 {
+        return None;
+    }
+    let mut flags = oxn::W8A8_F_X_TILES;
+    if cfg.fwht64 {
+        flags |= oxn::W8A8_F_FWHT64;
+    }
+    if cfg.two_pass {
+        flags |= oxn::W8A8_F_2PASS;
+    }
+    if swiglu {
+        flags |= oxn::W8A8_F_SWIGLU;
+    } else {
+        flags |= oxn::W8A8_F_YCOL;
+    }
+    let mut cands = [0u32; 4];
+    let n_cands = if cfg.fwht64 {
+        cands[0] = 2048;
+        cands[1] = 1792;
+        cands[2] = 1024;
+        cands[3] = cfg.k_blk;
+        4
+    } else {
+        cands[0] = cfg.k_blk;
+        1
+    };
+    for &kb in &cands[..n_cands] {
+        if kb == 0
+            || kb % 64 != 0
+            || kb > oxn::W8A8_MAX_K_BLK
+            || k % kb as usize != 0
+            || kc % kb as usize != 0
+        {
+            continue;
+        }
+        if vtcm_bytes >= oxn::w8a8_vtcm_min(kc as u32, kb, flags) {
+            return Some(kb);
+        }
+    }
+    None
 }
 
 /// Minimum VTCM bytes required by `OXN_GF_SWIGLU` (mirrors `oxn_gemm_vtcm_min_flags` in `oxn_check.h`).
@@ -2886,6 +2963,8 @@ pub(crate) struct Prefill {
     cmd_bufs: Arc<Vec<Option<oxn::Buf>>>,
     /// True when the loaded backend advertises Wave 10 `OXN_CAP_ATTN` (`OXN_OP_ATTN = 19`).
     attn_supported: bool,
+    /// True when the loaded backend advertises Wave 10B `OXN_CAP_ATTN_V2` (`ATTN_F_KV_Q8`, `D=256`, `Bk=256`).
+    attn_v2_supported: bool,
     /// Captured `OXE_NPU_ATTN` policy at prepare time (consistent across all worker threads, zero env lookups in hot loop).
     attn_mode: NpuAttnMode,
     /// Captured `OXE_NPU_ATTN_HYBRID_GPU_PERMILLE` override at prepare time.
@@ -2900,6 +2979,8 @@ pub(crate) struct Prefill {
     attn_kv_bufs: Vec<Option<oxn::Buf>>,
     /// Count of Wave 10 `OXN_OP_ATTN` calls executed (standalone or chained with `out_proj`).
     attn_calls: AtomicU64,
+    /// Count of Wave 10B `ATTN_F_KV_Q8` zero-dequant calls executed.
+    attn_kv_q8_calls: AtomicU64,
     // Keys are the immutable CPU WeightRef bases, not pointers into original GGUF.
     linears: HashMap<usize, NpuLinear>,
     // Keys are `(w_a.ptr, w_b.ptr)` for fused dense pairs (`attn_q+gate`, `ffn_gate+up`).
@@ -3484,8 +3565,14 @@ impl Prefill {
         let native_quant_ok =
             cfg.weights == WFmt::W8 && !w8a8_active && ctx.supports_gemm_native_quant();
         let batch_supported = ctx.supports_batch();
-        let swiglu_supported = !w8a8_active && batch_supported && ctx.supports_gemm_swiglu();
+        let swiglu_supported = batch_supported
+            && if w8a8_active {
+                ctx.supports_w8a8_swiglu()
+            } else {
+                ctx.supports_gemm_swiglu()
+            };
         let attn_supported = ctx.supports_attn();
+        let attn_v2_supported = attn_supported && ctx.supports_attn_v2();
         let attn_mode = NpuAttnMode::from_env();
         let attn_hybrid_gpu_permille = npu_attn_hybrid_gpu_permille_env();
         let attn_hybrid_ua_gpu_permille = npu_attn_hybrid_ua_gpu_permille_env();
@@ -3772,55 +3859,93 @@ impl Prefill {
                 } else {
                     None
                 };
-                // W9-3: Interleave `[g_j, u_j]` 32-row tile pairs at load time (zero duplicate
-                // weight copies!) whenever `OXN_GF_SWIGLU` + `run_swiglu_and_down` statically
-                // qualify, aligning multi-slab splits to `chunk_nt` so even `W8`/`Q8_0` blocks
-                // satisfy `swiglu_down_blobs_ok`.
+                // W9-3 / Wave 11B: Interleave `[g_j, u_j]` 32-row tile pairs at load time (zero
+                // duplicate weight copies!) whenever `OXN_GF_SWIGLU` (or Wave 11B `OXN_W8A8_F_SWIGLU`)
+                // + `run_swiglu_and_down` statically qualify, aligning multi-slab splits to `chunk_nt`
+                // so even `W8`/`Q8_0`/`W8A8` blocks satisfy `swiglu_down_blobs_ok`.
+                let gu_kc = kc_for_limit(wa.k, kc_max);
+                let gu_w8a8_swiglu_k_blk = if w8a8_active && swiglu_supported && down_tid.is_some()
+                {
+                    pick_w8a8_k_blk(wa.k, gu_kc, w8a8_cfg, vtcm_bytes, true)
+                } else {
+                    None
+                };
+                let gu_w8a8_plain_k_blk = if w8a8_active {
+                    pick_w8a8_k_blk(wa.k, gu_kc, w8a8_cfg, vtcm_bytes, false)
+                } else {
+                    None
+                };
                 let (use_swiglu_interleave, part_align_nt, down_ptr) = if swiglu_supported {
                     if let Some(d_id) = down_tid {
                         let wd = ws.get(d_id);
-                        let gu_fmt =
-                            native_pair.unwrap_or_else(|| oxn::wfmt::DenseWFmt::from(cfg.weights));
-                        let gu_kc = kc_for_limit(wa.k, kc_max);
-                        let dn_kc = kc_for_limit(wd.k, kc_max);
-                        let shape_ok = wd.n_expert == 1
-                            && !wd.is_f32()
-                            && wa.rows == wb.rows
-                            && wa.rows == wd.k
-                            && wa.rows > 0
-                            && wa.rows.is_multiple_of(32)
-                            && wa.k > 0
-                            && wa.k.is_multiple_of(32)
-                            && wd.rows > 0
-                            && wd.rows.is_multiple_of(32)
-                            && gu_kc == wa.k
-                            && dn_kc > 0
-                            && wd.k.is_multiple_of(dn_kc)
-                            && vtcm_bytes >= swiglu_gemm_vtcm_min(wa.k);
-                        if shape_ok {
-                            let gu_strip = gu_fmt.strip_bytes(wa.k);
-                            let gu_ntile_o = (wa.rows + wb.rows) / 32;
-                            let gu_nt_max = max_blob
-                                .checked_div(gu_strip)
-                                .map_or(0, |v| v.min(gu_ntile_o));
-                            let dn_nchunks = wd.k / dn_kc;
-                            let chunk_nt = (2 * dn_kc) / 32;
-                            let gu_nt_step = if gu_nt_max < gu_ntile_o
-                                && chunk_nt > 0
-                                && gu_nt_max >= chunk_nt
-                            {
-                                (gu_nt_max / chunk_nt) * chunk_nt
+                        let gu_fmt = if let Some(nf) = native_pair {
+                            Some(nf)
+                        } else if let Some(k_blk) = gu_w8a8_swiglu_k_blk {
+                            Some(oxn::wfmt::DenseWFmt::W8A8 {
+                                k_blk,
+                                fwht64: w8a8_cfg.fwht64,
+                                two_pass: w8a8_cfg.two_pass,
+                            })
+                        } else if !w8a8_active {
+                            Some(oxn::wfmt::DenseWFmt::from(cfg.weights))
+                        } else {
+                            None
+                        };
+                        if let Some(gu_fmt) = gu_fmt {
+                            let dn_kc = kc_for_limit(wd.k, kc_max);
+                            let vtcm_ok = if gu_fmt.is_w8a8() {
+                                // Already validated by `pick_w8a8_k_blk(..., true)`.
+                                true
                             } else {
-                                gu_nt_max
+                                vtcm_bytes >= swiglu_gemm_vtcm_min(wa.k)
                             };
-                            let blobs_aligned = gu_nt_step > 0
-                                && (0..dn_nchunks).all(|c| {
-                                    let ot0 = c * chunk_nt;
-                                    let ot1 = ot0 + chunk_nt - 1;
-                                    ot0 / gu_nt_step == ot1 / gu_nt_step
-                                });
-                            if blobs_aligned {
-                                (true, chunk_nt.max(1), Some(wd.ptr))
+                            let shape_ok = wd.n_expert == 1
+                                && !wd.is_f32()
+                                && wa.rows == wb.rows
+                                && wa.rows == wd.k
+                                && wa.rows > 0
+                                && wa.rows.is_multiple_of(32)
+                                && wa.k > 0
+                                && wa.k.is_multiple_of(32)
+                                && wd.rows > 0
+                                && wd.rows.is_multiple_of(32)
+                                && gu_kc == wa.k
+                                && dn_kc > 0
+                                && wd.k.is_multiple_of(dn_kc)
+                                && vtcm_ok;
+                            if shape_ok {
+                                let gu_strip = gu_fmt.strip_bytes(wa.k);
+                                let gu_ntile_o = (wa.rows + wb.rows) / 32;
+                                let gu_nt_max = max_blob
+                                    .checked_div(gu_strip)
+                                    .map_or(0, |v| v.min(gu_ntile_o));
+                                let dn_nchunks = wd.k / dn_kc;
+                                let chunk_nt = (2 * dn_kc) / 32;
+                                let gu_nt_step = if gu_nt_max < gu_ntile_o
+                                    && chunk_nt > 0
+                                    && gu_nt_max >= chunk_nt
+                                {
+                                    (gu_nt_max / chunk_nt) * chunk_nt
+                                } else {
+                                    gu_nt_max
+                                };
+                                let blobs_aligned = if gu_fmt.is_w8a8() {
+                                    // `NpuCtx::run_swiglu_and_down` requires exact W8A8 blob
+                                    // boundaries (`b.ot0 == c * chunk_nt && b.nt == chunk_nt`).
+                                    gu_nt_step == chunk_nt
+                                } else {
+                                    gu_nt_step > 0
+                                        && (0..dn_nchunks).all(|c| {
+                                            let ot0 = c * chunk_nt;
+                                            let ot1 = ot0 + chunk_nt - 1;
+                                            ot0 / gu_nt_step == ot1 / gu_nt_step
+                                        })
+                                };
+                                if blobs_aligned {
+                                    (true, chunk_nt.max(1), Some(wd.ptr))
+                                } else {
+                                    (false, 1, None)
+                                }
                             } else {
                                 (false, 1, None)
                             }
@@ -3836,13 +3961,18 @@ impl Prefill {
                 let fmt = if let Some(nf) = native_pair {
                     nf
                 } else if use_swiglu_interleave {
-                    oxn::wfmt::DenseWFmt::from(cfg.weights)
-                } else if w8a8_active
-                    && wa.k % w8a8_cfg.k_blk as usize == 0
-                    && kc_for_limit(wa.k, kc_max) % w8a8_cfg.k_blk as usize == 0
-                {
+                    if let Some(k_blk) = gu_w8a8_swiglu_k_blk {
+                        oxn::wfmt::DenseWFmt::W8A8 {
+                            k_blk,
+                            fwht64: w8a8_cfg.fwht64,
+                            two_pass: w8a8_cfg.two_pass,
+                        }
+                    } else {
+                        oxn::wfmt::DenseWFmt::from(cfg.weights)
+                    }
+                } else if let Some(k_blk) = gu_w8a8_plain_k_blk {
                     oxn::wfmt::DenseWFmt::W8A8 {
-                        k_blk: w8a8_cfg.k_blk,
+                        k_blk,
                         fwht64: w8a8_cfg.fwht64,
                         two_pass: w8a8_cfg.two_pass,
                     }
@@ -3884,12 +4014,13 @@ impl Prefill {
                 };
                 let fmt = if let Some(nf) = native_fmt {
                     nf
-                } else if w8a8_active
-                    && w.k % w8a8_cfg.k_blk as usize == 0
-                    && kc_for_limit(w.k, kc_max) % w8a8_cfg.k_blk as usize == 0
-                {
+                } else if let Some(k_blk) = if w8a8_active {
+                    pick_w8a8_k_blk(w.k, kc_for_limit(w.k, kc_max), w8a8_cfg, vtcm_bytes, false)
+                } else {
+                    None
+                } {
                     oxn::wfmt::DenseWFmt::W8A8 {
-                        k_blk: w8a8_cfg.k_blk,
+                        k_blk,
                         fwht64: w8a8_cfg.fwht64,
                         two_pass: w8a8_cfg.two_pass,
                     }
@@ -3973,24 +4104,46 @@ impl Prefill {
                         gate: GgufRows::new(ta, g.tensor_data(ta))?,
                         up: GgufRows::new(tb, g.tensor_data(tb))?,
                     };
-                    ctx.add_linear_rows_w8_on_session_aligned(
-                        &fused_name,
-                        &rows,
-                        pref,
-                        part_align_nt,
-                    )?
+                    if let oxn::wfmt::DenseWFmt::W8A8 {
+                        k_blk,
+                        fwht64,
+                        two_pass,
+                    } = fp.fmt
+                    {
+                        ctx.add_linear_w8a8_rows_on_session_aligned(
+                            &fused_name,
+                            &rows,
+                            k_blk,
+                            fwht64,
+                            two_pass,
+                            pref,
+                            part_align_nt,
+                        )?
+                    } else {
+                        ctx.add_linear_rows_w8_on_session_aligned(
+                            &fused_name,
+                            &rows,
+                            pref,
+                            part_align_nt,
+                        )?
+                    }
                 } else {
                     let rows = ConcatWeightRows {
                         a: GgufRows::new(ta, g.tensor_data(ta))?,
                         b: GgufRows::new(tb, g.tensor_data(tb))?,
                     };
-                    if w8a8_active && wa.k % w8a8_cfg.k_blk as usize == 0 {
+                    if let oxn::wfmt::DenseWFmt::W8A8 {
+                        k_blk,
+                        fwht64,
+                        two_pass,
+                    } = fp.fmt
+                    {
                         ctx.add_linear_w8a8_rows_on_session(
                             &fused_name,
                             &rows,
-                            w8a8_cfg.k_blk,
-                            w8a8_cfg.fwht64,
-                            w8a8_cfg.two_pass,
+                            k_blk,
+                            fwht64,
+                            two_pass,
                             pref,
                         )?
                     } else {
@@ -4047,14 +4200,14 @@ impl Prefill {
                     res
                 } else {
                     let rows = GgufRows::new(t, g.tensor_data(t))?;
-                    if w8a8_active && w.k % w8a8_cfg.k_blk as usize == 0 {
+                    if let oxn::wfmt::DenseWFmt::W8A8 {
+                        k_blk,
+                        fwht64,
+                        two_pass,
+                    } = sp.fmt
+                    {
                         ctx.add_linear_w8a8_rows_on_session(
-                            &t.name,
-                            &rows,
-                            w8a8_cfg.k_blk,
-                            w8a8_cfg.fwht64,
-                            w8a8_cfg.two_pass,
-                            pref,
+                            &t.name, &rows, k_blk, fwht64, two_pass, pref,
                         )?
                     } else {
                         ctx.add_linear_rows_on_session(&t.name, &rows, pref)?
@@ -4552,13 +4705,14 @@ impl Prefill {
         // attention layers (`Q`/`Gate` reuse `act[0]`/`act[1]`, `O` reuses `sess.out`).
         // Refusal never poisons the session (cleanly falls back to Adreno `vk_attn` / CPU).
         let mut attn_kv_bufs: Vec<Option<oxn::Buf>> = vec![None; ns];
-        let has_attn_128 = plan.desc.head_dim == oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+        let has_attn_hd = (plan.desc.head_dim == oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || (attn_v2_supported && oxn::attn_head_dim_supported(plan.desc.head_dim as u32)))
             && plan
                 .desc
                 .layers
                 .iter()
                 .any(|&k| k == crate::desc::LayerKind::Attention);
-        if attn_supported && has_attn_128 {
+        if attn_supported && attn_mode != NpuAttnMode::Off && has_attn_hd {
             let (kv_pref, kv_min) = if plan.desc.n_embd < 1024 {
                 (4usize << 20, 1usize << 20)
             } else if plan.desc.has_moe_ffn() {
@@ -5023,7 +5177,7 @@ impl Prefill {
             || attn_kv_sessions > 0
         {
             eprintln!(
-                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, w8a8={}, batch={}, swiglu={}, gather={}, attn={}/{} ({} MiB kv, mode={}), MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, window={}x{} slots, PD {:.2}/{:.2} MiB, {}/{} slots)",
+                "oxe: npu-prefill ready ({:?}, {} dense + {} fused linears, native_quant={}, w8a8={}, batch={}, swiglu={}, gather={}, attn={}/{} ({} MiB kv, mode={}, v2={}), MoE Q4K/Q6K={}, hot={} slots/layer in {} slabs, window={}x{} slots, PD {:.2}/{:.2} MiB, {}/{} slots)",
                 cfg.weights,
                 linears.len(),
                 fused_linears.len(),
@@ -5036,6 +5190,7 @@ impl Prefill {
                 ns,
                 attn_kv_mib,
                 attn_mode.name(),
+                attn_v2_supported,
                 moe_q6k_supported,
                 moe_hot_slots_per_layer,
                 moe_hot_slabs,
@@ -5057,8 +5212,9 @@ impl Prefill {
             "off".to_string()
         } else {
             format!(
-                "{}-g{}-ug{}-c{}",
+                "{}{}-g{}-ug{}-c{}",
                 attn_mode.name(),
+                if attn_v2_supported { "-v2q8" } else { "" },
                 attn_hybrid_gpu_permille
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "auto".into()),
@@ -5084,12 +5240,14 @@ impl Prefill {
             vtcm_bytes,
             cmd_bufs,
             attn_supported,
+            attn_v2_supported,
             attn_mode,
             attn_hybrid_gpu_permille,
             attn_hybrid_ua_gpu_permille,
             attn_hybrid_cpu_permille,
             attn_kv_bufs,
             attn_calls: AtomicU64::new(0),
+            attn_kv_q8_calls: AtomicU64::new(0),
             linears,
             fused_linears,
             lm_head_ptr,
@@ -5145,9 +5303,20 @@ impl Prefill {
                     skipped,
                     reserved_dma_bytes: reserved_pd,
                     occupied_weight_bytes: s.weights_bytes,
-                    weights_fmt: match cfg.weights {
-                        WFmt::W8 => "w8".into(),
-                        WFmt::Fp16 => "fp16".into(),
+                    weights_fmt: if w8a8_active {
+                        let pass = if w8a8_cfg.two_pass { "2p" } else { "3p" };
+                        let rot = if w8a8_cfg.fwht64 { "" } else { "-nofwht" };
+                        let sw = if swiglu_supported && swiglu_ffns > 0 {
+                            "-swiglu"
+                        } else {
+                            ""
+                        };
+                        format!("w8a8-{pass}{rot}{sw}")
+                    } else {
+                        match cfg.weights {
+                            WFmt::W8 => "w8".into(),
+                            WFmt::Fp16 => "fp16".into(),
+                        }
                     },
                     pd_used_slots: used_slots,
                     moe_enabled: moe.is_some() || any_dense_q6k,
@@ -6466,6 +6635,19 @@ impl Prefill {
         self.attn_supported && self.attn_kv_bufs.iter().any(|b| b.is_some())
     }
 
+    /// True when the loaded backend advertises Wave 10B `CAP_ATTN_V2` (`ATTN_F_KV_Q8` + `D=256`).
+    #[inline]
+    pub(crate) fn supports_attn_v2(&self) -> bool {
+        self.attn_v2_supported
+    }
+
+    /// True when `head_dim` is supported by the loaded `OXN_OP_ATTN` skeleton.
+    #[inline]
+    pub(crate) fn attn_head_dim_ok(&self, hd: usize) -> bool {
+        hd == oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || (self.attn_v2_supported && oxn::attn_head_dim_supported(hd as u32))
+    }
+
     /// Current `OXE_NPU_ATTN` execution mode (`auto|hybrid|only|off`).
     #[inline]
     pub(crate) fn attn_mode(&self) -> NpuAttnMode {
@@ -6508,8 +6690,17 @@ impl Prefill {
         self.attn_calls.load(Ordering::Relaxed)
     }
 
+    /// Total Wave 10B `ATTN_F_KV_Q8` zero-dequant calls completed.
+    #[inline]
+    pub(crate) fn attn_kv_q8_calls(&self) -> u64 {
+        self.attn_kv_q8_calls.load(Ordering::Relaxed)
+    }
+
     /// Compute zero-copy staging pointers/offsets into `act[act_buf_id]` (`Q` + optional `Gate`)
     /// and `attn_kv[session]` (`K`, `V`) for a Wave 10 `OXN_OP_ATTN` call.
+    /// When `kv_q8` is `true` (requires `supports_attn_v2()`), `attn_kv` stores raw `block_q8_0`
+    /// rows (`136 B/row` for `D=128`, `272 B/row` for `D=256`) and `kv_stride_elems` carries the
+    /// 128B-aligned per-head stride in **bytes**.
     /// Returns `None` if dims/bounds exceed the session's mapped staging buffers.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn attn_staging_for(
@@ -6522,10 +6713,12 @@ impl Prefill {
         hkv: usize,
         hd: usize,
         gated: bool,
+        kv_q8: bool,
     ) -> Option<NpuAttnStaging> {
         if !self.attn_enabled()
             || act_buf_id >= 2
-            || hd != oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || !self.attn_head_dim_ok(hd)
+            || (kv_q8 && !self.attn_v2_supported)
             || nq == 0
             || nq > 0xffff
             || kv_stride_tok == 0
@@ -6559,8 +6752,14 @@ impl Prefill {
         if q_total > act_buf.len {
             return None;
         }
-        let kv_stride_elems = kv_stride_tok.checked_mul(hd)?;
-        let k_bytes = hkv.checked_mul(kv_stride_elems)?.checked_mul(2)?;
+        let (kv_stride_elems, k_bytes) = if kv_q8 {
+            let stride_b =
+                oxn::attn_kv_q8_head_stride_bytes(kv_stride_tok as u32, hd as u32) as usize;
+            (stride_b, hkv.checked_mul(stride_b)?)
+        } else {
+            let stride_e = kv_stride_tok.checked_mul(hd)?;
+            (stride_e, hkv.checked_mul(stride_e)?.checked_mul(2)?)
+        };
         let v_off = (k_bytes.checked_add(127)?) & !127;
         let kv_total = v_off.checked_add(k_bytes)?;
         if kv_total > kv_buf.len {
@@ -6587,6 +6786,7 @@ impl Prefill {
             v_off: v_off as u32,
             kv_stride_tok,
             kv_stride_elems: kv_stride_elems as u32,
+            kv_q8,
             nq,
             hq,
             hkv,
@@ -6597,6 +6797,7 @@ impl Prefill {
     /// Compute a KV-only staging view into `attn_kv[session]` (no `Q`/`Gate` allocation) so
     /// `uA att_prep` can still populate `K/V[0..p0+n_a)` zero-copy for `uB`'s HMX tail even when
     /// `uA` itself runs 100% on Adreno GPU (`q_gpu_a == n_a`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attn_kv_only_staging_for(
         &self,
         out_key: usize,
@@ -6604,9 +6805,11 @@ impl Prefill {
         hq: usize,
         hkv: usize,
         hd: usize,
+        kv_q8: bool,
     ) -> Option<NpuAttnStaging> {
         if !self.attn_enabled()
-            || hd != oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || !self.attn_head_dim_ok(hd)
+            || (kv_q8 && !self.attn_v2_supported)
             || kv_stride_tok == 0
             || kv_stride_tok > 0xffff
             || hq == 0
@@ -6619,8 +6822,14 @@ impl Prefill {
         }
         let session = self.linears.get(&out_key).map(|l| l.session).unwrap_or(0);
         let kv_buf = self.attn_kv_bufs.get(session).copied().flatten()?;
-        let kv_stride_elems = kv_stride_tok.checked_mul(hd)?;
-        let k_bytes = hkv.checked_mul(kv_stride_elems)?.checked_mul(2)?;
+        let (kv_stride_elems, k_bytes) = if kv_q8 {
+            let stride_b =
+                oxn::attn_kv_q8_head_stride_bytes(kv_stride_tok as u32, hd as u32) as usize;
+            (stride_b, hkv.checked_mul(stride_b)?)
+        } else {
+            let stride_e = kv_stride_tok.checked_mul(hd)?;
+            (stride_e, hkv.checked_mul(stride_e)?.checked_mul(2)?)
+        };
         let v_off = (k_bytes.checked_add(127)?) & !127;
         let kv_total = v_off.checked_add(k_bytes)?;
         if kv_total > kv_buf.len {
@@ -6642,6 +6851,7 @@ impl Prefill {
             v_off: v_off as u32,
             kv_stride_tok,
             kv_stride_elems: kv_stride_elems as u32,
+            kv_q8,
             nq: 0,
             hq,
             hkv,
@@ -6659,11 +6869,7 @@ impl Prefill {
         hd: usize,
         gated: bool,
     ) -> usize {
-        if !self.attn_enabled()
-            || act_buf_id >= 2
-            || hd != oxn::ATTN_HEAD_DIM_SUPPORTED as usize
-            || hq == 0
-        {
+        if !self.attn_enabled() || act_buf_id >= 2 || !self.attn_head_dim_ok(hd) || hq == 0 {
             return 0;
         }
         let session = self.linears.get(&out_key).map(|l| l.session).unwrap_or(0);
@@ -6704,7 +6910,7 @@ impl Prefill {
         hd: usize,
     ) -> bool {
         if !self.attn_enabled()
-            || hd != oxn::ATTN_HEAD_DIM_SUPPORTED as usize
+            || !self.attn_head_dim_ok(hd)
             || nq == 0
             || nq > 0xffff
             || nq > self.cfg.max_rows
@@ -6776,6 +6982,12 @@ impl Prefill {
             }
             flags |= oxn::AttnFlags::GATED;
         }
+        if staging.kv_q8 {
+            if !self.attn_v2_supported {
+                return false;
+            }
+            flags |= oxn::AttnFlags::KV_Q8;
+        }
         let params = oxn::AttnParams {
             q_slot: staging.q_slot,
             q_off: staging.q_off,
@@ -6809,6 +7021,9 @@ impl Prefill {
             swiglu_interleaved: false,
         };
         self.attn_calls.fetch_add(1, Ordering::Relaxed);
+        if staging.kv_q8 {
+            self.attn_kv_q8_calls.fetch_add(1, Ordering::Relaxed);
+        }
         let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(!s.dense_in_flight && s.dense_job.is_none());
         s.dense_result = None;
@@ -6887,6 +7102,12 @@ impl Prefill {
             }
             flags |= oxn::AttnFlags::GATED;
         }
+        if staging.kv_q8 {
+            if !self.attn_v2_supported {
+                return false;
+            }
+            flags |= oxn::AttnFlags::KV_Q8;
+        }
         let params = oxn::AttnParams {
             q_slot: staging.q_slot,
             q_off: staging.q_off,
@@ -6920,6 +7141,9 @@ impl Prefill {
             swiglu_interleaved: false,
         };
         self.attn_calls.fetch_add(1, Ordering::Relaxed);
+        if staging.kv_q8 {
+            self.attn_kv_q8_calls.fetch_add(1, Ordering::Relaxed);
+        }
         let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(!s.dense_in_flight && s.dense_job.is_none());
         s.dense_result = None;
@@ -7325,6 +7549,7 @@ impl Prefill {
         n: usize,
         k: usize,
         ff: usize,
+        fast_swiglu: bool,
         xn_row: impl Fn(usize) -> *const f32,
         x1_row: impl Fn(usize) -> *const f32,
         x2_row: impl Fn(usize) -> *mut f32,
@@ -7449,10 +7674,77 @@ impl Prefill {
         if fl_gu.o_a != ff || fl_gu.o_b != ff || lin_d.k != ff || lin_d.o != k {
             return false;
         }
-        // Keep `verify_dense_ffn` on the exact unfused `gate_up -> CPU f32 SwiGLU -> down` path
-        // (unpacking interleaved `[g_j, u_j]` tiles transparently below!) so strict speculative
-        // decode maintains 100% bit-exact SHA-256 parity against plain CPU `T=1` decode (`f32::exp`),
-        // while ALL prefills (`pf_dense_ffn` / `pf_layer_dual`) run full-speed W9-3 `OXN_GF_SWIGLU`.
+        // Fast path B1 (v0.5.15 Track 4 `:fast`/`:turbo`): W9-3 chained `OXN_GF_SWIGLU -> down`
+        // in ONE single `OXN_OP_BATCH` ioctl, eliminating 44 extra FastRPC round-trips and 44 CPU
+        // SwiGLU unpack/repack passes per Nanbeige verify step! Strict `OXE_NPU_VERIFY=1`
+        // (`fast_swiglu == false`) stays on Fast path B2 (`f32::exp` CPU SwiGLU) for exactness.
+        if fast_swiglu
+            && self.swiglu_supported
+            && fl_gu.swiglu_interleaved
+            && swiglu_down_blobs_ok(&fl_gu.lin, lin_d)
+            && self.fits_swiglu_down_staging(&fl_gu.lin, lin_d, n)
+        {
+            if let Some(out_buf) = self.pd_usage.out_buf(fl_gu.lin.session) {
+                let res = (|| -> Result<(), String> {
+                    let n_pad = (n + 31) & !31;
+                    let nchunks = lin_d.k / lin_d.kc;
+                    let mid_off = (n_pad * lin_d.o * 2 * nchunks + 127) & !127;
+                    let mid_act = NpuAct::from_raw_prepacked_at(
+                        out_buf,
+                        mid_off as u32,
+                        fl_gu.lin.session,
+                        n,
+                        lin_d.k,
+                        lin_d.kc,
+                    )?;
+                    let act = self.ctx.act_zero_pad(
+                        fl_gu.lin.session,
+                        0,
+                        n,
+                        fl_gu.lin.k,
+                        fl_gu.lin.kc,
+                    )?;
+                    for ln in 0..n {
+                        let row = std::slice::from_raw_parts(xn_row(ln), fl_gu.lin.k);
+                        if !act.put_checked(ln, 0, row) {
+                            return Err("npu verify swiglu ffn: nonfinite/fp16-range input".into());
+                        }
+                    }
+                    let no = self
+                        .ctx
+                        .run_swiglu_and_down(&fl_gu.lin, lin_d, &act, &mid_act)?;
+                    sc.x.resize(n * k, 0.0);
+                    for ln in 0..n {
+                        if !no.row_checked(ln, 0, &mut sc.x[ln * k..(ln + 1) * k]) {
+                            return Err("npu verify swiglu ffn: nonfinite output".into());
+                        }
+                    }
+                    for ln in 0..n {
+                        add_f32_slice(sc.x.as_ptr().add(ln * k), x1_row(ln), x2_row(ln), k);
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        sc.ok = true;
+                        self.calls.fetch_add(1, Ordering::Relaxed);
+                        self.rows.fetch_add((2 * n) as u64, Ordering::Relaxed);
+                        self.gemm_flops
+                            .fetch_add(6 * n as u64 * k as u64 * ff as u64, Ordering::Relaxed);
+                        self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                        self.verify_calls.fetch_add(2, Ordering::Relaxed);
+                        return true;
+                    }
+                    Err(e) => {
+                        self.latch_error(e);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // Fast path B2: unfused `gate_up -> CPU f32 SwiGLU -> down` (unpacking interleaved
+        // `[g_j, u_j]` tiles transparently below) so strict `OXE_NPU_VERIFY=1` matches CPU `f32::exp`.
         let res = (|| -> Result<u64, String> {
             let mut bcalls = 0u64;
             sc.ffn_g.resize(n * (2 * ff), 0.0);
@@ -7728,6 +8020,7 @@ impl Prefill {
         s.batch_calls = self.batch_calls.load(Ordering::Relaxed);
         s.verify_calls = self.verify_calls.load(Ordering::Relaxed);
         s.attn_calls = self.attn_calls();
+        s.attn_kv_q8_calls = self.attn_kv_q8_calls();
         s.reserved_dma_bytes = self.pd_usage.reserved_bytes(0);
         s.pd_used_slots = self.pd_usage.used_slots(0);
         s.expert_units_started_during_shared = self.experts_during_shared.load(Ordering::Relaxed);
@@ -7944,12 +8237,14 @@ mod tests {
             vtcm_bytes: 8 << 20,
             cmd_bufs,
             attn_supported: false,
+            attn_v2_supported: false,
             attn_mode: NpuAttnMode::Off,
             attn_hybrid_gpu_permille: None,
             attn_hybrid_ua_gpu_permille: None,
             attn_hybrid_cpu_permille: None,
             attn_kv_bufs: Vec::new(),
             attn_calls: AtomicU64::new(0),
+            attn_kv_q8_calls: AtomicU64::new(0),
             linears: HashMap::from([(1, linear)]),
             fused_linears: HashMap::new(),
             lm_head_ptr: None,
@@ -11575,6 +11870,9 @@ mod tests {
         // forcing `dual_microbatch = Some(true)`!
         let toks: Vec<u32> = (0..512).map(|i| ((i * 37 + 13) % 64) as u32).collect();
 
+        // Wave 9 0-ULP bit-identity compares CPU attention in DualPipe vs Cross-Layer DualPipe;
+        // pin Wave 10 HMX attention off so both arms execute the same CPU attention path.
+        let _attn_off = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
         let mk_npu = |dual_override: Option<bool>| -> Engine<'_> {
             let mut eng = Engine::with_options(plan, ws, ecfg.clone(), eopt.clone()).unwrap();
             eng.set_dual_microbatch(dual_override);
@@ -12166,6 +12464,7 @@ mod tests {
         );
 
         // 2b. Multi-wave DualPipe (`n = 512`, non-vk DualPipe + vk_dual Cross-Layer DualPipe + LayerWindowCache!)
+        let _attn_off = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
         let toks512: Vec<u32> = (0..512).map(|i| ((i * 41 + 9) % 64) as u32).collect();
         let eng_g_d = mk_eng(oxn::CAPS_ALL, Some(true));
         let eng_g_vk = mk_eng(oxn::CAPS_ALL, None);
@@ -13517,5 +13816,724 @@ mod tests {
         assert_eq!(NpuAttnMode::parse("0"), NpuAttnMode::Off);
         assert_eq!(NpuAttnMode::parse("false"), NpuAttnMode::Off);
         assert_eq!(NpuAttnMode::parse("unknown"), NpuAttnMode::Auto);
+    }
+
+    #[test]
+    fn v0515_wave10b_kv_q8_vs_wave10a_fallback_and_identity() {
+        use crate::engine::{Engine, EngineConfig, EngineOptions};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // 2-block 2-loop (4 layers) Nanbeige Q6_K (`head_dim = 128`, `GQA = 6`, `KV8`, `ns = 2`)
+        // AND 2-layer MiniCPM5 MoE (`head_dim = 128`, `GQA = 16`, GATED, `KV8` + `F16`).
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0515-wave10b-kvq8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // ---- Model A: Nanbeige KV8 ----
+        let nb_path = dir.join("nanbeige_w10b.gguf");
+        {
+            let mut w = GgufWriter {
+                kv: vec![],
+                n_kv: 0,
+                tensors: vec![],
+            };
+            let a = "nanbeige";
+            let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+                (64u64, 512u64, 12u64, 2u64, 128u64, 512u64, 2u64);
+            let (aw, kvw) = (nh * hd, nkvh * hd);
+            w.str("general.architecture", a);
+            w.u32("general.alignment", 32);
+            for (k, v) in [
+                ("block_count", n_blocks as u32),
+                ("num_loops", 2),
+                ("skip_loop_final_norm", 0),
+                ("embedding_length", e as u32),
+                ("feed_forward_length", ff as u32),
+                ("attention.head_count", nh as u32),
+                ("attention.head_count_kv", nkvh as u32),
+                ("attention.key_length", hd as u32),
+                ("attention.value_length", hd as u32),
+                ("rope.dimension_count", hd as u32),
+                ("context_length", 512),
+                ("vocab_size", vocab as u32),
+            ] {
+                w.u32(&format!("{a}.{k}"), v);
+            }
+            w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+            w.f32(&format!("{a}.rope.freq_base"), 10000.0);
+            w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 501);
+            w.tensor("output_norm.weight", &[e], GgmlType::F32, 502);
+            w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 503);
+            for blk in 0..n_blocks {
+                let p = |s: &str| format!("blk.{blk}.{s}");
+                let s = 5100 * (blk + 1);
+                w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+                w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+                w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q6_K, s + 1);
+                w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q6_K, s + 2);
+                w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q6_K, s + 3);
+                w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q6_K, s + 4);
+                w.tensor(&p("ffn_gate.weight"), &[e, ff], GgmlType::Q6_K, s + 6);
+                w.tensor(&p("ffn_up.weight"), &[e, ff], GgmlType::Q6_K, s + 7);
+                w.tensor(&p("ffn_down.weight"), &[ff, e], GgmlType::Q6_K, s + 8);
+            }
+            let small_d_q6 = [0x18u8, 0x10];
+            for (name, _, ty, data) in &mut w.tensors {
+                if name != "token_embd.weight" && *ty == GgmlType::Q6_K {
+                    for blk in data.chunks_mut(210) {
+                        blk[208..210].copy_from_slice(&small_d_q6);
+                    }
+                }
+            }
+            w.write(&nb_path);
+        }
+
+        let g = gguf::Gguf::open(&nb_path).unwrap();
+        let desc = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let plan = Box::leak(Box::new(
+            crate::plan::Plan::build(&g.header, &desc, 2, 512).unwrap(),
+        ));
+        let ws = Box::leak(Box::new(
+            crate::weights::WeightStore::load(
+                g,
+                plan,
+                &LoadOptions {
+                    backing: Backing::Anon,
+                    verify: Verify::None,
+                    threads: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ));
+        let g = gguf::Gguf::open(&nb_path).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let eopt_kv8 = EngineOptions {
+            verify_lanes: 8,
+            mtp: None,
+            kv_type: Some(crate::engine::KvType::KV8),
+        };
+        let mk_nb = |caps: u32| -> Engine<'_> {
+            let mut eng = Engine::with_options(plan, ws, ecfg.clone(), eopt_kv8).unwrap();
+            eng.set_dual_microbatch(Some(true));
+            eng.enable_npu_prefill(
+                &g,
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 2, caps)),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+            eng
+        };
+
+        let toks_c1: Vec<u32> = (0..256).map(|i| ((i * 19 + 3) % 64) as u32).collect();
+        let toks_c2: Vec<u32> = (0..64).map(|i| ((i * 29 + 7) % 64) as u32).collect();
+
+        // Baseline: CPU KV8 (`OXE_NPU_ATTN=off`)
+        let (tok_ref1, log_ref1, tok_ref2, log_ref2) = {
+            let _g = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
+            let eng = mk_nb(oxn::CAPS_ALL);
+            let t1 = eng.prefill(&pool, &toks_c1, 256).unwrap();
+            let l1 = eng.logits().to_vec();
+            let t2 = eng.prefill(&pool, &toks_c2, 64).unwrap();
+            let l2 = eng.logits().to_vec();
+            let st = eng.npu_prefill_stats().unwrap();
+            assert_eq!(st.attn_identity, "off");
+            assert_eq!(st.attn_calls, 0);
+            assert_eq!(st.attn_kv_q8_calls, 0);
+            (t1, l1, t2, l2)
+        };
+
+        // 1. Wave 10B (`CAP_ATTN_V2` set) Only mode: 100% zero-dequant `ATTN_F_KV_Q8`!
+        let (w10b_l1, w10b_l2) = {
+            let _g = TestNpuAttnGuard::new(NpuAttnMode::Only, None, None);
+            let eng = mk_nb(oxn::CAPS_ALL);
+            let t1 = eng.prefill(&pool, &toks_c1, 256).unwrap();
+            let l1 = eng.logits().to_vec();
+            let t2 = eng.prefill(&pool, &toks_c2, 64).unwrap();
+            let l2 = eng.logits().to_vec();
+            let st = eng.npu_prefill_stats().unwrap();
+            assert!(st.first_error.is_none(), "{:?}", st.first_error);
+            assert_eq!(st.attn_calls, 12);
+            assert_eq!(
+                st.attn_kv_q8_calls, 12,
+                "Wave 10B KV8 must dispatch 100% of calls via ATTN_F_KV_Q8"
+            );
+            assert!(
+                st.attn_identity.contains("-v2q8-"),
+                "Wave 10B attn_identity must include -v2q8-, got {}",
+                st.attn_identity
+            );
+            let cos1 = cosine_sim(&log_ref1, &l1);
+            let cos2 = cosine_sim(&log_ref2, &l2);
+            assert!(
+                cos1 >= 0.9998,
+                "Wave 10B Nanbeige KV_Q8 Only chunk1 vs CPU-KV8 cos={cos1:.7} < 0.9998"
+            );
+            assert!(
+                cos2 >= 0.9998,
+                "Wave 10B Nanbeige KV_Q8 Only chunk2 (p0=256) vs CPU-KV8 cos={cos2:.7} < 0.9998"
+            );
+            assert_eq!(t1, tok_ref1);
+            assert_eq!(t2, tok_ref2);
+            (l1, l2)
+        };
+
+        // 2. Wave 10B (`CAP_ATTN_V2` set) Hybrid mode: 100% `ATTN_F_KV_Q8`!
+        {
+            let _g = TestNpuAttnGuard::new(NpuAttnMode::Hybrid, Some(450), Some(1000));
+            let eng = mk_nb(oxn::CAPS_ALL);
+            let _vk = eng.test_force_vk_dual();
+            let t1 = eng.prefill(&pool, &toks_c1, 256).unwrap();
+            let l1 = eng.logits().to_vec();
+            let t2 = eng.prefill(&pool, &toks_c2, 64).unwrap();
+            let l2 = eng.logits().to_vec();
+            let st = eng.npu_prefill_stats().unwrap();
+            assert!(st.first_error.is_none(), "{:?}", st.first_error);
+            assert_eq!(st.attn_calls, 8);
+            assert_eq!(st.attn_kv_q8_calls, 8);
+            let cos1 = cosine_sim(&log_ref1, &l1);
+            let cos2 = cosine_sim(&log_ref2, &l2);
+            assert!(
+                cos1 >= 0.9998,
+                "Wave 10B Nanbeige KV_Q8 Hybrid chunk1 vs CPU-KV8 cos={cos1:.7} < 0.9998"
+            );
+            assert!(
+                cos2 >= 0.9998,
+                "Wave 10B Nanbeige KV_Q8 Hybrid chunk2 vs CPU-KV8 cos={cos2:.7} < 0.9998"
+            );
+            assert_eq!(t1, tok_ref1);
+            assert_eq!(t2, tok_ref2);
+        }
+
+        // 3. Wave 10A fallback (`CAP_ATTN` set, `!CAP_ATTN_V2`): falls back cleanly to FP16 staging!
+        {
+            let _g = TestNpuAttnGuard::new(NpuAttnMode::Only, None, None);
+            let eng = mk_nb(oxn::CAPS_ALL & !oxn::CAP_ATTN_V2);
+            let t1 = eng.prefill(&pool, &toks_c1, 256).unwrap();
+            let l1 = eng.logits().to_vec();
+            let t2 = eng.prefill(&pool, &toks_c2, 64).unwrap();
+            let l2 = eng.logits().to_vec();
+            let st = eng.npu_prefill_stats().unwrap();
+            assert!(st.first_error.is_none(), "{:?}", st.first_error);
+            assert_eq!(st.attn_calls, 12);
+            assert_eq!(
+                st.attn_kv_q8_calls, 0,
+                "Wave 10A skeleton (!CAP_ATTN_V2) must NEVER send ATTN_F_KV_Q8"
+            );
+            assert!(
+                !st.attn_identity.contains("-v2q8-"),
+                "Wave 10A attn_identity must stay distinct from Wave 10B, got {}",
+                st.attn_identity
+            );
+            assert!(cosine_sim(&log_ref1, &l1) >= 0.9995);
+            assert!(cosine_sim(&log_ref2, &l2) >= 0.9995);
+            // Cross-check Wave 10B KV_Q8 directly vs Wave 10A FP16-deq:
+            assert!(cosine_sim(&w10b_l1, &l1) >= 0.9998);
+            assert!(cosine_sim(&w10b_l2, &l2) >= 0.9998);
+            assert_eq!(t1, tok_ref1);
+            assert_eq!(t2, tok_ref2);
+        }
+
+        // 4. Capacity proof: `ATTN_F_KV_Q8` fits ~1.88x more KV tokens than FP16 in the same `attn_kv`!
+        {
+            let _g = TestNpuAttnGuard::new(NpuAttnMode::Only, None, None);
+            let npu_v2 = Prefill::prepare(
+                plan,
+                ws,
+                &g,
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 2, oxn::CAPS_ALL)),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+            let wout_ptr = match plan.layers[0].mixer {
+                crate::plan::Mixer::Attention { out, .. } => ws.get(out).ptr,
+                _ => unreachable!(),
+            };
+            // `attn_kv` for n_embd=512 is 4 MiB -> FP16 fits 4096 tok (2*2*4096*128*2 = 4 MiB),
+            // while Q8_0 fits 7680 tok (2*2*align128(7680*136) = 3.98 MiB)!
+            assert!(
+                npu_v2
+                    .attn_kv_only_staging_for(wout_ptr, 6144, 12, 2, 128, false)
+                    .is_none(),
+                "6144 tokens of FP16 KV must exceed 4 MiB attn_kv"
+            );
+            assert!(
+                npu_v2
+                    .attn_kv_only_staging_for(wout_ptr, 6144, 12, 2, 128, true)
+                    .is_some(),
+                "6144 tokens of Q8_0 KV must fit cleanly in the same 4 MiB attn_kv!"
+            );
+            // Wave 10A skeleton must refuse `kv_q8 = true`!
+            let npu_10a = Prefill::prepare(
+                plan,
+                ws,
+                &g,
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(
+                    8 << 20,
+                    2,
+                    oxn::CAPS_ALL & !oxn::CAP_ATTN_V2,
+                )),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+            assert!(
+                npu_10a
+                    .attn_kv_only_staging_for(wout_ptr, 256, 12, 2, 128, true)
+                    .is_none(),
+                "Wave 10A skeleton must reject kv_q8=true staging"
+            );
+        }
+
+        // ---- Model B: MiniCPM5 GATED + KV8 vs F16 ----
+        let mc_path = dir.join("minicpm5_w10b.gguf");
+        {
+            let mut w = GgufWriter {
+                kv: vec![],
+                n_kv: 0,
+                tensors: vec![],
+            };
+            let a = "minicpm5_moe";
+            let (vocab, e, nh, nkvh, hd, ffe, ne, ku, nl) =
+                (64u64, 512u64, 16u64, 1u64, 128u64, 256u64, 4u64, 2u64, 2u64);
+            let (aw, kvw) = (nh * hd, nkvh * hd);
+            w.str("general.architecture", a);
+            w.u32("general.alignment", 32);
+            for (k, v) in [
+                ("block_count", nl as u32),
+                ("embedding_length", e as u32),
+                ("attention.head_count", nh as u32),
+                ("attention.head_count_kv", nkvh as u32),
+                ("attention.key_length", hd as u32),
+                ("attention.value_length", hd as u32),
+                ("rope.dimension_count", hd as u32),
+                ("expert_count", ne as u32),
+                ("expert_used_count", ku as u32),
+                ("expert_shared_count", 1u32),
+                ("expert_feed_forward_length", ffe as u32),
+                ("expert_shared_feed_forward_length", ffe as u32),
+                ("expert_gating_func", 2u32),
+                ("context_length", 512),
+                ("vocab_size", vocab as u32),
+            ] {
+                w.u32(&format!("{a}.{k}"), v);
+            }
+            w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+            w.f32(&format!("{a}.rope.freq_base"), 10000.0);
+            w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 601);
+            w.tensor("output_norm.weight", &[e], GgmlType::F32, 602);
+            w.tensor("output.weight", &[e, vocab], GgmlType::Q8_0, 603);
+            for l in 0..nl {
+                let p = |s: &str| format!("blk.{l}.{s}");
+                let s = 6100 * (l + 1);
+                w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+                w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 1);
+                w.tensor(&p("attn_q.weight"), &[e, aw], GgmlType::Q4_K, s + 2);
+                w.tensor(&p("attn_gate.weight"), &[e, aw], GgmlType::Q4_K, s + 3);
+                w.tensor(&p("attn_k.weight"), &[e, kvw], GgmlType::Q4_K, s + 4);
+                w.tensor(&p("attn_v.weight"), &[e, kvw], GgmlType::Q4_K, s + 5);
+                w.tensor(&p("attn_output.weight"), &[aw, e], GgmlType::Q4_K, s + 6);
+                w.tensor(&p("ffn_gate_inp.weight"), &[e, ne], GgmlType::F32, s + 7);
+                w.tensor(&p("exp_probs_b.bias"), &[ne], GgmlType::F32, s + 14);
+                w.tensor(
+                    &p("ffn_gate_exps.weight"),
+                    &[e, ffe, ne],
+                    GgmlType::Q4_K,
+                    s + 8,
+                );
+                w.tensor(
+                    &p("ffn_up_exps.weight"),
+                    &[e, ffe, ne],
+                    GgmlType::Q4_K,
+                    s + 9,
+                );
+                w.tensor(
+                    &p("ffn_down_exps.weight"),
+                    &[ffe, e, ne],
+                    GgmlType::Q4_K,
+                    s + 10,
+                );
+                w.tensor(
+                    &p("ffn_gate_shexp.weight"),
+                    &[e, ffe],
+                    GgmlType::Q4_K,
+                    s + 11,
+                );
+                w.tensor(&p("ffn_up_shexp.weight"), &[e, ffe], GgmlType::Q4_K, s + 12);
+                w.tensor(
+                    &p("ffn_down_shexp.weight"),
+                    &[ffe, e],
+                    GgmlType::Q4_K,
+                    s + 13,
+                );
+            }
+            let small_d_q4 = [0x18u8, 0x10];
+            for (name, _, ty, data) in &mut w.tensors {
+                if name != "token_embd.weight" && *ty == GgmlType::Q4_K {
+                    for blk in data.chunks_mut(144) {
+                        blk[0..2].copy_from_slice(&small_d_q4);
+                        blk[2..4].copy_from_slice(&small_d_q4);
+                    }
+                }
+            }
+            w.write(&mc_path);
+        }
+        let g2 = gguf::Gguf::open(&mc_path).unwrap();
+        let desc2 = crate::desc::ModelDesc::from_header(&g2.header).unwrap();
+        let plan2 = Box::leak(Box::new(
+            crate::plan::Plan::build(&g2.header, &desc2, 2, 512).unwrap(),
+        ));
+        let ws2 = Box::leak(Box::new(
+            crate::weights::WeightStore::load(
+                g2,
+                plan2,
+                &LoadOptions {
+                    backing: Backing::Anon,
+                    verify: Verify::None,
+                    threads: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ));
+        let g2 = gguf::Gguf::open(&mc_path).unwrap();
+        let mk_mc = |kv_ty: crate::engine::KvType, caps: u32| -> Engine<'_> {
+            let mut eng = Engine::with_options(
+                plan2,
+                ws2,
+                ecfg.clone(),
+                EngineOptions {
+                    verify_lanes: 8,
+                    mtp: None,
+                    kv_type: Some(kv_ty),
+                },
+            )
+            .unwrap();
+            eng.set_dual_microbatch(Some(true));
+            eng.enable_npu_prefill(
+                &g2,
+                &ws2.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
+                Config {
+                    pack_threads: 2,
+                    weights: WFmt::W8,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+            .unwrap();
+            eng
+        };
+
+        // MiniCPM5 GATED + KV8 CPU reference
+        let (mc_ref1, mc_l1, mc_ref2, mc_l2) = {
+            let _g = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
+            let eng = mk_mc(crate::engine::KvType::KV8, oxn::CAPS_ALL);
+            let t1 = eng.prefill(&pool, &toks_c1, 256).unwrap();
+            let l1 = eng.logits().to_vec();
+            let t2 = eng.prefill(&pool, &toks_c2, 64).unwrap();
+            let l2 = eng.logits().to_vec();
+            (t1, l1, t2, l2)
+        };
+        // MiniCPM5 GATED + KV8 Wave 10B Only & Hybrid
+        for (mode, gpu_p) in [(NpuAttnMode::Only, None), (NpuAttnMode::Hybrid, Some(500))] {
+            let _g = TestNpuAttnGuard::new(mode, gpu_p, gpu_p);
+            let eng = mk_mc(crate::engine::KvType::KV8, oxn::CAPS_ALL);
+            let _vk = if mode == NpuAttnMode::Hybrid {
+                Some(eng.test_force_vk_dual())
+            } else {
+                None
+            };
+            let t1 = eng.prefill(&pool, &toks_c1, 256).unwrap();
+            let l1 = eng.logits().to_vec();
+            let t2 = eng.prefill(&pool, &toks_c2, 64).unwrap();
+            let l2 = eng.logits().to_vec();
+            let st = eng.npu_prefill_stats().unwrap();
+            assert!(st.first_error.is_none(), "{:?}", st.first_error);
+            assert_eq!(st.attn_calls, 6);
+            assert_eq!(st.attn_kv_q8_calls, 6);
+            let c1 = cosine_sim(&mc_l1, &l1);
+            let c2 = cosine_sim(&mc_l2, &l2);
+            assert!(
+                c1 >= 0.9998,
+                "Wave 10B MiniCPM5 GATED+KV_Q8 {mode:?} chunk1 cos={c1:.7}"
+            );
+            assert!(
+                c2 >= 0.9998,
+                "Wave 10B MiniCPM5 GATED+KV_Q8 {mode:?} chunk2 cos={c2:.7}"
+            );
+            assert_eq!(t1, mc_ref1);
+            assert_eq!(t2, mc_ref2);
+        }
+        // MiniCPM5 GATED + F16 on Wave 10B must stay FP16 (`attn_kv_q8_calls == 0`)!
+        {
+            let _g = TestNpuAttnGuard::new(NpuAttnMode::Only, None, None);
+            let eng = mk_mc(crate::engine::KvType::F16, oxn::CAPS_ALL);
+            let _ = eng.prefill(&pool, &toks_c1, 256).unwrap();
+            let st = eng.npu_prefill_stats().unwrap();
+            assert_eq!(st.attn_calls, 4);
+            assert_eq!(st.attn_kv_q8_calls, 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0515_wave11b_w8a8_swiglu_down_dualpipe_parity() {
+        use crate::engine::{Engine, EngineConfig};
+        use crate::testkit::GgufWriter;
+        use crate::weights::{Backing, LoadOptions, Verify};
+        use gguf::GgmlType;
+
+        // 1. Verify optimal larger Wave 11B `k_blk` selection (1024/1792/2048 when FWHT-64 is on,
+        //    512 when `nofwht`, and clean VTCM step-down on 1 MiB VTCM).
+        let safe_auto = oxn::wfmt::W8a8Config::safe_auto();
+        assert_eq!(
+            pick_w8a8_k_blk(3072, 3072, safe_auto, 8 << 20, true),
+            Some(1024)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(10752, 10752, safe_auto, 8 << 20, false),
+            Some(1792)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(6144, 6144, safe_auto, 8 << 20, false),
+            Some(2048)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, safe_auto, 8 << 20, true),
+            Some(2048)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(8192, 8192, safe_auto, 8 << 20, false),
+            Some(2048)
+        );
+        let nofwht = oxn::wfmt::W8a8Config {
+            fwht64: false,
+            ..safe_auto
+        };
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, nofwht, 8 << 20, true),
+            Some(512)
+        );
+        // 1 MiB VTCM cannot fit `k_blk=2048` prep scratch (~1.16 MiB) -> steps down to 1024.
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, safe_auto, 1 << 20, true),
+            Some(1024)
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0515-w11b-w8a8-swiglu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige_w11b_w8a8_swiglu.gguf");
+
+        let mut w = GgufWriter {
+            kv: vec![],
+            n_kv: 0,
+            tensors: vec![],
+        };
+        let a = "nanbeige";
+        let (vocab, e, nh, nkvh, hd, ff, n_blocks) =
+            (64u64, 512u64, 8u64, 2u64, 64u64, 1024u64, 2u64);
+        let (aw, kvw) = (nh * hd, nkvh * hd);
+        w.str("general.architecture", a);
+        w.u32("general.alignment", 32);
+        for (k, v) in [
+            ("block_count", n_blocks as u32),
+            ("num_loops", 2),
+            ("skip_loop_final_norm", 0),
+            ("embedding_length", e as u32),
+            ("feed_forward_length", ff as u32),
+            ("attention.head_count", nh as u32),
+            ("attention.head_count_kv", nkvh as u32),
+            ("attention.key_length", hd as u32),
+            ("attention.value_length", hd as u32),
+            ("rope.dimension_count", hd as u32),
+            ("context_length", 256),
+        ] {
+            w.u32(&format!("{a}.{k}"), v);
+        }
+        w.f32(&format!("{a}.attention.layer_norm_rms_epsilon"), 1e-6);
+        w.f32(&format!("{a}.rope.freq_base"), 10000.0);
+        w.u32(&format!("{a}.vocab_size"), vocab as u32);
+        w.tensor("token_embd.weight", &[e, vocab], GgmlType::Q8_0, 701);
+        w.tensor("output_norm.weight", &[e], GgmlType::F32, 702);
+        w.tensor("output.weight", &[e, vocab], GgmlType::Q6_K, 703);
+        for blk in 0..n_blocks {
+            let p = |s: &str| format!("blk.{blk}.{s}");
+            let s = 3100 * (blk + 1);
+            w.tensor(&p("attn_norm.weight"), &[e], GgmlType::F32, s);
+            w.tensor(&p("ffn_norm.weight"), &[e], GgmlType::F32, s + 5);
+            let ty = if blk == 0 {
+                GgmlType::Q8_0
+            } else {
+                GgmlType::Q6_K
+            };
+            w.tensor(&p("attn_q.weight"), &[e, aw], ty, s + 1);
+            w.tensor(&p("attn_k.weight"), &[e, kvw], ty, s + 2);
+            w.tensor(&p("attn_v.weight"), &[e, kvw], ty, s + 3);
+            w.tensor(&p("attn_output.weight"), &[aw, e], ty, s + 4);
+            w.tensor(&p("ffn_gate.weight"), &[e, ff], ty, s + 6);
+            w.tensor(&p("ffn_up.weight"), &[e, ff], ty, s + 7);
+            w.tensor(&p("ffn_down.weight"), &[ff, e], ty, s + 8);
+        }
+        let small_d_q6 = [0x18u8, 0x10];
+        let small_d_q8 = [0x00u8, 0x14];
+        for (name, _, ty, data) in &mut w.tensors {
+            if name == "token_embd.weight" {
+                continue;
+            }
+            if *ty == GgmlType::Q6_K {
+                for blk in data.chunks_mut(210) {
+                    blk[208..210].copy_from_slice(&small_d_q6);
+                }
+            } else if *ty == GgmlType::Q8_0 {
+                for blk in data.chunks_mut(34) {
+                    blk[0..2].copy_from_slice(&small_d_q8);
+                }
+            }
+        }
+        w.write(&path);
+
+        let opt = LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let ecfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let toks: Vec<u32> = (0..96).map(|i| ((i * 23 + 5) % 64) as u32).collect();
+        let cpu = Engine::new(plan, ws, ecfg.clone()).unwrap();
+        let cpu_tok = cpu.prefill(&pool, &toks, 96).unwrap();
+        let cpu_logits = cpu.logits().to_vec();
+
+        let _attn_g = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
+        let mk_eng = |caps: u32, w8a8_cfg: oxn::wfmt::W8a8Config, dual: bool| -> Engine<'_> {
+            let mut eng = Engine::new(plan, ws, ecfg.clone()).unwrap();
+            eng.set_dual_microbatch(Some(dual));
+            let be: Box<dyn oxn::Backend> =
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps));
+            TEST_W8A8_CFG.with(|c| c.set(Some(w8a8_cfg)));
+            let res = eng.enable_npu_prefill(
+                &gguf::Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                be,
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            );
+            TEST_W8A8_CFG.with(|c| c.set(None));
+            res.unwrap();
+            eng
+        };
+
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+            let nb: f64 = b.iter().map(|&y| (y as f64).powi(2)).sum::<f64>().sqrt();
+            dot / (na * nb).max(1e-12)
+        };
+
+        // 2. Wave 11B `OXN_W8A8=auto` + `CAP_W8A8_SWIGLU` (Single-batch AND DualPipe):
+        let eng_w11b_single = mk_eng(oxn::CAPS_ALL, safe_auto, false);
+        let eng_w11b_dual = mk_eng(oxn::CAPS_ALL, safe_auto, true);
+        // 3. Fallback without `CAP_W8A8_SWIGLU` (unfused W8A8 GateUp -> CPU SwiGLU -> W8A8 Down):
+        let eng_w10b_dual = mk_eng(oxn::CAPS_ALL & !oxn::CAP_W8A8_SWIGLU, safe_auto, true);
+        // 4. Plain W8 (`OXN_W8A8=off`) for identity separation check:
+        let eng_w8 = mk_eng(
+            oxn::CAPS_ALL,
+            oxn::wfmt::W8a8Config {
+                mode: oxn::wfmt::W8a8Mode::Off,
+                ..safe_auto
+            },
+            true,
+        );
+
+        let st_w11b_pre = eng_w11b_dual.npu_prefill_stats().unwrap();
+        let st_w10b_pre = eng_w10b_dual.npu_prefill_stats().unwrap();
+        let st_w8_pre = eng_w8.npu_prefill_stats().unwrap();
+        assert_eq!(st_w11b_pre.weights_fmt, "w8a8-3p-swiglu");
+        assert_eq!(st_w10b_pre.weights_fmt, "w8a8-3p");
+        assert_eq!(st_w8_pre.weights_fmt, "w8");
+
+        let tok_s = eng_w11b_single.prefill(&pool, &toks, 96).unwrap();
+        let tok_d = eng_w11b_dual.prefill(&pool, &toks, 96).unwrap();
+        let tok_fb = eng_w10b_dual.prefill(&pool, &toks, 96).unwrap();
+
+        let st_s = eng_w11b_single.npu_prefill_stats().unwrap();
+        let st_d = eng_w11b_dual.npu_prefill_stats().unwrap();
+        let st_fb = eng_w10b_dual.npu_prefill_stats().unwrap();
+        assert!(st_s.first_error.is_none(), "{:?}", st_s.first_error);
+        assert!(st_d.first_error.is_none(), "{:?}", st_d.first_error);
+        assert!(st_fb.first_error.is_none(), "{:?}", st_fb.first_error);
+        // Chained single-ioctl `GateUp(W8A8+SwiGLU) -> Down(W8A8)` issues strictly fewer HMX calls
+        // than unfused `GateUp(W8A8) -> CPU SwiGLU -> Down(W8A8)` fallback!
+        assert!(
+            st_d.calls < st_fb.calls,
+            "Wave 11B W8A8+SwiGLU must issue fewer calls ({}) than unfused fallback ({})",
+            st_d.calls,
+            st_fb.calls
+        );
+
+        let cos_s = cos_sim(eng_w11b_single.logits(), &cpu_logits);
+        let cos_d = cos_sim(eng_w11b_dual.logits(), &cpu_logits);
+        let cos_fb = cos_sim(eng_w10b_dual.logits(), &cpu_logits);
+        assert_eq!(tok_s, cpu_tok, "W8A8+SwiGLU single top-1 mismatch vs CPU");
+        assert_eq!(tok_d, cpu_tok, "W8A8+SwiGLU DualPipe top-1 mismatch vs CPU");
+        assert_eq!(
+            tok_fb, cpu_tok,
+            "W8A8 fallback DualPipe top-1 mismatch vs CPU"
+        );
+        assert!(
+            cos_s >= 0.999,
+            "Wave 11B W8A8+SwiGLU single vs CPU cos={cos_s:.6} < 0.999"
+        );
+        assert!(
+            cos_d >= 0.999,
+            "Wave 11B W8A8+SwiGLU DualPipe vs CPU cos={cos_d:.6} < 0.999"
+        );
+        assert!(
+            cos_fb >= 0.999,
+            "Wave 11B W8A8 fallback DualPipe vs CPU cos={cos_fb:.6} < 0.999"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

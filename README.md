@@ -4,33 +4,33 @@ High-throughput CPU + Hexagon NPU inference for large mixture-of-experts GGUF mo
 Snapdragon X laptops and mini-PCs under Linux (aarch64), including native `Qwen4-35B-A3B` and
 Flash SSD-streamed MoE execution.
 
-## Snapdragon X `v0.5.14` Performance — `llama.cpp` vs `oxe` Strict (Lossless) vs `:fast` vs `:turbo`
+## Snapdragon X `v0.5.15` Performance — `llama.cpp` vs `oxe` Strict (Lossless) vs `:fast` vs `:turbo`
 
-Apples-to-apples benchmark on the **exact same machine, exact same GGUF files, exact same prompts, and exact same memory cgroup** (`MemorySwapMax=0`, `--ctx-size 16384`, `--ubatch-size 2048`, `temperature=0`, `enable_thinking=false`) on a **~$600 Lenovo IdeaCentre Mini** *(8-core Snapdragon X Plus `X1P42100`, 32 GiB unified RAM, Linux aarch64, SCMI MEMLAT active)*, with **12-core Snapdragon X Elite (Lenovo Yoga Slim 7x, 6-SP Adreno X1-85)** cross-validation below:
+Apples-to-apples benchmark on the **exact same machine, exact same GGUF files, exact same prompts, and exact same memory cgroup** (`MemorySwapMax=0`, `--ctx-size 16384`, `--ubatch-size 2048`, `temperature=0`, `enable_thinking=false`) across **8-core Snapdragon X Plus (`X1P42100`, Lenovo IdeaCentre Mini, 32 GiB RAM, 2-SP Adreno X1-45)** and **12-core Snapdragon X Elite (`X1E80100`, Lenovo Yoga Slim 7x, 32 GiB RAM, 6-SP Adreno X1-85)** under Linux `aarch64` with SCMI MEMLAT active:
 - **Baseline (`llama.cpp`)**: upstream `ggml-org/llama.cpp` (`a4b2f3b`, `-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON` -> `-mcpu=oryon-1+dotprod+i8mm`, `-t 8 -tb 8 -c 16384 -ub 2048 --jinja`).
-- **`oxe v0.5.14` Strict *(Default — 100% Lossless)***: **Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`, `cos = 0.9999999`)** in DualPipe (`OXE_NPU_ATTN=auto` — zero-copy `Attn(OUT_HMX_TILES) → out_proj` + 3-way `HMX || Adreno || CPU` overlap!) + Wave 9 HMX (`43/43` Nanbeige `OXN_GF_SWIGLU`, `OXN_MOE_F_GATHER_ROWS`) + Wave 4 Adreno Vulkan `vk_attn` + **0-ULP bit-exact `i8mm` `SMMLA` `QK^T`** + lossless `Tree-DFlash2`/`Tree-DSpark` + MoE adaptive **Burst-31 / Burst-24** + exact Leviathan `T>0` sampled speculation.
-- **`oxe v0.5.14` `:fast` & `:turbo` *(Opt-in Side-by-Side, 0 ms switch / 0 B extra RAM)***: served simultaneously on the **same loaded `oxe-server` process** (`<model>`, `<model>:fast`, `<model>:turbo`, zero reload, strict `fast_taint_pos` KV isolation) with **zero-redecode `i8mm` USMMLA `Q8_0` PV + attention-sink (`pos < 4`) & tail (`16`) FP32 pinning (`47×–1,356×` lower outlier error, `cos = 1.00000000`, `1.61×–3.67×` faster PV!)**, Gap12-adaptive relaxation, 64 KiB 2-bit digit/operator/negation/special lock tiers, and layer-adaptive/singleton MoE pruning.
-- **Verified Overhead, Memory & Idle Gate (`v0.5.14`, `MemorySwapMax=0`)**:
-  - **Added `oxe` HTTP/OpenAI overhead** (`wall − (prompt_ms + decode_ms)`): **`1.07–1.97 ms`** median on `snapdragon-x-plus`, **`0.95–1.11 ms`** median on `Yoga`!
-  - **Peak `VmHWM` / `RSS`**: **`7.06 GiB`** (`Nanbeige4.3-3B`), **`10.74–10.95 GiB`** (`MiniCPM5-15B-A2.5B`), **`14.76–22.04 GiB`** (`Qwen4-35B-A3B`).
-  - **Idle CPU footprint**: **`0.00%–0.25%`** across ALL 3 models (Qwen4 dropped **`24×`** from `6.00% → 0.25%`; Yoga MiniCPM5 **`0.00%`**!).
+- **`oxe v0.5.15` Strict *(Default — 100% Lossless)***: **Wave 11A Hexagon v73 HMX Mega-Kernels** (`1.13×–1.44×` faster MoE/FFN/shexp) + **Wave 10B Hexagon v73 FlashAttention-2 (`CAP_ATTN_V2`, `2.00×–2.23×` faster live attention, zero-dequant `KV_Q8`, `D=256` Qwen4 QSA at `3.25 TF`)** + **Qwen4 4-PD Session-Window HMX Lease (`1,200 → 8` transitions/chunk)** + **empirically-tuned Oryon verify thread tiers** (`8c` top-8 MoE sweet spot for Qwen4; `T >= 12` 12c unclamp for MiniCPM5 Burst-31) + **0-ULP bit-exact 16-lane single-unpack `Q4_K` `i8mm` `SMMLA`** + **EcoSpec unique-expert DRAM-byte Tree-DP** + **16 GiB Rocket I/O (`io_uring` `SQPOLL` + `READ_FIXED` + LFU-safe `Layer l+1` prefetch)**.
+- **`oxe v0.5.15` `:fast` & `:turbo` *(Opt-in Side-by-Side, 0 ms switch / 0 B extra RAM)***: served simultaneously on the **same loaded `oxe-server` process** (`<model>`, `<model>:fast`, `<model>:turbo`, zero reload, strict `fast_taint_pos` KV isolation) with **Nanbeige4.3-3B Loop-1 Self-Speculative Cascade (`99.3–100.4 tok/s`, `6.7×` `llama.cpp`!)**, **Quest `4×64` outward `i8` NEON `SDOT` sub-page selector (`17.3 µs`/128K, 16K NIAH `cos = 1.00000000`)**, **DuoAttention retrieval/streaming head mask**, sink-pinned `i8mm` `Q8_0` PV, Gap12-adaptive relaxation, 64 KiB 2-bit lock tiers, and opt-in **Wave 11B `OXN_W8A8_F_SWIGLU`** (`OXN_W8A8=auto`, `596.8 tok/s` MiniCPM5 prefill, `12.8–13.9 TOPS` DSP).
+- **Verified Overhead, Memory & Idle Gate (`v0.5.15`, `MemorySwapMax=0`)**:
+  - **Added `oxe` HTTP/OpenAI overhead** (`wall − (prompt_ms + decode_ms)`): **`0.95–1.97 ms`** median (`1.07 ms` on Yoga).
+  - **Peak `VmHWM` / `RSS`**: **`7.06 GiB`** (`Nanbeige4.3-3B`), **`10.35–10.97 GiB`** (`MiniCPM5-15B-A2.5B`), **`14.76–22.04 GiB`** (`Qwen4-35B-A3B`).
+  - **Idle CPU footprint**: **`0.00%–0.25%`** (`0` `oxe-leader` idle wakeups across all models).
 
 | Model & Quant | Workload | **`llama.cpp`** *(upstream `a4b2f3b`)* | **`oxe` Strict** *(100% lossless default)* | **`oxe :fast`** *(zero-reload near-lossless)* | **`oxe :turbo`** *(zero-reload max speed)* | Speedup vs `llama.cpp` *(Strict / Peak)* |
 |---|---|---:|---:|---:|---:|---:|
-| **`Qwen4-35B-A3B`**<br>`UD-Q4_K_S` + `DFlash2`<br>*(35B MoE, 3B active; 8c Mini / 12c Yoga)* | **5.5K Prefill** *(TTFT)* | **55.8 tok/s** *(99.5s)* | **278.2 tok/s** *(19.9s; Yoga 1-PD **302.9–316.1**)* | **278.2 tok/s** *(strict prefill)* | **278.2 tok/s** *(strict prefill)* | **5.00×** *(Yoga **5.66×**)* |
+| **`Qwen4-35B-A3B`**<br>`UD-Q4_K_S` + `DFlash2`<br>*(35B MoE, 3B active; 8c Mini / 12c Yoga)* | **5.5K Prefill** *(TTFT)* | **55.8 tok/s** *(99.5s)* | **278.2 tok/s** *(Yoga 1-PD **380.2**, 4-PD **364.2**, `IQ2_M` **391.5**!)* | **380.2 tok/s** *(strict prefill)* | **380.2 tok/s** *(strict prefill)* | **5.00×** *(Yoga **6.81×**)* |
 | | **5.5K Context Decode** | **17.7 tok/s** | **28.7 tok/s** *(Yoga **32.3**)* | **38.6 tok/s** | **44.7 tok/s** | **1.62× / 2.53×** |
-| | **Prose Decode** | **20.1 tok/s** | **29.6 – 34.9 tok/s** *(exact SHA)* | **47.6 tok/s** | **33.1 – 36.0 tok/s** | **1.74× / 2.37×** |
-| | **Code Decode** *(greedy / `T=0.7`)* | **22.5 tok/s** | **31.7 – 32.9** *(Yoga **50.5**)* / **35.7** *(Yoga **54.6**)* | **38.2 tok/s** *(Yoga **50.2**)* | **42.2 tok/s** *(Yoga **55.7**)* | **1.59×** *(Yoga **2.48×**)* |
-| | **Code-Edit Decode** *(cold / warm)* | **16.6 tok/s** | **72.1 / 89.2 – 90.6 tok/s** *(exact SHA)* | **73.6 / 94.7 tok/s** | **77.4 / 92.9 tok/s** | **5.46× / 5.70×** |
-| **`MiniCPM5-15B-A2.5B`**<br>`Q4_K_M` + `DSpark`<br>*(15B MoE, 2.5B active; 4/4 bit-exact SHA)* | **2.1K Prefill** *(2K chunk)* | **122.7 tok/s** | **460.9 – 471.8 tok/s** *(**535.7** 2K; Yoga **530.0**)* | **471.8 tok/s** *(strict prefill)* | **471.8 tok/s** *(strict prefill)* | **3.85×** *(chunk **4.37×**)* |
+| | **Prose Decode** | **20.1 tok/s** | **29.6 – 34.9 tok/s** | **47.6 tok/s** | **33.1 – 36.0 tok/s** | **1.74× / 2.37×** |
+| | **Code Decode** *(fresh / prewarmed)* | **22.5 tok/s** | **31.7 – 32.9** *(Yoga **74.9** prewarmed, `8c` sweet spot!)* | **38.2 tok/s** *(Yoga **50.2**)* | **42.2 tok/s** *(Yoga **55.7**)* | **1.46×** *(Yoga **3.33×**)* |
+| | **Code-Edit Decode** *(cold / warm)* | **16.6 tok/s** | **72.1 / 90.6 tok/s** *(Yoga **113.7** warm!)* | **73.6 / 94.7 tok/s** | **77.4 / 92.9 tok/s** | **5.46×** *(Yoga **6.85×**)* |
+| **`MiniCPM5-15B-A2.5B`**<br>`Q4_K_M` + `DSpark`<br>*(15B MoE, 2.5B active; 100% bit-exact SHA)* | **2.1K Prefill** *(W8 strict / W8A8 opt-in)* | **122.7 tok/s** | **471.8 tok/s** *(Yoga **569.2** W8 strict; **596.8** `OXN_W8A8=auto`!)* | **569.2 tok/s** *(strict prefill)* | **569.2 tok/s** *(strict prefill)* | **3.85×** *(Yoga **4.64× / 4.86×**)* |
 | | **2.1K Context Decode** | **40.3 tok/s** | **42.7 – 44.4 tok/s** *(exact)* | **46.9 – 51.0 tok/s** | **52.9 tok/s** | **1.10× / 1.31×** |
-| | **Prose Decode** | **47.6 tok/s** | **63.2 tok/s** *(exact)* | **70.6 – 72.7 tok/s** | **78.8 tok/s** | **1.33× / 1.66×** |
-| | **Code Decode** *(greedy / `T=0.7`)* | **47.8 tok/s** | **60.1 – 62.3** / **66.2** (`1.10×` Leviathan) | **72.2 tok/s** | **76.7 tok/s** | **1.30× / 1.60×** |
-| | **Code-Edit Decode** *(cold / warm)* | **29.1 tok/s** | **114.2 / 160.8 – 164.3 tok/s** *(exact Burst-31!)* | **96.0 / 125.3 tok/s** | **129.0 / 132.9 tok/s** | **5.65× / 5.65×** |
-| **`Nanbeige4.3-3B`**<br>`Q6_K` + `DFlash2`<br>*(3B looped 44L dense; 4/4 bit-exact SHA)* | **2.4K / 1K Prefill** *(2K chunk)* | **71.1 / 80.5 tok/s** | **322.5 – 334.3 / 385.1 tok/s** *(**426.8** 2K chunk!)* | **334.0 / 382.7 tok/s** *(strict prefill)* | **334.3 / 386.6 tok/s** *(strict prefill)* | **4.70× / 5.30×** |
-| | **Prose Decode** | **14.9 tok/s** | **27.1 – 28.5 tok/s** *(exact)* | **26.9 tok/s** | **26.2 – 27.4 tok/s** | **1.91×** |
-| | **Code Decode** *(greedy / `T=0.7`)* | **14.8 tok/s** | **29.5** *(+19.4% `i8mm` SMMLA!)* / **21.7** | **30.8 tok/s** *(sink-pinned `I16`)* | **29.4 – 29.7 tok/s** | **1.99× / 2.08×** |
-| | **Code-Edit Decode** *(cold / warm)* | **10.2 tok/s** | **44.1 / 63.7 – 76.7 tok/s** *(exact)* | **46.1 / 82.7 tok/s** | **44.3 / 82.8 tok/s** | **7.52× / 8.12×** |
+| | **Prose Decode** | **47.6 tok/s** | **63.2 tok/s** *(Yoga **54.9**, exact)* | **70.6 – 72.7 tok/s** | **78.8 tok/s** | **1.33× / 1.66×** |
+| | **Code Decode** *(greedy / `T=0.7`)* | **47.8 tok/s** | **62.3** *(Yoga **65.4**)* / **66.2** (`1.10×` Leviathan) | **72.2 tok/s** | **88.4 tok/s** *(Yoga **78.9**)* | **1.37× / 1.85×** |
+| | **Code-Edit Decode** *(cold / warm)* | **29.1 tok/s** | **131.3 / 164.4 tok/s** *(Yoga **198.7** 12c Burst-31, 100% bit-exact!)* | **107.9 / 125.3 tok/s** | **129.0 / 132.9 tok/s** | **5.65×** *(Yoga **6.83×**)* |
+| **`Nanbeige4.3-3B`**<br>`Q6_K` + `DFlash2`<br>*(3B looped 44L dense; 100% bit-exact SHA)* | **2.4K / 1K Prefill** *(2K chunk)* | **71.1 / 80.5 tok/s** | **334.3 / 385.1 tok/s** *(**426.8** 2K; Wave 11B FFN `12.8 TOPS`!)* | **334.3 / 385.1 tok/s** *(strict prefill)* | **334.3 / 386.6 tok/s** *(strict prefill)* | **4.70× / 5.30×** |
+| | **Prose Decode** | **14.9 tok/s** | **26.6 – 28.5 tok/s** *(exact)* | **100.4 tok/s** *(Loop-1 cascade!)* | **99.8 tok/s** | **1.91× / 6.74×** |
+| | **Code Decode** | **14.8 tok/s** | **31.3 tok/s** *(+6.1%, exact)* | **99.3 tok/s** *(Loop-1 cascade!)* | **99.6 tok/s** | **2.11× / 6.73×** |
+| | **Code-Edit Decode** *(cold / warm)* | **10.2 tok/s** | **78.8 / 90.2 tok/s** *(**5.6×** Plain, 100% bit-exact!)* | **88.0 tok/s** | **88.0 tok/s** | **8.84× / 8.84×** |
 
 > **Zero-reload side-by-side `strict` + `:fast` + `:turbo` serving:**
 > Add `fast_mode = true` to any model entry in `~/.config/oxe/models.toml` (or pass `--fast-alias <name>:fast --turbo-alias <name>:turbo` to `oxe-server`) to publish **`<model>`**, **`<model>:fast`**, and **`<model>:turbo`** in `/v1/models` from the **same resident process with 0 ms switch latency and 0 B extra RAM**. You can also override per request with HTTP header `X-Oxe-Mode: fast|turbo` or JSON `"oxe_mode": "fast"|"turbo"`.
@@ -60,17 +60,23 @@ Every mode runs **100% strictly lossless prompt prefill** and shares the exact s
 >
 > *(The public `linux-aarch64` release tarball ships with `--oxe-npu-prefill device` host support and auto-detected Adreno Vulkan attention already compiled in, and also works CPU-only out of the box if you skip NPU activation. See [step-by-step NPU setup](#replicating-qwen4-35b-a3b--memlat--hexagon-npu-prefill-on-snapdragon-x) below.)*
 
-### What's New in `oxe v0.5.14`
+### What's New in `oxe v0.5.15`
 
-- **Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`, `npu/oxn/dsp/oxn_attn.c`, `crates/oxn/`, `crates/model/`)**:
-  - Whole-KV-head VTCM-resident (`<= 8192` tok) + streaming causal FlashAttention-2 exploiting Hexagon's `oxn_out_idx == oxn_act_idx` layout identity (zero transpose between HMX `QK^T` → 4×HVX FP32 online softmax → HMX `PV`), fused `ATTN_F_GATED` sigmoid, and zero-copy `OXN_OP_BATCH Attn(OUT_HMX_TILES) → out_proj` chaining (**`cos = 0.9999999`** vs FP32, **`1.06–1.10 TFLOPS`** live on silicon, **`2.55×–3.8×`** faster than Adreno X1-45!).
-  - Wired into DualPipe (`OXE_NPU_ATTN=auto|hybrid|only|off`) with full Wave 9 skeleton backward compatibility: lifts **MiniCPM5 2.1K prefill to `460.9–471.8 tok/s`** (`535.7 tok/s` 2K chunk on `snapdragon-x-plus`, **`530.0 tok/s` median on 12-core Yoga**), **`+17%–28%`** in 2-session fallback, and **`+32%–40%`** on GPU-off Nanbeige!
-- **Zero-Redecode `i8mm` `Q8_0` Attention (`v0.6.0` Backports #1 & #3, `crates/kernels-sys/`, `crates/model/src/engine/fattn.rs`)**:
-  - **0-ULP bit-exact `i8mm` `SMMLA` `QK^T`** (`oxe_dot_q8_tile_hoist_smmla`) accelerating **both `:strict` and `:fast`** (**Nanbeige strict code decode jumped `+19.4%` from `24.7 → 29.5 tok/s`**, exact SHA-256!).
-  - **Attention-sink (`pos < 4`) + recency-tail (`16`) FP32 pinning in `i8mm` USMMLA `Q8_0` PV (`oxe_pv_q8_int_pinned`)** for `:fast`/`:turbo` (`47×–1,356×` lower outlier error, `cos = 1.00000000`, `1.61×–3.67×` faster PV; lifts **Nanbeige `:fast` code to `30.8 tok/s`**!).
-- **`0.00%–0.25%` Idle CPU Quiescence & Zero Overhead (`crates/qwen4exp/src/io.rs`, `crates/sched/src/lib.rs`)**:
-  - Fixed `oxf-io0..3` and `DetachedPool` timeout spin resets plus `qwen4-prewarm` 20 Hz wakeups — dropping **Qwen4 idle CPU `24×` from `6.00% → 0.25%`** and **MiniCPM5 to `0.00%–0.25%`**, with **`0.95–1.97 ms` median HTTP/Oxe overhead**!
-- **OX Stack Website Showcase Contract (`docs/website-showcase.md`, `AGENTS.md`, closes #67)**: publishes structured `oxe-benchmarks` JSON directly from `oxstack/oxe` for automatic sync to `https://oxstack.eu/oxe`. *(See [GitHub Releases](https://github.com/oxstack/oxe/releases) for earlier `v0.5.x` changelogs.)*
+- **Wave 10B + Wave 11A/B Hexagon v73 HMX Mega-Kernels (`npu/oxn/dsp/`, `crates/oxn/`, `crates/model/`, `crates/qwen4exp/`)**:
+  - **Wave 10B `oxn_attn.c` (`CAP_ATTN_V2`)**: `2.00×–2.23×` faster live FlashAttention-2 (`17.79 ms` MiniCPM5 `1.93 TF`, `13.61 ms` Nanbeige, **`10.57 ms` `3.25 TF` Qwen4 QSA `D=256`**, `cos = 1.0000000`), zero-dequant `ATTN_F_KV_Q8` staging (`1.88×` longer KV fit), and Qwen4 `D=256` QSA HMX offload.
+  - **Wave 11A (automatic, 100% strict)**: `1.19×` faster MiniCPM5 160E MoE, `1.44×` faster `shexp R16` (`7.93 TF`), `1.13×` faster Qwen4 256E MoE, `1.25×` faster Nanbeige FFN (`8.77 TF`), `1.34×` faster MiniCPM5 L0 (`8.09 TF`) — lifting **MiniCPM5 2.1K prefill to `569.2 tok/s`** and **Qwen4 5.5K prefill to `380.2 tok/s`** (`391.5` `IQ2_M`) on 12-core Yoga!
+  - **Wave 11B (`OXN_W8A8_F_SWIGLU`, opt-in via `OXN_W8A8=auto`)**: **`12.78–13.88 TOPS`** DSP throughput (`1.82×–2.32×` over Wave 10B), lifting **MiniCPM5 2.1K prefill to `596.8 tok/s`** (`4.86×` `llama.cpp`).
+- **Empirically-Verified Thread Tiers, 16-Lane `Q4_K` `i8mm` `SMMLA`, & Nanbeige Loop-1 Cascade (`crates/model/`, `crates/server/`, `crates/kernels-sys/`)**:
+  - **0-ULP bit-exact 16-lane single-unpack `Q4_K` `i8mm` `SMMLA`** (`1.17×–1.47×` faster, `2×` less DRAM on hot `nu=9..16` MoE experts & Burst-31) + direct-to-`logits` multi-lane `head()`.
+  - **Model-aware verify thread tiers**: unclamps **MiniCPM5 Burst-31 (`T >= 12`) to 12c = `198.7 tok/s`** (`+14.4%`, 100% bit-exact SHA-256!) while keeping narrow `T < 12` & Qwen4 top-8 MoE verify on the empirically fastest `8c` sweet spot (**Qwen4 Yoga prewarmed code `74.9 tok/s`, warm edit `113.7 tok/s`**; 8c Mini `verify=8` `+33%–38%`!).
+  - **Nanbeige4.3-3B Loop-1 Self-Speculative Cascade (`:fast`) & W9-3 HMX Tree-DP**: **`99.3–100.4 tok/s`** (`6.7×` `llama.cpp`!) in `:fast`, and **`31.3` code / `78.8` cold edit / `90.2 tok/s` warm edit** (`8.84×` `llama.cpp`, 100% bit-exact!) in `:strict`!
+- **Qwen4 4-PD Session-Window HMX Lease, EcoSpec & Cross-Session Slab Resilience (`crates/qwen4exp/`)**:
+  - Holds `OXN_RES_HOLD` across contiguous multi-PD layer ranges (`1,200 → 8` transitions/chunk, `364.2 tok/s` 4-PD prefill) with seamless cross-session 2-step HMX fallback when `hc_chain`/`shexp_chain` span a 4-PD slab boundary (zero `npu_failed` fallbacks!).
+  - **EcoSpec live unique-expert DRAM-byte Tree-DP** + conditional strict 2-block chaining (`T = 9..12`).
+- **Long-Context Low-RAM & 16 GiB Rocket I/O (`crates/model/src/engine/long_ctx.rs`, `crates/qwen4exp/src/io.rs`, `crates/server/`)**:
+  - **Multi-thread 16K agentic CoW KV parking** (`48/48` shared blocks skipped, zero redundant NVMe reads, strips bloated intermediate GDN snapshots).
+  - **Quest `4×64` outward `i8` NEON `SDOT` sub-page index** (`17.3 µs`/128K, 16K NIAH recall `cos = -0.012 → 1.00000000`) + **DuoAttention** retrieval/streaming head mask (`0 B / 0 ns` in `:strict`).
+  - **16 GiB Rocket I/O**: `io_uring` `SQPOLL` + `IOSQE_FIXED_FILE` + multi-chunk `512 MiB` `READ_FIXED` + strictly-lossless LFU-safe `Layer l+1` `SpecPrefetcher`. *(See [GitHub Releases](https://github.com/oxstack/oxe/releases) for earlier `v0.5.x` changelogs.)*
 
 ### Core Snapdragon X Architecture
 

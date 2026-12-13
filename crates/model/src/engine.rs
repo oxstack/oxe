@@ -35,10 +35,11 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 pub mod fattn;
 mod kv8;
+pub mod long_ctx;
 pub mod pfattn;
 mod prefill;
 use kv8::Kv8Scratch;
@@ -573,8 +574,8 @@ impl FastModeV2Config {
             moe_k_mid: 8,
             moe_tau_solo: 0.055,
             moe_k_floor: 6,
-            npu_verify: false,
-            fast_loop1_cascade: false,
+            npu_verify: true,
+            fast_loop1_cascade: true,
             loop1_prune_delta: 1.5,
             loop1_skip_head_gap: 2.2,
             fast_max_mid_chunks: 2,
@@ -594,8 +595,8 @@ impl FastModeV2Config {
             moe_k_mid: 6,
             moe_tau_solo: 0.075,
             moe_k_floor: 6,
-            npu_verify: false,
-            fast_loop1_cascade: false,
+            npu_verify: true,
+            fast_loop1_cascade: true,
             loop1_prune_delta: 1.5,
             loop1_skip_head_gap: 2.2,
             fast_max_mid_chunks: 1,
@@ -930,6 +931,11 @@ pub struct Engine<'a> {
     attn_min_kv: usize,
     /// [thread][lane]
     threads: Vec<Box<UnsafeCell<Vec<ThreadState>>>>,
+    /// Optional wider phase schedule (`(verify_nthreads, phases)`) for unclamped `T >= 4`
+    /// speculative verify on the larger `prefill_pool` (e.g. 12c Yoga / 8c Mini vs 8c / 6c decode).
+    verify_phases: Option<(usize, Vec<Phase>)>,
+    /// Thread count of the most recent `run_job` (`gather_argmax_top2` scans `0..last_run_nthreads`).
+    last_run_nthreads: AtomicUsize,
     rec_index: Vec<usize>,
     att_index: Vec<usize>,
     pos: AtomicUsize,
@@ -982,6 +988,14 @@ pub struct Engine<'a> {
     fast_max_mid_chunks: usize,
     /// v0.5.11 zero-RAM draft hot-vocab prefix slice cap (`0` = full static slice).
     fast_vocab_cap: usize,
+    /// v0.5.15 Rank #6 DuoAttention per-(layer, kv_head) Retrieval vs Streaming head mask
+    /// (opt-in via `OXE_DUO_ATTN` or [`Engine::set_duo_mask`]; strictly ignored in `:strict`).
+    duo_mask: Option<long_ctx::DuoAttentionMask>,
+    /// v0.5.15 Rank #6 Quest `4×64` sub-page bounding-box index (lazily allocated ONLY when
+    /// `:fast` / `:turbo` runs at `pos0 >= 4096` with `KvType::KV8`; `0 B` in `:strict`).
+    quest_index: RwLock<Option<long_ctx::QuestEngineIndex>>,
+    quest_synced_pos: AtomicUsize,
+    quest_dirty_from: AtomicUsize,
     /// Lever A L1-captured candidate logits `logits[parent(ln)][toks[ln]]` (bit-packed f32, 64 B).
     cand_val: [AtomicU32; MAX_LANES],
     mtp: Option<MtpRt<'a>>,
@@ -1508,14 +1522,88 @@ impl<'a> Engine<'a> {
         Self::with_options(plan, ws, cfg, EngineOptions::default())
     }
 
+    /// Minimum speculative verify width (`T >= 4`) for pure-dense models (e.g. Nanbeige4.3-3B)
+    /// at which Oryon cores scale better on `verify_team` (`prefill_pool`) than on `decode_pool`.
+    pub const VERIFY_UNCLAMP_MIN_TOKENS: usize = 4;
+
+    /// Minimum speculative verify width (`T >= 12`) for sparse MoE models (e.g. MiniCPM5-15B-A2.5B)
+    /// at which full-cluster `verify_team` (12c Yoga) beats 8c `decode_pool`: empirically verified
+    /// on 12c Snapdragon X Elite where `T=4..8` (prose/code/cold edit) runs `+5%..+11%` faster on 8c
+    /// while wide `T=12..32` Burst-31 warm edits jump `+14.4%` (`173.7 -> 198.7 tok/s`) on 12c!
+    pub const VERIFY_UNCLAMP_MIN_TOKENS_MOE: usize = 12;
+
+    /// Select the thread team for a speculative verify pass of `n_tokens` tokens using the
+    /// pure-dense threshold (`VERIFY_UNCLAMP_MIN_TOKENS`).
+    #[inline]
+    pub fn select_verify_team<'p, P: Team + ?Sized>(
+        decode_pool: &'p P,
+        verify_pool: Option<&'p P>,
+        n_tokens: usize,
+    ) -> &'p P {
+        Self::select_verify_team_with_min(
+            decode_pool,
+            verify_pool,
+            n_tokens,
+            Self::VERIFY_UNCLAMP_MIN_TOKENS,
+        )
+    }
+
+    /// Model-aware speculative verify team selector: uses `VERIFY_UNCLAMP_MIN_TOKENS_MOE` (`12`)
+    /// for MoE engines (`n_expert > 0`) and `VERIFY_UNCLAMP_MIN_TOKENS` (`4`) for dense engines.
+    #[inline]
+    pub fn select_verify_team_for<'p, P: Team + ?Sized>(
+        &self,
+        decode_pool: &'p P,
+        verify_pool: Option<&'p P>,
+        n_tokens: usize,
+    ) -> &'p P {
+        let min_tokens = if self.plan.desc.n_expert > 0 {
+            Self::VERIFY_UNCLAMP_MIN_TOKENS_MOE
+        } else {
+            Self::VERIFY_UNCLAMP_MIN_TOKENS
+        };
+        Self::select_verify_team_with_min(decode_pool, verify_pool, n_tokens, min_tokens)
+    }
+
+    #[inline]
+    fn select_verify_team_with_min<'p, P: Team + ?Sized>(
+        decode_pool: &'p P,
+        verify_pool: Option<&'p P>,
+        n_tokens: usize,
+        min_tokens: usize,
+    ) -> &'p P {
+        if n_tokens >= min_tokens {
+            if let Some(vp) = verify_pool {
+                if vp.nthreads() > decode_pool.nthreads() {
+                    return vp;
+                }
+            }
+        }
+        decode_pool
+    }
+
     pub fn with_options(
         plan: &'a Plan,
         ws: &'a WeightStore,
         cfg: EngineConfig,
         opt: EngineOptions<'a>,
     ) -> Result<Engine<'a>, String> {
+        Self::with_options_and_verify_threads(plan, ws, cfg, opt, 0)
+    }
+
+    /// Construct an engine like [`Engine::with_options`], optionally preparing a secondary
+    /// `verify_nthreads` phase schedule (when `verify_nthreads > plan.nthreads` and
+    /// `opt.verify_lanes >= VERIFY_UNCLAMP_MIN_TOKENS`) so wide speculative verify (`T >= 4`)
+    /// dispatches seamlessly on `prefill_pool` with 100% bit-exact Plain<->Verify parity.
+    pub fn with_options_and_verify_threads(
+        plan: &'a Plan,
+        ws: &'a WeightStore,
+        cfg: EngineConfig,
+        opt: EngineOptions<'a>,
+        verify_nthreads: usize,
+    ) -> Result<Engine<'a>, String> {
         let d = &plan.desc;
-        let n = plan.nthreads;
+        let dec_nt = plan.nthreads;
         let n_ctx = validate_n_ctx(cfg.n_ctx, d.n_ctx_train)?;
         let hd = d.head_dim;
         let att_width = d.n_head * hd;
@@ -1523,6 +1611,13 @@ impl<'a> Engine<'a> {
         let k_used = d.n_expert_used;
         // MTP engines get every lane for catch-up runs (prompt seeding); verify uses n_slots
         let (n_slots, lanes) = lane_shape(opt.mtp.is_some(), opt.verify_lanes);
+        let verify_phases =
+            if verify_nthreads > dec_nt && n_slots >= Self::VERIFY_UNCLAMP_MIN_TOKENS {
+                Some((verify_nthreads, Plan::build_phases(d, verify_nthreads)))
+            } else {
+                None
+            };
+        let n = verify_phases.as_ref().map_or(dec_nt, |(vnt, _)| *vnt);
         if n > 255 || d.ssm_conv_kernel > 16 {
             return Err("thread count or conv kernel beyond the engine limits".into());
         }
@@ -1596,7 +1691,11 @@ impl<'a> Engine<'a> {
         let x1 = c.lanes::<f32>(d.n_embd, lanes);
         let o = c.lanes::<f32>(d.ssm_d_inner.max(att_width), lanes);
         let kraw = c.lanes::<f32>(d.n_head_kv * hd, lanes);
-        let row_split_qkv = plan.has_row_split_qkv();
+        let row_split_qkv = plan.has_row_split_qkv()
+            || verify_phases.as_ref().is_some_and(|(_, ph)| {
+                ph.iter()
+                    .any(|p| matches!(p.work.first(), Some(Work::AttnQkvRowSplit { .. })))
+            });
         let qraw = c.lanes::<f32>(if row_split_qkv { att_width } else { 0 }, lanes);
         let graw = c.lanes::<f32>(if row_split_qkv { att_width } else { 0 }, lanes);
         let router = c.lanes::<f32>(d.n_expert, lanes);
@@ -1705,7 +1804,7 @@ impl<'a> Engine<'a> {
         let mtp = opt.mtp.map(|w| {
             att_index.push(n_att - 1);
             let (phases, entry_rows) =
-                crate::mtp::phases(d, n, w.draft.as_ref().map(|dh| dh.w.rows));
+                crate::mtp::phases(d, dec_nt, w.draft.as_ref().map(|dh| dh.w.rows));
             MtpRt {
                 w,
                 phases,
@@ -1954,6 +2053,8 @@ impl<'a> Engine<'a> {
                     ))
                 })
                 .collect(),
+            verify_phases,
+            last_run_nthreads: AtomicUsize::new(dec_nt),
             rec_index: index_of(d, LayerKind::Recurrent),
             att_index,
             pos: AtomicUsize::new(0),
@@ -1987,6 +2088,10 @@ impl<'a> Engine<'a> {
             loop1_skip_head_gap: 0.0,
             fast_max_mid_chunks: 0,
             fast_vocab_cap: 0,
+            duo_mask: long_ctx::DuoAttentionMask::from_env(n_att, d.n_head_kv),
+            quest_index: RwLock::new(None),
+            quest_synced_pos: AtomicUsize::new(0),
+            quest_dirty_from: AtomicUsize::new(usize::MAX),
             cand_val: std::array::from_fn(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
             mtp,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
@@ -2073,6 +2178,57 @@ impl<'a> Engine<'a> {
         self.fast_vocab_cap = cfg.fast_vocab_cap;
     }
 
+    /// Attach or clear a calibrated [`long_ctx::DuoAttentionMask`] (active ONLY in `:fast` /
+    /// `:turbo`; `:strict` always treats 100% of heads as full retrieval).
+    pub fn set_duo_mask(&mut self, mask: Option<long_ctx::DuoAttentionMask>) {
+        self.duo_mask = mask;
+    }
+
+    /// Current optional DuoAttention head mask.
+    pub fn duo_mask(&self) -> Option<&long_ctx::DuoAttentionMask> {
+        self.duo_mask.as_ref()
+    }
+
+    /// Record that KV rows at or after `from_pos` were mutated or invalidated so the Quest
+    /// sub-page index retains the already-indexed prefix `[0..from_pos & !63)` instead of
+    /// rebuilding from position 0.
+    #[inline]
+    fn invalidate_quest_from(&self, from_pos: usize) {
+        self.quest_dirty_from.fetch_min(from_pos, Release);
+    }
+
+    /// Lazily allocate and incrementally sync the Quest `4×64` sub-page bounding-box index up to
+    /// `pos` when `:fast` / `:turbo` sparse Q8_0 attention is active (`0 B` and `0 ns` in `:strict`).
+    fn sync_quest_index_if_fast(&self, pos: usize) {
+        if self.fast_max_mid_chunks == 0 || self.kv != KvType::KV8 || pos < 4096 || self.n_att == 0
+        {
+            return;
+        }
+        let dirty = self.quest_dirty_from.swap(usize::MAX, AcqRel);
+        if dirty >= self.quest_synced_pos.load(Relaxed)
+            && self.quest_synced_pos.load(Relaxed) == pos
+        {
+            return;
+        }
+        let mut guard = self.quest_index.write().expect("quest_index lock");
+        let idx = guard.get_or_insert_with(|| {
+            long_ctx::QuestEngineIndex::new(
+                self.n_att,
+                self.plan.desc.n_head_kv,
+                self.plan.desc.head_dim,
+                self.n_ctx,
+            )
+        });
+        // SAFETY: called on the owner thread before `pool.run_job`; `kcache8` rows `< pos` are
+        // complete and read-only.
+        unsafe {
+            idx.sync_all_q8(pos, dirty, self.n_ctx, |ai| {
+                self.kcache8.ptr_at(self.k8row(ai, 0, 0))
+            });
+        }
+        self.quest_synced_pos.store(pos, Release);
+    }
+
     /// Set the packed 2-bit per-token lock tier table (4 tokens/byte, 64 KiB for 256K vocab):
     /// bits `[2*(id%4)..2*(id%4)+2]` of `tiers[id/4]` hold `0=open`, `1=soft`, `2=tight`, `3=hard`.
     pub fn set_token_lock_tiers(&mut self, tiers: &[u8]) {
@@ -2107,6 +2263,82 @@ impl<'a> Engine<'a> {
     #[inline]
     pub fn moe_min_k(&self) -> usize {
         self.moe_min_k
+    }
+
+    /// Thread count supported for unclamped wide speculative verify (`>= plan.nthreads`).
+    #[inline]
+    pub fn verify_nthreads(&self) -> usize {
+        self.verify_phases
+            .as_ref()
+            .map_or(self.plan.nthreads, |(nt, _)| *nt)
+    }
+
+    /// True when Hexagon HMX dense speculative verify will dispatch for a pure-dense batch of
+    /// `n_tokens` tokens (i.e. `npu_prefill` is ready, `n_tokens >= NPU_DENSE_VERIFY_MIN_T`,
+    /// and either `OXE_NPU_VERIFY=1` or per-request `npu_verify_req` is active).
+    #[inline]
+    pub fn npu_dense_verify_active(&self, n_tokens: usize) -> bool {
+        #[cfg(feature = "npu-prefill")]
+        {
+            self.plan.desc.n_expert == 0
+                && self.plan.desc.n_recurrent() == 0
+                && self.trace.is_none()
+                && n_tokens >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
+                && self
+                    .npu_prefill
+                    .as_ref()
+                    .is_some_and(|p| p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws))
+        }
+        #[cfg(not(feature = "npu-prefill"))]
+        {
+            let _ = n_tokens;
+            false
+        }
+    }
+
+    /// True when Hexagon HMX dense speculative verify is armed for batches of width
+    /// `>= NPU_DENSE_VERIFY_MIN_T` (used by `DFlash2Driver` to switch to HMX flat-tile Tree-DP).
+    #[inline]
+    pub fn npu_dense_verify_ready(&self) -> bool {
+        #[cfg(feature = "npu-prefill")]
+        {
+            self.npu_dense_verify_active(crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T)
+        }
+        #[cfg(not(feature = "npu-prefill"))]
+        {
+            false
+        }
+    }
+
+    /// Minimum verify batch width at which Hexagon HMX dense verify fires (6).
+    #[inline]
+    pub fn npu_dense_verify_min_t(&self) -> usize {
+        #[cfg(feature = "npu-prefill")]
+        {
+            crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
+        }
+        #[cfg(not(feature = "npu-prefill"))]
+        {
+            usize::MAX
+        }
+    }
+
+    #[inline]
+    fn phases_for_pool<P: Team + ?Sized>(&self, pool: &P) -> &[Phase] {
+        let nt = pool.nthreads();
+        if nt == self.plan.nthreads {
+            &self.plan.phases
+        } else if let Some((vnt, ref phases)) = self.verify_phases {
+            assert_eq!(
+                nt, vnt,
+                "pool nthreads {nt} matches neither decode ({}) nor verify ({vnt})",
+                self.plan.nthreads
+            );
+            phases
+        } else {
+            assert_eq!(nt, self.plan.nthreads);
+            &self.plan.phases
+        }
     }
 
     #[inline]
@@ -2868,6 +3100,7 @@ impl<'a> Engine<'a> {
         }
         self.pos.store(0, Relaxed);
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(0);
         self.cur_slot.store(0, Relaxed);
         self.pend[2].store(0, Relaxed);
         self.last_verify_drop_layer
@@ -3066,6 +3299,7 @@ impl<'a> Engine<'a> {
         }
         self.pos.store(s.pos, Relaxed);
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(s.pos);
         self.pend[2].store(0, Relaxed);
     }
 
@@ -3214,6 +3448,7 @@ impl<'a> Engine<'a> {
         // rows < b may be written even if the read fails midway: reset must zero them (W4-4 d)
         self.note_kv(b);
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(a);
         let d = &self.plan.desc;
         let (n, hd, kvw) = (b - a, d.head_dim, d.n_head_kv * d.head_dim);
         let kv_len = d.n_head_kv * self.n_ctx * hd;
@@ -3312,6 +3547,7 @@ impl<'a> Engine<'a> {
         self.note_kv(n_pos);
         self.pos.store(n_pos, Relaxed);
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(0);
         self.pend[2].store(0, Relaxed);
         Ok(())
     }
@@ -3488,14 +3724,15 @@ impl<'a> Engine<'a> {
     /// Gather global `(best_id, best_val, second_val)` across all worker threads for lane `ln`
     /// from the 0-byte-overhead `self.argmax` slots (`t*16` = best1, `t*16+1` = best2).
     pub fn gather_argmax_top2(&self, ln: usize) -> (u32, f32, f32) {
+        let nt = self.last_run_nthreads.load(Relaxed);
         // SAFETY: all writers finished (join barrier).
-        let am = unsafe { self.argmax.at(ln, 0..self.plan.nthreads * 16) };
+        let am = unsafe { self.argmax.at(ln, 0..nt * 16) };
         // threads own ascending row ranges: the first strict maximum over threads in order is
         // the first strict maximum in row order; nothing above -inf (all -inf or NaN) -> row 0,
         // as sampling::argmax
         let mut best1 = (f32::NEG_INFINITY, u32::MAX);
         let mut best2 = f32::NEG_INFINITY;
-        for t in 0..self.plan.nthreads {
+        for t in 0..nt {
             let v1 = am[t * 16];
             let v2 = am[t * 16 + 1];
             if v1.1 != u32::MAX {
@@ -3534,14 +3771,15 @@ impl<'a> Engine<'a> {
             "decode_loop1_logits requires a looped architecture (num_loops >= 2, got {})",
             d.num_loops
         );
-        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        let phases = self.phases_for_pool(pool);
         let pos = self.pos.load(Relaxed);
         assert!(pos < self.n_ctx, "context full ({} positions)", self.n_ctx);
         self.note_kv(pos + 1);
+        self.sync_quest_index_if_fast(pos);
         self.rope_init(0, pos);
         let toks = [token];
         let run = Run {
-            phases: &self.plan.phases,
+            phases,
             toks: &toks,
             pos0: pos,
             head_mask: u32::from(with_head),
@@ -3555,6 +3793,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
         };
+        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         if with_head {
             self.gather_argmax(0)
@@ -3679,7 +3918,7 @@ impl<'a> Engine<'a> {
             d.num_loops >= 2,
             "verify_loop1_cached requires a looped architecture (num_loops >= 2)"
         );
-        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        let phases = self.phases_for_pool(pool);
         let n = tokens.len();
         assert!(
             n >= 1 && n <= self.n_slots,
@@ -3728,9 +3967,10 @@ impl<'a> Engine<'a> {
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
+        self.sync_quest_index_if_fast(pos);
         let run_tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
-            phases: &self.plan.phases,
+            phases,
             toks: tokens,
             pos0: pos,
             head_mask: lanes_mask(n),
@@ -3744,6 +3984,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
         };
+        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         let ne = d.n_embd;
         x_loop1_out.resize(n * ne, 0.0);
@@ -3808,6 +4049,7 @@ impl<'a> Engine<'a> {
 
         // Ascending order ensures `s <= src`, so source slots are never overwritten before read.
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(pos0);
         for (s, &src_ln) in surv_orig.iter().enumerate().skip(1) {
             if src_ln == s {
                 continue;
@@ -3912,7 +4154,7 @@ impl<'a> Engine<'a> {
             d.num_loops >= 2,
             "verify_loop2_only requires a looped architecture (num_loops >= 2)"
         );
-        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        let phases = self.phases_for_pool(pool);
         let n = tokens.len();
         assert!(
             n >= 1 && n <= self.n_slots,
@@ -3952,6 +4194,7 @@ impl<'a> Engine<'a> {
             self.n_ctx
         );
         self.note_kv(pos + n);
+        self.sync_quest_index_if_fast(pos);
         for ln in 0..n {
             let depth = spec.as_ref().map_or(ln, |s| s.depth[ln] as usize);
             self.rope_init(ln, pos + depth);
@@ -3976,7 +4219,7 @@ impl<'a> Engine<'a> {
         let eff_mask = head_mask & lanes_mask(n);
         let run_tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
-            phases: &self.plan.phases,
+            phases,
             toks: tokens,
             pos0: pos,
             head_mask: eff_mask,
@@ -3990,6 +4233,7 @@ impl<'a> Engine<'a> {
             start_at_layer: Some(d.n_blocks),
             stop_after_layer: None,
         };
+        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         let mut out = [u32::MAX; MAX_LANES];
         for (ln, o) in out.iter_mut().enumerate().take(n) {
@@ -4023,7 +4267,7 @@ impl<'a> Engine<'a> {
             self.f32_reference.is_none(),
             "f32 reference uses sequential prefill/step, not quantized verify"
         );
-        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        let phases = self.phases_for_pool(pool);
         let n = tokens.len();
         assert!(
             n >= 1 && n <= self.n_slots,
@@ -4048,8 +4292,9 @@ impl<'a> Engine<'a> {
             self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
         }
         self.reset_cand_vals();
+        self.sync_quest_index_if_fast(pos);
         let run = Run {
-            phases: &self.plan.phases,
+            phases,
             toks: tokens,
             pos0: pos,
             head_mask: lanes_mask(n),
@@ -4063,6 +4308,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
         };
+        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         self.last_verify_drop_layer
             .store(run.drop_layer.load(Relaxed), Relaxed);
@@ -4133,7 +4379,7 @@ impl<'a> Engine<'a> {
             self.f32_reference.is_none(),
             "f32 reference uses sequential prefill/step, not quantized verify"
         );
-        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        let phases = self.phases_for_pool(pool);
         let n = tokens.len();
         assert!(
             n >= 1 && n <= self.n_slots,
@@ -4182,9 +4428,10 @@ impl<'a> Engine<'a> {
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
+        self.sync_quest_index_if_fast(pos);
         let tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
-            phases: &self.plan.phases,
+            phases,
             toks: tokens,
             pos0: pos,
             head_mask: lanes_mask(n),
@@ -4198,6 +4445,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
         };
+        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         let active = run.active_lanes.load(Relaxed);
         self.last_verify_drop_layer
@@ -4253,6 +4501,7 @@ impl<'a> Engine<'a> {
         // Since path is strictly increasing (r <= path[r]), ascending copies never overwrite an
         // unread source slot.
         self.kv_gen.fetch_add(1, Release);
+        self.invalidate_quest_from(pos0);
         for r in 1..m {
             let src_ln = path[r];
             if src_ln == r {
@@ -4372,6 +4621,8 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
         };
+        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
         if head_last {
             self.gather_argmax(n - 1)
@@ -4411,6 +4662,8 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
         };
+        assert_eq!(pool.nthreads(), self.plan.nthreads);
+        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
     }
 
@@ -4671,7 +4924,7 @@ impl<'a> Engine<'a> {
                         active = self.moe_fused_run(ctx, tss, l, tid, run);
                         pending_moe_reduce = Some(l);
                     } else {
-                        active = self.moe_gate_up(tss, l, tid, units.clone(), run);
+                        active = self.moe_gate_up(tss, l, tid, ctx.nthreads, units.clone(), run);
                     }
                 }
                 (PhaseKind::MoeDown, Work::MoeDown { rows }) => self.moe_down(tss, l, rows.clone()),
@@ -4936,38 +5189,46 @@ impl<'a> Engine<'a> {
             return;
         }
         let vl = self.dec_vl & VL_MV != 0 && !w.is_f32();
-        if vl && w.qtype() == QType::Q6K && n <= kernels_sys::VL_Q6K_MAX_LANES {
-            // v0.5.11: single-unpack Q6_K lane GEMV for 1..=16 lanes (no double unpack for T=9..16!).
+        let vl_max = if vl {
+            kernels_sys::vl_max_lanes_for(w.qtype())
+        } else {
+            1
+        };
+        if vl && n <= vl_max {
+            // Single-unpack/single-pass wide verify-lane GEMV (1..=16 for Q4_K/Q6_K/Q8_0,
+            // 1..=8 for Q3_K/Q5_K): bitwise equal to `gemv_raw` per lane.
             // SAFETY: as mv() for every lane; the lanes' outputs are distinct buffers.
-            if unsafe {
-                kernels_sys::gemv_q6k_lanes_raw(
-                    w.k,
-                    outs,
-                    w.rows_ptr(e, rows.start),
-                    acts,
-                    rows.len(),
-                )
-            } {
+            let ok = unsafe {
+                match w.qtype() {
+                    QType::Q4K => kernels_sys::gemv_q4k_lanes_raw(
+                        w.k,
+                        outs,
+                        w.rows_ptr(e, rows.start),
+                        acts,
+                        rows.len(),
+                    ),
+                    QType::Q6K => kernels_sys::gemv_q6k_lanes_raw(
+                        w.k,
+                        outs,
+                        w.rows_ptr(e, rows.start),
+                        acts,
+                        rows.len(),
+                    ),
+                    _ => kernels_sys::gemv_lanes_raw(
+                        w.qtype(),
+                        w.k,
+                        outs,
+                        w.rows_ptr(e, rows.start),
+                        acts,
+                        rows.len(),
+                    ),
+                }
+            };
+            if ok {
                 return;
             }
         }
-        if vl && n <= kernels_sys::VL_MAX_LANES {
-            // OD-6b: the rows are read and unpacked once for all lanes (bitwise the GEMV per lane).
-            // SAFETY: as mv() for every lane; the lanes' outputs are distinct buffers.
-            if unsafe {
-                kernels_sys::gemv_lanes_raw(
-                    w.qtype(),
-                    w.k,
-                    outs,
-                    w.rows_ptr(e, rows.start),
-                    acts,
-                    rows.len(),
-                )
-            } {
-                return;
-            }
-        }
-        let ch = if vl && n > kernels_sys::VL_MAX_LANES {
+        let ch = if vl && n > vl_max {
             vl_l2_chunk(w)
         } else {
             lane_chunk(w)
@@ -4977,30 +5238,43 @@ impl<'a> Engine<'a> {
             let c = ch.min(rows.end - r);
             let mut l0 = 0;
             while l0 < n {
-                // more than VL_MAX_LANES lanes: lane groups of up to 8 on the L2-resident chunk while it is in cache
-                let g = if vl {
-                    (n - l0).min(kernels_sys::VL_MAX_LANES)
-                } else {
-                    1
-                };
-                let mut go = [std::ptr::null_mut(); kernels_sys::VL_MAX_LANES];
+                // More than `vl_max` lanes (e.g. Burst-31 T=17..32): lane groups of up to `vl_max`
+                // (`16` for Q4_K/Q6_K/Q8_0, `8` for others) on the L2-resident chunk while warm.
+                let g = if vl { (n - l0).min(vl_max) } else { 1 };
+                let mut go = [std::ptr::null_mut(); 16];
                 for (i, o) in go.iter_mut().enumerate().take(g) {
                     // SAFETY: outs[ln] has rows.len() floats.
                     *o = unsafe { outs[l0 + i].add(r - rows.start) };
                 }
                 // SAFETY: as above, for rows r..r+c.
-                if g == 1
-                    || !unsafe {
-                        kernels_sys::gemv_lanes_raw(
-                            w.qtype(),
-                            w.k,
-                            &go[..g],
-                            w.rows_ptr(e, r),
-                            &acts[l0..l0 + g],
-                            c,
-                        )
-                    }
-                {
+                let ok = g > 1
+                    && unsafe {
+                        match w.qtype() {
+                            QType::Q4K => kernels_sys::gemv_q4k_lanes_raw(
+                                w.k,
+                                &go[..g],
+                                w.rows_ptr(e, r),
+                                &acts[l0..l0 + g],
+                                c,
+                            ),
+                            QType::Q6K => kernels_sys::gemv_q6k_lanes_raw(
+                                w.k,
+                                &go[..g],
+                                w.rows_ptr(e, r),
+                                &acts[l0..l0 + g],
+                                c,
+                            ),
+                            _ => kernels_sys::gemv_lanes_raw(
+                                w.qtype(),
+                                w.k,
+                                &go[..g],
+                                w.rows_ptr(e, r),
+                                &acts[l0..l0 + g],
+                                c,
+                            ),
+                        }
+                    };
+                if !ok {
                     for i in 0..g {
                         self.mv(w, e, r..r + c, go[i], xs[l0 + i], acts[l0 + i]);
                     }
@@ -6513,13 +6787,19 @@ impl<'a> Engine<'a> {
         }
         if self.fused_at(last, nl) {
             if qkv_row_split {
-                let nch = ((last + 1).div_ceil(32) * 32).div_ceil(self.attn_fused_ch);
-                let items = nkv * nch;
-                let it0 = items * tid / nth;
-                let it1 = items * (tid + 1) / nth;
-                if it0 < it1 {
-                    for kvh in (it0 / nch)..=((it1 - 1) / nch) {
+                if self.fast_max_mid_chunks > 0 && pos0 >= 4096 {
+                    for kvh in 0..nkv {
                         self.pack_q_local_kvh(tss, l, kvh, &qheads);
+                    }
+                } else {
+                    let nch = ((last + 1).div_ceil(32) * 32).div_ceil(self.attn_fused_ch);
+                    let items = nkv * nch;
+                    let it0 = items * tid / nth;
+                    let it1 = items * (tid + 1) / nth;
+                    if it0 < it1 {
+                        for kvh in (it0 / nch)..=((it1 - 1) / nch) {
+                            self.pack_q_local_kvh(tss, l, kvh, &qheads);
+                        }
                     }
                 }
             }
@@ -7281,18 +7561,44 @@ impl<'a> Engine<'a> {
             // SAFETY: cached K/V rows < pos0 complete and read-only; local K rows and vraw complete
             // and read-only; aq8 complete (AttnQkv barrier or local prologue); partial slots
             // disjoint per thread; after the single internal barrier every partial and agate are complete.
-            unsafe {
-                fa.chunks_stats_tree(tid, nth, &mut ts0.fa, self.att_stats.as_ref(), tree);
+            let duo_layer = if self.fast_max_mid_chunks > 0 {
+                self.duo_mask.as_ref().map(|m| m.layer_mask(ai))
+            } else {
+                None
+            };
+            if self.fast_max_mid_chunks > 0 && pos0 >= 4096 {
+                let q_guard = self.quest_index.read().expect("quest_index read");
+                let quest_fresh = self.quest_synced_pos.load(Acquire) >= pos0
+                    && self.quest_dirty_from.load(Acquire) >= pos0;
+                let quest_layer = quest_fresh
+                    .then(|| q_guard.as_ref().map(|q| q.layer(ai)))
+                    .flatten();
+                unsafe {
+                    fa.chunks_stats_tree_long_ctx(
+                        tid,
+                        nth,
+                        &mut ts0.fa,
+                        self.att_stats.as_ref(),
+                        tree,
+                        fa.effective_pv_mode(),
+                        quest_layer,
+                        duo_layer,
+                    );
+                }
+            } else {
+                unsafe {
+                    fa.chunks_stats_tree(tid, nth, &mut ts0.fa, self.att_stats.as_ref(), tree);
+                }
             }
             self.ibar(ctx);
             if let Some(out_rows) = fused_out_rows {
                 unsafe {
-                    fa.merge_all_1lane(&mut ts0.fa, &mut ts0.o_local);
+                    fa.merge_all_1lane_long_ctx(&mut ts0.fa, &mut ts0.o_local, duo_layer);
                 }
                 self.mixer_out_1lane_from_local(ts0, l, out_rows);
             } else {
                 unsafe {
-                    fa.merge_tree(tid, nth, &mut ts0.fa, tree);
+                    fa.merge_tree_long_ctx(tid, nth, &mut ts0.fa, tree, duo_layer);
                 }
             }
             return;
@@ -8067,7 +8373,7 @@ impl<'a> Engine<'a> {
     ) -> usize {
         let d = &self.plan.desc;
         let ne = d.n_embd;
-        let nt = self.plan.nthreads;
+        let nt = ctx.nthreads;
         self.route_all(tss, l);
         let n = self.maybe_drop_lanes(run, tss, l, tid);
         let tss = &mut tss[..n];
@@ -8210,11 +8516,30 @@ impl<'a> Engine<'a> {
                 }
             }
             // Single-pass O(U) bucket-by-nu (descending MAX_LANES..=1).
-            // Only split hot experts into 2 token-halves when `nu >= 9` (already > VL_MAX_LANES=8
-            // so `mv_lanes` streams weights twice anyway) OR when `n_uni < nt * 2` (few unique
-            // experts so cores would otherwise starve). Keeping `nu = 5..8` as a single
-            // `VL_MAX_LANES=8` pass avoids streaming each 1.8 MB expert weight twice from DRAM.
-            let split_min = if t0.uni_e.len() < nt * 2 { 5 } else { 9 };
+            // Only split hot experts into 2 token-halves when `nu > exp_vl_max` (already >
+            // single-pass `mv_lanes` width: `16` for Q4_K/Q6_K/Q8_0, `8` for others) OR when
+            // `n_uni < nt * 2` (few unique experts so cores would otherwise starve). Keeping
+            // `nu = 5..16` (Q4_K/Q6_K) as a single wide SMMLA pass streams each ~1.8 MB expert
+            // weight ONCE from LPDDR5X instead of twice!
+            let lt_m = self.layer(l).moe();
+            let (wg_m, wu_m, wd_m) = (
+                self.w(lt_m.gate_exps),
+                self.w(lt_m.up_exps),
+                self.w(lt_m.down_exps),
+            );
+            let exp_vl_max =
+                if self.dec_vl & VL_MV != 0 && !wg_m.is_f32() && !wu_m.is_f32() && !wd_m.is_f32() {
+                    kernels_sys::vl_max_lanes_for(wg_m.qtype())
+                        .min(kernels_sys::vl_max_lanes_for(wu_m.qtype()))
+                        .min(kernels_sys::vl_max_lanes_for(wd_m.qtype()))
+                } else {
+                    kernels_sys::VL_MAX_LANES
+                };
+            let split_min = if t0.uni_e.len() < nt * 2 {
+                5
+            } else {
+                exp_vl_max + 1
+            };
             let mut bcnt = [0usize; MAX_LANES + 1];
             for &e in &t0.uni_e {
                 let c = counts[e as usize] as usize;
@@ -8263,7 +8588,25 @@ impl<'a> Engine<'a> {
                 }
             }
             t0.moe_tasks.sort_by(|a, b| b.1.cmp(&a.1));
-            let split_min = if t0.moe_tasks.len() < nt * 2 { 5 } else { 9 };
+            let lt_m = self.layer(l).moe();
+            let (wg_m, wu_m, wd_m) = (
+                self.w(lt_m.gate_exps),
+                self.w(lt_m.up_exps),
+                self.w(lt_m.down_exps),
+            );
+            let exp_vl_max =
+                if self.dec_vl & VL_MV != 0 && !wg_m.is_f32() && !wu_m.is_f32() && !wd_m.is_f32() {
+                    kernels_sys::vl_max_lanes_for(wg_m.qtype())
+                        .min(kernels_sys::vl_max_lanes_for(wu_m.qtype()))
+                        .min(kernels_sys::vl_max_lanes_for(wd_m.qtype()))
+                } else {
+                    kernels_sys::VL_MAX_LANES
+                };
+            let split_min = if t0.moe_tasks.len() < nt * 2 {
+                5
+            } else {
+                exp_vl_max + 1
+            };
             let mut expanded = Vec::with_capacity(t0.moe_tasks.len() * 2);
             for &(e, c) in &t0.moe_tasks {
                 if (c as usize) >= split_min && nt > 1 {
@@ -8379,6 +8722,7 @@ impl<'a> Engine<'a> {
         tss: &mut [ThreadState],
         l: usize,
         tid: usize,
+        nt: usize,
         units: Range<usize>,
         run: &Run,
     ) -> usize {
@@ -8438,7 +8782,6 @@ impl<'a> Engine<'a> {
         } else {
             tss[0].uni_u.len()
         };
-        let nt = self.plan.nthreads;
         // same ranges as plan::split(n_units, nt)[tid], without the allocation
         let my = if n == 1 && tss[0].k_eff == d.n_expert_used {
             units.clone()
@@ -9051,59 +9394,114 @@ impl<'a> Engine<'a> {
             }
         } else {
             let n_mask = mask.count_ones() as usize;
-            let head_step = if self.dec_vl & VL_HEAD != 0
-                && n_mask > kernels_sys::VL_MAX_LANES
-                && !w.is_f32()
-            {
-                let nr = w.qtype().nr();
-                ((self.plan.head_chunk.min(vl_l2_chunk(&w))) / nr * nr).max(nr)
+            let vl_head = self.dec_vl & VL_HEAD != 0 && !w.is_f32();
+            let vl_max = if vl_head {
+                kernels_sys::vl_max_lanes_for(w.qtype())
             } else {
-                self.plan.head_chunk
+                1
             };
-            let mut r = rows.start;
-            while r < rows.end && mask != 0 {
-                let c = head_step.min(rows.end - r);
-                self.prof_w(&w, c);
-                // OD-6b / v0.5.11: the chunk's rows for every lane of the mask at once
-                // (up to 16 lanes in a single Q6_K unpack, or lane groups of up to 8 for other types).
-                let mut done = 0u32;
-                if self.dec_vl & VL_HEAD != 0 && mask & (mask - 1) != 0 {
-                    if !w.is_f32() && w.qtype() == QType::Q6K {
-                        let mut go = [std::ptr::null_mut(); kernels_sys::VL_Q6K_MAX_LANES];
-                        let mut ga = [std::ptr::null(); kernels_sys::VL_Q6K_MAX_LANES];
-                        let (mut g, mut gm) = (0usize, 0u32);
-                        let last = 31 - mask.leading_zeros() as usize;
-                        for (ln, ts) in tss.iter_mut().enumerate() {
-                            if mask & (1 << ln) == 0 {
-                                continue;
-                            }
-                            ga[g] = ts.acts.get(QType::Q6K, &ts.xn);
-                            go[g] = ts.tmp.as_mut_ptr();
-                            gm |= 1 << ln;
-                            g += 1;
-                            if g == kernels_sys::VL_Q6K_MAX_LANES || ln == last {
-                                // SAFETY: as mv() for every lane of the group; each lane writes its own ts.tmp.
-                                if g > 1
-                                    && unsafe {
-                                        kernels_sys::gemv_q6k_lanes_raw(
-                                            w.k,
-                                            &go[..g],
-                                            w.rows_ptr(0, r),
-                                            &ga[..g],
-                                            c,
-                                        )
-                                    }
-                                {
-                                    done |= gm;
-                                }
-                                g = 0;
-                                gm = 0;
+            // Multi-lane unchunked direct-to-`self.logits` fast path (v0.5.15 Track 4):
+            // When `n_mask <= vl_max` (`16` for Q4_K/Q6_K/Q8_0, `8` for Q3_K/Q5_K) and `self.logits`
+            // is allocated, run ONE single wide SMMLA call directly into `self.logits[ln][rows]` —
+            // eliminating 80x-260x redundant `x_pre` hoisting + prefetch stalls + `ts.tmp` copies!
+            let mut direct_done = false;
+            if vl_head
+                && n_mask > 1
+                && n_mask <= vl_max
+                && self.cfg.logits
+                && draft.is_none()
+                && self.trace.is_none()
+                && !rows.is_empty()
+            {
+                let mut go = [std::ptr::null_mut(); 16];
+                let mut ga = [std::ptr::null(); 16];
+                let mut g = 0usize;
+                for (ln, ts) in tss.iter_mut().enumerate() {
+                    if mask & (1 << ln) == 0 {
+                        continue;
+                    }
+                    ga[g] = ts.acts.get(w.qtype(), &ts.xn);
+                    // SAFETY: this thread owns `logits[ln][rows]`; lanes are distinct buffers.
+                    go[g] = unsafe { self.logits.at(ln, rows.clone()).as_mut_ptr() };
+                    g += 1;
+                }
+                debug_assert_eq!(g, n_mask);
+                self.prof_w(&w, rows.len());
+                // SAFETY: each lane writes its own owned `logits[ln][rows]` slice; bitwise exact.
+                let ok = unsafe {
+                    match w.qtype() {
+                        QType::Q4K => kernels_sys::gemv_q4k_lanes_raw(
+                            w.k,
+                            &go[..g],
+                            w.rows_ptr(0, rows.start),
+                            &ga[..g],
+                            rows.len(),
+                        ),
+                        QType::Q6K => kernels_sys::gemv_q6k_lanes_raw(
+                            w.k,
+                            &go[..g],
+                            w.rows_ptr(0, rows.start),
+                            &ga[..g],
+                            rows.len(),
+                        ),
+                        _ => kernels_sys::gemv_lanes_raw(
+                            w.qtype(),
+                            w.k,
+                            &go[..g],
+                            w.rows_ptr(0, rows.start),
+                            &ga[..g],
+                            rows.len(),
+                        ),
+                    }
+                };
+                if ok {
+                    for ln in 0..tss.len() {
+                        if mask & (1 << ln) == 0 {
+                            continue;
+                        }
+                        // SAFETY: this thread owns `logits[ln][rows]`.
+                        let out_slice = unsafe { self.logits.at(ln, rows.clone()) };
+                        let b = &mut best[ln];
+                        let b2 = &mut best2[ln];
+                        for (i, &val) in out_slice.iter().enumerate() {
+                            if val > b.0 {
+                                *b2 = *b;
+                                *b = (val, (rows.start + i) as u32);
+                            } else if val > b2.0 {
+                                *b2 = (val, (rows.start + i) as u32);
                             }
                         }
-                    } else {
-                        let mut go = [std::ptr::null_mut(); kernels_sys::VL_MAX_LANES];
-                        let mut ga = [std::ptr::null(); kernels_sys::VL_MAX_LANES];
-                        let (mut g, mut gm) = (0, 0u32);
+                        if cand_parent_mask & (1u32 << ln) != 0 {
+                            for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
+                                if par as usize == ln {
+                                    self.cand_val[child_ln as usize]
+                                        .store(out_slice[tok - rows.start].to_bits(), Relaxed);
+                                }
+                            }
+                        }
+                    }
+                    direct_done = true;
+                }
+            }
+            if !direct_done {
+                let nr = if w.is_f32() { 1 } else { w.qtype().nr() };
+                let tmp_cap = (tss[0].tmp.len() / nr * nr).max(self.plan.head_chunk);
+                let head_step = if vl_head && n_mask > vl_max {
+                    ((vl_l2_chunk(&w).min(tmp_cap)) / nr * nr).max(nr)
+                } else {
+                    tmp_cap
+                };
+                let mut r = rows.start;
+                while r < rows.end && mask != 0 {
+                    let c = head_step.min(rows.end - r);
+                    self.prof_w(&w, c);
+                    // OD-6b / v0.5.15: the chunk's rows for lane groups up to `vl_max`
+                    // (`16` for Q4_K/Q6_K/Q8_0, `8` for Q3_K/Q5_K).
+                    let mut done = 0u32;
+                    if vl_head && mask & (mask - 1) != 0 {
+                        let mut go = [std::ptr::null_mut(); 16];
+                        let mut ga = [std::ptr::null(); 16];
+                        let (mut g, mut gm) = (0usize, 0u32);
                         let last = 31 - mask.leading_zeros() as usize;
                         for (ln, ts) in tss.iter_mut().enumerate() {
                             if mask & (1 << ln) == 0 {
@@ -9113,20 +9511,36 @@ impl<'a> Engine<'a> {
                             go[g] = ts.tmp.as_mut_ptr();
                             gm |= 1 << ln;
                             g += 1;
-                            if g == kernels_sys::VL_MAX_LANES || ln == last {
-                                // SAFETY: as mv() for every lane of the group; each lane writes its own ts.tmp (>= head_chunk floats).
-                                if g > 1
+                            if g == vl_max || ln == last {
+                                // SAFETY: as mv() for every lane of the group; each lane writes its own ts.tmp.
+                                let ok = g > 1
                                     && unsafe {
-                                        kernels_sys::gemv_lanes_raw(
-                                            w.qtype(),
-                                            w.k,
-                                            &go[..g],
-                                            w.rows_ptr(0, r),
-                                            &ga[..g],
-                                            c,
-                                        )
-                                    }
-                                {
+                                        match w.qtype() {
+                                            QType::Q4K => kernels_sys::gemv_q4k_lanes_raw(
+                                                w.k,
+                                                &go[..g],
+                                                w.rows_ptr(0, r),
+                                                &ga[..g],
+                                                c,
+                                            ),
+                                            QType::Q6K => kernels_sys::gemv_q6k_lanes_raw(
+                                                w.k,
+                                                &go[..g],
+                                                w.rows_ptr(0, r),
+                                                &ga[..g],
+                                                c,
+                                            ),
+                                            _ => kernels_sys::gemv_lanes_raw(
+                                                w.qtype(),
+                                                w.k,
+                                                &go[..g],
+                                                w.rows_ptr(0, r),
+                                                &ga[..g],
+                                                c,
+                                            ),
+                                        }
+                                    };
+                                if ok {
                                     done |= gm;
                                 }
                                 g = 0;
@@ -9134,45 +9548,45 @@ impl<'a> Engine<'a> {
                             }
                         }
                     }
-                }
-                for (ln, ts) in tss.iter_mut().enumerate() {
-                    if mask & (1 << ln) == 0 {
-                        continue;
-                    }
-                    if done & (1 << ln) == 0 {
-                        let act = ts.acts.get(w.qtype(), &ts.xn);
-                        self.mv(&w, 0, r..r + c, ts.tmp.as_mut_ptr(), ts.xn.as_ptr(), act);
-                    }
-                    let b = &mut best[ln];
-                    let b2 = &mut best2[ln];
-                    // first strict maximum above -inf in row order (NaN never wins): with the
-                    // thread-ordered gather this is exactly the server's sampling::argmax
-                    for i in 0..c {
-                        let val = ts.tmp[i];
-                        if val > b.0 {
-                            *b2 = *b;
-                            *b = (val, (r + i) as u32);
-                        } else if val > b2.0 {
-                            *b2 = (val, (r + i) as u32);
+                    for (ln, ts) in tss.iter_mut().enumerate() {
+                        if mask & (1 << ln) == 0 {
+                            continue;
                         }
-                    }
-                    if cand_parent_mask & (1u32 << ln) != 0 {
-                        for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
-                            if par as usize == ln && tok >= r && tok < r + c {
-                                self.cand_val[child_ln as usize]
-                                    .store(ts.tmp[tok - r].to_bits(), Relaxed);
+                        if done & (1 << ln) == 0 {
+                            let act = ts.acts.get(w.qtype(), &ts.xn);
+                            self.mv(&w, 0, r..r + c, ts.tmp.as_mut_ptr(), ts.xn.as_ptr(), act);
+                        }
+                        let b = &mut best[ln];
+                        let b2 = &mut best2[ln];
+                        // first strict maximum above -inf in row order (NaN never wins): with the
+                        // thread-ordered gather this is exactly the server's sampling::argmax
+                        for i in 0..c {
+                            let val = ts.tmp[i];
+                            if val > b.0 {
+                                *b2 = *b;
+                                *b = (val, (r + i) as u32);
+                            } else if val > b2.0 {
+                                *b2 = (val, (r + i) as u32);
                             }
                         }
+                        if cand_parent_mask & (1u32 << ln) != 0 {
+                            for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
+                                if par as usize == ln && tok >= r && tok < r + c {
+                                    self.cand_val[child_ln as usize]
+                                        .store(ts.tmp[tok - r].to_bits(), Relaxed);
+                                }
+                            }
+                        }
+                        if self.cfg.logits && draft.is_none() {
+                            // SAFETY: this thread owns logits rows r..r+c.
+                            unsafe { self.logits.at(ln, r..r + c).copy_from_slice(&ts.tmp[..c]) };
+                        }
+                        if self.trace.is_some() && draft.is_none() {
+                            self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c].to_vec());
+                        }
                     }
-                    if self.cfg.logits && draft.is_none() {
-                        // SAFETY: this thread owns logits rows r..r+c.
-                        unsafe { self.logits.at(ln, r..r + c).copy_from_slice(&ts.tmp[..c]) };
-                    }
-                    if self.trace.is_some() && draft.is_none() {
-                        self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c].to_vec());
-                    }
+                    r += c;
                 }
-                r += c;
             }
         }
         for (ln, b) in best.iter().enumerate().take(tss.len()) {
@@ -9427,6 +9841,7 @@ impl<'a> Engine<'a> {
                     tss.len(),
                     d.n_embd,
                     d.ff_dense,
+                    self.npu_verify_req,
                     |ln| tss[ln].xn.as_ptr(),
                     |ln| self.x1.ptr_at(ln, 0),
                     |ln| self.x2.ptr_at(ln, 0),
@@ -9662,6 +10077,19 @@ impl NanbeigeSpecDriver {
         token0: u32,
         out: &mut Vec<u32>,
     ) {
+        self.step_with_verify_pool(eng, pool, None, token0, out);
+    }
+
+    /// Like [`Self::step`], automatically unclamping `T >= 4` speculative verification onto
+    /// `verify_pool` (e.g. `prefill_pool`) when wider than `pool`.
+    pub fn step_with_verify_pool<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        verify_pool: Option<&P>,
+        token0: u32,
+        out: &mut Vec<u32>,
+    ) {
         out.clear();
         let pos0 = eng.pos();
         self.sync(pos0);
@@ -9685,7 +10113,8 @@ impl NanbeigeSpecDriver {
             self.batch.clear();
             self.batch.push(token0);
             self.batch.extend_from_slice(&self.sam_drafts);
-            let verified = eng.verify(pool, &self.batch);
+            let vpool = eng.select_verify_team_for(pool, verify_pool, self.batch.len());
+            let verified = eng.verify(vpool, &self.batch);
             let relaxed = eng.relax_delta() > 0.0;
             let mut accepted = 0usize;
             for (i, &d) in self.sam_drafts.iter().enumerate() {
@@ -9733,8 +10162,9 @@ impl NanbeigeSpecDriver {
         self.batch.clear();
         self.batch.push(token0);
         self.batch.extend_from_slice(&drafts);
+        let vpool = eng.select_verify_team_for(pool, verify_pool, self.batch.len());
         let verified = eng.verify_loop2_only(
-            pool,
+            vpool,
             &self.batch,
             &self.x_loop1,
             None,
@@ -12926,6 +13356,239 @@ mod w5c_tests {
                 );
             }
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn v0515_t4_verify_team_unclamp_bit_exact_moe_and_nanbeige() {
+        let dir = std::env::temp_dir().join(format!("oxe-v0515-t4-vteam-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let mk_pool = |nt: usize| {
+            let cpus: Vec<usize> = (0..nt).map(|i| i % avail).collect();
+            Pool::new(&cpus, Duration::from_micros(50)).unwrap()
+        };
+
+        // 1. Verify `Engine::select_verify_team` threshold (`T < 4` -> decode, `T >= 4` -> verify).
+        let dec4 = mk_pool(4);
+        let ver6 = mk_pool(6);
+        let ver8 = mk_pool(8);
+        for t in 1..4 {
+            assert_eq!(
+                Engine::select_verify_team(&dec4, Some(&ver8), t).nthreads(),
+                4
+            );
+        }
+        for t in [4usize, 6, 8, 16, 32] {
+            assert_eq!(
+                Engine::select_verify_team(&dec4, Some(&ver8), t).nthreads(),
+                8
+            );
+            assert_eq!(Engine::select_verify_team(&dec4, None, t).nthreads(), 4);
+        }
+
+        // 2. MiniCPM5 MoE (separate attn_gate, n_head=8):
+        //    `dec4` (`8 % 4 == 0`, NO row-split) vs `ver6` (`8 % 6 != 0`, WITH AttnQkvRowSplit!)
+        //    AND `ver8` (8 threads) — exercises the exact Yoga 8c->12c row-split transition AND
+        //    wide Q4_K 1..=16 SMMLA + Burst-24 L2-chunked 16-lane groups + unchunked multi-lane head!
+        let moe_path = dir.join("mcpm5_6l_vteam.gguf");
+        write_minicpm5_6layer_model(&moe_path);
+        let (plan_moe, ws_moe, _) = load_test_parts(&moe_path, 4);
+        let prefix = [3u32, 11, 19, 27, 35, 43];
+        let chain16: [u32; 16] = std::array::from_fn(|i| ((i * 3 + 5) % 64) as u32);
+        let burst24: [u32; 24] = std::array::from_fn(|i| ((i * 5 + 2) % 64) as u32);
+        let tree_toks = [7u32, 12, 18, 25, 31, 40, 48, 55, 61, 9, 15, 22];
+        let tree_pars = [-1i32, 0, 1, 2, 0, 4, 5, 1, 7, 2, 9, 5];
+        let follow = 29u32;
+
+        // Ground-truth sequential 1-token `step()` on 4-thread decode pool.
+        let ref_moe = Engine::with_options(
+            &plan_moe,
+            &ws_moe,
+            cfg512(),
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                mtp: None,
+                kv_type: Some(KvType::KV8),
+            },
+        )
+        .unwrap();
+        for &t in &prefix {
+            ref_moe.step(&dec4, t);
+        }
+        let mut ref16_am = [0u32; 16];
+        let mut ref16_lg = Vec::with_capacity(16);
+        for (i, &t) in chain16.iter().enumerate() {
+            ref16_am[i] = ref_moe.step(&dec4, t);
+            ref16_lg.push(ref_moe.logits().to_vec());
+        }
+        let ref_follow = ref_moe.step(&dec4, follow);
+        let ref_follow_lg = ref_moe.logits().to_vec();
+
+        // Test unclamped verify on BOTH 6-thread (row-split transition!) and 8-thread verify pools.
+        for ver_pool in [&ver6, &ver8] {
+            let vnt = ver_pool.nthreads();
+            let eng = Engine::with_options_and_verify_threads(
+                &plan_moe,
+                &ws_moe,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: MAX_LANES,
+                    mtp: None,
+                    kv_type: Some(KvType::KV8),
+                },
+                vnt,
+            )
+            .unwrap();
+            assert_eq!(eng.verify_nthreads(), vnt);
+            // MoE threshold (`T < 12` -> decode_pool, `T >= 12` -> verify_pool):
+            for t in [1usize, 4, 8, 11] {
+                assert_eq!(
+                    eng.select_verify_team_for(&dec4, Some(ver_pool), t)
+                        .nthreads(),
+                    4
+                );
+            }
+            for t in [12usize, 16, 24, 32] {
+                assert_eq!(
+                    eng.select_verify_team_for(&dec4, Some(ver_pool), t)
+                        .nthreads(),
+                    vnt
+                );
+            }
+            for &t in &prefix {
+                eng.step(&dec4, t);
+            }
+            // T=16 wide verify on `ver_pool` must be 0-ULP bit-exact with 4c sequential `step()`!
+            let got16 = eng.verify(ver_pool, &chain16);
+            for ln in 0..16 {
+                assert_eq!(got16[ln], ref16_am[ln], "MoE vnt={vnt} T=16 ln={ln} argmax");
+                assert!(
+                    same_bits(eng.logits_lane(ln), &ref16_lg[ln]),
+                    "MoE vnt={vnt} T=16 ln={ln} logits not bit-exact"
+                );
+            }
+            eng.commit(16);
+            // Follow-up T=1 `step()` back on `dec4` must stay 0-ULP bit-exact (no stale argmax!).
+            let got_f = eng.step(&dec4, follow);
+            assert_eq!(got_f, ref_follow, "MoE vnt={vnt} post-verify T=1 argmax");
+            assert!(
+                same_bits(eng.logits(), &ref_follow_lg),
+                "MoE vnt={vnt} post-verify T=1 logits not bit-exact"
+            );
+
+            // Also check Burst-24 (`T = 24 > 16`) & branching tree (`T = 12`) on `ver_pool` vs `dec4`.
+            let eng_b_ref = Engine::with_options(
+                &plan_moe,
+                &ws_moe,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: MAX_LANES,
+                    mtp: None,
+                    kv_type: Some(KvType::KV8),
+                },
+            )
+            .unwrap();
+            let eng_b_ver = Engine::with_options_and_verify_threads(
+                &plan_moe,
+                &ws_moe,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: MAX_LANES,
+                    mtp: None,
+                    kv_type: Some(KvType::KV8),
+                },
+                vnt,
+            )
+            .unwrap();
+            let r24 = eng_b_ref.verify(&dec4, &burst24);
+            let g24 = eng_b_ver.verify(ver_pool, &burst24);
+            for ln in 0..24 {
+                assert_eq!(g24[ln], r24[ln], "MoE vnt={vnt} Burst-24 ln={ln} argmax");
+                assert!(
+                    same_bits(eng_b_ver.logits_lane(ln), eng_b_ref.logits_lane(ln)),
+                    "MoE vnt={vnt} Burst-24 ln={ln} logits"
+                );
+            }
+            eng_b_ref.commit(4);
+            eng_b_ver.commit(4);
+            let rt = eng_b_ref.verify_tree(&dec4, &tree_toks, &tree_pars);
+            let gt = eng_b_ver.verify_tree(ver_pool, &tree_toks, &tree_pars);
+            for ln in 0..tree_toks.len() {
+                assert_eq!(gt[ln], rt[ln], "MoE vnt={vnt} tree ln={ln} argmax");
+                assert!(
+                    same_bits(eng_b_ver.logits_lane(ln), eng_b_ref.logits_lane(ln)),
+                    "MoE vnt={vnt} tree ln={ln} logits"
+                );
+            }
+        }
+
+        // 3. Nanbeige 2-loop dense model (`verify`, `verify_loop1_cached`, `verify_loop2_only`)
+        //    unclamped from 4c decode -> 8c verify with 0-ULP bit-exact parity!
+        let nb_path = dir.join("nanbeige_2loop_vteam.gguf");
+        write_nanbeige_mini_model(&nb_path, false);
+        let (plan_nb, ws_nb, _) = load_test_parts(&nb_path, 4);
+        let nb_ref = Engine::with_options(
+            &plan_nb,
+            &ws_nb,
+            cfg512(),
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                mtp: None,
+                kv_type: Some(KvType::KV8),
+            },
+        )
+        .unwrap();
+        let nb_ver = Engine::with_options_and_verify_threads(
+            &plan_nb,
+            &ws_nb,
+            cfg512(),
+            EngineOptions {
+                verify_lanes: MAX_LANES,
+                mtp: None,
+                kv_type: Some(KvType::KV8),
+            },
+            8,
+        )
+        .unwrap();
+        for &t in &prefix {
+            nb_ref.step(&dec4, t);
+            nb_ver.step(&dec4, t);
+        }
+        let nb_r16 = nb_ref.verify(&dec4, &chain16);
+        let nb_g16 = nb_ver.verify(&ver8, &chain16);
+        for ln in 0..16 {
+            assert_eq!(nb_g16[ln], nb_r16[ln], "Nanbeige 8c T=16 ln={ln} argmax");
+            assert!(
+                same_bits(nb_ver.logits_lane(ln), nb_ref.logits_lane(ln)),
+                "Nanbeige 8c T=16 ln={ln} logits not bit-exact"
+            );
+        }
+        // Loop-1 cached + Loop-2 only on 8c verify pool must also be bit-exact vs 4c!
+        let mut xl1_ref = Vec::new();
+        let mut xl1_ver = Vec::new();
+        let l1_r = nb_ref.verify_loop1_cached(&dec4, &chain16[..10], None, &mut xl1_ref);
+        let l1_v = nb_ver.verify_loop1_cached(&ver8, &chain16[..10], None, &mut xl1_ver);
+        assert_eq!(xl1_ver.len(), xl1_ref.len());
+        assert!(same_bits(&xl1_ver, &xl1_ref), "Nanbeige Loop-1 x2 mismatch");
+        for ln in 0..10 {
+            assert_eq!(l1_v[ln].0, l1_r[ln].0);
+            assert_eq!(l1_v[ln].1.to_bits(), l1_r[ln].1.to_bits());
+        }
+        let l2_r = nb_ref.verify_loop2_only(&dec4, &chain16[..10], &xl1_ref, None, lanes_mask(10));
+        let l2_v = nb_ver.verify_loop2_only(&ver8, &chain16[..10], &xl1_ver, None, lanes_mask(10));
+        for ln in 0..10 {
+            assert_eq!(l2_v[ln], l2_r[ln], "Nanbeige Loop-2 8c ln={ln} argmax");
+            assert!(
+                same_bits(nb_ver.logits_lane(ln), nb_ref.logits_lane(ln)),
+                "Nanbeige Loop-2 8c ln={ln} logits"
+            );
+        }
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

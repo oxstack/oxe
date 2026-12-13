@@ -99,6 +99,11 @@ pub struct IoCounters {
     /// parts submitted (= requests when nothing is striped) / queued prefetch parts moved to demand
     pub parts: AtomicU64,
     pub promoted: AtomicU64,
+    /// Rocket Mode ring capabilities activated across workers (for telemetry & tests)
+    pub sqpoll_workers: AtomicU64,
+    pub defer_workers: AtomicU64,
+    pub fixed_file_workers: AtomicU64,
+    pub fixed_buf_bytes: AtomicU64,
 }
 
 /// FD-1 per-read trace record: class, push -> submit (first part in a ring) -> completion (last part landed), ns
@@ -123,6 +128,8 @@ fn now_ns() -> u64 {
 struct WorkerQ {
     pushed: AtomicU64,
     sleeping: AtomicBool,
+    alive: AtomicBool,
+    fixed_buf_ack: AtomicU64,
     cv: Condvar,
     #[cfg(test)]
     pthread: AtomicUsize,
@@ -149,6 +156,7 @@ pub struct IoQueue {
     split_align: AtomicU32,
     split_prefetch: AtomicBool,
     rr: AtomicUsize,
+    fixed_buf_gen: AtomicU64,
     stop: AtomicBool,
     error: Mutex<Option<String>>,
     pub counters: IoCounters,
@@ -171,6 +179,7 @@ impl IoQueue {
             split_align: AtomicU32::new(4096),
             split_prefetch: AtomicBool::new(false),
             rr: AtomicUsize::new(0),
+            fixed_buf_gen: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             error: Mutex::new(None),
             counters: IoCounters::default(),
@@ -358,6 +367,32 @@ impl IoQueue {
             self.wake(wi);
         }
     }
+
+    /// Synchronously unregister fixed buffers on every live IO worker before the arena owner
+    /// calls `madvise(MADV_DONTNEED)` (preventing `IORING_OP_READ_FIXED` from writing into
+    /// orphaned pinned pages after PTEs are discarded). No-op when no fixed buffers are active.
+    pub fn unregister_fixed_buffers(&self) {
+        if self.counters.fixed_buf_bytes.load(Acquire) == 0 {
+            return;
+        }
+        let n = self.workers.load(Acquire).min(MAX_WORKERS);
+        let target = self.fixed_buf_gen.fetch_add(1, SeqCst) + 1;
+        for wi in 0..n {
+            self.w[wi].pushed.fetch_add(1, SeqCst);
+            self.wake(wi);
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let all_done = (0..n).all(|wi| {
+                !self.w[wi].alive.load(Acquire) || self.w[wi].fixed_buf_ack.load(Acquire) >= target
+            });
+            if all_done || self.stop.load(Acquire) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        self.counters.fixed_buf_bytes.store(0, Release);
+    }
     fn wake(&self, wi: usize) {
         if self.w[wi].sleeping.load(SeqCst) {
             let _g = self.q.lock().unwrap();
@@ -416,8 +451,16 @@ pub struct IoTuning {
     /// SQPOLL rings; `sqpoll_cpus[i]` pins worker i's kernel submit thread
     pub sqpoll: bool,
     pub sqpoll_cpus: Vec<usize>,
+    /// SQPOLL kernel poll thread idle timeout in ms before sleeping to 0% CPU
+    pub sqpoll_idle_ms: u32,
     pub defer_taskrun: bool,
     pub fixed_file: bool,
+    /// Open each worker ring via `Ring::open_rocket_with_config` (auto-probe SQPOLL respecting
+    /// `OXE_URING_SQPOLL=0|1|auto` with clean fallback to `DEFER_TASKRUN` / plain ring, upfront
+    /// `IOSQE_FIXED_FILE` registration, and `RLIMIT_MEMLOCK`-bounded `IORING_OP_READ_FIXED`).
+    pub rocket: bool,
+    /// Optional shard FDs registered upfront via `IOSQE_FIXED_FILE` in Rocket Mode.
+    pub fixed_fds: Vec<i32>,
     /// register this region (address, bytes) as a fixed buffer in every ring; set by the owner of the arena
     pub fixed_buf: Option<(usize, usize)>,
 }
@@ -434,8 +477,11 @@ impl Default for IoTuning {
             idle_spins: IDLE_SPINS,
             sqpoll: false,
             sqpoll_cpus: Vec::new(),
+            sqpoll_idle_ms: crate::uring::ROCKET_SQPOLL_IDLE_MS,
             defer_taskrun: false,
             fixed_file: false,
+            rocket: false,
+            fixed_fds: Vec::new(),
             fixed_buf: None,
         }
     }
@@ -478,7 +524,16 @@ impl IoTuning {
                 }
                 "defer" => t.defer_taskrun = num(v)? != 0,
                 "ffile" => t.fixed_file = num(v)? != 0,
-                _ => return Err(format!("io option {k}: unknown (cpus, split, min, align, splitpf, promote, spins, sqpoll, defer, ffile)")),
+                "rocket" => {
+                    let on = num(v)? != 0;
+                    t.rocket = on;
+                    if on {
+                        t.sqpoll = crate::uring::sqpoll_env_enabled();
+                        t.fixed_file = true;
+                        t.defer_taskrun = true;
+                    }
+                }
+                _ => return Err(format!("io option {k}: unknown (cpus, split, min, align, splitpf, promote, spins, sqpoll, defer, ffile, rocket)")),
             }
         }
         if t.cpus.len() > MAX_WORKERS {
@@ -515,7 +570,7 @@ impl IoTuning {
     /// One line for receipts.
     pub fn describe(&self, cfg: &IoConfig) -> String {
         format!(
-            "workers={} cpus={:?} qd={} split={} min={} align={} splitpf={} promote={} spins={} sqpoll={}{:?} defer={} ffile={} fbuf={}",
+            "workers={} cpus={:?} qd={} split={} min={} align={} splitpf={} promote={} spins={} rocket={} sqpoll={}{:?} defer={} ffile={} fbuf={}",
             self.workers(),
             if self.cpus.is_empty() { cfg.cpu.into_iter().collect::<Vec<_>>() } else { self.cpus.clone() },
             cfg.qd,
@@ -525,6 +580,7 @@ impl IoTuning {
             self.split_prefetch as u8,
             self.promote as u8,
             self.idle_spins,
+            self.rocket as u8,
             self.sqpoll as u8,
             self.sqpoll_cpus,
             self.defer_taskrun as u8,
@@ -542,6 +598,9 @@ pub fn spawn(q: Arc<IoQueue>, cfg: IoConfig) -> std::thread::JoinHandle<()> {
 /// Spawn the IO workers; the returned handle is worker 0, which starts and joins the others.
 pub fn spawn_tuned(q: Arc<IoQueue>, cfg: IoConfig, t: IoTuning) -> std::thread::JoinHandle<()> {
     q.configure(&t);
+    for wi in 0..t.workers() {
+        q.w[wi].alive.store(true, Release);
+    }
     std::thread::Builder::new()
         .name("oxf-io".into())
         .spawn(move || {
@@ -583,30 +642,104 @@ struct Flight {
 }
 
 fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
-    let entries = 64.max(cfg.qd.next_power_of_two());
-    let opts = RingOpts {
-        sqpoll: t.sqpoll,
-        sqpoll_cpu: t.sqpoll_cpus.get(wi).map(|&c| c as u32),
-        sqpoll_idle_ms: 2000,
-        defer_taskrun: t.defer_taskrun,
-    };
-    let mut ring = match Ring::with_opts(entries, opts) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!(
-                "oxf-io{wi}: io_uring_setup with {opts:?} failed ({e}); using the plain ring"
-            );
-            Ring::new(entries).expect("io_uring_setup")
-        }
-    };
-    if let Some((p, l)) = t.fixed_buf {
-        // SAFETY: the owner of the tuning keeps the region mapped while the IO threads run.
-        if let Err(e) = unsafe { ring.register_buffer(p as *mut u8, l) } {
-            eprintln!("oxf-io{wi}: fixed buffer of {l} bytes not registered ({e}); plain reads");
+    struct AliveGuard<'a>(&'a WorkerQ);
+    impl Drop for AliveGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fixed_buf_ack.store(u64::MAX, Release);
+            self.0.alive.store(false, Release);
         }
     }
-    let mut file_registered = false;
     let me = &q.w[wi];
+    me.alive.store(true, Release);
+    let _alive = AliveGuard(me);
+
+    let entries = 64.max(cfg.qd.next_power_of_two());
+    let idle_ms = t.sqpoll_idle_ms.max(1);
+    let mut ring = if t.rocket {
+        let (arena_ptr, arena_len) = t
+            .fixed_buf
+            .map(|(p, l)| (p as *mut u8, l))
+            .unwrap_or((std::ptr::null_mut(), 0));
+        let spare_cpu = t.sqpoll_cpus.get(wi).map(|&c| c as u32);
+        let try_sqpoll = t.sqpoll && crate::uring::sqpoll_env_enabled();
+        let memlock = crate::uring::probe_memlock_limit();
+        let n_workers = t.workers().max(1) as u64;
+        // Split finite RLIMIT_MEMLOCK across workers (leaving 2 MiB headroom for ring mmaps and
+        // `ple_io`'s 2 MiB DMA arena) so multi-worker startup never starves PLE or fails.
+        let per_worker_memlock = if memlock == u64::MAX {
+            u64::MAX
+        } else if arena_len > 0 && memlock >= (arena_len as u64).saturating_mul(n_workers) {
+            arena_len as u64
+        } else if n_workers == 1 {
+            memlock
+        } else {
+            memlock.saturating_sub(2 << 20) / n_workers
+        };
+        // SAFETY: `t.fixed_buf` owner keeps the arena mapped until workers join (or calls
+        // `IoQueue::unregister_fixed_buffers()` before `MADV_DONTNEED`).
+        match unsafe {
+            Ring::open_rocket_with_config(
+                entries,
+                &t.fixed_fds,
+                arena_ptr,
+                arena_len,
+                spare_cpu,
+                idle_ms,
+                try_sqpoll,
+                per_worker_memlock,
+            )
+        } {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("oxf-io{wi}: Rocket io_uring_setup failed ({e}); using the plain ring");
+                Ring::new(entries).expect("io_uring_setup")
+            }
+        }
+    } else {
+        let opts = RingOpts {
+            sqpoll: t.sqpoll,
+            sqpoll_cpu: t.sqpoll_cpus.get(wi).map(|&c| c as u32),
+            sqpoll_idle_ms: idle_ms,
+            defer_taskrun: t.defer_taskrun,
+        };
+        let mut r = match Ring::with_opts(entries, opts) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "oxf-io{wi}: io_uring_setup with {opts:?} failed ({e}); using the plain ring"
+                );
+                Ring::new(entries).expect("io_uring_setup")
+            }
+        };
+        if !t.fixed_fds.is_empty() {
+            let _ = r.register_files(&t.fixed_fds);
+        }
+        if let Some((p, l)) = t.fixed_buf {
+            // SAFETY: the owner of the tuning keeps the region mapped while the IO threads run.
+            if let Err(e) = unsafe { r.register_buffer(p as *mut u8, l) } {
+                eprintln!(
+                    "oxf-io{wi}: fixed buffer of {l} bytes not registered ({e}); plain reads"
+                );
+            }
+        }
+        r
+    };
+    let c = &q.counters;
+    if ring.is_sqpoll() {
+        c.sqpoll_workers.fetch_add(1, Relaxed);
+    } else if ring.is_defer_taskrun() {
+        c.defer_workers.fetch_add(1, Relaxed);
+    }
+    if ring.has_fixed_file() {
+        c.fixed_file_workers.fetch_add(1, Relaxed);
+    }
+    let fbl = ring.fixed_buf_len() as u64;
+    if fbl > 0 {
+        c.fixed_buf_bytes.fetch_max(fbl, Release);
+    }
+    let mut file_registered = ring.has_fixed_file();
+    let mut unreg_gen = q.fixed_buf_gen.load(Acquire);
+    me.fixed_buf_ack.store(unreg_gen, Release);
     #[cfg(test)]
     // SAFETY: `pthread_self()` is always safe to call on the running thread.
     me.pthread
@@ -649,8 +782,13 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     let mut bounce_pool: Option<BouncePool> = None;
     let mut bounce_wait: VecDeque<Part> = VecDeque::new();
     let mut efault_bounce: Option<crate::uring::Arena> = None;
-    let c = &q.counters;
     loop {
+        let want_unreg_gen = q.fixed_buf_gen.load(Acquire);
+        if want_unreg_gen > unreg_gen && ring.inflight == 0 {
+            let _ = ring.unregister_buffers();
+            unreg_gen = want_unreg_gen;
+            me.fixed_buf_ack.store(unreg_gen, Release);
+        }
         let p = me.pushed.load(Acquire);
         let busy0 = if p != seen
             || ring.inflight > 0
@@ -721,12 +859,18 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
             }
         }
         let mut queued = false;
-        while let Some(part) = batch.front() {
+        while q.fixed_buf_gen.load(Acquire) == unreg_gen {
+            let Some(part) = batch.front() else { break };
             let Some(id) = free.pop() else { break };
             if t.fixed_file && !file_registered {
                 file_registered = true;
-                if let Err(e) = ring.register_file(part.fd) {
-                    eprintln!("oxf-io{wi}: fixed file not registered ({e})");
+                match ring.register_file(part.fd) {
+                    Ok(()) => {
+                        c.fixed_file_workers.fetch_add(1, Relaxed);
+                    }
+                    Err(e) => {
+                        eprintln!("oxf-io{wi}: fixed file not registered ({e})");
+                    }
                 }
             }
             // SAFETY: the buffer is a cache/page slot reserved (PENDING) for this read.
@@ -910,6 +1054,7 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
             && batch.is_empty()
             && bounce_wait.is_empty()
             && !backlog
+            && q.fixed_buf_gen.load(Acquire) == unreg_gen
             && me.pushed.load(SeqCst) == seen;
         if q.stop.load(Acquire) && idle_now {
             return;
@@ -1167,6 +1312,8 @@ mod tests {
             IoTuning::default(),
             "promotion cannot be switched off"
         );
+        let tr = IoTuning::parse("rocket=1").unwrap();
+        assert!(tr.rocket && tr.fixed_file && tr.defer_taskrun);
         assert_eq!(t.workers(), 3);
         assert!(IoTuning::parse("cpus=1,2,3,4,5").is_err());
         assert!(IoTuning::parse("align=1000").is_err());
@@ -1519,6 +1666,206 @@ mod tests {
         t: IoTuning,
     ) -> std::thread::JoinHandle<()> {
         spawn_tuned(q, cfg, t)
+    }
+
+    /// Rocket Mode (`SQPOLL` auto-probe + `IOSQE_FIXED_FILE` + `IORING_OP_READ_FIXED`) in `io.rs`:
+    /// verifies multi-worker bit-exact parity vs standard read, upfront fixed-FD & fixed-buffer
+    /// registration, and safe `unregister_fixed_buffers()` before `madvise(MADV_DONTNEED)`.
+    #[test]
+    fn rocket_multi_worker_fixed_buf_and_madv_dontneed_parity() {
+        let p = scratch("rocket-fbuf", 4 << 20);
+        let Ok(fd) = open_direct(&p) else { return };
+        let arena = Arena::new(2 << 20, true).unwrap();
+        let reg_len = 512 << 10; // 512 KiB x 2 workers = 1 MiB (fits 8 MiB RLIMIT_MEMLOCK under parallel tests)
+        let q = Arc::new(IoQueue::new());
+        let t = IoTuning {
+            cpus: vec![usize::MAX; 2],
+            split: 2,
+            rocket: true,
+            sqpoll: true,
+            sqpoll_idle_ms: crate::uring::ROCKET_SQPOLL_IDLE_MS,
+            fixed_file: true,
+            fixed_fds: vec![fd],
+            defer_taskrun: true,
+            fixed_buf: Some((arena.ptr as usize, reg_len)),
+            ..IoTuning::default()
+        };
+        let h = spawn_tuned_unpinned(
+            q.clone(),
+            IoConfig {
+                qd: 16,
+                prefetch_qd: 8,
+                cpu: None,
+            },
+            t,
+        );
+
+        let st = AtomicU8::new(PENDING);
+        unsafe { std::ptr::write_bytes(arena.ptr, 0xAA, reg_len) };
+        q.push(Req {
+            class: ReqClass::Demand,
+            fd,
+            buf: arena.ptr,
+            len: reg_len as u32,
+            off: 1 << 20,
+            state: &st,
+        });
+        assert!(wait_state(&st, READY, 5000), "rocket read did not complete");
+        let got = unsafe { std::slice::from_raw_parts(arena.ptr, reg_len) };
+        assert_eq!(got, &pattern(1 << 20, reg_len)[..]);
+        assert!(
+            q.counters.fixed_file_workers.load(Relaxed) >= 2,
+            "expected upfront fixed_file registration on both Rocket workers"
+        );
+        assert!(
+            q.counters.sqpoll_workers.load(Relaxed) + q.counters.defer_workers.load(Relaxed) >= 2,
+            "expected Rocket workers to activate SQPOLL or DEFER_TASKRUN"
+        );
+        if crate::uring::probe_memlock_limit() >= (4 << 20) {
+            assert!(
+                q.counters.fixed_buf_bytes.load(Relaxed) >= reg_len as u64,
+                "expected READ_FIXED buffer registration within RLIMIT_MEMLOCK"
+            );
+        }
+
+        // Unregister fixed buffers synchronously BEFORE `MADV_DONTNEED`, then verify a subsequent
+        // read populates the freshly faulted anonymous pages bit-exact (no stale pinned pages!).
+        q.unregister_fixed_buffers();
+        assert_eq!(q.counters.fixed_buf_bytes.load(Acquire), 0);
+        unsafe {
+            libc::madvise(
+                arena.ptr as *mut libc::c_void,
+                arena.len,
+                libc::MADV_DONTNEED,
+            );
+        }
+        let st2 = AtomicU8::new(PENDING);
+        q.push(Req {
+            class: ReqClass::Demand,
+            fd,
+            buf: arena.ptr,
+            len: 1 << 20,
+            off: 2 << 20,
+            state: &st2,
+        });
+        assert!(
+            wait_state(&st2, READY, 5000),
+            "post-unregister read did not complete"
+        );
+        let got2 = unsafe { std::slice::from_raw_parts(arena.ptr, 1 << 20) };
+        assert_eq!(
+            got2,
+            &pattern(2 << 20, 1 << 20)[..],
+            "post-MADV_DONTNEED read must not DMA into stale pinned pages"
+        );
+
+        q.stop();
+        h.join().unwrap();
+        unsafe { libc_close(fd) };
+    }
+
+    /// Idle quiescence with 4 Rocket Mode (`SQPOLL` `sq_thread_idle = 20 ms`) IO workers:
+    /// after a warmup read, both the 4 `oxf-io*` userspace threads AND the kernel SQPOLL poll
+    /// threads sleep cleanly, burning near-zero CPU (< 5 ms over 300 ms wall) and waking promptly
+    /// on the next demand read.
+    #[test]
+    fn rocket_idle_four_workers_consume_near_zero_cpu_and_wake_on_push() {
+        let p = scratch("rocket-idle4", 1 << 20);
+        let Ok(fd) = open_direct(&p) else { return };
+        let q = Arc::new(IoQueue::new());
+        let t = IoTuning {
+            cpus: vec![usize::MAX; 4],
+            split: 4,
+            rocket: true,
+            sqpoll: true,
+            sqpoll_idle_ms: crate::uring::ROCKET_SQPOLL_IDLE_MS,
+            fixed_file: true,
+            fixed_fds: vec![fd],
+            defer_taskrun: true,
+            ..IoTuning::default()
+        };
+        let h = spawn_tuned_unpinned(
+            q.clone(),
+            IoConfig {
+                qd: 8,
+                prefetch_qd: 4,
+                cpu: None,
+            },
+            t,
+        );
+        // Run one warmup striped read so all 4 rings & SQPOLL kernel threads spin up first.
+        let arena = Arena::new(1 << 20, false).unwrap();
+        let st_warm = AtomicU8::new(PENDING);
+        q.push(Req {
+            class: ReqClass::Demand,
+            fd,
+            buf: arena.ptr,
+            len: 1 << 20,
+            off: 0,
+            state: &st_warm,
+        });
+        assert!(wait_state(&st_warm, READY, 5000), "warmup read timed out");
+
+        // Wait for all 4 userspace workers to park AND for SQPOLL `sq_thread_idle` (20 ms) to elapse.
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !q.w[..4]
+            .iter()
+            .all(|w| w.sleeping.load(SeqCst) && w.pthread.load(Acquire) != 0)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 4 Rocket IO workers to park"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        let pthreads: Vec<libc::pthread_t> = q.w[..4]
+            .iter()
+            .map(|w| w.pthread.load(Acquire) as libc::pthread_t)
+            .collect();
+        let cpu0: u64 = pthreads.iter().map(|&pt| thread_cpu_ns(pt)).sum();
+        let parks0 = q.counters.parks.load(Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let cpu1: u64 = pthreads.iter().map(|&pt| thread_cpu_ns(pt)).sum();
+        let parks1 = q.counters.parks.load(Relaxed);
+        let cpu_ms = cpu1.saturating_sub(cpu0) as f64 / 1e6;
+        assert!(
+            cpu_ms < 5.0,
+            "4 idle Rocket IO workers burned {cpu_ms:.2} ms CPU over 300 ms wall (parks {parks0} -> {parks1})"
+        );
+        assert!(
+            parks1 > parks0,
+            "expected timeout re-parks during 300 ms idle ({parks0} -> {parks1})"
+        );
+
+        // Verify a striped demand read wakes all 4 parked Rocket workers (and sleeping SQPOLL threads!).
+        let st = AtomicU8::new(PENDING);
+        unsafe { std::ptr::write_bytes(arena.ptr, 0x55, 1 << 20) };
+        let t0 = Instant::now();
+        q.push(Req {
+            class: ReqClass::Demand,
+            fd,
+            buf: arena.ptr,
+            len: 1 << 20,
+            off: 0,
+            state: &st,
+        });
+        assert!(
+            wait_state(&st, READY, 2000),
+            "woken Rocket read did not complete"
+        );
+        let wake_ms = t0.elapsed().as_secs_f64() * 1e3;
+        assert!(
+            wake_ms < 500.0,
+            "Rocket wake + striped read took {wake_ms:.1} ms"
+        );
+        let got = unsafe { std::slice::from_raw_parts(arena.ptr, 1 << 20) };
+        assert_eq!(got, &pattern(0, 1 << 20)[..]);
+
+        q.stop();
+        h.join().unwrap();
+        unsafe { libc_close(fd) };
     }
 
     extern "C" {

@@ -73,9 +73,9 @@ impl FastConfig {
             qsa_top_k: 512,
             fattn_mid_chunks: 2,
             fast_vocab_cap: 0,
-            loop1_cascade: false,
+            loop1_cascade: true,
             loop1_deferred: false,
-            npu_verify: false,
+            npu_verify: true,
             turbo: false,
         }
     }
@@ -93,9 +93,9 @@ impl FastConfig {
             qsa_top_k: 256,
             fattn_mid_chunks: 1,
             fast_vocab_cap: 0,
-            loop1_cascade: false,
+            loop1_cascade: true,
             loop1_deferred: false,
-            npu_verify: false,
+            npu_verify: true,
             turbo: true,
         }
     }

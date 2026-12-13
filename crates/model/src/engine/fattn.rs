@@ -27,6 +27,7 @@ use std::sync::{
 };
 
 use super::kv8::PvMode;
+use super::long_ctx::{DuoLayerMask, PreparedQuestQuery, QuestSubPageIndex};
 use super::MAX_LANES;
 
 /// v0.5.14 Track D (backport of v0.6.0): leading attention-sink positions (`pos < 4`) pinned to
@@ -176,6 +177,8 @@ pub struct FaScratch {
     sparse_kvh: usize,
     sparse_chunks: Vec<usize>,
     sparse_scores: Vec<f32>,
+    /// v0.5.15 Quest `4×64` sub-page query dequantization scratch.
+    quest_q_deq: Vec<f32>,
 }
 
 /// One attention layer's fused attention for a run of `nl` lanes at positions pos0..pos0+nl
@@ -802,6 +805,71 @@ impl FaQ8 {
         }
     }
 
+    /// Effective attended chunks for KV head `kvh` under optional DuoAttention head mask.
+    /// `:strict` (`fast_max_mid_chunks == 0`) ALWAYS returns `nch_full` (100% lossless full retrieval).
+    #[inline]
+    pub fn kvh_nch(&self, kvh: usize, nch_full: usize, duo: Option<DuoLayerMask<'_>>) -> usize {
+        if !self.is_sparse(nch_full) {
+            return nch_full;
+        }
+        if let Some(d) = duo {
+            if d.is_streaming(kvh) {
+                return d.streaming_nch(self.ch, self.pos0, nch_full);
+            }
+        }
+        (4 + self.fast_max_mid_chunks).min(nch_full)
+    }
+
+    /// Per-KV-head partial-slot stride (`<= nch_full`) matching [`Self::chunks_stats_tree_long_ctx`].
+    #[inline]
+    pub fn eff_slot_stride(&self, tree: Option<&TreeSpec>, duo: Option<DuoLayerMask<'_>>) -> usize {
+        let full = self.nch_tree(tree);
+        if !self.is_sparse(full) {
+            return full;
+        }
+        let mut stride = 0usize;
+        for kvh in 0..self.nkv {
+            stride = stride.max(self.kvh_nch(kvh, full, duo));
+        }
+        stride.max(1)
+    }
+
+    /// Populate `scr.sparse_chunks` with `[0, top_mid..., nch-3, nch-2, nch-1]` for Q8_0 KV head
+    /// `kvh` using Quest `4×64` sub-page `(k_min, k_max)` bounding-box upper-bound recall
+    /// (always pinning chunk 0 `pos < 4` sinks + last 3 recency chunks).
+    pub unsafe fn select_sparse_chunks_quest(
+        &self,
+        kvh: usize,
+        nch_full: usize,
+        quest: &QuestSubPageIndex,
+        scr: &mut FaScratch,
+    ) {
+        let group = self.group;
+        let hd = self.hd;
+        let rb = super::kv8::row_bytes(hd);
+        let qc_base = self.q8.add(kvh * self.cpk * rb);
+        let lane_probe_count = if self.nl > 1 { 2 } else { 1 };
+        let mut queries = Vec::with_capacity(group * lane_probe_count);
+        let probe_lanes = [0usize, self.nl.saturating_sub(1)];
+        for &ln in probe_lanes.iter().take(lane_probe_count) {
+            for g in 0..group {
+                let col = ln * group + g;
+                let row = std::slice::from_raw_parts(qc_base.add(col * rb), rb);
+                queries.push(PreparedQuestQuery::from_q8(row, hd, &mut scr.quest_q_deq));
+            }
+        }
+        quest.select_top_mid_chunks(
+            kvh,
+            self.ch,
+            self.pos0,
+            nch_full,
+            self.fast_max_mid_chunks,
+            &queries,
+            &mut scr.sparse_chunks,
+        );
+        scr.sparse_kvh = kvh;
+    }
+
     /// Populate `scr.sparse_chunks` with `[0, top_mid..., nch-3, nch-2, nch-1]` for Q8_0 KV head
     /// `kvh` by probing 2 stride-128 landmark keys directly from `self.k` (`0 B` extra RAM).
     unsafe fn select_sparse_chunks(&self, kvh: usize, nch_full: usize, scr: &mut FaScratch) {
@@ -936,6 +1004,31 @@ impl FaQ8 {
         tree: Option<&TreeSpec>,
         pv_mode: PvMode,
     ) {
+        self.chunks_stats_tree_long_ctx(tid, nth, scr, stats, tree, pv_mode, None, None)
+    }
+
+    /// [`Self::chunks_stats_tree_pv`] with optional `:fast` / `:turbo` Rank #6 Long-Context
+    /// acceleration: [`QuestSubPageIndex`] (`4×64` sub-page bounding-box top-K recall replacing
+    /// naive stride-128 landmarks) and [`DuoLayerMask`] (Retrieval vs Streaming `sink + local`
+    /// head split).
+    ///
+    /// **Strict Isolation Invariant**: when `fast_max_mid_chunks == 0` (`:strict`), both `quest`
+    /// and `duo` are ignored completely and 100% of heads attend to 100% of chunks bit-identically.
+    ///
+    /// # Safety
+    /// As [`Self::chunks_stats`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn chunks_stats_tree_long_ctx(
+        &self,
+        tid: usize,
+        nth: usize,
+        scr: &mut FaScratch,
+        stats: Option<&[AtomicU64; 3]>,
+        tree: Option<&TreeSpec>,
+        pv_mode: PvMode,
+        quest: Option<&QuestSubPageIndex>,
+        duo: Option<DuoLayerMask<'_>>,
+    ) {
         let (hd, group, nl, pos0) = (self.hd, self.group, self.nl, self.pos0);
         let rb = super::kv8::row_bytes(hd);
         let ncol = self.ncol();
@@ -944,12 +1037,28 @@ impl FaQ8 {
         let n32 = (last + 1).div_ceil(32) * 32;
         let nch_full = self.nch_tree(tree);
         let sparse = self.is_sparse(nch_full);
-        let nch = if sparse {
-            4 + self.fast_max_mid_chunks
+        let slot_stride = self.eff_slot_stride(tree, duo);
+        let mut head_offsets = [0usize; 65];
+        let mut head_offsets_dyn: Vec<usize> = Vec::new();
+        let offsets: &[usize] = if self.nkv < head_offsets.len() {
+            let mut acc = 0usize;
+            for kvh in 0..self.nkv {
+                head_offsets[kvh] = acc;
+                acc += self.kvh_nch(kvh, nch_full, duo);
+            }
+            head_offsets[self.nkv] = acc;
+            &head_offsets[..=self.nkv]
         } else {
-            nch_full
+            head_offsets_dyn.reserve(self.nkv + 1);
+            let mut acc = 0usize;
+            for kvh in 0..self.nkv {
+                head_offsets_dyn.push(acc);
+                acc += self.kvh_nch(kvh, nch_full, duo);
+            }
+            head_offsets_dyn.push(acc);
+            &head_offsets_dyn
         };
-        let items = self.nkv * nch;
+        let items = offsets[self.nkv];
         let ss = self.ch;
         let pv_bits: i32 = match pv_mode {
             PvMode::I16 => 16,
@@ -982,11 +1091,28 @@ impl FaQ8 {
         }
         let tail_start = (pos0 + 1).saturating_sub(Q8_PV_PIN_TAIL);
         let s = scr.s.as_mut_ptr();
+        let mut cur_kvh = 0usize;
         for it in items * tid / nth..items * (tid + 1) / nth {
-            let (kvh, slot) = (it / nch, it % nch);
+            while cur_kvh + 1 < self.nkv && it >= offsets[cur_kvh + 1] {
+                cur_kvh += 1;
+            }
+            let kvh = cur_kvh;
+            let slot = it - offsets[kvh];
             let ch = if sparse {
                 if scr.sparse_kvh != kvh {
-                    self.select_sparse_chunks(kvh, nch_full, scr);
+                    if let Some(d) = duo.filter(|d| d.is_streaming(kvh)) {
+                        d.fill_streaming_chunks(
+                            self.ch,
+                            self.pos0,
+                            nch_full,
+                            &mut scr.sparse_chunks,
+                        );
+                        scr.sparse_kvh = kvh;
+                    } else if let Some(q_idx) = quest {
+                        self.select_sparse_chunks_quest(kvh, nch_full, q_idx, scr);
+                    } else {
+                        self.select_sparse_chunks(kvh, nch_full, scr);
+                    }
                 }
                 scr.sparse_chunks[slot]
             } else {
@@ -1018,7 +1144,7 @@ impl FaQ8 {
             } else {
                 0
             };
-            let idx = kvh * nch + slot;
+            let idx = kvh * slot_stride + slot;
             if let Some(tr) = tree.filter(|_| e > pos0) {
                 if scr.ml_tmp.len() < 2 * group {
                     scr.ml_tmp.resize(2 * group, 0.0);
@@ -1199,11 +1325,28 @@ impl FaQ8 {
         scr: &mut FaScratch,
         tree: Option<&TreeSpec>,
     ) {
+        self.merge_tree_long_ctx(tid, nth, scr, tree, None)
+    }
+
+    /// [`Self::merge_tree`] matching [`Self::chunks_stats_tree_long_ctx`] (honoring per-KV-head
+    /// DuoAttention streaming vs retrieval chunk counts in `:fast` / `:turbo`).
+    ///
+    /// # Safety
+    /// As [`Self::merge`].
+    pub unsafe fn merge_tree_long_ctx(
+        &self,
+        tid: usize,
+        nth: usize,
+        scr: &mut FaScratch,
+        tree: Option<&TreeSpec>,
+        duo: Option<DuoLayerMask<'_>>,
+    ) {
         let (hd, group) = (self.hd, self.group);
         let ncol = self.ncol();
-        let nch = self.eff_nch_tree(tree);
-        if scr.w.len() < nch.div_ceil(4) * 4 {
-            scr.w.resize(nch.div_ceil(4) * 4, 0.0);
+        let nch_full = self.nch_tree(tree);
+        let slot_stride = self.eff_slot_stride(tree, duo);
+        if scr.w.len() < slot_stride.div_ceil(4) * 4 {
+            scr.w.resize(slot_stride.div_ceil(4) * 4, 0.0);
         }
         let rows = self.nkv * hd;
         let my = rows * tid / nth..rows * (tid + 1) / nth;
@@ -1213,13 +1356,14 @@ impl FaQ8 {
             if a >= b {
                 continue;
             }
-            let base = kvh * nch;
+            let head_nch = self.kvh_nch(kvh, nch_full, duo);
+            let base = kvh * slot_stride;
             for col in 0..ncol {
                 let (ln, g) = (col / group, col % group);
                 let h = kvh * group + g;
                 let ml = self.ml.add(base * 2 * ncol + col);
                 ffi::oxe_attn_fmerge_f32(
-                    nch as i32,
+                    head_nch as i32,
                     self.part.add(base * ncol * hd + col * hd),
                     (ncol * hd) as i64,
                     ml,
@@ -1243,20 +1387,36 @@ impl FaQ8 {
     /// `self.nl == 1`, `out_local.len() >= self.nkv * self.group * self.hd`, every partial and
     /// gate complete and read-only.
     pub unsafe fn merge_all_1lane(&self, scr: &mut FaScratch, out_local: &mut [f32]) {
+        self.merge_all_1lane_long_ctx(scr, out_local, None)
+    }
+
+    /// [`Self::merge_all_1lane`] matching [`Self::chunks_stats_tree_long_ctx`] under optional
+    /// [`DuoLayerMask`].
+    ///
+    /// # Safety
+    /// As [`Self::merge_all_1lane`].
+    pub unsafe fn merge_all_1lane_long_ctx(
+        &self,
+        scr: &mut FaScratch,
+        out_local: &mut [f32],
+        duo: Option<DuoLayerMask<'_>>,
+    ) {
         debug_assert_eq!(self.nl, 1);
         let (hd, group) = (self.hd, self.group);
         let ncol = group;
-        let nch = self.eff_nch_tree(None);
-        if scr.w.len() < nch.div_ceil(4) * 4 {
-            scr.w.resize(nch.div_ceil(4) * 4, 0.0);
+        let nch_full = self.nch_tree(None);
+        let slot_stride = self.eff_slot_stride(None, duo);
+        if scr.w.len() < slot_stride.div_ceil(4) * 4 {
+            scr.w.resize(slot_stride.div_ceil(4) * 4, 0.0);
         }
         for kvh in 0..self.nkv {
-            let base = kvh * nch;
+            let head_nch = self.kvh_nch(kvh, nch_full, duo);
+            let base = kvh * slot_stride;
             for g in 0..group {
                 let h = kvh * group + g;
                 let ml = self.ml.add(base * 2 * ncol + g);
                 ffi::oxe_attn_fmerge_f32(
-                    nch as i32,
+                    head_nch as i32,
                     self.part.add(base * ncol * hd + g * hd),
                     (ncol * hd) as i64,
                     ml,
@@ -1997,5 +2157,295 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Rank #6 Long-Context Proof (16K Needle-in-a-Haystack at non-stride-128 `pos = 4,137`):
+    /// - Naive stride-128 landmarks MISS the needle (`cos << 0.5`).
+    /// - Quest `4×64` sub-page bounding boxes RECALL the needle with 100% accuracy (`cos >= 0.9999`),
+    ///   pinning chunk 0 (`pos < 4` sinks) + last 3 recency chunks, bit-invariant across threads.
+    /// - DuoAttention splits Retrieval (`kvh 0`) vs Streaming (`kvh 1`, sink + local 1024 only)
+    ///   in `:fast` while `:strict` (`fast_max_mid_chunks = 0`) stays 100% bit-identical even if
+    ///   Quest & DuoAttention masks are passed!
+    #[test]
+    fn v0515_quest_4x64_needle_in_haystack_16k_beats_stride128_and_duo_strict_isolation() {
+        use crate::engine::long_ctx::{DuoAttentionMask, QuestSubPageIndex};
+
+        let hd = 128usize;
+        let rb = kv8::row_bytes(hd);
+        let nkv = 2usize;
+        let group = 4usize;
+        let nhead = nkv * group;
+        let ch = 256usize;
+        let pos0 = 16_384usize; // 16K context = 64 prefix chunks + chunk 64 local tail -> nch_full = 65
+        let nl = 2usize;
+        let last = pos0 + nl - 1;
+        let n_ctx = 16_640usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let cpk = nl * group;
+        let needle_pos = 4_137usize; // chunk 16 (4096..4352), offset 41 (NOT on stride-128!)
+        let needle_chunk = needle_pos / ch;
+        assert_eq!(needle_chunk, 16);
+        assert_ne!(needle_pos % 128, 0);
+
+        let mut seed = 0x0515_9e3d_1e16_4137u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0
+        };
+
+        let mut k8 = vec![0u8; nkv * n_ctx * rb];
+        let mut v8 = vec![0u8; nkv * n_ctx * rb];
+        let mut k_local_buf = vec![vec![0u8; nkv * rb]; nl];
+        let mut vraw_buf = vec![vec![0.0f32; nkv * hd]; nl];
+        let mut q8 = vec![0u8; nkv * cpk * rb];
+        let gate = vec![1.0f32; nkv * cpk * hd];
+        let mut row = vec![0.0f32; hd];
+
+        // Query aligned on channels 0..16 (positive) and 16..32 (negative).
+        let mut q_vec = vec![0.0f32; hd];
+        for d in 0..16 {
+            q_vec[d] = 2.0;
+        }
+        for d in 16..32 {
+            q_vec[d] = -2.0;
+        }
+        for c in 0..nkv * cpk {
+            kv8::quant_row(&q_vec, &mut q8[c * rb..(c + 1) * rb]);
+        }
+
+        // Populate 16K haystack K & V:
+        // - Ordinary haystack tokens: small random keys & mild values.
+        // - Stride-128 decoy landmarks in chunks 3, 7, 11: mildly positive keys at p % 128 == 0
+        //   so naive stride-128 picks decoy chunks instead of chunk 16!
+        // - Single-token needle at pos = 4,137 (chunk 16, offset 41): very strong matching K
+        //   (+4.5 on 0..16, -4.5 on 16..32 -> dot ≈ 288 -> scaled logit ≈ 25.5!) and distinct V!
+        for kvh in 0..nkv {
+            for p in 0..=last {
+                let c_idx = p / ch;
+                for (d, x) in row.iter_mut().enumerate() {
+                    *x = if p == needle_pos {
+                        if d < 16 {
+                            4.5
+                        } else if d < 32 {
+                            -4.5
+                        } else {
+                            0.0
+                        }
+                    } else if (c_idx == 3 || c_idx == 7 || c_idx == 11) && (p % 128 == 0) {
+                        if d < 16 {
+                            0.9
+                        } else if d < 32 {
+                            -0.9
+                        } else {
+                            next_f32() * 0.1
+                        }
+                    } else if p < 4 {
+                        if d < 16 {
+                            0.35
+                        } else {
+                            next_f32() * 0.1
+                        }
+                    } else {
+                        next_f32() * 0.18
+                    };
+                }
+                let mut qk = vec![0u8; rb];
+                kv8::quant_row(&row, &mut qk);
+                if p < pos0 {
+                    k8[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb].copy_from_slice(&qk);
+                } else {
+                    k_local_buf[p - pos0][kvh * rb..(kvh + 1) * rb].copy_from_slice(&qk);
+                }
+
+                // Needle carries a strong distinctive payload vector in V; haystack is low-norm noise.
+                for (d, x) in row.iter_mut().enumerate() {
+                    *x = if p == needle_pos {
+                        if d % 2 == 0 {
+                            6.0
+                        } else {
+                            -6.0
+                        }
+                    } else {
+                        next_f32() * 0.25
+                    };
+                }
+                if p < pos0 {
+                    kv8::quant_row(
+                        &row,
+                        &mut v8[(kvh * n_ctx + p) * rb..(kvh * n_ctx + p + 1) * rb],
+                    );
+                } else {
+                    vraw_buf[p - pos0][kvh * hd..(kvh + 1) * hd].copy_from_slice(&row);
+                }
+            }
+        }
+
+        // Build Quest `4×64` sub-page bounding-box index directly from the Q8_0 K cache.
+        let mut quest_idx = QuestSubPageIndex::new(nkv, hd, n_ctx);
+        unsafe { quest_idx.sync_from_q8_cache(k8.as_ptr(), n_ctx, 0, pos0) };
+
+        let mut k_local = [std::ptr::null::<u8>(); MAX_LANES];
+        let mut vraw = [std::ptr::null::<f32>(); MAX_LANES];
+        for i in 0..nl {
+            k_local[i] = k_local_buf[i].as_ptr();
+            vraw[i] = vraw_buf[i].as_ptr();
+        }
+
+        let make_fa =
+            |fast_mid: usize, part: &mut [f32], ml: &mut [f32], out: &mut [f32]| -> FaQ8 {
+                FaQ8 {
+                    hd,
+                    nkv,
+                    group,
+                    nl,
+                    pos0,
+                    ch,
+                    scale,
+                    k: k8.as_ptr(),
+                    n_ctx,
+                    k_local,
+                    v: v8.as_ptr(),
+                    vraw,
+                    q8: q8.as_ptr(),
+                    gate: gate.as_ptr(),
+                    cpk,
+                    part: part.as_mut_ptr(),
+                    ml: ml.as_mut_ptr(),
+                    out: out.as_mut_ptr(),
+                    out_ls: nhead * hd,
+                    fast_max_mid_chunks: fast_mid,
+                }
+            };
+
+        // 1. Verify chunk selection directly: naive stride-128 MISSES chunk 16, Quest RECALLS chunk 16!
+        let mut part_tmp = vec![0.0f32; part_len(n_ctx, nkv, group, hd, nl)];
+        let mut ml_tmp = vec![0.0f32; ml_len(n_ctx, nkv, group, nl)];
+        let mut out_tmp = vec![0.0f32; nl * nhead * hd];
+        let fa_probe = make_fa(2, &mut part_tmp, &mut ml_tmp, &mut out_tmp);
+        let nch_full = fa_probe.nch_tree(None);
+        assert_eq!(nch_full, 65);
+
+        let mut scr_stride = FaScratch::default();
+        unsafe { fa_probe.select_sparse_chunks(0, nch_full, &mut scr_stride) };
+        assert!(
+            !scr_stride.sparse_chunks.contains(&needle_chunk),
+            "naive stride-128 should miss non-stride-128 needle chunk 16, selected {:?}",
+            scr_stride.sparse_chunks
+        );
+
+        let mut scr_quest = FaScratch::default();
+        unsafe { fa_probe.select_sparse_chunks_quest(0, nch_full, &quest_idx, &mut scr_quest) };
+        assert!(
+            scr_quest.sparse_chunks.contains(&needle_chunk),
+            "Quest 4x64 bounding boxes MUST recall needle chunk 16, selected {:?}",
+            scr_quest.sparse_chunks
+        );
+        // Verify chunk 0 (pos < 4 sinks) + last 3 recency chunks (62, 63, 64) are ALWAYS pinned!
+        assert_eq!(scr_quest.sparse_chunks[0], 0);
+        assert_eq!(
+            &scr_quest.sparse_chunks[scr_quest.sparse_chunks.len() - 3..],
+            &[nch_full - 3, nch_full - 2, nch_full - 1]
+        );
+
+        let run = |fast_mid: usize,
+                   pv_mode: PvMode,
+                   quest: Option<&QuestSubPageIndex>,
+                   duo: Option<DuoLayerMask<'_>>,
+                   nth: usize|
+         -> Vec<f32> {
+            let mut part = vec![0.0f32; part_len(n_ctx, nkv, group, hd, nl)];
+            let mut ml = vec![0.0f32; ml_len(n_ctx, nkv, group, nl)];
+            let mut out = vec![f32::NAN; nl * nhead * hd];
+            let fa = make_fa(fast_mid, &mut part, &mut ml, &mut out);
+            let mut scrs: Vec<FaScratch> = (0..nth).map(|_| FaScratch::default()).collect();
+            for (tid, scr) in scrs.iter_mut().enumerate() {
+                unsafe {
+                    fa.chunks_stats_tree_long_ctx(tid, nth, scr, None, None, pv_mode, quest, duo);
+                }
+            }
+            for (tid, scr) in scrs.iter_mut().enumerate() {
+                unsafe { fa.merge_tree_long_ctx(tid, nth, scr, None, duo) };
+            }
+            assert!(out.iter().all(|v| v.is_finite()));
+            out
+        };
+
+        let cos_sim = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let (xf, yf) = (x as f64, y as f64);
+                dot += xf * yf;
+                na += xf * xf;
+                nb += yf * yf;
+            }
+            dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+        };
+
+        // 2. `:strict` full reference vs `:strict` with Quest & DuoAttention passed: 100% bit-exact!
+        let duo_mask = DuoAttentionMask::from_vec(1, nkv, vec![true, false], 16, 1024).unwrap();
+        let duo_layer = duo_mask.layer_mask(0);
+
+        let out_strict = run(0, PvMode::Fast, None, None, 1);
+        let out_strict_with_long_ctx = run(0, PvMode::Fast, Some(&quest_idx), Some(duo_layer), 4);
+        assert_eq!(
+            out_strict.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_strict_with_long_ctx
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            ":strict MUST remain 100% bit-identical even when Quest & DuoAttention masks are attached"
+        );
+
+        // 3. `:fast` Naive Stride-128 vs `:fast` Quest 4×64 Sub-Page Bounding Boxes!
+        let out_stride = run(2, PvMode::Fast, None, None, 4);
+        let out_quest_1 = run(2, PvMode::Fast, Some(&quest_idx), None, 1);
+        let out_quest_4 = run(2, PvMode::Fast, Some(&quest_idx), None, 4);
+        assert_eq!(
+            out_quest_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_quest_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Quest 4x64 FaQ8 must be bit-identical across thread counts"
+        );
+        let cos_stride = cos_sim(&out_stride, &out_strict);
+        let cos_quest = cos_sim(&out_quest_4, &out_strict);
+        eprintln!(
+            "[16K NIAH pos={needle_pos}] stride-128 cos={cos_stride:.6} (chunks={:?}) vs Quest 4x64 cos={cos_quest:.8} (chunks={:?})",
+            scr_stride.sparse_chunks, scr_quest.sparse_chunks
+        );
+        assert!(
+            cos_stride < 0.5,
+            "expected naive stride-128 to miss needle (cos < 0.5), got {cos_stride:.6}"
+        );
+        assert!(
+            cos_quest >= 0.9999,
+            "Quest 4x64 must recall needle with cos >= 0.9999, got {cos_quest:.8}"
+        );
+
+        // 4. `:fast` DuoAttention split: kvh 0 (Retrieval) recalls needle with cos >= 0.9999,
+        //    kvh 1 (Streaming) attends ONLY to sink (chunk 0) + local (last 4 chunks = 1024 tok),
+        //    and is 100% bit-invariant across thread counts!
+        let out_duo_1 = run(2, PvMode::Fast, Some(&quest_idx), Some(duo_layer), 1);
+        let out_duo_4 = run(2, PvMode::Fast, Some(&quest_idx), Some(duo_layer), 4);
+        assert_eq!(
+            out_duo_1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_duo_4.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "DuoAttention FaQ8 must be bit-identical across thread counts"
+        );
+        // Extract lane 0, kvh 0 (heads 0..4 = Retrieval) vs kvh 1 (heads 4..8 = Streaming).
+        let ret_duo = &out_duo_4[0..group * hd];
+        let ret_strict = &out_strict[0..group * hd];
+        let cos_ret = cos_sim(ret_duo, ret_strict);
+        assert!(
+            cos_ret >= 0.9999,
+            "DuoAttention Retrieval head (kvh 0) must recall needle with cos >= 0.9999, got {cos_ret:.8}"
+        );
+        let stream_duo = &out_duo_4[group * hd..2 * group * hd];
+        let stream_strict = &out_strict[group * hd..2 * group * hd];
+        let cos_stream = cos_sim(stream_duo, stream_strict);
+        assert!(
+            cos_stream < 0.5,
+            "DuoAttention Streaming head (kvh 1) must skip mid-context needle (sink+local only), got cos={cos_stream:.6}"
+        );
     }
 }

@@ -8,21 +8,22 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::time::Instant;
 
 use crate::{
-    moe_ffn_vtcm_min, moe_matrix_bytes, w8a8_auto_shift, w8a8_kblk_col_bytes, w8a8_weight_bytes,
+    attn_head_dim_supported, attn_kv_q8_row_bytes, moe_ffn_vtcm_min, moe_matrix_bytes,
+    w8a8_auto_shift, w8a8_kblk_col_bytes, w8a8_weight_bytes,
     wfmt::{fwht64_inplace, w8a8_wt_byte_idx},
     AttnParams, Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
-    MoeDesc, MoeFfnArgs, ATTN_F_CAUSAL, ATTN_F_GATED, ATTN_F_KNOWN, ATTN_F_OUT_HMX_TILES,
-    ATTN_HEAD_DIM_SUPPORTED, BATCH_F_KNOWN, BATCH_MAX, CAP_ATTN, CAP_BATCH, CAP_GEMM_NATIVE_QUANT,
-    CAP_GEMM_SWIGLU, CAP_GEMM_W8A8, GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS,
-    GF_NO_HMX, GF_NO_WFETCH, GF_NO_YWRITE, GF_Q4K, GF_Q5K, GF_Q6K, GF_SWIGLU, GF_W8, GF_WFMT_MASK,
-    GF_YCOL, HC_CAP_CHAIN, HC_CAP_OUT_ACT, HC_CAP_PRE_GATED, HC_CAP_SWIGLU, HC_F_KNOWN,
-    HC_F_OUT_ACT, HC_F_PRE_GATED, HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES, MOE_CAP_FFN,
-    MOE_CAP_GATHER_ROWS, MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY,
-    MOE_F_GATHER_ROWS, MOE_F_KNOWN, MOE_F_PER_EXPERT_WSLOT, MOE_GATHER_PAD, MOE_KIND_LUT4_IQ3_S,
-    MOE_KIND_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8,
-    MOE_KIND_Q6K_8X8, OP_ATTN, OP_GEMM, OP_GEMM_W8A8, OP_HC_CHAIN, OP_MOE_FFN, OXN_PROTO_VER,
-    W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_KNOWN, W8A8_F_X_TILES, W8A8_F_YCOL, W8A8_MAX_K_BLK,
-    W8A8_WT_TILE_BYTES,
+    MoeDesc, MoeFfnArgs, ATTN_F_CAUSAL, ATTN_F_GATED, ATTN_F_KNOWN, ATTN_F_KV_Q8,
+    ATTN_F_OUT_HMX_TILES, ATTN_HEAD_DIM_256, ATTN_Q8_BLK_BYTES, BATCH_F_KNOWN, BATCH_MAX, CAP_ATTN,
+    CAP_ATTN_V2, CAP_BATCH, CAP_GEMM_NATIVE_QUANT, CAP_GEMM_SWIGLU, CAP_GEMM_W8A8, CAP_W8A8_SWIGLU,
+    GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS, GF_NO_HMX, GF_NO_WFETCH,
+    GF_NO_YWRITE, GF_Q4K, GF_Q5K, GF_Q6K, GF_SWIGLU, GF_W8, GF_WFMT_MASK, GF_YCOL, HC_CAP_CHAIN,
+    HC_CAP_OUT_ACT, HC_CAP_PRE_GATED, HC_CAP_SWIGLU, HC_F_KNOWN, HC_F_OUT_ACT, HC_F_PRE_GATED,
+    HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES, MOE_CAP_FFN, MOE_CAP_GATHER_ROWS,
+    MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY, MOE_F_GATHER_ROWS, MOE_F_KNOWN,
+    MOE_F_PER_EXPERT_WSLOT, MOE_GATHER_PAD, MOE_KIND_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_XXS,
+    MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8, MOE_KIND_Q6K_8X8, OP_ATTN, OP_GEMM,
+    OP_GEMM_W8A8, OP_HC_CHAIN, OP_MOE_FFN, OXN_PROTO_VER, W8A8_F_2PASS, W8A8_F_FWHT64,
+    W8A8_F_KNOWN, W8A8_F_SWIGLU, W8A8_F_X_TILES, W8A8_F_YCOL, W8A8_MAX_K_BLK, W8A8_WT_TILE_BYTES,
 };
 
 const ALIGN: usize = 4096;
@@ -665,6 +666,14 @@ impl Backend for Emu {
 
     fn supports_attn(&mut self) -> bool {
         (self.moe_caps & CAP_ATTN) != 0
+    }
+
+    fn supports_attn_v2(&mut self) -> bool {
+        (self.moe_caps & (CAP_ATTN | CAP_ATTN_V2)) == (CAP_ATTN | CAP_ATTN_V2)
+    }
+
+    fn supports_w8a8_swiglu(&mut self) -> bool {
+        (self.moe_caps & (CAP_GEMM_W8A8 | CAP_W8A8_SWIGLU)) == (CAP_GEMM_W8A8 | CAP_W8A8_SWIGLU)
     }
 
     fn set_resmode(&mut self, session: usize, _hold: bool) -> Result<(), String> {
@@ -1493,6 +1502,16 @@ impl Backend for Emu {
         if (a.flags & !W8A8_F_KNOWN) != 0 {
             return Err(format!("W8A8_FLAGS: unknown flags 0x{:x}", a.flags));
         }
+        let swiglu = (a.flags & W8A8_F_SWIGLU) != 0;
+        if swiglu && (self.moe_caps & CAP_W8A8_SWIGLU) == 0 {
+            return Err("W8A8_FLAGS: W8A8_F_SWIGLU unsupported by backend".into());
+        }
+        if swiglu && a.o % 64 != 0 {
+            return Err(format!(
+                "W8A8_DIMS: W8A8_F_SWIGLU requires O % 64 == 0 (O={})",
+                a.o
+            ));
+        }
         if a.shift_plus_1 > 9 {
             return Err(format!("W8A8_FLAGS: shift_plus_1 {} > 9", a.shift_plus_1));
         }
@@ -1500,7 +1519,20 @@ impl Backend for Emu {
         let tab = &self.sessions[session];
         let (t, k, o, k_blk) = (a.t as usize, a.k as usize, a.o as usize, a.k_blk as usize);
         let wlen = w8a8_weight_bytes(a.o, a.k, a.k_blk) as u64;
-        let len = [2 * t as u64 * k as u64, wlen, 2 * t as u64 * o as u64];
+        let xlen = 2u64
+            .checked_mul(t as u64)
+            .and_then(|v| v.checked_mul(k as u64))
+            .ok_or_else(|| "W8A8_DIMS: X size overflow".to_string())?;
+        let ylen = if swiglu {
+            (t as u64)
+                .checked_mul(o as u64)
+                .ok_or_else(|| "W8A8_DIMS: Y size overflow".to_string())?
+        } else {
+            2u64.checked_mul(t as u64)
+                .and_then(|v| v.checked_mul(o as u64))
+                .ok_or_else(|| "W8A8_DIMS: Y size overflow".to_string())?
+        };
+        let len = [xlen, wlen, ylen];
         let slot = [a.x_slot, a.w_slot, a.y_slot];
         let off = [a.x_off as u64, a.w_off as u64, a.y_off as u64];
         let names = ["X", "W", "Y"];
@@ -1519,7 +1551,10 @@ impl Backend for Emu {
                 ));
             }
             let cap = tab[s].len as u64;
-            if off[i] + len[i] > cap {
+            let end = off[i]
+                .checked_add(len[i])
+                .ok_or_else(|| format!("W8A8_BOUNDS_{}: offset overflow", names[i]))?;
+            if end > cap {
                 return Err(format!(
                     "W8A8_BOUNDS_{}: {} + {} past slot len {}",
                     names[i], off[i], len[i], cap
@@ -1649,19 +1684,42 @@ impl Backend for Emu {
             }
         }
 
-        // Store FP16 HMX tiles in ycol or row-major order
+        // Store FP16 HMX tiles in ycol or row-major order (or half-width fused SwiGLU!)
         let yb = tab[a.y_slot as usize].ptr;
-        for m in 0..t {
-            for n in 0..o {
-                let yh = f32_to_half(acc_f32[m * o + n]);
-                let tile = if ycol {
-                    (n / 32) * nrt + m / 32
-                } else {
-                    (m / 32) * not + n / 32
-                };
-                let pos = off[2] as usize + (tile * TILE_ELMS + tile_idx(m, n)) * 2;
-                let bytes = yh.to_le_bytes();
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+        if swiglu {
+            let not_out = not / 2;
+            for m in 0..t {
+                for p in 0..not_out {
+                    let tile = if ycol {
+                        p * nrt + m / 32
+                    } else {
+                        (m / 32) * not_out + p
+                    };
+                    for nl in 0..32 {
+                        let g_f16 = half_to_f32(f32_to_half(acc_f32[m * o + (2 * p) * 32 + nl]));
+                        let u_f16 =
+                            half_to_f32(f32_to_half(acc_f32[m * o + (2 * p + 1) * 32 + nl]));
+                        let sig = 1.0f32 / (1.0f32 + (-g_f16).exp());
+                        let yh = f32_to_half((g_f16 * sig) * u_f16);
+                        let pos = off[2] as usize + (tile * TILE_ELMS + tile_idx(m, nl)) * 2;
+                        let bytes = yh.to_le_bytes();
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+                    }
+                }
+            }
+        } else {
+            for m in 0..t {
+                for n in 0..o {
+                    let yh = f32_to_half(acc_f32[m * o + n]);
+                    let tile = if ycol {
+                        (n / 32) * nrt + m / 32
+                    } else {
+                        (m / 32) * not + n / 32
+                    };
+                    let pos = off[2] as usize + (tile * TILE_ELMS + tile_idx(m, n)) * 2;
+                    let bytes = yh.to_le_bytes();
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+                }
             }
         }
 
@@ -1685,9 +1743,9 @@ impl Backend for Emu {
         }
 
         // Mirror `oxn_attn_check` in npu/oxn/common/oxn_attn_check.h strictly.
-        if a.head_dim != ATTN_HEAD_DIM_SUPPORTED {
+        if !attn_head_dim_supported(a.head_dim) {
             return Err(format!(
-                "ATTN_ARGS: unsupported head_dim {} (expected {ATTN_HEAD_DIM_SUPPORTED})",
+                "ATTN_ARGS: unsupported head_dim {} (expected 128 or 256)",
                 a.head_dim
             ));
         }
@@ -1710,6 +1768,10 @@ impl Backend for Emu {
         if (flags & !ATTN_F_KNOWN) != 0 {
             return Err(format!("ATTN_ARGS: unknown/reserved flags 0x{flags:x}"));
         }
+        let kv_q8 = (flags & ATTN_F_KV_Q8) != 0;
+        if (kv_q8 || a.head_dim == ATTN_HEAD_DIM_256) && (self.moe_caps & CAP_ATTN_V2) == 0 {
+            return Err("oxn: ATTN_F_KV_Q8 / head_dim=256 require CAP_ATTN_V2".into());
+        }
         let scale = f32::from_bits(a.scale_f32_bits);
         if !scale.is_finite() {
             return Err(format!(
@@ -1729,6 +1791,7 @@ impl Backend for Emu {
         }
 
         let d = a.head_dim as usize;
+        let nd = d / 32;
         let nq = a.nq as usize;
         let nkv = a.nkv as usize;
         let hq = a.hq as usize;
@@ -1736,11 +1799,28 @@ impl Backend for Emu {
         let gqa = hq / hkv;
         let q_pos0 = a.q_pos0 as usize;
         let kv_stride = a.kv_head_stride_elems as usize;
-        if (kv_stride as u64) < (nkv as u64 * d as u64) || (kv_stride & 63) != 0 {
-            return Err(format!(
-                "ATTN_ARGS: invalid kv_head_stride_elems {kv_stride}"
-            ));
-        }
+        let kv_row_bytes = if kv_q8 {
+            attn_kv_q8_row_bytes(a.head_dim) as usize
+        } else {
+            d * 2
+        };
+        let kv_bytes: u64 = if kv_q8 {
+            let head_min = nkv as u64 * kv_row_bytes as u64;
+            if (kv_stride as u64) < head_min || (kv_stride & 127) != 0 {
+                return Err(format!(
+                    "ATTN_ARGS: invalid Q8 kv_head_stride_bytes {kv_stride}"
+                ));
+            }
+            (hkv - 1) as u64 * kv_stride as u64 + head_min
+        } else {
+            let head_min = nkv as u64 * d as u64;
+            if (kv_stride as u64) < head_min || (kv_stride & 63) != 0 {
+                return Err(format!(
+                    "ATTN_ARGS: invalid kv_head_stride_elems {kv_stride}"
+                ));
+            }
+            ((hkv - 1) as u64 * kv_stride as u64 + head_min) * 2
+        };
 
         let tab = &self.sessions[session];
         for (name, sl) in [("Q", a.q_slot), ("KV", a.kv_slot), ("O", a.o_slot)] {
@@ -1766,7 +1846,6 @@ impl Backend for Emu {
         }
 
         let q_bytes = nq as u64 * hq as u64 * d as u64 * 2;
-        let kv_bytes = ((hkv - 1) as u64 * kv_stride as u64 + nkv as u64 * d as u64) * 2;
         let t_out = if out_tiles { (nq + 31) & !31 } else { nq };
         let o_bytes = t_out as u64 * hq as u64 * d as u64 * 2;
 
@@ -1799,14 +1878,31 @@ impl Backend for Emu {
             return Err("ATTN_ARGS: output buffer overlaps an input buffer".into());
         }
 
-        // Minimum streaming VTCM check matching `oxn_attn_vtcm_stream_need(2, gqa, flags)`.
+        // Minimum 3-slot streaming VTCM check matching `oxn_attn_vtcm_stream_need(2, gqa, D, 128, flags, 0)`.
         let r_min = (2u64 * gqa as u64).div_ceil(32);
-        let ml_sz = (8 * r_min * 128).div_ceil(2048) * 2048;
+        let nd64 = nd as u64;
+        let q_raw_sz = r_min * nd64 * 2048;
+        let sp_sz = r_min * 4 * 2048;
+        let o_acc_sz = r_min * nd64 * 4096;
+        let ml_sz = (12 * r_min * 128).div_ceil(2048) * 2048;
         let o_rows = if out_tiles { 32u64 } else { 2u64 };
-        let o_out_sz = (o_rows * gqa as u64 * 256).div_ceil(2048) * 2048;
-        let gate_sz = if gated { r_min * 8192 } else { 0 };
-        let vtcm_min =
-            4096 + 7 * r_min * 8192 + r_min * 16384 + ml_sz + 2 * o_out_sz + gate_sz + 8 * 32768;
+        let o_out_sz = (o_rows * gqa as u64 * d as u64 * 2).div_ceil(2048) * 2048;
+        let gate_sz = if gated { 2 * q_raw_sz } else { 0 };
+        let kv_raw_blk = if kv_q8 {
+            (128u64 * kv_row_bytes as u64 + 128).div_ceil(2048) * 2048
+        } else {
+            128u64 * d as u64 * 2
+        };
+        let kv_wt_blk = 4u64 * nd64 * 2048;
+        let vtcm_min = 4096
+            + 5 * q_raw_sz
+            + 2 * sp_sz
+            + o_acc_sz
+            + ml_sz
+            + 2 * o_out_sz
+            + gate_sz
+            + 4 * kv_raw_blk
+            + 6 * kv_wt_blk;
         if (self.vtcm as u64) < vtcm_min {
             return Err(format!(
                 "ATTN_ARGS: vtcm {} below minimum {vtcm_min}",
@@ -1848,12 +1944,32 @@ impl Backend for Emu {
             unsafe { std::ptr::write_bytes(o_ptr, 0, o_bytes as usize) };
         }
 
-        let nkt_out = hq * (d / 32);
+        let nkt_out = hq * nd;
         let mut scores = vec![0.0f32; nkv];
         let mut acc = vec![0.0f32; d];
+        let mut kv_row_f32 = vec![0.0f32; d];
+        let kv_head_stride_b = if kv_q8 { kv_stride } else { kv_stride * 2 };
+
+        let decode_kv_row = |src: &[u8], row_off_b: usize, dst: &mut [f32]| {
+            if kv_q8 {
+                let blk_b = ATTN_Q8_BLK_BYTES as usize;
+                for bi in 0..nd {
+                    let boff = row_off_b + bi * blk_b;
+                    let scale_d = half_to_f32(u16_at(src, boff));
+                    for j in 0..32 {
+                        let q = src[boff + 2 + j] as i8;
+                        dst[bi * 32 + j] = half_to_f32(f32_to_half((q as f32) * scale_d));
+                    }
+                }
+            } else {
+                for (dim, dst_d) in dst.iter_mut().enumerate() {
+                    *dst_d = half_to_f32(u16_at(src, row_off_b + dim * 2));
+                }
+            }
+        };
 
         for hkv_i in 0..hkv {
-            let kv_head_off = hkv_i * kv_stride;
+            let kv_head_off_b = hkv_i * kv_head_stride_b;
             for t in 0..nq {
                 let valid_end = if causal {
                     (q_pos0 + t + 1).min(nkv)
@@ -1866,11 +1982,10 @@ impl Backend for Emu {
 
                     let mut max_s = f32::NEG_INFINITY;
                     for (j, slot_s) in scores.iter_mut().enumerate().take(valid_end) {
-                        let k_row = kv_head_off + j * d;
+                        decode_kv_row(k_slice, kv_head_off_b + j * kv_row_bytes, &mut kv_row_f32);
                         let mut dot = 0.0f32;
-                        for dim in 0..d {
+                        for (dim, &kv) in kv_row_f32.iter().enumerate() {
                             let qv = half_to_f32(u16_at(q_slice, (q_row + dim) * 2));
-                            let kv = half_to_f32(u16_at(k_slice, (k_row + dim) * 2));
                             dot += qv * kv;
                         }
                         let s = dot * scale;
@@ -1885,9 +2000,8 @@ impl Backend for Emu {
                     for (j, &s) in scores.iter().enumerate().take(valid_end) {
                         let p = (s - max_s).exp();
                         sum_p += p;
-                        let v_row = kv_head_off + j * d;
-                        for (dim, a_d) in acc.iter_mut().enumerate() {
-                            let vv = half_to_f32(u16_at(v_slice, (v_row + dim) * 2));
+                        decode_kv_row(v_slice, kv_head_off_b + j * kv_row_bytes, &mut kv_row_f32);
+                        for (a_d, &vv) in acc.iter_mut().zip(kv_row_f32.iter()) {
                             *a_d += p * vv;
                         }
                     }
@@ -3458,6 +3572,278 @@ mod tests {
     }
 
     #[test]
+    fn w8a8_swiglu_emu_parity_chained_batch_and_validation() {
+        use crate::{BatchArgs, BatchCmd, W8A8_F_SWIGLU};
+
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        assert!(emu.supports_w8a8());
+        assert!(emu.supports_w8a8_swiglu());
+
+        // 1. Parity across (T, K, FF, K_blk, fwht, 2pass, x_tiles, ycol)
+        let cases = [
+            (
+                32usize, 128usize, 64usize, 64usize, false, false, false, false,
+            ),
+            (96, 256, 128, 128, true, true, true, false),
+            (64, 256, 128, 256, true, true, false, true),
+            (96, 256, 64, 128, true, false, true, true),
+        ];
+        for (idx, &(t, k, ff, k_blk, apply_fwht, two_pass, x_tiles, ycol)) in
+            cases.iter().enumerate()
+        {
+            let o = 2 * ff;
+            let mut rng = 0x11b0_0001u32 + idx as u32 * 7919;
+            let mut next_f = || -> f32 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((rng >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+            };
+            let x_f16: Vec<u16> = (0..t * k).map(|_| f32_to_half(next_f() * 0.7)).collect();
+            let x_ref: Vec<f32> = x_f16.iter().map(|&h| half_to_f32(h)).collect();
+            let w_gate: Vec<f32> = (0..ff * k).map(|_| next_f() * 0.3).collect();
+            let w_up: Vec<f32> = (0..ff * k).map(|_| next_f() * 0.3).collect();
+            // Interleaved [g_p, u_p] 32-row tile pairs
+            let mut w_inter = vec![0f32; o * k];
+            for p in 0..(ff / 32) {
+                for r in 0..32 {
+                    let g_src = (p * 32 + r) * k;
+                    let g_dst = ((2 * p) * 32 + r) * k;
+                    let u_dst = ((2 * p + 1) * 32 + r) * k;
+                    w_inter[g_dst..g_dst + k].copy_from_slice(&w_gate[g_src..g_src + k]);
+                    w_inter[u_dst..u_dst + k].copy_from_slice(&w_up[g_src..g_src + k]);
+                }
+            }
+            let wlen = w8a8_weight_bytes(o as u32, k as u32, k_blk as u32);
+            let mut packed_w = vec![0u8; wlen];
+            crate::wfmt::pack_w8a8_from_f32(&mut packed_w, &w_inter, o, k, k_blk, apply_fwht);
+
+            let x_buf = emu.alloc(0, (t * k * 2).div_ceil(4096) * 4096).unwrap();
+            let w_buf = emu.alloc(0, wlen.div_ceil(4096) * 4096).unwrap();
+            let y_buf = emu.alloc(0, (t * ff * 2).div_ceil(4096) * 4096).unwrap();
+            if x_tiles {
+                let mut xt = vec![0u16; t * k];
+                let nkt = k / 32;
+                for m in 0..t {
+                    for kk in 0..k {
+                        let tile = (m / 32) * nkt + kk / 32;
+                        xt[tile * TILE_ELMS + tile_idx(m, kk)] = x_f16[m * k + kk];
+                    }
+                }
+                write_u16(&x_buf, 0, &xt);
+            } else {
+                write_u16(&x_buf, 0, &x_f16);
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(packed_w.as_ptr(), w_buf.ptr, packed_w.len());
+            }
+
+            let mut flags = W8A8_F_SWIGLU;
+            if ycol {
+                flags |= W8A8_F_YCOL;
+            }
+            if apply_fwht {
+                flags |= W8A8_F_FWHT64;
+            }
+            if two_pass {
+                flags |= W8A8_F_2PASS;
+            }
+            if x_tiles {
+                flags |= W8A8_F_X_TILES;
+            }
+            emu.gemm_w8a8(
+                0,
+                &GemmW8a8Args {
+                    x_slot: x_buf.slot,
+                    w_slot: w_buf.slot,
+                    y_slot: y_buf.slot,
+                    t: t as u32,
+                    k: k as u32,
+                    o: o as u32,
+                    k_blk: k_blk as u32,
+                    flags,
+                    shift_plus_1: 0,
+                    vtcm_cap: 0,
+                    ..Default::default()
+                },
+            )
+            .expect("gemm_w8a8 swiglu");
+
+            let y_u16 = read_u16(&y_buf, 0, t * ff);
+            let (nrt, not_out) = (t / 32, ff / 32);
+            let (mut dot, mut g2, mut r2) = (0f64, 0f64, 0f64);
+            for m in 0..t {
+                for n in 0..ff {
+                    let (mut gv, mut uv) = (0f64, 0f64);
+                    for kk in 0..k {
+                        let xv = x_ref[m * k + kk] as f64;
+                        gv += xv * w_gate[n * k + kk] as f64;
+                        uv += xv * w_up[n * k + kk] as f64;
+                    }
+                    let ref_v = (gv / (1.0 + (-gv).exp())) * uv;
+                    let tile = if ycol {
+                        (n / 32) * nrt + m / 32
+                    } else {
+                        (m / 32) * not_out + n / 32
+                    };
+                    let got = half_to_f32(y_u16[tile * TILE_ELMS + tile_idx(m, n)]) as f64;
+                    dot += got * ref_v;
+                    g2 += got * got;
+                    r2 += ref_v * ref_v;
+                }
+            }
+            let cos = dot / (g2 * r2).sqrt();
+            assert!(
+                cos > 0.999,
+                "W8A8+SwiGLU parity failed (case {idx}): cos={cos:.6}"
+            );
+        }
+
+        // 2. Chained OXN_OP_BATCH: GateUp(W8A8+SWIGLU, ycol=0) -> Down(W8A8, X_TILES)
+        let (t, k, ff, k_blk) = (64usize, 128usize, 128usize, 64usize);
+        let mut rng = 0x55aa_11b2u32;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((rng >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+        };
+        let x_f16: Vec<u16> = (0..t * k).map(|_| f32_to_half(next_f() * 0.5)).collect();
+        let w_gu_f32: Vec<f32> = (0..2 * ff * k).map(|_| next_f() * 0.25).collect();
+        let w_dn_f32: Vec<f32> = (0..k * ff).map(|_| next_f() * 0.25).collect();
+        let mut w_gu_p = vec![0u8; w8a8_weight_bytes((2 * ff) as u32, k as u32, k_blk as u32)];
+        let mut w_dn_p = vec![0u8; w8a8_weight_bytes(k as u32, ff as u32, k_blk as u32)];
+        crate::wfmt::pack_w8a8_from_f32(&mut w_gu_p, &w_gu_f32, 2 * ff, k, k_blk, true);
+        crate::wfmt::pack_w8a8_from_f32(&mut w_dn_p, &w_dn_f32, k, ff, k_blk, true);
+
+        let x_buf = emu.alloc(0, (t * k * 2).div_ceil(4096) * 4096).unwrap();
+        let wgu_buf = emu.alloc(0, w_gu_p.len().div_ceil(4096) * 4096).unwrap();
+        let wdn_buf = emu.alloc(0, w_dn_p.len().div_ceil(4096) * 4096).unwrap();
+        let mid_buf = emu.alloc(0, (t * ff * 2).div_ceil(4096) * 4096).unwrap();
+        let y_buf = emu.alloc(0, (t * k * 2).div_ceil(4096) * 4096).unwrap();
+        let cmd_buf = emu.alloc(0, 4096).unwrap();
+        write_u16(&x_buf, 0, &x_f16);
+        unsafe {
+            std::ptr::copy_nonoverlapping(w_gu_p.as_ptr(), wgu_buf.ptr, w_gu_p.len());
+            std::ptr::copy_nonoverlapping(w_dn_p.as_ptr(), wdn_buf.ptr, w_dn_p.len());
+        }
+
+        let cmds = [
+            BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                x_slot: x_buf.slot,
+                w_slot: wgu_buf.slot,
+                y_slot: mid_buf.slot,
+                t: t as u32,
+                k: k as u32,
+                o: (2 * ff) as u32,
+                k_blk: k_blk as u32,
+                flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_SWIGLU,
+                ..Default::default()
+            }),
+            BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                x_slot: mid_buf.slot,
+                w_slot: wdn_buf.slot,
+                y_slot: y_buf.slot,
+                t: t as u32,
+                k: ff as u32,
+                o: k as u32,
+                k_blk: k_blk as u32,
+                flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_X_TILES | W8A8_F_YCOL,
+                ..Default::default()
+            }),
+        ];
+        let cmd_bytes = unsafe {
+            std::slice::from_raw_parts(cmds.as_ptr() as *const u8, std::mem::size_of_val(&cmds))
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(cmd_bytes.as_ptr(), cmd_buf.ptr, cmd_bytes.len());
+        }
+        emu.batch(
+            0,
+            &BatchArgs {
+                cmd_slot: cmd_buf.slot,
+                cmd_off: 0,
+                count: 2,
+                flags: 0,
+            },
+        )
+        .expect("chained W8A8+SwiGLU -> Down batch");
+
+        let y_chained = read_u16(&y_buf, 0, t * k);
+        // Compare against separate calls: must be bit-exact!
+        let y_sep_buf = emu.alloc(0, (t * k * 2).div_ceil(4096) * 4096).unwrap();
+        emu.gemm_w8a8(
+            0,
+            &GemmW8a8Args {
+                x_slot: mid_buf.slot,
+                w_slot: wdn_buf.slot,
+                y_slot: y_sep_buf.slot,
+                t: t as u32,
+                k: ff as u32,
+                o: k as u32,
+                k_blk: k_blk as u32,
+                flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_X_TILES | W8A8_F_YCOL,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(y_chained, read_u16(&y_sep_buf, 0, t * k));
+
+        // 3. Rejections: O % 64 != 0, missing CAP_W8A8_SWIGLU, short Y buffer, Y overlap
+        assert!(emu
+            .gemm_w8a8(
+                0,
+                &GemmW8a8Args {
+                    x_slot: x_buf.slot,
+                    w_slot: wgu_buf.slot,
+                    y_slot: mid_buf.slot,
+                    t: 32,
+                    k: 128,
+                    o: 96, // not multiple of 64!
+                    k_blk: 64,
+                    flags: W8A8_F_SWIGLU,
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        let short_y = emu.alloc(0, 4096).unwrap();
+        assert!(emu
+            .gemm_w8a8(
+                0,
+                &GemmW8a8Args {
+                    x_slot: x_buf.slot,
+                    w_slot: wgu_buf.slot,
+                    y_slot: short_y.slot,
+                    t: 64,
+                    k: 128,
+                    o: 256, // needs 64*256 = 16384 B > 4096 B
+                    k_blk: 64,
+                    flags: W8A8_F_SWIGLU,
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        let mut legacy_emu = Emu::with_moe_caps(8 << 20, 1, CAP_GEMM_W8A8);
+        assert!(legacy_emu.supports_w8a8());
+        assert!(!legacy_emu.supports_w8a8_swiglu());
+        let lx = legacy_emu.alloc(0, 16384).unwrap();
+        let lw = legacy_emu.alloc(0, 65536).unwrap();
+        let ly = legacy_emu.alloc(0, 16384).unwrap();
+        assert!(legacy_emu
+            .gemm_w8a8(
+                0,
+                &GemmW8a8Args {
+                    x_slot: lx.slot,
+                    w_slot: lw.slot,
+                    y_slot: ly.slot,
+                    t: 32,
+                    k: 128,
+                    o: 128,
+                    k_blk: 64,
+                    flags: W8A8_F_SWIGLU,
+                    ..Default::default()
+                },
+            )
+            .is_err());
+    }
+
+    #[test]
     fn batch_multi_op_and_hc_out_act_chaining_bit_exact() {
         let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
         assert!(emu.supports_batch());
@@ -4122,7 +4508,7 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attn_ref_f32(
+    fn attn_ref_f32_d(
         q: &[u16],
         gate: Option<&[u16]>,
         k: &[u16],
@@ -4133,10 +4519,10 @@ mod tests {
         hkv: usize,
         q_pos0: usize,
         kv_stride: usize,
+        d: usize,
         scale: f32,
         causal: bool,
     ) -> Vec<u16> {
-        let d = 128usize;
         let gqa = hq / hkv;
         let mut out = vec![0u16; nq * hq * d];
         for hkv_i in 0..hkv {
@@ -4162,19 +4548,19 @@ mod tests {
                             m = *sj;
                         }
                     }
-                    let mut acc = [0.0f32; 128];
+                    let mut acc = vec![0.0f32; d];
                     let mut l = 0.0f32;
                     for (j, &sj) in s.iter().enumerate() {
                         let p = (sj - m).exp();
                         l += p;
                         let v_row = hkv_i * kv_stride + j * d;
-                        for dim in 0..d {
-                            acc[dim] += p * half_to_f32(v[v_row + dim]);
+                        for (dim, a_d) in acc.iter_mut().enumerate() {
+                            *a_d += p * half_to_f32(v[v_row + dim]);
                         }
                     }
                     let inv_l = if l > 0.0 { 1.0 / l } else { 0.0 };
-                    for dim in 0..d {
-                        let mut val = acc[dim] * inv_l;
+                    for (dim, &a_d) in acc.iter().enumerate() {
+                        let mut val = a_d * inv_l;
                         if let Some(gs) = gate {
                             let gv = half_to_f32(gs[q_row + dim]);
                             val *= 1.0 / (1.0 + (-gv).exp());
@@ -4185,6 +4571,26 @@ mod tests {
             }
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_ref_f32(
+        q: &[u16],
+        gate: Option<&[u16]>,
+        k: &[u16],
+        v: &[u16],
+        nq: usize,
+        nkv: usize,
+        hq: usize,
+        hkv: usize,
+        q_pos0: usize,
+        kv_stride: usize,
+        scale: f32,
+        causal: bool,
+    ) -> Vec<u16> {
+        attn_ref_f32_d(
+            q, gate, k, v, nq, nkv, hq, hkv, q_pos0, kv_stride, 128, scale, causal,
+        )
     }
 
     #[test]
@@ -4508,12 +4914,24 @@ mod tests {
                 }
             )
             .is_err());
-        // Reserved KV_Q8 flag & unknown flag
+        // Invalid Q8 stride (too small or unaligned) & unknown flag rejected;
+        // Wave 10A caps (without CAP_ATTN_V2) reject KV_Q8 and head_dim=256.
         assert!(emu
             .attn(
                 0,
                 &AttnParams {
                     flags: AttnFlags::KV_Q8,
+                    kv_head_stride_elems: 64 * 136 - 128,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .attn(
+                0,
+                &AttnParams {
+                    flags: AttnFlags::KV_Q8,
+                    kv_head_stride_elems: 64 * 136 + 64,
                     ..valid
                 }
             )
@@ -4527,6 +4945,39 @@ mod tests {
                 }
             )
             .is_err());
+        {
+            let mut w10a = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL & !CAP_ATTN_V2);
+            assert!(w10a.supports_attn());
+            assert!(!w10a.supports_attn_v2());
+            let b10a = w10a.alloc(0, 1 << 20).unwrap();
+            let base10a = AttnParams {
+                q_slot: b10a.slot,
+                kv_slot: b10a.slot,
+                o_slot: b10a.slot,
+                ..valid
+            };
+            assert!(w10a.attn(0, &base10a).is_ok());
+            assert!(w10a
+                .attn(
+                    0,
+                    &AttnParams {
+                        flags: AttnFlags::CAUSAL | AttnFlags::KV_Q8,
+                        kv_head_stride_elems: crate::attn_kv_q8_head_stride_bytes(64, 128),
+                        ..base10a
+                    }
+                )
+                .is_err());
+            assert!(w10a
+                .attn(
+                    0,
+                    &AttnParams {
+                        head_dim: 256,
+                        kv_head_stride_elems: 64 * 256,
+                        ..base10a
+                    }
+                )
+                .is_err());
+        }
         // Non-finite scale
         assert!(emu
             .attn(
@@ -4608,5 +5059,239 @@ mod tests {
                 }
             )
             .is_err());
+    }
+
+    #[test]
+    fn attn_emu_wave10b_kv_q8_and_d256() {
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        assert!(emu.supports_attn());
+        assert!(emu.supports_attn_v2());
+
+        let quantize_q8_0 = |src_f16: &[u16], d: usize| -> (Vec<u8>, Vec<u16>) {
+            let nrows = src_f16.len() / d;
+            let nb = d / 32;
+            let row_b = nb * 34;
+            let mut q8 = vec![0u8; nrows * row_b];
+            let mut deq_f16 = vec![0u16; src_f16.len()];
+            for r in 0..nrows {
+                for bi in 0..nb {
+                    let mut amax = 0.0f32;
+                    let mut vals = [0.0f32; 32];
+                    for j in 0..32 {
+                        let v = half_to_f32(src_f16[r * d + bi * 32 + j]);
+                        vals[j] = v;
+                        amax = amax.max(v.abs());
+                    }
+                    let dh = f32_to_half(amax / 127.0);
+                    let df = half_to_f32(dh);
+                    let inv = if df > 0.0 { 1.0 / df } else { 0.0 };
+                    let off = r * row_b + bi * 34;
+                    q8[off..off + 2].copy_from_slice(&dh.to_le_bytes());
+                    for j in 0..32 {
+                        let q = (vals[j] * inv).round().clamp(-127.0, 127.0) as i8;
+                        q8[off + 2 + j] = q as u8;
+                        deq_f16[r * d + bi * 32 + j] = f32_to_half((q as f32) * df);
+                    }
+                }
+            }
+            (q8, deq_f16)
+        };
+
+        // Test D=128 KV_Q8 (MiniCPM5 GQA=16 gated + HMX tiles) and D=256 F16 & KV_Q8 (Qwen4 QSA GQA=8)
+        let cases: [(usize, usize, usize, usize, usize, usize, AttnFlags); 4] = [
+            (
+                128,
+                19,
+                67,
+                32,
+                2,
+                48,
+                AttnFlags::CAUSAL | AttnFlags::GATED | AttnFlags::KV_Q8 | AttnFlags::OUT_HMX_TILES,
+            ),
+            (256, 16, 48, 16, 2, 32, AttnFlags::CAUSAL),
+            (
+                256,
+                23,
+                55,
+                16,
+                2,
+                32,
+                AttnFlags::CAUSAL | AttnFlags::KV_Q8 | AttnFlags::OUT_HMX_TILES,
+            ),
+            (256, 8, 32, 16, 2, 0, AttnFlags::GATED | AttnFlags::KV_Q8),
+        ];
+
+        for (ci, &(d, nq, nkv, hq, hkv, q_pos0, flags)) in cases.iter().enumerate() {
+            let mut seed = 0x10b0_0001u32 + ci as u32 * 997;
+            let mut rf = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) as f32 / 16_777_216.0 - 0.5) * 1.4
+            };
+            let gated = flags.contains(AttnFlags::GATED);
+            let kv_q8 = flags.contains(AttnFlags::KV_Q8);
+            let out_tiles = flags.contains(AttnFlags::OUT_HMX_TILES);
+            let causal = flags.contains(AttnFlags::CAUSAL);
+            let scale = 1.0f32 / (d as f32).sqrt();
+
+            let q_vals: Vec<u16> = (0..nq * hq * d).map(|_| f32_to_half(rf())).collect();
+            let g_vals: Vec<u16> = if gated {
+                (0..nq * hq * d).map(|_| f32_to_half(rf() * 2.0)).collect()
+            } else {
+                Vec::new()
+            };
+            let k_f16: Vec<u16> = (0..hkv * nkv * d).map(|_| f32_to_half(rf())).collect();
+            let v_f16: Vec<u16> = (0..hkv * nkv * d).map(|_| f32_to_half(rf())).collect();
+
+            let q_bytes = q_vals.len() * 2;
+            let gate_off = ((q_bytes + 127) & !127) as u32;
+            let qb = emu
+                .alloc(
+                    0,
+                    (if gated {
+                        gate_off as usize + q_bytes
+                    } else {
+                        q_bytes
+                    })
+                    .div_ceil(4096)
+                        * 4096,
+                )
+                .unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(q_vals.as_ptr() as *const u8, qb.ptr, q_bytes);
+                if gated {
+                    std::ptr::copy_nonoverlapping(
+                        g_vals.as_ptr() as *const u8,
+                        qb.ptr.add(gate_off as usize),
+                        q_bytes,
+                    );
+                }
+            }
+
+            let (kv_head_stride, kvb, v_off, k_ref, v_ref) = if kv_q8 {
+                let row_b = crate::attn_kv_q8_row_bytes(d as u32) as usize;
+                let stride_b = crate::attn_kv_q8_head_stride_bytes(nkv as u32, d as u32) as usize;
+                let tot_b = (hkv - 1) * stride_b + nkv * row_b;
+                let v_off = ((tot_b + 127) & !127) as u32;
+                let kvb = emu
+                    .alloc(0, (v_off as usize + tot_b).div_ceil(4096) * 4096)
+                    .unwrap();
+                let mut k_deq_all = vec![0u16; hkv * nkv * d];
+                let mut v_deq_all = vec![0u16; hkv * nkv * d];
+                for hi in 0..hkv {
+                    let (kq, kd) = quantize_q8_0(&k_f16[hi * nkv * d..(hi + 1) * nkv * d], d);
+                    let (vq, vd) = quantize_q8_0(&v_f16[hi * nkv * d..(hi + 1) * nkv * d], d);
+                    k_deq_all[hi * nkv * d..(hi + 1) * nkv * d].copy_from_slice(&kd);
+                    v_deq_all[hi * nkv * d..(hi + 1) * nkv * d].copy_from_slice(&vd);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            kq.as_ptr(),
+                            kvb.ptr.add(hi * stride_b),
+                            kq.len(),
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            vq.as_ptr(),
+                            kvb.ptr.add(v_off as usize + hi * stride_b),
+                            vq.len(),
+                        );
+                    }
+                }
+                (stride_b as u32, kvb, v_off, k_deq_all, v_deq_all)
+            } else {
+                let stride_e = ((nkv * d) + 63) & !63;
+                let tot_b = ((hkv - 1) * stride_e + nkv * d) * 2;
+                let v_off = ((tot_b + 127) & !127) as u32;
+                let kvb = emu
+                    .alloc(0, (v_off as usize + tot_b).div_ceil(4096) * 4096)
+                    .unwrap();
+                for hi in 0..hkv {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            k_f16[hi * nkv * d..].as_ptr() as *const u8,
+                            kvb.ptr.add(hi * stride_e * 2),
+                            nkv * d * 2,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            v_f16[hi * nkv * d..].as_ptr() as *const u8,
+                            kvb.ptr.add(v_off as usize + hi * stride_e * 2),
+                            nkv * d * 2,
+                        );
+                    }
+                }
+                (stride_e as u32, kvb, v_off, k_f16, v_f16)
+            };
+
+            let t_out = if out_tiles { (nq + 31) & !31 } else { nq };
+            let ob = emu
+                .alloc(0, (t_out * hq * d * 2).div_ceil(4096) * 4096)
+                .unwrap();
+
+            let params = AttnParams {
+                q_slot: qb.slot,
+                q_off: 0,
+                kv_slot: kvb.slot,
+                k_off: 0,
+                v_off,
+                o_slot: ob.slot,
+                o_off: 0,
+                gate_off: if gated { gate_off } else { ATTN_GATE_NONE },
+                nq: nq as u32,
+                nkv: nkv as u32,
+                hq: hq as u32,
+                hkv: hkv as u32,
+                q_pos0: q_pos0 as u32,
+                kv_head_stride_elems: kv_head_stride,
+                scale_f32_bits: scale.to_bits(),
+                flags,
+                head_dim: d as u32,
+            };
+            emu.attn(0, &params).unwrap();
+
+            // Verify bit-exact match against FP32 reference on the dequantized KV!
+            let ref_o = attn_ref_f32_d(
+                &q_vals,
+                if gated { Some(&g_vals) } else { None },
+                &k_ref,
+                &v_ref,
+                nq,
+                nkv,
+                hq,
+                hkv,
+                q_pos0,
+                nkv * d,
+                d,
+                scale,
+                causal,
+            );
+            let mut got = vec![0u16; t_out * hq * d];
+            unsafe {
+                std::ptr::copy_nonoverlapping(ob.ptr, got.as_mut_ptr() as *mut u8, got.len() * 2);
+            }
+            if !out_tiles {
+                assert_eq!(got, ref_o, "wave10b emu row-major mismatch case {ci}");
+            } else {
+                let nkt = hq * (d / 32);
+                for t in 0..t_out {
+                    for h in 0..hq {
+                        for dim in 0..d {
+                            let rt = t / 32;
+                            let kt = h * (d / 32) + dim / 32;
+                            let v = got[(rt * nkt + kt) * TILE_ELMS + tile_idx(t % 32, dim % 32)];
+                            let exp = if t < nq {
+                                ref_o[(t * hq + h) * d + dim]
+                            } else {
+                                0u16
+                            };
+                            assert_eq!(
+                                v, exp,
+                                "wave10b emu tiled mismatch case {ci} t={t} h={h} dim={dim}"
+                            );
+                        }
+                    }
+                }
+            }
+            emu.free_last(ob).unwrap();
+            emu.free_last(kvb).unwrap();
+            emu.free_last(qb).unwrap();
+        }
     }
 }

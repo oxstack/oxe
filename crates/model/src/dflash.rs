@@ -4745,16 +4745,27 @@ pub fn exact_markov_argmax_parallel<P: Team + ?Sized>(
 // Online SpecCostModel (Optimal Stopping)
 // ---------------------------------------------------------------------------
 
+/// Minimum Block-1 depth-7 survival (`S_7`) required for EcoSpec conditional 2-block chaining
+/// (`T = 9..12`) on wide MoE models (e.g. Qwen4 256E/top-8).
+pub const ECOSPEC_2BLOCK_MIN_S7: f32 = 0.65;
+
+/// Maximum verify batch size (`T = 12`, i.e. 11 drafts) unlocked by EcoSpec auto 2-block chaining
+/// when `S_7 >= ECOSPEC_2BLOCK_MIN_S7` and observed expert overlap justifies the wider batch.
+pub const ECOSPEC_2BLOCK_MAX_VERIFY: usize = 12;
+
+/// Upper bound on observed `chain_novel_ratio` (observed novel experts vs i.i.d. coupon-collector)
+/// below which MoE expert sharing is strong enough to justify EcoSpec conditional 2-block chaining.
+pub const ECOSPEC_MAX_CHAIN_NOVEL_RATIO: f64 = 0.90;
+
 /// Online throughput cost model for optimal draft-length stopping:
 /// Online concave MoE expert-union speculative verify cost model & exact Sequoia/OPT-Tree 2D DP:
 ///
 /// Models verify latency for batch size `M in 1..=16` with `s` sibling branches as:
-///   `V_concave(M, s) = V_fixed + c_exp * U_{E,K}((M - s) + sibling_alpha * s) + c_tok * (M - 1)`
-/// where `U_{E,K}(n_eff) = E * (1 - (1 - K / E)^n_eff)` is the analytical expected distinct
-/// routed expert union per MoE layer (`E = n_expert`, `K = n_expert_used`; defaults to MiniCPM5
-/// `160E/top-16` with cold-start prior `V_fixed = 10.41, c_exp = 0.443, c_tok = 0.55,
-/// sibling_alpha = 0.65`, where `dV/dT` drops `3.4x` from `6.93 ms/tok` at `T=2` to `2.01 ms/tok`
-/// at `T=16`). For dense models (`E == 0`, e.g. Nanbeige4.3-3B), `c_exp = 0`.
+///   `V_concave(M, s) = V_fixed + c_exp * U_cal(M, s) + c_tok * (M - 1)`
+/// where `U_cal(M, s)` is the online-calibrated expected distinct routed expert union per MoE
+/// layer (combining analytical `U_{E,K}((M - s) + sibling_alpha * s)` with online EWMA of actual
+/// observed `unique_experts_per_layer` distinguishing high-overlap copy/syntax chains vs
+/// novel-token prose branches). For dense models (`E == 0`, e.g. Nanbeige4.3-3B), `c_exp = 0`.
 #[derive(Clone, Debug)]
 pub struct SpecCostModel {
     /// EWMA neural draft time (ms).
@@ -4768,6 +4779,18 @@ pub struct SpecCostModel {
     /// MoE geometry (`n_expert == 0` for dense targets).
     n_expert: usize,
     n_expert_used: usize,
+    /// Average DRAM footprint (bytes) of one routed expert (`gate + up + down`, `0` if unknown).
+    expert_bytes: usize,
+    /// Per-width online EWMA of actual observed unique active experts per MoE layer.
+    unique_experts_ewma: [f64; SPEC_TREE_MAX_VERIFY + 1],
+    unique_experts_obs: [u32; SPEC_TREE_MAX_VERIFY + 1],
+    /// Online EWMA ratio `(U_obs - K) / (U_iid - K)` for depth continuations (`s == 0`):
+    /// `< 1.0` = high-overlap copy/syntax chain; `>= 1.0` = novel-token prose dispersion.
+    chain_novel_ratio: f64,
+    /// Online EWMA ratio `(U_obs - K) / (U_iid - K)` for branching verify trees (`s > 0`).
+    branch_novel_ratio: f64,
+    /// Total count of `observe_unique_experts` updates in the current session.
+    novel_ratio_obs: u32,
     /// Online-calibrated concave verify model parameters `(V_fixed, c_exp, c_tok, sibling_alpha)`.
     v_fixed: f64,
     c_exp: f64,
@@ -5065,6 +5088,63 @@ impl SpecCostModel {
             chain_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
             n_expert: 0,
             n_expert_used: 0,
+            expert_bytes: 0,
+            unique_experts_ewma: [0.0; SPEC_TREE_MAX_VERIFY + 1],
+            unique_experts_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            chain_novel_ratio: 1.0,
+            branch_novel_ratio: 1.0,
+            novel_ratio_obs: 0,
+            v_fixed: prior_v_fixed,
+            c_exp: 0.0,
+            c_tok: prior_c_tok,
+            sibling_alpha: 1.0,
+            prior_v_fixed,
+            prior_c_exp: 0.0,
+            prior_c_tok,
+            cal_pred_sum: 24.0,
+            cal_acc_sum: 24.0,
+            slot_succ: [0.75; SPEC_TREE_MAX_VERIFY],
+            slot_tries: [1.0; SPEC_TREE_MAX_VERIFY],
+            cal_pred_sum_fast: 24.0,
+            cal_acc_sum_fast: 24.0,
+            slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
+            slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
+        }
+    }
+
+    /// Construct a flat-tile Hexagon HMX dense verify cost model (`T = 6..16` all execute in ONE
+    /// 32-row HMX tile, so marginal per-token verify latency `c_tok` is near zero).
+    /// Anchored to live Snapdragon X measurements on Nanbeige4.3-3B (`V_hmx(6..16) ≈ 85 ms`,
+    /// `c_tok ≈ 0.5 ms/tok`, `draft_ms ≈ 11 ms` on unclamped `verify_pool`).
+    pub fn for_dense_npu_verify(n_layer: usize, n_embd: usize, n_ff: usize) -> Self {
+        const NANBEIGE_REF_MACS: f64 = 44.0 * (3.0 * 3072.0 * 10_752.0 + 3.0 * 3072.0 * 3072.0);
+        let nl = n_layer.max(1) as f64;
+        let ne = n_embd.max(64) as f64;
+        let nf = (if n_ff > 0 {
+            n_ff
+        } else {
+            n_embd.saturating_mul(4)
+        })
+        .max(64) as f64;
+        let active_macs = nl * (3.0 * ne * nf + 3.0 * ne * ne);
+        let scale = active_macs / NANBEIGE_REF_MACS;
+        let prior_v_fixed = (85.0 * scale).clamp(5.0, 220.0);
+        let prior_c_tok = (0.5 * scale).clamp(0.1, 8.0);
+        let draft_ms = (11.0 * (ne / 3072.0).powi(2)).clamp(2.0, 35.0);
+        Self {
+            draft_ms,
+            draft_obs: 0,
+            verify_ms: [0.0; SPEC_TREE_MAX_VERIFY + 1],
+            verify_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            chain_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            n_expert: 0,
+            n_expert_used: 0,
+            expert_bytes: 0,
+            unique_experts_ewma: [0.0; SPEC_TREE_MAX_VERIFY + 1],
+            unique_experts_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            chain_novel_ratio: 1.0,
+            branch_novel_ratio: 1.0,
+            novel_ratio_obs: 0,
             v_fixed: prior_v_fixed,
             c_exp: 0.0,
             c_tok: prior_c_tok,
@@ -5125,6 +5205,12 @@ impl SpecCostModel {
             chain_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
             n_expert: if is_moe { n_expert } else { 0 },
             n_expert_used: if is_moe { n_expert_used } else { 0 },
+            expert_bytes: 0,
+            unique_experts_ewma: [0.0; SPEC_TREE_MAX_VERIFY + 1],
+            unique_experts_obs: [0; SPEC_TREE_MAX_VERIFY + 1],
+            chain_novel_ratio: 1.0,
+            branch_novel_ratio: 1.0,
+            novel_ratio_obs: 0,
             v_fixed: prior_v_fixed,
             c_exp: prior_c_exp,
             c_tok: prior_c_tok,
@@ -5161,6 +5247,11 @@ impl SpecCostModel {
         self.cal_acc_sum_fast = 24.0;
         self.slot_succ_fast = [0.75; SPEC_TREE_MAX_VERIFY];
         self.slot_tries_fast = [1.0; SPEC_TREE_MAX_VERIFY];
+        self.unique_experts_ewma = [0.0; SPEC_TREE_MAX_VERIFY + 1];
+        self.unique_experts_obs = [0; SPEC_TREE_MAX_VERIFY + 1];
+        self.chain_novel_ratio = 1.0;
+        self.branch_novel_ratio = 1.0;
+        self.novel_ratio_obs = 0;
         if reset_verify_for_ctx_drop {
             self.verify_ms = [0.0; SPEC_TREE_MAX_VERIFY + 1];
             self.verify_obs = [0; SPEC_TREE_MAX_VERIFY + 1];
@@ -5224,6 +5315,59 @@ impl SpecCostModel {
         e_gain_b2 / extra_ms.max(1e-3) > cur_tps
     }
 
+    /// EcoSpec conditional 2-block chaining gate (`T = 9..12`) for wide MoE models:
+    /// unlocks Block 2 ONLY when:
+    /// 1. Block-1 depth-7 survival `s7 >= ECOSPEC_2BLOCK_MIN_S7` (`0.65`),
+    /// 2. `max_verify >= 9` (target capped to `ECOSPEC_2BLOCK_MAX_VERIFY = 12`),
+    /// 3. Online expert calibration has observed genuine expert sharing
+    ///    (`novel_ratio_obs > 0 && chain_novel_ratio < ECOSPEC_MAX_CHAIN_NOVEL_RATIO`), and
+    /// 4. Calibrated expert-byte expected throughput `(b1_exp_toks + e_gain_b2) / (t_b1 + t_b2 + V_cal(target_m))`
+    ///    is strictly higher than Block-1 throughput `b1_exp_toks / (t_b1 + V_cal(b1_m))`.
+    pub fn should_chain_second_block_ecospec(
+        &self,
+        max_verify: usize,
+        s7: f32,
+        b1_exp_toks: f64,
+        b1_nodes: usize,
+        b1_draft_ms: f64,
+    ) -> bool {
+        if !self.is_moe()
+            || max_verify < 9
+            || s7 < ECOSPEC_2BLOCK_MIN_S7
+            || self.novel_ratio_obs == 0
+            || self.chain_novel_ratio >= ECOSPEC_MAX_CHAIN_NOVEL_RATIO
+        {
+            return false;
+        }
+        let b1_m = b1_nodes.clamp(1, SPEC_TREE_MAX_VERIFY);
+        let target_m = max_verify.min(ECOSPEC_2BLOCK_MAX_VERIFY);
+        if target_m <= b1_m {
+            return false;
+        }
+        let rem_drafts = (target_m - b1_m).min(DFLASH2_MAX_DRAFT);
+        let t_b1 = if b1_draft_ms.is_finite() && b1_draft_ms > 0.0 {
+            b1_draft_ms
+        } else {
+            self.draft_ms.max(0.1)
+        };
+        let t_b2 = self.draft_ms.max(0.1);
+        let v_b1 = self.predict_verify_ms(b1_m);
+        let v_target = self.predict_verify_ms(target_m).max(v_b1);
+        let b1_toks = b1_exp_toks.max(1.0);
+        let b1_tps = b1_toks / (t_b1 + v_b1);
+
+        let s7_f = (s7 as f64).clamp(0.0, 1.0);
+        let r = s7_f.powf(1.0 / 7.0);
+        let mut e_gain_b2 = 0.0f64;
+        let mut cur = s7_f;
+        for _ in 0..rem_drafts {
+            cur *= r;
+            e_gain_b2 += cur;
+        }
+        let b2_tps = (b1_toks + e_gain_b2) / (t_b1 + t_b2 + v_target);
+        b2_tps > b1_tps + 1e-12
+    }
+
     #[inline]
     pub fn is_moe(&self) -> bool {
         self.n_expert > 0 && self.n_expert_used > 0 && self.n_expert_used < self.n_expert
@@ -5259,6 +5403,42 @@ impl SpecCostModel {
         self.sibling_alpha
     }
 
+    /// Configure the average DRAM footprint (bytes) of one routed expert (`gate + up + down`).
+    #[inline]
+    pub fn set_expert_bytes(&mut self, bytes_per_expert: usize) {
+        self.expert_bytes = bytes_per_expert;
+    }
+
+    #[inline]
+    pub fn expert_bytes(&self) -> usize {
+        self.expert_bytes
+    }
+
+    #[inline]
+    pub fn chain_novel_ratio(&self) -> f64 {
+        self.chain_novel_ratio
+    }
+
+    #[inline]
+    pub fn branch_novel_ratio(&self) -> f64 {
+        self.branch_novel_ratio
+    }
+
+    #[inline]
+    pub fn novel_ratio_obs(&self) -> u32 {
+        self.novel_ratio_obs
+    }
+
+    /// Online EWMA of observed unique active experts per layer at linear width `m` (if observed).
+    #[inline]
+    pub fn observed_unique_experts(&self, m: usize) -> Option<f64> {
+        if m == 0 || m > SPEC_TREE_MAX_VERIFY || self.unique_experts_obs[m] == 0 {
+            None
+        } else {
+            Some(self.unique_experts_ewma[m])
+        }
+    }
+
     /// Whether at least one direct plain (`M = 1`) target step has been observed in this session.
     #[inline]
     pub fn has_plain_obs(&self) -> bool {
@@ -5290,6 +5470,213 @@ impl SpecCostModel {
         e * (1.0 - p_miss.powf(n_eff))
     }
 
+    /// Record actual measured mean `unique_per_layer` active routed experts observed during a
+    /// verify pass of width `m` with `n_siblings` sibling branches.
+    ///
+    /// Distinguishes high-overlap copy/syntax chains (`chain_novel_ratio < 1.0`) from novel-token
+    /// prose branches (`chain_novel_ratio >= 1.0` / `branch_novel_ratio >= 1.0`) so subsequent
+    /// tree pricing and conditional 2-block sizing reflect real expert DRAM bytes instead of
+    /// static i.i.d. coupon-collector assumptions.
+    pub fn observe_unique_experts(&mut self, m: usize, n_siblings: usize, unique_per_layer: f64) {
+        if !self.is_moe()
+            || m == 0
+            || m > SPEC_TREE_MAX_VERIFY
+            || !unique_per_layer.is_finite()
+            || unique_per_layer <= 0.0
+        {
+            return;
+        }
+        let e = self.n_expert as f64;
+        let k = self.n_expert_used as f64;
+        let max_u = e.min(m as f64 * k);
+        let u_obs = unique_per_layer.clamp(k, max_u);
+        let s = n_siblings.min(m.saturating_sub(2));
+        if s == 0 {
+            if self.unique_experts_obs[m] == 0 {
+                self.unique_experts_ewma[m] = u_obs;
+            } else {
+                self.unique_experts_ewma[m] = 0.75 * self.unique_experts_ewma[m] + 0.25 * u_obs;
+            }
+            self.unique_experts_obs[m] = self.unique_experts_obs[m].saturating_add(1);
+            if m >= 2 {
+                let u_iid = self.expected_expert_union(m as f64);
+                let denom = (u_iid - k).max(1e-6);
+                let ratio = ((u_obs - k) / denom).clamp(0.25, 1.35);
+                if self.novel_ratio_obs == 0 {
+                    self.chain_novel_ratio = (0.5 * 1.0 + 0.5 * ratio).clamp(0.25, 1.35);
+                } else {
+                    self.chain_novel_ratio =
+                        (0.75 * self.chain_novel_ratio + 0.25 * ratio).clamp(0.25, 1.35);
+                }
+                self.novel_ratio_obs = self.novel_ratio_obs.saturating_add(1);
+            }
+        } else if m >= 2 {
+            let n_eff = (m - s) as f64 + self.sibling_alpha * (s as f64);
+            let u_iid = self.expected_expert_union(n_eff);
+            let denom = (u_iid - k).max(1e-6);
+            let ratio = ((u_obs - k) / denom).clamp(0.25, 1.35);
+            if self.novel_ratio_obs == 0 {
+                self.branch_novel_ratio = (0.5 * 1.0 + 0.5 * ratio).clamp(0.25, 1.35);
+            } else {
+                self.branch_novel_ratio =
+                    (0.75 * self.branch_novel_ratio + 0.25 * ratio).clamp(0.25, 1.35);
+            }
+            self.novel_ratio_obs = self.novel_ratio_obs.saturating_add(1);
+        }
+        self.refit_concave();
+    }
+
+    /// Online-calibrated expected distinct routed experts activated per MoE layer for batch width
+    /// `m` with `n_siblings` sibling branches.
+    ///
+    /// Reduces identically to [`Self::expected_expert_union`] before any online unique-expert
+    /// measurements arrive, and smoothly adapts to observed expert overlap on copy/syntax chains
+    /// vs novel-token prose branches once [`Self::observe_unique_experts`] is called.
+    #[inline]
+    pub fn calibrated_expert_union(&self, m: usize, n_siblings: usize) -> f64 {
+        if !self.is_moe() || m == 0 {
+            return 0.0;
+        }
+        let m = m.clamp(1, SPEC_TREE_MAX_VERIFY);
+        let k = self.n_expert_used as f64;
+        if m == 1 {
+            return k;
+        }
+        let e = self.n_expert as f64;
+        let s = n_siblings.min(m.saturating_sub(2));
+        let n_eff = (m - s) as f64 + self.sibling_alpha * (s as f64);
+        let u_iid = self.expected_expert_union(n_eff);
+        let depth_nodes = (m - 1 - s) as f64;
+        let sib_nodes = s as f64;
+        let rho = (depth_nodes * self.chain_novel_ratio + sib_nodes * self.branch_novel_ratio)
+            / ((m - 1) as f64).max(1.0);
+        let max_u = e.min(m as f64 * k);
+        let u_param = (k + rho * (u_iid - k).max(0.0)).clamp(k, max_u);
+
+        let obs = self.unique_experts_obs[m];
+        if obs == 0 {
+            return u_param;
+        }
+        let w = if obs >= 2 { 0.75 } else { 0.5 };
+        if s == 0 {
+            (w * self.unique_experts_ewma[m] + (1.0 - w) * u_param).clamp(k, max_u)
+        } else {
+            let u_chain_iid = self.expected_expert_union(m as f64);
+            let u_chain_param =
+                (k + self.chain_novel_ratio * (u_chain_iid - k).max(0.0)).clamp(k, max_u);
+            let novel_chain = (u_chain_param - k).max(1e-6);
+            let tree_frac = ((u_param - k) / novel_chain).clamp(0.35, 1.35);
+            let direct_tree =
+                (k + (self.unique_experts_ewma[m] - k).max(0.0) * tree_frac).clamp(k, max_u);
+            (w * direct_tree + (1.0 - w) * u_param).clamp(k, max_u)
+        }
+    }
+
+    /// Expected novel routed experts per MoE layer beyond single-token decode (`U_cal(m, s) - K`).
+    #[inline]
+    pub fn expected_novel_experts(&self, m: usize, n_siblings: usize) -> f64 {
+        if !self.is_moe() || m <= 1 {
+            return 0.0;
+        }
+        (self.calibrated_expert_union(m, n_siblings) - self.n_expert_used as f64).max(0.0)
+    }
+
+    /// Expected total routed-expert DRAM bytes per layer (`expert_bytes * U_cal(m, s)`).
+    #[inline]
+    pub fn expected_expert_dram_bytes(&self, m: usize, n_siblings: usize) -> f64 {
+        self.expert_bytes as f64 * self.calibrated_expert_union(m, n_siblings)
+    }
+
+    /// Expected novel routed-expert DRAM bytes per layer beyond single-token decode.
+    #[inline]
+    pub fn expected_novel_expert_dram_bytes(&self, m: usize, n_siblings: usize) -> f64 {
+        self.expert_bytes as f64 * self.expected_novel_experts(m, n_siblings)
+    }
+
+    /// Marginal novel experts added by growing a `(cur_m, cur_sibs)` verify tree by one node
+    /// (either a depth continuation when `!add_sibling` or a sibling branch when `add_sibling`).
+    #[inline]
+    pub fn marginal_novel_experts(&self, cur_m: usize, cur_sibs: usize, add_sibling: bool) -> f64 {
+        if !self.is_moe() || cur_m == 0 || cur_m >= SPEC_TREE_MAX_VERIFY {
+            return 0.0;
+        }
+        let next_m = cur_m + 1;
+        let next_s = (cur_sibs + usize::from(add_sibling)).min(next_m.saturating_sub(2));
+        (self.calibrated_expert_union(next_m, next_s)
+            - self.calibrated_expert_union(cur_m, cur_sibs))
+        .max(0.0)
+    }
+
+    /// Marginal routed-expert DRAM bytes per layer added by one speculative branch node.
+    #[inline]
+    pub fn marginal_expert_dram_bytes(
+        &self,
+        cur_m: usize,
+        cur_sibs: usize,
+        add_sibling: bool,
+    ) -> f64 {
+        self.expert_bytes as f64 * self.marginal_novel_experts(cur_m, cur_sibs, add_sibling)
+    }
+
+    /// Fraction of routed-expert slots shared across tokens in a `(m, n_siblings)` verify tree
+    /// (`1.0 - U_cal(m, s) / (m * K)`): `0.0` = disjoint experts, higher = stronger reuse.
+    #[inline]
+    pub fn expert_overlap_ratio(&self, m: usize, n_siblings: usize) -> f64 {
+        if !self.is_moe() || m <= 1 {
+            return 0.0;
+        }
+        let total_slots = (m as f64) * (self.n_expert_used as f64);
+        if total_slots <= 0.0 {
+            return 0.0;
+        }
+        (1.0 - self.calibrated_expert_union(m, n_siblings) / total_slots).clamp(0.0, 1.0)
+    }
+
+    /// Novel-expert-aware verify width cap for candidate tree `cand` under calibrated MoE
+    /// expert-byte pricing:
+    /// - On high-dispersion novel-token prose (`chain_novel_ratio >= 0.95` on `>= 128E` MoE),
+    ///   prevents low-confidence tail branches from blowing up unique expert DRAM reads.
+    /// - On high-overlap copy/syntax chains (`chain_novel_ratio < 0.90`), preserves full width
+    ///   (including `T = 9..12` conditional 2-block chains).
+    pub fn recommended_width_cap_expert_bytes(
+        &self,
+        cand: &CandidateTree,
+        n: usize,
+        max_verify: usize,
+        cal: f64,
+    ) -> usize {
+        let mut budget = max_verify.clamp(1, SPEC_TREE_MAX_VERIFY).min(n.max(1));
+        if self.n_expert >= 128 && self.n_expert_used >= 12 && budget > 6 {
+            let mut s4_sum = 0.0f64;
+            for u in 1..n {
+                if cand.depth[u] == 4 {
+                    s4_sum += (cand.raw_survivals[u] as f64 * cal).clamp(0.0, 1.0);
+                }
+            }
+            if s4_sum < 0.60 {
+                budget = budget.min(6);
+            }
+        } else if self.is_moe()
+            && self.n_expert >= 128
+            && self.novel_ratio_obs > 0
+            && self.chain_novel_ratio >= 0.95
+            && budget > 6
+        {
+            let mut s4_sum = 0.0f64;
+            for u in 1..n {
+                if cand.depth[u] == 4 {
+                    s4_sum += (cand.raw_survivals[u] as f64 * cal).clamp(0.0, 1.0);
+                }
+            }
+            if s4_sum < 0.55 {
+                budget = budget.min(6);
+            } else if budget > 8 {
+                budget = budget.min(8);
+            }
+        }
+        budget
+    }
+
     /// Count sibling branches in a rooted verify tree (`parents[0] == -1`, `0 <= parents[i] < i`).
     /// Each parent's first child is a depth continuation; additional children are sibling branches.
     #[inline]
@@ -5311,13 +5698,13 @@ impl SpecCostModel {
         (parents.len() - 1).saturating_sub(distinct_parents)
     }
 
-    /// Pure parametric concave verify latency `V_concave(M, s)` (ms).
+    /// Pure parametric concave verify latency `V_concave(M, s)` (ms), incorporating online
+    /// calibrated unique-expert counts when available.
     #[inline]
     pub fn concave_verify_ms(&self, m: usize, n_siblings: usize) -> f64 {
         let m = m.clamp(1, SPEC_TREE_MAX_VERIFY);
         let s = n_siblings.min(m.saturating_sub(2));
-        let n_eff = (m - s) as f64 + self.sibling_alpha * (s as f64);
-        let u = self.expected_expert_union(n_eff);
+        let u = self.calibrated_expert_union(m, s);
         (self.v_fixed + self.c_exp * u + self.c_tok * (m - 1) as f64).max(0.5)
     }
 
@@ -5516,15 +5903,15 @@ impl SpecCostModel {
             let m = obs_m[0];
             let y = obs_y[0];
             let prior_y = self.prior_v_fixed
-                + self.prior_c_exp * self.expected_expert_union(m as f64)
+                + self.prior_c_exp * self.calibrated_expert_union(m, 0)
                 + self.prior_c_tok * (m - 1) as f64;
             let ratio = (y / prior_y.max(0.5)).clamp(0.1, 20.0);
             if m > 1 && ratio > 1.0 {
                 // Never scale V(1) upward from a single slow V(m>1) measurement (e.g. cold V(8)
                 // on 160E MoE): anchor V(1) at its prior and attribute excess latency to marginal
                 // multi-lane cost so V(m) matches `y` without distorting plain-decode TPS!
-                let u1 = self.expected_expert_union(1.0);
-                let um = self.expected_expert_union(m as f64);
+                let u1 = self.calibrated_expert_union(1, 0);
+                let um = self.calibrated_expert_union(m, 0);
                 let prior_v1 = self.prior_v_fixed + self.prior_c_exp * u1;
                 self.v_fixed = self.prior_v_fixed.max(0.5);
                 self.c_exp = self.prior_c_exp;
@@ -5562,11 +5949,11 @@ impl SpecCostModel {
             return;
         }
 
-        let u1 = self.expected_expert_union(1.0);
+        let u1 = self.calibrated_expert_union(1, 0);
         if n == 2 {
             // 2 observed widths: fit intercept + scale along prior concave shape.
             let phi = |m: usize| -> f64 {
-                self.prior_c_exp * (self.expected_expert_union(m as f64) - u1)
+                self.prior_c_exp * (self.calibrated_expert_union(m, 0) - u1)
                     + self.prior_c_tok * (m - 1) as f64
             };
             let p0 = phi(obs_m[0]);
@@ -5590,7 +5977,7 @@ impl SpecCostModel {
         for i in 0..n {
             let m = obs_m[i];
             prior_sum += self.prior_v_fixed
-                + self.prior_c_exp * self.expected_expert_union(m as f64)
+                + self.prior_c_exp * self.calibrated_expert_union(m, 0)
                 + self.prior_c_tok * (m - 1) as f64;
             y_sum += obs_y[i];
         }
@@ -5604,11 +5991,7 @@ impl SpecCostModel {
         let mut b = [0.0f64; 3];
         for i in 0..n {
             let m = obs_m[i];
-            let f = [
-                1.0,
-                self.expected_expert_union(m as f64) - u1,
-                (m - 1) as f64,
-            ];
+            let f = [1.0, self.calibrated_expert_union(m, 0) - u1, (m - 1) as f64];
             let y = obs_y[i];
             for r in 0..3 {
                 b[r] += f[r] * y;
@@ -5670,7 +6053,7 @@ impl SpecCostModel {
             let nf = n as f64;
             let (mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0);
             for i in 0..n {
-                let x = self.expected_expert_union(obs_m[i] as f64) - u1;
+                let x = self.calibrated_expert_union(obs_m[i], 0) - u1;
                 let y = obs_y[i] - ct * (obs_m[i] - 1) as f64;
                 sx += x;
                 sy += y;
@@ -5686,7 +6069,7 @@ impl SpecCostModel {
                     .map(|i| {
                         let m = obs_m[i];
                         let pred =
-                            vf + ce * self.expected_expert_union(m as f64) + ct * (m - 1) as f64;
+                            vf + ce * self.calibrated_expert_union(m, 0) + ct * (m - 1) as f64;
                         let e = pred - obs_y[i];
                         e * e
                     })
@@ -6014,13 +6397,31 @@ impl SpecCostModel {
         cal: f64,
         extra_draft_ms: f64,
     ) -> SelectedTree {
+        self.select_optimal_subtree_2d_with_npu(cand, max_verify, cal, extra_draft_ms, None)
+    }
+
+    /// Like [`Self::select_optimal_subtree_2d`], with optional piecewise Hexagon HMX flat-tile
+    /// verify pricing `npu_cost = Some((npu_cm, min_t))`: sizes `sz < min_t` are priced on `self`
+    /// (CPU) while sizes `sz >= min_t` are priced on `npu_cm` (flat 32-row HMX tile), allowing
+    /// Tree-DP to jump cleanly into the HMX sweet spot (`T = 6..16`).
+    pub fn select_optimal_subtree_2d_with_npu(
+        &self,
+        cand: &CandidateTree,
+        max_verify: usize,
+        cal: f64,
+        extra_draft_ms: f64,
+        npu_cost: Option<(&SpecCostModel, usize)>,
+    ) -> SelectedTree {
         let n = cand.len.min(TREE_DP_MAX_CAND);
-        let t_draft_b1 = self.draft_ms.max(0.1);
+        let t_draft_b1 = npu_cost
+            .map_or(self.draft_ms, |(nc, _)| nc.draft_ms)
+            .max(0.1);
         let extra = extra_draft_ms.max(0.0);
         let b2_start = cand.block2_start.min(n);
 
         if extra <= 0.0 || b2_start >= n {
-            return self.select_optimal_subtree_2d_raw(cand, n, max_verify, cal, t_draft_b1);
+            return self
+                .select_optimal_subtree_2d_raw(cand, n, max_verify, cal, t_draft_b1, npu_cost);
         }
 
         // Exact piecewise draft-cost optimization:
@@ -6028,10 +6429,16 @@ impl SpecCostModel {
         // 2. Optimal full subtree (`0..n`), charged `draft_ms + extra_draft_ms`.
         // Any Block-1-only subtree in (2) has strictly lower TPS than in (1), so if (2) beats (1)
         // it is mathematically guaranteed to include at least one Block-2 node AND beat Block-1!
-        let best_b1 =
-            self.select_optimal_subtree_2d_raw(cand, b2_start, max_verify, cal, t_draft_b1);
-        let best_b2 =
-            self.select_optimal_subtree_2d_raw(cand, n, max_verify, cal, t_draft_b1 + extra);
+        let best_b1 = self
+            .select_optimal_subtree_2d_raw(cand, b2_start, max_verify, cal, t_draft_b1, npu_cost);
+        let best_b2 = self.select_optimal_subtree_2d_raw(
+            cand,
+            n,
+            max_verify,
+            cal,
+            t_draft_b1 + extra,
+            npu_cost,
+        );
         if best_b2.tps > best_b1.tps + 1e-12 {
             best_b2
         } else {
@@ -6050,7 +6457,7 @@ impl SpecCostModel {
         draft_ms: f64,
     ) -> SelectedTree {
         let n = cand.len.min(TREE_DP_MAX_CAND);
-        self.select_optimal_subtree_2d_raw(cand, n, max_verify, cal, draft_ms.max(0.0))
+        self.select_optimal_subtree_2d_raw(cand, n, max_verify, cal, draft_ms.max(0.0), None)
     }
 
     fn select_optimal_subtree_2d_raw(
@@ -6060,25 +6467,13 @@ impl SpecCostModel {
         max_verify: usize,
         cal: f64,
         t_draft: f64,
+        npu_cost: Option<(&SpecCostModel, usize)>,
     ) -> SelectedTree {
         const MAX_B: usize = SPEC_TREE_MAX_VERIFY;
         const NEG_INF: f32 = f32::NEG_INFINITY;
 
         let n = n.min(cand.len).min(TREE_DP_MAX_CAND);
-        let mut budget = max_verify.clamp(1, MAX_B).min(n.max(1));
-        // Constrain concave 160E/top-16 MoE tree verify budget to T = 4..6 unless total depth-4
-        // calibrated survival S_4 >= 0.60 (prevents wasteful expert-union blow-up on prose/hard code).
-        if self.n_expert >= 128 && self.n_expert_used >= 12 && budget > 6 {
-            let mut s4_sum = 0.0f64;
-            for u in 1..n {
-                if cand.depth[u] == 4 {
-                    s4_sum += (cand.raw_survivals[u] as f64 * cal).clamp(0.0, 1.0);
-                }
-            }
-            if s4_sum < 0.60 {
-                budget = budget.min(6);
-            }
-        }
+        let budget = self.recommended_width_cap_expert_bytes(cand, n, max_verify, cal);
         let mut out = SelectedTree::default();
         if n == 0 {
             return out;
@@ -6225,7 +6620,11 @@ impl SpecCostModel {
                     continue;
                 }
                 let exp_toks = exp_v as f64;
-                let eff_ms = t_draft + self.predict_verify_tree_ms(sz, s);
+                let v_ms = match npu_cost {
+                    Some((nc, min_t)) if sz >= min_t => nc.predict_verify_tree_ms(sz, s),
+                    _ => self.predict_verify_tree_ms(sz, s),
+                };
+                let eff_ms = t_draft + v_ms;
                 let tps = exp_toks / eff_ms.max(1e-3);
                 if tps > best_tps + 1e-12
                     || ((tps - best_tps).abs() <= 1e-12
@@ -9308,6 +9707,7 @@ impl DsparkDriver {
         &mut self,
         eng: &Engine,
         pool: &P,
+        verify_pool: Option<&P>,
         x: u32,
         p: usize,
         source: LinearCopySource,
@@ -9323,7 +9723,8 @@ impl DsparkDriver {
         vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
         self.copy_survivals
             .fill_survivals(source, match_len, k, &mut surv[..n]);
-        let (g, active) = eng.verify_with_survivals(pool, &vt[..n], None, &surv[..n]);
+        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
+        let (g, active) = eng.verify_with_survivals(vpool, &vt[..n], None, &surv[..n]);
         self.recycler.observe_verify(&vt[..active], &g[..active]);
         self.ouroboros
             .harvest_verify_linear(&vt[..active], &g[..active]);
@@ -9399,10 +9800,12 @@ impl DsparkDriver {
 
     /// Execute Arm 2 (`DraftArm::CheapTree`) verify (`0.00 ms` neural draft, exact target verify
     /// with Mid-Verify Lane Drop & Two-Wave `Head`, lazy tap queue, no neural guard update).
+    #[allow(clippy::too_many_arguments)]
     fn execute_cheap_tree<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
         pool: &P,
+        verify_pool: Option<&P>,
         x: u32,
         p: usize,
         tree: &DsparkTreeDraft,
@@ -9411,8 +9814,9 @@ impl DsparkDriver {
         let n = tree.len;
         let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
         let t1 = Instant::now();
+        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
         let (g, active) = eng.verify_with_survivals(
-            pool,
+            vpool,
             &tree.tokens[..n],
             is_tree.then_some(&tree.parents[..n]),
             &tree.survivals[..n],
@@ -9547,6 +9951,20 @@ impl DsparkDriver {
         extra_hints: &[(usize, &[u32])],
         out: &mut Vec<u32>,
     ) {
+        self.step_tree_with_hints_and_verify_pool(eng, pool, None, x, extra_hints, out);
+    }
+
+    /// Like [`Self::step_tree_with_hints`], automatically unclamping `T >= 4` speculative verify
+    /// onto `verify_pool` (e.g. `prefill_pool`, 12c Yoga / 8c Mini) when wider than `pool`.
+    pub fn step_tree_with_hints_and_verify_pool<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        verify_pool: Option<&P>,
+        x: u32,
+        extra_hints: &[(usize, &[u32])],
+        out: &mut Vec<u32>,
+    ) {
         out.clear();
         let p = eng.pos();
         let max_verify = eng
@@ -9575,7 +9993,7 @@ impl DsparkDriver {
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
         let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
         if let Some((src, match_len)) = self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max) {
-            self.execute_linear_copy(eng, pool, x, p, src, match_len, out);
+            self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
         }
 
@@ -9606,7 +10024,7 @@ impl DsparkDriver {
                     );
                     if cheap_tree_beats_neural(&cheap_sel, &self.cost_model, &self.guard) {
                         let tree = cheap_sel.to_dspark_tree();
-                        self.execute_cheap_tree(eng, pool, x, p, &tree, out);
+                        self.execute_cheap_tree(eng, pool, verify_pool, x, p, &tree, out);
                         return;
                     }
                 }
@@ -9760,8 +10178,9 @@ impl DsparkDriver {
 
         // 3. Target tree verification with mid-verify lane dropping!
         let n = tree.len;
+        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
         let (g, active) = eng.verify_with_survivals(
-            pool,
+            vpool,
             &tree.tokens[..n],
             Some(&tree.parents[..n]),
             &tree.survivals[..n],
@@ -9915,11 +10334,25 @@ impl DsparkDriver {
         extra_hints: &[(usize, &[u32])],
         out: &mut Vec<u32>,
     ) {
+        self.step_with_hints_and_verify_pool(eng, pool, None, x, extra_hints, out);
+    }
+
+    /// Like [`Self::step_with_hints`], automatically unclamping `T >= 4` speculative verify onto
+    /// `verify_pool` (e.g. `prefill_pool`, 12c Yoga / 8c Mini) when wider than `pool`.
+    pub fn step_with_hints_and_verify_pool<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        verify_pool: Option<&P>,
+        x: u32,
+        extra_hints: &[(usize, &[u32])],
+        out: &mut Vec<u32>,
+    ) {
         if self.tree_enabled
             && eng.plan.desc.n_recurrent() == 0
             && self.model.markov_mode == MarkovMode::Top64
         {
-            self.step_tree_with_hints(eng, pool, x, extra_hints, out);
+            self.step_tree_with_hints_and_verify_pool(eng, pool, verify_pool, x, extra_hints, out);
             return;
         }
         out.clear();
@@ -9939,7 +10372,7 @@ impl DsparkDriver {
         // Arm 1: `LinearCopy` (SAM / indent re-anchor / 1-token skip-anchor with empirical survivals!).
         let sam_min_match = if eng.is_fast_mode() { 3 } else { SAM_MIN_MATCH };
         if let Some((src, match_len)) = self.try_linear_copy_sam(x, p, sam_min_match, k_max) {
-            self.execute_linear_copy(eng, pool, x, p, src, match_len, out);
+            self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
         }
 
@@ -9970,7 +10403,7 @@ impl DsparkDriver {
                     );
                     if cheap_tree_beats_neural(&cheap_sel, &self.cost_model, &self.guard) {
                         let tree = cheap_sel.to_dspark_tree();
-                        self.execute_cheap_tree(eng, pool, x, p, &tree, out);
+                        self.execute_cheap_tree(eng, pool, verify_pool, x, p, &tree, out);
                         return;
                     }
                 }
@@ -10017,7 +10450,8 @@ impl DsparkDriver {
         let mut vt = [0u32; MAX_LANES];
         vt[0] = x;
         vt[1..=k].copy_from_slice(&drafts[..k]);
-        let g = eng.verify(pool, &vt[..=k]);
+        let vpool = eng.select_verify_team_for(pool, verify_pool, k + 1);
+        let g = eng.verify(vpool, &vt[..=k]);
         self.recycler.observe_verify(&vt[..=k], &g[..=k]);
         self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
         let mut a = 0usize;
@@ -16582,6 +17016,9 @@ pub struct DFlash2Driver {
     pub two_block_enabled: bool,
     two_block_explicit: bool,
     pub cost_model: SpecCostModel,
+    /// Separate flat-tile Hexagon HMX dense verify cost model (`T = 6..16`) so `:fast`/`:turbo`
+    /// HMX timings never pollute `:strict` CPU Tree-DP and vice versa.
+    pub npu_cost_model: SpecCostModel,
     pub guard: DsparkGuard,
     pub copy_survivals: CopySurvivalEstimator,
     pub indent_table: IndentReanchorTable,
@@ -16625,6 +17062,11 @@ impl DFlash2Driver {
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
+            npu_cost_model: SpecCostModel::for_dense_npu_verify(
+                eng.plan.desc.n_layer,
+                eng.plan.desc.n_embd,
+                eng.plan.desc.ff_dense,
+            ),
             guard: DsparkGuard::new_for_model(eng.plan.desc.n_expert > 0),
             copy_survivals: CopySurvivalEstimator::new(),
             indent_table: IndentReanchorTable::default(),
@@ -16682,6 +17124,7 @@ impl DFlash2Driver {
         self.ouroboros.reset();
         self.copyro_bandit.reset();
         self.cost_model.reset_session(ctx_drop);
+        self.npu_cost_model.reset_session(ctx_drop);
         self.guard.reset();
         self.copy_survivals.reset();
         self.last = None;
@@ -16696,6 +17139,7 @@ impl DFlash2Driver {
             self.recycler.reset();
             self.ouroboros.reset();
             self.cost_model.reset_session(ctx_drop);
+            self.npu_cost_model.reset_session(ctx_drop);
             self.guard.reset();
         }
         self.last = None;
@@ -16743,6 +17187,7 @@ impl DFlash2Driver {
         let ctx_drop = prev_len > snap.kv_len.saturating_add(256);
         if ctx_drop || snap.kv_len < 64 {
             self.cost_model.reset_session(ctx_drop);
+            self.npu_cost_model.reset_session(ctx_drop);
             self.guard.reset();
             if let Some(vh) = &mut self.model.vocab_head {
                 vh.reset_dynamic();
@@ -16824,6 +17269,7 @@ impl DFlash2Driver {
         let ctx_drop = prev_len > kv_len.saturating_add(256);
         if ctx_drop || kv_len < 64 {
             self.cost_model.reset_session(ctx_drop);
+            self.npu_cost_model.reset_session(ctx_drop);
             self.guard.reset();
         }
         self.model.observe_tokens(&sam_tokens);
@@ -17007,6 +17453,7 @@ impl DFlash2Driver {
         &mut self,
         eng: &Engine,
         pool: &P,
+        verify_pool: Option<&P>,
         x: u32,
         p: usize,
         source: LinearCopySource,
@@ -17022,7 +17469,8 @@ impl DFlash2Driver {
         vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
         self.copy_survivals
             .fill_survivals(source, match_len, k, &mut surv[..n]);
-        let (g, active) = eng.verify_with_survivals(pool, &vt[..n], None, &surv[..n]);
+        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
+        let (g, active) = eng.verify_with_survivals(vpool, &vt[..n], None, &surv[..n]);
         self.recycler.observe_verify(&vt[..active], &g[..active]);
         self.ouroboros
             .harvest_verify_linear(&vt[..active], &g[..active]);
@@ -17049,15 +17497,27 @@ impl DFlash2Driver {
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         self.copy_survivals.observe(source, k, a);
         let drop_layer = eng.last_verify_drop_layer();
-        self.cost_model.observe_verify_tree_with_drop(
-            n,
-            active,
-            0,
-            0,
-            drop_layer,
-            eng.plan.desc.n_layer,
-            verify_ms,
-        );
+        if eng.npu_dense_verify_active(n) {
+            self.npu_cost_model.observe_verify_tree_with_drop(
+                n,
+                active,
+                0,
+                0,
+                drop_layer,
+                eng.plan.desc.n_layer,
+                verify_ms,
+            );
+        } else {
+            self.cost_model.observe_verify_tree_with_drop(
+                n,
+                active,
+                0,
+                0,
+                drop_layer,
+                eng.plan.desc.n_layer,
+                verify_ms,
+            );
+        }
 
         self.commit_taps.clear();
         for ln in 0..=a {
@@ -17096,10 +17556,12 @@ impl DFlash2Driver {
         s.inject_s += (t3 - t2).as_secs_f64();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_cheap_tree<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
         pool: &P,
+        verify_pool: Option<&P>,
         x: u32,
         p: usize,
         tree: &DsparkTreeDraft,
@@ -17108,8 +17570,9 @@ impl DFlash2Driver {
         let n = tree.len;
         let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
         let t1 = Instant::now();
+        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
         let (g, active) = eng.verify_with_survivals(
-            pool,
+            vpool,
             &tree.tokens[..n],
             is_tree.then_some(&tree.parents[..n]),
             &tree.survivals[..n],
@@ -17234,6 +17697,21 @@ impl DFlash2Driver {
         extra_hints: &[(usize, &[u32])],
         out: &mut Vec<u32>,
     ) {
+        self.step_with_hints_and_verify_pool(eng, pool, None, x, extra_hints, out);
+    }
+
+    /// Like [`Self::step_with_hints`], automatically unclamping `T >= 4` speculative verify and
+    /// wide DFlash2 drafting onto `verify_pool` (e.g. `prefill_pool`, 12c Yoga / 8c Mini) when
+    /// wider than `pool`, and using flat-tile HMX Tree-DP whenever `eng.npu_dense_verify_ready()`.
+    pub fn step_with_hints_and_verify_pool<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        verify_pool: Option<&P>,
+        x: u32,
+        extra_hints: &[(usize, &[u32])],
+        out: &mut Vec<u32>,
+    ) {
         out.clear();
         let p = eng.pos();
         let max_verify = eng
@@ -17262,7 +17740,7 @@ impl DFlash2Driver {
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
         let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
         if let Some((src, match_len)) = self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max) {
-            self.execute_linear_copy(eng, pool, x, p, src, match_len, out);
+            self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
         }
 
@@ -17275,6 +17753,8 @@ impl DFlash2Driver {
         let prev_tok = self.sam.tokens().last().copied();
         let use_tree = self.tree_enabled && eng.plan.desc.n_recurrent() == 0;
         let cand_cap = (budget * 2).clamp(16, TREE_DP_MAX_CAND);
+        let npu_ready = eng.npu_dense_verify_ready();
+        let npu_min_t = eng.npu_dense_verify_min_t();
 
         // Guard decision + Arm 2 (`CheapTree`) vs Arm 4 (`Plain`).
         match self.guard.decide() {
@@ -17300,7 +17780,7 @@ impl DFlash2Driver {
                     );
                     if cheap_tree_beats_neural(&cheap_sel, &self.cost_model, &self.guard) {
                         let tree = cheap_sel.to_dspark_tree();
-                        self.execute_cheap_tree(eng, pool, x, p, &tree, out);
+                        self.execute_cheap_tree(eng, pool, verify_pool, x, p, &tree, out);
                         return;
                     }
                 }
@@ -17317,6 +17797,7 @@ impl DFlash2Driver {
         let embd_ref = *eng.weights().get(eng.plan.embd);
         let ext_lm = Self::external_lm_head(eng);
         embed_token(eng, &embd_ref, x as usize, &mut self.anchor_emb_buf);
+        let dpool = eng.select_verify_team_for(pool, verify_pool, self.model.cfg.block_size);
 
         let t0 = Instant::now();
         let mut copyro_arm: Option<CoPyroArm> = None;
@@ -17356,7 +17837,7 @@ impl DFlash2Driver {
             };
             let fast = eng.relax_delta() > 0.0;
             let mut c = self.model.draft_candidate_tree_seeded_with_mode(
-                pool,
+                dpool,
                 x,
                 &self.anchor_emb_buf,
                 p,
@@ -17390,7 +17871,7 @@ impl DFlash2Driver {
         } else {
             let lin = self
                 .model
-                .draft_block(pool, x, &self.anchor_emb_buf, p, k_max, ext_lm);
+                .draft_block(dpool, x, &self.anchor_emb_buf, p, k_max, ext_lm);
             let mut c = CandidateTree::root_only(x);
             let mut par = 0usize;
             for i in 0..lin.len {
@@ -17402,10 +17883,12 @@ impl DFlash2Driver {
         };
         let b1_draft_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.cost_model.observe_draft(b1_draft_ms);
+        self.npu_cost_model.observe_draft(b1_draft_ms);
 
         // 2b. Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK`):
-        // when SAM did not bypass, `budget >= 12`, Block 1 depth-7 survival `S_7 >= 0.55`, AND
-        // the economic cost gate passes (default OFF on MoE when `draft_ms > 4.5 ms`),
+        // when SAM did not bypass, `budget >= 12`, Block 1 depth-7 survival `S_7 >= 0.55`
+        // (`>= 0.35` in `:fast`/`:turbo`), AND the economic cost gate passes (priced on the
+        // flat-tile HMX model when `npu_ready` so Block 2 rides the same 32-row HMX tile!),
         // chain a 2nd DFlash2 micro-pass anchored at `d_7` (`pos = p + 7`) for up to 14 drafts (`T <= 15`).
         let fast = eng.relax_delta() > 0.0;
         let cal = self.cost_model.calibration_factor_for(true, fast);
@@ -17422,7 +17905,12 @@ impl DFlash2Driver {
                 }
                 walk = par as usize;
             }
-            if self.cost_model.should_chain_second_block_cost(
+            let b2_cost = if npu_ready {
+                &self.npu_cost_model
+            } else {
+                &self.cost_model
+            };
+            if b2_cost.should_chain_second_block_cost(
                 self.two_block_enabled,
                 self.two_block_explicit,
                 false,
@@ -17441,7 +17929,7 @@ impl DFlash2Driver {
                     embed_token(eng, &embd_ref, d7_tok as usize, &mut self.anchor_emb_buf);
                     let tb2 = Instant::now();
                     let b2 = self.model.draft_block(
-                        pool,
+                        dpool,
                         d7_tok,
                         &self.anchor_emb_buf,
                         p + b1_depth as usize,
@@ -17463,10 +17951,15 @@ impl DFlash2Driver {
         let t1 = Instant::now();
         let draft_ms = (t1 - t0).as_secs_f64() * 1e3;
 
-        // 2c. Exact Sequoia / OPT-Tree 2D Tree-DP over calibrated verify cost model.
-        let sel = self
-            .cost_model
-            .select_optimal_subtree_2d(&cand, budget, cal, block2_ms);
+        // 2c. Exact Sequoia / OPT-Tree 2D Tree-DP over calibrated verify cost model (with
+        // piecewise flat-tile HMX pricing when `npu_ready` so Tree-DP jumps into `T = 6..16`).
+        let sel = self.cost_model.select_optimal_subtree_2d_with_npu(
+            &cand,
+            budget,
+            cal,
+            block2_ms,
+            npu_ready.then_some((&self.npu_cost_model, npu_min_t)),
+        );
         let tree = sel.to_dspark_tree();
 
         if tree.len <= 1 {
@@ -17485,13 +17978,17 @@ impl DFlash2Driver {
         }
 
         // 3. Target verification (tree or linear) with optional v0.5.11 Nanbeige cascaded
-        // split-loop verify (`:fast` / `:turbo`) or mid-verify lane dropping!
+        // split-loop verify (`:fast` / `:turbo` on CPU-only; skipped when HMX dense verify runs
+        // because HMX executes `T = 6..16` in ONE flat 32-row tile without extra Loop-1 head or
+        // risk of dropping `n_surv < 6` back to CPU!).
         let n = tree.len;
         let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
+        let npu_active = eng.npu_dense_verify_active(n);
         let use_loop1_cascade = eng.plan.desc.num_loops >= 2
             && eng.fast_loop1_cascade()
             && n >= 2
-            && eng.plan.desc.n_recurrent() == 0;
+            && eng.plan.desc.n_recurrent() == 0
+            && !npu_active;
 
         let mut path = [0usize; MAX_LANES];
         let mut orig_path = [0usize; MAX_LANES];
@@ -17500,8 +17997,9 @@ impl DFlash2Driver {
         orig_path[0] = 0;
         let (active, active_sibs) = if use_loop1_cascade {
             // Stage 1: Loop 1 (`0..n_blocks`) + Loop-1 Head across all `n` lanes.
+            let vpool1 = eng.select_verify_team_for(pool, verify_pool, n);
             let l1 = eng.verify_loop1_cached(
-                pool,
+                vpool1,
                 &tree.tokens[..n],
                 is_tree.then_some(&tree.parents[..n]),
                 &mut self.x_loop1_buf,
@@ -17591,8 +18089,9 @@ impl DFlash2Driver {
             }
 
             let surv_is_tree = (1..n_surv).any(|i| surv_parents[i] != (i as i32) - 1);
+            let vpool2 = eng.select_verify_team_for(pool, verify_pool, n_surv);
             let mut g_surv = eng.verify_loop2_only(
-                pool,
+                vpool2,
                 &surv_toks[..n_surv],
                 &self.surv_x_loop1_buf,
                 surv_is_tree.then_some(&surv_parents[..n_surv]),
@@ -17660,8 +18159,9 @@ impl DFlash2Driver {
             let sibs = SpecCostModel::count_tree_siblings(&surv_parents[..n_surv]);
             (n_surv, sibs)
         } else {
+            let vpool = eng.select_verify_team_for(pool, verify_pool, n);
             let (g, active) = eng.verify_with_survivals(
-                pool,
+                vpool,
                 &tree.tokens[..n],
                 is_tree.then_some(&tree.parents[..n]),
                 &tree.survivals[..n],
@@ -17736,15 +18236,27 @@ impl DFlash2Driver {
         } else {
             eng.last_verify_drop_layer()
         };
-        self.cost_model.observe_verify_tree_with_drop(
-            n,
-            active,
-            planned_sibs,
-            active_sibs,
-            drop_layer,
-            total_layers,
-            verify_ms,
-        );
+        if npu_active {
+            self.npu_cost_model.observe_verify_tree_with_drop(
+                n,
+                active,
+                planned_sibs,
+                active_sibs,
+                drop_layer,
+                total_layers,
+                verify_ms,
+            );
+        } else {
+            self.cost_model.observe_verify_tree_with_drop(
+                n,
+                active,
+                planned_sibs,
+                active_sibs,
+                drop_layer,
+                total_layers,
+                verify_ms,
+            );
+        }
         self.cost_model.observe_tree_acceptance_for(
             &tree,
             &orig_path[..commit_m],
@@ -22547,5 +23059,204 @@ mod tests {
             cm.verify_obs[SPEC_TREE_MAX_VERIFY], 0,
             "Burst-31 latency must NOT be attributed to width 16"
         );
+    }
+
+    #[test]
+    fn v0515_ecospec_online_unique_expert_calibration_and_expert_byte_tree_pricing() {
+        // Qwen4-35B-A3B geometry: 256 routed experts, top-8 per token, ~1.85 MiB/expert.
+        let expert_bytes = 1_940_000usize;
+        let mut copy_cost = SpecCostModel::for_model(256, 8);
+        copy_cost.set_expert_bytes(expert_bytes);
+        let mut prose_cost = SpecCostModel::for_model(256, 8);
+        prose_cost.set_expert_bytes(expert_bytes);
+        for _ in 0..8 {
+            copy_cost.observe_draft(2.5);
+            prose_cost.observe_draft(2.5);
+        }
+
+        // Before online unique-expert observations, calibrated union matches static i.i.d. union.
+        let iid_u8 = copy_cost.expected_expert_union(8.0);
+        assert!((copy_cost.calibrated_expert_union(8, 0) - iid_u8).abs() < 1e-9);
+        assert!(
+            !copy_cost.should_chain_second_block_ecospec(16, 0.80, 6.8, 8, 2.5),
+            "uncalibrated MoE model must NOT auto-chain Block 2 before observing expert overlap"
+        );
+
+        // Regime A: High-overlap copy/syntax chain (~31 unique experts/layer at T=8 vs 57.4 i.i.d.).
+        for _ in 0..10 {
+            copy_cost.observe_unique_experts(8, 0, 31.0);
+            copy_cost.observe_unique_experts(8, 2, 27.0);
+        }
+        // Regime B: Novel-token prose (~61 unique experts/layer at T=8 vs 57.4 i.i.d., branches ~60).
+        for _ in 0..10 {
+            prose_cost.observe_unique_experts(8, 0, 61.0);
+            prose_cost.observe_unique_experts(8, 2, 60.0);
+        }
+
+        assert!(
+            copy_cost.chain_novel_ratio() < 0.60,
+            "copy/syntax chain must calibrate low novel ratio, got {}",
+            copy_cost.chain_novel_ratio()
+        );
+        assert!(
+            prose_cost.chain_novel_ratio() > 1.0,
+            "novel prose must calibrate high novel ratio, got {}",
+            prose_cost.chain_novel_ratio()
+        );
+        assert!(
+            copy_cost.expected_expert_dram_bytes(12, 0)
+                < 0.65 * prose_cost.expected_expert_dram_bytes(12, 0),
+            "high-overlap chain must price T=12 at much lower expert DRAM bytes"
+        );
+        assert!(
+            copy_cost.expert_overlap_ratio(8, 0) > prose_cost.expert_overlap_ratio(8, 0) + 0.30,
+            "copy/syntax overlap ratio ({}) must exceed prose ({})",
+            copy_cost.expert_overlap_ratio(8, 0),
+            prose_cost.expert_overlap_ratio(8, 0)
+        );
+
+        // Conditional 2-block chaining (`T = 9..12`):
+        // - High-overlap copy chain with S_7 = 0.78 >= 0.65 -> UNLOCKED!
+        assert!(
+            copy_cost.should_chain_second_block_ecospec(16, 0.78, 6.8, 8, 2.5),
+            "high-overlap copy chain with S_7=0.78 must unlock EcoSpec 2-block chaining"
+        );
+        // - High-overlap copy chain with S_7 = 0.60 < 0.65 -> BLOCKED!
+        assert!(
+            !copy_cost.should_chain_second_block_ecospec(16, 0.60, 5.8, 8, 2.5),
+            "S_7 < 0.65 must NOT unlock EcoSpec 2-block chaining"
+        );
+        // - Novel-token prose even with S_7 = 0.80 -> BLOCKED by observed low expert overlap!
+        assert!(
+            !prose_cost.should_chain_second_block_ecospec(16, 0.80, 6.8, 8, 2.5),
+            "novel-token prose with low expert overlap must NOT unlock EcoSpec 2-block chaining"
+        );
+
+        // Tree selection comparison against naive uniform-width pricing (c_exp = 0 linear cost):
+        // Build a prose candidate tree with strong 4-token prefix (p=0.80/step) + weak tail (p=0.45)
+        // + low-probability sibling branches (p=0.16..0.18).
+        let mut cand = CandidateTree::root_only(10);
+        let mut par = 0usize;
+        let mut surv = 1.0f32;
+        for (i, &p) in [0.82f32, 0.80, 0.78, 0.55, 0.45, 0.42, 0.40]
+            .iter()
+            .enumerate()
+        {
+            surv *= p;
+            par = cand.push(par, 100 + i as u32, surv).unwrap();
+        }
+        // Add 4 sibling branches that cost many novel experts in prose.
+        let _ = cand.push(0, 200, 0.16);
+        let _ = cand.push(1, 201, 0.15);
+        let _ = cand.push(2, 202, 0.14);
+        let _ = cand.push(3, 203, 0.12);
+
+        // Uniform width pricing (ignores MoE novel expert DRAM bytes: dense/linear slope only).
+        let mut uniform_cost = SpecCostModel::for_dense(40, 2048, 8192);
+        uniform_cost.observe_draft(2.5);
+        // Give uniform cost the same V(1) ≈ 17.5 ms and flat per-token slope 1.8 ms/tok.
+        uniform_cost.observe_verify(1, 17.5);
+        uniform_cost.observe_verify(8, 17.5 + 7.0 * 1.8);
+
+        let sel_uniform = uniform_cost.select_optimal_subtree_2d(&cand, 12, 1.0, 0.0);
+        let sel_ecospec = prose_cost.select_optimal_subtree_2d(&cand, 12, 1.0, 0.0);
+
+        // Under true prose MoE verify latency (`prose_cost.concave_verify_ms`), EcoSpec selects a
+        // strictly higher tok/ms tree than uniform width pricing by pruning expensive novel-expert
+        // tail/sibling nodes!
+        let true_tps_uniform = sel_uniform.expected_tokens
+            / (2.5 + prose_cost.concave_verify_ms(sel_uniform.len, sel_uniform.n_siblings));
+        let true_tps_ecospec = sel_ecospec.expected_tokens
+            / (2.5 + prose_cost.concave_verify_ms(sel_ecospec.len, sel_ecospec.n_siblings));
+        assert!(
+            sel_ecospec.len < sel_uniform.len,
+            "EcoSpec prose pruner must pick a tighter tree ({}) than uniform width pricing ({})",
+            sel_ecospec.len,
+            sel_uniform.len
+        );
+        assert!(
+            true_tps_ecospec > true_tps_uniform,
+            "EcoSpec tree ({:.4} tok/ms, len={}) must beat uniform pricing ({:.4} tok/ms, len={}) under true expert-byte cost",
+            true_tps_ecospec,
+            sel_ecospec.len,
+            true_tps_uniform,
+            sel_uniform.len
+        );
+
+        // Conversely, on a high-overlap 12-token copy chain (Block 1 + Block 2), calibrated
+        // `copy_cost` unlocks T=9..12 with higher tok/ms than static i.i.d. `SpecCostModel`!
+        let mut chain12 = CandidateTree::root_only(10);
+        let mut p = 0usize;
+        let mut s = 1.0f32;
+        for i in 0..7 {
+            s *= 0.965;
+            p = chain12.push(p, 300 + i as u32, s).unwrap();
+        }
+        let b2_toks = [400u32, 401, 402, 403];
+        let b2_survs = [0.965f32, 0.965 * 0.965, 0.965f32.powi(3), 0.965f32.powi(4)];
+        assert_eq!(chain12.chain_linear_block2(p, &b2_toks, &b2_survs), 4);
+        let sel_copy = copy_cost.select_optimal_subtree_2d(&chain12, 12, 1.0, 2.5);
+        let sel_prose = prose_cost.select_optimal_subtree_2d(&chain12, 12, 1.0, 2.5);
+        assert!(
+            sel_copy.len >= 9 && sel_copy.len <= 12,
+            "high-overlap copy chain must select T in 9..=12, got {}",
+            sel_copy.len
+        );
+        assert!(
+            sel_prose.len <= 8,
+            "high-dispersion prose must stay <= 8 nodes, got {}",
+            sel_prose.len
+        );
+    }
+
+    #[test]
+    fn v0515_t4_npu_flat_tile_tree_dp_and_mode_isolation() {
+        // Nanbeige4.3-3B dense geometry: 44L x 3072 x 10752.
+        let cpu_cm = SpecCostModel::for_dense(44, 3072, 10_752);
+        let mut npu_cm = SpecCostModel::for_dense_npu_verify(44, 3072, 10_752);
+
+        // Moderate-confidence 15-node chain (Block 1 depth 7 + Block 2 depth 7):
+        // Under steep linear CPU verify cost (V(1)=68.9ms, V(15)=305.5ms), CPU Tree-DP stops early
+        // (T < 6) so HMX (min_t=6) would NEVER fire without piecewise HMX flat-tile pricing!
+        let mut cand = CandidateTree::root_only(10);
+        let mut p = 0usize;
+        let mut s = 1.0f32;
+        for i in 0..7 {
+            s *= 0.87;
+            p = cand.push(p, 100 + i as u32, s).unwrap();
+        }
+        let b2_toks = [200u32, 201, 202, 203, 204, 205, 206];
+        let b2_survs = [
+            0.87f32,
+            0.87f32.powi(2),
+            0.87f32.powi(3),
+            0.87f32.powi(4),
+            0.87f32.powi(5),
+            0.87f32.powi(6),
+            0.87f32.powi(7),
+        ];
+        assert_eq!(cand.chain_linear_block2(p, &b2_toks, &b2_survs), 7);
+
+        let sel_cpu = cpu_cm.select_optimal_subtree_2d(&cand, 16, 1.0, 11.0);
+        let sel_npu =
+            cpu_cm.select_optimal_subtree_2d_with_npu(&cand, 16, 1.0, 11.0, Some((&npu_cm, 6)));
+        assert!(
+            sel_npu.len >= 6,
+            "piecewise HMX Tree-DP must jump into the flat HMX tile regime (T >= 6), got {}",
+            sel_npu.len
+        );
+        assert!(
+            sel_npu.len > sel_cpu.len,
+            "flat-tile HMX Tree-DP (len={}) must select wider tree than linear CPU model (len={})",
+            sel_npu.len,
+            sel_cpu.len
+        );
+        // Flat-tile HMX pricing unlocks 2-block chaining on Nanbeige :fast at S_7 >= 0.35.
+        assert!(npu_cm.should_chain_second_block_cost(true, false, false, 16, 0.40, 4.5, 8, true));
+
+        // Observing fast HMX timings on `npu_cm` never mutates `:strict` CPU `cpu_cm`.
+        let cpu_v8_before = cpu_cm.predict_verify_ms(8);
+        npu_cm.observe_verify_tree_with_drop(15, 15, 0, 0, 44, 44, 82.0);
+        assert_eq!(cpu_cm.predict_verify_ms(8), cpu_v8_before);
     }
 }

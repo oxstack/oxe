@@ -23,8 +23,8 @@ use crate::tiles::{self, ActLayout, OutLayout};
 use crate::wfmt::{self, DenseWFmt, W8a8Mode, WFmt};
 use crate::{
     AttnFlags, AttnParams, Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args,
-    HcChainArgs, MoeFfnArgs, BATCH_MAX, GF_YCOL, W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_X_TILES,
-    W8A8_F_YCOL,
+    HcChainArgs, MoeFfnArgs, BATCH_MAX, GF_YCOL, W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_SWIGLU,
+    W8A8_F_X_TILES, W8A8_F_YCOL,
 };
 
 /// Default activation buffer size per session (two buffers `a0`, `a1` are allocated per session).
@@ -598,6 +598,22 @@ impl NpuCtx {
             .unwrap_or(false)
     }
 
+    /// True if the underlying backend advertises `OXN_CAP_ATTN_V2` (Wave 10B: `ATTN_F_KV_Q8` + `D=256`).
+    pub fn supports_attn_v2(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.be.supports_attn_v2())
+            .unwrap_or(false)
+    }
+
+    /// True if the underlying backend advertises `OXN_CAP_W8A8_SWIGLU` (Wave 11B: `OXN_W8A8_F_SWIGLU`).
+    pub fn supports_w8a8_swiglu(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.be.supports_w8a8_swiglu())
+            .unwrap_or(false)
+    }
+
     /// Fused in-VTCM HyperConnections chain: `Y = SiLU(scale * (X * W_down^T)) * W_up^T`.
     /// Returns an `NpuOut` with the exact `ycol=1` layout produced by [`NpuCtx::run`].
     pub fn run_hc_chain(
@@ -979,11 +995,11 @@ impl NpuCtx {
         Ok(s)
     }
 
-    /// Execute fused dense FFN in a **single `OXN_OP_BATCH` FastRPC ioctl** (`W9-3`):
+    /// Execute fused dense FFN in a **single `OXN_OP_BATCH` FastRPC ioctl** (`W9-3` / `Wave 11B`):
     /// `gate_up` (`O = 2 * down.k`, weights packed as interleaved `[g_j, u_j]` 32-col tile pairs)
-    /// runs with `OXN_GF_SWIGLU` (row-major activation tiles `ycol = 0`) writing half-width
-    /// `h[T, down.k]` directly into `mid_act` (supporting both single-chunk and K-chunked `down`),
-    /// immediately followed by `down` reading `mid_act` and writing into the session output buffer.
+    /// runs with `OXN_GF_SWIGLU` (for FP16/W8/native-quant) OR `OXN_W8A8_F_SWIGLU` (for `DenseWFmt::W8A8`)
+    /// in row-major activation tile order (`ycol = 0`) writing half-width `h[T, down.k]` directly into
+    /// `mid_act`, immediately followed by `down` reading `mid_act` and writing into the session output buffer.
     /// Zero host round-trip and zero CPU SwiGLU / repack!
     pub fn run_swiglu_and_down(
         &self,
@@ -998,9 +1014,6 @@ impl NpuCtx {
         let session = gate_up.session;
         if down.session != session || x.session != session || mid_act.session != session {
             return Err("npu: fused swiglu -> down session mismatch".into());
-        }
-        if gate_up.fmt.is_w8a8() {
-            return Err("npu: GF_SWIGLU is not supported on W8A8 weights".into());
         }
         if gate_up.k != gate_up.kc || x.lay.k != gate_up.k || x.lay.kc != gate_up.kc {
             return Err(format!(
@@ -1043,29 +1056,6 @@ impl NpuCtx {
                 return Err("npu: fused swiglu mid_act overlaps session output buffer".into());
             }
         }
-        let strip_bytes = match gate_up.fmt {
-            DenseWFmt::Fp16 => (gate_up.kc / 32) * tiles::TILE_BYTES,
-            DenseWFmt::W8 => (gate_up.kc / 32) * 1152,
-            DenseWFmt::Q4K => {
-                crate::moe_strip32_bytes(crate::MOE_KIND_Q4K_8X8, gate_up.kc as u32) as usize
-            }
-            DenseWFmt::Q5K => {
-                crate::moe_strip32_bytes(crate::MOE_KIND_Q5K_8X8, gate_up.kc as u32) as usize
-            }
-            DenseWFmt::Q6K => {
-                crate::moe_strip32_bytes(crate::MOE_KIND_Q6K_8X8, gate_up.kc as u32) as usize
-            }
-            DenseWFmt::Lut4Iq4Xs => {
-                crate::moe_strip32_bytes(crate::MOE_KIND_LUT4_IQ4_XS, gate_up.kc as u32) as usize
-            }
-            DenseWFmt::Lut4Iq3S => {
-                crate::moe_strip32_bytes(crate::MOE_KIND_LUT4_IQ3_S, gate_up.kc as u32) as usize
-            }
-            DenseWFmt::Lut4Iq3Xxs => {
-                crate::moe_strip32_bytes(crate::MOE_KIND_LUT4_IQ3_XXS, gate_up.kc as u32) as usize
-            }
-            DenseWFmt::W8A8 { .. } => unreachable!(),
-        };
         let chunk_o = 2 * down.kc;
         let chunk_nt = (chunk_o / 32) as u32;
         let (s, ioctls) = {
@@ -1073,45 +1063,122 @@ impl NpuCtx {
                 .backend
                 .lock()
                 .map_err(|_| "npu: backend mutex poisoned")?;
-            if !st.be.supports_gemm_swiglu() || !st.be.supports_batch() {
-                return Err("npu: backend lacks CAP_GEMM_SWIGLU or CAP_BATCH".into());
-            }
             let vtcm = st.be.vtcm_bytes() as usize;
             let mut cmds = Vec::with_capacity(nchunks + down.blobs.len());
-            let gu_flags = gate_up.fmt.gemm_flag() | crate::GF_SWIGLU;
-            let mut c_gu = pick_c_dense(vtcm, x.lay.t_pad, gate_up.kc, chunk_o, gate_up.fmt);
-            if c_gu != 0 && (c_gu & 1) != 0 {
-                c_gu = (c_gu + 1).min(chunk_nt);
-            }
-            for c in 0..nchunks {
-                let ot_start = (c as u32) * chunk_nt;
-                let ot_end = ot_start + chunk_nt;
-                let blob = gate_up
-                    .blobs
-                    .iter()
-                    .find(|b| b.chunk == 0 && b.ot0 <= ot_start && b.ot0 + b.nt >= ot_end)
-                    .ok_or_else(|| {
-                        format!(
-                            "npu: fused swiglu chunk {c} (ot {ot_start}..{ot_end}) crosses gate_up weight blob boundary"
-                        )
-                    })?;
-                let rel_ot = (ot_start - blob.ot0) as usize;
-                let w_off = blob.off + (rel_ot * strip_bytes) as u32;
-                let y_off = mid_act.buf_off + (c * mid_act.lay.chunk_bytes()) as u32;
-                cmds.push(BatchCmd::gemm(&GemmArgs {
-                    x_slot: x.slot,
-                    x_off: x.buf_off,
-                    w_slot: blob.slot,
-                    w_off,
-                    y_slot: mid_act.slot,
-                    y_off,
-                    t: x.lay.t_pad as u32,
-                    k: gate_up.kc as u32,
-                    o: chunk_o as u32,
-                    flags: gu_flags,
-                    r: 0,
-                    c: c_gu,
-                }));
+            if let DenseWFmt::W8A8 {
+                k_blk,
+                fwht64,
+                two_pass,
+            } = gate_up.fmt
+            {
+                if !st.be.supports_w8a8_swiglu() || !st.be.supports_batch() {
+                    return Err("npu: backend lacks CAP_W8A8_SWIGLU or CAP_BATCH".into());
+                }
+                let mut gu_flags = W8A8_F_X_TILES | W8A8_F_SWIGLU;
+                if fwht64 {
+                    gu_flags |= W8A8_F_FWHT64;
+                }
+                if two_pass {
+                    gu_flags |= W8A8_F_2PASS;
+                }
+                for c in 0..nchunks {
+                    let ot_start = (c as u32) * chunk_nt;
+                    // W8A8 records are K-block-outer ([K/k_blk][b.nt]), so each down K-chunk
+                    // must match an exact W8A8 blob boundary.
+                    let blob = gate_up
+                        .blobs
+                        .iter()
+                        .find(|b| b.chunk == 0 && b.ot0 == ot_start && b.nt == chunk_nt)
+                        .ok_or_else(|| {
+                            format!(
+                                "npu: fused W8A8 swiglu chunk {c} (ot {ot_start}, nt {chunk_nt}) does not match a single W8A8 blob"
+                            )
+                        })?;
+                    let y_off = mid_act.buf_off + (c * mid_act.lay.chunk_bytes()) as u32;
+                    cmds.push(BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                        x_slot: x.slot,
+                        x_off: x.buf_off,
+                        w_slot: blob.slot,
+                        w_off: blob.off,
+                        y_slot: mid_act.slot,
+                        y_off,
+                        t: x.lay.t_pad as u32,
+                        k: gate_up.kc as u32,
+                        o: chunk_o as u32,
+                        k_blk,
+                        flags: gu_flags,
+                        shift_plus_1: 0,
+                        vtcm_cap: 0,
+                    }));
+                }
+            } else {
+                if !st.be.supports_gemm_swiglu() || !st.be.supports_batch() {
+                    return Err("npu: backend lacks CAP_GEMM_SWIGLU or CAP_BATCH".into());
+                }
+                let strip_bytes = match gate_up.fmt {
+                    DenseWFmt::Fp16 => (gate_up.kc / 32) * tiles::TILE_BYTES,
+                    DenseWFmt::W8 => (gate_up.kc / 32) * 1152,
+                    DenseWFmt::Q4K => {
+                        crate::moe_strip32_bytes(crate::MOE_KIND_Q4K_8X8, gate_up.kc as u32)
+                            as usize
+                    }
+                    DenseWFmt::Q5K => {
+                        crate::moe_strip32_bytes(crate::MOE_KIND_Q5K_8X8, gate_up.kc as u32)
+                            as usize
+                    }
+                    DenseWFmt::Q6K => {
+                        crate::moe_strip32_bytes(crate::MOE_KIND_Q6K_8X8, gate_up.kc as u32)
+                            as usize
+                    }
+                    DenseWFmt::Lut4Iq4Xs => {
+                        crate::moe_strip32_bytes(crate::MOE_KIND_LUT4_IQ4_XS, gate_up.kc as u32)
+                            as usize
+                    }
+                    DenseWFmt::Lut4Iq3S => {
+                        crate::moe_strip32_bytes(crate::MOE_KIND_LUT4_IQ3_S, gate_up.kc as u32)
+                            as usize
+                    }
+                    DenseWFmt::Lut4Iq3Xxs => {
+                        crate::moe_strip32_bytes(crate::MOE_KIND_LUT4_IQ3_XXS, gate_up.kc as u32)
+                            as usize
+                    }
+                    DenseWFmt::W8A8 { .. } => unreachable!(),
+                };
+                let gu_flags = gate_up.fmt.gemm_flag() | crate::GF_SWIGLU;
+                let mut c_gu = pick_c_dense(vtcm, x.lay.t_pad, gate_up.kc, chunk_o, gate_up.fmt);
+                if c_gu != 0 && (c_gu & 1) != 0 {
+                    c_gu = (c_gu + 1).min(chunk_nt);
+                }
+                for c in 0..nchunks {
+                    let ot_start = (c as u32) * chunk_nt;
+                    let ot_end = ot_start + chunk_nt;
+                    let blob = gate_up
+                        .blobs
+                        .iter()
+                        .find(|b| b.chunk == 0 && b.ot0 <= ot_start && b.ot0 + b.nt >= ot_end)
+                        .ok_or_else(|| {
+                            format!(
+                                "npu: fused swiglu chunk {c} (ot {ot_start}..{ot_end}) crosses gate_up weight blob boundary"
+                            )
+                        })?;
+                    let rel_ot = (ot_start - blob.ot0) as usize;
+                    let w_off = blob.off + (rel_ot * strip_bytes) as u32;
+                    let y_off = mid_act.buf_off + (c * mid_act.lay.chunk_bytes()) as u32;
+                    cmds.push(BatchCmd::gemm(&GemmArgs {
+                        x_slot: x.slot,
+                        x_off: x.buf_off,
+                        w_slot: blob.slot,
+                        w_off,
+                        y_slot: mid_act.slot,
+                        y_off,
+                        t: x.lay.t_pad as u32,
+                        k: gate_up.kc as u32,
+                        o: chunk_o as u32,
+                        flags: gu_flags,
+                        r: 0,
+                        c: c_gu,
+                    }));
+                }
             }
             Self::push_linear_cmds(down, mid_act, out.slot, 0, &out_lay, vtcm, &mut cmds);
             let s = st.run_batch_cmds(session, &cmds)?;
@@ -2009,6 +2076,30 @@ impl NpuCtx {
         two_pass: bool,
         preferred_session: Option<usize>,
     ) -> Result<Option<NpuLinear>, String> {
+        self.add_linear_w8a8_rows_on_session_aligned(
+            name,
+            rows,
+            k_blk,
+            fwht64,
+            two_pass,
+            preferred_session,
+            1,
+        )
+    }
+
+    /// Like [`Self::add_linear_w8a8_rows_on_session`], aligning multi-slab output splits to
+    /// `part_align_nt` 32-row tiles (used by Wave 11B `OXN_W8A8_F_SWIGLU` interleaved `gate+up`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_linear_w8a8_rows_on_session_aligned(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        k_blk: u32,
+        fwht64: bool,
+        two_pass: bool,
+        preferred_session: Option<usize>,
+        part_align_nt: usize,
+    ) -> Result<Option<NpuLinear>, String> {
         let (o, k) = rows.shape();
         if o == 0
             || k == 0
@@ -2036,7 +2127,7 @@ impl NpuCtx {
             k,
             fmt,
             preferred_session,
-            1,
+            part_align_nt.max(1),
             |dst, kc, chunk, ot0, threads, cpus| {
                 pack_w8a8_rows_blob(
                     dst,
@@ -5168,5 +5259,149 @@ mod tests {
         let mut row = vec![0f32; k];
         unsafe { out.row(0, 0, &mut row) };
         assert!(row.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn run_swiglu_and_down_w8a8_single_batch_matches_ref_and_gates_caps() {
+        let (t, k, ff) = (64usize, 128usize, 128usize);
+        let o_gu = 2 * ff;
+        let emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        let mut ctx = NpuCtx::new(
+            Box::new(emu),
+            NpuConfig {
+                kc_max: 0,
+                act_bytes: 4 << 20,
+                out_bytes: 4 << 20,
+                ..emu_cfg(256 << 20, 1, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        assert!(ctx.supports_w8a8_swiglu());
+
+        let mut r = Rng(0x11b0_beef_9911);
+        let w_gate: Vec<f32> = (0..ff * k)
+            .map(|_| (r.below(2000) as f32 - 1000.0) * 3e-4)
+            .collect();
+        let w_up: Vec<f32> = (0..ff * k)
+            .map(|_| (r.below(2000) as f32 - 1000.0) * 3e-4)
+            .collect();
+        let w_dn: Vec<f32> = (0..k * ff)
+            .map(|_| (r.below(2000) as f32 - 1000.0) * 3e-4)
+            .collect();
+        let mut w_inter = vec![0f32; o_gu * k];
+        for p in 0..(ff / 32) {
+            for rr in 0..32 {
+                let s = (p * 32 + rr) * k;
+                let dg = ((2 * p) * 32 + rr) * k;
+                let du = ((2 * p + 1) * 32 + rr) * k;
+                w_inter[dg..dg + k].copy_from_slice(&w_gate[s..s + k]);
+                w_inter[du..du + k].copy_from_slice(&w_up[s..s + k]);
+            }
+        }
+
+        struct F32Rows<'a> {
+            data: &'a [f32],
+            o: usize,
+            k: usize,
+        }
+        impl WeightRows for F32Rows<'_> {
+            fn shape(&self) -> (usize, usize) {
+                (self.o, self.k)
+            }
+            fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
+                dst.copy_from_slice(&self.data[row * self.k..(row + 1) * self.k]);
+                Ok(())
+            }
+        }
+
+        let gu_rows = F32Rows {
+            data: &w_inter,
+            o: o_gu,
+            k,
+        };
+        let dn_rows = F32Rows {
+            data: &w_dn,
+            o: k,
+            k: ff,
+        };
+        let lin_gu = ctx
+            .add_linear_w8a8_rows_on_session("gu_w8a8", &gu_rows, 64, true, true, Some(0))
+            .unwrap()
+            .unwrap();
+        let lin_dn = ctx
+            .add_linear_w8a8_rows_on_session("dn_w8a8", &dn_rows, 64, true, true, Some(0))
+            .unwrap()
+            .unwrap();
+
+        let x_f32: Vec<f32> = (0..t * k)
+            .map(|_| (r.below(2000) as f32 - 1000.0) * 5e-4)
+            .collect();
+        let x_act = ctx.act_zero_pad(0, 0, t, k, k).unwrap();
+        for m in 0..t {
+            unsafe { x_act.put(m, 0, &x_f32[m * k..(m + 1) * k]) };
+        }
+        let mid_act = ctx.act_zero_pad(0, 1, t, ff, ff).unwrap();
+        let calls_before = ctx.stats().calls;
+        let out = ctx
+            .run_swiglu_and_down(&lin_gu, &lin_dn, &x_act, &mid_act)
+            .unwrap();
+        assert_eq!(ctx.stats().calls - calls_before, 1);
+
+        let mut got = vec![0f32; t * k];
+        for m in 0..t {
+            unsafe { out.row(m, 0, &mut got[m * k..(m + 1) * k]) };
+        }
+        let mut dot = 0f64;
+        let mut g2 = 0f64;
+        let mut r2 = 0f64;
+        for m in 0..t {
+            let mut h = vec![0f64; ff];
+            for j in 0..ff {
+                let (mut gv, mut uv) = (0f64, 0f64);
+                for kk in 0..k {
+                    let xv = tiles::half_to_f32(tiles::f32_to_half(x_f32[m * k + kk])) as f64;
+                    gv += xv * w_gate[j * k + kk] as f64;
+                    uv += xv * w_up[j * k + kk] as f64;
+                }
+                h[j] = (gv / (1.0 + (-gv).exp())) * uv;
+            }
+            for o_i in 0..k {
+                let mut ref_v = 0f64;
+                for j in 0..ff {
+                    ref_v += h[j] * w_dn[o_i * ff + j] as f64;
+                }
+                let gv = got[m * k + o_i] as f64;
+                dot += gv * ref_v;
+                g2 += gv * gv;
+                r2 += ref_v * ref_v;
+            }
+        }
+        let cos = dot / (g2 * r2).sqrt();
+        assert!(cos > 0.998, "W8A8 fused FFN cos={cos:.6} too low");
+
+        // Legacy backend without CAP_W8A8_SWIGLU must reject cleanly.
+        let leg_emu = Emu::with_moe_caps(8 << 20, 1, crate::CAP_GEMM_W8A8 | crate::CAP_BATCH);
+        let mut leg_ctx = NpuCtx::new(
+            Box::new(leg_emu),
+            NpuConfig {
+                kc_max: 0,
+                act_bytes: 4 << 20,
+                out_bytes: 4 << 20,
+                ..emu_cfg(256 << 20, 1, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        assert!(!leg_ctx.supports_w8a8_swiglu());
+        let l_gu = leg_ctx
+            .add_linear_w8a8_rows_on_session("gu_w8a8", &gu_rows, 64, true, true, Some(0))
+            .unwrap()
+            .unwrap();
+        let l_dn = leg_ctx
+            .add_linear_w8a8_rows_on_session("dn_w8a8", &dn_rows, 64, true, true, Some(0))
+            .unwrap()
+            .unwrap();
+        let lx = leg_ctx.act_zero_pad(0, 0, t, k, k).unwrap();
+        let lm = leg_ctx.act_zero_pad(0, 1, t, ff, ff).unwrap();
+        assert!(leg_ctx.run_swiglu_and_down(&l_gu, &l_dn, &lx, &lm).is_err());
     }
 }
