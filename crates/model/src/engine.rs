@@ -647,10 +647,12 @@ struct MtpRt<'a> {
 }
 
 /// Mode for **v0.5.17 Two-Wave Split-Loop Strict Verify** (`Arch::Nanbeige`,
-/// `OXE_NANBEIGE_SPLIT_VERIFY=auto|off|1`, default `auto`): runs Loop 1 (`0..n_blocks`, no `Head`)
+/// `OXE_NANBEIGE_SPLIT_VERIFY=off|auto|1`, default `off`): runs Loop 1 (`0..n_blocks`, no `Head`)
 /// on all `n` lanes, then Loop 2 (`n_blocks..n_layer`) + `Head` on a causal prefix Wave A (`0..m`),
 /// early-exiting with 0-ULP bit-exact parity whenever verification rejects inside Wave A, and
 /// running Wave B only on the surviving subtree when Wave A accepts all the way into `m..n`.
+/// Defaults to `off` because empirical 8-core `Nanbeige4.3-3B` `Q6_K` testing showed 2× Loop-2
+/// weight streaming on Wave-B continuations hurts DRAM-bandwidth-bound decode (`-5%..-39%`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NanbeigeSplitVerifyMode {
     Auto,
@@ -661,13 +663,13 @@ pub enum NanbeigeSplitVerifyMode {
 impl NanbeigeSplitVerifyMode {
     pub fn from_env() -> Self {
         let Ok(raw) = std::env::var("OXE_NANBEIGE_SPLIT_VERIFY") else {
-            return Self::Auto;
+            return Self::Off;
         };
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => Self::Auto,
+            "auto" => Self::Auto,
             "1" | "on" | "true" | "yes" | "force" => Self::On,
-            "0" | "off" | "false" | "no" => Self::Off,
-            _ => Self::Auto,
+            "" | "0" | "off" | "false" | "no" => Self::Off,
+            _ => Self::Off,
         }
     }
 }
