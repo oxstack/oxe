@@ -4312,10 +4312,10 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             for (int64_t s0 = 0; s0 < nc; s0 += strip_sz) {
                 const int64_t sc = std::min<int64_t>(strip_sz, nc - s0);
                 const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
-                for (int64_t lt0 = 0; lt0 < t_cnt; lt0 += 8) {
-                    const int nl = (int) std::min<int64_t>(8, t_cnt - lt0);
-                    float * outs[8];
-                    const void * acts[8];
+                for (int64_t lt0 = 0; lt0 < t_cnt; lt0 += 16) {
+                    const int nl = (int) std::min<int64_t>(16, t_cnt - lt0);
+                    float * outs[16];
+                    const void * acts[16];
                     for (int l = 0; l < nl; ++l) {
                         outs[l] = strip_buf + (size_t) l * (size_t) strip_sz;
                         acts[l] = qbuf.data() + (size_t) (lt0 + l) * act_rb;
@@ -4378,8 +4378,8 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
 
         const int64_t max_lanes_in_group = use_two_wave
-            ? std::min<int64_t>(8, std::max<int64_t>(wave_a, T_eff - wave_a))
-            : std::min<int64_t>(8, T_eff);
+            ? std::min<int64_t>(16, std::max<int64_t>(wave_a, T_eff - wave_a))
+            : std::min<int64_t>(16, T_eff);
         const int64_t max_strip_l1 = ((STRIP_BUF_FLOATS / max_lanes_in_group) / nr_grp) * nr_grp;
         const int64_t strip_l1 = std::min<int64_t>(max_strip_l1, ((2048 / nr_grp) * nr_grp));
 
@@ -4501,8 +4501,8 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             return;
         }
 
-        // Single-wave L2-chunked `Head` (for `T_eff <= 4` or high Wave-B entry prob).
-        const int64_t strip = (T_eff > 8)
+        // Single-wave L2-chunked `Head` (for `T_eff <= 16` single 16-lane SMMLA pass per L1 strip).
+        const int64_t strip = (T_eff > 16)
             ? std::min<int64_t>(max_strip_l1, std::min<int64_t>(repack_l2_strip(w), std::max<int64_t>(nr_grp, ((K >= 4096 ? 64 : 128) / nr_grp) * nr_grp)))
             : strip_l1;
         run_wave(0, T_eff, strip);
@@ -4534,18 +4534,18 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 repack_quant_row(wty, xp + (size_t) t * K, qbuf.data() + (size_t) t * act_rb, K);
             }
             const int vl_ty = repack_vl_ty(wty);
-            // For T_eff > 8 (T=9..16 verify), strip-mine outer rows in L2-resident <= 256 KiB
-            // slabs so t0=0..8 and t0=8..16 share L2 weights instead of streaming from DRAM twice.
-            const int64_t strip = (T_eff > 8)
+            // For T_eff > 16 (Burst-24 verify), strip-mine outer rows in L2-resident <= 256 KiB
+            // slabs so 16-lane passes share L2 weights instead of streaming from DRAM twice.
+            const int64_t strip = (T_eff > 16)
                 ? std::min<int64_t>(repack_l2_strip(w), std::max<int64_t>(nr_grp, ((K >= 4096 ? 64 : 128) / nr_grp) * nr_grp))
                 : nc;
             for (int64_t s0 = 0; s0 < nc; s0 += strip) {
                 const int64_t sc = std::min<int64_t>(strip, nc - s0);
                 const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
-                for (int64_t t0 = 0; t0 < T_eff; t0 += 8) {
-                    const int nl = (int) std::min<int64_t>(8, T_eff - t0);
-                    float * outs[8];
-                    const void * acts[8];
+                for (int64_t t0 = 0; t0 < T_eff; t0 += 16) {
+                    const int nl = (int) std::min<int64_t>(16, T_eff - t0);
+                    float * outs[16];
+                    const void * acts[16];
                     for (int l = 0; l < nl; ++l) {
                         outs[l] = Y + (size_t) (t0 + l) * bs + r0 + s0;
                         acts[l] = qbuf.data() + (size_t) (t0 + l) * act_rb;
@@ -7132,9 +7132,15 @@ static void fg_sigmoid_op(ggml_tensor * dst, int ith, int nth, void *) {
         const int64_t n = ggml_nelements(dst);
         const float * xp = (const float *) x->data;
         float * yp = (float *) dst->data;
-        // Small vectors (shared_expert_gate [1, 1..8] and ple_gate [1, 4, 1..8]) stay on exact
-        // scalar expf so verify widths n = 1..8 are bit-identical to T=1 and fuse_shexp_combine_op.
-        if (n <= 32) {
+        // Small decode/verify vectors (shared_expert_gate [1, 1..FG_GRAPH_SLOTS],
+        // ple_gate [1, 4, 1..FG_GRAPH_SLOTS], hc_inject [4, 1..FG_GRAPH_SLOTS]) stay on exact
+        // scalar expf so ALL verify widths T = 1..FG_GRAPH_SLOTS are 0-ULP bit-identical to T=1
+        // and fuse_shexp_combine_op, while prefill chunks (T > FG_GRAPH_SLOTS, e.g. DualPipe
+        // microbatches n_a=64 vs full NT=131) stay consistently on NEON.
+        if (n <= 4 * FG_GRAPH_SLOTS &&
+            dst->ne[1] <= FG_GRAPH_SLOTS &&
+            dst->ne[2] <= FG_GRAPH_SLOTS &&
+            dst->ne[3] <= FG_GRAPH_SLOTS) {
             if (ith == 0) {
                 for (int64_t i = 0; i < n; ++i) yp[i] = 1.0f / (1.0f + expf(-xp[i]));
             }
@@ -7991,21 +7997,30 @@ static void fg_ssm_conv_silu_op(ggml_tensor * dst, int ith, int nth, void * ud) 
     }
 }
 
-// Megafusion 4.3: Fused 4-tap depthwise conv1d + SiLU + in-place conv state update + L2-norm(q, k) in ONE NEON pass!
-// Eliminates 120 fg_l2_norm_op nodes & ~10 GiB DRAM traffic across DualPipe GDN layers.
+// Megafusion 4.3: Fused 4-tap depthwise conv1d + SiLU + conv state update + L2-norm(q, k) in ONE NEON pass!
+// Eliminates 120 fg_l2_norm_op nodes (plain) and 60-90 verify barriers (vmode == 1, linear & tree)!
 // src = {qkv_mixed [CONV_CH, T], conv_state [3 * CONV_CH, 1], conv_kernel [4, CONV_CH]}.
-// op_params[-1] = l2_ch_end (e.g. 2 * head_k_dim * num_k_heads = 4096), op_params[-2] = head_k_dim (128).
-// ud = (void *)(uintptr_t) fresh_flag (1 if fresh -> zero initial conv state).
+// op_params[-1] = l2_ch_end (e.g. 2 * head_k_dim * num_k_heads = 4096), op_params[-2] = head_k_dim (128),
+// op_params[-3] = v_nt (> 0 in vmode == 1 verify: dst has [conv_ch, T] output + [3 + T, conv_ch] saved conv_input;
+//                 0 in vmode == 0 plain: dst is [conv_ch, T] and conv_state is updated in-place).
+// ud = plain: (void *)(uintptr_t) fresh_flag (0 or 1); verify: fg_ctx * (tree & lane-drop metadata).
 static void fg_ssm_conv_silu_l2_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * qkv   = dst->src[0];
     ggml_tensor * cstate      = dst->src[1];
     const ggml_tensor * ckern = dst->src[2];
     const int64_t ch_tot = dst->ne[0];
-    const int64_t T      = dst->ne[1];
-    const bool fresh     = ((uintptr_t) ud) != 0;
     const int32_t * op_i = (const int32_t *) dst->op_params;
     const int64_t l2_ch_end = (int64_t) op_i[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
     const int64_t head_d    = (int64_t) op_i[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2];
+    const int32_t v_nt      = op_i[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3];
+    const bool is_verify    = (v_nt > 0);
+    const int64_t T         = is_verify ? (int64_t) v_nt : dst->ne[1];
+    const fg_ctx * c        = (is_verify && (uintptr_t) ud > 1u) ? (const fg_ctx *) ud : nullptr;
+    const bool fresh        = !is_verify && (((uintptr_t) ud) != 0);
+    const bool is_tree      = is_verify && c && c->tree.active && T <= FG_GRAPH_SLOTS;
+    const int64_t t_eff     = (is_verify && c && c->lane_drop_enabled != 0 && T <= FG_GRAPH_SLOTS)
+        ? std::min<int64_t>(T, std::max<int64_t>(1, c->active_lanes.load(std::memory_order_relaxed)))
+        : T;
     const size_t qkv_nb1 = qkv->nb[1];
     const char * qbase   = (const char *) qkv->data;
     float * sbase        = (float *) cstate->data;
@@ -8046,14 +8061,30 @@ static void fg_ssm_conv_silu_l2_op(ggml_tensor * dst, int ith, int nth, void * u
                 vst1q_f32(s2_b + i, st3.val[2]);
             }
         }
-        for (int64_t t = 0; t < T; ++t) {
-            const float * xrow = (const float *) (qbase + (size_t) t * qkv_nb1) + cb0;
-            const float * r0p = (t >= 3) ? ((const float *) (qbase + (size_t) (t - 3) * qkv_nb1) + cb0)
-                                         : (t == 0 ? s0_b : (t == 1 ? s1_b : s2_b));
-            const float * r1p = (t >= 2) ? ((const float *) (qbase + (size_t) (t - 2) * qkv_nb1) + cb0)
-                                         : (t == 0 ? s1_b : s2_b);
-            const float * r2p = (t >= 1) ? ((const float *) (qbase + (size_t) (t - 1) * qkv_nb1) + cb0)
-                                         : s2_b;
+        auto tap_ptr = [&](int32_t tap) -> const float * {
+            if (tap >= 3) return (const float *) (qbase + (size_t) (tap - 3) * qkv_nb1) + cb0;
+            return tap == 0 ? s0_b : (tap == 1 ? s1_b : s2_b);
+        };
+        for (int64_t t = 0; t < t_eff; ++t) {
+            const float * r0p;
+            const float * r1p;
+            const float * r2p;
+            const float * xrow;
+            if (is_tree) {
+                const int32_t * tp = c->tree.conv_tap[t];
+                r0p  = tap_ptr(tp[0]);
+                r1p  = tap_ptr(tp[1]);
+                r2p  = tap_ptr(tp[2]);
+                xrow = tap_ptr(tp[3]);
+            } else {
+                xrow = (const float *) (qbase + (size_t) t * qkv_nb1) + cb0;
+                r0p  = (t >= 3) ? ((const float *) (qbase + (size_t) (t - 3) * qkv_nb1) + cb0)
+                                : (t == 0 ? s0_b : (t == 1 ? s1_b : s2_b));
+                r1p  = (t >= 2) ? ((const float *) (qbase + (size_t) (t - 2) * qkv_nb1) + cb0)
+                                : (t == 0 ? s1_b : s2_b);
+                r2p  = (t >= 1) ? ((const float *) (qbase + (size_t) (t - 1) * qkv_nb1) + cb0)
+                                : s2_b;
+            }
             float * drow = dbase + (size_t) t * (size_t) ch_tot + cb0;
             float * outp = do_l2 ? tmp_b : drow;
             for (int64_t i = 0; i < head_d; i += 8) {
@@ -8078,17 +8109,40 @@ static void fg_ssm_conv_silu_l2_op(ggml_tensor * dst, int ith, int nth, void * u
                 }
             }
         }
-        const float * f0 = (T >= 3) ? ((const float *) (qbase + (size_t) (T - 3) * qkv_nb1) + cb0)
-                                    : (T == 1 ? s1_b : s2_b);
-        const float * f1 = (T >= 2) ? ((const float *) (qbase + (size_t) (T - 2) * qkv_nb1) + cb0)
-                                    : s2_b;
-        const float * f2 = (const float *) (qbase + (size_t) (T - 1) * qkv_nb1) + cb0;
-        for (int64_t i = 0; i < head_d; i += 4) {
-            float32x4x3_t st_out;
-            st_out.val[0] = vld1q_f32(f0 + i);
-            st_out.val[1] = vld1q_f32(f1 + i);
-            st_out.val[2] = vld1q_f32(f2 + i);
-            vst3q_f32(sbase + (cb0 + i) * 3, st_out);
+        if (is_verify) {
+            for (int64_t t = t_eff; t < T; ++t) {
+                float * drow = dbase + (size_t) t * (size_t) ch_tot + cb0;
+                std::memset(drow, 0, (size_t) head_d * sizeof(float));
+            }
+            // Save [3 + T, conv_ch] provisional conv_input in the tail of dst for fg_commit / fg_commit_tree / fg_rewind.
+            // Never overwrite sbase (conv_states_all) during verify!
+            float * cin_base = dbase + (size_t) T * (size_t) ch_tot;
+            const int64_t cin_w = 3 + T;
+            for (int64_t i = 0; i < head_d; ++i) {
+                float * cin_row = cin_base + (size_t) (cb0 + i) * (size_t) cin_w;
+                cin_row[0] = s0_b[i];
+                cin_row[1] = s1_b[i];
+                cin_row[2] = s2_b[i];
+                for (int64_t t = 0; t < t_eff; ++t) {
+                    cin_row[3 + t] = ((const float *) (qbase + (size_t) t * qkv_nb1))[cb0 + i];
+                }
+                for (int64_t t = t_eff; t < T; ++t) {
+                    cin_row[3 + t] = 0.0f;
+                }
+            }
+        } else {
+            const float * f0 = (T >= 3) ? ((const float *) (qbase + (size_t) (T - 3) * qkv_nb1) + cb0)
+                                        : (T == 1 ? s1_b : s2_b);
+            const float * f1 = (T >= 2) ? ((const float *) (qbase + (size_t) (T - 2) * qkv_nb1) + cb0)
+                                        : s2_b;
+            const float * f2 = (const float *) (qbase + (size_t) (T - 1) * qkv_nb1) + cb0;
+            for (int64_t i = 0; i < head_d; i += 4) {
+                float32x4x3_t st_out;
+                st_out.val[0] = vld1q_f32(f0 + i);
+                st_out.val[1] = vld1q_f32(f1 + i);
+                st_out.val[2] = vld1q_f32(f2 + i);
+                vst3q_f32(sbase + (cb0 + i) * 3, st_out);
+            }
         }
     }
 }
@@ -11411,21 +11465,47 @@ struct G {
         ggml_tensor * conv_qkv_mix = nullptr;
         bool fused_conv_l2 = false;
 #if defined(__ARM_NEON)
-        if (fg_is_qwen4_fast(m) && vmode != 1 && conv_kernel_size == 4 &&
+        if (fg_is_qwen4_fast(m) && conv_kernel_size == 4 && n_seqs == 1 &&
             c.opts.rs_view && qkv_mixed->type == GGML_TYPE_F32 && conv_kernel->type == GGML_TYPE_F32) {
             ggml_tensor * ca[3] = {qkv_mixed, conv_states_all, conv_kernel};
             if (!c.trace &&
-                head_k_dim <= 256 && (head_k_dim & 7) == 0 && (conv_channels % head_k_dim) == 0) {
-                conv_qkv_mix = ggml_custom_4d(ctx0, GGML_TYPE_F32, conv_channels, n_seq_tokens, n_seqs, 1,
-                                              ca, 3, fg_ssm_conv_silu_l2_op, GGML_N_TASKS_MAX,
-                                              (void *) (uintptr_t) (rs_z >= 0 ? 1u : 0u));
-                ((int32_t *) conv_qkv_mix->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] =
-                    (int32_t) (2 * head_k_dim * num_k_heads);
-                ((int32_t *) conv_qkv_mix->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] =
-                    (int32_t) head_k_dim;
-                cb(conv_qkv_mix, "conv_silu_l2_fused", il);
-                fused_conv_l2 = true;
-            } else {
+                head_k_dim <= 256 && (head_k_dim & 7) == 0 && (conv_channels % head_k_dim) == 0 &&
+                (vmode != 1 || rs_z < 0)) {
+                if (vmode == 1) {
+                    ggml_tensor * raw_conv = ggml_custom_4d(
+                        ctx0, GGML_TYPE_F32, conv_channels, 2 * n_seq_tokens + 3, 1, 1,
+                        ca, 3, fg_ssm_conv_silu_l2_op, GGML_N_TASKS_MAX, &c);
+                    ((int32_t *) raw_conv->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] =
+                        (int32_t) (2 * head_k_dim * num_k_heads);
+                    ((int32_t *) raw_conv->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] =
+                        (int32_t) head_k_dim;
+                    ((int32_t *) raw_conv->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] =
+                        (int32_t) n_seq_tokens;
+                    ggml_set_output(raw_conv);
+                    const size_t nb1_raw = ggml_row_size(GGML_TYPE_F32, conv_channels);
+                    conv_qkv_mix = ggml_view_3d(
+                        ctx0, raw_conv, conv_channels, n_seq_tokens, n_seqs,
+                        nb1_raw, nb1_raw * (size_t) n_seq_tokens, 0);
+                    ggml_tensor * cin_v = ggml_view_2d(
+                        ctx0, raw_conv, SSM_CONV - 1 + n_seq_tokens, conv_channels,
+                        ggml_row_size(GGML_TYPE_F32, SSM_CONV - 1 + n_seq_tokens),
+                        nb1_raw * (size_t) n_seq_tokens);
+                    ggml_build_forward_expand(gf, cin_v);
+                    pend_conv.push_back({conv_states_all, cin_v, SSM_CONV - 1, conv_channels});
+                    cb(conv_qkv_mix, "conv_silu_l2_fused", il);
+                    fused_conv_l2 = true;
+                } else {
+                    conv_qkv_mix = ggml_custom_4d(ctx0, GGML_TYPE_F32, conv_channels, n_seq_tokens, n_seqs, 1,
+                                                  ca, 3, fg_ssm_conv_silu_l2_op, GGML_N_TASKS_MAX,
+                                                  (void *) (uintptr_t) (rs_z >= 0 ? 1u : 0u));
+                    ((int32_t *) conv_qkv_mix->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] =
+                        (int32_t) (2 * head_k_dim * num_k_heads);
+                    ((int32_t *) conv_qkv_mix->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] =
+                        (int32_t) head_k_dim;
+                    cb(conv_qkv_mix, "conv_silu_l2_fused", il);
+                    fused_conv_l2 = true;
+                }
+            } else if (vmode != 1) {
                 conv_qkv_mix = ggml_custom_4d(ctx0, GGML_TYPE_F32, conv_channels, n_seq_tokens, n_seqs, 1,
                                               ca, 3, fg_ssm_conv_silu_op, GGML_N_TASKS_MAX,
                                               (void *) (uintptr_t) (rs_z >= 0 ? 1u : 0u));
@@ -15116,7 +15196,8 @@ static bool ex_pure(const ggml_tensor * t) {
                    fun == fg_hc_pre_gated_op || fun == fg_l2_norm_op ||
                    fun == fg_scale_silu_op || fun == fg_sigmoid_op ||
                    fun == fg_mul_sigmoid_op || fun == fg_norm_gated_op ||
-                   fun == fg_moe_combine_op || fun == fg_ssm_beta_alpha_op
+                   fun == fg_moe_combine_op || fun == fg_ssm_beta_alpha_op ||
+                   fun == fg_ssm_conv_silu_l2_op
 #endif
                    ;
         }
@@ -15258,8 +15339,11 @@ static void ex_build(fg_ctx * c, ggml_cgraph * gf, int nth) {
                 if (t->src[3] && t->src[3]->data) w_out.push_back(rng(t->src[3]));
             }
 #if defined(__ARM_NEON)
-            else if (fun == fg_ssm_conv_silu_op || fun == fg_ssm_conv_silu_l2_op) {
+            else if (fun == fg_ssm_conv_silu_op) {
                 if (t->src[1] && t->src[1]->data) w_out.push_back(rng(t->src[1]));
+            } else if (fun == fg_ssm_conv_silu_l2_op) {
+                const int32_t v_nt = ((const int32_t *) t->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3];
+                if (v_nt == 0 && t->src[1] && t->src[1]->data) w_out.push_back(rng(t->src[1]));
             } else if (fun == fg_gdn_x4_op) {
                 if (t->src[5] && t->src[5]->data) w_out.push_back(rng(t->src[5]));
             }
@@ -21177,6 +21261,393 @@ int fg_selftest_qsa_hybrid(
                      cos_gpu, max_abs, (long long) am_mismatch);
         return 6;
     }
+    return 0;
+}
+
+// v0.5.17 Track 3: 0-ULP bitwise parity self-test for:
+//   1. fg_sigmoid_op at T = 1 vs T = 9 (n=36), T = 16 (n=64), T = 25 (n=100 = 4*FG_GRAPH_SLOTS)
+//   2. Tree-aware fg_ssm_conv_silu_l2_op (vmode == 1 linear T=16, branching tree T=12 with
+//      4 root-to-leaf paths, lane-drop T_eff=7, and commit/rewind cin_v state extraction) vs
+//      sequential step-by-step vmode == 0
+//   3. fuse_router_op (GGML_TYPE_F32) at T = 1 vs T = 9, 16, 25
+int fg_selftest_v0517_parity(int nth) {
+    if (nth < 1) nth = 1;
+    uint64_t rng = 0x0517CAFE12345678ULL;
+    auto rnd = [&]() -> float {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return ((float) (rng >> 40) / 16777216.0f) * 2.0f - 1.0f;
+    };
+
+#if defined(__ARM_NEON)
+    // --- 1. fg_sigmoid_op 0-ULP parity at T = 1 vs T = 9, 16, 25 (n = 4*T = 36, 64, 100) ---
+    {
+        const size_t mem = 8u << 20;
+        std::vector<uint8_t> buf(mem);
+        ggml_init_params ip = {mem, buf.data(), false};
+        ggml_context * ctx = ggml_init(ip);
+        constexpr int64_t MAX_N = 4 * FG_GRAPH_SLOTS;
+        std::vector<float> inp(MAX_N);
+        for (int64_t i = 0; i < MAX_N; ++i) inp[i] = rnd() * 6.0f;
+
+        // Reference: T=1 (n=4) chunks run individually via fg_sigmoid_op.
+        std::vector<float> ref(MAX_N);
+        for (int64_t t = 0; t < FG_GRAPH_SLOTS; ++t) {
+            ggml_tensor * xt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 1);
+            std::memcpy(xt->data, inp.data() + t * 4, 4 * sizeof(float));
+            ggml_tensor * a[1] = {xt};
+            ggml_tensor * yt = ggml_custom_4d(ctx, GGML_TYPE_F32, 4, 1, 1, 1, a, 1, fg_sigmoid_op, GGML_N_TASKS_MAX, nullptr);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, yt);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+            std::memcpy(ref.data() + t * 4, yt->data, 4 * sizeof(float));
+        }
+
+        for (int64_t T : {(int64_t) 9, (int64_t) 16, (int64_t) FG_GRAPH_SLOTS}) {
+            const int64_t n = 4 * T;
+            ggml_tensor * xt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 4, T);
+            std::memcpy(xt->data, inp.data(), (size_t) n * sizeof(float));
+            ggml_tensor * a[1] = {xt};
+            ggml_tensor * yt = ggml_custom_4d(ctx, GGML_TYPE_F32, 1, 4, T, 1, a, 1, fg_sigmoid_op, GGML_N_TASKS_MAX, nullptr);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, yt);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+            if (std::memcmp(yt->data, ref.data(), (size_t) n * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fg_selftest_v0517_parity: fg_sigmoid_op 0-ULP mismatch at T=%lld (n=%lld)\n",
+                             (long long) T, (long long) n);
+                ggml_free(ctx);
+                return 1;
+            }
+        }
+        ggml_free(ctx);
+    }
+
+    // --- 2. Tree-aware fg_ssm_conv_silu_l2_op: linear T=16, branching tree T=12, lane-drop T_eff=7 ---
+    {
+        constexpr int64_t HD = 128;
+        constexpr int64_t KH = 4;        // Q + K = 2*4 = 8 L2-normed heads
+        constexpr int64_t VH = 8;        // V = 8 non-L2 heads
+        constexpr int64_t CCH = (2 * KH + VH) * HD; // 2048 channels (16 heads)
+        constexpr int64_t L2_END = 2 * KH * HD;
+
+        std::vector<float> init_st(3 * CCH);
+        std::vector<float> kern(4 * CCH);
+        for (auto & v : init_st) v = rnd() * 0.5f;
+        for (auto & v : kern)    v = rnd() * 0.4f;
+
+        auto run_seq_path = [&](const std::vector<float> & qkv_all, const std::vector<int32_t> & path,
+                                std::vector<float> & out_seq, std::vector<float> & final_st) {
+            const size_t mem = 16u << 20;
+            std::vector<uint8_t> buf(mem);
+            ggml_init_params ip = {mem, buf.data(), false};
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * st = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * CCH);
+            ggml_tensor * wk = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, CCH);
+            std::memcpy(st->data, init_st.data(), init_st.size() * sizeof(float));
+            std::memcpy(wk->data, kern.data(), kern.size() * sizeof(float));
+            out_seq.resize(path.size() * (size_t) CCH);
+            for (size_t step = 0; step < path.size(); ++step) {
+                ggml_tensor * q1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, CCH, 1);
+                std::memcpy(q1->data, qkv_all.data() + (size_t) path[step] * (size_t) CCH, (size_t) CCH * sizeof(float));
+                ggml_tensor * ca[3] = {q1, st, wk};
+                ggml_tensor * dst = ggml_custom_4d(ctx, GGML_TYPE_F32, CCH, 1, 1, 1, ca, 3,
+                                                   fg_ssm_conv_silu_l2_op, GGML_N_TASKS_MAX, nullptr);
+                ((int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = (int32_t) L2_END;
+                ((int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) HD;
+                ggml_cgraph * gf = ggml_new_graph(ctx);
+                ggml_build_forward_expand(gf, dst);
+                ggml_graph_compute_with_ctx(ctx, gf, nth);
+                std::memcpy(out_seq.data() + step * (size_t) CCH, dst->data, (size_t) CCH * sizeof(float));
+            }
+            final_st.resize(3 * CCH);
+            std::memcpy(final_st.data(), st->data, 3 * CCH * sizeof(float));
+            ggml_free(ctx);
+        };
+
+        auto extract_cin_state = [&](const float * cin, int64_t T, const std::vector<int32_t> & path, int64_t m,
+                                     std::vector<float> & out_st) {
+            out_st.resize(3 * CCH);
+            const int64_t w = 3 + T;
+            int64_t src_idx[3];
+            for (int64_t j = 0; j < 3; ++j) {
+                const int64_t pos_in_seq = m + j;
+                src_idx[j] = (pos_in_seq < 3) ? pos_in_seq : (3 + path[(size_t) (pos_in_seq - 3)]);
+            }
+            for (int64_t ch = 0; ch < CCH; ++ch) {
+                for (int64_t j = 0; j < 3; ++j) {
+                    out_st[(size_t) (ch * 3 + j)] = cin[(size_t) (ch * w + src_idx[j])];
+                }
+            }
+        };
+
+        // 2a. Linear chain T = 16 in vmode == 1 vs sequential vmode == 0 + commit/rewind states.
+        {
+            constexpr int64_t T = 16;
+            std::vector<float> qkv_all((size_t) T * (size_t) CCH);
+            for (auto & v : qkv_all) v = rnd() * 0.7f;
+
+            fg_ctx dummy{};
+            dummy.tree.active = false;
+            dummy.lane_drop_enabled = 0;
+            dummy.active_lanes.store((int) T, std::memory_order_relaxed);
+
+            const size_t mem = 16u << 20;
+            std::vector<uint8_t> buf(mem);
+            ggml_init_params ip = {mem, buf.data(), false};
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * qt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, CCH, T);
+            ggml_tensor * st = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * CCH);
+            ggml_tensor * wk = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, CCH);
+            std::memcpy(qt->data, qkv_all.data(), qkv_all.size() * sizeof(float));
+            std::memcpy(st->data, init_st.data(), init_st.size() * sizeof(float));
+            std::memcpy(wk->data, kern.data(), kern.size() * sizeof(float));
+            ggml_tensor * ca[3] = {qt, st, wk};
+            ggml_tensor * raw = ggml_custom_4d(ctx, GGML_TYPE_F32, CCH, 2 * T + 3, 1, 1, ca, 3,
+                                               fg_ssm_conv_silu_l2_op, GGML_N_TASKS_MAX, &dummy);
+            ((int32_t *) raw->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = (int32_t) L2_END;
+            ((int32_t *) raw->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) HD;
+            ((int32_t *) raw->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = (int32_t) T;
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, raw);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+
+            // conv_state MUST remain untouched in vmode == 1.
+            if (std::memcmp(st->data, init_st.data(), init_st.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fg_selftest_v0517_parity: linear verify mutated conv_state!\n");
+                ggml_free(ctx);
+                return 2;
+            }
+            const float * got_out = (const float *) raw->data;
+            const float * got_cin = got_out + (size_t) T * (size_t) CCH;
+
+            std::vector<int32_t> full_lin(T);
+            for (int64_t i = 0; i < T; ++i) full_lin[(size_t) i] = (int32_t) i;
+            std::vector<float> seq_out, seq_st;
+            run_seq_path(qkv_all, full_lin, seq_out, seq_st);
+            if (std::memcmp(got_out, seq_out.data(), (size_t) T * (size_t) CCH * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fg_selftest_v0517_parity: linear T=16 conv_silu_l2 0-ULP mismatch!\n");
+                ggml_free(ctx);
+                return 3;
+            }
+            for (int64_t m : {1, 2, 3, 7, 16}) {
+                std::vector<int32_t> pref(full_lin.begin(), full_lin.begin() + m);
+                std::vector<float> p_out, p_st, c_st;
+                run_seq_path(qkv_all, pref, p_out, p_st);
+                extract_cin_state(got_cin, T, pref, m, c_st);
+                if (std::memcmp(c_st.data(), p_st.data(), p_st.size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "fg_selftest_v0517_parity: linear commit/rewind state mismatch m=%lld!\n",
+                                 (long long) m);
+                    ggml_free(ctx);
+                    return 4;
+                }
+            }
+            ggml_free(ctx);
+        }
+
+        // 2b. Branching tree T = 12 in vmode == 1 vs sequential vmode == 0 along all 4 paths!
+        {
+            constexpr int64_t T = 12;
+            const int32_t parent[T] = {-1, 0, 1, 2, 0, 4, 5, 1, 7, 4, 9, 10};
+            std::vector<float> qkv_all((size_t) T * (size_t) CCH);
+            for (auto & v : qkv_all) v = rnd() * 0.7f;
+
+            fg_ctx dummy{};
+            dummy.tree.active = true;
+            dummy.tree.n = (int) T;
+            dummy.lane_drop_enabled = 0;
+            for (int i = 0; i < (int) T; ++i) {
+                dummy.tree.parent[i] = parent[i];
+                int32_t cur = i;
+                int neg = 0;
+                for (int k = SSM_CONV - 1; k >= 0; --k) {
+                    if (cur >= 0) {
+                        dummy.tree.conv_tap[i][k] = (int32_t) (SSM_CONV - 1) + cur;
+                        cur = dummy.tree.parent[cur];
+                    } else {
+                        ++neg;
+                        dummy.tree.conv_tap[i][k] = (int32_t) (SSM_CONV - 1) - neg;
+                    }
+                }
+            }
+
+            const size_t mem = 16u << 20;
+            std::vector<uint8_t> buf(mem);
+            ggml_init_params ip = {mem, buf.data(), false};
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * qt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, CCH, T);
+            ggml_tensor * st = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * CCH);
+            ggml_tensor * wk = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, CCH);
+            std::memcpy(qt->data, qkv_all.data(), qkv_all.size() * sizeof(float));
+            std::memcpy(st->data, init_st.data(), init_st.size() * sizeof(float));
+            std::memcpy(wk->data, kern.data(), kern.size() * sizeof(float));
+            ggml_tensor * ca[3] = {qt, st, wk};
+            ggml_tensor * raw = ggml_custom_4d(ctx, GGML_TYPE_F32, CCH, 2 * T + 3, 1, 1, ca, 3,
+                                               fg_ssm_conv_silu_l2_op, GGML_N_TASKS_MAX, &dummy);
+            ((int32_t *) raw->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = (int32_t) L2_END;
+            ((int32_t *) raw->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) HD;
+            ((int32_t *) raw->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = (int32_t) T;
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, raw);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+
+            if (std::memcmp(st->data, init_st.data(), init_st.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fg_selftest_v0517_parity: tree verify mutated conv_state!\n");
+                ggml_free(ctx);
+                return 5;
+            }
+            const float * got_out = (const float *) raw->data;
+            const float * got_cin = got_out + (size_t) T * (size_t) CCH;
+
+            const std::vector<std::vector<int32_t>> paths = {
+                {0, 1, 2, 3},
+                {0, 4, 5, 6},
+                {0, 1, 7, 8},
+                {0, 4, 9, 10, 11},
+            };
+            for (const auto & path : paths) {
+                std::vector<float> seq_out, seq_st;
+                run_seq_path(qkv_all, path, seq_out, seq_st);
+                for (size_t step = 0; step < path.size(); ++step) {
+                    const int32_t node = path[step];
+                    if (std::memcmp(got_out + (size_t) node * (size_t) CCH,
+                                    seq_out.data() + step * (size_t) CCH,
+                                    (size_t) CCH * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "fg_selftest_v0517_parity: tree conv_silu_l2 0-ULP mismatch at node=%d!\n", node);
+                        ggml_free(ctx);
+                        return 6;
+                    }
+                }
+                for (size_t keep = 1; keep <= path.size(); ++keep) {
+                    std::vector<int32_t> pref(path.begin(), path.begin() + (ptrdiff_t) keep);
+                    std::vector<float> p_out, p_st, c_st;
+                    run_seq_path(qkv_all, pref, p_out, p_st);
+                    extract_cin_state(got_cin, T, pref, (int64_t) keep, c_st);
+                    if (std::memcmp(c_st.data(), p_st.data(), p_st.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "fg_selftest_v0517_parity: tree commit/rewind state mismatch keep=%zu!\n", keep);
+                        ggml_free(ctx);
+                        return 7;
+                    }
+                }
+            }
+            ggml_free(ctx);
+        }
+
+        // 2c. Lane-drop: T = 16, active_lanes = 7 -> lanes 0..7 0-ULP bit-exact, lanes 7..16 zeroed.
+        {
+            constexpr int64_t T = 16;
+            constexpr int64_t T_EFF = 7;
+            std::vector<float> qkv_all((size_t) T * (size_t) CCH);
+            for (auto & v : qkv_all) v = rnd() * 0.7f;
+
+            fg_ctx dummy{};
+            dummy.tree.active = false;
+            dummy.lane_drop_enabled = 1;
+            dummy.active_lanes.store((int) T_EFF, std::memory_order_relaxed);
+
+            const size_t mem = 16u << 20;
+            std::vector<uint8_t> buf(mem);
+            ggml_init_params ip = {mem, buf.data(), false};
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * qt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, CCH, T);
+            ggml_tensor * st = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3 * CCH);
+            ggml_tensor * wk = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, CCH);
+            std::memcpy(qt->data, qkv_all.data(), qkv_all.size() * sizeof(float));
+            std::memcpy(st->data, init_st.data(), init_st.size() * sizeof(float));
+            std::memcpy(wk->data, kern.data(), kern.size() * sizeof(float));
+            ggml_tensor * ca[3] = {qt, st, wk};
+            ggml_tensor * raw = ggml_custom_4d(ctx, GGML_TYPE_F32, CCH, 2 * T + 3, 1, 1, ca, 3,
+                                               fg_ssm_conv_silu_l2_op, GGML_N_TASKS_MAX, &dummy);
+            ((int32_t *) raw->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = (int32_t) L2_END;
+            ((int32_t *) raw->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) HD;
+            ((int32_t *) raw->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 3] = (int32_t) T;
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, raw);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+
+            std::vector<int32_t> pref(T_EFF);
+            for (int64_t i = 0; i < T_EFF; ++i) pref[(size_t) i] = (int32_t) i;
+            std::vector<float> seq_out, seq_st;
+            run_seq_path(qkv_all, pref, seq_out, seq_st);
+            const float * got_out = (const float *) raw->data;
+            if (std::memcmp(got_out, seq_out.data(), (size_t) T_EFF * (size_t) CCH * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fg_selftest_v0517_parity: lane-drop active slice mismatch!\n");
+                ggml_free(ctx);
+                return 8;
+            }
+            for (int64_t t = T_EFF; t < T; ++t) {
+                for (int64_t c = 0; c < CCH; ++c) {
+                    if (got_out[(size_t) t * (size_t) CCH + (size_t) c] != 0.0f) {
+                        std::fprintf(stderr, "fg_selftest_v0517_parity: lane-drop tail not zeroed!\n");
+                        ggml_free(ctx);
+                        return 9;
+                    }
+                }
+            }
+            ggml_free(ctx);
+        }
+    }
+#endif
+
+    // --- 3. fuse_router_op (GGML_TYPE_F32) 0-ULP parity: T = 1 vs T = 9, 16, 25 ---
+    {
+        constexpr int64_t E = 2048;
+        constexpr int64_t NE = 256;
+        constexpr int64_t NU = 8;
+        constexpr int64_t MAX_T = FG_GRAPH_SLOTS;
+        std::vector<float> cur_all((size_t) MAX_T * (size_t) E);
+        std::vector<float> w_all((size_t) NE * (size_t) E);
+        for (auto & v : cur_all) v = rnd();
+        for (auto & v : w_all)   v = rnd() * 0.05f;
+
+        const size_t mem = 32u << 20;
+        std::vector<uint8_t> buf(mem);
+        ggml_init_params ip = {mem, buf.data(), false};
+        ggml_context * ctx = ggml_init(ip);
+        ggml_tensor * wgi = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NE);
+        std::memcpy(wgi->data, w_all.data(), w_all.size() * sizeof(float));
+
+        std::vector<int32_t> ref_ids((size_t) MAX_T * (size_t) NU);
+        std::vector<float> ref_w((size_t) MAX_T * (size_t) NU);
+        for (int64_t t = 0; t < MAX_T; ++t) {
+            ggml_tensor * c1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, 1);
+            std::memcpy(c1->data, cur_all.data() + (size_t) t * (size_t) E, (size_t) E * sizeof(float));
+            FuseBarrier bar;
+            ggml_tensor * rn = fuse_build_router(ctx, &bar, c1, wgi, NU, true);
+            if (!rn) { ggml_free(ctx); return 10; }
+            ggml_tensor * sel = fuse_router_selected(ctx, rn, 1, NU);
+            ggml_tensor * wsel = fuse_router_weights(ctx, rn, 1, NU);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, sel);
+            ggml_build_forward_expand(gf, wsel);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+            std::memcpy(ref_ids.data() + (size_t) t * (size_t) NU, sel->data, (size_t) NU * sizeof(int32_t));
+            std::memcpy(ref_w.data() + (size_t) t * (size_t) NU, wsel->data, (size_t) NU * sizeof(float));
+        }
+
+        for (int64_t T : {(int64_t) 9, (int64_t) 16, (int64_t) FG_GRAPH_SLOTS}) {
+            ggml_tensor * ct = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, T);
+            std::memcpy(ct->data, cur_all.data(), (size_t) T * (size_t) E * sizeof(float));
+            FuseBarrier bar;
+            ggml_tensor * rn = fuse_build_router(ctx, &bar, ct, wgi, NU, true);
+            if (!rn) { ggml_free(ctx); return 11; }
+            ggml_tensor * sel = fuse_router_selected(ctx, rn, T, NU);
+            ggml_tensor * wsel = fuse_router_weights(ctx, rn, T, NU);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, sel);
+            ggml_build_forward_expand(gf, wsel);
+            ggml_graph_compute_with_ctx(ctx, gf, nth);
+            if (std::memcmp(sel->data, ref_ids.data(), (size_t) T * (size_t) NU * sizeof(int32_t)) != 0 ||
+                std::memcmp(wsel->data, ref_w.data(), (size_t) T * (size_t) NU * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fg_selftest_v0517_parity: fuse_router_op F32 0-ULP mismatch at T=%lld!\n",
+                             (long long) T);
+                ggml_free(ctx);
+                return 12;
+            }
+        }
+        ggml_free(ctx);
+    }
+
     return 0;
 }
 } // extern "C"

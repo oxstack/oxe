@@ -437,8 +437,10 @@ static __attribute__((noinline)) void oxe_vl_q6k_run(
 // Single-unpack wide fused kernel for nl = 9..16 (NP = 5..8):
 // Unpacks ql/qh/scales ONCE per (b, half, sb, q) and executes SMMLA against BOTH lane halves
 // [0..7] (p = 0..4) and [8..15] (p = 4..NP). Eliminates double Q6_K weight unpack at T = 9..16!
-template <int NP>
-static __attribute__((noinline)) void oxe_vl_q6k_run_wide(
+// Split into noinline small-K (MAX_PRE_NB = 16, ~66 KiB stack), large-K (MAX_PRE_NB = 48, ~203 KiB),
+// and fallback (USE_PRE = false) so small-K calls never touch a 200 KiB stack frame.
+template <int NP, int MAX_PRE_NB, bool USE_PRE>
+OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
     int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc
 ) {
     static_assert(NP >= 5 && NP <= 8, "wide kernel is for 9..16 lanes");
@@ -458,15 +460,17 @@ static __attribute__((noinline)) void oxe_vl_q6k_run_wide(
         oa[p] = s[la];
         ob[p] = lb < nl ? s[lb] : nullptr;
     }
-    constexpr int MAX_PRE_NB = 48;
-    alignas(64) int8_t      x_pre[MAX_PRE_NB][2][4][NP][64];
-    alignas(64) float32x4_t xd_pre[MAX_PRE_NB][NP];
-    const bool use_pre = (nb <= MAX_PRE_NB);
-    if (use_pre) {
+    struct EmptyPre {};
+    struct HoistedPre {
+        alignas(64) int8_t      x[MAX_PRE_NB][2][4][NP][64];
+        alignas(64) float32x4_t xd[MAX_PRE_NB][NP];
+    };
+    typename std::conditional<USE_PRE, HoistedPre, EmptyPre>::type pre;
+    if constexpr (USE_PRE) {
         for (int b = 0; b < nb; b++) {
             for (int p = 0; p < NP; p++) {
                 const float32x2_t dab = vset_lane_f32(yb[p][b].d, vdup_n_f32(ya[p][b].d), 1);
-                xd_pre[b][p]          = vcombine_f32(dab, dab);
+                pre.xd[b][p]          = vcombine_f32(dab, dab);
             }
             for (int half = 0; half < 2; half++) {
                 for (int sb = 0; sb < QK_K / 64; sb++) {
@@ -474,7 +478,7 @@ static __attribute__((noinline)) void oxe_vl_q6k_run_wide(
                     for (int p = 0; p < NP; p++) {
                         const int8_t * qa = ya[p][b].qs;
                         const int8_t * qb = yb[p][b].qs;
-                        int8_t * dst = x_pre[b][half][sb][p];
+                        int8_t * dst = pre.x[b][half][sb][p];
                         vst1q_s8(dst +  0, oxe_vl_x(qa + 8 * st0,       qb + 8 * st0));
                         vst1q_s8(dst + 16, oxe_vl_x(qa + 8 * (st0 + 1), qb + 8 * (st0 + 1)));
                         vst1q_s8(dst + 32, oxe_vl_x(qa + 8 * (st0 + 8), qb + 8 * (st0 + 8)));
@@ -505,15 +509,21 @@ static __attribute__((noinline)) void oxe_vl_q6k_run_wide(
             }
             asm volatile("" : "+m"(accf_mem));
 
-            alignas(16) int8_t X_mem[2][4][NP][64];
-            if (!use_pre) {
+            struct LocalStage {
+                alignas(16) int8_t X_mem[2][4][NP][64];
+            };
+            typename std::conditional<USE_PRE, EmptyPre, LocalStage>::type loc;
+            const int8_t (*xp_blk)[4][NP][64];
+            if constexpr (USE_PRE) {
+                xp_blk = pre.x[b];
+            } else {
                 for (int half = 0; half < 2; half++) {
                     for (int sb = 0; sb < QK_K / 64; sb++) {
                         const int st0 = half * 16 + sb * 2;
                         for (int p = 0; p < NP; p++) {
                             const int8_t * qa = ya[p][b].qs;
                             const int8_t * qb = yb[p][b].qs;
-                            int8_t * dst = X_mem[half][sb][p];
+                            int8_t * dst = loc.X_mem[half][sb][p];
                             vst1q_s8(dst +  0, oxe_vl_x(qa + 8 * st0,       qb + 8 * st0));
                             vst1q_s8(dst + 16, oxe_vl_x(qa + 8 * (st0 + 1), qb + 8 * (st0 + 1)));
                             vst1q_s8(dst + 32, oxe_vl_x(qa + 8 * (st0 + 8), qb + 8 * (st0 + 8)));
@@ -521,8 +531,8 @@ static __attribute__((noinline)) void oxe_vl_q6k_run_wide(
                         }
                     }
                 }
+                xp_blk = loc.X_mem;
             }
-            const int8_t (*xp_blk)[4][NP][64] = use_pre ? x_pre[b] : X_mem;
 
             const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));
             const float32x4_t wd1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4));
@@ -590,8 +600,8 @@ static __attribute__((noinline)) void oxe_vl_q6k_run_wide(
                 }
                 for (int p = 0; p < NP; p++) {
                     float32x4_t xd;
-                    if (use_pre) {
-                        xd = xd_pre[b][p];
+                    if constexpr (USE_PRE) {
+                        xd = pre.xd[b][p];
                     } else {
                         const float32x2_t dab = vset_lane_f32(yb[p][b].d, vdup_n_f32(ya[p][b].d), 1);
                         xd                    = vcombine_f32(dab, dab);
@@ -608,6 +618,41 @@ static __attribute__((noinline)) void oxe_vl_q6k_run_wide(
                                   vld1q_f32(accf_mem[p][2]), vld1q_f32(accf_mem[p][3]) };
             oxe_vl_store8(af, oa[p] + x * 8, ob[p] ? ob[p] + x * 8 : nullptr);
         }
+    }
+}
+
+template <int NP>
+static __attribute__((noinline)) void oxe_vl_q6k_run_wide_small(
+    int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc
+) {
+    oxe_vl_q6k_run_wide_body<NP, 16, true>(n, s, vx, vy, nl, nc);
+}
+
+template <int NP>
+static __attribute__((noinline)) void oxe_vl_q6k_run_wide_large_k(
+    int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc
+) {
+    oxe_vl_q6k_run_wide_body<NP, 48, true>(n, s, vx, vy, nl, nc);
+}
+
+template <int NP>
+static __attribute__((noinline)) void oxe_vl_q6k_run_wide_fallback(
+    int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc
+) {
+    oxe_vl_q6k_run_wide_body<NP, 1, false>(n, s, vx, vy, nl, nc);
+}
+
+template <int NP>
+static void oxe_vl_q6k_run_wide(
+    int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc
+) {
+    const int nb = n / QK_K;
+    if (nb <= 16) {
+        oxe_vl_q6k_run_wide_small<NP>(n, s, vx, vy, nl, nc);
+    } else if (nb <= 48) {
+        oxe_vl_q6k_run_wide_large_k<NP>(n, s, vx, vy, nl, nc);
+    } else {
+        oxe_vl_q6k_run_wide_fallback<NP>(n, s, vx, vy, nl, nc);
     }
 }
 

@@ -151,17 +151,29 @@ OXE_VL_INLINE void oxe_vl_q80_run_pre(int n, float * const * s, const void * vx,
     for (size_t pr = 1; pr < 4 && pr < total_blocks; pr++) {
         oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + pr);
     }
+    constexpr bool ACCF_IN_MEM = (NP >= 5);
     for (int x = 0; x < ng; x++) {
         const block_q8_0x4 * w = w_base + (size_t) x * nb;
-        float32x4_t accf[NP][2];
-        for (int p = 0; p < NP; p++) {
-            accf[p][0] = vdupq_n_f32(0);
-            accf[p][1] = vdupq_n_f32(0);
+        float32x4_t accf[!ACCF_IN_MEM ? NP : 1][2];
+        alignas(64) float accf_mem[ACCF_IN_MEM ? NP : 1][2][4];
+        if constexpr (ACCF_IN_MEM) {
+            for (int p = 0; p < NP; p++) {
+                vst1q_f32(accf_mem[p][0], vdupq_n_f32(0));
+                vst1q_f32(accf_mem[p][1], vdupq_n_f32(0));
+            }
+        } else {
+            for (int p = 0; p < NP; p++) {
+                accf[p][0] = vdupq_n_f32(0);
+                accf[p][1] = vdupq_n_f32(0);
+            }
         }
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (idx + 4 < total_blocks) {
                 oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
+            }
+            if constexpr (ACCF_IN_MEM) {
+                asm volatile("" : "+m"(accf_mem));
             }
             const float32x4_t wd0    = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));
             const float32x4_t wdq[2] = { oxe_vl_rr_lo(wd0), oxe_vl_rr_hi(wd0) };
@@ -183,14 +195,28 @@ OXE_VL_INLINE void oxe_vl_q80_run_pre(int n, float * const * s, const void * vx,
                     isum           = vmmlaq_s32(isum, W[q][2], x2);
                     isum           = vmmlaq_s32(isum, W[q][3], x3);
                     const float32x4_t prod = vmulq_f32(xd, wdq[q]);
-                    accf[p][q]             = vfmaq_f32(accf[p][q], vcvtq_f32_s32(isum), prod);
+                    if constexpr (ACCF_IN_MEM) {
+                        float32x4_t a = vld1q_f32(accf_mem[p][q]);
+                        a             = vfmaq_f32(a, vcvtq_f32_s32(isum), prod);
+                        vst1q_f32(accf_mem[p][q], a);
+                    } else {
+                        accf[p][q] = vfmaq_f32(accf[p][q], vcvtq_f32_s32(isum), prod);
+                    }
                 }
             }
         }
         for (int p = 0; p < NP; p++) {
-            vst1q_f32(oa[p] + 4 * x, vuzp1q_f32(accf[p][0], accf[p][1]));
+            float32x4_t a0, a1;
+            if constexpr (ACCF_IN_MEM) {
+                a0 = vld1q_f32(accf_mem[p][0]);
+                a1 = vld1q_f32(accf_mem[p][1]);
+            } else {
+                a0 = accf[p][0];
+                a1 = accf[p][1];
+            }
+            vst1q_f32(oa[p] + 4 * x, vuzp1q_f32(a0, a1));
             if (ob[p]) {
-                vst1q_f32(ob[p] + 4 * x, vuzp2q_f32(accf[p][0], accf[p][1]));
+                vst1q_f32(ob[p] + 4 * x, vuzp2q_f32(a0, a1));
             }
         }
     }
@@ -226,17 +252,29 @@ static __attribute__((noinline)) void oxe_vl_q80_run_fallback(int n, float * con
     for (size_t pr = 1; pr < 4 && pr < total_blocks; pr++) {
         oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + pr);
     }
+    constexpr bool ACCF_IN_MEM = (NP >= 5);
     for (int x = 0; x < ng; x++) {
         const block_q8_0x4 * w = w_base + (size_t) x * nb;
-        float32x4_t accf[NP][2];
-        for (int p = 0; p < NP; p++) {
-            accf[p][0] = vdupq_n_f32(0);
-            accf[p][1] = vdupq_n_f32(0);
+        float32x4_t accf[!ACCF_IN_MEM ? NP : 1][2];
+        alignas(64) float accf_mem[ACCF_IN_MEM ? NP : 1][2][4];
+        if constexpr (ACCF_IN_MEM) {
+            for (int p = 0; p < NP; p++) {
+                vst1q_f32(accf_mem[p][0], vdupq_n_f32(0));
+                vst1q_f32(accf_mem[p][1], vdupq_n_f32(0));
+            }
+        } else {
+            for (int p = 0; p < NP; p++) {
+                accf[p][0] = vdupq_n_f32(0);
+                accf[p][1] = vdupq_n_f32(0);
+            }
         }
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (idx + 4 < total_blocks) {
                 oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
+            }
+            if constexpr (ACCF_IN_MEM) {
+                asm volatile("" : "+m"(accf_mem));
             }
             // weight side, shared by all lane pairs: d of rows 0..3, codes of rows (2q, 2q+1) per group k
             const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));
@@ -262,15 +300,29 @@ static __attribute__((noinline)) void oxe_vl_q80_run_fallback(int n, float * con
                         isum = vmmlaq_s32(isum, W[q][k], X[k]);
                     }
                     const float32x4_t prod = vmulq_f32(xd, wdq[q]);
-                    accf[p][q]             = vfmaq_f32(accf[p][q], vcvtq_f32_s32(isum), prod);
+                    if constexpr (ACCF_IN_MEM) {
+                        float32x4_t a = vld1q_f32(accf_mem[p][q]);
+                        a             = vfmaq_f32(a, vcvtq_f32_s32(isum), prod);
+                        vst1q_f32(accf_mem[p][q], a);
+                    } else {
+                        accf[p][q] = vfmaq_f32(accf[p][q], vcvtq_f32_s32(isum), prod);
+                    }
                 }
             }
         }
         // f[q] = [r(2q).a, r(2q).b, r(2q+1).a, r(2q+1).b]
         for (int p = 0; p < NP; p++) {
-            vst1q_f32(oa[p] + 4 * x, vuzp1q_f32(accf[p][0], accf[p][1]));
+            float32x4_t a0, a1;
+            if constexpr (ACCF_IN_MEM) {
+                a0 = vld1q_f32(accf_mem[p][0]);
+                a1 = vld1q_f32(accf_mem[p][1]);
+            } else {
+                a0 = accf[p][0];
+                a1 = accf[p][1];
+            }
+            vst1q_f32(oa[p] + 4 * x, vuzp1q_f32(a0, a1));
             if (ob[p]) {
-                vst1q_f32(ob[p] + 4 * x, vuzp2q_f32(accf[p][0], accf[p][1]));
+                vst1q_f32(ob[p] + 4 * x, vuzp2q_f32(a0, a1));
             }
         }
     }
@@ -299,7 +351,15 @@ static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const vo
         oxe_vl_q80_run<2>(n, s, vx, vy, nl, nc);
     } else if (nl <= 6) {
         oxe_vl_q80_run<3>(n, s, vx, vy, nl, nc);
-    } else {
+    } else if (nl <= 8) {
         oxe_vl_q80_run<4>(n, s, vx, vy, nl, nc);
+    } else if (nl <= 10) {
+        oxe_vl_q80_run<5>(n, s, vx, vy, nl, nc);
+    } else if (nl <= 12) {
+        oxe_vl_q80_run<6>(n, s, vx, vy, nl, nc);
+    } else if (nl <= 14) {
+        oxe_vl_q80_run<7>(n, s, vx, vy, nl, nc);
+    } else {
+        oxe_vl_q80_run<8>(n, s, vx, vy, nl, nc);
     }
 }
