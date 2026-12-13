@@ -5916,11 +5916,32 @@ impl Qwen4Experts {
                         w.tok_idx.len(),
                     );
                 }
-                if let Err(e) =
-                    (&*self.npu.unwrap()).launch_moe_ffn_on(st.x.session as usize, w.args)
-                {
+            }
+            // The planner alternates disjoint X/Y/D and cold-weight banks.
+            // Defer the even bank only when its partner will be staged before
+            // collection. Never wait on a job skipped due to either pack error.
+            let npu = &*self.npu.unwrap();
+            let first = idx - idx % 2;
+            let paired = npu.full_pass_enabled() && first + 1 < sh_mut.moe_waves.len();
+            if !paired || idx != first {
+                let group = &sh_mut.moe_waves[if paired { first } else { idx }..=idx];
+                let failed = group.iter().any(|wave| wave.failed.load(Acquire));
+                let result = if failed {
+                    Ok(())
+                } else {
+                    npu.launch_moe_group(
+                        st.x.session as usize,
+                        group[0].args,
+                        group.get(1).map(|wave| wave.args),
+                    )
+                };
+                if let Err(e) = &result {
                     eprintln!("qwen4-npu: MoE wave {idx} launch fallback: {e}");
-                    w.failed.store(true, Release);
+                }
+                if failed || result.is_err() {
+                    for wave in group {
+                        wave.failed.store(true, Release);
+                    }
                     if let Some(cache) = sh_mut.moe_w_caches.get_mut(sess) {
                         cache.invalidate();
                     }

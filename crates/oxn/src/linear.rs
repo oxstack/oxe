@@ -295,10 +295,6 @@ impl BackendState {
         Ok(buf)
     }
 
-    fn run_batch_cmds(&mut self, session: usize, cmds: &[BatchCmd]) -> Result<GemmStats, String> {
-        self.submit(session, cmds, false)
-    }
-
     fn submit(
         &mut self,
         session: usize,
@@ -353,7 +349,72 @@ impl BackendState {
     }
 }
 
+/// One worker submission owns at most two staging banks. Only the first
+/// wave can have a second descriptor table for the pipelined A/B split.
+pub struct MoeDispatch {
+    pub session: usize,
+    pub first: MoeFfnArgs,
+    pub split: Option<MoeFfnArgs>,
+    pub next_bank: Option<MoeFfnArgs>,
+}
+
+/// One FIFO entry per bank, with physical RPC statistics charged once.
+pub struct MoeCompletion {
+    pub charged: bool,
+    pub result: Result<GemmStats, String>,
+}
+
+impl MoeDispatch {
+    pub fn run(&self, ctx: &NpuCtx) -> Result<GemmStats, String> {
+        if self.split.is_none() && self.next_bank.is_none() {
+            return ctx.run_moe_ffn(self.session, &self.first);
+        }
+        if !ctx.full_pass || ctx.packing_failed {
+            return Err("npu: resident MoE pass unavailable".into());
+        }
+        let mut cmds = [BatchCmd::moe_ffn(&self.first); 3];
+        let mut count = 1;
+        for args in [self.split, self.next_bank].into_iter().flatten() {
+            cmds[count] = BatchCmd::moe_ffn(&args);
+            count += 1;
+        }
+        // MoE counters are separate from dense GEMM counters.
+        ctx.backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?
+            .submit(self.session, &cmds[..count], true)
+    }
+
+    /// A failed pass invalidates every participating bank. Never replay it.
+    pub fn complete(
+        self,
+        result: Result<GemmStats, String>,
+        queue: &mut std::collections::VecDeque<MoeCompletion>,
+    ) -> usize {
+        let extra = self.next_bank.map(|_| {
+            result
+                .as_ref()
+                .map(|_| GemmStats::default())
+                .map_err(Clone::clone)
+        });
+        queue.push_back(MoeCompletion {
+            charged: true,
+            result,
+        });
+        if let Some(result) = extra {
+            queue.push_back(MoeCompletion {
+                charged: false,
+                result,
+            });
+            2
+        } else {
+            1
+        }
+    }
+}
+
 pub struct NpuCtx {
+    full_pass: bool,
     backend: Mutex<BackendState>,
     cfg: NpuConfig,
     sess: Vec<Session>,
@@ -438,7 +499,11 @@ impl NpuCtx {
             kc_max: cfg.kc_max,
             ..Default::default()
         };
+        let full_pass = !std::env::var("OXN_WAVE16_PASS")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+            && backend.supports_full_pass();
         Ok(NpuCtx {
+            full_pass,
             backend: Mutex::new(BackendState {
                 be: backend,
                 batch_cmd: vec![None; n],
@@ -799,6 +864,25 @@ impl NpuCtx {
         pre_gated: bool,
         dst: &NpuAct,
     ) -> Result<NpuOut, String> {
+        let (args, out) = self.prepare_hc_to_act(down, up, x, scale, pre_gated, dst)?;
+        let s = {
+            let mut st = self.backend.lock().expect("npu backend");
+            st.ensure_hold_session(down.session)?;
+            st.be.hc_chain(down.session, &args)?
+        };
+        self.record_gemm_stats(1, &s);
+        Ok(out)
+    }
+
+    fn prepare_hc_to_act(
+        &self,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+        pre_gated: bool,
+        dst: &NpuAct,
+    ) -> Result<(HcChainArgs, NpuOut), String> {
         if dst.session != down.session {
             return Err("npu: hc_chain_to_act destination session mismatch".into());
         }
@@ -820,16 +904,35 @@ impl NpuCtx {
             dst.buf_off,
             dst.buf_off as usize + dst.lay.bytes(),
         )?;
-        let s = {
-            let mut st = self.backend.lock().expect("npu backend");
-            st.ensure_hold_session(down.session)?;
-            st.be.hc_chain(down.session, &args)?
-        };
-        self.record_gemm_stats(1, &s);
-        Ok(NpuOut {
-            ptr: dst.as_mut_ptr() as *const u16,
-            lay,
-        })
+        Ok((
+            args,
+            NpuOut {
+                ptr: dst.as_mut_ptr(),
+                lay,
+            },
+        ))
+    }
+
+    /// Qwen4 HC mix, interleaved shared expert SwiGLU and down projection.
+    /// The HC output stays readable for the CPU router after submission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_hc_swiglu_down(
+        &self,
+        hc_down: &NpuLinear,
+        hc_up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+        mixed: &NpuAct,
+        gate_up: &NpuLinear,
+        down: &NpuLinear,
+        mid: &NpuAct,
+    ) -> Result<(NpuOut, NpuOut), String> {
+        if mixed.slot == mid.slot || mixed.slot == self.out_buf_info(mixed.session)?.slot {
+            return Err("npu: HC mix must have dedicated storage".into());
+        }
+        let (args, output) = self.prepare_hc_to_act(hc_down, hc_up, x, scale, true, mixed)?;
+        let y = self.swiglu_down_inner(gate_up, down, mixed, mid, Some(args))?;
+        Ok((output, y))
     }
 
     fn build_shexp_chain_args(
@@ -1008,6 +1111,36 @@ impl NpuCtx {
         }
     }
 
+    /// Automatic production policy, fixed at context creation. Explicit
+    /// run_full_pass remains a capability-checked diagnostic primitive.
+    pub fn full_pass_enabled(&self) -> bool {
+        self.full_pass
+    }
+
+    pub fn batch_limit(&self) -> usize {
+        if self.full_pass {
+            crate::FULL_PASS_MAX
+        } else {
+            BATCH_MAX as usize
+        }
+    }
+
+    fn submit_prepared(
+        &self,
+        st: &mut BackendState,
+        session: usize,
+        cmds: &[BatchCmd],
+    ) -> Result<(GemmStats, u64), String> {
+        // Oversized lists retain legacy chunking. Never replay a failed submission.
+        let full = self.full_pass && cmds.len() <= crate::FULL_PASS_MAX;
+        let calls = if full {
+            1
+        } else {
+            cmds.len().div_ceil(BATCH_MAX as usize) as u64
+        };
+        Ok((st.submit(session, cmds, full)?, calls))
+    }
+
     /// Submit resident commands in order, or fail without splitting. After setup
     /// (capability query, mapping and session HOLD), this issues one FastRPC call.
     /// Adjacent W8A8 projections may share an input. Chain outputs via slot/offset.
@@ -1025,20 +1158,19 @@ impl NpuCtx {
     }
 
     /// Execute a slice of [`BatchCmd`] descriptors on `session` in a single `OXN_OP_BATCH` ioctl
-    /// (splitting into chunks of `BATCH_MAX = 64` if longer), using the session's cached
+    /// up to the negotiated limit (otherwise legacy chunks), using the session's cached
     /// command buffer.
     pub fn run_batch_cmds(&self, session: usize, cmds: &[BatchCmd]) -> Result<GemmStats, String> {
         if self.packing_failed {
             return Err("npu: discard context after packing failure".into());
         }
-        let s = {
+        let (s, ioctls) = {
             let mut st = self
                 .backend
                 .lock()
                 .map_err(|_| "npu: backend mutex poisoned")?;
-            st.run_batch_cmds(session, cmds)?
+            self.submit_prepared(&mut st, session, cmds)?
         };
-        let ioctls = cmds.len().div_ceil(BATCH_MAX as usize) as u64;
         self.record_gemm_stats(ioctls, &s);
         Ok(s)
     }
@@ -1055,6 +1187,17 @@ impl NpuCtx {
         down: &NpuLinear,
         x: &NpuAct,
         mid_act: &NpuAct,
+    ) -> Result<NpuOut, String> {
+        self.swiglu_down_inner(gate_up, down, x, mid_act, None)
+    }
+
+    fn swiglu_down_inner(
+        &self,
+        gate_up: &NpuLinear,
+        down: &NpuLinear,
+        x: &NpuAct,
+        mid_act: &NpuAct,
+        hc: Option<HcChainArgs>,
     ) -> Result<NpuOut, String> {
         if self.packing_failed {
             return Err("npu: discard context after packing failure".into());
@@ -1112,7 +1255,11 @@ impl NpuCtx {
                 .lock()
                 .map_err(|_| "npu: backend mutex poisoned")?;
             let vtcm = st.be.vtcm_bytes() as usize;
-            let mut cmds = Vec::with_capacity(nchunks + down.blobs.len());
+            let mut cmds =
+                Vec::with_capacity(nchunks + down.blobs.len() + usize::from(hc.is_some()));
+            if let Some(args) = hc {
+                cmds.push(BatchCmd::hc_chain(&args));
+            }
             if let DenseWFmt::W8A8 {
                 k_blk,
                 fwht64,
@@ -1229,8 +1376,7 @@ impl NpuCtx {
                 }
             }
             Self::push_linear_cmds(down, mid_act, out.slot, 0, &out_lay, vtcm, &mut cmds);
-            let s = st.run_batch_cmds(session, &cmds)?;
-            (s, cmds.len().div_ceil(BATCH_MAX as usize) as u64)
+            self.submit_prepared(&mut st, session, &cmds)?
         };
         self.record_gemm_stats(ioctls, &s);
         Ok(NpuOut {
@@ -1331,8 +1477,7 @@ impl NpuCtx {
             let mut cmds = Vec::with_capacity(1 + out_proj.blobs.len());
             cmds.push(BatchCmd::try_attn(params)?);
             Self::push_linear_cmds(out_proj, mid_act, out.slot, 0, &out_lay, vtcm, &mut cmds);
-            let s = st.run_batch_cmds(session, &cmds)?;
-            (s, cmds.len().div_ceil(BATCH_MAX as usize) as u64)
+            self.submit_prepared(&mut st, session, &cmds)?
         };
         self.record_gemm_stats(ioctls, &s);
         Ok(NpuOut {
@@ -1414,8 +1559,7 @@ impl NpuCtx {
             let mut cmds = Vec::with_capacity(1 + consumer.blobs.len());
             cmds.push(BatchCmd::hc_chain(&hc_args));
             Self::push_linear_cmds(consumer, mid_act, out.slot, 0, &out_lay, vtcm, &mut cmds);
-            let s = st.run_batch_cmds(session, &cmds)?;
-            (s, cmds.len().div_ceil(BATCH_MAX as usize) as u64)
+            self.submit_prepared(&mut st, session, &cmds)?
         };
         self.record_gemm_stats(ioctls, &s);
         Ok((
@@ -1472,7 +1616,45 @@ impl NpuCtx {
             mid_act.buf_off,
             mid_act.buf_off as usize + mid_act.lay.bytes(),
         )?;
-        let out = self.sess[session].out;
+        let (a, b) = self.run_siblings_inner(c1, c2, mid_act, Some(hc_args))?;
+        Ok((
+            NpuOut {
+                ptr: mid_act.as_mut_ptr(),
+                lay: mid_lay,
+            },
+            a,
+            b,
+        ))
+    }
+
+    /// Same-session QSA projections consuming a previously published HC activation.
+    pub fn run_siblings(
+        &self,
+        c1: &NpuLinear,
+        c2: &NpuLinear,
+        x: &NpuAct,
+    ) -> Result<(NpuOut, NpuOut), String> {
+        if self.packing_failed
+            || !self.full_pass
+            || c1.session != x.session
+            || c2.session != x.session
+            || x.lay.k != x.lay.kc
+            || [c1, c2].iter().any(|c| c.k != x.lay.k || c.kc != x.lay.kc)
+        {
+            return Err("npu: incompatible resident siblings".into());
+        }
+        self.run_siblings_inner(c1, c2, x, None)
+    }
+
+    fn run_siblings_inner(
+        &self,
+        c1: &NpuLinear,
+        c2: &NpuLinear,
+        mid_act: &NpuAct,
+        hc: Option<HcChainArgs>,
+    ) -> Result<(NpuOut, NpuOut), String> {
+        let session = mid_act.session;
+        let out = self.out_buf_info(session)?;
         let lay1 = OutLayout {
             t_pad: mid_act.lay.t_pad,
             o: c1.o,
@@ -1510,20 +1692,25 @@ impl NpuCtx {
                 .map_err(|_| "npu: backend mutex poisoned")?;
             let vtcm = st.be.vtcm_bytes() as usize;
             let mut cmds = Vec::with_capacity(1 + c1.blobs.len() + c2.blobs.len());
-            cmds.push(BatchCmd::hc_chain(&hc_args));
+            if let Some(args) = hc {
+                cmds.push(BatchCmd::hc_chain(&args));
+            }
             Self::push_linear_cmds(c1, mid_act, out.slot, 0, &lay1, vtcm, &mut cmds);
-            Self::push_linear_cmds(c2, mid_act, out.slot, off2 as u32, &lay2, vtcm, &mut cmds);
-            let s = st.run_batch_cmds(session, &cmds)?;
-            (s, cmds.len().div_ceil(BATCH_MAX as usize) as u64)
+            Self::push_linear_cmds(
+                c2,
+                mid_act,
+                out.slot,
+                u32::try_from(off2).map_err(|_| "npu: sibling output offset overflow")?,
+                &lay2,
+                vtcm,
+                &mut cmds,
+            );
+            self.submit_prepared(&mut st, session, &cmds)?
         };
         self.record_gemm_stats(ioctls, &s);
         // SAFETY: `off2` is 128-byte aligned and `off2 + lay2.bytes() <= out.len`.
         let ptr2 = unsafe { out.ptr.add(off2) } as *const u16;
         Ok((
-            NpuOut {
-                ptr: mid_act.as_mut_ptr() as *const u16,
-                lay: mid_lay,
-            },
             NpuOut {
                 ptr: out.ptr as *const u16,
                 lay: lay1,
@@ -1588,7 +1775,7 @@ impl NpuCtx {
                 .backend
                 .lock()
                 .map_err(|_| "npu: backend mutex poisoned")?;
-            st.run_batch_cmds(session, &cmds)?
+            self.submit_prepared(&mut st, session, &cmds)?.0
         };
         self.record_gemm_stats(1, &s);
         Ok((
@@ -2785,8 +2972,8 @@ impl NpuCtx {
                 let mut cmds = Vec::with_capacity(lin.blobs.len());
                 Self::push_linear_cmds(lin, x, out.slot, 0, &lay, vtcm, &mut cmds);
                 if st.batch_cmd_buf(lin.session).is_ok() {
-                    let s = st.run_batch_cmds(lin.session, &cmds)?;
-                    calls = cmds.len().div_ceil(BATCH_MAX as usize) as u64;
+                    let (s, count) = self.submit_prepared(&mut st, lin.session, &cmds)?;
+                    calls = count;
                     wall = s.wall_s;
                     dsp = s.dsp_us as u64;
                     pc = s.pcycles;
@@ -3702,6 +3889,52 @@ impl NpuOut {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wave17_auto_uses_one_mapping_and_counts_physical_batches() {
+        let off =
+            std::env::var("OXN_WAVE16_PASS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
+        for caps in [crate::CAP_BATCH, crate::CAPS_ALL] {
+            let ctx = NpuCtx::new(
+                Box::new(Emu::with_moe_caps(8 << 20, 1, caps)),
+                NpuConfig {
+                    act_bytes: 4096,
+                    out_bytes: 4096,
+                    ..emu_cfg(32 << 20, 1, WFmt::Fp16, 0)
+                },
+            )
+            .unwrap();
+            let full = caps == crate::CAPS_ALL && !off;
+            assert_eq!(ctx.full_pass_enabled(), full);
+            let store = ctx.alloc_batch_cmd_buf(0).unwrap();
+            assert_eq!(
+                store.len,
+                if caps == crate::CAPS_ALL { 16384 } else { 4096 }
+            );
+            let cmd = BatchCmd::gemm(&GemmArgs {
+                x_slot: 0,
+                w_slot: 1,
+                y_slot: 2,
+                t: 32,
+                k: 32,
+                o: 32,
+                ..Default::default()
+            });
+            for n in [64usize, 65, 129, 256, 257] {
+                ctx.reset_step_stats();
+                ctx.run_batch_cmds(0, &vec![cmd; n]).unwrap();
+                assert_eq!(
+                    ctx.stats().calls,
+                    if full && n <= 256 {
+                        1
+                    } else {
+                        n.div_ceil(64) as u64
+                    }
+                );
+                assert_eq!(ctx.alloc_batch_cmd_buf(0).unwrap().slot, store.slot);
+            }
+        }
+    }
+
     #[test]
     fn wave16_full_pass_never_chunks_or_falls_back() {
         for caps in [crate::CAP_BATCH, crate::CAPS_ALL] {

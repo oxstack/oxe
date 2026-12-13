@@ -9088,7 +9088,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Pack all tiles + staged weights of one HMX MoE wave into `view`, copy descriptors, and
-    /// queue its Batch A (+ optional Batch B) RPCs on `npu-rpc`. Returns the number of queued RPCs
+    /// queue its descriptor tables on `npu-rpc`. Returns FIFO completions or pack status
     /// (meaningful on `tid == 0`).
     #[cfg(feature = "npu-prefill")]
     #[allow(clippy::too_many_arguments)]
@@ -9109,6 +9109,7 @@ impl<'a> Engine<'a> {
         wue: WeightRef,
         wde: WeightRef,
         split_ab: bool,
+        pack_only: bool,
     ) -> usize {
         let tid = ctx.tid;
         let pack_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
@@ -9118,7 +9119,7 @@ impl<'a> Engine<'a> {
         ctx.barrier();
         let moe_sess = npu.moe_session_for_layer(l);
         let mut n_rpc = 0usize;
-        if split_ab && wave.args_b.is_some() {
+        if split_ab && wave.args_b.is_some() && !npu.moe_pass_enabled(moe_sess) {
             self.pf_moe_pack_range(
                 pf,
                 ts,
@@ -9252,13 +9253,10 @@ impl<'a> Engine<'a> {
                     if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
                         wb.invalidate();
                     }
-                } else if npu.launch_moe_ffn_on(moe_sess, wave.args_a).is_ok() {
-                    n_rpc += 1;
-                    if let Some(args_b) = wave.args_b {
-                        if npu.launch_moe_ffn_on(moe_sess, args_b).is_ok() {
-                            n_rpc += 1;
-                        }
-                    }
+                } else if pack_only {
+                    n_rpc = 1; // Packed successfully. The scheduler submits both banks together.
+                } else {
+                    n_rpc = npu.launch_staged_wave(moe_sess, wave);
                 }
             }
         }
@@ -10001,6 +9999,12 @@ impl<'a> Engine<'a> {
                     false,
                 );
             }
+            // Both banks stay resident until their FIFO completions. Never pair
+            // across a pre-launched wave or a layer boundary.
+            let first = w - w % 2;
+            let paired = npu.moe_pass_enabled(npu.moe_session_for_layer(l))
+                && first + 1 < n_waves
+                && plan.waves[first + 1].args_b.is_none();
             wave_rpcs[w] = self.pf_moe_pack_and_launch_wave(
                 ctx,
                 pf,
@@ -10017,7 +10021,11 @@ impl<'a> Engine<'a> {
                 wue,
                 wde,
                 w == 0,
+                paired,
             );
+            if paired && w != first && ctx.tid == 0 {
+                npu.launch_packed_banks(l, &plan.waves[first..=w], &mut wave_rpcs[first..=w]);
+            }
             // Overlap CPU tail experts immediately starting from Wave 0 & Wave 1 right after launch!
             if w + 1 < n_waves && cpu_done < n_cpu {
                 let end = (cpu_done + cpu_chunk).min(n_cpu);
@@ -11824,16 +11832,8 @@ impl<'a> Engine<'a> {
                                 wb.invalidate();
                             }
                             0
-                        } else if npu.launch_moe_ffn_on(moe_sess, w0.args_a).is_ok() {
-                            let mut n_r = 1usize;
-                            if let Some(args_b) = w0.args_b {
-                                if npu.launch_moe_ffn_on(moe_sess, args_b).is_ok() {
-                                    n_r += 1;
-                                }
-                            }
-                            n_r
                         } else {
-                            0
+                            npu.launch_staged_wave(moe_sess, w0)
                         }
                     } else {
                         0
@@ -14304,16 +14304,8 @@ impl<'a> Engine<'a> {
                                         wb.invalidate();
                                     }
                                     0
-                                } else if npu.launch_moe_ffn_on(moe_sess, w0.args_a).is_ok() {
-                                    let mut n_r = 1usize;
-                                    if let Some(args_b) = w0.args_b {
-                                        if npu.launch_moe_ffn_on(moe_sess, args_b).is_ok() {
-                                            n_r += 1;
-                                        }
-                                    }
-                                    n_r
                                 } else {
-                                    0
+                                    npu.launch_staged_wave(moe_sess, w0)
                                 }
                             } else {
                                 0
@@ -14950,17 +14942,7 @@ impl<'a> Engine<'a> {
                 let last_a_rpc = if let Some(plan_a) = plan_a_use {
                     let w0 = &plan_a.waves[0];
                     let w0_rpc = if tid == 0 && !pf.npu_moe_pack_err[0].load(Acquire) {
-                        if npu.launch_moe_ffn_on(moe_sess, w0.args_a).is_ok() {
-                            let mut n_r = 1usize;
-                            if let Some(args_b) = w0.args_b {
-                                if npu.launch_moe_ffn_on(moe_sess, args_b).is_ok() {
-                                    n_r += 1;
-                                }
-                            }
-                            n_r
-                        } else {
-                            0
-                        }
+                        npu.launch_staged_wave(moe_sess, w0)
                     } else {
                         0
                     };
@@ -15076,6 +15058,7 @@ impl<'a> Engine<'a> {
                         wue,
                         wde,
                         true,
+                        false,
                     )
                 } else {
                     0
@@ -15378,6 +15361,12 @@ impl<'a> Engine<'a> {
                     false,
                 );
             }
+            // Both banks stay resident until their FIFO completions. Never pair
+            // across a pre-launched wave or a layer boundary.
+            let first = w - (w - start_w) % 2;
+            let paired = npu.moe_pass_enabled(npu.moe_session_for_layer(l))
+                && first + 1 < n_waves
+                && plan.waves[first + 1].args_b.is_none();
             rpcs[w] = self.pf_moe_pack_and_launch_wave(
                 ctx,
                 pf,
@@ -15394,7 +15383,11 @@ impl<'a> Engine<'a> {
                 wue,
                 wde,
                 true,
+                paired,
             );
+            if paired && w != first && ctx.tid == 0 {
+                npu.launch_packed_banks(l, &plan.waves[first..=w], &mut rpcs[first..=w]);
+            }
             // Overlap CPU tail experts immediately during Wave 0 & Wave 1 (right after Batch A/B
             // launch!) instead of waiting until `w >= 2`!
             if cpu_done < n_cpu && (w + 1 < n_waves || w >= 1) {

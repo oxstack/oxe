@@ -18,7 +18,10 @@ use crate::{
 };
 use kernels_sys::QType;
 use oxn::{
-    linear::{NpuAct, NpuConfig, NpuCtx, NpuLinear, NpuOut, NpuStats, WeightRows},
+    linear::{
+        MoeCompletion, MoeDispatch, NpuAct, NpuConfig, NpuCtx, NpuLinear, NpuOut, NpuStats,
+        WeightRows,
+    },
     wfmt::WFmt,
     Backend,
 };
@@ -431,6 +434,10 @@ impl Drop for PrefillHmxLeaseGuard<'_> {
 }
 
 struct PdUsage {
+    #[cfg(test)]
+    invocations: AtomicUsize,
+    #[cfg(test)]
+    full_submissions: AtomicUsize,
     reserved: Vec<AtomicUsize>,
     slots: Vec<AtomicUsize>,
     /// Per-session `NpuCtx` output staging buffer (`slot == 2` allocated by `NpuCtx::new`),
@@ -446,6 +453,10 @@ struct PdUsage {
 impl PdUsage {
     fn new(n_sessions: usize) -> Self {
         Self {
+            #[cfg(test)]
+            invocations: AtomicUsize::new(0),
+            #[cfg(test)]
+            full_submissions: AtomicUsize::new(0),
             reserved: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
             slots: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
             out_bufs: Mutex::new(vec![None; n_sessions]),
@@ -540,6 +551,8 @@ impl Backend for BoundedBackend {
         self.inner.gemm(s, a)
     }
     fn moe_ffn(&mut self, s: usize, a: &oxn::MoeFfnArgs) -> Result<oxn::GemmStats, String> {
+        #[cfg(test)]
+        self.usage.invocations.fetch_add(1, Ordering::Relaxed);
         self.inner.moe_ffn(s, a)
     }
     fn supports_moe_ffn(&mut self) -> bool {
@@ -570,12 +583,23 @@ impl Backend for BoundedBackend {
         self.inner.supports_gemm_native_quant()
     }
     fn batch(&mut self, s: usize, a: &oxn::BatchArgs) -> Result<oxn::GemmStats, String> {
+        #[cfg(test)]
+        self.usage.invocations.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if a.flags == oxn::BATCH_F_FULL_PASS {
+            self.usage.full_submissions.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.batch(s, a)
+    }
+    fn supports_full_pass(&mut self) -> bool {
+        self.inner.supports_full_pass()
     }
     fn supports_batch(&mut self) -> bool {
         self.inner.supports_batch()
     }
     fn gemm_w8a8(&mut self, s: usize, a: &oxn::GemmW8a8Args) -> Result<oxn::GemmStats, String> {
+        #[cfg(test)]
+        self.usage.invocations.fetch_add(1, Ordering::Relaxed);
         self.inner.gemm_w8a8(s, a)
     }
     fn supports_w8a8(&mut self) -> bool {
@@ -3637,33 +3661,11 @@ fn execute_batch_gemms(
         y_cur = y_end;
     }
 
-    if cmds.is_empty() || cmds.len() > oxn::BATCH_MAX as usize {
-        return Err(format!(
-            "npu batch: command count {} out of 1..={}",
-            cmds.len(),
-            oxn::BATCH_MAX
-        ));
+    if cmds.len() > ctx.batch_limit() || std::mem::size_of_val(cmds.as_slice()) > cmd_buf.len {
+        return Err("npu batch: command list exceeds mapped capacity".into());
     }
-    let cmd_bytes = cmds.len() * std::mem::size_of::<oxn::BatchCmd>();
-    if cmd_bytes > cmd_buf.len {
-        return Err(format!(
-            "npu batch: cmd buffer {} B < required {} B",
-            cmd_buf.len, cmd_bytes
-        ));
-    }
-    // SAFETY: `cmd_bytes <= cmd_buf.len`, and no concurrent batch is in flight on `session`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(cmds.as_ptr() as *const u8, cmd_buf.ptr, cmd_bytes);
-    }
-    ctx.run_batch(
-        session,
-        &oxn::BatchArgs {
-            cmd_slot: cmd_buf.slot,
-            cmd_off: 0,
-            count: cmds.len() as u32,
-            flags: 0,
-        },
-    )?;
+    // Publish the list under the same session lock as FFN and routed waves.
+    ctx.run_batch_cmds(session, &cmds)?;
     Ok(BatchOut::Batched {
         base: out_buf.ptr as *const u8,
         entries,
@@ -3751,14 +3753,14 @@ struct AsyncSlot {
     dense_job: Option<DenseJob>,
     dense_in_flight: bool,
     dense_result: Option<Result<BatchOut, String>>,
-    moe_queue: VecDeque<(usize, oxn::MoeFfnArgs)>,
+    moe_queue: VecDeque<MoeDispatch>,
     moe_in_flight: usize,
-    moe_results: VecDeque<Result<oxn::GemmStats, String>>,
+    moe_results: VecDeque<MoeCompletion>,
     shutdown: bool,
 }
 
 /// Check that `(gate_up, down)` satisfy every `NpuCtx::run_swiglu_and_down` shape/session/blob rule.
-fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear) -> bool {
+fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear, limit: usize) -> bool {
     if gate_up.session != down.session
         || gate_up.k != gate_up.kc
         || gate_up.o != 2 * down.k
@@ -3770,7 +3772,7 @@ fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear) -> bool {
         return false;
     }
     let nchunks = down.k / down.kc;
-    if nchunks + down.blobs.len() > oxn::BATCH_MAX as usize {
+    if nchunks + down.blobs.len() > limit {
         return false;
     }
     let chunk_nt = ((2 * down.kc) / 32) as u32;
@@ -4162,7 +4164,7 @@ impl Prefill {
             .spawn(move || loop {
                 enum Work {
                     Dense(DenseJob),
-                    Moe(usize, oxn::MoeFfnArgs),
+                    Moe(MoeDispatch),
                 }
                 let work = {
                     let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -4175,8 +4177,7 @@ impl Prefill {
                     if let Some(job) = s.dense_job.take() {
                         Work::Dense(job)
                     } else {
-                        let (sess, args) = s.moe_queue.pop_front().expect("moe_queue non-empty");
-                        Work::Moe(sess, args)
+                        Work::Moe(s.moe_queue.pop_front().expect("moe_queue non-empty"))
                     }
                 };
                 match work {
@@ -4231,11 +4232,11 @@ impl Prefill {
                         s.dense_result = Some(res);
                         cv_bg.notify_all();
                     }
-                    Work::Moe(session, args) => {
-                        let res = ctx.run_moe_ffn(session, &args);
+                    Work::Moe(job) => {
+                        let res = job.run(&ctx);
                         let mut s = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
                         s.moe_in_flight = s.moe_in_flight.saturating_sub(1);
-                        s.moe_results.push_back(res);
+                        job.complete(res, &mut s.moe_results);
                         cv_bg.notify_all();
                     }
                 }
@@ -4373,7 +4374,7 @@ impl Prefill {
                 if fl.swiglu_interleaved {
                     if let Some(lin_d) = fl.down_ptr.and_then(|dp| self.linears.get(&dp)) {
                         if self.swiglu_supported
-                            && swiglu_down_blobs_ok(&fl.lin, lin_d)
+                            && swiglu_down_blobs_ok(&fl.lin, lin_d, self.ctx.batch_limit())
                             && self.pd_usage.out_buf(fl.lin.session).is_some()
                         {
                             return self.fits_swiglu_down_staging(&fl.lin, lin_d, n_a)
@@ -5716,7 +5717,7 @@ impl Prefill {
             return Err("npu prefill: no eligible linears".into());
         }
 
-        // Allocate one tiny 4 KiB command-list buffer per session for `OXN_OP_BATCH` (64 x 64 B)
+        // Allocate one command mapping per session (16 KiB Wave 16, 4 KiB legacy)
         // BEFORE optional MoE / hot-expert slabs so batching is never starved by hot-tier growth,
         // sharing the exact same FastRPC slot with `NpuCtx::run` / `run_swiglu_and_down`.
         // Refusal never poisons the session (falls back cleanly to per-blob `ctx.run`).
@@ -6307,7 +6308,7 @@ impl Prefill {
                 let ok = fl
                     .down_ptr
                     .and_then(|dp| linears.get(&dp))
-                    .is_some_and(|lin_d| swiglu_down_blobs_ok(&fl.lin, lin_d));
+                    .is_some_and(|lin_d| swiglu_down_blobs_ok(&fl.lin, lin_d, ctx.batch_limit()));
                 if ok {
                     swiglu_ffns += 1;
                 } else {
@@ -6583,7 +6584,7 @@ impl Prefill {
             return false;
         };
         fl.swiglu_interleaved
-            && swiglu_down_blobs_ok(&fl.lin, lin_d)
+            && swiglu_down_blobs_ok(&fl.lin, lin_d, self.ctx.batch_limit())
             && self.pd_usage.out_buf(fl.lin.session).is_some()
             && self.fits_swiglu_down_staging(&fl.lin, lin_d, n)
     }
@@ -6611,7 +6612,7 @@ impl Prefill {
             return 0;
         };
         if !fl.swiglu_interleaved
-            || !swiglu_down_blobs_ok(&fl.lin, lin_d)
+            || !swiglu_down_blobs_ok(&fl.lin, lin_d, self.ctx.batch_limit())
             || self.pd_usage.out_buf(fl.lin.session).is_none()
         {
             return 0;
@@ -6896,17 +6897,69 @@ impl Prefill {
         self.ctx.stats().dsp_us
     }
 
+    pub(crate) fn moe_pass_enabled(&self, session: usize) -> bool {
+        self.ctx.full_pass_enabled() && self.cmd_bufs.get(session).is_some_and(Option::is_some)
+    }
+
+    /// Replace pack status with FIFO completion counts. A failed pack in
+    /// either bank leaves both on the existing CPU recovery path.
+    pub(crate) fn launch_packed_banks(
+        &self,
+        layer: usize,
+        waves: &[MoeBatchPlan],
+        counts: &mut [usize],
+    ) {
+        let job = MoeDispatch {
+            session: self.moe_session_for_layer(layer),
+            first: waves[0].args_a,
+            split: waves[0].args_b,
+            next_bank: Some(waves[1].args_a),
+        };
+        if counts.contains(&0) || self.enqueue_moe(job).is_err() {
+            counts.fill(0);
+        }
+    }
+
+    /// Number of FIFO completions to consume for an already staged wave.
+    pub(crate) fn launch_staged_wave(&self, session: usize, wave: &MoeBatchPlan) -> usize {
+        if self.moe_pass_enabled(session) {
+            let job = MoeDispatch {
+                session,
+                first: wave.args_a,
+                split: wave.args_b,
+                next_bank: None,
+            };
+            return usize::from(self.enqueue_moe(job).is_ok());
+        }
+        if self.launch_moe_ffn_on(session, wave.args_a).is_err() {
+            return 0;
+        }
+        1 + usize::from(
+            wave.args_b
+                .is_some_and(|b| self.launch_moe_ffn_on(session, b).is_ok()),
+        )
+    }
+
     pub(crate) fn launch_moe_ffn_on(
         &self,
         session: usize,
         args: oxn::MoeFfnArgs,
     ) -> Result<(), String> {
+        self.enqueue_moe(MoeDispatch {
+            session,
+            first: args,
+            split: None,
+            next_bank: None,
+        })
+    }
+
+    fn enqueue_moe(&self, job: MoeDispatch) -> Result<(), String> {
         if self.is_failed() {
             return Err("npu prefill: fault latched".into());
         }
         let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
         s.moe_in_flight += 1;
-        s.moe_queue.push_back((session, args));
+        s.moe_queue.push_back(job);
         self.async_cv.notify_all();
         Ok(())
     }
@@ -6919,11 +6972,16 @@ impl Prefill {
             }
             s = self.async_cv.wait(s).unwrap_or_else(|e| e.into_inner());
         }
-        let res = s.moe_results.pop_front().expect("moe_results non-empty");
+        let MoeCompletion {
+            charged,
+            result: res,
+        } = s.moe_results.pop_front().expect("moe_results non-empty");
         drop(s);
         match res {
             Ok(st) => {
-                self.moe_calls.fetch_add(1, Ordering::Relaxed);
+                if charged {
+                    self.moe_calls.fetch_add(1, Ordering::Relaxed);
+                }
                 Ok(st)
             }
             Err(e) => {
@@ -6975,7 +7033,7 @@ impl Prefill {
             return 0;
         }
         let n_cmds = lq.blobs.len() + lk.blobs.len() + lv.blobs.len();
-        if n_cmds == 0 || n_cmds > oxn::BATCH_MAX as usize {
+        if n_cmds == 0 || n_cmds > self.ctx.batch_limit() {
             return 0;
         }
         let (act_bytes, out_bytes) = self.staging_limits();
@@ -7135,7 +7193,7 @@ impl Prefill {
             return false;
         };
         if !fl.swiglu_interleaved
-            || !swiglu_down_blobs_ok(&fl.lin, lin_d)
+            || !swiglu_down_blobs_ok(&fl.lin, lin_d, self.ctx.batch_limit())
             || !self.fits_swiglu_down_staging(&fl.lin, lin_d, n)
         {
             slot.ok = false;
@@ -8141,7 +8199,7 @@ impl Prefill {
         if lin.k != lin.kc || lin.k != hq.saturating_mul(hd) {
             return false;
         }
-        if 1 + lin.blobs.len() > oxn::BATCH_MAX as usize {
+        if 1 + lin.blobs.len() > self.ctx.batch_limit() {
             return false;
         }
         let t_pad = (nq + 31) & !31;
@@ -8610,7 +8668,7 @@ impl Prefill {
                     && lq.kc == lk.kc
                     && lq.kc == lv.kc
                     && lq.blobs.len() + lk.blobs.len() + lv.blobs.len()
-                        <= oxn::BATCH_MAX as usize
+                        <= self.ctx.batch_limit()
                     && self.cmd_bufs.get(lq.session).copied().flatten().is_some()
                     && self.pd_usage.out_buf(lq.session).is_some() =>
             {
@@ -8892,7 +8950,7 @@ impl Prefill {
         if fast_swiglu
             && self.swiglu_supported
             && fl_gu.swiglu_interleaved
-            && swiglu_down_blobs_ok(&fl_gu.lin, lin_d)
+            && swiglu_down_blobs_ok(&fl_gu.lin, lin_d, self.ctx.batch_limit())
             && self.fits_swiglu_down_staging(&fl_gu.lin, lin_d, n)
         {
             if let Some(out_buf) = self.pd_usage.out_buf(fl_gu.lin.session) {
@@ -10445,6 +10503,7 @@ mod tests {
         assert!(bb_on.supports_hc_swiglu());
         assert!(bb_on.supports_gemm_native_quant());
         assert!(bb_on.supports_batch());
+        assert!(bb_on.supports_full_pass());
         assert!(bb_on.supports_w8a8());
         assert!(bb_on.supports_hc_out_act());
 
@@ -10521,6 +10580,7 @@ mod tests {
         assert!(!legacy.supports_hc_swiglu());
         assert!(!legacy.supports_gemm_native_quant());
         assert!(!legacy.supports_batch());
+        assert!(!legacy.supports_full_pass());
         assert!(!legacy.supports_w8a8());
         assert!(!legacy.supports_hc_out_act());
     }
@@ -13929,7 +13989,8 @@ mod tests {
                     fl_gu.lin.session, l_dn.session
                 );
                 assert!(
-                    fl_gu.swiglu_interleaved && swiglu_down_blobs_ok(&fl_gu.lin, l_dn),
+                    fl_gu.swiglu_interleaved
+                        && swiglu_down_blobs_ok(&fl_gu.lin, l_dn, prefill.ctx.batch_limit()),
                     "{label}: blk {blk} must qualify for OXN_GF_SWIGLU"
                 );
                 assert_eq!(
@@ -16409,7 +16470,17 @@ mod tests {
             )
             .unwrap(),
         );
-        let cmd_bufs = Arc::new(vec![None]);
+        with_test_worker(ctx, pd_usage, None)
+    }
+
+    pub(super) fn with_test_worker(
+        ctx: Arc<NpuCtx>,
+        pd_usage: Arc<PdUsage>,
+        store: Option<Buf>,
+    ) -> Prefill {
+        let act_bytes = ctx.act_bytes();
+        let out_bytes = ctx.out_bytes();
+        let cmd_bufs = Arc::new(vec![store]);
         let (async_slot, async_cv, async_thread) = Prefill::spawn_async_worker(
             Arc::clone(&ctx),
             Arc::clone(&pd_usage),
@@ -17487,3 +17558,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+mod wave17;
