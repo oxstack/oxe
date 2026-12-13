@@ -2940,23 +2940,33 @@ fn v0511_q6k_vl_nlanes_1_to_16_bit_exact_vs_scalar() {
     }
 }
 
-/// v0.5.15 Track 4: single-unpack Q4_K wide 1..=16 lane SMMLA kernel (`gemv_q4k_lanes_raw`) is
-/// 0-ULP bit-identical to `gemv` per lane across small-K (`nb = 2, 8, 16`) and large-K fallback
-/// (`nb = 20`) shapes, including extreme codes and odd/even lane counts 1..=16.
+/// Compare every width with the single-lane reference at both staging boundaries.
+/// Exercise signed zero, negative scales and subnormal f16/f32 scale products.
 #[test]
 fn vl_q4k_wide_9_to_16_lanes_bitwise() {
     let ty = QType::Q4K;
     let at = ty.act();
     let mut seed = 0x5150_0404u64;
     for &(ncols, k) in &[
+        (24usize, 256usize),
         (8usize, 512usize),   // nb = 2 (MiniCPM5 down_exps)
         (16usize, 2048usize), // nb = 8 (MiniCPM5 gate/up_exps, attn_q)
         (16usize, 4096usize), // nb = 16 (MiniCPM5 attn_output)
-        (8usize, 5120usize),  // nb = 20 > 16 (LocalStage fallback)
+        (8, 17 * 256),
+        (8, 20 * 256),
+        (16, 48 * 256),
+        (8, 49 * 256),
     ] {
         seed += 1;
         let mut rng = Rng::new(seed);
         let mut rows = random_rows(ty, ncols, k, &mut rng);
+        let scales = [0x0001u16, 0x8001, 0x8000, 0x0000, 0xbc00, 0x3c00, 0x83ff];
+        for (b, block) in rows.chunks_exact_mut(ty.block_bytes()).enumerate() {
+            if b % 3 != 2 {
+                block[..2].copy_from_slice(&scales[b % scales.len()].to_le_bytes());
+                block[2..4].copy_from_slice(&scales[(b + 4) % scales.len()].to_le_bytes());
+            }
+        }
         let rbw = ty.row_bytes(k);
         // Extreme codes in block 0 of rows 0 and 1 (keep f16 d/dmin at bytes 0..4 of each 144B block).
         rows[4..144].fill(0xff);
@@ -2971,6 +2981,12 @@ fn vl_q4k_wide_9_to_16_lanes_bitwise() {
         let mut gemv_ref = vec![0f32; max_n * ncols];
         for r in 0..max_n {
             quantize_act(at, &x[r * k..(r + 1) * k], &mut acts[r * rb..(r + 1) * rb]);
+            if r < 4 {
+                let scale = [1u32, 0x8000_0001, 0x8000_0000, 0xbf80_0000][r];
+                for block in acts[r * rb..(r + 1) * rb].chunks_exact_mut(at.bytes(256)) {
+                    block[..4].copy_from_slice(&scale.to_le_bytes());
+                }
+            }
             gemv(
                 ty,
                 k,

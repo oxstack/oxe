@@ -46,6 +46,13 @@ fn main() {
     // ggml-cpu C++: repack kernels + interleavers (shim includes repack_subset.cpp)
     let mut cpp = cc::Build::new();
     base(&mut cpp);
+    println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
+        && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off")
+    {
+        cpp.define("KERNELS_SYS_Q4K_ASM", None);
+    }
     cpp.cpp(true)
         .include(&vendor)
         .include(&generated)
