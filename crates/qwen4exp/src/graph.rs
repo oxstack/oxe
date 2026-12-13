@@ -246,6 +246,7 @@ kernel_decls! {
     fn fg_ctx_state_bytes(c: *const FgCtx) -> usize;
     fn fg_ctx_set_expert_fn(c: *mut FgCtx, f: Option<ExpertFn>, ud: *mut c_void);
     fn fg_ctx_set_expert_async(c: *mut FgCtx, on: c_int);
+    fn fg_ctx_set_gdn_delta_replay(c: *mut FgCtx, on: c_int);
     fn fg_ctx_set_dual_microbatch(c: *mut FgCtx, on: c_int);
     fn fg_ctx_set_options(c: *mut FgCtx, o: *const FgOptions);
     fn fg_ctx_profile_text(c: *const FgCtx, buf: *mut c_char, cap: usize) -> usize;
@@ -1489,8 +1490,14 @@ impl GraphCtx {
         let dual_mb = std::env::var("OXE_DUAL_MICROBATCH")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
+        let delta_replay = std::env::var("OXE_GDN_DELTA_REPLAY")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
         // SAFETY: `c` is a newly allocated, non-null context.
-        unsafe { fg_ctx_set_dual_microbatch(c, c_int::from(dual_mb)) };
+        unsafe {
+            fg_ctx_set_gdn_delta_replay(c, c_int::from(delta_replay));
+            fg_ctx_set_dual_microbatch(c, c_int::from(dual_mb));
+        }
         // Enable concurrent hybrid Adreno GPU (KV head 0, 14.75 KiB 2 WG/SP `VK_QSA_SPARSE_SPV`) +
         // Oryon CPU (KV head 1) QSA prefill by default when Vulkan DP4A is available (`T >= 256` &
         // `n_kv >= 1024`). `OXE_VK_QSA=0` opts out; `OXE_VK_QSA=hybrid` forces hybrid; `OXE_VK_QSA=1|full`
@@ -2481,6 +2488,29 @@ pub fn argmax(l: &[f32]) -> usize {
 #[cfg(test)]
 mod s1_tests {
     use super::tensor_in_mapping;
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[test]
+    fn gdn_scalar_delta_replay_is_bit_exact() {
+        use std::process::Command;
+        let dir = Command::new("mktemp").arg("-d").output().unwrap();
+        assert!(dir.status.success());
+        let dir = std::path::PathBuf::from(String::from_utf8(dir.stdout).unwrap().trim_end());
+        let exe = dir.join("replay");
+        let build = Command::new("c++")
+            .args(["-std=c++17", "-O3", "-DFG_GDN_REPLAY_SELFTEST"])
+            .arg("csrc/flash_graph.cpp")
+            .arg("-o")
+            .arg(&exe)
+            .status()
+            .unwrap();
+        let passed = build.success() && Command::new(&exe).status().unwrap().success();
+        if exe.exists() {
+            std::fs::remove_file(exe).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+        assert!(passed);
+    }
 
     /// REVIEW-v0.1.1 S1: the shard pointer is only formed for a range inside the mapping;
     /// an offset near 2^64 must not wrap into range.

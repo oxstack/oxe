@@ -142,6 +142,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_GDN_DELTA_REPLAY` | qwen4exp/src/graph.rs | `1` (default) or `0`, read at context creation | Reuse rounded deltas and decay factors for exact two-bank GDN commit and rewind after multi-token verification. Set to `0` to recompute key dot products. | tuning |
 | `OXF_IO` | qwen4exp/src/io.rs | `IoTuning` spec; `default` = `IoTuning::default()`; unset: `spins=1000000` (Flash) | IO thread tuning of the expert streamer; a malformed value is an error | tuning |
 | `OXE_PLE_IO` | qwen4exp/src/ple_io.rs | `0` disables (falls back to mmap `ggml_get_rows`); unset or other: on | async `O_DIRECT` + `io_uring` + Clock row-cache loader for `per_layer_token_embd.weight` | experiment |
 | `OXE_PLE_CACHE_MB` | qwen4exp/src/ple_io.rs | integer MiB (`0` = uncached `io_uring`); unset or unparsable: `64` | bounded Clock row-cache budget for `per_layer_token_embd.weight` | tuning |
