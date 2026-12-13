@@ -1,0 +1,22 @@
+[package]
+name = "oxn-dual"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Keep the device-only benchmark dependencies out of oxn and its consumers.
+[workspace]
+
+[[bin]]
+name = "dual"
+path = "dual.rs"
+
+[dependencies]
+model = { path = "../../model", features = ["npu-device"] }
+oxn = { path = "..", features = ["device"] }
+gguf = { path = "../../gguf" }
+kernels-sys = { path = "../../kernels-sys" }
+sched = { path = "../../sched" }
+
+[profile.release]
+codegen-units = 1

@@ -645,9 +645,9 @@ impl Device {
         Ok(rsp.v[0])
     }
 
-    fn query_info_caps(&mut self) -> u32 {
+    fn diagnostic(&mut self, echo: Option<u32>) -> Result<OxnRsp, String> {
         if self.failed() {
-            return 0;
+            return Err("device failed or closed".into());
         }
         let mut rsp = OxnRsp {
             status: 0,
@@ -657,13 +657,15 @@ impl Device {
             pad: 0,
         };
         let mut err = [0 as c_char; ERR_LEN];
+        // SAFETY: session zero exists on an open device. INFO and ECHO use
+        // at most one input word and complete before these buffers expire.
         let rc = unsafe {
             oxn_host_cmd(
                 self.h,
                 0,
-                7, // OXN_OP_INFO
-                std::ptr::null(),
-                0,
+                if echo.is_some() { 1 } else { 7 }, // OXN_OP_ECHO or OXN_OP_INFO
+                echo.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                c_int::from(echo.is_some()),
                 &mut rsp,
                 std::ptr::null_mut(),
                 err.as_mut_ptr(),
@@ -671,10 +673,23 @@ impl Device {
             )
         };
         if rc == 0 {
-            rsp.v[4]
+            Ok(rsp)
         } else {
-            0
+            Err(err_text(&err.map(|c| c as u8)))
         }
+    }
+
+    fn query_info_caps(&mut self) -> u32 {
+        self.diagnostic(None).map_or(0, |rsp| rsp.v[4])
+    }
+
+    /// Check a single OXN_OP_ECHO round trip on the first session.
+    pub fn echo(&mut self, seq: u32) -> Result<(), String> {
+        let rsp = self.diagnostic(Some(seq))?;
+        if rsp.v[0] != seq {
+            return Err("oxn ECHO sequence mismatch".into());
+        }
+        Ok(())
     }
 
     /// True when the loaded DSP skeleton advertises `OXN_CAP_ATTN` (`OXN_OP_ATTN = 19`).
