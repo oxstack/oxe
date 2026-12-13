@@ -229,10 +229,18 @@ pub struct RejectedEdge {
     pub failed: u32,
 }
 
+/// The winner is reusable only once it appears at this offset in live SAM.
+/// A rewind clears the offsets, and workspace scopes receive only the edge.
+struct Failure {
+    edge: RejectedEdge,
+    at: usize,
+    winner: u32,
+}
+
 /// Session-scoped, rewind-safe episodic fast-weights memory (`~118 KiB` fixed L2-resident layout).
 pub struct EpisodicDraftMemory {
     rejected: Vec<RejectedEdge>,
-    recent: Vec<RejectedEdge>,
+    recent: Vec<Failure>,
     enabled: bool,
     table: Box<[[FastWeightEntry; EPISODIC_WAYS]; EPISODIC_SETS]>,
     /// Dirty set bitmask (`512` bits = 64 bytes) for `< 1 us` `clear()`.
@@ -297,8 +305,8 @@ impl EpisodicDraftMemory {
         std::mem::size_of::<Self>()
             + std::mem::size_of::<[[FastWeightEntry; EPISODIC_WAYS]; EPISODIC_SETS]>()
             + std::mem::size_of::<[ProtoSlot; EPISODIC_PROTO_SLOTS]>()
-            + (self.rejected.capacity() + self.recent.capacity())
-                * std::mem::size_of::<RejectedEdge>()
+            + self.rejected.capacity() * std::mem::size_of::<RejectedEdge>()
+            + self.recent.capacity() * std::mem::size_of::<Failure>()
     }
 
     /// Snapshot of all episodic hit / override / acceptance telemetry counters.
@@ -714,10 +722,11 @@ impl EpisodicDraftMemory {
             if let (Some(a), Some(b), c) =
                 candidate_node_context(&tree.tokens, &tree.parents, hist, p)
             {
-                if self.recent.contains(&RejectedEdge {
+                let edge = RejectedEdge {
                     context: [a, b, c],
                     failed: tree.tokens[i],
-                }) {
+                };
+                if self.recent.iter().any(|r| r.edge == edge) {
                     tree.raw_survivals[i] = 0.;
                 }
             }
@@ -733,12 +742,47 @@ impl EpisodicDraftMemory {
             history[history.len() - 1],
             anchor,
         ];
-        for (i, &failed) in draft.iter().enumerate() {
-            if self.recent.contains(&RejectedEdge { context, failed }) {
-                draft.truncate(i);
-                break;
+        let mut i = 0;
+        while i < draft.len() {
+            let edge = RejectedEdge {
+                context,
+                failed: draft[i],
+            };
+            let hit = self.recent.iter().rev().find(|r| {
+                if r.edge != edge {
+                    return false;
+                }
+                // A trigram alone is ambiguous inside code or JSON. Match
+                // the same six tokens required for exact SAM copies when
+                // both histories contain them, including this draft's prefix.
+                if r.at < 6 || r.at > history.len() {
+                    return true;
+                }
+                history[r.at - 6..r.at].iter().rev().eq(draft[..i]
+                    .iter()
+                    .rev()
+                    .chain(std::iter::once(&anchor))
+                    .chain(history.iter().rev())
+                    .take(6))
+            });
+            if let Some(r) = hit {
+                if history.get(r.at) != Some(&r.winner)
+                    || self
+                        .recent
+                        .iter()
+                        .any(|other| other.edge.context == context && other.edge.failed == r.winner)
+                {
+                    draft.truncate(i);
+                    break;
+                }
+                // Splice only already committed inputs and check each
+                // subsequent edge on the next iterations.
+                let n = (draft.len() - i).min(history.len() - r.at);
+                draft[i..i + n].copy_from_slice(&history[r.at..r.at + n]);
+                draft.truncate(i + n);
             }
-            context = [context[1], context[2], failed];
+            context = [context[1], context[2], draft[i]];
+            i += 1;
         }
     }
 
@@ -799,7 +843,7 @@ impl EpisodicDraftMemory {
             if let (Some(a), Some(b)) = (p3, p2) {
                 // A later verified reversal invalidates a stale negative.
                 self.recent
-                    .retain(|e| e.failed != next_tok || e.context != [a, b, p1]);
+                    .retain(|r| r.edge.failed != next_tok || r.edge.context != [a, b, p1]);
             }
             let mut rejected_child = None;
             let lim = active.min(vtoks.len()).min(parents.len());
@@ -818,7 +862,11 @@ impl EpisodicDraftMemory {
                         if self.recent.len() == 64 {
                             self.recent.remove(0);
                         }
-                        self.recent.push(edge);
+                        self.recent.push(Failure {
+                            edge,
+                            at: step_pos + 1,
+                            winner: next_tok,
+                        });
                     }
                 }
                 if rejected_child.is_none() {
@@ -1613,6 +1661,27 @@ mod tests {
             (1..tree.len).any(|i| tree.parents[i] == 0 && tree.tokens[i] == true_target),
             "expected rejected target token to be injected into CandidateTree"
         );
+    }
+
+    #[test]
+    fn copy_repair_waits_for_committed_inputs_and_checks_longer_context() {
+        let mut m = EpisodicDraftMemory::new_with_enabled(true);
+        let prompt = [1, 2, 3, 4, 5];
+        m.observe_verify_linear(&prompt, &[6, 7, 8], 0, 9, 5, None);
+        let mut immediate = vec![7, 8];
+        m.filter_copy(&prompt, 6, &mut immediate);
+        assert!(immediate.is_empty());
+        let history = [1, 2, 3, 4, 5, 6, 9, 10, 11, 1, 2, 3, 4];
+        let mut matched = vec![6, 7, 8, 12];
+        m.filter_copy(&history, 5, &mut matched);
+        assert_eq!(matched, [6, 9, 10, 11]);
+        let mut other = vec![4, 5, 6, 7, 8];
+        m.filter_copy(&history, 42, &mut other);
+        assert_eq!(other, [4, 5, 6, 7, 8]);
+        m.truncate(5);
+        let mut retry = vec![7, 8];
+        m.filter_copy(&prompt, 6, &mut retry);
+        assert_eq!(retry, [7, 8]);
     }
 
     #[test]

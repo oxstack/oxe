@@ -3722,6 +3722,7 @@ impl Qwen4Engine {
         let mut ep_edges = [(0u32, 0u32); 8];
         let mut n_ep_edges = 0usize;
         let mut block2_ran = false;
+        let mut neural_ran = false;
         let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
         let (
             mut draft_arm,
@@ -3800,6 +3801,18 @@ impl Qwen4Engine {
                     burst_sam_max_draft,
                     &mut df.sam_draft_buf,
                 )
+                .or_else(|| {
+                    if !adaptive || !sam_len_matches {
+                        return None;
+                    }
+                    horizon::periodic_copy(
+                        df.sam.tokens(),
+                        token,
+                        sam_max_draft,
+                        &mut df.sam_draft_buf,
+                    )
+                    .map(|ml| (model::dflash::LinearCopySource::LiveSam, ml, false))
+                })
             } else {
                 None
             };
@@ -3818,7 +3831,7 @@ impl Qwen4Engine {
 
             if adaptive && linear_copy_hit.is_some() {
                 df.episodic
-                    .filter_copy(ep_hist_tail, token, &mut df.sam_draft_buf);
+                    .filter_copy(df.sam.tokens(), token, &mut df.sam_draft_buf);
             }
             if let Some((copy_src, match_len, ws_sam_hit)) =
                 linear_copy_hit.filter(|_| !df.sam_draft_buf.is_empty())
@@ -4002,6 +4015,7 @@ impl Qwen4Engine {
                         }
                     }
                     model::dflash::GuardDecision::RunNeural => {
+                        neural_ran = true;
                         // Arm 3: `NeuralPlusHints` (DFlash2 + cheap hints + exact Sequoia 2D Tree-DP).
                         // Cheap hints are grafted alongside DFlash2; never bypass neural drafting
                         // with uncalibrated 2-token hint trees during `RunNeural`.
@@ -4256,10 +4270,11 @@ impl Qwen4Engine {
                                             df.draft_s += b2_s;
                                             block2_ms = b2_s * 1e3;
                                             block2_ran = true;
-                                            if cand.chain_linear_block2(
+                                            if cand.chain_block2(
                                                 d7_idx,
                                                 &b2.tokens[..b2.len],
                                                 &b2.survivals[1..=b2.len],
+                                                adaptive,
                                             ) > 0
                                             {
                                                 df.two_block_steps += 1;
@@ -4426,7 +4441,7 @@ impl Qwen4Engine {
         let used_sam = draft_arm == model::dflash::DraftArm::LinearCopy;
         let used_cheap_tree = draft_arm == model::dflash::DraftArm::CheapTree;
         let used_neural = draft_arm == model::dflash::DraftArm::NeuralPlusHints
-            || (draft_arm == model::dflash::DraftArm::Plain && neural_draft_ms > 0.0);
+            || (draft_arm == model::dflash::DraftArm::Plain && neural_ran);
 
         if surv_len == 0 && n_draft == 0 {
             eprintln!(
@@ -8721,5 +8736,15 @@ mod tests {
             s_both.ends_with(" w4a8_moe=1 w8a8=w8a8-3p-swiglu"),
             "{s_both}"
         );
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+impl Qwen4Engine {
+    pub(crate) fn set_test_horizon(&mut self, enabled: bool) {
+        self.horizon = enabled;
+        let df = self.dflash2.as_mut().expect("requires DFlash2");
+        assert!(df.tree_enabled);
+        df.episodic.set_enabled(enabled);
     }
 }

@@ -3597,3 +3597,7 @@ mod npu_tests {
 #[cfg(all(test, target_arch = "aarch64"))]
 #[path = "tests_sampled_tree.rs"]
 mod tests_sampled_tree;
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[path = "tests_horizon.rs"]
+mod tests_horizon;

@@ -12,13 +12,29 @@ surviving reachable edge first, breaking ties in insertion order. The first
 child needs 0.32 cumulative survival and additional children need 0.15.
 After three neural rounds with zero accepted drafts, the next three rounds
 use cheap hints or plain decoding before the next neural probe.
+A second pass that matches a hint follows the existing prefix before
+adding new nodes. In the overlap test the selected depth rises from 8
+to 14, preserving a sibling in lane 16. Filtered edges remain closed.
+The DSpark linear fallback also uses token-based cooldown and filters
+both copied and neural proposals. Explicit pass flags control
+hidden-state attribution independently of elapsed time.
 One verify holds the anchor and at most 15 proposals. The extent planner uses
 a static cost prior or a supplied profile in this mode.
 
 Only a committed parent can teach a correction. Episodic memory dampens
 losing siblings, including at a successful fork. It retains 64 recent failures
 keyed by three preceding tokens and the failed successor. A verified reversal
-or rewind can invalidate this evidence. WorkspaceSam filters up to 32 failed
+or rewind can invalidate this evidence. For live copies, compare six tokens
+when available to distinguish similar contexts. Once the correct successor
+returns as a committed input, a matching copy may splice in the committed
+suffix from that offset. The splice stays within the original length and
+checks every further edge. Rewinds discard the offsets.
+
+If exact live SAM lookup misses, a period of one to eight tokens repeated
+at least three times across at least six tokens can supply up to 15
+proposals. The anchor participates in the match. A stored continuation
+takes priority because periodic extrapolation can displace an exact edit.
+WorkspaceSam filters up to 32 failed
 edges per scope without appending rejected tokens. Both linear and tree
 lookups stop at the first known failed edge, even inside a longer copy.
 The server's direct DSpark and DFlash2 copy paths use the same 16-lane
@@ -56,6 +72,46 @@ These are selector measurements with a suffix-copy proxy. The cutoffs were
 tuned on these inputs. Three streams spent more rows. No live throughput or
 regression claim follows from the round counts. The 8–12 target remains
 unproven for neural drafting on fresh text.
+
+### Tokenized replay
+
+With `OXE_TEST_MODEL` set to the Unsloth Qwen3-0.6B GGUF (SHA-256
+`1c15a88244c9e852516e5ba0e394fc97f2182f1f2757413fb99fe6a9214c033b`),
+run `cargo test --locked -p model --lib tokenized_corpus_replay -- --ignored --nocapture`.
+This uses the tokenizer only, with special tokens disabled. The same
+source files are cut at 2,048 token IDs, so the spans are longer than
+in the byte test. Both runs of the new arm produced identical counts.
+
+| Stream | Accepted/round before → after | Tokens/verify before → after | Verifies | Planned rows |
+|---|---:|---:|---:|---:|
+| Code | 0.1454 → 0.1467 | 1.1454 → 1.1467 | 1788 → 1786 | 2424 → 2496 |
+| JSON | 0.5422 → 0.5742 | 1.5422 → 1.5742 | 1328 → 1301 | 3254 → 3470 |
+| Prose | 0.1106 → 0.1167 | 1.1106 → 1.1167 | 1844 → 1834 | 2430 → 2500 |
+| Edit | 5.6928 → 5.8267 | 6.6928 → 6.8267 | 306 → 300 | 2365 → 2422 |
+
+In aggregate the proxy saved 45 verifies and spent 415 more rows.
+Even edit replay falls short of eight accepted tokens with this tokenizer.
+
+### Direct copy in isolation
+
+The same tests separately exercise the production live SAM lookup, periodic
+fallback and episodic copy filter. Misses take a plain step. Each stream
+supplies the target tokens only after drafting, with no neural proposals,
+workspace hints or lane dropping. The table uses Qwen3 token IDs.
+
+| Stream | Accepted/step before → after | Tokens/step before → after | Steps | Planned rows |
+|---|---:|---:|---:|---:|
+| Code | 0.0650 → 0.0656 | 1.0650 → 1.0656 | 1923 → 1922 | 2455 → 2421 |
+| JSON | 0.3281 → 0.3333 | 1.3281 → 1.3333 | 1542 → 1536 | 3728 → 3371 |
+| Prose | 0.0438 → 0.0449 | 1.0438 → 1.0449 | 1962 → 1960 | 2498 → 2522 |
+| Edit | 5.1687 → 5.1502 | 6.1687 → 6.1502 | 332 → 333 | 2326 → 2343 |
+
+Across these inputs the copy arm saved eight steps and 350 planned rows.
+Edit regressed by one step. On byte inputs code and edit tied, JSON saved
+four steps and prose took three more. The byte edit needed 187 steps
+when periodic proposals took priority and 171 after restoring SAM priority.
+
+### Route replay
 
 In `python3 -I tools/tsunami7/repair_replay.py`, combined suffix and route
 matching recovered 2048, 1268 and 1065 of 2048 synthetic spans at 0%, 25%
@@ -105,15 +161,52 @@ draws under a different proposal.
   FP16, dot product, i8mm and BF16 in place of the unsupported Oryon CPU
   flag. The cached ggml manifest identifies llama.cpp `7ac98f4a`.
 
+## Paired production decode
+
+On AArch64, set `OXE_TEST_MODEL` and `OXE_TEST_DRAFT` to a matching pair.
+Use the corresponding test with the default strict settings.
+
+```sh
+cargo test --release --locked -p server --lib horizon_paired_minicpm5 -- --ignored --nocapture
+cargo test --release --locked -p server --features flash --lib horizon_paired_qwen4 -- --ignored --nocapture
+```
+
+The two tests run code, JSON, prose and edit prompts at fixed length
+(96 decode positions beyond the prefill winner, ignoring EOS). They
+compare both arms to serial target logits bitwise, then time greedy
+argmax in baseline, horizon, horizon, baseline order. Each pair shares
+a resident engine with sequence resets. Time excludes prompt prefill.
+Steps include plain fallbacks. A truncated final step charges its whole
+draft cost and counts only the retained rows before the bonus as accepted.
+The two horizon runs must reproduce every step's draft and acceptance counts.
+
+The same harness ran on synthetic MiniCPM5 and DSpark under QEMU
+with one thread, eight prompt tokens, 24 decode positions and SAM on.
+Both arms matched every serial logit bit. The output contains repetitions
+and cannot represent fresh text.
+
+| Run | Steps | Drafted | Accepted | Accepted/step | Tokens/step | Emulated tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline 1 | 18 | 39 | 6 | 0.3333 | 1.3333 | 22.742 |
+| Horizon 1 | 10 | 60 | 14 | 1.4000 | 2.4000 | 6.993 |
+| Horizon 2 | 10 | 60 | 14 | 1.4000 | 2.4000 | 9.325 |
+| Baseline 2 | 18 | 33 | 6 | 0.3333 | 1.3333 | 8.051 |
+
+Before adding the periodic fallback, both horizon passes used 12 steps,
+drafted 56 and accepted 12. The final schedule saved two further steps.
+The horizon pair took longer in aggregate than baseline. Other builds
+and tests shared the host and the baseline varied substantially. These
+times cannot establish Snapdragon throughput or absence of regressions.
+
 ## Checks
 
-The initial targeted AArch64 runs passed 21 model and 13 Flash server tests.
-The follow-up passed 13 Flash tests including the two new cases above,
-plus three model tests covering DSpark rewind and Nanbeige split verify.
-The host passed formatting, the SDK scan, environment documentation,
+The final targeted AArch64 run passed 18 model and 15 Flash server tests.
+The weights-dependent paired tests remain unrun. The host passed all 16
+focused replay and episodic tests, including the GGUF tokenizer replay.
+It also passed formatting, the SDK scan, environment documentation,
 Flash test compilation and the server library suite (315 passed, 39
-ignored). The combined host suite stopped in model tests (112 passed,
-147 failed, 6 ignored). This build has stubs for AArch64 kernels.
+ignored). The combined host suite stopped in model tests (115 passed,
+147 failed, 7 ignored). This build has stubs for AArch64 kernels.
 The base commit reproduced the identical 147 failing test names
 (108 passed, 6 ignored). Workspace Clippy with warnings denied reported
 95 errors in `kernels-sys` and 101 in `oxn`, including the existing

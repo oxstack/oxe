@@ -233,6 +233,7 @@ Read only by tests, ignored tests and benches, never by a serving process.
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
 | `OXE_TEST_MODEL` | server/src/tests.rs | path to a model GGUF | model for server tests that need one | test |
+| `OXE_TEST_DRAFT` | server/src/tests_horizon.rs | path to matching DSpark or DFlash2 GGUF | draft for the ignored paired strict decode tests with `OXE_TEST_MODEL` | test |
 | `OXE_TEST_CPUS` | server/src/tests.rs | CPU list; default `0-7` | CPUs for those server tests | test |
 | `OXE_TEST_MTP` | server/src/tests.rs | integer; unset or unparsable: 0 | MTP draft depth used by one server test | test |
 | `OXE_MODEL_QWEN36` | gguf/src/tests.rs | path | Qwen3.6 GGUF compared with the fixture in the reader test | test |

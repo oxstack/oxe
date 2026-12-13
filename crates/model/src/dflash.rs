@@ -5442,6 +5442,19 @@ impl CandidateTree {
         tokens: &[u32],
         rel_survivals: &[f32],
     ) -> usize {
+        self.chain_block2(anchor_idx, tokens, rel_survivals, false)
+    }
+
+    /// In horizon mode a cheap hint may already extend the anchor. Walk
+    /// that shared prefix so it consumes one lane per token and does not
+    /// discard the rest of an already computed second block.
+    pub fn chain_block2(
+        &mut self,
+        anchor_idx: usize,
+        tokens: &[u32],
+        rel_survivals: &[f32],
+        merge_prefix: bool,
+    ) -> usize {
         if anchor_idx >= self.len || tokens.is_empty() {
             return 0;
         }
@@ -5453,6 +5466,19 @@ impl CandidateTree {
         for i in 0..n {
             let s =
                 (base_s * rel_survivals[i].clamp(0.0, 1.0)).clamp(0.0, self.raw_survivals[parent]);
+            if merge_prefix && added == 0 {
+                if let Some(j) = (parent + 1..start_idx)
+                    .find(|&j| self.parents[j] == parent as i32 && self.tokens[j] == tokens[i])
+                {
+                    // Zero denotes a filtered rejection. Never revive it.
+                    if self.raw_survivals[j] <= 0.0 {
+                        break;
+                    }
+                    self.raw_survivals[j] = self.raw_survivals[j].max(s);
+                    parent = j;
+                    continue;
+                }
+            }
             if let Some(idx) = self.push(parent, tokens[i], s) {
                 parent = idx;
                 added += 1;
@@ -9630,6 +9656,14 @@ impl DsparkGuard {
         self.cal_plain_pending = false;
     }
 
+    fn observe_horizon_miss(&mut self, missed: bool) {
+        self.misses = if missed { self.misses + 1 } else { 0 };
+        if self.misses == 3 {
+            self.skip = 3;
+            self.misses = 0;
+        }
+    }
+
     /// After three consecutive anchor-only rounds, give cheap hints
     /// three turns before probing the neural arm again. Keep this state
     /// independent of the timing-based guard.
@@ -9689,11 +9723,7 @@ impl DsparkGuard {
         plain_tps: f64,
         has_plain_obs: bool,
     ) {
-        self.misses = if tokens_out == 1 { self.misses + 1 } else { 0 };
-        if self.misses == 3 {
-            self.skip = 3;
-            self.misses = 0;
-        }
+        self.observe_horizon_miss(tokens_out == 1);
         if !step_ms.is_finite() || step_ms <= 0.0 || !plain_tps.is_finite() || plain_tps <= 0.0 {
             return;
         }
@@ -10209,6 +10239,7 @@ impl DsparkDriver {
         p: usize,
         sam_min_match: usize,
         sam_k_max: usize,
+        adaptive: bool,
     ) -> Option<(LinearCopySource, usize)> {
         if !self.sam_enabled || sam_k_max < SAM_MIN_AVAIL || self.sam.len() != p {
             return None;
@@ -10230,6 +10261,13 @@ impl DsparkDriver {
                 self.sam_draft_buf.truncate(base_k_max);
             }
             return Some((LinearCopySource::LiveSam, ml));
+        }
+        if adaptive {
+            if let Some(ml) =
+                horizon::periodic_copy(self.sam.tokens(), x, base_k_max, &mut self.sam_draft_buf)
+            {
+                return Some((LinearCopySource::LiveSam, ml));
+            }
         }
         let reanchor_min = sam_min_match.max(5);
         let reanchor_k_max = self.copy_survivals.reanchor_draft_cap(base_k_max);
@@ -10635,7 +10673,8 @@ impl DsparkDriver {
         } else {
             sam_k_max
         };
-        let copy = self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max);
+        let copy =
+            self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max, self.horizon && !fast_mode);
         if copy.is_some() && self.horizon && !fast_mode {
             self.episodic
                 .filter_copy(self.sam.tokens(), x, &mut self.sam_draft_buf);
@@ -10790,6 +10829,7 @@ impl DsparkDriver {
             .cost_model
             .calibration_factor_for(self.model.conf_proj_w.is_some(), fast);
         let mut block2_ms = 0.0f64;
+        let mut block2_ran = false;
         if adaptive {
             self.episodic.filter_tree(ep_hist_tail, &mut cand);
         }
@@ -10825,6 +10865,7 @@ impl DsparkDriver {
                     .min(single_cap)
                     .min(eng.n_ctx.saturating_sub(p + b1_depth as usize + 1));
                 if rem_drafts > 0 {
+                    block2_ran = true;
                     let tb2 = Instant::now();
                     let (b2_toks, b2_confs) = self.model.draft_block(
                         pool,
@@ -10843,7 +10884,7 @@ impl DsparkDriver {
                         cur_s *= b2_confs[i].clamp(0.0, 1.0);
                         rel_surv[i] = cur_s;
                     }
-                    if cand.chain_linear_block2(d7_idx, &b2_toks[..n2], &rel_surv[..n2]) > 0 {
+                    if cand.chain_block2(d7_idx, &b2_toks[..n2], &rel_surv[..n2], adaptive) > 0 {
                         self.stats.two_block_steps += 1;
                     }
                 }
@@ -10985,7 +11026,7 @@ impl DsparkDriver {
             let hist = self.sam.tokens();
             let hist_tail = &hist[hist.len().saturating_sub(2)..];
             let div_depth = tree.depth[path[commit_m - 1]] as usize;
-            let div_hidden = if block2_ms == 0.0 {
+            let div_hidden = if !block2_ran {
                 self.model.last_draft_hidden(div_depth)
             } else {
                 None
@@ -11092,9 +11133,15 @@ impl DsparkDriver {
         }
         out.clear();
         let p = eng.pos();
+        let adaptive = self.horizon && !eng.is_fast_mode();
         let k_max = self
             .depth
             .min(self.model.cfg.max_draft_tokens())
+            .min(if adaptive {
+                SPEC_TREE_MAX_VERIFY - 1
+            } else {
+                MAX_LANES - 1
+            })
             .min(eng.verify_lanes().saturating_sub(1))
             .min(eng.n_ctx.saturating_sub(p + 1));
         if k_max == 0 || self.model.kv_len() != p {
@@ -11106,7 +11153,12 @@ impl DsparkDriver {
 
         // Arm 1: `LinearCopy` (SAM / indent re-anchor / 1-token skip-anchor with empirical survivals!).
         let sam_min_match = if eng.is_fast_mode() { 3 } else { SAM_MIN_MATCH };
-        if let Some((src, match_len)) = self.try_linear_copy_sam(x, p, sam_min_match, k_max) {
+        let copy = self.try_linear_copy_sam(x, p, sam_min_match, k_max, adaptive);
+        if adaptive && copy.is_some() {
+            self.episodic
+                .filter_copy(self.sam.tokens(), x, &mut self.sam_draft_buf);
+        }
+        if let Some((src, match_len)) = copy.filter(|_| !self.sam_draft_buf.is_empty()) {
             self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
         }
@@ -11115,13 +11167,17 @@ impl DsparkDriver {
         let allow_branching = eng.plan.desc.n_recurrent() == 0;
         let budget = (k_max + 1).min(SPEC_TREE_MAX_VERIFY);
         let prev_tok = self.sam.tokens().last().copied();
-        match self.guard.decide() {
+        match if adaptive {
+            self.guard.decide_horizon()
+        } else {
+            self.guard.decide()
+        } {
             GuardDecision::CalibratePlain => {
                 self.step_plain(eng, pool, x, out);
                 return;
             }
             GuardDecision::Cooldown => {
-                let cheap_cand = self.build_cheap_candidate_tree(
+                let mut cheap_cand = self.build_cheap_candidate_tree(
                     x,
                     p,
                     prev_tok,
@@ -11130,13 +11186,22 @@ impl DsparkDriver {
                     extra_hints,
                 );
                 if cheap_cand.len >= 3 {
-                    let cheap_sel = self.cost_model.select_optimal_subtree_2d_with_draft_ms(
-                        &cheap_cand,
-                        budget,
-                        1.0,
-                        0.0,
-                    );
-                    if cheap_tree_beats_neural(&cheap_sel, &self.cost_model, &self.guard) {
+                    let cheap_sel = if adaptive {
+                        self.episodic
+                            .filter_tree(self.sam.tokens(), &mut cheap_cand);
+                        horizon::select(&cheap_cand, budget)
+                    } else {
+                        self.cost_model.select_optimal_subtree_2d_with_draft_ms(
+                            &cheap_cand,
+                            budget,
+                            1.0,
+                            0.0,
+                        )
+                    };
+                    if (adaptive && cheap_sel.len >= 2)
+                        || (!adaptive
+                            && cheap_tree_beats_neural(&cheap_sel, &self.cost_model, &self.guard))
+                    {
                         let tree = cheap_sel.to_dspark_tree();
                         self.execute_cheap_tree(eng, pool, verify_pool, x, p, &tree, out);
                         return;
@@ -11153,7 +11218,7 @@ impl DsparkDriver {
 
         // 2. Neural fused single-job draft_block (also lazily flushes pending_taps!).
         let t0 = Instant::now();
-        let inner_thresh = if self.use_optimal_stop {
+        let inner_thresh = if self.use_optimal_stop && !adaptive {
             0.0
         } else {
             self.conf_thresh
@@ -11167,7 +11232,10 @@ impl DsparkDriver {
 
         // Apply online SpecCostModel optimal stopping when enabled.
         let fast = eng.relax_delta() > 0.0;
-        if self.use_optimal_stop && !drafts.is_empty() {
+        if adaptive {
+            self.episodic.filter_copy(self.sam.tokens(), x, &mut drafts);
+            confs.truncate(drafts.len());
+        } else if self.use_optimal_stop && !drafts.is_empty() {
             let k_opt =
                 self.cost_model
                     .choose_k_for(&confs, self.model.conf_proj_w.is_some(), fast);
@@ -11176,6 +11244,9 @@ impl DsparkDriver {
         }
 
         if drafts.is_empty() {
+            if adaptive {
+                self.guard.observe_horizon_miss(true);
+            }
             self.stats.draft_s += (t1 - t0).as_secs_f64();
             self.step_plain(eng, pool, x, out);
             return;
@@ -11207,6 +11278,9 @@ impl DsparkDriver {
             }
         }
         eng.commit(a + 1);
+        if adaptive {
+            self.guard.observe_horizon_miss(a == 0);
+        }
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         self.cost_model.observe_verify(k + 1, verify_ms);
@@ -18763,6 +18837,7 @@ impl DFlash2Driver {
         p: usize,
         sam_min_match: usize,
         sam_k_max: usize,
+        adaptive: bool,
     ) -> Option<(LinearCopySource, usize)> {
         if !self.sam_enabled || sam_k_max < SAM_MIN_AVAIL || self.sam.len() != p {
             return None;
@@ -18784,6 +18859,13 @@ impl DFlash2Driver {
                 self.sam_draft_buf.truncate(base_k_max);
             }
             return Some((LinearCopySource::LiveSam, ml));
+        }
+        if adaptive {
+            if let Some(ml) =
+                horizon::periodic_copy(self.sam.tokens(), x, base_k_max, &mut self.sam_draft_buf)
+            {
+                return Some((LinearCopySource::LiveSam, ml));
+            }
         }
         let reanchor_min = sam_min_match.max(5);
         let reanchor_k_max = self.copy_survivals.reanchor_draft_cap(base_k_max);
@@ -19545,7 +19627,8 @@ impl DFlash2Driver {
         } else {
             sam_k_max
         };
-        let copy = self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max);
+        let copy =
+            self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max, self.horizon && !fast_mode);
         if copy.is_some() && self.horizon && !fast_mode {
             self.episodic
                 .filter_copy(self.sam.tokens(), x, &mut self.sam_draft_buf);
@@ -19748,6 +19831,7 @@ impl DFlash2Driver {
         let fast = eng.relax_delta() > 0.0;
         let cal = self.cost_model.calibration_factor_for(true, fast);
         let mut block2_ms = 0.0f64;
+        let mut block2_ran = false;
         if adaptive {
             self.episodic.filter_tree(ep_hist_tail, &mut cand);
         }
@@ -19789,6 +19873,7 @@ impl DFlash2Driver {
                     .min(eng.n_ctx.saturating_sub(p + b1_depth as usize + 1));
                 if rem_drafts > 0 {
                     embed_token(eng, &embd_ref, d7_tok as usize, &mut self.anchor_emb_buf);
+                    block2_ran = true;
                     let tb2 = Instant::now();
                     let b2 = self.model.draft_block(
                         dpool,
@@ -19803,10 +19888,11 @@ impl DFlash2Driver {
                     if let Some(ms) = self.fixed_draft_ms {
                         block2_ms = ms;
                     }
-                    if cand.chain_linear_block2(
+                    if cand.chain_block2(
                         d7_idx,
                         &b2.tokens[..b2.len],
                         &b2.survivals[1..=b2.len],
+                        adaptive,
                     ) > 0
                     {
                         self.stats.two_block_steps += 1;
@@ -20206,7 +20292,7 @@ impl DFlash2Driver {
                 active.min(n)
             };
             let div_orig = orig_path[commit_m - 1];
-            let div_hidden = if block2_ms == 0.0 && div_orig < n {
+            let div_hidden = if !block2_ran && div_orig < n {
                 self.model.last_draft_hidden(tree.depth[div_orig] as usize)
             } else {
                 None
@@ -25739,7 +25825,7 @@ mod tests {
         }
 
         // 2. Run DsparkDriver with episodic OFF vs ON and assert 0-ULP bit-exact parity!
-        let run_driver = |ep_on: bool, adaptive: bool| {
+        let run_driver = |ep_on: bool, adaptive: bool, tree: bool| {
             let mut eng = Engine::with_options(
                 &plan,
                 &ws,
@@ -25760,7 +25846,7 @@ mod tests {
                     .unwrap();
             let mut drv = DsparkDriver::new(&mut eng, dmodel, 6).unwrap();
             drv.sam_enabled = false;
-            drv.tree_enabled = true;
+            drv.tree_enabled = tree;
             drv.horizon = adaptive;
             drv.episodic.set_enabled(ep_on);
 
@@ -25811,10 +25897,18 @@ mod tests {
             )
         };
 
-        let (t_off, l_off, rec_off, lk_off, _) = run_driver(false, false);
-        let (t_on, l_on, rec_on, lk_on, _) = run_driver(true, false);
-        let (tokens, rows, _, _, counts) = run_driver(true, true);
-        assert_eq!(counts, run_driver(true, true).4);
+        let (t_off, l_off, rec_off, lk_off, _) = run_driver(false, false, true);
+        let (t_on, l_on, rec_on, lk_on, _) = run_driver(true, false, true);
+        let (tokens, rows, _, _, counts) = run_driver(true, true, true);
+        assert_eq!(counts, run_driver(true, true, true).4);
+        let (linear, logits, _, _, stats) = run_driver(true, true, false);
+        assert_eq!(stats, run_driver(true, true, false).4);
+        assert_eq!(linear, plain_toks);
+        assert!(logits
+            .iter()
+            .flatten()
+            .map(|x| x.to_bits())
+            .eq(plain_logits.iter().flatten().map(|x| x.to_bits())));
         assert_eq!(tokens, plain_toks);
         for (row, reference) in rows.iter().zip(&plain_logits) {
             assert!(row
