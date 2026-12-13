@@ -115,6 +115,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_ATTN_OUT_FUSED` | model/src/engine.rs | `0` disables; `1` enables; unset: on for `minicpm5_moe`/`nanbeige` | fuses `AttnCore + AttnOut` into one barrier-free `T=1` decode phase (`-28`/`-44` barriers/tok) | experiment |
 | `OXE_SAM_TREE_MIN_MATCH` | model/src/dflash.rs | integer `2..=16` or `0`/`off`; default `2` | minimum SAM / N-gram match length merged into unified best-first verify trees | tuning |
 | `OXE_NANBEIGE_SPEC` | model/src/engine.rs | `0` disables; `1`/`sam` or unset: SAM-only; `loop1`: SAM + Loop-1 self-spec | enables zero-RAM lossless SAM (and optional Loop-1-cached self-speculation) for `Arch::Nanbeige` | option |
+| `OXE_NANBEIGE_SPLIT_VERIFY` | model/src/engine.rs | `auto` (default), `1`/`on`, or `0`/`off` | 100% 0-ULP bit-exact Two-Wave Split-Loop strict verify for 2-loop `Arch::Nanbeige` (skips Loop-2 + `lm_head` on rejected tail lanes) | experiment |
 | `OXE_MOE_FUSED` | model/src/engine.rs | `0` disables; `1` or unset: on | fused gate/up/SwiGLU/down MoE path in the `model` engine | experiment |
 | `OXE_SPEC_2BLOCK` | model/src/dflash.rs | `0` disables; `1` or unset: on | enables conditional 2-block chained drafting (up to 14 drafts when `max_verify >= 12` and `S_7 >= 0.55`) | experiment |
 | `OXE_SPEC_COPYRO` | model/src/dflash.rs | `1`/`true`/`on` enables; unset/`0`: off | opt-in online-bandit-gated CoPyro non-`[MASK]` draft slot seeding | experiment |
