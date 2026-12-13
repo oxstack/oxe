@@ -496,13 +496,21 @@ static void fg_compact_qsa_kv_path(fg_ctx * c, uint32_t p0, const int32_t * path
             if (path[r] == r) continue;
             const size_t src_row = (size_t) p0 + (size_t) path[r];
             const size_t dst_row = (size_t) p0 + (size_t) r;
-            if (c->k_l[il]) {
-                const size_t nb1 = c->k_l[il]->nb[1];
-                std::memcpy((char *) c->k_l[il]->data + dst_row * nb1, (const char *) c->k_l[il]->data + src_row * nb1, nb1);
-            }
-            if (c->v_l[il]) {
-                const size_t nb1 = c->v_l[il]->nb[1];
-                std::memcpy((char *) c->v_l[il]->data + dst_row * nb1, (const char *) c->v_l[il]->data + src_row * nb1, nb1);
+            if (c->kv_paged && c->kv_pager.copy_row) {
+                const int qsa_layer = c->qsa_layer_map[il];
+                if (qsa_layer >= 0) {
+                    const int rc = c->kv_pager.copy_row(qsa_layer, (uint32_t) src_row, (uint32_t) dst_row, c->kv_pager.userdata);
+                    GGML_ASSERT(rc == 0);
+                }
+            } else {
+                if (c->k_l[il]) {
+                    const size_t nb1 = c->k_l[il]->nb[1];
+                    std::memcpy((char *) c->k_l[il]->data + dst_row * nb1, (const char *) c->k_l[il]->data + src_row * nb1, nb1);
+                }
+                if (c->v_l[il]) {
+                    const size_t nb1 = c->v_l[il]->nb[1];
+                    std::memcpy((char *) c->v_l[il]->data + dst_row * nb1, (const char *) c->v_l[il]->data + src_row * nb1, nb1);
+                }
             }
             if (c->ik_l[il]) {
                 const size_t nb1 = c->ik_l[il]->nb[1];
@@ -2545,6 +2553,284 @@ int fg_selftest_compact_idx(int nth) {
     fg_ctx_free(ctx_l);
     fg_model_free(m_compact);
     fg_model_free(m_legacy);
+    return ok ? 0 : 1;
+}
+
+// End-to-end 0-ULP bit-exact parity test comparing RAM-resident QSA KV vs NVMe-paged QSA KV
+// (with a tiny 2-page RAM cache passed from Rust forcing >90% NVMe evictions & misses) across:
+//   1. Prefill chunk 1 (131 tokens: mid-pool & mid-page boundary);
+//   2. Compact checkpoint save & byte-for-byte compatibility vs RAM checkpoint;
+//   3. Prefill chunk 2 (37 tokens -> 168) + 12 single-token decodes (-> 180);
+//   4. Rewind/truncate via `fg_ctx_restore_recurrent` to pos=131 + alternate continuation (25 tokens);
+//   5. Checkpoint restore via `fg_ctx_load_compact` into both a fresh paged context and a fresh RAM context;
+//   6. `fg_ctx_copy_state` from paged -> RAM.
+int fg_selftest_qsa_nvme_pager(
+    int nth,
+    const fg_kv_pager_ops * pager_ops,
+    const fg_kv_pager_ops * pager_ops_load,
+    int kv_v_q4
+) {
+    if (nth < 1) nth = 1;
+    if (!pager_ops || !pager_ops_load) return 1;
+    constexpr ModelShape S{64, 8, 4, 16, 4, 64, 16, 16, 262144};
+    constexpr int64_t HC_DIM = HC * S.embedding;
+    constexpr int64_t HC_LR_T = 32;
+    constexpr int64_t VOC_TOK = 256;
+    constexpr int64_t PLE_ROWS_TOT = 512;
+    constexpr uint32_t N_CTX = 512;
+
+    std::vector<std::vector<float>> f32_bufs;
+    std::vector<ggml_fp16_t> out_w_f16;
+    f32_bufs.reserve(256);
+
+    auto * m = new fg_model();
+    m->shape = S;
+    m->test_fast_ops = true;
+    m->ple_mult[0] = 1000003ULL; m->ple_mult[1] = 2000003ULL; m->ple_mult[2] = 3000017ULL;
+    for (int i = 0; i < PLE_HEADS; ++i) {
+        m->ple_off[i] = (uint32_t) (i * 32);
+        m->ple_voc[i] = 32u;
+    }
+    m->ple_eos = 0;
+    ggml_init_params ip = {(size_t) 512 * ggml_tensor_overhead(), nullptr, true};
+    m->ctx = ggml_init(ip);
+
+    uint64_t rng = 0x736f6d6570736575ULL;
+    auto next_f32 = [&](float scale) -> float {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        const int32_t v = (int32_t) ((rng >> 40) & 0xFFFF) - 32768;
+        return ((float) v / 32768.0f) * scale;
+    };
+    auto make_f32 = [&](const std::string & name, int64_t n0, int64_t n1 = 1, int64_t n2 = 1,
+                        float scale = 0.06f, float bias = 0.0f) -> ggml_tensor * {
+        int nd = 1;
+        int64_t ne[4] = {n0, n1, n2, 1};
+        if (n2 > 1) nd = 3;
+        else if (n1 > 1) nd = 2;
+        ggml_tensor * t = ggml_new_tensor(m->ctx, GGML_TYPE_F32, nd, ne);
+        ggml_set_name(t, name.c_str());
+        f32_bufs.emplace_back((size_t) (n0 * n1 * n2));
+        auto & buf = f32_bufs.back();
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] = bias + next_f32(scale);
+        t->data = buf.data();
+        m->by_name[name] = t;
+        return t;
+    };
+
+    m->tok_embd = make_f32("token_embd.weight", S.embedding, VOC_TOK, 1, 0.25f, 0.0f);
+    {
+        out_w_f16.resize((size_t) S.embedding * (size_t) N_VOCAB);
+        for (size_t i = 0; i < out_w_f16.size(); ++i) out_w_f16[i] = ggml_fp32_to_fp16(next_f32(0.08f));
+        ggml_tensor * ow = ggml_new_tensor_2d(m->ctx, GGML_TYPE_F16, S.embedding, N_VOCAB);
+        ggml_set_name(ow, "output.weight");
+        ow->data = out_w_f16.data();
+        m->by_name["output.weight"] = ow;
+        m->output = ow;
+    }
+    m->hc_head_norm = make_f32("output_hc_norm.weight", S.embedding, HC, 1, 0.1f, 1.0f);
+    m->hc_head_down = make_f32("output_hc_down.weight", HC_DIM, HC_LR_T, 1, 0.06f);
+    m->hc_head_up   = make_f32("output_hc_up.weight", HC_LR_T, HC_DIM, 1, 0.06f);
+    m->per_layer_tok_embd = make_f32("per_layer_token_embd.weight", S.ple_width, PLE_ROWS_TOT, 1, 0.15f);
+
+    for (int il = 0; il < S.layers; ++il) {
+        Layer & L = m->layers[il];
+        auto n = [&](const char * s) { return "blk." + std::to_string(il) + "." + s; };
+        L.hc_attn_norm   = make_f32(n("hc_attn_norm.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+        L.hc_attn_down   = make_f32(n("hc_attn_down.weight"), HC_DIM, HC_LR_T, 1, 0.06f);
+        L.hc_attn_up     = make_f32(n("hc_attn_up.weight"), HC_LR_T, HC_DIM, 1, 0.06f);
+        L.hc_attn_inject = make_f32(n("hc_attn_inject.weight"), HC_DIM, HC, 1, 0.06f);
+        L.hc_ffn_norm    = make_f32(n("hc_ffn_norm.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+        L.hc_ffn_down    = make_f32(n("hc_ffn_down.weight"), HC_DIM, HC_LR_T, 1, 0.06f);
+        L.hc_ffn_up      = make_f32(n("hc_ffn_up.weight"), HC_LR_T, HC_DIM, 1, 0.06f);
+        L.hc_ffn_inject  = make_f32(n("hc_ffn_inject.weight"), HC_DIM, HC, 1, 0.06f);
+        if (is_recr(il)) {
+            const int64_t cch = S.conv_channels();
+            const int64_t vh_dim = SSM_D * S.value_heads;
+            L.wqkv       = make_f32(n("attn_qkv.weight"), S.embedding, cch, 1, 0.04f);
+            L.wqkv_gate  = make_f32(n("attn_gate.weight"), S.embedding, vh_dim, 1, 0.04f);
+            L.ssm_conv1d = make_f32(n("ssm_conv1d.weight"), SSM_CONV, cch, 1, 0.15f);
+            L.ssm_dt     = make_f32(n("ssm_dt.bias"), S.value_heads, 1, 1, 0.1f, -0.5f);
+            L.ssm_a      = make_f32(n("ssm_a"), S.value_heads, 1, 1, 0.1f, -0.5f);
+            L.ssm_beta   = make_f32(n("ssm_beta.weight"), S.embedding, S.value_heads, 1, 0.06f);
+            L.ssm_alpha  = make_f32(n("ssm_alpha.weight"), S.embedding, S.value_heads, 1, 0.06f);
+            L.ssm_norm   = make_f32(n("ssm_norm.weight"), SSM_D, 1, 1, 0.1f, 1.0f);
+            L.ssm_out    = make_f32(n("ssm_out.weight"), vh_dim, S.embedding, 1, 0.03f);
+        } else {
+            L.wq           = make_f32(n("attn_q.weight"), S.embedding, HEAD_D * S.heads * 2, 1, 0.04f);
+            L.wk           = make_f32(n("attn_k.weight"), S.embedding, HEAD_D * N_HEAD_KV, 1, 0.05f);
+            L.wv           = make_f32(n("attn_v.weight"), S.embedding, HEAD_D * N_HEAD_KV, 1, 0.05f);
+            L.wo           = make_f32(n("attn_output.weight"), HEAD_D * S.heads, S.embedding, 1, 0.03f);
+            L.attn_q_norm  = make_f32(n("attn_q_norm.weight"), HEAD_D, 1, 1, 0.1f, 1.0f);
+            L.attn_k_norm  = make_f32(n("attn_k_norm.weight"), HEAD_D, 1, 1, 0.1f, 1.0f);
+            L.index_q_proj = make_f32(n("indexer.q_proj.weight"), S.embedding, IDX_D * IDX_H, 1, 0.05f);
+            L.index_k_proj = make_f32(n("indexer.k_proj.weight"), S.embedding, IDX_D, 1, 0.05f);
+            L.index_q_norm = make_f32(n("indexer.q_norm.weight"), IDX_D, 1, 1, 0.1f, 1.0f);
+            L.index_k_norm = make_f32(n("indexer.k_norm.weight"), IDX_D, 1, 1, 0.1f, 1.0f);
+        }
+        if (il == PLE_LAYER) {
+            L.ple_key        = make_f32(n("ple_key.weight"), S.ple_width * PLE_HEADS, HC_DIM, 1, 0.05f);
+            L.ple_value      = make_f32(n("ple_value.weight"), S.ple_width * PLE_HEADS, S.embedding, 1, 0.05f);
+            L.ple_norm_key   = make_f32(n("ple_norm_key.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.ple_norm_query = make_f32(n("ple_norm_query.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.ple_norm_conv  = make_f32(n("ple_norm_conv.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.ple_conv1d     = make_f32(n("ple_conv1d.weight"), PLE_KERN, HC_DIM, 1, 0.15f);
+        }
+        L.ffn_gate_inp       = make_f32(n("ffn_gate_inp.weight"), S.embedding, S.experts, 1, 0.08f);
+        L.ffn_gate_exps      = make_f32(n("ffn_gate_exps.weight"), S.embedding, S.expert_width, S.experts, 0.05f);
+        L.ffn_up_exps        = make_f32(n("ffn_up_exps.weight"), S.embedding, S.expert_width, S.experts, 0.05f);
+        L.ffn_down_exps      = make_f32(n("ffn_down_exps.weight"), S.expert_width, S.embedding, S.experts, 0.05f);
+        L.ffn_gate_inp_shexp = make_f32(n("ffn_gate_inp_shexp.weight"), S.embedding, 1, 1, 0.06f);
+        L.ffn_gate_shexp     = make_f32(n("ffn_gate_shexp.weight"), S.embedding, S.expert_width, 1, 0.05f);
+        L.ffn_up_shexp       = make_f32(n("ffn_up_shexp.weight"), S.embedding, S.expert_width, 1, 0.05f);
+        L.ffn_down_shexp     = make_f32(n("ffn_down_shexp.weight"), S.expert_width, S.embedding, 1, 0.05f);
+    }
+
+    fg_ctx * ctx_ram  = fg_ctx_new_kv(m, N_CTX, kv_v_q4);
+    fg_ctx * ctx_nvme = fg_ctx_new_kv_paged(m, N_CTX, kv_v_q4, pager_ops);
+    fg_ctx * ctx_load = fg_ctx_new_kv_paged(m, N_CTX, kv_v_q4, pager_ops_load);
+    fg_ctx * ctx_ram_load = fg_ctx_new_kv(m, N_CTX, kv_v_q4);
+    fg_ctx * ctx_ram_copy = fg_ctx_new_kv(m, N_CTX, kv_v_q4);
+
+    fg_options opts{};
+    opts.rs_view = 1;
+    opts.fuse = 0;
+    for (fg_ctx * cx : {ctx_ram, ctx_nvme, ctx_load, ctx_ram_load, ctx_ram_copy}) {
+        fg_ctx_set_options(cx, &opts);
+    }
+
+    bool ok = true;
+    auto check_bit_exact = [&](const std::vector<float> & a, const std::vector<float> & b, const char * tag) {
+        if (a.size() != b.size() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {
+            double maxd = 0.0;
+            size_t diffs = 0;
+            for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) {
+                if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
+                    diffs++;
+                    maxd = std::max(maxd, (double) std::fabs(a[i] - b[i]));
+                }
+            }
+            std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL %s (diffs=%zu maxd=%.3e)\n", tag, diffs, maxd);
+            ok = false;
+        }
+    };
+
+    // Verify RAM savings on paged ctx (k_l & v_l NOT allocated in sbuf!).
+    if (fg_ctx_is_kv_paged(ctx_nvme) != 1 || fg_ctx_is_kv_paged(ctx_ram) != 0 ||
+        ctx_nvme->k_l[3] != nullptr || ctx_nvme->v_l[3] != nullptr ||
+        !(fg_ctx_state_bytes(ctx_nvme) < fg_ctx_state_bytes(ctx_ram))) {
+        std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL layout/state_bytes (%zu vs %zu)\n",
+                     fg_ctx_state_bytes(ctx_nvme), fg_ctx_state_bytes(ctx_ram));
+        ok = false;
+    }
+
+    std::vector<int32_t> toks(200);
+    for (int i = 0; i < 200; ++i) toks[i] = (int32_t) ((i * 53 + 17) % VOC_TOK);
+    std::vector<int32_t> alt_toks(32);
+    for (int i = 0; i < 32; ++i) alt_toks[i] = (int32_t) ((i * 97 + 41) % VOC_TOK);
+
+    std::vector<float> l_ram(N_VOCAB), l_nvme(N_VOCAB), l_load(N_VOCAB), l_rload(N_VOCAB), l_rcopy(N_VOCAB);
+
+    // 1. Prefill chunk 1 (131 tokens: mid-pool 131%4==3 AND mid-page 131%16==3!).
+    if (fg_decode(ctx_ram, toks.data(), 131, nth, l_ram.data(), nullptr) != 0 ||
+        fg_decode(ctx_nvme, toks.data(), 131, nth, l_nvme.data(), nullptr) != 0) {
+        std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL prefill1\n");
+        ok = false;
+    }
+    check_bit_exact(l_ram, l_nvme, "prefill1_131");
+
+    // 2. Save recurrent snapshot & compact checkpoint at pos=131; verify byte-for-byte parity!
+    const size_t cb_ram = fg_ctx_compact_bytes(ctx_ram, 131);
+    const size_t cb_nvme = fg_ctx_compact_bytes(ctx_nvme, 131);
+    if (cb_ram != cb_nvme) {
+        std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL compact_bytes (%zu vs %zu)\n", cb_ram, cb_nvme);
+        ok = false;
+    }
+    std::vector<uint8_t> snap_ram(cb_ram), snap_nvme(cb_nvme);
+    fg_ctx_save_compact(ctx_ram, snap_ram.data());
+    fg_ctx_save_compact(ctx_nvme, snap_nvme.data());
+    if (snap_ram != snap_nvme) {
+        std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL compact checkpoint bytes mismatch\n");
+        ok = false;
+    }
+    std::vector<uint8_t> rec_ram(fg_ctx_recurrent_bytes(ctx_ram));
+    std::vector<uint8_t> rec_nvme(fg_ctx_recurrent_bytes(ctx_nvme));
+    fg_ctx_save_recurrent(ctx_ram, rec_ram.data());
+    fg_ctx_save_recurrent(ctx_nvme, rec_nvme.data());
+
+    // Verify copy_state paged -> RAM at pos=131.
+    if (fg_ctx_copy_state(ctx_ram_copy, ctx_nvme) != 0) {
+        std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL copy_state paged->ram\n");
+        ok = false;
+    }
+
+    // 3. Prefill chunk 2 (37 tokens -> 168) + 12 single-token decodes (-> 180).
+    if (fg_decode(ctx_ram, toks.data() + 131, 37, nth, l_ram.data(), nullptr) != 0 ||
+        fg_decode(ctx_nvme, toks.data() + 131, 37, nth, l_nvme.data(), nullptr) != 0) {
+        std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL prefill2\n");
+        ok = false;
+    }
+    check_bit_exact(l_ram, l_nvme, "prefill2_168");
+    for (int d = 0; d < 12; ++d) {
+        const int32_t tk = toks[168 + d];
+        if (fg_decode(ctx_ram, &tk, 1, nth, l_ram.data(), nullptr) != 0 ||
+            fg_decode(ctx_nvme, &tk, 1, nth, l_nvme.data(), nullptr) != 0) {
+            std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL decode step %d\n", d);
+            ok = false;
+        }
+        check_bit_exact(l_ram, l_nvme, "decode_step");
+    }
+
+    // 4. Rewind / truncate both back to pos=131 (mid-page!) and decode an alternate branch!
+    if (fg_ctx_restore_recurrent(ctx_ram, rec_ram.data(), 131) != 0 ||
+        fg_ctx_restore_recurrent(ctx_nvme, rec_nvme.data(), 131) != 0) {
+        std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL restore_recurrent\n");
+        ok = false;
+    }
+    // 5. Restore compact checkpoint into a fresh paged ctx AND a fresh RAM ctx!
+    if (fg_ctx_load_compact(ctx_load, snap_nvme.data(), 131) != 0 ||
+        fg_ctx_load_compact(ctx_ram_load, snap_nvme.data(), 131) != 0) {
+        std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL load_compact\n");
+        ok = false;
+    }
+    fg_ctx_set_tokens(ctx_load, toks.data(), 131);
+    fg_ctx_set_tokens(ctx_ram_load, toks.data(), 131);
+
+    // Run 19-token chunk + 6 single-token decodes on alternate branch across ALL 5 contexts!
+    if (fg_decode(ctx_ram, alt_toks.data(), 19, nth, l_ram.data(), nullptr) != 0 ||
+        fg_decode(ctx_nvme, alt_toks.data(), 19, nth, l_nvme.data(), nullptr) != 0 ||
+        fg_decode(ctx_load, alt_toks.data(), 19, nth, l_load.data(), nullptr) != 0 ||
+        fg_decode(ctx_ram_load, alt_toks.data(), 19, nth, l_rload.data(), nullptr) != 0 ||
+        fg_decode(ctx_ram_copy, alt_toks.data(), 19, nth, l_rcopy.data(), nullptr) != 0) {
+        std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL alt chunk\n");
+        ok = false;
+    }
+    check_bit_exact(l_ram, l_nvme, "rewind_alt_chunk");
+    check_bit_exact(l_ram, l_load, "checkpoint_paged_alt_chunk");
+    check_bit_exact(l_ram, l_rload, "checkpoint_ram_alt_chunk");
+    check_bit_exact(l_ram, l_rcopy, "copy_state_alt_chunk");
+
+    for (int d = 0; d < 6; ++d) {
+        const int32_t tk = alt_toks[19 + d];
+        if (fg_decode(ctx_ram, &tk, 1, nth, l_ram.data(), nullptr) != 0 ||
+            fg_decode(ctx_nvme, &tk, 1, nth, l_nvme.data(), nullptr) != 0 ||
+            fg_decode(ctx_load, &tk, 1, nth, l_load.data(), nullptr) != 0 ||
+            fg_decode(ctx_ram_load, &tk, 1, nth, l_rload.data(), nullptr) != 0 ||
+            fg_decode(ctx_ram_copy, &tk, 1, nth, l_rcopy.data(), nullptr) != 0) {
+            std::fprintf(stderr, "fg_selftest_qsa_nvme_pager FAIL alt decode %d\n", d);
+            ok = false;
+        }
+        check_bit_exact(l_ram, l_nvme, "rewind_alt_decode");
+        check_bit_exact(l_ram, l_load, "checkpoint_paged_alt_decode");
+        check_bit_exact(l_ram, l_rload, "checkpoint_ram_alt_decode");
+        check_bit_exact(l_ram, l_rcopy, "copy_state_alt_decode");
+    }
+
+    fg_ctx_free(ctx_ram_copy);
+    fg_ctx_free(ctx_ram_load);
+    fg_ctx_free(ctx_load);
+    fg_ctx_free(ctx_nvme);
+    fg_ctx_free(ctx_ram);
+    fg_model_free(m);
     return ok ? 0 : 1;
 }
 

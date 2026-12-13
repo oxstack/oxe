@@ -14,16 +14,17 @@ use crate::{
     AttnParams, Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
     MoeDesc, MoeFfnArgs, ATTN_F_CAUSAL, ATTN_F_GATED, ATTN_F_KNOWN, ATTN_F_KV_Q8,
     ATTN_F_OUT_HMX_TILES, ATTN_HEAD_DIM_256, ATTN_Q8_BLK_BYTES, BATCH_F_KNOWN, BATCH_MAX, CAP_ATTN,
-    CAP_ATTN_V2, CAP_BATCH, CAP_GEMM_NATIVE_QUANT, CAP_GEMM_SWIGLU, CAP_GEMM_W8A8, CAP_W8A8_SWIGLU,
-    GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS, GF_NO_HMX, GF_NO_WFETCH,
-    GF_NO_YWRITE, GF_Q4K, GF_Q5K, GF_Q6K, GF_SWIGLU, GF_W8, GF_WFMT_MASK, GF_YCOL, HC_CAP_CHAIN,
-    HC_CAP_OUT_ACT, HC_CAP_PRE_GATED, HC_CAP_SWIGLU, HC_F_KNOWN, HC_F_OUT_ACT, HC_F_PRE_GATED,
-    HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES, MOE_CAP_FFN, MOE_CAP_GATHER_ROWS,
-    MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY, MOE_F_GATHER_ROWS, MOE_F_KNOWN,
-    MOE_F_PER_EXPERT_WSLOT, MOE_GATHER_PAD, MOE_KIND_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_XXS,
-    MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8, MOE_KIND_Q6K_8X8, OP_ATTN, OP_GEMM,
-    OP_GEMM_W8A8, OP_HC_CHAIN, OP_MOE_FFN, OXN_PROTO_VER, W8A8_F_2PASS, W8A8_F_FWHT64,
-    W8A8_F_KNOWN, W8A8_F_SWIGLU, W8A8_F_X_TILES, W8A8_F_YCOL, W8A8_MAX_K_BLK, W8A8_WT_TILE_BYTES,
+    CAP_ATTN_V2, CAP_BATCH, CAP_GEMM_NATIVE_QUANT, CAP_GEMM_SWIGLU, CAP_GEMM_W8A8, CAP_W4A8_MOE,
+    CAP_W8A8_SWIGLU, GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS, GF_NO_HMX,
+    GF_NO_WFETCH, GF_NO_YWRITE, GF_Q4K, GF_Q5K, GF_Q6K, GF_SWIGLU, GF_W8, GF_WFMT_MASK, GF_YCOL,
+    HC_CAP_CHAIN, HC_CAP_OUT_ACT, HC_CAP_PRE_GATED, HC_CAP_SWIGLU, HC_F_KNOWN, HC_F_OUT_ACT,
+    HC_F_PRE_GATED, HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES, MOE_CAP_FFN,
+    MOE_CAP_GATHER_ROWS, MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY,
+    MOE_F_GATHER_ROWS, MOE_F_KNOWN, MOE_F_PER_EXPERT_WSLOT, MOE_GATHER_PAD, MOE_KIND_LUT4_IQ3_S,
+    MOE_KIND_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8,
+    MOE_KIND_Q6K_8X8, MOE_KIND_W4A8, OP_ATTN, OP_GEMM, OP_GEMM_W8A8, OP_HC_CHAIN, OP_MOE_FFN,
+    OXN_PROTO_VER, W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_KNOWN, W8A8_F_SWIGLU, W8A8_F_X_TILES,
+    W8A8_F_YCOL, W8A8_MAX_K_BLK, W8A8_WT_TILE_BYTES,
 };
 
 const ALIGN: usize = 4096;
@@ -676,6 +677,10 @@ impl Backend for Emu {
         (self.moe_caps & (CAP_GEMM_W8A8 | CAP_W8A8_SWIGLU)) == (CAP_GEMM_W8A8 | CAP_W8A8_SWIGLU)
     }
 
+    fn supports_moe_ffn_w4a8(&mut self) -> bool {
+        (self.moe_caps & (MOE_CAP_FFN | CAP_W4A8_MOE)) == (MOE_CAP_FFN | CAP_W4A8_MOE)
+    }
+
     fn set_resmode(&mut self, session: usize, _hold: bool) -> Result<(), String> {
         if session >= self.sessions.len() {
             return Err(format!(
@@ -1013,21 +1018,28 @@ impl Backend for Emu {
                     | MOE_KIND_Q4K_8X8
                     | MOE_KIND_Q5K_8X8
                     | MOE_KIND_Q6K_8X8
+                    | MOE_KIND_W4A8
             )
         };
+        let is_w4a8 = m.gate_kind == MOE_KIND_W4A8 || m.down_kind == MOE_KIND_W4A8;
+        let dim_align = if is_w4a8 { 64 } else { 256 };
         if m.k == 0
-            || m.k % 256 != 0
+            || m.k % dim_align != 0
             || m.k > 4096
             || m.ff == 0
-            || m.ff % 256 != 0
+            || m.ff % dim_align != 0
             || m.ff > 4096
             || m.experts == 0
             || m.experts > 256
             || !kind_ok(m.gate_kind)
             || !kind_ok(m.down_kind)
+            || (is_w4a8 && m.gate_kind != m.down_kind)
             || (m.flags & !MOE_F_KNOWN) != 0
         {
             return Err("MOE_DIMS: invalid moe_ffn dimensions, kinds, or flags".into());
+        }
+        if is_w4a8 && (self.moe_caps & CAP_W4A8_MOE) == 0 {
+            return Err("MOE_DIMS: MOE_KIND_W4A8 unsupported by skeleton".into());
         }
         if (m.gate_kind == MOE_KIND_Q6K_8X8 || m.down_kind == MOE_KIND_Q6K_8X8)
             && (self.moe_caps & MOE_CAP_Q6K_8X8) == 0
@@ -1185,6 +1197,178 @@ impl Backend for Emu {
                         .add(m.w_off as usize + d.w_off as usize)
                 }
             };
+            if is_w4a8 {
+                // Exact Wave 12 W4A8 INT8xINT4 HMX emulation:
+                // 1) per-row symmetric int8 activation quantization (matching HVX 126.9/amax FP16-floor scale)
+                // 2) exact int32 dot against unpacked int4 weights + f32 scale -> fp16
+                // 3) SwiGLU -> per-row int8 quantization -> Down int32 dot -> fp16 HMX tiles.
+                let t_rows = r_tiles * 32;
+                let mut x_f32 = vec![0f32; t_rows * k_dim];
+                if gather_rows {
+                    let idx_bytes = unsafe {
+                        std::slice::from_raw_parts(d_base.add(d.x_off as usize), t_rows * 2)
+                    };
+                    let xb = unsafe { std::slice::from_raw_parts(x_base, x_cap) };
+                    for row in 0..t_rows {
+                        let tok = u16::from_le_bytes([idx_bytes[2 * row], idx_bytes[2 * row + 1]]);
+                        if tok == MOE_GATHER_PAD {
+                            continue;
+                        }
+                        let src_off = tok as usize * row_bytes;
+                        for kk in 0..k_dim {
+                            x_f32[row * k_dim + kk] = half_to_f32(u16_at(xb, src_off + 2 * kk));
+                        }
+                    }
+                } else {
+                    let xb = unsafe {
+                        std::slice::from_raw_parts(
+                            x_base.add(d.x_off as usize),
+                            r_tiles * nkt_k * 2048,
+                        )
+                    };
+                    for row in 0..t_rows {
+                        for kk in 0..k_dim {
+                            let tile = (row / 32) * nkt_k + kk / 32;
+                            let pos = (tile * TILE_ELMS + tile_idx(row, kk)) * 2;
+                            x_f32[row * k_dim + kk] = half_to_f32(u16_at(xb, pos));
+                        }
+                    }
+                }
+
+                let quant_rows_i8 =
+                    |mat: &[f32], rows: usize, cols: usize| -> (Vec<i8>, Vec<f32>) {
+                        let mut q = vec![0i8; rows * cols];
+                        let mut sc = vec![0f32; rows];
+                        for r in 0..rows {
+                            let row = &mat[r * cols..(r + 1) * cols];
+                            let amax = row.iter().fold(0f32, |m, &v| m.max(v.abs()));
+                            if amax > 1e-30 {
+                                let inv_s = (126.9f32 / amax).min(65000.0f32);
+                                let u = inv_s.to_bits();
+                                let exp = ((u >> 23) & 0xff) as i32 - 127 + 15;
+                                let man = (u >> 13) & 0x3ff;
+                                let ih = if exp <= 0 {
+                                    0u16
+                                } else if exp >= 31 {
+                                    0x7bffu16
+                                } else {
+                                    (((exp as u32) << 10) | man) as u16
+                                };
+                                let ih_f = half_to_f32(ih);
+                                if ih_f > 0.0 {
+                                    sc[r] = 1.0f32 / ih_f;
+                                    for c in 0..cols {
+                                        let qi = (row[c] * ih_f + 128.5f32) as i32;
+                                        q[r * cols + c] = (qi.clamp(1, 255) - 128) as i8;
+                                    }
+                                }
+                            }
+                        }
+                        (q, sc)
+                    };
+                let unpack_w4 = |blob: &[u8], o: usize, k: usize| -> (Vec<i8>, Vec<f32>) {
+                    let nkt = k / 32;
+                    let nib_b = nkt * 512;
+                    let strip_b = nib_b + 256;
+                    let mut wq = vec![0i8; o * k];
+                    let mut ws = vec![0f32; o];
+                    for ot in 0..o / 32 {
+                        let strip = &blob[ot * strip_b..(ot + 1) * strip_b];
+                        for nl in 0..32 {
+                            let row = ot * 32 + nl;
+                            ws[row] = f32::from_le_bytes(
+                                strip[nib_b + nl * 4..nib_b + (nl + 1) * 4]
+                                    .try_into()
+                                    .unwrap(),
+                            );
+                            for kt in 0..nkt {
+                                let tile = &strip[kt * 512..(kt + 1) * 512];
+                                let k0 = kt * 32;
+                                for i in 0..4 {
+                                    let base = i * 128 + nl * 4;
+                                    for mm in 0..4 {
+                                        let p = tile[base + mm];
+                                        wq[row * k + k0 + i * 8 + mm] =
+                                            ((p & 0x0f) as i32 - 8) as i8;
+                                        wq[row * k + k0 + i * 8 + 4 + mm] =
+                                            ((p >> 4) as i32 - 8) as i8;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (wq, ws)
+                };
+
+                let w_slice = unsafe { std::slice::from_raw_parts(w_ptr, exp_w_bytes) };
+                let (xq, xsc) = quant_rows_i8(&x_f32, t_rows, k_dim);
+                let (wg_q, wg_s) = unpack_w4(&w_slice[..gate_mat_bytes], ff_dim, k_dim);
+                let y_dst = unsafe { y_base.add(d.y_off as usize) };
+
+                if gate_only {
+                    for row in 0..t_rows {
+                        let xr = &xq[row * k_dim..(row + 1) * k_dim];
+                        for fi in 0..ff_dim {
+                            let wr = &wg_q[fi * k_dim..(fi + 1) * k_dim];
+                            let mut acc = 0i32;
+                            for kk in 0..k_dim {
+                                acc += xr[kk] as i32 * wr[kk] as i32;
+                            }
+                            let h = f32_to_half(acc as f32 * (xsc[row] * wg_s[fi])).to_le_bytes();
+                            let tile = (row / 32) * nkt_ff + fi / 32;
+                            let pos = (tile * TILE_ELMS + tile_idx(row, fi)) * 2;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(h.as_ptr(), y_dst.add(pos), 2);
+                            }
+                        }
+                    }
+                } else {
+                    let (wu_q, wu_s) =
+                        unpack_w4(&w_slice[gate_mat_bytes..2 * gate_mat_bytes], ff_dim, k_dim);
+                    let (wd_q, wd_s) = unpack_w4(
+                        &w_slice[2 * gate_mat_bytes..2 * gate_mat_bytes + down_mat_bytes],
+                        k_dim,
+                        ff_dim,
+                    );
+                    let mut mid_f32 = vec![0f32; t_rows * ff_dim];
+                    for row in 0..t_rows {
+                        let xr = &xq[row * k_dim..(row + 1) * k_dim];
+                        for fi in 0..ff_dim {
+                            let wgr = &wg_q[fi * k_dim..(fi + 1) * k_dim];
+                            let wur = &wu_q[fi * k_dim..(fi + 1) * k_dim];
+                            let mut ga = 0i32;
+                            let mut ua = 0i32;
+                            for kk in 0..k_dim {
+                                let xv = xr[kk] as i32;
+                                ga += xv * wgr[kk] as i32;
+                                ua += xv * wur[kk] as i32;
+                            }
+                            let gh = half_to_f32(f32_to_half(ga as f32 * (xsc[row] * wg_s[fi])));
+                            let uh = half_to_f32(f32_to_half(ua as f32 * (xsc[row] * wu_s[fi])));
+                            let swiglu = (gh / (1.0f32 + (-gh).exp())) * uh;
+                            mid_f32[row * ff_dim + fi] = half_to_f32(f32_to_half(swiglu));
+                        }
+                    }
+                    let (mq, msc) = quant_rows_i8(&mid_f32, t_rows, ff_dim);
+                    for row in 0..t_rows {
+                        let mr = &mq[row * ff_dim..(row + 1) * ff_dim];
+                        for kk in 0..k_dim {
+                            let wdr = &wd_q[kk * ff_dim..(kk + 1) * ff_dim];
+                            let mut acc = 0i32;
+                            for fi in 0..ff_dim {
+                                acc += mr[fi] as i32 * wdr[fi] as i32;
+                            }
+                            let h = f32_to_half(acc as f32 * (msc[row] * wd_s[kk])).to_le_bytes();
+                            let tile = (row / 32) * nkt_k + kk / 32;
+                            let pos = (tile * TILE_ELMS + tile_idx(row, kk)) * 2;
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(h.as_ptr(), y_dst.add(pos), 2);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             if exact_kquant {
                 let t_rows = r_tiles * 32;
                 let mut x_f32 = vec![0f32; t_rows * k_dim];
@@ -5292,6 +5476,255 @@ mod tests {
             emu.free_last(ob).unwrap();
             emu.free_last(kvb).unwrap();
             emu.free_last(qb).unwrap();
+        }
+    }
+
+    #[test]
+    fn v0516_wave12_w4a8_moe_parity_and_caps() {
+        use crate::wfmt::{deq_moe_w4a8_matrix_f32, pack_moe_w4a8_from_f32};
+        use crate::{moe_matrix_bytes, moe_strip32_bytes, CAPS_ALL};
+
+        // 1. Capability gating: without CAP_W4A8_MOE, MOE_KIND_W4A8 must be refused.
+        let mut emu_old = Emu::with_moe_caps(8 << 20, 1, MOE_CAP_FFN | MOE_CAP_GATHER_ROWS);
+        assert!(!emu_old.supports_moe_ffn_w4a8());
+        let x0 = emu_old.alloc(0, 64 << 10).unwrap();
+        let w0 = emu_old.alloc(0, 1 << 20).unwrap();
+        let y0 = emu_old.alloc(0, 64 << 10).unwrap();
+        let d0 = emu_old.alloc(0, 4096).unwrap();
+        unsafe {
+            *(d0.ptr as *mut MoeDesc) = MoeDesc::new(0, 0, 0, 1);
+        }
+        let err = emu_old
+            .moe_ffn(
+                0,
+                &MoeFfnArgs {
+                    x_slot: x0.slot,
+                    w_slot: w0.slot,
+                    y_slot: y0.slot,
+                    d_slot: d0.slot,
+                    k: 128,
+                    ff: 128,
+                    experts: 1,
+                    gate_kind: MOE_KIND_W4A8,
+                    down_kind: MOE_KIND_W4A8,
+                    flags: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("MOE_KIND_W4A8"), "unexpected err: {err}");
+
+        // 2. Strip byte density: 512 B/tile + 256 B metadata (1.89x-2.24x smaller than W8!).
+        assert_eq!(moe_strip32_bytes(MOE_KIND_W4A8, 2560), 80 * 512 + 256);
+        assert_eq!(moe_strip32_bytes(MOE_KIND_W4A8, 640), 20 * 512 + 256);
+        assert_eq!(moe_strip32_bytes(MOE_KIND_W4A8, 2048), 64 * 512 + 256);
+        assert_eq!(moe_strip32_bytes(MOE_KIND_W4A8, 512), 16 * 512 + 256);
+
+        // 3. Full parity + cosine similarity on MiniCPM5-like (K=2560, FF=640 — non-256-aligned FF!)
+        //    and Qwen4-like (K=256, FF=128) shapes with BOTH tiled and MOE_F_GATHER_ROWS + PER_EXPERT_WSLOT.
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, CAPS_ALL);
+        assert!(emu.supports_moe_ffn_w4a8());
+
+        let mut seed = 0x5160_1234u32;
+        let mut next_f = || -> f32 {
+            // Sum 3 uniform variables for realistic bell-shaped LLM distribution
+            let mut s = 0f32;
+            for _ in 0..3 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let u = (seed >> 8) as f32 * (1.0 / 16_777_216.0);
+                s += 2.0 * u - 1.0;
+            }
+            s * 0.25
+        };
+
+        for &(k, ff, gather, gate_only) in &[
+            (2560usize, 640usize, false, false),
+            (2560usize, 640usize, true, false),
+            (256usize, 128usize, false, true),
+            (256usize, 128usize, true, false),
+        ] {
+            let r_tiles = 1usize; // 32 rows (also tests odd R -> R64=1 padding!)
+            let t_rows = r_tiles * 32;
+            let x_f32: Vec<f32> = (0..t_rows * k).map(|_| next_f()).collect();
+            let wg_f32: Vec<f32> = (0..ff * k).map(|_| next_f()).collect();
+            let wu_f32: Vec<f32> = (0..ff * k).map(|_| next_f()).collect();
+            let wd_f32: Vec<f32> = (0..k * ff).map(|_| next_f()).collect();
+
+            let gb = moe_matrix_bytes(MOE_KIND_W4A8, ff as u32, k as u32);
+            let db = moe_matrix_bytes(MOE_KIND_W4A8, k as u32, ff as u32);
+            let mut wg_p = vec![0u8; gb];
+            let mut wu_p = vec![0u8; gb];
+            let mut wd_p = vec![0u8; db];
+            pack_moe_w4a8_from_f32(&mut wg_p, &wg_f32, ff, k);
+            pack_moe_w4a8_from_f32(&mut wu_p, &wu_f32, ff, k);
+            pack_moe_w4a8_from_f32(&mut wd_p, &wd_f32, k, ff);
+
+            // Verify dequant roundtrip cosine > 0.99 on packed weights
+            let wg_deq = deq_moe_w4a8_matrix_f32(&wg_p, ff, k);
+            let (mut dot_w, mut nw0, mut nw1) = (0f64, 0f64, 0f64);
+            for (&a, &b) in wg_f32.iter().zip(&wg_deq) {
+                dot_w += a as f64 * b as f64;
+                nw0 += (a as f64).powi(2);
+                nw1 += (b as f64).powi(2);
+            }
+            let cos_w = dot_w / (nw0.sqrt() * nw1.sqrt());
+            assert!(cos_w > 0.99, "weight pack cos too low: {cos_w:.6}");
+
+            let xb = emu
+                .alloc(0, (t_rows * k * 2).div_ceil(4096) * 4096)
+                .unwrap();
+            let wb = emu.alloc(0, (2 * gb + db).div_ceil(4096) * 4096).unwrap();
+            let out_cols = if gate_only { ff } else { k };
+            let yb = emu
+                .alloc(0, (t_rows * out_cols * 2).div_ceil(4096) * 4096)
+                .unwrap();
+            let dbuf = emu.alloc(0, 4096).unwrap();
+
+            unsafe {
+                std::ptr::copy_nonoverlapping(wg_p.as_ptr(), wb.ptr, gb);
+                if !gate_only {
+                    std::ptr::copy_nonoverlapping(wu_p.as_ptr(), wb.ptr.add(gb), gb);
+                    std::ptr::copy_nonoverlapping(wd_p.as_ptr(), wb.ptr.add(2 * gb), db);
+                }
+                if gather {
+                    let x_u16 = std::slice::from_raw_parts_mut(xb.ptr as *mut u16, t_rows * k);
+                    for (i, &v) in x_f32.iter().enumerate() {
+                        x_u16[i] = f32_to_half(v);
+                    }
+                    // Reverse token order + 2 MOE_GATHER_PAD rows
+                    let idx_off = 64usize;
+                    let idx_u16 =
+                        std::slice::from_raw_parts_mut(dbuf.ptr.add(idx_off) as *mut u16, t_rows);
+                    for r in 0..t_rows {
+                        idx_u16[r] = if r >= t_rows - 2 {
+                            MOE_GATHER_PAD
+                        } else {
+                            (t_rows - 1 - r) as u16
+                        };
+                    }
+                    *(dbuf.ptr as *mut MoeDesc) =
+                        MoeDesc::with_wslot(idx_off as u32, wb.slot, 0, 0, r_tiles as u32);
+                } else {
+                    let nkt = k / 32;
+                    let x_u16 = std::slice::from_raw_parts_mut(xb.ptr as *mut u16, t_rows * k);
+                    for m in 0..t_rows {
+                        for kk in 0..k {
+                            let tile = (m / 32) * nkt + kk / 32;
+                            x_u16[tile * TILE_ELMS + tile_idx(m, kk)] =
+                                f32_to_half(x_f32[m * k + kk]);
+                        }
+                    }
+                    *(dbuf.ptr as *mut MoeDesc) =
+                        MoeDesc::with_wslot(0, wb.slot, 0, 0, r_tiles as u32);
+                }
+            }
+
+            let mut flags = MOE_F_PER_EXPERT_WSLOT;
+            if gather {
+                flags |= MOE_F_GATHER_ROWS;
+            }
+            if gate_only {
+                flags |= MOE_F_GATE_ONLY;
+            }
+
+            emu.moe_ffn(
+                0,
+                &MoeFfnArgs {
+                    x_slot: xb.slot,
+                    w_slot: wb.slot,
+                    y_slot: yb.slot,
+                    d_slot: dbuf.slot,
+                    k: k as u32,
+                    ff: ff as u32,
+                    experts: 1,
+                    gate_kind: MOE_KIND_W4A8,
+                    down_kind: MOE_KIND_W4A8,
+                    flags,
+                    ..Default::default()
+                },
+            )
+            .expect("W4A8 moe_ffn failed");
+
+            // Compute pure FP32 reference and check cosine similarity
+            let nkt_out = out_cols / 32;
+            let y_u16 =
+                unsafe { std::slice::from_raw_parts(yb.ptr as *const u16, t_rows * out_cols) };
+            let (mut dot, mut na, mut nb) = (0f64, 0f64, 0f64);
+            for r in 0..t_rows {
+                let src_row = if gather {
+                    if r >= t_rows - 2 {
+                        None
+                    } else {
+                        Some(t_rows - 1 - r)
+                    }
+                } else {
+                    Some(r)
+                };
+                if let Some(sr) = src_row {
+                    let xr = &x_f32[sr * k..(sr + 1) * k];
+                    let ref_row: Vec<f32> = if gate_only {
+                        (0..ff)
+                            .map(|fi| {
+                                xr.iter()
+                                    .zip(&wg_f32[fi * k..(fi + 1) * k])
+                                    .map(|(&a, &b)| a * b)
+                                    .sum()
+                            })
+                            .collect()
+                    } else {
+                        let mid: Vec<f32> = (0..ff)
+                            .map(|fi| {
+                                let g: f32 = xr
+                                    .iter()
+                                    .zip(&wg_f32[fi * k..(fi + 1) * k])
+                                    .map(|(&a, &b)| a * b)
+                                    .sum();
+                                let u: f32 = xr
+                                    .iter()
+                                    .zip(&wu_f32[fi * k..(fi + 1) * k])
+                                    .map(|(&a, &b)| a * b)
+                                    .sum();
+                                (g / (1.0f32 + (-g).exp())) * u
+                            })
+                            .collect();
+                        (0..k)
+                            .map(|kk| {
+                                mid.iter()
+                                    .zip(&wd_f32[kk * ff..(kk + 1) * ff])
+                                    .map(|(&a, &b)| a * b)
+                                    .sum()
+                            })
+                            .collect()
+                    };
+                    for c in 0..out_cols {
+                        let tile = (r / 32) * nkt_out + c / 32;
+                        let got = half_to_f32(y_u16[tile * TILE_ELMS + tile_idx(r, c)]);
+                        let exp = ref_row[c];
+                        dot += got as f64 * exp as f64;
+                        na += (got as f64).powi(2);
+                        nb += (exp as f64).powi(2);
+                    }
+                } else {
+                    for c in 0..out_cols {
+                        let tile = (r / 32) * nkt_out + c / 32;
+                        let got = half_to_f32(y_u16[tile * TILE_ELMS + tile_idx(r, c)]);
+                        assert_eq!(got, 0.0, "MOE_GATHER_PAD row must be exact 0.0");
+                    }
+                }
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            let min_cos = if gate_only { 0.99 } else { 0.98 };
+            assert!(
+                cos > min_cos,
+                "W4A8 MoE FP32 cosine too low for ({k}x{ff}, gather={gather}, gate_only={gate_only}): {cos:.6}"
+            );
+
+            emu.free_last(dbuf).unwrap();
+            emu.free_last(yb).unwrap();
+            emu.free_last(wb).unwrap();
+            emu.free_last(xb).unwrap();
         }
     }
 }

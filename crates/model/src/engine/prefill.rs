@@ -8146,6 +8146,14 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        let is_w4a8 = plan.args_a.gate_kind == oxn::MOE_KIND_W4A8;
+        let w4a8_host = if is_w4a8 {
+            self.npu_prefill
+                .as_ref()
+                .and_then(|npu| npu.w4a8_host_layer_by_wge(wge))
+        } else {
+            None
+        };
         let n_st = stage_r.end.saturating_sub(stage_r.start);
         loop {
             let u = stage_ctr.fetch_add(1, Relaxed);
@@ -8154,15 +8162,16 @@ impl<'a> Engine<'a> {
             }
             let si = stage_r.start + u;
             let (e, w_off_rel) = plan.stage_list[si];
+            let ei = e as usize;
             // SAFETY: disjoint weight staging slots across threads.
             unsafe {
-                crate::npu_prefill::copy_expert_weights(
-                    wge,
-                    wue,
-                    wde,
-                    e as usize,
-                    view.w_ptr.add(w_off_rel as usize),
-                );
+                let dst = view.w_ptr.add(w_off_rel as usize);
+                if let Some((bank, stride, ne)) = w4a8_host {
+                    debug_assert!(ei < ne);
+                    std::ptr::copy_nonoverlapping(bank.as_ptr().add(ei * stride), dst, stride);
+                } else {
+                    crate::npu_prefill::stage_expert_weights(wge, wue, wde, ei, dst, is_w4a8);
+                }
             }
         }
         let n_win = win_stage_r.end.saturating_sub(win_stage_r.start);
@@ -8173,15 +8182,26 @@ impl<'a> Engine<'a> {
             }
             let wi = win_stage_r.start + u;
             let item = plan.window_stage_list[wi];
+            let ei = item.expert as usize;
             // SAFETY: disjoint layer-window slots across threads; copied ONCE per layer & shared by uA/uB.
             unsafe {
-                crate::npu_prefill::copy_expert_weights(
-                    wge,
-                    wue,
-                    wde,
-                    item.expert as usize,
-                    item.dst_ptr,
-                );
+                if let Some((bank, stride, ne)) = w4a8_host {
+                    debug_assert!(ei < ne);
+                    std::ptr::copy_nonoverlapping(
+                        bank.as_ptr().add(ei * stride),
+                        item.dst_ptr,
+                        stride,
+                    );
+                } else {
+                    crate::npu_prefill::stage_expert_weights(
+                        wge,
+                        wue,
+                        wde,
+                        ei,
+                        item.dst_ptr,
+                        is_w4a8,
+                    );
+                }
             }
         }
     }

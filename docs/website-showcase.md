@@ -21,38 +21,38 @@ Matched results on Snapdragon X Linux (`aarch64`, `MemorySwapMax=0`) across a 32
 ```oxe-benchmarks
 {
   "schemaVersion": 1,
-  "release": "v0.5.15",
-  "releaseLabel": "Measured with oxe v0.5.15",
+  "release": "v0.5.16",
+  "releaseLabel": "Measured with oxe v0.5.16",
   "sourceLabel": "View this page’s source on GitHub",
   "charts": [
     {
       "metric": "prefill",
       "title": "Qwen4-35B-A3B whole-prompt prefill (5.5K Rust)",
-      "context": "Qwen4-35B-A3B UD-Q4_K_S · 5.5K-token Rust prompt · cold uncached whole-prompt prefill · Wave 11 Hexagon HMX + 4-PD Lease (12-core X Elite / 8-core X Plus)",
+      "context": "Qwen4-35B-A3B UD-Q4_K_S · 5.5K-token Rust prompt · cold uncached whole-prompt prefill · Wave 12 Hexagon HMX + 4-PD Lease (12-core X Elite / 8-core X Plus)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.5.15 strict (12-core X Elite, Wave 11 HMX)", "value": 380.2, "highlight": true },
-        { "label": "oxe v0.5.15 strict (8-core X Plus, HMX)", "value": 278.2 },
+        { "label": "oxe v0.5.16 strict (12-core X Elite, Wave 12 HMX)", "value": 380.2, "highlight": true },
+        { "label": "oxe v0.5.16 strict (8-core X Plus, HMX)", "value": 278.2 },
         { "label": "llama.cpp (Oryon CPU baseline)", "value": 55.8 }
       ],
       "evidence": {
-        "label": "See the v0.5.15 benchmark table",
-        "url": "https://github.com/oxstack/oxe/blob/v0.5.15/README.md"
+        "label": "See the v0.5.16 benchmark table",
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.16/README.md"
       }
     },
     {
       "metric": "prefill",
       "title": "MiniCPM5-15B-A2.5B whole-prompt prefill (2.1K Rust)",
-      "context": "MiniCPM5-15B-A2.5B Q4_K_M · 2.1K-token Rust prompt · Wave 10B+11A Hexagon HMX FlashAttention-2 + MoE Mega-Kernels (12-core X Elite)",
+      "context": "MiniCPM5-15B-A2.5B Q4_K_M · 2.1K-token Rust prompt · Wave 12 Hexagon HMX FlashAttention-2 + MoE Mega-Kernels (12-core X Elite)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.5.15 strict W8 (100% bit-exact)", "value": 569.2, "highlight": true },
-        { "label": "oxe v0.5.15 Wave 11B W8A8 (opt-in)", "value": 596.8 },
+        { "label": "oxe v0.5.16 strict W8 (100% bit-exact)", "value": 579.3, "highlight": true },
+        { "label": "oxe v0.5.16 Wave 11B W8A8 (opt-in)", "value": 596.8 },
         { "label": "llama.cpp (Oryon CPU baseline)", "value": 122.7 }
       ],
       "evidence": {
-        "label": "See the v0.5.15 benchmark table",
-        "url": "https://github.com/oxstack/oxe/blob/v0.5.15/README.md"
+        "label": "See the v0.5.16 benchmark table",
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.16/README.md"
       }
     },
     {
@@ -61,28 +61,28 @@ Matched results on Snapdragon X Linux (`aarch64`, `MemorySwapMax=0`) across a 32
       "context": "MiniCPM5-15B-A2.5B Q4_K_M · 192-token Rust refactor · exact Burst-31 + 16-lane Q4_K SMMLA (100% bit-exact SHA-256)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.5.15 strict (12-core X Elite, bit-exact)", "value": 198.7, "highlight": true },
-        { "label": "oxe v0.5.15 strict (8-core X Plus, bit-exact)", "value": 164.4 },
+        { "label": "oxe v0.5.16 strict (12-core X Elite, bit-exact)", "value": 225.9, "highlight": true },
+        { "label": "oxe v0.5.16 strict (8-core X Plus, bit-exact)", "value": 164.4 },
         { "label": "llama.cpp", "value": 29.1 }
       ],
       "evidence": {
-        "label": "See the v0.5.15 benchmark table",
-        "url": "https://github.com/oxstack/oxe/blob/v0.5.15/README.md"
+        "label": "See the v0.5.16 benchmark table",
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.16/README.md"
       }
     },
     {
       "metric": "decode",
       "title": "Qwen4-35B-A3B warm code-edit generation",
-      "context": "Qwen4-35B-A3B UD-Q4_K_S · 192-token Rust refactor · Tree-DFlash2 + EcoSpec + SAM-15 (8c top-8 MoE sweet spot)",
+      "context": "Qwen4-35B-A3B UD-Q4_K_S · 192-token Rust refactor · Tree-DFlash2 + EcoSpec + SAM-15 (Pareto 12c/8c verify split)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.5.15 strict (12-core X Elite)", "value": 113.7, "highlight": true },
-        { "label": "oxe v0.5.15 strict (8-core X Plus)", "value": 90.6 },
+        { "label": "oxe v0.5.16 strict (12-core X Elite)", "value": 130.7, "highlight": true },
+        { "label": "oxe v0.5.16 strict (8-core X Plus)", "value": 90.6 },
         { "label": "llama.cpp", "value": 16.6 }
       ],
       "evidence": {
-        "label": "See the v0.5.15 benchmark table",
-        "url": "https://github.com/oxstack/oxe/blob/v0.5.15/README.md"
+        "label": "See the v0.5.16 benchmark table",
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.16/README.md"
       }
     },
     {
@@ -91,13 +91,13 @@ Matched results on Snapdragon X Linux (`aarch64`, `MemorySwapMax=0`) across a 32
       "context": "Nanbeige4.3-3B Q6_K · 160-token Rust implementation · 100% lossless strict vs opt-in Loop-1 self-speculative cascade (:fast)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.5.15 strict (100% bit-exact)", "value": 31.3, "highlight": true },
-        { "label": "oxe v0.5.15 :fast (Loop-1 cascade)", "value": 99.3 },
+        { "label": "oxe v0.5.16 strict (100% bit-exact)", "value": 31.3, "highlight": true },
+        { "label": "oxe v0.5.16 :fast (Loop-1 cascade)", "value": 99.3 },
         { "label": "llama.cpp", "value": 14.8 }
       ],
       "evidence": {
-        "label": "See the v0.5.15 benchmark table",
-        "url": "https://github.com/oxstack/oxe/blob/v0.5.15/README.md"
+        "label": "See the v0.5.16 benchmark table",
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.16/README.md"
       }
     },
     {
@@ -106,12 +106,12 @@ Matched results on Snapdragon X Linux (`aarch64`, `MemorySwapMax=0`) across a 32
       "context": "Nanbeige4.3-3B Q6_K · 192-token Rust refactor · 100% bit-exact SHA-256 (5.6x plain autoregression)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.5.15 strict (100% bit-exact)", "value": 90.2, "highlight": true },
+        { "label": "oxe v0.5.16 strict (100% bit-exact)", "value": 90.2, "highlight": true },
         { "label": "llama.cpp", "value": 10.2 }
       ],
       "evidence": {
-        "label": "See the v0.5.15 benchmark table",
-        "url": "https://github.com/oxstack/oxe/blob/v0.5.15/README.md"
+        "label": "See the v0.5.16 benchmark table",
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.16/README.md"
       }
     }
   ]
@@ -125,7 +125,7 @@ All primary numbers were measured on a **Lenovo IdeaCentre Mini 01Q8X10** (8-cor
 - **Matched baseline:** upstream `ggml-org/llama.cpp` (`a4b2f3b`, `-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON` targeting `oryon-1+dotprod+i8mm`, `-t 8 -tb 8 -c 16384 -ub 2048 --jinja`) running the exact same GGUF files and prompts inside the exact same `systemd-run --user --scope -p MemorySwapMax=0` cgroup.
 - **Models & settings:** `Qwen4-35B-A3B` (`UD-Q4_K_S` + `Qwen4-35B-A3B-DFlash2-BF16.gguf`), `MiniCPM5-15B-A2.5B` (`Q4_K_M` + `MiniCPM5-15B-A2.5B-DSpark.gguf`), and `Nanbeige4.3-3B` (`Q6_K` + `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`), all at `--ctx-size 16384 --ubatch-size 2048 --oxe-npu-prefill device`, `temperature=0`, `enable_thinking=false`.
 - **Correctness & operational gates:** Every strict-mode generation is checked for bit-exact SHA-256 parity against plain autoregression (`12/12` Yoga + `4/4` Mini bit-exact on MiniCPM5, `4/4` bit-exact on Nanbeige; exact Leviathan rejection sampling at `T > 0`). Opt-in `:fast` and `:turbo` modes share the same resident process with strict `fast_taint_pos` KV isolation and keep prompt prefill 100% lossless. Every release verifies Peak `VmHWM` (`7.06 GiB` Nanbeige, `10.35–10.97 GiB` MiniCPM5, `14.76–22.04 GiB` Qwen4), median HTTP/Oxe added overhead (`0.95–1.97 ms`), and settled idle CPU (`0.00%–0.25%`, `0` idle leader wakeups).
-- **Source evidence:** Full per-workload tables, quality-mode definitions, and replication commands live in [README.md](https://github.com/oxstack/oxe/blob/v0.5.15/README.md).
+- **Source evidence:** Full per-workload tables, quality-mode definitions, and replication commands live in [README.md](https://github.com/oxstack/oxe/blob/v0.5.16/README.md).
 
 ## Quickstart
 ### Run oxe on Snapdragon X

@@ -1959,22 +1959,32 @@ fn select_dflash2_pool_cpus(sysfs_root: &Path, base_cpus: &[usize], threads: usi
     cpus
 }
 
-/// Minimum speculative verify width (`T >= 4`) at which Oryon cores scale better with
-/// full `verify_threads` (`threads_batch`: `8` on 8c, `12` on 12c) than barrier-sensitive
-/// single-token `dec_t1` (`6` on 8c, `8` on 12c).
+/// Minimum speculative verify width (`T >= 4`) on `<= 8`-core hosts (e.g. 8c Purwa `oscar-mini`)
+/// at which unclamping `dec_t1` (`6`) -> `verify_threads` (`8`) boosts edit/code verify `+33%..+38%`.
 const QWEN4_VERIFY_UNCLAMP_MIN_TOKENS: usize = 4;
 
+/// Minimum speculative verify width (`T >= 12`) when unclamping beyond 8 cores (e.g. 12c Yoga):
+/// empirically verified on 12c Snapdragon X Elite where narrow DFlash2 trees (`T = 4..11`) run
+/// `+37%..+72%` faster on 8 cores (matching Qwen4's top-8 routed experts across 2 L2 clusters),
+/// while wide `SAM-15` / `Burst-24` warm edits (`T >= 12`) jump `+15%` (`113.7 -> 130.73 tok/s`) on 12 cores!
+const QWEN4_VERIFY_UNCLAMP_MIN_TOKENS_WIDE: usize = 12;
+
 /// Select effective thread count for a Qwen4 verify pass of width `n_tokens`:
-/// keeps `dec_threads` (`6` on 8c, `8` on 12c) for narrow `T < 4` passes and unclamps to
-/// `verify_threads` (`8` on 8c, `12` on 12c) for speculative verify batches (`T >= 4`,
-/// including DFlash2 trees, SAM-15, and Burst-24).
+/// - When `verify_threads <= 8` (8c Purwa `6 -> 8`): unclamps at `T >= 4`.
+/// - When `verify_threads > 8` (12c X Elite `8 -> 12`): keeps narrow `T < 12` on `dec_threads` (`8`)
+///   and unclamps wide `T >= 12` (`SAM-15` / `Burst-24`) to full `verify_threads` (`12`).
 #[inline]
 pub(crate) fn select_qwen4_verify_threads(
     n_tokens: usize,
     dec_threads: usize,
     verify_threads: usize,
 ) -> usize {
-    if n_tokens >= QWEN4_VERIFY_UNCLAMP_MIN_TOKENS {
+    let min_tokens = if verify_threads > 8 {
+        QWEN4_VERIFY_UNCLAMP_MIN_TOKENS_WIDE
+    } else {
+        QWEN4_VERIFY_UNCLAMP_MIN_TOKENS
+    };
+    if n_tokens >= min_tokens {
         verify_threads
     } else {
         dec_threads
@@ -2431,11 +2441,13 @@ fn format_qwen4_arith_id(
     gpu_mode: Option<&str>,
     kv_v_q4: bool,
     qsa_attn_id: &str,
+    w4a8_moe: bool,
 ) -> String {
     let npu_tag = npu_mode.unwrap_or("none");
     let gpu_tag = gpu_mode.unwrap_or("none");
+    let w4a8_tag = if w4a8_moe { " w4a8_moe=1" } else { "" };
     format!(
-        "qwen4-seg-v1 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}",
+        "qwen4-seg-v1 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}{w4a8_tag}",
         std::env::consts::ARCH,
         usize::from(kv_v_q4),
     )
@@ -2728,6 +2740,15 @@ impl Qwen4Engine {
         if kv_v_q4 {
             eprintln!("qwen4-kv: enabled opt-in Q4_0 V-cache (K=Q8_0, V=Q4_0)");
         }
+        if let Some(budget) = ctx.kv_pager_budget() {
+            eprintln!(
+                "qwen4-kv: enabled 100% bit-exact NVMe-paged QSA KV (n_ctx={}, idx_k={:.1} MiB, hot_cache={:.1} MiB, ram_saved={:.2} GiB)",
+                padded_ctx,
+                budget.indexer_k_bytes as f64 / (1024.0 * 1024.0),
+                budget.hot_cache_bytes as f64 / (1024.0 * 1024.0),
+                budget.ram_saved_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
+        }
         #[cfg(feature = "flash-npu")]
         if let Some(ref npu) = npu {
             let ud =
@@ -3007,11 +3028,18 @@ impl Qwen4Engine {
             ..FgOptions::default()
         });
         qwen4exp::graph::set_dense_gemm(true);
+        #[cfg(feature = "flash-npu")]
+        let (qsa_attn_tag, w4a8_moe_active) = npu.as_deref().map_or(("qsa-off", false), |n| {
+            (n.qsa_attn_identity(), n.moe_w4a8_active())
+        });
+        #[cfg(not(feature = "flash-npu"))]
+        let (qsa_attn_tag, w4a8_moe_active) = ("qsa-off", false);
         let has_mtp = usize::from(mtp.is_some());
         let kv_tag = if kv_v_q4 { " kv=q80k_q40v" } else { "" };
+        let w4a8_tag = if w4a8_moe_active { " w4a8_moe=1" } else { "" };
         let state_id = weights.files.iter().try_fold(
             format!(
-                "qwen4-compact-v4 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}"
+                "qwen4-compact-v4 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}{w4a8_tag}"
             ),
             |mut id, shard| {
                 let m = shard.file().metadata().ok()?;
@@ -3029,14 +3057,13 @@ impl Qwen4Engine {
                 Some(id)
             },
         );
-        #[cfg(feature = "flash-npu")]
-        let qsa_attn_tag = npu.as_deref().map_or(
-            "qsa-off",
-            qwen4exp::npu_prefill::Qwen4NpuPrefill::qsa_attn_identity,
+        let arith_id = format_qwen4_arith_id(
+            effective_npu_mode,
+            gpu_mode,
+            kv_v_q4,
+            qsa_attn_tag,
+            w4a8_moe_active,
         );
-        #[cfg(not(feature = "flash-npu"))]
-        let qsa_attn_tag = "qsa-off";
-        let arith_id = format_qwen4_arith_id(effective_npu_mode, gpu_mode, kv_v_q4, qsa_attn_tag);
         if spec_depth > 0 && mtp.is_none() && dflash2.is_none() {
             qwen4exp::mtp_graph::set_verify_cache(true);
             eprintln!(
@@ -7885,11 +7912,12 @@ mod tests {
         for n in [4usize, 8, 12, 16, 25] {
             assert_eq!(select_qwen4_verify_threads(n, 6, 8), 8, "8c n={n}");
         }
-        // 12c Yoga / X1 Elite: dec_t1 = 8 for T < 4, verify_threads = 12 for T >= 4.
-        for n in 1..4 {
+        // 12c Yoga / X1 Elite: dec_t1 = 8 for T < 12 (top-8 MoE 2-cluster sweet spot),
+        // verify_threads = 12 for wide T >= 12 (SAM-15 / Burst-24 warm edits = 130.7 tok/s!).
+        for n in [1usize, 4, 8, 11] {
             assert_eq!(select_qwen4_verify_threads(n, 8, 12), 8, "12c n={n}");
         }
-        for n in [4usize, 8, 12, 16, 25] {
+        for n in [12usize, 16, 25] {
             assert_eq!(select_qwen4_verify_threads(n, 8, 12), 12, "12c n={n}");
         }
     }
@@ -7985,9 +8013,9 @@ mod tests {
 
     #[test]
     fn v0515_qwen4_arith_id_distinguishes_qsa_attn_profile() {
-        let id_qsa_on = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2");
-        let id_qsa_off = format_qwen4_arith_id(Some("device"), None, false, "qsa-off");
-        let id_npu_off = format_qwen4_arith_id(None, None, false, "qsa-off");
+        let id_qsa_on = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false);
+        let id_qsa_off = format_qwen4_arith_id(Some("device"), None, false, "qsa-off", false);
+        let id_npu_off = format_qwen4_arith_id(None, None, false, "qsa-off", false);
         assert_ne!(
             id_qsa_on, id_qsa_off,
             "Qwen4Engine::arith_id must differ between Wave 10B QSA-active and QSA-off/fallback"
@@ -7998,5 +8026,21 @@ mod tests {
         );
         assert!(id_qsa_on.contains("qsa=qsa-v2"), "{id_qsa_on}");
         assert!(id_qsa_off.contains("qsa=qsa-off"), "{id_qsa_off}");
+        assert!(
+            !id_qsa_on.contains("w4a8_moe"),
+            "strict arith_id must stay unchanged when w4a8_moe=false: {id_qsa_on}"
+        );
+    }
+
+    #[test]
+    fn v0516_qwen4_arith_id_distinguishes_w4a8_moe() {
+        let id_strict = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false);
+        let id_w4a8 = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", true);
+        assert_ne!(
+            id_strict, id_w4a8,
+            "Qwen4Engine::arith_id must separate Wave 12 W4A8 MoE checkpoints from strict checkpoints"
+        );
+        assert!(id_w4a8.contains("w4a8_moe=1"), "{id_w4a8}");
+        assert!(!id_strict.contains("w4a8_moe"), "{id_strict}");
     }
 }
