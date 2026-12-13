@@ -43,19 +43,29 @@ entry oxe_w6_weights32
     b.ne 1b
 finish oxe_w6_weights32
 
-// Four heads. Hold all four probability rows across the channel loop.
-.macro w6_half a,b,c,d,ptr
-    movi v4.4s,#0
-    movi v5.4s,#0
-    movi v6.4s,#0
-    movi v7.4s,#0
+// For a complete 32-cell chunk the four FMA chains have one term
+// each. Keep the +0 seed (including signed zeros) and reduce two
+// adjacent output channels together, in the reference's (0+2)+(1+3) order.
+.macro w6_half a,b,c,d,dst
+    .irp i,4,5,6,7
+    clearvec \i
+    .endr
     fmla v4.8h,v0.8h,v\a\().8h
     fmla v5.8h,v1.8h,v\b\().8h
     fmla v6.8h,v2.8h,v\c\().8h
     fmla v7.8h,v3.8h,v\d\().8h
-    reduce 4,5,6,7,\ptr
+    fadd v4.8h,v4.8h,v6.8h
+    fadd v5.8h,v5.8h,v7.8h
+    fadd v4.8h,v4.8h,v5.8h
+    fcvtl v5.4s,v4.4h
+    fcvtl2 v4.4s,v4.8h
+    fadd v\dst\().4s,v5.4s,v4.4s
 .endm
 entry oxe_w6_half32
+    fmov x9,d8
+    fmov x10,d9
+    fmov x11,d10
+    fmov x12,d11
     lsl x1,x1,#1
     lsl x5,x2,#2
     add x6,x4,x5
@@ -73,12 +83,33 @@ entry oxe_w6_half32
     ldp q0,q1,[x0]
     ldp q2,q3,[x0,#32]
     add x0,x0,x1
-    w6_half 16,17,18,19,x4
-    w6_half 20,21,22,23,x6
-    w6_half 24,25,26,27,x7
-    w6_half 28,29,30,31,x8
-    subs w2,w2,#1
+    w6_half 16,17,18,19,8
+    w6_half 20,21,22,23,9
+    w6_half 24,25,26,27,10
+    w6_half 28,29,30,31,11
+    ldp q0,q1,[x0]
+    ldp q2,q3,[x0,#32]
+    add x0,x0,x1
+    w6_half 16,17,18,19,4
+    faddp v8.4s,v8.4s,v4.4s
+    w6_half 20,21,22,23,4
+    faddp v9.4s,v9.4s,v4.4s
+    w6_half 24,25,26,27,4
+    faddp v10.4s,v10.4s,v4.4s
+    w6_half 28,29,30,31,4
+    faddp v11.4s,v11.4s,v4.4s
+    faddp v8.4s,v8.4s,v9.4s
+    faddp v10.4s,v10.4s,v11.4s
+    str d8,[x4],#8
+    st1 {v8.d}[1],[x6],#8
+    str d10,[x7],#8
+    st1 {v10.d}[1],[x8],#8
+    subs w2,w2,#2
     b.ne 1b
+    fmov d8,x9
+    fmov d9,x10
+    fmov d10,x11
+    fmov d11,x12
 finish oxe_w6_half32
 .purgem w6_half
 
@@ -208,12 +239,11 @@ entry oxe_w6_merge
     b.ne 1b
 finish oxe_w6_merge
 
-// Two V channels by two heads. Each 32-cell step loads four vectors
-// per dot on average, sharing both the weights and the V rows.
-.macro w6_dot_pair ptr,a,b,c,d,e,f,g,h
-    ldp q8,q9,[\ptr]
-    ldp q10,q11,[\ptr,#32]
-    add \ptr,\ptr,#64
+// Two adjacent V channels by two heads. Finish both head pairs
+// before advancing V, so even a 128 KiB V tile needs only one sweep.
+.macro w6_dot_pair ptr,off,a,b,c,d,e,f,g,h
+    ldp q8,q9,[\ptr,#\off]
+    ldp q10,q11,[\ptr,#(\off+32)]
     fmla v\a\().8h,v8.8h,v0.8h
     fmla v\b\().8h,v9.8h,v1.8h
     fmla v\c\().8h,v10.8h,v2.8h
@@ -223,37 +253,41 @@ finish oxe_w6_merge
     fmla v\g\().8h,v10.8h,v6.8h
     fmla v\h\().8h,v11.8h,v7.8h
 .endm
-entry oxe_w6_half_pair
+entry oxe_w6_half256
     fmov x12,d8
     fmov x13,d9
     fmov x14,d10
     fmov x15,d11
     lsl x1,x1,#1
-    add x6,x4,x2,lsl #2
+    lsl x5,x2,#2
 1:
-    mov x7,x0
+    mov x7,x4
     add x8,x0,x1
     mov x9,x3
-    add x10,x3,x5,lsl #1
-    mov w11,w5
+    mov w11,#2
+2:
+    add x10,x9,#512
+    add x6,x7,x5
     .irp i,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     clearvec \i
     .endr
-2:
-    ldp q0,q1,[x9]
-    ldp q2,q3,[x9,#32]
-    add x9,x9,#64
-    ldp q4,q5,[x10]
-    ldp q6,q7,[x10,#32]
-    add x10,x10,#64
-    w6_dot_pair x7,16,17,18,19,20,21,22,23
-    w6_dot_pair x8,24,25,26,27,28,29,30,31
-    subs w11,w11,#32
-    b.ne 2b
-    reduce 16,17,18,19,x4
+    .irp off,0,64,128,192,256,320,384,448
+    ldp q0,q1,[x9,#\off]
+    ldp q2,q3,[x9,#(\off+32)]
+    ldp q4,q5,[x10,#\off]
+    ldp q6,q7,[x10,#(\off+32)]
+    w6_dot_pair x0,\off,16,17,18,19,20,21,22,23
+    w6_dot_pair x8,\off,24,25,26,27,28,29,30,31
+    .endr
+    reduce 16,17,18,19,x7
     reduce 20,21,22,23,x6
-    reduce 24,25,26,27,x4
+    reduce 24,25,26,27,x7
     reduce 28,29,30,31,x6
+    add x9,x9,#1024
+    add x7,x4,x5,lsl #1
+    subs w11,w11,#1
+    b.ne 2b
+    add x4,x4,#8
     add x0,x0,x1,lsl #1
     subs w2,w2,#2
     b.ne 1b
@@ -261,5 +295,5 @@ entry oxe_w6_half_pair
     fmov d9,x13
     fmov d10,x14
     fmov d11,x15
-finish oxe_w6_half_pair
+finish oxe_w6_half256
 .purgem w6_dot_pair

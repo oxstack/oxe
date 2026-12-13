@@ -13,9 +13,14 @@ fn measure(name: &str, a: impl FnMut(), b: impl FnMut()) {
     timed(name, 500, a, b)
 }
 fn timed(name: &str, reps: usize, mut a: impl FnMut(), mut b: impl FnMut()) {
+    // An assembly-off build can time the same fixtures independently.
+    let enabled = fused::enabled();
     let mut times = [[0.; 2]; 9];
     for (j, pair) in times.iter_mut().enumerate() {
         for i in [j % 2, 1 - j % 2] {
+            if i == 1 && !enabled {
+                continue;
+            }
             let f: &mut dyn FnMut() = if i == 0 { &mut a } else { &mut b };
             let t = Instant::now();
             for _ in 0..reps {
@@ -29,7 +34,11 @@ fn timed(name: &str, reps: usize, mut a: impl FnMut(), mut b: impl FnMut()) {
         t.sort_by(f64::total_cmp);
         t[4]
     });
-    println!("{name} {a:.1} -> {b:.1} ns {:.3}x", a / b);
+    if enabled {
+        println!("{name} {a:.1} -> {b:.1} ns {:.3}x", a / b);
+    } else {
+        println!("{name} reference {a:.1} ns");
+    }
 }
 fn recurrent(n: usize, bench: bool, record: &mut Vec<u8>) {
     let input = data(n * 4);
@@ -230,12 +239,11 @@ fn staging(n: usize, t: usize, bench: bool, record: &mut Vec<u8>) {
     for add in [false, true] {
         old(&mut original, &mut reference, &mut old_tile, add);
         record.extend_from_slice(&reference);
-        if !fused::enabled() {
-            continue;
+        if fused::enabled() {
+            new(&mut input, &mut q, &mut tile, add);
+            assert_eq!(bits(&input), bits(&original));
+            assert_eq!(q, reference);
         }
-        new(&mut input, &mut q, &mut tile, add);
-        assert_eq!(bits(&input), bits(&original));
-        assert_eq!(q, reference);
         if bench {
             measure(
                 &format!("norm {n} T={t} add={add}"),
@@ -247,12 +255,11 @@ fn staging(n: usize, t: usize, bench: bool, record: &mut Vec<u8>) {
     ops::swiglu(&x[..n], &w, &mut tmp);
     quantize_act(ActType::Q8K, &tmp, &mut reference[..bytes]);
     record.extend_from_slice(&reference[..bytes]);
-    if !fused::enabled() {
-        return;
+    if fused::enabled() {
+        assert!(gate(&x[..n], &w, &mut q, &mut tile));
+        assert_eq!(&q[..bytes], &reference[..bytes]);
     }
-    assert!(gate(&x[..n], &w, &mut q, &mut tile));
-    assert_eq!(&q[..bytes], &reference[..bytes]);
-    if bench && t == 1 {
+    if bench && t == 1 && fused::enabled() {
         measure(
             &format!("gate {n} W4"),
             || {
@@ -266,6 +273,8 @@ fn staging(n: usize, t: usize, bench: bool, record: &mut Vec<u8>) {
             },
             || assert!(gate(&x[..n], &w, &mut q, &mut tile)),
         );
+    }
+    if bench && t == 1 {
         measure(
             &format!("gate {n} separate"),
             || {
@@ -467,7 +476,12 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
     };
     baseline(&mut reference);
     record.extend(reference.iter().flat_map(|v| v.to_le_bytes()));
+    let name = format!("{ty:?} rows={rows} pattern={pattern} dense={dense}");
+    let reps = if rows == 64 { 500 } else { 3 };
     if !fused::enabled() {
+        if bench {
+            timed(&name, reps, || baseline(&mut reference), || unreachable!());
+        }
         return;
     }
     if !bench && pattern == 4 {
@@ -541,8 +555,8 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
     }
     if bench {
         timed(
-            &format!("{ty:?} rows={rows} pattern={pattern} dense={dense}"),
-            if rows == 64 { 500 } else { 3 },
+            &name,
+            reps,
             || baseline(&mut reference),
             || {
                 for c in &chunks {
