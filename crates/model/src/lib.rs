@@ -3,6 +3,7 @@
 
 pub mod admission;
 pub mod check;
+pub mod cohort_kv;
 pub mod desc;
 pub mod dflash;
 #[cfg(feature = "npu-prefill")]
