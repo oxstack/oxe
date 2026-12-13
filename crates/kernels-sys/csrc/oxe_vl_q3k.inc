@@ -9,6 +9,9 @@
 // two lanes per instruction) and performs the same float update per (lane, row) with the same
 // operand values in the same order.
 
+#ifdef KERNELS_SYS_Q4K_ASM
+#include "oxe_vl_q3k_asm.inc"
+#else
 namespace {
 
 template <int NP>
@@ -129,3 +132,4 @@ static void oxe_vl_gemv_q3_K(int n, float * const * s, const void * vx, const vo
         oxe_vl_q3k_run<8>(n, s, vx, vy, nl, nc);
     }
 }
+#endif  // KERNELS_SYS_Q4K_ASM
