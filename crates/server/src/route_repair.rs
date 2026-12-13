@@ -167,9 +167,13 @@ impl Repair {
         let start = bucket * WAYS;
         let mut best = None;
         let mut high = (0, 0);
-        for age in 1..=WAYS {
+        // The open span already has a committed prefix. Its speculative
+        // bonus is excluded by len until it returns as an input.
+        let closed = (1..=WAYS).map(|age| {
             let i = (self.next[bucket] as usize + WAYS - age) % WAYS;
-            let r = &self.records[start + i];
+            &self.records[start + i]
+        });
+        for r in self.pending.iter().chain(closed) {
             if r.len == 0
                 || r.end > self.end.unwrap_or_default()
                 || r.hash != hash
@@ -194,7 +198,7 @@ impl Repair {
         best
     }
 
-    /// Compare the last committed signature to the historical parent. Retain the
+    /// Compare the signatures immediately preceding both anchors. Retain the
     /// original neural branch as an alternative if the match is ambiguous.
     pub fn augment(
         &mut self,
@@ -320,7 +324,10 @@ impl Repair {
                 .iter()
                 .position(|&p| p == lane)
                 .map(|j| tokens[j] as u32);
-            self.observe(suffix, first, winner, routes[index], self.binding.epoch);
+            // At draft time the anchor has not run yet. Learn against
+            // the same predecessor that a future lookup can see.
+            self.observe(suffix, first, winner, self.frontier, self.binding.epoch);
+            self.frontier = routes[index].filter(valid);
         }
     }
 }

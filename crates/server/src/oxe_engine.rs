@@ -1096,10 +1096,17 @@ impl OxeEngine {
             return false;
         }
         let p = self.eng.pos();
+        let adaptive = !self.eng.is_fast_mode()
+            && (self.dspark.as_ref().is_some_and(|d| d.horizon)
+                || self.dflash2.as_ref().is_some_and(|d| d.horizon));
         let max_verify = self
             .eng
             .verify_lanes()
-            .min(model::engine::MAX_LANES)
+            .min(if adaptive {
+                model::dflash::SPEC_TREE_MAX_VERIFY
+            } else {
+                model::engine::MAX_LANES
+            })
             .min(self.eng.n_ctx.saturating_sub(p));
         if max_verify < 5 {
             return false;
@@ -1137,6 +1144,13 @@ impl OxeEngine {
             }) else {
                 return false;
             };
+            if adaptive {
+                d.episodic
+                    .filter_copy(d.sam.tokens(), token, &mut self.ws_sam_draft_buf);
+                if self.ws_sam_draft_buf.is_empty() {
+                    return false;
+                }
+            }
             let k = self.ws_sam_draft_buf.len();
             let n = k + 1;
             let mut vt = [0u32; model::engine::MAX_LANES];
@@ -1212,6 +1226,20 @@ impl OxeEngine {
             d.model
                 .queue_target_features(&self.ws_commit_taps, p, a + 1);
             if d.sam.len() == p {
+                if adaptive {
+                    let hist = d.sam.tokens();
+                    d.episodic.observe_verify_linear(
+                        &hist[hist.len().saturating_sub(2)..],
+                        &vt[..active],
+                        a,
+                        g[a],
+                        p,
+                        None,
+                    );
+                    if let Some(scope) = &self.sam_scope {
+                        scope.reject_edges(d.episodic.rejected_edges());
+                    }
+                }
                 d.sam.extend(token);
                 for &tok in &self.ws_sam_draft_buf[..a] {
                     d.sam.extend(tok);
@@ -1276,6 +1304,13 @@ impl OxeEngine {
             }) else {
                 return false;
             };
+            if adaptive {
+                d.episodic
+                    .filter_copy(d.sam.tokens(), token, &mut self.ws_sam_draft_buf);
+                if self.ws_sam_draft_buf.is_empty() {
+                    return false;
+                }
+            }
             let k = self.ws_sam_draft_buf.len();
             let n = k + 1;
             let mut vt = [0u32; model::engine::MAX_LANES];
@@ -1351,6 +1386,20 @@ impl OxeEngine {
             d.model
                 .queue_target_features(&self.ws_commit_taps, p, a + 1);
             if d.sam.len() == p {
+                if adaptive {
+                    let hist = d.sam.tokens();
+                    d.episodic.observe_verify_linear(
+                        &hist[hist.len().saturating_sub(2)..],
+                        &vt[..active],
+                        a,
+                        g[a],
+                        p,
+                        None,
+                    );
+                    if let Some(scope) = &self.sam_scope {
+                        scope.reject_edges(d.episodic.rejected_edges());
+                    }
+                }
                 d.sam.extend(token);
                 for &tok in &self.ws_sam_draft_buf[..a] {
                     d.sam.extend(tok);

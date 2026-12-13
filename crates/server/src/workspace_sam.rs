@@ -268,12 +268,6 @@ impl CompactSam {
         }
     }
 
-    fn rejected(&self, tail: &[u32], token: u32) -> bool {
-        self.rejected
-            .iter()
-            .any(|e| e.failed == token && tail.ends_with(&e.context))
-    }
-
     fn init_root(&mut self) {
         self.rejected.clear();
         self.states.clear();
@@ -590,14 +584,32 @@ impl CompactSam {
 
     /// Count contiguous non-sentinel continuation tokens immediately following `ep`, capped at `max_len`.
     #[inline]
-    fn avail_after(&self, ep: usize, max_len: usize) -> usize {
+    fn avail_after(&self, anchor: &[u32], ep: usize, max_len: usize) -> usize {
         let start = ep + 1;
-        let end = (start + max_len).min(self.tokens.len());
-        let mut avail = 0usize;
-        while start + avail < end && self.tokens[start + avail] != TURN_SENTINEL {
-            avail += 1;
+        let end = start.saturating_add(max_len).min(self.tokens.len());
+        let span = &self.tokens[start..end];
+        if self.rejected.is_empty() {
+            return span
+                .iter()
+                .position(|&t| t == TURN_SENTINEL)
+                .unwrap_or(span.len());
         }
-        avail
+        // A later turn can begin copying before the failed edge. Only
+        // the live anchor supplies context outside the matched span.
+        let mut context = [TURN_SENTINEL; 3];
+        let n = anchor.len().min(3);
+        context[3 - n..].copy_from_slice(&anchor[anchor.len() - n..]);
+        for (i, &failed) in span.iter().enumerate() {
+            if failed == TURN_SENTINEL
+                || self
+                    .rejected
+                    .contains(&model::episodic::RejectedEdge { context, failed })
+            {
+                return i;
+            }
+            context = [context[1], context[2], failed];
+        }
+        span.len()
     }
 
     /// Query the longest suffix of `anchor` matching an earlier turn span with match length
@@ -628,8 +640,8 @@ impl CompactSam {
                     continue;
                 }
                 let ep = ep_u32 as usize;
-                let avail = self.avail_after(ep, max_len);
-                if avail >= min_avail && !self.rejected(anchor, self.tokens[ep + 1]) {
+                let avail = self.avail_after(anchor, ep, max_len);
+                if avail >= min_avail {
                     out.extend_from_slice(&self.tokens[ep + 1..ep + 1 + avail]);
                     return true;
                 }
@@ -687,14 +699,12 @@ impl CompactSam {
                     continue;
                 }
                 let ep = ep_u32 as usize;
-                let avail = self.avail_after(ep, max_depth);
+                let avail = self.avail_after(tail_tokens, ep, max_depth);
                 if avail == 0 {
                     continue;
                 }
                 let cand = &self.tokens[ep + 1..ep + 1 + avail];
-                if self.rejected(tail_tokens, cand[0])
-                    || out.iter().any(|(_, prev)| prev.first() == cand.first())
-                {
+                if out.iter().any(|(_, prev)| prev.first() == cand.first()) {
                     continue;
                 }
                 out.push((cur_len, cand.to_vec()));
@@ -965,6 +975,14 @@ mod tests {
             sam.query_tree_branches(&[1, 2, 3], 3, 2, 2),
             vec![(3, vec![5, 9])]
         );
+        assert!(sam.try_draft(&[1, 2], 2, 4, &mut out));
+        assert_eq!(out, [3]);
+        assert_eq!(
+            sam.query_tree_branches(&[1, 2], 2, 2, 4),
+            vec![(2, vec![3])]
+        );
+        assert!(sam.try_draft_min_avail(&[1, 2], 2, 2, 4, &mut out));
+        assert_eq!(out, [3, 5, 9]);
         mem.truncate(2);
         assert!(mem.rejected_edges().is_empty());
         sam.clear();

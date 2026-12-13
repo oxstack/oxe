@@ -76,6 +76,7 @@ fn committed_path_only_and_miss_identity() {
     sig[0] = Some(routes(0));
     sig[1] = Some(routes(1));
     sig[2] = Some(routes(2));
+    r.record_commit(1, &[1], &[2], &[-1], &[0], &[3], &sig);
     r.record_commit(2, &[1, 2], &[3, 4, 5], &[-1, 0, 0], &[0, 2], &[5, 7], &sig);
     r.close();
     assert_eq!(r.frontier, Some(routes(2)));
@@ -104,6 +105,7 @@ fn delayed_bonus_through_planner() {
     let mut trie = Trie::new(b, &[1, 2], 3).unwrap();
     trie.chain(b, Source::DFlash2, &[4], 0.1);
     // Full rejection at the root. The winner is still only a bonus.
+    r.record_commit(1, &[1], &[2], &[-1], &[0], &[3], &sig);
     r.record_commit(2, &[1, 2], &[3, 4], &[-1, 0], &[0], &[5], &sig);
     r.graft(&mut trie, 4, 3, false);
     assert_eq!(r.hits, 0);
@@ -393,6 +395,7 @@ fn causal_replay() {
 fn repaired_horizon_uses_only_committed_routes() {
     let mut r = new(Mode::Both);
     let sig = [Some(routes(0)); 16];
+    r.record_commit(1, &[1], &[2], &[-1], &[0], &[3], &sig);
     r.record_commit(
         2,
         &[1, 2],
@@ -409,4 +412,27 @@ fn repaired_horizon_uses_only_committed_routes() {
     let t = model::dflash::horizon::select(&c, 16);
     assert_eq!(&t.tokens[..t.len], &[3, 5, 6]);
     assert_eq!(r.hits, 1);
+}
+
+#[test]
+fn predecessor_routes_retrieve_an_open_committed_span() {
+    let mut r = new(Mode::Both);
+    let mut sig = [Some(routes(0)); 16];
+    r.record_commit(1, &[1], &[2], &[-1], &[0], &[3], &sig);
+    sig[0] = Some(routes(1));
+    r.record_commit(2, &[1, 2], &[3, 4], &[-1, 0], &[0], &[5], &sig);
+    assert!(r.propose(binding(), [1, 2, 3], 4).is_none());
+    sig[1] = Some(routes(2));
+    sig[2] = Some(routes(3));
+    r.record_commit(
+        3,
+        &[2, 3],
+        &[5, 6, 1, 2],
+        &[-1, 0, 1, 2],
+        &[0, 1, 2, 3],
+        &[6, 1, 2, 3],
+        &sig,
+    );
+    assert_eq!(r.learned, 0);
+    assert_eq!(r.propose(binding(), [1, 2, 3], 4).unwrap().0, &[5, 6, 1, 2]);
 }

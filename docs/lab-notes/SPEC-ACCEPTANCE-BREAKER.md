@@ -19,9 +19,17 @@ Only a committed parent can teach a correction. Episodic memory dampens
 losing siblings, including at a successful fork. It retains 64 recent failures
 keyed by three preceding tokens and the failed successor. A verified reversal
 or rewind can invalidate this evidence. WorkspaceSam filters up to 32 failed
-edges per scope without appending rejected tokens. Qwen4 collects top-eight
+edges per scope without appending rejected tokens. Both linear and tree
+lookups stop at the first known failed edge, even inside a longer copy.
+The server's direct DSpark and DFlash2 copy paths use the same 16-lane
+limit and report failures before extending live history.
+
+Qwen4 collects top-eight
 expert IDs at layers 1, 3, 5 and 7 during dispatch. The request ledger requires
-complete signatures and delays learning a bonus until it is committed.
+complete signatures. It compares the routes of the token before each
+anchor because the anchor itself has yet to run at draft time. An open
+correction can supply its committed prefix immediately. Its bonus stays
+ineligible until it returns as an input.
 These bounded hints can miss or evict earlier errors. They require no extra
 target forward pass, but capture, lookup and the second draft have costs.
 
@@ -74,6 +82,14 @@ draws under a different proposal.
   and KV positions and repeated its counters (104 drafted, 4 accepted).
   The sampled HTTP test covered partial rewind, cancellation, stops and
   a 50,000-draw marginal check.
+* In `strict_horizon_workspace_rejection`, a 32-lane MiniCPM5 engine
+  received a stale 30-token workspace continuation. It drafted 15, accepted
+  zero and matched the serial logit row bit for bit. Only the anchor entered
+  live history. Both the episodic and workspace lookups suppressed the retry.
+  The multi-turn filter test also starts a copy one token before the error.
+* With distinct per-token routes, `predecessor_routes_retrieve_an_open_committed_span`
+  retrieved all four committed successors and excluded the uncommitted fifth
+  token. The earlier comparison paired different token positions.
 * Nanbeige with DFlash2 exposed a seeded sampling difference when a
   single wave recycled predictions from siblings skipped by split verify.
   Strict horizon mode on looped models now feeds the same visited path
@@ -91,7 +107,9 @@ draws under a different proposal.
 
 ## Checks
 
-The targeted AArch64 runs passed 21 model and 13 Flash server tests.
+The initial targeted AArch64 runs passed 21 model and 13 Flash server tests.
+The follow-up passed 13 Flash tests including the two new cases above,
+plus three model tests covering DSpark rewind and Nanbeige split verify.
 The host passed formatting, the SDK scan, environment documentation,
 Flash test compilation and the server library suite (315 passed, 39
 ignored). The combined host suite stopped in model tests (112 passed,
