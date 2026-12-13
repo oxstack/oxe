@@ -325,6 +325,7 @@ kernel_decls! {
     fn fg_selftest_router_6x8(nth: c_int, out4: *mut f64) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_qsa_skip_iq(nth: c_int) -> c_int;
+    fn fg_selftest_v0517_parity(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_qsa_nvme_pager(
         nth: c_int,
@@ -3011,5 +3012,179 @@ mod s1_tests {
             0,
             "fg_selftest_qsa_skip_iq(4) failed"
         );
+    }
+
+    #[test]
+    fn v0517_qwen4_0ulp_parity() {
+        for nth in [1, 4, 8] {
+            assert_eq!(
+                unsafe { super::fg_selftest_v0517_parity(nth) },
+                0,
+                "fg_selftest_v0517_parity({nth}) failed"
+            );
+        }
+    }
+
+    #[test]
+    fn v0517_pf_expert_lut4_vl_16lane_0ulp_parity() {
+        use crate::ffi::{pf_expert_lut4_vl, pf_expert_lut4_vl_gate_up, pf_lut4_transcode_rows, W};
+        use std::ffi::c_int;
+        let mut seed = 0x0517_A416_9911u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let cases: [(c_int, W, &str); 3] = [
+            (0, W::Iq4Xs, "IQ4_XS"),
+            (1, W::Iq3S, "IQ3_S"),
+            (2, W::Iq3Xxs, "IQ3_XXS"),
+        ];
+        // Test nb = 8 (K=2048 hoisted), nb = 16 (K=4096 hoisted boundary), nb = 20 (K=5120 fallback).
+        for &(k, rows) in &[
+            (2048usize, 16usize),
+            (4096usize, 8usize),
+            (5120usize, 8usize),
+        ] {
+            let nb = k / 256;
+            let max_nl = 16usize;
+            let act_rb = nb * 292;
+            let mut acts = vec![0u8; max_nl * act_rb];
+            let mut x_f32 = vec![0f32; k];
+            for t in 0..max_nl {
+                for v in &mut x_f32 {
+                    *v = ((next_u64() >> 40) as f32 / 16777216.0) * 2.0 - 1.0;
+                }
+                kernels_sys::quantize_act(
+                    kernels_sys::ActType::Q8K,
+                    &x_f32,
+                    &mut acts[t * act_rb..(t + 1) * act_rb],
+                );
+            }
+
+            for (kind, w, label) in cases {
+                let raw_rb = w.row_bytes(k);
+                let raw_blk = raw_rb / nb;
+                let mut make_lut4 = || {
+                    let mut raw = vec![0u8; rows * raw_rb];
+                    for r in 0..rows {
+                        for b in 0..nb {
+                            let blk =
+                                &mut raw[r * raw_rb + b * raw_blk..r * raw_rb + (b + 1) * raw_blk];
+                            let d_bits: u16 = 0x2200 + ((next_u64() & 0x3ff) as u16);
+                            blk[0] = (d_bits & 0xff) as u8;
+                            blk[1] = (d_bits >> 8) as u8;
+                            for byte in &mut blk[2..] {
+                                *byte = (next_u64() & 0xff) as u8;
+                            }
+                        }
+                    }
+                    let mut lut4 = vec![0u8; rows * nb * 140];
+                    let rc = unsafe {
+                        pf_lut4_transcode_rows(
+                            kind,
+                            k as i64,
+                            rows as i64,
+                            raw.as_ptr(),
+                            lut4.as_mut_ptr(),
+                        )
+                    };
+                    assert_eq!(rc, 0, "{label}: pf_lut4_transcode_rows failed");
+                    lut4
+                };
+                let lut4_g = make_lut4();
+                let lut4_u = make_lut4();
+
+                // 1-lane reference for every lane 0..16.
+                let mut ref_g = vec![0f32; max_nl * rows];
+                let mut ref_u = vec![0f32; max_nl * rows];
+                for t in 0..max_nl {
+                    let vy = [acts[t * act_rb..].as_ptr()];
+                    let sg = [ref_g[t * rows..].as_mut_ptr()];
+                    let su = [ref_u[t * rows..].as_mut_ptr()];
+                    unsafe {
+                        pf_expert_lut4_vl(
+                            kind,
+                            k as i64,
+                            lut4_g.as_ptr(),
+                            rows as i64,
+                            vy.as_ptr(),
+                            sg.as_ptr(),
+                            1,
+                        );
+                        pf_expert_lut4_vl(
+                            kind,
+                            k as i64,
+                            lut4_u.as_ptr(),
+                            rows as i64,
+                            vy.as_ptr(),
+                            su.as_ptr(),
+                            1,
+                        );
+                    }
+                }
+
+                for nl in [1usize, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
+                    let mut got_g = vec![f32::NAN; nl * rows];
+                    let mut got_u = vec![f32::NAN; nl * rows];
+                    let vy: Vec<*const u8> = (0..nl).map(|t| acts[t * act_rb..].as_ptr()).collect();
+                    let sg: Vec<*mut f32> = (0..nl)
+                        .map(|t| unsafe { got_g.as_mut_ptr().add(t * rows) })
+                        .collect();
+                    let su: Vec<*mut f32> = (0..nl)
+                        .map(|t| unsafe { got_u.as_mut_ptr().add(t * rows) })
+                        .collect();
+
+                    unsafe {
+                        pf_expert_lut4_vl(
+                            kind,
+                            k as i64,
+                            lut4_g.as_ptr(),
+                            rows as i64,
+                            vy.as_ptr(),
+                            sg.as_ptr(),
+                            nl as c_int,
+                        );
+                    }
+                    for i in 0..nl * rows {
+                        assert_eq!(
+                            got_g[i].to_bits(),
+                            ref_g[i].to_bits(),
+                            "{label} k={k} nl={nl} pf_expert_lut4_vl 0-ULP mismatch at idx={i}"
+                        );
+                    }
+
+                    got_g.fill(f32::NAN);
+                    got_u.fill(f32::NAN);
+                    unsafe {
+                        pf_expert_lut4_vl_gate_up(
+                            kind,
+                            k as i64,
+                            lut4_g.as_ptr(),
+                            lut4_u.as_ptr(),
+                            rows as i64,
+                            vy.as_ptr(),
+                            sg.as_ptr(),
+                            su.as_ptr(),
+                            nl as c_int,
+                        );
+                    }
+                    for i in 0..nl * rows {
+                        assert_eq!(
+                            got_g[i].to_bits(),
+                            ref_g[i].to_bits(),
+                            "{label} k={k} nl={nl} gate_up gate 0-ULP mismatch at idx={i}"
+                        );
+                        assert_eq!(
+                            got_u[i].to_bits(),
+                            ref_u[i].to_bits(),
+                            "{label} k={k} nl={nl} gate_up up 0-ULP mismatch at idx={i}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

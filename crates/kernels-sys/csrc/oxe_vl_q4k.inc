@@ -657,6 +657,11 @@ static __attribute__((noinline)) void oxe_vl_q4k_run_wide_small(int n, float * c
 }
 
 template <int NP>
+static __attribute__((noinline)) void oxe_vl_q4k_run_wide_large_k(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
+    oxe_vl_q4k_run_wide_body<NP, 48, true>(n, s, vx, vy, nl, nc);
+}
+
+template <int NP>
 static __attribute__((noinline)) void oxe_vl_q4k_run_wide_fallback(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     oxe_vl_q4k_run_wide_body<NP, 1, false>(n, s, vx, vy, nl, nc);
 }
@@ -666,6 +671,8 @@ static void oxe_vl_q4k_run_wide(int n, float * const * s, const void * vx, const
     const int nb = n / QK_K;
     if (nb <= 16) {
         oxe_vl_q4k_run_wide_small<NP>(n, s, vx, vy, nl, nc);
+    } else if (nb <= 48) {
+        oxe_vl_q4k_run_wide_large_k<NP>(n, s, vx, vy, nl, nc);
     } else {
         oxe_vl_q4k_run_wide_fallback<NP>(n, s, vx, vy, nl, nc);
     }
