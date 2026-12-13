@@ -22,12 +22,38 @@
 #include <arm_neon.h>
 #endif
 
+#ifdef FG_WAVE3
+#include <cstdlib>
+static inline bool fg_wave3_enabled() {
+    static const bool enabled = [] {
+        const char * mode = std::getenv("OXE_ASM_KERNELS");
+        return !mode || std::strcmp(mode, "off") != 0;
+    }();
+    return enabled;
+}
+extern "C" void fg_w3_slab(float *, float *, const float *, const float *, const float *,
+                           const float *, float *, float *, float, float, float);
+extern "C" decltype(fg_w3_slab) fg_w3_stream;
+extern "C" void fg_w3_replay(float *, const float *, const float * const *, const float * const *,
+                             const float *, int, int, float *);
+extern "C" void fg_w3_l2(const float *, float *, float, float);
+extern "C" double fg_w3_squares(const float *);
+extern "C" void fg_w3_conv(const float * const *, float *, const float *);
+#endif
+
 // Keep a 4x16 tile live across the accepted path. The decay multiply must round
 // before the FMA, exactly as in fg_gdn_slab4_step. No dot products or scratch banks.
 static inline void fg_gdn_delta_replay(
     float * out, const float * base, const float * const * keys,
     const float * const * deltas, const float * decay, int m, int n) {
 #if defined(__aarch64__) && defined(__ARM_NEON)
+#ifdef FG_WAVE3
+    if (n == 128 && m > 0 && fg_wave3_enabled()) {
+        for (int row = 0; row < n; row += 4)
+            fg_w3_replay(out + row * n, base + row * n, keys, deltas, decay, m, row, nullptr);
+        return;
+    }
+#endif
     for (int row = 0; row < n; row += 4) {
         for (int col = 0; col < n; col += 16) {
             float32x4_t x[4][4];
@@ -579,8 +605,7 @@ struct fg_ctx {
         s_alt_bytes = total;
         char * p = (char *) mem;
         const int64_t hv = m->shape.value_heads;
-        const char * defer = std::getenv("OXE_GDN_DELTA_REPLAY");
-        if (defer && std::strcmp(defer, "defer") == 0 && n_rec == 30 && hv == 32 && gdn_delta_replay)
+        if (GdnPending::eligible(std::getenv("OXE_GDN_DELTA_REPLAY"), n_rec, hv, gdn_delta_replay))
             deferred.reserve();
         for (int il = 0; il < m->shape.layers; ++il) {
             if (!s_l[il]) continue;
@@ -914,6 +939,9 @@ static inline float32x4_t fg_neon_sigmoid_f32x4(float32x4_t x) {
 
 // 4x unrolled NEON FP64 sum-of-squares (8 independent accumulators saturate Oryon's 4 FP pipes).
 static inline double fg_neon_sum_sq_f64(const float * x, int64_t n) {
+#ifdef FG_WAVE3
+    if (n == 128 && fg_wave3_enabled()) return fg_w3_squares(x);
+#endif
     float64x2_t a0 = vdupq_n_f64(0.0), a1 = vdupq_n_f64(0.0);
     float64x2_t a2 = vdupq_n_f64(0.0), a3 = vdupq_n_f64(0.0);
     float64x2_t a4 = vdupq_n_f64(0.0), a5 = vdupq_n_f64(0.0);
@@ -7647,6 +7675,16 @@ static inline __attribute__((always_inline)) void fg_gdn_slab4_step(
     const float * rin0, const float * rin1, const float * rin2, const float * rin3,
     const float * q_d, const float * k_d, const float * v_d,
     float32x4_t vg, float beta_val, float scale, int64_t j0, int n, float * attn_out, float * delta = nullptr) {
+#ifdef FG_WAVE3
+    // All 128-wide callers supply contiguous slabs, including staged decode.
+    if (n == 128 && fg_wave3_enabled()) {
+        constexpr auto slab = UseStnp ? fg_w3_stream : fg_w3_slab;
+        slab(row0, mid0, rin0, q_d, k_d, v_d + j0,
+             attn_out ? attn_out + j0 : nullptr, delta ? delta + j0 : nullptr,
+             vgetq_lane_f32(vg, 0), beta_val, scale);
+        return;
+    }
+#endif
     float32x4_t s00 = vdupq_n_f32(0.0f), s01 = vdupq_n_f32(0.0f), s02 = vdupq_n_f32(0.0f), s03 = vdupq_n_f32(0.0f);
     float32x4_t s10 = vdupq_n_f32(0.0f), s11 = vdupq_n_f32(0.0f), s12 = vdupq_n_f32(0.0f), s13 = vdupq_n_f32(0.0f);
     float32x4_t s20 = vdupq_n_f32(0.0f), s21 = vdupq_n_f32(0.0f), s22 = vdupq_n_f32(0.0f), s23 = vdupq_n_f32(0.0f);
@@ -7787,7 +7825,7 @@ static inline void fg_gdn_step_x4_from(
     const float32x4_t vg = vdupq_n_f32(expf(g));
     const int n = (int) S_v;
     const bool use_stnp = stage_tmp && (((uintptr_t) s_out & 15u) == 0) && ((n & 7) == 0);
-    alignas(64) float tmp0[128], tmp1[128], tmp2[128], tmp3[128];
+    alignas(64) float tmp[4][128];
     for (int64_t j0 = 0; j0 < S_v; j0 += 4) {
         fg_gdn_prfm_slab4(s_in, j0 + 4, S_v);
         float * row0 = s_out + (j0 + 0) * S_v;
@@ -7798,10 +7836,10 @@ static inline void fg_gdn_step_x4_from(
         const float * rin1 = s_in + (j0 + 1) * S_v;
         const float * rin2 = s_in + (j0 + 2) * S_v;
         const float * rin3 = s_in + (j0 + 3) * S_v;
-        float * mid0 = stage_tmp ? tmp0 : row0;
-        float * mid1 = stage_tmp ? tmp1 : row1;
-        float * mid2 = stage_tmp ? tmp2 : row2;
-        float * mid3 = stage_tmp ? tmp3 : row3;
+        float * mid0 = stage_tmp ? tmp[0] : row0;
+        float * mid1 = stage_tmp ? tmp[1] : row1;
+        float * mid2 = stage_tmp ? tmp[2] : row2;
+        float * mid3 = stage_tmp ? tmp[3] : row3;
         if (use_stnp) {
             fg_gdn_slab4_step<true>(row0, row1, row2, row3, mid0, mid1, mid2, mid3,
                                     rin0, rin1, rin2, rin3, q_d, k_d, v_d, vg, beta_val, scale, j0, n, attn_out);
@@ -8496,6 +8534,16 @@ static void fg_ssm_conv_silu_l2_op(ggml_tensor * dst, int ith, int nth, void * u
             }
             float * drow = dbase + (size_t) t * (size_t) ch_tot + cb0;
             float * outp = do_l2 ? tmp_b : drow;
+#ifdef FG_WAVE3
+            if (head_d == 128 && fg_wave3_enabled()) {
+                static constexpr float constants[] = {
+                    -80.f, 80.f, 1.4426950408889634f, 0.693145751953125f,
+                    1.428606765330187e-6f, 1.f / 120, 1.f / 24, 1.f / 6,
+                };
+                const float * taps[] = {r0p, r1p, r2p, xrow, w0_b, w1_b, w2_b, w3_b};
+                fg_w3_conv(taps, outp, constants);
+            } else
+#endif
             for (int64_t i = 0; i < head_d; i += 8) {
                 float32x4_t a0 = vmulq_f32(vld1q_f32(r0p + i + 0), vld1q_f32(w0_b + i + 0));
                 float32x4_t a1 = vmulq_f32(vld1q_f32(r0p + i + 4), vld1q_f32(w0_b + i + 4));
@@ -8509,6 +8557,12 @@ static void fg_ssm_conv_silu_l2_op(ggml_tensor * dst, int ith, int nth, void * u
                 vst1q_f32(outp + i + 4, vmulq_f32(a1, fg_neon_sigmoid_f32x4(a1)));
             }
             if (do_l2) {
+#ifdef FG_WAVE3
+                if (head_d == 128 && fg_wave3_enabled()) {
+                    fg_w3_l2(tmp_b, drow, eps_n, inv_sqrt_n);
+                    continue;
+                }
+#endif
                 const double mean = fg_neon_sum_sq_f64(tmp_b, head_d) * inv_hd;
                 const float scale = (1.0f / sqrtf((float) mean + eps_n)) * inv_sqrt_n;
                 const float32x4_t vs = vdupq_n_f32(scale);
@@ -14528,7 +14582,7 @@ fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg
     }
     c->p_l = ggml_new_tensor_2d(c->sctx, GGML_TYPE_F32, PLE_HIST * HC * m->shape.embedding, 1);
     ggml_set_name(c->p_l, "cache_p_l1");
-    // Opt-in only. Cap total per-context directory memory at 32 MiB.
+    // Cap total per-context directory memory at 32 MiB.
     const size_t blocks = n_ctx / KPOOL / FG_QSA_BLOCK;
     if (compact_idx && blocks >= 8 && blocks <= 8192 && fg_qsa_exact_enabled()) {
         size_t budget = 32u << 20;

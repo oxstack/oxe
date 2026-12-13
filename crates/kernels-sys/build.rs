@@ -10,6 +10,7 @@ use std::path::PathBuf;
 const CPU_ARCH: &str = "-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme";
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(draft_asm)");
     // O-174: the kernels are aarch64 (NEON, dotprod, i8mm). On any other target nothing is
     // compiled and every kernel entry point is a stub that refuses (src/lib.rs `ffi_decls!`), so
     // the crates above build for `oxe-server --engine stub` (x86_64 CI). aarch64: unchanged.
@@ -94,6 +95,7 @@ fn main() {
         .compile("oxe_ggml_ops");
 
     if use_asm {
+        println!("cargo:rustc-cfg=draft_asm");
         cc::Build::new()
             .flag(CPU_ARCH)
             .define("KERNELS_SYS_WAVE2", None)

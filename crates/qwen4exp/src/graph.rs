@@ -1491,7 +1491,7 @@ impl GraphCtx {
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
         let delta_replay = std::env::var("OXE_GDN_DELTA_REPLAY")
-            .map(|v| v.trim() != "0")
+            .map(|v| !matches!(v.trim(), "0" | "off"))
             .unwrap_or(true);
         // SAFETY: `c` is a newly allocated, non-null context.
         unsafe {

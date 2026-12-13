@@ -785,5 +785,6 @@ entry oxe_w2_soft_exp
     b.ne 1b
     fmov d0, d31
 finish oxe_w2_soft_exp
+#include "oxe_wave3_loops.S"
 #endif
 .section .note.GNU-stack,"",%progbits

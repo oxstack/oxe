@@ -2103,7 +2103,9 @@ fn serve<E: Engine>(
         eprintln!("{e}");
         std::process::exit(1)
     });
-    st.set_turbo_alias(sess.turbo_alias.clone());
+    if let Some(alias) = &sess.turbo_alias {
+        st.set_turbo_alias(Some(alias.clone()));
+    }
     if let Some((d, id)) = echo_dir {
         // M3: echo records next to the state cache, under the same identity (M4)
         let mut es = st.echo.lock().unwrap();

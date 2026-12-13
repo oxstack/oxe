@@ -13,6 +13,7 @@ fn main() {
     // looked for, and no ld/objcopy/ar runs; every fg_* / oxf_* entry point is a stub that refuses
     // (kernel_decls! in src/lib.rs), so a non-aarch64 build checks and cannot fabricate results.
     // Same guard as kernels-sys' and int8-gemm's build.rs. aarch64: unchanged.
+    println!("cargo:rustc-check-cfg=cfg(qsa_asm)");
     record_git_commit();
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
         println!("cargo:rustc-env=OXF_KERNEL_CFLAGS=none (not aarch64: Flash kernels not built)");
@@ -90,7 +91,12 @@ fn main() {
     }
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
     let mut graph_cc = cc::Build::new();
-    if !use_asm {
+    if use_asm {
+        println!("cargo:rustc-cfg=qsa_asm");
+        graph_cc
+            .define("FG_WAVE3", None)
+            .file(csrc.join("oxe_gdn_qsa_asm.S"));
+    } else {
         graph_cc.define("PF_ATTN_INTRINSICS", None);
     }
     let objs = graph_cc

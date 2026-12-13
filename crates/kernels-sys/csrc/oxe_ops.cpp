@@ -657,6 +657,19 @@ void oxe_rope_neox_inplace(float * x, int n_dims, const float * cache) {
         oxe_w2_rope(x, x + n_offset, cache, n_dims / 8);
         start = n_dims & ~7;
     }
+#else
+    // Match the production oxe_w2_rope contraction on full vectors. GCC
+    // versions disagree about which product to fuse in a scalar a*b-c*d.
+    if (n_dims >= 8 && n_dims % 2 == 0) {
+        for (; start + 8 <= n_dims; start += 8) {
+            float * lo = x + start/2;
+            float * hi = lo + n_offset;
+            const auto cs = vld2q_f32(cache + start);
+            const auto a = vld1q_f32(lo), b = vld1q_f32(hi);
+            vst1q_f32(lo, vfmsq_f32(vmulq_f32(a, cs.val[0]), cs.val[1], b));
+            vst1q_f32(hi, vfmaq_f32(vmulq_f32(b, cs.val[0]), a, cs.val[1]));
+        }
+    }
 #endif
     for (int64_t i0 = start; i0 < n_dims; i0 += 2) {
         const int64_t ic = i0/2;
