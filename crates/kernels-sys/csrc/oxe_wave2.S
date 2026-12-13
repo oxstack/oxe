@@ -639,11 +639,10 @@ entry oxe_w2_rope
     ld2 {v0.4s,v1.4s}, [x2], #32
     ldr q2, [x0]
     ldr q3, [x1]
-    fmul v4.4s, v1.4s, v3.4s
-    fmul v5.4s, v0.4s, v3.4s
-    fneg v4.4s, v4.4s
-    fmla v5.4s, v1.4s, v2.4s
-    fmla v4.4s, v0.4s, v2.4s
+    fmul v4.4s, v2.4s, v0.4s
+    fmul v5.4s, v3.4s, v0.4s
+    fmls v4.4s, v1.4s, v3.4s
+    fmla v5.4s, v2.4s, v1.4s
     str q4, [x0], #16
     str q5, [x1], #16
     subs w3, w3, #1
