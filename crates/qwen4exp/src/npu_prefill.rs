@@ -1123,6 +1123,8 @@ enum AsyncDenseJob {
         gate_up: NpuLinear,
         down: NpuLinear,
         act: NpuAct,
+        t: usize,
+        cross_mid_act: Option<NpuAct>,
     },
 }
 
@@ -2413,8 +2415,62 @@ impl Qwen4NpuPrefill {
                                         guard.run_hc_chain(&down, &up, &act, scale)
                                     }
                                 }
-                                AsyncDenseJob::ShexpChain { gate_up, down, act } => {
-                                    guard.shexp_chain(&gate_up, &down, &act)
+                                AsyncDenseJob::ShexpChain {
+                                    gate_up,
+                                    down,
+                                    act,
+                                    t: t_rows,
+                                    cross_mid_act,
+                                } => {
+                                    if gate_up.session == down.session {
+                                        guard.shexp_chain(&gate_up, &down, &act)
+                                    } else if let Some(mid_act) = cross_mid_act {
+                                        let m = down.k;
+                                        match guard.run(&gate_up, &act) {
+                                            Ok(out1) => {
+                                                let mut gu = vec![0.0f32; t_rows * (2 * m)];
+                                                if !Self::unpack_ptr_slice(
+                                                    &out1,
+                                                    2 * m,
+                                                    t_rows,
+                                                    gu.as_mut_ptr(),
+                                                    None,
+                                                ) {
+                                                    Err(
+                                                        "qwen4-npu: nonfinite cross-session shexp gate_up output"
+                                                            .into(),
+                                                    )
+                                                } else {
+                                                    let mut mid = vec![0.0f32; t_rows * m];
+                                                    for r in 0..t_rows {
+                                                        let src = &gu[r * 2 * m..(r + 1) * 2 * m];
+                                                        let dst = &mut mid[r * m..(r + 1) * m];
+                                                        for i in 0..m {
+                                                            let g = src[i];
+                                                            let u = src[m + i];
+                                                            dst[i] = (g / (1.0 + (-g).exp())) * u;
+                                                        }
+                                                    }
+                                                    if !Self::pack_slice(
+                                                        &mid_act, m, t_rows, &mid, None,
+                                                    ) {
+                                                        Err(
+                                                            "qwen4-npu: nonfinite cross-session shexp mid activation"
+                                                                .into(),
+                                                        )
+                                                    } else {
+                                                        guard.run(&down, &mid_act)
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => Err(e),
+                                        }
+                                    } else {
+                                        Err(
+                                            "qwen4-npu: cross-session shexp_chain missing mid_act"
+                                                .into(),
+                                        )
+                                    }
                                 }
                             },
                             Err(_) => Err("qwen4-npu: ctx mutex poisoned".into()),
@@ -5594,8 +5650,13 @@ impl Qwen4NpuPrefill {
                             "qwen4-npu: shexp_chain shape mismatch for {gate_up_name}/{down_name}"
                         ));
                     }
-                    self.last_dense_session
-                        .store(gate_up.session, Ordering::Release);
+                    let cross_mid_act = if gate_up.session != down.session {
+                        Some(self.acquire_ping_pong_act(down.session, t, down.k, down.kc)?)
+                    } else {
+                        self.last_dense_session
+                            .store(down.session, Ordering::Release);
+                        None
+                    };
                     self.hc_out_act_hits.fetch_add(1, Ordering::Relaxed);
                     self.drain_async();
                     let mut s = self
@@ -5608,6 +5669,8 @@ impl Qwen4NpuPrefill {
                         gate_up: gate_up.clone(),
                         down: down.clone(),
                         act: cached_act,
+                        t,
+                        cross_mid_act,
                     });
                     self.async_done.store(false, Ordering::Release);
                     self.async_cv.notify_all();
@@ -5639,6 +5702,11 @@ impl Qwen4NpuPrefill {
             if !Self::pack_slice(&act, k, t, x, None) {
                 return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
             }
+            let cross_mid_act = if gate_up.session != down.session {
+                Some(self.acquire_ping_pong_act(down.session, t, down.k, down.kc)?)
+            } else {
+                None
+            };
             self.drain_async();
             let mut s = self
                 .async_slot
@@ -5650,6 +5718,8 @@ impl Qwen4NpuPrefill {
                 gate_up: gate_up.clone(),
                 down: down.clone(),
                 act,
+                t,
+                cross_mid_act,
             });
             self.async_done.store(false, Ordering::Release);
             self.async_cv.notify_all();
@@ -5721,6 +5791,11 @@ impl Qwen4NpuPrefill {
             if ith == 0 {
                 let (gate_up, down) = pair_opt.expect("pair present when ok");
                 let act = act_opt.expect("act present when ok");
+                let cross_mid_act = if gate_up.session != down.session {
+                    Some(self.acquire_ping_pong_act(down.session, t, down.k, down.kc)?)
+                } else {
+                    None
+                };
                 self.drain_async();
                 let mut s = self
                     .async_slot
@@ -5732,6 +5807,8 @@ impl Qwen4NpuPrefill {
                     gate_up: gate_up.clone(),
                     down: down.clone(),
                     act,
+                    t,
+                    cross_mid_act,
                 });
                 self.async_done.store(false, Ordering::Release);
                 self.async_cv.notify_all();
@@ -10657,5 +10734,195 @@ mod tests {
             );
             assert_eq!(pd_usage.used_slots(0), oxn::MAX_SLOTS);
         }
+    }
+
+    #[test]
+    fn v0515_cross_session_shexp_chain_fallback_matches_fused() {
+        let pd_usage = Arc::new(PdUsage::new(2));
+        let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+            inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 2, oxn::CAPS_ALL)),
+            usage: Arc::clone(&pd_usage),
+        });
+        let mut ctx = NpuCtx::new(
+            backend,
+            NpuConfig {
+                budget_bytes: 64 << 20,
+                kc_max: 0,
+                ycol: true,
+                pack_threads: 1,
+                cpu_rows_pct: 0,
+                weights: WFmt::W8,
+                max_blob_bytes: 32 << 20,
+                audit: false,
+                act_bytes: 1 << 20,
+                out_bytes: 1 << 20,
+            },
+        )
+        .unwrap();
+
+        let (k, m, o, t) = (64usize, 32usize, 64usize, 32usize);
+        let mk_q8 = |rows: usize, cols: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
+            // Exact power-of-two IEEE-754 binary16 scales: 1/128, 1/64, 1/32, 1/16.
+            const SCALES: [(u16, f32); 4] = [
+                (0x2000, 1.0 / 128.0),
+                (0x2400, 1.0 / 64.0),
+                (0x2800, 1.0 / 32.0),
+                (0x2C00, 1.0 / 16.0),
+            ];
+            let mut raw = Vec::with_capacity(rows * (cols / 32) * 34);
+            let mut f32_w = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                for b in 0..(cols / 32) {
+                    let (d_f16, d) = SCALES[(r + b + seed) % SCALES.len()];
+                    raw.extend_from_slice(&d_f16.to_le_bytes());
+                    for i in 0..32 {
+                        let q = (((r * 13 + b * 7 + i * 3 + seed) % 15) as i8) - 7;
+                        raw.push(q as u8);
+                        f32_w[r * cols + b * 32 + i] = d * (q as f32);
+                    }
+                }
+            }
+            (raw, f32_w)
+        };
+
+        let (gu_raw, gu_f32) = mk_q8(2 * m, k, 1);
+        let (dn_raw, dn_f32) = mk_q8(o, m, 2);
+
+        // Place `gate_up` on session 0 and `down` on session 1 (simulates 4-PD slab boundary spill).
+        let gu_lin = ctx
+            .add_linear_w8_on_session(
+                "blk.9.ffn_gate_up_shexp.fused",
+                &gu_raw,
+                2 * m,
+                k,
+                None,
+                Some(0),
+            )
+            .unwrap()
+            .unwrap();
+        let dn_lin = ctx
+            .add_linear_w8_on_session("blk.9.ffn_down_shexp.weight", &dn_raw, o, m, None, Some(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(gu_lin.session, 0);
+        assert_eq!(dn_lin.session, 1);
+
+        let mut linears = HashMap::new();
+        linears.insert("blk.9.ffn_gate_up_shexp.fused".to_string(), gu_lin);
+        linears.insert("blk.9.ffn_down_shexp.weight".to_string(), dn_lin);
+
+        let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
+        let ctx = Arc::new(Mutex::new(ctx));
+        let (async_slot, async_cv, async_done, moe_ready, async_thread) =
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+        let npu = Qwen4NpuPrefill {
+            ctx,
+            act_bufs,
+            next_act_buf: vec![
+                CacheLine(AtomicUsize::new(0)),
+                CacheLine(AtomicUsize::new(0)),
+            ],
+            last_dense_session: AtomicUsize::new(0),
+            direct_act_enabled: false,
+            direct_act: DirectActSlot::default(),
+            direct_act_hits: AtomicU64::new(0),
+            hc_out_buf: vec![None, None],
+            hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
+            hc_out_pending: HcOutPending::default(),
+            hc_out_act_hits: AtomicU64::new(0),
+            pd_usage,
+            linears,
+            moe: vec![None, None],
+            n_trunk_layers: 40,
+            act_bytes: 1 << 20,
+            out_bytes: 1 << 20,
+            vtcm_bytes: 8 << 20,
+            moe_slab_supported: true,
+            moe_gather_rows_supported: true,
+            hc_chain_supported: true,
+            hc_pre_gated_supported: true,
+            hc_swiglu_supported: true,
+            batch_supported: true,
+            hc_out_act_supported: false,
+            w8a8_supported: false,
+            mt_bar: SpinBarrier::default(),
+            tile_next: CacheLine(AtomicUsize::new(0)),
+            mt_slot: UnsafeCell::new(MtSlot::default()),
+            async_slot: Arc::clone(&async_slot),
+            async_cv,
+            async_done,
+            moe_ready,
+            async_thread: Some(async_thread),
+            pack_err: AtomicBool::new(false),
+            unpack_err: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
+            qsa_attn: QsaAttnState {
+                v2_supported: false,
+                enabled: false,
+                kv_bufs: vec![None, None],
+                calls: AtomicU64::new(0),
+                kv_q8_calls: AtomicU64::new(0),
+                busy: AtomicBool::new(false),
+                tile_ok: AtomicBool::new(false),
+            },
+            min_tokens: 32,
+            fmt: WFmt::W8,
+            placed_bytes: 0,
+        };
+
+        let mut x = vec![0.0f32; t * k];
+        for r in 0..t {
+            for c in 0..k {
+                x[r * k + c] = 0.05 * ((((r * 17 + c * 11) % 19) as f32) - 9.0);
+            }
+        }
+        let mut y = vec![0.0f32; t * o];
+        npu.launch_shexp_chain_mt(
+            "blk.9.ffn_gate_up_shexp.fused",
+            "blk.9.ffn_down_shexp.weight",
+            k,
+            m,
+            o,
+            t,
+            &x,
+            0,
+            1,
+        )
+        .expect("cross-session shexp_chain launch must succeed");
+        npu.wait_shexp_chain_mt(o, t, y.as_mut_ptr(), 0, 1)
+            .expect("cross-session shexp_chain wait must succeed");
+        assert!(!npu.failed.load(Ordering::Acquire));
+        assert_eq!(npu.last_dense_session.load(Ordering::Acquire), 1);
+
+        // Reference: Y = (SiLU(X * W_gate^T) * (X * W_up^T)) * W_down^T
+        let mut max_abs = 0.0f32;
+        for r in 0..t {
+            let mut mid = vec![0.0f32; m];
+            for j in 0..m {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for c in 0..k {
+                    g += x[r * k + c] * gu_f32[j * k + c];
+                    u += x[r * k + c] * gu_f32[(m + j) * k + c];
+                }
+                mid[j] = (g / (1.0 + (-g).exp())) * u;
+            }
+            for j in 0..o {
+                let mut acc = 0.0f32;
+                for c in 0..m {
+                    acc += mid[c] * dn_f32[j * m + c];
+                }
+                max_abs = max_abs.max((y[r * o + j] - acc).abs());
+            }
+        }
+        assert!(
+            max_abs < 0.05,
+            "cross-session shexp_chain max_abs={max_abs} exceeded FP16 tolerance"
+        );
     }
 }

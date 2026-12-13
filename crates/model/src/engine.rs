@@ -1522,21 +1522,57 @@ impl<'a> Engine<'a> {
         Self::with_options(plan, ws, cfg, EngineOptions::default())
     }
 
-    /// Minimum speculative verify width (`T >= 4`) at which Oryon cores scale better on the full
-    /// `verify_team` (`prefill_pool`, e.g. 12c Yoga / 8c Mini) than on the barrier-sensitive
-    /// single-token `decode_pool` (8c Yoga / 6c Mini).
+    /// Minimum speculative verify width (`T >= 4`) for pure-dense models (e.g. Nanbeige4.3-3B)
+    /// at which Oryon cores scale better on `verify_team` (`prefill_pool`) than on `decode_pool`.
     pub const VERIFY_UNCLAMP_MIN_TOKENS: usize = 4;
 
-    /// Select the thread team for a speculative verify pass of `n_tokens` tokens:
-    /// keeps `decode_pool` for narrow `T < 4` and unclamps to `verify_pool` when `T >= 4` and
-    /// `verify_pool.nthreads() > decode_pool.nthreads()`.
+    /// Minimum speculative verify width (`T >= 12`) for sparse MoE models (e.g. MiniCPM5-15B-A2.5B)
+    /// at which full-cluster `verify_team` (12c Yoga) beats 8c `decode_pool`: empirically verified
+    /// on 12c Snapdragon X Elite where `T=4..8` (prose/code/cold edit) runs `+5%..+11%` faster on 8c
+    /// while wide `T=12..32` Burst-31 warm edits jump `+14.4%` (`173.7 -> 198.7 tok/s`) on 12c!
+    pub const VERIFY_UNCLAMP_MIN_TOKENS_MOE: usize = 12;
+
+    /// Select the thread team for a speculative verify pass of `n_tokens` tokens using the
+    /// pure-dense threshold (`VERIFY_UNCLAMP_MIN_TOKENS`).
     #[inline]
     pub fn select_verify_team<'p, P: Team + ?Sized>(
         decode_pool: &'p P,
         verify_pool: Option<&'p P>,
         n_tokens: usize,
     ) -> &'p P {
-        if n_tokens >= Self::VERIFY_UNCLAMP_MIN_TOKENS {
+        Self::select_verify_team_with_min(
+            decode_pool,
+            verify_pool,
+            n_tokens,
+            Self::VERIFY_UNCLAMP_MIN_TOKENS,
+        )
+    }
+
+    /// Model-aware speculative verify team selector: uses `VERIFY_UNCLAMP_MIN_TOKENS_MOE` (`12`)
+    /// for MoE engines (`n_expert > 0`) and `VERIFY_UNCLAMP_MIN_TOKENS` (`4`) for dense engines.
+    #[inline]
+    pub fn select_verify_team_for<'p, P: Team + ?Sized>(
+        &self,
+        decode_pool: &'p P,
+        verify_pool: Option<&'p P>,
+        n_tokens: usize,
+    ) -> &'p P {
+        let min_tokens = if self.plan.desc.n_expert > 0 {
+            Self::VERIFY_UNCLAMP_MIN_TOKENS_MOE
+        } else {
+            Self::VERIFY_UNCLAMP_MIN_TOKENS
+        };
+        Self::select_verify_team_with_min(decode_pool, verify_pool, n_tokens, min_tokens)
+    }
+
+    #[inline]
+    fn select_verify_team_with_min<'p, P: Team + ?Sized>(
+        decode_pool: &'p P,
+        verify_pool: Option<&'p P>,
+        n_tokens: usize,
+        min_tokens: usize,
+    ) -> &'p P {
+        if n_tokens >= min_tokens {
             if let Some(vp) = verify_pool {
                 if vp.nthreads() > decode_pool.nthreads() {
                     return vp;
@@ -3739,6 +3775,7 @@ impl<'a> Engine<'a> {
         let pos = self.pos.load(Relaxed);
         assert!(pos < self.n_ctx, "context full ({} positions)", self.n_ctx);
         self.note_kv(pos + 1);
+        self.sync_quest_index_if_fast(pos);
         self.rope_init(0, pos);
         let toks = [token];
         let run = Run {
@@ -3930,6 +3967,7 @@ impl<'a> Engine<'a> {
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
+        self.sync_quest_index_if_fast(pos);
         let run_tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
             phases,
@@ -4156,6 +4194,7 @@ impl<'a> Engine<'a> {
             self.n_ctx
         );
         self.note_kv(pos + n);
+        self.sync_quest_index_if_fast(pos);
         for ln in 0..n {
             let depth = spec.as_ref().map_or(ln, |s| s.depth[ln] as usize);
             self.rope_init(ln, pos + depth);
@@ -7529,7 +7568,11 @@ impl<'a> Engine<'a> {
             };
             if self.fast_max_mid_chunks > 0 && pos0 >= 4096 {
                 let q_guard = self.quest_index.read().expect("quest_index read");
-                let quest_layer = q_guard.as_ref().map(|q| q.layer(ai));
+                let quest_fresh = self.quest_synced_pos.load(Acquire) >= pos0
+                    && self.quest_dirty_from.load(Acquire) >= pos0;
+                let quest_layer = quest_fresh
+                    .then(|| q_guard.as_ref().map(|q| q.layer(ai)))
+                    .flatten();
                 unsafe {
                     fa.chunks_stats_tree_long_ctx(
                         tid,
@@ -10070,7 +10113,7 @@ impl NanbeigeSpecDriver {
             self.batch.clear();
             self.batch.push(token0);
             self.batch.extend_from_slice(&self.sam_drafts);
-            let vpool = Engine::select_verify_team(pool, verify_pool, self.batch.len());
+            let vpool = eng.select_verify_team_for(pool, verify_pool, self.batch.len());
             let verified = eng.verify(vpool, &self.batch);
             let relaxed = eng.relax_delta() > 0.0;
             let mut accepted = 0usize;
@@ -10119,7 +10162,7 @@ impl NanbeigeSpecDriver {
         self.batch.clear();
         self.batch.push(token0);
         self.batch.extend_from_slice(&drafts);
-        let vpool = Engine::select_verify_team(pool, verify_pool, self.batch.len());
+        let vpool = eng.select_verify_team_for(pool, verify_pool, self.batch.len());
         let verified = eng.verify_loop2_only(
             vpool,
             &self.batch,
@@ -13402,6 +13445,21 @@ mod w5c_tests {
             )
             .unwrap();
             assert_eq!(eng.verify_nthreads(), vnt);
+            // MoE threshold (`T < 12` -> decode_pool, `T >= 12` -> verify_pool):
+            for t in [1usize, 4, 8, 11] {
+                assert_eq!(
+                    eng.select_verify_team_for(&dec4, Some(ver_pool), t)
+                        .nthreads(),
+                    4
+                );
+            }
+            for t in [12usize, 16, 24, 32] {
+                assert_eq!(
+                    eng.select_verify_team_for(&dec4, Some(ver_pool), t)
+                        .nthreads(),
+                    vnt
+                );
+            }
             for &t in &prefix {
                 eng.step(&dec4, t);
             }

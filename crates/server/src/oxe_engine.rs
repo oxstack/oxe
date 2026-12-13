@@ -1074,7 +1074,9 @@ impl OxeEngine {
             d.copy_survivals
                 .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
             let t1 = std::time::Instant::now();
-            let vteam = Core::select_verify_team(&self.pool, self.prefill_pool.as_ref(), n);
+            let vteam = self
+                .eng
+                .select_verify_team_for(&self.pool, self.prefill_pool.as_ref(), n);
             let (g, active) = self
                 .eng
                 .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
@@ -1202,7 +1204,9 @@ impl OxeEngine {
             d.copy_survivals
                 .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
             let t1 = std::time::Instant::now();
-            let vteam = Core::select_verify_team(&self.pool, self.prefill_pool.as_ref(), n);
+            let vteam = self
+                .eng
+                .select_verify_team_for(&self.pool, self.prefill_pool.as_ref(), n);
             let (g, active) = self
                 .eng
                 .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
@@ -1328,7 +1332,9 @@ impl OxeEngine {
                 k,
                 &mut surv[..n],
             );
-            let vteam = Core::select_verify_team(&self.pool, self.prefill_pool.as_ref(), n);
+            let vteam = self
+                .eng
+                .select_verify_team_for(&self.pool, self.prefill_pool.as_ref(), n);
             let (g, active) = self
                 .eng
                 .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);

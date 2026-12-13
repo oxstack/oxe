@@ -9723,7 +9723,7 @@ impl DsparkDriver {
         vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
         self.copy_survivals
             .fill_survivals(source, match_len, k, &mut surv[..n]);
-        let vpool = Engine::select_verify_team(pool, verify_pool, n);
+        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
         let (g, active) = eng.verify_with_survivals(vpool, &vt[..n], None, &surv[..n]);
         self.recycler.observe_verify(&vt[..active], &g[..active]);
         self.ouroboros
@@ -9814,7 +9814,7 @@ impl DsparkDriver {
         let n = tree.len;
         let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
         let t1 = Instant::now();
-        let vpool = Engine::select_verify_team(pool, verify_pool, n);
+        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
         let (g, active) = eng.verify_with_survivals(
             vpool,
             &tree.tokens[..n],
@@ -10178,7 +10178,7 @@ impl DsparkDriver {
 
         // 3. Target tree verification with mid-verify lane dropping!
         let n = tree.len;
-        let vpool = Engine::select_verify_team(pool, verify_pool, n);
+        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
         let (g, active) = eng.verify_with_survivals(
             vpool,
             &tree.tokens[..n],
@@ -10450,7 +10450,7 @@ impl DsparkDriver {
         let mut vt = [0u32; MAX_LANES];
         vt[0] = x;
         vt[1..=k].copy_from_slice(&drafts[..k]);
-        let vpool = Engine::select_verify_team(pool, verify_pool, k + 1);
+        let vpool = eng.select_verify_team_for(pool, verify_pool, k + 1);
         let g = eng.verify(vpool, &vt[..=k]);
         self.recycler.observe_verify(&vt[..=k], &g[..=k]);
         self.ouroboros.harvest_verify_linear(&vt[..=k], &g[..=k]);
@@ -17469,7 +17469,7 @@ impl DFlash2Driver {
         vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
         self.copy_survivals
             .fill_survivals(source, match_len, k, &mut surv[..n]);
-        let vpool = Engine::select_verify_team(pool, verify_pool, n);
+        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
         let (g, active) = eng.verify_with_survivals(vpool, &vt[..n], None, &surv[..n]);
         self.recycler.observe_verify(&vt[..active], &g[..active]);
         self.ouroboros
@@ -17570,7 +17570,7 @@ impl DFlash2Driver {
         let n = tree.len;
         let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
         let t1 = Instant::now();
-        let vpool = Engine::select_verify_team(pool, verify_pool, n);
+        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
         let (g, active) = eng.verify_with_survivals(
             vpool,
             &tree.tokens[..n],
@@ -17797,7 +17797,7 @@ impl DFlash2Driver {
         let embd_ref = *eng.weights().get(eng.plan.embd);
         let ext_lm = Self::external_lm_head(eng);
         embed_token(eng, &embd_ref, x as usize, &mut self.anchor_emb_buf);
-        let dpool = Engine::select_verify_team(pool, verify_pool, self.model.cfg.block_size);
+        let dpool = eng.select_verify_team_for(pool, verify_pool, self.model.cfg.block_size);
 
         let t0 = Instant::now();
         let mut copyro_arm: Option<CoPyroArm> = None;
@@ -17997,7 +17997,7 @@ impl DFlash2Driver {
         orig_path[0] = 0;
         let (active, active_sibs) = if use_loop1_cascade {
             // Stage 1: Loop 1 (`0..n_blocks`) + Loop-1 Head across all `n` lanes.
-            let vpool1 = Engine::select_verify_team(pool, verify_pool, n);
+            let vpool1 = eng.select_verify_team_for(pool, verify_pool, n);
             let l1 = eng.verify_loop1_cached(
                 vpool1,
                 &tree.tokens[..n],
@@ -18089,7 +18089,7 @@ impl DFlash2Driver {
             }
 
             let surv_is_tree = (1..n_surv).any(|i| surv_parents[i] != (i as i32) - 1);
-            let vpool2 = Engine::select_verify_team(pool, verify_pool, n_surv);
+            let vpool2 = eng.select_verify_team_for(pool, verify_pool, n_surv);
             let mut g_surv = eng.verify_loop2_only(
                 vpool2,
                 &surv_toks[..n_surv],
@@ -18159,7 +18159,7 @@ impl DFlash2Driver {
             let sibs = SpecCostModel::count_tree_siblings(&surv_parents[..n_surv]);
             (n_surv, sibs)
         } else {
-            let vpool = Engine::select_verify_team(pool, verify_pool, n);
+            let vpool = eng.select_verify_team_for(pool, verify_pool, n);
             let (g, active) = eng.verify_with_survivals(
                 vpool,
                 &tree.tokens[..n],
