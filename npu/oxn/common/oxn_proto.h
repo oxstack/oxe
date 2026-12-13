@@ -69,7 +69,8 @@ enum oxn_op {
 #define OXN_CAP_ATTN                 (1u << 12) /* OXN_OP_ATTN HMX FlashAttention-2 */
 #define OXN_CAP_ATTN_V2              (1u << 13) /* Wave 10B: ATTN_F_KV_Q8 + head_dim=256 + Bk=256 */
 #define OXN_CAP_W8A8_SWIGLU          (1u << 14) /* Wave 11B: OXN_W8A8_F_SWIGLU fused gate+up HVX SwiGLU */
-#define OXN_CAPS_ALL                 0x7fffu
+#define OXN_CAP_W4A8_MOE             (1u << 15) /* Wave 12: OXN_MOE_W_W4A8 coarse-scale W4A8 INT8 HMX MoE */
+#define OXN_CAPS_ALL                 0xffffu
 
 /* OXN_OP_BATCH arguments */
 enum {
