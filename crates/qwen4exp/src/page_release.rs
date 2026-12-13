@@ -271,7 +271,7 @@ mod tests {
         for ring in [false, true] {
             let mut p = pager(4096, 3, ring);
             let keys = vec![[0x3c00; 128]; 1024];
-            let prefix = ExactPrefix::new(&keys).unwrap();
+            let prefix = ExactPrefix::from_completed(keys.iter().copied()).unwrap();
             let branch = Branch {
                 query: Query::F16(&[[0x3c00; 128]; 4]),
                 suffix: &[[0x4000; 128]],
@@ -379,6 +379,7 @@ mod tests {
                 }
                 logits.push(dot / 16.);
             }
+            bits.extend(logits.iter().map(|x| x.to_bits()));
             let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut out = [0f32; 256];
             let mut sum = 0.;
@@ -405,7 +406,7 @@ mod tests {
         for (i, row) in keys.iter_mut().take(1024).enumerate() {
             row[i / 512] = 0x3c00;
         }
-        let prefix = ExactPrefix::new(&keys).unwrap();
+        let prefix = ExactPrefix::from_completed(keys.iter().copied()).unwrap();
         let q = [0, 1].map(|i| {
             let mut row = [0; 128];
             row[i] = 0x3c00;
@@ -488,7 +489,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let prefix = ExactPrefix::new(&keys).unwrap();
+            let prefix = ExactPrefix::from_completed(keys.iter().copied()).unwrap();
             let branches = [Branch {
                 query: Query::F32(&[[1.; 128]; 4]),
                 suffix: &[],
@@ -551,7 +552,7 @@ mod tests {
                         "exhaustive_ns": exhaustive.as_nanos(), "total_ns": elapsed.as_nanos(),
                         "scan_ns": r.scan_time.as_nanos(), "overlap_ns": r.overlap.as_nanos(),
                         "staged": r.staged_pages, "completed_early": r.completed_early,
-                        "index_bytes": r.traffic.shared_bytes, "attention_ulp": 0
+                        "index_bytes": r.traffic.shared_bytes, "attention_ulp": 0, "logit_ulp": 0
                     })
                 );
                 if credits != 0 {

@@ -3,8 +3,8 @@
 //! Build once, amortize over decode steps. Suffixes never enter the directory.
 use super::*;
 
-const BLOCK: usize = 128;
-const MAX_BLOCKS: usize = 8192;
+pub(super) const BLOCK: usize = 128;
+pub(super) const MAX_BLOCKS: usize = 8192;
 
 // Same layout as FgQsaEnvelope in flash_graph.cpp. Zero means invalidated.
 #[repr(C)]
@@ -15,7 +15,7 @@ pub(super) struct Envelope {
 }
 
 impl Envelope {
-    fn build(keys: &[PoolKey]) -> Self {
+    pub(super) fn build(keys: &[PoolKey]) -> Self {
         // Binary16 is sign-magnitude. Flip the magnitude bits of negative
         // values to get signed integer order (-0 below +0). This is its own
         // inverse. NaNs sort beyond the infinities, so testing both extrema
@@ -74,8 +74,8 @@ impl Envelope {
 
 /// Up to 4M tokens, about 2 MiB of bounds per million tokens per layer.
 pub struct ExactPrefix<'a> {
-    keys: &'a [PoolKey],
-    blocks: Vec<Envelope>,
+    pub(super) keys: Keys<'a>,
+    pub(super) blocks: Vec<Envelope>,
 }
 
 impl<'a> ExactPrefix<'a> {
@@ -84,7 +84,7 @@ impl<'a> ExactPrefix<'a> {
             return Err(ScanError::PoolCount);
         }
         Ok(Self {
-            keys,
+            keys: Keys::Plain(keys.into()),
             blocks: keys.chunks(BLOCK).map(Envelope::build).collect(),
         })
     }
@@ -95,7 +95,7 @@ impl<'a> ExactPrefix<'a> {
         scan: &mut QsaSharedIndexScan,
         branches: &[Branch<'_>],
     ) -> Result<Traffic, ScanError> {
-        scan.run(self.keys, branches, Some(&self.blocks), MAX_BRANCHES, None)
+        scan.run(&self.keys, branches, Some(&self.blocks), MAX_BRANCHES, None)
     }
 
     pub(crate) fn pool_count(&self) -> usize {
@@ -111,7 +111,7 @@ impl<'a> ExactPrefix<'a> {
         release: &mut Release<'_>,
     ) -> Result<Traffic, ScanError> {
         scan.run(
-            self.keys,
+            &self.keys,
             branches,
             Some(&self.blocks),
             MAX_BRANCHES,
@@ -204,7 +204,7 @@ impl Frontier {
 impl QsaSharedIndexScan {
     pub(super) fn prune(
         &mut self,
-        keys: &[PoolKey],
+        keys: &Keys,
         blocks: &[Envelope],
         traffic: &mut Traffic,
         mut release: Option<&mut Release<'_>>,
@@ -217,8 +217,11 @@ impl QsaSharedIndexScan {
                 .flatten()
                 .any(|x| x.to_bits() & 0x7fff_ffff > (127 + 100) << 23)
         }) {
-            self.stream(keys, 0, 0..n, traffic);
+            self.exhaustive(keys, traffic);
             return;
+        }
+        if let Keys::Split(rows) = keys {
+            self.seed(rows, traffic, blocks.len());
         }
         // Visit promising blocks first. Priority affects efficiency only.
         let mut bounds = Vec::with_capacity(n * blocks.len());
@@ -249,12 +252,11 @@ impl QsaSharedIndexScan {
                 .any(|(b, l)| bounds[i * n + b] >= l.tau)
             {
                 let base = i * BLOCK;
-                self.stream(
-                    &keys[base..keys.len().min(base + BLOCK)],
-                    base,
-                    0..n,
-                    traffic,
-                );
+                let range = base..keys.len().min(base + BLOCK);
+                match keys {
+                    Keys::Plain(rows) => self.stream(&rows[range], base, 0..n, traffic),
+                    Keys::Split(rows) => self.refine(&rows[range], base, traffic),
+                }
             }
             if let (Some(frontiers), Some(publish)) = (&mut frontiers, &mut release) {
                 for (b, lane) in self.lanes.iter_mut().enumerate() {
@@ -325,7 +327,13 @@ pub(super) unsafe fn graph(
     SCAN.with(|scratch| {
         let mut scan = scratch.borrow_mut();
         if scan
-            .run(keys, &branches, Some(blocks), GRAPH_SLOTS, None)
+            .run(
+                &Keys::Plain(keys.into()),
+                &branches,
+                Some(blocks),
+                GRAPH_SLOTS,
+                None,
+            )
             .is_err()
         {
             return false;
@@ -419,7 +427,9 @@ mod tests {
     fn compare(index: &ExactPrefix, branches: &[Branch]) -> u64 {
         let mut exhaustive = QsaSharedIndexScan::default();
         let mut pruned = QsaSharedIndexScan::default();
-        exhaustive.scan(index.keys, branches).unwrap();
+        exhaustive
+            .run(&index.keys, branches, None, MAX_BRANCHES, None)
+            .unwrap();
         let traffic = index.scan(&mut pruned, branches).unwrap();
         for b in 0..branches.len() {
             let bits = |scan: &QsaSharedIndexScan| {
@@ -449,7 +459,11 @@ mod tests {
         ] {
             let keys = fixture(n.max(1), kind, &mut rng);
             let keys = &keys[..n];
-            let prefix = ExactPrefix::new(keys).unwrap();
+            let prefix = if kind == "edge" {
+                ExactPrefix::new(keys).unwrap()
+            } else {
+                ExactPrefix::from_completed(keys.iter().copied()).unwrap()
+            };
             let suffix = fixture(521, "random", &mut rng);
             let mut q = queries(16, kind, &mut rng);
             let half = [[0x3c00; D]; HEADS];
