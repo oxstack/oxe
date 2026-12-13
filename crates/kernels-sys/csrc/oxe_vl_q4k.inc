@@ -789,3 +789,90 @@ static void oxe_vl_gemv_q4_K(int n, float * const * s, const void * vx, const vo
         oxe_vl_q4k_run_wide<8>(n, s, vx, vy, nl, nc);
     }
 }
+
+// Streaming exact_delta for the native 8x8 packing. Keep just one 8-row
+// integer checkpoint, never unpack a matrix or retain request state. A child
+// may change one code per 256-block. Preflight before writing any output.
+extern "C" int oxe_delta_q4k(int n, float * const * out, const block_q4_Kx8 * weights,
+                            const block_q8_K * const * lanes, int nl, int nc) {
+    const int nb = n / 256;
+    if (nb < 1 || nb > 32 || nl < 2 || nl > 8) return 0;
+    struct Change { int16_t index, diff; };
+    Change changes[8][32];
+    for (int l = 1; l < nl; ++l) {
+        for (int b = 0; b < nb; ++b) {
+            Change change = {-1, 0};
+            const auto * a = lanes[0][b].qs;
+            const auto * x = lanes[l][b].qs;
+            for (int i = 0; i < 256; i += 16) {
+                if (vminvq_u8(vceqq_s8(vld1q_s8(a+i), vld1q_s8(x+i))) == 255) continue;
+                for (int j = i; j < i+16; ++j) {
+                    if (a[j] == x[j]) continue;
+                    if (change.index >= 0) return 0;
+                    change.index = j;
+                    change.diff = int(x[j]) - int(a[j]);
+                }
+            }
+            changes[l][b] = change;
+        }
+    }
+    for (int row = 0; row < nc; row += 8) {
+        float32x4_t acc[8][2] = {};
+        for (int b = 0; b < nb; ++b) {
+            const auto & w = weights[size_t(row / 8) * nb + b];
+            int32x4_t bias[8][2] = {};
+            for (int g = 0; g < 8; ++g) {
+                int16x8_t mins, scales;
+                oxe_q4k_decode_scales_reg(w.scales + g*12, mins, scales);
+                const auto * q = w.qs + (g / 2)*256;
+                const auto * a = lanes[0][b].qs + g*32;
+                int32_t dots[8];
+                for (int r = 0; r < 8; ++r) {
+                    int32x2_t dot = vdup_n_s32(0);
+                    for (int i = 0; i < 4; ++i) {
+                        const uint8x8_t bytes = vld1_u8(q + i*64 + r*8);
+                        const uint8x8_t codes = g%2 ? vshr_n_u8(bytes, 4) : vand_u8(bytes, vdup_n_u8(15));
+                        dot = vdot_s32(dot, vreinterpret_s8_u8(codes), vld1_s8(a + i*8));
+                    }
+                    dots[r] = vaddv_s32(dot);
+                }
+                for (int l = 0; l < nl; ++l) {
+                    const auto & x = lanes[l][b];
+                    int32_t patched[8];
+                    const int32_t * current = dots;
+                    if (l && changes[l][b].diff && changes[l][b].index / 32 == g) {
+                        const auto change = changes[l][b];
+                        const int i = change.index % 32;
+                        for (int r = 0; r < 8; ++r) {
+                            const int code = (q[(i/8)*64 + r*8 + i%8] >> (4*(g%2))) & 15;
+                            patched[r] = dots[r] + change.diff * code;
+                        }
+                        current = patched;
+                    }
+                    // Same operation order as oxe_vl_q4k_1lane_sb. Even an
+                    // unchanged integer dot can have a different scale.
+                    const int16_t sum = x.bsums[2*g] + x.bsums[2*g+1];
+                    for (int h = 0; h < 2; ++h) {
+                        const auto sc = h ? vget_high_s16(scales) : vget_low_s16(scales);
+                        const auto mn = h ? vget_high_s16(mins) : vget_low_s16(mins);
+                        const auto dw = vcvt_f32_f16(vld1_f16((const __fp16 *)w.d + h*4));
+                        const auto term = vmulq_s32(vmovl_s16(sc), vld1q_s32(current+h*4));
+                        acc[l][h] = vfmaq_f32(acc[l][h], vmulq_n_f32(dw, x.d), vcvtq_f32_s32(term));
+                        bias[l][h] = vmlal_n_s16(bias[l][h], mn, sum);
+                    }
+                }
+            }
+            for (int l = 0; l < nl; ++l) {
+                for (int h = 0; h < 2; ++h) {
+                    const auto dm = vcvt_f32_f16(vld1_f16((const __fp16 *)w.dmin + h*4));
+                    acc[l][h] = vmlsq_f32(acc[l][h], vcvtq_f32_s32(bias[l][h]), vmulq_n_f32(dm, lanes[l][b].d));
+                }
+            }
+        }
+        for (int l = 0; l < nl; ++l) {
+            vst1q_f32(out[l]+row, acc[l][0]);
+            vst1q_f32(out[l]+row+4, acc[l][1]);
+        }
+    }
+    return 1;
+}

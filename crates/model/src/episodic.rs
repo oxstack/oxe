@@ -67,7 +67,7 @@ pub fn episodic_draft_enabled_from_env() -> bool {
     match episodic_draft_mode_from_env() {
         EpisodicDraftMode::On => true,
         EpisodicDraftMode::Off => false,
-        EpisodicDraftMode::Auto => EPISODIC_AUTO_ENABLED,
+        EpisodicDraftMode::Auto => EPISODIC_AUTO_ENABLED || crate::dflash::horizon::enabled(),
     }
 }
 
@@ -222,8 +222,25 @@ pub struct EpisodicMergeResult {
     pub touched_mask: u32,
 }
 
+/// Negative draft evidence. Never append the rejected token to a committed SAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RejectedEdge {
+    pub context: [u32; 3],
+    pub failed: u32,
+}
+
+/// The winner is reusable only once it appears at this offset in live SAM.
+/// A rewind clears the offsets, and workspace scopes receive only the edge.
+struct Failure {
+    edge: RejectedEdge,
+    at: usize,
+    winner: u32,
+}
+
 /// Session-scoped, rewind-safe episodic fast-weights memory (`~118 KiB` fixed L2-resident layout).
 pub struct EpisodicDraftMemory {
+    rejected: Vec<RejectedEdge>,
+    recent: Vec<Failure>,
     enabled: bool,
     table: Box<[[FastWeightEntry; EPISODIC_WAYS]; EPISODIC_SETS]>,
     /// Dirty set bitmask (`512` bits = 64 bytes) for `< 1 us` `clear()`.
@@ -260,6 +277,8 @@ impl EpisodicDraftMemory {
                 .try_into()
                 .expect("EpisodicDraftMemory proto dimensions");
         Self {
+            rejected: Vec::with_capacity(15),
+            recent: Vec::with_capacity(64),
             enabled,
             table,
             dirty_sets: [0u64; EPISODIC_SETS / 64],
@@ -286,6 +305,8 @@ impl EpisodicDraftMemory {
         std::mem::size_of::<Self>()
             + std::mem::size_of::<[[FastWeightEntry; EPISODIC_WAYS]; EPISODIC_SETS]>()
             + std::mem::size_of::<[ProtoSlot; EPISODIC_PROTO_SLOTS]>()
+            + self.rejected.capacity() * std::mem::size_of::<RejectedEdge>()
+            + self.recent.capacity() * std::mem::size_of::<Failure>()
     }
 
     /// Snapshot of all episodic hit / override / acceptance telemetry counters.
@@ -332,6 +353,8 @@ impl EpisodicDraftMemory {
 
     /// Drop every entry & prototype slot (session reset: zero cross-session leakage, `< 1 us`).
     pub fn clear(&mut self) {
+        self.rejected.clear();
+        self.recent.clear();
         for (word_idx, word) in self.dirty_sets.iter_mut().enumerate() {
             let mut bits = *word;
             while bits != 0 {
@@ -356,6 +379,8 @@ impl EpisodicDraftMemory {
     /// clamps any surviving entry whose `last_pos >= pos`, plus drops prototype slots with
     /// `slot.pos >= pos`. Zero stale future entries survive a prefix rewind!
     pub fn truncate(&mut self, pos: usize) {
+        self.rejected.clear();
+        self.recent.clear();
         if pos == 0 {
             self.clear();
             return;
@@ -682,6 +707,93 @@ impl EpisodicDraftMemory {
         }
     }
 
+    /// Preserve the candidate indices for provenance and tap gathering. A
+    /// suppressed edge makes its subtree unreachable to the horizon selector.
+    pub fn filter_tree(&self, hist: &[u32], tree: &mut crate::dflash::CandidateTree) {
+        if !self.enabled || self.recent.is_empty() {
+            return;
+        }
+        for i in 1..tree.len {
+            let p = tree.parents[i] as usize;
+            if tree.raw_survivals[p] == 0. {
+                tree.raw_survivals[i] = 0.;
+                continue;
+            }
+            if let (Some(a), Some(b), c) =
+                candidate_node_context(&tree.tokens, &tree.parents, hist, p)
+            {
+                let edge = RejectedEdge {
+                    context: [a, b, c],
+                    failed: tree.tokens[i],
+                };
+                if self.recent.iter().any(|r| r.edge == edge) {
+                    tree.raw_survivals[i] = 0.;
+                }
+            }
+        }
+    }
+
+    pub fn filter_copy(&self, history: &[u32], anchor: u32, draft: &mut Vec<u32>) {
+        if !self.enabled || self.recent.is_empty() || history.len() < 2 {
+            return;
+        }
+        let mut context = [
+            history[history.len() - 2],
+            history[history.len() - 1],
+            anchor,
+        ];
+        let mut i = 0;
+        while i < draft.len() {
+            let edge = RejectedEdge {
+                context,
+                failed: draft[i],
+            };
+            let hit = self.recent.iter().rev().find(|r| {
+                if r.edge != edge {
+                    return false;
+                }
+                // A trigram alone is ambiguous inside code or JSON. Match
+                // the same six tokens required for exact SAM copies when
+                // both histories contain them, including this draft's prefix.
+                if r.at < 6 || r.at > history.len() {
+                    return true;
+                }
+                history[r.at - 6..r.at].iter().rev().eq(draft[..i]
+                    .iter()
+                    .rev()
+                    .chain(std::iter::once(&anchor))
+                    .chain(history.iter().rev())
+                    .take(6))
+            });
+            if let Some(r) = hit {
+                if history.get(r.at) != Some(&r.winner)
+                    || self
+                        .recent
+                        .iter()
+                        .any(|other| other.edge.context == context && other.edge.failed == r.winner)
+                {
+                    draft.truncate(i);
+                    break;
+                }
+                // Splice only already committed inputs and check each
+                // subsequent edge on the next iterations.
+                let n = (draft.len() - i).min(history.len() - r.at);
+                draft[i..i + n].copy_from_slice(&history[r.at..r.at + n]);
+                draft.truncate(i + n);
+            }
+            context = [context[1], context[2], draft[i]];
+            i += 1;
+        }
+    }
+
+    pub fn rejected_edges(&self) -> &[RejectedEdge] {
+        &self.rejected
+    }
+
+    pub fn clear_rejected_edges(&mut self) {
+        self.rejected.clear();
+    }
+
     /// Observe an entire target-verified tree step (`accepted_path` length = `commit_m = accepted + 1`),
     /// recording committed transitions and exact verifier rejections at the divergence node.
     #[allow(clippy::too_many_arguments)]
@@ -696,6 +808,7 @@ impl EpisodicDraftMemory {
         pos0: usize,
         divergence_hidden: Option<&[f32]>,
     ) {
+        self.rejected.clear();
         if !self.enabled || accepted_path.is_empty() || vtoks.is_empty() {
             return;
         }
@@ -725,21 +838,60 @@ impl EpisodicDraftMemory {
                 bonus_tok
             };
             let step_pos = pos0 + r;
+            // A sibling can rescue the primary proposal before the final divergence.
+            // Count the winner once, but damp every losing edge under a committed parent.
+            if let (Some(a), Some(b)) = (p3, p2) {
+                // A later verified reversal invalidates a stale negative.
+                self.recent
+                    .retain(|r| r.edge.failed != next_tok || r.edge.context != [a, b, p1]);
+            }
+            let mut rejected_child = None;
+            let lim = active.min(vtoks.len()).min(parents.len());
+            for ln in (cur_ln + 1)..lim {
+                let failed = vtoks[ln];
+                if parents[ln] != cur_ln as i32 || failed == next_tok {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (p3, p2) {
+                    if self.rejected.len() < 15 {
+                        let edge = RejectedEdge {
+                            context: [a, b, p1],
+                            failed,
+                        };
+                        self.rejected.push(edge);
+                        if self.recent.len() == 64 {
+                            self.recent.remove(0);
+                        }
+                        self.recent.push(Failure {
+                            edge,
+                            at: step_pos + 1,
+                            winner: next_tok,
+                        });
+                    }
+                }
+                if rejected_child.is_none() {
+                    rejected_child = Some(failed);
+                } else {
+                    if let (Some(a), Some(b)) = (p3, p2) {
+                        let (sig, set) = Self::key_trigram(a, b, p1);
+                        self.dampen_rejected_draft(sig, set, failed);
+                    }
+                    if let Some(b) = p2 {
+                        let (sig, set) = Self::key_bigram(b, p1);
+                        self.dampen_rejected_draft(sig, set, failed);
+                    }
+                }
+            }
             if r + 1 < commit_m {
-                self.record_committed(p3, p2, p1, next_tok, step_pos);
+                if let Some(failed) = rejected_child {
+                    self.record_rejection(p3, p2, p1, failed, next_tok, step_pos, None);
+                } else {
+                    self.record_committed(p3, p2, p1, next_tok, step_pos);
+                }
                 p3 = p2;
                 p2 = Some(p1);
                 p1 = next_tok;
             } else {
-                // Check whether the drafter had proposed any child under `cur_ln` that was REJECTED.
-                let mut rejected_child: Option<u32> = None;
-                let lim = active.min(vtoks.len()).min(parents.len());
-                for ln in (cur_ln + 1)..lim {
-                    if parents[ln] == cur_ln as i32 && vtoks[ln] != bonus_tok {
-                        rejected_child = Some(vtoks[ln]);
-                        break;
-                    }
-                }
                 if let Some(draft_tok) = rejected_child {
                     self.record_rejection(
                         p3,
@@ -1509,6 +1661,48 @@ mod tests {
             (1..tree.len).any(|i| tree.parents[i] == 0 && tree.tokens[i] == true_target),
             "expected rejected target token to be injected into CandidateTree"
         );
+    }
+
+    #[test]
+    fn copy_repair_waits_for_committed_inputs_and_checks_longer_context() {
+        let mut m = EpisodicDraftMemory::new_with_enabled(true);
+        let prompt = [1, 2, 3, 4, 5];
+        m.observe_verify_linear(&prompt, &[6, 7, 8], 0, 9, 5, None);
+        let mut immediate = vec![7, 8];
+        m.filter_copy(&prompt, 6, &mut immediate);
+        assert!(immediate.is_empty());
+        let history = [1, 2, 3, 4, 5, 6, 9, 10, 11, 1, 2, 3, 4];
+        let mut matched = vec![6, 7, 8, 12];
+        m.filter_copy(&history, 5, &mut matched);
+        assert_eq!(matched, [6, 9, 10, 11]);
+        let mut other = vec![4, 5, 6, 7, 8];
+        m.filter_copy(&history, 42, &mut other);
+        assert_eq!(other, [4, 5, 6, 7, 8]);
+        m.truncate(5);
+        let mut retry = vec![7, 8];
+        m.filter_copy(&prompt, 6, &mut retry);
+        assert_eq!(retry, [7, 8]);
+    }
+
+    #[test]
+    fn reject_once_until_reversal_or_rewind() {
+        let mut m = EpisodicDraftMemory::new_with_enabled(true);
+        m.observe_verify_linear(&[1, 2], &[3, 4], 0, 5, 2, None);
+        let mut tree = CandidateTree::root_only(3);
+        tree.push(0, 4, 0.9);
+        tree.push(1, 6, 0.8);
+        tree.push(0, 5, 0.6);
+        m.filter_tree(&[1, 2], &mut tree);
+        assert_eq!(tree.raw_survivals[..4], [1., 0., 0., 0.6]);
+        let mut copy = vec![4, 6];
+        m.filter_copy(&[1, 2], 3, &mut copy);
+        assert!(copy.is_empty());
+        m.observe_verify_linear(&[1, 2], &[3, 5], 0, 4, 6, None);
+        copy.push(4);
+        m.filter_copy(&[1, 2], 3, &mut copy);
+        assert_eq!(copy, [4]);
+        m.truncate(2);
+        assert!(m.recent.is_empty());
     }
 
     #[test]

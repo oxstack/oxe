@@ -88,8 +88,8 @@ def instrument(work):
             sh.b_experts.iter().flat_map(|&id| sh.b_buckets[id as usize].iter()
                 .map(move |&(t,s)|(t as usize,s as usize,id as usize))));
         let nd = sh.b_experts.len();""", 2)
-    replace(engine, "pub mod proposal_spans;", """pub mod proposal_spans;
-        #[path="route_repair.rs"] mod route_repair;""")
+    with (server / "route_repair_tests.rs").open("a") as f:
+        f.write((server / "route_repair_live.rs").read_text())
     replace(extent, "pub struct Request {", """pub struct Request {
         pub repair: Option<super::route_repair::Repair>,
         pub payload: u64,
@@ -125,7 +125,7 @@ def instrument(work):
 
 
 def prepare(work):
-    for directory in ("crates", "vendor", ".cargo", "tests", "npu"):
+    for directory in ("crates", "tools/oxe2", "vendor", ".cargo", "tests", "npu"):
         shutil.copytree(ROOT / directory, work / directory,
                         ignore=shutil.ignore_patterns("target"), dirs_exist_ok=True)
     for name in ("Cargo.lock", "Cargo.toml"):

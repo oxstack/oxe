@@ -1,4 +1,4 @@
-//! B1 experiment. Compiled only by tools/tsunami7/repair_replay.py.
+//! Request-local corrections learned only from committed strict target rows.
 //! One ledger per strict request, after prefill. No KV, RNG or target reads.
 //! The T5-B selector prices the resulting History edges like any other arm.
 use super::proposal_spans::{Binding, Source, Trie, MAX_ROWS};
@@ -167,9 +167,13 @@ impl Repair {
         let start = bucket * WAYS;
         let mut best = None;
         let mut high = (0, 0);
-        for age in 1..=WAYS {
+        // The open span already has a committed prefix. Its speculative
+        // bonus is excluded by len until it returns as an input.
+        let closed = (1..=WAYS).map(|age| {
             let i = (self.next[bucket] as usize + WAYS - age) % WAYS;
-            let r = &self.records[start + i];
+            &self.records[start + i]
+        });
+        for r in self.pending.iter().chain(closed) {
             if r.len == 0
                 || r.end > self.end.unwrap_or_default()
                 || r.hash != hash
@@ -194,6 +198,63 @@ impl Repair {
         best
     }
 
+    /// Compare the signatures immediately preceding both anchors. Retain the
+    /// original neural branch as an alternative if the match is ambiguous.
+    pub fn augment(
+        &mut self,
+        c: &mut model::dflash::CandidateTree,
+        history: &[u32],
+        pos: usize,
+        cap: usize,
+    ) {
+        if self.end.map(|e| e as usize) != Some(pos) || c.len < 2 || history.len() < 2 {
+            return;
+        }
+        let suffix = [
+            history[history.len() - 2],
+            history[history.len() - 1],
+            c.tokens[0],
+        ];
+        let Some((first, candidate, _)) = c.best_node_at_depth(1) else {
+            return;
+        };
+        self.probes += 1;
+        let Some((ids, confidence)) = self.propose(self.binding, suffix, candidate) else {
+            return;
+        };
+        let mut parent = 0;
+        let mut score = confidence;
+        for &token in ids {
+            let existing =
+                (1..c.len).find(|&i| c.parents[i] == parent as i32 && c.tokens[i] == token);
+            let Some(j) = existing.or_else(|| {
+                if c.len < cap {
+                    c.push(parent, token, score)
+                } else {
+                    None
+                }
+            }) else {
+                break;
+            };
+            c.raw_survivals[j] = c.raw_survivals[j].max(score);
+            parent = j;
+            score *= 0.94;
+        }
+        if parent != 0 {
+            self.hits += 1;
+            if confidence >= 0.95 {
+                // Attenuate the entire competing subtree to preserve monotonicity.
+                let mut rejected = [false; model::dflash::TREE_DP_MAX_CAND];
+                for i in first..c.len {
+                    if i == first || rejected[c.parents[i] as usize] {
+                        rejected[i] = true;
+                        c.raw_survivals[i] *= 0.05;
+                    }
+                }
+            }
+        }
+    }
+
     /// At the merge point the new root has no routes yet. Use the most
     /// recent committed parent, never an unverified sibling or second pass.
     pub fn graft(&mut self, trie: &mut Trie, candidate: u32, pos: usize, sampled: bool) {
@@ -211,6 +272,7 @@ impl Repair {
 
     /// Discard scratch for every unselected lane. The ledger dies with the
     /// extent request (including rewind). Position gaps invalidate all state.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_commit(
         &mut self,
         pos: usize,
@@ -262,7 +324,10 @@ impl Repair {
                 .iter()
                 .position(|&p| p == lane)
                 .map(|j| tokens[j] as u32);
-            self.observe(suffix, first, winner, routes[index], self.binding.epoch);
+            // At draft time the anchor has not run yet. Learn against
+            // the same predecessor that a future lookup can see.
+            self.observe(suffix, first, winner, self.frontier, self.binding.epoch);
+            self.frontier = routes[index].filter(valid);
         }
     }
 }

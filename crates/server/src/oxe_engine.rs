@@ -1096,10 +1096,17 @@ impl OxeEngine {
             return false;
         }
         let p = self.eng.pos();
+        let adaptive = !self.eng.is_fast_mode()
+            && (self.dspark.as_ref().is_some_and(|d| d.horizon)
+                || self.dflash2.as_ref().is_some_and(|d| d.horizon));
         let max_verify = self
             .eng
             .verify_lanes()
-            .min(model::engine::MAX_LANES)
+            .min(if adaptive {
+                model::dflash::SPEC_TREE_MAX_VERIFY
+            } else {
+                model::engine::MAX_LANES
+            })
             .min(self.eng.n_ctx.saturating_sub(p));
         if max_verify < 5 {
             return false;
@@ -1137,6 +1144,13 @@ impl OxeEngine {
             }) else {
                 return false;
             };
+            if adaptive {
+                d.episodic
+                    .filter_copy(d.sam.tokens(), token, &mut self.ws_sam_draft_buf);
+                if self.ws_sam_draft_buf.is_empty() {
+                    return false;
+                }
+            }
             let k = self.ws_sam_draft_buf.len();
             let n = k + 1;
             let mut vt = [0u32; model::engine::MAX_LANES];
@@ -1212,6 +1226,20 @@ impl OxeEngine {
             d.model
                 .queue_target_features(&self.ws_commit_taps, p, a + 1);
             if d.sam.len() == p {
+                if adaptive {
+                    let hist = d.sam.tokens();
+                    d.episodic.observe_verify_linear(
+                        &hist[hist.len().saturating_sub(2)..],
+                        &vt[..active],
+                        a,
+                        g[a],
+                        p,
+                        None,
+                    );
+                    if let Some(scope) = &self.sam_scope {
+                        scope.reject_edges(d.episodic.rejected_edges());
+                    }
+                }
                 d.sam.extend(token);
                 for &tok in &self.ws_sam_draft_buf[..a] {
                     d.sam.extend(tok);
@@ -1276,6 +1304,13 @@ impl OxeEngine {
             }) else {
                 return false;
             };
+            if adaptive {
+                d.episodic
+                    .filter_copy(d.sam.tokens(), token, &mut self.ws_sam_draft_buf);
+                if self.ws_sam_draft_buf.is_empty() {
+                    return false;
+                }
+            }
             let k = self.ws_sam_draft_buf.len();
             let n = k + 1;
             let mut vt = [0u32; model::engine::MAX_LANES];
@@ -1351,6 +1386,20 @@ impl OxeEngine {
             d.model
                 .queue_target_features(&self.ws_commit_taps, p, a + 1);
             if d.sam.len() == p {
+                if adaptive {
+                    let hist = d.sam.tokens();
+                    d.episodic.observe_verify_linear(
+                        &hist[hist.len().saturating_sub(2)..],
+                        &vt[..active],
+                        a,
+                        g[a],
+                        p,
+                        None,
+                    );
+                    if let Some(scope) = &self.sam_scope {
+                        scope.reject_edges(d.episodic.rejected_edges());
+                    }
+                }
                 d.sam.extend(token);
                 for &tok in &self.ws_sam_draft_buf[..a] {
                     d.sam.extend(tok);
@@ -2834,6 +2883,7 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
+            d.episodic.clear_rejected_edges();
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
@@ -2842,6 +2892,11 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
+            if d.horizon && !self.eng.is_fast_mode() {
+                if let Some(scope) = &self.sam_scope {
+                    scope.reject_edges(d.episodic.rejected_edges());
+                }
+            }
             let path = d.last_path();
             debug_assert_eq!(path.len(), out.len());
             path.iter()
@@ -2877,6 +2932,7 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
+            d.episodic.clear_rejected_edges();
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
@@ -2885,6 +2941,11 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
+            if d.horizon && !self.eng.is_fast_mode() {
+                if let Some(scope) = &self.sam_scope {
+                    scope.reject_edges(d.episodic.rejected_edges());
+                }
+            }
             let path = d.last_path();
             debug_assert_eq!(path.len(), out.len());
             path.iter()
@@ -3035,6 +3096,7 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
+            d.episodic.clear_rejected_edges();
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
@@ -3043,6 +3105,11 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
+            if d.horizon && !self.eng.is_fast_mode() {
+                if let Some(scope) = &self.sam_scope {
+                    scope.reject_edges(d.episodic.rejected_edges());
+                }
+            }
         } else if let Some(d) = &mut self.dflash2 {
             let pending = d
                 .model
@@ -3073,6 +3140,7 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
+            d.episodic.clear_rejected_edges();
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
@@ -3081,6 +3149,11 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
+            if d.horizon && !self.eng.is_fast_mode() {
+                if let Some(scope) = &self.sam_scope {
+                    scope.reject_edges(d.episodic.rejected_edges());
+                }
+            }
         } else if let Some(d) = &mut self.nanbeige_spec {
             d.step_with_verify_pool(
                 &self.eng,
@@ -3524,3 +3597,7 @@ mod npu_tests {
 #[cfg(all(test, target_arch = "aarch64"))]
 #[path = "tests_sampled_tree.rs"]
 mod tests_sampled_tree;
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[path = "tests_horizon.rs"]
+mod tests_horizon;

@@ -783,7 +783,7 @@ impl Request {
         cap: usize,
         draft_ms: f64,
         cost: &super::Qwen4SpecCost,
-        start: std::time::Instant,
+        start: Option<std::time::Instant>,
     ) -> Option<super::VerifyTree> {
         self.last_key = trie.trace_key();
         let profile = self.staged.take().filter(|p| {
@@ -819,7 +819,9 @@ impl Request {
             outputs: self.outputs,
             stops: &self.stops,
             draft_ms,
-            planner_ms: (start.elapsed().as_secs_f64() * 1e3).max(self.last_us / 1000.),
+            planner_ms: start.map_or(0., |t| {
+                (t.elapsed().as_secs_f64() * 1e3).max(self.last_us / 1000.)
+            }),
         };
         let plan = self.table.plan(
             false,
@@ -861,7 +863,7 @@ impl Request {
         self.last = Some((compact, vec![None; out.len]));
         self.plans += 1;
         self.physical_plans += u64::from(plan.physical);
-        self.last_us = start.elapsed().as_secs_f64() * 1e6;
+        self.last_us = start.map_or(0., |t| t.elapsed().as_secs_f64() * 1e6);
         Some(out)
     }
 }
@@ -1227,7 +1229,7 @@ mod tests {
         dp.tokens[1] = 10;
         dp.parents[1] = 0;
         let schedule = req
-            .select(t, &dp, 2, 0., &cost, std::time::Instant::now())
+            .select(t, &dp, 2, 0., &cost, Some(std::time::Instant::now()))
             .unwrap();
         assert_eq!(&schedule.tokens[..schedule.len], &[9, 12]);
         assert_eq!(req.physical_plans, 1);
@@ -1238,7 +1240,7 @@ mod tests {
         assert!(req.staged.is_none());
         row["key"] = 0.into();
         assert!(req.stage(&serde_json::to_vec(&row).unwrap()));
-        req.select(branch(), &dp, 2, 0., &cost, std::time::Instant::now())
+        req.select(branch(), &dp, 2, 0., &cost, Some(std::time::Instant::now()))
             .unwrap();
         assert_eq!(req.physical_plans, 1);
         row["epoch"] = 8.into();
