@@ -11,8 +11,8 @@ use crate::tiles::{self, TILE, TILE_BYTES};
 use crate::{
     moe_strip32_bytes, w8a8_kblk_col_bytes, w8a8_weight_bytes, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS,
     GF_LUT4_IQ4_XS, GF_Q4K, GF_Q5K, GF_Q6K, GF_W8, MOE_KIND_LUT4_IQ3_S, MOE_KIND_LUT4_IQ3_XXS,
-    MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8, MOE_KIND_Q6K_8X8, W8A8_MAX_K_BLK,
-    W8A8_WT_TILE_BYTES,
+    MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8, MOE_KIND_Q6K_8X8, MOE_KIND_W4A8,
+    W8A8_MAX_K_BLK, W8A8_WT_TILE_BYTES,
 };
 
 /// Bytes of one W8 record (1024 codes, then 32 half scales).
@@ -256,6 +256,284 @@ pub fn parse_w8a8_env_default_safe(val: Option<&str>) -> W8a8Config {
 pub fn w8a8_env_config_default_safe() -> W8a8Config {
     let val = std::env::var("OXN_W8A8").ok();
     parse_w8a8_env_default_safe(val.as_deref())
+}
+
+/// Opt-in selector for Wave 12 Coarse-Scale `W4A8` MoE (`OXN_MOE_W_W4A8`) controlled by `OXN_W4A8_MOE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum W4a8MoeMode {
+    /// Disabled (default): keep lossless `:strict` Wave 11A `Q4_K`/`Q5_K`/`Q6_K` MoE untouched.
+    #[default]
+    Off,
+    /// Enable W4A8 MoE when the DSP skeleton advertises `CAP_W4A8_MOE` and shapes are compatible.
+    Auto,
+    /// Explicitly enabled (`OXN_W4A8_MOE=1|on|true`).
+    On,
+}
+
+/// Parse `OXN_W4A8_MOE`:
+///   - unset / `""` / `0` / `off` / `false`: `Off`
+///   - `auto`: `Auto`
+///   - `1` / `on` / `true`: `On`
+pub fn parse_w4a8_moe_env(val: Option<&str>) -> W4a8MoeMode {
+    let Some(raw) = val else {
+        return W4a8MoeMode::Off;
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => W4a8MoeMode::Auto,
+        "1" | "on" | "true" => W4a8MoeMode::On,
+        _ => W4a8MoeMode::Off,
+    }
+}
+
+pub fn w4a8_moe_env_mode() -> W4a8MoeMode {
+    let val = std::env::var("OXN_W4A8_MOE").ok();
+    parse_w4a8_moe_env(val.as_deref())
+}
+
+/// Quantize one row `src` (`len == k`) to MSE-optimal symmetric 4-bit `q in [-7, +7]` with one
+/// coarse FP32 scale across all `k` elements, writing into one 32-row `OXN_MOE_W_W4A8` strip
+/// (`strip.len() == (k/32)*512 + 256`) at row lane `nl in 0..32`.
+pub fn pack_moe_w4a8_strip_row(strip: &mut [u8], nl: usize, src: &[f32], k: usize) {
+    debug_assert!(nl < TILE);
+    debug_assert!(k > 0 && k % 64 == 0);
+    debug_assert_eq!(src.len(), k);
+    let nkt = k / TILE;
+    let nib_bytes = nkt * 512;
+    debug_assert_eq!(strip.len(), nib_bytes + 256);
+
+    let mut amax = 0f32;
+    for &v in src {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    if amax <= 1e-30 {
+        strip[nib_bytes + nl * 4..nib_bytes + (nl + 1) * 4].copy_from_slice(&0f32.to_le_bytes());
+        strip[nib_bytes + 128 + nl * 4..nib_bytes + 128 + (nl + 1) * 4]
+            .copy_from_slice(&0i32.to_le_bytes());
+        // Write neutral zero (q = 0 -> offset-binary nibble 8) into every lane of row `nl`.
+        for kt in 0..nkt {
+            let tile = &mut strip[kt * 512..(kt + 1) * 512];
+            for i in 0..4 {
+                let base = i * 128 + nl * 4;
+                for m in 0..4 {
+                    tile[base + m] = 0x88;
+                }
+            }
+        }
+        return;
+    }
+
+    // Fast 5-point MSE-optimal clipping search across alpha in [0.68, 1.00] * amax.
+    const ALPHAS: [f32; 5] = [1.0, 0.90, 0.82, 0.75, 0.68];
+    let mut best_scale = amax / 7.0f32;
+    let mut best_err = f32::INFINITY;
+    for &frac in &ALPHAS {
+        let s = (amax * frac) / 7.0f32;
+        if s <= 1e-30 {
+            continue;
+        }
+        let inv = 1.0f32 / s;
+        let mut err = 0f32;
+        for &v in src {
+            let q = (v * inv).round().clamp(-7.0f32, 7.0f32);
+            let d = v - q * s;
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_scale = s;
+        }
+    }
+
+    let inv_scale = 1.0f32 / best_scale;
+    strip[nib_bytes + nl * 4..nib_bytes + (nl + 1) * 4].copy_from_slice(&best_scale.to_le_bytes());
+
+    let mut sum_q = 0i32;
+    for kt in 0..nkt {
+        let tile = &mut strip[kt * 512..(kt + 1) * 512];
+        let k0 = kt * TILE;
+        for i in 0..4 {
+            let base = i * 128 + nl * 4;
+            for m in 0..4 {
+                let kl_lo = i * 8 + m;
+                let kl_hi = i * 8 + 4 + m;
+                let q_lo = (src[k0 + kl_lo] * inv_scale).round().clamp(-7.0, 7.0) as i32;
+                let q_hi = (src[k0 + kl_hi] * inv_scale).round().clamp(-7.0, 7.0) as i32;
+                sum_q += q_lo + q_hi;
+                let u_lo = (q_lo + 8) as u8;
+                let u_hi = (q_hi + 8) as u8;
+                tile[base + m] = (u_lo & 0x0f) | ((u_hi & 0x0f) << 4);
+            }
+        }
+    }
+    let bias = -128i32 * sum_q;
+    strip[nib_bytes + 128 + nl * 4..nib_bytes + 128 + (nl + 1) * 4]
+        .copy_from_slice(&bias.to_le_bytes());
+}
+
+/// Pack row-major FP32 matrix `w[o, k]` into Wave 12 `OXN_MOE_W_W4A8` layout
+/// (`(o / 32)` strips of `(k / 32) * 512 + 256` bytes each).
+pub fn pack_moe_w4a8_from_f32(dst: &mut [u8], w: &[f32], o: usize, k: usize) {
+    assert!(o > 0 && o % TILE == 0, "w4a8_moe: o={o} not % 32");
+    assert!(k > 0 && k % 64 == 0, "w4a8_moe: k={k} not % 64");
+    assert_eq!(w.len(), o * k, "w4a8_moe: w len");
+    let strip_b = moe_strip32_bytes(MOE_KIND_W4A8, k as u32) as usize;
+    assert_eq!(dst.len(), (o / TILE) * strip_b, "w4a8_moe: dst len");
+    for ot in 0..o / TILE {
+        let strip = &mut dst[ot * strip_b..(ot + 1) * strip_b];
+        for nl in 0..TILE {
+            let row = ot * TILE + nl;
+            pack_moe_w4a8_strip_row(strip, nl, &w[row * k..(row + 1) * k], k);
+        }
+    }
+}
+
+/// Pack one native `block_q4_Kx8` (`is_q5 = false`) or `block_q5_Kx8` (`is_q5 = true`) matrix
+/// `[o, k]` (`o % 32 == 0, k % 256 == 0`) directly into Wave 12 `OXN_MOE_W_W4A8` layout,
+/// dequantizing 1 row at a time with `O(k)` stack scratch.
+pub fn pack_moe_w4a8_from_q45k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: usize, is_q5: bool) {
+    assert!(o > 0 && o % TILE == 0);
+    assert!(k > 0 && k % 256 == 0);
+    let blk_bytes = if is_q5 { 1408usize } else { 1152usize };
+    let nb = k / 256;
+    let src_strip_b = 4 * nb * blk_bytes;
+    let dst_strip_b = moe_strip32_bytes(MOE_KIND_W4A8, k as u32) as usize;
+    assert_eq!(src.len(), (o / TILE) * src_strip_b);
+    assert_eq!(dst.len(), (o / TILE) * dst_strip_b);
+    let qs_base = if is_q5 { 384usize } else { 128usize };
+    let mut row_f32 = vec![0f32; k];
+
+    for ot in 0..o / TILE {
+        let sstrip = &src[ot * src_strip_b..(ot + 1) * src_strip_b];
+        let dstrip = &mut dst[ot * dst_strip_b..(ot + 1) * dst_strip_b];
+        for g in 0..4 {
+            for j in 0..8 {
+                for kb in 0..nb {
+                    let b = &sstrip[(g * nb + kb) * blk_bytes..(g * nb + kb + 1) * blk_bytes];
+                    let d = tiles::half_to_f32(u16::from_le_bytes([b[2 * j], b[2 * j + 1]]));
+                    let dmin =
+                        tiles::half_to_f32(u16::from_le_bytes([b[16 + 2 * j], b[16 + 2 * j + 1]]));
+                    for ib in 0..8 {
+                        let sc = &b[32 + 12 * ib..32 + 12 * ib + 12];
+                        let c = j & 3;
+                        let sv = if j < 4 {
+                            (sc[c] & 63) as u32
+                        } else {
+                            ((sc[8 + c] & 15) | ((sc[c] >> 6) << 4)) as u32
+                        };
+                        let mv = if j < 4 {
+                            (sc[4 + c] & 63) as u32
+                        } else {
+                            ((sc[8 + c] >> 4) | ((sc[4 + c] >> 6) << 4)) as u32
+                        };
+                        let scale = d * sv as f32;
+                        let minv = dmin * mv as f32;
+                        let sb = ib >> 1;
+                        let hi_nib = (ib & 1) != 0;
+                        let out_base = kb * 256 + ib * 32;
+                        for kl in 0..32 {
+                            let chunk = kl >> 3;
+                            let pos = kl & 7;
+                            let qbyte = b[qs_base + sb * 256 + chunk * 64 + j * 8 + pos];
+                            let mut q = if hi_nib { qbyte >> 4 } else { qbyte & 0x0f } as u32;
+                            if is_q5 {
+                                let hbyte = b[128 + chunk * 64 + j * 8 + pos];
+                                q |= (((hbyte >> ib) & 1) as u32) << 4;
+                            }
+                            row_f32[out_base + kl] = scale * q as f32 - minv;
+                        }
+                    }
+                }
+                pack_moe_w4a8_strip_row(dstrip, g * 8 + j, &row_f32, k);
+            }
+        }
+    }
+}
+
+/// Pack one native `block_q6_Kx8` matrix `[o, k]` directly into Wave 12 `OXN_MOE_W_W4A8` layout.
+pub fn pack_moe_w4a8_from_q6k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: usize) {
+    const BLK_BYTES: usize = 1680;
+    assert!(o > 0 && o % TILE == 0);
+    assert!(k > 0 && k % 256 == 0);
+    let nb = k / 256;
+    let src_strip_b = 4 * nb * BLK_BYTES;
+    let dst_strip_b = moe_strip32_bytes(MOE_KIND_W4A8, k as u32) as usize;
+    assert_eq!(src.len(), (o / TILE) * src_strip_b);
+    assert_eq!(dst.len(), (o / TILE) * dst_strip_b);
+    let mut row_f32 = vec![0f32; k];
+
+    for ot in 0..o / TILE {
+        let sstrip = &src[ot * src_strip_b..(ot + 1) * src_strip_b];
+        let dstrip = &mut dst[ot * dst_strip_b..(ot + 1) * dst_strip_b];
+        for g in 0..4 {
+            for j in 0..8 {
+                for kb in 0..nb {
+                    let b = &sstrip[(g * nb + kb) * BLK_BYTES..(g * nb + kb + 1) * BLK_BYTES];
+                    let d = tiles::half_to_f32(u16::from_le_bytes([b[2 * j], b[2 * j + 1]]));
+                    for k_in_blk in 0..256 {
+                        let sb16 = k_in_blk >> 4;
+                        let sc = b[16 + sb16 * 8 + j] as i8;
+                        let half = k_in_blk >> 7;
+                        let kh = k_in_blk & 127;
+                        let q = kh >> 5;
+                        let kl = kh & 31;
+                        let chunk = kl >> 3;
+                        let pos = kl & 7;
+                        let ql_off = 144 + half * 512 + (q & 1) * 256 + chunk * 64 + j * 8 + pos;
+                        let qh_off = 1168 + half * 256 + chunk * 64 + j * 8 + pos;
+                        let lo4 = if (q & 2) != 0 {
+                            b[ql_off] >> 4
+                        } else {
+                            b[ql_off] & 0x0f
+                        };
+                        let hi2 = (b[qh_off] >> (q * 2)) & 0x03;
+                        let q6 = ((hi2 << 4) | lo4) as i32 - 32;
+                        row_f32[kb * 256 + k_in_blk] = d * sc as f32 * q6 as f32;
+                    }
+                }
+                pack_moe_w4a8_strip_row(dstrip, g * 8 + j, &row_f32, k);
+            }
+        }
+    }
+}
+
+/// Dequantize Wave 12 `OXN_MOE_W_W4A8` packed matrix `[o, k]` back into row-major `f32` (for Emu & tests).
+pub fn deq_moe_w4a8_matrix_f32(src: &[u8], o: usize, k: usize) -> Vec<f32> {
+    assert!(o > 0 && o % TILE == 0);
+    assert!(k > 0 && k % 64 == 0);
+    let nkt = k / TILE;
+    let nib_bytes = nkt * 512;
+    let strip_b = nib_bytes + 256;
+    assert_eq!(src.len(), (o / TILE) * strip_b);
+    let mut out = vec![0f32; o * k];
+    for ot in 0..o / TILE {
+        let strip = &src[ot * strip_b..(ot + 1) * strip_b];
+        for nl in 0..TILE {
+            let row = ot * TILE + nl;
+            let scale = f32::from_le_bytes(
+                strip[nib_bytes + nl * 4..nib_bytes + (nl + 1) * 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            for kt in 0..nkt {
+                let tile = &strip[kt * 512..(kt + 1) * 512];
+                let k0 = kt * TILE;
+                for i in 0..4 {
+                    let base = i * 128 + nl * 4;
+                    for m in 0..4 {
+                        let p = tile[base + m];
+                        let q_lo = (p & 0x0f) as i32 - 8;
+                        let q_hi = (p >> 4) as i32 - 8;
+                        out[row * k + k0 + i * 8 + m] = scale * q_lo as f32;
+                        out[row * k + k0 + i * 8 + 4 + m] = scale * q_hi as f32;
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Byte index inside one 1024-byte W8A8 `weight.b` crouton (`kl in 0..32`, `nl in 0..32`).

@@ -22,6 +22,7 @@ enum oxn_moe_kind {
     OXN_MOE_Q4K_8X8      = 4u,  /* block_q4_Kx8  (1152 B / 8 rows x 256 K) */
     OXN_MOE_Q5K_8X8      = 5u,  /* block_q5_Kx8  (1408 B / 8 rows x 256 K) */
     OXN_MOE_Q6K_8X8      = 6u,  /* block_q6_Kx8  (1680 B / 8 rows x 256 K) */
+    OXN_MOE_W_W4A8       = 7u,  /* Wave 12 W4A8  (512 B nibbles / 32x32 tile + 256 B f32 scales & i32 bias / strip) */
 };
 
 /* Flags (a[13]) */
@@ -59,11 +60,15 @@ static inline uint32_t oxn_moe_desc_wslot(uint32_t raw, uint32_t flags, uint32_t
 static inline uint32_t oxn_moe_kind_valid(uint32_t kind) {
     return kind == OXN_MOE_LUT4_IQ4_XS || kind == OXN_MOE_LUT4_IQ3_S ||
            kind == OXN_MOE_LUT4_IQ3_XXS || kind == OXN_MOE_Q4K_8X8 ||
-           kind == OXN_MOE_Q5K_8X8 || kind == OXN_MOE_Q6K_8X8;
+           kind == OXN_MOE_Q5K_8X8 || kind == OXN_MOE_Q6K_8X8 ||
+           kind == OXN_MOE_W_W4A8;
 }
 
-/* Bytes for 32 output rows across K columns (K multiple of 256) */
+/* Bytes for 32 output rows across K columns (K multiple of 256 for k-quants/LUT4, multiple of 64 for W4A8) */
 static inline uint32_t oxn_moe_strip32_bytes(uint32_t kind, uint32_t K) {
+    if (kind == OXN_MOE_W_W4A8) {
+        return (K / 32u) * 512u + 256u; /* (K/32) x 512 B packed int4 croutons + 128 B f32 scales + 128 B i32 bias */
+    }
     const uint32_t nb = K / 256u;
     switch (kind) {
         case OXN_MOE_LUT4_IQ4_XS:
@@ -87,6 +92,43 @@ static inline size_t oxn_moe_matrix_bytes(uint32_t kind, uint32_t O, uint32_t K)
 
 static inline uint32_t oxn_moe_au2048(uint32_t v) { return (v + 2047u) & ~2047u; }
 
+/* Wave 12 W4A8 VTCM planner (2-pass prebuilt-bias HMX + zero-scalar-VTCM HVX pipeline):
+ *   8192 B hdr + 32768 B per-worker SwiGLU scratch (8 x 4 KiB)
+ *   + (dbl_abuf ? 2 : 1) * (act_ub + act_sc) + raw_buf + gbuf + mid_ub + mid_sc
+ *   + 2*sbuf + 2*wbuf + 3*wt_sc + 2*wt_bias2(512B/col) + 2*out_slot(2-pass) + 2*obuf */
+static inline uint64_t oxn_moe_ffn_vtcm_need_w4a8(uint32_t K, uint32_t FF,
+                                                  uint32_t R_cap, uint32_t C_gu, uint32_t C_dn,
+                                                  int dbl_abuf) {
+    const uint32_t r64_cap  = (R_cap + 1u) >> 1;
+    const uint32_t nkt_k    = K / 32u;
+    const uint32_t nkt_ff   = FF / 32u;
+    const uint32_t c_max    = C_dn > C_gu ? C_dn : C_gu;
+    const uint32_t gu_strip = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, K);
+    const uint32_t dn_strip = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, FF);
+    const uint32_t act_ub   = oxn_moe_au2048(r64_cap * nkt_k * 2048u);
+    const uint32_t act_sc   = oxn_moe_au2048(r64_cap * 64u * 4u);
+    const uint32_t raw_sz   = oxn_moe_au2048(R_cap * nkt_k * 2048u);
+    const uint32_t gbuf_sz  = oxn_moe_au2048(R_cap * nkt_ff * 2048u);
+    const uint32_t mid_ub   = oxn_moe_au2048(r64_cap * nkt_ff * 2048u);
+    const uint32_t mid_sc   = oxn_moe_au2048(r64_cap * 64u * 4u);
+    const uint32_t s_max    = (C_gu * gu_strip > C_dn * dn_strip) ? (C_gu * gu_strip) : (C_dn * dn_strip);
+    const uint32_t s_blk_sz = oxn_moe_au2048(s_max + 128u);
+    const uint32_t w_gu     = C_gu * nkt_k * 1024u;
+    const uint32_t w_dn     = C_dn * nkt_ff * 1024u;
+    const uint32_t w_blk_sz = oxn_moe_au2048(w_gu > w_dn ? w_gu : w_dn);
+    const uint32_t sc_sz    = oxn_moe_au2048(c_max * 128u);
+    const uint32_t bias2_sz = oxn_moe_au2048(c_max * 512u);
+    const uint32_t out_slot = oxn_moe_au2048(2u * r64_cap * c_max * 2048u);
+    const uint32_t o_blk_sz = oxn_moe_au2048(R_cap * c_max * 2048u);
+    const uint64_t n_act    = dbl_abuf ? 2ull : 1ull;
+    return 8192ull + 32768ull
+         + n_act * ((uint64_t)act_ub + (uint64_t)act_sc)
+         + (uint64_t)raw_sz + (uint64_t)gbuf_sz + (uint64_t)mid_ub + (uint64_t)mid_sc
+         + 2ull * s_blk_sz + 2ull * w_blk_sz
+         + 3ull * sc_sz + 2ull * bias2_sz
+         + 2ull * out_slot + 2ull * o_blk_sz;
+}
+
 /* Exact VTCM bytes needed by oxn_moe_ffn_run for (K, FF, gate_kind, down_kind, R_cap, C_gu, C_dn, flags, dbl_abuf).
  * Matches Wave 11A oxn_moe_ffn.c layout:
  *   8192 B hdr + act_bytes + gbuf + max(ubuf, 2*obuf) + 2*sbuf + 2*wbuf,
@@ -94,6 +136,9 @@ static inline uint32_t oxn_moe_au2048(uint32_t v) { return (v + 2047u) & ~2047u;
 static inline uint64_t oxn_moe_ffn_vtcm_need_ex(uint32_t K, uint32_t FF, uint32_t gate_kind, uint32_t down_kind,
                                                 uint32_t R_cap, uint32_t C_gu, uint32_t C_dn,
                                                 uint32_t flags, int dbl_abuf) {
+    if (gate_kind == OXN_MOE_W_W4A8 || down_kind == OXN_MOE_W_W4A8) {
+        return oxn_moe_ffn_vtcm_need_w4a8(K, FF, R_cap, C_gu, C_dn, dbl_abuf);
+    }
     const uint32_t nkt_k  = K / 32u;
     const uint32_t nkt_ff = FF / 32u;
     const uint32_t gu_strip = oxn_moe_strip32_bytes(gate_kind, K);
@@ -124,7 +169,12 @@ static inline uint64_t oxn_moe_ffn_vtcm_need(uint32_t K, uint32_t FF, uint32_t g
 static inline uint64_t oxn_moe_ffn_vtcm_min(uint32_t K, uint32_t FF, uint32_t gate_kind, uint32_t down_kind,
                                             uint32_t flags) {
     const uint32_t nkt_ff = FF / 32u;
+    const uint32_t nkt_k  = K / 32u;
     const uint32_t c_min  = nkt_ff < 4u ? nkt_ff : 4u;
+    if (gate_kind == OXN_MOE_W_W4A8 || down_kind == OXN_MOE_W_W4A8) {
+        const uint32_t c_dn_min = nkt_k < 4u ? nkt_k : 4u;
+        return oxn_moe_ffn_vtcm_need_w4a8(K, FF, 1u, c_min, c_dn_min, 0);
+    }
     return oxn_moe_ffn_vtcm_need(K, FF, gate_kind, down_kind, 1u, c_min, flags, 0);
 }
 
@@ -146,8 +196,11 @@ static inline int oxn_moe_ffn_check(const uint32_t *a, const struct oxn_slot_vie
     *detail = 0;
     const uint32_t K = a[8], FF = a[9], E = a[10];
     const uint32_t gk = a[11], dk = a[12], flags = a[13];
-    if (!K || (K % 256u) || K > 4096u || !FF || (FF % 256u) || FF > 4096u ||
+    const int is_w4a8 = (gk == OXN_MOE_W_W4A8 || dk == OXN_MOE_W_W4A8);
+    const uint32_t dim_align = is_w4a8 ? 64u : 256u;
+    if (!K || (K % dim_align) || K > 4096u || !FF || (FF % dim_align) || FF > 4096u ||
         !E || E > 256u || !oxn_moe_kind_valid(gk) || !oxn_moe_kind_valid(dk) ||
+        (is_w4a8 && gk != dk) ||
         (flags & ~OXN_MOE_F_KNOWN) != 0u) {
         *detail = K;
         return OXN_E_GEMM_DIMS;

@@ -8146,6 +8146,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        let is_w4a8 = plan.args_a.gate_kind == oxn::MOE_KIND_W4A8;
         let n_st = stage_r.end.saturating_sub(stage_r.start);
         loop {
             let u = stage_ctr.fetch_add(1, Relaxed);
@@ -8156,12 +8157,13 @@ impl<'a> Engine<'a> {
             let (e, w_off_rel) = plan.stage_list[si];
             // SAFETY: disjoint weight staging slots across threads.
             unsafe {
-                crate::npu_prefill::copy_expert_weights(
+                crate::npu_prefill::stage_expert_weights(
                     wge,
                     wue,
                     wde,
                     e as usize,
                     view.w_ptr.add(w_off_rel as usize),
+                    is_w4a8,
                 );
             }
         }
@@ -8175,12 +8177,13 @@ impl<'a> Engine<'a> {
             let item = plan.window_stage_list[wi];
             // SAFETY: disjoint layer-window slots across threads; copied ONCE per layer & shared by uA/uB.
             unsafe {
-                crate::npu_prefill::copy_expert_weights(
+                crate::npu_prefill::stage_expert_weights(
                     wge,
                     wue,
                     wde,
                     item.expert as usize,
                     item.dst_ptr,
+                    is_w4a8,
                 );
             }
         }
