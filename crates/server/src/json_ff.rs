@@ -28,8 +28,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokenizer::{attr, Token, Tokenizer};
 
-/// Maximum `$ref` expansion depth to guard against cyclic schemas.
-const MAX_REF_DEPTH: usize = 32;
+/// Maximum `$ref` / schema nesting depth to guard against pathological nesting.
+const MAX_REF_DEPTH: usize = 64;
+/// Hard cap on total compiled schema nodes (prevents memory exhaustion from huge or expanded schemas).
+const MAX_COMPILED_NODES: usize = 4096;
+/// Hard cap on total schema compilation node visits (guards degenerate DAG/union fan-out).
+const MAX_COMPILE_STEPS: usize = 16_384;
 /// Maximum JSON number total digits (prevents absurdly long numbers / non-finite f64 overflow).
 const MAX_NUMBER_DIGITS: u16 = 30;
 /// Maximum JSON number exponent magnitude (`1e300` is strictly finite in IEEE-754 `f64`).
@@ -66,6 +70,13 @@ pub struct JsonSchema {
     root: usize,
 }
 
+/// Union matching semantics (`anyOf` accepts >= 1 matching branch; `oneOf` requires == 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnionKind {
+    AnyOf,
+    OneOf,
+}
+
 #[derive(Clone, Debug)]
 enum SchemaNode {
     Object {
@@ -97,7 +108,8 @@ enum SchemaNode {
         min_items: usize,
         max_items: Option<usize>,
     },
-    OneOf {
+    Union {
+        kind: UnionKind,
         branches: Vec<usize>,
     },
     AnyValue,
@@ -162,12 +174,50 @@ pub fn parse_response_format(rf: &Json) -> Result<Option<JsonSchema>, String> {
     }
 }
 
+struct CompileCtx<'a> {
+    root: &'a Json,
+    nodes: Vec<SchemaNode>,
+    /// Memoized local `$ref` targets (`ref_str -> compiled node index`) so acyclic `$ref` DAGs
+    /// share compiled nodes in O(1) instead of expanding exponentially.
+    ref_cache: HashMap<String, usize>,
+    /// Active `$ref` stack to reject cyclic `$ref` chains cleanly.
+    ref_in_progress: Vec<String>,
+    /// Total compile_node visits (bounded by `MAX_COMPILE_STEPS`).
+    steps: usize,
+}
+
+impl<'a> CompileCtx<'a> {
+    fn new(root: &'a Json) -> Self {
+        Self {
+            root,
+            nodes: Vec::new(),
+            ref_cache: HashMap::new(),
+            ref_in_progress: Vec::new(),
+            steps: 0,
+        }
+    }
+
+    fn push_node(&mut self, node: SchemaNode) -> Result<usize, String> {
+        if self.nodes.len() >= MAX_COMPILED_NODES {
+            return Err(format!(
+                "JSON schema exceeds maximum compiled node budget ({MAX_COMPILED_NODES})"
+            ));
+        }
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        Ok(idx)
+    }
+}
+
 impl JsonSchema {
     /// Compile a JSON Schema (`serde_json::Value`) into an indexed automaton schema.
     pub fn from_value(root_val: &Json) -> Result<Self, String> {
-        let mut nodes = Vec::new();
-        let root = compile_node(root_val, root_val, &mut nodes, 0)?;
-        Ok(Self { nodes, root })
+        let mut ctx = CompileCtx::new(root_val);
+        let root = compile_node(root_val, &mut ctx, 0)?;
+        Ok(Self {
+            nodes: ctx.nodes,
+            root,
+        })
     }
 
     /// Create a fresh byte-level automaton at the start of this schema.
@@ -213,20 +263,19 @@ fn resolve_ref<'a>(root: &'a Json, ref_str: &str) -> Result<&'a Json, String> {
         .ok_or_else(|| format!("unresolved JSON schema $ref \"{ref_str}\""))
 }
 
-fn compile_node(
-    val: &Json,
-    root: &Json,
-    nodes: &mut Vec<SchemaNode>,
-    depth: usize,
-) -> Result<usize, String> {
+fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<usize, String> {
     if depth > MAX_REF_DEPTH {
         return Err("JSON schema nesting/$ref depth exceeded limit".into());
     }
+    ctx.steps += 1;
+    if ctx.steps > MAX_COMPILE_STEPS {
+        return Err(format!(
+            "JSON schema compilation work budget exceeded ({MAX_COMPILE_STEPS} steps)"
+        ));
+    }
     if let Some(b) = val.as_bool() {
         if b {
-            let idx = nodes.len();
-            nodes.push(SchemaNode::AnyValue);
-            return Ok(idx);
+            return ctx.push_node(SchemaNode::AnyValue);
         } else {
             return Err("boolean `false` schema cannot be satisfied".into());
         }
@@ -236,18 +285,27 @@ fn compile_node(
         .ok_or_else(|| "JSON schema must be an object or boolean".to_string())?;
 
     if let Some(ref_str) = obj.get("$ref").and_then(Json::as_str) {
-        let target = resolve_ref(root, ref_str)?;
-        return compile_node(target, root, nodes, depth + 1);
+        if ctx.ref_in_progress.iter().any(|r| r == ref_str) {
+            return Err(format!("cyclic JSON schema $ref \"{ref_str}\""));
+        }
+        if let Some(&cached) = ctx.ref_cache.get(ref_str) {
+            return Ok(cached);
+        }
+        let target = resolve_ref(ctx.root, ref_str)?;
+        ctx.ref_in_progress.push(ref_str.to_string());
+        let res = compile_node(target, ctx, depth + 1);
+        ctx.ref_in_progress.pop();
+        let idx = res?;
+        ctx.ref_cache.insert(ref_str.to_string(), idx);
+        return Ok(idx);
     }
 
     // `const`: single exact JSON value.
     if let Some(c) = obj.get("const") {
         let bytes = serde_json::to_vec(c).map_err(|e| format!("const serialize error: {e}"))?;
-        let idx = nodes.len();
-        nodes.push(SchemaNode::Enum {
+        return ctx.push_node(SchemaNode::Enum {
             candidates: vec![bytes],
         });
-        return Ok(idx);
     }
 
     // `enum`: finite set of exact JSON values.
@@ -266,13 +324,11 @@ fn compile_node(
                 candidates.push(bytes);
             }
         }
-        let idx = nodes.len();
-        nodes.push(SchemaNode::Enum { candidates });
-        return Ok(idx);
+        return ctx.push_node(SchemaNode::Enum { candidates });
     }
 
     // `anyOf` / `oneOf`.
-    for union_key in ["anyOf", "oneOf"] {
+    for (union_key, kind) in [("anyOf", UnionKind::AnyOf), ("oneOf", UnionKind::OneOf)] {
         if let Some(u) = obj.get(union_key) {
             let arr = u
                 .as_array()
@@ -282,14 +338,12 @@ fn compile_node(
             }
             let mut branches = Vec::with_capacity(arr.len());
             for sub in arr {
-                branches.push(compile_node(sub, root, nodes, depth + 1)?);
+                branches.push(compile_node(sub, ctx, depth + 1)?);
             }
             if branches.len() == 1 {
                 return Ok(branches[0]);
             }
-            let idx = nodes.len();
-            nodes.push(SchemaNode::OneOf { branches });
-            return Ok(idx);
+            return ctx.push_node(SchemaNode::Union { kind, branches });
         }
     }
 
@@ -305,14 +359,15 @@ fn compile_node(
                 .ok_or_else(|| "JSON schema \"type\" array elements must be strings".to_string())?;
             let mut cloned = obj.clone();
             cloned.insert("type".into(), Json::String(ts.to_string()));
-            branches.push(compile_node(&Json::Object(cloned), root, nodes, depth + 1)?);
+            branches.push(compile_node(&Json::Object(cloned), ctx, depth + 1)?);
         }
         if branches.len() == 1 {
             return Ok(branches[0]);
         }
-        let idx = nodes.len();
-        nodes.push(SchemaNode::OneOf { branches });
-        return Ok(idx);
+        return ctx.push_node(SchemaNode::Union {
+            kind: UnionKind::AnyOf,
+            branches,
+        });
     }
 
     let ty = obj.get("type").and_then(Json::as_str).or_else(|| {
@@ -346,7 +401,7 @@ fn compile_node(
                     None | Some(Json::Bool(true)) => Some(None),
                     Some(Json::Bool(false)) => None,
                     Some(sub @ Json::Object(_)) => {
-                        let sub_idx = compile_node(sub, root, nodes, depth + 1)?;
+                        let sub_idx = compile_node(sub, ctx, depth + 1)?;
                         Some(Some(sub_idx))
                     }
                     Some(_) => return Err(
@@ -361,7 +416,7 @@ fn compile_node(
                     .as_object()
                     .ok_or_else(|| "JSON schema \"properties\" must be an object".to_string())?;
                 for (k, v) in map {
-                    let schema = compile_node(v, root, nodes, depth + 1)?;
+                    let schema = compile_node(v, ctx, depth + 1)?;
                     let mut key_colon_bytes = encode_json_string_bytes(k);
                     key_colon_bytes.push(b':');
                     let required = req_names.iter().any(|r| r == k);
@@ -378,11 +433,7 @@ fn compile_node(
                 if !props.iter().any(|p| &p.name == r) {
                     let schema = match additional {
                         Some(Some(sub_idx)) => sub_idx,
-                        Some(None) => {
-                            let idx = nodes.len();
-                            nodes.push(SchemaNode::AnyValue);
-                            idx
-                        }
+                        Some(None) => ctx.push_node(SchemaNode::AnyValue)?,
                         None => {
                             return Err(format!(
                                 "required property \"{r}\" not in \"properties\" with additionalProperties: false"
@@ -408,14 +459,12 @@ fn compile_node(
 
             let ordered_strict = additional.is_none() && props.iter().all(|p| p.required);
 
-            let idx = nodes.len();
-            nodes.push(SchemaNode::Object {
+            ctx.push_node(SchemaNode::Object {
                 props,
                 required_indices,
                 additional,
                 ordered_strict,
-            });
-            Ok(idx)
+            })
         }
         Some("string") => {
             let min_len = obj
@@ -434,38 +483,16 @@ fn compile_node(
                     ));
                 }
             }
-            let idx = nodes.len();
-            nodes.push(SchemaNode::String { min_len, max_len });
-            Ok(idx)
+            ctx.push_node(SchemaNode::String { min_len, max_len })
         }
-        Some("integer") => {
-            let idx = nodes.len();
-            nodes.push(SchemaNode::Integer);
-            Ok(idx)
-        }
-        Some("number") => {
-            let idx = nodes.len();
-            nodes.push(SchemaNode::Number);
-            Ok(idx)
-        }
-        Some("boolean") => {
-            let idx = nodes.len();
-            nodes.push(SchemaNode::Boolean);
-            Ok(idx)
-        }
-        Some("null") => {
-            let idx = nodes.len();
-            nodes.push(SchemaNode::Null);
-            Ok(idx)
-        }
+        Some("integer") => ctx.push_node(SchemaNode::Integer),
+        Some("number") => ctx.push_node(SchemaNode::Number),
+        Some("boolean") => ctx.push_node(SchemaNode::Boolean),
+        Some("null") => ctx.push_node(SchemaNode::Null),
         Some("array") => {
             let item = match obj.get("items") {
-                Some(sub) => compile_node(sub, root, nodes, depth + 1)?,
-                None => {
-                    let idx = nodes.len();
-                    nodes.push(SchemaNode::AnyValue);
-                    idx
-                }
+                Some(sub) => compile_node(sub, ctx, depth + 1)?,
+                None => ctx.push_node(SchemaNode::AnyValue)?,
             };
             let min_items = obj
                 .get("minItems")
@@ -483,19 +510,13 @@ fn compile_node(
                     ));
                 }
             }
-            let idx = nodes.len();
-            nodes.push(SchemaNode::Array {
+            ctx.push_node(SchemaNode::Array {
                 item,
                 min_items,
                 max_items,
-            });
-            Ok(idx)
+            })
         }
-        None => {
-            let idx = nodes.len();
-            nodes.push(SchemaNode::AnyValue);
-            Ok(idx)
-        }
+        None => ctx.push_node(SchemaNode::AnyValue),
         Some(other) => Err(format!("unsupported JSON schema type \"{other}\"")),
     }
 }
@@ -509,7 +530,19 @@ enum StrPhase {
     OpenQuote,
     Body,
     Escape,
-    UnicodeHex(u8),
+    /// Parsing 4 hex digits of `\uXXXX` (`rem` in `1..=4`, `acc` accumulates parsed nibbles).
+    UnicodeHex {
+        rem: u8,
+        acc: u16,
+    },
+    /// Immediately after a high surrogate `\uD800..=\uDBFF`: MUST see `\` next.
+    SurrogateBackslash,
+    /// Immediately after `\uD800..=\uDBFF\`: MUST see `u` next.
+    SurrogateU,
+    /// Parsing 4 hex digits of the low surrogate `\uDC00..=\uDFFF` (`rem` in `1..=4`).
+    LowSurrogateHex {
+        rem: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -614,7 +647,8 @@ enum Frame {
         count: usize,
         phase: ArrPhase,
     },
-    OneOf {
+    Union {
+        kind: UnionKind,
         branches: Vec<JsonAutomaton>,
     },
     /// Generic JSON value (`additionalProperties: true` / untyped schema).
@@ -680,8 +714,12 @@ impl JsonAutomaton {
                         return active.iter().any(|&ci| candidates[ci].len() == *pos);
                     }
                 }
-                Frame::OneOf { branches } => {
-                    return branches.iter().any(|b| b.is_complete());
+                Frame::Union { kind, branches } => {
+                    let complete_count = branches.iter().filter(|b| b.is_complete()).count();
+                    return match kind {
+                        UnionKind::AnyOf => complete_count >= 1,
+                        UnionKind::OneOf => complete_count == 1,
+                    };
                 }
                 _ => {}
             }
@@ -782,7 +820,8 @@ impl JsonAutomaton {
                 };
                 b_true.normalize();
                 b_false.normalize();
-                self.stack.push(Frame::OneOf {
+                self.stack.push(Frame::Union {
+                    kind: UnionKind::AnyOf,
                     branches: vec![b_true, b_false],
                 });
             }
@@ -827,7 +866,7 @@ impl JsonAutomaton {
                     });
                 }
             }
-            SchemaNode::OneOf { branches } => {
+            SchemaNode::Union { kind, branches } => {
                 let mut sub = Vec::with_capacity(branches.len());
                 for &b_idx in branches {
                     let mut a = JsonAutomaton {
@@ -839,7 +878,10 @@ impl JsonAutomaton {
                     a.normalize();
                     sub.push(a);
                 }
-                self.stack.push(Frame::OneOf { branches: sub });
+                self.stack.push(Frame::Union {
+                    kind: *kind,
+                    branches: sub,
+                });
             }
             SchemaNode::AnyValue => {
                 self.stack.push(Frame::AnyValueStart);
@@ -889,8 +931,8 @@ impl JsonAutomaton {
                         });
                     }
                 }
-                Frame::OneOf { branches } if branches.len() == 1 => {
-                    let Some(Frame::OneOf { mut branches }) = self.stack.pop() else {
+                Frame::Union { branches, .. } if branches.len() == 1 => {
+                    let Some(Frame::Union { mut branches, .. }) = self.stack.pop() else {
                         unreachable!()
                     };
                     let mut only = branches.pop().unwrap();
@@ -1237,19 +1279,18 @@ impl JsonAutomaton {
                         }
                     }
                 }
-                Frame::OneOf { branches } => {
+                Frame::Union { kind, branches } => {
+                    let kind = *kind;
                     let mut survivors = Vec::new();
-                    let mut any_finished_parent = false;
+                    let mut complete_count = 0usize;
                     let old_branches = std::mem::take(branches);
                     for br in old_branches {
-                        if br.is_complete() && !br.can_accept_any_byte() {
-                            any_finished_parent = true;
+                        if br.is_complete() {
+                            complete_count += 1;
                         }
                         let mut try_br = br.clone();
                         if try_br.step_byte(b) {
                             survivors.push(try_br);
-                        } else if br.is_complete() {
-                            any_finished_parent = true;
                         }
                     }
                     if !survivors.is_empty() {
@@ -1257,7 +1298,11 @@ impl JsonAutomaton {
                         self.normalize();
                         return true;
                     }
-                    if any_finished_parent {
+                    let parent_ok = match kind {
+                        UnionKind::AnyOf => complete_count >= 1,
+                        UnionKind::OneOf => complete_count == 1,
+                    };
+                    if parent_ok {
                         self.stack.pop();
                         self.normalize();
                         if self.complete {
@@ -1451,8 +1496,9 @@ impl JsonAutomaton {
         }
     }
 
-    /// Check whether `bytes` is a valid continuation from `self`, reusing `scratch` to avoid
-    /// per-token heap allocations during vocabulary masking.
+    /// Check whether `bytes` is a valid continuation from `self` leading to a live or complete
+    /// state (avoiding dead ends such as overlapping `oneOf` terminations), reusing `scratch` to
+    /// avoid per-token heap allocations during vocabulary masking.
     fn can_accept_bytes_with_scratch(&self, bytes: &[u8], scratch: &mut JsonAutomaton) -> bool {
         if bytes.is_empty() {
             return false;
@@ -1463,7 +1509,7 @@ impl JsonAutomaton {
                 return false;
             }
         }
-        true
+        scratch.is_complete() || scratch.can_accept_any_byte()
     }
 
     /// Check whether `bytes` is a valid continuation from the current state (without mutating `self`).
@@ -1477,7 +1523,7 @@ impl JsonAutomaton {
                 return false;
             }
         }
-        true
+        copy.is_complete() || copy.can_accept_any_byte()
     }
 
     /// Advance `self` by `bytes`. Returns `false` if any byte was rejected.
@@ -1745,18 +1791,22 @@ impl JsonAutomaton {
                     }
                 }
             }
-            Frame::OneOf { branches } => {
-                let mut any_complete = false;
+            Frame::Union { kind, branches } => {
+                let mut complete_count = 0usize;
                 for br in branches {
                     if br.is_complete() {
-                        any_complete = true;
+                        complete_count += 1;
                     }
                     let bb = br.allowed_first_bytes();
                     for i in 0..4 {
                         bits[i] |= bb[i];
                     }
                 }
-                if any_complete && self.stack.len() > 1 {
+                let parent_ok = match kind {
+                    UnionKind::AnyOf => complete_count >= 1,
+                    UnionKind::OneOf => complete_count == 1,
+                };
+                if parent_ok && self.stack.len() > 1 {
                     let mut parent = self.clone();
                     parent.stack.pop();
                     parent.normalize();
@@ -2010,27 +2060,95 @@ fn step_json_string(
                 if let Some(buf) = record_raw.as_mut() {
                     buf.push(b);
                 }
-                *phase = StrPhase::UnicodeHex(4);
+                *phase = StrPhase::UnicodeHex { rem: 4, acc: 0 };
                 StrStep::Continue
             }
             _ => StrStep::Reject,
         },
-        StrPhase::UnicodeHex(rem) => {
-            if b.is_ascii_hexdigit() {
+        StrPhase::UnicodeHex { rem, acc } => {
+            let Some(nib) = hex_nibble(b) else {
+                return StrStep::Reject;
+            };
+            // Reject lone low surrogates (`\uDC00..=\uDFFF`) immediately on the 2nd hex digit!
+            if rem == 3 && acc == 0xD && nib >= 0xC {
+                return StrStep::Reject;
+            }
+            if let Some(buf) = record_raw.as_mut() {
+                buf.push(b);
+            }
+            let next_acc = (acc << 4) | (nib as u16);
+            if rem <= 1 {
+                if (0xD800..=0xDBFF).contains(&next_acc) {
+                    // High surrogate: must be immediately followed by `\uDC00..=\uDFFF`;
+                    // do NOT increment `chars_written` until the low surrogate completes!
+                    *phase = StrPhase::SurrogateBackslash;
+                } else if (0xDC00..=0xDFFF).contains(&next_acc) {
+                    return StrStep::Reject;
+                } else {
+                    *phase = StrPhase::Body;
+                    *chars_written += 1;
+                }
+            } else {
+                *phase = StrPhase::UnicodeHex {
+                    rem: rem - 1,
+                    acc: next_acc,
+                };
+            }
+            StrStep::Continue
+        }
+        StrPhase::SurrogateBackslash => {
+            if b == b'\\' {
                 if let Some(buf) = record_raw.as_mut() {
                     buf.push(b);
                 }
-                if rem <= 1 {
-                    *phase = StrPhase::Body;
-                    *chars_written += 1;
-                } else {
-                    *phase = StrPhase::UnicodeHex(rem - 1);
-                }
+                *phase = StrPhase::SurrogateU;
                 StrStep::Continue
             } else {
                 StrStep::Reject
             }
         }
+        StrPhase::SurrogateU => {
+            if b == b'u' {
+                if let Some(buf) = record_raw.as_mut() {
+                    buf.push(b);
+                }
+                *phase = StrPhase::LowSurrogateHex { rem: 4 };
+                StrStep::Continue
+            } else {
+                StrStep::Reject
+            }
+        }
+        StrPhase::LowSurrogateHex { rem } => {
+            let valid = match rem {
+                4 => matches!(b, b'd' | b'D'),
+                3 => matches!(b, b'c'..=b'f' | b'C'..=b'F'),
+                _ => b.is_ascii_hexdigit(),
+            };
+            if !valid {
+                return StrStep::Reject;
+            }
+            if let Some(buf) = record_raw.as_mut() {
+                buf.push(b);
+            }
+            if rem <= 1 {
+                // Escaped surrogate pair `\uD800..\uDBFF\uDC00..\uDFFF` is ONE Unicode scalar value!
+                *phase = StrPhase::Body;
+                *chars_written += 1;
+            } else {
+                *phase = StrPhase::LowSurrogateHex { rem: rem - 1 };
+            }
+            StrStep::Continue
+        }
+    }
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -2077,17 +2195,51 @@ fn set_string_allowed_bytes(
                 set(bits, b);
             }
         }
-        StrPhase::UnicodeHex(_) => {
+        StrPhase::UnicodeHex { rem, acc } => {
             for b in b'0'..=b'9' {
                 set(bits, b);
             }
-            for b in b'a'..=b'f' {
-                set(bits, b);
-            }
-            for b in b'A'..=b'F' {
-                set(bits, b);
+            if rem == 3 && acc == 0xD {
+                // Only `0..=B` allowed after `\uD` (rejects lone low surrogates `\uDC00..=\uDFFF`).
+                for b in [b'a', b'b', b'A', b'B'] {
+                    set(bits, b);
+                }
+            } else {
+                for b in b'a'..=b'f' {
+                    set(bits, b);
+                }
+                for b in b'A'..=b'F' {
+                    set(bits, b);
+                }
             }
         }
+        StrPhase::SurrogateBackslash => set(bits, b'\\'),
+        StrPhase::SurrogateU => set(bits, b'u'),
+        StrPhase::LowSurrogateHex { rem } => match rem {
+            4 => {
+                set(bits, b'd');
+                set(bits, b'D');
+            }
+            3 => {
+                for b in b'c'..=b'f' {
+                    set(bits, b);
+                }
+                for b in b'C'..=b'F' {
+                    set(bits, b);
+                }
+            }
+            _ => {
+                for b in b'0'..=b'9' {
+                    set(bits, b);
+                }
+                for b in b'a'..=b'f' {
+                    set(bits, b);
+                }
+                for b in b'A'..=b'F' {
+                    set(bits, b);
+                }
+            }
+        },
     }
 }
 
@@ -3347,6 +3499,450 @@ mod tests {
             .unwrap()
             .contains("not supported"));
 
+        // 3) `/completion` with token-ID array and mixed string/token-ID array + json_schema!
+        let prompt_ids: Vec<u32> = st.tok.encode("Call tool:", true, true);
+        let (code_arr, resp_arr) = post_json(
+            addr,
+            "/completion",
+            &json!({
+                "prompt": prompt_ids,
+                "temperature": 0.0,
+                "n_predict": 160,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": { "name": "tool_call", "strict": true, "schema": schema_val }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(code_arr, 200, "{resp_arr}");
+        let arr_content = resp_arr["content"].as_str().unwrap();
+        schema
+            .validate_json(arr_content)
+            .unwrap_or_else(|e| panic!("token-array /completion invalid: {e}\n{arr_content}"));
+
+        let mixed_prompt = json!(["Call tool", prompt_ids[0]]);
+        let (code_mix, resp_mix) = post_json(
+            addr,
+            "/completion",
+            &json!({
+                "prompt": mixed_prompt,
+                "temperature": 0.0,
+                "n_predict": 160,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": { "name": "tool_call", "strict": true, "schema": schema_val }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(code_mix, 200, "{resp_mix}");
+        schema
+            .validate_json(resp_mix["content"].as_str().unwrap())
+            .expect("mixed-array /completion invalid");
+
+        // Out-of-vocab token ID in `/completion` array -> 400!
+        let (code_oov, resp_oov) = post_json(
+            addr,
+            "/completion",
+            &json!({
+                "prompt": [999_999],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": { "name": "tool_call", "strict": true, "schema": schema_val }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(code_oov, 400, "{resp_oov}");
+
+        srv.abort();
+    }
+
+    #[test]
+    fn json_ff_ref_memoization_and_node_budget() {
+        // 1) Acyclic 25-level binary-branching `$ref` DAG ("billion laughs": 2^25 = 33.5M paths):
+        //    memoization compiles it cleanly into < 100 shared nodes instead of exhausting RAM!
+        let mut defs = serde_json::Map::new();
+        defs.insert("d0".into(), json!({ "type": "string", "maxLength": 4 }));
+        for i in 1..=25 {
+            let prev = format!("#/$defs/d{}", i - 1);
+            defs.insert(
+                format!("d{i}"),
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["a", "b"],
+                    "properties": {
+                        "a": { "$ref": prev },
+                        "b": { "$ref": prev }
+                    }
+                }),
+            );
+        }
+        let dag_schema = json!({
+            "$defs": defs,
+            "$ref": "#/$defs/d25"
+        });
+        let compiled = JsonSchema::from_value(&dag_schema)
+            .expect("memoized acyclic $ref DAG must compile cleanly");
+        assert!(
+            compiled.nodes.len() < 64,
+            "expected shared DAG nodes (< 64), got {}",
+            compiled.nodes.len()
+        );
+
+        // 2) Cyclic `$ref` is rejected cleanly!
+        let cyclic = json!({
+            "$defs": {
+                "a": { "$ref": "#/$defs/b" },
+                "b": { "$ref": "#/$defs/a" }
+            },
+            "$ref": "#/$defs/a"
+        });
+        let err = JsonSchema::from_value(&cyclic).unwrap_err();
+        assert!(err.contains("cyclic"), "unexpected cyclic error: {err}");
+
+        // 3) Flat schema exceeding `MAX_COMPILED_NODES` (4096) is rejected cleanly (400 error)!
+        let mut huge_props = serde_json::Map::new();
+        for i in 0..(MAX_COMPILED_NODES + 64) {
+            huge_props.insert(format!("k{i}"), json!({ "type": "integer" }));
+        }
+        let huge_schema = json!({
+            "type": "object",
+            "properties": huge_props
+        });
+        let err = JsonSchema::from_value(&huge_schema).unwrap_err();
+        assert!(err.contains("budget"), "unexpected budget error: {err}");
+    }
+
+    #[test]
+    fn json_ff_oneof_exclusive_matching() {
+        // 1) Top-level `oneOf: [integer, number]`: integers match BOTH branches -> MUST reject!
+        let one_of_num = JsonSchema::from_value(&json!({
+            "oneOf": [{ "type": "integer" }, { "type": "number" }]
+        }))
+        .unwrap();
+        assert!(one_of_num.validate_json("1").is_err());
+        assert!(one_of_num.validate_json("42").is_err());
+        assert!(one_of_num.validate_json("-0").is_err());
+        assert!(one_of_num.validate_json("1.5").is_ok());
+        assert!(one_of_num.validate_json("1e2").is_ok());
+
+        // Contrast: `anyOf: [integer, number]` accepts BOTH integers and floats.
+        let any_of_num = JsonSchema::from_value(&json!({
+            "anyOf": [{ "type": "integer" }, { "type": "number" }]
+        }))
+        .unwrap();
+        assert!(any_of_num.validate_json("1").is_ok());
+        assert!(any_of_num.validate_json("1.5").is_ok());
+
+        // 2) Nested `oneOf` inside an object rejects `{"x":1}` and accepts `{"x":1.5}`!
+        let nested = Arc::new(
+            JsonSchema::from_value(&json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["x"],
+                "properties": {
+                    "x": { "oneOf": [{ "type": "integer" }, { "type": "number" }] }
+                }
+            }))
+            .unwrap(),
+        );
+        assert!(nested.validate_json(r#"{"x":1}"#).is_err());
+        assert!(nested.validate_json(r#"{"x":1.5}"#).is_ok());
+
+        // Constrained decoding on `nested` MUST produce a valid non-integer float!
+        let tok = make_test_tokenizer();
+        let prompt = tok.encode("Generate float x:", false, false);
+        let gp = GenParams {
+            n_predict: 64,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            json_schema: Some(Arc::clone(&nested)),
+            json_ff: true,
+            ..Default::default()
+        };
+        let mut w = Worker::new(CausalMockEngine::new(tok.n_vocab(), 256), 64);
+        let r = w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+        nested
+            .validate_json(&r.text)
+            .unwrap_or_else(|e| panic!("oneOf constrained decode invalid: {e}\n{}", r.text));
+
+        // 3) Overlapping string `oneOf: [{const: "a"}, {type: "string"}]` rejects `"a"`, accepts `"ab"`,
+        //    and rejects closing `"` immediately after `"a` (dead-end prevention)!
+        let one_of_str = JsonSchema::from_value(&json!({
+            "oneOf": [{ "const": "a" }, { "type": "string" }]
+        }))
+        .unwrap();
+        assert!(one_of_str.validate_json(r#""a""#).is_err());
+        assert!(one_of_str.validate_json(r#""ab""#).is_ok());
+        assert!(one_of_str.validate_json(r#""b""#).is_ok());
+        let mut auto = one_of_str.start_automaton();
+        assert!(auto.advance_bytes(b"\"a"));
+        assert!(
+            !auto.can_accept_bytes(b"\""),
+            "closing quote after \"a must be rejected to prevent oneOf dead end"
+        );
+        assert!(auto.can_accept_bytes(b"b\""));
+    }
+
+    #[test]
+    fn json_ff_surrogate_pair_unicode_scalar_counting() {
+        let len1 = JsonSchema::from_value(&json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1
+        }))
+        .unwrap();
+        // Valid escaped surrogate pair (`\uD83D\uDE80` = U+1F680 🚀) is 1 Unicode scalar value!
+        assert!(len1.validate_json(r#""\uD83D\uDE80""#).is_ok());
+        assert!(len1.validate_json(r#""\ud83d\ude80""#).is_ok());
+        // Surrogate pair + ASCII char is 2 scalar values -> rejected by maxLength: 1!
+        assert!(len1.validate_json(r#""\uD83D\uDE80a""#).is_err());
+        // Lone high surrogate, lone low surrogate, and mismatched high+BMP MUST be rejected!
+        assert!(len1.validate_json(r#""\uD83D""#).is_err());
+        assert!(len1.validate_json(r#""\uDE80""#).is_err());
+        assert!(len1.validate_json(r#""\uD83D\u0041""#).is_err());
+        assert!(len1.validate_json(r#""\uD83Dx""#).is_err());
+
+        let len2 = JsonSchema::from_value(&json!({
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 2
+        }))
+        .unwrap();
+        // Single surrogate pair MUST fail minLength: 2 (it is 1 char, not 2)!
+        assert!(len2.validate_json(r#""\uD83D\uDE80""#).is_err());
+        assert!(len2.validate_json(r#""\uD83D\uDE80!""#).is_ok());
+    }
+
+    #[test]
+    fn json_ff_constrained_logprobs_and_forced_singleton_probs() {
+        let tok = make_test_tokenizer();
+        let schema = Arc::new(
+            JsonSchema::from_value(&json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["ok"],
+                "properties": {
+                    "ok": { "type": "boolean" }
+                }
+            }))
+            .unwrap(),
+        );
+        let prompt = tok.encode("Return ok:", false, false);
+        let gp_step = GenParams {
+            n_predict: 32,
+            n_probs: 5,
+            sampling: SamplingParams {
+                temperature: 0.0,
+                ..Default::default()
+            },
+            json_schema: Some(Arc::clone(&schema)),
+            json_ff: false,
+            ..Default::default()
+        };
+        let gp_ff = GenParams {
+            json_ff: true,
+            ..gp_step.clone()
+        };
+
+        let mut ws = Worker::new(CausalMockEngine::new(tok.n_vocab(), 256), 64);
+        let mut wf = Worker::new(CausalMockEngine::new(tok.n_vocab(), 256), 64);
+        let rs = ws.generate(&tok, &prompt, &gp_step, &mut |_| true).unwrap();
+        let rf = wf.generate(&tok, &prompt, &gp_ff, &mut |_| true).unwrap();
+
+        assert_eq!(rf.tokens, rs.tokens);
+        assert_eq!(rf.text, rs.text);
+        assert_eq!(rf.probs.len(), rs.probs.len());
+        assert_eq!(rf.probs.len(), rf.n_decoded);
+        schema.validate_json(&rf.text).unwrap();
+
+        // Re-walk the automaton alongside `rf.probs` to verify EVERY reported probability row
+        // contains ONLY valid constrained tokens and exact singleton `p = 1.0` for forced tokens!
+        let mut js = JsonConstrainedState::new(&schema, &tok, false);
+        for (i, (pf, ps)) in rf.probs.iter().zip(rs.probs.iter()).enumerate() {
+            assert_eq!(pf.id, ps.id, "token id mismatch at prob row {i}");
+            assert!(
+                (pf.prob - ps.prob).abs() < 1e-6,
+                "prob mismatch at row {i}: ff={} vs step={}",
+                pf.prob,
+                ps.prob
+            );
+            assert_eq!(pf.top.len(), ps.top.len(), "top len mismatch at row {i}");
+            if let Some(ft) = js.peek_forced_token() {
+                assert_eq!(pf.id, ft);
+                assert_eq!(pf.prob, 1.0, "forced token must have prob=1.0");
+                assert_eq!(pf.top.len(), 1);
+                assert_eq!(pf.top[0].id, ft);
+                assert_eq!(pf.top[0].prob, 1.0);
+            } else {
+                let valid = js.valid_token_ids();
+                assert!(
+                    !pf.top.is_empty(),
+                    "free-form step {i} must report non-empty top probs"
+                );
+                for entry in &pf.top {
+                    assert!(
+                        valid.contains(&entry.id),
+                        "invalid schema token {} ({:?}) leaked into top_probs at step {i}",
+                        entry.id,
+                        String::from_utf8_lossy(&entry.piece)
+                    );
+                }
+                let top_sum: f32 = pf.top.iter().map(|e| e.prob).sum();
+                assert!(
+                    top_sum <= 1.001 && pf.prob > 0.0,
+                    "unexpected constrained prob distribution at step {i}: prob={} sum={top_sum}",
+                    pf.prob
+                );
+            }
+            assert!(js.accept_token(&tok, pf.id));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn json_ff_http_non_streaming_disconnect_cancels_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        /// Mock engine that spins briefly during prefill until the server's cancel flag is raised.
+        struct CancelCheckEngine {
+            n_vocab: usize,
+            cancel: Option<Arc<AtomicBool>>,
+            saw_cancel: Arc<AtomicBool>,
+            entered: Arc<AtomicBool>,
+            logits: Vec<f32>,
+            n_past: usize,
+        }
+        impl Engine for CancelCheckEngine {
+            type Snapshot = usize;
+            fn n_ctx(&self) -> usize {
+                256
+            }
+            fn n_vocab(&self) -> usize {
+                self.n_vocab
+            }
+            fn n_past(&self) -> usize {
+                self.n_past
+            }
+            fn reset(&mut self) {
+                self.n_past = 0;
+            }
+            fn set_cancel(&mut self, flag: Option<Arc<AtomicBool>>) {
+                self.cancel = flag;
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> crate::engine::Result<&[f32]> {
+                self.entered.store(true, Ordering::SeqCst);
+                for _ in 0..400 {
+                    if self
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(Ordering::Relaxed))
+                    {
+                        self.saw_cancel.store(true, Ordering::SeqCst);
+                        return Err(EngineError(format!(
+                            "{} disconnected",
+                            crate::engine::CANCELLED_MARK
+                        )));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                self.n_past += tokens.len();
+                Ok(&self.logits)
+            }
+            fn snapshot(&mut self) -> crate::engine::Result<Self::Snapshot> {
+                Ok(self.n_past)
+            }
+            fn restore(&mut self, snap: &Self::Snapshot) -> crate::engine::Result<()> {
+                self.n_past = *snap;
+                Ok(())
+            }
+        }
+
+        let tok = make_test_tokenizer();
+        let n_vocab = tok.n_vocab();
+        let entered = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let eng = CancelCheckEngine {
+            n_vocab,
+            cancel: None,
+            saw_cancel: saw_cancel.clone(),
+            entered: entered.clone(),
+            logits: vec![0.0; n_vocab],
+            n_past: 0,
+        };
+        let worker = Worker::new(eng, 64);
+        let cfg = crate::service::Config {
+            model_name: "cancel-test".into(),
+            fast_alias: None,
+            model_path: "cancel.gguf".into(),
+            chat_opts: chat::ServerChatOptions::default(),
+            fingerprint: "fp_cancel".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let st = Arc::new(crate::service::State::new(cfg, tok, worker).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = st.clone();
+        let srv = tokio::spawn(async move {
+            let _ = crate::http::serve(st_srv, listener).await;
+        });
+
+        let payload = serde_json::to_vec(&json!({
+            "messages": [{"role": "user", "content": "disconnect me"}],
+            "stream": false,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "s",
+                    "schema": { "type": "object", "required": ["a"], "additionalProperties": false, "properties": { "a": { "type": "boolean" } } }
+                }
+            }
+        }))
+        .unwrap();
+
+        let entered_bg = entered.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                addr.port(),
+                payload.len()
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            stream.write_all(&payload).unwrap();
+            stream.flush().unwrap();
+            // Wait until the worker actually enters prefill, then abruptly drop the socket!
+            for _ in 0..200 {
+                if entered_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            drop(stream);
+        });
+        client.await.unwrap();
+
+        // Poll up to 1.5s for hyper disconnect -> DropCancel -> worker cancellation!
+        for _ in 0..150 {
+            if saw_cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "worker never entered structured prefill"
+        );
+        assert!(
+            saw_cancel.load(Ordering::SeqCst),
+            "non-streaming client disconnect did not cancel structured-output worker!"
+        );
         srv.abort();
     }
 

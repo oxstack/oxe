@@ -3920,7 +3920,7 @@ impl<E: Engine> Worker<E> {
         leading_tok: Option<Token>,
         on_partial: &mut dyn FnMut(Partial) -> bool,
     ) -> Result<Option<bool>, GenError> {
-        if !p.json_ff || p.n_probs > 0 || run.thinking_budget.is_some() {
+        if !p.json_ff || run.thinking_budget.is_some() {
             return Ok(None);
         }
         let forced = match run.json_state.as_ref() {
@@ -3945,6 +3945,18 @@ impl<E: Engine> Worker<E> {
             run.tokens.push(ft);
 
             let piece = piece_for(ft);
+            if p.n_probs > 0 {
+                run.probs_all.push(TokenProbs {
+                    id: ft,
+                    piece: piece.clone(),
+                    prob: 1.0,
+                    top: vec![ProbEntry {
+                        id: ft,
+                        piece: piece.clone(),
+                        prob: 1.0,
+                    }],
+                });
+            }
             run.generated.push_str(&run.dec.push(&piece));
             let incomplete = run.dec.has_pending();
             let mut has_next = true;
@@ -3990,11 +4002,13 @@ impl<E: Engine> Worker<E> {
                 } else {
                     String::new()
                 };
+                let rows = run.probs_all[run.probs_sent..].to_vec();
+                run.probs_sent = run.probs_all.len();
                 let go = on_partial(Partial {
                     text,
                     token: ft,
                     n_decoded: run.n_decoded,
-                    probs: Vec::new(),
+                    probs: rows,
                 });
                 if !go || p.cancelled() {
                     return Err(GenError::Cancelled);
@@ -4068,16 +4082,23 @@ impl<E: Engine> Worker<E> {
                 }
             }
             let forced = run.thinking_budget.as_ref().and_then(|b| b.forced());
+            let mut json_forced_singleton = false;
+            let mut masked_logits: Option<Vec<f32>> = None;
             let t = match (forced, run.next_tok.take()) {
                 (Some(t), _) | (None, Some(t)) => t,
                 (None, None) => {
                     if let Some(js) = run.json_state.as_mut() {
                         if let Some(ft) = js.peek_forced_token() {
+                            json_forced_singleton = true;
                             ft
                         } else {
                             let mut masked = run.logits.clone();
                             js.mask_logits(&mut masked);
-                            run.sampler.sample(&masked)
+                            let picked = run.sampler.sample(&masked);
+                            if p.n_probs > 0 {
+                                masked_logits = Some(masked);
+                            }
+                            picked
                         }
                     } else {
                         run.sampler.sample(&run.logits)
@@ -4094,21 +4115,53 @@ impl<E: Engine> Worker<E> {
             if diag {
                 run.dg.sample_ms += lap(&mut run.tk);
             }
-            // from the row the token was drawn from (penalties / logit_bias applied), before accept
-            let row = run.sampler.effective_row(&run.logits);
             let piece_for = |id| tok.piece(id, p.special || p.preserved_tokens.contains(&id));
-            let probs = (p.n_probs > 0).then(|| TokenProbs {
-                id: t,
-                piece: piece_for(t),
-                prob: token_prob(row, t),
-                top: top_probs(row, p.n_probs)
-                    .into_iter()
-                    .map(|(id, prob)| ProbEntry {
-                        id,
-                        piece: piece_for(id),
-                        prob,
-                    })
-                    .collect(),
+            let probs = (p.n_probs > 0).then(|| {
+                if json_forced_singleton {
+                    let piece = piece_for(t);
+                    TokenProbs {
+                        id: t,
+                        piece: piece.clone(),
+                        prob: 1.0,
+                        top: vec![ProbEntry {
+                            id: t,
+                            piece,
+                            prob: 1.0,
+                        }],
+                    }
+                } else if let Some(ref masked) = masked_logits {
+                    let row = run.sampler.effective_row(masked);
+                    TokenProbs {
+                        id: t,
+                        piece: piece_for(t),
+                        prob: token_prob(row, t),
+                        top: top_probs(row, p.n_probs)
+                            .into_iter()
+                            .filter(|&(id, _)| row[id as usize].is_finite())
+                            .map(|(id, prob)| ProbEntry {
+                                id,
+                                piece: piece_for(id),
+                                prob,
+                            })
+                            .collect(),
+                    }
+                } else {
+                    // from the row the token was drawn from (penalties / logit_bias applied), before accept
+                    let row = run.sampler.effective_row(&run.logits);
+                    TokenProbs {
+                        id: t,
+                        piece: piece_for(t),
+                        prob: token_prob(row, t),
+                        top: top_probs(row, p.n_probs)
+                            .into_iter()
+                            .map(|(id, prob)| ProbEntry {
+                                id,
+                                piece: piece_for(id),
+                                prob,
+                            })
+                            .collect(),
+                    }
+                }
             });
             run.sampler.accept(t);
             let is_eog = tok.is_eog(t) && !p.ignore_eos;
