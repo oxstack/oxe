@@ -43,6 +43,7 @@ pub mod mtp_vocab;
 pub mod ngram;
 #[cfg(feature = "npu-prefill")]
 pub mod npu_prefill;
+pub use oxe2 as oxe2_sparse;
 pub mod pf_plan;
 pub mod ple_io;
 pub mod qsa_kv_pager;

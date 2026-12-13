@@ -1,0 +1,18 @@
+[package]
+name = "oxe2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Portable OXE2 compiler and strict scalar reference (no device kernel dependencies)"
+
+[dependencies]
+gguf = { path = "../../crates/gguf" }
+sha2.workspace = true
+
+[lib]
+path = "../../crates/qwen4exp/src/oxe2_sparse.rs"
+
+[[bin]]
+name = "oxe2"
+path = "main.rs"

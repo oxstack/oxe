@@ -432,3 +432,18 @@ fn tied_head_aliases_the_embedding_only_where_the_architecture_ties_it() {
     assert_eq!(Value::Bool(false).as_bool(), Some(false));
     assert_eq!(Value::U32(1).as_bool(), None);
 }
+
+#[test]
+fn bounded_metadata_nesting() {
+    let mut buf = b"GGUF".to_vec();
+    buf.extend(3u32.to_le_bytes());
+    buf.extend(0u64.to_le_bytes());
+    buf.extend(1u64.to_le_bytes());
+    buf.extend(0u64.to_le_bytes());
+    buf.extend(9u32.to_le_bytes()); // root value is an array
+    for _ in 0..64 {
+        buf.extend(9u32.to_le_bytes());
+        buf.extend(1u64.to_le_bytes());
+    }
+    assert!(super::parse_header(&buf).unwrap_err().0.contains("nesting"));
+}
