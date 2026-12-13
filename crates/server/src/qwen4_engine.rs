@@ -2442,14 +2442,41 @@ fn format_qwen4_arith_id(
     kv_v_q4: bool,
     qsa_attn_id: &str,
     w4a8_moe: bool,
+    w8a8_dense: &str,
 ) -> String {
     let npu_tag = npu_mode.unwrap_or("none");
     let gpu_tag = gpu_mode.unwrap_or("none");
     let w4a8_tag = if w4a8_moe { " w4a8_moe=1" } else { "" };
+    let w8a8_tag = if w8a8_dense != "off" {
+        format!(" w8a8={w8a8_dense}")
+    } else {
+        String::new()
+    };
     format!(
-        "qwen4-seg-v1 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}{w4a8_tag}",
+        "qwen4-seg-v1 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}{w4a8_tag}{w8a8_tag}",
         std::env::consts::ARCH,
         usize::from(kv_v_q4),
+    )
+}
+
+fn format_qwen4_state_id_prefix(
+    context: usize,
+    threads: usize,
+    threads_batch: usize,
+    has_mtp: usize,
+    kv_v_q4: bool,
+    w4a8_moe: bool,
+    w8a8_dense: &str,
+) -> String {
+    let kv_tag = if kv_v_q4 { " kv=q80k_q40v" } else { "" };
+    let w4a8_tag = if w4a8_moe { " w4a8_moe=1" } else { "" };
+    let w8a8_tag = if w8a8_dense != "off" {
+        format!(" w8a8={w8a8_dense}")
+    } else {
+        String::new()
+    };
+    format!(
+        "qwen4-compact-v4 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}{w4a8_tag}{w8a8_tag}"
     )
 }
 
@@ -3029,17 +3056,26 @@ impl Qwen4Engine {
         });
         qwen4exp::graph::set_dense_gemm(true);
         #[cfg(feature = "flash-npu")]
-        let (qsa_attn_tag, w4a8_moe_active) = npu.as_deref().map_or(("qsa-off", false), |n| {
-            (n.qsa_attn_identity(), n.moe_w4a8_active())
-        });
+        let (qsa_attn_tag, w4a8_moe_active, w8a8_dense_tag) =
+            npu.as_deref().map_or(("qsa-off", false, "off"), |n| {
+                (
+                    n.qsa_attn_identity(),
+                    n.moe_w4a8_active(),
+                    n.w8a8_identity(),
+                )
+            });
         #[cfg(not(feature = "flash-npu"))]
-        let (qsa_attn_tag, w4a8_moe_active) = ("qsa-off", false);
+        let (qsa_attn_tag, w4a8_moe_active, w8a8_dense_tag) = ("qsa-off", false, "off");
         let has_mtp = usize::from(mtp.is_some());
-        let kv_tag = if kv_v_q4 { " kv=q80k_q40v" } else { "" };
-        let w4a8_tag = if w4a8_moe_active { " w4a8_moe=1" } else { "" };
         let state_id = weights.files.iter().try_fold(
-            format!(
-                "qwen4-compact-v4 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}{w4a8_tag}"
+            format_qwen4_state_id_prefix(
+                context,
+                threads,
+                threads_batch,
+                has_mtp,
+                kv_v_q4,
+                w4a8_moe_active,
+                w8a8_dense_tag,
             ),
             |mut id, shard| {
                 let m = shard.file().metadata().ok()?;
@@ -3063,6 +3099,7 @@ impl Qwen4Engine {
             kv_v_q4,
             qsa_attn_tag,
             w4a8_moe_active,
+            w8a8_dense_tag,
         );
         if spec_depth > 0 && mtp.is_none() && dflash2.is_none() {
             qwen4exp::mtp_graph::set_verify_cache(true);
@@ -8013,9 +8050,10 @@ mod tests {
 
     #[test]
     fn v0515_qwen4_arith_id_distinguishes_qsa_attn_profile() {
-        let id_qsa_on = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false);
-        let id_qsa_off = format_qwen4_arith_id(Some("device"), None, false, "qsa-off", false);
-        let id_npu_off = format_qwen4_arith_id(None, None, false, "qsa-off", false);
+        let id_qsa_on = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false, "off");
+        let id_qsa_off =
+            format_qwen4_arith_id(Some("device"), None, false, "qsa-off", false, "off");
+        let id_npu_off = format_qwen4_arith_id(None, None, false, "qsa-off", false, "off");
         assert_ne!(
             id_qsa_on, id_qsa_off,
             "Qwen4Engine::arith_id must differ between Wave 10B QSA-active and QSA-off/fallback"
@@ -8030,17 +8068,68 @@ mod tests {
             !id_qsa_on.contains("w4a8_moe"),
             "strict arith_id must stay unchanged when w4a8_moe=false: {id_qsa_on}"
         );
+        assert!(
+            !id_qsa_on.contains("w8a8="),
+            "strict arith_id must stay unchanged when w8a8=off: {id_qsa_on}"
+        );
     }
 
     #[test]
     fn v0516_qwen4_arith_id_distinguishes_w4a8_moe() {
-        let id_strict = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false);
-        let id_w4a8 = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", true);
+        let id_strict = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false, "off");
+        let id_w4a8 = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", true, "off");
         assert_ne!(
             id_strict, id_w4a8,
             "Qwen4Engine::arith_id must separate Wave 12 W4A8 MoE checkpoints from strict checkpoints"
         );
         assert!(id_w4a8.contains("w4a8_moe=1"), "{id_w4a8}");
         assert!(!id_strict.contains("w4a8_moe"), "{id_strict}");
+    }
+
+    #[test]
+    fn v0517_qwen4_arith_and_state_id_isolate_w8a8_dense() {
+        let a_strict = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false, "off");
+        let a_w8a8_sw = format_qwen4_arith_id(
+            Some("device"),
+            None,
+            false,
+            "qsa-v2",
+            false,
+            "w8a8-3p-swiglu",
+        );
+        let a_w8a8_2p =
+            format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false, "w8a8-2p");
+        let a_both = format_qwen4_arith_id(
+            Some("device"),
+            None,
+            false,
+            "qsa-v2",
+            true,
+            "w8a8-3p-swiglu",
+        );
+        assert_ne!(a_strict, a_w8a8_sw);
+        assert_ne!(a_w8a8_sw, a_w8a8_2p);
+        assert_ne!(a_w8a8_sw, a_both);
+        assert!(!a_strict.contains("w8a8="), "{a_strict}");
+        assert!(a_w8a8_sw.contains("w8a8=w8a8-3p-swiglu"), "{a_w8a8_sw}");
+        assert!(
+            a_both.contains("w4a8_moe=1 w8a8=w8a8-3p-swiglu"),
+            "{a_both}"
+        );
+
+        let s_strict = format_qwen4_state_id_prefix(65536, 8, 8, 1, false, false, "off");
+        let s_w8a8 = format_qwen4_state_id_prefix(65536, 8, 8, 1, false, false, "w8a8-3p-swiglu");
+        let s_both = format_qwen4_state_id_prefix(65536, 8, 8, 1, false, true, "w8a8-3p-swiglu");
+        assert_ne!(
+            s_strict, s_w8a8,
+            "Qwen4Engine::state_id must separate W8A8 dense caches from strict caches"
+        );
+        assert_ne!(s_w8a8, s_both);
+        assert!(!s_strict.contains("w8a8="), "{s_strict}");
+        assert!(s_w8a8.ends_with(" w8a8=w8a8-3p-swiglu"), "{s_w8a8}");
+        assert!(
+            s_both.ends_with(" w4a8_moe=1 w8a8=w8a8-3p-swiglu"),
+            "{s_both}"
+        );
     }
 }
