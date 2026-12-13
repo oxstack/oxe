@@ -2281,6 +2281,22 @@ impl Engine for OxeEngine {
             );
         }
     }
+    fn auto_horizon_eligible(&self, short_edit: bool) -> bool {
+        short_edit
+            && self.mtp_max_depth == 7
+            && self
+                .dspark
+                .as_ref()
+                .is_some_and(|d| d.tree_enabled && d.sam_enabled)
+            && self.eng.verify_nthreads() == 8
+            && self.eng.plan.desc.n_expert > 0
+    }
+    fn set_auto_horizon(&mut self, enabled: bool) {
+        if let Some(d) = &mut self.dspark {
+            d.horizon = enabled;
+            d.episodic.set_enabled(enabled);
+        }
+    }
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;

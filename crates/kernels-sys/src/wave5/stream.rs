@@ -313,8 +313,20 @@ unsafe fn finish4(
     mut acc: f32,
     dots: impl FnOnce() -> (int32x4_t, int32x4_t),
 ) -> f32 {
-    let d = half([m[0], m[1]]) * dx;
-    let dm = half([m[2], m[3]]) * dx;
+    // Q4 stores d and dmin as adjacent halves. Widen both in one
+    // instruction, with zeroes in the two unused lanes.
+    let pair = u32::from_le_bytes(m[..4].try_into().unwrap());
+    let scales: float32x4_t;
+    // SAFETY: the low word contains the two validated half fields.
+    asm!(
+        "fmov {r:s}, {pair:w}",
+        "fcvtl {r:v}.4s, {r:v}.4h",
+        r = out(vreg) scales,
+        pair = in(reg) pair,
+        options(pure, nomem, nostack)
+    );
+    let d = vgetq_lane_f32::<0>(scales) * dx;
+    let dm = vgetq_lane_f32::<1>(scales) * dx;
     let first = u32::from_le_bytes(m[4..8].try_into().unwrap());
     let second = u32::from_le_bytes(m[8..12].try_into().unwrap());
     let last = u32::from_le_bytes(m[12..16].try_into().unwrap());
@@ -576,7 +588,7 @@ unsafe fn compact4(chunk: &Chunk<'_>, act: &[u8], out: &mut [f32]) -> Option<()>
             return None;
         }
     }
-    for (batch, rows) in out.chunks_mut(64).enumerate() {
+    for (batch, rows) in out.chunks_mut(16).enumerate() {
         for (b, a) in act.as_chunks::<292>().0.iter().enumerate() {
             let dx = f32::from_le_bytes(a[..4].try_into().unwrap());
             // SAFETY: Tiles accepts four-bit masks only. The highest
@@ -592,7 +604,7 @@ unsafe fn compact4(chunk: &Chunk<'_>, act: &[u8], out: &mut [f32]) -> Option<()>
             };
             let x = [gather(0), gather(1), gather(8), gather(9)];
             for (j, y) in rows.iter_mut().enumerate() {
-                let r = batch * 64 + j;
+                let r = batch * 16 + j;
                 let i = r * n + b;
                 let pos = r + i * 18;
                 // SAFETY: one flag per row plus 18 bytes per block,
