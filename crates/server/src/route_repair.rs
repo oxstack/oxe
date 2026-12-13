@@ -1,4 +1,4 @@
-//! B1 experiment. Compiled only by tools/tsunami7/repair_replay.py.
+//! Request-local corrections learned only from committed strict target rows.
 //! One ledger per strict request, after prefill. No KV, RNG or target reads.
 //! The T5-B selector prices the resulting History edges like any other arm.
 use super::proposal_spans::{Binding, Source, Trie, MAX_ROWS};
@@ -194,6 +194,63 @@ impl Repair {
         best
     }
 
+    /// Compare the last committed signature to the historical parent. Retain the
+    /// original neural branch as an alternative if the match is ambiguous.
+    pub fn augment(
+        &mut self,
+        c: &mut model::dflash::CandidateTree,
+        history: &[u32],
+        pos: usize,
+        cap: usize,
+    ) {
+        if self.end.map(|e| e as usize) != Some(pos) || c.len < 2 || history.len() < 2 {
+            return;
+        }
+        let suffix = [
+            history[history.len() - 2],
+            history[history.len() - 1],
+            c.tokens[0],
+        ];
+        let Some((first, candidate, _)) = c.best_node_at_depth(1) else {
+            return;
+        };
+        self.probes += 1;
+        let Some((ids, confidence)) = self.propose(self.binding, suffix, candidate) else {
+            return;
+        };
+        let mut parent = 0;
+        let mut score = confidence;
+        for &token in ids {
+            let existing =
+                (1..c.len).find(|&i| c.parents[i] == parent as i32 && c.tokens[i] == token);
+            let Some(j) = existing.or_else(|| {
+                if c.len < cap {
+                    c.push(parent, token, score)
+                } else {
+                    None
+                }
+            }) else {
+                break;
+            };
+            c.raw_survivals[j] = c.raw_survivals[j].max(score);
+            parent = j;
+            score *= 0.94;
+        }
+        if parent != 0 {
+            self.hits += 1;
+            if confidence >= 0.95 {
+                // Attenuate the entire competing subtree to preserve monotonicity.
+                let mut rejected = [false; model::dflash::TREE_DP_MAX_CAND];
+                for i in first..c.len {
+                    if i == first || rejected[c.parents[i] as usize] {
+                        rejected[i] = true;
+                        c.raw_survivals[i] *= 0.05;
+                    }
+                }
+            }
+        }
+    }
+
     /// At the merge point the new root has no routes yet. Use the most
     /// recent committed parent, never an unverified sibling or second pass.
     pub fn graft(&mut self, trie: &mut Trie, candidate: u32, pos: usize, sampled: bool) {
@@ -211,6 +268,7 @@ impl Repair {
 
     /// Discard scratch for every unselected lane. The ledger dies with the
     /// extent request (including rewind). Position gaps invalidate all state.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_commit(
         &mut self,
         pos: usize,

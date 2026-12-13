@@ -102,6 +102,16 @@ impl WorkspaceSamScope {
         Self { key, store }
     }
 
+    pub(crate) fn reject_edges(&self, edges: &[model::episodic::RejectedEdge]) {
+        if edges.is_empty() || !self.store.enabled {
+            return;
+        }
+        let mut inner = self.store.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = inner.entries.iter_mut().find(|e| e.key == self.key) {
+            entry.sam.reject_edges(edges);
+        }
+    }
+
     #[inline]
     pub fn observe_tokens(&self, tokens: &[u32]) {
         self.store.observe_tokens(&self.key, tokens);
@@ -218,6 +228,7 @@ struct OverflowEdge {
 /// Compact arena-packed generalized Suffix Automaton with bounded sliding ring retention.
 #[derive(Clone, Debug)]
 pub struct CompactSam {
+    rejected: Vec<model::episodic::RejectedEdge>,
     tokens: Vec<u32>,
     states: Vec<CompactState>,
     overflow: Vec<OverflowEdge>,
@@ -236,6 +247,7 @@ impl CompactSam {
     pub fn new(max_tokens: usize) -> Self {
         let cap = max_tokens.max(16);
         let mut sam = Self {
+            rejected: Vec::new(),
             tokens: Vec::new(),
             states: Vec::with_capacity(64),
             overflow: Vec::new(),
@@ -247,7 +259,23 @@ impl CompactSam {
         sam
     }
 
+    fn reject_edges(&mut self, edges: &[model::episodic::RejectedEdge]) {
+        for &edge in edges {
+            if self.rejected.len() == 32 {
+                self.rejected.remove(0);
+            }
+            self.rejected.push(edge);
+        }
+    }
+
+    fn rejected(&self, tail: &[u32], token: u32) -> bool {
+        self.rejected
+            .iter()
+            .any(|e| e.failed == token && tail.ends_with(&e.context))
+    }
+
     fn init_root(&mut self) {
+        self.rejected.clear();
         self.states.clear();
         self.overflow.clear();
         self.root_next.clear();
@@ -287,7 +315,11 @@ impl CompactSam {
         let ov_b = self.overflow.capacity() * std::mem::size_of::<OverflowEdge>();
         // HashMap bucket estimate: ~(key + val + ctrl byte) * capacity (~12-16 B/entry).
         let root_b = self.root_next.capacity() * (std::mem::size_of::<(u32, u32)>() + 4);
-        tok_b + st_b + ov_b + root_b
+        tok_b
+            + st_b
+            + ov_b
+            + root_b
+            + self.rejected.capacity() * std::mem::size_of::<model::episodic::RejectedEdge>()
     }
 
     #[inline]
@@ -597,7 +629,7 @@ impl CompactSam {
                 }
                 let ep = ep_u32 as usize;
                 let avail = self.avail_after(ep, max_len);
-                if avail >= min_avail {
+                if avail >= min_avail && !self.rejected(anchor, self.tokens[ep + 1]) {
                     out.extend_from_slice(&self.tokens[ep + 1..ep + 1 + avail]);
                     return true;
                 }
@@ -660,7 +692,9 @@ impl CompactSam {
                     continue;
                 }
                 let cand = &self.tokens[ep + 1..ep + 1 + avail];
-                if out.iter().any(|(_, prev)| prev.first() == cand.first()) {
+                if self.rejected(tail_tokens, cand[0])
+                    || out.iter().any(|(_, prev)| prev.first() == cand.first())
+                {
                     continue;
                 }
                 out.push((cur_len, cand.to_vec()));
@@ -896,6 +930,46 @@ impl WorkspaceSamStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_turn_rejection_filters_only_failed_edges() {
+        let mut mem = model::episodic::EpisodicDraftMemory::new_with_enabled(true);
+        mem.observe_verify_tree(
+            &[1, 2],
+            &[3, 4, 5, 6, 7, 8],
+            &[-1, 0, 0, 1, 2, 2],
+            5,
+            &[0, 2],
+            9,
+            2,
+            None,
+        );
+        // 6 is below an uncommitted parent and 8 is a dropped lane.
+        assert_eq!(
+            mem.rejected_edges()
+                .iter()
+                .map(|e| e.failed)
+                .collect::<Vec<_>>(),
+            [4, 7]
+        );
+        let mut sam = CompactSam::new(128);
+        sam.observe_tokens(&[1, 2, 3, 5, 9]);
+        sam.observe_tokens(&[1, 2, 3, 4, 6]);
+        let mut out = Vec::new();
+        assert!(sam.try_draft(&[1, 2, 3], 3, 2, &mut out));
+        assert_eq!(out, [4, 6]);
+        sam.reject_edges(mem.rejected_edges());
+        assert!(sam.try_draft(&[1, 2, 3], 3, 2, &mut out));
+        assert_eq!(out, [5, 9]);
+        assert_eq!(
+            sam.query_tree_branches(&[1, 2, 3], 3, 2, 2),
+            vec![(3, vec![5, 9])]
+        );
+        mem.truncate(2);
+        assert!(mem.rejected_edges().is_empty());
+        sam.clear();
+        assert!(sam.rejected.is_empty());
+    }
 
     fn assert_sam_invariants(sam: &CompactSam) {
         assert!(!sam.states.is_empty());

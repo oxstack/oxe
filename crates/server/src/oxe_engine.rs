@@ -2834,6 +2834,7 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
+            d.episodic.clear_rejected_edges();
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
@@ -2842,6 +2843,11 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
+            if d.horizon && !self.eng.is_fast_mode() {
+                if let Some(scope) = &self.sam_scope {
+                    scope.reject_edges(d.episodic.rejected_edges());
+                }
+            }
             let path = d.last_path();
             debug_assert_eq!(path.len(), out.len());
             path.iter()
@@ -2877,6 +2883,7 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
+            d.episodic.clear_rejected_edges();
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
@@ -2885,6 +2892,11 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
+            if d.horizon && !self.eng.is_fast_mode() {
+                if let Some(scope) = &self.sam_scope {
+                    scope.reject_edges(d.episodic.rejected_edges());
+                }
+            }
             let path = d.last_path();
             debug_assert_eq!(path.len(), out.len());
             path.iter()
@@ -3035,6 +3047,7 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
+            d.episodic.clear_rejected_edges();
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
@@ -3043,6 +3056,11 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
+            if d.horizon && !self.eng.is_fast_mode() {
+                if let Some(scope) = &self.sam_scope {
+                    scope.reject_edges(d.episodic.rejected_edges());
+                }
+            }
         } else if let Some(d) = &mut self.dflash2 {
             let pending = d
                 .model
@@ -3073,6 +3091,7 @@ impl Engine for OxeEngine {
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
+            d.episodic.clear_rejected_edges();
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
@@ -3081,6 +3100,11 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
+            if d.horizon && !self.eng.is_fast_mode() {
+                if let Some(scope) = &self.sam_scope {
+                    scope.reject_edges(d.episodic.rejected_edges());
+                }
+            }
         } else if let Some(d) = &mut self.nanbeige_spec {
             d.step_with_verify_pool(
                 &self.eng,

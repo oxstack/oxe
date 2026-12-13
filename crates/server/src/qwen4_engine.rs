@@ -4,6 +4,9 @@
 pub mod extent_tree;
 #[path = "proposal_spans.rs"]
 pub mod proposal_spans;
+#[path = "route_repair.rs"]
+pub mod route_repair;
+use model::dflash::horizon;
 
 use crate::engine::{Engine, EngineError, FastMode, Result};
 use proposal_spans::{Source, Trie};
@@ -2517,6 +2520,8 @@ pub struct Qwen4Engine {
     spec_drafted: u64,
     spec_accepted: u64,
     spec_cost: ModeSpecCost,
+    horizon: bool,
+    repair: Option<route_repair::Repair>,
     extent: Option<Box<extent_tree::Request>>,
     extent_identity: Option<(u64, u64)>,
     fast_relax_delta: f32,
@@ -2588,6 +2593,7 @@ impl Qwen4Engine {
     }
 
     pub fn end_extent_request(&mut self) {
+        self.repair = None;
         self.extent = None;
     }
 
@@ -3206,6 +3212,8 @@ impl Qwen4Engine {
             spec_drafted: 0,
             spec_accepted: 0,
             spec_cost,
+            horizon: horizon::enabled(),
+            repair: None,
             extent: None,
             extent_identity,
             fast_relax_delta: 0.0,
@@ -3282,6 +3290,7 @@ impl Qwen4Engine {
         self.fast_qsa_top_k = qsa_top_k;
         self.fast_vocab_cap = fast_vocab_cap;
         if self.is_fast_mode_active() {
+            self.repair = None;
             self.extent = None;
         }
         self.spec_cost.set_fast(self.is_fast_mode_active());
@@ -3699,6 +3708,16 @@ impl Qwen4Engine {
         if let Some(req) = self.extent.as_mut() {
             req.start();
         }
+        let adaptive = self.horizon && choose.is_none() && !self.is_fast_mode_active();
+        if !adaptive {
+            self.repair = None;
+        }
+        if adaptive && self.repair.is_none() && self._experts.is_some() {
+            if let Some(binding) = self.extent_binding(0) {
+                self.repair =
+                    route_repair::Repair::new(binding, route_repair::Mode::Both, 528 * 1024);
+            }
+        }
         let mut pool = None;
         let mut ep_edges = [(0u32, 0u32); 8];
         let mut n_ep_edges = 0usize;
@@ -3797,7 +3816,13 @@ impl Qwen4Engine {
                 }
             });
 
-            if let Some((copy_src, match_len, ws_sam_hit)) = linear_copy_hit {
+            if adaptive && linear_copy_hit.is_some() {
+                df.episodic
+                    .filter_copy(ep_hist_tail, token, &mut df.sam_draft_buf);
+            }
+            if let Some((copy_src, match_len, ws_sam_hit)) =
+                linear_copy_hit.filter(|_| !df.sam_draft_buf.is_empty())
+            {
                 // Arm 1: `LinearCopy` (`0.00 ms` draft).
                 // - Cap `ReanchoredSam` to 8 tokens until empirically proven (>= 2 obs & rate >= 0.80).
                 // - Adaptive Burst-24 (`k = 24`, `T = 25`): only unlock past 15 tokens when
@@ -3820,7 +3845,7 @@ impl Qwen4Engine {
                 } else {
                     base_k
                 };
-                let max_k = if self.extent.is_some() {
+                let max_k = if adaptive || self.extent.is_some() {
                     max_k.min(budget - 1)
                 } else {
                     max_k
@@ -3853,7 +3878,11 @@ impl Qwen4Engine {
                     0.0f64,
                 )
             } else {
-                let guard_dec = df.guard.decide();
+                let guard_dec = if adaptive {
+                    df.guard.decide_horizon()
+                } else {
+                    df.guard.decide()
+                };
                 let cheap_cand_cap = (budget * 2).clamp(16, model::dflash::TREE_DP_MAX_CAND);
                 let mut try_cheap_tree =
                     |df: &mut Qwen4DFlash2, require_beat_neural: bool| -> Option<VerifyTree> {
@@ -3889,16 +3918,22 @@ impl Qwen4Engine {
                         if cheap_cand.len < 2 || (require_beat_neural && cheap_cand.len < 3) {
                             return None;
                         }
-                        let sel = self.spec_cost.select_optimal_subtree_2d_with_draft_ms(
-                            &cheap_cand,
-                            budget,
-                            1.0,
-                            0.0,
-                        );
+                        let sel = if adaptive {
+                            df.episodic.filter_tree(ep_hist_tail, &mut cheap_cand);
+                            horizon::select(&cheap_cand, budget)
+                        } else {
+                            self.spec_cost.select_optimal_subtree_2d_with_draft_ms(
+                                &cheap_cand,
+                                budget,
+                                1.0,
+                                0.0,
+                            )
+                        };
                         if sel.len < 2 {
                             return None;
                         }
-                        if require_beat_neural
+                        if !adaptive
+                            && require_beat_neural
                             && !model::dflash::cheap_tree_beats_neural(
                                 &sel,
                                 self.spec_cost.inner(),
@@ -3986,6 +4021,8 @@ impl Qwen4Engine {
                                             < model::dflash::ECOSPEC_MAX_CHAIN_NOVEL_RATIO));
                             let b1_cand_cap = if neural_max_draft < single_cap {
                                 (1 + neural_max_draft).min(model::dflash::TREE_DP_MAX_CAND)
+                            } else if adaptive {
+                                horizon::capacity(budget, single_cap).saturating_sub(2)
                             } else if may_chain_two_block {
                                 (budget * 2)
                                     .clamp(16, model::dflash::TREE_DP_MAX_CAND)
@@ -4145,8 +4182,19 @@ impl Qwen4Engine {
                                 c
                             };
 
+                            if let Some(repair) = &mut self.repair {
+                                repair.augment(
+                                    &mut cand,
+                                    df.sam.tokens(),
+                                    pos,
+                                    horizon::capacity(budget, single_cap),
+                                );
+                            }
                             let cal = self.spec_cost.calibration_factor(true);
                             let mut block2_ms = 0.0f64;
+                            if adaptive {
+                                df.episodic.filter_tree(ep_hist_tail, &mut cand);
+                            }
                             let b1_depth = single_cap.min(7) as u8;
                             if let Some((d7_idx, d7_tok, s7)) = cand.best_node_at_depth(b1_depth) {
                                 let mut b1_exp_toks = 1.0f64;
@@ -4160,17 +4208,23 @@ impl Qwen4Engine {
                                     }
                                     walk = par as usize;
                                 }
-                                if let Some(b2_cap) = ecospec_two_block_verify_cap(
-                                    self.spec_cost.inner(),
-                                    fast_active,
-                                    df.two_block_explicit,
-                                    df.two_block_disabled_by_env,
-                                    budget,
-                                    s7,
-                                    b1_exp_toks,
-                                    b1_depth as usize + 1,
-                                    b1_draft_ms,
-                                ) {
+                                let cap = if adaptive {
+                                    (!df.two_block_disabled_by_env && horizon::chain(budget, s7))
+                                        .then_some(budget)
+                                } else {
+                                    ecospec_two_block_verify_cap(
+                                        self.spec_cost.inner(),
+                                        fast_active,
+                                        df.two_block_explicit,
+                                        df.two_block_disabled_by_env,
+                                        budget,
+                                        s7,
+                                        b1_exp_toks,
+                                        b1_depth as usize + 1,
+                                        b1_draft_ms,
+                                    )
+                                };
+                                if let Some(b2_cap) = cap {
                                     if (d7_tok as usize) < self.logits.len()
                                         && pos + (b1_depth as usize) + 1 < self.context
                                     {
@@ -4215,7 +4269,12 @@ impl Qwen4Engine {
                                 }
                             }
 
-                            let vtree = if df.conf_thresh > 0.0 {
+                            let vtree = if adaptive {
+                                if block2_ran {
+                                    df.episodic.filter_tree(ep_hist_tail, &mut cand);
+                                }
+                                VerifyTree::from_selected(&horizon::select(&cand, budget))
+                            } else if df.conf_thresh > 0.0 {
                                 VerifyTree::from_candidate_conf_thresh(
                                     &cand,
                                     budget,
@@ -4327,13 +4386,23 @@ impl Qwen4Engine {
                     trie.chain(binding, Source::Workspace, &branch, 0.75);
                 }
             }
+            // In horizon mode only the supplied physical profile and static
+            // shape prior may price lanes. Never feed elapsed time into planning.
+            let prior = adaptive.then(Qwen4SpecCost::new);
+            let price = prior.as_ref().map_or(neural_draft_ms, |cost| {
+                if copy {
+                    0.
+                } else {
+                    cost.inner().draft_ms
+                }
+            });
             if let Some(tree) = req.select(
                 trie,
                 &incumbent,
                 budget,
-                neural_draft_ms,
-                &self.spec_cost,
-                start,
+                price,
+                prior.as_ref().unwrap_or(&self.spec_cost),
+                (!adaptive).then_some(start),
             ) {
                 if copy
                     && (tree.len > incumbent.len
@@ -4386,6 +4455,11 @@ impl Qwen4Engine {
         }
         let mut path = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
         let mut all_am = [0u32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let capture = self
+            ._experts
+            .as_ref()
+            .filter(|_| self.repair.is_some())
+            .map(|e| e.begin_routes());
         let mut argmaxes = Vec::<u32>::with_capacity(n);
         let tv = std::time::Instant::now();
         let (n_active, commit_m) = if need_all_logits {
@@ -4544,6 +4618,17 @@ impl Qwen4Engine {
         }
         self.spec_win.record_commit(commit_m, &path);
         self.spec_win.full_rows = need_all_logits;
+        if let (Some(guard), Some(repair)) = (capture, &mut self.repair) {
+            repair.record_commit(
+                pos,
+                self.dflash2.as_ref().unwrap().sam.tokens(),
+                &vslice[..n_active],
+                &pslice[..n_active],
+                &path[..commit_m],
+                &argmaxes,
+                &guard.finish(),
+            );
+        }
         if let Some(req) = self.extent.as_mut() {
             req.commit(n_active, &path[..commit_m], &argmaxes);
         }
@@ -4587,6 +4672,7 @@ impl Qwen4Engine {
                 vtoks_u32[i] = vtoks[i] as u32;
             }
             if df.episodic.is_enabled() {
+                df.episodic.clear_rejected_edges();
                 let mut path_u = [0usize; qwen4exp::mtp_graph::MAX_VERIFY];
                 for r in 0..commit_m {
                     path_u[r] = path[r] as usize;
@@ -4615,6 +4701,11 @@ impl Qwen4Engine {
                         pos,
                         div_hidden,
                     );
+                }
+                if adaptive {
+                    if let Some(scope) = &self.sam_scope {
+                        scope.reject_edges(df.episodic.rejected_edges());
+                    }
                 }
                 let ep_acc = model::episodic::count_accepted_episodic_edges(
                     &vtoks_u32[..n_active],
@@ -5388,6 +5479,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn reset(&mut self) {
+        self.repair = None;
         self.extent = None;
         self.ctx.clear();
         self.ctx.release_prefill_scratch();
@@ -5453,11 +5545,13 @@ impl Engine for Qwen4Engine {
         Ok(&self.logits)
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        self.repair = None;
         self.extent = None;
         self.prefill_inner(tokens, false, None)?;
         Ok(&self.logits)
     }
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
+        self.repair = None;
         self.extent = None;
         self.prefill_inner(tokens, true, None)
     }
@@ -5591,6 +5685,7 @@ impl Engine for Qwen4Engine {
             }
         }
         self.ctx.rewind(keep).map_err(EngineError)?;
+        self.repair = None;
         self.extent = None;
         // Save/restore must expose the retained row, including after an
         // earlier save materialized (and cleared) a lazy argmax row.
@@ -5673,6 +5768,7 @@ impl Engine for Qwen4Engine {
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
         let prev_pos = self.ctx.pos();
+        self.repair = None;
         self.extent = None;
         self.spec_win.invalidate();
         self.logits_dirty_row = None;
@@ -5806,6 +5902,7 @@ impl Engine for Qwen4Engine {
         self.ctx
             .restore_segmented_snapshot(&toks_i32, &rec)
             .map_err(EngineError)?;
+        self.repair = None;
         self.extent = None;
         self.spec_win.invalidate();
         if prev_pos > n_pos.saturating_add(256) || n_pos < 64 {
@@ -5923,6 +6020,7 @@ impl Engine for Qwen4Engine {
         for (value, bytes) in self.logits.iter_mut().zip(logits.chunks_exact(4)) {
             *value = f32::from_le_bytes(bytes.try_into().unwrap());
         }
+        self.repair = None;
         self.extent = None;
         self.spec_win.invalidate();
         if prev_pos > n_pos.saturating_add(256) || n_pos < 64 {

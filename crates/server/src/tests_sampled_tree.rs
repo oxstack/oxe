@@ -184,3 +184,70 @@ async fn sampled_tree_http_and_partial_rewind() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn strict_horizon_multi_turn_logits_and_counts() {
+    let dir = std::env::temp_dir().join(format!("oxe-horizon-turns-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("target.gguf");
+    let draft = dir.join("draft.gguf");
+    model::testkit::mini_minicpm5_model(&target);
+    model::testkit::mini_dspark_model(&draft);
+    let tok = synthetic_tokenizer();
+    let run = |depth| {
+        let mut engine = OxeEngine::open_cache(
+            &target,
+            Some(&draft),
+            &[0],
+            None,
+            8,
+            256,
+            7,
+            Some(dir.join("cache")),
+        )
+        .unwrap();
+        let driver = engine.dspark.as_mut().unwrap();
+        driver.horizon = true;
+        driver.tree_enabled = true;
+        driver.episodic.set_enabled(true);
+        let mut w = Worker::new(engine, 4);
+        w.ubatch = 8;
+        w.trace_logits = Some(Vec::new());
+        let p = GenParams {
+            n_predict: 12,
+            n_probs: 4,
+            cache_prompt: true,
+            spec_depth: Some(depth),
+            sampling: SamplingParams {
+                temperature: 0.,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut prompt = vec![1, 7, 13, 19, 23, 31, 41, 11];
+        let mut turns = Vec::new();
+        for tail in [[3, 7, 11], [3, 7, 15]] {
+            prompt.extend(tail);
+            let result = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+            prompt.extend_from_slice(&result.tokens);
+            turns.push((result.tokens, w.engine.n_past()));
+        }
+        let bits: Vec<_> = w
+            .trace_logits
+            .take()
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .map(f32::to_bits)
+            .collect();
+        assert!(!bits.is_empty());
+        (turns, bits, w.engine.spec_counters())
+    };
+    let serial = run(0);
+    let planned = run(7);
+    assert_eq!(planned.0, serial.0);
+    assert_eq!(planned.1, serial.1);
+    assert_eq!(planned, run(7));
+    eprintln!("multi-turn (drafted,accepted) {:?}", planned.2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
