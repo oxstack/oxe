@@ -891,5 +891,8 @@ finish oxe_w2_soft_exp
 #include "oxe_wave5_megakernel.S"
 #endif
 #include "oxe_wave4_oryon.S"
+#include "oxe_wave6_q80.S"
+#include "oxe_wave6_q4k.S"
+#include "oxe_wave6_dense.S"
 #endif
 .section .note.GNU-stack,"",%progbits

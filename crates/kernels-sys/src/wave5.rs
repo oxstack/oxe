@@ -216,7 +216,7 @@ fn dispatch(chunk: &gguf::oxe2::Chunk<'_>, act: &[u8], out: &mut [f32], selectiv
 mod stream;
 
 /// Prefer streaming over resident native weights only for the measured
-/// sparse regimes. A false return requests the ordinary packed GEMV.
+/// sparse regimes and v2 dense panels. A false return requests the ordinary packed GEMV.
 /// Call stream_gemv directly when no resident copy is available.
 pub fn gemv(chunk: &gguf::oxe2::Chunk<'_>, act: &[u8], out: &mut [f32]) -> bool {
     let n = chunk.blocks_per_row;

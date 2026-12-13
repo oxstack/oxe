@@ -1079,20 +1079,7 @@ constexpr int64_t FG_ATTN_BLOCK = 256;
 // in 16 float32x4 accumulators, V converted from f16 on the fly. Scalar path for other DV or no NEON.
 // mode 1 online update for one cell, the exact expressions of the original loop (so results are bitwise those of
 // tickets 002-010): vf = the V row in f32, acc rescaled when the max grows
-static inline void attn_online_step(float s, const ggml_fp16_t * vd, float * vf, float * acc, int64_t DV, float & M, float & S) {
-    const float Mold = M;
-    float ms = 1.0f, vs = 1.0f;
-    if (s > M) {
-        M = s;
-        ms = expf(Mold - M);
-    } else {
-        vs = expf(s - M);
-    }
-    ggml_fp16_to_fp32_row(vd, vf, DV);
-    if (ms != 1.0f) for (int64_t i = 0; i < DV; ++i) acc[i] *= ms;
-    for (int64_t i = 0; i < DV; ++i) acc[i] += vf[i] * vs;
-    S = S * ms + vs;
-}
+#include "flash_wave6.inc"
 static std::vector<float> & attn_vf(int64_t n) {
     thread_local std::vector<float> v;
     if ((int64_t) v.size() < n) v.resize(n);
@@ -1108,28 +1095,6 @@ static std::vector<float> & attn_vf(int64_t n) {
 //   across threads using `FuseBarrier` userdata and merges in deterministic block order
 //   (thread-count and batch-size invariant). For many tokens (prefill), each thread handles
 //   whole (token, kv_head) pairs with zero barrier overhead.
-
-#if defined(__ARM_NEON)
-// 4-wide NEON vectorized exp(x) via Cody-Waite range reduction and degree-5 minimax polynomial (< 3e-7 rel error).
-static inline float32x4_t fg_neon_exp_f32x4(float32x4_t x) {
-    const float32x4_t one = vdupq_n_f32(1.0f);
-    float32x4_t z = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-88.0f)), vdupq_n_f32(88.0f));
-    const float32x4_t log2e  = vdupq_n_f32(1.4426950408889634f);
-    const float32x4_t ln2_hi = vdupq_n_f32(0.693145751953125f);
-    const float32x4_t ln2_lo = vdupq_n_f32(1.428606765330187e-6f);
-    float32x4_t n = vrndnq_f32(vmulq_f32(z, log2e));
-    float32x4_t r = vfmsq_f32(vfmsq_f32(z, n, ln2_hi), n, ln2_lo);
-    float32x4_t p = vdupq_n_f32(1.0f / 120.0f);
-    p = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f), p, r);
-    p = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f),  p, r);
-    p = vfmaq_f32(vdupq_n_f32(0.5f),         p, r);
-    p = vfmaq_f32(one,                       p, r);
-    p = vfmaq_f32(one,                       p, r);
-    int32x4_t ni = vcvtq_s32_f32(n);
-    float32x4_t pow2n = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(ni, vdupq_n_s32(127)), 23));
-    return vmulq_f32(p, pow2n);
-}
-#endif
 
 // Scan F16 attention mask [n_kv] collecting all non-(-inf) positions and biases.
 // Uses 8-wide NEON 0xFC00 (-INFINITY) fast skip for sparse QSA masks (~97% masked at 64K ctx).
@@ -1463,33 +1428,8 @@ static inline void qwen4_attn_block_gqa(
                 }
             }
         }
-        for (int q = 0; q < 8; ++q) {
-            float * sq = sco + q * nc;
-            const float mq = M[q];
-            const float32x4_t vmq = vdupq_n_f32(mq);
-            float32x4_t vsum = vdupq_n_f32(0.0f);
-            int64_t j = 0;
-            for (; j + 4 <= nc; j += 4) {
-                const float32x4_t w = fg_neon_exp_f32x4(vsubq_f32(vld1q_f32(sq + j), vmq));
-                vst1q_f32(sq + j, w);
-                vsum = vaddq_f32(vsum, w);
-            }
-            float S = vaddvq_f32(vsum);
-            for (; j < nc; ++j) {
-                const float w = expf(sq[j] - mq);
-                sq[j] = w;
-                S += w;
-            }
-            out_M[q] = mq;
-            out_S[q] = S;
-        }
-        // Single-pass L1-striped V dequant (16 rows x 256 dims = 16 KiB in L1D): reads each V row
-        // ONCE sequentially instead of 32 times per block, and matches qwen4_attn_block_gqa_qt4 bitwise.
         alignas(64) float sco_t[256 * 8];
-        for (int64_t j = 0; j < nc; ++j) {
-            float * st = sco_t + j * 8;
-            for (int q = 0; q < 8; ++q) st[q] = sco[q * nc + j];
-        }
+        fg_soft8(sco, M, nc, out_M, out_S, sco_t);
         if (is_q80) {
             alignas(64) float vf[16][HEAD_D];
             for (int64_t j0 = 0; j0 < nc; j0 += 16) {

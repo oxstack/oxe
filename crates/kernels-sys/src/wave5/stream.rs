@@ -126,6 +126,41 @@ pub(super) unsafe fn run(
     out: &mut [f32],
     selective: bool,
 ) -> Option<()> {
+    if chunk.index.raw() == Some(&[255][..]) {
+        unsafe extern "C" {
+            fn oxe_w6_split_quant() -> bool;
+            fn oxe_w6_dense4(w: *const u8, a: *const u8, y: *mut f32, n: usize, panels: usize);
+            fn oxe_w6_dense6(w: *const u8, a: *const u8, y: *mut f32, n: usize, panels: usize);
+        }
+        let n = chunk.blocks_per_row;
+        let data = chunk.low.raw()?;
+        if (selective && !matches!(out.len(), 64 | 1024))
+            || out.is_empty()
+            || !out.len().is_multiple_of(4)
+            || data.len() != out.len().checked_mul(n * chunk.kind.dense_bytes())?
+            || chunk.high.decoded_len() != 0
+            || chunk.cold.decoded_len() != 0
+        {
+            return None;
+        }
+        if !oxe_w6_split_quant() {
+            return None;
+        }
+        let kernel = match chunk.kind {
+            Kind::Q4 => oxe_w6_dense4,
+            Kind::Q6 => oxe_w6_dense6,
+        };
+        // SAFETY: positive panel and block counts, exact slab length above.
+        // dispatch checked the full activation and output spans.
+        kernel(
+            data.as_ptr(),
+            act.as_ptr(),
+            out.as_mut_ptr(),
+            n,
+            out.len() / 4,
+        );
+        return Some(());
+    }
     if chunk.cold.decoded_len() == 0 {
         let result = match chunk.kind {
             Kind::Q4 if chunk.high.decoded_len() == 0 => compact4(chunk, act, out),

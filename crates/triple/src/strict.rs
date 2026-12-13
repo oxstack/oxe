@@ -3,7 +3,8 @@ use super::*;
 use model::engine::{Engine, EngineConfig, EngineOptions};
 use tokenizer::Tokenizer;
 
-const N: usize = 256;
+pub(super) mod suffix;
+const N: usize = adreno::ROWS;
 type Key = [u32; 8];
 type Block = [u32; 16];
 
@@ -36,10 +37,28 @@ impl WeightRows for Index<'_> {
     }
 }
 
-fn npu_index(prompt: &[u32; N]) -> R<impl FnMut(Key) -> R<Block> + Send + '_> {
+fn npu_index<'a>(
+    prompt: &'a [u32; N],
+    shared: Option<&shared_memory::SharedMemory>,
+) -> R<impl FnMut(Key) -> R<Block> + Send + 'a> {
+    let mut project = npu_scores(prompt, shared)?;
+    Ok(move |key| {
+        let scores = project(key)?;
+        let start = top(&scores[..=N - 24]) + 8;
+        Ok(prompt[start..start + 16].try_into().unwrap())
+    })
+}
+
+fn npu_scores(
+    prompt: &[u32; N],
+    shared: Option<&shared_memory::SharedMemory>,
+) -> R<impl FnMut(Key) -> R<[f32; N]> + Send> {
+    let mut dev = device()?;
+    // Device retains the sealed allocation until its CDSP mapping is drained.
+    let imported = shared.map(|mem| dev.import_weight(0, mem)).transpose()?;
     // One 256 x 1024 index. Avoid the projection benchmark's large slabs.
     let mut ctx = NpuCtx::new(
-        Box::new(device()?),
+        Box::new(dev),
         NpuConfig {
             budget_bytes: 48 << 20,
             kc_max: 0,
@@ -54,15 +73,50 @@ fn npu_index(prompt: &[u32; N]) -> R<impl FnMut(Key) -> R<Block> + Send + '_> {
         },
     )?;
     // Short K blocks keep highly correlated bipolar matches in range.
-    let linear = ctx
-        .add_linear_w8a8_rows("suffix", &Index(prompt), 256, false, false)?
-        .ok_or("index placement")?;
+    let linear = if imported.is_some() {
+        None
+    } else {
+        Some(
+            ctx.add_linear_w8a8_rows("suffix", &Index(prompt), 256, false, false)?
+                .ok_or("index placement")?,
+        )
+    };
     Ok(move |key| {
         let query = encode(&key, 1024);
         let mut scores = [0.; N];
-        read(ctx.run(&linear, &act(&ctx, &query, 1024)?)?, &mut scores);
-        let start = top(&scores[..=N - 24]) + 8;
-        Ok(prompt[start..start + 16].try_into().unwrap())
+        let x = act(&ctx, &query, 1024)?;
+        if let Some(w) = &imported {
+            let y = ctx.out_buf_info(0)?;
+            let lay = tiles::OutLayout {
+                t_pad: 32,
+                o: N,
+                nchunks: 1,
+                ycol: true,
+            };
+            if y.len < lay.bytes() {
+                return Err("short suffix output".into());
+            }
+            ctx.run_w8a8(
+                0,
+                &GemmW8a8Args {
+                    x_slot: x.slot,
+                    w_slot: w.buf().slot,
+                    y_slot: y.slot,
+                    t: 32,
+                    k: 1024,
+                    o: N as u32,
+                    k_blk: 256,
+                    flags: W8A8_F_YCOL | W8A8_F_X_TILES,
+                    ..Default::default()
+                },
+            )?;
+            // SAFETY: one complete, synchronously written tile row, size
+            // checked above. Only this worker accesses the output buffer.
+            unsafe { tiles::read_out_row(y.ptr.cast(), &lay, 0, 0, &mut scores) };
+        } else {
+            read(ctx.run(linear.as_ref().unwrap(), &x)?, &mut scores);
+        }
+        Ok(scores)
     })
 }
 
@@ -138,8 +192,9 @@ pub fn serve() -> R<()> {
         *token = u32::from_le_bytes(word);
     }
     std::thread::scope(|s| -> R<()> {
-        let npu = Worker::new(s, NPU_CORE, npu_index(&prompt)?);
-        let gpu = Worker::new(s, GPU_CORE, gpu_index(&prompt)?);
+        let (npu, gpu, backend) = suffix::indexes(&prompt)?;
+        let npu = Worker::new(s, NPU_CORE, npu);
+        let gpu = Worker::new(s, GPU_CORE, gpu);
         let setup = start.elapsed();
         let mut jobs = 0;
         let mut overlap = Duration::ZERO;
@@ -174,7 +229,7 @@ pub fn serve() -> R<()> {
                 .unwrap_or("unknown")
                 .trim();
             eprintln!(
-                "oxe-triple: jobs={jobs} device_overlap_us={} setup_us={} VmHWM={hwm}",
+                "oxe-triple: jobs={jobs} device_overlap_us={} setup_us={} VmHWM={hwm} gpu={backend} npu_core={NPU_CORE} gpu_core={GPU_CORE}",
                 overlap.as_micros(),
                 setup.as_micros()
             );
@@ -415,9 +470,10 @@ pub fn replay(e: &mut impl target::Target, tok: &Tokenizer, prompt: [u32; N], ne
     let vocab = e.logits(0).len();
     std::thread::scope(|s| -> R<()> {
         let init = Instant::now();
-        let npu = Worker::new(s, NPU_CORE, npu_index(&prompt)?);
-        let gpu = Worker::new(s, GPU_CORE, gpu_index(&prompt)?);
-        println!("device setup_us={:.2}", us(init));
+        let (npu, gpu, backend) = suffix::indexes(&prompt)?;
+        let npu = Worker::new(s, NPU_CORE, npu);
+        let gpu = Worker::new(s, GPU_CORE, gpu);
+        println!("device gpu={backend} setup_us={:.2}", us(init));
         let mut reference: Option<Trace> = None;
         let modes = [
             Mode::Step,

@@ -17,6 +17,29 @@ type Key = [u32; 8];
 type Block = [u32; 16];
 type Index = [u32; 256];
 
+/// The optional helper reads this in its own process. Capability detection,
+/// index uploads and device errors stay outside the verifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftGpu {
+    MixedDmaBuf,
+    MixedStaged,
+    F16,
+}
+
+impl DraftGpu {
+    pub fn candidates() -> &'static [Self] {
+        Self::order(std::env::var("OXE_TRIPLE_GPU").ok().as_deref())
+    }
+
+    fn order(setting: Option<&str>) -> &'static [Self] {
+        match setting {
+            Some("f16") => &[Self::F16],
+            Some("staged") => &[Self::MixedStaged, Self::F16],
+            _ => &[Self::MixedDmaBuf, Self::MixedStaged, Self::F16],
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Auto,
@@ -294,6 +317,16 @@ impl Lookahead {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gpu_fallback_order() {
+        use DraftGpu::*;
+        for choice in [None, Some("auto")] {
+            assert_eq!(DraftGpu::order(choice), &[MixedDmaBuf, MixedStaged, F16]);
+        }
+        assert_eq!(DraftGpu::order(Some("staged")), &[MixedStaged, F16]);
+        assert_eq!(DraftGpu::order(Some("f16")), &[F16]);
+    }
+
     fn fixture() -> Lookahead {
         let mut index: Index = std::array::from_fn(|i| (i % 8) as u32);
         index[16] = 1;

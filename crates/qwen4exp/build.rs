@@ -97,7 +97,11 @@ fn main() {
     let mut graph_cc = cc::Build::new();
     if use_asm {
         println!("cargo:rustc-cfg=qsa_asm");
+        let wave6 = csrc.join("../../kernels-sys/csrc/oxe_wave6_qwen.S");
+        println!("cargo:rerun-if-changed={}", wave6.display());
         graph_cc
+            .define("FG_WAVE6", None)
+            .file(wave6)
             .define("FG_WAVE3", None)
             .define("FG_WAVE4", None)
             .file(csrc.join("oxe_gdn_qsa_asm.S"));

@@ -92,10 +92,11 @@ oxe_w4_iq4xs:
     movi v17.4s,#0
     movi v18.4s,#0
     movi v19.4s,#0
-    prfm pldl1strm,[x0,#128]
-    prfm pldl1strm,[x1,#128]
-    prfm pldl1strm,[x2,#128]
-    prfm pldl1strm,[x3,#128]
+    // Keep the four streams three 136-byte blocks ahead, past the scale headers.
+    prfm pldl1keep,[x0,#400]
+    prfm pldl1keep,[x1,#400]
+    prfm pldl1keep,[x2,#400]
+    prfm pldl1keep,[x3,#400]
     four 0,2,4,6,0,1
     four 0,2,4,6,2,3
     four 1,3,5,7,0,1

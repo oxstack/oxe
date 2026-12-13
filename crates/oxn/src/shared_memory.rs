@@ -116,6 +116,12 @@ impl Drop for Allocation {
 pub struct MutableMemory {
     inner: Allocation,
 }
+impl AsFd for MutableMemory {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        // SAFETY: the allocation owns this descriptor through release.
+        unsafe { BorrowedFd::borrow_raw(self.inner.raw.fd) }
+    }
+}
 impl MutableMemory {
     pub fn as_mut_bytes(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.inner.raw.ptr, self.inner.raw.len) }

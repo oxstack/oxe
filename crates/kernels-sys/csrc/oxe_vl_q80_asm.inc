@@ -1,7 +1,10 @@
 #include "oxe_vl_pairs_asm.inc"
 
 #ifdef KERNELS_SYS_WAVE2
-extern "C" void oxe_w4_decode8(const void *, const void *, const void *, float *, int);
+extern "C" void oxe_w6_q80_eight(const void *, const void *, float *, int, const void *);
+extern "C" void oxe_w6_q80_one(const void *, const void *, float *, int);
+extern "C" void oxe_w6_q80_four(const void *, const void *, void *, int);
+extern "C" void oxe_w4_decode8(const void *, const float *, const void *, float *, int, int);
 #endif
 namespace {
 static_assert(sizeof(block_q8_0x4) == 136 && sizeof(block_q8_0) == 34);
@@ -10,32 +13,46 @@ static_assert(sizeof(block_q8_0x4) == 136 && sizeof(block_q8_0) == 34);
 // out of the direct tail frame, bounded to 10 KiB even for large K.
 #ifdef KERNELS_SYS_WAVE2
 static __attribute__((noinline)) void oxe_vl_q80_decode_pre(
-        const block_q8_0x4 *w, const block_q8_0 *y, float *s, int nb, int panels) {
-    struct Activation { int8x16_t q[4]; float32x4_t d; };
-    static_assert(sizeof(Activation) == 80);
-    Activation a[128];
+        const block_q8_0x4 *w, const block_q8_0 *y, float *s, int nb, int panels, bool wave6 = false) {
+    if (wave6) {
+        struct Activation { int8x16_t q[4]; float32x4_t d; };
+        static_assert(sizeof(Activation) == 80);
+        Activation a[128];
+        for (int b = 0; b < nb; ++b) {
+            oxe_vl_pack2(a[b].q, y[b].qs, y[b].qs);
+            oxe_vl_pack2(a[b].q + 2, y[b].qs + 16, y[b].qs + 16);
+            a[b].d = vcvt_f32_f16(vld1_dup_f16((const __fp16 *)&y[b].d));
+        }
+        int x = 0;
+        for (; panels <= 64 && x + 1 < panels; x += 2) {
+            const auto *base = w + size_t(x) * nb;
+            oxe_w6_q80_eight(base, a, s + 4 * x, nb, base + nb);
+        }
+        for (; x < panels; ++x) oxe_w6_q80_one(w + size_t(x) * nb, a, s + 4 * x, nb);
+        return;
+    }
+    alignas(64) int8x16_t q[128][4];
+    alignas(64) float scales[128];
     for (int b = 0; b < nb; ++b) {
-        oxe_vl_pack2(a[b].q, y[b].qs, y[b].qs);
-        oxe_vl_pack2(a[b].q + 2, y[b].qs + 16, y[b].qs + 16);
-        a[b].d = vcvt_f32_f16(vld1_dup_f16((const __fp16 *)&y[b].d));
+        oxe_vl_pack2(q[b], y[b].qs, y[b].qs);
+        oxe_vl_pack2(q[b] + 2, y[b].qs + 16, y[b].qs + 16);
+        __fp16 scale;
+        memcpy(&scale, &y[b].d, sizeof(scale));
+        scales[b] = (float)scale;
     }
-    for (int x = 0; x + 1 < panels; x += 2) {
-        const auto *base = w + size_t(x) * nb;
-        oxe_w4_decode8(base, base + nb, a, s + 4*x, nb);
-    }
+    oxe_w4_decode8(w, scales, q, s, nb, panels);
 }
 #endif
 static void oxe_vl_q80_1lane_impl(int n, float *s, const void *vx, const void *vy, int nc) {
     if (n < QK8_0) return oxe_vl_zero(&s, 1, nc/4*4);
     const int nb = n / QK8_0;
-    int x = 0;
 #ifdef KERNELS_SYS_WAVE2
-    if (nb <= 128 && nc >= 8) {
+    if (nb <= 128 && (nb & 1) == 0 && nc >= 8) {
         oxe_vl_q80_decode_pre((const block_q8_0x4 *)vx, (const block_q8_0 *)vy, s, nb, nc/4);
-        x = nc/4 & ~1;
+        return;
     }
 #endif
-    for (; x < nc / 4; ++x) {
+    for (int x = 0; x < nc / 4; ++x) {
         const auto *w = (const block_q8_0x4 *)vx + size_t(x) * nb;
         const auto *a = (const block_q8_0 *)vy;
         int count = nb;
@@ -82,7 +99,7 @@ static void oxe_vl_q80_1lane_impl(int n, float *s, const void *vx, const void *v
 
 // One tile holds at most 40 KiB, including both codes and scale products'
 // activation factors. Keep all 16 running vectors live across the K loop.
-template<int NP>
+template<int NP, bool Wave6 = false>
 static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, const void *vx,
                                                      const void *const *vy, int nl, int nc) {
     constexpr int tile = 64;
@@ -106,6 +123,17 @@ static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, con
             const auto *w = (const block_q8_0x4 *)vx + size_t(x)*nb + start;
             const auto *a = pre;
             float32x4_t acc[NP][2];
+#ifdef KERNELS_SYS_WAVE2
+            if constexpr (Wave6) {
+                static_assert(NP == 2);
+                oxe_w6_q80_four(w, a, acc, len);
+                for (int p = 0; p < 2; ++p) {
+                    vst1q_f32(s[2*p] + 4*x, vuzp1q_f32(acc[p][0], acc[p][1]));
+                    vst1q_f32(s[2*p+1] + 4*x, vuzp2q_f32(acc[p][0], acc[p][1]));
+                }
+                continue;
+            }
+#endif
             if (start) {
                 for (int p = 0; p < NP; ++p) {
                     auto lo = vld1q_f32(s[2*p] + 4*x);
@@ -294,3 +322,15 @@ static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const vo
         oxe_vl_q80_run<8>(n, s, vx, vy, nl, nc);
     }
 }
+
+#ifdef KERNELS_SYS_WAVE2
+extern "C" bool oxe_w6_q80(int n, float *const *s, const void *vx, const void *const *vy, int nl, int nc) {
+    if (n <= 0 || n % 64 || n > 2048 || nc <= 0 || nc % 4) return false;
+    if (nl == 1)
+        oxe_vl_q80_decode_pre((const block_q8_0x4 *)vx, (const block_q8_0 *)vy[0], s[0], n/32, nc/4, true);
+    else if (nl == 4)
+        oxe_vl_q80_run<2,true>(n, s, vx, vy, nl, nc);
+    else return false;
+    return true;
+}
+#endif
