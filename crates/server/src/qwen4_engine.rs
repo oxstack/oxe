@@ -1959,22 +1959,32 @@ fn select_dflash2_pool_cpus(sysfs_root: &Path, base_cpus: &[usize], threads: usi
     cpus
 }
 
-/// Minimum speculative verify width (`T >= 4`) at which Oryon cores scale better with
-/// full `verify_threads` (`threads_batch`: `8` on 8c, `12` on 12c) than barrier-sensitive
-/// single-token `dec_t1` (`6` on 8c, `8` on 12c).
+/// Minimum speculative verify width (`T >= 4`) on `<= 8`-core hosts (e.g. 8c Purwa `oscar-mini`)
+/// at which unclamping `dec_t1` (`6`) -> `verify_threads` (`8`) boosts edit/code verify `+33%..+38%`.
 const QWEN4_VERIFY_UNCLAMP_MIN_TOKENS: usize = 4;
 
+/// Minimum speculative verify width (`T >= 12`) when unclamping beyond 8 cores (e.g. 12c Yoga):
+/// empirically verified on 12c Snapdragon X Elite where narrow DFlash2 trees (`T = 4..11`) run
+/// `+37%..+72%` faster on 8 cores (matching Qwen4's top-8 routed experts across 2 L2 clusters),
+/// while wide `SAM-15` / `Burst-24` warm edits (`T >= 12`) jump `+15%` (`113.7 -> 130.73 tok/s`) on 12 cores!
+const QWEN4_VERIFY_UNCLAMP_MIN_TOKENS_WIDE: usize = 12;
+
 /// Select effective thread count for a Qwen4 verify pass of width `n_tokens`:
-/// keeps `dec_threads` (`6` on 8c, `8` on 12c) for narrow `T < 4` passes and unclamps to
-/// `verify_threads` (`8` on 8c, `12` on 12c) for speculative verify batches (`T >= 4`,
-/// including DFlash2 trees, SAM-15, and Burst-24).
+/// - When `verify_threads <= 8` (8c Purwa `6 -> 8`): unclamps at `T >= 4`.
+/// - When `verify_threads > 8` (12c X Elite `8 -> 12`): keeps narrow `T < 12` on `dec_threads` (`8`)
+///   and unclamps wide `T >= 12` (`SAM-15` / `Burst-24`) to full `verify_threads` (`12`).
 #[inline]
 pub(crate) fn select_qwen4_verify_threads(
     n_tokens: usize,
     dec_threads: usize,
     verify_threads: usize,
 ) -> usize {
-    if n_tokens >= QWEN4_VERIFY_UNCLAMP_MIN_TOKENS {
+    let min_tokens = if verify_threads > 8 {
+        QWEN4_VERIFY_UNCLAMP_MIN_TOKENS_WIDE
+    } else {
+        QWEN4_VERIFY_UNCLAMP_MIN_TOKENS
+    };
+    if n_tokens >= min_tokens {
         verify_threads
     } else {
         dec_threads
@@ -7885,11 +7895,12 @@ mod tests {
         for n in [4usize, 8, 12, 16, 25] {
             assert_eq!(select_qwen4_verify_threads(n, 6, 8), 8, "8c n={n}");
         }
-        // 12c Yoga / X1 Elite: dec_t1 = 8 for T < 4, verify_threads = 12 for T >= 4.
-        for n in 1..4 {
+        // 12c Yoga / X1 Elite: dec_t1 = 8 for T < 12 (top-8 MoE 2-cluster sweet spot),
+        // verify_threads = 12 for wide T >= 12 (SAM-15 / Burst-24 warm edits = 130.7 tok/s!).
+        for n in [1usize, 4, 8, 11] {
             assert_eq!(select_qwen4_verify_threads(n, 8, 12), 8, "12c n={n}");
         }
-        for n in [4usize, 8, 12, 16, 25] {
+        for n in [12usize, 16, 25] {
             assert_eq!(select_qwen4_verify_threads(n, 8, 12), 12, "12c n={n}");
         }
     }
