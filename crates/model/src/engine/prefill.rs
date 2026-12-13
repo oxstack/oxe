@@ -8922,7 +8922,7 @@ impl<'a> Engine<'a> {
             // SAFETY: tid == 0 and no in-flight HMX call reads layer `l`.
             unsafe {
                 if let Some(hc) = npu.hot_cache_mut(l) {
-                    hc.update_and_promote(&active_ex, wge, wue, wde);
+                    hc.update_and_promote(&active_ex, wge, wue, wde, npu.w4a8_host_bank());
                 }
             }
             let hot_ref = unsafe { npu.hot_cache_ref(l) };
@@ -10762,7 +10762,7 @@ impl<'a> Engine<'a> {
                     let active_a = self.pf_moe_build_order(pf, 0, n_a, 0, ku, ne);
                     unsafe {
                         if let Some(hc) = npu.hot_cache_mut(l) {
-                            hc.update_and_promote(&active_a, wge, wue, wde);
+                            hc.update_and_promote(&active_a, wge, wue, wde, npu.w4a8_host_bank());
                         }
                     }
                     let hot_ref = unsafe { npu.hot_cache_ref(l) };
@@ -12980,7 +12980,13 @@ impl<'a> Engine<'a> {
                         // Safe to promote hot slots & reset layer window here: layer `l` has no in-flight HMX MoE call!
                         unsafe {
                             if let Some(hc) = npu.hot_cache_mut(l) {
-                                hc.update_and_promote(&active_a, wge, wue, wde);
+                                hc.update_and_promote(
+                                    &active_a,
+                                    wge,
+                                    wue,
+                                    wde,
+                                    npu.w4a8_host_bank(),
+                                );
                             }
                         }
                         let hot_ref = unsafe { npu.hot_cache_ref(l) };
@@ -13826,7 +13832,7 @@ impl<'a> Engine<'a> {
                     // Safe to promote hot slots here: layer `l` has no in-flight HMX MoE call!
                     unsafe {
                         if let Some(hc) = npu.hot_cache_mut(l) {
-                            hc.update_and_promote(&active_a, wge, wue, wde);
+                            hc.update_and_promote(&active_a, wge, wue, wde, npu.w4a8_host_bank());
                         }
                     }
                     let hot_ref = unsafe { npu.hot_cache_ref(l) };

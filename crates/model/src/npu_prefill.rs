@@ -995,6 +995,10 @@ pub(crate) struct LayerHotCache {
     pub exp_to_slot: Vec<i32>,
     /// Cumulative hit counts per routed expert across prefill passes.
     pub freq: Vec<u64>,
+    /// Count of W4A8 routed expert loads served via zero-repack `memcpy` from `W4a8HostBank`.
+    pub w4a8_bank_hits: u64,
+    /// Count of W4A8 routed expert loads that had to fall back to on-the-fly packing.
+    pub w4a8_repacks: u64,
 }
 
 impl LayerHotCache {
@@ -1008,10 +1012,13 @@ impl LayerHotCache {
         wue: WeightRef,
         wde: WeightRef,
         shexp: Option<(WeightRef, WeightRef, WeightRef)>,
+        w4a8_host: Option<&W4a8HostBank>,
     ) -> Self {
         let first_routed_slot = if shexp_in_slot0 { 1 } else { 0 };
         let mut slot_to_exp = vec![-1i32; slice.slots];
         let mut exp_to_slot = vec![-1i32; n_expert];
+        let mut w4a8_bank_hits = 0u64;
+        let mut w4a8_repacks = 0u64;
         if shexp_in_slot0 && slice.slots > 0 {
             if let Some((wgs, wus, wds)) = shexp {
                 // SAFETY: slot 0 fits `2 * gate_bytes + down_bytes <= slice.slot_bytes`.
@@ -1021,6 +1028,11 @@ impl LayerHotCache {
                 slot_to_exp[0] = -2;
             }
         }
+        let w4a8_layer = if is_w4a8 {
+            w4a8_host.and_then(|b| b.layer_by_wge(wge.ptr))
+        } else {
+            None
+        };
         // Pre-populate routed slots with initial experts 0.. so even pass 0 hits zero-copy.
         let mut s = first_routed_slot;
         for e in 0..n_expert {
@@ -1029,14 +1041,18 @@ impl LayerHotCache {
             }
             // SAFETY: slot `s` is within `slice.slots * slice.slot_bytes`.
             unsafe {
-                stage_expert_weights(
-                    wge,
-                    wue,
-                    wde,
-                    e,
-                    slice.ptr.add(s * slice.slot_bytes),
-                    is_w4a8,
-                );
+                let dst = slice.ptr.add(s * slice.slot_bytes);
+                if let Some((bank, stride, _)) =
+                    w4a8_layer.filter(|&(_, stride, ne)| e < ne && stride <= slice.slot_bytes)
+                {
+                    std::ptr::copy_nonoverlapping(bank.as_ptr().add(e * stride), dst, stride);
+                    w4a8_bank_hits += 1;
+                } else {
+                    stage_expert_weights(wge, wue, wde, e, dst, is_w4a8);
+                    if is_w4a8 {
+                        w4a8_repacks += 1;
+                    }
+                }
             }
             slot_to_exp[s] = e as i32;
             exp_to_slot[e] = s as i32;
@@ -1050,11 +1066,14 @@ impl LayerHotCache {
             slot_to_exp,
             exp_to_slot,
             freq: vec![0u64; n_expert],
+            w4a8_bank_hits,
+            w4a8_repacks,
         }
     }
 
     /// Observe routed expert counts for this pass and promote up to `MAX_HOT_SWAPS_PER_CALL`
-    /// hotter non-resident experts into the coldest resident slots (pure in-RAM `memcpy`).
+    /// hotter non-resident experts into the coldest resident slots (pure in-RAM `memcpy`,
+    /// using `w4a8_host` directly for `MOE_KIND_W4A8` so `tid == 0` never scalar-repacks!).
     /// Must only be called when no HMX `OXN_OP_MOE_FFN` call is reading this layer's hot slice.
     pub(crate) fn update_and_promote(
         &mut self,
@@ -1062,6 +1081,7 @@ impl LayerHotCache {
         wge: WeightRef,
         wue: WeightRef,
         wde: WeightRef,
+        w4a8_host: Option<&W4a8HostBank>,
     ) {
         let routed_slots = self.slice.slots.saturating_sub(self.first_routed_slot);
         if routed_slots == 0 || active_ex.is_empty() {
@@ -1077,6 +1097,11 @@ impl LayerHotCache {
         if routed_slots >= self.exp_to_slot.len() {
             return;
         }
+        let w4a8_layer = if self.is_w4a8 {
+            w4a8_host.and_then(|b| b.layer_by_wge(wge.ptr))
+        } else {
+            None
+        };
         // Find top non-resident candidates from this batch (sorted by current count & freq).
         let mut swaps = 0usize;
         for &(cnt, e) in active_ex {
@@ -1110,14 +1135,18 @@ impl LayerHotCache {
             }
             // SAFETY: slot `vs` is within `self.slice`, and no HMX job reads this layer right now.
             unsafe {
-                stage_expert_weights(
-                    wge,
-                    wue,
-                    wde,
-                    ei,
-                    self.slice.ptr.add(vs * self.slice.slot_bytes),
-                    self.is_w4a8,
-                );
+                let dst = self.slice.ptr.add(vs * self.slice.slot_bytes);
+                if let Some((bank, stride, _)) =
+                    w4a8_layer.filter(|&(_, stride, ne)| ei < ne && stride <= self.slice.slot_bytes)
+                {
+                    std::ptr::copy_nonoverlapping(bank.as_ptr().add(ei * stride), dst, stride);
+                    self.w4a8_bank_hits += 1;
+                } else {
+                    stage_expert_weights(wge, wue, wde, ei, dst, self.is_w4a8);
+                    if self.is_w4a8 {
+                        self.w4a8_repacks += 1;
+                    }
+                }
             }
             self.slot_to_exp[vs] = ei as i32;
             self.exp_to_slot[ei] = vs as i32;
@@ -1173,7 +1202,8 @@ pub(crate) unsafe fn copy_expert_weights(
 /// # Safety
 /// `dst` must have length `oxn::moe_matrix_bytes(MOE_KIND_W4A8, w.rows, w.k)` and `w` must be valid.
 unsafe fn pack_weight_to_w4a8(w: WeightRef, e: usize, dst: &mut [u8]) {
-    let src = std::slice::from_raw_parts(w.rows_ptr(e, 0), w.expert_bytes());
+    let base = (w.ptr + e * w.expert_bytes()) as *const u8;
+    let src = std::slice::from_raw_parts(base, w.expert_bytes());
     match w.layout {
         Layout::Packed(QType::Q4K) => {
             oxn::wfmt::pack_moe_w4a8_from_q45k_8x8(dst, src, w.rows, w.k, false);
@@ -1185,7 +1215,7 @@ unsafe fn pack_weight_to_w4a8(w: WeightRef, e: usize, dst: &mut [u8]) {
             oxn::wfmt::pack_moe_w4a8_from_q6k_8x8(dst, src, w.rows, w.k);
         }
         Layout::F32 => {
-            let f32s = std::slice::from_raw_parts(w.rows_ptr(e, 0) as *const f32, w.rows * w.k);
+            let f32s = std::slice::from_raw_parts(base as *const f32, w.rows * w.k);
             oxn::wfmt::pack_moe_w4a8_from_f32(dst, f32s, w.rows, w.k);
         }
         other => panic!("unsupported W4A8 MoE source layout: {other:?}"),
@@ -1230,7 +1260,7 @@ struct W4a8LayerHost {
     n_expert: usize,
 }
 
-struct W4a8HostBank {
+pub(crate) struct W4a8HostBank {
     buf: Vec<u8>,
     layers: Vec<W4a8LayerHost>,
 }
@@ -1317,7 +1347,7 @@ impl W4a8HostBank {
         let layers: Vec<W4a8LayerHost> = jobs
             .iter()
             .map(|&(_, wge, _, _, offset, exp_w_bytes)| W4a8LayerHost {
-                wge_base_ptr: wge.rows_ptr(0, 0) as usize,
+                wge_base_ptr: wge.ptr,
                 offset,
                 exp_w_bytes,
                 n_expert,
@@ -1343,6 +1373,39 @@ impl W4a8HostBank {
                 let end = l.offset + l.n_expert * l.exp_w_bytes;
                 (&self.buf[l.offset..end], l.exp_w_bytes, l.n_expert)
             })
+    }
+
+    #[cfg(test)]
+    fn build_from_layer(
+        wge: WeightRef,
+        wue: WeightRef,
+        wde: WeightRef,
+        n_expert: usize,
+        exp_w_bytes: usize,
+    ) -> Self {
+        let mut buf = vec![0u8; n_expert * exp_w_bytes];
+        for e in 0..n_expert {
+            // SAFETY: each expert occupies a unique `exp_w_bytes` slice in `buf`.
+            unsafe {
+                stage_expert_weights(
+                    wge,
+                    wue,
+                    wde,
+                    e,
+                    buf.as_mut_ptr().add(e * exp_w_bytes),
+                    true,
+                );
+            }
+        }
+        Self {
+            buf,
+            layers: vec![W4a8LayerHost {
+                wge_base_ptr: wge.ptr,
+                offset: 0,
+                exp_w_bytes,
+                n_expert,
+            }],
+        }
     }
 }
 
@@ -1604,6 +1667,22 @@ pub(crate) fn plan_moe_waves(
     )
 }
 
+/// Resolve the NPU routed-expert pair percentage (`OXE_NPU_MOE_PCT`, 1..=100):
+/// defaults to `85%` for Wave 12 `MOE_KIND_W4A8` (where HMX is 2.2-3.0x faster than Q4_K so
+/// keeping 30% on CPU stalls HMX waiting for the CPU Q4_K tail) and `70%` for native `Q4_K`/`Q6_K`.
+#[inline]
+fn resolve_npu_moe_pct(env_val: Option<&str>, gate_kind: u32) -> usize {
+    let default_pct = if gate_kind == oxn::MOE_KIND_W4A8 {
+        85
+    } else {
+        70
+    };
+    env_val
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|p| p.clamp(1, 100))
+        .unwrap_or(default_pct)
+}
+
 /// Build a 1..=`max_waves` pipelined `OXN_OP_MOE_FFN` plan across `views` (1 or 2 staging banks),
 /// using an optional single-copy layer-shared [`LayerWindowBank`] so cold experts copied in `uA`
 /// hit zero-copy in `uB` on the same layer, and optional W9-1 `gather_x = Some((x_slot, x_base))`
@@ -1635,19 +1714,29 @@ pub(crate) fn plan_moe_waves_with_window(
         return None;
     }
 
-    // Wave 9 (W9-1): Default 70% HMX + 30% Oryon CPU parallel MoE share (empirically peak on
-    // Snapdragon X: 434.8 tok/s at 70% vs 380.2 at 100% where 8 Oryon cores sit idle). Tiny
-    // <4-pair experts remain on CPU via `min_np`. Env override `OXE_NPU_MOE_PCT` (1..=100) applies.
-    let pct = std::env::var("OXE_NPU_MOE_PCT")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|p| p.clamp(1, 100))
-        .unwrap_or(70);
+    // Wave 9 (W9-1): Default 70% HMX + 30% Oryon CPU parallel MoE share for native Q4_K/Q6_K.
+    // Wave 12B: Auto-raise default to 85% HMX + 15% CPU for W4A8 INT8-HMX (while keeping tiny
+    // <8-token experts on CPU via `min_np`). Explicit `OXE_NPU_MOE_PCT` (1..=100) always wins.
+    let env_pct = std::env::var("OXE_NPU_MOE_PCT").ok();
+    let pct = resolve_npu_moe_pct(env_pct.as_deref(), meta.gate_kind);
+    #[cfg(test)]
+    let pct = TEST_NPU_MOE_PCT.with(|c| match c.get() {
+        Some(Some(v)) => v.clamp(1, 100),
+        Some(None) => resolve_npu_moe_pct(None, meta.gate_kind),
+        None => pct,
+    });
 
     let total_pairs: usize = active_ex.iter().map(|&(c, _)| c as usize).sum();
     let target_pairs = total_pairs * pct / 100;
     // Allow smaller `min_np` on small batches/models (e.g. synthetic tests with 8 experts).
-    let min_np = if active_ex.len() <= 16 { 1 } else { 4 };
+    // For W4A8 INT8-HMX (64-row HMX tiles), keep tiny <8-token experts on CPU.
+    let min_np = if active_ex.len() <= 16 {
+        1
+    } else if meta.gate_kind == oxn::MOE_KIND_W4A8 {
+        8
+    } else {
+        4
+    };
 
     let mut waves: Vec<MoeBatchPlan> = Vec::with_capacity(max_waves);
     let mut selected_all = HashSet::<u32>::new();
@@ -3308,6 +3397,8 @@ std::thread_local! {
     static TEST_W8A8_CFG: std::cell::Cell<Option<oxn::wfmt::W8a8Config>> =
         const { std::cell::Cell::new(None) };
     static TEST_W4A8_MOE_MODE: std::cell::Cell<Option<oxn::wfmt::W4a8MoeMode>> =
+        const { std::cell::Cell::new(None) };
+    static TEST_NPU_MOE_PCT: std::cell::Cell<Option<Option<usize>>> =
         const { std::cell::Cell::new(None) };
     static TEST_DENSE_Q6K_MOE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
@@ -5055,6 +5146,7 @@ impl Prefill {
         let mut moe_window_slots = 0usize;
         let mut moe_window_banks = 0usize;
 
+        let mut allocated_slices: Vec<(usize, MoeHotSlice)> = Vec::new();
         if moe.is_some() && moe_slab_supported {
             let eligible: Vec<(usize, usize)> = moe_layers
                 .iter()
@@ -5076,7 +5168,6 @@ impl Prefill {
             let max_slots = plan.desc.n_expert + 1;
             let max_useful_bytes = sum_slot.saturating_mul(max_slots).min(avail_bytes);
 
-            let mut allocated_slices: Vec<(usize, MoeHotSlice)> = Vec::new();
             if sum_slot > 0 && avail_slots > 0 && avail_bytes >= sum_slot {
                 if max_useful_bytes <= (32usize << 20) {
                     // Compact fast path for small models / unit tests: pack tightly into <= 32 MiB
@@ -5329,33 +5420,54 @@ impl Prefill {
                     }
                 }
             }
+        }
 
-            for (il, slice) in allocated_slices {
-                let m = plan.layers[il].moe();
-                let meta = moe_layers[il].expect("eligible MoE layer");
-                let wge = *ws.get(m.gate_exps);
-                let wue = *ws.get(m.up_exps);
-                let wde = *ws.get(m.down_exps);
-                let shexp = if meta.shexp_in_slot0 {
-                    Some((
-                        *ws.get(m.gate_shexp),
-                        *ws.get(m.up_shexp),
-                        *ws.get(m.down_shexp),
-                    ))
-                } else {
-                    None
-                };
-                hot_caches[il] = Some(UnsafeCell::new(LayerHotCache::new(
-                    slice,
-                    plan.desc.n_expert,
-                    meta.shexp_in_slot0,
-                    meta.gate_kind == oxn::MOE_KIND_W4A8,
-                    wge,
-                    wue,
-                    wde,
-                    shexp,
-                )));
-            }
+        // Wave 12B: Build `W4a8HostBank` (parallelized across CPU cores) BEFORE populating
+        // `LayerHotCache::new` so initial hot-tier slots (and subsequent `update_and_promote`
+        // swaps) copy directly via `memcpy` with zero single-threaded scalar re-packing!
+        let moe_w4a8_layers = if moe.is_some() {
+            moe_layers
+                .iter()
+                .filter(|l| {
+                    l.as_ref()
+                        .is_some_and(|x| x.gate_kind == oxn::MOE_KIND_W4A8)
+                })
+                .count()
+        } else {
+            0
+        };
+        let w4a8_host_bank = if moe_w4a8_layers > 0 {
+            W4a8HostBank::build(plan, ws, &moe_layers)
+        } else {
+            None
+        };
+
+        for (il, slice) in allocated_slices {
+            let m = plan.layers[il].moe();
+            let meta = moe_layers[il].expect("eligible MoE layer");
+            let wge = *ws.get(m.gate_exps);
+            let wue = *ws.get(m.up_exps);
+            let wde = *ws.get(m.down_exps);
+            let shexp = if meta.shexp_in_slot0 {
+                Some((
+                    *ws.get(m.gate_shexp),
+                    *ws.get(m.up_shexp),
+                    *ws.get(m.down_shexp),
+                ))
+            } else {
+                None
+            };
+            hot_caches[il] = Some(UnsafeCell::new(LayerHotCache::new(
+                slice,
+                plan.desc.n_expert,
+                meta.shexp_in_slot0,
+                meta.gate_kind == oxn::MOE_KIND_W4A8,
+                wge,
+                wue,
+                wde,
+                shexp,
+                w4a8_host_bank.as_ref(),
+            )));
         }
 
         // If any layer wanted `shexp_in_slot0` but did NOT get a hot slice (e.g. staging/hot-tier
@@ -5484,22 +5596,6 @@ impl Prefill {
             );
         }
 
-        let moe_w4a8_layers = if moe.is_some() {
-            moe_layers
-                .iter()
-                .filter(|l| {
-                    l.as_ref()
-                        .is_some_and(|x| x.gate_kind == oxn::MOE_KIND_W4A8)
-                })
-                .count()
-        } else {
-            0
-        };
-        let w4a8_host_bank = if moe_w4a8_layers > 0 {
-            W4a8HostBank::build(plan, ws, &moe_layers)
-        } else {
-            None
-        };
         let dense_q6k_count = dense_q6k_layers.len();
         let any_dense_q6k = dense_q6k_staging.iter().any(|s| s.is_some());
         let attn_active = attn_supported
@@ -5632,12 +5728,18 @@ impl Prefill {
         })
     }
 
+    /// Return a reference to the pre-packed Wave 12 `W4A8` host RAM bank, if active.
+    #[inline]
+    pub(crate) fn w4a8_host_bank(&self) -> Option<&W4a8HostBank> {
+        self.w4a8_host_bank.as_ref()
+    }
+
     /// Return `(layer_buf, exp_w_bytes, n_expert)` if `wge` has a pre-packed Wave 12 `W4A8` host bank.
     #[inline]
     pub(crate) fn w4a8_host_layer_by_wge(&self, wge: WeightRef) -> Option<(&[u8], usize, usize)> {
         self.w4a8_host_bank
             .as_ref()
-            .and_then(|b| b.layer_by_wge(wge.rows_ptr(0, 0) as usize))
+            .and_then(|b| b.layer_by_wge(wge.ptr))
     }
 
     #[inline]
@@ -8744,6 +8846,8 @@ mod tests {
             slot_to_exp,
             exp_to_slot,
             freq: vec![0u64; 160],
+            w4a8_bank_hits: 0,
+            w4a8_repacks: 0,
         };
         let meta = MoeLayerMeta {
             shexp_in_slot0: true,
@@ -10708,6 +10812,8 @@ mod tests {
             slot_to_exp,
             exp_to_slot,
             freq: vec![0u64; 160],
+            w4a8_bank_hits: 0,
+            w4a8_repacks: 0,
         };
 
         // Old cap `max_waves = 3`: Wave 0 is 100% shexp (64/64 tiles), leaving only Waves 1..2.
@@ -15005,5 +15111,334 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0517_layer_hot_cache_w4a8_host_bank_zero_repack() {
+        use crate::testkit::mini_minicpm5_mixed_model;
+        use crate::weights::{Backing, LoadOptions, Verify};
+
+        // 1. Direct unit test: LayerHotCache::new + update_and_promote memcpy fast path (0 repacks).
+        let n_expert = 12usize;
+        let k = 64usize;
+        let ff = 64usize;
+        let gb = oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, ff as u32, k as u32);
+        let db = oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, k as u32, ff as u32);
+        let exp_w_bytes = 2 * gb + db;
+        let slot_bytes = exp_w_bytes.div_ceil(4096) * 4096;
+
+        let mut gate_f32 = vec![0.0f32; n_expert * ff * k];
+        let mut up_f32 = vec![0.0f32; n_expert * ff * k];
+        let mut down_f32 = vec![0.0f32; n_expert * k * ff];
+        for e in 0..n_expert {
+            for i in 0..ff * k {
+                let s = ((e * 131 + i * 17) % 97) as f32 - 48.0;
+                gate_f32[e * ff * k + i] = s * 0.01;
+                up_f32[e * ff * k + i] = -s * 0.008;
+                down_f32[e * k * ff + i] = (s + 3.0) * 0.009;
+            }
+        }
+        let mk_wref = |buf: &[f32], rows: usize, cols: usize| WeightRef {
+            ptr: buf.as_ptr() as usize,
+            layout: Layout::F32,
+            k: cols,
+            rows,
+            n_expert,
+            bytes: std::mem::size_of_val(buf),
+        };
+        let wge = mk_wref(&gate_f32, ff, k);
+        let wue = mk_wref(&up_f32, ff, k);
+        let wde = mk_wref(&down_f32, k, ff);
+
+        let bank = W4a8HostBank::build_from_layer(wge, wue, wde, n_expert, exp_w_bytes);
+        let (bank_slice, bank_stride, bank_ne) = bank
+            .layer_by_wge(wge.ptr)
+            .expect("W4a8HostBank layer present");
+        assert_eq!(bank_stride, exp_w_bytes);
+        assert_eq!(bank_ne, n_expert);
+
+        let hot_slots = 4usize;
+        let mut hot_mem = vec![0u8; hot_slots * slot_bytes];
+        let slice = MoeHotSlice {
+            slab_slot: 3,
+            slab_off: 0,
+            ptr: hot_mem.as_mut_ptr(),
+            slots: hot_slots,
+            slot_bytes,
+        };
+        let mut hc = LayerHotCache::new(
+            slice,
+            n_expert,
+            false,
+            true,
+            wge,
+            wue,
+            wde,
+            None,
+            Some(&bank),
+        );
+        assert_eq!(hc.w4a8_bank_hits, hot_slots as u64);
+        assert_eq!(
+            hc.w4a8_repacks, 0,
+            "LayerHotCache::new must not repack when W4a8HostBank exists"
+        );
+        for e in 0..hot_slots {
+            let slot_buf = &hot_mem[e * slot_bytes..e * slot_bytes + exp_w_bytes];
+            let exp_buf = &bank_slice[e * exp_w_bytes..(e + 1) * exp_w_bytes];
+            assert_eq!(slot_buf, exp_buf, "initial hot slot {e} bytes mismatch");
+        }
+
+        // Promote 3 hotter non-resident experts (`9, 7, 5`) and verify 0 scalar repacks + exact bytes.
+        hc.update_and_promote(&[(12, 9), (9, 7), (6, 5)], wge, wue, wde, Some(&bank));
+        assert_eq!(hc.w4a8_bank_hits, (hot_slots + 3) as u64);
+        assert_eq!(
+            hc.w4a8_repacks, 0,
+            "update_and_promote must memcpy from W4a8HostBank with 0 repacks"
+        );
+        for e in [9usize, 7, 5] {
+            let (_, off) = hc
+                .routed_wslot(e)
+                .expect("promoted expert must be resident");
+            let off = off as usize;
+            let slot_buf = &hot_mem[off..off + exp_w_bytes];
+            let exp_buf = &bank_slice[e * exp_w_bytes..(e + 1) * exp_w_bytes];
+            assert_eq!(slot_buf, exp_buf, "promoted expert {e} bytes mismatch");
+        }
+
+        // Without W4a8HostBank, fallback packs identically.
+        let mut fb_mem = vec![0u8; hot_slots * slot_bytes];
+        let fb_slice = MoeHotSlice {
+            slab_slot: 4,
+            slab_off: 0,
+            ptr: fb_mem.as_mut_ptr(),
+            slots: hot_slots,
+            slot_bytes,
+        };
+        let hc_fb = LayerHotCache::new(fb_slice, n_expert, false, true, wge, wue, wde, None, None);
+        assert_eq!(hc_fb.w4a8_bank_hits, 0);
+        assert_eq!(hc_fb.w4a8_repacks, hot_slots as u64);
+        for e in 0..hot_slots {
+            assert_eq!(
+                &fb_mem[e * slot_bytes..e * slot_bytes + exp_w_bytes],
+                &bank_slice[e * exp_w_bytes..(e + 1) * exp_w_bytes],
+                "fallback packed slot {e} must match host bank bit-for-bit"
+            );
+        }
+
+        // 2. End-to-end Prefill::prepare ordering check: W4a8HostBank built BEFORE LayerHotCache::new.
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0517-hot-bank-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5_v0517.gguf");
+        mini_minicpm5_mixed_model(&path);
+
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let plan = Box::leak(Box::new(
+            crate::plan::Plan::build(&g.header, &desc, 2, 1024).unwrap(),
+        ));
+        let ws = Box::leak(Box::new(
+            crate::weights::WeightStore::load(
+                g,
+                plan,
+                &LoadOptions {
+                    backing: Backing::Anon,
+                    verify: Verify::None,
+                    threads: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        ));
+        let g = gguf::Gguf::open(&path).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+
+        TEST_W4A8_MOE_MODE.with(|c| c.set(Some(oxn::wfmt::W4a8MoeMode::On)));
+        let prep = Prefill::prepare(
+            plan,
+            ws,
+            &g,
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 2,
+                weights: WFmt::W8,
+                ..Default::default()
+            },
+            pool.cpus(),
+        )
+        .expect("Prefill::prepare W4A8");
+        TEST_W4A8_MOE_MODE.with(|c| c.set(None));
+
+        assert!(
+            prep.w4a8_host_bank().is_some(),
+            "W4a8HostBank must be built during Prefill::prepare"
+        );
+        let mut checked_layers = 0usize;
+        for l in 0..plan.layers.len() {
+            // SAFETY: single-threaded test with no in-flight HMX calls.
+            if let Some(hc) = unsafe { prep.hot_cache_ref(l) } {
+                if hc.is_w4a8 {
+                    checked_layers += 1;
+                    assert!(
+                        hc.w4a8_bank_hits > 0,
+                        "layer {l} hot cache should populate from W4a8HostBank"
+                    );
+                    assert_eq!(
+                        hc.w4a8_repacks, 0,
+                        "layer {l} hot cache must have 0 W4A8 repacks at startup"
+                    );
+                }
+            }
+        }
+        assert!(
+            checked_layers > 0,
+            "expected at least one W4A8 MoE hot-cache layer"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v0517_w4a8_npu_moe_pct_default_85_and_env_override() {
+        // 1. Direct resolver checks: 85% for W4A8, 70% for Q4_K/Q6_K, explicit env override wins.
+        assert_eq!(resolve_npu_moe_pct(None, oxn::MOE_KIND_W4A8), 85);
+        assert_eq!(resolve_npu_moe_pct(None, oxn::MOE_KIND_Q4K_8X8), 70);
+        assert_eq!(resolve_npu_moe_pct(None, oxn::MOE_KIND_Q6K_8X8), 70);
+        assert_eq!(resolve_npu_moe_pct(Some("60"), oxn::MOE_KIND_W4A8), 60);
+        assert_eq!(resolve_npu_moe_pct(Some(" 92 "), oxn::MOE_KIND_Q4K_8X8), 92);
+        assert_eq!(resolve_npu_moe_pct(Some("0"), oxn::MOE_KIND_W4A8), 1);
+        assert_eq!(resolve_npu_moe_pct(Some("200"), oxn::MOE_KIND_W4A8), 100);
+        assert_eq!(resolve_npu_moe_pct(Some("bad"), oxn::MOE_KIND_W4A8), 85);
+        assert_eq!(resolve_npu_moe_pct(Some("bad"), oxn::MOE_KIND_Q4K_8X8), 70);
+
+        // 2. Planner integration check: W4A8 auto-raises target to 85% while keeping <8-token
+        //    experts on CPU; Q4_K stays at 70%; explicit override is respected for W4A8.
+        let k = 2048usize;
+        let ff = 512usize;
+        let n = 1024usize;
+        // 64 experts sorted descending: 48 experts >= 8 tokens (total 1920 pairs) + 16 tiny
+        // experts with 2..7 tokens (total 72 pairs) -> 1992 total pairs.
+        let mut active_ex: Vec<(u32, u32)> = Vec::with_capacity(64);
+        for e in 0..48u32 {
+            let cnt = 64 - (e / 2) * 2; // 64 down to 18 tokens
+            active_ex.push((cnt, e));
+        }
+        for e in 48..64u32 {
+            let cnt = 7 - ((e - 48) % 6); // 7 down to 2 tokens (< 8!)
+            active_ex.push((cnt, e));
+        }
+        active_ex.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let total_pairs: usize = active_ex.iter().map(|&(c, _)| c as usize).sum();
+
+        let q4k_exp_w = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, ff as u32, k as u32)
+            + oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, k as u32, ff as u32);
+        let w4_exp_w = 2 * oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, ff as u32, k as u32)
+            + oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, k as u32, ff as u32);
+
+        let meta_q4k = MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_Q4K_8X8,
+            down_kind: oxn::MOE_KIND_Q4K_8X8,
+            exp_w_bytes: q4k_exp_w,
+            shexp_in_slot0: false,
+        };
+        let meta_w4 = MoeLayerMeta {
+            gate_kind: oxn::MOE_KIND_W4A8,
+            down_kind: oxn::MOE_KIND_W4A8,
+            exp_w_bytes: w4_exp_w,
+            shexp_in_slot0: false,
+        };
+        let views = [
+            MoeStagingView {
+                x_slot: 1,
+                x_base: 0,
+                x_len: 16 << 20,
+                x_ptr: std::ptr::null_mut(),
+                y_slot: 2,
+                y_base: 0,
+                y_len: 16 << 20,
+                y_ptr: std::ptr::null_mut(),
+                w_slot: 3,
+                w_base: 0,
+                w_len: 32 << 20,
+                w_ptr: std::ptr::null_mut(),
+                d_slot: 4,
+                d_base: 0,
+                d_len: 1 << 20,
+                d_ptr: std::ptr::null_mut(),
+            },
+            MoeStagingView {
+                x_slot: 1,
+                x_base: 16 << 20,
+                x_len: 16 << 20,
+                x_ptr: std::ptr::null_mut(),
+                y_slot: 2,
+                y_base: 16 << 20,
+                y_len: 16 << 20,
+                y_ptr: std::ptr::null_mut(),
+                w_slot: 3,
+                w_base: 32 << 20,
+                w_len: 32 << 20,
+                w_ptr: std::ptr::null_mut(),
+                d_slot: 4,
+                d_base: 1 << 20,
+                d_len: 1 << 20,
+                d_ptr: std::ptr::null_mut(),
+            },
+        ];
+
+        let hmx_pairs = |p: &MoeMultiWavePlan| -> usize {
+            let cpu_p: usize = p.cpu_experts.iter().map(|&(c, _)| c as usize).sum();
+            total_pairs - cpu_p
+        };
+
+        // Default (no env override): Q4_K -> ~70%, W4A8 -> ~85% and zero <8-token experts on HMX!
+        TEST_NPU_MOE_PCT.with(|c| c.set(Some(None)));
+        let plan_q4k = plan_moe_waves_with_window(
+            n, k, ff, &active_ex, meta_q4k, &views, None, None, true, None, 8, n, true, 16,
+        )
+        .expect("Q4_K wave plan");
+        let plan_w4 = plan_moe_waves_with_window(
+            n, k, ff, &active_ex, meta_w4, &views, None, None, true, None, 8, n, true, 16,
+        )
+        .expect("W4A8 wave plan");
+        // Explicit override (50%): W4A8 respects it.
+        TEST_NPU_MOE_PCT.with(|c| c.set(Some(Some(50))));
+        let plan_w4_50 = plan_moe_waves_with_window(
+            n, k, ff, &active_ex, meta_w4, &views, None, None, true, None, 8, n, true, 16,
+        )
+        .expect("W4A8 50% override wave plan");
+        // Explicit override (100%): W4A8 STILL keeps tiny <8-token experts on CPU!
+        TEST_NPU_MOE_PCT.with(|c| c.set(Some(Some(100))));
+        let plan_w4_100 = plan_moe_waves_with_window(
+            n, k, ff, &active_ex, meta_w4, &views, None, None, true, None, 8, n, true, 16,
+        )
+        .expect("W4A8 100% override wave plan");
+        TEST_NPU_MOE_PCT.with(|c| c.set(None));
+
+        let q4k_pct = 100.0 * hmx_pairs(&plan_q4k) as f64 / total_pairs as f64;
+        let w4_pct = 100.0 * hmx_pairs(&plan_w4) as f64 / total_pairs as f64;
+        let w4_50_pct = 100.0 * hmx_pairs(&plan_w4_50) as f64 / total_pairs as f64;
+
+        assert!(
+            (69.0..=75.0).contains(&q4k_pct),
+            "Q4_K default pct should stay ~70%, got {q4k_pct:.1}%"
+        );
+        assert!(
+            (84.0..=90.0).contains(&w4_pct),
+            "W4A8 default pct should auto-raise to ~85%, got {w4_pct:.1}%"
+        );
+        assert!(
+            (49.0..=55.0).contains(&w4_50_pct),
+            "W4A8 explicit 50% override should be respected, got {w4_50_pct:.1}%"
+        );
+        for &(cnt, e) in &active_ex {
+            if cnt < 8 {
+                assert!(
+                    plan_w4_100.cpu_experts.contains(&(cnt, e)),
+                    "W4A8 must keep tiny <8-token expert e={e} (cnt={cnt}) on CPU even at 100%"
+                );
+            }
+        }
     }
 }
