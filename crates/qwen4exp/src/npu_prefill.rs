@@ -93,9 +93,9 @@ pub(crate) fn w8a8_prepare_config() -> oxn::wfmt::W8a8Config {
     oxn::wfmt::w8a8_env_config()
 }
 
-/// Pick the largest valid Wave 11B W8A8 `k_blk` dividing both `k` and `kc` whose VTCM footprint
-/// fits `vtcm_bytes`. When FWHT-64 rotation is enabled, prefers larger K-blocks (`2048`/`1792`/
-/// `1024`) for 64-wide HVX combine efficiency while falling back cleanly to `cfg.k_blk` (`512`).
+/// Pick a valid Wave 11B W8A8 `k_blk` dividing both `k` and `kc` whose VTCM footprint fits
+/// `vtcm_bytes`. Keeps `k_blk = cfg.k_blk` (512) so 3-pass signed 24-bit HMX readouts
+/// (`512 * 127 * 127 = 8,258,048 < 2^23`) are mathematically wrap-proof on correlated rows.
 fn pick_w8a8_k_blk(
     k: usize,
     kc: usize,
@@ -118,31 +118,20 @@ fn pick_w8a8_k_blk(
     } else {
         flags |= oxn::W8A8_F_YCOL;
     }
-    let mut cands = [0u32; 4];
-    let n_cands = if cfg.fwht64 {
-        cands[0] = 2048;
-        cands[1] = 1792;
-        cands[2] = 1024;
-        cands[3] = cfg.k_blk;
-        4
-    } else {
-        cands[0] = cfg.k_blk;
-        1
-    };
-    for &kb in &cands[..n_cands] {
-        if kb == 0
-            || kb % 64 != 0
-            || kb > oxn::W8A8_MAX_K_BLK
-            || k % kb as usize != 0
-            || kc % kb as usize != 0
-        {
-            continue;
-        }
-        if vtcm_bytes >= oxn::w8a8_vtcm_min(kc as u32, kb, flags) {
-            return Some(kb);
-        }
+    let kb = cfg.k_blk;
+    if kb == 0
+        || kb % 64 != 0
+        || kb > oxn::W8A8_MAX_K_BLK
+        || k % kb as usize != 0
+        || kc % kb as usize != 0
+    {
+        return None;
     }
-    None
+    if vtcm_bytes >= oxn::w8a8_vtcm_min(kc as u32, kb, flags) {
+        Some(kb)
+    } else {
+        None
+    }
 }
 
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
@@ -11806,26 +11795,21 @@ mod tests {
             assert_eq!(w8a8_prepare_config(), on_2p);
         }
 
-        // 3. `pick_w8a8_k_blk` for every Qwen4 dense trunk shape (8 MiB VTCM):
+        // 3. `pick_w8a8_k_blk` keeps every Qwen4 dense trunk shape at wrap-proof `k_blk = 512`
+        //    (`512 * 127 * 127 = 8,258,048 < 2^23` for 3-pass signed 24-bit HMX readouts):
         //    `attn_qkv_gate`/`attn_q`/`attn_kv_index_qk`/`shexp_gate_up` (K=2048),
         //    `ssm_out`/`attn_output`/`eh_proj` (K=4096), `ffn_down_shexp` (K=512).
-        assert_eq!(
-            pick_w8a8_k_blk(2048, 2048, auto, 8 << 20, false),
-            Some(2048)
-        );
-        assert_eq!(pick_w8a8_k_blk(2048, 2048, auto, 8 << 20, true), Some(2048));
-        assert_eq!(
-            pick_w8a8_k_blk(4096, 4096, auto, 8 << 20, false),
-            Some(2048)
-        );
+        assert_eq!(pick_w8a8_k_blk(2048, 2048, auto, 8 << 20, false), Some(512));
+        assert_eq!(pick_w8a8_k_blk(2048, 2048, auto, 8 << 20, true), Some(512));
+        assert_eq!(pick_w8a8_k_blk(4096, 4096, auto, 8 << 20, false), Some(512));
         assert_eq!(pick_w8a8_k_blk(512, 512, auto, 8 << 20, false), Some(512));
         // `nofwht` stays on `cfg.k_blk = 512`.
         assert_eq!(
             pick_w8a8_k_blk(2048, 2048, nofwht, 8 << 20, true),
             Some(512)
         );
-        // Tight 1 MiB VTCM must still find a safe `k_blk` <= 2048 or return None cleanly.
-        assert!(pick_w8a8_k_blk(2048, 2048, auto, 1 << 20, true).is_some());
+        // Tight 1 MiB VTCM must still select wrap-proof `k_blk = 512` cleanly.
+        assert_eq!(pick_w8a8_k_blk(2048, 2048, auto, 1 << 20, true), Some(512));
         // Unaligned K=300 cannot use W8A8.
         assert_eq!(pick_w8a8_k_blk(300, 300, auto, 8 << 20, false), None);
     }
