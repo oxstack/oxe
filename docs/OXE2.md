@@ -40,8 +40,13 @@ Verification reads the image and the actual source GGUF, matches SHA-256
 independently of cache overrides, and checks reconstructed bytes and row
 flags. Budget for this startup I/O. The image and native cache stay file-backed.
 Linux discards validation pages in windows. A small index maps projection
-rows to offsets. There is no heap copy of the model. The native cache still
-needs disk space and the OS may retain pages from both files.
+rows to offsets. There is no heap copy of the model. When single-lane
+decode follows prefill or wide verification, the loader advises Linux to
+release whole native cache pages for the indexed projections. Switching
+back releases resident OXE2 pages. Consecutive jobs in the same layout
+keep their pages warm. Explicitly locked native weights stay pinned.
+The native cache still needs disk space. Page release is advisory and the
+OS can keep data from both files in the filesystem cache.
 
 Single-lane CPU projections on Linux AArch64 use Wave 6 directly from
 four-row panels with Q8_K activations. Partial chunks and flattened expert

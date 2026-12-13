@@ -290,6 +290,7 @@ fn dense_serving() {
             }
         }
     }
+    drop(image);
     #[cfg(target_arch = "aarch64")]
     {
         assert_eq!(baseline, decode(&path, &dir, true));
@@ -351,7 +352,7 @@ fn dense_serving() {
 #[cfg(target_arch = "aarch64")]
 fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
     use model::{
-        engine::{Engine, EngineConfig},
+        engine::{Engine, EngineConfig, EngineOptions},
         weights::LoadOptions,
     };
     let opt = LoadOptions {
@@ -364,7 +365,7 @@ fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
         loaded.ws.streaming_matrices() > 0,
         compiled && kernels_sys::fused::enabled()
     );
-    let engine = Engine::new(
+    let engine = Engine::with_options(
         &loaded.plan,
         &loaded.ws,
         EngineConfig {
@@ -372,6 +373,10 @@ fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
             logits: true,
             trace: false,
             profile: false,
+        },
+        EngineOptions {
+            verify_lanes: 2,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -381,6 +386,52 @@ fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
         bits.push(engine.step(&pool, token));
         bits.extend(engine.logits().iter().map(|v| v.to_bits()));
     }
+    // Exercise both directions, including a return to single-lane decode
+    // between prefill and wide verification. Compare every output bit.
+    let image = model.with_extension("oxe2");
+    let check_residency = |streaming: bool| {
+        if loaded.ws.streaming_matrices() == 0 {
+            return;
+        }
+        // Linux exposes resident pages per mapping. Some CI environments
+        // disable smaps, so keep numerical coverage independent of procfs.
+        if let Ok(smaps) = fs::read_to_string("/proc/thread-self/smaps") {
+            let rss = |p: &Path| {
+                let mut lines = smaps.lines();
+                let header = lines.find(|l| l.ends_with(p.to_str().unwrap()))?;
+                assert!(header.split_whitespace().nth(1).unwrap().starts_with("r--"));
+                lines
+                    .find_map(|l| l.strip_prefix("Rss:"))?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            };
+            if let Some(kib) = rss(&image) {
+                eprintln!(
+                    "streaming={streaming} image={kib} KiB packed={:?} KiB",
+                    rss(Path::new(&loaded.ws.info.cache_path))
+                );
+                assert_eq!(kib > 0, streaming);
+            }
+        }
+    };
+    check_residency(true);
+    bits.push(engine.prefill(&pool, &[3, 4, 5], 16).unwrap());
+    bits.extend(engine.logits().iter().map(|v| v.to_bits()));
+    check_residency(false);
+    bits.push(engine.step(&pool, 6));
+    bits.extend(engine.logits().iter().map(|v| v.to_bits()));
+    check_residency(true);
+    bits.extend_from_slice(&engine.verify(&pool, &[7, 8])[..2]);
+    for lane in 0..2 {
+        bits.extend(engine.logits_lane(lane).iter().map(|v| v.to_bits()));
+    }
+    engine.commit(2);
+    check_residency(false);
+    bits.push(engine.step(&pool, 9));
+    bits.extend(engine.logits().iter().map(|v| v.to_bits()));
+    check_residency(true);
     bits
 }
 
