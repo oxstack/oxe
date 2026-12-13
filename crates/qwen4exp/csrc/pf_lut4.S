@@ -1,0 +1,335 @@
+// Four rows of block_lut4_r4 x 1..8 activation pairs, little-endian Linux.
+// v0..15 are integer sums, v16..23 the eight decoded row-pair vectors,
+// v24/25 signed scales, v26/27 dots, v28/29 X, v30 mask, v31 LUT.
+// Each iteration consumes four 8-byte slices of K from every lane. Keep
+// all sums live across the eight iterations, with only wide FP state on the stack
+// between 256-weight blocks. |sum| <= 256 * 128 * 128 * 128 < 2^31.
+
+.text
+.macro pair op, p, a, b, xp, prev, fa, fb
+    .if \p < np
+        .ifc \op,init
+            .if \p == 0
+                mov \xp, x1
+            .else
+                add \xp, \prev, x4, lsl #9
+            .endif
+            .if np <= 4
+                movi \fa, #0
+                movi \fb, #0
+            .else
+                stp q30, q30, [sp, #(32 * \p)]
+            .endif
+        .endif
+        .ifc \op,clear
+            movi v\a\().4s, #0
+            movi v\b\().4s, #0
+        .endif
+        .ifc \op,dot
+            ldp q28, q29, [\xp], #32
+            movi v26.4s, #0
+            movi v27.4s, #0
+            smmla v26.4s, v16.16b, v28.16b
+            smmla v27.4s, v20.16b, v28.16b
+            smmla v26.4s, v17.16b, v29.16b
+            smmla v27.4s, v21.16b, v29.16b
+            ldp q28, q29, [\xp], #32
+            smmla v26.4s, v18.16b, v28.16b
+            smmla v27.4s, v22.16b, v28.16b
+            smmla v26.4s, v19.16b, v29.16b
+            smmla v27.4s, v23.16b, v29.16b
+            mla v\a\().4s, v26.4s, v24.4s
+            mla v\b\().4s, v27.4s, v25.4s
+        .endif
+        .ifc \op,fold
+            ldp x19, x20, [x2, #(16 * \p)]
+            .if np > 4
+                ldp q26, q27, [sp, #(32 * \p)]
+            .endif
+            ldr s18, [x19, x16]
+            ldr s19, [x20, x16]
+            scvtf v\a\().4s, v\a\().4s
+            scvtf v\b\().4s, v\b\().4s
+            zip1 v18.4s, v18.4s, v19.4s
+            dup v18.2d, v18.d[0]
+            fmul v20.4s, v16.4s, v18.4s
+            fmul v21.4s, v17.4s, v18.4s
+            .if np <= 4
+                fmla \fa, v20.4s, v\a\().4s
+                fmla \fb, v21.4s, v\b\().4s
+            .else
+                fmla v26.4s, v20.4s, v\a\().4s
+                fmla v27.4s, v21.4s, v\b\().4s
+                stp q26, q27, [sp, #(32 * \p)]
+            .endif
+        .endif
+        .ifc \op,store
+            .if np > 4
+                ldp q26, q27, [sp, #(32 * \p)]
+            .endif
+            ldr x19, [x3, #(16 * \p)]
+            .if np <= 4
+                uzp1 v28.4s, \fa, \fb
+                uzp2 v29.4s, \fa, \fb
+            .else
+                uzp1 v28.4s, v26.4s, v27.4s
+                uzp2 v29.4s, v26.4s, v27.4s
+            .endif
+            str q28, [x19, x7]
+            .if \p == np - 1
+                cmp w6, #(2 * np)
+                b.ne 4f
+            .endif
+            ldr x20, [x3, #(16 * \p + 8)]
+            str q29, [x20, x7]
+        .endif
+    .endif
+.endm
+
+.macro pairs op
+    pair \op, 0, 0, 1, x8, x7, v8.4s, v9.4s
+    pair \op, 1, 2, 3, x9, x8, v10.4s, v11.4s
+    pair \op, 2, 4, 5, x10, x9, v12.4s, v13.4s
+    pair \op, 3, 6, 7, x11, x10, v14.4s, v15.4s
+    pair \op, 4, 8, 9, x12, x11, v16.4s, v17.4s
+    pair \op, 5, 10, 11, x13, x12, v18.4s, v19.4s
+    pair \op, 6, 12, 13, x14, x13, v20.4s, v21.4s
+    pair \op, 7, 14, 15, x15, x14, v22.4s, v23.4s
+.endm
+
+// x0 weights, x1 packed X, x2 Q8_K pointers, x3 output pointers,
+// x4 blocks, x5 row groups, w6 real lane count, v0 lookup table.
+.macro kernel n
+    .set np, \n
+    .p2align 4
+    .global pf_lut4_\n
+    .hidden pf_lut4_\n
+    .type pf_lut4_\n, %function
+pf_lut4_\n:
+    .cfi_startproc
+    bti c
+    stp x19, x20, [sp, #-96]!
+    .cfi_def_cfa_offset 96
+    .cfi_offset x19, -96
+    .cfi_offset x20, -88
+    stp x21, x22, [sp, #80]
+    .cfi_offset x21, -16
+    .cfi_offset x22, -8
+    mul x22, x4, x5
+    stp d8, d9, [sp, #16]
+    stp d10, d11, [sp, #32]
+    stp d12, d13, [sp, #48]
+    stp d14, d15, [sp, #64]
+    .cfi_offset 72, -80  // d8
+    .cfi_offset 73, -72  // d9
+    .cfi_offset 74, -64  // d10
+    .cfi_offset 75, -56  // d11
+    .cfi_offset 76, -48  // d12
+    .cfi_offset 77, -40  // d13
+    .cfi_offset 78, -32  // d14
+    .cfi_offset 79, -24  // d15
+    .if np > 4
+        sub sp, sp, #(32 * np)
+        .cfi_def_cfa_offset (96 + 32 * np)
+    .endif
+    mov v31.16b, v0.16b
+    mov x7, #0
+    mov x17, #292             // sizeof(block_q8_K)
+    mul x21, x4, x17
+1:  // Row group
+    .if np > 4
+        movi v30.4s, #0
+    .endif
+    pairs init
+    movi v30.16b, #15
+    mov x16, #0
+2:  // One K block. Stop prefetching at the end of the last group.
+    sub x22, x22, #1
+    cmp x22, #2
+    b.lo 5f
+    prfm pldl1strm, [x0, #1120]
+    prfm pldl1strm, [x0, #1376]
+    prfm pldl1strm, [x0, #1632]
+5:
+    add x19, x0, #16
+    add x20, x0, #48
+    mov w17, #8
+    pairs clear
+3:
+    ldp q20, q21, [x20], #32
+    ldp q22, q23, [x20], #32
+    ldr s24, [x19], #4
+    and v16.16b, v20.16b, v30.16b
+    and v17.16b, v21.16b, v30.16b
+    and v18.16b, v22.16b, v30.16b
+    and v19.16b, v23.16b, v30.16b
+    sshll v24.8h, v24.8b, #0
+    .irp r,v20.16b,v21.16b,v22.16b,v23.16b
+        ushr \r, \r, #4
+    .endr
+    sshll v24.4s, v24.4h, #0
+    .irp r,v16.16b,v20.16b,v17.16b,v21.16b,v18.16b,v22.16b,v19.16b,v23.16b
+        tbl \r, {v31.16b}, \r
+    .endr
+    zip2 v25.4s, v24.4s, v24.4s
+    zip1 v24.4s, v24.4s, v24.4s
+    pairs dot
+    subs w17, w17, #1
+    b.ne 3b
+
+    ldr q16, [x0]
+    add x0, x0, #560
+    zip2 v17.4s, v16.4s, v16.4s
+    zip1 v16.4s, v16.4s, v16.4s
+    pairs fold
+    add x16, x16, #292
+    cmp x16, x21
+    b.lo 2b
+    pairs store
+4:
+    add x7, x7, #16
+    subs x5, x5, #1
+    b.ne 1b
+    .if np > 4
+        add sp, sp, #(32 * np)
+        .cfi_def_cfa_offset 96
+    .endif
+    ldp d8, d9, [sp, #16]
+    ldp d10, d11, [sp, #32]
+    ldp d12, d13, [sp, #48]
+    ldp d14, d15, [sp, #64]
+    ldp x21, x22, [sp, #80]
+    ldp x19, x20, [sp], #96
+    .cfi_def_cfa_offset 0
+    ret
+    .cfi_endproc
+    .size pf_lut4_\n, .-pf_lut4_\n
+.endm
+.irp n,1,2,3,4,5,6,7,8
+    kernel \n
+.endr
+
+// Decode directly from Q8_K. LD1R duplicates each 8-byte slice across
+// two rows. Two adjacent sub-blocks share one signed scale expansion.
+.macro decode32 scale
+    ldp q20, q21, [x7], #32
+    ldp q22, q23, [x7], #32
+    ld1r {v24.2d}, [x6], #8
+    ld1r {v25.2d}, [x6], #8
+    and v16.16b, v20.16b, v1.16b
+    and v17.16b, v21.16b, v1.16b
+    and v18.16b, v22.16b, v1.16b
+    and v19.16b, v23.16b, v1.16b
+    ushr v20.16b, v20.16b, #4
+    ushr v21.16b, v21.16b, #4
+    ushr v22.16b, v22.16b, #4
+    ushr v23.16b, v23.16b, #4
+    tbl v16.16b, {v0.16b}, v16.16b
+    tbl v20.16b, {v0.16b}, v20.16b
+    ld1r {v26.2d}, [x6], #8
+    ld1r {v27.2d}, [x6], #8
+    movi v28.4s, #0
+    movi v29.4s, #0
+    tbl v17.16b, {v0.16b}, v17.16b
+    tbl v21.16b, {v0.16b}, v21.16b
+    sdot v28.4s, v16.16b, v24.16b
+    sdot v29.4s, v20.16b, v24.16b
+    tbl v18.16b, {v0.16b}, v18.16b
+    tbl v22.16b, {v0.16b}, v22.16b
+    sdot v28.4s, v17.16b, v25.16b
+    sdot v29.4s, v21.16b, v25.16b
+    tbl v19.16b, {v0.16b}, v19.16b
+    tbl v23.16b, {v0.16b}, v23.16b
+    sdot v28.4s, v18.16b, v26.16b
+    sdot v29.4s, v22.16b, v26.16b
+    sdot v28.4s, v19.16b, v27.16b
+    sdot v29.4s, v23.16b, v27.16b
+    addp v28.4s, v28.4s, v29.4s
+    mla v3.4s, v28.4s, \scale
+.endm
+
+// x0 weights, x1 Q8_K, x2 destination, x3 blocks, x4 groups, v0 LUT.
+.p2align 4
+.global pf_lut4_decode
+.hidden pf_lut4_decode
+.type pf_lut4_decode, %function
+pf_lut4_decode:
+    .cfi_startproc
+    bti c
+    mul x9, x3, x4
+    movi v1.16b, #15
+1:
+    movi v2.4s, #0
+    mov x5, x3
+    mov x6, x1
+2:
+    sub x9, x9, #1
+    cmp x9, #2
+    b.lo 3f
+    prfm pldl1strm, [x0, #1120]
+    prfm pldl1strm, [x0, #1376]
+    prfm pldl1strm, [x0, #1632]
+3:
+    ld1r {v4.4s}, [x6], #4
+    ldr q5, [x0], #16
+    add x7, x0, #32
+    movi v3.4s, #0
+    fmul v4.4s, v5.4s, v4.4s
+    mov w8, #4
+4:
+    ldr d6, [x0], #8
+    sshll v6.8h, v6.8b, #0
+    sshll2 v7.4s, v6.8h, #0
+    sshll v6.4s, v6.4h, #0
+    decode32 v6.4s
+    decode32 v7.4s
+    subs w8, w8, #1
+    b.ne 4b
+    scvtf v3.4s, v3.4s
+    mov x0, x7
+    add x6, x6, #32           // skip Q8_K bsums
+    fmla v2.4s, v4.4s, v3.4s
+    subs x5, x5, #1
+    b.ne 2b
+    str q2, [x2], #16
+    subs x4, x4, #1
+    b.ne 1b
+    ret
+    .cfi_endproc
+.size pf_lut4_decode, .-pf_lut4_decode
+// Pack one 512-byte SMMLA block per Q8_K pair. Read each input pointer
+// once per pair. ST2 interleaves [a0,a1] and [b0,b1] as [a0,b0,a1,b1].
+// x0 scratch, x1 input pointers, x2 blocks, w3 pairs.
+.p2align 4
+.global pf_lut4_pack
+.hidden pf_lut4_pack
+.type pf_lut4_pack, %function
+pf_lut4_pack:
+    .cfi_startproc
+    bti c
+1:
+    ldp x4, x5, [x1], #16
+    mov x6, x2
+    add x4, x4, #4
+    add x5, x5, #4
+2:
+    .rept 4
+        ldp q0, q2, [x4], #32
+        ldp q1, q3, [x5], #32
+        ldp q4, q6, [x4], #32
+        ldp q5, q7, [x5], #32
+        st2 {v0.2d, v1.2d}, [x0], #32
+        st2 {v2.2d, v3.2d}, [x0], #32
+        st2 {v4.2d, v5.2d}, [x0], #32
+        st2 {v6.2d, v7.2d}, [x0], #32
+    .endr
+    add x4, x4, #36
+    add x5, x5, #36
+    subs x6, x6, #1
+    b.ne 2b
+    subs w3, w3, #1
+    b.ne 1b
+    ret
+    .cfi_endproc
+.size pf_lut4_pack, .-pf_lut4_pack
+.section .note.GNU-stack,"",%progbits
