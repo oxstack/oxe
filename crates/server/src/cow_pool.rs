@@ -264,8 +264,8 @@ impl Pool {
         Some(entry.views.split_off(entry.views.len() - count))
     }
 
-    // Renew one pristine private mapping into a new set of four. The
-    // model API closes the fd and caps each fork at three followers.
+    // Renew one pristine private mapping into a new set of eight. The
+    // model API closes the fd and caps each fork at seven followers.
     // with_slot_kv restores the live recurrent ring index even on unwind.
     fn refill(image: &mut Image, eng: &mut Engine<'_>, growth: usize) {
         #[cfg(target_os = "linux")]

@@ -1,7 +1,7 @@
 //! Dense FA-off attention for one KV head. Caller supplies one immutable,
 //! authorized prefix (same generation, model, adapter, positions, RoPE, mask
 //! and precision). No lookup, queue, cache persistence or implicit matching.
-//! Output is before gating. Only the f16-accumulating QK path is supported.
+//! Output is before gating. The standalone scan uses FP16 QK. The live tile also supports FP32 QK.
 
 #[cfg(target_arch = "aarch64")]
 use kernels_sys::ffi;
@@ -370,4 +370,54 @@ mod tests {
     fn bench_cohort() {
         compare_tiled(16384, 7);
     }
+}
+
+/// Live, strided variant of the dense scan. The engine supplies its existing
+/// score/probability arena so there is no per-layer packed KV allocation.
+///
+/// # Safety
+/// x holds rows contiguous vectors of width n, y holds cols at stride ys.
+/// Output strides must address disjoint writable elements for the entire tile.
+/// All dimensions must fit i32 and n must be a positive multiple of 32.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn tile(
+    fp32: bool,
+    n: usize,
+    x: *const u16,
+    rows: usize,
+    y: *const u16,
+    ys: usize,
+    cols: usize,
+    out: *mut f32,
+    rs: usize,
+    cs: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if !fp32 && rows == 1 && cs == 1 && cols.is_multiple_of(8) {
+        for col in (0..cols).step_by(8) {
+            // SAFETY: each call consumes eight complete rows at the supplied stride.
+            unsafe {
+                ffi::oxe_cohort_dot8_strided(x, y.add(col * ys), n as i32, ys as i64, out.add(col));
+            }
+        }
+        return;
+    }
+    let dot = if fp32 {
+        kernels_sys::ffi::oxe_dot_f16_tile_f32
+    } else {
+        kernels_sys::ffi::oxe_dot_f16_tile
+    };
+    dot(
+        n as i32,
+        x,
+        n as i64,
+        rows as i32,
+        y,
+        ys as i64,
+        cols as i32,
+        out,
+        rs as i64,
+        cs as i64,
+        std::ptr::null(),
+    );
 }

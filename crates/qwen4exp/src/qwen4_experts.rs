@@ -2404,6 +2404,51 @@ impl Drop for PrewarmPauseGuard {
         }
     }
 }
+/// Only complete top-8 rows from all four early routers are usable.
+pub type VerifyRoutes = [Option<[[u8; 8]; 4]>; 16];
+
+#[derive(Default)]
+struct RouteRows {
+    ids: [[[u8; 8]; 4]; 16],
+    masks: [[u8; 4]; 16],
+}
+
+#[derive(Default)]
+struct RouteCapture {
+    enabled: std::sync::atomic::AtomicBool,
+    rows: std::sync::Mutex<RouteRows>,
+}
+
+/// Disarm even if graph verification or KV commit fails.
+pub struct RouteGuard<'a>(&'a RouteCapture);
+
+impl Drop for RouteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.enabled.store(false, Relaxed);
+    }
+}
+
+impl RouteGuard<'_> {
+    pub fn finish(self) -> VerifyRoutes {
+        let rows = self.0.rows.lock().unwrap();
+        std::array::from_fn(|i| (rows.masks[i] == [255; 4]).then_some(rows.ids[i]))
+    }
+}
+
+impl RouteCapture {
+    fn observe(&self, layer: usize, ids: impl Iterator<Item = (usize, usize, usize)>) {
+        if !matches!(layer, 1 | 3 | 5 | 7) || !self.enabled.load(Relaxed) {
+            return;
+        }
+        let mut rows = self.rows.lock().unwrap();
+        for (lane, slot, id) in ids {
+            if lane < 16 && slot < 8 && id < 256 {
+                rows.ids[lane][layer / 2][slot] = id as u8;
+                rows.masks[lane][layer / 2] |= 1 << slot;
+            }
+        }
+    }
+}
 
 pub struct Qwen4Experts {
     lowrank: Option<crate::lowrank_experts::Bank>,
@@ -2428,6 +2473,7 @@ pub struct Qwen4Experts {
     verify_drop_layer: *mut std::sync::atomic::AtomicI32,
     verify_lane_surv: *const f32,
     verify_drop_enabled: *const u8,
+    routes: RouteCapture,
     verify_unique_experts_sum: AtomicU64,
     verify_unique_experts_layers: AtomicU64,
     /// Minimum resident slots across layers, for verify-cap and full-residency checks.
@@ -3501,6 +3547,7 @@ impl Qwen4Experts {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            routes: RouteCapture::default(),
             verify_unique_experts_sum: AtomicU64::new(0),
             verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: quota,
@@ -3526,6 +3573,12 @@ impl Qwen4Experts {
             .map(|g| 2 * g.gate_bytes + g.down_bytes)
             .sum();
         sum / self.geom.len()
+    }
+
+    pub fn begin_routes(&self) -> RouteGuard<'_> {
+        *self.routes.rows.lock().unwrap() = RouteRows::default();
+        self.routes.enabled.store(true, Relaxed);
+        RouteGuard(&self.routes)
     }
 
     /// Reset per-round unique active expert counters before a speculative verify pass.
@@ -6143,6 +6196,14 @@ impl Qwen4Experts {
                     );
                     self.io.push_batch(&mut sh.b_io_reqs);
                 }
+                self.routes.observe(
+                    l,
+                    sh.dec_ids
+                        .iter()
+                        .take(nt_eff * TOP_K)
+                        .enumerate()
+                        .map(|(i, &id)| (i / TOP_K, i % TOP_K, id as usize)),
+                );
                 sh.fetched_layer = l;
                 sh.fetched_nt = nt_eff;
                 sh.fetched_stamp = stamp;
@@ -6677,6 +6738,14 @@ impl Qwen4Experts {
                                     .then_with(|| a.cmp(&b))
                             });
                         }
+                        self.routes.observe(
+                            l,
+                            sh.b_experts.iter().flat_map(|&id| {
+                                sh.b_buckets[id as usize]
+                                    .iter()
+                                    .map(move |&(t, s)| (t as usize, s as usize, id as usize))
+                            }),
+                        );
                         let nd = sh.b_experts.len();
                         self.verify_unique_experts_sum.fetch_add(nd as u64, Relaxed);
                         self.verify_unique_experts_layers.fetch_add(1, Relaxed);
@@ -7246,6 +7315,14 @@ impl Qwen4Experts {
                             sh.b_experts.extend_from_slice(&sh.b_resident);
                             sh.b_experts.extend_from_slice(&sh.b_missing);
                         }
+                        self.routes.observe(
+                            l,
+                            sh.b_experts.iter().flat_map(|&id| {
+                                sh.b_buckets[id as usize]
+                                    .iter()
+                                    .map(move |&(t, s)| (t as usize, s as usize, id as usize))
+                            }),
+                        );
                         let nd = sh.b_experts.len();
                         if nt <= MAX_DECODE_TOKENS && !is_launch_only {
                             self.verify_unique_experts_sum.fetch_add(nd as u64, Relaxed);
@@ -9611,6 +9688,7 @@ mod mid_verify_tests {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            routes: RouteCapture::default(),
             verify_unique_experts_sum: AtomicU64::new(0),
             verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: EXPERTS,
@@ -10941,6 +11019,7 @@ mod tests {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            routes: RouteCapture::default(),
             verify_unique_experts_sum: AtomicU64::new(0),
             verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: TOP_K,
@@ -11338,6 +11417,7 @@ mod tests {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            routes: RouteCapture::default(),
             verify_unique_experts_sum: AtomicU64::new(0),
             verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: N_EXP,
@@ -11901,6 +11981,7 @@ mod tests {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            routes: RouteCapture::default(),
             verify_unique_experts_sum: AtomicU64::new(0),
             verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: 6,
@@ -12842,6 +12923,7 @@ mod tests {
             verify_drop_layer: std::ptr::null_mut(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
+            routes: RouteCapture::default(),
             verify_unique_experts_sum: AtomicU64::new(0),
             verify_unique_experts_layers: AtomicU64::new(0),
             quota_per_layer: N_EXP,

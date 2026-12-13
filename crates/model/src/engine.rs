@@ -37,6 +37,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, RwLock};
 
+mod cohort;
 pub mod fattn;
 mod kv8;
 pub mod long_ctx;
@@ -717,7 +718,26 @@ impl NanbeigeSplitVerifyMode {
 }
 
 /// Maximum number of concurrent independent sequences packed into one multi-slot verify pass.
-pub const MAX_BATCH_SLOTS: usize = 4;
+pub const MAX_BATCH_SLOTS: usize = 8;
+
+// A mapping can remain MAP_PRIVATE after its original contents have changed.
+// Track the surviving immutable range separately from mapping ownership.
+#[derive(Default)]
+struct ForkRange {
+    image: Option<std::sync::Arc<()>>,
+    end: AtomicUsize,
+}
+
+impl ForkRange {
+    fn common(&self, other: &Self) -> usize {
+        match (&self.image, &other.image) {
+            (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a, b) => {
+                self.end.load(Relaxed).min(other.end.load(Relaxed))
+            }
+            _ => 0,
+        }
+    }
+}
 
 /// Raw non-owning view of one sequence's KV + recurrent state during a synchronous `thread_run`.
 #[derive(Clone, Copy)]
@@ -740,15 +760,17 @@ struct MultiSlotSeqMeta {
 }
 
 struct MultiSlotRun {
+    cohorts: [cohort::Group; MAX_BATCH_SLOTS],
     n_seqs: usize,
     seqs: [MultiSlotSeqMeta; MAX_BATCH_SLOTS],
     lane_seq: [(u8, u8); MAX_LANES],
 }
 
-/// Independent sequence KV + recurrent state for multi-slot continuous batching (`B = 2..=4`).
+/// Independent sequence KV + recurrent state for multi-slot continuous batching (`B = 2..=8`).
 /// Matches the engine's exact KV & recurrent buffer layout using demand-paged 4 KiB anonymous
 /// memory so untouched context positions consume 0 physical RAM.
 pub struct SlotKv {
+    fork_range: ForkRange,
     shared_prefix: bool,
     _arena: Mapping,
     n_ctx: usize,
@@ -849,6 +871,7 @@ impl SlotKv {
                 self.vcache8.at(0..self.vcache8.len).fill(0);
             }
         }
+        self.fork_range.end.store(0, Relaxed);
         self.pos = 0;
         self.hw = 0;
         self.cur_slot = 0;
@@ -860,6 +883,7 @@ impl SlotKv {
             self.reset();
             return;
         }
+        self.fork_range.end.store(0, Relaxed);
         self.pos = 0;
         self.hw = 0;
         self.cur_slot = 0;
@@ -1054,6 +1078,7 @@ pub struct Engine<'a> {
     pub cfg: EngineConfig,
     pub n_ctx: usize,
     _state: Mapping,
+    fork_range: ForkRange,
     shared_prefix: bool,
     _kv_arena: Mapping,
     x2: LBuf<f32>,
@@ -1177,6 +1202,12 @@ pub struct Engine<'a> {
     /// OXE_ATTN_STATS=1: count 32-position probability blocks of the tiled decode attention
     /// (total, all exactly zero, all below 2^-10): skippable V^T . p work at long context
     att_stats: Option<[AtomicU64; 3]>,
+    #[cfg(test)]
+    delta_hits: AtomicUsize,
+    #[cfg(test)]
+    cohort_hits: AtomicUsize,
+    exact_delta: bool,
+    cohort: cohort::Mode,
     /// false: the per-head M1 attention path (`OXE_ATTN=legacy`; always used when tracing)
     attn_tiled: bool,
     /// Optional explicit override for DualPipe (`OXE_DUAL_MICROBATCH`) used by tests.
@@ -2295,6 +2326,12 @@ impl<'a> Engine<'a> {
             ssm_state: Raw::new(&kv_arena, ssm_state.0, ssm_state.1),
             kcache: Raw::new(&kv_arena, kcache.0, kcache.1),
             vcache: Raw::new(&kv_arena, vcache.0, vcache.1),
+            #[cfg(test)]
+            delta_hits: AtomicUsize::new(0),
+            #[cfg(test)]
+            cohort_hits: AtomicUsize::new(0),
+            exact_delta: std::env::var("OXE_EXACT_DELTA").as_deref() == Ok("1"),
+            cohort: cohort::Mode::from_env(d),
             aq16: Raw::new(&state, aq16.0, aq16.1),
             agate: Raw::new(&state, agate.0, agate.1),
             akq: Raw::new(&state, akq.0, akq.1),
@@ -2327,6 +2364,7 @@ impl<'a> Engine<'a> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(ATTN_TILED_MIN_KV),
             _state: state,
+            fork_range: ForkRange::default(),
             shared_prefix: false,
             _kv_arena: kv_arena,
             threads: (0..n)
@@ -3443,6 +3481,7 @@ impl<'a> Engine<'a> {
     /// are never weighted (the same invariant `restore_recurrent` relies on), so they are
     /// left as they are. A cold request no longer writes (and makes resident) the whole arena.
     pub fn reset(&self) {
+        self.fork_range.end.store(0, Relaxed);
         let hw = self.hw.swap(0, Relaxed).min(self.n_ctx);
         // SAFETY: called between runs by the owner thread.
         unsafe {
@@ -3760,6 +3799,7 @@ impl<'a> Engine<'a> {
         if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
             return Err(Error::last_os_error());
         }
+        let image = std::sync::Arc::new(());
         let mut slots = Vec::with_capacity(followers + 1);
         for _ in 0..=followers {
             let mut s = self.alloc_slot_kv().map_err(Error::other)?;
@@ -3782,6 +3822,10 @@ impl<'a> Engine<'a> {
                 return Err(Error::last_os_error());
             }
             s.shared_prefix = true;
+            s.fork_range = ForkRange {
+                image: Some(image.clone()),
+                end: AtomicUsize::new(pos),
+            };
             s.pos = pos;
             s.hw = pos;
             s.cur_slot = cur;
@@ -3824,6 +3868,7 @@ impl<'a> Engine<'a> {
         // 2 MiB transparent hugepages for untouched positions.
         advise_no_thp(&arena, 0, arena.len());
         Ok(SlotKv {
+            fork_range: ForkRange::default(),
             shared_prefix: false,
             n_ctx: self.n_ctx,
             n_att: self.n_att,
@@ -3873,6 +3918,7 @@ impl<'a> Engine<'a> {
     /// path (CPU or Hexagon HMX NPU).
     pub fn swap_slot_kv(&mut self, slot: &mut SlotKv) {
         self.check_slot_compat(slot);
+        std::mem::swap(&mut self.fork_range, &mut slot.fork_range);
         std::mem::swap(&mut self.shared_prefix, &mut slot.shared_prefix);
         std::mem::swap(&mut self._kv_arena, &mut slot._arena);
         std::mem::swap(&mut self.kcache, &mut slot.kcache);
@@ -3937,6 +3983,7 @@ impl<'a> Engine<'a> {
             self.conv_state.at(cr).copy_from_slice(&s.conv);
             self.ssm_state.at(sr).copy_from_slice(&s.ssm);
         }
+        self.fork_range.end.fetch_min(s.pos, Relaxed);
         let cur = self.pos();
         if cur > s.pos {
             self.zero_v(s.pos, cur);
@@ -4099,6 +4146,7 @@ impl<'a> Engine<'a> {
             return Err(std::io::Error::other("kv rows beyond the context"));
         }
         // rows < b may be written even if the read fails midway: reset must zero them (W4-4 d)
+        self.fork_range.end.fetch_min(a, Relaxed);
         self.note_kv(b);
         self.kv_gen.fetch_add(1, Release);
         self.invalidate_quest_from(a);
@@ -4160,6 +4208,7 @@ impl<'a> Engine<'a> {
             return Err(std::io::Error::other("state longer than the context"));
         }
         // rows < n_pos may be written even if the read fails midway: reset must zero them (W4-4 d)
+        self.fork_range.end.store(0, Relaxed);
         self.note_kv(n_pos);
         let d = &self.plan.desc;
         let (hd, kvw) = (d.head_dim, d.n_head_kv * d.head_dim);
@@ -5682,7 +5731,20 @@ impl<'a> Engine<'a> {
         }
         self.pend[2].store(0, Relaxed);
         self.reset_cand_vals();
+        let cohorts = if n_seqs >= 2 && self.cohort != cohort::Mode::Off {
+            let groups = cohort::group_by_image(&self.fork_range, seqs);
+            if self.cohort == cohort::Mode::Auto
+                && !cohort::measured_shape(&groups[0], &metas[..n_seqs], pool.nthreads())
+            {
+                [cohort::Group::default(); MAX_BATCH_SLOTS]
+            } else {
+                groups
+            }
+        } else {
+            [cohort::Group::default(); MAX_BATCH_SLOTS]
+        };
         let ms = MultiSlotRun {
+            cohorts,
             n_seqs,
             seqs: metas,
             lane_seq,
@@ -6520,6 +6582,25 @@ impl<'a> Engine<'a> {
         } else {
             1
         };
+        // Only compare siblings of this projection (same layer, expert and rows).
+        // SAFETY: same input/output contract as the lane GEMV immediately below.
+        if self.exact_delta
+            && vl
+            && w.qtype() == QType::Q4K
+            && unsafe {
+                kernels_sys::exact_delta::try_q4k(
+                    w.k,
+                    outs,
+                    w.rows_ptr(e, rows.start),
+                    acts,
+                    rows.len(),
+                )
+            }
+        {
+            #[cfg(test)]
+            self.delta_hits.fetch_add(1, Relaxed);
+            return;
+        }
         if vl && n <= vl_max {
             // Single-unpack/single-pass wide verify-lane GEMV (1..=16 for Q4_K/Q6_K/Q8_0,
             // 1..=8 for Q3_K/Q5_K): bitwise equal to `gemv_raw` per lane.
@@ -7712,6 +7793,24 @@ impl<'a> Engine<'a> {
             unreachable!()
         };
         let wkn = k_norm.map(|id| self.w(id).f32_slice());
+
+        if ms.cohorts.iter().any(|g| g.shared > 0)
+            && self.attn_tiled
+            && !self.kv.any8()
+            && self.trace.is_none()
+            && matches!(hd, 64 | 128 | 256)
+            && group <= 16
+            && ms.seqs[..ms.n_seqs].iter().all(|seq| {
+                let nl = seq.lane_end - seq.lane_start;
+                seq.kv.pos0 + nl <= 32768 && !self.fused_at(seq.kv.pos0 + nl - 1, nl)
+            })
+        {
+            #[cfg(test)]
+            if ctx.tid == 0 {
+                self.cohort_hits.fetch_add(1, Relaxed);
+            }
+            return self.cohort_attention(ctx, tss, l, qheads, qkv_row_split, ms);
+        }
 
         // When `qkv_row_split` is active and any sequence uses tiled/fused attention, pack local Q
         // columns for all packed lanes once into `tss[0].aq16_local` / `aq8_local`.
@@ -16530,6 +16629,7 @@ mod w5c_tests {
                 };
                 let bits = |xs: &[f32]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
                 let mut eng = make();
+                eng.cohort = cohort::Mode::On;
                 let prompt: Vec<_> = (0..73).map(|i| 2 + i % 57).collect();
                 eng.prefill(&pool, &prompt, 64);
                 let mut slots = eng.fork_prefill(3).unwrap().0;

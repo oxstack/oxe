@@ -102,6 +102,16 @@ impl WorkspaceSamScope {
         Self { key, store }
     }
 
+    pub(crate) fn reject_edges(&self, edges: &[model::episodic::RejectedEdge]) {
+        if edges.is_empty() || !self.store.enabled {
+            return;
+        }
+        let mut inner = self.store.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = inner.entries.iter_mut().find(|e| e.key == self.key) {
+            entry.sam.reject_edges(edges);
+        }
+    }
+
     #[inline]
     pub fn observe_tokens(&self, tokens: &[u32]) {
         self.store.observe_tokens(&self.key, tokens);
@@ -218,6 +228,7 @@ struct OverflowEdge {
 /// Compact arena-packed generalized Suffix Automaton with bounded sliding ring retention.
 #[derive(Clone, Debug)]
 pub struct CompactSam {
+    rejected: Vec<model::episodic::RejectedEdge>,
     tokens: Vec<u32>,
     states: Vec<CompactState>,
     overflow: Vec<OverflowEdge>,
@@ -236,6 +247,7 @@ impl CompactSam {
     pub fn new(max_tokens: usize) -> Self {
         let cap = max_tokens.max(16);
         let mut sam = Self {
+            rejected: Vec::new(),
             tokens: Vec::new(),
             states: Vec::with_capacity(64),
             overflow: Vec::new(),
@@ -247,7 +259,17 @@ impl CompactSam {
         sam
     }
 
+    fn reject_edges(&mut self, edges: &[model::episodic::RejectedEdge]) {
+        for &edge in edges {
+            if self.rejected.len() == 32 {
+                self.rejected.remove(0);
+            }
+            self.rejected.push(edge);
+        }
+    }
+
     fn init_root(&mut self) {
+        self.rejected.clear();
         self.states.clear();
         self.overflow.clear();
         self.root_next.clear();
@@ -287,7 +309,11 @@ impl CompactSam {
         let ov_b = self.overflow.capacity() * std::mem::size_of::<OverflowEdge>();
         // HashMap bucket estimate: ~(key + val + ctrl byte) * capacity (~12-16 B/entry).
         let root_b = self.root_next.capacity() * (std::mem::size_of::<(u32, u32)>() + 4);
-        tok_b + st_b + ov_b + root_b
+        tok_b
+            + st_b
+            + ov_b
+            + root_b
+            + self.rejected.capacity() * std::mem::size_of::<model::episodic::RejectedEdge>()
     }
 
     #[inline]
@@ -558,14 +584,32 @@ impl CompactSam {
 
     /// Count contiguous non-sentinel continuation tokens immediately following `ep`, capped at `max_len`.
     #[inline]
-    fn avail_after(&self, ep: usize, max_len: usize) -> usize {
+    fn avail_after(&self, anchor: &[u32], ep: usize, max_len: usize) -> usize {
         let start = ep + 1;
-        let end = (start + max_len).min(self.tokens.len());
-        let mut avail = 0usize;
-        while start + avail < end && self.tokens[start + avail] != TURN_SENTINEL {
-            avail += 1;
+        let end = start.saturating_add(max_len).min(self.tokens.len());
+        let span = &self.tokens[start..end];
+        if self.rejected.is_empty() {
+            return span
+                .iter()
+                .position(|&t| t == TURN_SENTINEL)
+                .unwrap_or(span.len());
         }
-        avail
+        // A later turn can begin copying before the failed edge. Only
+        // the live anchor supplies context outside the matched span.
+        let mut context = [TURN_SENTINEL; 3];
+        let n = anchor.len().min(3);
+        context[3 - n..].copy_from_slice(&anchor[anchor.len() - n..]);
+        for (i, &failed) in span.iter().enumerate() {
+            if failed == TURN_SENTINEL
+                || self
+                    .rejected
+                    .contains(&model::episodic::RejectedEdge { context, failed })
+            {
+                return i;
+            }
+            context = [context[1], context[2], failed];
+        }
+        span.len()
     }
 
     /// Query the longest suffix of `anchor` matching an earlier turn span with match length
@@ -596,7 +640,7 @@ impl CompactSam {
                     continue;
                 }
                 let ep = ep_u32 as usize;
-                let avail = self.avail_after(ep, max_len);
+                let avail = self.avail_after(anchor, ep, max_len);
                 if avail >= min_avail {
                     out.extend_from_slice(&self.tokens[ep + 1..ep + 1 + avail]);
                     return true;
@@ -655,7 +699,7 @@ impl CompactSam {
                     continue;
                 }
                 let ep = ep_u32 as usize;
-                let avail = self.avail_after(ep, max_depth);
+                let avail = self.avail_after(tail_tokens, ep, max_depth);
                 if avail == 0 {
                     continue;
                 }
@@ -896,6 +940,54 @@ impl WorkspaceSamStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_turn_rejection_filters_only_failed_edges() {
+        let mut mem = model::episodic::EpisodicDraftMemory::new_with_enabled(true);
+        mem.observe_verify_tree(
+            &[1, 2],
+            &[3, 4, 5, 6, 7, 8],
+            &[-1, 0, 0, 1, 2, 2],
+            5,
+            &[0, 2],
+            9,
+            2,
+            None,
+        );
+        // 6 is below an uncommitted parent and 8 is a dropped lane.
+        assert_eq!(
+            mem.rejected_edges()
+                .iter()
+                .map(|e| e.failed)
+                .collect::<Vec<_>>(),
+            [4, 7]
+        );
+        let mut sam = CompactSam::new(128);
+        sam.observe_tokens(&[1, 2, 3, 5, 9]);
+        sam.observe_tokens(&[1, 2, 3, 4, 6]);
+        let mut out = Vec::new();
+        assert!(sam.try_draft(&[1, 2, 3], 3, 2, &mut out));
+        assert_eq!(out, [4, 6]);
+        sam.reject_edges(mem.rejected_edges());
+        assert!(sam.try_draft(&[1, 2, 3], 3, 2, &mut out));
+        assert_eq!(out, [5, 9]);
+        assert_eq!(
+            sam.query_tree_branches(&[1, 2, 3], 3, 2, 2),
+            vec![(3, vec![5, 9])]
+        );
+        assert!(sam.try_draft(&[1, 2], 2, 4, &mut out));
+        assert_eq!(out, [3]);
+        assert_eq!(
+            sam.query_tree_branches(&[1, 2], 2, 2, 4),
+            vec![(2, vec![3])]
+        );
+        assert!(sam.try_draft_min_avail(&[1, 2], 2, 2, 4, &mut out));
+        assert_eq!(out, [3, 5, 9]);
+        mem.truncate(2);
+        assert!(mem.rejected_edges().is_empty());
+        sam.clear();
+        assert!(sam.rejected.is_empty());
+    }
 
     fn assert_sam_invariants(sam: &CompactSam) {
         assert!(!sam.states.is_empty());
