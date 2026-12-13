@@ -6,6 +6,17 @@ use sched::Pool;
 use std::time::{Duration, Instant};
 type R<T> = Result<T, String>;
 
+#[cfg(feature = "x-elite")]
+const CPUS: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+#[cfg(not(feature = "x-elite"))]
+const CPUS: &[usize] = &[0, 1, 2, 3, 4, 5];
+const NPU_CORE: usize = CPUS.len();
+const GPU_CORE: usize = NPU_CORE + 1;
+
+// Odd sample count gives a measured median at integer nanosecond precision.
+const CAPTURE_ROWS: usize = 31;
+const HEAD_WIDTH: usize = 2048;
+
 fn device() -> R<Device> {
     let d = Device::open(1)?;
     if d.vtcm_bytes() < 8 << 20 {
@@ -21,10 +32,13 @@ fn context() -> R<NpuCtx> {
             budget_bytes: 768 << 20,
             kc_max: 0,
             ycol: true,
-            pack_threads: 6,
+            pack_threads: CPUS.len(),
             cpu_rows_pct: 0,
             weights: WFmt::W8,
-            max_blob_bytes: 96 << 20,
+            // A 96 MiB blob rounds up to a 128 MiB mapping. On X1E80100
+            // those mappings exhausted the session before the full Qwen
+            // head fit. Eight 64 MiB slabs fit with command slots to spare.
+            max_blob_bytes: if cfg!(feature = "x-elite") { 64 } else { 96 } << 20,
             audit: false,
             act_bytes: 2 << 20,
             out_bytes: 16 << 20,
@@ -180,12 +194,12 @@ fn bench(g: &Gguf, qwen: bool, p: &Pool, head: bool) -> R<()> {
         ctx.reset_step_stats();
         std::thread::scope(|s| -> R<()> {
             let mut cpu = || w.project(p, &x, &mut cy);
-            let gpu = Worker::new(s, 7, move |()| gpu());
+            let gpu = Worker::new(s, GPU_CORE, move |()| gpu());
             let context = &mut ctx;
             let linear = &lin;
             let src = &x;
             let dst = &mut ny;
-            let npu = Worker::new(s, 6, move |()| {
+            let npu = Worker::new(s, NPU_CORE, move |()| {
                 read(context.run(linear, &act(context, src, 2048)?)?, dst);
                 Ok(())
             });
@@ -242,9 +256,13 @@ fn main() -> R<()> {
         return Err("set OXE_TRIPLE_SILICON=1 for live lab".into());
     }
     let args: Vec<_> = std::env::args().collect();
-    if args.len() != 3 {
-        return Err("usage: triple MINI QWEN_SHARD1 | triple decode|conflict MINI | triple qwen QWEN_SHARD1".into());
+    if args.len() == 4 && matches!(args[1].as_str(), "head-mini" | "head-qwen") {
+        return strict::live(&args[2], args[1] == "head-qwen", false, Some(&args[3]));
     }
+    if args.len() != 3 {
+        return Err("usage: triple MINI QWEN_SHARD1 | triple decode|conflict MINI | triple qwen QWEN_SHARD1 | triple head-mini|head-qwen MODEL NEW_DIR".into());
+    }
+    println!("cpu={CPUS:?} npu={NPU_CORE} gpu={GPU_CORE}");
     let mut dev = device()?;
     let mut samples = vec![];
     for i in 0..505 {
@@ -259,9 +277,9 @@ fn main() -> R<()> {
     println!("INFO {:.2}", median(samples));
     dev.close()?;
     if matches!(args[1].as_str(), "decode" | "conflict" | "qwen") {
-        return strict::live(&args[2], args[1] == "qwen", args[1] == "conflict");
+        return strict::live(&args[2], args[1] == "qwen", args[1] == "conflict", None);
     }
-    let p = Pool::new(&[0, 1, 2, 3, 4, 5], Duration::from_millis(1)).map_err(|e| e.to_string())?;
+    let p = Pool::new(CPUS, Duration::from_millis(1)).map_err(|e| e.to_string())?;
     for (i, path) in args.iter().skip(1).enumerate() {
         let g = Gguf::open(path).map_err(|e| e.to_string())?;
         bench(&g, i == 1, &p, false)?;

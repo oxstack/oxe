@@ -1,0 +1,516 @@
+Snapdragon X Elite 12c (X1E80100) | 2026-12-13 | 5e0f5cba5df65e03c751e10fdf082b24f12d24f6
+Model and CPU archive SHA-256 (basenames)
+658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523 MiniCPM5-15B-A2.5B-Q4_K_M.gguf
+13841d58795d722acfe260b30f8ef2bcd7dfa83709309287d399bb7ecd46df9e MiniCPM5-15B-A2.5B-DSpark.gguf
+abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080 Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf
+419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf
+f06ee2892f8fb7c7124eb8487c1c36a7739dce41fb295cc6e29f3fe4941b7d5b Qwen4-35B-A3B-DFlash2-BF16.gguf
+8878fabd2545f282b4563404ed8c274b32ba8385b9507716ba70255a6d158263 Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.experts-r4.bin
+adf384be7a9de1c0a4b3cdaf39efa84975df945ac9af8909a811579f8b8e1d01 libggml-cpu.a
+
+# Local binary SHA-256
+69a97d9a9d6d285504154fe4a0a36eef1394e6038822b6b31aa747429108565f oxe
+e1686f7fbf62e9b0c480ef6947d52591eb96f26c1dc71592e6461750dd4cd741 oxe-server (flash)
+0c0a28b359510acffc5a84d48e4d56da4d3e090e0aaa2c1c7f43f1a2a373dbf0 oxe-server (flash-npu-device, on)
+720c1206b02b5acdaa70b7df5d000ce8fd8d67f761b652e9cf59ab7e10ade61a oxe-server (flash-npu-device, off)
+e8ed8006003275c553f2ece6e7c899bc81430df60e0e9313054904695e52df86 triple (base)
+8f2c457c92be28cd6fb031755bb02a56463ce48fb9d70af6361fc4e8c79df8fa triple (10+2, capture and decode)
+13e7f285915e177676e00bff1fd5b77e6df1ec7e8238a0b66113f983f44c7992 triple (10+2, 64 MiB projection slabs)
+
+# Paired input SHA-256 (31 normalized 2048-wide f32 rows per model)
+aa4cf9337be81ca69f5052774202b7d7131a44b1e779885f431a282ac1aa1d4b MiniCPM5-15B
+6069289da678533b9e8ce20ee1620f9b2ff4ae3edc13bfa9c1e0ac3c4e526566 Qwen4-35B
+
+# Synthetic 12-worker check
+objdump verified all four assembly functions, no stack references
+30 verified top-2 selections, 152064 x 1024, 12 workers, synthetic
+Requested weight bytes per vector, full 127,733,760, split mean 89,856,520.5, saved 29.6533%
+Low-line survival median 2.7479%, max 3.9963%, below 5% on 30 vectors
+full_ms median 1.512, p95 1.985
+plane_ms median 1.907, p95 2.093
+bounds_ms median 1.193, p95 1.279
+Median paired bounds/full time 77.51%
+
+# MiniCPM5-15B paired replay
+full_bytes,plane_bytes,full_ms,plane_ms,bounds_ms
+219340800,152844288,2.590061,2.603447,1.696775
+219340800,152703488,2.304001,2.502034,1.761623
+219340800,152644096,2.296397,2.623293,1.651200
+219340800,152921600,2.302803,2.584228,1.755581
+219340800,152614912,2.212277,2.563966,1.745737
+219340800,152700416,2.237747,2.518078,1.728547
+219340800,154102272,2.182639,2.681109,1.660001
+219340800,153964032,2.243268,2.623605,1.654794
+219340800,153032192,2.263113,2.614802,1.729485
+219340800,153458688,2.178576,2.506983,1.732194
+219340800,155966976,2.188421,2.798252,2.561675
+219340800,153863680,2.200348,2.883257,1.667555
+219340800,152814592,2.231601,2.533651,1.632188
+219340800,153081344,2.620167,2.666369,2.352390
+219340800,153355776,2.378589,2.489377,1.695317
+219340800,153035264,2.194931,2.499743,1.631042
+219340800,152642560,2.206859,2.506774,1.734642
+219340800,152651264,2.133105,2.487138,1.677243
+219340800,153127936,2.254936,2.547663,1.613801
+219340800,152616960,2.254258,2.528911,1.657033
+219340800,153890304,2.221548,2.572195,1.642084
+219340800,154106368,2.206391,2.500004,1.622447
+219340800,153334784,2.243112,2.562351,1.684274
+219340800,153157632,2.149982,2.427394,1.685836
+219340800,153853440,2.247956,2.545788,1.722610
+219340800,152924672,2.153419,2.443281,1.670784
+219340800,154820096,2.251290,2.599698,1.638386
+219340800,153304576,2.178577,2.524848,1.663023
+219340800,153640448,4.266210,2.558340,2.208371
+219340800,153444352,2.522453,3.285522,1.739799
+219340800,152620544,2.283792,2.548027,1.673544
+
+# Qwen4-35B paired replay
+full_bytes,plane_bytes,full_ms,plane_ms,bounds_ms
+417177600,290198528,5.125790,4.631488,3.040294
+417177600,290077184,4.300738,4.556692,4.048743
+417177600,290404352,4.270424,4.662167,3.145562
+417177600,290300416,4.164896,4.613727,3.009876
+417177600,290732544,4.233859,4.689461,3.106965
+417177600,290471424,4.041607,4.583725,3.017742
+417177600,290259968,4.083017,4.635707,3.033784
+417177600,290130944,4.103070,4.508720,2.989406
+417177600,290329600,4.072391,4.603257,3.073579
+417177600,290286080,4.184013,4.545806,2.939299
+417177600,290102272,4.111352,4.584923,2.990917
+417177600,290205696,4.212504,4.616956,3.106236
+417177600,290494464,4.059474,4.546639,3.040451
+417177600,290185728,4.570443,4.499136,4.122758
+417177600,290252288,4.730088,4.993594,3.872691
+417177600,290109952,4.299489,4.742797,3.747735
+417177600,290452480,4.754205,5.154803,3.651323
+417177600,290215424,5.252934,4.720140,3.478447
+417177600,290222592,4.117758,4.506532,3.032847
+417177600,290101248,4.565286,4.484240,3.014408
+417177600,290096128,4.105569,4.540389,3.011282
+417177600,290247680,4.028377,4.574922,3.576423
+417177600,290271232,4.346262,4.567109,3.032534
+417177600,290126848,4.098330,4.606278,3.002636
+417177600,290204160,4.110049,4.493407,3.091339
+417177600,290319872,3.995980,4.541222,3.106080
+417177600,290058240,4.100883,4.531951,3.044930
+417177600,290212352,4.057181,4.500908,2.955810
+417177600,290090496,4.077495,4.567890,2.987271
+417177600,290469376,4.049942,4.473822,3.032065
+417177600,290379264,4.142447,4.578413,2.941695
+
+# QSA test profile, assembly off
+running 1 test
+test qsa_shared_scan::tests::prefix_microbench ... B=1 Traffic { shared_bytes: 67108864, independent_bytes: 67108864 } shared=16.007254ms independent=10.773019ms
+B=2 Traffic { shared_bytes: 67108864, independent_bytes: 134217728 } shared=19.640971ms independent=31.823454ms
+B=4 Traffic { shared_bytes: 67108864, independent_bytes: 268435456 } shared=39.30434ms independent=63.633104ms
+B=8 Traffic { shared_bytes: 67108864, independent_bytes: 536870912 } shared=87.272915ms independent=127.388756ms
+B=16 Traffic { shared_bytes: 67108864, independent_bytes: 1073741824 } shared=166.236189ms independent=254.671569ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out; finished in 0.85s
+
+
+running 1 test
+test qsa_shared_scan::tests::prefix_microbench ... B=1 Traffic { shared_bytes: 67108864, independent_bytes: 67108864 } shared=15.981624ms independent=10.809738ms
+B=2 Traffic { shared_bytes: 67108864, independent_bytes: 134217728 } shared=19.629665ms independent=31.772923ms
+B=4 Traffic { shared_bytes: 67108864, independent_bytes: 268435456 } shared=39.264694ms independent=63.698201ms
+B=8 Traffic { shared_bytes: 67108864, independent_bytes: 536870912 } shared=87.46828ms independent=127.259934ms
+B=16 Traffic { shared_bytes: 67108864, independent_bytes: 1073741824 } shared=166.027618ms independent=254.391978ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out; finished in 0.85s
+
+
+running 1 test
+test qsa_shared_scan::tests::prefix_microbench ... B=1 Traffic { shared_bytes: 67108864, independent_bytes: 67108864 } shared=15.938912ms independent=10.846354ms
+B=2 Traffic { shared_bytes: 67108864, independent_bytes: 134217728 } shared=19.894002ms independent=31.80761ms
+B=4 Traffic { shared_bytes: 67108864, independent_bytes: 268435456 } shared=39.35605ms independent=63.754708ms
+B=8 Traffic { shared_bytes: 67108864, independent_bytes: 536870912 } shared=87.139657ms independent=127.610934ms
+B=16 Traffic { shared_bytes: 67108864, independent_bytes: 1073741824 } shared=166.146307ms independent=255.684236ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out; finished in 0.85s
+
+# QSA test profile, assembly on
+running 1 test
+test qsa_shared_scan::tests::prefix_microbench ... B=1 Traffic { shared_bytes: 67108864, independent_bytes: 67108864 } shared=5.504199ms independent=5.755256ms
+B=2 Traffic { shared_bytes: 67108864, independent_bytes: 134217728 } shared=11.003658ms independent=10.885056ms
+B=4 Traffic { shared_bytes: 67108864, independent_bytes: 268435456 } shared=21.057412ms independent=21.748705ms
+B=8 Traffic { shared_bytes: 67108864, independent_bytes: 536870912 } shared=40.8349ms independent=43.517412ms
+B=16 Traffic { shared_bytes: 67108864, independent_bytes: 1073741824 } shared=79.976257ms independent=87.036231ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out; finished in 0.36s
+
+
+running 1 test
+test qsa_shared_scan::tests::prefix_microbench ... B=1 Traffic { shared_bytes: 67108864, independent_bytes: 67108864 } shared=5.497792ms independent=5.763485ms
+B=2 Traffic { shared_bytes: 67108864, independent_bytes: 134217728 } shared=11.022876ms independent=10.910422ms
+B=4 Traffic { shared_bytes: 67108864, independent_bytes: 268435456 } shared=21.147624ms independent=21.810739ms
+B=8 Traffic { shared_bytes: 67108864, independent_bytes: 536870912 } shared=40.752078ms independent=43.552723ms
+B=16 Traffic { shared_bytes: 67108864, independent_bytes: 1073741824 } shared=80.120112ms independent=87.034503ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out; finished in 0.36s
+
+
+running 1 test
+test qsa_shared_scan::tests::prefix_microbench ... B=1 Traffic { shared_bytes: 67108864, independent_bytes: 67108864 } shared=5.530813ms independent=5.765828ms
+B=2 Traffic { shared_bytes: 67108864, independent_bytes: 134217728 } shared=11.024125ms independent=10.885105ms
+B=4 Traffic { shared_bytes: 67108864, independent_bytes: 268435456 } shared=21.093137ms independent=21.795264ms
+B=8 Traffic { shared_bytes: 67108864, independent_bytes: 536870912 } shared=40.773218ms independent=43.642928ms
+B=16 Traffic { shared_bytes: 67108864, independent_bytes: 1073741824 } shared=80.061604ms independent=87.004796ms
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 200 filtered out; finished in 0.36s
+
+# Triple projection sweep, 64 MiB mapping cap
+cpu=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] npu=10 gpu=11
+INFO 59.74
+oxi: npu pack: workers 10, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+qwen=false blk.3.attn_q.weight m=32 kv=1024
+1 236.26 236.26 0.00 0.00 0.00
+2 505.13 0.00 493.15 0.00 0.00
+3 502.42 234.18 492.52 0.00 231.21
+4 993.38 0.00 0.00 972.03 0.00
+5 732.07 468.72 0.00 703.68 465.65
+6 709.77 0.00 494.71 698.32 493.36
+7 709.98 311.27 498.15 698.79 308.82
+rpc_calls=100 dsp_us=35858 hmx_cycles=22424193 weight_bytes=8454144 dma_bytes=88080384
+hmx bits=0/131072 maxULP=2023984161 maxAbs=5.581647e-2 top=30/32
+vk bits=16/131072 maxULP=1814285244 maxAbs=1.9170344e-5 top=1024/1024
+qwen=false blk.3.attn_q.weight m=8 kv=4096
+1 477.58 477.52 0.00 0.00 0.00
+2 480.81 0.00 462.68 0.00 0.00
+3 467.26 101.00 450.91 0.00 96.72
+4 3166.78 0.00 0.00 3131.72 0.00
+5 3096.25 465.60 0.00 3055.93 462.83
+6 3097.50 0.00 478.83 3074.22 478.83
+7 3059.37 523.46 475.28 3035.78 462.99
+rpc_calls=100 dsp_us=35731 hmx_cycles=22371824 weight_bytes=8454144 dma_bytes=88080384
+hmx bits=0/32768 maxULP=2023984161 maxAbs=3.9206743e-2 top=8/8
+vk bits=7/32768 maxULP=1808997825 maxAbs=8.2599e-6 top=256/256
+qwen=false blk.3.attn_q.weight m=16 kv=4096
+1 526.90 526.75 0.00 0.00 0.00
+2 537.53 0.00 477.52 0.00 0.00
+3 524.45 146.36 471.95 0.00 134.69
+4 3368.92 0.00 0.00 3256.26 0.00
+5 3325.17 538.78 0.00 3206.83 510.39
+6 3276.10 0.00 499.71 3102.34 499.71
+7 3468.98 623.99 505.18 3316.47 499.87
+rpc_calls=100 dsp_us=35798 hmx_cycles=22382922 weight_bytes=8454144 dma_bytes=88080384
+hmx bits=0/65536 maxULP=2023984161 maxAbs=5.581647e-2 top=16/16
+vk bits=4/65536 maxULP=1807758377 maxAbs=9.32347e-6 top=512/512
+qwen=false blk.3.attn_q.weight m=16 kv=16384
+1 648.47 647.64 0.00 0.00 0.00
+2 649.10 0.00 539.25 0.00 0.00
+3 545.03 147.77 484.09 0.00 116.57
+4 12172.96 0.00 0.00 11846.64 0.00
+5 12284.21 526.90 0.00 11968.57 392.62
+6 12411.98 0.00 644.56 11993.88 497.84
+7 12443.75 657.06 589.25 12063.84 442.52
+rpc_calls=100 dsp_us=35881 hmx_cycles=22413028 weight_bytes=8454144 dma_bytes=88080384
+hmx bits=0/65536 maxULP=2023984161 maxAbs=5.581647e-2 top=16/16
+vk bits=6/65536 maxULP=1786966439 maxAbs=4.754169e-6 top=512/512
+oxi: npu pack: workers 10, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+qwen=false output.weight m=16 kv=16384
+1 4619.19 4618.83 0.00 0.00 0.00
+2 14390.72 0.00 14121.80 0.00 0.00
+3 14768.03 4969.83 14524.43 0.00 4940.56
+4 12248.48 0.00 0.00 11933.41 0.00
+5 13722.04 5764.61 0.00 13377.81 5724.14
+6 15039.97 0.00 14719.07 12247.33 12245.82
+7 15410.25 5394.39 14628.08 13209.20 5347.77
+rpc_calls=100 dsp_us=1077343 hmx_cycles=714230463 weight_bytes=269475840 dma_bytes=356519936
+hmx bits=6/2088960 maxULP=2012945377 maxAbs=2.0122413e-2 top=16/16
+vk bits=6/65536 maxULP=1786966439 maxAbs=4.754169e-6 top=512/512
+oxi: npu pack: workers 10, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+qwen=true blk.3.attn_q.weight m=32 kv=1024
+1 361.48 361.42 0.00 0.00 0.00
+2 938.28 0.00 909.73 0.00 0.00
+3 942.08 368.77 896.19 0.00 366.06
+4 1752.53 0.00 0.00 1642.32 0.00
+5 1522.42 603.94 0.00 1484.76 600.81
+6 1580.96 0.00 923.64 1463.30 922.55
+7 1599.20 670.35 931.45 1543.10 659.67
+rpc_calls=100 dsp_us=69308 hmx_cycles=44814347 weight_bytes=16908288 dma_bytes=88080384
+hmx bits=0/262144 maxULP=2047820530 maxAbs=1.08848035e-1 top=30/32
+vk bits=3/131072 maxULP=1848544711 maxAbs=1.8981099e-4 top=512/512
+qwen=true blk.3.attn_q.weight m=8 kv=4096
+1 622.95 622.69 0.00 0.00 0.00
+2 858.17 0.00 832.85 0.00 0.00
+3 858.06 126.73 811.76 0.00 89.85
+4 2997.18 0.00 0.00 2907.75 0.00
+5 2965.77 599.30 0.00 2940.15 592.16
+6 2999.37 0.00 841.29 2950.30 841.29
+7 3204.33 672.22 848.48 3166.36 664.36
+rpc_calls=100 dsp_us=69234 hmx_cycles=44821565 weight_bytes=16908288 dma_bytes=88080384
+hmx bits=0/65536 maxULP=2047820530 maxAbs=1.0448933e-1 top=8/8
+vk bits=3/32768 maxULP=1816750228 maxAbs=7.0463866e-5 top=128/128
+qwen=true blk.3.attn_q.weight m=16 kv=4096
+1 549.09 549.04 0.00 0.00 0.00
+2 868.17 0.00 853.79 0.00 0.00
+3 871.29 208.29 837.23 0.00 182.09
+4 2915.09 0.00 0.00 2866.60 0.00
+5 3029.53 618.52 0.00 3012.18 613.83
+6 2981.45 0.00 859.42 2962.96 859.42
+7 3242.19 706.28 859.58 3220.94 702.85
+rpc_calls=100 dsp_us=69259 hmx_cycles=44809288 weight_bytes=16908288 dma_bytes=88080384
+hmx bits=0/131072 maxULP=2047820530 maxAbs=1.08848035e-1 top=15/16
+vk bits=7/65536 maxULP=1840694084 maxAbs=8.316338e-5 top=256/256
+qwen=true blk.3.attn_q.weight m=16 kv=16384
+1 688.89 688.63 0.00 0.00 0.00
+2 908.80 0.00 862.13 0.00 0.00
+3 873.90 187.09 834.73 0.00 180.95
+4 10015.76 0.00 0.00 9941.59 0.00
+5 10517.09 698.47 0.00 10364.27 605.45
+6 10686.99 0.00 1107.09 10472.60 1097.24
+7 10837.89 853.01 1098.75 10731.58 817.70
+rpc_calls=100 dsp_us=69271 hmx_cycles=44823392 weight_bytes=16908288 dma_bytes=88080384
+hmx bits=0/131072 maxULP=2047820530 maxAbs=1.08848035e-1 top=15/16
+vk bits=2/65536 maxULP=1797433774 maxAbs=3.0918047e-5 top=255/256
+oxi: npu pack: workers 10, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+qwen=true output.weight m=16 kv=16384
+1 7658.61 7658.40 0.00 0.00 0.00
+2 28129.73 0.00 27843.36 0.00 0.00
+3 28308.12 8484.95 28002.17 0.00 8420.89
+4 16901.15 0.00 0.00 16582.54 0.00
+5 17182.47 8829.92 0.00 16927.56 8704.76
+6 28560.43 0.00 28299.06 10375.36 10375.36
+7 28549.54 8922.89 28229.06 11165.76 8833.25
+rpc_calls=100 dsp_us=2045738 hmx_cycles=1359338977 weight_bytes=512532480 dma_bytes=557846528
+hmx bits=13/3973120 maxULP=2024845599 maxAbs=5.093503e-2 top=15/16
+vk bits=2/65536 maxULP=1797433774 maxAbs=3.0918047e-5 top=255/256
+
+# MiniCPM5-15B repeat
+cpu=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] npu=10 gpu=11
+INFO 60.63
+period=[3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710]
+prefill 1070831.13 us next=3635
+device setup_us=51666.61
+Step run=0 us=1081118.97 tokens=64 calls=64 overlap_us=0.00
+[3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710]
+Lookup run=0 us=244556.27 tokens=64 calls=4 overlap_us=0.00
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Latest run=0 us=249380.30 tokens=64 calls=4 overlap_us=0.00
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Dual8 run=0 us=337125.50 tokens=64 calls=8 overlap_us=0.00
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Dual16 run=0 us=265444.08 tokens=64 calls=4 overlap_us=0.00
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Triple run=0 us=252254.04 tokens=64 calls=4 overlap_us=596.86
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Reject run=0 us=349769.17 tokens=64 calls=5 overlap_us=622.28
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Lookup run=1 us=251339.28 tokens=64 calls=4 overlap_us=0.00
+Latest run=1 us=243187.77 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=1 us=306101.04 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=1 us=248110.01 tokens=64 calls=4 overlap_us=0.00
+Triple run=1 us=275959.64 tokens=64 calls=4 overlap_us=492.68
+Reject run=1 us=368326.35 tokens=64 calls=5 overlap_us=645.66
+Step run=1 us=1096041.87 tokens=64 calls=64 overlap_us=0.00
+Latest run=2 us=240217.37 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=2 us=457760.88 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=2 us=543776.39 tokens=64 calls=4 overlap_us=0.00
+Triple run=2 us=277461.48 tokens=64 calls=4 overlap_us=621.81
+Reject run=2 us=312885.35 tokens=64 calls=5 overlap_us=565.50
+Step run=2 us=1079867.01 tokens=64 calls=64 overlap_us=0.00
+Lookup run=2 us=244973.21 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=3 us=305758.11 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=3 us=240759.79 tokens=64 calls=4 overlap_us=0.00
+Triple run=3 us=250146.10 tokens=64 calls=4 overlap_us=491.64
+Reject run=3 us=419772.50 tokens=64 calls=5 overlap_us=1455.92
+Step run=3 us=1155717.43 tokens=64 calls=64 overlap_us=0.00
+Lookup run=3 us=240018.04 tokens=64 calls=4 overlap_us=0.00
+Latest run=3 us=343702.56 tokens=64 calls=4 overlap_us=0.00
+Dual16 run=4 us=299844.83 tokens=64 calls=4 overlap_us=0.00
+Triple run=4 us=269348.65 tokens=64 calls=4 overlap_us=512.74
+Reject run=4 us=368217.63 tokens=64 calls=5 overlap_us=639.52
+Step run=4 us=1270435.06 tokens=64 calls=64 overlap_us=0.00
+Lookup run=4 us=299525.75 tokens=64 calls=4 overlap_us=0.00
+Latest run=4 us=261864.69 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=4 us=317587.79 tokens=64 calls=8 overlap_us=0.00
+Triple run=5 us=261933.84 tokens=64 calls=4 overlap_us=489.82
+Reject run=5 us=331125.80 tokens=64 calls=5 overlap_us=594.56
+Step run=5 us=1112154.87 tokens=64 calls=64 overlap_us=0.00
+Lookup run=5 us=279049.61 tokens=64 calls=4 overlap_us=0.00
+Latest run=5 us=244386.86 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=5 us=312158.73 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=5 us=246308.36 tokens=64 calls=4 overlap_us=0.00
+Step median_us=1112154.87
+Lookup median_us=251339.28
+Latest median_us=244386.86
+Dual8 median_us=312158.73
+Dual16 median_us=248110.01
+Triple median_us=269348.65
+Reject median_us=368217.63
+
+# MiniCPM5-15B conflict
+cpu=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] npu=10 gpu=11
+INFO 59.22
+period=[3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710]
+prefill 570438.15 us next=3635
+device setup_us=52391.41
+Step run=0 us=1115445.11 tokens=64 calls=64 overlap_us=0.00
+[3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710, 3635, 6093, 5863, 10131, 17390, 23990, 3326, 3710]
+Lookup run=0 us=573203.68 tokens=64 calls=8 overlap_us=0.00
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Latest run=0 us=246142.51 tokens=64 calls=4 overlap_us=0.00
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Dual8 run=0 us=319761.66 tokens=64 calls=8 overlap_us=0.00
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Dual16 run=0 us=582147.72 tokens=64 calls=8 overlap_us=0.00
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Triple run=0 us=263776.29 tokens=64 calls=4 overlap_us=578.16
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Reject run=0 us=477919.92 tokens=64 calls=6 overlap_us=795.77
+logits bits=8355840/8355840 maxULP=0 maxAbs=0e0 top=64/64
+Lookup run=1 us=495945.12 tokens=64 calls=8 overlap_us=0.00
+Latest run=1 us=243678.93 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=1 us=406315.05 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=1 us=596057.12 tokens=64 calls=8 overlap_us=0.00
+Triple run=1 us=310409.01 tokens=64 calls=4 overlap_us=497.27
+Reject run=1 us=365822.89 tokens=64 calls=6 overlap_us=746.24
+Step run=1 us=1078583.33 tokens=64 calls=64 overlap_us=0.00
+Latest run=2 us=248218.87 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=2 us=369158.18 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=2 us=560255.32 tokens=64 calls=8 overlap_us=0.00
+Triple run=2 us=367373.58 tokens=64 calls=4 overlap_us=499.09
+Reject run=2 us=502026.19 tokens=64 calls=6 overlap_us=738.95
+Step run=2 us=1073261.03 tokens=64 calls=64 overlap_us=0.00
+Lookup run=2 us=497858.60 tokens=64 calls=8 overlap_us=0.00
+Dual8 run=3 us=318550.41 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=3 us=585653.10 tokens=64 calls=8 overlap_us=0.00
+Triple run=3 us=290832.75 tokens=64 calls=4 overlap_us=505.34
+Reject run=3 us=469101.78 tokens=64 calls=6 overlap_us=826.76
+Step run=3 us=1144295.62 tokens=64 calls=64 overlap_us=0.00
+Lookup run=3 us=500927.95 tokens=64 calls=8 overlap_us=0.00
+Latest run=3 us=246517.01 tokens=64 calls=4 overlap_us=0.00
+Dual16 run=4 us=530232.67 tokens=64 calls=8 overlap_us=0.00
+Triple run=4 us=315781.35 tokens=64 calls=4 overlap_us=467.73
+Reject run=4 us=495573.07 tokens=64 calls=6 overlap_us=742.85
+Step run=4 us=1123602.34 tokens=64 calls=64 overlap_us=0.00
+Lookup run=4 us=496217.57 tokens=64 calls=8 overlap_us=0.00
+Latest run=4 us=247830.72 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=4 us=355293.81 tokens=64 calls=8 overlap_us=0.00
+Triple run=5 us=266974.41 tokens=64 calls=4 overlap_us=559.82
+Reject run=5 us=478932.81 tokens=64 calls=6 overlap_us=766.14
+Step run=5 us=1097757.15 tokens=64 calls=64 overlap_us=0.00
+Lookup run=5 us=499780.87 tokens=64 calls=8 overlap_us=0.00
+Latest run=5 us=248648.98 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=5 us=318914.39 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=5 us=639225.41 tokens=64 calls=8 overlap_us=0.00
+Step median_us=1097757.15
+Lookup median_us=497858.60
+Latest median_us=247830.72
+Dual8 median_us=355293.81
+Dual16 median_us=585653.10
+Triple median_us=310409.01
+Reject median_us=478932.81
+
+# Qwen4-35B repeat
+cpu=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] npu=10 gpu=11
+INFO 60.47
+period=[2438, 5983, 6105, 13358, 18016, 24142, 3565, 4022]
+qwen4-ple: async io_uring O_DIRECT enabled (row_bytes=72, cache=54.7 MiB, 690826 rows)
+qwen4-r4: cache 14.82 GiB (210/256 min experts/layer, 82% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=14.82 GiB, MemAvailable 20.07 GiB)
+prefill 2370048.00 us next=2438
+device setup_us=51528.95
+Step run=0 us=3246992.84 tokens=64 calls=64 overlap_us=0.00
+[2438, 5983, 6105, 13358, 18016, 24142, 3565, 4022, 2438, 5983, 6105, 13358, 18016, 24142, 3565, 4022, 2438, 5983, 6105, 13358, 18016, 24142, 3565, 4022, 2438, 5983, 6105, 13358, 18016, 24142, 3565, 4022, 2438, 5983, 6105, 13358, 18016, 24142, 3565, 4022, 2438, 5983, 6105, 13358, 18016, 24142, 3565, 4022, 2438, 5983, 6105, 13358, 18016, 24142, 3565, 4022, 2438, 5983, 6105, 13358, 18016, 24142, 3565, 4022]
+Lookup run=0 us=432188.92 tokens=64 calls=4 overlap_us=0.00
+logits bits=15892480/15892480 maxULP=0 maxAbs=0e0 top=64/64
+Latest run=0 us=398022.34 tokens=64 calls=4 overlap_us=0.00
+logits bits=15892480/15892480 maxULP=0 maxAbs=0e0 top=64/64
+Dual8 run=0 us=592178.79 tokens=64 calls=8 overlap_us=0.00
+logits bits=15892480/15892480 maxULP=0 maxAbs=0e0 top=64/64
+Dual16 run=0 us=391140.06 tokens=64 calls=4 overlap_us=0.00
+logits bits=15892480/15892480 maxULP=0 maxAbs=0e0 top=64/64
+Triple run=0 us=446561.02 tokens=64 calls=4 overlap_us=567.90
+logits bits=15892480/15892480 maxULP=0 maxAbs=0e0 top=64/64
+Reject run=0 us=1358038.08 tokens=64 calls=5 overlap_us=661.44
+logits bits=15892480/15892480 maxULP=0 maxAbs=0e0 top=64/64
+Lookup run=1 us=389944.30 tokens=64 calls=4 overlap_us=0.00
+Latest run=1 us=420834.95 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=1 us=619738.67 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=1 us=386186.49 tokens=64 calls=4 overlap_us=0.00
+Triple run=1 us=423382.45 tokens=64 calls=4 overlap_us=534.71
+Reject run=1 us=510792.27 tokens=64 calls=5 overlap_us=608.83
+Step run=1 us=2302829.62 tokens=64 calls=64 overlap_us=0.00
+Latest run=2 us=523732.33 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=2 us=595927.16 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=2 us=384471.25 tokens=64 calls=4 overlap_us=0.00
+Triple run=2 us=480996.14 tokens=64 calls=4 overlap_us=542.68
+Reject run=2 us=512129.96 tokens=64 calls=5 overlap_us=600.09
+Step run=2 us=2303782.27 tokens=64 calls=64 overlap_us=0.00
+Lookup run=2 us=475388.37 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=3 us=602439.88 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=3 us=411960.70 tokens=64 calls=4 overlap_us=0.00
+Triple run=3 us=399239.74 tokens=64 calls=4 overlap_us=467.11
+Reject run=3 us=575118.32 tokens=64 calls=5 overlap_us=495.91
+Step run=3 us=2259513.44 tokens=64 calls=64 overlap_us=0.00
+Lookup run=3 us=469797.17 tokens=64 calls=4 overlap_us=0.00
+Latest run=3 us=387671.99 tokens=64 calls=4 overlap_us=0.00
+Dual16 run=4 us=389707.97 tokens=64 calls=4 overlap_us=0.00
+Triple run=4 us=401936.11 tokens=64 calls=4 overlap_us=1340.23
+Reject run=4 us=559370.25 tokens=64 calls=5 overlap_us=722.59
+Step run=4 us=2565628.28 tokens=64 calls=64 overlap_us=0.00
+Lookup run=4 us=400479.61 tokens=64 calls=4 overlap_us=0.00
+Latest run=4 us=396249.75 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=4 us=557923.44 tokens=64 calls=8 overlap_us=0.00
+Triple run=5 us=436724.45 tokens=64 calls=4 overlap_us=603.42
+Reject run=5 us=585581.66 tokens=64 calls=5 overlap_us=637.85
+Step run=5 us=2264857.23 tokens=64 calls=64 overlap_us=0.00
+Lookup run=5 us=677732.42 tokens=64 calls=4 overlap_us=0.00
+Latest run=5 us=494614.71 tokens=64 calls=4 overlap_us=0.00
+Dual8 run=5 us=554913.95 tokens=64 calls=8 overlap_us=0.00
+Dual16 run=5 us=389846.43 tokens=64 calls=4 overlap_us=0.00
+Step median_us=2302829.62
+Lookup median_us=469797.17
+Latest median_us=420834.95
+Dual8 median_us=595927.16
+Dual16 median_us=389707.97
+Triple median_us=423382.45
+Reject median_us=559370.25
+
+# Synthetic 12-worker repeat with CSV logging
+objdump verified all four assembly functions, no stack references
+30 verified top-2 selections, 152064 x 1024, 12 workers, synthetic
+Requested weight bytes per vector, full 127,733,760, split mean 89,868,637.9, saved 29.6438%
+Low-line survival median 2.7988%, max 3.8188%, below 5% on 30 vectors
+full_ms median 1.553, p95 2.015
+plane_ms median 1.943, p95 2.075
+bounds_ms median 1.196, p95 1.495
+Median paired bounds/full time 78.56%
+full_bytes,plane_bytes,full_ms,plane_ms,bounds_ms
+127733760,90078720,2.015138,1.877896,1.243927
+127733760,89440512,1.495702,1.901438,1.325647
+127733760,89838336,1.541849,2.047170,1.301740
+127733760,89699840,1.650288,1.937220,1.186426
+127733760,89900032,1.516224,2.037273,1.224396
+127733760,90076928,1.626850,1.949616,1.289240
+127733760,90291968,1.441170,2.053837,1.188666
+127733760,90171392,1.585964,1.913157,1.182207
+127733760,89607680,1.791905,1.846072,1.187520
+127733760,89310720,1.615027,1.906125,1.243667
+127733760,89946624,1.537057,1.992273,1.125696
+127733760,89627136,1.668725,1.806124,1.494556
+127733760,89994496,1.682059,1.873625,1.165228
+127733760,89878016,1.504244,1.979408,1.175645
+127733760,89889792,1.602631,2.045659,1.332626
+127733760,89592576,1.446587,1.876802,1.119497
+127733760,90133248,1.609766,2.075243,1.039392
+127733760,89809152,1.594662,1.927063,1.184082
+127733760,90028032,1.350336,2.044721,1.182207
+127733760,89951488,1.598829,1.931126,1.209395
+127733760,89848832,1.393773,2.080763,1.170644
+127733760,89722624,1.461847,1.978366,1.220593
+127733760,89728000,1.522786,1.850500,1.202520
+127733760,90066176,1.563308,2.017221,1.090330
+127733760,90052864,2.689160,2.002690,1.211947
+127733760,89489152,1.485650,1.909563,1.434816
+127733760,89716736,1.476275,2.038159,1.266897
+127733760,90043904,1.445753,1.930137,1.496588
+127733760,90112512,1.382836,1.771020,1.117155
+127733760,90011648,1.696174,1.982533,1.167207

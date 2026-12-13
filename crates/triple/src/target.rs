@@ -57,14 +57,18 @@ impl Target for Qwen<'_> {
             .restore_recurrent(self.snapshot.0, &self.snapshot.1)
     }
     fn step(&mut self, token: u32) -> R<u32> {
-        self.ctx
-            .decode(&[token as i32], 6, &mut self.logits[..N_VOCAB], None)?;
+        self.ctx.decode(
+            &[token as i32],
+            CPUS.len(),
+            &mut self.logits[..N_VOCAB],
+            None,
+        )?;
         Ok(top(self.logits(0)) as u32)
     }
     fn verify(&mut self, tokens: &[u32]) -> R<[u32; 16]> {
         let ids: Vec<_> = tokens.iter().map(|&id| id as i32).collect();
         self.ctx
-            .verify(&ids, 6, &mut self.logits, &mut self.hidden)?;
+            .verify(&ids, CPUS.len(), &mut self.logits, &mut self.hidden)?;
         let mut wins = [0; 16];
         for (i, w) in wins.iter_mut().enumerate().take(ids.len()) {
             *w = top(self.logits(i)) as u32
@@ -79,7 +83,12 @@ impl Target for Qwen<'_> {
     }
 }
 
-pub fn qwen(path: &str, tok: &tokenizer::Tokenizer, prompt: [u32; 256]) -> R<()> {
+pub fn qwen(
+    path: &str,
+    tok: &tokenizer::Tokenizer,
+    prompt: [u32; 256],
+    capture: Option<&str>,
+) -> R<()> {
     if std::env::var("OXE_VK_QSA").as_deref() != Ok("0") {
         return Err("disable target Vulkan QSA".into());
     }
@@ -114,9 +123,35 @@ pub fn qwen(path: &str, tok: &tokenizer::Tokenizer, prompt: [u32; 256]) -> R<()>
     let ids: Vec<_> = prompt.iter().map(|&id| id as i32).collect();
     let mut logits = vec![0.; 16 * N_VOCAB];
     let start = Instant::now();
-    ctx.decode(&ids, 6, &mut logits[..N_VOCAB], None)?;
+    ctx.decode(&ids, CPUS.len(), &mut logits[..N_VOCAB], None)?;
     let next = top(&logits[..N_VOCAB]) as u32;
     println!("prefill {:.2} us next={next}", us(start));
+    if let Some(dir) = capture {
+        let dump = qwen4exp::graph::Dump {
+            dir: dir.into(),
+            names: vec!["result_norm".into()],
+        };
+        let dir = std::path::Path::new(dir);
+        let mut bytes = Vec::with_capacity(CAPTURE_ROWS * HEAD_WIDTH * 4);
+        let mut token = next;
+        for _ in 0..CAPTURE_ROWS {
+            ctx.decode(
+                &[token as i32],
+                CPUS.len(),
+                &mut logits[..N_VOCAB],
+                Some(&dump),
+            )?;
+            token = top(&logits[..N_VOCAB]) as u32;
+            let file = dir.join("result_norm.bin");
+            let row = std::fs::read(&file).map_err(|e| e.to_string())?;
+            if row.len() != 40 + HEAD_WIDTH * 4 || &row[..8] != b"FGD1\0\0\0\0" {
+                return Err("expected a 2048-element f32 result_norm dump".into());
+            }
+            bytes.extend_from_slice(&row[40..]);
+            std::fs::remove_file(file).map_err(|e| e.to_string())?;
+        }
+        return std::fs::write(dir.join("hidden.f32"), bytes).map_err(|e| e.to_string());
+    }
     let mut target = Qwen {
         snapshot: ctx.save_recurrent(),
         hidden: vec![0.; 16 * ctx.h_dim()],

@@ -14,3 +14,7 @@ oxn = { path = "../oxn", features = ["device"] }
 qwen4exp = { path = "../qwen4exp" }
 sched = { path = "../sched" }
 tokenizer = { path = "../tokenizer" }
+
+[features]
+# Lab only. Reserve two submission cores after the ten Oryon workers.
+x-elite = []
