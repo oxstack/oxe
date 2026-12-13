@@ -88,6 +88,15 @@ call. It does not aggregate every expert into one register-only call.
 | 512 | 280.9 → 272.2 | 1.032× | 315.2 → 272.2 | 1.158× |
 | 2048 | 1126.5 → 1090.8 | 1.033× | 1293.1 → 1088.1 | 1.188× |
 
+A scratch-free AArch64 trial reduced the signed extrema over 256 SwiGLU
+outputs, then recomputed SwiGLU from gate and up inputs while packing.
+It matched all 292 bytes of each of 1,024 synthetic sine/cosine blocks on
+CPU 7. This trial covered ordinary finite inputs only and omitted signed-tie
+and exceptional-scale handling. Even with those checks omitted, the median
+of nine samples of 40,000 calls was 223.7 ns versus 141.2 ns for the
+worker-local tile measured first in each pair. The trial was discarded.
+Recomputing the nonlinear activation cost more than rereading the tile.
+
 For four-tap GDN, the channel loop shifts history, convolves, evaluates
 SiLU and folds Q/K squares before the two L2 multiplications. The C++
 head driver reuses the x4 assembly state tile with register-only deltas
