@@ -137,6 +137,14 @@ impl BatchCoordinator {
         Some(req)
     }
 
+    fn pop_pending_non_ephemeral(&self) -> Option<PendingReq> {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let pos = q.pending.iter().position(|r| !r.gp.ephemeral)?;
+        let req = q.pending.remove(pos)?;
+        self.pending_count.store(q.pending.len(), Release);
+        Some(req)
+    }
+
     fn finish_driver_if_empty(&self) -> bool {
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         if q.pending.is_empty() {
@@ -192,7 +200,7 @@ fn run_batch_driver<E: Engine>(st: Arc<State<E>>) {
 pub(crate) fn run_batched<E: Engine, F>(
     st: &Arc<State<E>>,
     prompt: Vec<Token>,
-    gp: GenParams,
+    mut gp: GenParams,
     queued: Instant,
     on_partial: F,
 ) -> Result<GenResult, GenError>
@@ -200,7 +208,10 @@ where
     F: FnMut(Partial) -> bool + Send + 'static,
 {
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-    let cancel_flag = gp.cancel.clone();
+    let cancel_flag = gp
+        .cancel
+        .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
+        .clone();
     let req = PendingReq {
         prompt,
         gp,
@@ -211,9 +222,7 @@ where
 
     let become_driver = {
         let mut q = st.batch.q.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(f) = cancel_flag {
-            q.cancel_flags.push(f);
-        }
+        q.cancel_flags.push(cancel_flag);
         q.pending.push_back(req);
         st.batch.pending_count.store(q.pending.len(), Release);
         if q.driver_active {
@@ -987,8 +996,12 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 let _ = req.done_tx.send(Err(GenError::Cancelled));
                 continue;
             }
-            // Zero-overhead B=1 delegation for specialized requests when no peer is queued.
-            if !st.batch.has_pending() && should_delegate_solo_to_worker(w, &req) {
+            // Always preserve `Worker::generate`'s enter_ephemeral/leave_ephemeral lifecycle for
+            // ephemeral LAN-share requests, even when peers are queued; also use zero-overhead
+            // solo delegation for specialized requests when no peer is queued.
+            if req.gp.ephemeral
+                || (!st.batch.has_pending() && should_delegate_solo_to_worker(w, &req))
+            {
                 req.gp.queue_ms = ms_since(req.queued);
                 let res = w.generate(&st.tok, &req.prompt, &req.gp, &mut *req.on_partial);
                 let _ = req.done_tx.send(res);
@@ -1001,9 +1014,9 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             continue;
         }
 
-        // 2. Admit newly arrived pending requests up to `max_seqs` (dynamic join!).
+        // 2. Admit newly arrived non-ephemeral pending requests up to `max_seqs` (dynamic join!).
         while active.len() < max_seqs && st.batch.has_pending() {
-            let Some(req) = st.batch.pop_pending() else {
+            let Some(req) = st.batch.pop_pending_non_ephemeral() else {
                 break;
             };
             let target_b =
@@ -1055,36 +1068,45 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 oxe.set_sam_scope(slot0.gp.sam_scope.clone());
                 in_multi_slot_mode = false;
             }
-            let keep_going =
+            let step_res =
                 step_single_slot_fast(&st.tok, w, &mut active[0], n_ctx, repeat_watchdog);
-            if !keep_going {
-                let done = active.remove(0);
-                // Keep PrefixCache synced if Slot 0 stayed untouched on primary KV.
-                if done.cache_live_synced && done.extra.is_none() {
-                    if let Some(tp) = done.fast_taint_pos {
-                        w.cache.mark_fast_taint(tp);
-                    }
-                    let committed_gen = w.engine.n_past().saturating_sub(w.cache.tokens.len());
-                    if committed_gen > 0 && committed_gen <= done.tokens.len() {
-                        let start = w.cache.tokens.len().saturating_sub(done.prompt.len());
-                        let end = (start + committed_gen).min(done.tokens.len());
-                        if end > start {
-                            w.cache.appended(&done.tokens[start..end]);
+            match step_res {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    let done = active.remove(0);
+                    // Keep PrefixCache synced only on clean completion when Slot 0 stayed untouched.
+                    if step_res.is_ok() && done.cache_live_synced && done.extra.is_none() {
+                        if let Some(tp) = done.fast_taint_pos {
+                            w.cache.mark_fast_taint(tp);
                         }
-                    }
-                    if w.cache.tokens.len() != w.engine.n_past() {
+                        let committed_gen = w.engine.n_past().saturating_sub(w.cache.tokens.len());
+                        if committed_gen > 0 && committed_gen <= done.tokens.len() {
+                            let start = w.cache.tokens.len().saturating_sub(done.prompt.len());
+                            let end = (start + committed_gen).min(done.tokens.len());
+                            if end > start {
+                                w.cache.appended(&done.tokens[start..end]);
+                            }
+                        }
+                        if w.cache.tokens.len() != w.engine.n_past() {
+                            w.cache.reset(&mut w.engine);
+                        }
+                    } else {
                         w.cache.reset(&mut w.engine);
                     }
-                } else {
-                    w.cache.reset(&mut w.engine);
-                }
-                w.engine.set_fast_mode(FastMode::Strict);
-                w.engine.set_cancel(None);
-                w.engine.set_sam_scope(None);
-                if done.gp.cancelled() && done.stop == StopType::None {
-                    let _ = done.done_tx.send(Err(GenError::Cancelled));
-                } else {
-                    done.send_ok();
+                    w.engine.set_fast_mode(FastMode::Strict);
+                    w.engine.set_cancel(None);
+                    w.engine.set_sam_scope(None);
+                    match step_res {
+                        Err(err) => {
+                            let _ = done.done_tx.send(Err(err));
+                        }
+                        Ok(false) if done.gp.cancelled() && done.stop == StopType::None => {
+                            let _ = done.done_tx.send(Err(GenError::Cancelled));
+                        }
+                        Ok(_) => {
+                            done.send_ok();
+                        }
+                    }
                 }
             }
             continue;
@@ -1392,16 +1414,16 @@ fn retire_slot<E: Engine>(
 }
 
 /// Execute ONE zero-overhead `B=1` decode/spec step on Slot 0 (identical engine calls to `Worker::generate`).
-/// Returns `true` to continue generating, `false` when finished or cancelled.
+/// Returns `Ok(true)` to continue, `Ok(false)` on clean stop, or `Err(e)` on cancel/engine error.
 fn step_single_slot_fast<E: Engine>(
     tok: &Tokenizer,
     w: &mut Worker<E>,
     slot: &mut ActiveSlot,
     n_ctx: usize,
     repeat_watchdog: usize,
-) -> bool {
+) -> Result<bool, GenError> {
     let Some(t) = slot.pending_tok.take() else {
-        return false;
+        return Ok(false);
     };
     let pos0 = w.engine.n_past();
     let spec_before = w.engine.spec_counters();
@@ -1430,7 +1452,7 @@ fn step_single_slot_fast<E: Engine>(
                                 slot.all_tokens.push(t);
                                 slot.all_tokens.extend_from_slice(&extra);
                                 slot.pending_tok = Some(g);
-                                return true;
+                                return Ok(true);
                             }
                         }
                         Ok(false) => {
@@ -1440,18 +1462,18 @@ fn step_single_slot_fast<E: Engine>(
                             slot.all_tokens.push(t);
                             slot.all_tokens
                                 .extend_from_slice(&extra[..i.min(extra.len())]);
-                            return false;
+                            return Ok(false);
                         }
-                        Err(_) => {
+                        Err(e) => {
                             if i + 1 < total {
                                 let _ = w.engine.spec_rewind(1 + i);
                             }
                             slot.stop = StopType::None;
-                            return false;
+                            return Err(e);
                         }
                     }
                 }
-                return false;
+                return Ok(false);
             }
             Ok(None) => {
                 // No speculative drafter on this engine -> fast `decode_argmax`.
@@ -1470,24 +1492,24 @@ fn step_single_slot_fast<E: Engine>(
                         ) {
                             Ok(true) => {
                                 slot.pending_tok = Some(g);
-                                return true;
+                                return Ok(true);
                             }
-                            Ok(false) => return false,
-                            Err(_) => {
+                            Ok(false) => return Ok(false),
+                            Err(e) => {
                                 slot.stop = StopType::None;
-                                return false;
+                                return Err(e);
                             }
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         slot.stop = StopType::None;
-                        return false;
+                        return Err(GenError::Engine(e));
                     }
                 }
             }
-            Err(_) => {
+            Err(e) => {
                 slot.stop = StopType::None;
-                return false;
+                return Err(GenError::Engine(e));
             }
         }
     }
@@ -1502,18 +1524,18 @@ fn step_single_slot_fast<E: Engine>(
             match slot.accept_token(tok, g, probs, kv_after, n_ctx, repeat_watchdog, false) {
                 Ok(true) => {
                     slot.pending_tok = Some(g);
-                    true
+                    Ok(true)
                 }
-                Ok(false) => false,
-                Err(_) => {
+                Ok(false) => Ok(false),
+                Err(e) => {
                     slot.stop = StopType::None;
-                    false
+                    Err(e)
                 }
             }
         }
-        Err(_) => {
+        Err(e) => {
             slot.stop = StopType::None;
-            false
+            Err(GenError::Engine(e))
         }
     }
 }
