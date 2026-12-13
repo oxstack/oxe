@@ -6964,6 +6964,8 @@ mod imp {
         dpool: VkDescriptorPool,
         cpool: VkCommandPool,
         use_q8_dp4a: bool,
+        #[cfg(test)]
+        vendor_id: Option<u32>,
         ext_mem_host: Option<ExtMemHost>,
         zerocopy_enabled: bool,
         kv_host_cache: HashMap<(usize, usize), VkHostBuf>,
@@ -7287,6 +7289,8 @@ mod imp {
             };
             // Query hardware native mixed 4x8 DP4A (`dp4acc.mixed.low`) support (Vulkan 1.3 core).
             let mut use_q8_dp4a = false;
+            #[cfg(test)]
+            let mut vendor_id = None;
             if vk13 {
                 if let (Some(get_f2), Some(get_p2)) = (
                     f.vkGetPhysicalDeviceFeatures2,
@@ -7319,6 +7323,11 @@ mod imp {
                         raw: [0u8; 1024],
                     };
                     get_p2(pdev, &mut p2);
+                    #[cfg(test)]
+                    {
+                        // VkPhysicalDeviceProperties begins with apiVersion, driverVersion, vendorID.
+                        vendor_id = Some(u32::from_ne_bytes(p2.raw[8..12].try_into().unwrap()));
+                    }
                     // flags[5] = integerDotProduct4x8BitPackedMixedSignednessAccelerated
                     // flags[20] = integerDotProductAccumulatingSaturating4x8BitPackedMixedSignednessAccelerated
                     if idp_f.shader_integer_dot_product != 0
@@ -7601,6 +7610,8 @@ mod imp {
                 dpool,
                 cpool,
                 use_q8_dp4a,
+                #[cfg(test)]
+                vendor_id,
                 ext_mem_host,
                 zerocopy_enabled,
                 kv_host_cache: HashMap::new(),
@@ -14559,10 +14570,15 @@ mod imp {
                 eprintln!("[vk_attn Wave 3 Q8] skipped: no Vulkan compute device");
                 return;
             };
-            assert!(
-                eng.use_q8_dp4a,
-                "expected DP4A support on live Adreno device"
-            );
+            // Require the accelerated pipeline on Adreno. Run the same
+            // Q8 parity and timing checks on other vendors' fallback pipelines.
+            const QUALCOMM: u32 = 0x5143;
+            if eng.vendor_id.is_none_or(|vendor| vendor == QUALCOMM) {
+                assert!(
+                    eng.use_q8_dp4a,
+                    "expected DP4A support on live Adreno device"
+                );
+            }
             let hd = VK_ATTN_HD;
             let scale = 1.0f32 / (hd as f32).sqrt();
             let mut rng = 0x5761_7665_335f_5138u64;

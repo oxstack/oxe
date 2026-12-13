@@ -1,4 +1,4 @@
-// Linux AAPCS64 leaf kernels. No stack. Preserve d8 in x15 in the paired slab.
+// Linux AAPCS64 leaf kernels. No stack. Preserve d8/d9 in x15/x17 in the paired slab.
 .text
 .macro entry name
 .p2align 5
@@ -60,13 +60,19 @@
     fmul v7.4s,v7.4s,v0.s[0]
     fmul v8.4s,v8.4s,v0.s[0]
 .else
+    fmul v5.4s,v5.4s,v9.s[0]
+    fmul v6.4s,v6.4s,v9.s[0]
+    fmul v7.4s,v7.4s,v9.s[0]
+    fmul v8.4s,v8.4s,v9.s[0]
     fmla v5.4s,v1.4s,v0.s[\i]
     fmla v6.4s,v2.4s,v0.s[\i]
     fmla v7.4s,v1.4s,v0.s[\j]
     fmla v8.4s,v2.4s,v0.s[\j]
 .endif
+.ifnc \phase,decay
     \store q5,q6,[\dst,#\off]
     \store q7,q8,[\dst,#512+\off]
+.endif
 .ifnc \phase,commit
     fmla v\a\().4s,v5.4s,v3.4s
     fmla v\b\().4s,v6.4s,v4.4s
@@ -88,11 +94,13 @@
 
 .macro pass phase,store,src,dst
     mov x12,\src
-    mov x13,\dst
     add x8,x12,#1024
+.ifnc \phase,decay
+    mov x13,\dst
     add x9,x13,#1024
+.endif
     mov x10,x4
-    mov w11,#8
+    mov w11,#4
 .ifnc \phase,commit
     clear16
 .endif
@@ -103,13 +111,21 @@
     operands \phase,32
     pair \phase,\store,x12,x13,32,0,1,24,28,25,29
     pair \phase,\store,x8,x9,32,2,3,26,30,27,31
-    add x8,x8,#64
-    add x9,x9,#64
-    add x10,x10,#64
-    add x12,x12,#64
-    add x13,x13,#64
+    operands \phase,64
+    pair \phase,\store,x12,x13,64,0,1,16,20,17,21
+    pair \phase,\store,x8,x9,64,2,3,18,22,19,23
+    operands \phase,96
+    pair \phase,\store,x12,x13,96,0,1,24,28,25,29
+    pair \phase,\store,x8,x9,96,2,3,26,30,27,31
+    add x8,x8,#128
+    add x10,x10,#128
+    add x12,x12,#128
+.ifnc \phase,decay
+    add x9,x9,#128
+    add x13,x13,#128
+.endif
 .ifc \phase,output
-    add x3,x3,#64
+    add x3,x3,#128
 .endif
     subs w11,w11,#1
     b.ne 1b
@@ -118,7 +134,11 @@
 .endif
 .endm
 
-// dst, intermediate, src, q, k, v+row, y+row, delta+row, decay, beta, scale
+// dst, unused staging pointer, src, q, k, v+row, y+row, delta+row, decay, beta, scale
+// The key pass only reads the 2 KiB source. Recompute the same rounded
+// decay from L1 before the update FMA, saving 2 KiB of intermediate stores.
+// In-place updates are safe because each pair loads before storing and
+// the entire key reduction completes before the first destination write.
 entry fg_w3_stream
     mov w14,#1
     b .Lslab
@@ -126,6 +146,8 @@ entry fg_w3_stream
 entry fg_w3_slab
     mov w14,#0
 .Lslab:
+    fmov x17,d9
+    fmov s9,s0
     fmov x15,d8
     fmov w16,s2
     pass decay,stp,x2,x1
@@ -137,10 +159,10 @@ entry fg_w3_slab
 2:
     cbz x6,3f
     cbz w14,4f
-    pass output,stnp,x1,x0
+    pass output,stnp,x2,x0
     b 5f
 4:
-    pass output,stp,x1,x0
+    pass output,stp,x2,x0
 5:
     fmov s2,w16
     fmul v16.4s,v16.4s,v2.s[0]
@@ -148,11 +170,12 @@ entry fg_w3_slab
     b 6f
 3:
     cbz w14,7f
-    pass commit,stnp,x1,x0
+    pass commit,stnp,x2,x0
     b 6f
 7:
-    pass commit,stp,x1,x0
+    pass commit,stp,x2,x0
 6:
+    fmov d9,x17
     fmov d8,x15
 finish fg_w3_slab
 
@@ -216,18 +239,9 @@ finish fg_w3_replay
 
 // FP64 L2 reduction, same eight chains and fold as fg_neon_sum_sq_f64.
 .macro squares
-    mov w5,#8
-    movi v16.2d,#0
-    movi v17.2d,#0
-    movi v18.2d,#0
-    movi v19.2d,#0
-    movi v20.2d,#0
-    movi v21.2d,#0
-    movi v22.2d,#0
-    movi v23.2d,#0
-1:
-    ldp q24,q25,[x0],#32
-    ldp q26,q27,[x0],#32
+    .irp off,0,64,128,192,256,320,384,448
+    ldp q24,q25,[x0,#\off]
+    ldp q26,q27,[x0,#\off+32]
     fcvtl v0.2d,v24.2s
     fcvtl2 v1.2d,v24.4s
     fcvtl v2.2d,v25.2s
@@ -236,6 +250,16 @@ finish fg_w3_replay
     fcvtl2 v5.2d,v26.4s
     fcvtl v6.2d,v27.2s
     fcvtl2 v7.2d,v27.4s
+    .if \off == 0
+    fmul v16.2d,v0.2d,v0.2d
+    fmul v17.2d,v1.2d,v1.2d
+    fmul v18.2d,v2.2d,v2.2d
+    fmul v19.2d,v3.2d,v3.2d
+    fmul v20.2d,v4.2d,v4.2d
+    fmul v21.2d,v5.2d,v5.2d
+    fmul v22.2d,v6.2d,v6.2d
+    fmul v23.2d,v7.2d,v7.2d
+    .else
     fmla v16.2d,v0.2d,v0.2d
     fmla v17.2d,v1.2d,v1.2d
     fmla v18.2d,v2.2d,v2.2d
@@ -244,8 +268,8 @@ finish fg_w3_replay
     fmla v21.2d,v5.2d,v5.2d
     fmla v22.2d,v6.2d,v6.2d
     fmla v23.2d,v7.2d,v7.2d
-    subs w5,w5,#1
-    b.ne 1b
+    .endif
+    .endr
     fadd v0.2d,v16.2d,v18.2d
     fadd v1.2d,v17.2d,v19.2d
     fadd v2.2d,v20.2d,v22.2d

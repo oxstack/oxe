@@ -118,6 +118,10 @@ pub mod ffi {
         pub fn oxe_plane_topk(head: *const std::ffi::c_void, begin: i32, end: i32,
             acts: *const *const u8, nl: i32, k: i32, hits: *mut super::PlaneHit,
             watch: *mut super::PlaneHit, parents: *const i32, nw: i32) -> bool;
+        /// Merge all vocabulary partitions for the same query before using the top k.
+        pub fn oxe_plane_topk_global(head: *const std::ffi::c_void, begin: i32, end: i32,
+            acts: *const *const u8, nl: i32, k: i32, hits: *mut super::PlaneHit,
+            watch: *mut super::PlaneHit, parents: *const i32, nw: i32) -> bool;
         pub fn oxe_native_expert_tile(out: *mut u16, out_halfs: usize,
             src: *const u8, bytes: usize, kind: u32, k: u32, rows: u32,
             experts: u32, expert: u32, row0: u32, k0: u32) -> i32;
@@ -169,6 +173,8 @@ pub mod ffi {
 
         // M3.2 batched prefill: 4-row activation quantisers, interleaved GEMMs, MUL_MAT_ID tiles
         pub fn ggml_quantize_mat_q8_K_4x8_generic(x: *const f32, vy: *mut u8, k: i64);
+        pub fn oxe_quantize_mat_q4_0_4x8(x: *const f32, vy: *mut u8, k: i64);
+        pub fn oxe_quantize_mat_q8_0_4x8(x: *const f32, vy: *mut u8, k: i64);
         pub fn ggml_quantize_mat_q8_0_4x8(x: *const f32, vy: *mut u8, k: i64);
         pub fn ggml_gemm_q3_K_8x8_q8_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn ggml_gemm_q4_K_8x8_q8_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
@@ -185,6 +191,7 @@ pub mod ffi {
         pub fn oxe_interleave_q8_K_rows_x4(rows: *const *const u8, out: *mut u8, n_per_row: i64);
         pub fn oxe_interleave_q8_0_rows_x4(rows: *const *const u8, out: *mut u8, n_per_row: i64);
         pub fn oxe_sizeof_block_q8_Kx4() -> usize;
+        pub fn oxe_ref_quantize_mat_q8_K_4x8(x: *const f32, vy: *mut u8, k: i64);
         pub fn oxe_quantize_mat_q8_K_4x8(x: *const f32, vy: *mut u8, k: i64);
         pub fn oxe_pf_gemm_q4_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn oxe_pf_gemm_q5_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
@@ -658,6 +665,16 @@ pub fn quantize_act(at: ActType, x: &[f32], out: &mut [u8]) {
     }
 }
 
+/// Pack four contiguous Q4_0 rows. Each group of 32 columns has four
+/// little-endian half scales, then two groups of four 8-byte strings.
+pub fn quantize_mat4_q4_0(x: &[f32], out: &mut [u8]) {
+    assert_eq!(x.len() % 128, 0);
+    let k = x.len() / 4;
+    assert!(out.len() >= (k / 32) * 72);
+    // SAFETY: four complete rows. Each 128 input floats produce 72 bytes.
+    unsafe { ffi::oxe_quantize_mat_q4_0_4x8(x.as_ptr(), out.as_mut_ptr(), k as i64) }
+}
+
 /// The quantised weight types the engine's kernel set handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QType {
@@ -815,7 +832,7 @@ pub unsafe fn gemv_1lane_raw(
 pub unsafe fn quantize_mat4_raw(at: ActType, x: *const f32, out: *mut u8, k: usize) {
     match at {
         ActType::Q8K => ffi::oxe_quantize_mat_q8_K_4x8(x, out, k as i64),
-        ActType::Q8_0 => ffi::ggml_quantize_mat_q8_0_4x8(x, out, k as i64),
+        ActType::Q8_0 => ffi::oxe_quantize_mat_q8_0_4x8(x, out, k as i64),
     }
 }
 
@@ -1639,6 +1656,24 @@ mod native_expert_tests {
             );
             assert_eq!(out, [0x2a2a; 1024]);
         }
+    }
+
+    #[test]
+    fn q4_0_mat4_signed_ties_zero_and_nibbles() {
+        let mut x = [0.; 128];
+        for r in 0..3 {
+            x[r * 32] = if r == 1 { -8. } else { 8. };
+            x[r * 32 + 16] = -x[r * 32];
+            x[r * 32 + 8] = 0.5;
+        }
+        let mut y = [0x55; 80];
+        quantize_mat4_q4_0(&x, &mut y);
+        assert_eq!(&y[..8], &[0, 188, 0, 60, 0, 188, 0, 128]);
+        for r in 0..4 {
+            assert_eq!(y[8 + 8 * r], if r == 3 { 0x88 } else { 0xf0 });
+            assert_eq!(y[40 + 8 * r], if r == 1 { 0x89 } else { 0x88 });
+        }
+        assert_eq!(&y[72..], &[0x55; 8]);
     }
 
     #[test]

@@ -30,6 +30,58 @@ static int oxe_repack_rows(const void * src_v, void * dst_v, int64_t nrows, int6
 
 extern "C" {
 
+#if defined(KERNELS_SYS_WAVE4_KV) && !defined(NO_ASM_KERNELS)
+void oxe_w4_q8k(const float *, void *, int64_t);
+void oxe_w4_q80(const float *, void *, int64_t);
+void oxe_w4_q40(const float *, void *, int64_t);
+#endif
+
+void oxe_ref_quantize_mat_q8_K_4x8(const float *, void *, int64_t);
+void oxe_quantize_mat_q8_K_4x8(const float * x, void * y, int64_t k) {
+#if defined(KERNELS_SYS_WAVE4_KV) && !defined(NO_ASM_KERNELS)
+    static_assert(sizeof(block_q8_Kx4) == 1168);
+    oxe_w4_q8k(x, y, k);
+#else
+    oxe_ref_quantize_mat_q8_K_4x8(x, y, k);
+#endif
+}
+
+void oxe_quantize_mat_q8_0_4x8(const float * x, void * y, int64_t k) {
+#if defined(KERNELS_SYS_WAVE4_KV) && !defined(NO_ASM_KERNELS)
+    static_assert(sizeof(block_q8_0x4) == 136);
+    oxe_w4_q80(x, y, k);
+#else
+    ggml_quantize_mat_q8_0_4x8(x, y, k);
+#endif
+}
+
+// Four half scales then two groups of four 8-byte nibble strings.
+// Round the product before adding the bias (no contraction).
+void oxe_quantize_mat_q4_0_4x8(const float * x, uint8_t * y, int64_t k) {
+#if defined(KERNELS_SYS_WAVE4_KV) && !defined(NO_ASM_KERNELS)
+    oxe_w4_q40(x, y, k);
+#else
+    for (int64_t b = 0; b < k; b += 32, y += 72) {
+        for (int r = 0; r < 4; ++r) {
+            const float * p = x + r * k + b;
+            float peak = 0;
+            for (int j = 0; j < 32; ++j)
+                if (fabsf(p[j]) > fabsf(peak)) peak = p[j];
+            const float d = peak / -8.f;
+            const __fp16 h = (__fp16) d;
+            memcpy(y + 2*r, &h, 2);
+            const float inv = d ? 1.f / d : 0.f;
+            auto code = [inv](float v) {
+                volatile float product = v * inv;
+                return (uint8_t) fminf(15.f, fmaxf(0.f, product + 8.5f));
+            };
+            for (int j = 0; j < 16; ++j)
+                y[8 + 32*(j/8) + 8*r + j%8] = code(p[j]) | (code(p[j+16]) << 4);
+        }
+    }
+#endif
+}
+
 size_t oxe_sizeof_block_q8_K(void) { return sizeof(block_q8_K); }
 size_t oxe_sizeof_block_q3_K(void) { return sizeof(block_q3_K); }
 size_t oxe_sizeof_block_q4_K(void) { return sizeof(block_q4_K); }

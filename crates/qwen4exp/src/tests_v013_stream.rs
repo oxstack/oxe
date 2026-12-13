@@ -45,6 +45,7 @@ fn per_token_op(st: &Stream, l: usize, ids: &[i32], x: &[f32]) -> Vec<f32> {
                 dst: *mut f32,
                 dst_nb1: usize,
                 dst_nb2: usize| FgExpertCall {
+        router: std::ptr::null(),
         kind,
         il: l as c_int,
         ith: 0,

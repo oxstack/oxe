@@ -1061,7 +1061,7 @@ extern "C" {
 
 // NEON drop-in for ggml_quantize_mat_q8_K_4x8_generic (bitwise identical on every byte, including
 // signed max tie-breaking and IEEE round-to-nearest-even matching `nearest_int`).
-void oxe_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+void oxe_ref_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     assert(QK_K == 256);
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
@@ -1162,7 +1162,7 @@ void oxe_pf_gemm_q6_K(int n, float * s, size_t bs, const void * vx, const void *
 #else
 
 extern "C" {
-void oxe_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+void oxe_ref_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     ggml_quantize_mat_q8_K_4x8_generic(x, vy, k);
 }
 void oxe_pf_gemm_q8_0(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {

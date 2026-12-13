@@ -17,13 +17,19 @@ entry \name
     ldr q5,[x1],#16
     ldr q6,[x5],#16
 .else
-    ld2 {v3.4s,v4.4s},[x0]
-    ld2 {v5.4s,v6.4s},[x1],#32
+    // Normalize adjacent pairs before separating even and odd lanes.
+    ldp q3,q4,[x0]
+    ldp q5,q6,[x1],#32
 .endif
     fmul v3.4s,v3.4s,v0.s[0]
     fmul v4.4s,v4.4s,v0.s[0]
     fmul v3.4s,v3.4s,v5.4s
     fmul v4.4s,v4.4s,v6.4s
+.if !\split
+    uzp1 v20.4s,v3.4s,v4.4s
+    uzp2 v4.4s,v3.4s,v4.4s
+    mov v3.16b,v20.16b
+.endif
     fmul v16.4s,v3.4s,v1.4s
     fmul v17.4s,v4.4s,v1.4s
 .if \split
@@ -36,7 +42,9 @@ entry \name
     fmul v19.4s,v3.4s,v2.4s
     fsub v16.4s,v16.4s,v18.4s
     fadd v17.4s,v19.4s,v17.4s
-    st2 {v16.4s,v17.4s},[x0],#32
+    zip1 v18.4s,v16.4s,v17.4s
+    zip2 v19.4s,v16.4s,v17.4s
+    stp q18,q19,[x0],#32
 .endif
     subs x3,x3,#8
     b.ne 1b

@@ -15,6 +15,7 @@ oxn = { path = "../oxn", optional = true }
 sched = { path = "../sched" }
 libc.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [features]
 npu-prefill = ["dep:oxn"]

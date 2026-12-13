@@ -999,7 +999,7 @@ void expert_trampoline(ggml_tensor * dst, int ith, int nth, void * ud) {
     auto * call = (fg_ctx::Call *) ud;
     const ggml_tensor * src = dst->src[0];
     const ggml_tensor * ids = dst->src[1];
-    fg_expert_call e;
+    fg_expert_call e{};
     e.kind = KIND;
     e.il = call->il;
     e.ith = ith;
@@ -1009,6 +1009,13 @@ void expert_trampoline(ggml_tensor * dst, int ith, int nth, void * ud) {
         ? std::min<int>(nt_ids, std::max<int>(1, call->c->active_lanes.load(std::memory_order_relaxed)))
         : nt_ids;
     e.ids = (const int32_t *) ids->data;
+    if constexpr (KIND == FG_EXP_FETCH || KIND == FG_EXP_BATCH) {
+        const auto * w = dst->src[2];
+        if (w && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
+            w->ne[0] == 1 && w->ne[1] == ids->ne[0] && w->ne[2] == nt_ids) {
+            e.router = (const float *) w->data;
+        }
+    }
     e.ids_nb1 = ids->nb[1];
     e.src = (const float *) src->data;
     e.src_nb1 = src->nb[1];
@@ -1040,7 +1047,7 @@ void expert_inplace_trampoline(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * src     = dst->src[0];
     const ggml_tensor * ids     = dst->src[1];
     ggml_tensor * exp_out       = dst->src[3];
-    fg_expert_call e;
+    fg_expert_call e{};
     e.kind = KIND;
     e.il = call->il;
     e.ith = ith;
@@ -4552,6 +4559,8 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             auto *model = am_ctx->m;
             if (!write_y && model && w == model->output && wty == GGML_TYPE_Q6_K &&
                 K == 2048 && R == 248320 && t_cnt <= 16 && act_rb == 8 * 292 &&
+                // Keep the shared weight unpack for multi-lane verification.
+                (t_cnt == 1 || !g_repack_ops.vl_gemv) &&
                 g_repack_ops.plane_open && g_repack_ops.plane_close && g_repack_ops.plane_topk) {
                 std::call_once(model->plane_once, [&] {
                     model->planes = decltype(model->planes)(
@@ -12049,19 +12058,19 @@ struct G {
             if (c.opts.shexp_first && n_tokens <= FG_GRAPH_SLOTS) {
                 // Overlap dense resident shared expert with NVMe reads for missing routed experts:
                 // FETCH submits io_uring reads (~2 us) -> shexp runs on all cores (~0.5-1.5 ms) -> BATCH computes.
-                ggml_tensor * fa[2] = {cur, selected_experts};
-                ggml_tensor * fetch = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, fa, 2,
+                ggml_tensor * fa[3] = {cur, selected_experts, weights};
+                ggml_tensor * fetch = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, fa, 3,
                                                      expert_trampoline<FG_EXP_FETCH>, 1, &c.calls[il]);
                 cb(fetch, "ffn_moe_fetch", il);
                 ggml_build_forward_expand(gf, fetch);
                 shexp_pre = build_shexp(cur_in, il);
                 ggml_build_forward_expand(gf, shexp_pre);
-                ggml_tensor * ba[3] = {cur, selected_experts, fetch};
-                experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, m.shape.active, n_tokens, 1, ba, 3,
+                ggml_tensor * ba[4] = {cur, selected_experts, weights, fetch};
+                experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, m.shape.active, n_tokens, 1, ba, 4,
                                          expert_trampoline<FG_EXP_BATCH>, GGML_N_TASKS_MAX, &c.calls[il]);
             } else {
-                ggml_tensor * ba[2] = {cur, selected_experts};
-                experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, m.shape.active, n_tokens, 1, ba, 2,
+                ggml_tensor * ba[3] = {cur, selected_experts, weights};
+                experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, m.shape.active, n_tokens, 1, ba, 3,
                                          expert_trampoline<FG_EXP_BATCH>, GGML_N_TASKS_MAX, &c.calls[il]);
             }
             cb(experts, "ffn_moe_down", il);

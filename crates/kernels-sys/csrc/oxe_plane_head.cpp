@@ -2,6 +2,7 @@
 #include "../../qwen4exp/csrc/plane_head.inc"
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <new>
 #ifdef __linux__
 #include <fcntl.h>
@@ -14,7 +15,40 @@ using namespace plane_head;
 struct OxePlane {
     Head w;
     size_t bytes;
+    // One active batch per immutable mapping. A concurrent different
+    // batch simply uses local thresholds. No keys survive the last user.
+    mutable std::mutex lock;
+    mutable int users = 0, lanes = 0;
+    mutable Activation keys[max_lanes][8];
+    mutable Threshold floors[max_lanes];
 };
+
+namespace {
+class Batch {
+    const OxePlane *owner = nullptr;
+
+  public:
+    void join(const OxePlane *head, const Activation (*x)[8], Lane *lanes, int n) {
+        std::lock_guard<std::mutex> guard(head->lock);
+        const size_t bytes = sizeof(*x) * n;
+        if (!head->users) {
+            head->lanes = n;
+            std::memcpy(head->keys, x, bytes);
+            for (int i = 0; i < n; ++i) head->floors[i].reset();
+        } else if (head->lanes != n || std::memcmp(head->keys, x, bytes)) {
+            return;
+        }
+        ++head->users;
+        owner = head;
+        for (int i = 0; i < n; ++i) lanes[i].shared = &head->floors[i];
+    }
+    ~Batch() {
+        if (!owner) return;
+        std::lock_guard<std::mutex> guard(owner->lock);
+        if (!--owner->users) std::memset(owner->keys, 0, sizeof(*owner->keys) * owner->lanes);
+    }
+};
+} // namespace
 
 #if defined(__linux__) && defined(O_TMPFILE)
 // Invert make_block_q6_Kx8 in bounded tiles. Write both streams directly
@@ -78,7 +112,7 @@ void oxe_plane_close(OxePlane *head) {
     delete head;
 }
 
-bool oxe_plane_topk(const OxePlane *head, int begin, int end, const void *const *acts,
+static bool topk(bool global, const OxePlane *head, int begin, int end, const void *const *acts,
                     int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw) {
     if (!head || !acts || !hits || nl < 1 || nl > max_lanes || k < 1 || k > 256 ||
         nw < 0 || nw > 32 || (nw && (!parents || !watch))) return false;
@@ -103,9 +137,19 @@ bool oxe_plane_topk(const OxePlane *head, int begin, int end, const void *const 
             ++lane.count;
         }
     }
+    if (next != nw) return false;
+    Batch batch;
     Traffic traffic;
-    if (next != nw || !plane_head::select(head->w, begin, end, work->lanes, nl, k, work->scratch, traffic))
+    if (global && k == 2) {
+        batch.join(head, work->x, work->lanes, nl);
+        // Each lane refines its own survivors. Taking the union across
+        // lanes would load and score many unrelated residuals.
+        for (int i = 0; i < nl; ++i)
+            if (!plane_head::select(head->w, begin, end, work->lanes + i, 1, k, work->scratch, traffic))
+                return false;
+    } else if (!plane_head::select(head->w, begin, end, work->lanes, nl, k, work->scratch, traffic)) {
         return false;
+    }
     for (int i = 0; i < nl; ++i)
         for (int j = 0; j < k; ++j) {
             auto h = work->best[i][j];
@@ -113,4 +157,14 @@ bool oxe_plane_topk(const OxePlane *head, int begin, int end, const void *const 
         }
     for (int j = 0; j < nw; ++j) watch[j].score = work->requested[index[j]].score;
     return true;
+}
+
+bool oxe_plane_topk(const OxePlane *head, int begin, int end, const void *const *acts,
+                    int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw) {
+    return topk(false, head, begin, end, acts, nl, k, hits, watch, parents, nw);
+}
+
+bool oxe_plane_topk_global(const OxePlane *head, int begin, int end, const void *const *acts,
+                    int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw) {
+    return topk(true, head, begin, end, acts, nl, k, hits, watch, parents, nw);
 }

@@ -33,6 +33,7 @@ pub mod ffi;
 pub mod graph;
 pub mod io;
 pub mod lookahead;
+pub mod lowrank_experts;
 pub mod model;
 pub mod mtp;
 pub mod mtp_engine;

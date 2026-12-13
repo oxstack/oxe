@@ -138,8 +138,8 @@ pub fn serve() -> R<()> {
         *token = u32::from_le_bytes(word);
     }
     std::thread::scope(|s| -> R<()> {
-        let npu = Worker::new(s, 6, npu_index(&prompt)?);
-        let gpu = Worker::new(s, 7, gpu_index(&prompt)?);
+        let npu = Worker::new(s, NPU_CORE, npu_index(&prompt)?);
+        let gpu = Worker::new(s, GPU_CORE, gpu_index(&prompt)?);
         let setup = start.elapsed();
         let mut jobs = 0;
         let mut overlap = Duration::ZERO;
@@ -327,31 +327,42 @@ fn decode(
     Ok(trace)
 }
 
-pub fn live(path: &str, qwen: bool, conflict: bool) -> R<()> {
+pub fn live(path: &str, qwen: bool, conflict: bool, capture: Option<&str>) -> R<()> {
     if std::env::var("OXE_VK_ATTN").as_deref() != Ok("0")
         || std::env::var("OXE_VK_VERIFY").as_deref() != Ok("0")
     {
         return Err("disable target Vulkan attention and verify".into());
     }
     let tok = Tokenizer::from_gguf(path).map_err(|e| e.to_string())?;
-    let sequence = tok.encode(
-        " red green blue yellow orange purple black white",
-        false,
-        false,
-    );
-    println!("period={sequence:?}");
-    if sequence.len() != 8 {
-        return Err("expected eight-token period".into());
-    }
-    let mut prompt: [u32; N] = std::array::from_fn(|i| sequence[i % sequence.len()]);
-    // The earliest matching suffix has a stale second half.
-    if conflict {
-        prompt[16] = sequence[1];
-    }
+    let prompt = if let Some(dir) = capture {
+        // Fixed non-periodic prefix for both head replays.
+        let source = include_str!("../../server/src/service.rs");
+        let prefix = source.get(..4096).ok_or("invalid source prefix")?;
+        let ids = tok.encode(prefix, true, false);
+        let prefix = ids.get(..N).ok_or("short source")?.try_into().unwrap();
+        std::fs::create_dir(dir).map_err(|e| e.to_string())?;
+        prefix
+    } else {
+        let sequence = tok.encode(
+            " red green blue yellow orange purple black white",
+            false,
+            false,
+        );
+        println!("period={sequence:?}");
+        if sequence.len() != 8 {
+            return Err("expected eight-token period".into());
+        }
+        let mut prompt: [u32; N] = std::array::from_fn(|i| sequence[i % sequence.len()]);
+        // The earliest matching suffix has a stale second half.
+        if conflict {
+            prompt[16] = sequence[1];
+        }
+        prompt
+    };
     if qwen {
-        return target::qwen(path, &tok, prompt);
+        return target::qwen(path, &tok, prompt, capture);
     }
-    let p = Pool::new(&[0, 1, 2, 3, 4, 5], Duration::from_millis(1)).map_err(|e| e.to_string())?;
+    let p = Pool::new(CPUS, Duration::from_millis(1)).map_err(|e| e.to_string())?;
     let g = Gguf::open(path).map_err(|e| e.to_string())?;
     if g.header.tensor("output.weight").ok_or("no head")?.shape != [2048, 130560] {
         return Err("expected MiniCPM5-15B".into());
@@ -379,6 +390,19 @@ pub fn live(path: &str, qwen: bool, conflict: bool) -> R<()> {
     let start = Instant::now();
     let next = e.prefill(&p, &prompt, 256).ok_or("no prefill")?;
     println!("prefill {:.2} us next={next}", us(start));
+    if let Some(dir) = capture {
+        let mut bytes = Vec::with_capacity(CAPTURE_ROWS * HEAD_WIDTH * 4);
+        let mut token = next;
+        for _ in 0..CAPTURE_ROWS {
+            token = e.step(&p, token);
+            if e.hidden(0).len() != HEAD_WIDTH {
+                return Err("unexpected hidden width".into());
+            }
+            bytes.extend(e.hidden(0).iter().flat_map(|v| v.to_le_bytes()));
+        }
+        return std::fs::write(std::path::Path::new(dir).join("hidden.f32"), bytes)
+            .map_err(|e| e.to_string());
+    }
     let mut target = target::Mini {
         snapshot: e.save_recurrent(),
         engine: e,
@@ -391,8 +415,8 @@ pub fn replay(e: &mut impl target::Target, tok: &Tokenizer, prompt: [u32; N], ne
     let vocab = e.logits(0).len();
     std::thread::scope(|s| -> R<()> {
         let init = Instant::now();
-        let npu = Worker::new(s, 6, npu_index(&prompt)?);
-        let gpu = Worker::new(s, 7, gpu_index(&prompt)?);
+        let npu = Worker::new(s, NPU_CORE, npu_index(&prompt)?);
+        let gpu = Worker::new(s, GPU_CORE, gpu_index(&prompt)?);
         println!("device setup_us={:.2}", us(init));
         let mut reference: Option<Trace> = None;
         let modes = [

@@ -1,5 +1,6 @@
 """Compare the actual GDN paths in separate processes, including first-use dispatch."""
 import argparse
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -40,6 +41,7 @@ def main():
     parser.add_argument("--cxx", default="g++")
     parser.add_argument("--qemu")
     parser.add_argument("--objdump", default="objdump")
+    parser.add_argument("--bench", action="store_true", help="time GDN operations on native hardware")
     parser.add_argument("--full", action="store_true", help="exercise 30 layers x 32 heads")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
@@ -57,14 +59,20 @@ def main():
                         "-static", f"-DFULL={int(args.full)}", "-DFG_WAVE3", "-I", tmp, "-I", ROOT / "csrc",
                         ROOT / "tests/wave3.cpp", ROOT / "csrc/oxe_gdn_qsa_asm.S", "-o", exe], check=True)
         cmd = ([args.qemu, "-cpu", "max"] if args.qemu else []) + [exe]
+        if args.bench:
+            if args.qemu:
+                parser.error("--bench requires native execution")
+            cmd.append("--bench")
         env = os.environ.copy()
         env.pop("OXE_ASM_KERNELS", None)
         # Keep the full 30-layer snapshot out of the Python heap.
         with tempfile.TemporaryFile() as ref, tempfile.TemporaryFile() as got:
             subprocess.run(cmd, env=dict(env, OXE_ASM_KERNELS="off"), stdout=ref, check=True)
-            subprocess.run(cmd, env=env, stdout=got, check=True)
+            subprocess.run(cmd, env=dict(env, OXE_ASM_KERNELS="on") if args.bench else env,
+                           stdout=got, check=True)
             ref.seek(0)
             got.seek(0)
+            digest = hashlib.sha256()
             size = 0
             while True:
                 a, b = ref.read(65536), got.read(65536)
@@ -74,10 +82,12 @@ def main():
                     raise SystemExit(f"GDN mismatch at byte {size + pos}")
                 if not a:
                     break
+                digest.update(a)
                 size += len(a)
             if not size:
                 raise SystemExit("empty GDN trace")
             print(f"GDN decode, verify, replay, deferred tree, conv and L2: {size} identical bytes")
+            print("GDN SHA-256", digest.hexdigest())
 
 
 if __name__ == "__main__":

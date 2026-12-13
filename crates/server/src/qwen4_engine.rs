@@ -5308,7 +5308,16 @@ impl Engine for Qwen4Engine {
     fn n_past(&self) -> usize {
         self.ctx.pos()
     }
+    fn set_decode_mode(&mut self, mode: FastMode) {
+        self.set_fast_mode(mode);
+        if let Some(exp) = &self._experts {
+            exp.set_lowrank_decode(mode.is_fast().then_some(mode.is_turbo()));
+        }
+    }
     fn set_fast_mode(&mut self, mode: FastMode) {
+        if let Some(exp) = &self._experts {
+            exp.set_lowrank_decode(None);
+        }
         match mode {
             FastMode::Strict => {
                 self.configure_fast_mode_v2(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0);

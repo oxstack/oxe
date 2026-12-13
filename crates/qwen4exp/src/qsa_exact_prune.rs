@@ -780,4 +780,60 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "native Wave 3 timing, run with --ignored --nocapture"]
+    fn wave3_bench() {
+        use std::hint::black_box;
+        fn time(name: &str, count: u32, mut run: impl FnMut()) {
+            let mut samples = [0.; 11];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..count {
+                    run();
+                }
+                *sample = start.elapsed().as_secs_f64() * 1e9 / f64::from(count);
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!("{name} {:.2} ns", samples[5]);
+        }
+
+        let packed: [PoolKey; 4] =
+            std::array::from_fn(|h| std::array::from_fn(|i| (h * 100 + i + 12000) as u16));
+        let query: Heads =
+            std::array::from_fn(|h| std::array::from_fn(|i| ((i + h) as f32 - 61.) * 0.01));
+        let mut rows = [[0.; D]; 4];
+        widen(&packed, &mut rows);
+        let mut out = [0.; 4];
+        let envelope = Envelope::build(&packed);
+        time("upper", 8192, || {
+            black_box(envelope.upper(black_box(&query)));
+        });
+        time("scores", 4096, || {
+            score_rows(black_box(&rows), &query, black_box(&mut out))
+        });
+        time("packed", 4096, || {
+            let src = black_box(&packed);
+            #[cfg(qsa_asm)]
+            if asm_enabled() {
+                // SAFETY: src has four complete keys and out has four floats.
+                unsafe {
+                    fg_w3_packed(
+                        src.as_ptr(),
+                        &query,
+                        black_box(&mut out),
+                        1. / (D as f32).sqrt(),
+                    )
+                };
+                return;
+            }
+            widen(src, &mut rows);
+            score_rows(&rows, &query, black_box(&mut out));
+        });
+        let q8 = [[[37; 34]; 4]; 4];
+        let mut expanded = [[0.; D]; 4];
+        time("query_q8", 8192, || {
+            expand_q8(black_box(&q8), black_box(&mut expanded))
+        });
+    }
 }

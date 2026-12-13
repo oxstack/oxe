@@ -199,6 +199,10 @@ pub trait Engine: Send + 'static {
     /// runs under `FastMode::Strict`; decode/verify sets the request's mode and always resets back
     /// to `FastMode::Strict` on completion, cancel, or error.
     fn set_fast_mode(&mut self, _mode: FastMode) {}
+    /// Generation only. Even an explicitly relaxed prompt stays outside this scope.
+    fn set_decode_mode(&mut self, mode: FastMode) {
+        self.set_fast_mode(mode);
+    }
     /// v0.5.10: token IDs that remain strictly locked (`delta = 0.0`) even under
     /// `FastMode::NearLossless` (EOG/EOS, `<|im_end|>`, `<|endoftext|>`, `<think>`, `</think>`,
     /// `<tool_call>`, `</tool_call>`). Passed once at worker startup.

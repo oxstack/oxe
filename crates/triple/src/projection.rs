@@ -47,7 +47,7 @@ impl<'a> Matrix<'a> {
                 && x.len() == m * k
                 && y.len() == m * o
                 && o % 64 == 0
-                && matches!(p.nthreads(), 6 | 8)
+                && p.nthreads() == CPUS.len()
         );
         let bytes = q.act().bytes(k);
         let mut a = vec![0; m * bytes];
