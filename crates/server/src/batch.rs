@@ -538,6 +538,8 @@ impl ActiveSlot {
                 restore_ms: self.resume_ms,
                 ckpt_ms: 0.0,
                 mode: self.gp.fast_mode.as_str(),
+                json_ff_tokens: 0,
+                json_ff_jumps: 0,
             },
             probs: self.probs_all,
             reasoning_tokens: 0,
