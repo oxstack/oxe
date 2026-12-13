@@ -100,6 +100,8 @@ pub struct State<E: Engine> {
     pub work: Arc<std::sync::atomic::AtomicUsize>,
     /// fair time-slicing between generations (`fair.rs`; `OXE_FAIR_QUANTUM_MS`, 0 = off)
     pub fair: crate::fair::Fair,
+    /// continuous multi-slot agent batching (`batch.rs`; `OXE_BATCH_MAX_SEQS`, default `auto` = 4)
+    pub batch: crate::batch::BatchCoordinator,
     /// the diagnostic env knobs, read once by the worker (`OXE_SERVER_LEGACY` ...)
     pub diag: crate::generate::DiagKnobs,
     /// v0.5.4: tenant-scoped cross-turn Suffix Automaton LRU (`workspace_sam.rs`; `OXE_WORKSPACE_SAM`)
@@ -213,6 +215,7 @@ impl<E: Engine> State<E> {
             echo_dir_off: Mutex::new(None),
             work: Default::default(),
             fair: crate::fair::Fair::from_env(),
+            batch: crate::batch::BatchCoordinator::from_env(),
             workspace_sam: Arc::new(crate::workspace_sam::WorkspaceSamStore::from_env()),
             turbo_alias: None,
             tok_cut_cache: Mutex::new(Vec::with_capacity(TOK_CUT_CACHE_CAP)),
@@ -1614,6 +1617,9 @@ where
                 *st.preload_status.lock().unwrap() = json!({"status": "used"});
             }
             return r;
+        }
+        if st.batch.handles_engine::<E>() {
+            return crate::batch::run_batched(&st, prompt, gp, queued, on_partial);
         }
         let mut w = st.lock_worker();
         if gp.cancelled() {

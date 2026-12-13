@@ -2,7 +2,7 @@
 //! GEMVs of a decode token, at production shapes and with the weights of a whole token streamed
 //! from memory (cold, far larger than the caches), on 8 threads split the way the engine splits rows.
 //!
-//! Per case, for 1-4 lanes ("columns"):
+//! Dense Q4_K covers 1–16 lanes, Q6_K covers 1–4, 7–8 and 15–16, and other cases cover 1–4.
 //!   base = today's verify path: every lane runs the one-column GEMV on a ~24 KiB chunk of rows
 //!          while it is in L1 (`Engine::mv_lanes`, head: 256-row chunks);
 //!   vl   = the lane GEMV (`gemv_lanes_raw`, csrc/oxe_vl.inc): rows read and unpacked once.
@@ -134,22 +134,26 @@ fn lane_chunk(ty: QType, k: usize) -> usize {
 fn run_case(c: &Case, nt: usize, reps: usize) -> Vec<(usize, f64, f64)> {
     let mut rng = Lcg(0x5eed + c.k as u64);
     let w = weights(c.ty, c.mat_rows * c.pool, c.k, &mut rng);
-    let a = acts(c.ty, c.k, 4, &mut rng);
+    let a = acts(c.ty, c.k, 16, &mut rng);
     let mrb = c.mat_rows * c.ty.row_bytes(c.k);
     let wp = P(w.as_ptr());
     let ap: Vec<P> = a.iter().map(|v| P(v.as_ptr())).collect();
     let per = (c.mat_rows / nt / 8 * 8).max(8);
     let mut res = Vec::new();
     let mut sink = 0f32;
-    for nl in 1..=4usize {
+    for nl in 1..=16 {
+        let q6_tail = c.ty == QType::Q6K && matches!(nl, 7 | 8 | 15 | 16);
+        if nl > 4 && c.name != "dense" && !q6_tail {
+            continue;
+        }
         let mut t = [0f64; 2];
         for (mode, tm) in t.iter_mut().enumerate() {
-            if nl == 1 && mode == 1 {
+            if nl == 1 && mode == 1 && c.name != "dense" {
                 continue;
             }
             let ap = &ap;
             let f = move |tid: usize, rep: usize| {
-                let mut out = vec![0f32; 4 * per];
+                let mut out = vec![0f32; 16 * per];
                 let r0 = tid * per;
                 for m in 0..c.mats {
                     // pool sampling: a different set of matrices every rep (cold), same for every thread
@@ -159,9 +163,9 @@ fn run_case(c: &Case, nt: usize, reps: usize) -> Vec<(usize, f64, f64)> {
                         (m * 2654435761usize + rep * 40503 + 17) % c.pool
                     };
                     let base = unsafe { wp.p().add(mi * mrb) };
-                    let outs: [*mut f32; 4] =
+                    let outs: [*mut f32; 16] =
                         std::array::from_fn(|l| unsafe { out.as_mut_ptr().add(l * per) });
-                    let av: [*const u8; 4] = std::array::from_fn(|l| ap[l].p());
+                    let av: [*const u8; 16] = std::array::from_fn(|l| ap[l].p());
                     if mode == 1 {
                         // SAFETY: rows r0..r0+per of matrix mi; per floats per lane.
                         unsafe {
@@ -218,6 +222,9 @@ fn run_case(c: &Case, nt: usize, reps: usize) -> Vec<(usize, f64, f64)> {
         t1 * 1e3,
         bytes / t1 / 1e9
     );
+    if c.name == "dense" {
+        println!("         1 lane: vl {:.3} ms", res[0].2 * 1e3);
+    }
     for &(nl, b, v) in &res[1..] {
         println!(
             "         {nl} lanes: base {:.3} ms = {:.2}x (+{:.2}x per lane) | vl {:.3} ms = {:.2}x (+{:.2}x per lane) | saves {:.3} ms",
@@ -301,7 +308,7 @@ fn kbench_verify_lanes() {
     {
         let r = run_case(c, nt, reps);
         if c.name != "qdense" {
-            for &(nl, b, v) in &r {
+            for &(nl, b, v) in r.iter().filter(|(nl, _, _)| *nl <= 4) {
                 tot[nl][0] += b;
                 tot[nl][1] += if nl == 1 { b } else { v };
             }

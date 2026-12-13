@@ -3,6 +3,7 @@
 //! until then). See archived docs/lab-notes/SERVER.md.
 
 pub mod api;
+pub mod batch;
 pub mod cache;
 pub mod echo;
 pub mod engine;
@@ -75,4 +76,5 @@ mod tests_v020_timings;
 #[cfg(test)]
 mod tests_thinking_budget;
 
+pub mod json_ff;
 mod thinking_budget;

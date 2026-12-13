@@ -9803,6 +9803,8 @@ pub struct DsparkDriver {
     copyro_seed_buf: Vec<u32>,
 }
 
+mod sampled_tree;
+
 impl DsparkDriver {
     pub fn new(eng: &mut Engine, model: DsparkModel, depth: usize) -> Result<Self, String> {
         let max_d = model.cfg.max_draft_tokens();
@@ -11207,6 +11209,22 @@ impl DsparkDriver {
     ) {
         if temp <= 0.0 {
             self.step(eng, pool, x, out);
+            return;
+        }
+        // Reuse one row across the walk. Leviathan normalizes in f64.
+        let mut weights = Vec::new();
+        if self.try_sampled_tree(eng, pool, x, out, |_, logits, draft| {
+            softmax_weights(logits, temp, &mut weights);
+            crate::spec_tree::leviathan(
+                weights
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &w)| (i as u32, f64::from(w))),
+                draft,
+                |t| f64::from(Some(t) == draft),
+                || f64::from(rng_u01()),
+            )
+        }) {
             return;
         }
         out.clear();
@@ -13409,7 +13427,7 @@ fn dot_f16_tile_f32_compat(
     }
 }
 
-fn softmax_probs(logits: &[f32], temp: f32) -> Vec<f32> {
+fn softmax_weights(logits: &[f32], temp: f32, p: &mut Vec<f32>) {
     let inv_t = 1.0 / temp;
     let mut max_v = f32::NEG_INFINITY;
     for &v in logits {
@@ -13418,13 +13436,21 @@ fn softmax_probs(logits: &[f32], temp: f32) -> Vec<f32> {
             max_v = s;
         }
     }
-    let mut p = Vec::with_capacity(logits.len());
-    let mut sum = 0.0f64;
-    for &v in logits {
-        let e = ((v * inv_t) - max_v).exp();
-        p.push(e);
-        sum += e as f64;
+    p.clear();
+    if max_v.is_finite() {
+        p.extend(logits.iter().map(|&v| ((v * inv_t) - max_v).exp()));
+    } else {
+        // A positive subnormal temperature can overflow even 1 / temp.
+        // Subtract first to preserve all ties at the maximum.
+        let peak = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        p.extend(logits.iter().map(|&v| ((v - peak) / temp).exp()));
     }
+}
+
+fn softmax_probs(logits: &[f32], temp: f32) -> Vec<f32> {
+    let mut p = Vec::new();
+    softmax_weights(logits, temp, &mut p);
+    let sum: f64 = p.iter().map(|&w| f64::from(w)).sum();
     let inv = (1.0 / sum) as f32;
     for v in &mut p {
         *v *= inv;
@@ -21663,6 +21689,9 @@ mod tests {
         assert_eq!(root_only.len, 1);
     }
 
+    #[cfg(target_arch = "aarch64")]
+    mod sampled_tree;
+
     #[test]
     fn dspark_tree_lossless_parity_vs_plain_and_rewind() {
         let dir = std::env::temp_dir().join(format!("oxe-dspark-tree-test-{}", std::process::id()));
@@ -25332,6 +25361,10 @@ mod tests {
             let _ = first_probs;
             let mut step_out = Vec::new();
             while toks.len() < 20 {
+                // Pin cost_model timings so CI wall-clock jitter cannot alter draft tree
+                // shape between Off and On in this RNG-coupled Leviathan parity check.
+                drv.cost_model = SpecCostModel::for_desc(&eng.plan.desc);
+                drv.cost_model.observe_verify(1, 52.0);
                 drv.step(&eng, &pool, cur, &mut step_out);
                 let path = drv.last_path().to_vec();
                 let mut accepted_in_step = 0usize;

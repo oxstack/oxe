@@ -2197,9 +2197,10 @@ fn serve<E: Engine>(
                 f.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        // fair slicing: the queued and suspended generations too (a suspended one gives its
-        // held session to the RAM park and lets go of the worker at once)
+        // fair slicing + continuous batching: cancel queued and active generations before
+        // acquiring the worker so shutdown flushes state and releases accelerators cleanly.
         st_term.fair.cancel_all();
+        st_term.batch.cancel_all();
         loop {
             if let Ok(mut w) = st_term.worker.try_lock() {
                 if session_cache || warm_file || state_cache {

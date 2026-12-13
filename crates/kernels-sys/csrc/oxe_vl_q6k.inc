@@ -8,9 +8,11 @@
 // Specializations:
 // - nl == 1: dedicated 8-row SDOT kernel (half the MACs of self-paired SMMLA, 2 Q-regs for accf,
 //   2 Q-regs for I, zero spills, bitwise equal to ggml_gemv_q6_K_8x8_q8_K).
-// - nl == 2..8: (b, half, sb) outer, q = 0..4 inner so x_pre[b][half][sb][p] is loaded ONCE
+// - Assembly uses the wide loop for 2..16. Each row pair rereads the L1
+//   activation tile so the integer sums never need to spill.
+// - Intrinsics nl == 2..8: (b, half, sb) outer, q = 0..4 inner so x_pre[b][half][sb][p] is loaded ONCE
 //   instead of 4x per block, with zero artificial asm scheduler barriers.
-// - nl == 9..16: single-unpack wide kernel (NP = 5..8) that unpacks ql/qh/scales ONCE per
+// - Intrinsics nl == 9..16: single-unpack wide kernel (NP = 5..8) that unpacks ql/qh/scales ONCE per
 //   (b, half, sb, q) and executes SMMLA against both lane halves [0..7] and [8..15], keeping
 //   I_q[NP] in registers and accf_mem in L1 stack with zero spills.
 
@@ -434,6 +436,10 @@ static __attribute__((noinline)) void oxe_vl_q6k_run(
     }
 }
 
+#ifdef KERNELS_SYS_Q6K_ASM
+#include "oxe_vl_q6k_asm.inc"
+#endif
+
 // Single-unpack wide fused kernel for nl = 9..16 (NP = 5..8):
 // Unpacks ql/qh/scales ONCE per (b, half, sb, q) and executes SMMLA against BOTH lane halves
 // [0..7] (p = 0..4) and [8..15] (p = 4..NP). Eliminates double Q6_K weight unpack at T = 9..16!
@@ -443,12 +449,14 @@ template <int NP, int MAX_PRE_NB, bool USE_PRE>
 OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
     int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc
 ) {
-    static_assert(NP >= 5 && NP <= 8, "wide kernel is for 9..16 lanes");
     const int        nb      = n / QK_K;
+#ifndef KERNELS_SYS_Q6K_ASM
+    static_assert(NP >= 5 && NP <= 8, "wide kernel is for 9..16 lanes");
     const uint8x16_t m4b     = vdupq_n_u8(0x0f);
     const uint8x16_t mask_lo = vdupq_n_u8(0x03);
     const uint8x16_t mask_hi = vdupq_n_u8(0x30);
     const int8x16_t  m32s    = vdupq_n_s8(32);
+#endif
     const block_q8_K * ya[NP];
     const block_q8_K * yb[NP];
     float *            oa[NP];
@@ -538,8 +546,15 @@ OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
             const float32x4_t wd1 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d + 4));
             const float32x4_t wdq[4] = { oxe_vl_rr_lo(wd0), oxe_vl_rr_hi(wd0), oxe_vl_rr_lo(wd1), oxe_vl_rr_hi(wd1) };
 
+#if defined(KERNELS_SYS_Q6K_ASM) && defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
             for (int q = 0; q < 4; q++) {
                 int32x4_t I_q[NP];
+#ifdef KERNELS_SYS_Q6K_ASM
+                oxe_q6k_dots<NP>(w[b].ql + 16 * q, w[b].qh + 16 * q, w[b].scales + 2 * q,
+                                 xp_blk, I_q);
+#else
                 for (int p = 0; p < NP; p++) {
                     I_q[p] = vdupq_n_s32(0);
                 }
@@ -598,6 +613,7 @@ OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
                     do_pair(0,   0);
                     do_pair(1, 128);
                 }
+#endif
                 for (int p = 0; p < NP; p++) {
                     float32x4_t xd;
                     if constexpr (USE_PRE) {
@@ -661,6 +677,16 @@ static void oxe_vl_q6k_run_wide(
 static void oxe_vl_gemv_q6_K(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     if (nl == 1) {
         oxe_vl_q6k_1lane_impl(n, s[0], vx, vy[0], nc);
+#ifdef KERNELS_SYS_Q6K_ASM
+    } else if (nl <= 2) {
+        oxe_vl_q6k_run_wide<1>(n, s, vx, vy, nl, nc);
+    } else if (nl <= 4) {
+        oxe_vl_q6k_run_wide<2>(n, s, vx, vy, nl, nc);
+    } else if (nl <= 6) {
+        oxe_vl_q6k_run_wide<3>(n, s, vx, vy, nl, nc);
+    } else if (nl <= 8) {
+        oxe_vl_q6k_run_wide<4>(n, s, vx, vy, nl, nc);
+#else
     } else if (nl <= 2) {
         oxe_vl_q6k_run<1>(n, s, vx, vy, nl, nc);
     } else if (nl <= 4) {
@@ -669,6 +695,7 @@ static void oxe_vl_gemv_q6_K(int n, float * const * s, const void * vx, const vo
         oxe_vl_q6k_run<3>(n, s, vx, vy, nl, nc);
     } else if (nl <= 8) {
         oxe_vl_q6k_run<4>(n, s, vx, vy, nl, nc);
+#endif
     } else if (nl <= 10) {
         oxe_vl_q6k_run_wide<5>(n, s, vx, vy, nl, nc);
     } else if (nl <= 12) {

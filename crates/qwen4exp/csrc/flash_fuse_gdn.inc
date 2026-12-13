@@ -1,3 +1,5 @@
+#include "tsunami_d_asm.inc"
+
 // flash_fuse_gdn.inc: fused decode phases P3 (GDN pre) and P4 (GDN post) for the Flash decode graph, one ggml custom
 // node each. #included by flash_graph.cpp at file scope, after flash_fuse_hc.inc and flash_fuse_ffn.inc (uses
 // FuseBarrier, fuse_split, fuse_quant_rows, fuse_matvec_rows, fuse_matvec_ok, ggml_vec_silu_f32, N_EMBD_R, N_EMBD_S).
@@ -204,6 +206,9 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
         // 1. wqkv + conv1d + SiLU + Q/K L2-norm per 4-head L1 tile (512 rows, 12 KiB stack -> zero DRAM roundtrip)
         const bool is_tree = (bar && bar->tree_active && *bar->tree_active && bar->tree_conv_tap);
+#ifdef FG_TSUNAMI_D_ASM
+        const bool decode_asm = nt == 1 && !save_cin && !is_tree && fg_tsunami_d_enabled();
+#endif
         const int64_t n_heads = 2 * SSM_KH + vh;
         const float eps_l2 = EPS / (float) SSM_D;
         const float inv_l2 = 1.0f / sqrtf((float) SSM_D);
@@ -222,6 +227,13 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 const int64_t h = hb + hi_l;
                 const int64_t ch_base = h * SSM_D;
                 const bool is_qk = h < 2 * SSM_KH;
+#ifdef FG_TSUNAMI_D_ASM
+                static_assert(SSM_D == 128 && GDN_NS == 3 && SSM_CONV == 4);
+                if (decode_asm) {
+                    fg_gdn_decode_128(st + ch_base * 3, cwf + ch_base * 4, qkv_loc + hi_l * SSM_D,
+                                      is_qk ? hbuf : out + L.conv + ch_base);
+                } else
+#endif
                 for (int64_t d = 0; d < SSM_D; d += 4) {
                     const int64_t ch = ch_base + d;
                     const float32x4x4_t w4 = vld4q_f32(cwf + ch * 4);

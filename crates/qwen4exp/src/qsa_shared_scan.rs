@@ -1,0 +1,438 @@
+//! Strict QSA selection for branches with the same contiguous, fully visible prefix.
+//! Pass only completed four-token pools. A pool straddling the fork belongs in
+//! each private suffix. Tail tokens, attention and recurrent state stay with the caller.
+//! Like fg_qsa_select_op, scores are backend-specific (serial scalar vs four NEON lanes).
+
+const D: usize = 128;
+const HEADS: usize = 4;
+const TILE: usize = 8;
+const MAX_BRANCHES: usize = 16;
+const MAX_K: usize = 2048 / 4; // IDX_TOP_K / KPOOL
+
+/// One row of pk_l, IEEE binary16 bits.
+pub type PoolKey = [u16; D];
+type Row = [f32; D];
+
+/// Match the graph build's query precision. For __ARM_FEATURE_FP16_FML
+/// supply the same once-rounded binary16 query as the graph's qh.
+/// Widening both halves before f32 FMA preserves that operation exactly.
+#[derive(Clone, Copy)]
+pub enum Query<'a> {
+    F32(&'a [[f32; D]; HEADS]),
+    F16(&'a [PoolKey; HEADS]),
+}
+
+#[derive(Clone, Copy)]
+pub struct Branch<'a> {
+    pub query: Query<'a>,
+    pub suffix: &'a [PoolKey],
+    pub top_k: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectedPool {
+    /// Local to this branch. Suffix IDs start at prefix.len().
+    pub id: u32,
+    pub score: f32,
+}
+
+/// Logical Indexer-K bytes only. Excludes queries, scratch and cache effects.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Traffic {
+    pub shared_bytes: u64,
+    pub independent_bytes: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ScanError {
+    BranchCount,
+    TopK,
+    PoolCount,
+}
+
+/// Reusable scratch bounded by 8 widened rows, 16 queries and 2k candidates
+/// per branch. No score buffer proportional to context length.
+pub struct QsaSharedIndexScan {
+    tile: Vec<Row>,
+    lanes: Vec<Lane>,
+}
+
+struct Lane {
+    query: [Row; HEADS],
+    best: Vec<SelectedPool>,
+    k: usize,
+}
+
+impl Lane {
+    fn score_tile(&mut self, rows: &[Row], base: usize) {
+        for (i, key) in rows.iter().enumerate() {
+            let score = score(key, &self.query);
+            if score > f32::NEG_INFINITY {
+                self.best.push(SelectedPool {
+                    id: (base + i) as u32, // combined pool count checked before scanning
+                    score,
+                });
+                if self.best.len() == 2 * self.k {
+                    self.reduce();
+                }
+            }
+        }
+    }
+
+    fn reduce(&mut self) {
+        if self.best.len() > self.k {
+            // Same strict ordering as fg_qsa_emit_from_scores. A discarded
+            // pool already has k better competitors, even before the suffix.
+            self.best.select_nth_unstable_by(self.k, |a, b| {
+                b.score.partial_cmp(&a.score).unwrap().then(a.id.cmp(&b.id))
+            });
+            self.best.truncate(self.k);
+        }
+    }
+}
+
+impl Default for QsaSharedIndexScan {
+    fn default() -> Self {
+        Self {
+            tile: vec![[0.; D]; TILE],
+            lanes: Vec::new(),
+        }
+    }
+}
+
+impl QsaSharedIndexScan {
+    /// Score every supplied pool (including when all fit, so scores are available).
+    /// Accepts 1..=16 branches and 1..=512 pools per selection.
+    pub fn scan(
+        &mut self,
+        prefix: &[PoolKey],
+        branches: &[Branch<'_>],
+    ) -> Result<Traffic, ScanError> {
+        if !(1..=MAX_BRANCHES).contains(&branches.len()) {
+            return Err(ScanError::BranchCount);
+        }
+        for branch in branches {
+            if !(1..=MAX_K).contains(&branch.top_k) {
+                return Err(ScanError::TopK);
+            }
+            if prefix.len().saturating_add(branch.suffix.len()) > i32::MAX as usize {
+                return Err(ScanError::PoolCount);
+            }
+        }
+        self.lanes.resize_with(branches.len(), || Lane {
+            query: [[0.; D]; HEADS],
+            best: Vec::with_capacity(2 * MAX_K),
+            k: 0,
+        });
+        for (lane, branch) in self.lanes.iter_mut().zip(branches) {
+            lane.best.clear();
+            lane.k = branch.top_k;
+            match branch.query {
+                Query::F32(q) => lane.query.copy_from_slice(q),
+                Query::F16(q) => widen(q, &mut lane.query),
+            }
+        }
+        let mut traffic = Traffic::default();
+        self.stream(prefix, 0, 0..branches.len(), &mut traffic);
+        for (b, branch) in branches.iter().enumerate() {
+            self.stream(branch.suffix, prefix.len(), b..b + 1, &mut traffic);
+            let lane = &mut self.lanes[b];
+            lane.reduce();
+            lane.best.sort_unstable_by_key(|p| p.id);
+        }
+        Ok(traffic)
+    }
+
+    /// Winners in ascending pool order from the last successful scan.
+    pub fn selected(&self, branch: usize) -> Option<&[SelectedPool]> {
+        self.lanes.get(branch).map(|lane| lane.best.as_slice())
+    }
+
+    fn stream(
+        &mut self,
+        keys: &[PoolKey],
+        mut base: usize,
+        range: std::ops::Range<usize>,
+        traffic: &mut Traffic,
+    ) {
+        let lanes = &mut self.lanes[range];
+        for chunk in keys.chunks(TILE) {
+            let rows = &mut self.tile[..chunk.len()];
+            widen(chunk, rows);
+            let bytes = std::mem::size_of_val(chunk) as u64;
+            traffic.shared_bytes += bytes;
+            traffic.independent_bytes += bytes * lanes.len() as u64;
+            for lane in &mut *lanes {
+                lane.score_tile(rows, base);
+            }
+            base += chunk.len();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn widen(src: &[PoolKey], dst: &mut [Row]) {
+    for (key, row) in src.iter().zip(dst) {
+        for (&h, x) in key.iter().zip(row) {
+            *x = crate::ffi::f16_to_f32(h);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn score(key: &Row, query: &[Row; HEADS]) -> f32 {
+    let scale = 1.0 / (D as f32).sqrt();
+    let mut sum = 0.;
+    for head in query {
+        let mut dot = 0.;
+        for i in 0..D {
+            dot += head[i] * key[i];
+        }
+        if dot > 0. {
+            sum += dot * scale;
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::*;
+
+#[cfg(target_arch = "aarch64")]
+fn widen(src: &[PoolKey], dst: &mut [Row]) {
+    for (key, row) in src.iter().zip(dst) {
+        for (h, x) in key.chunks_exact(4).zip(row.chunks_exact_mut(4)) {
+            // SAFETY: AArch64 NEON, exactly four readable/writable lanes.
+            unsafe {
+                let halves = vreinterpret_f16_u16(vld1_u16(h.as_ptr()));
+                vst1q_f32(x.as_mut_ptr(), vcvt_f32_f16(halves));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn score(key: &Row, query: &[Row; HEADS]) -> f32 {
+    // SAFETY: NEON on the supported AArch64 target. All rows have D elements
+    // and D is divisible by four, so each load stays inside its row.
+    unsafe {
+        let zero = vdupq_n_f32(0.);
+        let mut a = [zero; HEADS];
+        for i in (0..D).step_by(4) {
+            let k = vld1q_f32(key[i..].as_ptr());
+            for h in 0..HEADS {
+                a[h] = vfmaq_f32(a[h], k, vld1q_f32(query[h][i..].as_ptr()));
+            }
+        }
+        let dots = vpaddq_f32(vpaddq_f32(a[0], a[1]), vpaddq_f32(a[2], a[3]));
+        vaddvq_f32(vmulq_n_f32(vmaxq_f32(dots, zero), 1. / (D as f32).sqrt()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffi::f16_to_f32;
+
+    // Independent single-query scan. Materialize and stable-sort all candidates
+    // so ties retain input order, without sharing the production selector.
+    fn reference(prefix: &[PoolKey], branch: Branch<'_>) -> Vec<(u32, u32)> {
+        let query = match branch.query {
+            Query::F32(q) => *q,
+            Query::F16(q) => q.map(|head| head.map(f16_to_f32)),
+        };
+        let scale = 1.0 / 128.0_f32.sqrt();
+        let mut all = Vec::new();
+        for (id, key) in prefix.iter().chain(branch.suffix).enumerate() {
+            let x = key.map(f16_to_f32);
+            #[cfg(not(target_arch = "aarch64"))]
+            let s = query
+                .iter()
+                .map(|head| {
+                    head.iter()
+                        .zip(x.iter())
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>()
+                        .max(0.)
+                        * scale
+                })
+                .sum::<f32>();
+            #[cfg(target_arch = "aarch64")]
+            let s = {
+                let pair_sum = |a: [f32; 4]| (a[0] + a[1]) + (a[2] + a[3]);
+                let heads = std::array::from_fn(|h| {
+                    let dots = std::array::from_fn(|lane| {
+                        (lane..128)
+                            .step_by(4)
+                            .fold(0., |acc, i| x[i].mul_add(query[h][i], acc))
+                    });
+                    pair_sum(dots).max(0.) * scale
+                });
+                pair_sum(heads)
+            };
+            all.push((id as u32, s));
+        }
+        all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        all.truncate(branch.top_k);
+        all.sort_unstable_by_key(|p| p.0);
+        all.into_iter().map(|(id, s)| (id, s.to_bits())).collect()
+    }
+
+    fn bits(scan: &QsaSharedIndexScan, b: usize) -> Vec<(u32, u32)> {
+        scan.selected(b)
+            .unwrap()
+            .iter()
+            .map(|p| (p.id, p.score.to_bits()))
+            .collect()
+    }
+
+    fn keys(n: usize) -> Vec<PoolKey> {
+        let mut state = 123_u32;
+        (0..n)
+            .map(|_| {
+                std::array::from_fn(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    ((state >> 16) as u16 & 0x8fff) | 0x3000
+                })
+            })
+            .collect()
+    }
+
+    fn check_matrix(n: usize) {
+        let suffix_len = n / 128;
+        let data = keys(n + MAX_BRANCHES * suffix_len);
+        let (prefix, suffixes) = data.split_at(n);
+        let queries: Vec<[Row; HEADS]> = (0..MAX_BRANCHES)
+            .map(|b| std::array::from_fn(|h| prefix[4 * b + h].map(|v| f16_to_f32(v) * 1.017)))
+            .collect();
+        let branches: Vec<_> = queries
+            .iter()
+            .enumerate()
+            .map(|(b, q)| Branch {
+                query: if b % 2 == 0 {
+                    Query::F32(q)
+                } else {
+                    Query::F16(prefix[4 * b..4 * b + 4].try_into().unwrap())
+                },
+                suffix: &suffixes[b * suffix_len..(b + 1) * suffix_len],
+                top_k: MAX_K,
+            })
+            .collect();
+        let expected: Vec<_> = branches.iter().map(|&b| reference(prefix, b)).collect();
+        let mut scan = QsaSharedIndexScan::default();
+        for count in [1, 2, 4, 8, 16] {
+            let traffic = scan.scan(prefix, &branches[..count]).unwrap();
+            assert_eq!(
+                traffic.shared_bytes,
+                ((n + count * suffix_len) * 256) as u64
+            );
+            assert_eq!(
+                traffic.independent_bytes,
+                (count * (n + suffix_len) * 256) as u64
+            );
+            for (b, want) in expected.iter().take(count).enumerate() {
+                assert_eq!(&bits(&scan, b), want, "N={n} B={count} branch={b}");
+            }
+            eprintln!("N={n} B={count} exact={} {traffic:?}", count * MAX_K);
+        }
+    }
+
+    #[test]
+    fn long_context_parity() {
+        for n in [4096, 16384, 65536, 262144] {
+            check_matrix(n);
+        }
+    }
+
+    #[test]
+    fn partial_tiles_and_mixed_queries() {
+        check_matrix(1031);
+    }
+
+    #[test]
+    fn ties_and_private_winners() {
+        let q = [[1.; D]; HEADS];
+        let prefix = [[0x3c00; D]; 19];
+        let suffix = [[0x4000; D]; 2];
+        let base = Branch {
+            query: Query::F32(&q),
+            suffix: &[],
+            top_k: 3,
+        };
+        let branches = [
+            base,
+            Branch {
+                suffix: &suffix,
+                ..base
+            },
+            Branch { top_k: 1, ..base },
+        ];
+        let mut scan = QsaSharedIndexScan::default();
+        scan.scan(&prefix, &branches).unwrap();
+        for (b, ids) in [vec![0, 1, 2], vec![0, 19, 20], vec![0]].iter().enumerate() {
+            let got = bits(&scan, b);
+            assert_eq!(got, reference(&prefix, branches[b]));
+            assert_eq!(&got.iter().map(|p| p.0).collect::<Vec<_>>(), ids);
+        }
+        scan.scan(&[], &branches[..2]).unwrap();
+        assert_eq!(bits(&scan, 0), vec![]);
+        assert_eq!(bits(&scan, 1), reference(&[], branches[1]));
+        assert!(scan.selected(2).is_none());
+    }
+
+    #[test]
+    fn bounds() {
+        let mut scan = QsaSharedIndexScan::default();
+        let branch = Branch {
+            query: Query::F32(&[[0.; D]; HEADS]),
+            suffix: &[],
+            top_k: 1,
+        };
+        assert_eq!(scan.scan(&[], &[]), Err(ScanError::BranchCount));
+        assert_eq!(scan.scan(&[], &[branch; 17]), Err(ScanError::BranchCount));
+        for top_k in [0, MAX_K + 1] {
+            assert_eq!(
+                scan.scan(&[], &[Branch { top_k, ..branch }]),
+                Err(ScanError::TopK)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with --ignored --nocapture"]
+    fn prefix_microbench() {
+        let prefix = keys(262144);
+        let queries: Vec<_> = prefix
+            .chunks_exact(4)
+            .take(16)
+            .map(|q| Branch {
+                query: Query::F16(q.try_into().unwrap()),
+                suffix: &[],
+                top_k: MAX_K,
+            })
+            .collect();
+        let mut scan = QsaSharedIndexScan::default();
+        for count in [1, 2, 4, 8, 16] {
+            let start = std::time::Instant::now();
+            let traffic = scan.scan(&prefix, &queries[..count]).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(traffic.shared_bytes, 64 << 20);
+            assert_eq!(traffic.independent_bytes, (count as u64) * (64 << 20));
+            let start = std::time::Instant::now();
+            let mut single = QsaSharedIndexScan::default();
+            let mut bytes = 0;
+            for (b, branch) in queries[..count].iter().enumerate() {
+                bytes += single
+                    .scan(&prefix, std::slice::from_ref(branch))
+                    .unwrap()
+                    .shared_bytes;
+                assert_eq!(bits(&scan, b), bits(&single, 0));
+            }
+            assert_eq!(traffic.independent_bytes, bytes);
+            eprintln!(
+                "B={count} {traffic:?} shared={elapsed:?} independent={:?}",
+                start.elapsed()
+            );
+        }
+    }
+}

@@ -22,6 +22,7 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 | `OXE_SSE_KEEPALIVE_SECS` | server/src/service.rs | seconds as float, `0` = off; unset or unparsable: 15 | SSE comment interval while a request waits in the queue or prefills (`--sse-keepalive`) | option |
 | `OXE_STREAM_STALL_SECS` | server/src/service.rs | positive seconds as float; unset or invalid: 30 | stream stall timeout (`--stream-stall-timeout`) | option |
 | `OXE_FAIR_QUANTUM_MS` | server/src/fair.rs | 0..=600000 ms; unset or unparsable: 0 (off) | time slice for fair slicing between generations (`--fair-quantum-ms`) | option |
+| `OXE_BATCH_MAX_SEQS` | server/src/batch.rs, server/src/oxe_engine.rs | `auto` (default, up to 4), `off`/`1` (disabled), or `2`..=`4` | maximum concurrent sequences packed into one shared 16-lane SMMLA pass by continuous multi-slot batching (`B = 1` takes the zero-overhead single-slot fast path) | tuning |
 | `OXE_ECHO` | server/src/echo.rs | `0`, `off`, `false`, `no` disable; anything else enables; unset: on | cache-perfect echo of the exact generated token ids (`--echo`) | option |
 | `OXE_ECHO_MAX_TOKENS` | server/src/echo.rs | integer; unset or unparsable: 4194304 | echo store size limit in tokens (`--echo-max-tokens`) | option |
 | `OXE_ECHO_TTL_SECS` | server/src/echo.rs | seconds; unset or unparsable: 604800 (7 days) | echo record lifetime (`--echo-ttl-secs`) | option |
@@ -36,6 +37,7 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 | `OXE_PREFILL_QUIET` | server/src/oxe_engine.rs | `1` enables; unset or other: off | silences the prefill progress output | tuning |
 | `OXE_LOOKUP_LANES` | server/src/service.rs | integer; unset or unparsable: off | a value above 1 makes `/props.speculative` report `lookup` when no MTP depth is active | tuning |
 | `OXE_SERVER_LEGACY` | server/src/generate.rs | any value enables; unset: off | A/B diagnostic: the pre-fast-path decode loop with a full re-parse of the reply | experiment |
+| `OXE_JSON_FF` | server/src/json_ff.rs | `0`, `off`, `false`, `no` disable batching (step-by-step masked constrained decode); `1`, `on`, `true`, or unset: on | deterministic JSON Schema structural fast-forward batching (`prefill` without per-token `lm_head`) for `response_format: { type: "json_schema" }` | experiment |
 | `OXE_TIMING_DIAG` | server/src/generate.rs | any value enables; unset: off | per-request timing split on stderr | tuning |
 | `OXE_TIMING_DIAG_WARMUP` | server/src/generate.rs | integer; unset or unparsable: 16 | warm-up requests skipped by `OXE_TIMING_DIAG` | tuning |
 | `OXE_MODEL_SHA256` | server/src/prefix_store.rs, model/src/weights.rs | 64 hex digits; unset: computed with `sha256sum` and cached | model identity for the state and prefix caches; a malformed value is an error in `weights.rs` and ignored by `prefix_store.rs` | option |
@@ -142,6 +144,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_GDN_DELTA_REPLAY` | qwen4exp/src/graph.rs | `1` (default) or `0`, read at context creation | Reuse rounded deltas and decay factors for exact two-bank GDN commit and rewind after multi-token verification. Set to `0` to recompute key dot products. | tuning |
 | `OXF_IO` | qwen4exp/src/io.rs | `IoTuning` spec; `default` = `IoTuning::default()`; unset: `spins=1000000` (Flash) | IO thread tuning of the expert streamer; a malformed value is an error | tuning |
 | `OXE_PLE_IO` | qwen4exp/src/ple_io.rs | `0` disables (falls back to mmap `ggml_get_rows`); unset or other: on | async `O_DIRECT` + `io_uring` + Clock row-cache loader for `per_layer_token_embd.weight` | experiment |
 | `OXE_PLE_CACHE_MB` | qwen4exp/src/ple_io.rs | integer MiB (`0` = uncached `io_uring`); unset or unparsable: `64` | bounded Clock row-cache budget for `per_layer_token_embd.weight` | tuning |
@@ -205,6 +208,7 @@ Names a `build.rs` reads, or sets with `cargo:rustc-env` for the crate to read w
 |---|---|---|---|---|
 | `OXF_GGML_PROD` | qwen4exp/build.rs | directory; default `$HOME/.cache/local-ai/snapdragon-engine/ggml-prod` | location of the production ggml archives (build panics if `lib/libggml-cpu.a` is missing) | build |
 | `OXE_GIT_COMMIT` | oxe-cli/build.rs, qwen4exp/build.rs | set by those scripts: short commit, `-dirty` suffix | engine commit recorded in reports and receipts | build |
+| `OXE_ASM_KERNELS` | kernels-sys/build.rs, qwen4exp/build.rs | `off` selects intrinsics, otherwise enabled | Build-time switch for all hand-scheduled AArch64 assembly kernels (`Q4_K`/`Q6_K`/`Q3_K`/`Q5_K`/`Q8_0`/`IQ4_XS`/`IQ3_*`/attention/GDN) on little-endian AArch64 Linux | build |
 | `OXE_KERNEL_CFLAGS` | kernels-sys/src/lib.rs | set by `kernels-sys/build.rs` | compile flags of the C/C++ kernels, recorded in reports | build |
 | `OXE_INT8_GEMM_CFLAGS` | int8-gemm/src/lib.rs | set by `int8-gemm/build.rs` | compile flags of the int8 GEMM kernels, recorded in reports | build |
 | `OXF_KERNEL_CFLAGS` | qwen4exp/src/lib.rs | set by `qwen4exp/build.rs` | compile flags of the Flash kernels, recorded in receipts | build |

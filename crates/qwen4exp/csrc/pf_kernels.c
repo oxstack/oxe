@@ -31,6 +31,10 @@
 #include <math.h>
 #include <string.h>
 
+#if defined(QWEN4_LUT4_ASM) && defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+#include "pf_tile_asm.inc"
+#endif
+
 void pf_interleave(int8_t * dst, int g, int j, const int8_t * src, size_t n) {
     const size_t stride = (size_t) g * 8;
     int8_t * o = dst + (size_t) j * 8;
@@ -145,6 +149,19 @@ PF_INLINE void pf_two_core(const int8_t * restrict x, const int8_t * restrict w,
 
 void pf_tile8x4_two(const int8_t * x, const int8_t * w, const int16_t * wsc, size_t nchunk, size_t nsub, size_t sub_steps,
                     const float * dx, const float * dw, float * y, ptrdiff_t ystride, int fused) {
+#ifdef PF_TWO
+    if (fused && ystride == 4) {
+        unsigned sub;
+        if (nsub == 8 && sub_steps == 4) {
+            PF_TWO(8, PF_DOT_B);
+            return;
+        }
+        if (nsub == 16 && sub_steps == 2) {
+            PF_TWO(16, "");
+            return;
+        }
+    }
+#endif
     // constant-propagated copies for the shapes in use (Q6_K: 16 sub-blocks of 2 steps)
     if (nsub == 16 && sub_steps == 2) {
         if (fused) pf_two_core(x, w, wsc, nchunk, 16, 2, dx, dw, y, ystride, 1);
