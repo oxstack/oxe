@@ -99,11 +99,12 @@ meson setup build-x1 -Dgallium-drivers=[] -Dvulkan-drivers=freedreno \
     -Dfreedreno-kmds=msm -Dplatforms=[] -Degl=disabled -Dglx=disabled \
     -Dllvm=disabled -Dbuildtype=debugoptimized -Db_ndebug=false
 meson test -C build-x1 -j 4 --print-errorlogs ir3_sdot_test ir3_delay_test ir3_disasm
+MESA_LOG_LEVEL=info IR3_SHADER_DEBUG=cs,internal,disasm build-x1/src/freedreno/ir3/ir3_sdot_test 2>"$out/ir3-offline.log"
 ninja -C build-x1 -j 4 src/freedreno/vulkan/libvulkan_freedreno.so \
     "src/freedreno/vulkan/freedreno_devenv_icd.$(uname -m).json"
 export VK_DRIVER_FILES="$PWD/build-x1/src/freedreno/vulkan/freedreno_devenv_icd.$(uname -m).json"
 vulkaninfo --summary
-IR3_SHADER_DEBUG=cs,disasm,nocache "$out/bench" "$out" --check 2>"$out/ir3.log"
+MESA_LOG_LEVEL=info IR3_SHADER_DEBUG=cs,disasm,nocache "$out/bench" "$out" --check 2>"$out/ir3.log"
 grep -Ei 'dp[24]acc|spill|sudot' "$out/ir3.log"
 ```
 
@@ -113,6 +114,27 @@ then an operand defined in the loop preheader, then a scalar reused in the
 same block. The last search examines at most eight uses. CSE shares identical
 corrections. Isolated dynamic dots and saturating opcodes keep their prior
 lowering. Vulkan feature reporting stays unchanged.
+
+### Offline code generation
+
+The ir3 test also compiles a compute shader with three dynamic 32-bit
+loads, two signed dots sharing one input, and one two-component store.
+It requires three mixed dots including one shared correction. The following
+counts come from the pinned Mesa debugoptimized build on x86-64. The
+control build disabled only the call to `ir3_nir_lower_sdot` in
+`ir3_optimize_loop`. Keep that call enabled for the regression test.
+
+| Target | Mixed instructions emitted | Non-NOP instructions, control → patched | Full registers, control → patched |
+|---|---|---:|---:|
+| X1-45 | 3 DP4ACC | 38 → 15 | 5 → 3 |
+| X1-85 | 3 DP4ACC | 38 → 15 | 5 → 3 |
+| A623 | 3 low and 3 high DP2ACC | 38 → 18 | 5 → 3 |
+
+The patched shader uses one constant vector for the XOR mask. The
+instruction counts cover this tiny shader only. They do not measure
+throughput, runtime occupancy or end-to-end inference.
+
+### Live validation
 
 Inspect the forced signed four-token case for shared corrections. The
 explicit mixed case checks the application path independently. Run the
@@ -143,11 +165,17 @@ and /dev/fastrpc-cdsp. Stop other CDSP workloads cleanly first.
 tools/upstream/test_dmabuf_fastrpc_turnip.sh
 tools/upstream/test_dmabuf_fastrpc_turnip.sh --export
 tools/upstream/test_dmabuf_fastrpc_turnip.sh --gpu-only --export
+tools/upstream/test_dmabuf_fastrpc_turnip.sh --gpu-only --roundtrip
 ```
 
 Default mode requires Turnip and imports a 256 KiB linear allocation from
 /dev/dma_heap/system. Supply `--heap PATH` for another compatible heap.
 `--export` obtains the FD from a dedicated Vulkan allocation instead.
+`--roundtrip` exports an FD, destroys the source buffer and frees its
+Vulkan memory object, then imports a duplicate into a fresh identical
+buffer. This exercises FD lifetime and the import path even when the heap
+is inaccessible. A Vulkan-origin FD uses the original memory type. The
+heap path queries the FD's compatible memory types.
 `--gpu-only` permits another Vulkan driver and skips FastRPC. Exit 77
 indicates a missing prerequisite or rejected mapping. Exit 1 indicates
 a runtime or verification failure. A normal full pass requires both

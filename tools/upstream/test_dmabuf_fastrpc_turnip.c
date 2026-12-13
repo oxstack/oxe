@@ -87,20 +87,24 @@ static int cpu_access(int fd, uint32_t *words, unsigned round, int verify)
 
 int main(int argc, char **argv)
 {
-    const char *heap = "/dev/dma_heap/system";
-    int gpu_only = 0, export = 0;
+    const char *heap = NULL;
+    int gpu_only = 0, export = 0, roundtrip = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--gpu-only"))
             gpu_only = 1;
-        else if (!strcmp(argv[i], "--export"))
+        else if (!export && !heap && (!strcmp(argv[i], "--export") || !strcmp(argv[i], "--roundtrip"))) {
             export = 1;
-        else if (!strcmp(argv[i], "--heap") && i + 1 < argc)
+            roundtrip = !strcmp(argv[i], "--roundtrip");
+        } else if (!export && !heap && !strcmp(argv[i], "--heap") && i + 1 < argc)
             heap = argv[++i];
         else {
-            fprintf(stderr, "usage: %s [--gpu-only] [--export | --heap PATH]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--gpu-only] [--export | --roundtrip | --heap PATH]\n", argv[0]);
             return 2;
         }
     }
+
+    if (!heap)
+        heap = "/dev/dma_heap/system";
 
     struct sigaction stop = {.sa_handler = request_stop, .sa_flags = SA_RESTART};
     sigemptyset(&stop.sa_mask);
@@ -140,7 +144,7 @@ int main(int argc, char **argv)
             continue;
         pd = devices[i];
         printf("GPU %s (%s), %s\n", props.properties.deviceName, driver.driverName,
-               export ? "Vulkan export" : heap);
+               roundtrip ? "Vulkan export + reimport" : export ? "Vulkan export" : heap);
         break;
     }
     if (!pd)
@@ -152,9 +156,12 @@ int main(int argc, char **argv)
     VkExternalBufferProperties props = {INFO(EXTERNAL_BUFFER_PROPERTIES)};
     vkGetPhysicalDeviceExternalBufferProperties(pd, &query, &props);
     VkExternalMemoryProperties caps = props.externalMemoryProperties;
-    if (!(caps.compatibleHandleTypes & type) ||
-        !(caps.externalMemoryFeatures & (export ? VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
-                                                : VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)))
+    VkExternalMemoryFeatureFlags required = 0;
+    if (export)
+        required |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+    if (!export || roundtrip)
+        required |= VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    if (!(caps.compatibleHandleTypes & type) || (caps.externalMemoryFeatures & required) != required)
         UNSUPPORTED("DMA-BUF storage buffer handle");
 
     VkQueueFamilyProperties queues[32];
@@ -216,12 +223,6 @@ int main(int argc, char **argv)
         VkMemoryFdPropertiesKHR fp = {INFO(MEMORY_FD_PROPERTIES_KHR)};
         VK(get_props(dev, type, fd, &fp));
         bits &= fp.memoryTypeBits;
-        imported = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-        if (imported < 0) {
-            perror("duplicate DMA-BUF");
-            goto out;
-        }
-        in.fd = imported;
     }
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(pd, &mp);
@@ -232,21 +233,42 @@ int main(int argc, char **argv)
     if (mt == mp.memoryTypeCount)
         UNSUPPORTED("compatible host-visible memory type");
     VkMemoryAllocateInfo mai = {INFO(MEMORY_ALLOCATE_INFO), .memoryTypeIndex = mt,
-                                .allocationSize = req.size, .pNext = export ? (void *)&ex : (void *)&in};
-    VkResult allocated = vkAllocateMemory(dev, &mai, NULL, &memory);
-    if (allocated != VK_SUCCESS)
-        memory = VK_NULL_HANDLE;
-    if (allocated == VK_ERROR_INVALID_EXTERNAL_HANDLE)
-        UNSUPPORTED("driver rejected DMA-BUF import");
-    VK(allocated);
-    imported = -1; // Vulkan owns the duplicate only on success.
-    VK(vkBindBufferMemory(dev, buffer, memory, 0));
+                                .allocationSize = req.size, .pNext = &ex};
     if (export) {
         PFN_vkGetMemoryFdKHR get_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(dev, "vkGetMemoryFdKHR");
         if (!get_fd)
             UNSUPPORTED("vkGetMemoryFdKHR");
+        VK(vkAllocateMemory(dev, &mai, NULL, &memory));
+        VK(vkBindBufferMemory(dev, buffer, memory, 0));
         VkMemoryGetFdInfoKHR gi = {INFO(MEMORY_GET_FD_INFO_KHR), .memory = memory, .handleType = type};
         VK(get_fd(dev, &gi, &fd));
+        if (roundtrip) {
+            // Only the DMA-BUF FD keeps this allocation alive. Recreate the dedicated
+            // buffer identically and use the original Vulkan memory type on import.
+            vkDestroyBuffer(dev, buffer, NULL);
+            buffer = VK_NULL_HANDLE;
+            vkFreeMemory(dev, memory, NULL);
+            memory = VK_NULL_HANDLE;
+            VK(vkCreateBuffer(dev, &bci, NULL, &buffer));
+            dedicated.buffer = buffer;
+        }
+    }
+    if (!export || roundtrip) {
+        imported = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        if (imported < 0) {
+            perror("duplicate DMA-BUF");
+            goto out;
+        }
+        in.fd = imported;
+        mai.pNext = &in;
+        VkResult allocated = vkAllocateMemory(dev, &mai, NULL, &memory);
+        if (allocated != VK_SUCCESS)
+            memory = VK_NULL_HANDLE;
+        if (allocated == VK_ERROR_INVALID_EXTERNAL_HANDLE)
+            UNSUPPORTED("driver rejected DMA-BUF import");
+        VK(allocated);
+        imported = -1; // Vulkan owns the duplicate only on success.
+        VK(vkBindBufferMemory(dev, buffer, memory, 0));
     }
     struct stat st;
     if (fstat(fd, &st)) {
