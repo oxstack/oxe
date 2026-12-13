@@ -106,6 +106,54 @@ pub fn quant_row(x: &[f32], out: &mut [u8]) {
     unsafe { ffi::quantize_row_q8_0(x.as_ptr(), out.as_mut_ptr(), x.len() as i64) }
 }
 
+/// Score one new key against contiguous Q8_0 queries. A 4x4 tile would
+/// replicate this key four times. Use the row dot for a single query group,
+/// keeping the tiled path for wider verify batches.
+///
+/// # Safety
+/// `hd` must be a valid Q8_0 head width. `key` and `queries` must hold one
+/// and `cols` packed rows respectively. The caller owns the disjoint output
+/// floats at `out[c * stride]` for each column.
+#[inline]
+pub(super) unsafe fn score_local(
+    hd: usize,
+    key: *const u8,
+    queries: *const u8,
+    cols: usize,
+    out: *mut f32,
+    stride: usize,
+) {
+    let rb = row_bytes(hd);
+    let n = i32::try_from(hd).expect("head width exceeds kernel range");
+    if cols <= 4 {
+        for c in 0..cols {
+            ffi::ggml_vec_dot_q8_0_q8_0_generic(
+                n,
+                out.add(c * stride),
+                0,
+                key,
+                0,
+                queries.add(c * rb),
+                0,
+                1,
+            );
+        }
+    } else {
+        ffi::oxe_dot_q8_tile(
+            n,
+            key,
+            rb as i64,
+            1,
+            queries,
+            rb as i64,
+            cols as i32,
+            out,
+            1,
+            stride as i64,
+        );
+    }
+}
+
 /// Dequantise one Q8_0 block to f32 (ggml dequantize_row_q8_0: qs[j] * d, exact in f32).
 #[inline]
 pub fn deq_block(b: &[u8], out: &mut [f32]) {

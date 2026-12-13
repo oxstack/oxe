@@ -1,0 +1,16 @@
+[package]
+name = "triple"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+gguf = { path = "../gguf" }
+model = { path = "../model", features = ["npu-device"] }
+kernels-sys = { path = "../kernels-sys" }
+oxn = { path = "../oxn", features = ["device"] }
+qwen4exp = { path = "../qwen4exp" }
+sched = { path = "../sched" }
+tokenizer = { path = "../tokenizer" }

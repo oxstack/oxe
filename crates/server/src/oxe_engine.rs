@@ -32,6 +32,7 @@ use std::time::Duration;
 
 pub struct OxeEngine {
     eng: Core<'static>,
+    pub(crate) cow_pool: crate::cow_pool::Pool,
     pool: DetachedPool,
     /// prefill team when it differs from the decode cpus
     prefill_pool: Option<DetachedPool>,
@@ -581,6 +582,7 @@ impl OxeEngine {
         }
         Ok(OxeEngine {
             n_vocab: plan.desc.n_vocab,
+            cow_pool: crate::cow_pool::Pool::new(),
             eng,
             pool,
             prefill_pool,
@@ -754,6 +756,7 @@ impl OxeEngine {
         } else {
             String::new()
         };
+        self.cow_pool.clear();
         self.npu_prefill_identity = Some(format!(
             "{}-v3-rec-{}-mask{:016x}-rows32-1024-attn-{}{}",
             stats.weights_fmt,
@@ -1520,9 +1523,48 @@ impl OxeEngine {
         self.eng.estimate_slot_kv_bytes(seq_tokens)
     }
 
+    // The standard emu backend only advertises GEMM. Exercise real attention
+    // staging too, without changing the CLI's emulator or device defaults.
+    #[cfg(all(
+        test,
+        feature = "npu-prefill",
+        target_arch = "aarch64",
+        target_os = "linux"
+    ))]
+    pub(crate) fn enable_test_attention(&mut self, path: &Path) {
+        let g = gguf::Gguf::open(path).unwrap();
+        let sha =
+            model::weights::model_sha256_opt(path, &path.parent().unwrap().join("cache"), false)
+                .unwrap();
+        let emu = oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAP_ATTN | oxn::CAP_ATTN_V2);
+        self.eng
+            .enable_npu_prefill(
+                &g,
+                &sha,
+                Box::new(emu),
+                model::npu_prefill::Config {
+                    weights: oxn::wfmt::WFmt::W8,
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                &[0, 1],
+            )
+            .unwrap();
+        self.npu_prefill_identity = Some("test-attention".into());
+    }
+
     pub(crate) fn can_fork(&self, ubatch: usize) -> bool {
+        // Prefill joins its workers before returning. pf_npu_attn_stage_prefix_kv
+        // reads the host K/V (including Q8); staging is scratch, not a resident
+        // sequence. swap_slot_kv moves GDN/conv state and invalidates KV tracking.
+        // Never reuse across an accelerator failure or teardown.
         #[cfg(feature = "npu-prefill")]
-        if self.eng.npu_prefill_stats().is_some() {
+        if self.npu_prefill_identity.is_some()
+            && self
+                .eng
+                .npu_prefill_stats()
+                .is_none_or(|s| s.first_error.is_some())
+        {
             return false;
         }
         cfg!(target_os = "linux")
@@ -1530,6 +1572,57 @@ impl OxeEngine {
             && self.mtp.is_none()
             && self.nanbeige_spec.is_none()
             && self.dflash2.is_none()
+    }
+
+    pub(crate) fn capture_cow(
+        &mut self,
+        req: &crate::cow_pool::Request<'_>,
+        logits: Option<&[f32]>,
+        growth: usize,
+    ) {
+        #[cfg(target_os = "linux")]
+        if self.can_fork(req.ubatch) && self.dspark.is_none() {
+            self.cow_pool.capture(&mut self.eng, req, logits, growth);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (req, logits, growth);
+    }
+
+    pub(crate) fn capture_extra_cow(
+        &mut self,
+        kv: &mut model::engine::SlotKv,
+        req: &crate::cow_pool::Request<'_>,
+        logits: &[f32],
+        growth: usize,
+    ) {
+        #[cfg(target_os = "linux")]
+        if self.can_fork(req.ubatch) && self.dspark.is_none() {
+            self.eng.with_slot_kv(kv, |eng| {
+                self.cow_pool.capture(eng, req, Some(logits), growth)
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (kv, req, logits, growth);
+    }
+
+    pub(crate) fn checkout_cow(
+        &mut self,
+        req: &crate::cow_pool::Request<'_>,
+        growth: usize,
+    ) -> Option<(model::engine::SlotKv, std::sync::Arc<[f32]>)> {
+        self.cow_pool.checkout(&mut self.eng, req, growth)
+    }
+
+    pub(crate) fn replenish_cow(&mut self) {
+        self.cow_pool.replenish(&mut self.eng);
+    }
+
+    pub(crate) fn adopt_cow(&mut self, mut kv: model::engine::SlotKv) {
+        self.ws_last_step = None;
+        // As with live cache reuse, only newly evaluated suffix tokens
+        // are appended to WorkspaceSam. Replaying a whole prompt here
+        // would evict useful history and make checkout linear in context.
+        self.eng.swap_slot_kv(&mut kv);
     }
 
     pub(crate) fn fork_batch(&mut self, count: usize) -> Option<Vec<OxeBatchSlot>> {
@@ -2108,6 +2201,7 @@ impl Engine for OxeEngine {
     fn release_accelerators(&mut self) {
         #[cfg(feature = "npu-prefill")]
         if let Some(s) = self.eng.npu_prefill_stats() {
+            self.cow_pool.clear();
             self.eng.release_npu_prefill();
             eprintln!(
                 "oxe-server: npu-prefill released reserved_dma_bytes={}",

@@ -18317,6 +18317,8 @@ pub struct DFlash2Driver {
     pub two_block_enabled: bool,
     two_block_explicit: bool,
     pub cost_model: SpecCostModel,
+    #[cfg(test)]
+    fixed_draft_ms: Option<f64>,
     /// Separate flat-tile Hexagon HMX dense verify cost model (`T = 6..16`) so `:fast`/`:turbo`
     /// HMX timings never pollute `:strict` CPU Tree-DP and vice versa.
     pub npu_cost_model: SpecCostModel,
@@ -18364,6 +18366,8 @@ impl DFlash2Driver {
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
+            #[cfg(test)]
+            fixed_draft_ms: None,
             npu_cost_model: SpecCostModel::for_dense_npu_verify(
                 eng.plan.desc.n_layer,
                 eng.plan.desc.n_embd,
@@ -19603,6 +19607,8 @@ impl DFlash2Driver {
             c
         };
         let b1_draft_ms = t0.elapsed().as_secs_f64() * 1e3;
+        #[cfg(test)]
+        let b1_draft_ms = self.fixed_draft_ms.unwrap_or(b1_draft_ms);
         self.cost_model.observe_draft(b1_draft_ms);
         self.npu_cost_model.observe_draft(b1_draft_ms);
 
@@ -19658,6 +19664,10 @@ impl DFlash2Driver {
                         ext_lm,
                     );
                     block2_ms = tb2.elapsed().as_secs_f64() * 1e3;
+                    #[cfg(test)]
+                    if let Some(ms) = self.fixed_draft_ms {
+                        block2_ms = ms;
+                    }
                     if cand.chain_linear_block2(
                         d7_idx,
                         &b2.tokens[..b2.len],
@@ -24643,6 +24653,7 @@ mod tests {
         driver.cost_model.observe_verify(1, 20.0);
         driver.cost_model.observe_verify(4, 22.0);
         driver.cost_model.observe_draft(15.0);
+        let seeded_cost = driver.cost_model.clone();
         let strong_hint = [11u32, 12, 13, 14];
         let mut step_out = Vec::new();
 
@@ -24683,6 +24694,9 @@ mod tests {
         // 3. During `Cooldown` with strong multi-token hints clearing `cheap_tree_beats_neural`,
         //    Arm 2 `CheapTree` executes at 0.00 ms neural draft cost!
         assert!(driver.guard.cooldown_remaining > 0);
+        // The preceding neural and plain steps recorded real timings. Restore
+        // the seeded prices for this decision, preserving guard and KV state.
+        driver.cost_model = seeded_cost;
         let plain_before2 = driver.stats.plain_steps;
         let steps_before2 = driver.stats.steps;
         driver.step_tree_with_hints(&eng, &pool, cur, &[(6, &strong_hint)], &mut step_out);
@@ -25351,6 +25365,8 @@ mod tests {
         };
         let run_leviathan = |mode: NanbeigeSplitVerifyMode| {
             let (eng, mut drv) = make_driver(mode, true);
+            // Keep the proposal tree independent of measured draft latency.
+            drv.fixed_draft_ms = Some(drv.cost_model.draft_ms);
             let mut rng = 0x5170_2026_u64;
             let temp = 0.8f32;
             let _ = drv.prefill_batched(&eng, &pool, &pool, &prompt, 10);
@@ -25363,6 +25379,7 @@ mod tests {
             while toks.len() < 20 {
                 // Pin cost_model timings so CI wall-clock jitter cannot alter draft tree
                 // shape between Off and On in this RNG-coupled Leviathan parity check.
+                drv.guard.reset();
                 drv.cost_model = SpecCostModel::for_desc(&eng.plan.desc);
                 drv.cost_model.observe_verify(1, 52.0);
                 drv.step(&eng, &pool, cur, &mut step_out);
