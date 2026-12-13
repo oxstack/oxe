@@ -1535,8 +1535,13 @@ static int w4a8_plan_view(uint8_t *vtcm, uint32_t vtcm_budget,
     const uint32_t row_bytes     = 2u * K;
     const uint32_t raw_row_bytes = (row_bytes & 4095u) == 0u ? (row_bytes + 128u) : row_bytes;
     const uint32_t C_gu_hi = (nkt_ff >= 16u) ? 8u : (nkt_ff < 4u ? nkt_ff : 4u);
+    /* Keep two or more steps for the next projection's unpack overlap.
+     * Larger strips amortize pool wakeups on short, heavily routed experts. */
+    const int wide = max_r_target <= (nkt_ff >= 32u ? 2u : 4u);
+    const uint32_t gu_wide = wide && nkt_ff >= 32u ? 16u : C_gu_hi;
     const uint32_t C_gu_lo = (nkt_ff < 4u) ? nkt_ff : 4u;
     const uint32_t C_dn_hi = (nkt_k >= 16u) ? 16u : (nkt_k >= 8u ? 8u : (nkt_k < 4u ? nkt_k : 4u));
+    const uint32_t dn_wide = wide && nkt_k >= 64u ? 32u : C_dn_hi;
     const uint32_t C_dn_md = (C_dn_hi > 8u) ? 8u : C_dn_hi;
     const uint32_t C_dn_lo = (C_dn_md > 4u) ? 4u : C_dn_md;
 
@@ -1550,14 +1555,14 @@ static int w4a8_plan_view(uint8_t *vtcm, uint32_t vtcm_budget,
 
     for (; R_cap >= 1u && !found_cfg; R_cap--) {
         const int want_dbl = (want_dbl_hint || max_r_target > R_cap) ? 1 : 0;
-        const uint32_t cg_list[2] = { C_gu_hi, C_gu_lo };
-        const uint32_t cd_list[3] = { C_dn_hi, C_dn_md, C_dn_lo };
-        for (int gi = 0; gi < 2 && !found_cfg; gi++) {
-            if (gi == 1 && cg_list[1] == cg_list[0]) continue;
+        const uint32_t cg_list[3] = { gu_wide, C_gu_hi, C_gu_lo };
+        const uint32_t cd_list[4] = { dn_wide, C_dn_hi, C_dn_md, C_dn_lo };
+        for (int gi = 0; gi < 3 && !found_cfg; gi++) {
+            if (gi > 0 && cg_list[gi] == cg_list[gi - 1]) continue;
             for (int di = 0; di < 2 && !found_cfg; di++) {
                 const int dbl_try = (di == 0) ? want_dbl : 0;
                 if (di == 1 && want_dbl == 0) continue;
-                for (int ci = 0; ci < 3 && !found_cfg; ci++) {
+                for (int ci = 0; ci < 4 && !found_cfg; ci++) {
                     if (ci > 0 && cd_list[ci] == cd_list[ci - 1]) continue;
                     for (int oi = 0; oi < oi_max && !found_cfg; oi++) {
                         if (w4a8_vtcm_need_view(K, FF, R_cap, cg_list[gi], cd_list[ci],
