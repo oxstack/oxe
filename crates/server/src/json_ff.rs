@@ -38,8 +38,9 @@ const MAX_COMPILE_STEPS: usize = 16_384;
 const MAX_RUNTIME_AUTOMATON_STATES: usize = 4096;
 /// Maximum JSON number total digits (prevents absurdly long numbers / non-finite f64 overflow).
 const MAX_NUMBER_DIGITS: u16 = 30;
-/// Maximum JSON number exponent magnitude (`1e300` is strictly finite in IEEE-754 `f64`).
-const MAX_NUMBER_EXP: u16 = 300;
+/// Maximum JSON number exponent magnitude (further bounded by exact IEEE-754 `f64::is_finite`
+/// on the accumulated mantissa + exponent so e.g. `1000000000e300` is rejected!).
+const MAX_NUMBER_EXP: u16 = 308;
 /// Maximum forced lookahead bytes accumulated in a single structural jump.
 const MAX_FORCED_BYTES: usize = 1024;
 
@@ -313,6 +314,178 @@ fn resolve_ref<'a>(root: &'a Json, ref_str: &str) -> Result<&'a Json, String> {
         .ok_or_else(|| format!("unresolved JSON schema $ref \"{ref_str}\""))
 }
 
+/// JSON Schema keywords that impose structural/value constraints (as opposed to annotation/metadata
+/// keywords like `title`, `description`, `default`, `examples`, `$defs`, `definitions`, `$schema`).
+const CONSTRAINT_KEYWORDS: &[&str] = &[
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "minItems",
+    "maxItems",
+    "minLength",
+    "maxLength",
+    "anyOf",
+    "oneOf",
+    "$ref",
+    "enum",
+    "const",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "pattern",
+    "uniqueItems",
+    "minProperties",
+    "maxProperties",
+    "not",
+    "allOf",
+    "if",
+    "then",
+    "else",
+    "prefixItems",
+    "contains",
+];
+
+/// Validate optional numeric bound sibling keywords (`minimum`, `maximum`, `exclusiveMinimum`,
+/// `exclusiveMaximum`, `multipleOf`) against a JSON candidate value (used when filtering
+/// `enum`/`const` candidates with sibling constraints).
+fn check_numeric_siblings(val: &Json, obj: &serde_json::Map<String, Json>) -> Result<bool, String> {
+    let Some(x) = val.as_f64() else {
+        return Ok(true);
+    };
+    if let Some(m) = obj.get("minimum") {
+        let mv = m
+            .as_f64()
+            .ok_or_else(|| "JSON schema \"minimum\" must be a number".to_string())?;
+        if x < mv {
+            return Ok(false);
+        }
+    }
+    if let Some(m) = obj.get("maximum") {
+        let mv = m
+            .as_f64()
+            .ok_or_else(|| "JSON schema \"maximum\" must be a number".to_string())?;
+        if x > mv {
+            return Ok(false);
+        }
+    }
+    if let Some(m) = obj.get("exclusiveMinimum") {
+        let mv = m
+            .as_f64()
+            .ok_or_else(|| "JSON schema \"exclusiveMinimum\" must be a number".to_string())?;
+        if x <= mv {
+            return Ok(false);
+        }
+    }
+    if let Some(m) = obj.get("exclusiveMaximum") {
+        let mv = m
+            .as_f64()
+            .ok_or_else(|| "JSON schema \"exclusiveMaximum\" must be a number".to_string())?;
+        if x >= mv {
+            return Ok(false);
+        }
+    }
+    if let Some(m) = obj.get("multipleOf") {
+        let mv = m
+            .as_f64()
+            .filter(|&v| v > 0.0 && v.is_finite())
+            .ok_or_else(|| "JSON schema \"multipleOf\" must be a positive number".to_string())?;
+        let rem = (x / mv - (x / mv).round()).abs();
+        if rem > 1e-9 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Filter `const`/`enum` candidate values against any sibling constraint keywords present on `obj`.
+fn filter_enum_candidates_with_siblings(
+    raw_items: &[&Json],
+    obj: &serde_json::Map<String, Json>,
+    ctx: &mut CompileCtx<'_>,
+    depth: usize,
+) -> Result<Vec<Vec<u8>>, String> {
+    const UNSUPPORTED_ENUM_SIBLINGS: &[&str] = &[
+        "pattern",
+        "uniqueItems",
+        "minProperties",
+        "maxProperties",
+        "not",
+        "allOf",
+        "if",
+        "then",
+        "else",
+        "prefixItems",
+        "contains",
+    ];
+    for &k in UNSUPPORTED_ENUM_SIBLINGS {
+        if obj.contains_key(k) {
+            return Err(format!(
+                "JSON schema sibling constraint \"{k}\" alongside enum/const is not supported"
+            ));
+        }
+    }
+
+    // Build a sibling schema object with `enum`/`const` and numeric bounds stripped so structural
+    // siblings (`type`, `minLength`, `maxLength`, `properties`, `items`, `anyOf`, `oneOf`, `$ref`)
+    // are enforced directly via our exact automaton!
+    let mut sibling_map = obj.clone();
+    sibling_map.remove("const");
+    sibling_map.remove("enum");
+    for k in [
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    ] {
+        sibling_map.remove(k);
+    }
+    let has_structural_sibling = CONSTRAINT_KEYWORDS
+        .iter()
+        .any(|&k| sibling_map.contains_key(k));
+    let sibling_schema = if has_structural_sibling {
+        let sib_root = compile_node(&Json::Object(sibling_map), ctx, depth + 1)?;
+        let s = JsonSchema {
+            nodes: ctx.nodes.clone(),
+            root: sib_root,
+        };
+        s.check_runtime_union_budget()?;
+        Some(s)
+    } else {
+        None
+    };
+
+    let mut candidates = Vec::with_capacity(raw_items.len());
+    for &item in raw_items {
+        if !check_numeric_siblings(item, obj)? {
+            continue;
+        }
+        let bytes =
+            serde_json::to_vec(item).map_err(|e| format!("enum/const serialize error: {e}"))?;
+        if let Some(ref sib) = sibling_schema {
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            if sib.validate_json(text).is_err() {
+                continue;
+            }
+        }
+        if !candidates.contains(&bytes) {
+            candidates.push(bytes);
+        }
+    }
+    if candidates.is_empty() {
+        return Err(
+            "JSON schema enum/const has no candidates satisfying sibling constraints".into(),
+        );
+    }
+    Ok(candidates)
+}
+
 fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<usize, String> {
     if depth > MAX_REF_DEPTH {
         return Err("JSON schema nesting/$ref depth exceeded limit".into());
@@ -334,7 +507,50 @@ fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<us
         .as_object()
         .ok_or_else(|| "JSON schema must be an object or boolean".to_string())?;
 
+    // `const` / `enum`: validate every candidate against any sibling constraints (including `type`,
+    // `minLength`/`maxLength`, numeric bounds, `$ref`, unions, etc.)!
+    if obj.contains_key("const") || obj.contains_key("enum") {
+        let raw_items: Vec<&Json> = match (obj.get("const"), obj.get("enum")) {
+            (Some(c), Some(Json::Array(arr))) => {
+                if arr.is_empty() {
+                    return Err("JSON schema \"enum\" must not be empty".into());
+                }
+                if arr.iter().any(|x| x == c) {
+                    vec![c]
+                } else {
+                    return Err(
+                        "JSON schema \"const\" value is not present in sibling \"enum\"".into(),
+                    );
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err("JSON schema \"enum\" must be an array".into());
+            }
+            (Some(c), None) => vec![c],
+            (None, Some(en)) => {
+                let arr = en
+                    .as_array()
+                    .ok_or_else(|| "JSON schema \"enum\" must be an array".to_string())?;
+                if arr.is_empty() {
+                    return Err("JSON schema \"enum\" must not be empty".into());
+                }
+                arr.iter().collect()
+            }
+            (None, None) => unreachable!(),
+        };
+        let candidates = filter_enum_candidates_with_siblings(&raw_items, obj, ctx, depth)?;
+        return ctx.push_node(SchemaNode::Enum { candidates });
+    }
+
     if let Some(ref_str) = obj.get("$ref").and_then(Json::as_str) {
+        if let Some(&sib) = CONSTRAINT_KEYWORDS
+            .iter()
+            .find(|&&k| k != "$ref" && obj.contains_key(k))
+        {
+            return Err(format!(
+                "JSON schema sibling constraint \"{sib}\" alongside \"$ref\" is not supported"
+            ));
+        }
         if ctx.ref_in_progress.iter().any(|r| r == ref_str) {
             return Err(format!("cyclic JSON schema $ref \"{ref_str}\""));
         }
@@ -350,36 +566,17 @@ fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<us
         return Ok(idx);
     }
 
-    // `const`: single exact JSON value.
-    if let Some(c) = obj.get("const") {
-        let bytes = serde_json::to_vec(c).map_err(|e| format!("const serialize error: {e}"))?;
-        return ctx.push_node(SchemaNode::Enum {
-            candidates: vec![bytes],
-        });
-    }
-
-    // `enum`: finite set of exact JSON values.
-    if let Some(en) = obj.get("enum") {
-        let arr = en
-            .as_array()
-            .ok_or_else(|| "JSON schema \"enum\" must be an array".to_string())?;
-        if arr.is_empty() {
-            return Err("JSON schema \"enum\" must not be empty".into());
-        }
-        let mut candidates = Vec::with_capacity(arr.len());
-        for item in arr {
-            let bytes =
-                serde_json::to_vec(item).map_err(|e| format!("enum serialize error: {e}"))?;
-            if !candidates.contains(&bytes) {
-                candidates.push(bytes);
-            }
-        }
-        return ctx.push_node(SchemaNode::Enum { candidates });
-    }
-
     // `anyOf` / `oneOf`.
     for (union_key, kind) in [("anyOf", UnionKind::AnyOf), ("oneOf", UnionKind::OneOf)] {
         if let Some(u) = obj.get(union_key) {
+            if let Some(&sib) = CONSTRAINT_KEYWORDS
+                .iter()
+                .find(|&&k| k != union_key && obj.contains_key(k))
+            {
+                return Err(format!(
+                    "JSON schema sibling constraint \"{sib}\" alongside \"{union_key}\" is not supported"
+                ));
+            }
             let arr = u
                 .as_array()
                 .ok_or_else(|| format!("JSON schema \"{union_key}\" must be an array"))?;
@@ -684,6 +881,7 @@ enum Frame {
         phase: NumPhase,
         digits: u16,
         exp_val: u16,
+        buf: Vec<u8>,
     },
     Enum {
         schema_idx: usize,
@@ -867,6 +1065,7 @@ impl JsonAutomaton {
                     phase: NumPhase::Start,
                     digits: 0,
                     exp_val: 0,
+                    buf: Vec::with_capacity(16),
                 });
             }
             SchemaNode::Number => {
@@ -875,6 +1074,7 @@ impl JsonAutomaton {
                     phase: NumPhase::Start,
                     digits: 0,
                     exp_val: 0,
+                    buf: Vec::with_capacity(16),
                 });
             }
             SchemaNode::Boolean => {
@@ -1123,8 +1323,9 @@ impl JsonAutomaton {
                     phase,
                     digits,
                     exp_val,
+                    buf,
                 } => {
-                    if step_json_number(b, *is_integer, phase, digits, exp_val) {
+                    if step_json_number(b, *is_integer, phase, digits, exp_val, buf) {
                         return true;
                     }
                     if phase.can_finish() {
@@ -1496,6 +1697,7 @@ impl JsonAutomaton {
                                 phase: NumPhase::AfterMinus,
                                 digits: 0,
                                 exp_val: 0,
+                                buf: vec![b'-'],
                             });
                             return true;
                         }
@@ -1505,6 +1707,7 @@ impl JsonAutomaton {
                                 phase: NumPhase::Zero,
                                 digits: 1,
                                 exp_val: 0,
+                                buf: vec![b'0'],
                             });
                             return true;
                         }
@@ -1514,6 +1717,7 @@ impl JsonAutomaton {
                                 phase: NumPhase::IntDigits,
                                 digits: 1,
                                 exp_val: 0,
+                                buf: vec![b],
                             });
                             return true;
                         }
@@ -1705,6 +1909,7 @@ impl JsonAutomaton {
                 phase,
                 digits,
                 exp_val,
+                buf,
             } => {
                 match *phase {
                     NumPhase::Start => {
@@ -1757,19 +1962,23 @@ impl JsonAutomaton {
                         set(&mut bits, b'+');
                         set(&mut bits, b'-');
                         for b in b'0'..=b'9' {
-                            set(&mut bits, b);
+                            if number_with_byte_is_finite(buf, b) {
+                                set(&mut bits, b);
+                            }
                         }
                     }
                     NumPhase::ExpSign => {
                         for b in b'0'..=b'9' {
-                            set(&mut bits, b);
+                            if number_with_byte_is_finite(buf, b) {
+                                set(&mut bits, b);
+                            }
                         }
                     }
                     NumPhase::ExpDigits => {
                         for b in b'0'..=b'9' {
                             let next_exp =
                                 exp_val.saturating_mul(10).saturating_add((b - b'0') as u16);
-                            if next_exp <= MAX_NUMBER_EXP {
+                            if next_exp <= MAX_NUMBER_EXP && number_with_byte_is_finite(buf, b) {
                                 set(&mut bits, b);
                             }
                         }
@@ -2364,6 +2573,23 @@ fn set_string_allowed_bytes(
     }
 }
 
+/// Return `true` iff `buf ++ [b]` parses as a strictly finite IEEE-754 `f64` (accounts for both
+/// mantissa magnitude and exponent so e.g. `1000000000e300` -> `1e309` is rejected!).
+#[inline]
+fn number_with_byte_is_finite(buf: &[u8], b: u8) -> bool {
+    let mut tmp = [0u8; 64];
+    let n = buf.len();
+    if n + 1 > tmp.len() {
+        return false;
+    }
+    tmp[..n].copy_from_slice(buf);
+    tmp[n] = b;
+    std::str::from_utf8(&tmp[..=n])
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .is_some_and(f64::is_finite)
+}
+
 #[inline]
 fn step_json_number(
     b: u8,
@@ -2371,8 +2597,9 @@ fn step_json_number(
     phase: &mut NumPhase,
     digits: &mut u16,
     exp_val: &mut u16,
+    buf: &mut Vec<u8>,
 ) -> bool {
-    match *phase {
+    let ok = match *phase {
         NumPhase::Start => match b {
             b'-' => {
                 *phase = NumPhase::AfterMinus;
@@ -2456,7 +2683,7 @@ fn step_json_number(
                 *phase = NumPhase::ExpSign;
                 true
             }
-            b'0'..=b'9' => {
+            b'0'..=b'9' if number_with_byte_is_finite(buf, b) => {
                 *phase = NumPhase::ExpDigits;
                 *exp_val = (b - b'0') as u16;
                 true
@@ -2464,7 +2691,7 @@ fn step_json_number(
             _ => false,
         },
         NumPhase::ExpSign => match b {
-            b'0'..=b'9' => {
+            b'0'..=b'9' if number_with_byte_is_finite(buf, b) => {
                 *phase = NumPhase::ExpDigits;
                 *exp_val = (b - b'0') as u16;
                 true
@@ -2474,7 +2701,7 @@ fn step_json_number(
         NumPhase::ExpDigits => match b {
             b'0'..=b'9' => {
                 let next = exp_val.saturating_mul(10).saturating_add((b - b'0') as u16);
-                if next <= MAX_NUMBER_EXP {
+                if next <= MAX_NUMBER_EXP && number_with_byte_is_finite(buf, b) {
                     *exp_val = next;
                     true
                 } else {
@@ -2483,7 +2710,11 @@ fn step_json_number(
             }
             _ => false,
         },
+    };
+    if ok {
+        buf.push(b);
     }
+    ok
 }
 
 // Handle `Frame::Array` with `item_schema == usize::MAX` cleanly when normalizing/pushing.
@@ -4327,6 +4558,410 @@ mod tests {
             "stalled structured-output streaming client wedged st.worker past stream_stall!"
         );
         drop(_held_stream);
+        srv.abort();
+    }
+
+    #[test]
+    fn json_ff_enum_const_and_ref_sibling_constraints() {
+        // 1) `enum` with sibling `type`: invalid non-string candidate `7` MUST be filtered out!
+        let s = JsonSchema::from_value(&json!({
+            "type": "string",
+            "enum": ["ok", 7]
+        }))
+        .unwrap();
+        assert!(s.validate_json("\"ok\"").is_ok());
+        assert!(
+            s.validate_json("7").is_err(),
+            "7 must be rejected when sibling type is string"
+        );
+
+        // 2) `enum` with sibling numeric bounds (`minimum`/`maximum`/`multipleOf`) + `type`:
+        let s_num = JsonSchema::from_value(&json!({
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 20,
+            "multipleOf": 5,
+            "enum": [5, 10, 12, 15, 25, "15"]
+        }))
+        .unwrap();
+        assert!(s_num.validate_json("10").is_ok());
+        assert!(s_num.validate_json("15").is_ok());
+        assert!(s_num.validate_json("5").is_err());
+        assert!(s_num.validate_json("12").is_err());
+        assert!(s_num.validate_json("25").is_err());
+        assert!(s_num.validate_json("\"15\"").is_err());
+
+        // 3) `enum` with sibling `minLength`/`maxLength`:
+        let s_len = JsonSchema::from_value(&json!({
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 4,
+            "enum": ["no", "yes", "okay", "toolong"]
+        }))
+        .unwrap();
+        assert!(s_len.validate_json("\"yes\"").is_ok());
+        assert!(s_len.validate_json("\"okay\"").is_ok());
+        assert!(s_len.validate_json("\"no\"").is_err());
+        assert!(s_len.validate_json("\"toolong\"").is_err());
+
+        // 4) `const` violating sibling `type` or `enum` -> compile error (HTTP 400)!
+        assert!(JsonSchema::from_value(&json!({
+            "type": "string",
+            "const": 7
+        }))
+        .is_err());
+        assert!(JsonSchema::from_value(&json!({
+            "const": "a",
+            "enum": ["b", "c"]
+        }))
+        .is_err());
+
+        // 5) `$ref` with metadata sibling succeeds, but `$ref` with constraint sibling rejects (HTTP 400)!
+        let s_ref_ok = JsonSchema::from_value(&json!({
+            "$defs": { "name": { "type": "string", "minLength": 1 } },
+            "$ref": "#/$defs/name",
+            "description": "documentation annotation is allowed"
+        }))
+        .unwrap();
+        assert!(s_ref_ok.validate_json("\"alice\"").is_ok());
+        assert!(JsonSchema::from_value(&json!({
+            "$defs": { "name": { "type": "string" } },
+            "$ref": "#/$defs/name",
+            "maxLength": 3
+        }))
+        .is_err());
+
+        // 6) `anyOf` / `oneOf` with constraint sibling rejects (HTTP 400), metadata sibling succeeds!
+        assert!(JsonSchema::from_value(&json!({
+            "anyOf": [{ "type": "string" }, { "type": "integer" }],
+            "type": "string"
+        }))
+        .is_err());
+        assert!(JsonSchema::from_value(&json!({
+            "oneOf": [{ "type": "string" }, { "type": "boolean" }],
+            "minLength": 2
+        }))
+        .is_err());
+        let s_union_ok = JsonSchema::from_value(&json!({
+            "anyOf": [{ "type": "string" }, { "type": "integer" }],
+            "title": "metadata allowed"
+        }))
+        .unwrap();
+        assert!(s_union_ok.validate_json("42").is_ok());
+    }
+
+    #[test]
+    fn json_ff_number_mantissa_f64_overflow() {
+        let s = JsonSchema::from_value(&json!({ "type": "number" })).unwrap();
+
+        // Mantissa * 10^exp overflows f64 even though exp <= 300!
+        assert!(
+            s.validate_json("1000000000e300").is_err(),
+            "1000000000e300 overflows f64 and must be rejected"
+        );
+        assert!(
+            s.validate_json("-1000000000e300").is_err(),
+            "-1000000000e300 overflows f64 and must be rejected"
+        );
+        assert!(
+            s.validate_json("1.8e308").is_err(),
+            "1.8e308 overflows f64 and must be rejected"
+        );
+        assert!(
+            s.validate_json("-1.8e308").is_err(),
+            "-1.8e308 overflows f64 and must be rejected"
+        );
+
+        // Strictly finite boundary values MUST still be accepted!
+        assert!(s.validate_json("1.7976931348623157e308").is_ok());
+        assert!(s.validate_json("-1.7976931348623157e308").is_ok());
+        assert!(s.validate_json("1000000000e299").is_ok());
+        assert!(s.validate_json("1e-308").is_ok());
+        assert!(s.validate_json("0e308").is_ok());
+
+        // Verify `allowed_first_bytes` actively masks `'0'` after `"1000000000e30"`:
+        let mut auto = s.try_start_automaton().unwrap();
+        for &b in b"1000000000e30" {
+            assert!(auto.step_byte(b));
+        }
+        let bits = auto.allowed_first_bytes();
+        let allow_zero = (bits[(b'0' as usize) / 64] >> ((b'0' as usize) % 64)) & 1 == 1;
+        assert!(
+            !allow_zero,
+            "digit '0' after 1000000000e30 would form non-finite 1000000000e300 and must be masked!"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn json_ff_http_mode_stream_logprobs_and_sse_error() {
+        /// Mock engine that records `set_fast_mode` calls and can optionally prefer a token ID
+        /// (e.g. to force a duplicate-`oneOf` dead-end failure during streaming).
+        struct ModeRecordingEngine {
+            inner: CausalMockEngine,
+            modes: Arc<std::sync::Mutex<Vec<&'static str>>>,
+            force_prefer: Arc<std::sync::atomic::AtomicU32>,
+            override_logits: Vec<f32>,
+        }
+        impl Engine for ModeRecordingEngine {
+            type Snapshot = <CausalMockEngine as Engine>::Snapshot;
+            fn n_ctx(&self) -> usize {
+                self.inner.n_ctx()
+            }
+            fn n_vocab(&self) -> usize {
+                self.inner.n_vocab()
+            }
+            fn n_past(&self) -> usize {
+                self.inner.n_past()
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+            fn set_fast_mode(&mut self, mode: crate::engine::FastMode) {
+                self.modes.lock().unwrap().push(mode.as_str());
+            }
+            fn prefill(&mut self, tokens: &[u32]) -> crate::engine::Result<&[f32]> {
+                let pref = self.force_prefer.load(std::sync::atomic::Ordering::Relaxed);
+                let _ = self.inner.prefill(tokens)?;
+                if pref != u32::MAX {
+                    self.override_logits.fill(0.0);
+                    self.override_logits[pref as usize] = 100.0;
+                    Ok(&self.override_logits)
+                } else {
+                    Ok(&self.inner.logits)
+                }
+            }
+            fn snapshot(&mut self) -> crate::engine::Result<Self::Snapshot> {
+                self.inner.snapshot()
+            }
+            fn restore(&mut self, snap: &Self::Snapshot) -> crate::engine::Result<()> {
+                self.inner.restore(snap)
+            }
+        }
+
+        let tok = make_test_tokenizer();
+        let n_vocab = tok.n_vocab();
+        let n_id = tok.encode("n", false, false)[0];
+        let modes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let force_prefer = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+        let eng = ModeRecordingEngine {
+            inner: CausalMockEngine::new(n_vocab, 512),
+            modes: modes.clone(),
+            force_prefer: force_prefer.clone(),
+            override_logits: vec![0.0; n_vocab],
+        };
+        let worker = Worker::new(eng, 64);
+        let cfg = crate::service::Config {
+            model_name: "demo".into(),
+            fast_alias: Some("demo:fast".into()),
+            model_path: "demo.gguf".into(),
+            chat_opts: chat::ServerChatOptions::default(),
+            fingerprint: "fp_p2".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let st = Arc::new(crate::service::State::new(cfg, tok, worker).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = st.clone();
+        let srv = tokio::spawn(async move {
+            let _ = crate::http::serve(st_srv, listener).await;
+        });
+
+        let post_raw = move |path: &'static str, extra_hdr: &'static str, payload: Vec<u8>| async move {
+            tokio::task::spawn_blocking(move || {
+                use std::io::{Read, Write};
+                let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                let req = format!(
+                    "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    addr.port(),
+                    payload.len()
+                );
+                stream.write_all(req.as_bytes()).unwrap();
+                stream.write_all(&payload).unwrap();
+                stream.flush().unwrap();
+                let mut raw = Vec::new();
+                stream.read_to_end(&mut raw).unwrap();
+                let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let head = String::from_utf8_lossy(&raw[..sep]).to_string();
+                let code: u16 = head
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let body_raw = &raw[sep + 4..];
+                let decoded = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+                    let mut out = Vec::new();
+                    let mut i = 0;
+                    while i < body_raw.len() {
+                        let Some(eol) = body_raw[i..].windows(2).position(|w| w == b"\r\n") else {
+                            break;
+                        };
+                        let sz = usize::from_str_radix(
+                            std::str::from_utf8(&body_raw[i..i + eol]).unwrap().trim(),
+                            16,
+                        )
+                        .unwrap();
+                        i += eol + 2;
+                        if sz == 0 {
+                            break;
+                        }
+                        out.extend_from_slice(&body_raw[i..i + sz]);
+                        i += sz + 2;
+                    }
+                    String::from_utf8_lossy(&out).to_string()
+                } else {
+                    String::from_utf8_lossy(body_raw).to_string()
+                };
+                (code, decoded)
+            })
+            .await
+            .unwrap()
+        };
+
+        let simple_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ok", "tag"],
+            "properties": {
+                "ok": { "const": true },
+                "tag": { "type": "string", "minLength": 1, "maxLength": 4 }
+            }
+        });
+
+        // 1) Precision mode resolution via `X-Oxe-Mode: turbo` and `:fast` model alias:
+        modes.lock().unwrap().clear();
+        let (code, body_turbo) = post_raw(
+            "/v1/chat/completions",
+            "X-Oxe-Mode: turbo\r\n",
+            serde_json::to_vec(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.0,
+                "max_tokens": 32,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": { "name": "m", "schema": simple_schema }
+                }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(code, 200, "turbo body: {body_turbo}");
+        assert!(
+            modes.lock().unwrap().contains(&"turbo"),
+            "X-Oxe-Mode: turbo must activate FastMode::Turbo, saw {:?}",
+            *modes.lock().unwrap()
+        );
+
+        modes.lock().unwrap().clear();
+        let (code, body_fast) = post_raw(
+            "/v1/chat/completions",
+            "",
+            serde_json::to_vec(&json!({
+                "model": "demo:fast",
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.0,
+                "max_tokens": 32,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": { "name": "m", "schema": simple_schema }
+                }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(code, 200, "fast body: {body_fast}");
+        let fast_json: Json = serde_json::from_str(&body_fast).unwrap();
+        assert_eq!(fast_json["model"], "demo:fast");
+        assert!(
+            modes.lock().unwrap().contains(&"fast"),
+            "demo:fast alias must activate FastMode::NearLossless, saw {:?}",
+            *modes.lock().unwrap()
+        );
+
+        // 2) Streaming `/v1/chat/completions` with `logprobs: true`:
+        let (code, sse_logprobs) = post_raw(
+            "/v1/chat/completions",
+            "",
+            serde_json::to_vec(&json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true,
+                "logprobs": true,
+                "top_logprobs": 2,
+                "temperature": 0.0,
+                "max_tokens": 32,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": { "name": "lp", "schema": simple_schema }
+                }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(code, 200, "stream logprobs body: {sse_logprobs}");
+        let mut lp_rows = 0usize;
+        for line in sse_logprobs.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                continue;
+            }
+            let v: Json = serde_json::from_str(data).unwrap();
+            if let Some(arr) = v
+                .pointer("/choices/0/logprobs/content")
+                .and_then(Json::as_array)
+            {
+                lp_rows += arr.len();
+            }
+        }
+        assert!(
+            lp_rows > 0,
+            "structured chat stream with logprobs:true must emit choices[0].logprobs.content, got:\n{sse_logprobs}"
+        );
+
+        // 3) Streaming SSE error reporting on non-cancellation generation failure:
+        force_prefer.store(n_id, std::sync::atomic::Ordering::Relaxed);
+        let (code, sse_err) = post_raw(
+            "/v1/chat/completions",
+            "",
+            serde_json::to_vec(&json!({
+                "messages": [{"role": "user", "content": "fail"}],
+                "stream": true,
+                "temperature": 0.0,
+                "max_tokens": 16,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "dup_oneof",
+                        "schema": {
+                            "oneOf": [
+                                { "const": null },
+                                { "const": null },
+                                { "const": true }
+                            ]
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let err_event = sse_err.lines().find_map(|line| {
+            let data = line.strip_prefix("data: ")?;
+            let v: Json = serde_json::from_str(data).ok()?;
+            v.get("error").cloned()
+        });
+        assert!(
+            err_event.is_some(),
+            "structured stream failure must emit an SSE error event instead of closing silently, got:\n{sse_err}"
+        );
+
         srv.abort();
     }
 

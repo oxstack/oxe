@@ -450,9 +450,15 @@ async fn answer<E: Engine>(
         Err(e) => return json_resp(400, &crate::api::error_json(400, &e)),
     };
     if method == "POST" && (path == "/v1/chat/completions" || path == "/completion") {
-        if let Some(reply) =
-            try_handle_json_schema_request(st.clone(), &path, &body, session.clone(), ephemeral)
-                .await
+        if let Some(reply) = try_handle_json_schema_request(
+            st.clone(),
+            &path,
+            &body,
+            session.clone(),
+            ephemeral,
+            mode_hdr,
+        )
+        .await
         {
             return match reply {
                 Reply::Json(code, v) => json_resp(code, &v),
@@ -607,6 +613,90 @@ where
     r
 }
 
+/// Resolve per-request `(fast_mode, echoed_model)` identically to `service::State::resolve_request_mode`.
+fn resolve_structured_mode<E: Engine>(
+    st: &State<E>,
+    body: &serde_json::Value,
+    header_mode: Option<&str>,
+) -> (crate::engine::FastMode, String) {
+    let req_model = body.get("model").and_then(serde_json::Value::as_str);
+    let fast_alias = st
+        .cfg
+        .fast_alias
+        .as_deref()
+        .filter(|fa| !fa.is_empty() && *fa != st.cfg.model_name);
+    let turbo_alias = st
+        .turbo_alias
+        .as_deref()
+        .filter(|ta| !ta.is_empty() && *ta != st.cfg.model_name && Some(*ta) != fast_alias);
+    let matched_turbo_alias = turbo_alias.is_some_and(|ta| req_model == Some(ta));
+    let matched_fast_alias = fast_alias.is_some_and(|fa| req_model == Some(fa));
+    let body_mode = body
+        .get("oxe_mode")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let body_fast = body
+        .get("oxe_fast")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let is_turbo = matched_turbo_alias
+        || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("turbo"))
+        || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("turbo"));
+    let is_fast = matched_fast_alias
+        || body_fast
+        || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"))
+        || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"));
+    let fast_mode = if is_turbo {
+        crate::engine::FastMode::Turbo(crate::engine::FastConfig::default_turbo())
+    } else if is_fast {
+        crate::engine::FastMode::NearLossless(crate::engine::FastConfig::default_near_lossless())
+    } else {
+        crate::engine::FastMode::Strict
+    };
+    let echoed = if matched_turbo_alias {
+        turbo_alias
+            .unwrap_or(st.cfg.model_name.as_str())
+            .to_string()
+    } else if matched_fast_alias {
+        fast_alias.unwrap_or(st.cfg.model_name.as_str()).to_string()
+    } else {
+        st.cfg.model_name.clone()
+    };
+    (fast_mode, echoed)
+}
+
+/// Attach per-token logprobs onto a streamed OpenAI `chat.completion.chunk` (identical to
+/// `service::attach_logprobs`).
+fn attach_chat_logprobs(
+    chunk: &mut serde_json::Value,
+    probs: &[crate::generate::TokenProbs],
+    post_sampling: bool,
+) {
+    if probs.is_empty() {
+        return;
+    }
+    if let Some(c) = chunk
+        .pointer_mut("/choices/0")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        c.insert(
+            "logprobs".into(),
+            serde_json::json!({"content": crate::api::probs_json(probs, post_sampling)}),
+        );
+    }
+}
+
+/// Format a non-cancellation generation error as an OpenAI error JSON object (identical to
+/// `service::gen_error_json`).
+fn structured_gen_error_json(e: crate::generate::GenError) -> serde_json::Value {
+    match e {
+        crate::generate::GenError::ExceedContext(np, nc) => crate::api::exceed_context_json(np, nc),
+        crate::generate::GenError::Engine(m) => crate::api::error_json(500, &m.0),
+        crate::generate::GenError::Cancelled => crate::api::error_json(500, "cancelled"),
+    }
+}
+
 /// Handle OpenAI `response_format: { "type": "json_schema", "json_schema": { "schema": ... } }`
 /// requests using the exact deterministic JSON Schema fast-forward engine (`crate::json_ff`),
 /// while leaving all other requests (`text`, `json_object`, `grammar`, etc.) on the standard
@@ -617,6 +707,7 @@ async fn try_handle_json_schema_request<E: Engine>(
     body: &[u8],
     session: Option<String>,
     ephemeral: bool,
+    header_mode: Option<&str>,
 ) -> Option<Reply> {
     let b: serde_json::Value = serde_json::from_slice(body).ok()?;
     let rf = b.get("response_format")?;
@@ -650,6 +741,8 @@ async fn try_handle_json_schema_request<E: Engine>(
     if let Some(ff) = b.get("json_ff").and_then(serde_json::Value::as_bool) {
         gp.json_ff = ff;
     }
+    let (fast_mode, model) = resolve_structured_mode(&st, &b, header_mode);
+    gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;
     gp.session = session;
 
@@ -726,7 +819,6 @@ async fn try_handle_json_schema_request<E: Engine>(
         .get("return_tokens")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let model = st.cfg.model_name.clone();
     let fingerprint = st.cfg.fingerprint.clone();
 
     if !stream {
@@ -827,12 +919,32 @@ async fn try_handle_json_schema_request<E: Engine>(
         }
         let tx2 = tx.clone();
         let fast_sse2 = crate::api::ChatChunkFast::new(&meta);
+        let meta_cb = crate::api::ChatMeta {
+            id: meta.id.clone(),
+            model: meta.model.clone(),
+            created: meta.created,
+            fingerprint: meta.fingerprint.clone(),
+        };
+        let want_logprobs = gp.n_probs > 0;
+        let probs_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probs_sent2 = probs_sent.clone();
         let res = run_structured_blocking(st.clone(), prompt, gp.clone(), move |part| {
             if part.text.is_empty() && part.probs.is_empty() {
                 return true;
             }
+            probs_sent2.fetch_add(part.probs.len(), std::sync::atomic::Ordering::Relaxed);
             let frame = if is_chat {
-                fast_sse2.sse_text_delta("", &part.text)
+                if want_logprobs && !part.probs.is_empty() {
+                    let mut chunk = crate::api::chat_chunk(
+                        &meta_cb,
+                        serde_json::json!({"content": part.text}),
+                        None,
+                    );
+                    attach_chat_logprobs(&mut chunk, &part.probs, post);
+                    format!("data: {}\n\n", serde_json::to_string(&chunk).unwrap())
+                } else {
+                    fast_sse2.sse_text_delta("", &part.text)
+                }
             } else {
                 let j = crate::api::completion_partial(
                     &part.text,
@@ -846,30 +958,50 @@ async fn try_handle_json_schema_request<E: Engine>(
             crate::service::send_frame(&tx2, frame, stall)
         })
         .await;
-        if let Ok(r) = res {
-            let final_frame = if is_chat {
-                let fin = crate::api::chat_chunk(
-                    &meta,
-                    serde_json::json!({}),
-                    Some(crate::api::finish_reason(r.stop, false)),
+        match res {
+            Ok(r) => {
+                let sent_n = probs_sent
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(r.probs.len());
+                let final_frame = if is_chat {
+                    let mut fin = crate::api::chat_chunk(
+                        &meta,
+                        serde_json::json!({}),
+                        Some(crate::api::finish_reason(r.stop, false)),
+                    );
+                    if want_logprobs && sent_n < r.probs.len() {
+                        attach_chat_logprobs(&mut fin, &r.probs[sent_n..], post);
+                    }
+                    format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        serde_json::to_string(&fin).unwrap()
+                    )
+                } else {
+                    let mut fin = crate::api::completion_final(
+                        &model,
+                        &prompt_text,
+                        &r,
+                        true,
+                        &gp,
+                        return_tokens,
+                        post,
+                    );
+                    if sent_n < r.probs.len() {
+                        fin["completion_probabilities"] =
+                            crate::api::probs_json(&r.probs[sent_n..], post);
+                    }
+                    format!("data: {}\n\n", serde_json::to_string(&fin).unwrap())
+                };
+                let _ = tokio::time::timeout(stall, tx.send(final_frame)).await;
+            }
+            Err(crate::generate::GenError::Cancelled) => {}
+            Err(e) => {
+                let err_frame = format!(
+                    "data: {}\n\n",
+                    serde_json::to_string(&structured_gen_error_json(e)).unwrap()
                 );
-                format!(
-                    "data: {}\n\ndata: [DONE]\n\n",
-                    serde_json::to_string(&fin).unwrap()
-                )
-            } else {
-                let fin = crate::api::completion_final(
-                    &model,
-                    &prompt_text,
-                    &r,
-                    true,
-                    &gp,
-                    return_tokens,
-                    post,
-                );
-                format!("data: {}\n\n", serde_json::to_string(&fin).unwrap())
-            };
-            let _ = tokio::time::timeout(stall, tx.send(final_frame)).await;
+                let _ = tokio::time::timeout(stall, tx.send(err_frame)).await;
+            }
         }
     });
     Some(Reply::Stream(rx))
