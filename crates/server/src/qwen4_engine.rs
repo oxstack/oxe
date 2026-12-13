@@ -2441,11 +2441,13 @@ fn format_qwen4_arith_id(
     gpu_mode: Option<&str>,
     kv_v_q4: bool,
     qsa_attn_id: &str,
+    w4a8_moe: bool,
 ) -> String {
     let npu_tag = npu_mode.unwrap_or("none");
     let gpu_tag = gpu_mode.unwrap_or("none");
+    let w4a8_tag = if w4a8_moe { " w4a8_moe=1" } else { "" };
     format!(
-        "qwen4-seg-v1 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}",
+        "qwen4-seg-v1 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}{w4a8_tag}",
         std::env::consts::ARCH,
         usize::from(kv_v_q4),
     )
@@ -3049,13 +3051,18 @@ impl Qwen4Engine {
             },
         );
         #[cfg(feature = "flash-npu")]
-        let qsa_attn_tag = npu.as_deref().map_or(
-            "qsa-off",
-            qwen4exp::npu_prefill::Qwen4NpuPrefill::qsa_attn_identity,
-        );
+        let (qsa_attn_tag, w4a8_moe_active) = npu.as_deref().map_or(("qsa-off", false), |n| {
+            (n.qsa_attn_identity(), n.moe_w4a8_active())
+        });
         #[cfg(not(feature = "flash-npu"))]
-        let qsa_attn_tag = "qsa-off";
-        let arith_id = format_qwen4_arith_id(effective_npu_mode, gpu_mode, kv_v_q4, qsa_attn_tag);
+        let (qsa_attn_tag, w4a8_moe_active) = ("qsa-off", false);
+        let arith_id = format_qwen4_arith_id(
+            effective_npu_mode,
+            gpu_mode,
+            kv_v_q4,
+            qsa_attn_tag,
+            w4a8_moe_active,
+        );
         if spec_depth > 0 && mtp.is_none() && dflash2.is_none() {
             qwen4exp::mtp_graph::set_verify_cache(true);
             eprintln!(
@@ -8005,9 +8012,9 @@ mod tests {
 
     #[test]
     fn v0515_qwen4_arith_id_distinguishes_qsa_attn_profile() {
-        let id_qsa_on = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2");
-        let id_qsa_off = format_qwen4_arith_id(Some("device"), None, false, "qsa-off");
-        let id_npu_off = format_qwen4_arith_id(None, None, false, "qsa-off");
+        let id_qsa_on = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false);
+        let id_qsa_off = format_qwen4_arith_id(Some("device"), None, false, "qsa-off", false);
+        let id_npu_off = format_qwen4_arith_id(None, None, false, "qsa-off", false);
         assert_ne!(
             id_qsa_on, id_qsa_off,
             "Qwen4Engine::arith_id must differ between Wave 10B QSA-active and QSA-off/fallback"
@@ -8018,5 +8025,21 @@ mod tests {
         );
         assert!(id_qsa_on.contains("qsa=qsa-v2"), "{id_qsa_on}");
         assert!(id_qsa_off.contains("qsa=qsa-off"), "{id_qsa_off}");
+        assert!(
+            !id_qsa_on.contains("w4a8_moe"),
+            "strict arith_id must stay unchanged when w4a8_moe=false: {id_qsa_on}"
+        );
+    }
+
+    #[test]
+    fn v0516_qwen4_arith_id_distinguishes_w4a8_moe() {
+        let id_strict = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false);
+        let id_w4a8 = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", true);
+        assert_ne!(
+            id_strict, id_w4a8,
+            "Qwen4Engine::arith_id must separate Wave 12 W4A8 MoE checkpoints from strict checkpoints"
+        );
+        assert!(id_w4a8.contains("w4a8_moe=1"), "{id_w4a8}");
+        assert!(!id_strict.contains("w4a8_moe"), "{id_strict}");
     }
 }

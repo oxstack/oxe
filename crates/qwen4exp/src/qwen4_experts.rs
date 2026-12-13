@@ -113,6 +113,303 @@ impl ExpertLayout {
             _ => None,
         }
     }
+
+    /// True if this expert matrix layout can be packed on the fly into Wave 12 `OXN_MOE_W_W4A8`.
+    #[cfg(feature = "npu-prefill")]
+    #[inline]
+    fn can_pack_w4a8(self, w: W) -> bool {
+        match self {
+            Self::Repack8x8(
+                kernels_sys::QType::Q4K | kernels_sys::QType::Q5K | kernels_sys::QType::Q6K,
+            ) => true,
+            Self::Lut4(0..=2) => true,
+            Self::Raw => matches!(w, W::Q3K | W::Q4K | W::Q5K | W::Q6K | W::Q8_0 | W::F32),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(feature = "npu-prefill")]
+const W4A8_GATE_BYTES: usize =
+    oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, FF_EXP as u32, N_EMBD as u32);
+#[cfg(feature = "npu-prefill")]
+const W4A8_DOWN_BYTES: usize =
+    oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8, N_EMBD as u32, FF_EXP as u32);
+#[cfg(feature = "npu-prefill")]
+const W4A8_EXP_BYTES: usize = 2 * W4A8_GATE_BYTES + W4A8_DOWN_BYTES;
+#[cfg(feature = "npu-prefill")]
+const W4A8_SLOT_BYTES: usize = W4A8_EXP_BYTES.div_ceil(4096) * 4096;
+#[cfg(feature = "npu-prefill")]
+const MAX_W4A8_PROMOTES_PER_CALL: usize = 4;
+
+/// Dedicated per-layer zero-copy `rpcmem` hot-expert cache for Wave 12 `OXN_MOE_W_W4A8`.
+///
+/// Kept separate from `LayerPool` so CPU decode, speculative verify, and CPU MoE tail stealing
+/// always read untouched native sidecar weights while HMX prefill reads pre-packed `1.52 MiB`
+/// `OXN_MOE_W_W4A8` slots directly with zero per-call packing or staging `memcpy`.
+#[cfg(feature = "npu-prefill")]
+struct W4a8LayerHotCache {
+    slots: Vec<HotSlot>,
+    /// `slot_idx -> expert_id` (`-1` = empty / packing in flight).
+    slot_to_exp: Vec<i32>,
+    /// `expert_id -> slot_idx` (`-1` = not resident in W4A8 hot tier).
+    exp_to_slot: Vec<i32>,
+    /// Cumulative prefill token-pair demand per expert for frequency-guided promotion.
+    freq: Vec<u64>,
+    /// Last-used pass tick per hot slot (LRU tie-breaker).
+    last_used: Vec<u64>,
+    tick: u64,
+}
+
+#[cfg(feature = "npu-prefill")]
+impl W4a8LayerHotCache {
+    fn empty() -> Self {
+        Self {
+            slots: Vec::new(),
+            slot_to_exp: Vec::new(),
+            exp_to_slot: vec![-1; EXPERTS],
+            freq: vec![0; EXPERTS],
+            last_used: Vec::new(),
+            tick: 0,
+        }
+    }
+
+    fn from_slice(sl: &crate::npu_prefill::MoeHotSlice) -> Self {
+        let mut slots = Vec::with_capacity(sl.slots);
+        for i in 0..sl.slots {
+            if let Some((slab_slot, slab_off, ptr)) = sl.slot_loc(i) {
+                slots.push(HotSlot {
+                    slab_slot,
+                    slab_off,
+                    ptr,
+                });
+            }
+        }
+        let n = slots.len();
+        Self {
+            slots,
+            slot_to_exp: vec![-1; n],
+            exp_to_slot: vec![-1; EXPERTS],
+            freq: vec![0; EXPERTS],
+            last_used: vec![0; n],
+            tick: 0,
+        }
+    }
+
+    #[inline]
+    fn commit_packed(&mut self, slot_idx: usize, exp: usize) {
+        if slot_idx >= self.slots.len() || exp >= EXPERTS {
+            return;
+        }
+        let prev = self.slot_to_exp[slot_idx];
+        if prev >= 0 && self.exp_to_slot[prev as usize] == slot_idx as i32 {
+            self.exp_to_slot[prev as usize] = -1;
+        }
+        self.slot_to_exp[slot_idx] = exp as i32;
+        self.exp_to_slot[exp] = slot_idx as i32;
+        self.last_used[slot_idx] = self.tick;
+    }
+}
+
+/// Pack one `block_lut4_r4` (`560 B / 4 rows × 256 K`) matrix `[o, k]` directly into Wave 12
+/// `OXN_MOE_W_W4A8` layout (strip-by-strip, 32 KiB stack/scratch, zero full-matrix f32 buffer).
+#[cfg(feature = "npu-prefill")]
+fn pack_moe_w4a8_from_lut4(kind: c_int, dst: &mut [u8], src: &[u8], o: usize, k: usize) {
+    const T0: [i8; 16] = [
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+    ];
+    const T1: [i8; 16] = [1, 3, 5, 7, 9, 11, 13, 15, -1, -3, -5, -7, -9, -11, -13, -15];
+    const T2: [i8; 16] = [
+        4, 12, 20, 28, 36, 44, 52, 62, -4, -12, -20, -28, -36, -44, -52, -62,
+    ];
+    let lut = match kind {
+        0 => &T0,
+        1 => &T1,
+        _ => &T2,
+    };
+    let no = o / 32;
+    let nb = k / 256;
+    let src_strip_b = 8 * nb * 560;
+    let dst_strip_b = oxn::moe_strip32_bytes(oxn::MOE_KIND_W4A8, k as u32) as usize;
+    debug_assert_eq!(src.len(), no * src_strip_b);
+    debug_assert_eq!(dst.len(), no * dst_strip_b);
+    let mut rows4 = vec![0f32; 4 * k];
+    for ot in 0..no {
+        let sstrip = &src[ot * src_strip_b..(ot + 1) * src_strip_b];
+        let dstrip = &mut dst[ot * dst_strip_b..(ot + 1) * dst_strip_b];
+        for g in 0..8 {
+            for kb in 0..nb {
+                let b = &sstrip[(g * nb + kb) * 560..(g * nb + kb + 1) * 560];
+                let mut df = [0f32; 4];
+                for r in 0..4 {
+                    df[r] = f32::from_le_bytes(b[r * 4..(r + 1) * 4].try_into().unwrap());
+                }
+                for ib in 0..8 {
+                    for r in 0..4 {
+                        let sc = df[r] * (b[16 + ib * 4 + r] as i8) as f32;
+                        let hi = r >= 2;
+                        let pair = r & 1;
+                        let dst_row =
+                            &mut rows4[r * k + kb * 256 + ib * 32..r * k + kb * 256 + ib * 32 + 32];
+                        for kl in 0..32 {
+                            let chunk = kl >> 3;
+                            let pos = kl & 7;
+                            let qbyte = b[48 + ib * 64 + chunk * 16 + pair * 8 + pos];
+                            let nib = if hi { qbyte >> 4 } else { qbyte & 0x0f } as usize;
+                            dst_row[kl] = sc * lut[nib] as f32;
+                        }
+                    }
+                }
+            }
+            for r in 0..4 {
+                oxn::wfmt::pack_moe_w4a8_strip_row(
+                    dstrip,
+                    g * 4 + r,
+                    &rows4[r * k..(r + 1) * k],
+                    k,
+                );
+            }
+        }
+    }
+}
+
+/// Pack one raw row-major matrix `[o, k]` (`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`F32`) into Wave 12
+/// `OXN_MOE_W_W4A8` layout via row-wise FP32 dequantization.
+#[cfg(feature = "npu-prefill")]
+fn pack_moe_w4a8_from_raw(w: W, dst: &mut [u8], src: &[u8], o: usize, k: usize) {
+    let rb = w.row_bytes(k);
+    let dst_strip_b = oxn::moe_strip32_bytes(oxn::MOE_KIND_W4A8, k as u32) as usize;
+    debug_assert_eq!(src.len(), o * rb);
+    debug_assert_eq!(dst.len(), (o / 32) * dst_strip_b);
+    let mut row_f32 = vec![0f32; k];
+    for ot in 0..(o / 32) {
+        let dstrip = &mut dst[ot * dst_strip_b..(ot + 1) * dst_strip_b];
+        for nl in 0..32 {
+            let row = ot * 32 + nl;
+            let rsrc = &src[row * rb..(row + 1) * rb];
+            match w {
+                W::Q3K => kernels_sys::dequantize_row(kernels_sys::QType::Q3K, rsrc, &mut row_f32),
+                W::Q4K => kernels_sys::dequantize_row(kernels_sys::QType::Q4K, rsrc, &mut row_f32),
+                W::Q5K => kernels_sys::dequantize_row(kernels_sys::QType::Q5K, rsrc, &mut row_f32),
+                W::Q6K => kernels_sys::dequantize_row(kernels_sys::QType::Q6K, rsrc, &mut row_f32),
+                W::Q8_0 => {
+                    kernels_sys::dequantize_row(kernels_sys::QType::Q8_0, rsrc, &mut row_f32)
+                }
+                W::F32 => {
+                    for (d, ch) in row_f32.iter_mut().zip(rsrc.chunks_exact(4)) {
+                        *d = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    }
+                }
+                other => panic!("unsupported raw W4A8 MoE weight type: {other:?}"),
+            }
+            oxn::wfmt::pack_moe_w4a8_strip_row(dstrip, nl, &row_f32, k);
+        }
+    }
+}
+
+/// Pack one expert matrix (`gate`, `up`, or `down`) from its native sidecar representation into
+/// Wave 12 `OXN_MOE_W_W4A8` format.
+///
+/// # Safety
+/// `src` must be readable for `src_bytes` bytes and `dst` must have length
+/// `oxn::moe_matrix_bytes(MOE_KIND_W4A8, o as u32, k as u32)`.
+#[cfg(feature = "npu-prefill")]
+unsafe fn pack_expert_matrix_to_w4a8(
+    layout: ExpertLayout,
+    w: W,
+    src: *const u8,
+    src_bytes: usize,
+    o: usize,
+    k: usize,
+    dst: &mut [u8],
+) {
+    let s = std::slice::from_raw_parts(src, src_bytes);
+    match layout {
+        ExpertLayout::Repack8x8(kernels_sys::QType::Q4K) => {
+            oxn::wfmt::pack_moe_w4a8_from_q45k_8x8(dst, s, o, k, false);
+        }
+        ExpertLayout::Repack8x8(kernels_sys::QType::Q5K) => {
+            oxn::wfmt::pack_moe_w4a8_from_q45k_8x8(dst, s, o, k, true);
+        }
+        ExpertLayout::Repack8x8(kernels_sys::QType::Q6K) => {
+            oxn::wfmt::pack_moe_w4a8_from_q6k_8x8(dst, s, o, k);
+        }
+        ExpertLayout::Lut4(kind) => {
+            pack_moe_w4a8_from_lut4(kind, dst, s, o, k);
+        }
+        ExpertLayout::Raw => {
+            pack_moe_w4a8_from_raw(w, dst, s, o, k);
+        }
+        other => panic!("unsupported W4A8 MoE source layout: {other:?} ({w:?})"),
+    }
+}
+
+/// Pack matrix `mat` (`0 = gate`, `1 = up`, `2 = down`) of one expert record from `src_rec` into
+/// its Wave 12 `OXN_MOE_W_W4A8` slot at `dst`.
+///
+/// # Safety
+/// `src_rec` must hold a complete native expert record (`2 * g.gate_bytes + g.down_bytes`) and
+/// `dst` must be writable for `W4A8_EXP_BYTES` bytes.
+#[cfg(feature = "npu-prefill")]
+#[inline]
+unsafe fn pack_expert_mat_to_w4a8(g: &LayerGeom, src_rec: *const u8, dst: *mut u8, mat: usize) {
+    match mat {
+        0 => {
+            let d = std::slice::from_raw_parts_mut(dst, W4A8_GATE_BYTES);
+            pack_expert_matrix_to_w4a8(
+                g.gate_layout,
+                g.gate_w,
+                src_rec,
+                g.gate_bytes,
+                FF_EXP,
+                N_EMBD,
+                d,
+            );
+        }
+        1 => {
+            let d = std::slice::from_raw_parts_mut(dst.add(W4A8_GATE_BYTES), W4A8_GATE_BYTES);
+            pack_expert_matrix_to_w4a8(
+                g.gate_layout,
+                g.gate_w,
+                src_rec.add(g.gate_bytes),
+                g.gate_bytes,
+                FF_EXP,
+                N_EMBD,
+                d,
+            );
+        }
+        _ => {
+            let d = std::slice::from_raw_parts_mut(dst.add(2 * W4A8_GATE_BYTES), W4A8_DOWN_BYTES);
+            pack_expert_matrix_to_w4a8(
+                g.down_layout,
+                g.down_w,
+                src_rec.add(2 * g.gate_bytes),
+                g.down_bytes,
+                N_EMBD,
+                FF_EXP,
+                d,
+            );
+        }
+    }
+}
+
+/// Resolve the HMX MoE dispatch `(gate_kind, down_kind, exp_bytes, is_w4a8)` for layer `g`.
+/// When `OXN_W4A8_MOE` is off or `CAP_W4A8_MOE` is absent, returns the native `:strict` kind.
+#[cfg(feature = "npu-prefill")]
+#[inline]
+fn resolve_layer_moe_dispatch(
+    g: &LayerGeom,
+    npu: &crate::npu_prefill::Qwen4NpuPrefill,
+) -> Option<(u32, u32, usize, bool)> {
+    if npu.moe_w4a8_active()
+        && g.gate_layout.can_pack_w4a8(g.gate_w)
+        && g.down_layout.can_pack_w4a8(g.down_w)
+    {
+        return Some((oxn::MOE_KIND_W4A8, oxn::MOE_KIND_W4A8, W4A8_EXP_BYTES, true));
+    }
+    let gk = g.gate_layout.npu_moe_kind()?;
+    let dk = g.down_layout.npu_moe_kind()?;
+    Some((gk, dk, 2 * g.gate_bytes + g.down_bytes, false))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1515,6 +1812,10 @@ struct Shared {
     /// DualPipe `uA` -> `uB` microbatches on the same layer with zero redundant `rpcmem` copies).
     #[cfg(feature = "npu-prefill")]
     moe_w_caches: Vec<MoeWBankCache>,
+    /// Per-layer dedicated zero-copy `rpcmem` hot-expert slabs for Wave 12 `OXN_MOE_W_W4A8`
+    /// (empty when `OXN_W4A8_MOE=off` or `CAP_W4A8_MOE` is absent).
+    #[cfg(feature = "npu-prefill")]
+    w4a8_hot: Vec<W4a8LayerHotCache>,
 }
 
 #[derive(Default)]
@@ -2205,52 +2506,154 @@ impl Qwen4Experts {
         let phys_cap = mi.total.saturating_sub(os_floor).saturating_sub(self_rss);
         let effective_avail = mi.avail.saturating_add(reclaimable_desktop).min(phys_cap);
         let reserve = os_floor.saturating_add(kv_budget_bytes);
-        let budget = effective_avail
-            .saturating_sub(reserve)
-            .clamp(2u64 << 30, total_sidecar_bytes);
+        let free_for_experts = effective_avail.saturating_sub(reserve);
         let sum_slot: usize = geom.iter().map(|g| g.slot).sum();
-        let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
-        let cache_bytes = quota * sum_slot;
 
         #[cfg(feature = "npu-prefill")]
-        let main_n = {
+        let layer_w4a8: Vec<bool> = {
+            let active = npu_opt.is_some_and(|npu| npu.moe_w4a8_active());
+            geom.iter()
+                .map(|g| {
+                    active
+                        && g.gate_layout.can_pack_w4a8(g.gate_w)
+                        && g.down_layout.can_pack_w4a8(g.down_w)
+                })
+                .collect()
+        };
+        #[cfg(not(feature = "npu-prefill"))]
+        let layer_w4a8: Vec<bool> = vec![false; LAYERS];
+        let any_layer_w4a8 = layer_w4a8.iter().any(|&b| b);
+
+        // When Wave 12 W4A8 MoE is active, allocate dedicated `1.52 MiB/expert` W4A8 `rpcmem` hot
+        // slabs FIRST (keeping `LayerPool` CPU arena 100% native for CPU decode/verify/tail) and
+        // deduct those bytes from `free_for_experts` before sizing `quota` so RSS stays bounded.
+        // When W4A8 is off (default `:strict`), keep the exact existing unified hot-tier path.
+        #[cfg(feature = "npu-prefill")]
+        let (hot_slices, quota, cache_bytes, main_n) = if any_layer_w4a8 {
+            let hot_req_slots: Vec<usize> = geom
+                .iter()
+                .enumerate()
+                .map(|(l, g)| {
+                    if layer_w4a8[l] {
+                        W4A8_SLOT_BYTES
+                    } else {
+                        g.slot
+                    }
+                })
+                .collect();
+            let sum_hot_slot: usize = hot_req_slots.iter().copied().sum();
+            let min_cpu_arena = (32usize * sum_slot) as u64;
+            let avail_for_hot = free_for_experts.saturating_sub(min_cpu_arena) as usize;
+            let max_w4a8_slots = if sum_hot_slot > 0 {
+                (avail_for_hot / sum_hot_slot).min(EXPERTS)
+            } else {
+                0
+            };
+            let slices: Vec<crate::npu_prefill::MoeHotSlice> = if let Some(npu) = npu_opt {
+                if npu.supports_moe_ffn_slab() && max_w4a8_slots > 0 {
+                    match npu.alloc_moe_hot_tier(&hot_req_slots, max_w4a8_slots) {
+                        Ok(s) if s.len() == LAYERS => s,
+                        Ok(_) => Vec::new(),
+                        Err(e) => {
+                            eprintln!(
+                                "qwen4-r4: W4A8 hot-expert rpcmem tier skipped ({e}); using CPU arena + W4A8 staging"
+                            );
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let w4a8_alloc_bytes: u64 = (0..LAYERS)
+                .map(|l| {
+                    if layer_w4a8[l] {
+                        (slices.get(l).map(|s| s.slots).unwrap_or(0) * W4A8_SLOT_BYTES) as u64
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            let budget = free_for_experts
+                .saturating_sub(w4a8_alloc_bytes)
+                .clamp(2u64 << 30, total_sidecar_bytes);
+            let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
+            let cache_bytes = quota * sum_slot;
             let win_n = if quota < EXPERTS && quota >= 48 {
                 (quota / 8).clamp(16, 24)
             } else {
                 0
             };
-            quota - win_n
-        };
-
-        // Carve out the zero-copy `rpcmem` hot tier from `npu_opt` (when active and supported by
-        // the DSP skeleton), replacing those exact per-layer bytes in the CPU `Arena` (0 B net
-        // extra RAM). Each CDSP session may allocate its own `hot_n[s]` independently!
-        #[cfg(feature = "npu-prefill")]
-        let hot_slices: Vec<crate::npu_prefill::MoeHotSlice> = if let Some(npu) = npu_opt {
-            if npu.supports_moe_ffn_slab() {
-                let layer_slots: Vec<usize> = geom.iter().map(|g| g.slot).collect();
-                match npu.alloc_moe_hot_tier(&layer_slots, main_n) {
-                    Ok(slices) if slices.len() == LAYERS => slices,
-                    Ok(_) => Vec::new(),
-                    Err(e) => {
-                        eprintln!(
-                            "qwen4-r4: hot-expert rpcmem tier skipped ({e}); using CPU arena + staging"
-                        );
-                        Vec::new()
+            (slices, quota, cache_bytes, quota - win_n)
+        } else {
+            let budget = free_for_experts.clamp(2u64 << 30, total_sidecar_bytes);
+            let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
+            let cache_bytes = quota * sum_slot;
+            let win_n = if quota < EXPERTS && quota >= 48 {
+                (quota / 8).clamp(16, 24)
+            } else {
+                0
+            };
+            let main_n = quota - win_n;
+            // Carve out the zero-copy `rpcmem` hot tier from `npu_opt` (when active and supported by
+            // the DSP skeleton), replacing those exact per-layer bytes in the CPU `Arena` (0 B net
+            // extra RAM). Each CDSP session may allocate its own `hot_n[s]` independently!
+            let slices: Vec<crate::npu_prefill::MoeHotSlice> = if let Some(npu) = npu_opt {
+                if npu.supports_moe_ffn_slab() {
+                    let layer_slots: Vec<usize> = geom.iter().map(|g| g.slot).collect();
+                    match npu.alloc_moe_hot_tier(&layer_slots, main_n) {
+                        Ok(s) if s.len() == LAYERS => s,
+                        Ok(_) => Vec::new(),
+                        Err(e) => {
+                            eprintln!(
+                                "qwen4-r4: hot-expert rpcmem tier skipped ({e}); using CPU arena + staging"
+                            );
+                            Vec::new()
+                        }
                     }
+                } else {
+                    Vec::new()
                 }
             } else {
                 Vec::new()
-            }
-        } else {
-            Vec::new()
+            };
+            (slices, quota, cache_bytes, main_n)
+        };
+        #[cfg(not(feature = "npu-prefill"))]
+        let (quota, cache_bytes) = {
+            let budget = free_for_experts.clamp(2u64 << 30, total_sidecar_bytes);
+            let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
+            (quota, quota * sum_slot)
         };
 
+        let layer_native_hot_slots: Vec<usize> = (0..LAYERS)
+            .map(|l| {
+                #[cfg(feature = "npu-prefill")]
+                {
+                    if layer_w4a8[l] {
+                        0usize
+                    } else {
+                        hot_slices.get(l).map(|s| s.slots).unwrap_or(0).min(main_n)
+                    }
+                }
+                #[cfg(not(feature = "npu-prefill"))]
+                {
+                    let _ = l;
+                    0usize
+                }
+            })
+            .collect();
         let layer_hot_slots: Vec<usize> = (0..LAYERS)
             .map(|l| {
                 #[cfg(feature = "npu-prefill")]
                 {
-                    hot_slices.get(l).map(|s| s.slots).unwrap_or(0).min(main_n)
+                    if layer_w4a8[l] {
+                        hot_slices.get(l).map(|s| s.slots).unwrap_or(0)
+                    } else {
+                        layer_native_hot_slots[l]
+                    }
                 }
                 #[cfg(not(feature = "npu-prefill"))]
                 {
@@ -2264,17 +2667,30 @@ impl Qwen4Experts {
         let max_hot_slots = layer_hot_slots.iter().copied().max().unwrap_or(0);
         let hot_slots_per_layer = total_hot_slots / LAYERS;
 
-        let hot_tier_bytes: usize = geom
+        let native_hot_tier_bytes: usize = geom
             .iter()
-            .zip(&layer_hot_slots)
+            .zip(&layer_native_hot_slots)
             .map(|(g, &h)| h * g.slot)
             .sum();
+        #[cfg(feature = "npu-prefill")]
+        let w4a8_hot_tier_bytes: usize = (0..LAYERS)
+            .map(|l| {
+                if layer_w4a8[l] {
+                    layer_hot_slots[l] * W4A8_SLOT_BYTES
+                } else {
+                    0
+                }
+            })
+            .sum();
+        #[cfg(not(feature = "npu-prefill"))]
+        let w4a8_hot_tier_bytes: usize = 0;
+        let hot_tier_bytes: usize = native_hot_tier_bytes + w4a8_hot_tier_bytes;
         let arena_bytes: usize = geom
             .iter()
-            .zip(&layer_hot_slots)
+            .zip(&layer_native_hot_slots)
             .map(|(g, &h)| (quota - h) * g.slot)
             .sum();
-        debug_assert_eq!(hot_tier_bytes + arena_bytes, cache_bytes);
+        debug_assert_eq!(native_hot_tier_bytes + arena_bytes, cache_bytes);
         let arena = if arena_bytes > 0 {
             Some(
                 Arena::new(arena_bytes, false)
@@ -2285,9 +2701,15 @@ impl Qwen4Experts {
         };
 
         let mut pools = Vec::with_capacity(LAYERS);
+        #[cfg(feature = "npu-prefill")]
+        let mut w4a8_hot = if any_layer_w4a8 {
+            Vec::with_capacity(LAYERS)
+        } else {
+            Vec::new()
+        };
         let mut aoff = 0usize;
         for (l, g) in geom.iter().enumerate() {
-            let hot_n = layer_hot_slots[l];
+            let hot_n = layer_native_hot_slots[l];
             let cpu_slots = quota - hot_n;
             let cpu_base = if cpu_slots > 0 {
                 match arena {
@@ -2317,6 +2739,18 @@ impl Qwen4Experts {
             };
             #[cfg(not(feature = "npu-prefill"))]
             let hot_slots_vec: Vec<HotSlot> = Vec::new();
+            #[cfg(feature = "npu-prefill")]
+            if any_layer_w4a8 {
+                if layer_w4a8[l] {
+                    if let Some(sl) = hot_slices.get(l) {
+                        w4a8_hot.push(W4a8LayerHotCache::from_slice(sl));
+                    } else {
+                        w4a8_hot.push(W4a8LayerHotCache::empty());
+                    }
+                } else {
+                    w4a8_hot.push(W4a8LayerHotCache::empty());
+                }
+            }
             pools.push(LayerPool::new_tiered_slots(
                 g.slot,
                 quota,
@@ -2402,8 +2836,13 @@ impl Qwen4Experts {
         } else {
             format!("{min_hot_slots}..{max_hot_slots}/layer (avg {hot_slots_per_layer}, {total_hot_slots} total)")
         };
+        let w4a8_tag = if any_layer_w4a8 {
+            ", w4a8_moe=true"
+        } else {
+            ""
+        };
         eprintln!(
-            "qwen4-r4: cache {:.2} GiB ({quota}/{EXPERTS} experts/layer, {:.0}% resident, hot_rpcmem={hot_desc} [{:.2} GiB], cpu_arena={:.2} GiB, MemAvailable {:.2} GiB)",
+            "qwen4-r4: cache {:.2} GiB ({quota}/{EXPERTS} experts/layer, {:.0}% resident, hot_rpcmem={hot_desc} [{:.2} GiB]{w4a8_tag}, cpu_arena={:.2} GiB, MemAvailable {:.2} GiB)",
             cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             quota as f64 * 100.0 / EXPERTS as f64,
             hot_tier_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -2466,6 +2905,8 @@ impl Qwen4Experts {
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                w4a8_hot,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch,
@@ -4692,23 +5133,41 @@ impl Qwen4Experts {
             }
             self.barrier.wait(nth);
         }
-        let bytes = 2 * g.gate_bytes + g.down_bytes;
-        const W_CHUNKS: usize = 4;
-        let total_copies = w.copies.len() * W_CHUNKS;
-        loop {
-            let part = w.next_copy.fetch_add(1, Relaxed);
-            if part >= total_copies {
-                break;
+        if w.is_w4a8 {
+            let total_packs = w.w4a8_packs.len() * 3;
+            loop {
+                let part = w.next_copy.fetch_add(1, Relaxed);
+                if part >= total_packs {
+                    break;
+                }
+                let (local, dst_addr, _) = w.w4a8_packs[part / 3];
+                let mat = part % 3;
+                pack_expert_mat_to_w4a8(
+                    g,
+                    sh.b_wave_entries[0][local].ptr,
+                    dst_addr as *mut u8,
+                    mat,
+                );
             }
-            let (local, off) = w.copies[part / W_CHUNKS];
-            let ch = part % W_CHUNKS;
-            let lo = bytes * ch / W_CHUNKS;
-            let hi = bytes * (ch + 1) / W_CHUNKS;
-            std::ptr::copy_nonoverlapping(
-                sh.b_wave_entries[0][local].ptr.add(lo),
-                st.w.ptr.add(off + lo),
-                hi - lo,
-            );
+        } else {
+            let bytes = 2 * g.gate_bytes + g.down_bytes;
+            const W_CHUNKS: usize = 4;
+            let total_copies = w.copies.len() * W_CHUNKS;
+            loop {
+                let part = w.next_copy.fetch_add(1, Relaxed);
+                if part >= total_copies {
+                    break;
+                }
+                let (local, off) = w.copies[part / W_CHUNKS];
+                let ch = part % W_CHUNKS;
+                let lo = bytes * ch / W_CHUNKS;
+                let hi = bytes * (ch + 1) / W_CHUNKS;
+                std::ptr::copy_nonoverlapping(
+                    sh.b_wave_entries[0][local].ptr.add(lo),
+                    st.w.ptr.add(off + lo),
+                    hi - lo,
+                );
+            }
         }
         if !w.gather_rows {
             let start = sh.b_wave_bounds[0].0;
@@ -4734,11 +5193,20 @@ impl Qwen4Experts {
         }
         self.barrier.wait(nth);
         if ith == 0 {
-            // All threads finished `w.copies` into `st.w` -> commit staged cold-expert tags.
+            // All threads finished `w.copies` / `w.w4a8_packs` -> commit staged tags & W4A8 hot slots.
             let sess = st.w.session as usize;
             let sh_mut = &mut *self.sh.get();
             if let Some(cache) = sh_mut.moe_w_caches.get_mut(sess) {
                 cache.commit_tags(&sh_mut.moe_waves[idx].staged_tags);
+            }
+            if sh_mut.moe_waves[idx].is_w4a8 {
+                if let Some(hot) = sh_mut.w4a8_hot.get_mut(c.il as usize) {
+                    for &(_, _, hot_commit) in &sh_mut.moe_waves[idx].w4a8_packs {
+                        if let Some((slot_idx, exp_id)) = hot_commit {
+                            hot.commit_packed(slot_idx, exp_id as usize);
+                        }
+                    }
+                }
             }
             let x_failed = sh_mut.moe_x_failed.load(Acquire);
             let w = &sh_mut.moe_waves[idx];
@@ -4791,7 +5259,12 @@ impl Qwen4Experts {
             match npu.wait_moe_ffn() {
                 Ok(_) => {
                     npu.record_moe_experts(w.locals.len() as u64);
-                    npu.record_moe_zero_copy_experts((w.locals.len() - w.copies.len()) as u64);
+                    let staged = if w.is_w4a8 {
+                        w.w4a8_packs.len()
+                    } else {
+                        w.copies.len()
+                    };
+                    npu.record_moe_zero_copy_experts((w.locals.len() - staged) as u64);
                 }
                 Err(e) => {
                     eprintln!("qwen4-npu: MoE wave {idx} wait fallback: {e}");
@@ -6140,53 +6613,60 @@ impl Qwen4Experts {
                             sh.moe_gather_rows = false;
                             sh.moe_x_failed.store(false, Relaxed);
                             if nt >= 64 && n_waves > 0 && sh.b_wave_entries[0].len() >= 4 {
-                                if let (Some(npu_ptr), Some(gk), Some(dk)) = (
-                                    self.npu,
-                                    g.gate_layout.npu_moe_kind(),
-                                    g.down_layout.npu_moe_kind(),
-                                ) {
+                                if let Some(npu_ptr) = self.npu {
                                     let npu = &*npu_ptr;
-                                    if let Some(staging) = npu.moe_staging_for_layer(l) {
-                                        let (w0_start, w0_end) = sh.b_wave_bounds[0];
-                                        let exp_bytes = 2 * g.gate_bytes + g.down_bytes;
-                                        let multiwave = moe_multiwave_enabled();
-                                        let banks = if multiwave { 2 } else { 1 };
-                                        let stride = exp_bytes.div_ceil(128) * 128;
-                                        let sess = staging.w.session as usize;
-                                        if sh.moe_w_caches.len() <= sess {
-                                            sh.moe_w_caches
-                                                .resize_with(sess + 1, MoeWBankCache::default);
-                                        }
-                                        sh.moe_w_caches[sess].prepare(staging, stride, banks);
-                                        let gather_rows = can_use_moe_gather_rows(
-                                            npu.supports_moe_ffn_gather_rows(),
-                                            nt,
-                                            staging.x.len,
-                                            npu.vtcm_bytes(),
-                                            gk,
-                                            dk,
-                                        );
-                                        sh.moe_waves = plan_moe_waves_cached(
-                                            &sh.b_pairs[w0_start..w0_end],
-                                            &sh.b_wave_entries[0],
-                                            staging,
-                                            npu.supports_moe_ffn_slab(),
-                                            gather_rows,
-                                            exp_bytes,
-                                            gk,
-                                            dk,
-                                            nth,
-                                            is_launch_only || is_prep_steal,
-                                            multiwave,
-                                            Some(&sh.moe_w_caches[sess]),
-                                            l,
-                                            &sh.b_experts[w0_start..w0_end],
-                                        );
-                                        npu_moe_e =
-                                            sh.moe_waves.iter().map(|w| w.locals.len()).sum();
-                                        if npu_moe_e > 0 {
-                                            sh.npu_moe_staging = Some(staging);
-                                            sh.moe_gather_rows = gather_rows;
+                                    if let Some((gk, dk, exp_bytes, is_w4a8)) =
+                                        resolve_layer_moe_dispatch(&g, npu)
+                                    {
+                                        if let Some(staging) = npu.moe_staging_for_layer(l) {
+                                            let (w0_start, w0_end) = sh.b_wave_bounds[0];
+                                            let multiwave = moe_multiwave_enabled();
+                                            let banks = if multiwave { 2 } else { 1 };
+                                            let stride = exp_bytes.div_ceil(128) * 128;
+                                            let sess = staging.w.session as usize;
+                                            if sh.moe_w_caches.len() <= sess {
+                                                sh.moe_w_caches
+                                                    .resize_with(sess + 1, MoeWBankCache::default);
+                                            }
+                                            sh.moe_w_caches[sess]
+                                                .prepare_with_kind(staging, stride, banks, is_w4a8);
+                                            let gather_rows = can_use_moe_gather_rows(
+                                                npu.supports_moe_ffn_gather_rows(),
+                                                nt,
+                                                staging.x.len,
+                                                npu.vtcm_bytes(),
+                                                gk,
+                                                dk,
+                                            );
+                                            let w4a8_hot = if is_w4a8 {
+                                                sh.w4a8_hot.get_mut(l)
+                                            } else {
+                                                None
+                                            };
+                                            sh.moe_waves = plan_moe_waves_impl(
+                                                &sh.b_pairs[w0_start..w0_end],
+                                                &sh.b_wave_entries[0],
+                                                staging,
+                                                npu.supports_moe_ffn_slab(),
+                                                gather_rows,
+                                                exp_bytes,
+                                                gk,
+                                                dk,
+                                                nth,
+                                                is_launch_only || is_prep_steal,
+                                                multiwave,
+                                                Some(&sh.moe_w_caches[sess]),
+                                                l,
+                                                &sh.b_experts[w0_start..w0_end],
+                                                is_w4a8,
+                                                w4a8_hot,
+                                            );
+                                            npu_moe_e =
+                                                sh.moe_waves.iter().map(|w| w.locals.len()).sum();
+                                            if npu_moe_e > 0 {
+                                                sh.npu_moe_staging = Some(staging);
+                                                sh.moe_gather_rows = gather_rows;
+                                            }
                                         }
                                     }
                                 }
@@ -6874,7 +7354,7 @@ impl Qwen4Experts {
 #[cfg(feature = "npu-prefill")]
 #[derive(Default, Clone)]
 struct MoeWBankCache {
-    key: (u32, u32, usize, usize, usize, usize),
+    key: (u32, u32, usize, usize, usize, usize, bool),
     tags: Vec<Option<(u16, u16, u32)>>,
     slots_per_bank: usize,
     w_half: usize,
@@ -6884,7 +7364,18 @@ struct MoeWBankCache {
 
 #[cfg(feature = "npu-prefill")]
 impl MoeWBankCache {
+    #[cfg(test)]
     fn prepare(&mut self, st: crate::npu_prefill::MoeStaging, stride: usize, banks: usize) {
+        self.prepare_with_kind(st, stride, banks, false);
+    }
+
+    fn prepare_with_kind(
+        &mut self,
+        st: crate::npu_prefill::MoeStaging,
+        stride: usize,
+        banks: usize,
+        is_w4a8: bool,
+    ) {
         let key = (
             st.w.session,
             st.w.slot,
@@ -6892,6 +7383,7 @@ impl MoeWBankCache {
             st.w.len,
             stride,
             banks,
+            is_w4a8,
         );
         if self.key != key {
             self.key = key;
@@ -6971,6 +7463,12 @@ struct MoeWave {
     tok_idx: Vec<u16>,
     /// `(local, byte_off_in_st_w)` cold experts that must be copied into `st.w` for this wave.
     copies: Vec<(usize, usize)>,
+    /// True when this wave dispatches Wave 12 `OXN_MOE_W_W4A8` (`w4a8_packs` replaces `copies`).
+    is_w4a8: bool,
+    /// `(local, dst_ptr_addr, hot_commit)` experts packed into `OXN_MOE_W_W4A8` for this wave
+    /// (`hot_commit = Some((hot_slot_idx, expert_id))` commits into `W4a8LayerHotCache`,
+    /// `None` packs into transient `st.w`).
+    w4a8_packs: Vec<(usize, usize, Option<(usize, u16)>)>,
     /// `(global_slot_idx_in_cache, (layer, expert_id, bytes))` tags committed after `copies` finish.
     staged_tags: Vec<(usize, (u16, u16, u32))>,
     /// `(wave_expert_idx, row_tile_idx)` where `wave_expert_idx` indexes `locals` and `y_offs`.
@@ -7055,7 +7553,7 @@ fn plan_moe_waves(
     )
 }
 
-#[cfg(feature = "npu-prefill")]
+#[cfg(all(test, feature = "npu-prefill"))]
 #[allow(clippy::too_many_arguments)]
 fn plan_moe_waves_cached(
     pairs: &[Vec<(u32, u32)>],
@@ -7072,6 +7570,46 @@ fn plan_moe_waves_cached(
     cache: Option<&MoeWBankCache>,
     layer: usize,
     experts: &[u32],
+) -> Vec<MoeWave> {
+    plan_moe_waves_impl(
+        pairs,
+        ready,
+        st,
+        slab,
+        gather_rows,
+        bytes,
+        gate_kind,
+        down_kind,
+        nth,
+        overlap,
+        multiwave,
+        cache,
+        layer,
+        experts,
+        false,
+        None,
+    )
+}
+
+#[cfg(feature = "npu-prefill")]
+#[allow(clippy::too_many_arguments)]
+fn plan_moe_waves_impl(
+    pairs: &[Vec<(u32, u32)>],
+    ready: &[Entry],
+    st: crate::npu_prefill::MoeStaging,
+    slab: bool,
+    gather_rows: bool,
+    bytes: usize,
+    gate_kind: u32,
+    down_kind: u32,
+    nth: usize,
+    overlap: bool,
+    multiwave: bool,
+    cache: Option<&MoeWBankCache>,
+    layer: usize,
+    experts: &[u32],
+    is_w4a8: bool,
+    mut w4a8_hot: Option<&mut W4a8LayerHotCache>,
 ) -> Vec<MoeWave> {
     let pct = resolve_moe_pct(
         std::env::var("OXE_NPU_MOE_PCT").ok().as_deref(),
@@ -7143,6 +7681,96 @@ fn plan_moe_waves_cached(
         return waves;
     }
 
+    // Phase 1.5 (Wave 12 W4A8 only): assign zero-copy hot-tier `rpcmem` slots from
+    // `W4a8LayerHotCache`. Never alters `0..hmx_limit` membership; evicts only cold slots whose
+    // owner is absent from `0..hmx_limit` so in-flight multi-wave HMX jobs never alias.
+    let mut w4a8_hot_assign: Vec<Option<(usize, bool)>> = if is_w4a8 {
+        vec![None; hmx_limit]
+    } else {
+        Vec::new()
+    };
+    if is_w4a8 && slab && experts.len() >= hmx_limit {
+        if let Some(hot) = w4a8_hot.as_deref_mut() {
+            if !hot.slots.is_empty() {
+                hot.tick = hot.tick.wrapping_add(1);
+                let mut in_hmx = [false; EXPERTS];
+                for local in 0..hmx_limit {
+                    let e = experts[local] as usize;
+                    if e < EXPERTS {
+                        in_hmx[e] = true;
+                        hot.freq[e] = hot.freq[e].saturating_add(pairs[local].len() as u64);
+                    }
+                }
+                let mut claimed = vec![false; hot.slots.len()];
+                // First keep all already-resident W4A8 hot-tier experts (0 pack, 0 memcpy).
+                for local in 0..hmx_limit {
+                    let e = experts[local] as usize;
+                    if e < EXPERTS {
+                        let s = hot.exp_to_slot[e];
+                        if s >= 0 && (s as usize) < hot.slots.len() {
+                            let su = s as usize;
+                            claimed[su] = true;
+                            hot.last_used[su] = hot.tick;
+                            w4a8_hot_assign[local] = Some((su, false));
+                        }
+                    }
+                }
+                // Fill empty hot slots first (zero extra work vs staging), then bounded promotion.
+                let mut promotes = 0usize;
+                for local in 0..hmx_limit {
+                    if w4a8_hot_assign[local].is_some() {
+                        continue;
+                    }
+                    let e = experts[local] as usize;
+                    if e >= EXPERTS {
+                        continue;
+                    }
+                    if let Some(empty_s) =
+                        (0..hot.slots.len()).find(|&s| hot.slot_to_exp[s] < 0 && !claimed[s])
+                    {
+                        claimed[empty_s] = true;
+                        w4a8_hot_assign[local] = Some((empty_s, true));
+                        continue;
+                    }
+                    if promotes >= MAX_W4A8_PROMOTES_PER_CALL {
+                        continue;
+                    }
+                    let cand_freq = hot.freq[e];
+                    let mut victim: Option<(usize, usize, u64, u64)> = None;
+                    for s in 0..hot.slots.len() {
+                        if claimed[s] {
+                            continue;
+                        }
+                        let old_e = hot.slot_to_exp[s];
+                        if old_e < 0 {
+                            continue;
+                        }
+                        let old_u = old_e as usize;
+                        if old_u < EXPERTS && in_hmx[old_u] {
+                            continue;
+                        }
+                        let old_f = if old_u < EXPERTS { hot.freq[old_u] } else { 0 };
+                        let old_lu = hot.last_used[s];
+                        if old_f < cand_freq
+                            && victim.map_or(true, |(_, _, bf, blu)| (old_f, old_lu) < (bf, blu))
+                        {
+                            victim = Some((s, old_u, old_f, old_lu));
+                        }
+                    }
+                    if let Some((vs, old_u, _, _)) = victim {
+                        if old_u < EXPERTS && hot.exp_to_slot[old_u] == vs as i32 {
+                            hot.exp_to_slot[old_u] = -1;
+                        }
+                        hot.slot_to_exp[vs] = -1;
+                        claimed[vs] = true;
+                        w4a8_hot_assign[local] = Some((vs, true));
+                        promotes += 1;
+                    }
+                }
+            }
+        }
+    }
+
     // Shadow tag state for `st.w` across the waves planned in this call (committed to the live
     // `MoeWBankCache` only AFTER `launch_moe_wave` finishes copying each wave's `w.copies`).
     let can_cache = cache.is_some()
@@ -7157,6 +7785,7 @@ fn plan_moe_waves_cached(
             st.w.len,
             stride,
             banks,
+            is_w4a8,
         );
         if can_cache && c.key == key && c.tags.len() == banks * slots_per_bank {
             c.tags.clone()
@@ -7183,12 +7812,14 @@ fn plan_moe_waves_cached(
     let mut remaining = hmx_limit;
     let mut bank_pinned = vec![false; slots_per_bank];
     let mut copy_wi = Vec::new();
+    let mut pack_wi = Vec::new();
 
     while remaining > 0 {
         let bank = waves.len() % banks;
         let bank_base = bank * slots_per_bank;
         bank_pinned.fill(false);
         copy_wi.clear();
+        pack_wi.clear();
         let mut used_bank_slots = 0usize;
         let args = oxn::MoeFfnArgs {
             x_slot: st.x.slot,
@@ -7214,6 +7845,8 @@ fn plan_moe_waves_cached(
             gather_rows,
             tok_idx: Vec::new(),
             copies: Vec::new(),
+            is_w4a8,
+            w4a8_packs: Vec::new(),
             staged_tags: Vec::new(),
             tiles: Vec::new(),
             next_copy: AtomicUsize::new(0),
@@ -7244,15 +7877,21 @@ fn plan_moe_waves_cached(
             w.tiles.extend((0..rows).map(|rt| (wi, rt)));
         };
 
-        // Pass 2a: Prioritize cold experts already staged in `bank` (0 memcpy, pinned in-place).
+        // Pass 2a: Prioritize cold experts already staged in `bank` (0 memcpy / 0 pack, pinned in-place).
         if can_cache {
             for local in 0..hmx_limit {
                 if assigned[local] {
                     continue;
                 }
-                let entry = ready[local];
-                if slab && entry.is_npu_zero_copy() {
-                    continue;
+                if is_w4a8 {
+                    if w4a8_hot_assign[local].is_some() {
+                        continue;
+                    }
+                } else {
+                    let entry = ready[local];
+                    if slab && entry.is_npu_zero_copy() {
+                        continue;
+                    }
                 }
                 if used_bank_slots >= slots_per_bank {
                     break;
@@ -7288,7 +7927,11 @@ fn plan_moe_waves_cached(
             let rows = np.div_ceil(32);
             let nd = rows.div_ceil(16);
             let entry = ready[local];
-            let zc = slab && entry.is_npu_zero_copy();
+            let zc = if is_w4a8 {
+                w4a8_hot_assign[local].is_some()
+            } else {
+                slab && entry.is_npu_zero_copy()
+            };
             if (w.tiles.len() + rows) * tile_bytes > xy_half
                 || !d_fits(w.descs.len() + nd, w.tiles.len() + rows)
             {
@@ -7301,7 +7944,45 @@ fn plan_moe_waves_cached(
                 continue;
             }
             let wi = w.locals.len();
-            let (slot, woff) = if zc {
+            let (slot, woff) = if is_w4a8 {
+                if let Some((hs_idx, needs_pack)) = w4a8_hot_assign[local] {
+                    let hs = w4a8_hot.as_deref().unwrap().slots[hs_idx];
+                    if needs_pack {
+                        w.w4a8_packs.push((
+                            local,
+                            hs.ptr as usize,
+                            Some((hs_idx, experts[local] as u16)),
+                        ));
+                        pack_wi.push(wi);
+                    }
+                    (hs.slab_slot, hs.slab_off)
+                } else {
+                    let cur_l = layer as u16;
+                    let s = (0..slots_per_bank)
+                        .find(|&s| !bank_pinned[s] && sim_tags[bank_base + s].is_none())
+                        .or_else(|| {
+                            (0..slots_per_bank).find(|&s| {
+                                !bank_pinned[s]
+                                    && sim_tags[bank_base + s].is_some_and(|t| t.0 != cur_l)
+                            })
+                        })
+                        .or_else(|| (0..slots_per_bank).find(|&s| !bank_pinned[s]))
+                        .unwrap();
+                    let off = bank * w_half + s * stride;
+                    bank_pinned[s] = true;
+                    used_bank_slots += 1;
+                    // SAFETY: `off + bytes <= st.w.len` by `slots_per_bank` bound.
+                    let dst_addr = unsafe { st.w.ptr.add(off) as usize };
+                    w.w4a8_packs.push((local, dst_addr, None));
+                    pack_wi.push(wi);
+                    if can_cache {
+                        let tag = (cur_l, experts[local] as u16, bytes as u32);
+                        sim_tags[bank_base + s] = Some(tag);
+                        w.staged_tags.push((bank_base + s, tag));
+                    }
+                    (st.w.slot, off as u32)
+                }
+            } else if zc {
                 (entry.npu_slot, entry.npu_off)
             } else {
                 // Pick an unpinned slot in `bank`, preferring empty or other-layer slots so any
@@ -7347,6 +8028,7 @@ fn plan_moe_waves_cached(
                     .partition_point(|d| (d.y_off as usize) < w.y_offs[ea]);
                 let ta = w.tiles.partition_point(|&(wi, _)| wi < ea);
                 let ca = copy_wi.partition_point(|&wi| wi < ea);
+                let pa = pack_wi.partition_point(|&wi| wi < ea);
                 let mut args_b = w.args;
                 args_b.d_off = st.d_off + 4096;
                 args_b.experts = (w.descs.len() - da) as u32;
@@ -7354,8 +8036,16 @@ fn plan_moe_waves_cached(
                 for (wi, _) in &mut b_tiles {
                     *wi -= ea;
                 }
-                let b_staged = if w.staged_tags.len() >= ca {
-                    w.staged_tags.split_off(ca)
+                let b_staged_split = if is_w4a8 {
+                    w.w4a8_packs[..pa]
+                        .iter()
+                        .filter(|&&(_, _, hc)| hc.is_none())
+                        .count()
+                } else {
+                    ca
+                };
+                let b_staged = if w.staged_tags.len() >= b_staged_split {
+                    w.staged_tags.split_off(b_staged_split)
                 } else {
                     Vec::new()
                 };
@@ -7373,6 +8063,8 @@ fn plan_moe_waves_cached(
                     gather_rows,
                     tok_idx: Vec::new(),
                     copies: w.copies.split_off(ca),
+                    is_w4a8,
+                    w4a8_packs: w.w4a8_packs.split_off(pa),
                     staged_tags: b_staged,
                     tiles: b_tiles,
                     next_copy: AtomicUsize::new(0),
@@ -7996,6 +8688,8 @@ mod mid_verify_tests {
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                w4a8_hot: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -9313,6 +10007,8 @@ mod tests {
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                w4a8_hot: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -9694,6 +10390,8 @@ mod tests {
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                w4a8_hot: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: (0..16)
@@ -10245,6 +10943,8 @@ mod tests {
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                w4a8_hot: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -11169,6 +11869,8 @@ mod tests {
                 moe_x_failed: AtomicBool::new(false),
                 #[cfg(feature = "npu-prefill")]
                 moe_w_caches: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
+                w4a8_hot: Vec::new(),
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: (0..8)
@@ -11599,5 +12301,606 @@ mod tests {
         );
         assert_eq!(warm_issued, 0);
         assert!(reqs.is_empty());
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn v0516_qwen4_w4a8_moe_wiring_and_parity() {
+        use crate::npu_prefill::{Qwen4NpuPrefill, TestW4a8MoeModeGuard};
+
+        let make_geom = |w: W, layout: ExpertLayout| -> LayerGeom {
+            let gb = layout.row_bytes(w, N_EMBD) * FF_EXP;
+            let db = layout.row_bytes(w, FF_EXP) * N_EMBD;
+            let rec = 2 * gb + db;
+            LayerGeom {
+                gate_w: w,
+                down_w: w,
+                gate_layout: layout,
+                down_layout: layout,
+                gate_bytes: gb,
+                down_bytes: db,
+                record: rec,
+                slot: rec.div_ceil(4096) * 4096,
+                base_off: 0,
+            }
+        };
+
+        let g_q4k = make_geom(W::Q4K, ExpertLayout::Repack8x8(kernels_sys::QType::Q4K));
+        let g_q5k = make_geom(W::Q5K, ExpertLayout::Repack8x8(kernels_sys::QType::Q5K));
+        let g_q6k = make_geom(W::Q6K, ExpertLayout::Repack8x8(kernels_sys::QType::Q6K));
+        let g_lut4 = make_geom(W::Iq4Xs, ExpertLayout::Lut4(0));
+
+        // 1. Default (`Off`) stays strictly on native Q4_K / Q5_K / LUT4_IQ4_XS (zero behavior change).
+        {
+            let _guard = TestW4a8MoeModeGuard::set(oxn::wfmt::W4a8MoeMode::Off);
+            let npu_off = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20);
+            assert!(!npu_off.moe_w4a8_active());
+            assert_eq!(
+                resolve_layer_moe_dispatch(&g_q4k, &npu_off),
+                Some((
+                    oxn::MOE_KIND_Q4K_8X8,
+                    oxn::MOE_KIND_Q4K_8X8,
+                    g_q4k.record,
+                    false
+                ))
+            );
+            assert_eq!(
+                resolve_layer_moe_dispatch(&g_q5k, &npu_off),
+                Some((
+                    oxn::MOE_KIND_Q5K_8X8,
+                    oxn::MOE_KIND_Q5K_8X8,
+                    g_q5k.record,
+                    false
+                ))
+            );
+            assert_eq!(
+                resolve_layer_moe_dispatch(&g_lut4, &npu_off),
+                Some((
+                    oxn::MOE_KIND_LUT4_IQ4_XS,
+                    oxn::MOE_KIND_LUT4_IQ4_XS,
+                    g_lut4.record,
+                    false
+                ))
+            );
+            // Q6_K is not natively supported by Qwen4's legacy MoE path when W4A8 is off.
+            assert_eq!(resolve_layer_moe_dispatch(&g_q6k, &npu_off), None);
+        }
+
+        // 2. Wave 11 skeleton backward compat (`CAP_W4A8_MOE` absent) with `OXN_W4A8_MOE=auto|1`
+        //    must fall back cleanly to native Q4_K / Q5_K / LUT4.
+        for mode in [oxn::wfmt::W4a8MoeMode::Auto, oxn::wfmt::W4a8MoeMode::On] {
+            let _guard = TestW4a8MoeModeGuard::set(mode);
+            let wave11_caps = oxn::CAPS_ALL & !oxn::CAP_W4A8_MOE;
+            let npu_w11 = Qwen4NpuPrefill::open_for_moe_test(wave11_caps, 32 << 20);
+            assert!(!npu_w11.supports_moe_ffn_w4a8());
+            assert!(!npu_w11.moe_w4a8_active());
+            assert_eq!(
+                resolve_layer_moe_dispatch(&g_q4k, &npu_w11),
+                Some((
+                    oxn::MOE_KIND_Q4K_8X8,
+                    oxn::MOE_KIND_Q4K_8X8,
+                    g_q4k.record,
+                    false
+                ))
+            );
+        }
+
+        // 3. `OXN_W4A8_MOE=auto` with `CAP_W4A8_MOE` activates `MOE_KIND_W4A8` (`1.52 MiB/expert`
+        //    vs `1.69 MiB` Q4_K — fits MORE hot experts per FastRPC slab!).
+        let _guard_auto = TestW4a8MoeModeGuard::set(oxn::wfmt::W4a8MoeMode::Auto);
+        let npu_w4a8 = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20);
+        assert!(npu_w4a8.supports_moe_ffn_w4a8());
+        assert!(npu_w4a8.moe_w4a8_active());
+        assert_eq!(W4A8_EXP_BYTES, 1_597_440);
+        assert_eq!(W4A8_SLOT_BYTES, 1_597_440);
+        assert!(
+            W4A8_SLOT_BYTES < g_q4k.slot,
+            "W4A8 slot ({W4A8_SLOT_BYTES} B) must be smaller than Q4_K slot ({} B)",
+            g_q4k.slot
+        );
+        let (q4k_hot_n, _) =
+            crate::npu_prefill::plan_hot_slabs(&[g_q4k.slot; 10], 32, 256 << 20, 8, 32 << 20);
+        let (w4a8_hot_n, _) =
+            crate::npu_prefill::plan_hot_slabs(&[W4A8_SLOT_BYTES; 10], 32, 256 << 20, 8, 32 << 20);
+        assert!(
+            w4a8_hot_n > q4k_hot_n,
+            "W4A8 ({w4a8_hot_n} hot/layer) must fit more hot experts per slab than Q4_K ({q4k_hot_n})"
+        );
+        for (name, g) in [
+            ("q4k", &g_q4k),
+            ("q5k", &g_q5k),
+            ("q6k", &g_q6k),
+            ("lut4_iq4_xs", &g_lut4),
+        ] {
+            assert_eq!(
+                resolve_layer_moe_dispatch(g, &npu_w4a8),
+                Some((oxn::MOE_KIND_W4A8, oxn::MOE_KIND_W4A8, W4A8_EXP_BYTES, true)),
+                "{name} must dispatch to OXN_MOE_W_W4A8 when OXN_W4A8_MOE=auto + CAP_W4A8_MOE"
+            );
+        }
+
+        // 4. Build deterministic Q4_K_8x8, Q5_K_8x8, Q6_K_8x8, and LUT4_IQ4_XS matrices & verify
+        //    W4A8 packer accuracy against exact FP32 dequantized source weights.
+        let mut seed = 0x5160_4a80_cafe_babeu64;
+        let next_u64 = |s: &mut u64| {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        let next_f32 = |s: &mut u64| ((next_u64(s) >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0;
+
+        let cosine = |a: &[f32], b: &[f32]| -> f64 {
+            assert_eq!(a.len(), b.len());
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+        };
+
+        let make_qk_8x8_and_f32 =
+            |qt: kernels_sys::QType, rows: usize, k: usize, s: &mut u64| -> (Vec<u8>, Vec<f32>) {
+                let rb = qt.row_bytes(k);
+                let mut raw = vec![0u8; rows * rb];
+                for b in &mut raw {
+                    *b = (next_u64(s) >> 56) as u8;
+                }
+                let nb = k / 256;
+                let bb = qt.block_bytes();
+                for r in 0..rows {
+                    for b in 0..nb {
+                        let off = r * rb + b * bb;
+                        match qt {
+                            kernels_sys::QType::Q4K | kernels_sys::QType::Q5K => {
+                                raw[off] = 0x00;
+                                raw[off + 1] = 0x10; // d = 2^-12 (~2.44e-4)
+                                raw[off + 2] = 0x00;
+                                raw[off + 3] = 0x0c; // dmin = 2^-13 (~1.22e-4)
+                            }
+                            kernels_sys::QType::Q6K => {
+                                raw[off + 208] = 0x00;
+                                raw[off + 209] = 0x10; // d = 2^-12
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut f32_w = vec![0.0f32; rows * k];
+                for r in 0..rows {
+                    kernels_sys::dequantize_row(
+                        qt,
+                        &raw[r * rb..(r + 1) * rb],
+                        &mut f32_w[r * k..(r + 1) * k],
+                    );
+                }
+                let mut packed = vec![0u8; raw.len()];
+                kernels_sys::repack(qt, &raw, &mut packed, rows, k);
+                (packed, f32_w)
+            };
+
+        // Verify Q5_K_8x8, Q6_K_8x8, and LUT4_IQ4_XS direct packers produce high-cosine W4A8 weights.
+        for (qt, layout, w) in [
+            (
+                kernels_sys::QType::Q5K,
+                ExpertLayout::Repack8x8(kernels_sys::QType::Q5K),
+                W::Q5K,
+            ),
+            (
+                kernels_sys::QType::Q6K,
+                ExpertLayout::Repack8x8(kernels_sys::QType::Q6K),
+                W::Q6K,
+            ),
+        ] {
+            let (packed, f32_ref) = make_qk_8x8_and_f32(qt, FF_EXP, N_EMBD, &mut seed);
+            let mut w4a8_dst = vec![0u8; W4A8_GATE_BYTES];
+            unsafe {
+                pack_expert_matrix_to_w4a8(
+                    layout,
+                    w,
+                    packed.as_ptr(),
+                    packed.len(),
+                    FF_EXP,
+                    N_EMBD,
+                    &mut w4a8_dst,
+                );
+            }
+            let deq = oxn::wfmt::deq_moe_w4a8_matrix_f32(&w4a8_dst, FF_EXP, N_EMBD);
+            let c = cosine(&deq, &f32_ref);
+            assert!(c >= 0.985, "{qt:?} -> W4A8 weight cosine too low: {c:.6}");
+        }
+        // Synthetic block_lut4_r4 (IQ4_XS) matrix parity vs exact LUT4 dequant.
+        {
+            const T0: [i8; 16] = [
+                -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+            ];
+            let no = FF_EXP / 32;
+            let nb = N_EMBD / 256;
+            let strip_b = 8 * nb * 560;
+            let mut lut4_src = vec![0u8; no * strip_b];
+            let mut lut4_ref = vec![0.0f32; FF_EXP * N_EMBD];
+            for ot in 0..no {
+                for g in 0..8 {
+                    for kb in 0..nb {
+                        let b = &mut lut4_src[ot * strip_b + (g * nb + kb) * 560
+                            ..ot * strip_b + (g * nb + kb + 1) * 560];
+                        let mut df = [0.0f32; 4];
+                        for r in 0..4 {
+                            df[r] = 1e-4 * (1.0 + 0.25 * r as f32);
+                            b[r * 4..(r + 1) * 4].copy_from_slice(&df[r].to_le_bytes());
+                        }
+                        for ib in 0..8 {
+                            for r in 0..4 {
+                                let sb = (((next_u64(&mut seed) >> 56) as i8) % 15).clamp(-15, 15);
+                                b[16 + ib * 4 + r] = sb as u8;
+                            }
+                            for idx in 0..64 {
+                                b[48 + ib * 64 + idx] = (next_u64(&mut seed) >> 56) as u8;
+                            }
+                            for r in 0..4 {
+                                let row = ot * 32 + g * 4 + r;
+                                let sc = df[r] * (b[16 + ib * 4 + r] as i8) as f32;
+                                let hi = r >= 2;
+                                let pair = r & 1;
+                                for kl in 0..32 {
+                                    let qbyte =
+                                        b[48 + ib * 64 + (kl >> 3) * 16 + pair * 8 + (kl & 7)];
+                                    let nib = if hi { qbyte >> 4 } else { qbyte & 0x0f } as usize;
+                                    lut4_ref[row * N_EMBD + kb * 256 + ib * 32 + kl] =
+                                        sc * T0[nib] as f32;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut w4a8_dst = vec![0u8; W4A8_GATE_BYTES];
+            pack_moe_w4a8_from_lut4(0, &mut w4a8_dst, &lut4_src, FF_EXP, N_EMBD);
+            let deq = oxn::wfmt::deq_moe_w4a8_matrix_f32(&w4a8_dst, FF_EXP, N_EMBD);
+            let c = cosine(&deq, &lut4_ref);
+            assert!(
+                c >= 0.985,
+                "LUT4_IQ4_XS -> W4A8 weight cosine too low: {c:.6}"
+            );
+        }
+
+        // 5. End-to-end `Emu::with_moe_caps(8 << 20, 1, CAPS_ALL)` execution & FP32 reference parity
+        //    covering BOTH hot-expert zero-copy `rpcmem` slabs (`W4a8LayerHotCache`) AND transient
+        //    staging (`st.w` + `MoeWBankCache`), multiwave + A/B split, gather_rows + host-gather,
+        //    and fused `xyd` staging!
+        const NT: usize = 96;
+        const N_EXP: usize = 12;
+        let mut src_x = vec![0.0f32; NT * N_EMBD];
+        for v in &mut src_x {
+            *v = next_f32(&mut seed) * 1.2;
+        }
+        let mut exp_buf = vec![0u8; N_EXP * g_q4k.slot];
+        let mut ref_g = Vec::with_capacity(N_EXP);
+        let mut ref_u = Vec::with_capacity(N_EXP);
+        let mut ref_d = Vec::with_capacity(N_EXP);
+        for e in 0..N_EXP {
+            let base = e * g_q4k.slot;
+            let (gp, gf) = make_qk_8x8_and_f32(kernels_sys::QType::Q4K, FF_EXP, N_EMBD, &mut seed);
+            let (up, uf) = make_qk_8x8_and_f32(kernels_sys::QType::Q4K, FF_EXP, N_EMBD, &mut seed);
+            let (dp, df) = make_qk_8x8_and_f32(kernels_sys::QType::Q4K, N_EMBD, FF_EXP, &mut seed);
+            exp_buf[base..base + g_q4k.gate_bytes].copy_from_slice(&gp);
+            exp_buf[base + g_q4k.gate_bytes..base + 2 * g_q4k.gate_bytes].copy_from_slice(&up);
+            exp_buf[base + 2 * g_q4k.gate_bytes..base + 2 * g_q4k.gate_bytes + g_q4k.down_bytes]
+                .copy_from_slice(&dp);
+            ref_g.push(gf);
+            ref_u.push(uf);
+            ref_d.push(df);
+        }
+
+        let counts = [42usize, 35, 32, 27, 23, 19, 16, 13, 11, 9, 7, 5];
+        let pairs: Vec<Vec<(u32, u32)>> = counts
+            .iter()
+            .enumerate()
+            .map(|(e, &np)| {
+                (0..np)
+                    .map(|j| (((j * 5 + e * 7) % NT) as u32, (e % TOP_K) as u32))
+                    .collect()
+            })
+            .collect();
+        let exp_ids: Vec<u32> = (0..N_EXP as u32).collect();
+        let ready_state = AtomicU8::new(READY);
+        let entries: Vec<Entry> = (0..N_EXP)
+            .map(|e| Entry {
+                ptr: unsafe { exp_buf.as_ptr().add(e * g_q4k.slot) },
+                state: &ready_state as *const AtomicU8,
+                npu_slot: NO_NPU_SLOT,
+                npu_off: 0,
+            })
+            .collect();
+
+        // Compute exact FP32 reference for every routed `(expert, m)` pair.
+        let mut fp32_ref = vec![0.0f32; N_EXP * 64 * N_EMBD];
+        let mut mid = vec![0.0f32; FF_EXP];
+        for e in 0..N_EXP {
+            for (m, &(tok, _)) in pairs[e].iter().enumerate() {
+                let x = &src_x[tok as usize * N_EMBD..(tok as usize + 1) * N_EMBD];
+                for j in 0..FF_EXP {
+                    let mut gv = 0.0f32;
+                    let mut uv = 0.0f32;
+                    let ro = j * N_EMBD;
+                    for c in 0..N_EMBD {
+                        gv += x[c] * ref_g[e][ro + c];
+                        uv += x[c] * ref_u[e][ro + c];
+                    }
+                    mid[j] = (gv / (1.0 + (-gv).exp())) * uv;
+                }
+                let out_off = (e * 64 + m) * N_EMBD;
+                for j in 0..N_EMBD {
+                    let mut acc = 0.0f32;
+                    let ro = j * FF_EXP;
+                    for c in 0..FF_EXP {
+                        acc += mid[c] * ref_d[e][ro + c];
+                    }
+                    fp32_ref[out_off + j] = acc;
+                }
+            }
+        }
+
+        // Helper to execute planned W4A8 waves against `npu` and unpack outputs.
+        let exec_w4a8_waves = |npu: &Qwen4NpuPrefill,
+                               st: crate::npu_prefill::MoeStaging,
+                               waves: &[MoeWave],
+                               cache: &mut MoeWBankCache,
+                               mut hot: Option<&mut W4a8LayerHotCache>|
+         -> Vec<f32> {
+            let mut out = vec![0.0f32; N_EXP * 64 * N_EMBD];
+            unsafe {
+                std::ptr::write_bytes(st.y.ptr, 0x33, st.y.len);
+                if waves.first().is_some_and(|w| w.gather_rows) {
+                    for t in 0..NT {
+                        assert!(Qwen4Experts::pack_moe_x_rowmajor_row(
+                            src_x.as_ptr().add(t * N_EMBD),
+                            N_EMBD,
+                            st.x.ptr.cast::<u16>().add(t * N_EMBD),
+                        ));
+                    }
+                }
+                for w in waves {
+                    assert!(w.is_w4a8);
+                    assert_eq!(w.args.gate_kind, oxn::MOE_KIND_W4A8);
+                    assert_eq!(w.args.down_kind, oxn::MOE_KIND_W4A8);
+                    assert!(
+                        w.copies.is_empty(),
+                        "W4A8 waves must use w4a8_packs, not copies"
+                    );
+                    for &(local, dst_addr, hot_commit) in &w.w4a8_packs {
+                        for mat in 0..3 {
+                            pack_expert_mat_to_w4a8(
+                                &g_q4k,
+                                entries[local].ptr,
+                                dst_addr as *mut u8,
+                                mat,
+                            );
+                        }
+                        if let (Some(h), Some((slot_idx, exp_id))) =
+                            (hot.as_deref_mut(), hot_commit)
+                        {
+                            h.commit_packed(slot_idx, exp_id as usize);
+                        }
+                    }
+                    cache.commit_tags(&w.staged_tags);
+                    if !w.gather_rows {
+                        for &(wi, rt) in &w.tiles {
+                            let local = w.locals[wi];
+                            assert!(Qwen4Experts::pack_expert_x_tile(
+                                src_x.as_ptr(),
+                                N_EMBD * std::mem::size_of::<f32>(),
+                                &pairs[local],
+                                rt,
+                                st.x.ptr.add(w.x_offs[wi]).cast(),
+                            ));
+                        }
+                    }
+                    let d_rel = (w.args.d_off - st.d_off) as usize;
+                    std::ptr::copy_nonoverlapping(
+                        w.descs.as_ptr(),
+                        st.d.ptr.add(d_rel).cast(),
+                        w.descs.len(),
+                    );
+                    if w.gather_rows && !w.tok_idx.is_empty() {
+                        let idx_base =
+                            (w.descs.len() * std::mem::size_of::<oxn::MoeDesc>() + 63) & !63;
+                        std::ptr::copy_nonoverlapping(
+                            w.tok_idx.as_ptr(),
+                            st.d.ptr.add(d_rel + idx_base).cast(),
+                            w.tok_idx.len(),
+                        );
+                    }
+                    npu.launch_moe_ffn(w.args).expect("w4a8 moe launch");
+                    npu.wait_moe_ffn().expect("w4a8 moe wait");
+                    for &(wi, rt) in &w.tiles {
+                        let local = w.locals[wi];
+                        let np = pairs[local].len();
+                        let dst_e = out.as_mut_ptr().add(local * 64 * N_EMBD);
+                        let pseudo_pairs: Vec<(u32, u32)> =
+                            (0..np).map(|m| (m as u32, 0u32)).collect();
+                        assert!(Qwen4Experts::unpack_expert_y_tile(
+                            st.y.ptr.add(w.y_offs[wi]).cast(),
+                            &pseudo_pairs,
+                            rt,
+                            dst_e.cast(),
+                            N_EMBD * std::mem::size_of::<f32>(),
+                            N_EMBD * std::mem::size_of::<f32>(),
+                        ));
+                    }
+                }
+            }
+            out
+        };
+
+        // 5a. Hot-expert zero-copy `rpcmem` slab path (`W4a8LayerHotCache`, 4 hot slots) +
+        //     transient `st.w` staging for remaining experts!
+        let st_sep = npu_w4a8.moe_staging().expect("moe staging");
+        assert!(can_use_moe_gather_rows(
+            npu_w4a8.supports_moe_ffn_gather_rows(),
+            NT,
+            st_sep.x.len,
+            npu_w4a8.vtcm_bytes(),
+            oxn::MOE_KIND_W4A8,
+            oxn::MOE_KIND_W4A8,
+        ));
+        let hot_n = 4usize;
+        let slices = npu_w4a8
+            .alloc_moe_hot_tier(&[W4A8_SLOT_BYTES], hot_n)
+            .expect("alloc W4A8 hot tier");
+        assert!(!slices.is_empty() && slices[0].slots >= hot_n);
+        let mut hot_cache = W4a8LayerHotCache::from_slice(&slices[0]);
+        let mut bank_cache = MoeWBankCache::default();
+        let stride = W4A8_EXP_BYTES.div_ceil(128) * 128;
+        bank_cache.prepare_with_kind(st_sep, stride, 2, true);
+
+        // Pass 1: populates all 4 hot `rpcmem` slots + stages remaining experts in `st.w`.
+        let waves_hot_p1 = plan_moe_waves_impl(
+            &pairs,
+            &entries,
+            st_sep,
+            true,
+            true,
+            W4A8_EXP_BYTES,
+            oxn::MOE_KIND_W4A8,
+            oxn::MOE_KIND_W4A8,
+            8,
+            true,
+            true,
+            Some(&bank_cache),
+            0,
+            &exp_ids,
+            true,
+            Some(&mut hot_cache),
+        );
+        assert!(!waves_hot_p1.is_empty());
+        let p1_hot_packs: usize = waves_hot_p1
+            .iter()
+            .flat_map(|w| w.w4a8_packs.iter())
+            .filter(|&&(_, _, hc)| hc.is_some())
+            .count();
+        assert_eq!(
+            p1_hot_packs, hot_n,
+            "Pass 1 must pack all {hot_n} empty W4A8 hot slots"
+        );
+        let out_hot_p1 = exec_w4a8_waves(
+            &npu_w4a8,
+            st_sep,
+            &waves_hot_p1,
+            &mut bank_cache,
+            Some(&mut hot_cache),
+        );
+        for e in 0..hot_n {
+            assert!(
+                hot_cache.exp_to_slot[e] >= 0,
+                "expert {e} must be resident in W4a8LayerHotCache after Pass 1"
+            );
+        }
+
+        // Verify cosine >= 0.98 vs exact FP32 reference across every offloaded expert!
+        let offloaded_locals: Vec<usize> = waves_hot_p1
+            .iter()
+            .flat_map(|w| w.locals.iter().copied())
+            .collect();
+        assert!(offloaded_locals.len() >= 6);
+        let mut got_flat = Vec::new();
+        let mut ref_flat = Vec::new();
+        for &e in &offloaded_locals {
+            let np = pairs[e].len();
+            let base = e * 64 * N_EMBD;
+            got_flat.extend_from_slice(&out_hot_p1[base..base + np * N_EMBD]);
+            ref_flat.extend_from_slice(&fp32_ref[base..base + np * N_EMBD]);
+        }
+        let cos_hot = cosine(&got_flat, &ref_flat);
+        assert!(
+            cos_hot >= 0.98,
+            "W4A8 hot-slab + staging cosine vs FP32 must be >= 0.98 (got {cos_hot:.6})"
+        );
+
+        // Pass 2 (same routing): ALL 4 hot experts hit zero-copy (`0` hot packs!) AND produce
+        // bitwise-identical output!
+        let waves_hot_p2 = plan_moe_waves_impl(
+            &pairs,
+            &entries,
+            st_sep,
+            true,
+            true,
+            W4A8_EXP_BYTES,
+            oxn::MOE_KIND_W4A8,
+            oxn::MOE_KIND_W4A8,
+            8,
+            true,
+            true,
+            Some(&bank_cache),
+            0,
+            &exp_ids,
+            true,
+            Some(&mut hot_cache),
+        );
+        let p2_hot_packs: usize = waves_hot_p2
+            .iter()
+            .flat_map(|w| w.w4a8_packs.iter())
+            .filter(|&&(_, _, hc)| hc.is_some())
+            .count();
+        assert_eq!(
+            p2_hot_packs, 0,
+            "Pass 2 must hit all {hot_n} W4A8 hot slots zero-copy with 0 repacks"
+        );
+        let out_hot_p2 = exec_w4a8_waves(
+            &npu_w4a8,
+            st_sep,
+            &waves_hot_p2,
+            &mut bank_cache,
+            Some(&mut hot_cache),
+        );
+        assert_eq!(
+            out_hot_p1, out_hot_p2,
+            "Zero-copy hot-slab W4A8 Pass 2 must be bitwise identical to Pass 1"
+        );
+
+        // 5b. Pure transient staging (`W4a8LayerHotCache` absent, multiwave + A/B split, gather +
+        //     host-gather, AND fused `16 MiB` `xyd` staging): must be BITWISE IDENTICAL to hot-slab!
+        for (multiwave, gather_rows, use_fused) in [
+            (true, true, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let npu_tr = if use_fused {
+                Qwen4NpuPrefill::open_for_fused_moe_test(oxn::CAPS_ALL, 32 << 20)
+            } else {
+                Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20)
+            };
+            assert!(npu_tr.moe_w4a8_active());
+            let st_tr = npu_tr.moe_staging().expect("transient moe staging");
+            let mut tr_cache = MoeWBankCache::default();
+            tr_cache.prepare_with_kind(st_tr, stride, if multiwave { 2 } else { 1 }, true);
+            let waves_tr = plan_moe_waves_impl(
+                &pairs,
+                &entries,
+                st_tr,
+                false,
+                gather_rows,
+                W4A8_EXP_BYTES,
+                oxn::MOE_KIND_W4A8,
+                oxn::MOE_KIND_W4A8,
+                8,
+                true,
+                multiwave,
+                Some(&tr_cache),
+                0,
+                &exp_ids,
+                true,
+                None,
+            );
+            assert!(!waves_tr.is_empty());
+            let out_tr = exec_w4a8_waves(&npu_tr, st_tr, &waves_tr, &mut tr_cache, None);
+            assert_eq!(
+                out_tr, out_hot_p1,
+                "Transient W4A8 staging (multiwave={multiwave}, gather={gather_rows}, fused={use_fused}) must be bitwise identical to hot-slab W4A8"
+            );
+        }
     }
 }
