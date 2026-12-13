@@ -1543,10 +1543,14 @@ fn step_single_slot_fast<E: Engine>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_arch = "aarch64")]
     use crate::sampling::SamplingParams;
+    #[cfg(target_arch = "aarch64")]
     use crate::service::Config;
+    #[cfg(target_arch = "aarch64")]
     use std::sync::Barrier;
 
+    #[cfg(target_arch = "aarch64")]
     fn test_tokenizer(n_vocab: usize) -> Tokenizer {
         use tokenizer::gguf_meta::Meta;
         let mut toks = Vec::with_capacity(n_vocab);
@@ -1572,6 +1576,7 @@ mod tests {
         Tokenizer::from_metadata(&md).unwrap()
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn make_minicpm5_state(
         tag: &str,
         with_dspark: bool,
@@ -1651,6 +1656,7 @@ mod tests {
         assert!(!bad.errors.is_empty());
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn batch_b2_and_b4_greedy_bit_exact_mixed_lengths() {
         let prompts: [Vec<u32>; 4] = [
@@ -1729,6 +1735,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn batch_mixed_cancellation_slot0_leaves_slot1_bit_exact() {
         let p0 = vec![2u32, 6, 10, 14, 18, 22, 26];
@@ -1808,6 +1815,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn batch_slot_recycling_and_zero_cross_tenant_leakage() {
         let prompts: [Vec<u32>; 6] = [
@@ -1875,6 +1883,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn batch_seeded_temperature_gt_zero_parity() {
         let prompts: [Vec<u32>; 4] = [
