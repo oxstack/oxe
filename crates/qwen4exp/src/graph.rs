@@ -328,6 +328,8 @@ kernel_decls! {
     #[allow(dead_code)]
     fn fg_selftest_v0517_parity(nth: c_int) -> c_int;
     #[allow(dead_code)]
+    fn fg_selftest_v0518_qsa_0ulp(nth: c_int) -> c_int;
+    #[allow(dead_code)]
     fn fg_selftest_qsa_nvme_pager(
         nth: c_int,
         pager_ops: *const crate::qsa_kv_pager::FgKvPagerOps,
@@ -3022,6 +3024,17 @@ mod s1_tests {
                 unsafe { super::fg_selftest_v0517_parity(nth) },
                 0,
                 "fg_selftest_v0517_parity({nth}) failed"
+            );
+        }
+    }
+
+    #[test]
+    fn v0518_qsa_position_bucket_0ulp_parity() {
+        for nth in [1, 4, 8] {
+            assert_eq!(
+                unsafe { super::fg_selftest_v0518_qsa_0ulp(nth) },
+                0,
+                "fg_selftest_v0518_qsa_0ulp({nth}) failed"
             );
         }
     }
