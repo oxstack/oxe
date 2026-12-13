@@ -4,6 +4,9 @@
 #ifdef NDEBUG
 #error "B2 differential checks require assertions"
 #endif
+#ifdef B2_GDN
+#include "adapter.inc"
+#endif
 #include "../csrc/verify_suspend.inc"
 #include <algorithm>
 #include <array>
@@ -280,12 +283,154 @@ void check(bool sample) {
 }
 } // namespace
 
-
 #ifdef B2_GDN
-// Exercise the production slab with a single upper-layer head. Resume
-// in place in the alternate bank, retaining the original for rewind.
-#include "adapter.inc"
-#include "kernels.inc"
+// Two recurrent layers straddle the cold boundary. Use the same deterministic
+// inputs as pending_gdn.cpp's uninterrupted verify, including rotated K/V.
+struct GdnTransaction {
+    fg_ctx ctx{true};
+    GdnPending parked;
+    Floats slab = Floats(16 * 2048);
+    Floats query = Floats(16 * D), key = query, value = query;
+    int seed = 1, stop = 16;
+
+    bool open(int n, int) {
+        ctx.deferred.finish();
+        // Temporarily detach the reserved journal so fg_commit cannot defer
+        // a partial replay across the transaction boundary.
+        std::swap(ctx.deferred, parked);
+        auto & p = ctx.pend;
+        p.active = p.two_bank = p.rewind_ok = true;
+        p.n = p.active_n = n;
+        p.p0 = ctx.toks.size();
+        for (int t = 0; t < n; ++t) ctx.toks.push_back(seed * 100 + t);
+        ctx.hidden.assign(L * H * n * D, 0);
+        for (int i = 0; i < n * D; ++i) {
+            query[i] = sample(seed * 8192 + i);
+            key[i] = sample(seed * 8192 + i + 2500);
+            value[i] = sample(seed * 8192 + i + 5000);
+        }
+        for (int il : p.gdn_layers) {
+            p.layer_n[il] = 0;
+            ctx.pend_qkv[il].T = 0;
+            std::copy_n(&ctx.conv[il * 3], 3, &ctx.inputs[il * 20]);
+        }
+        return true;
+    }
+    bool dry_routes(int, int i, int (&ids)[8]) const {
+        for (int j = 0; j < 8; ++j) ids[j] = i * 8 + j;
+        return true;
+    }
+    bool resident(int il, int e) const { return il != 1 || e < 64; }
+    float * residual(int i) { return slab.data() + 2048 * i; }
+    bool layer(int il, int first, int end) {
+        if (il >= L) return true;
+        const int n = ctx.pend.n;
+        for (int t = first; t < end; ++t)
+            ctx.inputs[il * 20 + 3 + t] = sample(seed * 1000 + il * 20 + t);
+        return append_suspended_gdn(ctx, il, first, end,
+            [&](int h, int t, const float *& q, const float *& k, const float *& v,
+                float & g, float & beta, float *& out) {
+                const int idx = il * H + h;
+                q = &query[t * D];
+                k = &key[((t + h % K + il) % n) * D];
+                v = &value[((t + h) % n) * D];
+                g = -std::abs(sample(seed * 10000 + idx * 17 + t));
+                beta = .5f + sample(idx * 17 + t);
+                out = &ctx.hidden[(idx * n + t) * D];
+                return true;
+            });
+    }
+    int head_and_walk(int, int end, bool & match) {
+        match = stop > end;
+        return std::min(end, stop);
+    }
+    bool publish(int k) {
+        if (fg_commit(&ctx, k)) return false;
+        assert(!ctx.deferred.pending());
+        std::swap(ctx.deferred, parked);
+        return true;
+    }
+    void discard() {
+        ctx.toks.resize(ctx.pend.p0);
+        ctx.pend.active = false;
+        std::swap(ctx.deferred, parked);
+    }
+};
+
+static void check_transactions() {
+    static_assert(L == 2 && H == 2 && K == 1);
+    GdnTransaction graph;
+    auto & c = graph.ctx;
+    VerifySuspend<GdnTransaction> tx(graph);
+    fg_ctx full(true); // compare against ordinary verification with defer enabled
+    auto compare = [&] {
+        assert(c.toks == full.toks);
+        equal(c.conv, full.conv);
+        equal(c.save(), full.save());
+        assert(!c.deferred.pending());
+    };
+    // Refuse malformed key geometry, out-of-sync layer cursors and a
+    // truncated journal after the lower layer has already mutated scratch.
+    for (int failure = 0; failure < 3; ++failure) {
+        auto id = tx.begin(16, 8);
+        assert(id && tx.finish_lead(id) && tx.needs_resume(id));
+        auto & j = c.pend_qkv[1];
+        if (failure == 0) j.H_k = 0;
+        if (failure == 1) --j.T;
+        if (failure == 2) j.v.resize(8 * H * D);
+        assert(!tx.resume(id) && !tx.commit(id, 8) && !c.pend.active);
+        j.H_k = K;
+        j.v.resize(17 * H * D);
+        compare();
+    }
+    for (int keep = 0; keep <= 16; ++keep) {
+        // Trigger real deferred work immediately before entering the pilot.
+        for (auto * owner : {&c, &full}) {
+            owner->verify(50 + keep, 4, false);
+            assert(!fg_commit(owner, 2) && owner->deferred.pending());
+        }
+        graph.seed = keep + 1;
+        graph.stop = keep <= 8 ? 8 : 16;
+        for (int boundary = 0; boundary < 2; ++boundary) {
+            auto id = tx.begin(16, 8);
+            if (boundary) assert(tx.finish_lead(id));
+            assert(tx.abort(id));
+            compare();
+        }
+        full.verify(graph.seed, 16, false);
+        auto id = tx.begin(16, 8);
+        assert(tx.finish_lead(id));
+        assert(c.pend.layer_n[0] == 16 && c.pend.layer_n[1] == 8);
+        if (tx.needs_resume(id)) assert(tx.resume(id));
+        assert(tx.available(id) == graph.stop);
+        auto left = c.logits(), right = full.logits();
+        assert(!std::memcmp(left.data(), right.data(), graph.stop * 32 * sizeof(float)));
+        assert(tx.commit(id, keep));
+        if (keep) assert(fg_commit(&full, keep) == 0);
+        else {
+            full.toks.resize(full.pend.p0);
+            full.pend.active = false;
+        }
+        compare();
+        if (keep > 1) {
+            assert(!fg_rewind(&c, keep / 2) && !fg_rewind(&full, keep / 2));
+            compare();
+        }
+        // Exercise actual serializer/restore and the next ordinary verify.
+        auto image = c.save();
+        c.restore(image, int(c.toks.size()));
+        for (int i = 0; i < 4; ++i) {
+            c.verify(100 + 4 * keep + i, 16, false);
+            full.verify(100 + 4 * keep + i, 16, false);
+            equal(c.hidden, full.hidden);
+            equal(c.logits(), full.logits());
+            assert(!fg_commit(&c, 16) && !fg_commit(&full, 16));
+            compare();
+        }
+    }
+    std::puts("production commit/rewind: 17 frontiers, cancellation, checkpoint and 64 future rows matched");
+}
+
 static void check_gdn() {
     struct Buffer {
         float bank[D * D], hidden[16][D], delta[16][D], decay[16];
@@ -475,6 +620,7 @@ int main() {
 #endif
 #ifdef B2_GDN
     check_gdn();
+    check_transactions();
 #else
     check(false);
     check(true);

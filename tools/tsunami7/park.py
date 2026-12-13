@@ -339,7 +339,7 @@ def test_gdn(cxx, qemu=None):
         directory = Path(tmp)
         helper["fixture"](directory, False)
         adapter = helper["section"](pending, "// Exercise the production slabs",
-                                    '#include "kernels.inc"')
+                                    "static void check_round(")
         (directory / "adapter.inc").write_text(adapter)
         exe = directory / "b2"
         flags = ["-static", "-march=armv8.6-a+i8mm+dotprod"] if qemu else ["-march=native"]
