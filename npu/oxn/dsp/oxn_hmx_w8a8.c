@@ -1677,7 +1677,9 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
      * K_blk = 1024/2048 fits at full R64 even in 1 MB VTCM. */
     const uint32_t r64_cap_lim = (n_r64 < 16u) ? n_r64 : 16u;
     uint32_t best_passes_a = 0xffffffffu, best_R64_a = 0u, best_C32_a = 0u, best_Rprep_a = 0u;
-    static const uint32_t c_cands[] = { 16u, 8u, 4u, 2u, 1u };
+    /* Try 12 columns before halving a 16-column strip. This keeps four
+     * workers balanced when a full row pass fits at 12 but not at 16. */
+    static const uint32_t c_cands[] = { 16u, 12u, 8u, 4u, 2u, 1u };
     for (size_t ci = 0; ci < sizeof(c_cands) / sizeof(c_cands[0]); ++ci) {
         const uint32_t C = c_cands[ci] < not_ ? c_cands[ci] : not_;
         if (swiglu && (C < 2u || (C & 1u))) continue;
@@ -1734,11 +1736,10 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
      * buffers 1 K_blk of quantized activations at a time (huge VTCM savings when K >> K_blk). */
     uint32_t best_ncb_b = 0xffffffffu, best_R64_b = 0u, best_C32_b = 0u;
     if (best_R64_a == 0u || best_passes_a > 1u) {
-        static const uint32_t cb_cands[5] = { 16u, 8u, 4u, 2u, 1u };
         for (size_t ci = 0; ci < sizeof(c_cands) / sizeof(c_cands[0]); ++ci) {
-            const uint32_t C = cb_cands[ci] < not_ ? cb_cands[ci] : not_;
+            const uint32_t C = c_cands[ci] < not_ ? c_cands[ci] : not_;
             if (swiglu && (C < 2u || (C & 1u))) continue;
-            if (ci > 0 && C == (cb_cands[ci - 1] < not_ ? cb_cands[ci - 1] : not_)) continue;
+            if (ci > 0 && C == (c_cands[ci - 1] < not_ ? c_cands[ci - 1] : not_)) continue;
             const uint32_t C_out    = swiglu ? (C >> 1) : C;
             const uint32_t n_cb_c   = (not_ + C - 1u) / C;
             const uint32_t n_wbuf   = (n_cb_c > 1u) ? 2u : 1u;

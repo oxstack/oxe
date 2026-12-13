@@ -2554,9 +2554,9 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
 
             /* 3. Wave 13A: SINGLE 1-barrier HVX job fusing Up tail vlut16 SwiGLU + inline amax +
              *    1-pass zero-permute mid_ub/mid_pa quant + optional w_down[0] weight unpack! */
+            struct moe_w4a8_up_quant_job uqj;
             {
                 const uint64_t q0 = moe_cycles();
-                struct moe_w4a8_up_quant_job uqj;
                 uqj.unp_cols        = 0u;
                 int fused_dn0       = 0;
                 uint32_t dn0_w_slot = 0u;
@@ -2597,7 +2597,6 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                         moe_w4a8_up_quant_work(&uqj);
                         asm volatile("syncht" ::: "memory");
                     }
-                    oxn_hvx_pool_wait(pool);
                 } else {
                     moe_w4a8_up_quant_work(&uqj);
                     asm volatile("syncht" ::: "memory");
@@ -2610,6 +2609,9 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 st->deq_pcycles += moe_cycles() - q0;
             }
 
+            /* Keep uqj and its buffers live while T0 prepares the next expert.
+             * Only the next index slot and scalar descriptors are touched here.
+             * Join before Down reads mid_ub/mid_pa or reuses the pool. */
             /* In full pre-quant mode, copy already-landed next_idx_buf -> idx_l1_buf NOW so
              * Down s==0 launches 4xHVX in-VTCM pack immediately with ZERO UDMA wait! */
             if (e_preq_full && has_next_item && !same_next_x && has_next_idx) {
@@ -2671,6 +2673,11 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 qopt.done_quads  = 0u;
                 qopt.extra_steps = 0u;
                 qopt.out_done    = &quant_done;
+            }
+            if (use_pool) {
+                const uint64_t q0 = moe_cycles();
+                oxn_hvx_pool_wait(pool);
+                st->deq_pcycles += moe_cycles() - q0;
             }
             rc = moe_w4a8_run_proj(dq, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
                                    mid_ub, mid_pa,
