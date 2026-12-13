@@ -95,9 +95,11 @@ static inline int oxn_batch_check(const uint32_t * a, const struct oxn_slot_view
     const uint32_t flags = a[OXN_BATCH_FLAGS];
     if (slot >= OXN_MAX_SLOTS || !slots[slot].bytes) { *detail = slot; return OXN_E_BATCH_ARGS; }
     if (off & 127u) { *detail = off; return OXN_E_BATCH_ARGS; }
-    if (!count || count > OXN_BATCH_MAX) { *detail = count; return OXN_E_BATCH_ARGS; }
+    const uint32_t limit = flags & OXN_BATCH_F_FULL_PASS ? OXN_FULL_PASS_MAX : OXN_BATCH_MAX;
+    if (!count || count > limit) { *detail = count; return OXN_E_BATCH_ARGS; }
     if (flags & ~OXN_BATCH_F_KNOWN) { *detail = flags; return OXN_E_BATCH_ARGS; }
-    const uint64_t bytes = (uint64_t) count * sizeof(struct oxn_cmd);
+    /* UDMA reads a whole final 128-byte line even for odd counts. */
+    const uint64_t bytes = ((uint64_t)count * sizeof(struct oxn_cmd) + 127u) & ~UINT64_C(127);
     if ((uint64_t) off + bytes > slots[slot].bytes) {
         *detail = oxn_sat_kib((uint64_t) off + bytes - slots[slot].bytes);
         return OXN_E_BATCH_ARGS;

@@ -75,7 +75,7 @@ static struct {
     struct oxn_hvx_pool pool;
     int        power_voted;
     struct oxn_slot slot[OXN_MAX_SLOTS];
-    struct oxn_cmd  batch_cmds[OXN_BATCH_MAX];
+    struct oxn_cmd  batch_cmds[OXN_FULL_PASS_MAX];
     qurt_mutex_t cmd_mu;    /* W9-2: serializes concurrent 2-deep FastRPC threads on VTCM/HMX/UDMA */
     int        mu_init;
     int        opened;
@@ -413,6 +413,10 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         if (rc) return fail(r, rc, detail);
     }
 
+    if (dma_bytes > g.res.vtcm_bytes) {
+        if (g.perop) oxn_res_op_end(&g.res);
+        return fail(r, OXN_E_BATCH_ARGS, dma_bytes);
+    }
     /* UDMA command list DDR -> VTCM (100% ARM64-coherent!), then copy into g.batch_cmds so all VTCM is free. */
     if (!dma_queue_push(g.dq, dma_make_data(g.res.vtcm, cmd_ddr), dma_bytes, dma_bytes, dma_bytes, 1)) {
         if (g.perop) oxn_res_op_end(&g.res);
@@ -440,6 +444,15 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
             case OXN_OP_GEMM_W8A8:    chk = oxn_w8a8_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_ATTN:         chk = oxn_attn_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             default:                  chk = OXN_E_BATCH_ARGS; sub_detail = sub->op; break;
+        }
+        if (!chk && (c->a[OXN_BATCH_FLAGS] & OXN_BATCH_F_FULL_PASS)) {
+            /* A replay must not rewrite its own command store. */
+            const uint32_t y = sub->op == OXN_OP_ATTN ? sub->a[OXN_ATTN_O_SLOT] :
+                               sub->op == OXN_OP_HC_CHAIN ? sub->a[OXN_HC_Y_SLOT] : sub->a[4];
+            if (y >= OXN_MAX_SLOTS || g.slot[y].fd == g.slot[c->a[OXN_BATCH_CMD_SLOT]].fd) {
+                chk = OXN_E_BATCH_ARGS;
+                sub_detail = y;
+            }
         }
         if (chk) {
             if (g.perop) oxn_res_op_end(&g.res);
@@ -488,7 +501,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         tot_wait  += st.wait_pcycles;
         tot_hmx   += st.hmx_pcycles;
         tot_deq   += st.deq_pcycles;
-        tot_steps += st.steps;
+        tot_steps = st.steps > UINT32_MAX - tot_steps ? UINT32_MAX : tot_steps + st.steps;
         last_rblk  = st.rblk;
         if (st.vtcm_used > max_vtcm) max_vtcm = st.vtcm_used;
     }
@@ -515,7 +528,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
     r->v[8]                      = max_vtcm;
     r->v[9]                      = (uint32_t) tot_hmx;
     r->v[10]                     = (uint32_t) (tot_hmx >> 32);
-    r->v[OXN_V_DETAIL]           = (uint32_t) tot_deq;
+    r->v[OXN_V_DETAIL]           = tot_deq > UINT32_MAX ? UINT32_MAX : (uint32_t)tot_deq;
     return 0;
 }
 

@@ -48,7 +48,7 @@ enum oxn_op {
                            power-on vote -> v[0] = return code of the vote (data, not an op failure) */
     OXN_OP_K1     = 13, /* synthetic gathered quantized matvec; oxn_k1_check.h defines the arguments */
     OXN_OP_HC_CHAIN = 16, /* fused in-VTCM HyperConnections chain (hc_down -> scale*SiLU -> hc_up); oxn_hc_check.h */
-    OXN_OP_BATCH  = 17, /* multi-op command list: a[0]=cmd_slot, a[1]=cmd_off, a[2]=count (1..64), a[3]=flags(0) */
+    OXN_OP_BATCH  = 17, /* multi-op command list: a[0]=cmd_slot, a[1]=cmd_off, a[2]=count (1..64 or 1..256 with FULL_PASS), a[3]=flags */
     OXN_OP_GEMM_W8A8 = 18, /* 45 TOPS INT8xINT8 HMX GEMM; see common/oxn_w8a8.h */
     OXN_OP_ATTN   = 19, /* Wave 10 Hexagon v73 HMX FlashAttention-2; see common/oxn_attn_check.h */
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
@@ -71,7 +71,8 @@ enum oxn_op {
 #define OXN_CAP_ATTN_V2              (1u << 13) /* Wave 10B: ATTN_F_KV_Q8 + head_dim=256 + Bk=256 */
 #define OXN_CAP_W8A8_SWIGLU          (1u << 14) /* Wave 11B: OXN_W8A8_F_SWIGLU fused gate+up HVX SwiGLU */
 #define OXN_CAP_W4A8_MOE             (1u << 15) /* Wave 12: OXN_MOE_W_W4A8 coarse-scale W4A8 INT8 HMX MoE */
-#define OXN_CAPS_ALL                 0xffffu
+#define OXN_CAP_FULL_PASS            (1u << 16)
+#define OXN_CAPS_ALL                 0x1ffffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -82,7 +83,9 @@ enum {
     OXN_BATCH_NARGS
 };
 #define OXN_BATCH_MAX     64u
-#define OXN_BATCH_F_KNOWN 0u
+#define OXN_FULL_PASS_MAX 256u
+#define OXN_BATCH_F_FULL_PASS 1u
+#define OXN_BATCH_F_KNOWN OXN_BATCH_F_FULL_PASS
 /* Resource modes. HOLD: acquire_cached once at START, kept for the whole session (one session
  * owns the NPU). PEROP: every GEMM/DMATEST does acquire_cached -> work -> release_cached, so
  * several sessions (PDs) can take turns on the one HMX unit; VTCM content does not survive

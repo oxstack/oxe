@@ -314,6 +314,7 @@ fn err_text(buf: &[u8]) -> String {
 /// An open oxn device object: 1..8 FastRPC sessions on the DSP. One per process (the C library enforces it).
 pub struct Device {
     h: *mut Opaque,
+    caps: Option<u32>,
     imports: WeightImports,
     import_failed: bool,
     /// Multi-session PD currently holding `OXN_RES_HOLD` (released cleanly on drop).
@@ -341,6 +342,7 @@ impl Device {
         }
         let mut dev = Device {
             h,
+            caps: None,
             imports: WeightImports::new(),
             import_failed: false,
             held_session: None,
@@ -680,7 +682,15 @@ impl Device {
     }
 
     fn query_info_caps(&mut self) -> u32 {
-        self.diagnostic(None).map_or(0, |rsp| rsp.v[4])
+        // The loaded skeleton is fixed for the lifetime of this handle.
+        if let Some(caps) = self.caps {
+            return caps;
+        }
+        let Ok(rsp) = self.diagnostic(None) else {
+            return 0;
+        };
+        self.caps = Some(rsp.v[4]);
+        rsp.v[4]
     }
 
     /// Check a single OXN_OP_ECHO round trip on the first session.
@@ -1030,6 +1040,11 @@ impl Backend for Device {
         (self.query_info_caps() & crate::CAP_GEMM_NATIVE_QUANT) != 0
     }
 
+    fn supports_full_pass(&mut self) -> bool {
+        let mask = crate::CAP_BATCH | crate::CAP_FULL_PASS;
+        self.query_info_caps() & mask == mask
+    }
+
     fn supports_batch(&mut self) -> bool {
         (self.query_info_caps() & crate::CAP_BATCH) != 0
     }
@@ -1080,6 +1095,9 @@ impl Backend for Device {
         }
         if session >= self.sessions() {
             return Err("batch session out of range".into());
+        }
+        if b.flags & crate::BATCH_F_FULL_PASS != 0 && !self.supports_full_pass() {
+            return Err("device lacks full-pass support".into());
         }
         let a = [b.cmd_slot, b.cmd_off, b.count, b.flags];
         let mut rsp = OxnRsp {

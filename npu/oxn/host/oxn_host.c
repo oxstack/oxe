@@ -276,6 +276,9 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                 return fail(h, err, errlen, "BATCH[%u] op %u local check 0x%08x detail %u: %s",
                             (unsigned) i, (unsigned) sub->op, (unsigned) sc, (unsigned) sd, oxn_strerror(sc));
             }
+            if ((a[OXN_BATCH_FLAGS] & OXN_BATCH_F_FULL_PASS) &&
+                (y_slot >= OXN_MAX_SLOTS || h->s[si].bufs[y_slot].fd == cbuf->fd))
+                return fail(h, err, errlen, "BATCH[%u]: output aliases command store", (unsigned)i);
             if (y_slot < OXN_MAX_SLOTS && h->s[si].bufs[y_slot].borrowed_readonly) {
                 return fail(h, err, errlen, "BATCH[%u]: output slot %u is read-only imported weight slot",
                             (unsigned) i, (unsigned) y_slot);

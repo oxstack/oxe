@@ -67,8 +67,12 @@ static inline HVX_Vector accum_4bit_32x1(
         HVX_VectorPair v_W_pair = unpack_and_interleave_4bit_x2(vptr[i], mask_h4);
         HVX_Vector v_W0 = Q6_Vb_vsub_VbVb(Q6_V_lo_W(v_W_pair), i8);
         HVX_Vector v_W1 = Q6_Vb_vsub_VbVb(Q6_V_hi_W(v_W_pair), i8);
-        v_sum0 = Q6_Vw_vrmpyacc_VwVbVb(v_sum0, v_W0, v_act[i * 2 + 0]);
-        v_sum1 = Q6_Vw_vrmpyacc_VwVbVb(v_sum1, v_W1, v_act[i * 2 + 1]);
+        /* Seed the two chains directly. Unrolling folds the first-iteration
+         * choice and leaves independent loads for the packetizer. */
+        v_sum0 = i ? Q6_Vw_vrmpyacc_VwVbVb(v_sum0, v_W0, v_act[i * 2 + 0])
+                   : Q6_Vw_vrmpy_VbVb(v_W0, v_act[0]);
+        v_sum1 = i ? Q6_Vw_vrmpyacc_VwVbVb(v_sum1, v_W1, v_act[i * 2 + 1])
+                   : Q6_Vw_vrmpy_VbVb(v_W1, v_act[1]);
     }
 
     return Q6_Vw_vadd_VwVw(v_sum0, v_sum1);
