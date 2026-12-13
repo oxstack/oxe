@@ -226,12 +226,26 @@ struct Qwen4AttnShared {
     uint32_t tree_pre_start = 0;
     int32_t tree_tail_cnt[FG_GRAPH_SLOTS] = {};
     int32_t tree_tail[FG_GRAPH_SLOTS][KPOOL + FG_GRAPH_SLOTS] = {};
+    // NVMe-paged QSA KV write/gather scratch (allocated lazily only when ctx->kv_paged is true).
+    std::vector<uint32_t> paged_wr_pos;
+    std::vector<uint8_t> paged_wr_k;
+    std::vector<uint8_t> paged_wr_v;
+    std::vector<uint32_t> paged_u_pos;
+    std::vector<int32_t> paged_sel;
+    std::vector<ggml_fp16_t> paged_mask_f16;
+    std::vector<uint8_t> paged_k;
+    std::vector<uint8_t> paged_v;
 };
 
 struct fg_ctx {
     fg_model * m = nullptr;
     uint32_t n_ctx = 0;
     bool kv_v_q4 = false;
+    bool kv_paged = false;
+    ggml_type kv_k_type = GGML_TYPE_F16;
+    ggml_type kv_v_type = GGML_TYPE_F16;
+    fg_kv_pager_ops kv_pager = {};
+    int qsa_layer_map[N_LAYER + 1] = {};
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
     size_t kv_sbuf_off = 0; // byte offset in sbuf where KV/indexer tensors begin (recurrent precedes it)
@@ -3315,6 +3329,7 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     // Fires strictly on dense causal prefill (`n_rows >= 32`, `n_kv <= QSA top-k`), falling back
     // seamlessly to Adreno/CPU when sparse pool selection is active, on Wave 9/10A, or on `v_q40`.
     if (n_rows >= 32 && HEAD_D == 256 && is_compact_sel && !v_q40 &&
+        !(sh && sh->ctx && sh->ctx->kv_paged) &&
         ((k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0) ||
          (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16)) &&
         g_qsa_union_override.load(std::memory_order_relaxed) < 0) {
@@ -3326,6 +3341,7 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     // speculative verify stays bitwise identical to T=1 FP32 decode; bypassed when CPU selftest
     // explicitly overrides `g_qsa_union_override`).
     if (n_rows > FG_GRAPH_SLOTS && groups == 8 && is_q80 && is_compact_sel &&
+        !(sh && sh->ctx && sh->ctx->kv_paged) &&
         g_qsa_union_override.load(std::memory_order_relaxed) < 0) {
         const int64_t t_gpu = fg_vk_qsa_gpu_rows(n_rows, heads, n_kvh, n_kv);
         if (t_gpu > 0 && t_gpu < n_rows) {
@@ -3556,6 +3572,245 @@ static void qwen4_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         }
     }
+}
+
+// NVMe-paged QSA KV write op: quantizes K/V rows bit-identically to `ggml_set_rows`
+// (`ggml_get_type_traits_cpu(...)->from_float`) in parallel, then writes them into `c->kv_pager`.
+static void fg_kv_pager_write_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    auto * sh = static_cast<Qwen4AttnShared *>(ud);
+    GGML_ASSERT(sh && sh->ctx && sh->ctx->kv_paged && sh->ctx->kv_pager.write_rows);
+    const fg_ctx * c = sh->ctx;
+    const ggml_tensor * kc     = dst->src[0]; // F32 [HEAD_D*N_HEAD_KV, n_tokens]
+    const ggml_tensor * vc     = dst->src[1]; // F32 [HEAD_D*N_HEAD_KV, n_tokens]
+    const ggml_tensor * k_idxs = dst->src[2]; // I64 [n_tokens]
+    const int32_t il = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
+    GGML_ASSERT(il >= 0 && il < N_LAYER);
+    const int qsa_layer = c->qsa_layer_map[il];
+    GGML_ASSERT(qsa_layer >= 0);
+
+    const int64_t ne0 = kc->ne[0];
+    const int64_t nt  = kc->ne[1];
+    const size_t k_rb = ggml_row_size(c->kv_k_type, ne0);
+    const size_t v_rb = ggml_row_size(c->kv_v_type, ne0);
+
+    if (ith == 0) {
+        sh->paged_wr_pos.resize((size_t) nt);
+        sh->paged_wr_k.resize((size_t) nt * k_rb);
+        sh->paged_wr_v.resize((size_t) nt * v_rb);
+        const int64_t * idxs = (const int64_t *) k_idxs->data;
+        for (int64_t t = 0; t < nt; ++t) {
+            sh->paged_wr_pos[(size_t) t] = (uint32_t) idxs[t];
+        }
+    }
+    sh->bar.wait(ith, nth);
+
+    const auto k_from = ggml_get_type_traits_cpu(c->kv_k_type)->from_float;
+    const auto v_from = ggml_get_type_traits_cpu(c->kv_v_type)->from_float;
+    for (int64_t t = ith; t < nt; t += nth) {
+        const float * ks = (const float *) ((const char *) kc->data + (size_t) t * kc->nb[1]);
+        const float * vs = (const float *) ((const char *) vc->data + (size_t) t * vc->nb[1]);
+        uint8_t * kd = sh->paged_wr_k.data() + (size_t) t * k_rb;
+        uint8_t * vd = sh->paged_wr_v.data() + (size_t) t * v_rb;
+        if (k_from) k_from(ks, kd, ne0);
+        else std::memcpy(kd, ks, k_rb);
+        if (v_from) v_from(vs, vd, ne0);
+        else std::memcpy(vd, vs, v_rb);
+    }
+    sh->bar.wait(ith, nth);
+
+    if (ith == 0) {
+        const int rc = c->kv_pager.write_rows(
+            qsa_layer, sh->paged_wr_pos.data(), sh->paged_wr_k.data(), sh->paged_wr_v.data(),
+            (size_t) nt, c->kv_pager.userdata);
+        GGML_ASSERT(rc == 0);
+        ((float *) dst->data)[0] = (rc == 0) ? 0.0f : -1.0f;
+    }
+}
+
+// NVMe-paged QSA attention op: gathers the exact sorted unique union of selected positions from
+// `c->kv_pager` into compact RAM buffers, remaps `sel` to compact indices (preserving exact
+// ascending order and 256-cell block boundaries), and invokes `qwen4_attention` for 0-ULP parity.
+static void fg_qsa_paged_attn_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    auto * sh = static_cast<Qwen4AttnShared *>(ud);
+    GGML_ASSERT(sh && sh->ctx && sh->ctx->kv_paged && sh->ctx->kv_pager.gather_rows);
+    const fg_ctx * c = sh->ctx;
+    const ggml_tensor * q   = dst->src[0];
+    const ggml_tensor * sel = dst->src[1];
+    const int32_t il       = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1];
+    const int32_t n_kv_raw = ((const int32_t *) dst->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2];
+    GGML_ASSERT(il >= 0 && il < N_LAYER);
+    const int qsa_layer = c->qsa_layer_map[il];
+    GGML_ASSERT(qsa_layer >= 0);
+
+    const int64_t gqa = HEAD_D * N_HEAD_KV;
+    const size_t k_rb = ggml_row_size(c->kv_k_type, gqa);
+    const size_t v_rb = ggml_row_size(c->kv_v_type, gqa);
+    const int64_t n_rows = q->ne[1];
+    const int64_t n_eff = (c->lane_drop_enabled != 0 && n_rows <= FG_GRAPH_SLOTS)
+        ? std::min<int64_t>(n_rows, std::max<int64_t>(1, c->active_lanes.load(std::memory_order_relaxed)))
+        : n_rows;
+    const bool is_compact_sel = (sel->type == GGML_TYPE_I32);
+
+    if (ith == 0) {
+        sh->paged_u_pos.clear();
+        if (is_compact_sel) {
+            const int64_t sel_cols = sel->ne[0];
+            sh->paged_sel.resize((size_t) n_rows * (size_t) sel_cols);
+            if (n_eff == 1) {
+                const int32_t * row = (const int32_t *) sel->data;
+                const int64_t na = (int64_t) row[0];
+                sh->paged_u_pos.resize((size_t) na);
+                int32_t * out_row = sh->paged_sel.data();
+                out_row[0] = (int32_t) na;
+                for (int64_t j = 0; j < na; ++j) {
+                    sh->paged_u_pos[(size_t) j] = (uint32_t) row[1 + j];
+                    out_row[1 + j] = (int32_t) j;
+                }
+            } else {
+                size_t total_est = 0;
+                for (int64_t t = 0; t < n_eff; ++t) {
+                    const int32_t * row = (const int32_t *) ((const char *) sel->data + (size_t) t * sel->nb[1]);
+                    total_est += (size_t) std::max<int32_t>(0, row[0]);
+                }
+                sh->paged_u_pos.reserve(total_est);
+                for (int64_t t = 0; t < n_eff; ++t) {
+                    const int32_t * row = (const int32_t *) ((const char *) sel->data + (size_t) t * sel->nb[1]);
+                    const int64_t na = (int64_t) row[0];
+                    for (int64_t j = 0; j < na; ++j) {
+                        sh->paged_u_pos.push_back((uint32_t) row[1 + j]);
+                    }
+                }
+                std::sort(sh->paged_u_pos.begin(), sh->paged_u_pos.end());
+                sh->paged_u_pos.erase(std::unique(sh->paged_u_pos.begin(), sh->paged_u_pos.end()), sh->paged_u_pos.end());
+                const size_t n_uniq = sh->paged_u_pos.size();
+                const uint32_t * up = sh->paged_u_pos.data();
+                for (int64_t t = 0; t < n_eff; ++t) {
+                    const int32_t * row = (const int32_t *) ((const char *) sel->data + (size_t) t * sel->nb[1]);
+                    int32_t * out_row = sh->paged_sel.data() + (size_t) t * (size_t) sel_cols;
+                    const int64_t na = (int64_t) row[0];
+                    out_row[0] = (int32_t) na;
+                    size_t u = 0;
+                    for (int64_t j = 0; j < na; ++j) {
+                        const uint32_t p = (uint32_t) row[1 + j];
+                        while (u < n_uniq && up[u] < p) ++u;
+                        if (u < n_uniq && up[u] == p) {
+                            out_row[1 + j] = (int32_t) u;
+                        } else {
+                            auto it = std::lower_bound(up, up + n_uniq, p);
+                            out_row[1 + j] = (int32_t) (it - up);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Legacy F16 mask path: scan active positions (`!= -INFINITY`) and build compact F16 mask.
+            const int64_t n_kv_m = sel->ne[0];
+            for (int64_t t = 0; t < n_eff; ++t) {
+                const auto * allowed = (const ggml_fp16_t *) ((const char *) sel->data + (size_t) t * sel->nb[1]);
+                for (int64_t p = 0; p < n_kv_m; ++p) {
+                    if (ggml_fp16_to_fp32(allowed[p]) > -INFINITY) {
+                        sh->paged_u_pos.push_back((uint32_t) p);
+                    }
+                }
+            }
+            std::sort(sh->paged_u_pos.begin(), sh->paged_u_pos.end());
+            sh->paged_u_pos.erase(std::unique(sh->paged_u_pos.begin(), sh->paged_u_pos.end()), sh->paged_u_pos.end());
+            const size_t n_uniq = sh->paged_u_pos.size();
+            sh->paged_mask_f16.resize((size_t) n_rows * std::max<size_t>(1, n_uniq));
+            const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
+            std::fill(sh->paged_mask_f16.begin(), sh->paged_mask_f16.end(), neg_inf);
+            for (int64_t t = 0; t < n_eff; ++t) {
+                const auto * allowed = (const ggml_fp16_t *) ((const char *) sel->data + (size_t) t * sel->nb[1]);
+                ggml_fp16_t * out_m = sh->paged_mask_f16.data() + (size_t) t * n_uniq;
+                for (size_t j = 0; j < n_uniq; ++j) {
+                    out_m[j] = allowed[sh->paged_u_pos[j]];
+                }
+            }
+        }
+        const size_t n_uniq = sh->paged_u_pos.size();
+        if (n_uniq > 0) {
+            sh->paged_k.resize(n_uniq * k_rb);
+            sh->paged_v.resize(n_uniq * v_rb);
+            const int rc = c->kv_pager.gather_rows(
+                qsa_layer, sh->paged_u_pos.data(), n_uniq,
+                sh->paged_k.data(), sh->paged_v.data(), c->kv_pager.userdata);
+            GGML_ASSERT(rc == 0);
+        }
+    }
+    sh->bar.wait(ith, nth);
+
+    const int64_t n_uniq = (int64_t) sh->paged_u_pos.size();
+    if (n_uniq == 0) {
+        const int64_t heads = q->ne[2];
+        const int64_t total_qh = n_eff * heads;
+        for (int64_t uh = ith; uh < total_qh; uh += nth) {
+            const int64_t h = uh % heads;
+            const int64_t t = uh / heads;
+            auto * out = (float *) ((char *) dst->data + (size_t) h * dst->nb[1] + (size_t) t * dst->nb[2]);
+            std::fill(out, out + HEAD_D, 0.0f);
+        }
+        return;
+    }
+
+    // Preserve exact `n_kv > BLK` branch selection in `qwen4_attention` without sizing `u_seen` to 1M!
+    constexpr int64_t BLK = 256;
+    const int64_t k_ne1 = (is_compact_sel && n_kv_raw > BLK && n_uniq <= BLK) ? (BLK + 1) : n_uniq;
+
+    ggml_tensor k_tmp{};
+    k_tmp.type = c->kv_k_type;
+    k_tmp.ne[0] = HEAD_D;
+    k_tmp.ne[1] = k_ne1;
+    k_tmp.ne[2] = N_HEAD_KV;
+    k_tmp.ne[3] = 1;
+    k_tmp.nb[0] = ggml_type_size(c->kv_k_type);
+    k_tmp.nb[1] = k_rb;
+    k_tmp.nb[2] = ggml_row_size(c->kv_k_type, HEAD_D);
+    k_tmp.nb[3] = k_rb * (size_t) n_uniq;
+    k_tmp.data = sh->paged_k.data();
+
+    ggml_tensor v_tmp{};
+    v_tmp.type = c->kv_v_type;
+    v_tmp.ne[0] = HEAD_D;
+    v_tmp.ne[1] = k_ne1;
+    v_tmp.ne[2] = N_HEAD_KV;
+    v_tmp.ne[3] = 1;
+    v_tmp.nb[0] = ggml_type_size(c->kv_v_type);
+    v_tmp.nb[1] = v_rb;
+    v_tmp.nb[2] = ggml_row_size(c->kv_v_type, HEAD_D);
+    v_tmp.nb[3] = v_rb * (size_t) n_uniq;
+    v_tmp.data = sh->paged_v.data();
+
+    ggml_tensor sel_tmp{};
+    if (is_compact_sel) {
+        sel_tmp.type = GGML_TYPE_I32;
+        sel_tmp.ne[0] = sel->ne[0];
+        sel_tmp.ne[1] = n_rows;
+        sel_tmp.ne[2] = 1;
+        sel_tmp.ne[3] = 1;
+        sel_tmp.nb[0] = sizeof(int32_t);
+        sel_tmp.nb[1] = (size_t) sel->ne[0] * sizeof(int32_t);
+        sel_tmp.nb[2] = sel_tmp.nb[1] * (size_t) n_rows;
+        sel_tmp.nb[3] = sel_tmp.nb[2];
+        sel_tmp.data = sh->paged_sel.data();
+    } else {
+        sel_tmp.type = GGML_TYPE_F16;
+        sel_tmp.ne[0] = n_uniq;
+        sel_tmp.ne[1] = n_rows;
+        sel_tmp.ne[2] = 1;
+        sel_tmp.ne[3] = 1;
+        sel_tmp.nb[0] = sizeof(ggml_fp16_t);
+        sel_tmp.nb[1] = (size_t) n_uniq * sizeof(ggml_fp16_t);
+        sel_tmp.nb[2] = sel_tmp.nb[1] * (size_t) n_rows;
+        sel_tmp.nb[3] = sel_tmp.nb[2];
+        sel_tmp.data = sh->paged_mask_f16.data();
+    }
+
+    ggml_tensor dst_proxy = *dst;
+    dst_proxy.src[0] = const_cast<ggml_tensor *>(q);
+    dst_proxy.src[1] = &k_tmp;
+    dst_proxy.src[2] = &v_tmp;
+    dst_proxy.src[3] = &sel_tmp;
+    qwen4_attention(&dst_proxy, ith, nth, ud);
 }
 
 static void attn_pv_accum(float * acc, const float * p, const int64_t * cells, int nc, const char * vbase, size_t vnb1, int64_t DV) {
@@ -9709,6 +9964,38 @@ struct G {
     ggml_tensor * inp_pos_a = nullptr, * inp_pos_b = nullptr;
     ggml_tensor * new_pool_idxs_a = nullptr, * new_pool_flat_a = nullptr, * new_pool_rep_a = nullptr, * new_pool_pos_a = nullptr;
     ggml_tensor * new_pool_idxs_b = nullptr, * new_pool_flat_b = nullptr, * new_pool_rep_b = nullptr, * new_pool_pos_b = nullptr;
+    ggml_tensor * kv_wr_tok[N_LAYER] = {};
+
+    bool layer_kv_paged(int il) const {
+        return c.kv_paged && il >= 0 && il <= N_LAYER && c.qsa_layer_map[il] >= 0;
+    }
+
+    ggml_tensor * emit_kv_write(ggml_tensor * kc, ggml_tensor * vc, ggml_tensor * ki, ggml_tensor * vi, int il) {
+        if (!layer_kv_paged(il)) {
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.k_l[il], kc, ki));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.v_l[il], vc, vi));
+            return nullptr;
+        }
+        ggml_tensor * wa[4] = {kc, vc, ki, vi};
+        ggml_tensor * tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, wa, 4,
+                                           fg_kv_pager_write_op, GGML_N_TASKS_MAX, c.qwen4_attn);
+        ((int32_t *) tok->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = il;
+        cb(tok, "kv_pager_write", il);
+        ggml_build_forward_expand(gf, tok);
+        kv_wr_tok[il] = tok;
+        return tok;
+    }
+
+    ggml_tensor * emit_paged_attn(ggml_tensor * q_perm, ggml_tensor * sel, int64_t nt_q, int il) {
+        ggml_tensor * pa[3] = {q_perm, sel, kv_wr_tok[il]};
+        ggml_tensor * cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, HEAD_D, m.shape.heads, nt_q, 1,
+                                           pa, kv_wr_tok[il] ? 3 : 2,
+                                           fg_qsa_paged_attn_op, GGML_N_TASKS_MAX, c.qwen4_attn);
+        ((int32_t *) cur->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = il;
+        ((int32_t *) cur->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 2] = (int32_t) n_kv;
+        cb(cur, "qwen4_attn_paged", il);
+        return cur;
+    }
 
     void cb(ggml_tensor * t, const char * name, int il) {
         if (il >= 0) ggml_format_name(t, "%s-%d", name, il);
@@ -10530,11 +10817,23 @@ struct G {
         ggml_build_forward_expand(gf, k_cur);
         {
             ggml_tensor * kc = ggml_view_2d(ctx0, k_cur, HEAD_D * N_HEAD_KV, n_tokens, k_cur->nb[2], 0);
-            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.k_l[il], kc, k_idxs));
             ggml_tensor * vc = ggml_view_2d(ctx0, v_cur, HEAD_D * N_HEAD_KV, n_tokens, v_cur->nb[2], 0);
-            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.v_l[il], vc, v_idxs));
+            emit_kv_write(kc, vc, k_idxs, v_idxs, il);
         }
         ggml_tensor * q = q_cur;
+        if (layer_kv_paged(il)) {
+            if (sel->type != GGML_TYPE_I32) {
+                sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1], 1, 1);
+                cb(sel, "kq_mask_qsa", il);
+            }
+            q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2], 1, q->nb[1], q->nb[2], q->nb[2] * q->ne[2], 0);
+            q = ggml_permute(ctx0, q, 0, 2, 1, 3);
+            ggml_tensor * cur = emit_paged_attn(q, sel, n_tokens, il);
+            cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
+            ggml_build_forward_expand(gf, cur);
+            cb(cur, "kqv_out", il);
+            return cur;
+        }
         ggml_tensor * kk = c.k_l[il];
         ggml_tensor * vv = c.v_l[il];
         const int64_t gqa = HEAD_D * N_HEAD_KV;
@@ -10601,11 +10900,10 @@ struct G {
         Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
                                ATTN_FACTOR, BETA_FAST, BETA_SLOW);
         ggml_tensor * kc = ggml_view_2d(ctx0, Kcur, HEAD_D * N_HEAD_KV, n_tokens, Kcur->nb[2], 0);
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.k_l[il], kc, k_idxs));
         ggml_tensor * Vcur = mm(L.wv, cur);
         Vcur = ggml_reshape_3d(ctx0, Vcur, HEAD_D, N_HEAD_KV, n_tokens);
         ggml_tensor * vc = ggml_view_2d(ctx0, Vcur, HEAD_D * N_HEAD_KV, n_tokens, Vcur->nb[2], 0);
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.v_l[il], vc, v_idxs));
+        emit_kv_write(kc, vc, k_idxs, v_idxs, il);
     }
 
     // Fused MTP catch-up + draft (`want == 1 && n > 1`): updates K/V/indexer cells for all `n_tokens`
@@ -10624,11 +10922,10 @@ struct G {
         Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context, FREQ_BASE, FREQ_SCALE, EXT_FACTOR,
                                ATTN_FACTOR, BETA_FAST, BETA_SLOW);
         ggml_tensor * kc = ggml_view_2d(ctx0, Kcur, HEAD_D * N_HEAD_KV, n_tokens, Kcur->nb[2], 0);
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.k_l[il], kc, k_idxs));
         ggml_tensor * Vcur = mm(L.wv, cur);
         Vcur = ggml_reshape_3d(ctx0, Vcur, HEAD_D, N_HEAD_KV, n_tokens);
         ggml_tensor * vc = ggml_view_2d(ctx0, Vcur, HEAD_D * N_HEAD_KV, n_tokens, Vcur->nb[2], 0);
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.v_l[il], vc, v_idxs));
+        emit_kv_write(kc, vc, k_idxs, v_idxs, il);
 
         // 2. Crop to the last row (`n_tokens - 1`) for 1-token QSA scoring, Wq, attention, and Wo.
         ggml_tensor * cur1 = ggml_view_2d(ctx0, cur, cur->ne[0], 1, cur->nb[1], (size_t) (n_tokens - 1) * cur->nb[1]);
@@ -10684,30 +10981,38 @@ struct G {
             gate = ggml_cont_2d(ctx0, gate, HEAD_D * m.shape.heads, 1);
         }
 #endif
-        ggml_tensor * kk = c.k_l[il];
-        ggml_tensor * vv = c.v_l[il];
-        const int64_t gqa = HEAD_D * N_HEAD_KV;
-        ggml_tensor * k = ggml_view_4d(ctx0, kk, HEAD_D, N_HEAD_KV, n_kv, 1, ggml_row_size(kk->type, HEAD_D), ggml_row_size(kk->type, gqa),
-                                       ggml_row_size(kk->type, gqa * c.n_ctx), 0);
-        ggml_tensor * v = ggml_view_4d(ctx0, vv, HEAD_D, N_HEAD_KV, n_kv, 1, ggml_row_size(vv->type, HEAD_D), ggml_row_size(vv->type, gqa),
-                                       ggml_row_size(vv->type, gqa * c.n_ctx), 0);
-        if (sel->type != GGML_TYPE_I32) {
-            sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1], 1, 1);
-        }
-        ggml_tensor * q = ggml_permute(ctx0, ggml_view_4d(ctx0, Qcur, Qcur->ne[0], Qcur->ne[1], 1, 1, Qcur->nb[1], Qcur->nb[2], Qcur->nb[2], 0), 0, 2, 1, 3);
-        k = ggml_permute(ctx0, k, 0, 2, 1, 3);
-        v = ggml_permute(ctx0, v, 0, 2, 1, 3);
         ggml_tensor * attn_out;
-        const float kq_scale = 1.0f / sqrtf(float(HEAD_D));
-        if (m.shape.layers == qwen4_35b_shape.layers) {
-            ggml_tensor * inputs[] = {q, k, v, sel};
-            attn_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, HEAD_D, m.shape.heads, 1, 1, inputs, 4,
-                                      qwen4_attention, GGML_N_TASKS_MAX, c.qwen4_attn);
+        if (layer_kv_paged(il)) {
+            if (sel->type != GGML_TYPE_I32) {
+                sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1], 1, 1);
+            }
+            ggml_tensor * q = ggml_permute(ctx0, ggml_view_4d(ctx0, Qcur, Qcur->ne[0], Qcur->ne[1], 1, 1, Qcur->nb[1], Qcur->nb[2], Qcur->nb[2], 0), 0, 2, 1, 3);
+            attn_out = emit_paged_attn(q, sel, 1, il);
         } else {
-            attn_out = ggml_flash_attn_ext(ctx0, q, k, v, sel, kq_scale, 0.0f, 0.0f);
-            ggml_flash_attn_ext_add_sinks(attn_out, nullptr);
-            ggml_flash_attn_ext_set_n_kv_max(attn_out, (int32_t) n_sel);
-            ggml_prec_set_acc(attn_out, GGML_PREC_F32);
+            ggml_tensor * kk = c.k_l[il];
+            ggml_tensor * vv = c.v_l[il];
+            const int64_t gqa = HEAD_D * N_HEAD_KV;
+            ggml_tensor * k = ggml_view_4d(ctx0, kk, HEAD_D, N_HEAD_KV, n_kv, 1, ggml_row_size(kk->type, HEAD_D), ggml_row_size(kk->type, gqa),
+                                           ggml_row_size(kk->type, gqa * c.n_ctx), 0);
+            ggml_tensor * v = ggml_view_4d(ctx0, vv, HEAD_D, N_HEAD_KV, n_kv, 1, ggml_row_size(vv->type, HEAD_D), ggml_row_size(vv->type, gqa),
+                                           ggml_row_size(vv->type, gqa * c.n_ctx), 0);
+            if (sel->type != GGML_TYPE_I32) {
+                sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1], 1, 1);
+            }
+            ggml_tensor * q = ggml_permute(ctx0, ggml_view_4d(ctx0, Qcur, Qcur->ne[0], Qcur->ne[1], 1, 1, Qcur->nb[1], Qcur->nb[2], Qcur->nb[2], 0), 0, 2, 1, 3);
+            k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+            v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+            const float kq_scale = 1.0f / sqrtf(float(HEAD_D));
+            if (m.shape.layers == qwen4_35b_shape.layers) {
+                ggml_tensor * inputs[] = {q, k, v, sel};
+                attn_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, HEAD_D, m.shape.heads, 1, 1, inputs, 4,
+                                          qwen4_attention, GGML_N_TASKS_MAX, c.qwen4_attn);
+            } else {
+                attn_out = ggml_flash_attn_ext(ctx0, q, k, v, sel, kq_scale, 0.0f, 0.0f);
+                ggml_flash_attn_ext_add_sinks(attn_out, nullptr);
+                ggml_flash_attn_ext_set_n_kv_max(attn_out, (int32_t) n_sel);
+                ggml_prec_set_acc(attn_out, GGML_PREC_F32);
+            }
         }
         attn_out = ggml_reshape_2d(ctx0, attn_out, attn_out->ne[0] * attn_out->ne[1], 1);
         if (gate->ne[0] == HEAD_D && gate->ne[1] == m.shape.heads && gate->ne[2] == 1) {
@@ -12245,6 +12550,18 @@ struct G {
     }
 
     ggml_tensor * build_attn_qsa_slice(ggml_tensor * q_cur, ggml_tensor * sel, const MicroSlice & s, int il) {
+        if (layer_kv_paged(il)) {
+            if (sel->type != GGML_TYPE_I32) {
+                sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1], 1, 1);
+            }
+            ggml_tensor * q = ggml_view_4d(ctx0, q_cur, q_cur->ne[0], q_cur->ne[1], q_cur->ne[2], 1,
+                                           q_cur->nb[1], q_cur->nb[2], q_cur->nb[2] * q_cur->ne[2], 0);
+            q = ggml_permute(ctx0, q, 0, 2, 1, 3);
+            ggml_tensor * cur = emit_paged_attn(q, sel, s.nt, il);
+            cur = ggml_reshape_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
+            cb(cur, "kqv_out", il);
+            return cur;
+        }
         ggml_tensor * kk = c.k_l[il];
         ggml_tensor * vv = c.v_l[il];
         const int64_t gqa = HEAD_D * N_HEAD_KV;
@@ -12541,10 +12858,9 @@ struct G {
             Kcur = ggml_rope_multi(ctx0, Kcur, s.inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context,
                                    FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ATTN_FACTOR, BETA_FAST, BETA_SLOW);
             ggml_tensor * kc = ggml_view_2d(ctx0, Kcur, HEAD_D * N_HEAD_KV, s.nt, Kcur->nb[2], 0);
-            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.k_l[il], kc, s.k_idxs));
             ggml_tensor * Vcur = v_raw_pre ? v_raw_pre : ggml_reshape_3d(ctx0, mm(L.wv, attn_in), HEAD_D, N_HEAD_KV, s.nt);
             ggml_tensor * vc = ggml_view_2d(ctx0, Vcur, HEAD_D * N_HEAD_KV, s.nt, Vcur->nb[2], 0);
-            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.v_l[il], vc, s.v_idxs));
+            emit_kv_write(kc, vc, s.k_idxs, s.v_idxs, il);
             ggml_tensor * Qfull = wait_mm_full(wq_op, "Qcur_full", il);
             ggml_tensor * Qcur = ggml_view_3d(ctx0, Qfull, HEAD_D, m.shape.heads, s.nt,
                                               ggml_element_size(Qfull) * HEAD_D * 2,
@@ -12885,9 +13201,8 @@ struct G {
                 Kcur = ggml_rope_multi(ctx0, Kcur, s_attn.inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context,
                                        FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ATTN_FACTOR, BETA_FAST, BETA_SLOW);
                 ggml_tensor * kc = ggml_view_2d(ctx0, Kcur, HEAD_D * N_HEAD_KV, s_attn.nt, Kcur->nb[2], 0);
-                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.k_l[il_attn], kc, s_attn.k_idxs));
                 ggml_tensor * vc = ggml_view_2d(ctx0, kvi.v_cur_3d, HEAD_D * N_HEAD_KV, s_attn.nt, kvi.v_cur_3d->nb[2], 0);
-                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.v_l[il_attn], vc, s_attn.v_idxs));
+                emit_kv_write(kc, vc, s_attn.k_idxs, s_attn.v_idxs, il_attn);
                 qsa_Qfull = wait_mm_full(wq_op, "Qcur_full", il_attn);
             } else {
                 NpuAsyncOp wq_op = launch_mm_full(La.wq, attn_in, "npu_wq_launch", il_attn);
@@ -12898,10 +13213,9 @@ struct G {
                 Kcur = ggml_rope_multi(ctx0, Kcur, s_attn.inp_pos, nullptr, N_ROT, sections, ROPE_TYPE, m.shape.trained_context,
                                        FREQ_BASE, FREQ_SCALE, EXT_FACTOR, ATTN_FACTOR, BETA_FAST, BETA_SLOW);
                 ggml_tensor * kc = ggml_view_2d(ctx0, Kcur, HEAD_D * N_HEAD_KV, s_attn.nt, Kcur->nb[2], 0);
-                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.k_l[il_attn], kc, s_attn.k_idxs));
                 ggml_tensor * Vcur = ggml_reshape_3d(ctx0, mm(La.wv, attn_in), HEAD_D, N_HEAD_KV, s_attn.nt);
                 ggml_tensor * vc = ggml_view_2d(ctx0, Vcur, HEAD_D * N_HEAD_KV, s_attn.nt, Vcur->nb[2], 0);
-                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, c.v_l[il_attn], vc, s_attn.v_idxs));
+                emit_kv_write(kc, vc, s_attn.k_idxs, s_attn.v_idxs, il_attn);
                 sh_gate_ffn = build_sigmoid(mm(Lf.ffn_gate_inp_shexp, ffn_in));
                 ggml_build_forward_expand(gf, sh_gate_ffn);
                 if (sched_inv) emit_prep_steal();
@@ -13645,15 +13959,36 @@ static void fg_madvise_dontneed(void * ptr, size_t len) {
 }
 
 fg_ctx * fg_ctx_new(fg_model * m, uint32_t n_ctx) {
-    return fg_ctx_new_kv(m, n_ctx, 0);
+    return fg_ctx_new_kv_paged(m, n_ctx, 0, nullptr);
 }
 
 fg_ctx * fg_ctx_new_kv(fg_model * m, uint32_t n_ctx, int kv_v_q4) {
+    return fg_ctx_new_kv_paged(m, n_ctx, kv_v_q4, nullptr);
+}
+
+fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg_kv_pager_ops * pager_ops) {
     auto * c = new fg_ctx();
     c->m = m;
     c->n_ctx = n_ctx;
     c->drop_layer.store((int) m->shape.layers, std::memory_order_relaxed);
-    c->kv_v_q4 = (kv_v_q4 != 0) && (m->shape.layers == qwen4_35b_shape.layers);
+    c->kv_v_q4 = (kv_v_q4 != 0) && fg_is_qwen4_fast(*m);
+    const ggml_type k_type = fg_is_qwen4_fast(*m) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    const ggml_type v_type = c->kv_v_q4 ? GGML_TYPE_Q4_0 : k_type;
+    c->kv_k_type = k_type;
+    c->kv_v_type = v_type;
+    std::fill(c->qsa_layer_map, c->qsa_layer_map + N_LAYER + 1, -1);
+    int next_qsa = 0;
+    for (int il = 0; il < m->shape.layers; ++il) {
+        if (!is_recr(il)) c->qsa_layer_map[il] = next_qsa++;
+    }
+    if (pager_ops && pager_ops->write_rows && pager_ops->gather_rows) {
+        if (!fg_is_qwen4_fast(*m)) {
+            delete c;
+            return nullptr;
+        }
+        c->kv_paged = true;
+        c->kv_pager = *pager_ops;
+    }
     const bool compact_idx = fg_compact_idx(*m);
     ggml_init_params ip = {(size_t) 5 * m->shape.layers * ggml_tensor_overhead() + 64 * ggml_tensor_overhead(), nullptr, true};
     c->sctx = ggml_init(ip);
@@ -13677,21 +14012,23 @@ fg_ctx * fg_ctx_new_kv(fg_model * m, uint32_t n_ctx, int kv_v_q4) {
     ggml_tensor * first_kv = nullptr;
     for (int il = 0; il < m->shape.layers; ++il) {
         if (!is_recr(il)) {
-            const ggml_type k_type = fg_is_qwen4_fast(*m) ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
-            const ggml_type v_type = c->kv_v_q4 ? GGML_TYPE_Q4_0 : k_type;
-            c->k_l[il] = ggml_new_tensor_2d(c->sctx, k_type, HEAD_D * N_HEAD_KV, n_ctx);
-            c->v_l[il] = ggml_new_tensor_2d(c->sctx, v_type, HEAD_D * N_HEAD_KV, n_ctx);
-            ggml_format_name(c->k_l[il], "cache_k_l%d", il);
-            ggml_format_name(c->v_l[il], "cache_v_l%d", il);
+            if (!c->kv_paged) {
+                c->k_l[il] = ggml_new_tensor_2d(c->sctx, k_type, HEAD_D * N_HEAD_KV, n_ctx);
+                c->v_l[il] = ggml_new_tensor_2d(c->sctx, v_type, HEAD_D * N_HEAD_KV, n_ctx);
+                ggml_format_name(c->k_l[il], "cache_k_l%d", il);
+                ggml_format_name(c->v_l[il], "cache_v_l%d", il);
+                if (!first_kv) first_kv = c->k_l[il];
+            }
             if (compact_idx) {
                 const int64_t n_pk = (int64_t) (n_ctx / KPOOL) + 1;
                 c->pk_l[il] = ggml_new_tensor_2d(c->sctx, GGML_TYPE_F16, IDX_D, n_pk);
                 ggml_format_name(c->pk_l[il], "cache_idx_pk_l%d", il);
+                if (!first_kv) first_kv = c->pk_l[il];
             } else {
                 c->ik_l[il] = ggml_new_tensor_2d(c->sctx, GGML_TYPE_F16, 2 * IDX_D, n_ctx);
                 ggml_format_name(c->ik_l[il], "cache_idx_k_l%d", il);
+                if (!first_kv) first_kv = c->ik_l[il];
             }
-            if (!first_kv) first_kv = c->k_l[il];
         }
     }
     c->backend = ggml_backend_cpu_init();
@@ -13781,6 +14118,25 @@ void fg_ctx_free(fg_ctx * c) {
     delete c;
 }
 
+int fg_model_is_qwen4(const fg_model * m) {
+    return (m && fg_is_qwen4_fast(*m)) ? 1 : 0;
+}
+
+int fg_ctx_is_kv_paged(const fg_ctx * c) {
+    return (c && c->kv_paged) ? 1 : 0;
+}
+
+size_t fg_ctx_indexer_k_bytes(const fg_ctx * c) {
+    if (!c || !c->m) return 0;
+    size_t n = 0;
+    for (int il = 0; il < c->m->shape.layers; ++il) {
+        if (c->pk_l[il]) n += ggml_nbytes(c->pk_l[il]);
+        if (c->ik_tail[il]) n += ggml_nbytes(c->ik_tail[il]);
+        if (c->ik_l[il]) n += ggml_nbytes(c->ik_l[il]);
+    }
+    return n;
+}
+
 void fg_ctx_clear(fg_ctx * c) {
     char * base = (char *) ggml_backend_buffer_get_base(c->sbuf);
     const size_t total = ggml_backend_buffer_get_size(c->sbuf);
@@ -13788,6 +14144,9 @@ void fg_ctx_clear(fg_ctx * c) {
     fg_madvise_dontneed(base + c->kv_sbuf_off, total - c->kv_sbuf_off);
     if (c->pk_sbuf) {
         fg_madvise_dontneed(ggml_backend_buffer_get_base(c->pk_sbuf), ggml_backend_buffer_get_size(c->pk_sbuf));
+    }
+    if (c->kv_paged && c->kv_pager.truncate_to) {
+        c->kv_pager.truncate_to(0, c->kv_pager.userdata);
     }
     c->toks.clear();
     c->fresh = true;
@@ -13893,8 +14252,10 @@ size_t fg_ctx_state_bytes(const fg_ctx * c) { return ggml_backend_buffer_get_siz
 
 int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
     if (dst->m != src->m || dst->n_ctx != src->n_ctx) return -1;
-    const size_t n = ggml_backend_buffer_get_size(src->sbuf);
-    if (ggml_backend_buffer_get_size(dst->sbuf) != n) return -2;
+    if (dst->kv_k_type != src->kv_k_type || dst->kv_v_type != src->kv_v_type) return -2;
+    if (!dst->kv_paged && !src->kv_paged &&
+        ggml_backend_buffer_get_size(dst->sbuf) != ggml_backend_buffer_get_size(src->sbuf)) return -2;
+    if (dst->kv_sbuf_off != src->kv_sbuf_off) return -2;
     const uint32_t pos = (uint32_t) src->toks.size();
     // Copy recurrent state in full, and only active [0..pos) rows of each KV/indexer tensor so
     // untouched tail pages stay lazily unmapped via MADV_DONTNEED.
@@ -13908,15 +14269,73 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
         }
     }
     dst->gdn_bank = 0;
+    if (dst->kv_paged && dst->kv_pager.truncate_to) {
+        if (dst->kv_pager.truncate_to(0, dst->kv_pager.userdata) != 0) return -3;
+    }
+    const int64_t gqa = HEAD_D * N_HEAD_KV;
+    const size_t k_rb = ggml_row_size(src->kv_k_type, gqa);
+    const size_t v_rb = ggml_row_size(src->kv_v_type, gqa);
+    constexpr uint32_t CHUNK = 256;
+    std::vector<uint32_t> pos_buf;
+    std::vector<uint8_t> k_buf, v_buf;
     for (int il = 0; il < src->m->shape.layers; ++il) {
-        ggml_tensor * dt[3] = {dst->k_l[il], dst->v_l[il], dst->ik_l[il]};
-        ggml_tensor * st[3] = {src->k_l[il], src->v_l[il], src->ik_l[il]};
-        for (int k = 0; k < 3; ++k) {
-            if (!dt[k] || !st[k]) continue;
-            const size_t active = (size_t) pos * st[k]->nb[1];
-            const size_t full = ggml_nbytes(st[k]);
-            if (active > 0) std::memcpy(dt[k]->data, st[k]->data, active);
-            if (full > active) fg_madvise_dontneed((char *) dt[k]->data + active, full - active);
+        if (!is_recr(il)) {
+            if (!src->kv_paged && !dst->kv_paged) {
+                ggml_tensor * dt[2] = {dst->k_l[il], dst->v_l[il]};
+                ggml_tensor * st[2] = {src->k_l[il], src->v_l[il]};
+                for (int k = 0; k < 2; ++k) {
+                    if (!dt[k] || !st[k]) continue;
+                    const size_t active = (size_t) pos * st[k]->nb[1];
+                    const size_t full = ggml_nbytes(st[k]);
+                    if (active > 0) std::memcpy(dt[k]->data, st[k]->data, active);
+                    if (full > active) fg_madvise_dontneed((char *) dt[k]->data + active, full - active);
+                }
+            } else {
+                const int qsa_layer = src->qsa_layer_map[il];
+                if (!dst->kv_paged) {
+                    if (dst->k_l[il]) {
+                        const size_t active = (size_t) pos * dst->k_l[il]->nb[1];
+                        const size_t full = ggml_nbytes(dst->k_l[il]);
+                        if (full > active) fg_madvise_dontneed((char *) dst->k_l[il]->data + active, full - active);
+                    }
+                    if (dst->v_l[il]) {
+                        const size_t active = (size_t) pos * dst->v_l[il]->nb[1];
+                        const size_t full = ggml_nbytes(dst->v_l[il]);
+                        if (full > active) fg_madvise_dontneed((char *) dst->v_l[il]->data + active, full - active);
+                    }
+                }
+                for (uint32_t p0 = 0; p0 < pos; p0 += CHUNK) {
+                    const uint32_t cnt = std::min<uint32_t>(CHUNK, pos - p0);
+                    k_buf.resize((size_t) cnt * k_rb);
+                    v_buf.resize((size_t) cnt * v_rb);
+                    if (src->kv_paged) {
+                        if (!src->kv_pager.read_range ||
+                            src->kv_pager.read_range(qsa_layer, p0, cnt, k_buf.data(), v_buf.data(), src->kv_pager.userdata) != 0) {
+                            return -4;
+                        }
+                    } else {
+                        std::memcpy(k_buf.data(), (const char *) src->k_l[il]->data + (size_t) p0 * k_rb, (size_t) cnt * k_rb);
+                        std::memcpy(v_buf.data(), (const char *) src->v_l[il]->data + (size_t) p0 * v_rb, (size_t) cnt * v_rb);
+                    }
+                    if (dst->kv_paged) {
+                        pos_buf.resize(cnt);
+                        for (uint32_t j = 0; j < cnt; ++j) pos_buf[j] = p0 + j;
+                        if (!dst->kv_pager.write_rows ||
+                            dst->kv_pager.write_rows(qsa_layer, pos_buf.data(), k_buf.data(), v_buf.data(), cnt, dst->kv_pager.userdata) != 0) {
+                            return -5;
+                        }
+                    } else {
+                        std::memcpy((char *) dst->k_l[il]->data + (size_t) p0 * k_rb, k_buf.data(), (size_t) cnt * k_rb);
+                        std::memcpy((char *) dst->v_l[il]->data + (size_t) p0 * v_rb, v_buf.data(), (size_t) cnt * v_rb);
+                    }
+                }
+            }
+        }
+        if (dst->ik_l[il] && src->ik_l[il]) {
+            const size_t active = (size_t) pos * src->ik_l[il]->nb[1];
+            const size_t full = ggml_nbytes(src->ik_l[il]);
+            if (active > 0) std::memcpy(dst->ik_l[il]->data, src->ik_l[il]->data, active);
+            if (full > active) fg_madvise_dontneed((char *) dst->ik_l[il]->data + active, full - active);
         }
         if (dst->pk_l[il] && src->pk_l[il]) {
             const size_t np = (size_t) (pos / KPOOL);
@@ -13977,6 +14396,9 @@ int fg_ctx_restore_recurrent(fg_ctx * c, const void * buf, uint32_t pos) {
     c->gdn_bank = 0;
     const char * p = (const char *) buf;
     for (const auto & e : recurrent_slices(c)) { std::memcpy(e.first, p, e.second); p += e.second; }
+    if (c->kv_paged && c->kv_pager.truncate_to) {
+        if (c->kv_pager.truncate_to(pos, c->kv_pager.userdata) != 0) return -2;
+    }
     c->toks.resize(pos);
     c->fresh = pos == 0;
     c->rs_dirty = false;
@@ -14447,17 +14869,95 @@ static void compact_walk(fg_ctx * c, uint32_t pos, const std::function<void(char
 }
 size_t fg_ctx_compact_bytes(fg_ctx * c, uint32_t pos) {
     size_t n = 0;
+    if (c->kv_paged) {
+        const size_t n_pool = (size_t) (pos / KPOOL);
+        const int64_t gqa = HEAD_D * N_HEAD_KV;
+        const size_t k_rb = ggml_row_size(c->kv_k_type, gqa);
+        const size_t v_rb = ggml_row_size(c->kv_v_type, gqa);
+        for (int il = 0; il < c->m->shape.layers; ++il) {
+            if (!is_recr(il)) {
+                n += (size_t) pos * k_rb;
+                n += (size_t) pos * v_rb;
+            }
+            if (c->ik_l[il]) {
+                n += (size_t) pos * c->ik_l[il]->nb[1];
+            } else if (c->pk_l[il]) {
+                n += n_pool * c->pk_l[il]->nb[1];
+            }
+        }
+        for (const auto & e : recurrent_slices(c)) n += e.second;
+        return n;
+    }
     compact_walk(c, pos, [&](char *, size_t b) { n += b; });
     return n;
 }
 void fg_ctx_save_compact(fg_ctx * c, void * buf) {
     char * p = (char *) buf;
+    if (c->kv_paged) {
+        auto cb = [](void * user, const char * data, size_t n) -> int {
+            char ** out = (char **) user;
+            if (n > 0) {
+                std::memcpy(*out, data, n);
+                *out += n;
+            }
+            return 0;
+        };
+        fg_ctx_save_compact_cb(c, cb, &p);
+        return;
+    }
     compact_walk(c, (uint32_t) c->toks.size(), [&](char * d, size_t b) { std::memcpy(p, d, b); p += b; });
 }
 // FP-2 (v0.1.3): the bytes of fg_ctx_save_compact region by region through `cb` (no buffer of the whole state);
 // stops at the first non-zero return of `cb` and returns it.
 int fg_ctx_save_compact_cb(fg_ctx * c, int (*cb)(void * user, const char * data, size_t n), void * user) {
     int rc = 0;
+    if (c->kv_paged) {
+        const uint32_t pos = (uint32_t) c->toks.size();
+        const size_t n_pool = (size_t) (pos / KPOOL);
+        const int64_t gqa = HEAD_D * N_HEAD_KV;
+        const size_t k_rb = ggml_row_size(c->kv_k_type, gqa);
+        const size_t v_rb = ggml_row_size(c->kv_v_type, gqa);
+        constexpr uint32_t CHUNK = 256;
+        std::vector<uint8_t> k_buf, v_buf;
+        for (int il = 0; il < c->m->shape.layers && rc == 0; ++il) {
+            if (!is_recr(il)) {
+                const int qsa_layer = c->qsa_layer_map[il];
+                // Emit all K rows [0..pos) first, then all V rows [0..pos) — exact binary parity with compact_walk!
+                if (pos > 0) {
+                    if (!c->kv_pager.read_range) return -2;
+                    for (uint32_t p0 = 0; p0 < pos && rc == 0; p0 += CHUNK) {
+                        const uint32_t cnt = std::min<uint32_t>(CHUNK, pos - p0);
+                        k_buf.resize((size_t) cnt * k_rb);
+                        v_buf.resize((size_t) cnt * v_rb);
+                        if (c->kv_pager.read_range(qsa_layer, p0, cnt, k_buf.data(), v_buf.data(), c->kv_pager.userdata) != 0) {
+                            return -3;
+                        }
+                        rc = cb(user, (const char *) k_buf.data(), (size_t) cnt * k_rb);
+                    }
+                    for (uint32_t p0 = 0; p0 < pos && rc == 0; p0 += CHUNK) {
+                        const uint32_t cnt = std::min<uint32_t>(CHUNK, pos - p0);
+                        k_buf.resize((size_t) cnt * k_rb);
+                        v_buf.resize((size_t) cnt * v_rb);
+                        if (c->kv_pager.read_range(qsa_layer, p0, cnt, k_buf.data(), v_buf.data(), c->kv_pager.userdata) != 0) {
+                            return -3;
+                        }
+                        rc = cb(user, (const char *) v_buf.data(), (size_t) cnt * v_rb);
+                    }
+                }
+            }
+            if (rc == 0) {
+                if (c->ik_l[il]) {
+                    rc = cb(user, (const char *) c->ik_l[il]->data, (size_t) pos * c->ik_l[il]->nb[1]);
+                } else if (c->pk_l[il]) {
+                    rc = cb(user, (const char *) c->pk_l[il]->data, n_pool * c->pk_l[il]->nb[1]);
+                }
+            }
+        }
+        for (const auto & e : recurrent_slices(c)) {
+            if (rc == 0) rc = cb(user, (const char *) e.first, e.second);
+        }
+        return rc;
+    }
     compact_walk(c, (uint32_t) c->toks.size(), [&](char * d, size_t b) {
         if (rc == 0) rc = cb(user, d, b);
     });
@@ -14467,7 +14967,53 @@ int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
     if (pos > c->n_ctx) return -1;
     c->gdn_bank = 0;
     const char * p = (const char *) buf;
-    compact_walk(c, pos, [&](char * d, size_t b) { std::memcpy(d, p, b); p += b; });
+    if (c->kv_paged) {
+        if (c->kv_pager.truncate_to && c->kv_pager.truncate_to(0, c->kv_pager.userdata) != 0) {
+            return -2;
+        }
+        const size_t n_pool = (size_t) (pos / KPOOL);
+        const int64_t gqa = HEAD_D * N_HEAD_KV;
+        const size_t k_rb = ggml_row_size(c->kv_k_type, gqa);
+        const size_t v_rb = ggml_row_size(c->kv_v_type, gqa);
+        constexpr uint32_t CHUNK = 256;
+        std::vector<uint32_t> pos_buf;
+        for (int il = 0; il < c->m->shape.layers; ++il) {
+            if (!is_recr(il)) {
+                const int qsa_layer = c->qsa_layer_map[il];
+                const uint8_t * k_all = (const uint8_t *) p;
+                p += (size_t) pos * k_rb;
+                const uint8_t * v_all = (const uint8_t *) p;
+                p += (size_t) pos * v_rb;
+                for (uint32_t p0 = 0; p0 < pos; p0 += CHUNK) {
+                    const uint32_t cnt = std::min<uint32_t>(CHUNK, pos - p0);
+                    pos_buf.resize(cnt);
+                    for (uint32_t j = 0; j < cnt; ++j) pos_buf[j] = p0 + j;
+                    if (!c->kv_pager.write_rows ||
+                        c->kv_pager.write_rows(
+                            qsa_layer, pos_buf.data(),
+                            k_all + (size_t) p0 * k_rb, v_all + (size_t) p0 * v_rb,
+                            cnt, c->kv_pager.userdata) != 0) {
+                        return -3;
+                    }
+                }
+            }
+            if (c->ik_l[il]) {
+                const size_t b = (size_t) pos * c->ik_l[il]->nb[1];
+                std::memcpy(c->ik_l[il]->data, p, b);
+                p += b;
+            } else if (c->pk_l[il]) {
+                const size_t b = n_pool * c->pk_l[il]->nb[1];
+                std::memcpy(c->pk_l[il]->data, p, b);
+                p += b;
+            }
+        }
+        for (const auto & e : recurrent_slices(c)) {
+            std::memcpy(e.first, p, e.second);
+            p += e.second;
+        }
+    } else {
+        compact_walk(c, pos, [&](char * d, size_t b) { std::memcpy(d, p, b); p += b; });
+    }
     const uint32_t n_pool = pos / KPOOL;
     const size_t off_pool = ggml_row_size(GGML_TYPE_F16, IDX_D);
     for (int il = 0; il < c->m->shape.layers; ++il) {

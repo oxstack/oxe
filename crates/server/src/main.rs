@@ -195,16 +195,14 @@ fn default_qwen4_thread_tiers_from(
             if placed.cpus.len() < total_cpus {
                 let prime_n = placed.cpus.len();
                 let dec = prime_n.clamp(1, 8);
-                let verify = dec.max(prime_n.min(8));
                 let batch = prime_n.min(16);
-                return (dec, verify, batch);
+                return (dec, batch, batch);
             }
         }
     }
     let dec = total_cpus.saturating_sub(2).clamp(4, 8);
-    let verify = dec.max(total_cpus.min(8));
     let batch = total_cpus.min(16);
-    (dec, verify, batch)
+    (dec, batch, batch)
 }
 
 /// Default `(decode_threads, batch_threads)` for `--engine qwen4` using Prime-core capacity data
@@ -2364,9 +2362,12 @@ mod default_pool_tests {
         assert_eq!(pf.len(), 12);
         assert!(pf.iter().all(|&c| c >= 6));
 
-        // Qwen4 default threads size from the 12 Prime cores -> (dec=8, verify=8, prefill=12).
+        // Qwen4 default threads size from the 12 Prime cores -> (dec=8, verify=12 [T>=12], prefill=12).
         assert_eq!(default_qwen4_threads_from(18, &dir), (8, 12));
-        assert_eq!(super::default_qwen4_thread_tiers_from(18, &dir), (8, 8, 12));
+        assert_eq!(
+            super::default_qwen4_thread_tiers_from(18, &dir),
+            (8, 12, 12)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2378,9 +2379,9 @@ mod default_pool_tests {
         let empty =
             std::env::temp_dir().join(format!("oxe-v0515-qwen4-tiers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
-        // 8-core homogeneous host (snapdragon-x-plus / X Plus): dec=6, verify=8, prefill=8.
+        // 8-core homogeneous host (snapdragon-x-plus / X Plus): dec=6, verify=8 (T>=4), prefill=8.
         assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 8, 8));
-        // 12-core homogeneous host (Yoga / X1 Elite): dec=8, verify=8 (top-8 MoE sweet spot), prefill=12.
-        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 12));
+        // 12-core homogeneous host (Yoga / X1 Elite): dec=8 (T<12), verify=12 (T>=12), prefill=12.
+        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 12, 12));
     }
 }

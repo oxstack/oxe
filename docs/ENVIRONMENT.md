@@ -89,6 +89,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DFLASH2_HYBRID_TREE` | server/src/qwen4_engine.rs | `0` disables; `1` or unset: on | merges SAM (`min>=2`) + N-gram history branches into unified best-first DFlash2 verify trees | experiment |
 | `OXE_DFLASH2_MAX_CTX` | model/src/dflash.rs | integer or `0`/`unlimited`; default `8192` | caps KV ring buffer capacity for full-attention DFlash2 models omitting `sliding_window` | tuning |
 | `OXE_DFLASH2_MODEL` | server/src/oxe_engine.rs, server/src/qwen4_engine.rs | path to a DFlash2 GGUF | default DFlash2 draft model path when `--draft-model` is omitted | option |
+| `OXE_DFLASH_NPU` | model/src/dflash_npu.rs | `auto` (default), `1`/`on`/`w8`/`q4k` (optional `:perop`/`:hold`), or `0`/`off` | Hexagon v73 HMX offload (`OXN_GF_SWIGLU` + fused QKV/O/fc) for DFlash2 / DSpark speculative drafters | experiment |
 | `OXE_DFLASH2_QUANT` | model/src/dflash.rs | `f16`, `q8`, `q4_k`, or `auto`; default `q8_0` | weight precision of the Qwen4 DFlash2 drafter projections | experiment |
 | `OXE_DFLASH2_ROPE` | model/src/dflash.rs | `neox` or `norm`; default `neox` | optional RoPE layout override for DFlash2 drafters | experiment |
 | `OXE_DFLASH2_TAP_FEATURE` | model/src/dflash.rs | `1` / `0`; default `1` | toggle hidden-tap projection mode in Qwen4 DFlash2 | experiment |
@@ -130,6 +131,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_VK_ZEROCOPY` | model/src/vk_attn.rs | `0` disables; `1`/`auto` or unset: on when ICD supports `VK_EXT_external_memory_host` | zero-copy host-pointer Vulkan buffer import in `vk_attn.rs` (falls back to unified staging) | experiment |
 | `OXN_POLL_MODE` | npu/oxn/host/oxn_host.c | `0` disables; `1` or unset: `10000` µs poll window; integer `1..=10000` | enables Linux FastRPC `RPC_POLL_QOS` / `FASTRPC_POLL_MODE` polling (eliminates GLINK IRQ jitter) | tuning |
 | `OXN_W8A8` | oxn/src/wfmt.rs | `off`/`0` (default); `auto`, `1`/`2pass`, `3pass`, `nofwht` | enables Wave 5 45 TOPS INT8 HMX (`OXN_OP_GEMM_W8A8`) with FWHT-64 & dynamic per-row INT8 quant | experiment |
+| `OXN_W4A8_MOE` | oxn/src/wfmt.rs, model/src/npu_prefill.rs | `off`/`0` (default); `auto`, `1`/`on`/`true` | opt-in Wave 12 Coarse-Scale W4A8 INT8xINT8 HMX MoE (`OXN_MOE_W_W4A8`, `CAP_W4A8_MOE`); default `off` keeps lossless `:strict` Wave 11A `Q4_K`/`Q5_K`/`Q6_K` MoE untouched | experiment |
 | `OXE_WEIGHTS_BACKING` | model/src/weights.rs | `mmap`, `anon`, or `auto`; default `auto` | backing memory strategy for repacked model weight buffers | tuning |
 | `OXE_WORKSPACE_SAM` | server/src/workspace_sam.rs | `0` disables; `1` or unset: on | enables tenant-scoped cross-turn `WorkspaceSam` LRU (`SAM-15` bypass & hybrid tree grafting) | experiment |
 | `OXE_PF_TRACE` | model/src/engine/prefill.rs | output path for Chrome-trace JSON; unset/empty: off (zero overhead) | records per-op HMX (`dsp_us`, RPC gap), Adreno GPU (`vk_attn`), and Oryon CPU timeline spans in DualPipe/MoE prefill | tuning |
@@ -141,6 +143,9 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXF_IO` | qwen4exp/src/io.rs | `IoTuning` spec; `default` = `IoTuning::default()`; unset: `spins=1000000` (Flash) | IO thread tuning of the expert streamer; a malformed value is an error | tuning |
 | `OXE_PLE_IO` | qwen4exp/src/ple_io.rs | `0` disables (falls back to mmap `ggml_get_rows`); unset or other: on | async `O_DIRECT` + `io_uring` + Clock row-cache loader for `per_layer_token_embd.weight` | experiment |
 | `OXE_PLE_CACHE_MB` | qwen4exp/src/ple_io.rs | integer MiB (`0` = uncached `io_uring`); unset or unparsable: `64` | bounded Clock row-cache budget for `per_layer_token_embd.weight` | tuning |
+| `OXE_QWEN4_NVME_KV` | qwen4exp/src/qsa_kv_pager.rs | `0`/unset: off; `1`/`true`/`on`: always on; `auto`: enables automatically for `n_ctx > 65536` | enables 100% bit-exact NVMe-paged QSA KV cache (Indexer-K in RAM, cold K/V pages on NVMe via `O_DIRECT` + `io_uring` `READ_FIXED`) | experiment |
+| `OXE_QWEN4_KV_PAGE_DIR` | qwen4exp/src/qsa_kv_pager.rs | directory path; unset: `std::env::temp_dir()` (setting also enables NVMe QSA paging) | directory for the unlinked 4 KiB-aligned NVMe QSA KV backing file | option |
+| `OXE_QWEN4_NVME_KV_CACHE_MB` | qwen4exp/src/qsa_kv_pager.rs | integer MiB (`>= 1`); unset or unparsable: `256` | bounded RAM hot-page Clock cache budget when NVMe QSA KV paging is active | tuning |
 | `OXE_DUAL_MICROBATCH` | qwen4exp/src/graph.rs, model/src/engine/prefill.rs | `0` disables; `1` or unset: on (when NPU prefill active and `nt >= 128` / `n >= 512`) | two-microbatch cross-layer DualPipe CPU↔HMX↔GPU prefill pipelining | experiment |
 | `OXE_EX_POOL` | qwen4exp/src/graph.rs | `0` disables (OpenMP fallback); `1` or unset: on | runs Qwen4 `ex_run` on a persistent L2-cluster-strided `sched::Pool` (~200 ns spin barriers) | experiment |
 | `OXE_DIRECT_NPU_ACT` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | fuses RMSNorm directly into Hexagon NPU ping-pong `act` tiles on single-session prefill | experiment |

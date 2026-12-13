@@ -5,6 +5,8 @@ pub mod admission;
 pub mod check;
 pub mod desc;
 pub mod dflash;
+#[cfg(feature = "npu-prefill")]
+pub mod dflash_npu;
 pub mod engine;
 #[cfg(feature = "f32-reference")]
 pub mod f32_reference;

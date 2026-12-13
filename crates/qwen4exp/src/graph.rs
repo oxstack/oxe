@@ -231,6 +231,15 @@ kernel_decls! {
     ) -> *mut FgModel;
     fn fg_model_free(m: *mut FgModel);
     fn fg_ctx_new_kv(m: *mut FgModel, n_ctx: u32, kv_v_q4: c_int) -> *mut FgCtx;
+    fn fg_ctx_new_kv_paged(
+        m: *mut FgModel,
+        n_ctx: u32,
+        kv_v_q4: c_int,
+        pager_ops: *const crate::qsa_kv_pager::FgKvPagerOps,
+    ) -> *mut FgCtx;
+    fn fg_model_is_qwen4(m: *const FgModel) -> c_int;
+    fn fg_ctx_is_kv_paged(c: *const FgCtx) -> c_int;
+    fn fg_ctx_indexer_k_bytes(c: *const FgCtx) -> usize;
     fn fg_ctx_free(c: *mut FgCtx);
     fn fg_ctx_clear(c: *mut FgCtx);
     fn fg_ctx_release_prefill_scratch(c: *mut FgCtx) -> usize;
@@ -316,6 +325,13 @@ kernel_decls! {
     fn fg_selftest_router_6x8(nth: c_int, out4: *mut f64) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_qsa_skip_iq(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_qsa_nvme_pager(
+        nth: c_int,
+        pager_ops: *const crate::qsa_kv_pager::FgKvPagerOps,
+        pager_ops_load: *const crate::qsa_kv_pager::FgKvPagerOps,
+        kv_v_q4: c_int,
+    ) -> c_int;
     #[allow(dead_code)]
     fn fg_quantize_test_rows(
         ggml_ty: i32,
@@ -1384,6 +1400,8 @@ pub struct GraphCtx {
     abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Probed KV/indexer slab layout inside `c->sbuf` for 256-token segmented `StateStore`.
     kv_layout: Option<KvLayout>,
+    /// Optional 100% bit-exact NVMe-paged QSA KV cache (dropped AFTER `fg_ctx_free`).
+    kv_pager: Option<crate::qsa_kv_pager::QsaKvPagerBridge>,
     /// Pinned `sched::Pool` executor cache registered on `self.c` (unregistered before `fg_ctx_free`).
     _ex_pool: Option<Box<ExPoolCache>>,
 }
@@ -1410,9 +1428,55 @@ impl GraphCtx {
         Self::try_new_kv(m, n_ctx, false)
     }
     /// Context allocation with optional `Q4_0` V-cache (`kv_v_q4 = true`, opt-in; K stays `Q8_0`).
+    /// When `OXE_QWEN4_NVME_KV` / `OXE_QWEN4_KV_PAGE_DIR` activates NVMe QSA paging, automatically
+    /// attaches a 100% bit-exact [`crate::qsa_kv_pager::QsaKvPager`] (zero overhead when off).
     pub fn try_new_kv(m: &GraphModel, n_ctx: u32, kv_v_q4: bool) -> Result<GraphCtx, String> {
-        // SAFETY: valid model.
-        let c = unsafe { fg_ctx_new_kv(m.m, n_ctx, c_int::from(kv_v_q4)) };
+        // Only Qwen4-35B-A3B (`10` QSA layers, Q8_0 K / Q4_0 or Q8_0 V) matches the
+        // `QsaKvPager` geometry; Flash-Next (12 QSA layers, F16 KV) stays resident.
+        let pager_cfg = if unsafe { fg_model_is_qwen4(m.m) } != 0 {
+            let k_row_bytes = crate::qsa_kv_pager::QWEN4_K_ROW_Q8_0;
+            let v_row_bytes = if kv_v_q4 {
+                crate::qsa_kv_pager::QWEN4_V_ROW_Q4_0
+            } else {
+                crate::qsa_kv_pager::QWEN4_V_ROW_Q8_0
+            };
+            crate::qsa_kv_pager::config_from_env(
+                crate::qsa_kv_pager::QWEN4_35B_QSA_LAYERS,
+                n_ctx as usize,
+                k_row_bytes,
+                v_row_bytes,
+                None,
+            )
+        } else {
+            None
+        };
+        Self::try_new_kv_paged(m, n_ctx, kv_v_q4, pager_cfg)
+    }
+
+    /// Context allocation with explicit optional NVMe-paged QSA KV configuration.
+    pub fn try_new_kv_paged(
+        m: &GraphModel,
+        n_ctx: u32,
+        kv_v_q4: bool,
+        pager_cfg: Option<crate::qsa_kv_pager::QsaKvPagerConfig>,
+    ) -> Result<GraphCtx, String> {
+        let kv_pager = match pager_cfg {
+            Some(cfg) => Some(
+                crate::qsa_kv_pager::QsaKvPagerBridge::open(cfg)
+                    .map_err(|e| format!("qsa_kv_pager open failed: {e}"))?,
+            ),
+            None => None,
+        };
+        // SAFETY: valid model; `kv_pager` is heap-pinned inside `Box` and lives in `GraphCtx`
+        // until after `fg_ctx_free(self.c)` completes in `Drop`.
+        let c = unsafe {
+            if let Some(ref pager) = kv_pager {
+                let ops = pager.c_ops();
+                fg_ctx_new_kv_paged(m.m, n_ctx, c_int::from(kv_v_q4), &ops)
+            } else {
+                fg_ctx_new_kv(m.m, n_ctx, c_int::from(kv_v_q4))
+            }
+        };
         if c.is_null() {
             return Err(format!(
                 "fg_ctx_new_kv failed (n_ctx {n_ctx}, kv_v_q4 {kv_v_q4}): context allocation"
@@ -1430,7 +1494,11 @@ impl GraphCtx {
         if crate::vk_qsa::is_enabled(true) {
             crate::vk_qsa::ensure_global_hooks_installed();
         }
-        let kv_layout = unsafe { KvLayout::probe(c, n_ctx as usize) };
+        let kv_layout = if kv_pager.is_some() {
+            None
+        } else {
+            unsafe { KvLayout::probe(c, n_ctx as usize) }
+        };
         let ex_pool = if ex_pool_enabled() {
             let mut cache = ExPoolCache::new();
             let ptr = (&mut *cache as *mut ExPoolCache) as *mut c_void;
@@ -1444,8 +1512,31 @@ impl GraphCtx {
             c,
             abort: None,
             kv_layout,
+            kv_pager,
             _ex_pool: ex_pool,
         })
+    }
+
+    /// True if this context pages QSA K/V to NVMe while keeping Indexer-K (`pk_l`) in RAM.
+    pub fn is_kv_paged(&self) -> bool {
+        // SAFETY: valid context.
+        unsafe { fg_ctx_is_kv_paged(self.c) != 0 }
+    }
+
+    /// Exact RAM bytes occupied by Indexer-K (`pk_l` + `ik_tail` / `ik_l`) in this context.
+    pub fn indexer_k_bytes(&self) -> usize {
+        // SAFETY: valid context.
+        unsafe { fg_ctx_indexer_k_bytes(self.c) }
+    }
+
+    /// Live RAM & NVMe budget report when NVMe QSA paging is active.
+    pub fn kv_pager_budget(&self) -> Option<crate::qsa_kv_pager::QsaRamBudget> {
+        self.kv_pager.as_ref().map(|p| p.ram_budget())
+    }
+
+    /// Live NVMe QSA pager hit/miss/latency telemetry when NVMe QSA paging is active.
+    pub fn kv_pager_stats(&self) -> Option<crate::qsa_kv_pager::QsaPagerStats> {
+        self.kv_pager.as_ref().map(|p| p.stats())
     }
     pub fn clear(&mut self) {
         unsafe { fg_ctx_clear(self.c) }
@@ -2110,6 +2201,20 @@ pub fn selftest_exec_pool(nth: usize) -> bool {
     let ptr = (&mut *cache as *mut ExPoolCache) as *mut c_void;
     // SAFETY: `cache` outlives the synchronous C selftest call.
     unsafe { fg_selftest_exec_with_pool(nth as c_int, Some(ex_pool_run_cb), ptr) == 0 }
+}
+
+/// End-to-end 0-ULP bit-exact parity self-test comparing RAM-resident QSA vs NVMe-paged QSA
+/// across prefill, decode, mid-page rewind/truncate, and compact checkpoint restore.
+pub fn selftest_qsa_nvme_pager(
+    nth: usize,
+    pager: &crate::qsa_kv_pager::QsaKvPagerBridge,
+    pager_load: &crate::qsa_kv_pager::QsaKvPagerBridge,
+    kv_v_q4: bool,
+) -> bool {
+    let ops = pager.c_ops();
+    let ops_load = pager_load.c_ops();
+    // SAFETY: `pager` and `pager_load` remain alive for the entire duration of the C selftest.
+    unsafe { fg_selftest_qsa_nvme_pager(nth as c_int, &ops, &ops_load, c_int::from(kv_v_q4)) == 0 }
 }
 
 /// PREFILL FP-1: process-wide switch of the register-tile attention part op for prefill ubatches (>= 16 rows, mode
