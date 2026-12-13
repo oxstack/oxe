@@ -15,6 +15,10 @@
 #include <arm_neon.h>
 #include <string.h>
 
+#if defined(QWEN4_LUT4_ASM) && defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
+#include "pf_tile_asm.inc"
+#endif
+
 static inline float pf_h2f(ggml_half h) {  // exact f16 -> f32
     __fp16 v;
     memcpy(&v, &h, 2);
@@ -39,6 +43,9 @@ void pf_expert_pack_x8_q8_0(int64_t n, int cnt, const void * const vy[8], int8_t
 
 // 8 tokens x 4 rows, npair pairs of 32-weight chunks. x [step][8][8], w [step][4][8], dx [chunk][8], dw [chunk][4]
 static void pf_tile8x4_pair(const int8_t * restrict x, const int8_t * restrict w, size_t npair, const float * dx, const float * dw, float * y) {
+#ifdef PF_PAIR
+    PF_PAIR();
+#else
     float32x4_t acc[8];
     for (int i = 0; i < 8; i++) acc[i] = vdupq_n_f32(0.0f);
     for (size_t pr = 0; pr < npair; pr++) {
@@ -92,6 +99,7 @@ static void pf_tile8x4_pair(const int8_t * restrict x, const int8_t * restrict w
             vst1_f32(y + (2 * p + 1) * 4 + 2 * q, vget_high_f32(acc[2 * p + q]));
         }
     }
+#endif
 }
 
 size_t pf_expert_iq4nl_scratch(int64_t ne00, int64_t nrows) {
