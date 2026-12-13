@@ -553,7 +553,7 @@ pub struct Worker<E: Engine> {
     pub mtp_guard: Option<crate::mtp_guard::MtpGuard>,
     /// guard trips over all generations (tests, the ledger)
     pub mtp_guard_trips: u64,
-    /// #462 (`--mtp-sampled`, default off until measured): MTP speculation also for sampled
+    /// #462 (`--mtp-sampled`): MTP speculation also for sampled
     /// requests (temperature > 0). A draft is used only when the seeded sampler draws that same
     /// token from the verified row, so the output at a fixed seed equals speculation off.
     pub mtp_sampled: bool,
@@ -1013,12 +1013,31 @@ fn lineage(
     (sid, absorbed, prev, kept)
 }
 
+/// Only the consumed path contributes to penalties. During the walk, temporarily
+/// count each draw so descendants see exactly the same history as serial decode.
+/// Both server loops drain the result in order or end the request on early exit.
+pub(crate) fn sample_tree<E: Engine>(
+    engine: &mut E,
+    sampler: &mut Sampler,
+    anchor: Token,
+    retain_logits: bool,
+) -> crate::engine::Result<Option<(Vec<Token>, Vec<Vec<f32>>)>> {
+    let tree = engine.decode_sampled_tree(anchor, retain_logits, &mut |_, row, draft| {
+        sampler.tree_draw(row, draft)
+    })?;
+    if let Some((out, rows)) = &tree {
+        debug_assert!(!out.is_empty() && out.len() == rows.len());
+        sampler.undo_tree_counts(out);
+    }
+    Ok(tree)
+}
+
 /// What the decode loop holds for the next position: the logits row, or (greedy fast path)
 /// only its argmax.
 enum NextRow {
     Logits(Vec<f32>),
     Argmax(u32),
-    /// Exact Leviathan sampled token + its target logits row (for `n_probs` and `trace_logits`).
+    /// Chosen token and optional verified logits for probabilities and tracing.
     Sampled(u32, Vec<f32>),
 }
 
@@ -4079,10 +4098,16 @@ impl<E: Engine> Worker<E> {
                 }
                 continue;
             }
-            if run.next_tok.is_none() {
+            if run.next_tok.is_none() || !run.greedy {
                 if let Some(tr) = self.trace_logits.as_mut() {
                     tr.push(run.logits.clone());
                 }
+            }
+            // Tree lookahead last adjusted the bonus row. Report probabilities
+            // against the history actually consumed at this token boundary.
+            if !run.greedy && run.next_tok.is_some() && p.n_probs > 0 && p.sampling.adjusts_logits()
+            {
+                run.sampler.adjust(&run.logits);
             }
             let forced = run.thinking_budget.as_ref().and_then(|b| b.forced());
             let mut json_forced_singleton = false;
@@ -4326,24 +4351,47 @@ impl<E: Engine> Worker<E> {
                         run.cur_depth = depth;
                     }
                     let drafted0 = self.engine.spec_counters().0;
-                    let spec_probs = if !run.greedy
-                        && run.spec_ok
-                        && popped.is_none()
-                        && depth > 0
-                        && !p.sampling.adjusts_logits()
+                    let sampled = !run.greedy && run.spec_ok && popped.is_none() && depth > 0;
+                    // A forced thinking delimiter can override a future draw. Leave
+                    // those requests on the ordinary token-at-a-time sampler.
+                    let tree = if sampled && !p.fast_mode.is_fast() && run.thinking_budget.is_none()
                     {
-                        self.engine.decode_spec_probs(t)?
+                        sample_tree(
+                            &mut self.engine,
+                            &mut run.sampler,
+                            t,
+                            p.n_probs > 0 || self.trace_logits.is_some(),
+                        )?
                     } else {
                         None
                     };
-                    if let Some((extra, rows, draft_probs)) = spec_probs {
-                        let (first_row, first_tok, sq) = leviathan_verify_batch(
-                            extra,
-                            rows,
-                            draft_probs,
-                            &p.sampling,
-                            &mut run.leviathan_rng,
-                        );
+                    let verified = if let Some((out, rows)) = tree {
+                        let mut rows = rows.into_iter();
+                        let first = rows.next().expect("tree includes anchor");
+                        // Each queued row consumes the preceding output. The final
+                        // draw is a bonus, so n_past - queue.len() counts the anchor.
+                        let queue = out
+                            .windows(2)
+                            .zip(rows)
+                            .map(|(pair, row)| (pair[0], NextRow::Sampled(pair[1], row)))
+                            .collect();
+                        Some((first, Some(out[0]), queue))
+                    } else if sampled && !p.sampling.adjusts_logits() {
+                        self.engine
+                            .decode_spec_probs(t)?
+                            .map(|(extra, rows, draft_probs)| {
+                                leviathan_verify_batch(
+                                    extra,
+                                    rows,
+                                    draft_probs,
+                                    &p.sampling,
+                                    &mut run.leviathan_rng,
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some((first_row, first_tok, sq)) = verified {
                         run.logits = first_row;
                         run.next_tok = first_tok;
                         run.spec_q = sq;

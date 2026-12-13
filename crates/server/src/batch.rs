@@ -442,6 +442,7 @@ struct ActiveSlot {
     on_partial: Box<dyn FnMut(Partial) -> bool + Send>,
     done_tx: std::sync::mpsc::SyncSender<Result<GenResult, GenError>>,
     sampler: Sampler,
+    guard: Option<crate::mtp_guard::MtpGuard>,
     thinking_budget: Option<Budget>,
     dec: StreamDecoder,
     generated: String,
@@ -511,9 +512,12 @@ impl ActiveSlot {
             Some(t) => t,
             None => self.sampler.sample(logits),
         };
-        let row = self.sampler.effective_row(logits);
-        let needs_probs = self.gp.n_probs > 0;
-        let probs = needs_probs.then(|| {
+        (t, self.probs_for(t, logits), Vec::new(), forced.is_some())
+    }
+
+    fn probs_for(&self, t: Token, logits: &[f32]) -> Option<TokenProbs> {
+        (self.gp.n_probs > 0).then(|| {
+            let row = self.sampler.effective_row(logits);
             let p = token_prob(row, t);
             let top = top_probs(row, self.gp.n_probs)
                 .into_iter()
@@ -529,8 +533,7 @@ impl ActiveSlot {
                 prob: p,
                 top,
             }
-        });
-        (t, probs, Vec::new(), forced.is_some())
+        })
     }
 
     /// Accept token `t` into this slot, update `StreamDecoder` / stop strings / EOG / limits,
@@ -921,6 +924,7 @@ fn admit_primary_slot<E: Engine>(
         on_partial: req.on_partial,
         done_tx: req.done_tx,
         sampler,
+        guard: w.mtp_guard.clone(),
         thinking_budget,
         dec: StreamDecoder::default(),
         generated: String::new(),
@@ -1085,6 +1089,7 @@ fn admit_extra_slot<E: Engine>(
         on_partial: req.on_partial,
         done_tx: req.done_tx,
         sampler,
+        guard: w.mtp_guard.clone(),
         thinking_budget,
         dec: StreamDecoder::default(),
         generated: String::new(),
@@ -1734,6 +1739,79 @@ fn step_single_slot_fast<E: Engine>(
         }
     }
 
+    // A solo HTTP slot can use the same DSpark walk as Worker::gen_steps.
+    // Drain one burst before checking for joining peers so a new slot never
+    // captures speculative KV or borrows the previous slot's sampler history.
+    if slot.gp.sampling.temperature > 0.0
+        && w.mtp_sampled
+        && slot.gp.fast_mode == FastMode::Strict
+        && slot.gp.json_schema.is_none()
+        && slot.thinking_budget.is_none()
+        && !w.mtp_max_ctx.is_some_and(|m| pos0 >= m)
+        && downcast_oxe_mut(&mut w.engine).has_dspark_drafter()
+    {
+        let max = w.engine.spec_max_depth();
+        let depth = slot
+            .gp
+            .spec_depth
+            .or_else(|| w.spec_table.as_ref().map(|s| s.depth_for(pos0)))
+            .unwrap_or(max)
+            .min(max);
+        if depth > 0 && slot.guard.as_mut().is_none_or(|g| g.allow()) {
+            w.engine.spec_set_depth(depth);
+            let tree = crate::generate::sample_tree(
+                &mut w.engine,
+                &mut slot.sampler,
+                t,
+                slot.gp.n_probs > 0 || w.trace_logits.is_some(),
+            );
+            w.engine.spec_set_depth(max);
+            if let Some((out, rows)) = tree? {
+                let after = w.engine.spec_counters();
+                let drafted = after.0.saturating_sub(spec_before.0);
+                slot.draft_n += drafted;
+                slot.draft_n_accepted += after.1.saturating_sub(spec_before.1);
+                slot.all_tokens.push(t);
+                for (i, (&g, row)) in out.iter().zip(&rows).enumerate() {
+                    if let Some(trace) = w.trace_logits.as_mut() {
+                        trace.push(row.clone());
+                    }
+                    if slot.gp.n_probs > 0 && slot.gp.sampling.adjusts_logits() {
+                        slot.sampler.adjust(row);
+                    }
+                    let probs = slot.probs_for(g, row);
+                    let more = i + 1 < out.len();
+                    let result = slot.accept_token(
+                        tok,
+                        g,
+                        probs,
+                        pos0 + i + 1,
+                        n_ctx,
+                        repeat_watchdog,
+                        more && slot.gp.n_probs == 0,
+                    );
+                    if !matches!(result, Ok(true)) {
+                        if more {
+                            w.engine.spec_rewind(i + 1)?;
+                        }
+                        return result;
+                    }
+                    if more {
+                        slot.all_tokens.push(g);
+                    } else {
+                        slot.pending_tok = Some(g);
+                    }
+                }
+                if let Some(guard) = &mut slot.guard {
+                    let trips = guard.trips();
+                    guard.record(drafted as usize, out.len() - 1);
+                    w.mtp_guard_trips += guard.trips() - trips;
+                }
+                return Ok(true);
+            }
+        }
+    }
+
     // Sampled (`T > 0`) / `n_probs` / penalties / `thinking_budget` single-slot decode.
     match w.engine.decode(t) {
         Ok(logits_ref) => {
@@ -1878,6 +1956,10 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
+    #[cfg_attr(
+        not(target_arch = "aarch64"),
+        ignore = "requires the ARM64 model engine"
+    )]
     fn batch_b2_and_b4_greedy_bit_exact_mixed_lengths() {
         let prompts: [Vec<u32>; 4] = [
             vec![2, 5, 9, 13],
@@ -1957,6 +2039,10 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
+    #[cfg_attr(
+        not(target_arch = "aarch64"),
+        ignore = "requires the ARM64 model engine"
+    )]
     fn batch_mixed_cancellation_slot0_leaves_slot1_bit_exact() {
         let p0 = vec![2u32, 6, 10, 14, 18, 22, 26];
         let p1 = vec![3u32, 9, 15, 21, 27, 33, 39, 45, 51, 57, 4, 8];
@@ -2037,6 +2123,10 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
+    #[cfg_attr(
+        not(target_arch = "aarch64"),
+        ignore = "requires the ARM64 model engine"
+    )]
     fn batch_slot_recycling_and_zero_cross_tenant_leakage() {
         let prompts: [Vec<u32>; 6] = [
             vec![2, 4, 6, 8, 10],
@@ -2105,6 +2195,10 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     #[test]
+    #[cfg_attr(
+        not(target_arch = "aarch64"),
+        ignore = "requires the ARM64 model engine"
+    )]
     fn batch_seeded_temperature_gt_zero_parity() {
         let prompts: [Vec<u32>; 4] = [
             vec![2, 8, 14, 20, 26],

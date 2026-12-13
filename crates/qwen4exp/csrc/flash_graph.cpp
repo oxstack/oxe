@@ -2251,6 +2251,11 @@ static inline bool fg_qsa_skip_iq_enabled() {
     return g_qsa_skip_iq_override.load(std::memory_order_relaxed) != 0;
 }
 
+// Rust qsa_shared_scan, one worker's disjoint columns of the graph score matrix.
+extern "C" bool fg_qsa_shared_scores(const uint16_t * keys, size_t count,
+                                     const void * const * queries, bool half,
+                                     float * const * scores, size_t branches);
+
 static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * pooled_st  = dst->src[0]; // F16 [IDX_D, n_cells] or contiguous pk_l [IDX_D, n_ctx/KPOOL+1]
     const ggml_tensor * q          = dst->src[1]; // F32 [IDX_D, IDX_H, n_tokens] (or dummy when skip_q != 0)
@@ -2307,9 +2312,49 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         return;
     }
 
+    // Score the common fully visible range once per worker. Keep the graph's
+    // global top-k merge, fast pins, virtual pools and tail emission unchanged.
+    static_assert(IDX_D == 128 && IDX_H == 4 && KPOOL == 4 && FG_GRAPH_SLOTS == 25);
+    auto shared_prefix = [&](int64_t begin, int64_t end, int64_t b, const int64_t * valid,
+                             const uint16_t * const * masks, const auto & queries, float * scores) {
+        if (b < 2 || b > FG_GRAPH_SLOTS || begin >= end || !is_pk_contig ||
+            pooled_st->nb[1] != IDX_D * sizeof(uint16_t)) return begin;
+#if defined(__ARM_FEATURE_FP16_FML)
+        constexpr bool half = true;
+#else
+        constexpr bool half = false;
+        if (q->nb[1] != IDX_D * sizeof(float)) return begin;
+#endif
+        // All-fit rows can have uninitialized queries on the prefill path.
+        const void * rows[FG_GRAPH_SLOTS];
+        const uint16_t * pm[FG_GRAPH_SLOTS];
+        float * dst_rows[FG_GRAPH_SLOTS];
+        int n = 0;
+        for (int64_t j = 0; j < b; ++j) {
+            if (valid[j] <= n_top_pool) continue;
+            rows[n] = queries[j][0];
+            pm[n] = masks[j];
+            dst_rows[n++] = scores + j * n_pool + begin;
+        }
+        if (n < 2) return begin;
+        // Each completed pool i is represented by its last cell, 4*i+3.
+        // Leave padding, additive bias and partially visible suffixes to the
+        // original scorer. Never read beyond the physical pk_l allocation.
+        int64_t stop = begin;
+        while (stop < end && stop < pooled_st->ne[1] && pcells[stop] == KPOOL * stop + KPOOL - 1) {
+            int j = 0;
+            while (j < n && pm[j][stop] == 0) ++j;
+            if (j != n) break;
+            ++stop;
+        }
+        if (stop == begin) return begin;
+        const auto * keys = (const uint16_t *) pooled_st->data + IDX_D * begin;
+        return fg_qsa_shared_scores(keys, stop - begin, rows, half, dst_rows, n) ? stop : begin;
+    };
+
     // Parallel key-split path for decode / MTP verify (nt <= FG_GRAPH_SLOTS): shares every F16 pooled key load
     // across all nt tokens and stripes n_pool linearly across all nth cores.
-    if (sh && nt <= FG_GRAPH_SLOTS && nth > 1) {
+    if (sh && nt <= FG_GRAPH_SLOTS && (nth > 1 || nt >= 2)) {
         int64_t max_nv = 0;
         int64_t nv_t[FG_GRAPH_SLOTS] = {};
         for (int64_t t = 0; t < nt; ++t) {
@@ -2352,7 +2397,14 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
         const int64_t ip0 = n_pool * ith / nth;
         const int64_t ip1 = n_pool * (ith + 1) / nth;
-        for (int64_t ip = ip0; ip < ip1; ++ip) {
+        const auto start = shared_prefix(ip0, ip1, nt, nv_t, pm_raw,
+#if defined(__ARM_FEATURE_FP16_FML)
+                                         qh,
+#else
+                                         qs,
+#endif
+                                         sh->qsa_scores.data());
+        for (int64_t ip = start; ip < ip1; ++ip) {
             bool any_valid = false;
             for (int64_t t = 0; t < nt; ++t) {
                 if (pm_raw[t][ip] != 0xFC00u) {
@@ -2487,7 +2539,14 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         }
         tscores.resize((size_t) bn * (size_t) n_pool);
-        for (int64_t ip = 0; ip < n_pool; ++ip) {
+        const auto start = shared_prefix(0, n_pool, bn, nv_b, pm_raw,
+#if defined(__ARM_FEATURE_FP16_FML)
+                                         qh,
+#else
+                                         qs,
+#endif
+                                         tscores.data());
+        for (int64_t ip = start; ip < n_pool; ++ip) {
             bool any_valid = false;
             for (int64_t j = 0; j < bn; ++j) {
                 if (nv_b[j] > n_top_pool && pm_raw[j][ip] != 0xFC00u) {

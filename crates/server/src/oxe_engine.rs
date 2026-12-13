@@ -69,6 +69,8 @@ pub struct OxeEngine {
     /// `(pos0, committed_count)` when the last speculative step ran via `OxeEngine`'s cross-turn
     /// `WorkspaceSam` bypass (so `spec_rewind` rewinds target + draft state cleanly).
     ws_last_step: Option<(usize, usize)>,
+    #[cfg(test)]
+    sampled_tree_steps: usize,
 }
 
 // Moved to `model::mtp` so `oxe admission` resolves the very same defaults.
@@ -598,6 +600,8 @@ impl OxeEngine {
             ws_commit_taps: Vec::new(),
             indent_table,
             ws_last_step: None,
+            #[cfg(test)]
+            sampled_tree_steps: 0,
         })
     }
     /// Opt-in Hexagon HMX prefill offload (`device`, `device:w8`, `device:fp16`, `emu`, `emu:w8`, `emu:fp16`).
@@ -2528,6 +2532,47 @@ impl Engine for OxeEngine {
         }
         Ok(())
     }
+    fn decode_sampled_tree(
+        &mut self,
+        token: u32,
+        retain_logits: bool,
+        choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        let Some(d) = &mut self.dspark else {
+            return Ok(None);
+        };
+        if token as usize >= self.n_vocab {
+            return Err(EngineError(format!("token {token} out of vocab")));
+        }
+        let pending = d
+            .model
+            .kv_len()
+            .saturating_sub(d.model.materialized_kv_len());
+        if pending > 8 {
+            d.flush_pending(team_for(&self.prefill_pool, &self.pool, pending));
+        }
+        let mut out = Vec::new();
+        if !d.try_sampled_tree(&self.eng, &self.pool, token, &mut out, choose) {
+            return Ok(None);
+        }
+        self.ws_last_step = None;
+        #[cfg(test)]
+        {
+            self.sampled_tree_steps += 1;
+        }
+        let rows = if retain_logits {
+            d.last_path()
+                .iter()
+                .map(|&lane| self.eng.logits_lane(lane).to_vec())
+                .collect()
+        } else {
+            vec![Vec::new(); out.len()]
+        };
+        self.observe_sam_scope(&[token]);
+        self.observe_sam_scope(&out[..out.len() - 1]);
+        Ok(Some((out, rows)))
+    }
+
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
         if self.mtp.is_none()
             && self.dspark.is_none()
@@ -3230,3 +3275,7 @@ mod npu_tests {
         );
     }
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[path = "tests_sampled_tree.rs"]
+mod tests_sampled_tree;

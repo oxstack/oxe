@@ -238,6 +238,20 @@ pub trait Engine: Send + 'static {
     fn decode_spec(&mut self, _token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
         Ok(None)
     }
+    /// Walk a verified tree with the request sampler. Each reached row supplies its
+    /// original lane, logits and deterministic proposal. Return chosen tokens (including
+    /// the bonus) and corresponding rows in path order. Only the anchor and outputs
+    /// before the bonus enter KV. With retain_logits=false each row is an
+    /// empty Vec, avoiding vocabulary copies. None consumes neither a token nor a draw.
+    fn decode_sampled_tree(
+        &mut self,
+        _token: u32,
+        _retain_logits: bool,
+        _choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        Ok(None)
+    }
+
     /// Exact Leviathan speculation for `temperature > 0`: append `token` and `k` drafted tokens
     /// `extra`, returning `(extra, rows, draft_probs)` where `rows.len() == extra.len() + 1` are
     /// target logit rows and `draft_probs[i]` is the normalized draft probability distribution

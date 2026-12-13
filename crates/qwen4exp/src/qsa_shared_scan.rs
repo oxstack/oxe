@@ -156,9 +156,7 @@ impl QsaSharedIndexScan {
         traffic: &mut Traffic,
     ) {
         let lanes = &mut self.lanes[range];
-        for chunk in keys.chunks(TILE) {
-            let rows = &mut self.tile[..chunk.len()];
-            widen(chunk, rows);
+        stream_tiles(keys, &mut self.tile, |chunk, rows| {
             let bytes = std::mem::size_of_val(chunk) as u64;
             traffic.shared_bytes += bytes;
             traffic.independent_bytes += bytes * lanes.len() as u64;
@@ -166,8 +164,74 @@ impl QsaSharedIndexScan {
                 lane.score_tile(rows, base);
             }
             base += chunk.len();
-        }
+        });
     }
+}
+
+fn stream_tiles(keys: &[PoolKey], tile: &mut [Row], mut visit: impl FnMut(&[PoolKey], &[Row])) {
+    for chunk in keys.chunks(TILE) {
+        let rows = &mut tile[..chunk.len()];
+        widen(chunk, rows);
+        visit(chunk, rows);
+    }
+}
+
+// The graph splits keys across workers and merges with masked/private scores
+// before top-k. Feed that merge directly, without a second candidate heap.
+const GRAPH_SLOTS: usize = 25;
+type Heads = [Row; HEADS];
+
+thread_local! {
+    static GRAPH_SCRATCH: std::cell::RefCell<(Vec<Row>, Vec<Heads>)> =
+        std::cell::RefCell::new((vec![[0.; D]; TILE], Vec::new()));
+}
+
+/// # Safety
+/// fg_qsa_select_op supplies count packed keys and branches pointers to
+/// contiguous [4][128] queries (binary16 bits or f32) and disjoint writable
+/// score stripes of length count. Inputs remain immutable until return.
+#[no_mangle]
+unsafe extern "C" fn fg_qsa_shared_scores(
+    keys: *const PoolKey,
+    count: usize,
+    queries: *const *const std::ffi::c_void,
+    half: bool,
+    scores: *const *mut f32,
+    branches: usize,
+) -> bool {
+    if !(2..=GRAPH_SLOTS).contains(&branches) || count == 0 || count > i32::MAX as usize {
+        return false;
+    }
+    // SAFETY: the graph checks the tensor strides, row mapping and extent.
+    // Only borrow this worker's columns, never the intervening score memory.
+    let keys = unsafe { std::slice::from_raw_parts(keys, count) };
+    let queries = unsafe { std::slice::from_raw_parts(queries, branches) };
+    let scores = unsafe { std::slice::from_raw_parts(scores, branches) };
+    GRAPH_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let (tile, heads) = &mut *scratch;
+        heads.resize(branches, [[0.; D]; HEADS]);
+        for (&q, dst) in queries.iter().zip(heads.iter_mut()) {
+            // SAFETY: the FML build passes its rounded qh, other builds pass F32.
+            if half {
+                widen(unsafe { &*q.cast::<[PoolKey; HEADS]>() }, dst);
+            } else {
+                dst.copy_from_slice(unsafe { &*q.cast::<Heads>() });
+            }
+        }
+        let mut offset = 0;
+        stream_tiles(keys, tile, |_, rows| {
+            for (query, &out) in heads.iter().zip(scores) {
+                // SAFETY: offset + rows.len() <= count, disjoint worker/branch stripes.
+                let dst = unsafe { std::slice::from_raw_parts_mut(out.add(offset), rows.len()) };
+                for (key, slot) in rows.iter().zip(dst) {
+                    *slot = score(key, query);
+                }
+            }
+            offset += rows.len();
+        });
+    });
+    true
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -296,6 +360,74 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn graph_stripes_match_independent_scores() {
+        let data = keys(4 * GRAPH_SLOTS + 37);
+        let prefix = &data[4 * GRAPH_SLOTS..];
+        let full: Vec<Heads> = data
+            .chunks_exact(4)
+            .map(|q| std::array::from_fn(|h| q[h].map(|x| f16_to_f32(x) * 1.017)))
+            .collect();
+        for half in [false, true] {
+            let ptrs: Vec<*const std::ffi::c_void> = (0..GRAPH_SLOTS)
+                .map(|b| {
+                    if half {
+                        data[4 * b].as_ptr().cast()
+                    } else {
+                        full[b].as_ptr().cast()
+                    }
+                })
+                .collect();
+            for n in [1, 2, 4, 16, GRAPH_SLOTS] {
+                let mut rows = vec![vec![-1.; prefix.len() + 2]; n];
+                for range in [0..13, 13..prefix.len()] {
+                    let dst: Vec<_> = rows
+                        .iter_mut()
+                        .map(|r| r[1 + range.start..].as_mut_ptr())
+                        .collect();
+                    // SAFETY: the n output stripes are disjoint and the query
+                    // buffers and key slices cover the entire call.
+                    assert_eq!(
+                        unsafe {
+                            fg_qsa_shared_scores(
+                                prefix[range.clone()].as_ptr(),
+                                range.len(),
+                                ptrs.as_ptr(),
+                                half,
+                                dst.as_ptr(),
+                                n,
+                            )
+                        },
+                        n >= 2
+                    );
+                }
+                for (b, row) in rows.iter().enumerate() {
+                    assert_eq!(row[0], -1.);
+                    assert_eq!(row[prefix.len() + 1], -1.);
+                    if n == 1 {
+                        assert!(row.iter().all(|&x| x == -1.));
+                        continue;
+                    }
+                    let query = if half {
+                        Query::F16(data[4 * b..4 * b + 4].try_into().unwrap())
+                    } else {
+                        Query::F32(&full[b])
+                    };
+                    for (id, bits) in reference(
+                        prefix,
+                        Branch {
+                            query,
+                            suffix: &[],
+                            top_k: MAX_K,
+                        },
+                    ) {
+                        assert_eq!(row[1 + id as usize].to_bits(), bits);
+                    }
+                }
+            }
+        }
     }
 
     fn check_matrix(n: usize) {
