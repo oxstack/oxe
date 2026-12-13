@@ -406,6 +406,9 @@ void oxe_gated_delta_net_step_f32_x4_from(float * s_out, const float * s_in, con
     }
     const float        scale = 1.0f / sqrtf((float) S_v);
     const GGML_F32_VEC vg    = GGML_F32_VEC_SET1(expf(g));
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__AARCH64EL__) && !defined(OXE_ASM_KERNELS_OFF)
+#include "oxe_gdn_asm.inc"
+#else
     const int          n     = (int) S_v;
     for (int64_t j0 = 0; j0 < S_v; j0 += 4) {
         const int nr = (int) ((S_v - j0) < 4 ? (S_v - j0) : 4);
@@ -466,6 +469,7 @@ void oxe_gated_delta_net_step_f32_x4_from(float * s_out, const float * s_in, con
             attn_data[j0 + r] = s2 * scale;
         }
     }
+#endif
 #else
     oxe_gated_delta_net_step_f32_from(s_out, s_in, q_d, k_d, v_d, g, beta_val, S_v, delta, attn_data);
 #endif

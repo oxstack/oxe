@@ -235,6 +235,9 @@ static void pg_mk_f32_dup(int K, const __fp16 * Bp, const __fp16 * Ap, float * T
 }
 
 static void pg_mk_f32_elem(int K, const __fp16 * Bp, const __fp16 * Ap, float * T) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__AARCH64EL__) && !defined(OXE_ASM_KERNELS_OFF)
+#include "oxe_pfg_asm.inc"
+#else
     const float32x4_t zero = vdupq_n_f32(0.0f);
     for (int chalf = 0; chalf < 2; chalf++) {
         float32x4_t acc[PG_MR][2];
@@ -300,6 +303,7 @@ static void pg_mk_f32_elem(int K, const __fp16 * Bp, const __fp16 * Ap, float * 
             vst1q_f32(t + 4, acc[i][1]);
         }
     }
+#endif
 }
 
 typedef void (*pg_mk_fn)(int, const __fp16 *, const __fp16 *, float *);
