@@ -11104,6 +11104,29 @@ mod tests {
             "chunked eval_mt must match single-pass bit-exact"
         );
         assert!(!diet_mt.failed.load(Ordering::Acquire));
+
+        // Gate geometry. Compare the same W8 projection with both actual
+        // staging widths, including a partial last pass and signed zeros.
+        let rows = 5504;
+        let x: Vec<_> = (0..rows * k)
+            .map(|i| ((i * 37) % 101) as f32 * 0.01 - 0.5)
+            .collect();
+        let project = |width: usize| {
+            let engine = build(width * k * 2, width * o * 2);
+            assert_eq!(engine.max_rows_for_shape(k, o), width);
+            let mut out = vec![f32::NAN; rows * o];
+            engine
+                .eval("blk.0.attn_q.weight", k, o, rows, &x, &mut out)
+                .unwrap();
+            assert_eq!(engine.calls(), rows.div_ceil(width) as u64);
+            assert!(out.iter().all(|y| y.is_finite()));
+            out
+        };
+        let a = project(2048);
+        let b = project(4096);
+        for (i, (a, b)) in a.iter().zip(b).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "W8 element {i}");
+        }
     }
 
     #[test]

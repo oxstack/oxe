@@ -2485,7 +2485,7 @@ fn format_qwen4_arith_id(
         String::new()
     };
     format!(
-        "qwen4-seg-v1 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}{w4a8_tag}{w8a8_tag}",
+        "qwen4-seg-v2 arch={} npu={npu_tag} qsa={qsa_attn_id} gpu={gpu_tag} kv_v_q4={}{w4a8_tag}{w8a8_tag}",
         std::env::consts::ARCH,
         usize::from(kv_v_q4),
     )
@@ -2508,8 +2508,16 @@ fn format_qwen4_state_id_prefix(
         String::new()
     };
     format!(
-        "qwen4-compact-v4 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}{w4a8_tag}{w8a8_tag}"
+        "qwen4-compact-v5 ctx={context} threads={threads}/{threads_batch} mtp={has_mtp}{kv_tag}{w4a8_tag}{w8a8_tag}"
     )
+}
+
+// Server cancellation groups can contain multiple ubatches. The NPU
+// dense-causal attention test and hybrid MoE routing histogram both
+// depend on the *graph* width. Keep the same passes for ub=2048/4096.
+fn graph_passes(tokens: &[u32], npu: bool) -> std::slice::Chunks<'_, u32> {
+    let width = if npu { 2048 } else { tokens.len().max(1) };
+    tokens.chunks(width)
 }
 
 pub struct Qwen4Engine {
@@ -3483,13 +3491,31 @@ impl Qwen4Engine {
         mut winner: Option<&mut u32>,
     ) -> Result<()> {
         debug_assert!(winner.is_none() || (!quiet && tokens.len() == 1));
-        let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         if tokens.is_empty()
             || tokens.len() > self.context.saturating_sub(self.n_past())
             || tokens.iter().any(|&t| t as usize >= self.n_vocab())
         {
             return Err(EngineError("invalid Qwen4 token or context extent".into()));
         }
+        let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
+        let mut passes = graph_passes(tokens, self.npu_active()).peekable();
+        while let Some(pass) = passes.next() {
+            let last = passes.peek().is_none();
+            self.prefill_pass(
+                pass,
+                quiet || !last,
+                if last { winner.take() } else { None },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn prefill_pass(
+        &mut self,
+        tokens: &[u32],
+        quiet: bool,
+        mut winner: Option<&mut u32>,
+    ) -> Result<()> {
         // Any plain decode or prefill invalidates the prior speculative verify rewind window.
         self.spec_win.invalidate();
         let cur_pos = self.ctx.pos();
@@ -6370,6 +6396,23 @@ mod tests {
         }
         assert_eq!(horizon_copy_cap(&h, LiveSam, 15), 15);
         assert_eq!(horizon_copy_cap(&h, WorkspaceSam, 15), 7);
+    }
+
+    #[test]
+    fn qwen4_npu_graph_passes_ignore_ubatch_grouping() {
+        // Quiet prefix followed by the isolated final prompt token.
+        let tokens = vec![0u32; 5503];
+        assert_eq!(graph_passes(&tokens, false).len(), 1);
+        for ub in [2048, 4096] {
+            for count in [1, crate::generate::CANCEL_UBATCHES, 4] {
+                let passes: Vec<_> = tokens
+                    .chunks(ub * count)
+                    .flat_map(|call| graph_passes(call, true))
+                    .map(<[u32]>::len)
+                    .collect();
+                assert_eq!(passes, [2048, 2048, 1407]);
+            }
+        }
     }
 
     #[test]

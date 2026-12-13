@@ -2694,7 +2694,7 @@ static void qwen4_attention_row_range(
     const int64_t r1     = std::min<int64_t>(n_rows, row_end);
     if (r0 >= r1) return;
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-    if ((r1 - r0) >= 8 && groups == 8 && k->type == GGML_TYPE_Q8_0 && mask->type == GGML_TYPE_I32 && qsa_union_enabled()) {
+    if (heads <= 16 && groups == 8 && k->type == GGML_TYPE_Q8_0 && mask->type == GGML_TYPE_I32 && qsa_union_enabled()) {
         qwen4_attention_qsa_union(dst, q, k, v, mask, ith, nth, scale, v_q40, r0, r1);
         return;
     }
@@ -2971,7 +2971,8 @@ static void qwen4_attention_verify_union(
     bool v_q40,
     Qwen4AttnShared * sh,
     const uint32_t * phys_to_raw_pos,
-    int64_t phys_to_raw_len
+    int64_t phys_to_raw_len, int64_t row0 = 0,
+    int32_t wave_cap = Qwen4AttnShared::MAX_WAVE_TB
 ) {
     const int64_t heads = q->ne[2];
     const int64_t n_kvh = k->ne[2];
@@ -2982,7 +2983,7 @@ static void qwen4_attention_verify_union(
     for (int64_t u = ith; u < total_qh; u += nth) {
         const int64_t h = u % heads;
         const int64_t t = u / heads;
-        const float * qp = (const float *) ((const char *) q->data + t * q->nb[1] + h * q->nb[2]);
+        const float * qp = (const float *) ((const char *) q->data + (row0 + t) * q->nb[1] + h * q->nb[2]);
         for (int64_t blk_i = 0; blk_i < HEAD_D / 32; ++blk_i) {
             const float * bp = qp + blk_i * 32;
             float32x4_t vm0 = vabsq_f32(vld1q_f32(bp + 0));
@@ -3010,7 +3011,7 @@ static void qwen4_attention_verify_union(
         }
         sh->u_pos.clear();
         for (int64_t t = 0; t < n_eff; ++t) {
-            const int32_t * row = (const int32_t *) ((const char *) mask->data + (size_t) t * mask->nb[1]);
+            const int32_t * row = (const int32_t *) ((const char *) mask->data + (size_t) (row0 + t) * mask->nb[1]);
             const int64_t na = (int64_t) row[0];
             const int32_t * pos = row + 1;
             const uint32_t bit = 1u << t;
@@ -3022,7 +3023,7 @@ static void qwen4_attention_verify_union(
                 }
             }
         }
-        if (sh->tree_active) {
+        if (sh->tree_active || phys_to_raw_pos) {
             std::sort(sh->u_pos.begin(), sh->u_pos.end(), [&](int32_t a, int32_t b) {
                 const int64_t la = qwen4_cell_logical_pos(a, sh, phys_to_raw_pos, phys_to_raw_len);
                 const int64_t lb = qwen4_cell_logical_pos(b, sh, phys_to_raw_pos, phys_to_raw_len);
@@ -3068,7 +3069,7 @@ static void qwen4_attention_verify_union(
         for (int64_t uh = ith; uh < total_qh; uh += nth) {
             const int64_t h = uh % heads;
             const int64_t t = uh / heads;
-            auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
+            auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + (row0 + t) * dst->nb[2]);
             std::fill(out, out + HEAD_D, 0.0f);
         }
         return;
@@ -3078,7 +3079,7 @@ static void qwen4_attention_verify_union(
     for (int64_t uh = ith; uh < total_qh; uh += nth) {
         const int64_t h = uh % heads;
         const int64_t t = uh / heads;
-        auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
+        auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + (row0 + t) * dst->nb[2]);
         std::fill(out, out + HEAD_D, 0.0f);
     }
 
@@ -3098,7 +3099,7 @@ static void qwen4_attention_verify_union(
             int64_t b1 = b0;
             while (b1 < nb) {
                 const int32_t cnt = __builtin_popcount(sh->u_b_mask[(size_t) b1]);
-                if (b1 > b0 && wave_tb + cnt > Qwen4AttnShared::MAX_WAVE_TB) break;
+                if (b1 > b0 && wave_tb + cnt > wave_cap) break;
                 wave_tb += cnt;
                 ++b1;
             }
@@ -3376,7 +3377,7 @@ static void qwen4_attention_verify_union(
         for (int64_t uh = ith; uh < total_qh; uh += nth) {
             const int64_t h = uh % heads;
             const int64_t t = uh / heads;
-            auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
+            auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + (row0 + t) * dst->nb[2]);
             const int32_t s0 = sh->lane_slot_off[t];
             const int32_t nbt = sh->lane_nb[t];
             if (nbt > 0) {
@@ -3393,6 +3394,44 @@ static void qwen4_attention_verify_union(
             sh->bar.wait(ith, nth);
         }
         b0 = b1;
+    }
+}
+
+// Preserve each lane's exact Q normalization, logical buckets, FP32 PV
+// order and merge. Neither membership of another lane nor tile boundaries
+// may change a lane's math. The old INT8 Q / FP16 PV path did both.
+static void qwen4_attention_qsa_union(
+    ggml_tensor * dst, const ggml_tensor * q, const ggml_tensor * k,
+    const ggml_tensor * v, const ggml_tensor * mask, int ith, int nth,
+    float scale, bool v_q40, int64_t begin, int64_t end,
+    Qwen4AttnShared * sh, const uint32_t * raw, int64_t raw_len) {
+    constexpr int64_t tile = 16;
+    static_assert(tile <= FG_GRAPH_SLOTS);
+    // Independent row tiles avoid a team barrier at every bucket wave on
+    // heterogeneous CPUs. Bound each private seen table to 64 KiB when
+    // team scratch is available, and private partial outputs to 32 slots
+    // (512 KiB at 16 heads). Long contexts share one position table.
+    if (!sh || (!sh->tree_active && nth > 1 && k->ne[1] <= 16384 && end - begin >= 4 * nth)) {
+        const int64_t width = std::clamp<int64_t>((end - begin) / (2 * nth), 4, tile);
+        if (sh) {
+            if (ith == 0) sh->bar.work_next.store(begin, std::memory_order_relaxed);
+            sh->bar.wait(ith, nth);
+        }
+        std::unique_ptr<Qwen4AttnShared> local;
+        for (int64_t row = begin + ith * width; ; row += nth * width) {
+            const int64_t t = sh ? sh->bar.work_next.fetch_add(width, std::memory_order_relaxed) : row;
+            if (t >= end) break;
+            if (!local) local = std::make_unique<Qwen4AttnShared>();
+            qwen4_attention_verify_union(dst, q, k, v, mask, std::min(width, end - t),
+                0, 1, scale, v_q40, local.get(), raw, raw_len, t, 32);
+        }
+        return;
+    }
+    for (int64_t t = begin; t < end; t += tile) {
+        qwen4_attention_verify_union(dst, q, k, v, mask, std::min(tile, end - t),
+            ith, nth, scale, v_q40, sh, raw, raw_len, t);
+        // Last-wave merges still read shared scratch until every head finishes.
+        if (nth > 1 && t + tile < end) sh->bar.wait(ith, nth);
     }
 }
 #endif
@@ -3591,8 +3630,9 @@ static void qwen4_attention_impl(
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     // Wave 3B: CPU 16-token Union-Pool QSA Turbo (`OXE_QSA_UNION=0` escape hatch).
     // Restricted to prefill (n_rows > FG_GRAPH_SLOTS) so T=1..25 verify matches T=1 FP32 decode bit-exactly.
-    if (n_rows > FG_GRAPH_SLOTS && groups == 8 && is_q80 && is_compact_sel && qsa_union_enabled()) {
-        qwen4_attention_qsa_union(dst, q, k, v, mask, ith, nth, scale, v_q40);
+    if (n_rows > FG_GRAPH_SLOTS && heads <= 16 && groups == 8 && is_q80 && is_compact_sel && qsa_union_enabled()) {
+        qwen4_attention_qsa_union(dst, q, k, v, mask, ith, nth, scale, v_q40,
+                                  0, n_rows, sh, phys_to_raw_pos, phys_to_raw_len);
         return;
     }
     if (n_rows >= 4 && groups == 8 && is_q80 && is_compact_sel) {
@@ -22040,7 +22080,7 @@ int fg_selftest_v0518_qsa_0ulp(int nth) {
     constexpr int64_t NKV = 2;
     constexpr int64_t GQA_W = DK * NKV;
     constexpr int64_t MAX_KV = 6000;
-    constexpr int64_t MAX_T = FG_GRAPH_SLOTS; // 25
+    constexpr int64_t MAX_T = 33; // two prefill tiles plus a one-row tail
 
     uint64_t rng = 0x0518BEEF87654321ULL;
     auto rnd = [&]() -> float {
@@ -22130,9 +22170,9 @@ int fg_selftest_v0518_qsa_0ulp(int nth) {
     };
 
     Qwen4AttnShared sh;
-    const int64_t widths[] = {2, 4, 9, 16, 25};
+    const int64_t widths[] = {2, 4, 9, 16, 25, 26, MAX_T};
 
-    // Helper: compare T=1 (nth=1 and nth) vs T=2,4,9,16,25 for a given n_kv and per-lane selector table.
+    // Helper: compare T=1 (nth=1 and nth) vs verify and prefill for a given n_kv and per-lane selector table.
     auto check_widths = [&](const char * tag, int64_t n_kv, const std::vector<std::vector<int32_t>> & lane_pos,
                             int err_base) -> int {
         int64_t max_na = 1;
@@ -22169,7 +22209,7 @@ int fg_selftest_v0518_qsa_0ulp(int nth) {
                 std::memcpy(ref_all.data() + (size_t) t * (size_t) NH * (size_t) DK, r1.data(), r1.size() * sizeof(float));
             }
 
-            // Verify widths T = 2, 4, 9, 16, 25.
+            // Cross the verify/prefill boundary without changing the prefix.
             for (int64_t T : widths) {
                 ggml_tensor * qt = ggml_view_3d(sc, q_full, DK, T, NH, q_full->nb[1], q_full->nb[2], 0);
                 ggml_tensor * st = ggml_view_2d(sc, sel_all, 1 + max_na, T, sel_all->nb[1], 0);
@@ -22373,7 +22413,7 @@ int fg_selftest_v0518_qsa_0ulp(int nth) {
 
     // --- 4. Paged-KV logical-position remapping (`phys_to_raw_pos`) 0-ULP parity vs RAM ---
     {
-        constexpr int64_t PT = 16;
+        constexpr int64_t PT = MAX_T;
         std::vector<uint32_t> u_raw;
         for (int64_t t = 0; t < PT; ++t) {
             for (int32_t p : sparse_512_lp[(size_t) t]) u_raw.push_back((uint32_t) p);

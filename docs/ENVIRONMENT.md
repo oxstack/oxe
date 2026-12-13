@@ -155,9 +155,9 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 ## Flash engine (`qwen4exp`)
 
 The C++ prefill selector in `qwen4exp/csrc/qsa_union.inc` also reads
-`OXE_QSA_UNION`. The default enables the union path for eligible compact
-selectors. Set it to `0` to compare the four-token path with the mask path
-in the graph self-test. This switch is independent of assembly selection.
+`OXE_QSA_UNION`. The default uses the exact verify union in 16-row prefill
+tiles for eligible compact selectors. Set it to `0` to compare with the
+four-token path. This switch is independent of assembly selection.
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
