@@ -61,13 +61,11 @@ Scratch & scratch() {
     return s;
 }
 
-// Live 12-core X Elite measurement showed the 4x4 NEON intrinsics QK path (58.15 ns) beats the
-// 2x2 inline-ASM split (70.00 ns) by 20.4%; keep ASM opt-in via PF_ATTN_FORCE_ASM.
+// out[r * 4 + c] = ggml_vec_dot_f16(n, x[r], y[c]) for 4 x 4 (n % 32 == 0); callers repeat a row / column to pad
 #if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && \
-    defined(__AARCH64EL__) && defined(PF_ATTN_FORCE_ASM) && !defined(PF_ATTN_INTRINSICS)
+    defined(__AARCH64EL__) && !defined(PF_ATTN_INTRINSICS)
 #include "pf_attn_asm.inc"
-#define PF_ATTN_ASM
-#endif
+#else
 
 // GGML_F16x8_REDUCE (GGML_F16_ARR = 4), then ggml_vec_dot_f16's double sum and float store
 inline float f16_reduce(float16x8_t a0, float16x8_t a1, float16x8_t a2, float16x8_t a3) {
@@ -80,13 +78,7 @@ inline float f16_reduce(float16x8_t a0, float16x8_t a1, float16x8_t a2, float16x
     return (float) sumf;
 }
 
-// out[r * 4 + c] = ggml_vec_dot_f16(n, x[r], y[c]) for 4 x 4 (n % 32 == 0); callers repeat a row / column to pad
 inline void dot_f16_4x4(int n, const __fp16 * const x[4], const __fp16 * const y[4], float * out) {
-#ifdef PF_ATTN_ASM
-    for (int r = 0; r < 4; r += 2)
-        for (int c = 0; c < 4; c += 2)
-            dot_f16_2x2(n, x[r], x[r + 1], y[c], y[c + 1], out + 4 * r + c);
-#else
     float16x8_t st[4][16];
     for (int j = 0; j < 4; j++) {
         float16x8_t a[16];
@@ -114,8 +106,8 @@ inline void dot_f16_4x4(int n, const __fp16 * const x[4], const __fp16 * const y
         for (int i = 0; i < 16; i++) st[j][i] = a[i];
     }
     for (int i = 0; i < 16; i++) out[i] = f16_reduce(st[0][i], st[1][i], st[2][i], st[3][i]);
-#endif
 }
+#endif
 
 // cells [k0, k1) of the row's active list into the accumulators of NQ heads: a[q] = fma(v, vs[q][k], a[q]) per dim
 template <int NQ>

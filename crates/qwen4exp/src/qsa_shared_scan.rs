@@ -3,6 +3,9 @@
 //! each private suffix. Tail tokens, attention and recurrent state stay with the caller.
 //! Like fg_qsa_select_op, scores are backend-specific (serial scalar vs four NEON lanes).
 
+#[path = "qsa_exact_prune.rs"]
+pub mod qsa_exact_prune;
+
 const D: usize = 128;
 const HEADS: usize = 4;
 const TILE: usize = 8;
@@ -61,6 +64,7 @@ struct Lane {
     query: [Row; HEADS],
     best: Vec<SelectedPool>,
     k: usize,
+    tau: f32,
 }
 
 impl Lane {
@@ -80,12 +84,13 @@ impl Lane {
     }
 
     fn reduce(&mut self) {
-        if self.best.len() > self.k {
+        if self.best.len() >= self.k {
             // Same strict ordering as fg_qsa_emit_from_scores. A discarded
             // pool already has k better competitors, even before the suffix.
-            self.best.select_nth_unstable_by(self.k, |a, b| {
+            let (_, kth, _) = self.best.select_nth_unstable_by(self.k - 1, |a, b| {
                 b.score.partial_cmp(&a.score).unwrap().then(a.id.cmp(&b.id))
             });
+            self.tau = kth.score;
             self.best.truncate(self.k);
         }
     }
@@ -108,7 +113,17 @@ impl QsaSharedIndexScan {
         prefix: &[PoolKey],
         branches: &[Branch<'_>],
     ) -> Result<Traffic, ScanError> {
-        if !(1..=MAX_BRANCHES).contains(&branches.len()) {
+        self.run(prefix, branches, None, MAX_BRANCHES)
+    }
+
+    fn run(
+        &mut self,
+        prefix: &[PoolKey],
+        branches: &[Branch<'_>],
+        directory: Option<&[qsa_exact_prune::Envelope]>,
+        limit: usize,
+    ) -> Result<Traffic, ScanError> {
+        if !(1..=limit).contains(&branches.len()) {
             return Err(ScanError::BranchCount);
         }
         for branch in branches {
@@ -123,9 +138,11 @@ impl QsaSharedIndexScan {
             query: [[0.; D]; HEADS],
             best: Vec::with_capacity(2 * MAX_K),
             k: 0,
+            tau: f32::NEG_INFINITY,
         });
         for (lane, branch) in self.lanes.iter_mut().zip(branches) {
             lane.best.clear();
+            lane.tau = f32::NEG_INFINITY;
             lane.k = branch.top_k;
             match branch.query {
                 Query::F32(q) => lane.query.copy_from_slice(q),
@@ -133,7 +150,11 @@ impl QsaSharedIndexScan {
             }
         }
         let mut traffic = Traffic::default();
-        self.stream(prefix, 0, 0..branches.len(), &mut traffic);
+        if let Some(blocks) = directory {
+            self.prune(prefix, blocks, &mut traffic);
+        } else {
+            self.stream(prefix, 0, 0..branches.len(), &mut traffic);
+        }
         for (b, branch) in branches.iter().enumerate() {
             self.stream(branch.suffix, prefix.len(), b..b + 1, &mut traffic);
             let lane = &mut self.lanes[b];
@@ -156,9 +177,7 @@ impl QsaSharedIndexScan {
         traffic: &mut Traffic,
     ) {
         let lanes = &mut self.lanes[range];
-        for chunk in keys.chunks(TILE) {
-            let rows = &mut self.tile[..chunk.len()];
-            widen(chunk, rows);
+        stream_tiles(keys, &mut self.tile, |chunk, rows| {
             let bytes = std::mem::size_of_val(chunk) as u64;
             traffic.shared_bytes += bytes;
             traffic.independent_bytes += bytes * lanes.len() as u64;
@@ -166,8 +185,89 @@ impl QsaSharedIndexScan {
                 lane.score_tile(rows, base);
             }
             base += chunk.len();
-        }
+        });
     }
+}
+
+fn stream_tiles(keys: &[PoolKey], tile: &mut [Row], mut visit: impl FnMut(&[PoolKey], &[Row])) {
+    for chunk in keys.chunks(TILE) {
+        let rows = &mut tile[..chunk.len()];
+        widen(chunk, rows);
+        visit(chunk, rows);
+    }
+}
+
+#[inline]
+fn score(key: &Row, query: &Heads) -> f32 {
+    score_heads([key; HEADS], query)
+}
+
+// The graph merges worker stripes with masked and private scores before global top-k.
+const GRAPH_SLOTS: usize = 25;
+type Heads = [Row; HEADS];
+
+thread_local! {
+    static GRAPH_SCRATCH: std::cell::RefCell<(Vec<Row>, Vec<Heads>)> =
+        std::cell::RefCell::new((vec![[0.; D]; TILE], Vec::new()));
+}
+
+/// # Safety
+/// fg_qsa_select_op supplies count packed keys and branches pointers to
+/// contiguous [4][128] queries (binary16 bits or f32) and disjoint writable
+/// score stripes of length count. Inputs remain immutable until return.
+/// A non-null directory is exclusive to this worker, covers count/BLOCK
+/// aligned complete blocks, and is invalidated on any change to those keys.
+#[no_mangle]
+unsafe extern "C" fn fg_qsa_shared_scores(
+    keys: *const PoolKey,
+    count: usize,
+    queries: *const *const std::ffi::c_void,
+    half: bool,
+    scores: *const *mut f32,
+    branches: usize,
+    directory: *mut qsa_exact_prune::Envelope,
+    k: usize,
+) -> bool {
+    if !(1..=GRAPH_SLOTS).contains(&branches) || count == 0 || count > i32::MAX as usize {
+        return false;
+    }
+    // SAFETY: the graph checks the tensor strides, row mapping and extent.
+    // Only borrow this worker's columns, never the intervening score memory.
+    let keys = unsafe { std::slice::from_raw_parts(keys, count) };
+    let queries = unsafe { std::slice::from_raw_parts(queries, branches) };
+    let scores = unsafe { std::slice::from_raw_parts(scores, branches) };
+    if !directory.is_null() {
+        // SAFETY: all buffers and the directory follow the contract above.
+        return unsafe { qsa_exact_prune::graph(keys, queries, half, scores, directory, k) };
+    }
+    if branches == 1 {
+        return false;
+    }
+    GRAPH_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let (tile, heads) = &mut *scratch;
+        heads.resize(branches, [[0.; D]; HEADS]);
+        for (&q, dst) in queries.iter().zip(heads.iter_mut()) {
+            // SAFETY: the FML build passes its rounded qh, other builds pass F32.
+            if half {
+                widen(unsafe { &*q.cast::<[PoolKey; HEADS]>() }, dst);
+            } else {
+                dst.copy_from_slice(unsafe { &*q.cast::<Heads>() });
+            }
+        }
+        let mut offset = 0;
+        stream_tiles(keys, tile, |_, rows| {
+            for (query, &out) in heads.iter().zip(scores) {
+                // SAFETY: offset + rows.len() <= count, disjoint worker/branch stripes.
+                let dst = unsafe { std::slice::from_raw_parts_mut(out.add(offset), rows.len()) };
+                for (key, slot) in rows.iter().zip(dst) {
+                    *slot = score(key, query);
+                }
+            }
+            offset += rows.len();
+        });
+    });
+    true
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -180,10 +280,11 @@ fn widen(src: &[PoolKey], dst: &mut [Row]) {
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn score(key: &Row, query: &[Row; HEADS]) -> f32 {
+#[inline(always)]
+fn score_heads(keys: [&Row; HEADS], query: &Heads) -> f32 {
     let scale = 1.0 / (D as f32).sqrt();
     let mut sum = 0.;
-    for head in query {
+    for (head, key) in query.iter().zip(keys) {
         let mut dot = 0.;
         for i in 0..D {
             dot += head[i] * key[i];
@@ -212,15 +313,16 @@ fn widen(src: &[PoolKey], dst: &mut [Row]) {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn score(key: &Row, query: &[Row; HEADS]) -> f32 {
+#[inline(always)]
+fn score_heads(keys: [&Row; HEADS], query: &Heads) -> f32 {
     // SAFETY: NEON on the supported AArch64 target. All rows have D elements
     // and D is divisible by four, so each load stays inside its row.
     unsafe {
         let zero = vdupq_n_f32(0.);
         let mut a = [zero; HEADS];
         for i in (0..D).step_by(4) {
-            let k = vld1q_f32(key[i..].as_ptr());
             for h in 0..HEADS {
+                let k = vld1q_f32(keys[h][i..].as_ptr());
                 a[h] = vfmaq_f32(a[h], k, vld1q_f32(query[h][i..].as_ptr()));
             }
         }
@@ -296,6 +398,76 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn graph_stripes_match_independent_scores() {
+        let data = keys(4 * GRAPH_SLOTS + 37);
+        let prefix = &data[4 * GRAPH_SLOTS..];
+        let full: Vec<Heads> = data
+            .chunks_exact(4)
+            .map(|q| std::array::from_fn(|h| q[h].map(|x| f16_to_f32(x) * 1.017)))
+            .collect();
+        for half in [false, true] {
+            let ptrs: Vec<*const std::ffi::c_void> = (0..GRAPH_SLOTS)
+                .map(|b| {
+                    if half {
+                        data[4 * b].as_ptr().cast()
+                    } else {
+                        full[b].as_ptr().cast()
+                    }
+                })
+                .collect();
+            for n in [1, 2, 4, 16, GRAPH_SLOTS] {
+                let mut rows = vec![vec![-1.; prefix.len() + 2]; n];
+                for range in [0..13, 13..prefix.len()] {
+                    let dst: Vec<_> = rows
+                        .iter_mut()
+                        .map(|r| r[1 + range.start..].as_mut_ptr())
+                        .collect();
+                    // SAFETY: the n output stripes are disjoint and the query
+                    // buffers and key slices cover the entire call.
+                    assert_eq!(
+                        unsafe {
+                            fg_qsa_shared_scores(
+                                prefix[range.clone()].as_ptr(),
+                                range.len(),
+                                ptrs.as_ptr(),
+                                half,
+                                dst.as_ptr(),
+                                n,
+                                std::ptr::null_mut(),
+                                0,
+                            )
+                        },
+                        n >= 2
+                    );
+                }
+                for (b, row) in rows.iter().enumerate() {
+                    assert_eq!(row[0], -1.);
+                    assert_eq!(row[prefix.len() + 1], -1.);
+                    if n == 1 {
+                        assert!(row.iter().all(|&x| x == -1.));
+                        continue;
+                    }
+                    let query = if half {
+                        Query::F16(data[4 * b..4 * b + 4].try_into().unwrap())
+                    } else {
+                        Query::F32(&full[b])
+                    };
+                    for (id, bits) in reference(
+                        prefix,
+                        Branch {
+                            query,
+                            suffix: &[],
+                            top_k: MAX_K,
+                        },
+                    ) {
+                        assert_eq!(row[1 + id as usize].to_bits(), bits);
+                    }
+                }
+            }
+        }
     }
 
     fn check_matrix(n: usize) {

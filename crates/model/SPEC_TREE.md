@@ -99,73 +99,88 @@ ratio alone does not establish r for either workload.
 
 On an x86-64 i9-9880H, median pack + walk took 344 ns and 411 ns respectively
 (nine runs of 32 repetitions over the first 4,096 anchors, test opt-level 2).
-This excludes drafting, target compute, sampling and commit. Before enabling
-server dispatch, measure those phases, expert bytes and end-to-end tokens/s
+This excludes drafting, target compute, sampling and commit. For a hardware comparison,
+measure those phases, expert bytes and end-to-end tokens/s
 on each Snapdragon SKU with the same model, cache state and prompts.
 
-## Server wiring after the parallel changes land
+## Sampled DSpark over HTTP
 
-1. Add an object-safe optional method next to `Engine::decode_spec_probs`
-   with a default `Ok(None)`. Accept the anchor and
-   `&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32`. Return
-   `Result<Option<(Vec<u32>, Vec<Vec<f32>>)>>` with **all** chosen outputs
-   including the bonus and their corresponding verified rows in path order.
-   None must leave state and RNG untouched. Respect existing depth, strict
-   mode, sampler, context, queue, guard and rewind eligibility checks.
-2. In `OxeEngine` reuse the pending flush and workspace bookkeeping from
-   `decode_spec`. Call `d.try_sampled_tree(&self.eng, &self.pool, token,
-   &mut out, choose)`. On success copy rows using `d.last_path()` and
-   `self.eng.logits_lane(lane)`. Keep the bonus in out. Only the anchor and
-   the preceding outputs were committed.
-3. In Qwen4 `run_dflash2_cycle`, keep the cost-selected topology. Import
-   `Tree::from_graph(vslice, pslice)` **before** verification and fall back
-   before mutation on unsupported widths or invalid inputs. Request full
-   logits and retain the existing single `verify_tree` or linear `verify`.
-   Replace the full-logit greedy walk for eligible sampled calls with
+With `--mtp-sampled` enabled, strict requests at positive temperature can
+use up to 16 lanes. The ordinary worker and the continuous scheduler with
+one active slot both call `Engine::decode_sampled_tree`. Independent
+concurrent MiniCPM slots retain their packed multi-slot verifier. A slot
+can return to tree decoding once it owns the primary KV again.
 
-   ```rust
-   let result = tree.walk_active(na, |lane, draft| {
-       let start = lane * n_vocab;
-       choose(lane, &self.spec_lbuf[start..start + n_vocab], draft)
-   });
-   let commit_m = result.lanes().len();
-   for (dst, &lane) in path.iter_mut().zip(result.lanes()) {
-       *dst = lane as i32; // lane < 16
-   }
-   argmaxes.extend_from_slice(result.output());
-   ```
+DSpark chooses the topology and calls the server sampler only on reached
+lanes. With a fixed seed each row uses the serial draw, so the token stream
+is reproducible with speculation disabled. With a random seed, a point
+proposal uses Leviathan acceptance and residual resampling on the same
+filtered weights. Both count previous draws while walking, then undo
+those temporary counts so the streaming loop can apply penalties one
+token at a time. Only tracing and logprobs require copies of path logits.
 
-   Here na is the actual active prefix from the graph. Preserve the existing
-   branch on is_tree, path commit, spec_win, path-indexed logits, taps,
-   history and rewind. Export the chosen vector before any bonus removal.
-   Exclude sampled matches from greedy confidence calibration.
-4. In `generate.rs` at the `spec_probs` decision inside `gen_steps`, try
-   this method first under the same sampled guard, strict mode and no
-   logit adjustments. Preserve the existing fallback on None. For the
-   Leviathan RNG use the request's exact transformed target distribution
+The bonus has a row but no KV. For a path of length m, the worker holds
+m-1 queued entries and the scheduler drains the same burst before admitting
+peers. Stopping after consuming i drafts rewinds to the anchor plus i.
+Schema-constrained requests, forced thinking budgets and greedy sampling
+keep their existing dispatch. Unsupported trees return before any draw.
 
-   ```rust
-   let mut choose = |_: usize, row: &[f32], draft: Option<u32>| {
-       let dist = target_distribution(row, &p.sampling);
-       model::spec_tree::leviathan(
-           dist.iter().copied(), draft, |id| f64::from(Some(id) == draft),
-           || splitmix64_next_f64(&mut run.leviathan_rng),
-       )
-   };
-   ```
+### Snapdragon comparison
 
-   For a fixed-seed direct-sampler contract, use a cloned request sampler
-   with the same per-row sample and accept transitions and advance the real
-   sampler only as tokens are consumed. Keep the existing path for requests
-   whose sampler state cannot be reproduced.
-5. For outputs y and rows r of equal length m, install r[0] in run.logits
-   and Some(y[0]) in run.next_tok. Queue
-   `(y[i-1], NextRow::Sampled(y[i], r[i]))` for i in 1..m, moving the rows.
-   Reset spec_used to zero and update last_drafted from the counter delta.
-   Skip the linear rejection helper for this batch. The queue has m-1
-   entries, so n_past minus queue length counts the anchor exactly once.
-   Keep `spec_rewind(1 + spec_used)` on early exit and test EOG, cancellation,
-   tracing, n_probs and partial consumption before rollout.
+Use a matched MiniCPM5 target and DSpark GGUF. In one terminal run
+
+```sh
+cargo run --locked --release -p server --bin oxe-server -- \
+  --model "$TARGET" --draft-model "$DSPARK" --spec-type draft-dspark \
+  --spec-draft-n-max 7 --mtp-sampled --ctx-size 8192 --port 8080
+```
+
+In another terminal compare strict, uncached requests at the same seed
+
+```sh
+for spec in false true; do
+  curl -fsS http://127.0.0.1:8080/completion -H 'Content-Type: application/json' \
+    -d '{"prompt":"Write a Rust merge sort with unit tests.\n","temperature":0.8,"seed":42,"n_predict":256,"cache_prompt":false,"return_tokens":true,"speculative":'"${spec}"'}' \
+    > "sample-$spec.json"
+  jq '.timings | {mode, predicted_n, predicted_per_second, draft_n, draft_n_accepted}' "sample-$spec.json"
+done
+jq -es '.[0].tokens == .[1].tokens and (.[1].timings.draft_n > 0)' sample-false.json sample-true.json
+```
+
+### Qwen4 shared QSA scoring
+
+`fg_qsa_select_op` shares the Rust scan's tile widening and scoring for
+two or more active queries over contiguous completed pools. Each worker
+processes its own key range. A nonzero mask or a discontinuous pool ends
+the range. The graph retains the existing suffix scores, virtual tree
+pools, top-k merge and emission. Different slots' private KV never enter
+the common scan. The graph already shared key accesses on some paths, so
+the standalone scan's traffic ratio does not predict the HTTP speedup.
+
+### Separate Qwen4 DFlash2 sampling design
+
+In Qwen4 `run_dflash2_cycle`, keep the cost-selected topology. Import
+`Tree::from_graph(vslice, pslice)` **before** verification and fall back
+before mutation on unsupported widths or invalid inputs. Request full
+logits and retain the existing single `verify_tree` or linear `verify`.
+Replace the full-logit greedy walk for eligible sampled calls with
+
+```rust
+let result = tree.walk_active(na, |lane, draft| {
+    let start = lane * n_vocab;
+    choose(lane, &self.spec_lbuf[start..start + n_vocab], draft)
+});
+let commit_m = result.lanes().len();
+for (dst, &lane) in path.iter_mut().zip(result.lanes()) {
+    *dst = lane as i32; // lane < 16
+}
+argmaxes.extend_from_slice(result.output());
+```
+
+Here na is the actual active prefix from the graph. Preserve the existing
+branch on is_tree, path commit, spec_win, path-indexed logits, taps,
+history and rewind. Export the chosen vector before any bonus removal.
+Exclude sampled matches from greedy confidence calibration.
 
 ## Verification scope
 
@@ -175,5 +190,11 @@ decode and DSpark feature/SAM alignment. The existing F16/KV8 tree and
 12/16-lane tests also cover the backend. The GDN portion of the existing
 `fg_selftest_tree` was compiled separately with its NEON kernels and run
 under QEMU (8/16 lanes, drop and replay). The production ggml archives
-needed for a full Qwen4 graph run were unavailable. No server or hardware
-benchmark is claimed.
+needed for a full Qwen4 graph run were unavailable.
+
+The server's `sampled_tree` tests exercise the HTTP handler,
+worker rewind, seeded logprob parity, and marginal frequencies.
+Under ARM64 QEMU a standalone harness also compared the graph's QSA
+selector against independent scoring with FP16-FML and F32 queries.
+Scores and selected token IDs matched for 1 and 3 workers across
+1, 2, 7, 16, 25 and 37 queries. No live Snapdragon benchmark is claimed.

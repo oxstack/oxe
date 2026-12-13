@@ -308,7 +308,7 @@ fn deq_lut4_matrix_f32(kind: u32, src: &[u8], o: usize, k: usize) -> Vec<f32> {
     out
 }
 
-fn deq_kquant_matrix_f32(kind: u32, src: &[u8], o: usize, k: usize) -> Vec<f32> {
+pub(crate) fn deq_kquant_matrix_f32(kind: u32, src: &[u8], o: usize, k: usize) -> Vec<f32> {
     match kind {
         MOE_KIND_LUT4_IQ4_XS | MOE_KIND_LUT4_IQ3_S | MOE_KIND_LUT4_IQ3_XXS => {
             deq_lut4_matrix_f32(kind, src, o, k)

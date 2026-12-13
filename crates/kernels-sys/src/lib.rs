@@ -148,7 +148,10 @@ pub mod ffi {
         pub fn oxe_vl_q6k_nlanes(n: c_int, s: *const *mut f32, vx: *const u8, y: *const *const u8, nl: c_int, nc: c_int) -> c_int;
         pub fn oxe_vl_q80_nlanes(n: c_int, s: *const *mut f32, vx: *const u8, y: *const *const u8, nl: c_int, nc: c_int) -> c_int;
 
+        // csrc/oxe_shim.cpp
+        pub fn oxe_rms_q8k(x: *const f32, w: *const f32, y: *mut u8, n: i64, tile: *mut f32, eps: f32);
         // csrc/oxe_ops.cpp
+        pub fn oxe_argmax_first(x: *const f32, n: c_int) -> c_int;
         pub fn oxe_rms_norm_f32(x: *const f32, y: *mut f32, n: i64, eps: f32);
         pub fn oxe_rms_norm_mul_f32(x: *const f32, w: *const f32, y: *mut f32, n: i64, eps: f32);
         pub fn oxe_gdn_l2_norm_f32(x: *mut f32, n: i64, eps: f32);
@@ -1177,6 +1180,60 @@ pub fn gemv_lanes_has(ty: QType) -> bool {
     }
 }
 
+/// Greedy packed head, retaining only the first maximum per lane in row order.
+/// The caller provides 256 floats per lane, reused across vocabulary tiles.
+/// Returns false for unsupported lane counts or layouts.
+pub fn gemv_lanes_top1(
+    ty: QType,
+    k: usize,
+    packed: &[u8],
+    acts: &[&[u8]],
+    scratch: &mut [f32],
+    winners: &mut [(usize, f32)],
+) -> bool {
+    const TILE: usize = 256;
+    let nl = acts.len();
+    if !(1..=vl_max_lanes_for(ty)).contains(&nl)
+        || k == 0
+        || k > c_int::MAX as usize
+        || k % ty.qk() != 0
+        || scratch.len() < TILE * nl
+        || winners.len() != nl
+        || acts.iter().any(|a| a.len() < ty.act().bytes(k))
+    {
+        return false;
+    }
+    let rb = ty.row_bytes(k);
+    if packed.is_empty() || packed.len() % (rb * ty.nr()) != 0 {
+        return false;
+    }
+    let mut inputs = [std::ptr::null(); VL_WIDE_MAX_LANES];
+    for (p, a) in inputs.iter_mut().zip(acts) {
+        *p = a.as_ptr();
+    }
+    winners.fill((0, f32::NEG_INFINITY));
+    for (tile, weights) in packed.chunks(TILE * rb).enumerate() {
+        let n = weights.len() / rb;
+        let mut outputs = [std::ptr::null_mut(); VL_WIDE_MAX_LANES];
+        for (p, row) in outputs.iter_mut().zip(scratch.chunks_exact_mut(TILE)) {
+            *p = row.as_mut_ptr();
+        }
+        // SAFETY: each tile contains complete row groups, every input covers k,
+        // and the output slices are disjoint with capacity TILE >= n.
+        if !unsafe { gemv_lanes_raw(ty, k, &outputs[..nl], weights.as_ptr(), &inputs[..nl], n) } {
+            return false;
+        }
+        for (winner, row) in winners.iter_mut().zip(scratch.chunks_exact(TILE)) {
+            // SAFETY: the kernel wrote n values and 0 < n <= TILE.
+            let i = unsafe { ffi::oxe_argmax_first(row.as_ptr(), n as c_int) } as usize;
+            if row[i] > winner.1 {
+                *winner = (tile * TILE + i, row[i]);
+            }
+        }
+    }
+    true
+}
+
 /// Safe wrapper of [`gemv_raw`] over a repacked weight slice and activation bytes.
 pub fn gemv(ty: QType, k: usize, out: &mut [f32], w: &[u8], a: &[u8]) {
     let nc = out.len();
@@ -1261,6 +1318,29 @@ pub mod ops {
         assert!(y.len() >= x.len() && w.len() >= x.len());
         unsafe {
             ffi::oxe_rms_norm_mul_f32(x.as_ptr(), w.as_ptr(), y.as_mut_ptr(), x.len() as i64, eps)
+        }
+    }
+    /// Quantize weighted RMSNorm directly, staging one block in caller scratch.
+    pub fn rms_norm_mul_q8k(
+        x: &[f32],
+        w: &[f32],
+        y: &mut [u8],
+        tile: &mut [f32; super::QK_K],
+        eps: f32,
+    ) {
+        let n = x.len();
+        assert!(n > 0 && n % super::QK_K == 0 && w.len() >= n);
+        assert!(y.len() >= super::ActType::Q8K.bytes(n));
+        // SAFETY: complete input blocks, output capacity and scratch size checked above.
+        unsafe {
+            ffi::oxe_rms_q8k(
+                x.as_ptr(),
+                w.as_ptr(),
+                y.as_mut_ptr(),
+                n as i64,
+                tile.as_mut_ptr(),
+                eps,
+            )
         }
     }
     pub fn gdn_l2_norm(x: &mut [f32], eps: f32) {

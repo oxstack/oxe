@@ -974,7 +974,7 @@ static __attribute__((noinline)) void moe_w4a8_combine_gate_quad_hvx(
     const HVX_Vector *p1     = (const HVX_Vector *)out1;
     uint8_t *dst             = gbuf_r64_c;
 
-    #pragma clang loop unroll(disable)
+    #pragma clang loop unroll_count(2)
     for (uint32_t g = 0; g < n_quads; g += 2u) {
         const uint64_t pa_a = act_pa_16[g];
         const uint64_t pa_b = act_pa_16[g + 1u];
@@ -1168,8 +1168,12 @@ static __attribute__((noinline)) void moe_w4a8_pipe_work(struct moe_w4a8_pipe_jo
                 moe_w4a8_combine_2pass_tiles_hvx(dst0, dst1, o0, o1, pa, ws);
             }
         }
-        asm volatile("syncht" ::: "memory");
-        atomic_fetch_add_explicit(&j->comb_workers_done, 1u, memory_order_release);
+        /* Only DDR writeback can start before the pool join. Gate and Up
+         * stay in VTCM and use the worker's final syncht at the join. */
+        if (mode == W4A8_COMB_TILES) {
+            asm volatile("syncht" ::: "memory");
+            atomic_fetch_add_explicit(&j->comb_workers_done, 1u, memory_order_release);
+        }
     }
 
     if (j->unp_cols > 0u) {
@@ -1255,7 +1259,7 @@ static __attribute__((noinline)) void moe_w4a8_quant_quad_to_mid_ub(
     const HVX_Vector *src    = (const HVX_Vector *)gbuf_quad;
     uint8_t *dst             = dst_cr_g;
 
-    #pragma clang loop unroll(disable)
+    #pragma clang loop unroll_count(2)
     for (uint32_t c = 0; c < nkt_ff; c += 2u) {
         const HVX_Vector s02_a = src[0];
         const HVX_Vector s13_a = src[1];

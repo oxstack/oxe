@@ -453,10 +453,44 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        if !self.p.adjusts_logits() {
-            return self.sample_row(logits);
+        self.draw(logits, None)
+    }
+
+    /// Explicit seeds promise the ordinary sampler's exact stream. Otherwise
+    /// use a point proposal and the same filtered weights and RNG as sample().
+    pub(crate) fn tree_draw(&mut self, logits: &[f32], proposal: Option<u32>) -> u32 {
+        let draft = proposal.filter(|_| matches!(self.p.seed, 0xFFFF_FFFF | u64::MAX));
+        let token = self.draw(logits, draft);
+        self.accept(token);
+        token
+    }
+
+    /// Counts advance again, one at a time, when the verified queue drains.
+    pub(crate) fn undo_tree_counts(&mut self, tokens: &[u32]) {
+        if self.p.presence_penalty != 0.0 || self.p.frequency_penalty != 0.0 {
+            for t in tokens {
+                let n = self.counts.get_mut(t).expect("tree draw recorded");
+                *n -= 1;
+                if *n == 0 {
+                    self.counts.remove(t);
+                }
+            }
         }
-        let mut row = std::mem::take(&mut self.adjusted);
+    }
+
+    fn draw(&mut self, logits: &[f32], draft: Option<u32>) -> u32 {
+        if !self.p.adjusts_logits() {
+            return self.sample_row(logits, draft);
+        }
+        self.adjust(logits);
+        let row = std::mem::take(&mut self.adjusted);
+        let t = self.sample_row(&row, draft);
+        self.adjusted = row;
+        t
+    }
+
+    pub(crate) fn adjust(&mut self, logits: &[f32]) {
+        let row = &mut self.adjusted;
         row.clear();
         row.extend_from_slice(logits);
         for (&t, &n) in &self.counts {
@@ -469,9 +503,6 @@ impl Sampler {
                 *l += b;
             }
         }
-        let t = self.sample_row(&row);
-        self.adjusted = row;
-        t
     }
 
     /// The row the last [`Sampler::sample`] chose from: the adjusted copy when penalties or a bias
@@ -485,7 +516,7 @@ impl Sampler {
         }
     }
 
-    fn sample_row(&mut self, logits: &[f32]) -> u32 {
+    fn sample_row(&mut self, logits: &[f32], draft: Option<u32>) -> u32 {
         if self.p.temperature <= 0.0 {
             return argmax(logits);
         }
@@ -516,6 +547,13 @@ impl Sampler {
         }
         let chosen = if !(tot.is_finite() && tot > 0.0) {
             cand[0].0 // degenerate weights (temperature ~1e-38 gives NaN): most probable
+        } else if let Some(x) = draft {
+            model::spec_tree::leviathan(
+                cand.iter().zip(&w).map(|(&(id, _), &weight)| (id, weight)),
+                Some(x),
+                |id| f64::from(id == x),
+                || self.next_f64(),
+            )
         } else {
             let mut r = self.next_f64() * tot;
             let mut pick = cand[cand.len() - 1].0;

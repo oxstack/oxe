@@ -2656,6 +2656,26 @@ mod attn_device_tests {
                 r_list: vec![16, 16],
             },
             MoeBenchCase {
+                name: "Q5K_GATHER_R3",
+                k: 768,
+                ff: 512,
+                e_total: 1,
+                t_shared: 96,
+                kind: crate::MOE_KIND_Q5K_8X8,
+                gather: true,
+                r_list: vec![3],
+            },
+            MoeBenchCase {
+                name: "Q6K_GATHER_R3",
+                k: 768,
+                ff: 512,
+                e_total: 1,
+                t_shared: 96,
+                kind: crate::MOE_KIND_Q6K_8X8,
+                gather: true,
+                r_list: vec![3],
+            },
+            MoeBenchCase {
                 name: "Qwen4_256E_LUT4_GATHER_T1024",
                 k: 2048,
                 ff: 512,
@@ -2676,23 +2696,41 @@ mod attn_device_tests {
             let down_b = moe_matrix_bytes(mc.kind, k as u32, ff as u32);
             let exp_b = (2 * gate_b + down_b + 127) & !127;
 
-            // Build 4 distinct weight templates (realistic DRAM footprint via replicating across experts in 1 slab!)
-            // Keep total slab <= 256 MiB (e.g. 256 * 1.69 MiB = 432 MiB fits in 512 MiB!).
-            let (wg0, wg0_f32) = if mc.kind == MOE_KIND_Q4K_8X8 {
-                build_q4k_8x8_matrix(ff, k, &mut seed)
-            } else {
-                build_lut4_iq4xs_matrix(ff, k, &mut seed)
+            let mut weights = |o, k| {
+                let raw = match mc.kind {
+                    MOE_KIND_Q4K_8X8 => return build_q4k_8x8_matrix(o, k, &mut seed),
+                    MOE_KIND_LUT4_IQ4_XS => return build_lut4_iq4xs_matrix(o, k, &mut seed),
+                    crate::MOE_KIND_Q5K_8X8 => {
+                        // Q5_K adds a 256-byte high-bit plane after each Q4_K header.
+                        let (q4, _) = build_q4k_8x8_matrix(o, k, &mut seed);
+                        let mut raw = Vec::with_capacity(q4.len() / 1152 * 1408);
+                        for block in q4.chunks_exact(1152) {
+                            raw.extend_from_slice(&block[..128]);
+                            raw.extend((0..256).map(|_| (rng(&mut seed) >> 16) as u8));
+                            raw.extend_from_slice(&block[128..]);
+                        }
+                        raw
+                    }
+                    crate::MOE_KIND_Q6K_8X8 => {
+                        let mut raw = build_q6k_8x8_bytes_only(o, k, &mut seed);
+                        for block in raw.chunks_exact_mut(1680) {
+                            for byte in &mut block[16..] {
+                                *byte = (rng(&mut seed) >> 16) as u8;
+                            }
+                            for scale in &mut block[16..144] {
+                                *scale = (*scale as i8 / 16) as u8;
+                            }
+                        }
+                        raw
+                    }
+                    _ => unreachable!(),
+                };
+                let reference = crate::emu::deq_kquant_matrix_f32(mc.kind, &raw, o, k);
+                (raw, reference)
             };
-            let (wu0, wu0_f32) = if mc.kind == MOE_KIND_Q4K_8X8 {
-                build_q4k_8x8_matrix(ff, k, &mut seed)
-            } else {
-                build_lut4_iq4xs_matrix(ff, k, &mut seed)
-            };
-            let (wd0, wd0_f32) = if mc.kind == MOE_KIND_Q4K_8X8 {
-                build_q4k_8x8_matrix(k, ff, &mut seed)
-            } else {
-                build_lut4_iq4xs_matrix(k, ff, &mut seed)
-            };
+            let (wg0, wg0_f32) = weights(ff, k);
+            let (wu0, wu0_f32) = weights(ff, k);
+            let (wd0, wd0_f32) = weights(k, ff);
 
             let n_unique_w = mc.e_total.min(8);
             let w_total = round_4k(n_unique_w * exp_b);
@@ -2948,9 +2986,11 @@ mod attn_device_tests {
         // =========================================================================
         // PART 2: Wave 11B W8A8+SwiGLU Live Accuracy Check (2-pass & 3-pass + Batch Chain)
         // =========================================================================
-        if has_w8a8_sw {
+        for (t, k, ff, k_blk) in [(96usize, 512usize, 256usize, 256usize), (96, 768, 768, 256)] {
+            if !has_w8a8_sw {
+                break;
+            }
             let mut seed = 0x11b0_7777u32;
-            let (t, k, ff, k_blk) = (96usize, 512usize, 256usize, 256usize);
             let o_gu = 2 * ff;
             let nkt_k = k / 32;
             let x_rm_f16: Vec<u16> = (0..t * k)
@@ -2982,10 +3022,10 @@ mod attn_device_tests {
             crate::wfmt::pack_w8a8_from_f32(&mut w_gu_p, &w_inter, o_gu, k, k_blk, true);
             crate::wfmt::pack_w8a8_from_f32(&mut w_dn_p, &wd_f32, k, ff, k_blk, true);
 
-            let xb = dev.alloc(0, round_4k(t * k * 2)).unwrap();
+            let xb = dev.alloc(0, round_4k(2 * t * k * 2)).unwrap();
             let wgub = dev.alloc(0, round_4k(w_gu_p.len())).unwrap();
             let wdnb = dev.alloc(0, round_4k(w_dn_p.len())).unwrap();
-            let midb = dev.alloc(0, round_4k(t * ff * 2)).unwrap();
+            let midb = dev.alloc(0, round_4k(3 * t * ff * 2)).unwrap();
             let yb = dev.alloc(0, round_4k(t * k * 2)).unwrap();
             let cmdb = dev.alloc(0, 4096).unwrap();
             write_u16_buf(&xb, 0, &x_tiled);
@@ -3016,6 +3056,7 @@ mod attn_device_tests {
                 }
             }
 
+            let mut shifted = None;
             for &(two_pass, label) in &[(true, "W8A8_SWIGLU_2PASS"), (false, "W8A8_SWIGLU_3PASS")] {
                 let mut gu_fl = W8A8_F_FWHT64 | W8A8_F_X_TILES | W8A8_F_SWIGLU;
                 let mut dn_fl = W8A8_F_FWHT64 | W8A8_F_X_TILES | W8A8_F_YCOL;
@@ -3023,18 +3064,30 @@ mod attn_device_tests {
                     gu_fl |= W8A8_F_2PASS;
                     dn_fl |= W8A8_F_2PASS;
                 }
+                // First change the input offset, then reuse exactly the same
+                // input. Each result has its own range in the middle buffer.
+                let gate = GemmW8a8Args {
+                    x_slot: xb.slot,
+                    w_slot: wgub.slot,
+                    y_slot: midb.slot,
+                    t: t as u32,
+                    k: k as u32,
+                    o: o_gu as u32,
+                    k_blk: k_blk as u32,
+                    flags: gu_fl,
+                    ..Default::default()
+                };
                 let cmds = [
                     BatchCmd::gemm_w8a8(&GemmW8a8Args {
-                        x_slot: xb.slot,
-                        w_slot: wgub.slot,
-                        y_slot: midb.slot,
-                        t: t as u32,
-                        k: k as u32,
-                        o: o_gu as u32,
-                        k_blk: k_blk as u32,
-                        flags: gu_fl,
-                        ..Default::default()
+                        x_off: (t * k * 2) as u32, // zero-filled second input
+                        y_off: (2 * t * ff * 2) as u32,
+                        ..gate
                     }),
+                    BatchCmd::gemm_w8a8(&GemmW8a8Args {
+                        y_off: (t * ff * 2) as u32,
+                        ..gate
+                    }),
+                    BatchCmd::gemm_w8a8(&gate),
                     BatchCmd::gemm_w8a8(&GemmW8a8Args {
                         x_slot: midb.slot,
                         w_slot: wdnb.slot,
@@ -3059,13 +3112,17 @@ mod attn_device_tests {
                     &BatchArgs {
                         cmd_slot: cmdb.slot,
                         cmd_off: 0,
-                        count: 2,
+                        count: cmds.len() as u32,
                         flags: 0,
                     },
                 )
                 .expect("W8A8+SwiGLU chained batch failed");
 
                 let mid_u16 = read_u16_buf(&midb, 0, t * ff);
+                let fresh = read_u16_buf(&midb, t * ff * 2, t * ff);
+                let zero = read_u16_buf(&midb, 2 * t * ff * 2, t * ff);
+                assert!(zero != fresh, "{label} ignored the input offset");
+                assert!(fresh == mid_u16, "{label} changed on repeated input");
                 let mut got_mid = vec![0f32; t * ff];
                 let not_mid = ff / 32;
                 for m in 0..t {
@@ -3076,6 +3133,29 @@ mod attn_device_tests {
                     }
                 }
                 let y_u16 = read_u16_buf(&yb, 0, t * k);
+                if k == 768 {
+                    // Three K blocks and a 16+8 column split. Limit VTCM to
+                    // two weight buffers and compare with the full-VTCM run.
+                    write_u16_buf(&yb, 0, &vec![0xffff; t * k]);
+                    dev.gemm_w8a8(
+                        0,
+                        &GemmW8a8Args {
+                            x_slot: midb.slot,
+                            w_slot: wdnb.slot,
+                            y_slot: yb.slot,
+                            t: t as u32,
+                            k: ff as u32,
+                            o: k as u32,
+                            k_blk: k_blk as u32,
+                            flags: dn_fl,
+                            vtcm_cap: if two_pass { 1152 * 1024 } else { 1280 * 1024 },
+                            ..Default::default()
+                        },
+                    )
+                    .expect("capped W8A8 down projection");
+                    let capped = read_u16_buf(&yb, 0, t * k);
+                    assert!(capped == y_u16, "{label} changed with reduced VTCM");
+                }
                 let mut got_y = vec![0f32; t * k];
                 let nrt = t / 32;
                 for m in 0..t {
@@ -3091,6 +3171,21 @@ mod attn_device_tests {
                     "[Wave11-W8A8-Acc] {:20} | mid_cos={:.7} (max={:.5}) | ffn_cos={:.7} (max={:.5})",
                     label, cos_m, max_m, cos_y, max_y
                 );
+                if two_pass {
+                    shifted = Some((got_mid, got_y));
+                } else {
+                    // Compare drains on the same quantized weights, independently
+                    // of the FWHT and W8A8 error against the FP32 reference.
+                    let (mid, y) = shifted.take().unwrap();
+                    for (stage, actual, reference) in [("SwiGLU", mid, got_mid), ("Down", y, got_y)]
+                    {
+                        let (cos, max_diff, _) = compare_metrics(&actual, &reference);
+                        eprintln!(
+                            "[W8A8] {stage} two vs three passes cos={cos:.8} max_diff={max_diff:.6}"
+                        );
+                        assert!(cos >= 0.9999, "{stage} shifted readout cosine {cos}");
+                    }
+                }
                 assert!(cos_m > 0.999, "{label}: mid cos {cos_m:.7} <= 0.999");
                 assert!(cos_y > 0.9985, "{label}: ffn cos {cos_y:.7} <= 0.9985");
             }
@@ -3131,7 +3226,7 @@ mod attn_device_tests {
             let flops = 6.0 * t as f64 * k as f64 * ff as f64;
             let mut seed = 0x11b0_9999u32 ^ (k as u32);
             let xb = dev.alloc(0, round_4k(t * k * 2)).unwrap();
-            let midb = dev.alloc(0, round_4k(t * ff_c * 2)).unwrap();
+            let midb = dev.alloc(0, round_4k(t * ff * 2)).unwrap();
             let yb = dev.alloc(0, round_4k(nchunks * t * k * 2)).unwrap();
             let cmdb = dev.alloc(0, 4096).unwrap();
             let x_init: Vec<u16> = (0..t * k)
@@ -3287,6 +3382,7 @@ mod attn_device_tests {
                         x_slot: xb.slot,
                         w_slot: wgub.slot,
                         y_slot: midb.slot,
+                        y_off: (c * t * ff_c * 2) as u32,
                         t: t as u32,
                         k: k as u32,
                         o: o_gu_c as u32,
@@ -3294,8 +3390,12 @@ mod attn_device_tests {
                         flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_X_TILES | W8A8_F_SWIGLU,
                         ..Default::default()
                     }));
+                }
+                // Match NpuCtx's full Gate/Up group before Down projections.
+                for c in 0..nchunks {
                     cmds.push(BatchCmd::gemm_w8a8(&GemmW8a8Args {
                         x_slot: midb.slot,
+                        x_off: (c * t * ff_c * 2) as u32,
                         w_slot: wdnb.slot,
                         y_slot: yb.slot,
                         y_off: (c * t * k * 2) as u32,
@@ -3407,6 +3507,7 @@ mod attn_device_tests {
                         x_slot: xb.slot,
                         w_slot: wgub.slot,
                         y_slot: midb.slot,
+                        y_off: (c * t * ff_c * 2) as u32,
                         t: t as u32,
                         k: k as u32,
                         o: o_gu_c as u32,
@@ -3414,8 +3515,12 @@ mod attn_device_tests {
                         flags: W8A8_F_FWHT64 | W8A8_F_2PASS | W8A8_F_X_TILES | W8A8_F_SWIGLU,
                         ..Default::default()
                     }));
+                }
+                // Match NpuCtx's full Gate/Up group before Down projections.
+                for c in 0..nchunks {
                     cmds.push(BatchCmd::gemm_w8a8(&GemmW8a8Args {
                         x_slot: midb.slot,
+                        x_off: (c * t * ff_c * 2) as u32,
                         w_slot: wdnb.slot,
                         y_slot: yb.slot,
                         y_off: (c * t * k * 2) as u32,
@@ -3971,6 +4076,15 @@ mod attn_device_tests {
                 640usize,
                 3usize,
                 1usize,
+                true,
+            ),
+            // Wave 14 wide Gate/Up and Down strips, including the final 16-tile tail.
+            (
+                "MiniCPM5_2560x1024_R2_E2",
+                2560usize,
+                1024usize,
+                2usize,
+                2usize,
                 true,
             ),
         ] {

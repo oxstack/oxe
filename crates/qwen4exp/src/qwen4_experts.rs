@@ -16,6 +16,8 @@
 //!        then misses in ascending file order) with per-expert dynamic work-stealing and 8x4 SMMLA
 //!        tiles (`pf_expert_{iq2s,iq3,iq3s}_rows`) for gate, up, AND down.
 
+mod residency;
+
 use crate::cache::{EMPTY, FAILED, PENDING, READY};
 use crate::ffi::{self, W};
 use crate::io::{self, IoConfig, IoQueue, Req, ReqClass};
@@ -991,6 +993,7 @@ struct LayerPool {
     // before a barrier) so nt == 1 decode runs completely lock-free with zero internal barriers.
     warm_cursor: usize,
     all_warm: bool,
+    predict: bool,
 }
 
 impl LayerPool {
@@ -1035,12 +1038,7 @@ impl LayerPool {
         for _ in 0..n {
             state.push(AtomicU8::new(EMPTY));
         }
-        let win_n = if n < EXPERTS && n >= 48 {
-            (n / 8).clamp(16, 24)
-        } else {
-            0
-        };
-        let main_n = n - win_n;
+        let main_n = residency::main_slots(n);
         hot_slots.truncate(main_n);
         let hot_n = hot_slots.len();
         Self {
@@ -1062,6 +1060,7 @@ impl LayerPool {
             alloc_cursor: 0,
             warm_cursor: 0,
             all_warm: false,
+            predict: true,
         }
     }
 
@@ -1190,6 +1189,9 @@ impl LayerPool {
             self.cnt[e] = self.cnt[e].max(1);
         }
         self.state[s].store(PENDING, Release);
+        if residency::ENABLED {
+            residency::access(geom, e, 0, 0, 16, 0);
+        }
         out_reqs.push(Req {
             class: ReqClass::Prefetch,
             fd,
@@ -1428,6 +1430,9 @@ impl LayerPool {
         self.stamp[s] = 0;
         self.state[s].store(PENDING, Release);
         let buf = self.slot_ptr(s);
+        if residency::ENABLED {
+            residency::access(geom, e, 0, 0, 8, 0);
+        }
         out_reqs.push(Req {
             class: ReqClass::Prefetch,
             fd,
@@ -1609,6 +1614,16 @@ impl LayerPool {
         batch_reqs: Option<&mut Vec<Req>>,
     ) -> Entry {
         let is_demand = class == ReqClass::Demand;
+        if residency::ENABLED {
+            let state =
+                usize::try_from(self.map[e]).map_or(0, |s| match self.state[s].load(Acquire) {
+                    READY => 1,
+                    PENDING => 2,
+                    _ => 3,
+                });
+            let flags = u8::from(is_demand) | (u8::from(bypass) << 1) | (u8::from(count_lfu) << 2);
+            residency::access(geom, e, cur_stamp, min_keep_stamp, flags, state);
+        }
         if is_demand && count_lfu && !bypass {
             self.tick += 1;
             self.cnt[e] = self.cnt[e].saturating_add(1);
@@ -2080,7 +2095,7 @@ impl SpecPrefetcher {
             return 0;
         };
         let next_l = l + 1;
-        if next_l >= LAYERS {
+        if next_l >= LAYERS || !np.predict {
             return 0;
         }
         let in_backoff = self.backoff_countdown > 0;
@@ -2413,6 +2428,7 @@ pub struct Qwen4Experts {
     verify_drop_enabled: *const u8,
     verify_unique_experts_sum: AtomicU64,
     verify_unique_experts_layers: AtomicU64,
+    /// Minimum resident slots across layers, for verify-cap and full-residency checks.
     pub quota_per_layer: usize,
     pub hot_slots_per_layer: usize,
     pub hot_tier_bytes: usize,
@@ -2427,6 +2443,7 @@ impl Drop for Qwen4Experts {
     fn drop(&mut self) {
         self.stop_prewarm();
         self.io.stop();
+        residency::finish();
         if let Some(h) = self.io_thread.take() {
             let _ = h.join();
         }
@@ -2989,7 +3006,9 @@ impl Qwen4Experts {
         };
         let phys_cap = mi.total.saturating_sub(os_floor).saturating_sub(self_rss);
         let effective_avail = mi.avail.saturating_add(reclaimable_desktop).min(phys_cap);
-        let reserve = os_floor.saturating_add(kv_budget_bytes);
+        let reserve = os_floor
+            .saturating_add(kv_budget_bytes)
+            .saturating_add(residency::RESERVE);
         let free_for_experts = effective_avail.saturating_sub(reserve);
         let sum_slot: usize = geom.iter().map(|g| g.slot).sum();
 
@@ -3070,7 +3089,7 @@ impl Qwen4Experts {
             // Carve `W4a8HostBank` BEFORE sizing `cpu_arena` `quota` so `cpu_arena` cannot consume
             // all headroom down to `os_floor` and starve `W4a8HostBank`, while keeping total
             // `cpu_arena + w4a8_host_bank + w4a8_hot_tier + kv` strictly inside the OS floor.
-            let (bank_budget, quota, cache_bytes) = plan_w4a8_pre_arena_budgets(
+            let (bank_budget, quota, _) = plan_w4a8_pre_arena_budgets(
                 w4a8_bank_env.as_deref(),
                 true,
                 n_w4a8_layers,
@@ -3080,22 +3099,20 @@ impl Qwen4Experts {
                 total_sidecar_bytes,
                 sum_slot,
             );
-            let win_n = if quota < EXPERTS && quota >= 48 {
-                (quota / 8).clamp(16, 24)
-            } else {
-                0
-            };
-            (slices, quota, cache_bytes, quota - win_n, bank_budget)
+            let quota = residency::benchmark_limit(quota);
+            (
+                slices,
+                quota,
+                quota * sum_slot,
+                residency::main_slots(quota),
+                bank_budget,
+            )
         } else {
             let budget = free_for_experts.clamp(2u64 << 30, total_sidecar_bytes);
-            let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
+            let quota =
+                residency::benchmark_limit(((budget as usize) / sum_slot).clamp(32, EXPERTS));
             let cache_bytes = quota * sum_slot;
-            let win_n = if quota < EXPERTS && quota >= 48 {
-                (quota / 8).clamp(16, 24)
-            } else {
-                0
-            };
-            let main_n = quota - win_n;
+            let main_n = residency::main_slots(quota);
             // Carve out the zero-copy `rpcmem` hot tier from `npu_opt` (when active and supported by
             // the DSP skeleton), replacing those exact per-layer bytes in the CPU `Arena` (0 B net
             // extra RAM). Each CDSP session may allocate its own `hot_n[s]` independently!
@@ -3123,7 +3140,8 @@ impl Qwen4Experts {
         #[cfg(not(feature = "npu-prefill"))]
         let (quota, cache_bytes) = {
             let budget = free_for_experts.clamp(2u64 << 30, total_sidecar_bytes);
-            let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
+            let quota =
+                residency::benchmark_limit(((budget as usize) / sum_slot).clamp(32, EXPERTS));
             (quota, quota * sum_slot)
         };
 
@@ -3166,6 +3184,15 @@ impl Qwen4Experts {
         let max_hot_slots = layer_hot_slots.iter().copied().max().unwrap_or(0);
         let hot_slots_per_layer = total_hot_slots / LAYERS;
 
+        let plan = residency::plan(
+            model_path,
+            &geom,
+            &layer_native_hot_slots,
+            quota,
+            cache_bytes,
+        );
+        let cache_bytes = plan.bytes;
+        let quota = *plan.slots.iter().min().unwrap();
         let native_hot_tier_bytes: usize = geom
             .iter()
             .zip(&layer_native_hot_slots)
@@ -3187,7 +3214,8 @@ impl Qwen4Experts {
         let arena_bytes: usize = geom
             .iter()
             .zip(&layer_native_hot_slots)
-            .map(|(g, &h)| (quota - h) * g.slot)
+            .zip(plan.slots)
+            .map(|((g, &h), n)| (n - h) * g.slot)
             .sum();
         debug_assert_eq!(native_hot_tier_bytes + arena_bytes, cache_bytes);
         let arena = if arena_bytes > 0 {
@@ -3209,6 +3237,7 @@ impl Qwen4Experts {
         let mut aoff = 0usize;
         for (l, g) in geom.iter().enumerate() {
             let hot_n = layer_native_hot_slots[l];
+            let quota = plan.slots[l];
             let cpu_slots = quota - hot_n;
             let cpu_base = if cpu_slots > 0 {
                 match arena {
@@ -3256,8 +3285,10 @@ impl Qwen4Experts {
                 cpu_base,
                 hot_slots_vec,
             ));
+            pools[l].predict = plan.predict[l];
             aoff += cpu_slots * g.slot;
         }
+        debug_assert_eq!(aoff, arena_bytes);
 
         let io = Arc::new(IoQueue::new());
         let io_tuning = match std::env::var("OXF_IO") {
@@ -3373,14 +3404,15 @@ impl Qwen4Experts {
             ""
         };
         eprintln!(
-            "qwen4-r4: cache {:.2} GiB ({quota}/{EXPERTS} experts/layer, {:.0}% resident, hot_rpcmem={hot_desc} [{:.2} GiB]{w4a8_tag}, cpu_arena={:.2} GiB, MemAvailable {:.2} GiB)",
+            "qwen4-r4: cache {:.2} GiB ({quota}/{EXPERTS} min experts/layer, {:.0}% resident, hot_rpcmem={hot_desc} [{:.2} GiB]{w4a8_tag}, cpu_arena={:.2} GiB, MemAvailable {:.2} GiB)",
             cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            quota as f64 * 100.0 / EXPERTS as f64,
+            cache_bytes as f64 * 100.0 / total_sidecar_bytes as f64,
             hot_tier_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             arena_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             avail as f64 / (1024.0 * 1024.0 * 1024.0),
         );
 
+        residency::start(&geom, &pools);
         Ok(Box::new(Self {
             geom,
             pools: UnsafeCell::new(pools),
@@ -4381,11 +4413,13 @@ impl Qwen4Experts {
     #[inline]
     pub fn per_token_cap(&self) -> usize {
         // Reserve room for T * TOP_K distinct experts in one layer without self-eviction.
-        ((self.quota_per_layer.saturating_sub(4)) / TOP_K).clamp(1, MAX_DECODE_TOKENS)
+        ((self.quota_per_layer.saturating_sub(4)) / TOP_K)
+            .clamp(1, MAX_DECODE_TOKENS)
+            .min(residency::WIDTH.unwrap_or(MAX_DECODE_TOKENS))
     }
 
     #[inline]
-    fn wait_ready(&self, e: Entry) {
+    fn wait_ready(&self, e: Entry, c: &FgExpertCall) {
         if e.ready() {
             return;
         }
@@ -4408,6 +4442,9 @@ impl Qwen4Experts {
                     panic!("qwen4_experts: timed out waiting for expert read");
                 }
             }
+        }
+        if residency::ENABLED {
+            residency::waited(c, e, t0);
         }
     }
 
@@ -5670,7 +5707,7 @@ impl Qwen4Experts {
         let (ith, nth) = (c.ith as usize, c.nth as usize);
         if !sh.b_w0_all_ready {
             for wi in (ith..w.locals.len()).step_by(nth) {
-                self.wait_ready(sh.b_wave_entries[0][w.locals[wi]]);
+                self.wait_ready(sh.b_wave_entries[0][w.locals[wi]], c);
             }
             self.barrier.wait(nth);
         }
@@ -5915,6 +5952,9 @@ impl Qwen4Experts {
         let ith = c.ith as usize;
         let nth = c.nth as usize;
 
+        if residency::ENABLED && ith == 0 {
+            residency::call(l, nt, c.kind);
+        }
         match c.kind {
             FG_EXP_FETCH => {
                 // ggml calls custom ops on every thread even with n_tasks = 1; only thread 0 runs FETCH.
@@ -6103,7 +6143,7 @@ impl Qwen4Experts {
                 for u in deferred {
                     let p = u / n_chunks;
                     let ent = sh.dec_entries[p];
-                    self.wait_ready(ent);
+                    self.wait_ready(ent, c);
                     let t = p / TOP_K;
                     let s = p % TOP_K;
                     let r0 = (u % n_chunks) * CHUNK_R;
@@ -6151,7 +6191,7 @@ impl Qwen4Experts {
                         );
                         cached_p = p;
                     }
-                    self.wait_ready(ent);
+                    self.wait_ready(ent, c);
                     let r0 = (u % n_chunks) * CHUNK_R;
                     let out =
                         ((c.dst as *mut u8).add(t * c.dst_nb2 + s * c.dst_nb1) as *mut f32).add(r0);
@@ -6423,7 +6463,7 @@ impl Qwen4Experts {
                         let u = du as usize;
                         let s = dec_order[u / GU_PER_EXP] as usize;
                         let ent = *entries_ptr.add(s);
-                        self.wait_ready(ent);
+                        self.wait_ready(ent, c);
                         let r0 = (u % GU_PER_EXP) * GU_CHUNK;
                         Self::matvec_r4_or_dot(
                             g.gate_w,
@@ -7760,7 +7800,7 @@ impl Qwen4Experts {
                         let u = du as usize;
                         let e_idx = u / GU_PER_EXP;
                         let ent = entries[e_idx];
-                        self.wait_ready(ent);
+                        self.wait_ready(ent, c);
                         let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
                         run_gu_chunk(ent, u % GU_PER_EXP, pairs);
                     }
@@ -7872,7 +7912,7 @@ impl Qwen4Experts {
                         let e_idx = w_start + local;
                         let ent = entries[local];
                         if !lock_free_lpt {
-                            self.wait_ready(ent);
+                            self.wait_ready(ent, c);
                         }
 
                         let all_pairs = &(&(*self.sh.get()).b_pairs)[e_idx];

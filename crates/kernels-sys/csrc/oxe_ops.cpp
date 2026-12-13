@@ -15,8 +15,24 @@
 
 extern "C" {
 
+#if defined(KERNELS_SYS_WAVE2) && !defined(NO_ASM_KERNELS)
+#define KERNELS_SYS_WAVE2_ENABLED
+void oxe_w2_rms(const float *, const float *, float *, int64_t, float);
+void oxe_w2_rope(float *, float *, const float *, int);
+void oxe_w2_silu(const float *, const float *, float *, int);
+double oxe_w2_soft_exp(const float *, float *, int, float);
+int oxe_w2_top1(const float *, int);
+using QkTile = void(int, const uint8_t *, int64_t, const uint8_t *, int64_t, float *, int64_t, int64_t);
+QkTile oxe_w2_qk1, oxe_w2_qk2, oxe_w2_qk3, oxe_w2_qk4;
+using PvTile = void(int, const uint8_t *, int64_t, const float *, int64_t, float *, int64_t, int);
+PvTile oxe_w2_pv4, oxe_w2_pv8;
+#endif
+
 // ggml_compute_forward_rms_norm_f32 (one row), unfused: y = x * scale
 void oxe_rms_norm_f32(const float * x, float * y, int64_t ne00, float eps) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (ne00 > 0) return oxe_w2_rms(x, nullptr, y, ne00, eps);
+#endif
     ggml_float sum = 0.0;
     for (int64_t i00 = 0; i00 < ne00; i00++) {
         sum += (ggml_float)(x[i00] * x[i00]);
@@ -30,6 +46,9 @@ void oxe_rms_norm_f32(const float * x, float * y, int64_t ne00, float eps) {
 // ggml_compute_forward_rms_norm_f32 fused with GGML_OP_MUL (ggml_cpu_try_fuse_ops):
 // y = x * scale * w. Numerically identical to rms_norm then mul (two roundings either way).
 void oxe_rms_norm_mul_f32(const float * x, const float * w, float * y, int64_t ne00, float eps) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (ne00 > 0) return oxe_w2_rms(x, w, y, ne00, eps);
+#endif
     ggml_float sum = 0.0;
     for (int64_t i00 = 0; i00 < ne00; i00++) {
         sum += (ggml_float)(x[i00] * x[i00]);
@@ -201,10 +220,31 @@ void oxe_fp32_to_fp16_row(const float * x, ggml_fp16_t * y, int64_t n) {
     }
 }
 
-void oxe_silu_f32(int n, float * y, const float * x) { ggml_vec_silu_f32(n, y, x); }
+void oxe_silu_f32(int n, float * y, const float * x) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (n >= 4) {
+        oxe_w2_silu(x, nullptr, y, n / 4);
+        if (n % 4 == 0) return;
+        y += n & ~3;
+        x += n & ~3;
+        n &= 3;
+    }
+#endif
+    ggml_vec_silu_f32(n, y, x);
+}
 
 // ggml_swiglu_split(a = gate, b = up): y = silu(gate) * up
 void oxe_swiglu_f32(int n, float * y, const float * gate, const float * up) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (n >= 4) {
+        oxe_w2_silu(gate, up, y, n / 4);
+        if (n % 4 == 0) return;
+        y += n & ~3;
+        gate += n & ~3;
+        up += n & ~3;
+        n &= 3;
+    }
+#endif
     ggml_vec_swiglu_f32(n, y, gate, up);
 }
 
@@ -241,9 +281,33 @@ void oxe_soft_max_f32(int ne00, float * dp, const float * sp, float scale, const
     }
     float max = -INFINITY;
     ggml_vec_max_f32(ne00, &max, wp);
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    ggml_float sum = ne00 >= 4 ? oxe_w2_soft_exp(wp, dp, ne00 / 4, max) : 0.0;
+    for (int i = ne00 & ~3; i < ne00; ++i) {
+        dp[i] = expf(wp[i] - max);
+        sum += (ggml_float) dp[i];
+    }
+#else
     ggml_float sum = ggml_vec_soft_max_f32(ne00, dp, wp, max);
+#endif
     sum = 1.0/sum;
     ggml_vec_scale_f32(ne00, dp, sum);
+}
+
+// Greedy LM head uses the first maximum. Unlike argsort it never needs a sort.
+int oxe_argmax_first(const float * x, int n) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (n >= 16) {
+        const int winner = oxe_w2_top1(x, n);
+        if (winner >= 0) return winner;
+    }
+#endif
+    int best = 0;
+    float value = -INFINITY;
+    for (int i = 0; i < n; ++i) {
+        if (x[i] > value) { value = x[i]; best = i; }
+    }
+    return best;
 }
 
 // ggml_argsort_top_k(x, k) on one row: std::sort of all indices by x descending, first k.
@@ -251,6 +315,15 @@ void oxe_soft_max_f32(int ne00, float * dp, const float * sp, float scale, const
 // value, std::sort's order of the first k is the strict descending order, so a selection
 // gives the identical result. Otherwise run the exact upstream std::sort.
 void oxe_argsort_top_k_f32(const float * x, int n, int k, int32_t * out, int32_t * scratch) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (k == 1 && n >= 16) {
+        const int winner = oxe_w2_top1(x, n);
+        if (winner >= 0) {
+            out[0] = winner;
+            return;
+        }
+    }
+#endif
     // selection of the top k+1 (k small): insertion into a sorted prefix
     const int kk = std::min(n, k + 1);
     int m = 0;
@@ -578,7 +651,14 @@ void oxe_mrope_cache_init(int64_t p, const int32_t * sections_in, int is_imrope,
 // the channels past n_dims are left untouched (upstream copies them unchanged).
 void oxe_rope_neox_inplace(float * x, int n_dims, const float * cache) {
     const int64_t n_offset = n_dims/2;
-    for (int64_t i0 = 0; i0 < n_dims; i0 += 2) {
+    int64_t start = 0;
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (n_dims >= 8 && n_dims % 2 == 0) {
+        oxe_w2_rope(x, x + n_offset, cache, n_dims / 8);
+        start = n_dims & ~7;
+    }
+#endif
+    for (int64_t i0 = start; i0 < n_dims; i0 += 2) {
         const int64_t ic = i0/2;
         const float cos_theta = cache[i0 + 0];
         const float sin_theta = cache[i0 + 1];
@@ -1763,6 +1843,23 @@ void oxe_dot_q8_tile(int n, const uint8_t * x, int64_t xs, int nx, const uint8_t
         oxe_dot_q8_tile_hoist_smmla(nb, x, xs, nx, y, ys, ny, out, ox, oy);
         return;
     }
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    // Keep the wider SMMLA prefill path above. Decode has few query columns.
+    if (nb > 0 && nx >= 4 && ny >= 1 && ny <= 7) {
+        static QkTile * const tiles[] = {oxe_w2_qk1, oxe_w2_qk2, oxe_w2_qk3, oxe_w2_qk4};
+        const int rows = nx & ~3;
+        for (int c = 0; c < ny; c += 4) {
+            const auto tile = tiles[std::min(4, ny - c) - 1];
+            for (int r = 0; r < rows; r += 4) {
+                tile(nb, x + r * xs, xs, y + c * ys, ys, out + r * ox + c * oy, ox, oy);
+            }
+        }
+        if (rows == nx) return;
+        x += rows * xs;
+        out += rows * ox;
+        nx -= rows;
+    }
+#endif
     if ((nb >= 1 && nb <= 4 && nx >= 8) || (nb > 4 && nb <= 8 && nx >= 64)) {
         oxe_dot_q8_tile_hoist(nb, x, xs, nx, y, ys, ny, out, ox, oy);
         return;
@@ -1902,6 +1999,9 @@ static const uint8_t oxe_q8_tbl[32] = {255, 255, 255, 0, 255, 255, 255, 1, 255, 
 // weights [p][wst] (d * prob, exact in f32). Stores the first nst columns.
 static inline void oxe_pv_q8_fp_tile8(int np, const uint8_t * b, int64_t vs, const float * w, int64_t wst, float * out,
                                       int64_t os, int nst) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (np > 0 && nst > 0) return oxe_w2_pv8(np, b, vs, w, wst, out, os, nst);
+#endif
     const uint8x16_t t0 = vld1q_u8(oxe_q8_tbl), t1 = vld1q_u8(oxe_q8_tbl + 16);
     const float32x4_t z = vdupq_n_f32(0.0f);
     float32x4_t a00 = z, a01 = z, a10 = z, a11 = z, a20 = z, a21 = z, a30 = z, a31 = z;
@@ -1938,6 +2038,9 @@ static inline void oxe_pv_q8_fp_tile8(int np, const uint8_t * b, int64_t vs, con
 // The same for 16 dims x 4 columns (the last column group when round_up(ncol, 4) % 8 == 4).
 static inline void oxe_pv_q8_fp_tile4(int np, const uint8_t * b, int64_t vs, const float * w, int64_t wst, float * out,
                                       int64_t os, int nst) {
+#ifdef KERNELS_SYS_WAVE2_ENABLED
+    if (np > 0 && nst > 0) return oxe_w2_pv4(np, b, vs, w, wst, out, os, nst);
+#endif
     const uint8x16_t t0 = vld1q_u8(oxe_q8_tbl), t1 = vld1q_u8(oxe_q8_tbl + 16);
     const float32x4_t z = vdupq_n_f32(0.0f);
     float32x4_t a00 = z, a01 = z, a02 = z, a03 = z, a10 = z, a11 = z, a12 = z, a13 = z;

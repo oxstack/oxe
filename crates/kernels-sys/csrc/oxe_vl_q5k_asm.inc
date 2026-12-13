@@ -13,11 +13,16 @@ template<bool Fused>
 struct OxeQ5 {
     using Block = block_q5_Kx8;
     static constexpr bool bias = true;
+    template<int NP> static constexpr int passes = NP <= 2 ? 2 : 4;
     static_assert(sizeof(Block) == 1408);
 
     // v0..3 hold high bits for four successive steps. v4..11 hold the
     // current decoded low/high weights, shared by every activation pair.
     // Each pair updates its own v24..31 in low, high, minimum order.
+    // Up to two pairs fit a second set of outputs (q+2) in v26..27.
+    // Visit those rows before advancing the block, using the same
+    // scale indices. Up to three pairs can hoist d and dmin products
+    // out of the four-step loop (v16..17, v28..29, v30..31).
     template<int NP>
     static inline __attribute__((always_inline)) void run(const Block *w, const OxeKTile<NP,true> &pre,
                                                          int count, int q, float32x4_t *acc) {
@@ -28,11 +33,16 @@ struct OxeQ5 {
         const auto *high = w->qh + 16*q;
         const auto *sc = w->scales;
         const auto *wd = w->d + 2*q;
-        const auto off = vdup_n_u8(2*(q&1));
-        const uint8x8_t index[] = {
-            vadd_u8(uint8x8_t{0,1,4,5,12,13,16,17}, off),
-            vadd_u8(uint8x8_t{8,9,8,9,20,21,20,21}, off),
-            {0,0,252,252,0,0,252,252}
+        // TBL expands the two scales and two minima to lane order.
+        // For rows 4..7 the low nibbles come from bytes 8..11 and
+        // 20..23. Their high two bits share the rows 0..3 fields.
+        alignas(16) static constexpr uint8_t index[2][3][16] = {
+            {{0,0,1,1,12,12,13,13,4,4,5,5,16,16,17,17},
+             {8,8,9,9,20,20,21,21,8,8,9,9,20,20,21,21},
+             {0,0,0,0,0,0,0,0,252,252,252,252,252,252,252,252}},
+            {{2,2,3,3,14,14,15,15,6,6,7,7,18,18,19,19},
+             {10,10,11,11,22,22,23,23,10,10,11,11,22,22,23,23},
+             {0,0,0,0,0,0,0,0,252,252,252,252,252,252,252,252}}
         };
         asm volatile(OXE_VL_PAIRS_ASM R"(
             .macro restore p, f, i
@@ -44,12 +54,11 @@ struct OxeQ5 {
             .macro unpack h, l, u, off
             ldr q\l, [%[w], #\off]
             and v18.16b, v\h\().16b, v22.16b
-            and v19.16b, v\h\().16b, v23.16b
+            and v\u\().16b, v\h\().16b, v23.16b
             ushr v\h\().16b, v\h\().16b, #2
-            ushr v\u\().16b, v\l\().16b, #4
+            shl v\u\().16b, v\u\().16b, #3
+            sri v\u\().16b, v\l\().16b, #4
             sli v\l\().16b, v18.16b, #4
-            shl v19.16b, v19.16b, #3
-            orr v\u\().16b, v\u\().16b, v19.16b
             .endm
             .macro dot p, f, i
             movi v18.4s, #0
@@ -67,75 +76,147 @@ struct OxeQ5 {
             smmla v18.4s, v7.16b, v21.16b
             smmla v19.4s, v11.16b, v23.16b
             ldr d20, [%[bs], #(8*\p)]
-            ldr q22, [%[d], #(16*\p)]
             mul v18.4s, v18.4s, v14.4s
             mul v19.4s, v19.4s, v15.4s
-            dup v21.4s, v20.s[1]
-            dup v20.4s, v20.s[0]
+            zip1 v20.4s, v20.4s, v20.4s
+            .if %c[np] > 3
+            ldr q22, [%[d], #(16*\p)]
             fmul v23.4s, v16.4s, v22.4s
             fmul v22.4s, v17.4s, v22.4s
-            smull2 v20.4s, v12.8h, v20.8h
+            .endif
+            smull v21.4s, v12.4h, v20.4h
             scvtf v18.4s, v18.4s
             scvtf v19.4s, v19.4s
-            smlal2 v20.4s, v13.8h, v21.8h
-            fmla v\f\().4s, v23.4s, v18.4s
-            scvtf v20.4s, v20.4s
-            fmla v\f\().4s, v23.4s, v19.4s
-            .if %c[fused]
-            fmls v\f\().4s, v20.4s, v22.4s
+            smlal2 v21.4s, v12.8h, v20.8h
+            scvtf v21.4s, v21.4s
+            .if %c[np] > 3
+            apply \f,23,22
+            .elseif \p == 0
+            apply \f,16,17
+            .elseif \p == 1
+            apply \f,28,29
             .else
-            fmul v20.4s, v22.4s, v20.4s
-            fsub v\f\().4s, v\f\().4s, v20.4s
+            apply \f,30,31
             .endif
             .endm
-            pairs restore
-        1:
-            ldr s16, [%[wd]]
-            ldr s17, [%[wd], #16]
-            ldr q0, [%[high]]
-            ldr q1, [%[high], #64]
-            ldr q2, [%[high], #128]
-            ldr q3, [%[high], #192]
+            .macro apply f, d, m
+            fmla v\f\().4s, v\d\().4s, v18.4s
+            fmla v\f\().4s, v\d\().4s, v19.4s
+            .if %c[fused]
+            fmls v\f\().4s, v21.4s, v\m\().4s
+            .else
+            fmul v21.4s, v\m\().4s, v21.4s
+            fsub v\f\().4s, v\f\().4s, v21.4s
+            .endif
+            .endm
+            .macro group second
+            ldr s16, [%[wd], #(8*\second)]
+            ldr s17, [%[wd], #(16+8*\second)]
+            ldr q0, [%[high], #(32*\second)]
+            ldr q1, [%[high], #(64+32*\second)]
+            ldr q2, [%[high], #(128+32*\second)]
+            ldr q3, [%[high], #(192+32*\second)]
             zip1 v16.4h, v16.4h, v16.4h
             zip1 v17.4h, v17.4h, v17.4h
             fcvtl v16.4s, v16.4h
             fcvtl v17.4s, v17.4h
+            .if %c[np] <= 3
+            ldr q18, [%[d]]
+            .if %c[np] >= 2
+            ldr q19, [%[d], #16]
+            fmul v28.4s, v16.4s, v19.4s
+            fmul v29.4s, v17.4s, v19.4s
+            .endif
+            .if %c[np] == 3
+            ldr q20, [%[d], #32]
+            fmul v30.4s, v16.4s, v20.4s
+            fmul v31.4s, v17.4s, v20.4s
+            .endif
+            fmul v16.4s, v16.4s, v18.4s
+            fmul v17.4s, v17.4s, v18.4s
+            .endif
             mov w9, #4
         2:
             ldr q12, [%[sc]]
             ldr d13, [%[sc], #16]
-            ldr d14, [%[idx]]
             movi v22.16b, #1
             movi v23.16b, #2
-            tbl v14.8b, {v12.16b,v13.16b}, v14.8b
+            .if %c[np] <= 2
+            tbl v14.16b, {v12.16b,v13.16b}, v30.16b
+            .elseif %c[np] == 3
+            tbl v14.16b, {v12.16b,v13.16b}, v27.16b
+            .else
+            ldr q14, [%[idx]]
+            tbl v14.16b, {v12.16b,v13.16b}, v14.16b
+            .endif
+            .if %c[np] > 2
             tbz %w[q], #1, 3f
-            ldp d15, d20, [%[idx], #8]
-            ushr v14.8b, v14.8b, #6
-            tbl v15.8b, {v12.16b,v13.16b}, v15.8b
-            ushl v15.8b, v15.8b, v20.8b
-            sli v15.8b, v14.8b, #4
+            .endif
+            .if \second || %c[np] > 2
+            ldp q15, q20, [%[idx], #16]
+            ushr v14.16b, v14.16b, #6
+            tbl v15.16b, {v12.16b,v13.16b}, v15.16b
+            ushl v15.16b, v15.16b, v20.16b
+            sli v15.16b, v14.16b, #4
+            .if %c[np] > 2
             b 4f
+            .endif
+            .endif
+            .if !\second || %c[np] > 2
         3:
-            movi v15.8b, #63
-            and v15.8b, v14.8b, v15.8b
+            movi v15.16b, #63
+            and v15.16b, v14.16b, v15.16b
+            .endif
         4:
-            zip1 v15.16b, v15.16b, v15.16b
             unpack 0, 4, 8, 0
-            ushll v12.8h, v15.8b, #0
-            ushll2 v13.8h, v15.16b, #0
+            ushll v13.8h, v15.8b, #0
+            ushll2 v12.8h, v15.16b, #0
             unpack 1, 5, 9, 64
-            ushll v14.4s, v12.4h, #0
-            ushll v15.4s, v13.4h, #0
+            ushll v14.4s, v13.4h, #0
+            ushll2 v15.4s, v13.8h, #0
             unpack 2, 6, 10, 128
-            prfm pldl1strm, [%[w], #1408]
+            prfm pldl1strm, [%[w], #2816]
+            prfm pldl1strm, [%[w], #2944]
             unpack 3, 7, 11, 192
+            .if \second
+            dot 0,26,0
+            .if %c[np] == 2
+            dot 1,27,0
+            .endif
+            .else
             pairs dot
+            .endif
             add %[a], %[a], #(128*%c[np])
             add %[bs], %[bs], #(8*%c[np])
             add %[w], %[w], #256
             add %[sc], %[sc], #24
             subs w9, w9, #1
             b.ne 2b
+            .endm
+            pairs restore
+            .if %c[np] <= 2
+            ldr q26, [%[acc], #32]
+            .if %c[np] == 2
+            ldr q27, [%[acc], #96]
+            .endif
+            ldr q30, [%[idx]]
+            .elseif %c[np] == 3
+            ldr q27, [%[idx]]
+            .endif
+        1:
+            prfm pldl1strm, [%[wd], #2816]
+            prfm pldl1strm, [%[high], #2816]
+            prfm pldl1strm, [%[high], #2944]
+            group 0
+            .if %c[np] <= 2
+            // Revisit the same four steps for rows q+2.
+            sub %[w], %[w], #(1024-32)
+            sub %[sc], %[sc], #96
+            sub %[a], %[a], #(512*%c[np])
+            sub %[bs], %[bs], #(32*%c[np])
+            group 1
+            sub %[w], %[w], #32
+            .endif
             add %[d], %[d], #(16*%c[np])
             add %[w], %[w], #384
             add %[sc], %[sc], #1312
@@ -143,15 +224,23 @@ struct OxeQ5 {
             add %[high], %[high], #1408
             subs %w[count], %w[count], #1
             b.ne 1b
+            .if %c[np] <= 2
+            str q26, [%[acc], #32]
+            .if %c[np] == 2
+            str q27, [%[acc], #96]
+            .endif
+            .endif
             pairs save
+            .purgem group
             .purgem pairs
             .purgem restore
             .purgem save
+            .purgem apply
             .purgem unpack
             .purgem dot
         )" : [w] "+&r"(weights), [high] "+&r"(high), [sc] "+&r"(sc), [wd] "+&r"(wd),
              [a] "+&r"(a), [d] "+&r"(d), [bs] "+&r"(sums), [count] "+&r"(count)
-           : [np] "i"(NP), [idx] "r"(index), [acc] "r"(acc), [q] "r"(q), [fused] "i"(Fused)
+           : [np] "i"(NP), [idx] "r"(index[q&1]), [acc] "r"(acc), [q] "r"(q), [fused] "i"(Fused)
            : OXE_VL_ALL_VREGS, "x9","cc","memory");
     }
 };

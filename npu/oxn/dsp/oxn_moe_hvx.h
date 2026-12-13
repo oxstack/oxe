@@ -403,7 +403,7 @@ static inline __attribute__((always_inline)) void oxn_moe_q45k_k256_hvx(uint16_t
 } while (0)
 
 /* Compute packed [fp16(d * sc)[0..31], fp16(dmin * mn)[0..31]] in a single vector SM
- * (halves unpack/cvt/vmpy ops and lets Q5_K hoist all 8 sub-blocks in 8 regs with 0 spills!). */
+ * (halves unpack/cvt/vmpy ops). */
 #define Q45_SCALES_SM(IB, SM) do { \
     const int32_t _rot = (int32_t)(32u + 12u * (IB)); \
     HVX_Vector _a01 = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(h1, _rot), Q6_V_vror_VR(h0, _rot), -4)); \
@@ -472,33 +472,31 @@ static inline __attribute__((always_inline)) void oxn_moe_q45k_k256_hvx(uint16_t
             }
         }
     } else {
-        /* Q5_K_8x8 Wave 7: hoist all 8 packed (scale, min) vectors ONCE outside kh = 0..2
-         * (h0..h3, dm_all, m63, m48 die before kh -> <= 24 live HVX regs, ZERO spills!). */
-        HVX_Vector sm0, sm1, sm2, sm3, sm4, sm5, sm6, sm7;
-        Q45_SCALES_SM(0u, sm0);
-        Q45_SCALES_SM(1u, sm1);
-        Q45_SCALES_SM(2u, sm2);
-        Q45_SCALES_SM(3u, sm3);
-        Q45_SCALES_SM(4u, sm4);
-        Q45_SCALES_SM(5u, sm5);
-        Q45_SCALES_SM(6u, sm6);
-        Q45_SCALES_SM(7u, sm7);
-
+        /* Decode one scale pair at a time, shared across both kh slices. */
 #define Q5_LO(R, QH) Q6_V_vor_VV(Q6_V_vand_VV((R), mask0f), Q6_Vh_vasl_VhR(Q6_V_vand_VV((QH), mask01), 4))
 #define Q5_HI(R, QH) Q6_V_vor_VV(Q6_Vub_vlsr_VubR((R), 4), Q6_Vh_vasl_VhR(Q6_V_vand_VV((QH), mask02), 3))
 
         #pragma clang loop unroll(disable)
-        for (uint32_t kh = 0; kh < 2u; kh++) {
-            const uint32_t kh_off = kh * 128u;
-            const uint32_t ibase  = kh * 4u;
-            HVX_Vector qh0 = hvx_vmem(blk[0] + 128u + kh_off);
-            HVX_Vector qh1 = hvx_vmem(blk[1] + 128u + kh_off);
-            HVX_Vector qh2 = hvx_vmem(blk[2] + 128u + kh_off);
-            HVX_Vector qh3 = hvx_vmem(blk[3] + 128u + kh_off);
-            Q45_TRANSPOSE_4(qh0, qh1, qh2, qh3);
-
+        for (uint32_t sb = 0; sb < 4u; ++sb) {
+            /* Reload aligned headers here, instead of carrying four
+             * vector registers around both nested loops. */
+            asm volatile("" ::: "memory");
+            const HVX_Vector h0 = hvx_vmem(blk[0]);
+            const HVX_Vector h1 = hvx_vmem(blk[1]);
+            const HVX_Vector h2 = hvx_vmem(blk[2]);
+            const HVX_Vector h3 = hvx_vmem(blk[3]);
+            HVX_Vector sm_lo, sm_hi;
+            Q45_SCALES_SM(2u * sb, sm_lo);
+            Q45_SCALES_SM(2u * sb + 1u, sm_hi);
             #pragma clang loop unroll(disable)
-            for (uint32_t sb = 0; sb < 4u; sb++) {
+            for (uint32_t kh = 0; kh < 2u; ++kh) {
+                const uint32_t kh_off = kh * 128u;
+                const uint32_t ibase = kh * 4u;
+                HVX_Vector qh0 = Q6_Vub_vlsr_VubR(hvx_vmem(blk[0] + 128u + kh_off), 2u * sb);
+                HVX_Vector qh1 = Q6_Vub_vlsr_VubR(hvx_vmem(blk[1] + 128u + kh_off), 2u * sb);
+                HVX_Vector qh2 = Q6_Vub_vlsr_VubR(hvx_vmem(blk[2] + 128u + kh_off), 2u * sb);
+                HVX_Vector qh3 = Q6_Vub_vlsr_VubR(hvx_vmem(blk[3] + 128u + kh_off), 2u * sb);
+                Q45_TRANSPOSE_4(qh0, qh1, qh2, qh3);
                 const uint32_t qoff = 384u + sb * 256u + kh_off;
                 HVX_Vector r0 = hvx_vmem(blk[0] + qoff);
                 HVX_Vector r1 = hvx_vmem(blk[1] + qoff);
@@ -510,7 +508,7 @@ static inline __attribute__((always_inline)) void oxn_moe_q45k_k256_hvx(uint16_t
                 {
                     const uint32_t ib_lo = sb * 2u;
                     uint16_t *dst = dst8 + (size_t)ib_lo * 1024u;
-                    const HVX_Vector sm = (sb == 0u) ? sm0 : (sb == 1u) ? sm2 : (sb == 2u) ? sm4 : sm6;
+                    const HVX_Vector sm = sm_lo;
                     HVX_VectorPair dup = Q6_W_vshuff_VVR(sm, sm, -2);
                     const HVX_Vector vs = Q6_V_lo_W(dup);
                     const HVX_Vector vm = Q6_V_hi_W(dup);
@@ -523,7 +521,7 @@ static inline __attribute__((always_inline)) void oxn_moe_q45k_k256_hvx(uint16_t
                 {
                     const uint32_t ib_hi = sb * 2u + 1u;
                     uint16_t *dst = dst8 + (size_t)ib_hi * 1024u;
-                    const HVX_Vector sm = (sb == 0u) ? sm1 : (sb == 1u) ? sm3 : (sb == 2u) ? sm5 : sm7;
+                    const HVX_Vector sm = sm_hi;
                     HVX_VectorPair dup = Q6_W_vshuff_VVR(sm, sm, -2);
                     const HVX_Vector vs = Q6_V_lo_W(dup);
                     const HVX_Vector vm = Q6_V_hi_W(dup);
@@ -531,12 +529,6 @@ static inline __attribute__((always_inline)) void oxn_moe_q45k_k256_hvx(uint16_t
                     Q45_EMIT_VEC(dst, ibase + 1u, Q5_HI(r1, qh1), vs, vm);
                     Q45_EMIT_VEC(dst, ibase + 2u, Q5_HI(r2, qh2), vs, vm);
                     Q45_EMIT_VEC(dst, ibase + 3u, Q5_HI(r3, qh3), vs, vm);
-                }
-                if (sb < 3u) {
-                    qh0 = Q6_Vub_vlsr_VubR(qh0, 2);
-                    qh1 = Q6_Vub_vlsr_VubR(qh1, 2);
-                    qh2 = Q6_Vub_vlsr_VubR(qh2, 2);
-                    qh3 = Q6_Vub_vlsr_VubR(qh3, 2);
                 }
             }
         }
@@ -681,9 +673,6 @@ static inline __attribute__((always_inline)) void oxn_moe_q6k_k256_hvx(uint16_t 
     const int32_t off_q2 = (int32_t)(((uintptr_t)blk[2] + 16u) & 127u);
     const int32_t off_q3 = (int32_t)(((uintptr_t)blk[3] + 16u) & 127u);
 
-    const HVX_Vector mask0f = Q6_Vb_vsplat_R(0x0f);
-    const HVX_Vector v32    = Q6_Vb_vsplat_R(32);
-
 #define Q6_TRANSPOSE_4(A, B, C, D) do { \
     HVX_VectorPair _p0, _p1; \
     _p0 = Q6_W_vdeal_VVR((B), (A), -4);  (A) = Q6_V_lo_W(_p0); (B) = Q6_V_hi_W(_p0); \
@@ -707,13 +696,12 @@ static inline __attribute__((always_inline)) void oxn_moe_q6k_k256_hvx(uint16_t 
 #define Q6_Q1(QL, QH) Q6_Vb_vsub_VbVb(Q6_V_vor_VV(Q6_V_vand_VV((QL), mask0f), Q6_Vh_vasl_VhR(Q6_V_vand_VV((QH), mask0c), 2)), v32)
 #define Q6_Q3(QL, QH) Q6_Vb_vsub_VbVb(Q6_V_vor_VV(Q6_Vub_vlsr_VubR((QL), 4), Q6_V_vand_VV(Q6_Vub_vlsr_VubR((QH), 2), mask30)), v32)
 
-    /* Wave 7: Process 2 halves (ib = 0..3 and ib = 4..7):
-     *   - Hoist Q6_W_vshuff_VVR(ds_q*, ds_q*, -2) ONCE per half (saves 8 shuffles/super-block)
-     *   - Carry trailing aligned vector across kh=0->1 for both qh (12 loads vs 16) and
-     *     contiguous 512 B ql (20 loads vs 32 = -37.5%, zero vmemu!)
-     *   - Scheduling barriers between Pair A/B & kh=0/1 keep register pressure low (-38% spills) */
+    /* Consume one 128-byte slice at a time. Keeping the next slice's
+     * twelve carry vectors live across both pairs spills the HVX file. */
     #pragma clang loop unroll(disable)
-    for (uint32_t half = 0; half < 2u; half++) {
+    for (uint32_t slice = 0; slice < 4u; ++slice) {
+        const uint32_t half = slice >> 1;
+        const uint32_t kh = slice & 1u;
         const HVX_Vector sv_a = half ? s2 : s0; /* q = 0 (lo), q = 1 (hi) */
         const HVX_Vector sv_b = half ? s3 : s1; /* q = 2 (lo), q = 3 (hi) */
         const HVX_VectorPair ua = Q6_Wh_vunpack_Vb(sv_a);
@@ -744,128 +732,67 @@ static inline __attribute__((always_inline)) void oxn_moe_q6k_k256_hvx(uint16_t 
         uint16_t *dst2 = dst8 + (size_t)(half * 4u + 2u) * 1024u;
         uint16_t *dst3 = dst8 + (size_t)(half * 4u + 3u) * 1024u;
 
-        /* kh = 0: carry trailing aligned vectors hc (qh), la (A.kh1 pre-aligned), lb (B.kh1) */
-        HVX_Vector hc0 = hvx_vmem(qp0 + 128u), hc1 = hvx_vmem(qp1 + 128u);
-        HVX_Vector hc2 = hvx_vmem(qp2 + 128u), hc3 = hvx_vmem(qp3 + 128u);
-        HVX_Vector la0, la1, la2, la3;
-        HVX_Vector lb0, lb1, lb2, lb3;
+        /* Rematerialize masks in their use packets instead of keeping
+         * vector constants live across all four slices. */
+        int m0f = 15, m32 = 32, m03 = 3, m30 = 48, m0c = 12;
+        asm volatile("" : "+r"(m0f), "+r"(m32), "+r"(m03), "+r"(m30), "+r"(m0c));
+        const HVX_Vector mask0f = Q6_Vb_vsplat_R(m0f);
+        const HVX_Vector v32 = Q6_Vb_vsplat_R(m32);
+        const uint32_t offset = kh * 128u;
+        const uint32_t ibase = kh * 4u;
+        HVX_Vector qh0 = Q6_V_valign_VVR(hvx_vmem(qp0 + offset + 128u), hvx_vmem(qp0 + offset), off_q0);
+        HVX_Vector qh1 = Q6_V_valign_VVR(hvx_vmem(qp1 + offset + 128u), hvx_vmem(qp1 + offset), off_q1);
+        HVX_Vector qh2 = Q6_V_valign_VVR(hvx_vmem(qp2 + offset + 128u), hvx_vmem(qp2 + offset), off_q2);
+        HVX_Vector qh3 = Q6_V_valign_VVR(hvx_vmem(qp3 + offset + 128u), hvx_vmem(qp3 + offset), off_q3);
+        Q6_TRANSPOSE_4(qh0, qh1, qh2, qh3);
         {
-            HVX_Vector qh0 = Q6_V_valign_VVR(hc0, hvx_vmem(qp0), off_q0);
-            HVX_Vector qh1 = Q6_V_valign_VVR(hc1, hvx_vmem(qp1), off_q1);
-            HVX_Vector qh2 = Q6_V_valign_VVR(hc2, hvx_vmem(qp2), off_q2);
-            HVX_Vector qh3 = Q6_V_valign_VVR(hc3, hvx_vmem(qp3), off_q3);
-            Q6_TRANSPOSE_4(qh0, qh1, qh2, qh3);
-
-            /* Pair A kh = 0 */
-            la0 = hvx_vmem(lp0 + 128u); la1 = hvx_vmem(lp1 + 128u);
-            la2 = hvx_vmem(lp2 + 128u); la3 = hvx_vmem(lp3 + 128u);
-            HVX_Vector ql0 = Q6_V_valign_VVR(la0, hvx_vmem(lp0), off_q0);
-            HVX_Vector ql1 = Q6_V_valign_VVR(la1, hvx_vmem(lp1), off_q1);
-            HVX_Vector ql2 = Q6_V_valign_VVR(la2, hvx_vmem(lp2), off_q2);
-            HVX_Vector ql3 = Q6_V_valign_VVR(la3, hvx_vmem(lp3), off_q3);
+            HVX_Vector ql0 = Q6_V_valign_VVR(hvx_vmem(lp0 + offset + 128u), hvx_vmem(lp0 + offset), off_q0);
+            HVX_Vector ql1 = Q6_V_valign_VVR(hvx_vmem(lp1 + offset + 128u), hvx_vmem(lp1 + offset), off_q1);
+            HVX_Vector ql2 = Q6_V_valign_VVR(hvx_vmem(lp2 + offset + 128u), hvx_vmem(lp2 + offset), off_q2);
+            HVX_Vector ql3 = Q6_V_valign_VVR(hvx_vmem(lp3 + offset + 128u), hvx_vmem(lp3 + offset), off_q3);
             Q6_TRANSPOSE_4(ql0, ql1, ql2, ql3);
             {
-                const HVX_Vector mask03 = Q6_Vb_vsplat_R(0x03);
-                const HVX_Vector v0 = Q6_V_lo_W(dp0);
-                Q6_EMIT_VEC(dst0, 0u, Q6_Q0(ql0, qh0), v0);
-                Q6_EMIT_VEC(dst0, 1u, Q6_Q0(ql1, qh1), v0);
-                Q6_EMIT_VEC(dst0, 2u, Q6_Q0(ql2, qh2), v0);
-                Q6_EMIT_VEC(dst0, 3u, Q6_Q0(ql3, qh3), v0);
+                const HVX_Vector mask03 = Q6_Vb_vsplat_R(m03);
+                const HVX_Vector v0 = kh ? Q6_V_hi_W(dp0) : Q6_V_lo_W(dp0);
+                Q6_EMIT_VEC(dst0, ibase + 0u, Q6_Q0(ql0, qh0), v0);
+                Q6_EMIT_VEC(dst0, ibase + 1u, Q6_Q0(ql1, qh1), v0);
+                Q6_EMIT_VEC(dst0, ibase + 2u, Q6_Q0(ql2, qh2), v0);
+                Q6_EMIT_VEC(dst0, ibase + 3u, Q6_Q0(ql3, qh3), v0);
             }
             {
-                const HVX_Vector mask30 = Q6_Vb_vsplat_R(0x30);
-                const HVX_Vector v2 = Q6_V_lo_W(dp2);
-                Q6_EMIT_VEC(dst2, 0u, Q6_Q2(ql0, qh0), v2);
-                Q6_EMIT_VEC(dst2, 1u, Q6_Q2(ql1, qh1), v2);
-                Q6_EMIT_VEC(dst2, 2u, Q6_Q2(ql2, qh2), v2);
-                Q6_EMIT_VEC(dst2, 3u, Q6_Q2(ql3, qh3), v2);
-            }
-            asm volatile("" ::: "memory");
-            /* Pair B kh = 0: lp+256 feeds BOTH A.kh1 (pre-aligned into la) and B.kh0! */
-            {
-                HVX_Vector m0 = hvx_vmem(lp0 + 256u), m1 = hvx_vmem(lp1 + 256u);
-                HVX_Vector m2 = hvx_vmem(lp2 + 256u), m3 = hvx_vmem(lp3 + 256u);
-                la0 = Q6_V_valign_VVR(m0, la0, off_q0);
-                la1 = Q6_V_valign_VVR(m1, la1, off_q1);
-                la2 = Q6_V_valign_VVR(m2, la2, off_q2);
-                la3 = Q6_V_valign_VVR(m3, la3, off_q3);
-
-                lb0 = hvx_vmem(lp0 + 384u); lb1 = hvx_vmem(lp1 + 384u);
-                lb2 = hvx_vmem(lp2 + 384u); lb3 = hvx_vmem(lp3 + 384u);
-                ql0 = Q6_V_valign_VVR(lb0, m0, off_q0);
-                ql1 = Q6_V_valign_VVR(lb1, m1, off_q1);
-                ql2 = Q6_V_valign_VVR(lb2, m2, off_q2);
-                ql3 = Q6_V_valign_VVR(lb3, m3, off_q3);
-                Q6_TRANSPOSE_4(ql0, ql1, ql2, ql3);
-                {
-                    const HVX_Vector mask0c = Q6_Vb_vsplat_R(0x0c);
-                    const HVX_Vector v1 = Q6_V_lo_W(dp1);
-                    Q6_EMIT_VEC(dst1, 0u, Q6_Q1(ql0, qh0), v1);
-                    Q6_EMIT_VEC(dst1, 1u, Q6_Q1(ql1, qh1), v1);
-                    Q6_EMIT_VEC(dst1, 2u, Q6_Q1(ql2, qh2), v1);
-                    Q6_EMIT_VEC(dst1, 3u, Q6_Q1(ql3, qh3), v1);
-                }
-                {
-                    const HVX_Vector mask30 = Q6_Vb_vsplat_R(0x30);
-                    const HVX_Vector v3 = Q6_V_lo_W(dp3);
-                    Q6_EMIT_VEC(dst3, 0u, Q6_Q3(ql0, qh0), v3);
-                    Q6_EMIT_VEC(dst3, 1u, Q6_Q3(ql1, qh1), v3);
-                    Q6_EMIT_VEC(dst3, 2u, Q6_Q3(ql2, qh2), v3);
-                    Q6_EMIT_VEC(dst3, 3u, Q6_Q3(ql3, qh3), v3);
-                }
+                const HVX_Vector mask30 = Q6_Vb_vsplat_R(m30);
+                const HVX_Vector v2 = kh ? Q6_V_hi_W(dp2) : Q6_V_lo_W(dp2);
+                Q6_EMIT_VEC(dst2, ibase + 0u, Q6_Q2(ql0, qh0), v2);
+                Q6_EMIT_VEC(dst2, ibase + 1u, Q6_Q2(ql1, qh1), v2);
+                Q6_EMIT_VEC(dst2, ibase + 2u, Q6_Q2(ql2, qh2), v2);
+                Q6_EMIT_VEC(dst2, ibase + 3u, Q6_Q2(ql3, qh3), v2);
             }
         }
         asm volatile("" ::: "memory");
-        /* kh = 1: only 4 aligned loads for qh (qp+256) and 4 for B.kh1 (lp+512) */
         {
-            HVX_Vector qh0 = Q6_V_valign_VVR(hvx_vmem(qp0 + 256u), hc0, off_q0);
-            HVX_Vector qh1 = Q6_V_valign_VVR(hvx_vmem(qp1 + 256u), hc1, off_q1);
-            HVX_Vector qh2 = Q6_V_valign_VVR(hvx_vmem(qp2 + 256u), hc2, off_q2);
-            HVX_Vector qh3 = Q6_V_valign_VVR(hvx_vmem(qp3 + 256u), hc3, off_q3);
-            Q6_TRANSPOSE_4(qh0, qh1, qh2, qh3);
-
-            /* Pair A kh = 1 (zero loads: la0..3 already aligned!) */
-            Q6_TRANSPOSE_4(la0, la1, la2, la3);
-            {
-                const HVX_Vector mask03 = Q6_Vb_vsplat_R(0x03);
-                const HVX_Vector v0 = Q6_V_hi_W(dp0);
-                Q6_EMIT_VEC(dst0, 4u, Q6_Q0(la0, qh0), v0);
-                Q6_EMIT_VEC(dst0, 5u, Q6_Q0(la1, qh1), v0);
-                Q6_EMIT_VEC(dst0, 6u, Q6_Q0(la2, qh2), v0);
-                Q6_EMIT_VEC(dst0, 7u, Q6_Q0(la3, qh3), v0);
-            }
-            {
-                const HVX_Vector mask30 = Q6_Vb_vsplat_R(0x30);
-                const HVX_Vector v2 = Q6_V_hi_W(dp2);
-                Q6_EMIT_VEC(dst2, 4u, Q6_Q2(la0, qh0), v2);
-                Q6_EMIT_VEC(dst2, 5u, Q6_Q2(la1, qh1), v2);
-                Q6_EMIT_VEC(dst2, 6u, Q6_Q2(la2, qh2), v2);
-                Q6_EMIT_VEC(dst2, 7u, Q6_Q2(la3, qh3), v2);
-            }
-            asm volatile("" ::: "memory");
-            /* Pair B kh = 1 */
-            HVX_Vector ql0 = Q6_V_valign_VVR(hvx_vmem(lp0 + 512u), lb0, off_q0);
-            HVX_Vector ql1 = Q6_V_valign_VVR(hvx_vmem(lp1 + 512u), lb1, off_q1);
-            HVX_Vector ql2 = Q6_V_valign_VVR(hvx_vmem(lp2 + 512u), lb2, off_q2);
-            HVX_Vector ql3 = Q6_V_valign_VVR(hvx_vmem(lp3 + 512u), lb3, off_q3);
+            HVX_Vector ql0 = Q6_V_valign_VVR(hvx_vmem(lp0 + offset + 384u), hvx_vmem(lp0 + offset + 256u), off_q0);
+            HVX_Vector ql1 = Q6_V_valign_VVR(hvx_vmem(lp1 + offset + 384u), hvx_vmem(lp1 + offset + 256u), off_q1);
+            HVX_Vector ql2 = Q6_V_valign_VVR(hvx_vmem(lp2 + offset + 384u), hvx_vmem(lp2 + offset + 256u), off_q2);
+            HVX_Vector ql3 = Q6_V_valign_VVR(hvx_vmem(lp3 + offset + 384u), hvx_vmem(lp3 + offset + 256u), off_q3);
             Q6_TRANSPOSE_4(ql0, ql1, ql2, ql3);
             {
-                const HVX_Vector mask0c = Q6_Vb_vsplat_R(0x0c);
-                const HVX_Vector v1 = Q6_V_hi_W(dp1);
-                Q6_EMIT_VEC(dst1, 4u, Q6_Q1(ql0, qh0), v1);
-                Q6_EMIT_VEC(dst1, 5u, Q6_Q1(ql1, qh1), v1);
-                Q6_EMIT_VEC(dst1, 6u, Q6_Q1(ql2, qh2), v1);
-                Q6_EMIT_VEC(dst1, 7u, Q6_Q1(ql3, qh3), v1);
+                const HVX_Vector mask0c = Q6_Vb_vsplat_R(m0c);
+                const HVX_Vector v1 = kh ? Q6_V_hi_W(dp1) : Q6_V_lo_W(dp1);
+                Q6_EMIT_VEC(dst1, ibase + 0u, Q6_Q1(ql0, qh0), v1);
+                Q6_EMIT_VEC(dst1, ibase + 1u, Q6_Q1(ql1, qh1), v1);
+                Q6_EMIT_VEC(dst1, ibase + 2u, Q6_Q1(ql2, qh2), v1);
+                Q6_EMIT_VEC(dst1, ibase + 3u, Q6_Q1(ql3, qh3), v1);
             }
             {
-                const HVX_Vector mask30 = Q6_Vb_vsplat_R(0x30);
-                const HVX_Vector v3 = Q6_V_hi_W(dp3);
-                Q6_EMIT_VEC(dst3, 4u, Q6_Q3(ql0, qh0), v3);
-                Q6_EMIT_VEC(dst3, 5u, Q6_Q3(ql1, qh1), v3);
-                Q6_EMIT_VEC(dst3, 6u, Q6_Q3(ql2, qh2), v3);
-                Q6_EMIT_VEC(dst3, 7u, Q6_Q3(ql3, qh3), v3);
+                const HVX_Vector mask30 = Q6_Vb_vsplat_R(m30);
+                const HVX_Vector v3 = kh ? Q6_V_hi_W(dp3) : Q6_V_lo_W(dp3);
+                Q6_EMIT_VEC(dst3, ibase + 0u, Q6_Q3(ql0, qh0), v3);
+                Q6_EMIT_VEC(dst3, ibase + 1u, Q6_Q3(ql1, qh1), v3);
+                Q6_EMIT_VEC(dst3, ibase + 2u, Q6_Q3(ql2, qh2), v3);
+                Q6_EMIT_VEC(dst3, ibase + 3u, Q6_Q3(ql3, qh3), v3);
             }
         }
+        asm volatile("" ::: "memory");
     }
 
 #undef Q6_Q0
