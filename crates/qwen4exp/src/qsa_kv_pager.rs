@@ -949,10 +949,17 @@ impl QsaKvPager {
 
         let ring = if cfg.use_io_uring {
             let entries = (dma_batch_pages as u32 * 2).max(64).next_power_of_two();
-            // SAFETY: `dma_buf` lives in `Self` AFTER `ring` in field order so `ring` is
-            // dropped (closing ring fd & unregistering buffers) BEFORE `dma_buf` is unmapped.
-            match unsafe { Ring::open_rocket(entries, file.fd, dma_buf.ptr, dma_buf.len, None) } {
-                Ok(r) => Some(r),
+            // Use a thread-independent ring (`RingOpts::default()`, no `SINGLE_ISSUER | DEFER_TASKRUN`)
+            // so a pager opened on the model-init thread can safely submit/reap from any Tokio
+            // blocking thread under its mutex, while still registering fixed file + DMA buffer.
+            match Ring::with_opts(entries, crate::uring::RingOpts::default()) {
+                Ok(mut r) => {
+                    let _ = r.register_files(&[file.fd]);
+                    // SAFETY: `dma_buf` lives in `Self` AFTER `ring` in field order so `ring` is
+                    // dropped (closing ring fd & unregistering buffers) BEFORE `dma_buf` is unmapped.
+                    let _ = unsafe { r.register_buffer(dma_buf.ptr, dma_buf.len) };
+                    Some(r)
+                }
                 Err(_) => None,
             }
         } else {
