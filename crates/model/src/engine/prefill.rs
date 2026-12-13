@@ -1624,6 +1624,70 @@ pub(crate) fn dual_ub_gpu_token_split(
     )
 }
 
+/// Classify whether a Linux device-tree `compatible` string identifies a 6-SP+ high-throughput
+/// Adreno GPU SoC (Snapdragon X Elite `qcom,x1e*` / X2 `qcom,x2*`, Adreno X1-85 / X2) versus
+/// a 2-SP/3-SP Adreno X1-45 SoC (Snapdragon X Plus `qcom,x1p*`).
+/// Returns `Some(true)` for X1-85/X2 class, `Some(false)` for X1-45 class, or `None` when
+/// the device-tree string does not name a known Snapdragon X SKU.
+#[cfg(any(test, feature = "npu-prefill"))]
+pub(crate) fn classify_adreno_x1_85_from_dt_compatible(compat: &str) -> Option<bool> {
+    for entry in compat.split('\0') {
+        let s = entry.trim().to_ascii_lowercase();
+        if s.starts_with("qcom,x1e") || s.starts_with("qcom,x2") {
+            return Some(true);
+        }
+        if s.starts_with("qcom,x1p") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// True when this host has a 6-SP+ high-throughput Adreno GPU (12-core Snapdragon X Elite
+/// Adreno X1-85 or newer), detected once from `/proc/device-tree/compatible` (`qcom,x1e*` vs
+/// `qcom,x1p*`) with fallback to `nth > 8` when device-tree metadata is unavailable.
+#[cfg(feature = "npu-prefill")]
+#[inline]
+pub(crate) fn is_adreno_x1_85_host(nth: usize) -> bool {
+    static DT_X1_85: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let dt = *DT_X1_85.get_or_init(|| {
+        let bytes = std::fs::read("/proc/device-tree/compatible").ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        classify_adreno_x1_85_from_dt_compatible(&text)
+    });
+    dt.unwrap_or(nth > 8)
+}
+
+/// Frontier C: Auto-tuned GPU/HMX DualPipe attention policy for `NpuAttnMode::Auto`.
+///
+/// Returns `true` when `DualAttnPlan::Legacy` (100% Adreno Vulkan GPU attention concurrent
+/// with Hexagon HMX FFN) beats HMX attention for this layer & context length:
+/// - Dense FFN (`group < 16`, e.g. Nanbeige4.3-3B): short context `< 2048` (W8A8) / `< 4096`
+///   (strict) or Wave 10A (`!attn_v2`), where HMX is already saturated by `ffn_swiglu`.
+/// - MoE / high-GQA (e.g. MiniCPM5-15B-A2.5B): on 12-core Snapdragon X Elite (6-SP Adreno
+///   X1-85, 3x the shader throughput of 2-SP X1-45), offloading 100% of attention to Adreno
+///   X1-85 up to `n_kv <= 4096` hides attention completely behind Wave 13A/13B HMX MoE
+///   (`939.7 -> 978.2 tok/s`, `+4.1%` / `-284.7 ms` vs HMX attention). Beyond `4096` tokens,
+///   quadratic attention outgrows linear MoE and transitions smoothly to 3-way `NpuHybrid`.
+///   On 8-core Snapdragon X Plus (2-SP Adreno X1-45), `NpuHybrid` wins across all contexts.
+#[cfg(any(test, feature = "npu-prefill"))]
+#[inline]
+pub(crate) const fn dual_attn_auto_prefers_legacy_gpu(
+    is_x1_85: bool,
+    is_dense_ffn: bool,
+    gqa_group: usize,
+    attn_v2: bool,
+    w8a8_active: bool,
+    n_kv: usize,
+) -> bool {
+    if is_dense_ffn && gqa_group < 16 {
+        let v2_min_kv = if w8a8_active { 2048 } else { 4096 };
+        !(attn_v2 && n_kv >= v2_min_kv)
+    } else {
+        is_x1_85 && n_kv <= 4096
+    }
+}
+
 /// Wave 10 resolved attention execution plan for one layer of `pf_layer_dual`.
 #[cfg(feature = "npu-prefill")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10123,21 +10187,18 @@ impl<'a> Engine<'a> {
                 if !vk_dual {
                     // No Adreno GPU: 100% Hexagon HMX FlashAttention-2 crushes CPU-only by 2-3x!
                     false
-                } else if is_dense_ffn && (nh / nkv) < 16 {
-                    // Dense FFN with Adreno GPU (e.g. Nanbeige4.3-3B): at short context, HMX is
-                    // already saturated by `ffn_swiglu` while Adreno + Oryon hide attention in
-                    // parallel for free. On Wave 10B (`attn_v2`), 3-way `Adreno || Oryon || HMX`
-                    // kicks in at `>= 2048` when `w8a8_active` (so `Attn(OUT_HMX_TILES) -> out_proj`
-                    // with `kc == 6144` fires in 1 ioctl), else `>= 4096`.
-                    let v2_min_kv = if npu.w8a8_active() { 2048 } else { 4096 };
-                    if attn_v2 && p0 + n >= v2_min_kv {
-                        true
-                    } else {
-                        return DualAttnPlan::Legacy;
-                    }
+                } else if dual_attn_auto_prefers_legacy_gpu(
+                    is_adreno_x1_85_host(nth),
+                    is_dense_ffn,
+                    nh / nkv,
+                    attn_v2,
+                    npu.w8a8_active(),
+                    p0 + n,
+                ) {
+                    return DualAttnPlan::Legacy;
                 } else {
-                    // MoE / high-GQA (e.g. MiniCPM5-15B-A2.5B): Hybrid overlaps Adreno uB prefix
-                    // with uA MoE while HMX runs zero-copy `Attn -> out_proj` on uA + uB tail!
+                    // 2-SP Adreno X1-45 (<=8c) MoE, >4K context on 6-SP X1-85, or long-context
+                    // Dense FFN: 3-way `Adreno || Oryon || HMX` Hybrid overlaps GPU with HMX FFN!
                     true
                 }
             }
@@ -17654,5 +17715,61 @@ mod tests {
         mask_turbo_skipped_token(&mut ids8, &mut w8, 0);
         assert!(ids8.iter().all(|&e| e == -1));
         assert!(w8.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn v0519_frontier_c_adreno_x1_85_vs_x1_45_auto_attn_split() {
+        // 1. Device-tree SoC SKU classification (6-SP X1-85 / X2 vs 2-SP X1-45 vs unknown)
+        assert_eq!(
+            classify_adreno_x1_85_from_dt_compatible("lenovo,yoga-slim7x\0qcom,x1e80100\0"),
+            Some(true)
+        );
+        assert_eq!(
+            classify_adreno_x1_85_from_dt_compatible("qcom,x2e80100\0"),
+            Some(true)
+        );
+        assert_eq!(
+            classify_adreno_x1_85_from_dt_compatible(
+                "lenovo,purwa-ideacentre-mini-01q8x10\0qcom,x1p42100\0"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            classify_adreno_x1_85_from_dt_compatible("generic,arm64-virt\0"),
+            None
+        );
+
+        // 2. MoE (MiniCPM5, GQA=16): 6-SP X1-85 offloads 100% of attention to Adreno up to 4K
+        //    (hiding behind Wave 13A/13B HMX MoE), then switches to NpuHybrid beyond 4K;
+        //    2-SP X1-45 stays on NpuHybrid across all contexts.
+        assert!(dual_attn_auto_prefers_legacy_gpu(
+            true, false, 16, true, true, 2048
+        ));
+        assert!(dual_attn_auto_prefers_legacy_gpu(
+            true, false, 16, true, true, 4096
+        ));
+        assert!(!dual_attn_auto_prefers_legacy_gpu(
+            true, false, 16, true, true, 8192
+        ));
+        assert!(!dual_attn_auto_prefers_legacy_gpu(
+            false, false, 16, true, true, 2048
+        ));
+        assert!(!dual_attn_auto_prefers_legacy_gpu(
+            false, false, 16, true, true, 4096
+        ));
+
+        // 3. Dense FFN (Nanbeige, GQA=6): preserves Wave 10B thresholds on both GPUs.
+        assert!(dual_attn_auto_prefers_legacy_gpu(
+            false, true, 6, true, true, 1024
+        ));
+        assert!(!dual_attn_auto_prefers_legacy_gpu(
+            false, true, 6, true, true, 2048
+        ));
+        assert!(dual_attn_auto_prefers_legacy_gpu(
+            true, true, 6, true, false, 2048
+        ));
+        assert!(!dual_attn_auto_prefers_legacy_gpu(
+            true, true, 6, true, false, 4096
+        ));
     }
 }
