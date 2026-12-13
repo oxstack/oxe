@@ -230,6 +230,94 @@ fn strict_and_census() {
     }
 }
 
+// Portable layer check for mini_dense_model. The fixture uses binary16
+// 0x2000 (1/128) for every block scale and minimum. Small signed Q8_K
+// inputs keep every partial sum exactly representable in binary32.
+fn check_fixture_projection(chunk: &gguf::oxe2::Chunk<'_>, raw: &[u8]) {
+    use gguf::oxe2::Kind;
+    let n = chunk.blocks_per_row;
+    let mut act = vec![[0u8; 292]; n];
+    for (b, a) in act.iter_mut().enumerate() {
+        a[..4].copy_from_slice(&1f32.to_le_bytes());
+        for j in 0..16 {
+            let mut sum = 0i16;
+            for i in 0..16 {
+                let x = ((b * 11 + j * 7 + i * 5) % 9) as i8 - 4;
+                a[4 + j * 16 + i] = x as u8;
+                sum += i16::from(x);
+            }
+            a[260 + j * 2..262 + j * 2].copy_from_slice(&sum.to_le_bytes());
+        }
+    }
+    let mut asm = vec![0.; chunk.rows.len()];
+    let streamed = kernels_sys::wave5::stream_gemv(chunk, act.as_flattened(), &mut asm);
+    assert_eq!(streamed, kernels_sys::fused::enabled());
+    let panels = chunk.low.raw().unwrap();
+    let size = chunk.kind.size();
+    let stride = 4 * chunk.kind.dense_bytes();
+    for (r, row) in chunk.rows.clone().enumerate() {
+        let lane = r % 4;
+        let (mut baseline, mut panel) = (0f32, 0f32);
+        for (b, a) in act.iter().enumerate() {
+            let w = &raw[(row * n + b) * size..][..size];
+            let p = &panels[(r / 4 * n + b) * stride..][..stride];
+            let word = |i: usize| 16 * (i / 4) + 4 * lane + i % 4;
+            let scale = |bytes: &[u8]| {
+                assert_eq!(bytes[..2], [0, 0x20]);
+                1.0 / 128.0f32
+            };
+            let d = scale(&p[64 + 2 * lane..]);
+            for (i, &x) in a[4..260].iter().enumerate() {
+                let x = x as i8 as f32;
+                match chunk.kind {
+                    Kind::Q4 => {
+                        let g = i / 32;
+                        let (s, m) = if g < 4 {
+                            (w[4 + g] & 63, w[8 + g] & 63)
+                        } else {
+                            (
+                                (w[8 + g] & 15) | (w[g] >> 6 << 4),
+                                (w[8 + g] >> 4) | (w[g + 4] >> 6 << 4),
+                            )
+                        };
+                        let j = 32 * (g / 2) + i % 32;
+                        let nibble = |v: u8| ((v >> (4 * (g % 2))) & 15) as f32;
+                        baseline += x
+                            * (scale(w) * s as f32 * nibble(w[16 + j]) - scale(&w[2..]) * m as f32);
+                        panel += x
+                            * (d * p[4 * g + lane] as f32 * nibble(p[80 + word(j)])
+                                - scale(&p[72 + 2 * lane..]) * p[32 + 4 * g + lane] as f32);
+                    }
+                    Kind::Q6 => {
+                        let lo = w[64 * (i / 128) + i % 64] >> (4 * (i / 64 % 2));
+                        let hi = w[128 + 32 * (i / 128) + i % 32] >> (2 * (i / 32 % 4));
+                        let q = ((lo & 15) | ((hi & 3) << 4)) as i32 - 32;
+                        baseline += x * scale(&w[208..]) * w[192 + i / 16] as i8 as f32 * q as f32;
+                        panel += x
+                            * d
+                            * p[4 * (i / 16) + lane] as i8 as f32
+                            * p[72 + word(i)] as i8 as f32;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            baseline.to_bits(),
+            panel.to_bits(),
+            "{} row {row}",
+            chunk.name
+        );
+        if streamed {
+            assert_eq!(
+                baseline.to_bits(),
+                asm[r].to_bits(),
+                "{} row {row}",
+                chunk.name
+            );
+        }
+    }
+}
+
 #[test]
 fn dense_serving() {
     use gguf::oxe2::DenseImage;
@@ -275,6 +363,10 @@ fn dense_serving() {
             repack(ty, raw, &mut packed, rows, k);
             gemv(ty, k, &mut expected, &packed, &act);
         }
+        assert!(matrix.visit(0..rows, |chunk| {
+            check_fixture_projection(&chunk, g.tensor_data(t));
+            true
+        }));
         let mut count = 0;
         assert!(matrix.visit(4..rows - 4, |chunk| {
             count += chunk.rows.len();
@@ -290,6 +382,7 @@ fn dense_serving() {
             }
         }
     }
+    drop(image);
     #[cfg(target_arch = "aarch64")]
     {
         assert_eq!(baseline, decode(&path, &dir, true));
@@ -351,7 +444,7 @@ fn dense_serving() {
 #[cfg(target_arch = "aarch64")]
 fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
     use model::{
-        engine::{Engine, EngineConfig},
+        engine::{Engine, EngineConfig, EngineOptions},
         weights::LoadOptions,
     };
     let opt = LoadOptions {
@@ -364,7 +457,7 @@ fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
         loaded.ws.streaming_matrices() > 0,
         compiled && kernels_sys::fused::enabled()
     );
-    let engine = Engine::new(
+    let engine = Engine::with_options(
         &loaded.plan,
         &loaded.ws,
         EngineConfig {
@@ -372,6 +465,10 @@ fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
             logits: true,
             trace: false,
             profile: false,
+        },
+        EngineOptions {
+            verify_lanes: 2,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -381,6 +478,52 @@ fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
         bits.push(engine.step(&pool, token));
         bits.extend(engine.logits().iter().map(|v| v.to_bits()));
     }
+    // Exercise both directions, including a return to single-lane decode
+    // between prefill and wide verification. Compare every output bit.
+    let image = model.with_extension("oxe2");
+    let check_residency = |streaming: bool| {
+        if loaded.ws.streaming_matrices() == 0 {
+            return;
+        }
+        // Linux exposes resident pages per mapping. Some CI environments
+        // disable smaps, so keep numerical coverage independent of procfs.
+        if let Ok(smaps) = fs::read_to_string("/proc/thread-self/smaps") {
+            let rss = |p: &Path| {
+                let mut lines = smaps.lines();
+                let header = lines.find(|l| l.ends_with(p.to_str().unwrap()))?;
+                assert!(header.split_whitespace().nth(1).unwrap().starts_with("r--"));
+                lines
+                    .find_map(|l| l.strip_prefix("Rss:"))?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            };
+            if let Some(kib) = rss(&image) {
+                eprintln!(
+                    "streaming={streaming} image={kib} KiB packed={:?} KiB",
+                    rss(Path::new(&loaded.ws.info.cache_path))
+                );
+                assert_eq!(kib > 0, streaming);
+            }
+        }
+    };
+    check_residency(true);
+    bits.push(engine.prefill(&pool, &[3, 4, 5], 16).unwrap());
+    bits.extend(engine.logits().iter().map(|v| v.to_bits()));
+    check_residency(false);
+    bits.push(engine.step(&pool, 6));
+    bits.extend(engine.logits().iter().map(|v| v.to_bits()));
+    check_residency(true);
+    bits.extend_from_slice(&engine.verify(&pool, &[7, 8])[..2]);
+    for lane in 0..2 {
+        bits.extend(engine.logits_lane(lane).iter().map(|v| v.to_bits()));
+    }
+    engine.commit(2);
+    check_residency(false);
+    bits.push(engine.step(&pool, 9));
+    bits.extend(engine.logits().iter().map(|v| v.to_bits()));
+    check_residency(true);
     bits
 }
 

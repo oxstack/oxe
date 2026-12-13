@@ -1043,6 +1043,9 @@ pub struct WeightStore {
 pub(crate) struct Sidecar {
     image: gguf::oxe2::DenseImage,
     by_ptr: std::collections::HashMap<usize, String>,
+    streaming: AtomicBool,
+    // Whole pages inside the corresponding immutable native cache tensors.
+    packed_pages: Vec<std::ops::Range<usize>>,
 }
 
 fn sidecar_image(
@@ -1087,6 +1090,9 @@ impl Sidecar {
         act: &[u8],
         out: &mut [f32],
     ) -> bool {
+        if !self.streaming.load(Relaxed) {
+            return false;
+        }
         let Some(name) = self.by_ptr.get(&w.ptr) else {
             return false;
         };
@@ -1166,11 +1172,40 @@ impl WeightStore {
             // can fault their packed pages back in on demand.
             store.arena.advise(libc::MADV_DONTNEED);
         }
+        // The cache can be mapped on hosts with larger pages than its
+        // 4 KiB tensor alignment. Never discard a neighbour's partial page.
+        // SAFETY: sysconf takes no pointers and reports the host page size.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .ok()
+            .filter(|&n| n != 0)
+            .ok_or("invalid host page size")?;
+        let mut packed_pages: Vec<std::ops::Range<usize>> = Vec::new();
+        if !options.mlock {
+            for &(id, _) in &names {
+                let w = store.get(id);
+                let off = w.ptr - store.arena.base() as usize;
+                let start = off.div_ceil(page) * page;
+                let end = (off + w.bytes) / page * page;
+                if start >= end {
+                    continue;
+                }
+                if let Some(prev) = packed_pages.last_mut().filter(|r| r.end == start) {
+                    prev.end = end;
+                } else {
+                    packed_pages.push(start..end);
+                }
+            }
+        }
         let by_ptr = names
             .into_iter()
             .map(|(id, name)| (store.get(id).ptr, name))
             .collect();
-        store.sidecar = Some(Box::new(Sidecar { image, by_ptr }));
+        store.sidecar = Some(Box::new(Sidecar {
+            image,
+            by_ptr,
+            streaming: AtomicBool::new(false),
+            packed_pages,
+        }));
         if options.progress {
             eprintln!(
                 "load: mapped OXE2 v2 panels for {} projections",
@@ -1178,6 +1213,35 @@ impl WeightStore {
             );
         }
         Ok(store)
+    }
+
+    /// Called by the owner before starting workers. Keep consecutive jobs
+    /// on the same layout warm. Eviction is advisory and never changes bytes.
+    #[inline]
+    pub(crate) fn select_streaming(&self, streaming: bool) {
+        let Some(sidecar) = &self.sidecar else {
+            return;
+        };
+        if sidecar.streaming.load(Relaxed) == streaming {
+            return;
+        }
+        if streaming {
+            for pages in &sidecar.packed_pages {
+                let bytes = self.arena.slice(pages.start, pages.len());
+                // SAFETY: these are page-aligned, checked subranges of the
+                // immutable file cache. Discarding PTEs leaves mappings valid.
+                unsafe {
+                    libc::madvise(
+                        bytes.as_ptr().cast_mut().cast(),
+                        bytes.len(),
+                        libc::MADV_DONTNEED,
+                    );
+                }
+            }
+        } else {
+            sidecar.image.release_pages();
+        }
+        sidecar.streaming.store(streaming, Relaxed);
     }
 
     pub(crate) fn streams(&self, w: &WeightRef) -> bool {

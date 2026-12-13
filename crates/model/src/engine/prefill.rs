@@ -2770,6 +2770,7 @@ impl<'a> Engine<'a> {
         if tokens.is_empty() {
             return None;
         }
+        self.ws.select_streaming(false);
         let ubatch = ubatch.max(1);
         let nth = pool.nthreads();
         let pos0 = self.pos.load(Relaxed);

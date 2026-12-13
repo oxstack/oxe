@@ -68,89 +68,44 @@ finish oxe_w5_conv
 // x0 descriptors {xin, add, packed}, x1 norm, x2 tile, x3 width,
 // x4 lanes (1..4), x5 projection pointers, s0 epsilon. Keep one
 // independent ordered double chain per lane. Null add means QKV.
-.macro w5_load lane,add
-    ldp x6,x7,[x0,#(24*\lane)]
-    ldr q\lane,[x6,x8]
-.if \add
-    ldr q4,[x7,x8]
-    fadd v\lane\().4s,v4.4s,v\lane\().4s
-    str q\lane,[x6,x8]
-.endif
-    fmul v\lane\().4s,v\lane\().4s,v\lane\().4s
+// Load row descriptors once. Pair adjacent rows in each widening add
+// so both lanes visit every squared element in the original order.
+.macro w5_pair a,b,acc
+    zip1 v4.4s,v\a\().4s,v\b\().4s
+    zip2 v5.4s,v\a\().4s,v\b\().4s
+    fcvtl v6.2d,v4.2s
+    fcvtl2 v7.2d,v4.4s
+    fcvtl v4.2d,v5.2s
+    fcvtl2 v5.2d,v5.4s
+    fadd v\acc\().2d,v\acc\().2d,v6.2d
+    fadd v\acc\().2d,v\acc\().2d,v7.2d
+    fadd v\acc\().2d,v\acc\().2d,v4.2d
+    fadd v\acc\().2d,v\acc\().2d,v5.2d
 .endm
-.macro ordered src,acc
-        fcvtl v4.2d,v\src\().2s
-        fcvtl2 v5.2d,v\src\().4s
-        mov d6,v4.d[1]
-        mov d7,v5.d[1]
-        fadd d\acc,d\acc,d4
-        fadd d\acc,d\acc,d6
-        fadd d\acc,d\acc,d5
-        fadd d\acc,d\acc,d7
-    .endm
+.macro w5_load i,base,add
+    ldr q\i,[x\i,x8]
+.if \add
+    ldr q4,[x\base,x8]
+    fadd v\i\().4s,v4.4s,v\i\().4s
+    str q\i,[x\i,x8]
+.endif
+    fmul v\i\().4s,v\i\().4s,v\i\().4s
+.endm
 .macro w5_fold count,add
-    w5_load 0,\add
+    w5_load 0,4,\add
 .if \count > 1
-    w5_load 1,\add
+    w5_load 1,5,\add
 .endif
 .if \count > 2
-    w5_load 2,\add
+    w5_load 2,6,\add
 .endif
-    ordered 0,24
-.if \count > 1
-    ordered 1,25
+.if \count > 3
+    w5_load 3,7,\add
 .endif
+    w5_pair 0,1,24
 .if \count > 2
-    ordered 2,26
+    w5_pair 2,3,26
 .endif
-    add x8,x8,#16
-    cmp x8,x9
-.endm
-// Keep all four input pairs in registers. Zip independent rows so
-// each f64 lane still accumulates its own squares in column order.
-.macro w5_four add
-    ldr q0,[x1,x8]
-    ldr q1,[x3,x8]
-    ldr q2,[x5,x8]
-    ldr q3,[x7,x8]
-.if \add
-    ldr q4,[x2,x8]
-    ldr q5,[x4,x8]
-    ldr q6,[x6,x8]
-    ldr q7,[x15,x8]
-    fadd v0.4s,v4.4s,v0.4s
-    fadd v1.4s,v5.4s,v1.4s
-    fadd v2.4s,v6.4s,v2.4s
-    fadd v3.4s,v7.4s,v3.4s
-    str q0,[x1,x8]
-    str q1,[x3,x8]
-    str q2,[x5,x8]
-    str q3,[x7,x8]
-.endif
-    fmul v0.4s,v0.4s,v0.4s
-    fmul v1.4s,v1.4s,v1.4s
-    fmul v2.4s,v2.4s,v2.4s
-    fmul v3.4s,v3.4s,v3.4s
-    zip1 v4.4s,v0.4s,v1.4s
-    zip1 v5.4s,v2.4s,v3.4s
-    zip2 v6.4s,v0.4s,v1.4s
-    zip2 v7.4s,v2.4s,v3.4s
-    fcvtl v16.2d,v4.2s
-    fcvtl v17.2d,v5.2s
-    fcvtl2 v18.2d,v4.4s
-    fcvtl2 v19.2d,v5.4s
-    fadd v24.2d,v24.2d,v16.2d
-    fadd v26.2d,v26.2d,v17.2d
-    fadd v24.2d,v24.2d,v18.2d
-    fadd v26.2d,v26.2d,v19.2d
-    fcvtl v16.2d,v6.2s
-    fcvtl v17.2d,v7.2s
-    fcvtl2 v18.2d,v6.4s
-    fcvtl2 v19.2d,v7.4s
-    fadd v24.2d,v24.2d,v16.2d
-    fadd v26.2d,v26.2d,v17.2d
-    fadd v24.2d,v24.2d,v18.2d
-    fadd v26.2d,v26.2d,v19.2d
     add x8,x8,#16
     cmp x8,x9
 .endm
@@ -169,14 +124,21 @@ entry oxe_w5_norm
     lsl x9,x3,#2
     fmov s23,s0
     movi v24.2d,#0
-    movi v25.2d,#0
     movi v26.2d,#0
-    movi v27.2d,#0
-    ldr x5,[x0,#8]
-    .irp n,1,2,3
-    cmp x4,#\n
+    movi v1.4s,#0
+    movi v3.4s,#0
+    ldp x0,x4,[x10]
+    .irp n,1,2,3,4
+    .if \n == 2
+    ldp x1,x5,[x10,#24]
+    .elseif \n == 3
+    ldp x2,x6,[x10,#48]
+    .elseif \n == 4
+    ldp x3,x7,[x10,#72]
+    .endif
+    cmp x14,#\n
     b.ne 3f
-    cbz x5,2f
+    cbz x4,2f
 1:
     w5_fold \n,1
     b.lo 1b
@@ -187,23 +149,7 @@ entry oxe_w5_norm
     b .Lw5_scale
 3:
     .endr
-    ldp x1,x2,[x0]
-    ldp x3,x4,[x0,#24]
-    ldp x5,x6,[x0,#48]
-    ldp x7,x15,[x0,#72]
-    cbz x2,2f
-1:
-    w5_four 1
-    b.lo 1b
-    b .Lw5_paired
-2:
-    w5_four 0
-    b.lo 2b
-    b .Lw5_paired
 .Lw5_scale:
-    ins v24.d[1],v25.d[0]
-    ins v26.d[1],v27.d[0]
-.Lw5_paired:
     scvtf d1,x13
     dup v1.2d,v1.d[0]
     fdiv v24.2d,v24.2d,v1.2d

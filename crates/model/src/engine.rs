@@ -4514,8 +4514,7 @@ impl<'a> Engine<'a> {
             lane_offset: 0,
             multi_slot: None,
         };
-        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.dispatch_run(pool, &run);
         if with_head {
             self.gather_argmax(0)
         } else {
@@ -4707,8 +4706,7 @@ impl<'a> Engine<'a> {
             lane_offset: 0,
             multi_slot: None,
         };
-        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.dispatch_run(pool, &run);
         let ne = d.n_embd;
         x_loop1_out.resize(n * ne, 0.0);
         let mut out = [(
@@ -4823,8 +4821,7 @@ impl<'a> Engine<'a> {
             lane_offset: 0,
             multi_slot: None,
         };
-        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.dispatch_run(pool, &run);
         let ne = d.n_embd;
         x_loop1_out.resize(n * ne, 0.0);
         for ln in 0..n {
@@ -5275,8 +5272,7 @@ impl<'a> Engine<'a> {
             lane_offset,
             multi_slot: None,
         };
-        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.dispatch_run(pool, &run);
         let mut out = [u32::MAX; MAX_LANES];
         for (ln, o) in out.iter_mut().enumerate().take(n) {
             if eff_mask & (1u32 << ln) != 0 {
@@ -5352,8 +5348,7 @@ impl<'a> Engine<'a> {
             lane_offset: 0,
             multi_slot: None,
         };
-        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.dispatch_run(pool, &run);
         self.last_verify_drop_layer
             .store(run.drop_layer.load(Relaxed), Relaxed);
         let mut out = [u32::MAX; MAX_LANES];
@@ -5491,8 +5486,7 @@ impl<'a> Engine<'a> {
             lane_offset: 0,
             multi_slot: None,
         };
-        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.dispatch_run(pool, &run);
         let active = run.active_lanes.load(Relaxed);
         self.last_verify_drop_layer
             .store(run.drop_layer.load(Relaxed), Relaxed);
@@ -5767,8 +5761,7 @@ impl<'a> Engine<'a> {
             lane_offset: 0,
             multi_slot: Some(&ms),
         };
-        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.dispatch_run(pool, &run);
         self.last_verify_drop_layer
             .store(run.drop_layer.load(Relaxed), Relaxed);
         let mut argmax = [u32::MAX; MAX_LANES];
@@ -5859,8 +5852,7 @@ impl<'a> Engine<'a> {
             multi_slot: None,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
-        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.dispatch_run(pool, &run);
         if head_last {
             self.gather_argmax(n - 1)
         } else {
@@ -5902,8 +5894,7 @@ impl<'a> Engine<'a> {
             multi_slot: None,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
-        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, &run));
+        self.dispatch_run(pool, &run);
     }
 
     pub fn profile_sum(&self) -> Vec<Prof> {
@@ -5925,6 +5916,16 @@ impl<'a> Engine<'a> {
         if let Some(t) = &self.trace {
             t.put(name, il, total, off, data);
         }
+    }
+
+    #[inline]
+    fn dispatch_run<P: Team + ?Sized>(&self, pool: &P, run: &Run<'_>) {
+        // MTP uses its own weights and must not evict the target between drafts.
+        if !run.mtp {
+            self.ws.select_streaming(run.toks.len() == 1);
+        }
+        self.last_run_nthreads.store(pool.nthreads(), Relaxed);
+        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, run));
     }
 
     fn thread_run(&self, ctx: &mut Ctx, run: &Run) {

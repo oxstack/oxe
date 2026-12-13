@@ -1320,7 +1320,7 @@ static bool oxe_contracts_scores() {
 void oxe_pv_q8_fast(int, const uint8_t *, int64_t, int, int, const uint16_t *, int64_t, int, float *, float *);
 void oxe_w6_weights32(const float *, int64_t, ggml_fp16_t *, int, float *, float *, float);
 void oxe_w6_half32(const ggml_fp16_t *, int64_t, int64_t, const ggml_fp16_t *, float *);
-void oxe_w6_half_pair(const ggml_fp16_t *, int64_t, int64_t, const ggml_fp16_t *, float *, int64_t);
+void oxe_w6_half256(const ggml_fp16_t *, int64_t, int64_t, const ggml_fp16_t *, float *);
 using W6Pv = void(const uint8_t *, int64_t, const float *, float *, int64_t, int64_t, int);
 W6Pv oxe_w6_pv_4, oxe_w6_pv_8;
 void oxe_w6_merge(int, const float *, int64_t, const float *, const float *, float *, int, float);
@@ -1356,10 +1356,7 @@ bool oxe_w6_attention(const float *s, int64_t ss, int nc, const int *valid, floa
     for (int c = 0; c < nc; c += heads) {
         if (!q8) {
             if (len == 32) oxe_w6_half32((const ggml_fp16_t *)v, vs, hd, p + len*c, out + c*hd);
-            else {
-                for (int j = c; j < c+4; j += 2)
-                    oxe_w6_half_pair((const ggml_fp16_t *)v, vs, hd, p + len*j, out + j*hd, len);
-            }
+            else oxe_w6_half256((const ggml_fp16_t *)v, vs, hd, p + len*c, out + c*hd);
         } else {
             for (int j = 0; j < heads; j += 4)
                 oxe_w4_probs(p + len*(c+j), len, pf+j, heads, len);

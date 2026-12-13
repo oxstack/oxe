@@ -44,6 +44,12 @@ impl DenseImage {
         Ok(Self { map, panels })
     }
 
+    /// Drop resident panel pages before a native prefill or wide verification run.
+    /// The read-only mapping and index remain valid for subsequent decode.
+    pub fn release_pages(&self) {
+        super::discard(&self.map, 0, self.map.len());
+    }
+
     pub fn matrix(&self, name: &str) -> Option<DenseMatrix<'_>> {
         let (name, panels) = self.panels.get_key_value(name)?;
         Some(DenseMatrix {

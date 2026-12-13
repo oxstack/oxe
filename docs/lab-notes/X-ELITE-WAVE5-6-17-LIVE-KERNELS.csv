@@ -1,0 +1,113 @@
+group,fixture,compiler_ns,prior_ns,candidate_ns,vs_compiler,vs_prior
+selected,norm 256 T=1 add=false,304.9,298.8,289.1,1.055,1.034
+selected,norm 256 T=1 add=true,318.4,321.0,290.9,1.095,1.103
+selected,gate 256 separate,174.6,174.4,151.2,1.155,1.153
+selected,norm 512 T=1 add=false,587.8,579.1,551.9,1.065,1.049
+selected,norm 512 T=1 add=true,616.6,613.4,554.4,1.112,1.106
+selected,gate 512 separate,319.7,343.5,301.3,1.061,1.140
+selected,norm 2048 T=1 add=false,2493.0,2315.5,2134.1,1.168,1.085
+selected,norm 2048 T=1 add=true,2611.1,2446.1,2140.9,1.220,1.143
+selected,gate 2048 separate,1354.8,1409.1,1206.5,1.123,1.168
+selected,norm 2048 T=2 add=false,4980.7,4656.9,2455.3,2.029,1.897
+selected,norm 2048 T=2 add=true,5209.7,4881.3,2458.8,2.119,1.985
+selected,norm 2048 T=3 add=false,7461.1,6956.2,2751.0,2.712,2.529
+selected,norm 2048 T=3 add=true,7828.4,7314.4,2760.4,2.836,2.650
+selected,norm 2048 T=4 add=false,10007.3,3846.2,3061.0,3.269,1.257
+selected,norm 2048 T=4 add=true,10501.5,4322.3,3082.5,3.407,1.402
+selected,norm 2048 T=5 add=false,12453.5,6112.7,5177.2,2.405,1.181
+selected,norm 2048 T=5 add=true,13216.0,6897.9,5215.8,2.534,1.323
+selected,norm 2048 T=6 add=false,14959.2,8449.3,5478.0,2.731,1.542
+selected,norm 2048 T=6 add=true,15973.2,9501.3,5525.9,2.891,1.719
+selected,norm 2048 T=7 add=false,17476.2,10772.5,5814.7,3.006,1.853
+selected,norm 2048 T=7 add=true,18771.8,12092.8,5879.1,3.193,2.057
+selected,norm 2048 T=8 add=false,20002.1,7731.6,6125.7,3.265,1.262
+selected,norm 2048 T=8 add=true,21571.9,9310.7,6178.8,3.491,1.507
+selected,GDN 64,1567.3,1523.4,837.4,1.872,1.819
+selected,GDN 128,4004.7,3939.8,2448.2,1.636,1.609
+forced v1 reader,Q4K rows=64 pattern=0 dense=false,2614.3,2335.0,5987.5,0.437,0.390
+v1 selective,Q4K rows=64 pattern=1 dense=false,2610.2,2329.3,2050.3,1.273,1.136
+forced v1 reader,Q4K rows=64 pattern=2 dense=false,2606.7,2336.3,7930.7,0.329,0.295
+v1 selective,Q4K rows=64 pattern=3 dense=false,2613.9,2331.3,929.1,2.813,2.509
+forced v1 reader,Q4K rows=64 pattern=4 dense=false,2612.6,2331.0,4971.0,0.526,0.469
+forced v1 reader,Q6K rows=64 pattern=0 dense=false,4131.6,3709.1,12174.6,0.339,0.305
+v1 selective,Q6K rows=64 pattern=1 dense=false,4129.4,3709.1,2939.4,1.405,1.262
+forced v1 reader,Q6K rows=64 pattern=2 dense=false,4130.3,3709.5,23377.0,0.177,0.159
+v1 selective,Q6K rows=64 pattern=3 dense=false,4133.7,3707.6,1268.5,3.259,2.923
+forced v1 reader,Q6K rows=64 pattern=4 dense=false,4133.8,3711.8,4161.0,0.993,0.892
+v2 dense,Q4K rows=64 pattern=4 dense=true,2617.6,2331.6,1844.3,1.419,1.264
+v2 dense,Q4K rows=64 pattern=0 dense=true,2611.9,2331.3,1839.6,1.420,1.267
+v2 dense,Q4K rows=8192 pattern=4 dense=true,358127.3,295713.7,248578.0,1.441,1.190
+v2 dense,Q4K rows=8192 pattern=0 dense=true,345662.0,293057.3,246616.3,1.402,1.188
+v2 dense,Q4K rows=32768 pattern=4 dense=true,1363220.7,1158809.7,980162.3,1.391,1.182
+v2 dense,Q4K rows=32768 pattern=0 dense=true,1365512.0,1158132.0,975978.7,1.399,1.187
+v2 dense,Q6K rows=64 pattern=4 dense=true,4141.7,3707.2,1822.5,2.273,2.034
+v2 dense,Q6K rows=64 pattern=0 dense=true,4130.7,3704.7,1780.0,2.321,2.081
+v2 dense,Q6K rows=8192 pattern=4 dense=true,575785.0,571218.7,336061.0,1.713,1.700
+v2 dense,Q6K rows=8192 pattern=0 dense=true,585455.0,566427.3,311408.3,1.880,1.819
+v2 dense,Q6K rows=32768 pattern=4 dense=true,2669809.0,2481040.3,1225580.7,2.178,2.024
+v2 dense,Q6K rows=32768 pattern=0 dense=true,2617620.7,2489529.7,1241761.7,2.108,2.005
+selected,attention len=32 q8=false hd=128 nc=4,1545.4,676.5,632.3,2.444,1.070
+selected,attention len=32 q8=true hd=128 nc=4,714.4,663.1,633.1,1.128,1.047
+selected,attention len=32 q8=false hd=128 nc=8,3964.6,1347.5,1261.3,3.143,1.068
+forced Q8 PV,attention len=32 q8=true hd=128 nc=8,1184.4,1072.1,1072.3,1.105,1.000
+selected,attention len=32 q8=false hd=128 nc=16,5277.5,2694.4,2538.6,2.079,1.061
+forced Q8 PV,attention len=32 q8=true hd=128 nc=16,2360.6,2119.0,2153.6,1.096,0.984
+selected,attention len=256 q8=false hd=128 nc=4,2943.8,2486.5,2152.1,1.368,1.155
+selected,attention len=256 q8=true hd=128 nc=4,5363.8,5001.7,4816.7,1.114,1.038
+selected,attention len=256 q8=false hd=128 nc=8,5677.5,4955.0,4296.9,1.321,1.153
+forced Q8 PV,attention len=256 q8=true hd=128 nc=8,8865.3,7880.1,8126.3,1.091,0.970
+selected,attention len=256 q8=false hd=128 nc=16,11260.3,9889.4,8567.6,1.314,1.154
+forced Q8 PV,attention len=256 q8=true hd=128 nc=16,17806.4,15634.5,16255.9,1.095,0.962
+full merge,full merge hd=128 n=1,37.3,,19.8,1.884,
+full merge,full merge hd=128 n=4,148.3,,32.4,4.577,
+full merge,full merge hd=128 n=17,393.0,,100.1,3.926,
+full merge,full merge hd=128 n=64,1775.8,,373.9,4.749,
+selected,attention len=32 q8=false hd=256 nc=4,3020.4,1275.6,1197.9,2.521,1.065
+selected,attention len=32 q8=true hd=256 nc=4,1269.8,1218.5,1176.9,1.079,1.035
+selected,attention len=32 q8=false hd=256 nc=8,7767.3,2553.8,2407.5,3.226,1.061
+forced Q8 PV,attention len=32 q8=true hd=256 nc=8,2090.4,1955.4,1975.0,1.058,0.990
+selected,attention len=32 q8=false hd=256 nc=16,10241.9,5092.5,4808.4,2.130,1.059
+forced Q8 PV,attention len=32 q8=true hd=256 nc=16,4187.5,3857.1,3958.2,1.058,0.974
+selected,attention len=256 q8=false hd=256 nc=4,5653.8,4562.9,4084.4,1.384,1.117
+selected,attention len=256 q8=true hd=256 nc=4,9809.4,9396.3,9089.9,1.079,1.034
+selected,attention len=256 q8=false hd=256 nc=8,10404.4,9556.9,8215.7,1.266,1.163
+forced Q8 PV,attention len=256 q8=true hd=256 nc=8,15894.1,14650.5,15160.1,1.048,0.966
+selected,attention len=256 q8=false hd=256 nc=16,20655.1,18290.3,16327.4,1.265,1.120
+forced Q8 PV,attention len=256 q8=true hd=256 nc=16,32215.2,29365.6,30357.7,1.061,0.967
+full merge,full merge hd=256 n=1,67.7,,33.8,2.003,
+full merge,full merge hd=256 n=4,279.9,,49.6,5.643,
+full merge,full merge hd=256 n=17,731.2,,149.8,4.881,
+full merge,full merge hd=256 n=64,3363.3,,558.7,6.020,
+selected,Q8_0 k=512 rows=256 lanes=1,2072.6,2016.8,1859.9,1.114,1.084
+forced GEMV,Q4K k=512 rows=256 lanes=1,2637.5,2361.3,2335.8,1.129,1.011
+forced GEMV,Q8_0 k=512 rows=256 lanes=4,3077.9,3238.6,3011.0,1.022,1.076
+forced GEMV,Q4K k=512 rows=256 lanes=4,6309.3,5086.8,4726.2,1.335,1.076
+selected,Q8_0 k=2048 rows=64 lanes=1,2115.1,2090.1,1876.3,1.127,1.114
+forced GEMV,Q4K k=2048 rows=64 lanes=1,2616.0,2331.9,2312.8,1.131,1.008
+forced GEMV,Q8_0 k=2048 rows=64 lanes=4,3180.2,3252.6,3092.1,1.028,1.052
+forced GEMV,Q4K k=2048 rows=64 lanes=4,6255.6,4828.9,4683.2,1.336,1.031
+forced GEMV,Q8_0 k=2048 rows=8192 lanes=1,310022.8,306085.4,290220.6,1.068,1.055
+selected,Q4K k=2048 rows=8192 lanes=1,357002.4,306575.0,300668.4,1.187,1.020
+forced GEMV,Q8_0 k=2048 rows=8192 lanes=4,400783.8,412648.4,382325.4,1.048,1.079
+forced GEMV,Q4K k=2048 rows=8192 lanes=4,792234.4,608202.0,650535.4,1.218,0.935
+forced GEMV,Q8_0 k=2048 rows=32768 lanes=1,1264261.3,1321241.0,1162264.3,1.088,1.137
+selected,Q4K k=2048 rows=32768 lanes=1,1365842.0,1194643.0,1158931.0,1.179,1.031
+forced GEMV,Q8_0 k=2048 rows=32768 lanes=4,1588291.7,1656990.0,1530252.7,1.038,1.083
+forced GEMV,Q4K k=2048 rows=32768 lanes=4,3181739.0,2475589.0,2651267.3,1.200,0.934
+selected,gate 256 W4,,155.0,151.2,,1.025
+selected,gate 512 W4,,309.1,301.3,,1.026
+selected,gate 2048 W4,,1231.3,1206.5,,1.021
+merge leaf,merge hd=128 n=1,,13.1,10.0,,1.310
+merge leaf,merge hd=128 n=4,,33.7,16.1,,2.093
+merge leaf,merge hd=128 n=17,,94.3,50.0,,1.886
+merge leaf,merge hd=128 n=64,,394.4,181.5,,2.173
+merge leaf,merge hd=256 n=1,,25.7,19.6,,1.311
+merge leaf,merge hd=256 n=4,,66.4,31.6,,2.101
+merge leaf,merge hd=256 n=17,,175.1,100.1,,1.749
+merge leaf,merge hd=256 n=64,,790.0,364.8,,2.166
+C++ tail,GQA8 n=31,171.6,,170.7,1.005,
+graph,GQA8 n=32,142.7,,126.5,1.128,
+graph,GQA8 n=128,570.8,,522.6,1.092,
+graph,GQA8 n=256,1119.8,,1031.6,1.085,
+graph,online d=128,31274.7,,3224.0,9.701,
+graph,online d=256,59777.5,,5617.7,10.641,
