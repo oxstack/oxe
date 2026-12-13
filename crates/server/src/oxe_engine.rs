@@ -69,6 +69,8 @@ pub struct OxeEngine {
     /// `(pos0, committed_count)` when the last speculative step ran via `OxeEngine`'s cross-turn
     /// `WorkspaceSam` bypass (so `spec_rewind` rewinds target + draft state cleanly).
     ws_last_step: Option<(usize, usize)>,
+    #[cfg(test)]
+    sampled_tree_steps: usize,
 }
 
 // Moved to `model::mtp` so `oxe admission` resolves the very same defaults.
@@ -598,6 +600,8 @@ impl OxeEngine {
             ws_commit_taps: Vec::new(),
             indent_table,
             ws_last_step: None,
+            #[cfg(test)]
+            sampled_tree_steps: 0,
         })
     }
     /// Opt-in Hexagon HMX prefill offload (`device`, `device:w8`, `device:fp16`, `emu`, `emu:w8`, `emu:fp16`).
@@ -1516,6 +1520,96 @@ impl OxeEngine {
         self.eng.estimate_slot_kv_bytes(seq_tokens)
     }
 
+    pub(crate) fn can_fork(&self, ubatch: usize) -> bool {
+        #[cfg(feature = "npu-prefill")]
+        if self.eng.npu_prefill_stats().is_some() {
+            return false;
+        }
+        cfg!(target_os = "linux")
+            && self.ubatch == ubatch
+            && self.mtp.is_none()
+            && self.nanbeige_spec.is_none()
+            && self.dflash2.is_none()
+    }
+
+    pub(crate) fn fork_batch(&mut self, count: usize) -> Option<Vec<OxeBatchSlot>> {
+        #[cfg(target_os = "linux")]
+        {
+            // DSpark is eligible only for identical whole prompts (caller).
+            // Flush lazy target taps and require a complete materialized prefix.
+            let mut draft = OxeBatchDraft::new();
+            if self.dspark.is_some() {
+                self.capture_primary_draft(&[], &mut draft);
+                if draft.dspark_kv_pos != self.eng.pos() {
+                    return None;
+                }
+            }
+            let (slots, bytes) = self.eng.fork_prefill(count).ok()?;
+            eprintln!(
+                "oxe: strict fork lanes={} prefix={} copied_bytes={bytes}",
+                count + 1,
+                self.eng.pos()
+            );
+            Some(
+                slots
+                    .into_iter()
+                    .map(|kv| {
+                        let mut private = OxeBatchDraft::new();
+                        private.dspark_kv.clone_from(&draft.dspark_kv);
+                        private.dspark_kv_pos = draft.dspark_kv_pos;
+                        OxeBatchSlot { kv, draft: private }
+                    })
+                    .collect(),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = count;
+            None
+        }
+    }
+
+    pub(crate) fn finish_fork(
+        &mut self,
+        slot: &mut OxeBatchSlot,
+        prompt: &[u32],
+        splits: &[usize],
+        logits: &[f32],
+        gp: &crate::generate::GenParams,
+    ) -> std::result::Result<Vec<f32>, crate::generate::GenError> {
+        let start = slot.pos();
+        slot.draft.sam.extend_slice(prompt);
+        if start == prompt.len() {
+            return Ok(logits.to_vec());
+        }
+        self.eng.swap_slot_kv(&mut slot.kv);
+        let result = (|| {
+            let mut pos = start;
+            let step = self
+                .ubatch
+                .max(1)
+                .saturating_mul(crate::generate::CANCEL_UBATCHES.max(1));
+            for (end, last) in crate::batch::prefill_plan(0, splits, prompt.len(), step) {
+                if end <= pos {
+                    continue;
+                }
+                if gp.cancelled() {
+                    return Err(crate::generate::GenError::Cancelled);
+                }
+                if last {
+                    return Ok(self.prefill(&prompt[pos..end])?.to_vec());
+                }
+                self.prefill_quiet(&prompt[pos..end])?;
+                pos = end;
+            }
+            Err(crate::generate::GenError::Engine(EngineError(
+                "invalid fork tail".into(),
+            )))
+        })();
+        self.eng.swap_slot_kv(&mut slot.kv);
+        result
+    }
+
     /// Allocate a fresh, isolated [`OxeBatchSlot`] (4 KiB demand-paged KV + per-slot SAM/DSpark state).
     pub fn alloc_batch_slot(&self) -> Result<OxeBatchSlot> {
         let kv = self.eng.alloc_slot_kv().map_err(EngineError)?;
@@ -2077,6 +2171,7 @@ impl Engine for OxeEngine {
         self.configure_token_lock_tiers(&remapped);
     }
     fn reset(&mut self) {
+        self.eng.detach_prefix();
         self.ws_last_step = None;
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
@@ -2528,6 +2623,47 @@ impl Engine for OxeEngine {
         }
         Ok(())
     }
+    fn decode_sampled_tree(
+        &mut self,
+        token: u32,
+        retain_logits: bool,
+        choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        let Some(d) = &mut self.dspark else {
+            return Ok(None);
+        };
+        if token as usize >= self.n_vocab {
+            return Err(EngineError(format!("token {token} out of vocab")));
+        }
+        let pending = d
+            .model
+            .kv_len()
+            .saturating_sub(d.model.materialized_kv_len());
+        if pending > 8 {
+            d.flush_pending(team_for(&self.prefill_pool, &self.pool, pending));
+        }
+        let mut out = Vec::new();
+        if !d.try_sampled_tree(&self.eng, &self.pool, token, &mut out, choose) {
+            return Ok(None);
+        }
+        self.ws_last_step = None;
+        #[cfg(test)]
+        {
+            self.sampled_tree_steps += 1;
+        }
+        let rows = if retain_logits {
+            d.last_path()
+                .iter()
+                .map(|&lane| self.eng.logits_lane(lane).to_vec())
+                .collect()
+        } else {
+            vec![Vec::new(); out.len()]
+        };
+        self.observe_sam_scope(&[token]);
+        self.observe_sam_scope(&out[..out.len() - 1]);
+        Ok(Some((out, rows)))
+    }
+
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
         if self.mtp.is_none()
             && self.dspark.is_none()
@@ -3230,3 +3366,7 @@ mod npu_tests {
         );
     }
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[path = "tests_sampled_tree.rs"]
+mod tests_sampled_tree;

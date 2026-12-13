@@ -1,0 +1,186 @@
+//! Live request path with tiny, deterministic target and draft weights.
+use super::*;
+use crate::generate::{GenError, GenParams, StopType, Worker};
+use crate::sampling::SamplingParams;
+use crate::service::{handle, Config, Reply, State};
+use crate::tests_hotfix::synthetic_tokenizer;
+use serde_json::json;
+use std::sync::Arc;
+
+#[tokio::test]
+async fn sampled_tree_http_and_partial_rewind() {
+    let dir = std::env::temp_dir().join(format!("oxe-server-sampled-tree-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("target.gguf");
+    let draft = dir.join("draft.gguf");
+    model::testkit::mini_minicpm5_model(&target);
+    model::testkit::mini_dspark_model(&draft);
+    let open = || {
+        let engine = OxeEngine::open_cache(
+            &target,
+            Some(&draft),
+            &[0],
+            None,
+            8,
+            256,
+            7,
+            Some(dir.join("cache")),
+        )
+        .unwrap();
+        let mut w = Worker::new(engine, 4);
+        w.ubatch = 8;
+        w.mtp_sampled = true;
+        w.trace_logits = Some(Vec::new());
+        w
+    };
+    let prompt = [1, 7, 13, 19, 23, 31, 41, 11];
+    let tok = synthetic_tokenizer();
+    let mut w = open();
+    let mut serial = open();
+    serial.mtp_sampled = false;
+    let mut p = GenParams {
+        n_predict: 9,
+        n_probs: 4,
+        cache_prompt: false,
+        sampling: SamplingParams {
+            temperature: 0.85,
+            top_k: 9,
+            top_p: 0.82,
+            min_p: 0.1,
+            seed: 17,
+            frequency_penalty: 0.5,
+            presence_penalty: 0.4,
+            logit_bias: vec![(39, 1.25)],
+        },
+        ..Default::default()
+    };
+    let want = serial.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+    let got = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+    assert!(w.engine.sampled_tree_steps > 0);
+    assert_eq!(got.tokens.len(), 9);
+    assert_eq!(got.tokens, want.tokens);
+    assert_eq!(w.trace_logits, serial.trace_logits);
+    assert_eq!(got.probs.len(), 9);
+    for (a, b) in got.probs.iter().zip(&want.probs) {
+        assert_eq!(a.prob.to_bits(), b.prob.to_bits());
+        assert_eq!(a.top.len(), 4);
+        for (l, r) in a.top.iter().zip(&b.top) {
+            assert_eq!((l.id, l.prob.to_bits()), (r.id, r.prob.to_bits()));
+        }
+    }
+
+    // Probe the actual draft for an anchor, then force its first child
+    // through the request sampler. Every early exit below has KV to rewind.
+    let mut probe = open();
+    probe.engine.prefill(&prompt).unwrap();
+    let anchor = 42;
+    let (out, verified) = probe
+        .engine
+        .decode_sampled_tree(anchor, true, &mut |_, _, d| d.unwrap_or(7))
+        .unwrap()
+        .unwrap();
+    assert!(out.len() > 1);
+    let child = out[0];
+    // Replay the actual point proposal and root logits with fresh Leviathan
+    // draws. Check every marginal, including target mass outside the draft.
+    let params = SamplingParams {
+        temperature: 1.2,
+        top_k: 7,
+        top_p: 0.95,
+        min_p: 0.02,
+        ..Default::default()
+    };
+    let expected = crate::sampling::sample_distribution(&verified[0], &params);
+    assert!(expected.len() >= 2);
+    let mut sampler = crate::sampling::Sampler::new(params);
+    let mut counts = vec![0; verified[0].len()];
+    for _ in 0..50_000 {
+        counts[sampler.tree_draw(&verified[0], Some(child)) as usize] += 1;
+    }
+    for (id, prob) in expected {
+        let count = std::mem::take(&mut counts[id as usize]);
+        assert!((f64::from(count) / 50_000. - prob).abs() < 0.015);
+    }
+    assert_eq!(counts.iter().sum::<i32>(), 0);
+
+    p.sampling.logit_bias = vec![(anchor, 100.)];
+    if child != anchor {
+        p.sampling.logit_bias.push((child, 80.));
+        p.sampling.presence_penalty = 100.;
+    }
+    p.n_predict = 2;
+    let limited = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+    assert_eq!(limited.tokens, [anchor, child]);
+    assert!(limited.timings.draft_n_accepted > 0);
+    assert_eq!(w.engine.n_past(), prompt.len() + 1);
+    p.stop = vec![limited.text.clone()];
+    p.n_predict = 8;
+    let stopped = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+    assert_eq!(stopped.stop, StopType::Word);
+    assert!(stopped.text.is_empty());
+    assert_eq!(w.engine.n_past(), prompt.len() + 1);
+    p.stop.clear();
+    assert!(matches!(
+        w.generate(&tok, &prompt, &p, &mut |part| part.n_decoded < 2),
+        Err(GenError::Cancelled)
+    ));
+    assert_eq!(w.engine.n_past(), prompt.len() + 1);
+    assert_eq!(w.engine.n_past(), w.cache.tokens.len());
+
+    let before = w.engine.sampled_tree_steps;
+    let cfg = Config {
+        model_name: "mini".into(),
+        fast_alias: None,
+        model_path: target.display().to_string(),
+        chat_opts: Default::default(),
+        fingerprint: "tree-test".into(),
+        slots: true,
+        idle_reprefill: false,
+        engine_status: None,
+    };
+    let state = Arc::new(State::new(cfg, tok, w).unwrap());
+    let body = json!({"prompt":prompt,"temperature":0.8,"max_tokens":5,"logprobs":3,"seed":42});
+    let Reply::Json(status, response) = handle(
+        state.clone(),
+        "POST",
+        "/v1/completions",
+        "",
+        &serde_json::to_vec(&body).unwrap(),
+    )
+    .await
+    else {
+        panic!("expected JSON")
+    };
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["usage"]["completion_tokens"], 5);
+    assert_eq!(
+        response["choices"][0]["logprobs"]["token_logprobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert!(state.worker.lock().unwrap().engine.sampled_tree_steps > before);
+    // The same HTTP request with speculation disabled must reproduce every
+    // seeded logprob and leave the dispatch count unchanged.
+    let steps = state.worker.lock().unwrap().engine.sampled_tree_steps;
+    let mut plain = body;
+    plain["speculative"] = json!(false);
+    let Reply::Json(200, baseline) = handle(
+        state.clone(),
+        "POST",
+        "/v1/completions",
+        "",
+        &serde_json::to_vec(&plain).unwrap(),
+    )
+    .await
+    else {
+        panic!("expected plain completion")
+    };
+    assert_eq!(response["choices"], baseline["choices"]);
+    assert_eq!(
+        state.worker.lock().unwrap().engine.sampled_tree_steps,
+        steps
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

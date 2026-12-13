@@ -5,7 +5,12 @@ selects these loops. `OXE_ASM_KERNELS=off` selects the original intrinsics.
 This covers `oxe_vl_gemv` and the corresponding lane wrappers. Separate
 ggml entry points are unchanged.
 
-## Results
+See the [native Oryon results](../../docs/lab-notes/ARM64-TSUNAMI-ORYON.md)
+for the current eight-row Q3_K schedule at 1–2 lanes, paired Q5_K
+schedule and timings at every width. The QEMU counts below describe
+the original schedules.
+
+## Original QEMU results
 
 QEMU 7.2.22 user mode with `-cpu max` executed all SDOT and SMMLA paths.
 For each compiler, all **541,824 float outputs** matched its own intrinsics

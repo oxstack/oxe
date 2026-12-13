@@ -58,8 +58,15 @@ int oxe_repack_q3_K_8x8(const void * src, void * dst, int64_t nrows, int64_t k) 
     return oxe_repack_rows<block_q3_K, block_q3_Kx8, make_block_q3_Kx8, 8, QK_K, 8>(src, dst, nrows, k);
 }
 
+#if defined(KERNELS_SYS_WAVE2) && !defined(NO_ASM_KERNELS)
+static_assert(sizeof(block_q8_K) == 292 && sizeof(block_q8_0) == 34);
+extern void oxe_w2_rms_q8k(const float *, const float *, void *, int64_t, float *, float);
+extern void oxe_w2_q8k(const float *, void *, int64_t);
+#endif
 void oxe_quantize_row_q8_K(const float * x, void * y, int64_t k) {
-#if defined(__ARM_NEON)
+#if defined(KERNELS_SYS_WAVE2) && !defined(NO_ASM_KERNELS)
+    oxe_w2_q8k(x, y, k);
+#elif defined(__ARM_NEON)
     block_q8_K * out = (block_q8_K *) y;
     const int64_t nb = k / QK_K;
     const int32x4_t v127 = vdupq_n_s32(127);
@@ -113,6 +120,23 @@ void oxe_quantize_row_q8_K(const float * x, void * y, int64_t k) {
     }
 #else
     quantize_row_q8_K_ref(x, (block_q8_K *) y, k);
+#endif
+}
+
+// One caller-owned 256-float tile regardless of hidden width. k is a positive
+// multiple of QK_K. The fallback uses the original RMS reduction and quantizer.
+void oxe_rms_q8k(const float * x, const float * w, void * y, int64_t k, float * tile, float eps) {
+#if defined(KERNELS_SYS_WAVE2) && !defined(NO_ASM_KERNELS)
+    oxe_w2_rms_q8k(x, w, y, k, tile, eps);
+#else
+    double sum = 0;
+    for (int64_t i = 0; i < k; ++i) sum += (double)(x[i] * x[i]);
+    const float mean = sum / k;
+    const float scale = 1.f / sqrtf(mean + eps);
+    for (int64_t i = 0; i < k; i += QK_K) {
+        for (int j = 0; j < QK_K; ++j) tile[j] = x[i+j] * scale * w[i+j];
+        oxe_quantize_row_q8_K(tile, (block_q8_K *) y + i / QK_K, QK_K);
+    }
 #endif
 }
 

@@ -787,7 +787,13 @@ async fn try_handle_json_schema_request<E: Engine>(
             }
             joined
         };
-        let toks = st.tok.encode(&rendered, false, true);
+        // Avoid doubling BOS when the chat template already emitted `bos_token` (matches `State::render`).
+        let add_special = !st
+            .tok
+            .bos
+            .and_then(|t| st.tok.token_text(t))
+            .is_some_and(|b| !b.is_empty() && rendered.starts_with(b));
+        let toks = st.tok.encode(&rendered, add_special, true);
         if toks.is_empty() {
             return Some(Reply::Json(
                 400,
@@ -818,6 +824,10 @@ async fn try_handle_json_schema_request<E: Engine>(
 
     let stream = b
         .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let include_usage = b
+        .pointer("/stream_options/include_usage")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let post = b
@@ -981,10 +991,19 @@ async fn try_handle_json_schema_request<E: Engine>(
                     if want_logprobs && sent_n < r.probs.len() {
                         attach_chat_logprobs(&mut fin, &r.probs[sent_n..], post);
                     }
-                    format!(
-                        "data: {}\n\ndata: [DONE]\n\n",
-                        serde_json::to_string(&fin).unwrap()
-                    )
+                    if include_usage {
+                        let usage = crate::api::chat_usage_chunk(&meta, &r);
+                        format!(
+                            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            serde_json::to_string(&fin).unwrap(),
+                            serde_json::to_string(&usage).unwrap()
+                        )
+                    } else {
+                        format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            serde_json::to_string(&fin).unwrap()
+                        )
+                    }
                 } else {
                     let mut fin = crate::api::completion_final(
                         &model,

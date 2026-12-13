@@ -3196,3 +3196,65 @@ fn v0517_vl_16lane_all_types_bitwise() {
         }
     }
 }
+
+#[test]
+fn wave2_fused_head_and_rms() {
+    let mut rng = Rng::new(421);
+    let k = 512;
+    let x = tile_x(16, k, &mut rng);
+    let w = tile_x(1, k, &mut rng);
+    for ty in [QType::Q4K, QType::Q6K, QType::Q8_0] {
+        let n = 256 + ty.nr();
+        let rows = random_rows(ty, n, k, &mut rng);
+        let mut packed = vec![0; rows.len()];
+        repack(ty, &rows, &mut packed, n, k);
+        let mut quant = vec![vec![0u8; ty.act().bytes(k)]; 16];
+        let mut expected = Vec::new();
+        for (input, act) in x.chunks_exact(k).zip(&mut quant) {
+            let mut norm = vec![0.; k];
+            ops::rms_norm_mul(input, &w, &mut norm, 1e-5);
+            quantize_act(ty.act(), &norm, act);
+            if ty.act() == ActType::Q8K {
+                let mut fused = vec![0; act.len()];
+                ops::rms_norm_mul_q8k(input, &w, &mut fused, &mut [0.; QK_K], 1e-5);
+                assert_eq!(&fused, act);
+            }
+            let mut logits = vec![0.; n];
+            gemv(ty, k, &mut logits, &packed, act);
+            let mut best = (0, f32::NEG_INFINITY);
+            for (i, v) in logits.into_iter().enumerate() {
+                if v > best.1 {
+                    best = (i, v);
+                }
+            }
+            expected.push(best);
+        }
+        let acts: Vec<_> = quant.iter().map(Vec::as_slice).collect();
+        let mut scratch = vec![0.; 16 * 256];
+        for nl in 1..=16 {
+            let mut best = vec![(0, 0.); nl];
+            assert!(gemv_lanes_top1(
+                ty,
+                k,
+                &packed,
+                &acts[..nl],
+                &mut scratch,
+                &mut best
+            ));
+            for (a, b) in best.iter().zip(&expected) {
+                assert_eq!((a.0, a.1.to_bits()), (b.0, b.1.to_bits()));
+            }
+        }
+        packed.fill(0);
+        let mut best = [(1, 1.)];
+        assert!(gemv_lanes_top1(
+            ty,
+            k,
+            &packed,
+            &acts[..1],
+            &mut scratch,
+            &mut best
+        ));
+        assert_eq!(best[0], (0, 0.));
+    }
+}

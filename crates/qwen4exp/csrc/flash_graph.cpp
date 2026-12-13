@@ -302,7 +302,26 @@ struct Qwen4AttnShared {
     std::vector<uint8_t> paged_v;
 };
 
+// One context owns the bounds for its compact pooled keys. Derived data
+// stays outside serialized KV. Layout and block size match qsa_exact_prune.rs.
+constexpr int64_t FG_QSA_BLOCK = 128;
+struct FgQsaEnvelope {
+    float lo[IDX_D], hi[IDX_D];
+    uint32_t state;
+};
+static_assert(sizeof(FgQsaEnvelope) == 1028);
+extern "C" bool fg_qsa_exact_enabled();
+
 struct fg_ctx {
+    std::unique_ptr<FgQsaEnvelope[]> bounds[N_LAYER];
+    size_t bound_count = 0;
+    void invalidate_bounds() {
+        for (auto & layer : bounds) {
+            if (layer) {
+                for (size_t i = 0; i < bound_count; ++i) layer[i].state = 0;
+            }
+        }
+    }
     fg_model * m = nullptr;
     uint32_t n_ctx = 0;
     bool kv_v_q4 = false;
@@ -2251,6 +2270,11 @@ static inline bool fg_qsa_skip_iq_enabled() {
     return g_qsa_skip_iq_override.load(std::memory_order_relaxed) != 0;
 }
 
+// Rust qsa_shared_scan, one worker's disjoint columns of the graph score matrix.
+extern "C" bool fg_qsa_shared_scores(const uint16_t * keys, size_t count,
+                                     const void * const * queries, bool half,
+                                     float * const * scores, size_t branches, FgQsaEnvelope * blocks, size_t k);
+
 static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * pooled_st  = dst->src[0]; // F16 [IDX_D, n_cells] or contiguous pk_l [IDX_D, n_ctx/KPOOL+1]
     const ggml_tensor * q          = dst->src[1]; // F32 [IDX_D, IDX_H, n_tokens] (or dummy when skip_q != 0)
@@ -2307,9 +2331,62 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         return;
     }
 
+    // Each worker owns whole blocks. Never drop pinned candidates or
+    // reuse metadata across layers, noncanonical layouts or prefill tiles.
+    auto * bounds = sh && sh->ctx && nt_full <= FG_GRAPH_SLOTS && !pin_sink_local &&
+        layer_il >= 0 && layer_il < N_LAYER && pooled_st == sh->ctx->pk_l[layer_il] &&
+        is_pk_contig && n_pool > FG_QSA_BLOCK && n_top_pool > 0 &&
+        n_pool / FG_QSA_BLOCK <= (int64_t) sh->ctx->bound_count
+        ? sh->ctx->bounds[layer_il].get() : nullptr;
+
+    // Score the common fully visible range once per worker. Keep the graph's
+    // global top-k merge, fast pins, virtual pools and tail emission unchanged.
+    static_assert(IDX_D == 128 && IDX_H == 4 && KPOOL == 4 && FG_GRAPH_SLOTS == 25);
+    auto shared_prefix = [&](int64_t begin, int64_t end, int64_t b, const int64_t * valid,
+                             const uint16_t * const * masks, const auto & queries, float * scores) {
+        if ((b < 2 && !bounds) || b > FG_GRAPH_SLOTS || begin >= end || !is_pk_contig ||
+            pooled_st->nb[1] != IDX_D * sizeof(uint16_t)) return begin;
+#if defined(__ARM_FEATURE_FP16_FML)
+        constexpr bool half = true;
+#else
+        constexpr bool half = false;
+        if (q->nb[1] != IDX_D * sizeof(float)) return begin;
+#endif
+        // All-fit rows can have uninitialized queries on the prefill path.
+        const void * rows[FG_GRAPH_SLOTS];
+        const uint16_t * pm[FG_GRAPH_SLOTS];
+        float * dst_rows[FG_GRAPH_SLOTS];
+        int n = 0;
+        for (int64_t j = 0; j < b; ++j) {
+            if (valid[j] <= n_top_pool) continue;
+            rows[n] = queries[j][0];
+            pm[n] = masks[j];
+            dst_rows[n++] = scores + j * n_pool + begin;
+        }
+        if (n == 0 || (n < 2 && !bounds)) return begin;
+        // Each completed pool i is represented by its last cell, 4*i+3.
+        // Leave padding, additive bias and partially visible suffixes to the
+        // original scorer. Never read beyond the physical pk_l allocation.
+        int64_t stop = begin;
+        while (stop < end && stop < pooled_st->ne[1] && pcells[stop] == KPOOL * stop + KPOOL - 1) {
+            int j = 0;
+            while (j < n && pm[j][stop] == 0) ++j;
+            if (j != n) break;
+            ++stop;
+        }
+        if (stop == begin) return begin;
+        const auto * keys = (const uint16_t *) pooled_st->data + IDX_D * begin;
+        const int64_t full = stop - stop % FG_QSA_BLOCK;
+        if (bounds && begin % FG_QSA_BLOCK == 0 && full - begin >= 2 * n_top_pool &&
+            fg_qsa_shared_scores(keys, full - begin, rows, half, dst_rows, n,
+                                 bounds + begin / FG_QSA_BLOCK, n_top_pool)) return full;
+        return n >= 2 && fg_qsa_shared_scores(keys, stop - begin, rows, half, dst_rows, n, nullptr, 0)
+            ? stop : begin;
+    };
+
     // Parallel key-split path for decode / MTP verify (nt <= FG_GRAPH_SLOTS): shares every F16 pooled key load
     // across all nt tokens and stripes n_pool linearly across all nth cores.
-    if (sh && nt <= FG_GRAPH_SLOTS && nth > 1) {
+    if (sh && nt <= FG_GRAPH_SLOTS && (nth > 1 || nt >= 2 || bounds)) {
         int64_t max_nv = 0;
         int64_t nv_t[FG_GRAPH_SLOTS] = {};
         for (int64_t t = 0; t < nt; ++t) {
@@ -2350,9 +2427,20 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             pm_f16[t] = (const ggml_fp16_t *) ((const char *) pool_mask->data + (size_t) t * pool_mask->nb[1]);
             pm_raw[t] = reinterpret_cast<const uint16_t *>(pm_f16[t]);
         }
-        const int64_t ip0 = n_pool * ith / nth;
-        const int64_t ip1 = n_pool * (ith + 1) / nth;
-        for (int64_t ip = ip0; ip < ip1; ++ip) {
+        auto split = [&](int worker) {
+            const int64_t ip = n_pool * worker / nth;
+            return bounds && worker < nth ? ip - ip % FG_QSA_BLOCK : ip;
+        };
+        const int64_t ip0 = split(ith);
+        const int64_t ip1 = split(ith + 1);
+        const auto start = shared_prefix(ip0, ip1, nt, nv_t, pm_raw,
+#if defined(__ARM_FEATURE_FP16_FML)
+                                         qh,
+#else
+                                         qs,
+#endif
+                                         sh->qsa_scores.data());
+        for (int64_t ip = start; ip < ip1; ++ip) {
             bool any_valid = false;
             for (int64_t t = 0; t < nt; ++t) {
                 if (pm_raw[t][ip] != 0xFC00u) {
@@ -2487,7 +2575,14 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         }
         tscores.resize((size_t) bn * (size_t) n_pool);
-        for (int64_t ip = 0; ip < n_pool; ++ip) {
+        const auto start = shared_prefix(0, n_pool, bn, nv_b, pm_raw,
+#if defined(__ARM_FEATURE_FP16_FML)
+                                         qh,
+#else
+                                         qs,
+#endif
+                                         tscores.data());
+        for (int64_t ip = start; ip < n_pool; ++ip) {
             bool any_valid = false;
             for (int64_t j = 0; j < bn; ++j) {
                 if (nv_b[j] > n_top_pool && pm_raw[j][ip] != 0xFC00u) {
@@ -9796,7 +9891,7 @@ static void fg_qsa_k_write_and_pool_op(ggml_tensor * dst, int ith, int nth, void
 //   - Compact 3-src mode (`src = {pk_l, pooled_new, new_pool_rep}`): writes only `pk_l[il]` [IDX_D, n_ctx/KPOOL+1].
 //   - Legacy 4-src mode  (`src = {pooled_st, pooled_new, new_pool_rep, pk_l}`): writes both `pooled_st` and `pk_l`.
 // dst = F32 [1] (explicit dependency token for fg_qsa_select_op).
-static void fg_qsa_pool_write_op(ggml_tensor * dst, int ith, int nth, void *) {
+static void fg_qsa_pool_write_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const bool compact_only    = (dst->src[3] == nullptr);
     ggml_tensor * pooled_st    = compact_only ? nullptr : dst->src[0];
     const ggml_tensor * pnew   = dst->src[1];
@@ -9811,6 +9906,16 @@ static void fg_qsa_pool_write_op(ggml_tensor * dst, int ith, int nth, void *) {
     char * pk_base             = pk ? (char *) pk->data : nullptr;
     const size_t pk_nb1        = pk ? pk->nb[1] : 0;
     const int64_t pk_cap       = pk ? pk->ne[1] : 0;
+    // The dependency token orders all writes before selection. Use a
+    // single invalidator even if several writers touch the same block.
+    if (ith == 0 && ud) {
+        auto * blocks = static_cast<FgQsaEnvelope *>(ud);
+        for (int64_t g = 0; g < n_new_g; ++g) {
+            const int64_t pool = reps[g] / KPOOL;
+            if (reps[g] % KPOOL == KPOOL - 1 && pool / FG_QSA_BLOCK < (pk_cap - 1) / FG_QSA_BLOCK)
+                blocks[pool / FG_QSA_BLOCK].state = 0;
+        }
+    }
     const int64_t g0 = (n_new_g <= 4) ? (ith == 0 ? 0 : n_new_g) : (n_new_g * ith / nth);
     const int64_t g1 = (n_new_g <= 4) ? (ith == 0 ? n_new_g : n_new_g) : (n_new_g * (ith + 1) / nth);
     for (int64_t g = g0; g < g1; ++g) {
@@ -11061,7 +11166,7 @@ struct G {
             pooled_new = ggml_reshape_2d(ctx0, pooled_new, IDX_D, n_new_g);
             cb(pooled_new, "indexer_pool_k_new", il);
             ggml_tensor * pw_a[3] = {c.pk_l[il], pooled_new, new_pool_rep};
-            ggml_tensor * pw = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, pw_a, 3, fg_qsa_pool_write_op, GGML_N_TASKS_MAX, nullptr);
+            ggml_tensor * pw = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, pw_a, 3, fg_qsa_pool_write_op, GGML_N_TASKS_MAX, c.bounds[il].get());
             cb(pw, "qsa_pool_write", il);
             ggml_build_forward_expand(gf, pw);
             return pw;
@@ -12828,7 +12933,7 @@ struct G {
             pooled_new = ggml_reshape_2d(ctx0, pooled_new, IDX_D, s.n_new_g);
             cb(pooled_new, "indexer_pool_k_new", il);
             ggml_tensor * pw_a[3] = {c.pk_l[il], pooled_new, s.new_pool_rep};
-            ggml_tensor * pw = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, pw_a, 3, fg_qsa_pool_write_op, GGML_N_TASKS_MAX, nullptr);
+            ggml_tensor * pw = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, pw_a, 3, fg_qsa_pool_write_op, GGML_N_TASKS_MAX, c.bounds[il].get());
             cb(pw, "qsa_pool_write", il);
             ggml_build_forward_expand(gf, pw);
             return pw;
@@ -14397,6 +14502,17 @@ fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg
     }
     c->p_l = ggml_new_tensor_2d(c->sctx, GGML_TYPE_F32, PLE_HIST * HC * m->shape.embedding, 1);
     ggml_set_name(c->p_l, "cache_p_l1");
+    // Opt-in only. Cap total per-context directory memory at 32 MiB.
+    const size_t blocks = n_ctx / KPOOL / FG_QSA_BLOCK;
+    if (compact_idx && blocks >= 8 && blocks <= 8192 && fg_qsa_exact_enabled()) {
+        size_t budget = 32u << 20;
+        c->bound_count = blocks;
+        for (int il = 0; il < m->shape.layers && il < N_LAYER; ++il) {
+            if (is_recr(il) || blocks * sizeof(FgQsaEnvelope) > budget) continue;
+            c->bounds[il].reset(new (std::nothrow) FgQsaEnvelope[blocks]());
+            if (c->bounds[il]) budget -= blocks * sizeof(FgQsaEnvelope);
+        }
+    }
     ggml_tensor * first_kv = nullptr;
     for (int il = 0; il < m->shape.layers; ++il) {
         if (!is_recr(il)) {
@@ -14518,6 +14634,7 @@ size_t fg_ctx_indexer_k_bytes(const fg_ctx * c) {
     if (!c || !c->m) return 0;
     size_t n = 0;
     for (int il = 0; il < c->m->shape.layers; ++il) {
+        if (c->bounds[il]) n += c->bound_count * sizeof(FgQsaEnvelope);
         if (c->pk_l[il]) n += ggml_nbytes(c->pk_l[il]);
         if (c->ik_tail[il]) n += ggml_nbytes(c->ik_tail[il]);
         if (c->ik_l[il]) n += ggml_nbytes(c->ik_l[il]);
@@ -14526,6 +14643,7 @@ size_t fg_ctx_indexer_k_bytes(const fg_ctx * c) {
 }
 
 void fg_ctx_clear(fg_ctx * c) {
+    c->invalidate_bounds();
     char * base = (char *) ggml_backend_buffer_get_base(c->sbuf);
     const size_t total = ggml_backend_buffer_get_size(c->sbuf);
     std::memset(base, 0, c->kv_sbuf_off);
@@ -14651,6 +14769,7 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
     const uint32_t pos = (uint32_t) src->toks.size();
     // Copy recurrent state in full, and only active [0..pos) rows of each KV/indexer tensor so
     // untouched tail pages stay lazily unmapped via MADV_DONTNEED.
+    dst->invalidate_bounds();
     std::memcpy(ggml_backend_buffer_get_base(dst->sbuf), ggml_backend_buffer_get_base(src->sbuf), src->kv_sbuf_off);
     if (src->gdn_bank != 0 && src->s_alt_mem) {
         const size_t layer_bytes = (size_t) src->m->shape.ssm_state() * sizeof(float);
@@ -14744,11 +14863,13 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
 
 uint32_t fg_ctx_pos(const fg_ctx * c) { return (uint32_t) c->toks.size(); }
 void * fg_ctx_state_data(fg_ctx * c) {
+    c->invalidate_bounds();
     c->normalize_gdn_bank0();
     return ggml_backend_buffer_get_base(c->sbuf);
 }
 void fg_ctx_get_tokens(const fg_ctx * c, int32_t * out) { std::copy(c->toks.begin(), c->toks.end(), out); }
 void fg_ctx_set_tokens(fg_ctx * c, const int32_t * toks, uint32_t n) {
+    c->invalidate_bounds();
     c->toks.assign(toks, toks + n);
     c->fresh = n == 0;
     c->gdn_bank = 0;
@@ -15356,6 +15477,7 @@ int fg_ctx_save_compact_cb(fg_ctx * c, int (*cb)(void * user, const char * data,
     return rc;
 }
 int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
+    c->invalidate_bounds();
     if (pos > c->n_ctx) return -1;
     c->gdn_bank = 0;
     const char * p = (const char *) buf;

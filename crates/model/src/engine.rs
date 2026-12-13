@@ -714,6 +714,7 @@ struct MultiSlotRun {
 /// Matches the engine's exact KV & recurrent buffer layout using demand-paged 4 KiB anonymous
 /// memory so untouched context positions consume 0 physical RAM.
 pub struct SlotKv {
+    shared_prefix: bool,
     _arena: Mapping,
     n_ctx: usize,
     n_att: usize,
@@ -753,6 +754,9 @@ impl Drop for SlotKv {
 }
 
 impl SlotKv {
+    pub fn shares_prefix(&self) -> bool {
+        self.shared_prefix
+    }
     /// Current logical sequence length (tokens committed in this slot's KV).
     #[inline]
     pub fn pos(&self) -> usize {
@@ -817,6 +821,10 @@ impl SlotKv {
 
     /// Reset and release physical pages (`MADV_DONTNEED`) back to the OS for idle slots.
     pub fn release_pages(&mut self) {
+        if self.shared_prefix {
+            self.reset();
+            return;
+        }
         self.pos = 0;
         self.hw = 0;
         self.cur_slot = 0;
@@ -998,6 +1006,7 @@ pub struct Engine<'a> {
     pub cfg: EngineConfig,
     pub n_ctx: usize,
     _state: Mapping,
+    shared_prefix: bool,
     _kv_arena: Mapping,
     x2: LBuf<f32>,
     x1: LBuf<f32>,
@@ -2268,6 +2277,7 @@ impl<'a> Engine<'a> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(ATTN_TILED_MIN_KV),
             _state: state,
+            shared_prefix: false,
             _kv_arena: kv_arena,
             threads: (0..n)
                 .map(|_| {
@@ -3578,6 +3588,131 @@ impl<'a> Engine<'a> {
         fixed_bytes.saturating_add(demand_kv)
     }
 
+    /// Freeze just the initialized rows of a completed strict prefill. One sparse,
+    /// sealed RAM file backs all B private mappings. Attention sees the ordinary
+    /// contiguous layout (including V padding), so the reduction order is unchanged.
+    /// No live mapping is replaced until every allocation and copy has succeeded.
+    #[cfg(target_os = "linux")]
+    pub fn fork_prefill(&mut self, followers: usize) -> std::io::Result<(Vec<SlotKv>, usize)> {
+        use std::io::Error;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::fs::FileExt;
+
+        let invalid = || Error::other("invalid prefill fork layout");
+        let pos = self.pos();
+        let cur = self.cur_slot.load(Relaxed);
+        if !(1..MAX_BATCH_SLOTS).contains(&followers)
+            || pos == 0
+            || pos > self.n_ctx
+            || cur >= self.n_slots
+            || self.is_fast_mode()
+            || self.hw.load(Relaxed) != pos
+        {
+            return Err(invalid());
+        }
+        // Prove the upper bounds of the shared serializer's index products
+        // before it constructs any slices, including transposed and Q8 rows.
+        let d = &self.plan.desc;
+        let product = |dims: &[usize]| {
+            dims.iter()
+                .try_fold(1usize, |n, &x| n.checked_mul(x))
+                .ok_or_else(invalid)
+        };
+        let heads = product(&[self.n_att, d.n_head_kv])?;
+        let f16 = product(&[heads, self.n_ctx, d.head_dim])?;
+        let packed = product(&[heads, self.n_ctx, kv8::row_bytes(d.head_dim)])?;
+        if self.v_stride < self.n_ctx && !self.kv.v8()
+            || (self.kv.k8() || self.kv.v8()) && !d.head_dim.is_multiple_of(kv8::QK)
+            || self.kcache.len != if self.kv.k8() { 0 } else { f16 }
+            || self.kcache8.len != if self.kv.k8() { packed } else { 0 }
+            || self.vcache8.len != if self.kv.v8() { packed } else { 0 }
+            || self.vcache.len
+                != if self.kv.v8() {
+                    0
+                } else {
+                    product(&[heads, d.head_dim, self.v_stride])?
+                }
+            || self.conv_state.len != product(&[self.n_slots, self.conv_len_all])?
+            || self.ssm_state.len != product(&[self.n_slots, self.ssm_len_all])?
+        {
+            return Err(invalid());
+        }
+        let len = self._kv_arena.len();
+        // SAFETY: static NUL-terminated name. File exclusively owns the returned fd.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"oxe-prefix".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        // SAFETY: successful memfd_create above transferred a fresh descriptor.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        file.set_len(u64::try_from(len).map_err(|_| invalid())?)?;
+        let mut copied = 0usize;
+        // Reuse the state serializer's exact layout walk. Preserve each row's
+        // original arena offset instead of packing out the unused context.
+        self.visit_state_rows(|bytes| {
+            let off = (bytes.as_ptr() as usize)
+                .checked_sub(self._kv_arena.base() as usize)
+                .ok_or_else(invalid)?;
+            if off.checked_add(bytes.len()).is_none_or(|end| end > len) {
+                return Err(invalid());
+            }
+            file.write_all_at(bytes, u64::try_from(off).map_err(|_| invalid())?)?;
+            copied = copied.checked_add(bytes.len()).ok_or_else(invalid)?;
+            Ok(())
+        })?;
+        // SAFETY: no writable shared mappings, valid fd. Prevent truncation/SIGBUS
+        // and mutation even if a descriptor is reopened via /proc.
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
+            return Err(Error::last_os_error());
+        }
+        let mut slots = Vec::with_capacity(followers + 1);
+        for _ in 0..=followers {
+            let mut s = self.alloc_slot_kv().map_err(Error::other)?;
+            if s._arena.len() != len {
+                return Err(invalid());
+            }
+            // SAFETY: replace exactly this fresh, page-aligned, unexposed mapping.
+            // Mapping retains sole munmap ownership. All Raw offsets are identical.
+            let addr = unsafe {
+                libc::mmap(
+                    s._arena.base().cast(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_FIXED | libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if addr == libc::MAP_FAILED {
+                return Err(Error::last_os_error());
+            }
+            s.shared_prefix = true;
+            s.pos = pos;
+            s.hw = pos;
+            s.cur_slot = cur;
+            slots.push(s);
+        }
+        self.swap_slot_kv(&mut slots.pop().unwrap());
+        Ok((slots, copied))
+    }
+
+    /// Drop a private file mapping before reuse. DONTNEED would restore file
+    /// contents, and zero-filling every shared page would unnecessarily COW it.
+    pub fn detach_prefix(&mut self) {
+        if self.shared_prefix {
+            if let Ok(mut fresh) = self.alloc_slot_kv() {
+                self.swap_slot_kv(&mut fresh);
+            }
+        }
+    }
+
     /// Allocate an independent [`SlotKv`] with the exact KV + recurrent layout of this engine,
     /// backed by demand-paged 4 KiB anonymous memory so untouched positions consume 0 physical RAM.
     pub fn alloc_slot_kv(&self) -> Result<SlotKv, String> {
@@ -3601,6 +3736,7 @@ impl<'a> Engine<'a> {
         // 2 MiB transparent hugepages for untouched positions.
         advise_no_thp(&arena, 0, arena.len());
         Ok(SlotKv {
+            shared_prefix: false,
             n_ctx: self.n_ctx,
             n_att: self.n_att,
             kv: self.kv,
@@ -3649,6 +3785,7 @@ impl<'a> Engine<'a> {
     /// path (CPU or Hexagon HMX NPU).
     pub fn swap_slot_kv(&mut self, slot: &mut SlotKv) {
         self.check_slot_compat(slot);
+        std::mem::swap(&mut self.shared_prefix, &mut slot.shared_prefix);
         std::mem::swap(&mut self._kv_arena, &mut slot._arena);
         std::mem::swap(&mut self.kcache, &mut slot.kcache);
         std::mem::swap(&mut self.vcache, &mut slot.vcache);
@@ -3753,6 +3890,15 @@ impl<'a> Engine<'a> {
     /// layer (MTP layer included when the engine has one) K rows then V^T rows, f16 bits, then
     /// the recurrent state (conv, S) of the current slot, f32; all little-endian, raw.
     pub fn write_state(&self, w: &mut dyn std::io::Write) -> std::io::Result<()> {
+        self.visit_state_rows(|bytes| w.write_all(bytes))
+    }
+
+    /// Visits live slices in-place, in the disk ABI order. Never stage or
+    /// concatenate rows here: the fork also uses their in-arena addresses.
+    fn visit_state_rows(
+        &self,
+        mut visit: impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         #[cfg(feature = "f32-reference")]
         if self.f32_reference.is_some() {
             return Err(std::io::Error::new(
@@ -3775,26 +3921,26 @@ impl<'a> Engine<'a> {
                 for h in 0..d.n_head_kv {
                     if self.kv.k8() {
                         let at = self.k8row(ai, h, 0);
-                        w.write_all(self.kcache8.at(at..at + n * rb))?;
+                        visit(self.kcache8.at(at..at + n * rb))?;
                     } else {
                         let at = ai * kv_len + h * self.n_ctx * hd;
-                        w.write_all(bytes(self.kcache.at(at..at + n * hd)))?;
+                        visit(bytes(self.kcache.at(at..at + n * hd)))?;
                     }
                 }
                 if self.kv.v8() {
                     for h in 0..d.n_head_kv {
                         let at = self.v8row(ai, h, 0);
-                        w.write_all(self.vcache8.at(at..at + n * rb))?;
+                        visit(self.vcache8.at(at..at + n * rb))?;
                     }
                 } else {
                     for j in 0..kvw {
                         let at = self.vrow(ai, j);
-                        w.write_all(bytes(self.vcache.at(at..at + n)))?;
+                        visit(bytes(self.vcache.at(at..at + n)))?;
                     }
                 }
             }
-            w.write_all(bytes(self.conv_state.at(cr)))?;
-            w.write_all(bytes(self.ssm_state.at(sr)))?;
+            visit(bytes(self.conv_state.at(cr)))?;
+            visit(bytes(self.ssm_state.at(sr)))?;
         }
         Ok(())
     }
@@ -15759,6 +15905,115 @@ mod w5c_tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn multi_slot_fork_four_steps_exact_state_and_logits() {
+        let dir = std::env::temp_dir().join(format!("oxe-fork-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = sched::Pool::new(&[0, 1], std::time::Duration::ZERO).unwrap();
+        for hybrid in [false, true] {
+            let path = dir.join(format!("model-{hybrid}.gguf"));
+            if hybrid {
+                crate::testkit::mini_model(&path);
+            } else {
+                crate::testkit::mini_minicpm5_model(&path);
+            }
+            let g = gguf::Gguf::open(&path).unwrap();
+            let d = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+            let plan = crate::plan::Plan::build(&g.header, &d, 2, 256).unwrap();
+            let ws = crate::weights::WeightStore::load(
+                g,
+                &plan,
+                &crate::weights::LoadOptions {
+                    threads: 2,
+                    cache_dir: Some(dir.join("cache")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            for kv in [KvType::F16, KvType::K8, KvType::V8, KvType::KV8] {
+                let make = || {
+                    Engine::with_options(
+                        &plan,
+                        &ws,
+                        EngineConfig {
+                            n_ctx: 256,
+                            logits: true,
+                            trace: false,
+                            profile: false,
+                        },
+                        EngineOptions {
+                            verify_lanes: 8,
+                            mtp: None,
+                            kv_type: Some(kv),
+                        },
+                    )
+                    .unwrap()
+                };
+                let state = |e: &Engine| {
+                    let mut buf = Vec::new();
+                    e.write_state(&mut buf).unwrap();
+                    buf
+                };
+                let bits = |xs: &[f32]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                let mut eng = make();
+                let prompt: Vec<_> = (0..73).map(|i| 2 + i % 57).collect();
+                eng.prefill(&pool, &prompt, 64);
+                let mut slots = eng.fork_prefill(3).unwrap().0;
+                let refs: Vec<_> = (0..4)
+                    .map(|_| {
+                        let r = make();
+                        r.prefill(&pool, &prompt, 64);
+                        assert_eq!(bits(r.logits()), bits(eng.logits()));
+                        r
+                    })
+                    .collect();
+                for step in 0..=4 {
+                    assert!(
+                        state(&eng) == state(&refs[0]),
+                        "primary step={step} {kv:?} hybrid={hybrid}"
+                    );
+                    for (s, r) in slots.iter_mut().zip(&refs[1..]) {
+                        eng.with_slot_kv(s, |e| {
+                            assert!(
+                                state(e) == state(r),
+                                "fork step={step} {kv:?} hybrid={hybrid}"
+                            )
+                        });
+                    }
+                    if step == 4 {
+                        break;
+                    }
+                    let toks = [[3 + step], [12 + step], [21 + step], [40 + step]];
+                    let mut seqs: Vec<_> = std::iter::once(None)
+                        .chain(slots.iter_mut().map(Some))
+                        .zip(&toks)
+                        .map(|(slot, t)| MultiSlotSeq { slot, tokens: t })
+                        .collect();
+                    let out = eng.verify_multi_slot(&pool, &mut seqs);
+                    for (i, r) in refs.iter().enumerate() {
+                        r.step(&pool, toks[i][0]);
+                        assert_eq!(
+                            bits(eng.logits_lane(out.lane_starts[i])),
+                            bits(r.logits()),
+                            "step={step} lane={i} {kv:?} hybrid={hybrid}"
+                        );
+                    }
+                    eng.commit_multi_slot(&mut seqs, &[1; 4]);
+                }
+                slots[0].release_pages();
+                eng.with_slot_kv(&mut slots[0], |e| {
+                    e.prefill(&pool, &prompt[..5], 64);
+                    let r = make();
+                    r.prefill(&pool, &prompt[..5], 64);
+                    assert_eq!(bits(e.logits()), bits(r.logits()));
+                    assert!(state(e) == state(&r));
+                });
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

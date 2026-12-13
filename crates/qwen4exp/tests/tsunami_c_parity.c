@@ -118,6 +118,43 @@ static void parity(void) {
     }
 }
 
+// Keep this stream separate so the original multi-kernel digest stays comparable.
+// Vary the starting halfword and repeat the last real row/column for every tail.
+static void score_parity(void) {
+    static __fp16 data[8][K+8];
+    float out[18];
+    seed = 1778;
+    for (int pattern = 0; pattern < 5; ++pattern) {
+        for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < K+8; ++j) {
+                uint16_t bits = rnd() & 0x8000;  // signed zeros
+                if (pattern == 1) bits |= rnd() % 1024;  // subnormals
+                if (pattern == 2) bits |= rnd() % 0x4200;
+                if (pattern == 3) bits |= rnd() % 0x7c00;  // all finite exponents
+                if (pattern == 4) bits |= (rnd() & 1) ? 0x3c00 : 0x8001;
+                memcpy(&data[i][j], &bits, sizeof(bits));
+            }
+        }
+        for (int nr = 1; nr <= 4; ++nr) {
+            for (int nc = 1; nc <= 4; ++nc) {
+                for (int n = 0; n <= K; n += 32) {
+                    for (int j = 0; j < 4; ++j) {
+                        k[j] = j < nr ? data[j] + (n/32+j)%8 : k[nr-1];
+                        q[j] = j < nc ? data[4+j] + (3*n/32+j)%8 : q[nc-1];
+                    }
+                    memset(out, 0x55, sizeof(out));
+                    score(n, k, q, out+1);
+                    uint32_t guards[2];
+                    memcpy(guards, out, 4);
+                    memcpy(guards+1, out+17, 4);
+                    if (guards[0] != 0x55555555 || guards[1] != 0x55555555) abort();
+                    if (fwrite(out+1, sizeof(float), 16, stdout) != 16) exit(1);
+                }
+            }
+        }
+    }
+}
+
 static double now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -127,6 +164,10 @@ static double now(void) {
 int main(int argc, char **argv) {
     if (argc == 1) {
         parity();
+        return 0;
+    }
+    if (strcmp(argv[1], "qk") == 0) {
+        score_parity();
         return 0;
     }
     generate(15);

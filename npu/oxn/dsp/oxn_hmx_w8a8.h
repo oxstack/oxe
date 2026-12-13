@@ -115,11 +115,18 @@ void oxn_hvx_w8a8_f32_to_fp16_tiles(uint16_t * restrict dst_fp16_2tiles,
 /* Full VTCM-tiled, 4-thread HVX-pool-parallelized W8A8 INT8xINT8 HMX GEMM driver (OXN_OP_GEMM_W8A8). */
 struct oxn_hvx_pool;
 
+/* Only valid between adjacent W8A8 commands under one batch HMX lock.
+ * A non-null x identifies the complete, immutable packed VTCM prefix. */
+struct oxn_w8a8_input {
+    const uint16_t *x;
+    uint32_t t, k, k_blk, flags;
+};
+
 int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                       struct oxn_hvx_pool * pool,
                       const uint16_t * x_ddr, const uint8_t * w_ddr, uint16_t * y_ddr,
                       uint32_t T, uint32_t K, uint32_t O, uint32_t K_blk,
                       uint32_t flags, uint32_t shift_plus_1,
-                      struct oxn_gemm_stats * st);
+                      struct oxn_w8a8_input *prev, struct oxn_gemm_stats * st);
 
 #endif /* OXN_HMX_W8A8_H */

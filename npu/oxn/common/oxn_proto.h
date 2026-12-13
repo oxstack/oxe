@@ -51,6 +51,7 @@ enum oxn_op {
     OXN_OP_BATCH  = 17, /* multi-op command list: a[0]=cmd_slot, a[1]=cmd_off, a[2]=count (1..64), a[3]=flags(0) */
     OXN_OP_GEMM_W8A8 = 18, /* 45 TOPS INT8xINT8 HMX GEMM; see common/oxn_w8a8.h */
     OXN_OP_ATTN   = 19, /* Wave 10 Hexagon v73 HMX FlashAttention-2; see common/oxn_attn_check.h */
+    OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
 };
 
 /* Capability bits reported in OXN_OP_INFO rsp.v[4] and OXN_OP_START rsp.v[6]. */

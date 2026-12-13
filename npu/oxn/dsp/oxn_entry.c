@@ -26,6 +26,7 @@
 
 #include "../common/oxn_proto.h"
 #include "dma-queue.h"
+#include "hvx-base.h"
 #include "oxn_gemm.h"
 #include "oxn_hvx_pool.h"
 #include "oxn_res.h"
@@ -271,7 +272,15 @@ static int exec_native_batch_locked(const struct oxn_cmd * c, struct oxn_gemm_st
                             c->a[6], c->a[7], c->a[8], c->a[9], c->a[10], st);
 }
 
-static int exec_gemm_w8a8_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
+static int exec_gemm_w8a8_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st,
+                                  struct oxn_w8a8_input *prev) {
+    /* oxn_w8a8_check rejects overlapping X/Y in a slot. Also invalidate
+     * across distinct mappings of the same backing fd. */
+    const uint32_t xs = c->a[OXN_W8A8_X_SLOT], ys = c->a[OXN_W8A8_Y_SLOT];
+    if (prev && xs != ys && g.slot[xs].fd == g.slot[ys].fd) {
+        prev->x = NULL;
+        prev = NULL;
+    }
     const uint16_t *x = (const uint16_t *)(uintptr_t)(g.slot[c->a[OXN_W8A8_X_SLOT]].va + c->a[OXN_W8A8_X_OFF]);
     const uint8_t  *w = (const uint8_t  *)(uintptr_t)(g.slot[c->a[OXN_W8A8_W_SLOT]].va + c->a[OXN_W8A8_W_OFF]);
     uint16_t       *y = (uint16_t       *)(uintptr_t)(g.slot[c->a[OXN_W8A8_Y_SLOT]].va + c->a[OXN_W8A8_Y_OFF]);
@@ -280,7 +289,7 @@ static int exec_gemm_w8a8_locked(const struct oxn_cmd * c, struct oxn_gemm_stats
     return oxn_gemm_w8a8_hmx(g.res.vtcm, cap, g.dq, &g.pool, x, w, y,
                              c->a[OXN_W8A8_T], c->a[OXN_W8A8_K], c->a[OXN_W8A8_O],
                              c->a[OXN_W8A8_K_BLK], c->a[OXN_W8A8_FLAGS],
-                             c->a[OXN_W8A8_SHIFT_PLUS_1], st);
+                             c->a[OXN_W8A8_SHIFT_PLUS_1], prev, st);
 }
 
 static int exec_attn_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
@@ -363,7 +372,7 @@ static int op_gemm_w8a8(const struct oxn_cmd * c, struct oxn_rsp * r) {
     int le = HAP_compute_res_hmx_lock(g.res.rctx);
     if (le != 0) { if (g.perop) oxn_res_op_end(&g.res); return fail(r, OXN_E_HMX_LOCK, (uint32_t) le); }
     struct oxn_gemm_stats st;
-    int rc = exec_gemm_w8a8_locked(c, &st);
+    int rc = exec_gemm_w8a8_locked(c, &st, NULL);
     HAP_compute_res_hmx_unlock(g.res.rctx);
     if (g.perop) oxn_res_op_end(&g.res);
     uint64_t q1 = HAP_perf_get_qtimer_count();
@@ -456,8 +465,10 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
     uint32_t fail_idx = 0;
     int run_rc = 0;
 
+    struct oxn_w8a8_input prev = {0};
     for (uint32_t i = 0; i < n_cmds; i++) {
         const struct oxn_cmd * sub = &g.batch_cmds[i];
+        if (sub->op != OXN_OP_GEMM_W8A8) prev.x = NULL;
         struct oxn_gemm_stats st;
         memset(&st, 0, sizeof(st));
         switch (sub->op) {
@@ -465,7 +476,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
             case OXN_OP_NATIVE_BATCH: run_rc = exec_native_batch_locked(sub, &st); break;
             case OXN_OP_MOE_FFN:      run_rc = exec_moe_ffn_locked(sub, &st); break;
             case OXN_OP_HC_CHAIN:     run_rc = exec_hc_chain_locked(sub, &st); break;
-            case OXN_OP_GEMM_W8A8:    run_rc = exec_gemm_w8a8_locked(sub, &st); break;
+            case OXN_OP_GEMM_W8A8:    run_rc = exec_gemm_w8a8_locked(sub, &st, &prev); break;
             case OXN_OP_ATTN:         run_rc = exec_attn_locked(sub, &st); break;
             default:                  run_rc = OXN_GEMM_EDIM; break;
         }
@@ -779,6 +790,58 @@ static int op_dmatest(const struct oxn_cmd * c, struct oxn_rsp * r) {
 static int op_pwrinfo(struct oxn_rsp * r) { r->v[7] = 0; return 0; }
 #endif
 
+/* Fixed-work, register/VTCM-only INT8 throughput probe. The pool owns HVX. */
+enum { ROOF_GROUPS = 32768, ROOF_VECTORS = 3 << 20 };
+
+static __attribute__((noinline)) void roof_worker(void *ctx, uint32_t tid, uint32_t nw) {
+    (void)nw;
+    HVX_Vector *sink = ctx;
+    HVX_Vector x = Q6_V_vsplat_R(0x01010101 + tid);
+    HVX_Vector a[8];
+    for (int i = 0; i < 8; ++i) a[i] = Q6_V_vsplat_R(i);
+    for (int j = 0; j < ROOF_VECTORS / 8; ++j) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            asm("" : "+v"(a[i]));
+            a[i] = Q6_Vw_vrmpyacc_VwVbVb(a[i], x, x);
+        }
+    }
+    for (int i = 0; i < 8; ++i) sink[8 * tid + i] = a[i];
+}
+
+static __attribute__((noinline)) int op_roof(const struct oxn_cmd *c, struct oxn_rsp *r) {
+    uint32_t mode = c->a[0];
+    if (!mode || mode > 3) return fail(r, OXN_E_MODE_ARGS, mode);
+    if (!g.started || g.perop || !g.res.rctx || !g.res.vtcm || g.res.vtcm_bytes < 131072)
+        return fail(r, OXN_E_RES_NOT_HELD, 0);
+    int le = HAP_compute_res_hmx_lock(g.res.rctx);
+    if (le) return fail(r, OXN_E_HMX_LOCK, le);
+    uint8_t *a = g.res.vtcm, *w = a + 65536;
+    memset(a, 1, 98304);
+    memset(a + 98304, 0, 256);
+    asm volatile("syncht" ::: "memory");
+    uint32_t nw = (mode & 2) ? oxn_hvx_pool_enter(&g.pool) : 0;
+    uint64_t start = HAP_perf_get_qtimer_count();
+    if (nw) oxn_hvx_pool_submit(&g.pool, roof_worker, a + 102400);
+    if (mode & 1) {
+        asm volatile("mxclracc" ::: "memory");
+        for (int i = 0; i < ROOF_GROUPS; ++i)
+            asm volatile("{ activation.ub = mxmem(%0, %2):deep\n weight.b = mxmem(%1, %3) }"
+                         :: "r"(a), "r"(w), "r"(65535), "r"(32767) : "memory");
+        asm volatile("bias = mxmem2(%0)\n mxmem(%1, %2):after.ub = acc\n syncht"
+                     :: "r"(a + 98304), "r"(a + 100352), "r"(0) : "memory");
+    }
+    if (nw) oxn_hvx_pool_wait(&g.pool);
+    uint64_t end = HAP_perf_get_qtimer_count();
+    if (nw) oxn_hvx_pool_leave(&g.pool);
+    HAP_compute_res_hmx_unlock(g.res.rctx);
+    r->v[0] = HAP_perf_qtimer_count_to_us(end - start);
+    r->v[1] = nw;
+    r->v[2] = (mode & 1) ? ROOF_GROUPS * 32 : 0;
+    r->v[3] = nw ? ROOF_VECTORS : 0;
+    return 0;
+}
+
 /* HMX clock vote in the form upstream ggml-hexagon uses on newer DSPs (htp/main.c, MIT): power on
  * plus an explicit clock request at the highest corner. The result of the vote is data (v[0]),
  * not an op failure: a DSP that has no separate HMX clock refuses it. a[0] = 0 goes back to the
@@ -873,6 +936,7 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_RESMODE: rc = op_resmode(c, r); break;
         case OXN_OP_PWRINFO: rc = op_pwrinfo(r); break;
         case OXN_OP_HMXCLK:  rc = op_hmxclk(c, r); break;
+        case OXN_OP_ROOF:    rc = op_roof(c, r); break;
         case OXN_OP_INFO: {
             uint32_t n = 0;
             for (int i = 0; i < OXN_MAX_SLOTS; i++) n += g.slot[i].bytes ? 1u : 0u;

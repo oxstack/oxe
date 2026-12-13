@@ -13,6 +13,7 @@ use crate::tests_hotfix::synthetic_tokenizer;
 struct Spec {
     inner: StubEngine,
     depth: usize,
+    tree: bool,
     before: Option<StubSnapshot>,
     appended: Vec<u32>,
     calls: usize,
@@ -44,6 +45,45 @@ impl Engine for Spec {
     }
     fn restore(&mut self, s: &StubSnapshot) -> crate::engine::Result<()> {
         self.inner.restore(s)
+    }
+    fn decode_sampled_tree(
+        &mut self,
+        anchor: u32,
+        retain_logits: bool,
+        choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
+    ) -> crate::engine::Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        if !self.tree {
+            return Ok(None);
+        }
+        self.calls += 1;
+        self.before = Some(self.inner.snapshot()?);
+        self.appended = vec![anchor];
+        let root = self.inner.decode(anchor)?.to_vec();
+        let peak = crate::sampling::argmax(&root);
+        let second = (peak + 1) % self.n_vocab() as u32;
+        // Propose the weaker peak first to exercise residual sibling hits.
+        let tree = model::spec_tree::Tree::from_graph(
+            &[anchor as i32, second as i32, peak as i32],
+            &[-1, 0, 0],
+        )
+        .unwrap();
+        let mut rows = Vec::new();
+        let path = tree.walk(|lane, proposal| {
+            let row = if lane == 0 {
+                &root[..]
+            } else {
+                let child = tree.tokens()[lane];
+                self.appended.push(child);
+                self.inner.decode(child).unwrap()
+            };
+            rows.push(if retain_logits {
+                row.to_vec()
+            } else {
+                Vec::new()
+            });
+            choose(lane, row, proposal)
+        });
+        Ok(Some((path.output().to_vec(), rows)))
     }
     fn decode_spec(&mut self, t: u32) -> crate::engine::Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
         self.calls += 1;
@@ -104,6 +144,7 @@ fn sampled_speculation_matches_plain_at_fixed_seed() {
                 Spec {
                     inner: mk(),
                     depth,
+                    tree: false,
                     before: None,
                     appended: vec![],
                     calls: 0,
@@ -142,6 +183,7 @@ fn sampled_speculation_is_off_by_default() {
         Spec {
             inner,
             depth: 2,
+            tree: false,
             before: None,
             appended: vec![],
             calls: 0,
@@ -155,4 +197,62 @@ fn sampled_speculation_is_off_by_default() {
         w.engine.calls, 0,
         "decode_spec was called for a sampled request"
     );
+}
+
+#[test]
+fn sampled_tree_sibling_marginals_watchdog_and_eog() {
+    let tok = synthetic_tokenizer();
+    let eos = tok.eos.unwrap();
+    let worker = |script| {
+        let mut w = Worker::new(
+            Spec {
+                inner: StubEngine::new(1024, tok.n_vocab(), eos, script),
+                depth: 1,
+                tree: true,
+                before: None,
+                appended: vec![],
+                calls: 0,
+                rewinds: 0,
+            },
+            4,
+        );
+        w.mtp_sampled = true;
+        w
+    };
+    let prompt = [65, 66];
+    let mut w = worker(vec![88; 501]);
+    let mut p = sampled(u64::MAX);
+    p.n_predict = 501;
+    // Check the verified proposal rows and their following bonus rows
+    // separately. Averaging them could hide a biased rejection step.
+    let mut hits = [0usize; 2];
+    for _ in 0..200 {
+        w.cache.reset(&mut w.engine);
+        let got = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+        for (i, &t) in got.tokens[1..].iter().enumerate() {
+            assert!(matches!(t, 88 | 89));
+            hits[i % 2] += usize::from(t == 89);
+        }
+    }
+    assert_eq!(w.engine.calls, 50_000);
+    let expected = 1. / (1. + (5.0f64 / 4.).exp());
+    for count in hits {
+        assert!((count as f64 / 50_000. - expected).abs() < 0.014);
+    }
+
+    p.sampling.top_k = 1;
+    p.ignore_eos = false;
+    let mut w = worker(vec![88; 501]);
+    w.repeat_watchdog = 16;
+    let got = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+    assert_eq!(got.tokens.len(), 16);
+    assert_eq!(w.engine.rewinds, 1);
+    assert_eq!(w.engine.inner.tokens, w.cache.tokens);
+
+    let mut w = worker(vec![88, eos]);
+    let got = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+    assert_eq!(got.stop, crate::generate::StopType::Eos);
+    assert_eq!(got.tokens, [88, eos]);
+    assert_eq!(w.engine.rewinds, 1);
+    assert_eq!(w.engine.inner.tokens, w.cache.tokens);
 }

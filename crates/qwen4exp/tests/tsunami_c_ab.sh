@@ -50,6 +50,11 @@ for compiler in "${compilers[@]}"; do
         sha256sum "$exe.bin"
         if [[ ! -e $work/ref ]]; then cp "$exe.bin" "$work/ref"; fi
         cmp "$work/ref" "$exe.bin"
+        "${runner[@]}" "$exe" qk >"$exe.qk"
+        test "$(wc -c <"$exe.qk")" -eq 660480
+        sha256sum "$exe.qk"
+        if [[ ! -e $work/ref.qk ]]; then cp "$exe.qk" "$work/ref.qk"; fi
+        cmp "$work/ref.qk" "$exe.qk"
         if [[ -n $prefix ]]; then
             "${prefix}objdump" -d "$exe" >"$exe.s"
             python3 -I "$t/tsunami_c_trace.py" "$exe" "${runner[0]}"

@@ -33,24 +33,29 @@ fn main() {
         b.flag_if_supported("-fno-fast-math");
     };
 
+    println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
+    let use_asm = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
+        && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off");
+
     // ggml-cpu C items
     let mut c1 = cc::Build::new();
     base(&mut c1);
+    if use_asm {
+        c1.define("KERNELS_SYS_WAVE2", None);
+    }
     c1.include(&vendor)
         .include(&generated)
         .flag(CPU_ARCH)
-        .file(generated.join("quants_subset.c"))
+        .file(csrc.join("oxe_quants.c"))
         .flag("-std=gnu11")
         .compile("oxe_ggml_c");
 
     // ggml-cpu C++: repack kernels + interleavers (shim includes repack_subset.cpp)
     let mut cpp = cc::Build::new();
     base(&mut cpp);
-    println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
-    let use_asm = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
-        && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
-        && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off");
     if use_asm {
+        cpp.define("KERNELS_SYS_WAVE2", None);
         cpp.define("KERNELS_SYS_Q4K_ASM", None);
         cpp.define("KERNELS_SYS_Q6K_ASM", None);
     } else {
@@ -70,6 +75,7 @@ fn main() {
     let mut ops = cc::Build::new();
     base(&mut ops);
     if use_asm {
+        ops.define("KERNELS_SYS_WAVE2", None);
         ops.define("KERNELS_SYS_PFA2X_ASM", None);
     } else {
         ops.define("NO_ASM_KERNELS", None);
@@ -86,6 +92,14 @@ fn main() {
         .file(csrc.join("oxe_pfg.cpp"))
         .file(csrc.join("oxe_isa_roof.cpp"))
         .compile("oxe_ggml_ops");
+
+    if use_asm {
+        cc::Build::new()
+            .flag(CPU_ARCH)
+            .define("KERNELS_SYS_WAVE2", None)
+            .file(csrc.join("oxe_wave2.S"))
+            .compile("oxe_wave2");
+    }
 
     // ggml-base items (no -march), C. Compiled (and so linked) LAST: oxe_ggml_cpp calls
     // quantize_row_q8_K_ref, and a single-pass static link only resolves it from a later archive
