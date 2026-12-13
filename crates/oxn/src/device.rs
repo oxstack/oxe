@@ -3871,4 +3871,491 @@ mod attn_device_tests {
             dev.free_last(xb).unwrap();
         }
     }
+
+    /// Wave 13A live Hexagon v73 silicon microbenchmark & exact parity matrix:
+    /// tests MiniCPM5 (`2048x512`, `2560x1024`, `R=1..16`) and Qwen4 (`2048x512`, `R=1..4`)
+    /// with full DSP cycle breakdown (HMX%, DEQ%, WAIT%, GB/s, TOPS, R_cap, C_gu, VTCM).
+    #[test]
+    #[ignore]
+    fn v0519_wave13a_w4a8_moe_live_bench() {
+        use crate::emu::Emu;
+        use crate::wfmt::pack_moe_w4a8_from_f32;
+        use crate::{
+            moe_matrix_bytes, MoeDesc, MoeFfnArgs, CAPS_ALL, MOE_F_GATHER_ROWS,
+            MOE_F_PER_EXPERT_WSLOT, MOE_KIND_W4A8,
+        };
+
+        let mut dev = Device::open(1).expect("open Hexagon v73 device");
+        assert!(dev.supports_moe_ffn_w4a8(), "missing CAP_W4A8_MOE");
+
+        let round_4k = |n: usize| n.div_ceil(4096) * 4096;
+        let tile_idx = |m: usize, k: usize| (m / 2) * 64 + 2 * k + (m & 1);
+        let mut seed = 0x5190_cafeu32;
+        let mut rand_bell = || -> f32 {
+            let mut s = 0f32;
+            for _ in 0..3 {
+                s += rand_f(&mut seed, 1.0);
+            }
+            s * 0.25
+        };
+
+        // --- Part 1: Exact DSP vs Emu parity across R=1,2,3,4,8 and multi-expert batches ---
+        for &(label, k, ff, r_tiles, experts, gather) in &[
+            (
+                "MiniCPM5_2048x512_R1_E2",
+                2048usize,
+                512usize,
+                1usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2048x512_R2_E2",
+                2048usize,
+                512usize,
+                2usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2048x512_R3_E2",
+                2048usize,
+                512usize,
+                3usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2048x512_R4_E2",
+                2048usize,
+                512usize,
+                4usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2048x512_R8_E1",
+                2048usize,
+                512usize,
+                8usize,
+                1usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2048x512_tiled",
+                2048usize,
+                512usize,
+                3usize,
+                2usize,
+                false,
+            ),
+            (
+                "MiniCPM5_2560x1024_R3_E2",
+                2560usize,
+                1024usize,
+                3usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2560x1024_R4_E2",
+                2560usize,
+                1024usize,
+                4usize,
+                2usize,
+                true,
+            ),
+            (
+                "MiniCPM5_2560x640_R3_E1",
+                2560usize,
+                640usize,
+                3usize,
+                1usize,
+                true,
+            ),
+        ] {
+            let t_rows = r_tiles * 32;
+            let x_f32: Vec<f32> = (0..t_rows * k).map(|_| rand_bell()).collect();
+            let gb = moe_matrix_bytes(MOE_KIND_W4A8, ff as u32, k as u32);
+            let db = moe_matrix_bytes(MOE_KIND_W4A8, k as u32, ff as u32);
+            let exp_w = (2 * gb + db).div_ceil(128) * 128;
+            let mut all_w = vec![0u8; experts * exp_w];
+            for e in 0..experts {
+                let wg_f32: Vec<f32> = (0..ff * k).map(|_| rand_bell()).collect();
+                let wu_f32: Vec<f32> = (0..ff * k).map(|_| rand_bell()).collect();
+                let wd_f32: Vec<f32> = (0..k * ff).map(|_| rand_bell()).collect();
+                let dst = &mut all_w[e * exp_w..];
+                pack_moe_w4a8_from_f32(&mut dst[..gb], &wg_f32, ff, k);
+                pack_moe_w4a8_from_f32(&mut dst[gb..2 * gb], &wu_f32, ff, k);
+                pack_moe_w4a8_from_f32(&mut dst[2 * gb..2 * gb + db], &wd_f32, k, ff);
+            }
+
+            let y_stride = t_rows * k * 2;
+            let xb = dev.alloc(0, round_4k(t_rows * k * 2)).unwrap();
+            let wb = dev.alloc(0, round_4k(experts * exp_w)).unwrap();
+            let yb = dev.alloc(0, round_4k(experts * y_stride)).unwrap();
+            let desc_b = experts * std::mem::size_of::<MoeDesc>();
+            let idx_base = (desc_b + 63) & !63;
+            let dbuf = dev
+                .alloc(0, round_4k(idx_base + experts * r_tiles * 64))
+                .unwrap();
+
+            let mut emu = Emu::with_moe_caps(8 << 20, 1, CAPS_ALL);
+            let exb = emu.alloc(0, round_4k(t_rows * k * 2)).unwrap();
+            let ewb = emu.alloc(0, round_4k(experts * exp_w)).unwrap();
+            let eyb = emu.alloc(0, round_4k(experts * y_stride)).unwrap();
+            let edbuf = emu
+                .alloc(0, round_4k(idx_base + experts * r_tiles * 64))
+                .unwrap();
+
+            let fill_pair = |xptr: *mut u8, wptr: *mut u8, dptr: *mut u8, w_slot: u32| unsafe {
+                std::ptr::copy_nonoverlapping(all_w.as_ptr(), wptr, all_w.len());
+                if gather {
+                    let x_u16 = std::slice::from_raw_parts_mut(xptr as *mut u16, t_rows * k);
+                    for (i, &v) in x_f32.iter().enumerate() {
+                        x_u16[i] = f32_to_f16(v);
+                    }
+                    let descs = std::slice::from_raw_parts_mut(dptr as *mut MoeDesc, experts);
+                    for (e, desc) in descs.iter_mut().enumerate() {
+                        let ioff = idx_base + e * r_tiles * 64;
+                        let idx_u16 =
+                            std::slice::from_raw_parts_mut(dptr.add(ioff) as *mut u16, t_rows);
+                        for (r, slot) in idx_u16.iter_mut().enumerate() {
+                            // Include some padding rows to exercise GATHER_PAD paths too
+                            *slot = if r + 2 >= t_rows {
+                                0xffffu16
+                            } else {
+                                ((r * 7 + e * 3) % t_rows) as u16
+                            };
+                        }
+                        *desc = MoeDesc::with_wslot(
+                            ioff as u32,
+                            w_slot,
+                            (e * exp_w) as u32,
+                            (e * y_stride) as u32,
+                            r_tiles as u32,
+                        );
+                    }
+                } else {
+                    let nkt = k / 32;
+                    let x_u16 = std::slice::from_raw_parts_mut(xptr as *mut u16, t_rows * k);
+                    for m in 0..t_rows {
+                        for kk in 0..k {
+                            let tile = (m / 32) * nkt + kk / 32;
+                            x_u16[tile * 1024 + tile_idx(m % 32, kk % 32)] =
+                                f32_to_f16(x_f32[m * k + kk]);
+                        }
+                    }
+                    let descs = std::slice::from_raw_parts_mut(dptr as *mut MoeDesc, experts);
+                    for (e, desc) in descs.iter_mut().enumerate() {
+                        *desc = MoeDesc::with_wslot(
+                            0,
+                            w_slot,
+                            (e * exp_w) as u32,
+                            (e * y_stride) as u32,
+                            r_tiles as u32,
+                        );
+                    }
+                }
+            };
+            fill_pair(xb.ptr, wb.ptr, dbuf.ptr, wb.slot);
+            fill_pair(exb.ptr, ewb.ptr, edbuf.ptr, ewb.slot);
+
+            let flags = MOE_F_PER_EXPERT_WSLOT | if gather { MOE_F_GATHER_ROWS } else { 0 };
+            let st_d = dev
+                .moe_ffn(
+                    0,
+                    &MoeFfnArgs {
+                        x_slot: xb.slot,
+                        w_slot: wb.slot,
+                        y_slot: yb.slot,
+                        d_slot: dbuf.slot,
+                        k: k as u32,
+                        ff: ff as u32,
+                        experts: experts as u32,
+                        gate_kind: MOE_KIND_W4A8,
+                        down_kind: MOE_KIND_W4A8,
+                        flags,
+                        ..Default::default()
+                    },
+                )
+                .expect("live W4A8 parity call");
+            emu.moe_ffn(
+                0,
+                &MoeFfnArgs {
+                    x_slot: exb.slot,
+                    w_slot: ewb.slot,
+                    y_slot: eyb.slot,
+                    d_slot: edbuf.slot,
+                    k: k as u32,
+                    ff: ff as u32,
+                    experts: experts as u32,
+                    gate_kind: MOE_KIND_W4A8,
+                    down_kind: MOE_KIND_W4A8,
+                    flags,
+                    ..Default::default()
+                },
+            )
+            .expect("emu W4A8 parity call");
+
+            let dy =
+                unsafe { std::slice::from_raw_parts(yb.ptr as *const u16, experts * t_rows * k) };
+            let ey =
+                unsafe { std::slice::from_raw_parts(eyb.ptr as *const u16, experts * t_rows * k) };
+            let (mut dot_de, mut nd, mut ne, mut max_diff) = (0f64, 0f64, 0f64, 0f64);
+            for (&a, &b) in dy.iter().zip(ey) {
+                let fa = f16_to_f32(a) as f64;
+                let fb = f16_to_f32(b) as f64;
+                dot_de += fa * fb;
+                nd += fa * fa;
+                ne += fb * fb;
+                max_diff = max_diff.max((fa - fb).abs());
+            }
+            let cos_de = dot_de / (nd.sqrt() * ne.sqrt());
+            eprintln!(
+                "[W13A-PARITY] {:26} | DSP↔Emu cos={:.7} max_diff={:.5} | r_cap={} c_gu={}",
+                label, cos_de, max_diff, st_d.r, st_d.c
+            );
+            assert!(
+                cos_de > 0.9998,
+                "{label}: DSP vs Emu cosine mismatch: {cos_de:.7}"
+            );
+            if std::env::var("OXN_W13A_DUMP_REF").is_ok() {
+                let path = format!("/tmp/wave12b_ref_{label}.bin");
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(yb.ptr as *const u8, experts * t_rows * k * 2)
+                };
+                std::fs::write(&path, bytes).expect("write wave12b ref");
+            } else if std::env::var("OXN_W13A_CHECK_REF").is_ok() {
+                let path = format!("/tmp/wave12b_ref_{label}.bin");
+                if let Ok(ref_bytes) = std::fs::read(&path) {
+                    let ry: &[u16] = unsafe {
+                        std::slice::from_raw_parts(ref_bytes.as_ptr() as *const u16, dy.len())
+                    };
+                    let (mut dot_r, mut nd_r, mut nr_r, mut max_r) = (0f64, 0f64, 0f64, 0f64);
+                    for (&a, &b) in dy.iter().zip(ry) {
+                        let fa = f16_to_f32(a) as f64;
+                        let fb = f16_to_f32(b) as f64;
+                        dot_r += fa * fb;
+                        nd_r += fa * fa;
+                        nr_r += fb * fb;
+                        max_r = max_r.max((fa - fb).abs());
+                    }
+                    let cos_ref = dot_r / (nd_r.sqrt() * nr_r.sqrt());
+                    eprintln!(
+                        "[W13A-VS-W12B] {:26} | W13A↔W12B cos={:.8} max_diff={:.5}",
+                        label, cos_ref, max_r
+                    );
+                    assert!(
+                        cos_ref >= 0.99999,
+                        "{label}: Wave 13A vs Wave 12B cosine below 0.99999: {cos_ref:.8}"
+                    );
+                }
+            }
+
+            dev.free_last(dbuf).unwrap();
+            dev.free_last(yb).unwrap();
+            dev.free_last(wb).unwrap();
+            dev.free_last(xb).unwrap();
+        }
+
+        // --- Part 2: Live Hexagon v73 Microbenchmark across R=1..16 ---
+        struct Case {
+            name: &'static str,
+            k: usize,
+            ff: usize,
+            experts: usize,
+            r_e: usize,
+        }
+        let cases = [
+            Case {
+                name: "MiniCPM5_2048x512_R1_E160",
+                k: 2048,
+                ff: 512,
+                experts: 160,
+                r_e: 1,
+            },
+            Case {
+                name: "MiniCPM5_2048x512_R2_E160",
+                k: 2048,
+                ff: 512,
+                experts: 160,
+                r_e: 2,
+            },
+            Case {
+                name: "MiniCPM5_2048x512_R4_E160",
+                k: 2048,
+                ff: 512,
+                experts: 160,
+                r_e: 4,
+            },
+            Case {
+                name: "MiniCPM5_2048x512_R7_E160",
+                k: 2048,
+                ff: 512,
+                experts: 160,
+                r_e: 7,
+            },
+            Case {
+                name: "MiniCPM5_2048x512_R8_E160",
+                k: 2048,
+                ff: 512,
+                experts: 160,
+                r_e: 8,
+            },
+            Case {
+                name: "MiniCPM5_2048x512_R16_E16",
+                k: 2048,
+                ff: 512,
+                experts: 16,
+                r_e: 16,
+            },
+            Case {
+                name: "MiniCPM5_2560x1024_R1_E160",
+                k: 2560,
+                ff: 1024,
+                experts: 160,
+                r_e: 1,
+            },
+            Case {
+                name: "MiniCPM5_2560x1024_R2_E160",
+                k: 2560,
+                ff: 1024,
+                experts: 160,
+                r_e: 2,
+            },
+            Case {
+                name: "MiniCPM5_2560x1024_R4_E160",
+                k: 2560,
+                ff: 1024,
+                experts: 160,
+                r_e: 4,
+            },
+            Case {
+                name: "Qwen4_2048x512_R2_E256",
+                k: 2048,
+                ff: 512,
+                experts: 256,
+                r_e: 2,
+            },
+            Case {
+                name: "Qwen4_2048x512_R4_E256",
+                k: 2048,
+                ff: 512,
+                experts: 256,
+                r_e: 4,
+            },
+        ];
+
+        for c in &cases {
+            let t_tok = 2048usize;
+            let total_r = c.experts * c.r_e;
+            let padded_rows = total_r * 32;
+            let flops = 6.0 * (padded_rows as f64) * (c.k as f64) * (c.ff as f64);
+
+            let xb = dev.alloc(0, round_4k(t_tok * c.k * 2)).unwrap();
+            unsafe {
+                let x_u16 = std::slice::from_raw_parts_mut(xb.ptr as *mut u16, t_tok * c.k);
+                for (i, v) in x_u16.iter_mut().enumerate() {
+                    *v = f32_to_f16((((i * 37) & 255) as f32 - 128.0) * 0.005);
+                }
+            }
+            let y_stride = c.r_e * (c.k / 32) * 2048;
+            let y_slots = 32usize.min(c.experts).max(1);
+            let yb = dev.alloc(0, round_4k(y_slots * y_stride)).unwrap();
+            let desc_b = c.experts * std::mem::size_of::<MoeDesc>();
+            let idx_base = (desc_b + 63) & !63;
+            let dbuf = dev.alloc(0, round_4k(idx_base + total_r * 64)).unwrap();
+
+            let gb = moe_matrix_bytes(MOE_KIND_W4A8, c.ff as u32, c.k as u32);
+            let db = moe_matrix_bytes(MOE_KIND_W4A8, c.k as u32, c.ff as u32);
+            let exp_w = (2 * gb + db).div_ceil(128) * 128;
+            let n_unique = if exp_w > 2_500_000 { 8usize } else { 16usize };
+            let wb = dev.alloc(0, round_4k(n_unique * exp_w)).unwrap();
+            let mut one_exp = vec![0x88u8; exp_w];
+            let fill_scales = |buf: &mut [u8], o: usize, k: usize| {
+                let nkt = k / 32;
+                let nib_b = nkt * 512;
+                let strip_b = nib_b + 256;
+                for ot in 0..o / 32 {
+                    let s = &mut buf[ot * strip_b..(ot + 1) * strip_b];
+                    for nl in 0..32 {
+                        s[nib_b + nl * 4..nib_b + (nl + 1) * 4]
+                            .copy_from_slice(&0.05f32.to_le_bytes());
+                        s[nib_b + 128 + nl * 4..nib_b + 128 + (nl + 1) * 4]
+                            .copy_from_slice(&0i32.to_le_bytes());
+                    }
+                }
+            };
+            fill_scales(&mut one_exp[..gb], c.ff, c.k);
+            fill_scales(&mut one_exp[gb..2 * gb], c.ff, c.k);
+            fill_scales(&mut one_exp[2 * gb..2 * gb + db], c.k, c.ff);
+            for u in 0..n_unique {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(one_exp.as_ptr(), wb.ptr.add(u * exp_w), exp_w);
+                }
+            }
+            unsafe {
+                let descs = std::slice::from_raw_parts_mut(dbuf.ptr as *mut MoeDesc, c.experts);
+                for (e, desc) in descs.iter_mut().enumerate() {
+                    let ioff = idx_base + e * c.r_e * 64;
+                    let idx_u16 =
+                        std::slice::from_raw_parts_mut(dbuf.ptr.add(ioff) as *mut u16, c.r_e * 32);
+                    for (r, slot) in idx_u16.iter_mut().enumerate() {
+                        *slot = ((e * 13 + r) % t_tok) as u16;
+                    }
+                    *desc = MoeDesc::with_wslot(
+                        ioff as u32,
+                        wb.slot,
+                        ((e % n_unique) * exp_w) as u32,
+                        ((e % y_slots) * y_stride) as u32,
+                        c.r_e as u32,
+                    );
+                }
+            }
+            let args = MoeFfnArgs {
+                x_slot: xb.slot,
+                w_slot: wb.slot,
+                y_slot: yb.slot,
+                d_slot: dbuf.slot,
+                k: c.k as u32,
+                ff: c.ff as u32,
+                experts: c.experts as u32,
+                gate_kind: MOE_KIND_W4A8,
+                down_kind: MOE_KIND_W4A8,
+                flags: MOE_F_PER_EXPERT_WSLOT | MOE_F_GATHER_ROWS,
+                ..Default::default()
+            };
+            let _ = dev.moe_ffn(0, &args).expect("warmup moe_ffn");
+            let mut dsp_ms = Vec::new();
+            let mut wall_ms = Vec::new();
+            let mut st = GemmStats::default();
+            for _ in 0..5 {
+                st = dev.moe_ffn(0, &args).expect("bench moe_ffn");
+                dsp_ms.push(st.dsp_us as f64 / 1000.0);
+                wall_ms.push(st.wall_s * 1000.0);
+            }
+            dsp_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            wall_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let med_ms = dsp_ms[dsp_ms.len() / 2];
+            let med_wall = wall_ms[wall_ms.len() / 2];
+            let tops = flops / (med_ms * 1e9);
+            let total_w_bytes = (c.experts * exp_w) as f64;
+            let total_xy_bytes = (padded_rows * c.k * 2 * 2) as f64; // X read + Y write
+            let eff_gbs = (total_w_bytes + total_xy_bytes) / (med_ms * 1e6);
+            let hmx_pct = 100.0 * st.hmx_pcycles as f64 / st.pcycles.max(1) as f64;
+            let deq_pct = 100.0 * st.deq_pcycles as f64 / st.pcycles.max(1) as f64;
+            let wait_pct = 100.0 * st.wait_pcycles as f64 / st.pcycles.max(1) as f64;
+            eprintln!(
+                "[W13A-BENCH] {:27} | dsp={:6.2}ms wall={:6.2}ms | {:5.2} TOPS | {:5.1} GB/s | HMX={:4.1}% DEQ={:4.1}% WAIT={:4.1}% | r_cap={:2} c_gu={} st={:4} pc={:5.1}M",
+                c.name, med_ms, med_wall, tops, eff_gbs, hmx_pct, deq_pct, wait_pct,
+                st.r, st.c, st.steps, st.pcycles as f64 / 1e6
+            );
+
+            dev.free_last(wb).unwrap();
+            dev.free_last(dbuf).unwrap();
+            dev.free_last(yb).unwrap();
+            dev.free_last(xb).unwrap();
+        }
+    }
 }

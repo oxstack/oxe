@@ -2,7 +2,7 @@
 //! prefix-cache restore, prompt prefill, sampling, EOG / stop-string / length stops,
 //! UTF-8 hold-back, n_probs, timings.
 
-use crate::cache::PrefixCache;
+use crate::cache::{PrefixCache, TaintReuse};
 use crate::engine::{
     token_lock_tier, Engine, EngineError, FastMode, TOKEN_LOCK_HARD, TOKEN_LOCK_NORMAL,
     TOKEN_LOCK_TIGHT,
@@ -116,6 +116,76 @@ impl GenParams {
             pr.done.store(done, std::sync::atomic::Ordering::Relaxed);
         }
     }
+}
+
+/// Default middle-token keep percentage for opt-in `:turbo` Skip-Token MoE (`L4..L-3`,
+/// `prompt >= 4K`, `chunk >= 512`) when enabled via `OXE_TURBO_SKIP_MOE=on`.
+/// Tuned to `60%` after live 3-depth NIAH verification on both Qwen4-35B-A3B and MiniCPM5-15B-A2.5B.
+pub const TURBO_SKIP_MOE_DEFAULT_KEEP_PCT: usize = 60;
+pub const TURBO_SKIP_MOE_MIN_PROMPT: usize = 4096;
+pub const TURBO_SKIP_MOE_MIN_CHUNK: usize = 512;
+
+/// Parse `OXE_TURBO_SKIP_MOE` (`off|auto|on|<keep_pct>`):
+/// - unset / `""` / `"off"` / `"auto"` / `"0"` / `"false"` / `"no"` / `"100"` -> `Ok(None)`
+///   (default keeps prompt prefill 100% `FastMode::Strict` across `:strict`, `:fast`, and `:turbo`)
+/// - `"on"` / `"true"` / `"yes"` -> `Ok(Some(TURBO_SKIP_MOE_DEFAULT_KEEP_PCT))`
+/// - `"1"`..=`"99"` -> `Ok(Some(pct))`
+/// - anything else -> `Err(reason)`
+pub fn parse_turbo_skip_moe(v: &str) -> Result<Option<usize>, String> {
+    let t = v.trim().to_ascii_lowercase();
+    if t.is_empty() || matches!(t.as_str(), "off" | "auto" | "0" | "false" | "no" | "100") {
+        return Ok(None);
+    }
+    if matches!(t.as_str(), "on" | "true" | "yes") {
+        return Ok(Some(TURBO_SKIP_MOE_DEFAULT_KEEP_PCT));
+    }
+    match t.parse::<usize>() {
+        Ok(n) if (1..=99).contains(&n) => Ok(Some(n)),
+        Ok(n) => Err(format!(
+            "keep percentage {n} is outside 1..=99 (or off|auto|on)"
+        )),
+        Err(_) => Err("expected off|auto|on|1..=99".into()),
+    }
+}
+
+/// Resolve active opt-in `:turbo` Skip-Token MoE keep percentage from `OXE_TURBO_SKIP_MOE`.
+/// Defaults to `None` so prompt prefill always runs under `FastMode::Strict` unless explicitly opted in.
+pub fn turbo_skip_moe_keep_pct() -> Option<usize> {
+    match std::env::var("OXE_TURBO_SKIP_MOE") {
+        Ok(v) => parse_turbo_skip_moe(&v).unwrap_or(None),
+        Err(_) => None,
+    }
+}
+
+#[inline]
+fn taint_reuse(mode: FastMode) -> TaintReuse {
+    if mode.is_turbo() {
+        TaintReuse::Turbo
+    } else if mode.is_fast() {
+        TaintReuse::Fast
+    } else {
+        TaintReuse::Strict
+    }
+}
+
+#[inline]
+fn turbo_prefill_fast_mode(prompt_len: usize, keep_pct: usize) -> FastMode {
+    FastMode::Turbo(crate::engine::FastConfig {
+        relax_delta: 0.0,
+        gap_lock: prompt_len as f32,
+        moe_prune_tau: 0.0,
+        moe_prune_tau_solo: 0.0,
+        moe_min_k: keep_pct,
+        moe_edge_first: 4,
+        moe_edge_last: 3,
+        qsa_top_k: 0,
+        fattn_mid_chunks: 0,
+        fast_vocab_cap: 0,
+        loop1_cascade: false,
+        loop1_deferred: false,
+        npu_verify: false,
+        turbo: true,
+    })
 }
 
 /// Prefill calls are cut every this many ubatches (on the grid, so numerics are unchanged) to
@@ -553,6 +623,9 @@ pub struct Worker<E: Engine> {
     /// then holds every state the legacy park / spill / shutdown would write, so the legacy cache is
     /// read-only, its existing entries still restore). Default true (as before) outside main.rs.
     pub legacy_writes: bool,
+    /// Opt-in `:turbo` Skip-Token MoE keep percentage (`OXE_TURBO_SKIP_MOE`, default `None` so
+    /// prompt prefill remains 100% `FastMode::Strict` unless explicitly opted in).
+    pub turbo_skip_moe: Option<usize>,
     /// test hook (usize::MAX in production): the optional snapshot writes of one persist stop after
     /// this many files, as when a request arrives between them
     pub opt_write_limit: usize,
@@ -1265,6 +1338,7 @@ impl<E: Engine> Worker<E> {
             strict_t1_tail: std::env::var("OXE_STRICT_T1_TAIL")
                 .map(|v| v.trim() == "1")
                 .unwrap_or(false),
+            turbo_skip_moe: turbo_skip_moe_keep_pct(),
             restore_bps: (0.83e9, 0.64e9),
             restores: 0,
         }
@@ -1687,8 +1761,9 @@ impl<E: Engine> Worker<E> {
             rep.note = Some("nothing to write".into());
             return rep;
         }
-        // Never persist fast-tainted KV to disk: clamp to the deepest strict checkpoint <= taint_pos.
-        let (n, clamped_to_snap) = match self.cache.fast_taint_pos {
+        // Never persist fast-tainted or turbo-prefill-tainted KV to disk: clamp to the deepest
+        // strict checkpoint <= min(fast_taint_pos, prefill_taint_pos).
+        let (n, clamped_to_snap) = match self.cache.strict_taint_pos() {
             None => (full_n, false),
             Some(taint) => match self
                 .cache
@@ -2000,7 +2075,7 @@ impl<E: Engine> Worker<E> {
         use crate::state_store::{
             chain, snap_key, thin_max, Manifest, SnapRef, Staged, BLOCK, STAGE_MAX_BLOCKS,
         };
-        if !self.offlock || self.cache.fast_taint_pos.is_some() {
+        if !self.offlock || self.cache.strict_taint_pos().is_some() {
             return None;
         }
         let rb = self.engine.kv_row_bytes();
@@ -2273,6 +2348,7 @@ impl<E: Engine> Worker<E> {
         seg: &[Token],
         base: usize,
         u: usize,
+        prompt_len: usize,
         p: &GenParams,
     ) -> Result<(), GenError> {
         let mut i = 0;
@@ -2286,8 +2362,29 @@ impl<E: Engine> Worker<E> {
             let next = base + ((cur.saturating_sub(base)) / step + 1) * step;
             let take = (next - cur).min(seg.len() - i);
             let chunk = &seg[i..i + take];
+            let keep_pct_opt = if p.fast_mode.is_turbo()
+                && prompt_len >= TURBO_SKIP_MOE_MIN_PROMPT
+                && chunk.len() >= TURBO_SKIP_MOE_MIN_CHUNK
+            {
+                self.turbo_skip_moe
+            } else {
+                None
+            };
+            if let Some(keep_pct) = keep_pct_opt {
+                self.engine
+                    .set_fast_mode(turbo_prefill_fast_mode(prompt_len, keep_pct));
+            }
+            #[cfg(feature = "flash")]
+            let _q4_skip_guard = keep_pct_opt
+                .map(|kp| qwen4exp::qwen4_experts::TurboSkipMoeGuard::enter(prompt_len, cur, kp));
             // nobody reads these logits: the last prompt token is evaluated on its own below
-            match self.engine.prefill_quiet(chunk) {
+            let res = self.engine.prefill_quiet(chunk);
+            #[cfg(feature = "flash")]
+            drop(_q4_skip_guard);
+            if keep_pct_opt.is_some() {
+                self.engine.set_fast_mode(FastMode::Strict);
+            }
+            match res {
                 Ok(()) => {}
                 // F4: the engine stopped inside this call and rolled back to its start: nothing of the chunk is in
                 // the state, so the cache (not yet advanced) and the engine agree
@@ -2295,6 +2392,10 @@ impl<E: Engine> Worker<E> {
                     return Err(GenError::Cancelled)
                 }
                 Err(e) => return Err(e.into()),
+            }
+            if keep_pct_opt.is_some() {
+                self.cache.mark_prefill_taint(cur);
+                self.cache.clean = false;
             }
             self.cache.appended(chunk);
             // everything in the state is prompt so far: a cancel here leaves a session that
@@ -2315,6 +2416,7 @@ impl<E: Engine> Worker<E> {
         seg: &[Token],
         base: usize,
         u: usize,
+        prompt_len: usize,
         p: &GenParams,
     ) -> Result<(Vec<f32>, usize), GenError> {
         let mut i = 0;
@@ -2330,22 +2432,47 @@ impl<E: Engine> Worker<E> {
             let take = (next - cur).min(seg.len() - i);
             let chunk = &seg[i..i + take];
             let is_last = i + take == seg.len();
-            if is_last {
-                match self.engine.prefill(chunk) {
-                    Ok(l) => out_logits = Some((l.to_vec(), chunk.len())),
-                    Err(e) if e.0.starts_with(crate::engine::CANCELLED_MARK) => {
-                        return Err(GenError::Cancelled)
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+            let keep_pct_opt = if p.fast_mode.is_turbo()
+                && prompt_len >= TURBO_SKIP_MOE_MIN_PROMPT
+                && chunk.len() >= TURBO_SKIP_MOE_MIN_CHUNK
+            {
+                self.turbo_skip_moe
             } else {
-                match self.engine.prefill_quiet(chunk) {
-                    Ok(()) => {}
-                    Err(e) if e.0.starts_with(crate::engine::CANCELLED_MARK) => {
-                        return Err(GenError::Cancelled)
+                None
+            };
+            if let Some(keep_pct) = keep_pct_opt {
+                self.engine
+                    .set_fast_mode(turbo_prefill_fast_mode(prompt_len, keep_pct));
+            }
+            #[cfg(feature = "flash")]
+            let _q4_skip_guard = keep_pct_opt
+                .map(|kp| qwen4exp::qwen4_experts::TurboSkipMoeGuard::enter(prompt_len, cur, kp));
+            let res: Result<Option<(Vec<f32>, usize)>, crate::engine::EngineError> = if is_last {
+                self.engine
+                    .prefill(chunk)
+                    .map(|l| Some((l.to_vec(), chunk.len())))
+            } else {
+                self.engine.prefill_quiet(chunk).map(|()| None)
+            };
+            #[cfg(feature = "flash")]
+            drop(_q4_skip_guard);
+            if keep_pct_opt.is_some() {
+                self.engine.set_fast_mode(FastMode::Strict);
+            }
+            match res {
+                Ok(maybe_l) => {
+                    if let Some(l) = maybe_l {
+                        out_logits = Some(l);
                     }
-                    Err(e) => return Err(e.into()),
                 }
+                Err(e) if e.0.starts_with(crate::engine::CANCELLED_MARK) => {
+                    return Err(GenError::Cancelled)
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if keep_pct_opt.is_some() {
+                self.cache.mark_prefill_taint(cur);
+                self.cache.clean = false;
             }
             self.cache.appended(chunk);
             self.cache.prompt_len = self.cache.tokens.len();
@@ -2380,14 +2507,24 @@ impl<E: Engine> Worker<E> {
     /// `--session-cache` are set. Returns the number of entries written.
     #[allow(dead_code)]
     pub(crate) fn park_large(&mut self, prompt: &[Token]) -> usize {
-        self.park_large_for(prompt, false)
+        self.park_large_with_taint(prompt, TaintReuse::Strict)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn park_large_for(&mut self, prompt: &[Token], allow_fast_taint: bool) -> usize {
+        let reuse = if allow_fast_taint {
+            TaintReuse::Fast
+        } else {
+            TaintReuse::Strict
+        };
+        self.park_large_with_taint(prompt, reuse)
+    }
+
+    pub(crate) fn park_large_with_taint(&mut self, prompt: &[Token], reuse: TaintReuse) -> usize {
         if self.cache.park_disk_min == 0 || self.sessions.is_none() || !self.legacy_writes {
             return 0;
         }
-        let Some(keep) = self.cache.park_keep_for(prompt, allow_fast_taint) else {
+        let Some(keep) = self.cache.park_keep_with_taint(prompt, reuse) else {
             return 0;
         };
         if self.engine.state_size_hint() < self.cache.park_disk_min {
@@ -2395,7 +2532,7 @@ impl<E: Engine> Worker<E> {
         }
         let t0 = std::time::Instant::now();
         let tokens = self.cache.tokens.clone();
-        let taint = self.cache.fast_taint_pos;
+        let taint = self.cache.strict_taint_pos();
         let mut n = 0;
         if taint.is_none() && self.stream_session(&tokens) {
             n += 1;
@@ -2412,9 +2549,7 @@ impl<E: Engine> Worker<E> {
                 self.cache.low_water = self.cache.low_water.min(pos);
                 self.cache.prompt_len = self.cache.prompt_len.min(pos);
                 self.cache.clean = false;
-                if self.cache.fast_taint_pos.is_some_and(|t| pos <= t) {
-                    self.cache.fast_taint_pos = None;
-                }
+                self.cache.clamp_taint_to(pos);
                 if self.stream_session(&tokens[..pos]) {
                     n += 1;
                 }
@@ -2478,7 +2613,7 @@ impl<E: Engine> Worker<E> {
         // (LONG-CTX: streamed into the files, no full-state buffer in RAM)
         if self.cache.prompt_len >= self.cache.park_min.max(1) {
             let tokens = self.cache.tokens.clone();
-            let taint = self.cache.fast_taint_pos;
+            let taint = self.cache.strict_taint_pos();
             let points = self.cache.take_live_points();
             if taint.is_none() && self.stream_session(&tokens) {
                 streamed += 1;
@@ -2685,15 +2820,15 @@ impl<E: Engine> Worker<E> {
         if let Some(st) = &self.states {
             self.cache.set_radix_identity(st.ident.hash.clone());
         }
+        let reuse = taint_reuse(p.fast_mode);
         // Exact-prompt-repeat fast path when folded: reuse cached Token #1 logits directly
         // without re-evaluating the last token when the live state or a live checkpoint sits at `n`.
         if fold_tail && p.cache_prompt && !p.ephemeral {
             let t_resume = Instant::now();
-            if let Some(logits) = self.cache.try_exact_prompt_repeat_for(
-                &mut self.engine,
-                prompt,
-                p.fast_mode.is_fast(),
-            )? {
+            if let Some(logits) =
+                self.cache
+                    .try_exact_prompt_repeat_with_taint(&mut self.engine, prompt, reuse)?
+            {
                 let n = prompt.len();
                 self.live_hint = p.session.clone();
                 self.state_dirty = true;
@@ -2746,9 +2881,9 @@ impl<E: Engine> Worker<E> {
             }
         }
         if p.cache_prompt {
-            self.park_large_for(prompt, p.fast_mode.is_fast());
+            self.park_large_with_taint(prompt, reuse);
         }
-        // Unified Radix<->StateStore delta-block CoW: if `prepare_for` would reset the live
+        // Unified Radix<->StateStore delta-block CoW: if `prepare_with_taint` would reset the live
         // engine to 0, check whether `StateStore` is about to restore a plan sharing live prefix
         // blocks. If so, park the outgoing session WITHOUT calling `eng.reset()` so
         // `load_cancellable_cow` skips the shared leading blocks in 0.00 ms!
@@ -2759,7 +2894,7 @@ impl<E: Engine> Worker<E> {
             && self.states.as_ref().is_some_and(|s| s.budget > 0)
             && self
                 .cache
-                .would_reset_live(&self.engine, prompt, p.fast_mode.is_fast())
+                .would_reset_live_with_taint(&self.engine, prompt, reuse)
         {
             let live_hex = self.cache.live_blocks_hex(self.engine.n_past());
             let (order, sp) = self.plan_restore_with_state(prompt, 0);
@@ -2776,20 +2911,12 @@ impl<E: Engine> Worker<E> {
                 pre_plan = Some((order, sp));
                 0
             } else {
-                self.cache.prepare_for(
-                    &mut self.engine,
-                    prompt,
-                    p.cache_prompt,
-                    p.fast_mode.is_fast(),
-                )?
+                self.cache
+                    .prepare_with_taint(&mut self.engine, prompt, p.cache_prompt, reuse)?
             }
         } else {
-            self.cache.prepare_for(
-                &mut self.engine,
-                prompt,
-                p.cache_prompt,
-                p.fast_mode.is_fast(),
-            )?
+            self.cache
+                .prepare_with_taint(&mut self.engine, prompt, p.cache_prompt, reuse)?
         };
         self.last_first_user = p.first_user;
         if pre.is_some() && n_cached > 0 {
@@ -2949,9 +3076,9 @@ impl<E: Engine> Worker<E> {
             let start = self.cache.tokens.len();
             let seg = &prompt[start..pos];
             if !seg.is_empty() {
-                self.prefill_chunks(seg, if msg_split { start } else { grid_base }, u, p)?;
+                self.prefill_chunks(seg, if msg_split { start } else { grid_base }, u, n, p)?;
             }
-            let clean = aligned && !off_grid;
+            let clean = aligned && !off_grid && self.cache.prefill_taint_pos.is_none();
             self.cache.clean = clean;
             if !msg_split && (pos.saturating_sub(grid_base)) % u != 0 {
                 off_grid = true;
@@ -2961,7 +3088,7 @@ impl<E: Engine> Worker<E> {
             if prio == crate::cache::PRIO_ANCHOR
                 && clean
                 && !p.ephemeral
-                && self.cache.fast_taint_pos.is_none_or(|t| pos <= t)
+                && self.cache.strict_taint_pos().is_none_or(|t| pos <= t)
             {
                 if let Some(st) = &mut self.store {
                     if pos >= st.min_tokens && !st.contains(&prompt[..pos]) {
@@ -3000,13 +3127,22 @@ impl<E: Engine> Worker<E> {
         let can_fold = fold_tail && n.saturating_sub(start) >= 2 && self.snap_chosen != Some(n - 1);
         if can_fold {
             let tail = &prompt[start..n];
-            let (logits, last_len) =
-                self.prefill_chunks_logits(tail, if msg_split { start } else { grid_base }, u, p)?;
-            let clean = aligned && !off_grid && last_len >= 2;
+            let (logits, last_len) = self.prefill_chunks_logits(
+                tail,
+                if msg_split { start } else { grid_base },
+                u,
+                n,
+                p,
+            )?;
+            let clean =
+                aligned && !off_grid && last_len >= 2 && self.cache.prefill_taint_pos.is_none();
             self.cache.clean = clean;
             self.cache.prompt_len = n;
-            if self.cache.fast_taint_pos.is_none() {
+            if self.cache.strict_taint_pos().is_none() {
                 self.cache.record_last_prompt(prompt, &logits);
+            } else if self.cache.fast_taint_pos.is_none() && self.cache.prefill_taint_pos.is_some()
+            {
+                self.cache.record_last_prompt_turbo(prompt, &logits);
             }
             let prio = if self.snap_chosen == Some(n) {
                 crate::cache::PRIO_SNAP
@@ -3020,15 +3156,16 @@ impl<E: Engine> Worker<E> {
         // evaluate up to the last prompt token, checkpoint at len-1, then the last token.
         let head = &prompt[start..n - 1];
         if !head.is_empty() {
-            self.prefill_chunks(head, if msg_split { start } else { grid_base }, u, p)?;
-            self.cache.clean = aligned && !off_grid;
+            self.prefill_chunks(head, if msg_split { start } else { grid_base }, u, n, p)?;
+            let clean = aligned && !off_grid && self.cache.prefill_taint_pos.is_none();
+            self.cache.clean = clean;
             // H4: the end of the last message is the prompt's last-but-one position (a 1-token opener)
             let prio = if self.snap_chosen == Some(n - 1) {
                 crate::cache::PRIO_SNAP
             } else {
                 crate::cache::PRIO_TAIL
             };
-            self.timed_checkpoint(prio, aligned && !off_grid)?;
+            self.timed_checkpoint(prio, clean)?;
         }
         Ok((n_cached, None))
     }
@@ -3104,6 +3241,12 @@ impl<E: Engine> Worker<E> {
         /// `> ubatch` = 4096 tokens so `<think>`-stripped turns actually re-prefill in the
         /// background; clamped by `ubatch` for tiny-ubatch tests).
         const IDLE_MIN_UNCACHED: usize = 64;
+        // v0.5.19: never clobber a live `:turbo`-prefilled session during background strict idle
+        // re-prefill (`:turbo -> :turbo` keeps 100% instant reuse; `:strict` / `:fast` still clamp
+        // cleanly on demand via `prepare_with_taint`).
+        if self.cache.prefill_taint_pos.is_some() {
+            return Ok(0);
+        }
         if hist.len() < 2 || hist.len() >= self.engine.n_ctx() {
             return Ok(0);
         }
@@ -3113,14 +3256,17 @@ impl<E: Engine> Worker<E> {
             // Already resident in the live engine up to `hist.len()`: nothing to re-prefill.
             if self.cache.tokens.len() >= hist.len()
                 && self.cache.tokens[..hist.len()] == hist[..]
-                && self.cache.fast_taint_pos.is_none_or(|t| hist.len() <= t)
+                && self
+                    .cache
+                    .strict_taint_pos()
+                    .is_none_or(|t| hist.len() <= t)
             {
                 return Ok(0);
             }
             if self.cache.tokens.len() <= hist.len()
                 && hist.starts_with(&self.cache.tokens)
                 && hist.len() - self.cache.tokens.len() < min_gain
-                && self.cache.fast_taint_pos.is_none()
+                && self.cache.strict_taint_pos().is_none()
             {
                 return Ok(0);
             }
@@ -3153,7 +3299,7 @@ impl<E: Engine> Worker<E> {
                 let start = self.cache.tokens.len();
                 let seg = &hist[start..x];
                 if !seg.is_empty() {
-                    self.prefill_chunks(seg, start, u, p)?;
+                    self.prefill_chunks(seg, start, u, 0, p)?;
                 }
                 self.cache.clean = canonical;
                 let prio = if Some(x) == p.first_user {
@@ -3171,7 +3317,7 @@ impl<E: Engine> Worker<E> {
             let start = self.cache.tokens.len();
             let tail = &hist[start..];
             if !tail.is_empty() {
-                self.prefill_chunks(tail, start, u, p)?;
+                self.prefill_chunks(tail, start, u, 0, p)?;
                 self.cache.clean = canonical;
                 self.timed_checkpoint(crate::cache::PRIO_TAIL, canonical)?;
             }
@@ -3601,8 +3747,11 @@ impl<E: Engine> Worker<E> {
             self.cache.prompt_len = n;
             // a single token goes through the decode step, not the batched prefill
             self.cache.clean = false;
-            if self.cache.fast_taint_pos.is_none() {
+            if self.cache.strict_taint_pos().is_none() {
                 self.cache.record_last_prompt(prompt, &logits);
+            } else if self.cache.fast_taint_pos.is_none() && self.cache.prefill_taint_pos.is_some()
+            {
+                self.cache.record_last_prompt_turbo(prompt, &logits);
             }
             // H4 at the prompt end (an H6 prefill, a prompt without a generation opener, /completion):
             // the state now, before anything is decoded
@@ -5066,5 +5215,180 @@ mod v055_ttft_tests {
         assert_eq!(r2.timings.mode, "strict");
         assert_eq!(r2.timings.cache_n, prompt1.len());
         assert_eq!(w.cache.fast_taint_pos, None);
+    }
+
+    #[test]
+    fn v0519_turbo_prefill_taint_isolates_strict_fast_and_disk_stores() {
+        use crate::engine::{FastConfig, FastMode};
+        use crate::state_store::{Identity, StateStore};
+
+        // 1. Validate OXE_TURBO_SKIP_MOE parser (default off/auto -> Strict prefill).
+        assert_eq!(parse_turbo_skip_moe("auto").unwrap(), None);
+        assert_eq!(parse_turbo_skip_moe("").unwrap(), None);
+        assert_eq!(parse_turbo_skip_moe("off").unwrap(), None);
+        assert_eq!(parse_turbo_skip_moe("0").unwrap(), None);
+        assert_eq!(parse_turbo_skip_moe("false").unwrap(), None);
+        assert_eq!(parse_turbo_skip_moe("100").unwrap(), None);
+        assert_eq!(parse_turbo_skip_moe("on").unwrap(), Some(60));
+        assert_eq!(parse_turbo_skip_moe("true").unwrap(), Some(60));
+        assert_eq!(parse_turbo_skip_moe("65").unwrap(), Some(65));
+        assert!(parse_turbo_skip_moe("101").is_err());
+        assert!(parse_turbo_skip_moe("bogus").is_err());
+
+        let tok = synth_tokenizer();
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/tests-v0519-turbo-prefill-taint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_prefix = dir.join("prefix");
+        let dir_state = dir.join("state");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let reply_toks = vec![20, 21, 22, 23];
+        let eng = StubEngine::new(8192, tok.n_vocab(), tok.eos.unwrap(), reply_toks);
+        let mut w = Worker::new(eng, 12);
+        assert_eq!(
+            w.turbo_skip_moe, None,
+            "default :turbo prompt prefill must stay 100% FastMode::Strict unless opted in"
+        );
+        w.turbo_skip_moe = Some(60);
+        w.ubatch = 1024;
+        let sid = w.engine.state_id().unwrap();
+        let ident = Identity::new("test-model", &sid, w.ubatch, "", "test-build", false);
+        let mut st = StateStore::open(&dir_state, ident, 1 << 26, 3600, true).unwrap();
+        st.min_tokens = 256;
+        w.states = Some(st);
+        let pid = crate::prefix_store::identity(std::path::Path::new("test-model"), &sid, w.ubatch);
+        let mut ps = PrefixStore::open(&dir_prefix, pid, 1 << 24, 32).unwrap();
+        ps.min_tokens = 256;
+        w.store = Some(ps);
+
+        // 4,608-token prompt (>= 4096) with anchor at 1024 (so anchor itself is turbo-tainted!).
+        let prompt: Vec<u32> = (0..4608).map(|i| 30 + (i % 180) as u32).collect();
+
+        // Baseline fresh :strict reference output on a separate clean worker (no shared cache/store).
+        let mut gp_strict = greedy();
+        gp_strict.n_predict = 4;
+        gp_strict.fast_mode = FastMode::Strict;
+        let ref_strict = {
+            let mut w_ref = Worker::new(
+                StubEngine::new(8192, tok.n_vocab(), tok.eos.unwrap(), vec![20, 21, 22, 23]),
+                12,
+            );
+            w_ref.ubatch = 1024;
+            w_ref
+                .generate(&tok, &prompt, &gp_strict, &mut |_| true)
+                .unwrap()
+        };
+
+        // 2. Run :turbo on the 4,608-token prompt -> arms turbo prefill skip & marks prefill_taint_pos = Some(0).
+        let mut gp_turbo = greedy();
+        gp_turbo.n_predict = 4;
+        gp_turbo.first_user = Some(1024);
+        gp_turbo.fast_mode = FastMode::Turbo(FastConfig::default_turbo());
+        w.engine.prefill_fast_modes.clear();
+        let r_turbo = w.generate(&tok, &prompt, &gp_turbo, &mut |_| true).unwrap();
+        assert_eq!(r_turbo.timings.mode, "turbo");
+        assert_eq!(
+            w.cache.prefill_taint_pos,
+            Some(0),
+            ":turbo long-prompt prefill must record prefill_taint_pos = Some(0)"
+        );
+        assert_eq!(w.cache.fast_taint_pos, Some(prompt.len()));
+        assert_eq!(w.cache.strict_taint_pos(), Some(0));
+        assert_eq!(
+            w.engine.fast_mode,
+            FastMode::Strict,
+            "engine fast_mode must always reset to Strict after completion"
+        );
+        assert!(
+            w.engine.prefill_fast_modes.iter().any(|m| m.is_turbo()),
+            "long-prompt :turbo prefill chunks >= 512 must arm turbo prefill config"
+        );
+
+        // 3. Disk persistence (StateStore AND PrefixStore) MUST NEVER persist :turbo-tainted prefill KV!
+        assert!(w.stage_persist(Some("s_turbo")).is_none());
+        let rep = w.persist(Some("s_turbo"), PersistMode::Reply, None);
+        assert_eq!(
+            rep.head, None,
+            "StateStore must never persist :turbo-tainted prefill KV, got {rep:?}"
+        );
+        assert_eq!(
+            w.store.as_ref().unwrap().n_entries(),
+            0,
+            "PrefixStore must never persist a :turbo-tainted anchor"
+        );
+
+        // 3b. Idle background strict prefill must NOT clobber live :turbo-tainted KV!
+        let idle_res = w.prefill_idle_inner(&prompt, &gp_strict).unwrap();
+        assert_eq!(
+            idle_res, 0,
+            "prefill_idle must skip when live session has prefill_taint_pos"
+        );
+        assert_eq!(w.cache.prefill_taint_pos, Some(0));
+
+        // 4. :turbo -> :turbo on the exact same prompt reuses 100% of cached prefix cleanly!
+        let r_turbo2 = w.generate(&tok, &prompt, &gp_turbo, &mut |_| true).unwrap();
+        assert_eq!(
+            r_turbo2.timings.cache_n,
+            prompt.len(),
+            ":turbo -> :turbo exact repeat must reuse 100% of cached prompt"
+        );
+
+        // 5. :turbo -> :fast on the exact same prompt MUST NOT reuse :turbo-prefilled KV!
+        //    It must re-prefill strictly (all prefill_fast_modes == Strict) and clear prefill_taint_pos!
+        let mut gp_fast = greedy();
+        gp_fast.n_predict = 4;
+        gp_fast.fast_mode = FastMode::NearLossless(FastConfig::default_near_lossless());
+        w.engine.prefill_fast_modes.clear();
+        let r_fast = w.generate(&tok, &prompt, &gp_fast, &mut |_| true).unwrap();
+        assert_eq!(
+            r_fast.timings.cache_n, 0,
+            ":turbo -> :fast must clamp to <= prefill_taint_pos (0) and re-prefill strictly"
+        );
+        assert!(
+            w.engine
+                .prefill_fast_modes
+                .iter()
+                .all(|m| *m == FastMode::Strict),
+            ":fast prefill must remain 100% Strict: {:?}",
+            w.engine.prefill_fast_modes
+        );
+        assert_eq!(w.cache.prefill_taint_pos, None);
+
+        // 6. Re-taint via fresh :turbo (uncached) with disk store cleared so we test pure-RAM
+        //    :turbo -> :strict isolation on the exact same prompt: MUST clamp to 0, re-prefill
+        //    strictly, clear prefill_taint_pos, and match fresh :strict bit-exactly!
+        w.states = None;
+        gp_turbo.cache_prompt = false;
+        let _ = w.generate(&tok, &prompt, &gp_turbo, &mut |_| true).unwrap();
+        assert_eq!(w.cache.prefill_taint_pos, Some(0));
+        w.engine.prefill_fast_modes.clear();
+        let r_strict = w
+            .generate(&tok, &prompt, &gp_strict, &mut |_| true)
+            .unwrap();
+        assert_eq!(
+            r_strict.timings.cache_n, 0,
+            ":turbo -> :strict must clamp to <= prefill_taint_pos (0) and re-prefill strictly"
+        );
+        assert!(
+            w.engine
+                .prefill_fast_modes
+                .iter()
+                .all(|m| *m == FastMode::Strict),
+            ":strict prefill must be 100% Strict"
+        );
+        assert_eq!(w.cache.prefill_taint_pos, None);
+        assert_eq!(w.cache.fast_taint_pos, None);
+        assert_eq!(
+            r_strict.tokens, ref_strict.tokens,
+            ":turbo -> :strict must produce bit-exact strict output"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

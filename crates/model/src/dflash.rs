@@ -2998,6 +2998,22 @@ impl DsparkModel {
         self.kv.len = start_pos + count;
     }
 
+    /// Return the last RMS-normalized drafter hidden state vector for draft slot `slot_depth`
+    /// (`0` = anchor predicting depth 1), or `None` if unavailable. Zero-copy L1/L2-hot slice.
+    #[inline]
+    pub fn last_draft_hidden(&self, slot_depth: usize) -> Option<&[f32]> {
+        let i_beg = if self.cfg.sample_from_anchor { 0 } else { 1 };
+        let k = i_beg + slot_depth;
+        let de = self.cfg.n_embd;
+        let start = k.checked_mul(de)?;
+        let end = start.checked_add(de)?;
+        if end <= self.scratch.u_norm.len() {
+            Some(&self.scratch.u_norm[start..end])
+        } else {
+            None
+        }
+    }
+
     /// Run ONE single-job fused bidirectional block forward (including lazy flush of `pending_taps`
     /// when `1 <= pending_count <= 8`) + 2-slice `lm_head` + Markov + Confidence head.
     ///
@@ -3022,6 +3038,7 @@ impl DsparkModel {
             conf_thresh,
             conf_mode,
             &[],
+            None,
             None,
         )
     }
@@ -3089,6 +3106,25 @@ impl DsparkModel {
         tau_stop: f32,
         seed_toks: &[u32],
     ) -> CandidateTree {
+        self.draft_block_candidate_tree_seeded_with_episodic(
+            pool, target, x_anchor, pos, max_nodes, tau_stop, seed_toks, None,
+        )
+    }
+
+    /// Variant of [`Self::draft_block_candidate_tree_seeded`] applying optional bounded online
+    /// episodic logit boosts (`EpisodicDraftMemory`) inside best-first tree expansion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block_candidate_tree_seeded_with_episodic<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        target: &Engine,
+        x_anchor: u32,
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+        seed_toks: &[u32],
+        episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
+    ) -> CandidateTree {
         let max_nodes = max_nodes.clamp(1, TREE_DP_MAX_CAND);
         let max_d = max_nodes.saturating_sub(1).min(self.cfg.max_draft_tokens());
         let mut cand = CandidateTree::root_only(x_anchor);
@@ -3105,6 +3141,7 @@ impl DsparkModel {
             ConfMode::PerToken,
             seed_toks,
             Some((&mut cand, max_nodes, tau_stop)),
+            episodic,
         );
         cand
     }
@@ -3121,6 +3158,7 @@ impl DsparkModel {
         conf_mode: ConfMode,
         seed_toks: &[u32],
         tree_req: Option<(&mut CandidateTree, usize, f32)>,
+        episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
     ) -> (Vec<u32>, Vec<f32>) {
         let max_d = max_drafts.min(self.cfg.max_draft_tokens());
         if max_d == 0 {
@@ -4277,6 +4315,7 @@ impl DsparkModel {
                                     conf_proj_b,
                                     tree_tau_stop,
                                     w1_f32,
+                                    episodic,
                                 );
                                 *(out_len_ptr as *mut usize) = cand.len.saturating_sub(1);
                                 *(tree_out_ptr as *mut CandidateTree) = cand;
@@ -4530,6 +4569,7 @@ fn dspark_select_candidate_tree(
     conf_proj_b: f32,
     tau_stop: f32,
     w1_f32: &mut [f32],
+    episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
 ) -> (CandidateTree, u64) {
     const ROOT_BRANCH_K: usize = 4;
     const CHILD_BRANCH_K: usize = 3;
@@ -4570,6 +4610,8 @@ fn dspark_select_candidate_tree(
                       parent_raw_s: f32,
                       parent_prio: f32,
                       branch_k: usize,
+                      out_tokens: &[u32],
+                      out_parents: &[i32],
                       frontier: &mut [FrontierNode; FRONTIER_CAP],
                       f_len: &mut usize,
                       evals: &mut u64| {
@@ -4603,6 +4645,19 @@ fn dspark_select_candidate_tree(
             1.0
         };
 
+        let (ep_boosts, ep_n) = match episodic {
+            Some((ep, hist)) if ep.is_enabled() => {
+                let (p3, p2, p1) = crate::episodic::candidate_node_context(
+                    out_tokens,
+                    out_parents,
+                    hist,
+                    parent_idx,
+                );
+                ep.lookup_logit_boosts(p3, p2, p1)
+            }
+            _ => ([crate::episodic::EpisodicLogitBoost::default(); 2], 0),
+        };
+
         let cands = &top64_glob[k * MARKOV_TOP_K..k * MARKOV_TOP_K + cnt];
         let mut mx = f32::NEG_INFINITY;
         for (j, &(r_u32, base_lv)) in cands.iter().enumerate() {
@@ -4611,7 +4666,19 @@ fn dspark_select_candidate_tree(
                 Some(dh) => dh.row_w2(r),
                 None => &markov_w2[r * rank..(r + 1) * rank],
             };
-            let sc = base_lv + dot_bf16_bf16(w2_row, w1_bf16);
+            let mut sc = base_lv + dot_bf16_bf16(w2_row, w1_bf16);
+            if ep_n > 0 {
+                let tok = match draft_head {
+                    Some(dh) => dh.row_to_token(r),
+                    None => r as u32,
+                };
+                for eb in &ep_boosts[..ep_n] {
+                    if eb.token == tok {
+                        sc += eb.delta;
+                        break;
+                    }
+                }
+            }
             scores[j] = sc;
             if sc > mx {
                 mx = sc;
@@ -4695,6 +4762,8 @@ fn dspark_select_candidate_tree(
         1.0,
         1.0,
         ROOT_BRANCH_K,
+        &out.tokens[..out.len],
+        &out.parents[..out.len],
         &mut frontier,
         &mut f_len,
         &mut evals,
@@ -4744,6 +4813,8 @@ fn dspark_select_candidate_tree(
                 v.raw_s,
                 v.prio,
                 CHILD_BRANCH_K,
+                &out.tokens[..out.len],
+                &out.parents[..out.len],
                 &mut frontier,
                 &mut f_len,
                 &mut evals,
@@ -4791,6 +4862,7 @@ fn dspark_select_tree(
         conf_proj_b,
         tau_stop,
         w1_f32,
+        None,
     );
     let mut out = DsparkTreeDraft::root_only(x_anchor);
     let n = cand.len.min(max_nodes);
@@ -9163,6 +9235,9 @@ pub struct DsparkStats {
     pub split_loop_early_exits: u64,
     pub split_loop_wave_b_runs: u64,
     pub split_loop_lanes_skipped: u64,
+    pub episodic_hits: u64,
+    pub episodic_overrides: u64,
+    pub episodic_accepted: u64,
     pub draft_s: f64,
     pub verify_s: f64,
     pub inject_s: f64,
@@ -9711,6 +9786,7 @@ pub struct DsparkDriver {
     pub sam: SuffixAutomaton,
     pub recycler: TokenRecycler,
     pub ouroboros: OuroborosPool,
+    pub episodic: crate::episodic::EpisodicDraftMemory,
     pub copyro_bandit: CoPyroBandit,
     pub stats: DsparkStats,
     /// Last speculative step `(pos0, committed_count)` for `rewind()`.
@@ -9760,6 +9836,7 @@ impl DsparkDriver {
             sam: SuffixAutomaton::new(),
             recycler: TokenRecycler::new(),
             ouroboros: OuroborosPool::new(),
+            episodic: crate::episodic::EpisodicDraftMemory::new(),
             copyro_bandit: CoPyroBandit::new(),
             stats: DsparkStats::default(),
             last: None,
@@ -9803,11 +9880,28 @@ impl DsparkDriver {
     }
 
     pub fn reset(&mut self) {
+        if std::env::var_os("OXE_DSPARK_LOG").is_some() && self.stats.steps > 0 {
+            let es = self.episodic.stats();
+            eprintln!(
+                "oxe dspark: steps={} drafted={} accepted={} alpha={:.3} sam_steps={} ep_enabled={} ep_hits={} ep_ovr={} ep_acc={} ep_rej={}",
+                self.stats.steps,
+                self.stats.drafted,
+                self.stats.accepted,
+                self.stats.mean_accept(),
+                self.stats.sam_steps,
+                self.episodic.is_enabled(),
+                es.table_hits + es.proto_hits + es.logit_boost_hits,
+                es.tree_nodes_injected + es.tree_nodes_replaced + es.tree_nodes_boosted,
+                es.episodic_accepted,
+                es.rejections_recorded,
+            );
+        }
         let ctx_drop = self.model.kv_len() > 256;
         self.model.reset();
         self.sam.reset();
         self.recycler.reset();
         self.ouroboros.reset();
+        self.episodic.clear();
         self.copyro_bandit.reset();
         self.cost_model.reset_session(ctx_drop);
         self.guard.reset();
@@ -9817,9 +9911,26 @@ impl DsparkDriver {
 
     /// Re-sync draft KV position and SAM after an engine rewind or snapshot restore.
     pub fn sync(&mut self, pos: usize) {
+        if std::env::var_os("OXE_DSPARK_LOG").is_some() && pos < 64 && self.stats.steps > 0 {
+            let es = self.episodic.stats();
+            eprintln!(
+                "oxe dspark: steps={} drafted={} accepted={} alpha={:.3} sam_steps={} ep_enabled={} ep_hits={} ep_ovr={} ep_acc={} ep_rej={}",
+                self.stats.steps,
+                self.stats.drafted,
+                self.stats.accepted,
+                self.stats.mean_accept(),
+                self.stats.sam_steps,
+                self.episodic.is_enabled(),
+                es.table_hits + es.proto_hits + es.logit_boost_hits,
+                es.tree_nodes_injected + es.tree_nodes_replaced + es.tree_nodes_boosted,
+                es.episodic_accepted,
+                es.rejections_recorded,
+            );
+        }
         let prev = self.model.kv_len();
         self.model.rewind(pos);
         self.sam.rewind(pos);
+        self.episodic.truncate(pos);
         let ctx_drop = prev > pos.saturating_add(256);
         if ctx_drop || pos < 64 {
             self.recycler.reset();
@@ -9870,6 +9981,8 @@ impl DsparkDriver {
         self.sam.rebuild_from(&snap.sam_tokens);
         self.recycler.reset();
         self.ouroboros.reset();
+        self.episodic.clear();
+        self.episodic.observe_prefill(0, &snap.sam_tokens);
         self.copyro_bandit.reset();
         let ctx_drop = prev_len > snap.kv_len.saturating_add(256);
         if ctx_drop || snap.kv_len < 64 {
@@ -9949,6 +10062,8 @@ impl DsparkDriver {
         self.sam.rebuild_from(&sam_tokens);
         self.recycler.reset();
         self.ouroboros.reset();
+        self.episodic.clear();
+        self.episodic.observe_prefill(0, &sam_tokens);
         self.copyro_bandit.reset();
         let ctx_drop = prev_len > kv_len.saturating_add(256);
         if ctx_drop || kv_len < 64 {
@@ -9996,6 +10111,7 @@ impl DsparkDriver {
                 .push_target_features(team, tapped, p0, toks.len());
         }
         self.sam.extend_slice(toks);
+        self.episodic.observe_prefill(p0, toks);
         self.model.observe_tokens(toks);
         self.model.observe_tokens(&[g]);
         let t2 = Instant::now();
@@ -10029,6 +10145,19 @@ impl DsparkDriver {
             self.model.push_target_features(pool, tapped, p, 1);
         }
         if self.sam.len() == p {
+            let hist = self.sam.tokens();
+            let h_len = hist.len();
+            let p3 = if h_len >= 2 {
+                Some(hist[h_len - 2])
+            } else {
+                None
+            };
+            let p2 = if h_len >= 1 {
+                Some(hist[h_len - 1])
+            } else {
+                None
+            };
+            self.episodic.record_committed(p3, p2, x, g, p);
             self.sam.extend(x);
         }
         self.model.observe_tokens(&[x, g]);
@@ -10140,6 +10269,21 @@ impl DsparkDriver {
             cap,
             &mut cand,
         );
+        if self.episodic.is_enabled() {
+            let hist_tail = if self.sam.len() == p {
+                let st = self.sam.tokens();
+                &st[st.len().saturating_sub(2)..]
+            } else {
+                &[]
+            };
+            let _ = crate::episodic::merge_episodic_into_candidate_tree(
+                &self.episodic,
+                hist_tail,
+                None,
+                cap,
+                &mut cand,
+            );
+        }
         if !allow_branching && cand.len > 1 {
             restrict_candidate_to_linear(&cand)
         } else {
@@ -10215,6 +10359,10 @@ impl DsparkDriver {
         self.model
             .queue_target_features(&self.commit_taps, p, a + 1);
         if self.sam.len() == p {
+            let hist = self.sam.tokens();
+            let hist_tail = &hist[hist.len().saturating_sub(2)..];
+            self.episodic
+                .observe_verify_linear(hist_tail, &vt[..active], a, g[a], p, None);
             self.sam.extend(x);
             for i in 0..a {
                 self.sam.extend(self.sam_draft_buf[i]);
@@ -10347,6 +10495,18 @@ impl DsparkDriver {
         self.model
             .queue_target_features(&self.commit_taps, p, commit_m);
         if self.sam.len() == p {
+            let hist = self.sam.tokens();
+            let hist_tail = &hist[hist.len().saturating_sub(2)..];
+            self.episodic.observe_verify_tree(
+                hist_tail,
+                &tree.tokens[..active],
+                &tree.parents[..active],
+                active,
+                &path[..commit_m],
+                out[a],
+                p,
+                None,
+            );
             self.sam.extend(x);
             for &tok in &out[..a] {
                 self.sam.extend(tok);
@@ -10503,8 +10663,18 @@ impl DsparkDriver {
         } else {
             &[]
         };
+        let ep_hist_tail: &[u32] = if self.episodic.is_enabled() && self.sam.len() == p {
+            let st = self.sam.tokens();
+            &st[st.len().saturating_sub(2)..]
+        } else {
+            &[]
+        };
+        let ep_ctx = self
+            .episodic
+            .is_enabled()
+            .then_some((&self.episodic, ep_hist_tail));
         let t0 = Instant::now();
-        let mut cand = self.model.draft_block_candidate_tree_seeded(
+        let mut cand = self.model.draft_block_candidate_tree_seeded_with_episodic(
             pool,
             eng,
             x,
@@ -10512,8 +10682,9 @@ impl DsparkDriver {
             cand_cap,
             DEFAULT_DSPARK_TREE_TAU_STOP,
             seed_slice,
+            ep_ctx,
         );
-        // 2b. Unified Hybrid SAM (min>=2) + WorkspaceSam + Ouroboros + TokenRecycling merge (0.00 ms).
+        // 2b. Unified Hybrid SAM (min>=2) + WorkspaceSam + Ouroboros + TokenRecycling + Episodic merge (0.00 ms).
         if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
             merge_sam_into_candidate_tree(
                 &self.sam,
@@ -10534,6 +10705,19 @@ impl DsparkDriver {
             cand_cap,
             &mut cand,
         );
+        let ep_merge = if self.episodic.is_enabled() {
+            crate::episodic::merge_episodic_into_candidate_tree(
+                &self.episodic,
+                ep_hist_tail,
+                self.model.last_draft_hidden(0),
+                cand_cap,
+                &mut cand,
+            )
+        } else {
+            crate::episodic::EpisodicMergeResult::default()
+        };
+        let (ep_edges, n_ep_edges) =
+            crate::episodic::collect_episodic_edges(&cand, ep_merge.touched_mask);
         let t1_b1 = Instant::now();
         let b1_draft_ms = (t1_b1 - t0).as_secs_f64() * 1e3;
         self.cost_model.observe_draft(b1_draft_ms);
@@ -10726,6 +10910,30 @@ impl DsparkDriver {
         self.model
             .queue_target_features(&self.commit_taps, p, commit_m);
         if self.sam.len() == p {
+            let hist = self.sam.tokens();
+            let hist_tail = &hist[hist.len().saturating_sub(2)..];
+            let div_depth = tree.depth[path[commit_m - 1]] as usize;
+            let div_hidden = if block2_ms == 0.0 {
+                self.model.last_draft_hidden(div_depth)
+            } else {
+                None
+            };
+            self.episodic.observe_verify_tree(
+                hist_tail,
+                &tree.tokens[..active],
+                &tree.parents[..active],
+                active,
+                &path[..commit_m],
+                out[a],
+                p,
+                div_hidden,
+            );
+            let ep_acc = crate::episodic::count_accepted_episodic_edges(
+                &tree.tokens[..active],
+                &path[..commit_m],
+                &ep_edges[..n_ep_edges],
+            );
+            self.episodic.record_episodic_accepted(ep_acc);
             self.sam.extend(x);
             for &tok in &out[..a] {
                 self.sam.extend(tok);
@@ -10738,10 +10946,15 @@ impl DsparkDriver {
         self.last_path[..commit_m].copy_from_slice(&path[..commit_m]);
         self.last_path_len = commit_m;
 
+        let ep_snap = self.episodic.stats();
         let s = &mut self.stats;
         s.steps += 1;
         s.drafted += (n - 1) as u64;
         s.accepted += a as u64;
+        s.episodic_hits = ep_snap.table_hits + ep_snap.proto_hits + ep_snap.logit_boost_hits;
+        s.episodic_overrides =
+            ep_snap.tree_nodes_injected + ep_snap.tree_nodes_replaced + ep_snap.tree_nodes_boosted;
+        s.episodic_accepted = ep_snap.episodic_accepted;
         for i in 0..a {
             s.accepted_at[i] += 1;
         }
@@ -10752,12 +10965,15 @@ impl DsparkDriver {
 
         if std::env::var_os("OXE_DSPARK_TRACE").is_some() {
             eprintln!(
-                "oxe dspark tree step: pos={p} x={x} nodes={n} active={active} parents={:?} path={:?} accept={a}/{} draft={:.2}ms verify={:.2}ms",
+                "oxe dspark tree step: pos={p} x={x} nodes={n} active={active} parents={:?} path={:?} accept={a}/{} draft={:.2}ms verify={:.2}ms ep_hits={} ep_ovr={} ep_acc={}",
                 &tree.parents[..n],
                 &path[..commit_m],
                 n - 1,
                 draft_ms,
                 verify_ms,
+                s.episodic_hits,
+                s.episodic_overrides,
+                s.episodic_accepted,
             );
         }
     }
@@ -10933,6 +11149,16 @@ impl DsparkDriver {
         self.model
             .queue_target_features(&self.commit_taps, p, a + 1);
         if self.sam.len() == p {
+            let hist = self.sam.tokens();
+            let hist_tail = &hist[hist.len().saturating_sub(2)..];
+            self.episodic.observe_verify_linear(
+                hist_tail,
+                &vt[..=k],
+                a,
+                g[a],
+                p,
+                self.model.last_draft_hidden(a),
+            );
             self.sam.extend(x);
             for i in 0..a {
                 self.sam.extend(drafts[i]);
@@ -11089,6 +11315,12 @@ impl DsparkDriver {
         self.model
             .queue_target_features(&self.commit_taps, p, a + 1);
         if self.sam.len() == p {
+            let hist = self.sam.tokens();
+            let hist_tail = &hist[hist.len().saturating_sub(2)..];
+            if let Some(&bonus) = out.get(a) {
+                self.episodic
+                    .observe_verify_linear(hist_tail, &vt[..=k], a, bonus, p, None);
+            }
             self.sam.extend(x);
             for i in 0..a {
                 self.sam.extend(drafts[i]);
@@ -11123,6 +11355,7 @@ impl DsparkDriver {
         eng.commit(m);
         self.model.rewind(p0 + m);
         self.sam.rewind(p0 + m);
+        self.episodic.truncate(p0 + m);
         self.last = Some((p0, m));
         self.last_path_len = m.min(self.last_path_len);
     }
@@ -15286,6 +15519,20 @@ impl DFlash2Model {
         }
     }
 
+    /// Return the last RMS-normalized DFlash2 hidden state vector for draft slot `slot_depth`
+    /// (`0` = first drafted position), or `None` if unavailable. Zero-copy L1/L2-hot slice.
+    #[inline]
+    pub fn last_draft_hidden(&self, slot_depth: usize) -> Option<&[f32]> {
+        let de = self.cfg.n_embd;
+        let start = slot_depth.checked_mul(de)?;
+        let end = start.checked_add(de)?;
+        if end <= self.scratch.u_norm.len() {
+            Some(&self.scratch.u_norm[start..end])
+        } else {
+            None
+        }
+    }
+
     /// Run ONE single-job zero-alloc DFlash2 draft block (`B = 1 + n_draft <= 8`) with linear
     /// sequential greedy selection:
     /// - Phase 0: inline lazy KV ring injection (`1..=8` pending taps)
@@ -15317,6 +15564,7 @@ impl DFlash2Model {
             0,
             1.0,
             DEFAULT_DFLASH2_TREE_TAU_STOP,
+            None,
         );
         out
     }
@@ -15390,6 +15638,7 @@ impl DFlash2Model {
             max_nodes,
             tau,
             tau_stop,
+            None,
         );
         out
     }
@@ -15460,6 +15709,36 @@ impl DFlash2Model {
         seed_embs: Option<&[f32]>,
         fast: bool,
     ) -> CandidateTree {
+        self.draft_candidate_tree_seeded_with_episodic(
+            pool,
+            x_anchor,
+            anchor_emb,
+            pos,
+            max_nodes,
+            tau_stop,
+            external_lm_head,
+            seed_embs,
+            fast,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::draft_candidate_tree_seeded_with_mode`] applying optional bounded online
+    /// episodic logit boosts (`EpisodicDraftMemory`) inside best-first tree expansion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_candidate_tree_seeded_with_episodic<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        x_anchor: u32,
+        anchor_emb: &[f32],
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+        external_lm_head: Option<ExternalLmHead>,
+        seed_embs: Option<&[f32]>,
+        fast: bool,
+        episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
+    ) -> CandidateTree {
         let max_nodes = max_nodes.clamp(1, TREE_DP_MAX_CAND);
         let max_drafts = max_nodes.saturating_sub(1).min(self.cfg.max_draft_tokens());
         let mut out = CandidateTree::root_only(x_anchor);
@@ -15481,6 +15760,7 @@ impl DFlash2Model {
             max_nodes,
             tau,
             tau_stop,
+            episodic,
         );
         out
     }
@@ -15501,6 +15781,7 @@ impl DFlash2Model {
         tree_max_nodes: usize,
         tree_tau: f32,
         tree_tau_stop: f32,
+        episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
     ) {
         let n_draft = max_drafts
             .min(self.cfg.max_draft_tokens())
@@ -16890,6 +17171,7 @@ impl DFlash2Model {
                                 tree_tau_stop,
                                 &mut read_pred,
                                 &mut read_succ,
+                                episodic,
                             );
                             *(cand_out_ptr as *mut CandidateTree) = cand;
                         } else if tree_out_ptr != 0 {
@@ -17602,6 +17884,7 @@ fn dflash2_select_candidate_tree(
     tau_stop: f32,
     mut pred_row_fn: impl FnMut(u32, &mut [f32]),
     mut succ_row_fn: impl FnMut(u32, &mut [f32]),
+    episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
 ) -> CandidateTree {
     const ROOT_BRANCH_K: usize = 4;
     const CHILD_BRANCH_K: usize = 3;
@@ -17647,6 +17930,8 @@ fn dflash2_select_candidate_tree(
                       parent_raw_s: f32,
                       parent_prio: f32,
                       branch_k: usize,
+                      out_tokens: &[u32],
+                      out_parents: &[i32],
                       frontier: &mut [FrontierNode; FRONTIER_CAP],
                       f_len: &mut usize| {
         if slot_depth >= n_draft {
@@ -17663,10 +17948,31 @@ fn dflash2_select_candidate_tree(
         for r in 0..rank {
             cond[r] = pred_sl[r] * g_s[r];
         }
+        let (ep_boosts, ep_n) = match episodic {
+            Some((ep, hist)) if ep.is_enabled() => {
+                let (p3, p2, p1) = crate::episodic::candidate_node_context(
+                    out_tokens,
+                    out_parents,
+                    hist,
+                    parent_idx,
+                );
+                ep.lookup_logit_boosts(p3, p2, p1)
+            }
+            _ => ([crate::episodic::EpisodicLogitBoost::default(); 2], 0),
+        };
         let mut mx = f32::NEG_INFINITY;
         for k in 0..n_c {
             succ_row_fn(cand_toks[slot_depth][k], succ_sl);
-            let sc = cand_unary[slot_depth][k] + dot_f32_slice(succ_sl, &cond[..rank]);
+            let mut sc = cand_unary[slot_depth][k] + dot_f32_slice(succ_sl, &cond[..rank]);
+            if ep_n > 0 {
+                let tok = cand_toks[slot_depth][k];
+                for eb in &ep_boosts[..ep_n] {
+                    if eb.token == tok {
+                        sc += eb.delta;
+                        break;
+                    }
+                }
+            }
             scores[k] = sc;
             if sc > mx {
                 mx = sc;
@@ -17744,6 +18050,8 @@ fn dflash2_select_candidate_tree(
         1.0,
         1.0,
         ROOT_BRANCH_K,
+        &out.tokens[..out.len],
+        &out.parents[..out.len],
         &mut frontier,
         &mut f_len,
     );
@@ -17792,6 +18100,8 @@ fn dflash2_select_candidate_tree(
                 v.raw_s,
                 v.prio,
                 CHILD_BRANCH_K,
+                &out.tokens[..out.len],
+                &out.parents[..out.len],
                 &mut frontier,
                 &mut f_len,
             );
@@ -17836,6 +18146,7 @@ fn dflash2_select_tree(
         tau_stop,
         pred_row_fn,
         succ_row_fn,
+        None,
     );
     let mut out = DFlash2TreeDraft::default();
     let n = cand.len.min(max_nodes);
@@ -17989,6 +18300,7 @@ pub struct DFlash2Driver {
     pub sam: SuffixAutomaton,
     pub recycler: TokenRecycler,
     pub ouroboros: OuroborosPool,
+    pub episodic: crate::episodic::EpisodicDraftMemory,
     pub copyro_bandit: CoPyroBandit,
     pub stats: DsparkStats,
     last: Option<(usize, usize)>,
@@ -18037,6 +18349,7 @@ impl DFlash2Driver {
             sam: SuffixAutomaton::new(),
             recycler: TokenRecycler::new(),
             ouroboros: OuroborosPool::new(),
+            episodic: crate::episodic::EpisodicDraftMemory::new(),
             copyro_bandit: CoPyroBandit::new(),
             stats: DsparkStats::default(),
             last: None,
@@ -18081,11 +18394,28 @@ impl DFlash2Driver {
     }
 
     pub fn reset(&mut self) {
+        if std::env::var_os("OXE_DSPARK_LOG").is_some() && self.stats.steps > 0 {
+            let es = self.episodic.stats();
+            eprintln!(
+                "oxe dflash2: steps={} drafted={} accepted={} alpha={:.3} sam_steps={} ep_enabled={} ep_hits={} ep_ovr={} ep_acc={} ep_rej={}",
+                self.stats.steps,
+                self.stats.drafted,
+                self.stats.accepted,
+                self.stats.mean_accept(),
+                self.stats.sam_steps,
+                self.episodic.is_enabled(),
+                es.table_hits + es.proto_hits + es.logit_boost_hits,
+                es.tree_nodes_injected + es.tree_nodes_replaced + es.tree_nodes_boosted,
+                es.episodic_accepted,
+                es.rejections_recorded,
+            );
+        }
         let ctx_drop = self.model.kv_len() > 256;
         self.model.reset();
         self.sam.reset();
         self.recycler.reset();
         self.ouroboros.reset();
+        self.episodic.clear();
         self.copyro_bandit.reset();
         self.cost_model.reset_session(ctx_drop);
         self.npu_cost_model.reset_session(ctx_drop);
@@ -18098,6 +18428,7 @@ impl DFlash2Driver {
         let prev = self.model.kv_len();
         self.model.rewind(pos);
         self.sam.rewind(pos);
+        self.episodic.truncate(pos);
         let ctx_drop = prev > pos.saturating_add(256);
         if ctx_drop || pos < 64 {
             self.recycler.reset();
@@ -18147,6 +18478,8 @@ impl DFlash2Driver {
         self.sam.rebuild_from(&snap.sam_tokens);
         self.recycler.reset();
         self.ouroboros.reset();
+        self.episodic.clear();
+        self.episodic.observe_prefill(0, &snap.sam_tokens);
         self.copyro_bandit.reset();
         let ctx_drop = prev_len > snap.kv_len.saturating_add(256);
         if ctx_drop || snap.kv_len < 64 {
@@ -18229,6 +18562,8 @@ impl DFlash2Driver {
         self.sam.rebuild_from(&sam_tokens);
         self.recycler.reset();
         self.ouroboros.reset();
+        self.episodic.clear();
+        self.episodic.observe_prefill(0, &sam_tokens);
         self.copyro_bandit.reset();
         let ctx_drop = prev_len > kv_len.saturating_add(256);
         if ctx_drop || kv_len < 64 {
@@ -18264,6 +18599,7 @@ impl DFlash2Driver {
         self.model
             .push_target_features(team, tapped, p0, toks.len());
         self.sam.extend_slice(toks);
+        self.episodic.observe_prefill(p0, toks);
         self.model.observe_tokens(toks);
         self.model.observe_tokens(&[g]);
         let t2 = Instant::now();
@@ -18300,6 +18636,19 @@ impl DFlash2Driver {
             self.model.push_target_features(pool, tapped, p, 1);
         }
         if self.sam.len() == p {
+            let hist = self.sam.tokens();
+            let h_len = hist.len();
+            let p3 = if h_len >= 2 {
+                Some(hist[h_len - 2])
+            } else {
+                None
+            };
+            let p2 = if h_len >= 1 {
+                Some(hist[h_len - 1])
+            } else {
+                None
+            };
+            self.episodic.record_committed(p3, p2, x, g, p);
             self.sam.extend(x);
         }
         self.model.observe_tokens(&[x, g]);
@@ -18405,6 +18754,21 @@ impl DFlash2Driver {
             cap,
             &mut cand,
         );
+        if self.episodic.is_enabled() {
+            let hist_tail = if self.sam.len() == p {
+                let st = self.sam.tokens();
+                &st[st.len().saturating_sub(2)..]
+            } else {
+                &[]
+            };
+            let _ = crate::episodic::merge_episodic_into_candidate_tree(
+                &self.episodic,
+                hist_tail,
+                None,
+                cap,
+                &mut cand,
+            );
+        }
         if !allow_branching && cand.len > 1 {
             restrict_candidate_to_linear(&cand)
         } else {
@@ -18782,6 +19146,13 @@ impl DFlash2Driver {
         self.model
             .queue_target_features(&self.commit_taps, p, a + 1);
         if self.sam.len() == p {
+            let hist = self.sam.tokens();
+            let hist_tail = &hist[hist.len().saturating_sub(2)..];
+            if let Some(&bonus) = out.get(a) {
+                let lim = active.min(n);
+                self.episodic
+                    .observe_verify_linear(hist_tail, &vt[..lim], a, bonus, p, None);
+            }
             self.sam.extend(x);
             for i in 0..a {
                 self.sam.extend(self.sam_draft_buf[i]);
@@ -18943,6 +19314,18 @@ impl DFlash2Driver {
         self.model
             .queue_target_features(&self.commit_taps, p, commit_m);
         if self.sam.len() == p {
+            let hist = self.sam.tokens();
+            let hist_tail = &hist[hist.len().saturating_sub(2)..];
+            self.episodic.observe_verify_tree(
+                hist_tail,
+                &tree.tokens[..active],
+                &tree.parents[..active],
+                active,
+                &path[..commit_m],
+                out[a],
+                p,
+                None,
+            );
             self.sam.extend(x);
             for &tok in &out[..a] {
                 self.sam.extend(tok);
@@ -19086,6 +19469,18 @@ impl DFlash2Driver {
         embed_token(eng, &embd_ref, x as usize, &mut self.anchor_emb_buf);
         let dpool = eng.select_verify_team_for(pool, verify_pool, self.model.cfg.block_size);
 
+        let ep_hist_tail: &[u32] = if self.episodic.is_enabled() && self.sam.len() == p {
+            let st = self.sam.tokens();
+            &st[st.len().saturating_sub(2)..]
+        } else {
+            &[]
+        };
+        let ep_ctx = self
+            .episodic
+            .is_enabled()
+            .then_some((&self.episodic, ep_hist_tail));
+        let mut ep_edges = [(0u32, 0u32); 8];
+        let mut n_ep_edges = 0usize;
         let t0 = Instant::now();
         let mut copyro_arm: Option<CoPyroArm> = None;
         let mut cand = if use_tree {
@@ -19123,7 +19518,7 @@ impl DFlash2Driver {
                 None
             };
             let fast = eng.relax_delta() > 0.0;
-            let mut c = self.model.draft_candidate_tree_seeded_with_mode(
+            let mut c = self.model.draft_candidate_tree_seeded_with_episodic(
                 dpool,
                 x,
                 &self.anchor_emb_buf,
@@ -19133,6 +19528,7 @@ impl DFlash2Driver {
                 ext_lm,
                 seed_embs,
                 fast,
+                ep_ctx,
             );
             if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
                 merge_sam_into_candidate_tree(
@@ -19154,6 +19550,18 @@ impl DFlash2Driver {
                 cand_cap,
                 &mut c,
             );
+            if self.episodic.is_enabled() {
+                let ep_merge = crate::episodic::merge_episodic_into_candidate_tree(
+                    &self.episodic,
+                    ep_hist_tail,
+                    self.model.last_draft_hidden(0),
+                    cand_cap,
+                    &mut c,
+                );
+                let (e, ne) = crate::episodic::collect_episodic_edges(&c, ep_merge.touched_mask);
+                ep_edges = e;
+                n_ep_edges = ne;
+            }
             c
         } else {
             let lin = self
@@ -19607,6 +20015,35 @@ impl DFlash2Driver {
         self.model
             .queue_target_features(&self.commit_taps, p, commit_m);
         if self.sam.len() == p {
+            let hist = self.sam.tokens();
+            let hist_tail = &hist[hist.len().saturating_sub(2)..];
+            let tree_lim = if use_loop1_cascade || use_split_loop_strict {
+                n
+            } else {
+                active.min(n)
+            };
+            let div_orig = orig_path[commit_m - 1];
+            let div_hidden = if block2_ms == 0.0 && div_orig < n {
+                self.model.last_draft_hidden(tree.depth[div_orig] as usize)
+            } else {
+                None
+            };
+            self.episodic.observe_verify_tree(
+                hist_tail,
+                &tree.tokens[..tree_lim],
+                &tree.parents[..tree_lim],
+                tree_lim,
+                &orig_path[..commit_m],
+                out[a],
+                p,
+                div_hidden,
+            );
+            let ep_acc = crate::episodic::count_accepted_episodic_edges(
+                &tree.tokens[..tree_lim],
+                &orig_path[..commit_m],
+                &ep_edges[..n_ep_edges],
+            );
+            self.episodic.record_episodic_accepted(ep_acc);
             self.sam.extend(x);
             for &tok in &out[..a] {
                 self.sam.extend(tok);
@@ -19619,10 +20056,15 @@ impl DFlash2Driver {
         self.last_path[..commit_m].copy_from_slice(&path[..commit_m]);
         self.last_path_len = commit_m;
 
+        let ep_snap = self.episodic.stats();
         let s = &mut self.stats;
         s.steps += 1;
         s.drafted += (n - 1) as u64;
         s.accepted += a as u64;
+        s.episodic_hits = ep_snap.table_hits + ep_snap.proto_hits + ep_snap.logit_boost_hits;
+        s.episodic_overrides =
+            ep_snap.tree_nodes_injected + ep_snap.tree_nodes_replaced + ep_snap.tree_nodes_boosted;
+        s.episodic_accepted = ep_snap.episodic_accepted;
         for i in 0..a {
             s.accepted_at[i] += 1;
         }
@@ -19645,6 +20087,7 @@ impl DFlash2Driver {
         eng.commit(m);
         self.model.rewind(p0 + m);
         self.sam.rewind(p0 + m);
+        self.episodic.truncate(p0 + m);
         self.last = Some((p0, m));
         self.last_path_len = m.min(self.last_path_len);
     }
@@ -24953,6 +25396,165 @@ mod tests {
                     .zip(&ll_off[i])
                     .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "Leviathan T>0 0-ULP logits mismatch at step {i}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dspark_episodic_strict_0ulp_parity_and_rewind() {
+        let dir = std::env::temp_dir().join(format!("oxe-episodic-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("minicpm5_ep.gguf");
+        let draft_path = dir.join("dspark_ep.gguf");
+        mini_minicpm5_model(&target_path);
+        write_synthetic_dspark(&draft_path);
+
+        let g = gguf::Gguf::open(&target_path).unwrap();
+        let desc = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let plan = crate::plan::Plan::build(&g.header, &desc, 2, 128).unwrap();
+        let ws = crate::weights::WeightStore::load(
+            g,
+            &plan,
+            &LoadOptions {
+                backing: crate::weights::Backing::Anon,
+                verify: crate::weights::Verify::None,
+                threads: 2,
+                cache_dir: None,
+                progress: false,
+                thp_collapse: false,
+                mlock: false,
+                sha_from_env: false,
+                fault_in: None,
+                cancel: None,
+            },
+        )
+        .unwrap();
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let prompt = [3u32, 7, 11, 15, 19, 23, 27, 31];
+        let n_gen = 24usize;
+
+        // 1. Plain baseline reference
+        let eng_plain = Engine::with_options(
+            &plan,
+            &ws,
+            EngineConfig {
+                n_ctx: 128,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+            EngineOptions::default(),
+        )
+        .unwrap();
+        let mut plain_toks = Vec::with_capacity(n_gen);
+        let mut plain_logits = Vec::with_capacity(n_gen);
+        let first = eng_plain.prefill(&pool, &prompt, 8).unwrap();
+        plain_toks.push(first);
+        plain_logits.push(eng_plain.logits().to_vec());
+        let mut cur = first;
+        while plain_toks.len() < n_gen {
+            cur = eng_plain.step(&pool, cur);
+            plain_toks.push(cur);
+            plain_logits.push(eng_plain.logits().to_vec());
+        }
+
+        // 2. Run DsparkDriver with episodic OFF vs ON and assert 0-ULP bit-exact parity!
+        let run_driver = |ep_on: bool| -> (Vec<u32>, Vec<Vec<f32>>, u64, u64) {
+            let mut eng = Engine::with_options(
+                &plan,
+                &ws,
+                EngineConfig {
+                    n_ctx: 128,
+                    logits: true,
+                    trace: false,
+                    profile: false,
+                },
+                EngineOptions {
+                    verify_lanes: 8,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let dmodel =
+                DsparkModel::load(&draft_path, desc.n_layer, desc.n_embd, desc.n_vocab, 128, 2)
+                    .unwrap();
+            let mut drv = DsparkDriver::new(&mut eng, dmodel, 6).unwrap();
+            drv.sam_enabled = false;
+            drv.tree_enabled = true;
+            drv.episodic.set_enabled(ep_on);
+
+            let mut toks = Vec::with_capacity(n_gen);
+            let mut lgs = Vec::with_capacity(n_gen);
+            let g0 = drv.prefill_batched(&eng, &pool, &pool, &prompt, 8);
+            toks.push(g0);
+            lgs.push(eng.logits().to_vec());
+            let mut cur_tok = g0;
+            let mut out = Vec::new();
+            while toks.len() < n_gen {
+                drv.step(&eng, &pool, cur_tok, &mut out);
+                let path = drv.last_path().to_vec();
+                assert_eq!(out.len(), path.len());
+                let take = out.len().min(n_gen - toks.len());
+                for i in 0..take {
+                    toks.push(out[i]);
+                    lgs.push(eng.logits_lane(path[i]).to_vec());
+                }
+                if take < out.len() {
+                    drv.rewind(&eng, take);
+                    break;
+                }
+                cur_tok = *out.last().unwrap();
+            }
+            let es = drv.episodic.stats();
+            // Verify reset() clears episodic memory cleanly.
+            drv.reset();
+            let (_, n_after) = drv
+                .episodic
+                .lookup_candidates(Some(3), Some(7), 11, None, false);
+            assert_eq!(n_after, 0, "reset() must wipe episodic fast-weights");
+            (
+                toks,
+                lgs,
+                es.committed_recorded + es.rejections_recorded,
+                es.lookups,
+            )
+        };
+
+        let (t_off, l_off, rec_off, lk_off) = run_driver(false);
+        let (t_on, l_on, rec_on, lk_on) = run_driver(true);
+
+        assert_eq!(
+            t_off, plain_toks,
+            "DSpark episodic=off diverged from Plain!"
+        );
+        assert_eq!(t_on, plain_toks, "DSpark episodic=on diverged from Plain!");
+        assert_eq!(rec_off, 0);
+        assert_eq!(lk_off, 0);
+        assert!(
+            rec_on > 0,
+            "expected episodic memory to record verified transitions"
+        );
+        assert!(
+            lk_on > 0,
+            "expected episodic memory to be queried during drafting"
+        );
+        for i in 0..n_gen {
+            assert!(
+                l_off[i]
+                    .iter()
+                    .zip(&plain_logits[i])
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "episodic=off logits not bit-exact at step {i}"
+            );
+            assert!(
+                l_on[i]
+                    .iter()
+                    .zip(&plain_logits[i])
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "episodic=on logits not bit-exact at step {i}"
             );
         }
 

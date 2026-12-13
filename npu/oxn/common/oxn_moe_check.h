@@ -92,13 +92,13 @@ static inline size_t oxn_moe_matrix_bytes(uint32_t kind, uint32_t O, uint32_t K)
 
 static inline uint32_t oxn_moe_au2048(uint32_t v) { return (v + 2047u) & ~2047u; }
 
-/* Wave 12 W4A8 VTCM planner (2-pass prebuilt-bias HMX + zero-scalar-VTCM HVX pipeline):
- *   8192 B hdr + 32768 B per-worker SwiGLU scratch (8 x 4 KiB)
- *   + (dbl_abuf ? 2 : 1) * (act_ub + act_sc) + raw_buf + gbuf + mid_ub + mid_sc
- *   + 2*sbuf + 2*wbuf + 3*wt_sc + 2*wt_bias2(512B/col) + 2*out_slot(2-pass) + 2*obuf */
-static inline uint64_t oxn_moe_ffn_vtcm_need_w4a8(uint32_t K, uint32_t FF,
-                                                  uint32_t R_cap, uint32_t C_gu, uint32_t C_dn,
-                                                  int dbl_abuf) {
+/* Wave 13A W4A8 VTCM planner (zero swiglu_tmp, packed 128B/r64 FP16 scales, adaptive gbuf/raw_buf overlay):
+ *   8192 B hdr (256 B 2-vec vlut16 sigmoid LUTs + 1024 B amax_part + 2048 B idx_buf[2] + 4096 B descs)
+ *   + (dbl_abuf ? 2 : 1) * (act_ub + act_sc_pa) + (overlay_rg ? max(raw_buf, gbuf_quad) : raw_buf + gbuf_quad)
+ *   + mid_ub + mid_sc_pa + 2*sbuf + 2*wbuf + 3*wt_sc_hf + 2*wt_bias2(512B/col) + 2*out_slot + 2*obuf */
+static inline uint64_t oxn_moe_ffn_vtcm_need_w4a8_ex(uint32_t K, uint32_t FF,
+                                                     uint32_t R_cap, uint32_t C_gu, uint32_t C_dn,
+                                                     int dbl_abuf, int overlay_rg) {
     const uint32_t r64_cap  = (R_cap + 1u) >> 1;
     const uint32_t nkt_k    = K / 32u;
     const uint32_t nkt_ff   = FF / 32u;
@@ -106,11 +106,13 @@ static inline uint64_t oxn_moe_ffn_vtcm_need_w4a8(uint32_t K, uint32_t FF,
     const uint32_t gu_strip = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, K);
     const uint32_t dn_strip = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, FF);
     const uint32_t act_ub   = oxn_moe_au2048(r64_cap * nkt_k * 2048u);
-    const uint32_t act_sc   = oxn_moe_au2048(r64_cap * 64u * 4u);
-    const uint32_t raw_sz   = oxn_moe_au2048(R_cap * nkt_k * 2048u);
-    const uint32_t gbuf_sz  = oxn_moe_au2048(R_cap * nkt_ff * 2048u);
+    const uint32_t raw_row  = ((2u * K) & 4095u) == 0u ? (2u * K + 128u) : (2u * K);
+    const uint32_t raw_sz   = oxn_moe_au2048(R_cap * 32u * raw_row);
+    const uint32_t gbuf_sz  = oxn_moe_au2048(r64_cap * (nkt_ff * 4096u + 2048u));
+    const uint64_t rg_sz    = overlay_rg
+        ? (uint64_t)(raw_sz > gbuf_sz ? raw_sz : gbuf_sz)
+        : ((uint64_t)raw_sz + (uint64_t)gbuf_sz);
     const uint32_t mid_ub   = oxn_moe_au2048(r64_cap * nkt_ff * 2048u);
-    const uint32_t mid_sc   = oxn_moe_au2048(r64_cap * 64u * 4u);
     const uint32_t s_max    = (C_gu * gu_strip > C_dn * dn_strip) ? (C_gu * gu_strip) : (C_dn * dn_strip);
     const uint32_t s_blk_sz = oxn_moe_au2048(s_max + 128u);
     const uint32_t w_gu     = C_gu * nkt_k * 1024u;
@@ -121,12 +123,18 @@ static inline uint64_t oxn_moe_ffn_vtcm_need_w4a8(uint32_t K, uint32_t FF,
     const uint32_t out_slot = oxn_moe_au2048(2u * r64_cap * c_max * 2048u);
     const uint32_t o_blk_sz = oxn_moe_au2048(R_cap * c_max * 2048u);
     const uint64_t n_act    = dbl_abuf ? 2ull : 1ull;
-    return 8192ull + 32768ull
-         + n_act * ((uint64_t)act_ub + (uint64_t)act_sc)
-         + (uint64_t)raw_sz + (uint64_t)gbuf_sz + (uint64_t)mid_ub + (uint64_t)mid_sc
+    return 8192ull
+         + n_act * (uint64_t)act_ub
+         + rg_sz + (uint64_t)mid_ub
          + 2ull * s_blk_sz + 2ull * w_blk_sz
          + 3ull * sc_sz + 2ull * bias2_sz
          + 2ull * out_slot + 2ull * o_blk_sz;
+}
+
+static inline uint64_t oxn_moe_ffn_vtcm_need_w4a8(uint32_t K, uint32_t FF,
+                                                  uint32_t R_cap, uint32_t C_gu, uint32_t C_dn,
+                                                  int dbl_abuf) {
+    return oxn_moe_ffn_vtcm_need_w4a8_ex(K, FF, R_cap, C_gu, C_dn, dbl_abuf, 1);
 }
 
 /* Exact VTCM bytes needed by oxn_moe_ffn_run for (K, FF, gate_kind, down_kind, R_cap, C_gu, C_dn, flags, dbl_abuf).

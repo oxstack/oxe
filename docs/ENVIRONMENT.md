@@ -112,6 +112,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DSPARK_SAM` | model/src/dflash.rs | `0` disables; `1` or unset: on | O(1) Suffix Automaton (SAM) lossless draft bypass ahead of DSpark | experiment |
 | `OXE_DSPARK_TRACE` | model/src/dflash.rs | any value enables; unset: off | per-step DSpark acceptance trace on stderr | tuning |
 | `OXE_DSPARK_TREE` | model/src/dflash.rs | `0` disables (linear chain); `1` or unset: on | enables lossless best-first Tree-DSpark speculative verification | experiment |
+| `OXE_EPISODIC_DRAFT` | model/src/episodic.rs | `auto` (default, resolves to `off`), `on`/`1`, or `off`/`0` | opt-in lossless session-adapted episodic fast-weights drafter memory (`<= 1 MiB` context-hash + cosine prototype cache) | experiment |
 | `OXE_ATTN_OUT_FUSED` | model/src/engine.rs | `0` disables; `1` enables; unset: on for `minicpm5_moe`/`nanbeige` | fuses `AttnCore + AttnOut` into one barrier-free `T=1` decode phase (`-28`/`-44` barriers/tok) | experiment |
 | `OXE_SAM_TREE_MIN_MATCH` | model/src/dflash.rs | integer `2..=16` or `0`/`off`; default `2` | minimum SAM / N-gram match length merged into unified best-first verify trees | tuning |
 | `OXE_NANBEIGE_SPEC` | model/src/engine.rs | `0` disables; `1`/`sam` or unset: SAM-only; `loop1`: SAM + Loop-1 self-spec | enables zero-RAM lossless SAM (and optional Loop-1-cached self-speculation) for `Arch::Nanbeige` | option |
@@ -152,6 +153,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DIRECT_NPU_ACT` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | fuses RMSNorm directly into Hexagon NPU ping-pong `act` tiles on single-session prefill | experiment |
 | `OXE_MID_VERIFY_DROP` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | lossless progressive lane dropping during linear verify once an earlier draft token diverges | experiment |
 | `OXE_MOE_MULTIWAVE` | qwen4exp/src/qwen4_experts.rs | `0` disables; `1` or unset: on | multi-wave asynchronous HMX/CPU MoE batching during prefill | experiment |
+| `OXE_TURBO_SKIP_MOE` | server/src/generate.rs, server/src/startup_check.rs | `off`/`auto` (default, keeps `:turbo` prompt prefill 100% `FastMode::Strict`), `on`/`true`/`yes` (opt-in, keeps top 60% middle tokens), or integer `1..=99` (`keep_pct`) | opt-in `:turbo`-only long-prompt (`>= 4096` tokens, chunk `>= 512`) Skip-Token MoE routing on middle layers `L4..L-3` while preserving sinks (`< 64`), tail (`last 256`), `shexp`, KV cache, L2-energy-preserving top-4 retention on high-scale `top_k >= 12` MoE models, and 2-tier `prefill_taint_pos` isolation for `:strict`/`:fast` | experiment |
 | `OXE_NPU_DENSE_PCT` | qwen4exp/src/npu_prefill.rs | integer `0..=100`; unset: auto | percentage of dense prefill rows dispatched to Hexagon HMX vs CPU | tuning |
 | `OXE_NPU_HC_OUT_ACT` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on (when Wave 5 DSP supports `HC_F_OUT_ACT`) | keeps `hc_chain` output in pre-packed HMX activation tiles for zero-repack `OXN_OP_BATCH` chaining | experiment |
 | `OXE_NPU_HC_PRE_GATED` | qwen4exp/src/npu_prefill.rs | `0` disables; `1` or unset: on | in-DSP fused HyperConnections pre-gated reduction (`OXN_HC_F_PRE_GATED`) | experiment |
@@ -226,6 +228,8 @@ Read only by tests, ignored tests and benches, never by a serving process.
 | `OXE_NUMERICS_GOLDEN_UNLISTED` | model/src/tests/longctx.rs | `print` | numerics golden test prints instead of failing on a kernel path that is not allowlisted | test |
 | `OXE_SCHED_PANIC_CHILD` | sched/src/tests.rs | `caller` or `worker` | child process of the pool abort test: which thread panics | test |
 | `OXE_KBENCH_THREADS` | kernels-sys/tests/kv_kbench.rs | integer or list (default 8 / `1,8` per bench) | thread count of the kernel benches | test |
+| `OXN_W13A_DUMP_REF` | oxn/src/device.rs | set (any value); unset: off | ignored Wave 13A live-silicon parity test writes per-shape FP16 reference outputs to `/tmp/wave12b_ref_<label>.bin` | test |
+| `OXN_W13A_CHECK_REF` | oxn/src/device.rs | set (any value); unset: off | ignored Wave 13A live-silicon parity test compares DSP outputs against `/tmp/wave12b_ref_<label>.bin` (`cos >= 0.99999`) | test |
 | `OXE_KBENCH_REPS` | kernels-sys/tests/kv_kbench.rs | integer (default 5 / 40 / 30 per bench) | repetitions of the kernel benches | test |
 | `OXE_KBENCH_CPUS` | model/tests/fattn_kbench.rs | CPU list | CPUs of the kernel benches | test |
 | `OXE_KBENCH_CASES` | kernels-sys/tests/vl_kbench.rs | case list | cases of the kernel benches | test |

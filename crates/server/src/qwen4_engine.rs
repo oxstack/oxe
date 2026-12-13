@@ -2109,6 +2109,7 @@ struct Qwen4DFlash2 {
     sam: model::dflash::SuffixAutomaton,
     recycler: model::dflash::TokenRecycler,
     ouroboros: model::dflash::OuroborosPool,
+    episodic: model::episodic::EpisodicDraftMemory,
     copyro_bandit: model::dflash::CoPyroBandit,
     guard: model::dflash::DsparkGuard,
     copy_survivals: model::dflash::CopySurvivalEstimator,
@@ -2166,6 +2167,9 @@ pub struct Qwen4DFlash2Stats {
     pub total_lanes_active: u64,
     pub guard_bypass_steps: u64,
     pub guard_cal_plain_steps: u64,
+    pub episodic_hits: u64,
+    pub episodic_overrides: u64,
+    pub episodic_accepted: u64,
 }
 
 /// Decode a token's 2-bit lock tier (`0 = HARD_LOCK (0.0)`, `1 = TIGHT (0.35)`,
@@ -2942,6 +2946,7 @@ impl Qwen4Engine {
                 sam: model::dflash::SuffixAutomaton::new(),
                 recycler: model::dflash::TokenRecycler::new(),
                 ouroboros: model::dflash::OuroborosPool::new(),
+                episodic: model::episodic::EpisodicDraftMemory::new(),
                 copyro_bandit: model::dflash::CoPyroBandit::new(),
                 guard: model::dflash::DsparkGuard::new(),
                 copy_survivals: model::dflash::CopySurvivalEstimator::new(),
@@ -3283,6 +3288,15 @@ impl Qwen4Engine {
             total_lanes_active: df.total_lanes_active,
             guard_bypass_steps: df.guard.bypass_steps(),
             guard_cal_plain_steps: df.guard.cal_plain_steps(),
+            episodic_hits: {
+                let s = df.episodic.stats();
+                s.table_hits + s.proto_hits + s.logit_boost_hits
+            },
+            episodic_overrides: {
+                let s = df.episodic.stats();
+                s.tree_nodes_injected + s.tree_nodes_replaced + s.tree_nodes_boosted
+            },
+            episodic_accepted: df.episodic.stats().episodic_accepted,
         })
     }
 
@@ -3496,6 +3510,7 @@ impl Qwen4Engine {
                 df.model.queue_target_features(eff_taps, eff_start, eff_n);
             }
             df.sam.extend_slice(tokens);
+            df.episodic.observe_prefill(cur_pos, tokens);
             df.model.observe_tokens(tokens);
             df.hot_vocab.observe(tokens);
             if !quiet {
@@ -3583,6 +3598,9 @@ impl Qwen4Engine {
         vtoks[0] = token as i32;
         parents[0] = -1;
 
+        let mut ep_edges = [(0u32, 0u32); 8];
+        let mut n_ep_edges = 0usize;
+        let mut block2_ran = false;
         let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
         let (
             draft_arm,
@@ -3609,6 +3627,12 @@ impl Qwen4Engine {
             let prev_tok = df.sam.tokens().last().copied();
             let tail_len = build_workspace_sam_tail(df.sam.tokens(), token, &mut tail_buf);
             let tail_slice = &tail_buf[..tail_len];
+            let ep_hist_tail: &[u32] = if tail_len > 1 {
+                let hist_only = &tail_slice[..tail_len - 1];
+                &hist_only[hist_only.len().saturating_sub(2)..]
+            } else {
+                &[]
+            };
 
             let ext_lm = self
                 ._model
@@ -3742,6 +3766,15 @@ impl Qwen4Engine {
                             &mut df.sam_draft_buf,
                             &mut cheap_cand,
                         );
+                        if df.episodic.is_enabled() {
+                            let _ = model::episodic::merge_episodic_into_candidate_tree(
+                                &df.episodic,
+                                ep_hist_tail,
+                                None,
+                                cheap_cand_cap,
+                                &mut cheap_cand,
+                            );
+                        }
                         if cheap_cand.len < 2 || (require_beat_neural && cheap_cand.len < 3) {
                             return None;
                         }
@@ -3898,10 +3931,14 @@ impl Qwen4Engine {
                                     None
                                 };
                                 let tau_stop = df.tree_tau_stop;
+                                let ep_ctx = df
+                                    .episodic
+                                    .is_enabled()
+                                    .then_some((&df.episodic, ep_hist_tail));
                                 let td = std::time::Instant::now();
                                 let mut c = {
                                     let _pin = PinCpu0Guard::enter();
-                                    df.model.draft_candidate_tree_seeded(
+                                    df.model.draft_candidate_tree_seeded_with_episodic(
                                         &df.pool,
                                         token,
                                         &df.anchor_emb,
@@ -3910,6 +3947,8 @@ impl Qwen4Engine {
                                         tau_stop,
                                         ext_lm,
                                         seed_embs,
+                                        false,
+                                        ep_ctx,
                                     )
                                 };
                                 let dt_s = td.elapsed().as_secs_f64();
@@ -3934,6 +3973,26 @@ impl Qwen4Engine {
                                         &mut df.sam_draft_buf,
                                         &mut c,
                                     );
+                                }
+                                if df.episodic.is_enabled() && budget >= 2 {
+                                    let ep_merge =
+                                        model::episodic::merge_episodic_into_candidate_tree(
+                                            &df.episodic,
+                                            ep_hist_tail,
+                                            df.model.last_draft_hidden(0),
+                                            b1_cand_cap,
+                                            &mut c,
+                                        );
+                                    if ep_merge.injected + ep_merge.replaced + ep_merge.boosted > 0
+                                    {
+                                        grafted_hybrid = true;
+                                        let (e, ne) = model::episodic::collect_episodic_edges(
+                                            &c,
+                                            ep_merge.touched_mask,
+                                        );
+                                        ep_edges = e;
+                                        n_ep_edges = ne;
+                                    }
                                 }
                                 c
                             } else {
@@ -4022,6 +4081,7 @@ impl Qwen4Engine {
                                             let b2_s = tb2.elapsed().as_secs_f64();
                                             df.draft_s += b2_s;
                                             block2_ms = b2_s * 1e3;
+                                            block2_ran = true;
                                             if cand.chain_linear_block2(
                                                 d7_idx,
                                                 &b2.tokens[..b2.len],
@@ -4282,12 +4342,49 @@ impl Qwen4Engine {
                     commit_m,
                 );
             }
-            for &tok_r in &committed_toks[..commit_m] {
-                df.sam.extend(tok_r);
-            }
             let mut vtoks_u32 = [0u32; qwen4exp::mtp_graph::MAX_VERIFY];
             for i in 0..n_active {
                 vtoks_u32[i] = vtoks[i] as u32;
+            }
+            if df.episodic.is_enabled() {
+                let mut path_u = [0usize; qwen4exp::mtp_graph::MAX_VERIFY];
+                for r in 0..commit_m {
+                    path_u[r] = path[r] as usize;
+                }
+                let mut div_depth = 0usize;
+                let mut cur_n = path[commit_m - 1];
+                while cur_n > 0 && div_depth < qwen4exp::mtp_graph::MAX_VERIFY {
+                    cur_n = parents[cur_n as usize];
+                    div_depth += 1;
+                }
+                let div_hidden = if used_neural && !block2_ran {
+                    df.model.last_draft_hidden(div_depth)
+                } else {
+                    None
+                };
+                let hist = df.sam.tokens();
+                let hist_tail = &hist[hist.len().saturating_sub(2)..];
+                if let Some(&bonus_tok) = argmaxes.get(commit_m - 1) {
+                    df.episodic.observe_verify_tree(
+                        hist_tail,
+                        &vtoks_u32[..n_active],
+                        &parents[..n_active],
+                        n_active,
+                        &path_u[..commit_m],
+                        bonus_tok,
+                        pos,
+                        div_hidden,
+                    );
+                }
+                let ep_acc = model::episodic::count_accepted_episodic_edges(
+                    &vtoks_u32[..n_active],
+                    &path_u[..commit_m],
+                    &ep_edges[..n_ep_edges],
+                );
+                df.episodic.record_episodic_accepted(ep_acc);
+            }
+            for &tok_r in &committed_toks[..commit_m] {
+                df.sam.extend(tok_r);
             }
             df.recycler
                 .observe_verify(&vtoks_u32[..n_active], &all_am[..n_active]);
@@ -5050,10 +5147,27 @@ impl Engine for Qwen4Engine {
             m.synced = self.ctx.mtp_init().is_ok();
         }
         if let Some(df) = &mut self.dflash2 {
+            if std::env::var_os("OXE_DSPARK_LOG").is_some() && df.steps > 0 {
+                let es = df.episodic.stats();
+                eprintln!(
+                    "qwen4-dflash2: steps={} drafted={} accepted={} alpha={:.3} sam_steps={} ep_enabled={} ep_hits={} ep_ovr={} ep_acc={} ep_rej={}",
+                    df.steps,
+                    self.spec_drafted,
+                    self.spec_accepted,
+                    self.spec_accepted as f64 / df.steps as f64,
+                    df.sam_steps,
+                    df.episodic.is_enabled(),
+                    es.table_hits + es.proto_hits + es.logit_boost_hits,
+                    es.tree_nodes_injected + es.tree_nodes_replaced + es.tree_nodes_boosted,
+                    es.episodic_accepted,
+                    es.rejections_recorded,
+                );
+            }
             df.model.reset();
             df.sam.reset();
             df.recycler.reset();
             df.ouroboros.reset();
+            df.episodic.clear();
             df.copyro_bandit.reset();
             df.guard.reset();
             df.copy_survivals.reset();
@@ -5142,6 +5256,7 @@ impl Engine for Qwen4Engine {
             let new_pos = self.ctx.pos();
             df.model.rewind(new_pos);
             df.sam.rewind(new_pos);
+            df.episodic.truncate(new_pos);
         }
         if let Some(m) = &mut self.mtp {
             let h_dim = m.h_dim;
@@ -5219,10 +5334,28 @@ impl Engine for Qwen4Engine {
         }
         self.lookup.rebuild(&s.toks);
         if let Some(df) = &mut self.dflash2 {
+            if std::env::var_os("OXE_DSPARK_LOG").is_some() && s.pos < 64 && df.steps > 0 {
+                let es = df.episodic.stats();
+                eprintln!(
+                    "qwen4-dflash2: steps={} drafted={} accepted={} alpha={:.3} sam_steps={} ep_enabled={} ep_hits={} ep_ovr={} ep_acc={} ep_rej={}",
+                    df.steps,
+                    self.spec_drafted,
+                    self.spec_accepted,
+                    self.spec_accepted as f64 / df.steps as f64,
+                    df.sam_steps,
+                    df.episodic.is_enabled(),
+                    es.table_hits + es.proto_hits + es.logit_boost_hits,
+                    es.tree_nodes_injected + es.tree_nodes_replaced + es.tree_nodes_boosted,
+                    es.episodic_accepted,
+                    es.rejections_recorded,
+                );
+            }
             df.model.invalidate_kv_keep_pos(s.pos);
             df.sam.rebuild_from(&s.toks);
             df.recycler.reset();
             df.ouroboros.reset();
+            df.episodic.clear();
+            df.episodic.observe_prefill(0, &s.toks);
             df.copyro_bandit.reset();
             df.guard.reset();
             df.copy_survivals.reset();
@@ -5334,6 +5467,8 @@ impl Engine for Qwen4Engine {
             df.sam.rebuild_from(&toks);
             df.recycler.reset();
             df.ouroboros.reset();
+            df.episodic.clear();
+            df.episodic.observe_prefill(0, &toks);
             df.copyro_bandit.reset();
             df.guard.reset();
             df.copy_survivals.reset();
@@ -5449,6 +5584,8 @@ impl Engine for Qwen4Engine {
             df.sam.rebuild_from(&u32_toks);
             df.recycler.reset();
             df.ouroboros.reset();
+            df.episodic.clear();
+            df.episodic.observe_prefill(0, &u32_toks);
             df.copyro_bandit.reset();
             df.guard.reset();
             df.copy_survivals.reset();
