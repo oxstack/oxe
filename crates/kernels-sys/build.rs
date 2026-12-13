@@ -84,6 +84,7 @@ fn main() {
     if use_asm {
         ops.define("KERNELS_SYS_WAVE4_KV", None);
         ops.define("KERNELS_SYS_WAVE2", None);
+        ops.define("KERNELS_SYS_WAVE5", None);
         ops.define("KERNELS_SYS_PFA2X_ASM", None);
     } else {
         ops.define("NO_ASM_KERNELS", None);

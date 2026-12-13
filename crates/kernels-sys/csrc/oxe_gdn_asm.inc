@@ -77,7 +77,9 @@
                      : [g] "w"(vg)
                      : GDN_CLOBBERS);
         const float32x4_t d = vmulq_n_f32(vsubq_f32(vld1q_f32(v_d + j), sum), beta_val);
+#ifndef GDN_PRIVATE_DELTA
         vst1q_f32(delta + j, d);
+#endif
 
         o0 = s_out + j * S_v;
         o1 = o0 + S_v;

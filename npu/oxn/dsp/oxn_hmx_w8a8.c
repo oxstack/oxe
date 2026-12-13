@@ -1402,6 +1402,20 @@ struct w8a8_combine_job {
     atomic_uint    next_tile;
 };
 
+/* Dedicated v73 workers stripe complete rounds. The first worker to
+ * finish its stripe can take any unclaimed tail tile, with no intermediate
+ * join. When T0 joins late all work stays dynamic (its nw differs). */
+static inline uint32_t w8a8_striped_tiles(int dedicated, uint32_t nw, uint32_t total) {
+    if (!dedicated) return 0u;
+    return nw == 4u ? total & ~3u : total;
+}
+
+static inline uint32_t w8a8_claim_tile(atomic_uint *next, uint32_t idx,
+                                      uint32_t striped, uint32_t total) {
+    if (idx < striped || striped == total) return idx;
+    return striped + atomic_fetch_add_explicit(next, 1u, memory_order_relaxed);
+}
+
 static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct w8a8_combine_job *j = (struct w8a8_combine_job *)arg;
     const uint32_t R64 = j->R64;
@@ -1412,11 +1426,10 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
     if (j->y_fp16 && j->swiglu) {
         const uint32_t Ch    = Cb >> 1;
         const uint32_t total = Ch * R64;
+        const uint32_t striped = w8a8_striped_tiles(use_static, nw, total);
         uint32_t s_idx = tid;
         for (;;) {
-            const uint32_t idx = use_static
-                ? s_idx
-                : atomic_fetch_add_explicit(&j->next_tile, 1u, memory_order_relaxed);
+            const uint32_t idx = w8a8_claim_tile(&j->next_tile, s_idx, striped, total);
             if (idx >= total) break;
             s_idx += nw;
             const uint32_t p     = idx / R64;
@@ -1464,11 +1477,10 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
     }
 
     const uint32_t total = Cb * R64;
+    const uint32_t striped = w8a8_striped_tiles(use_static, nw, total);
     uint32_t s_idx = tid;
     for (;;) {
-        const uint32_t idx = use_static
-            ? s_idx
-            : atomic_fetch_add_explicit(&j->next_tile, 1u, memory_order_relaxed);
+        const uint32_t idx = w8a8_claim_tile(&j->next_tile, s_idx, striped, total);
         if (idx >= total) break;
         s_idx += nw;
         const uint32_t c   = idx / R64;
@@ -1635,8 +1647,11 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         return OXN_GEMM_EALIGN;
     }
 
+    /* Layout and rotation determine packing. Readout, output order and
+     * SwiGLU affect only the epilogue, so mixed siblings may share X. */
+    const uint32_t pack_flags = flags & (OXN_W8A8_F_FWHT64 | OXN_W8A8_F_X_TILES);
     const int same_input = prev && prev->x == x_ddr && prev->t == T &&
-                           prev->k == K && prev->k_blk == K_blk && prev->flags == flags;
+                           prev->k == K && prev->k_blk == K_blk && prev->flags == pack_flags;
     if (prev) prev->x = NULL; /* Path B and multi-strip plans overwrite the prefix. */
 
     const int ycol     = (flags & OXN_W8A8_F_YCOL) != 0u;
@@ -2043,9 +2058,6 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         const uint32_t C32_out     = swiglu ? (C32 >> 1) : C32;
         const uint32_t y_blk_sz    = w8a8_au2048(2u * R64 * C32_out * OXN_TILE_BYTES);
 
-        uint8_t  *wbuf[3];
-        wbuf[0] = pb;                                       pb += w_blk_sz;
-        wbuf[1] = (n_wbuf > 1u) ? pb : wbuf[0];             if (n_wbuf > 1u) pb += w_blk_sz;
         uint8_t  *out_slot[2];
         out_slot[0] = pb;                                   pb += out_slot_sz;
         out_slot[1] = pb;                                   pb += out_slot_sz;
@@ -2054,14 +2066,21 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         y_fp16[0] = (uint16_t *)pb;                         pb += y_blk_sz;
         y_fp16[1] = (n_ybuf > 1u) ? (uint16_t *)pb : y_fp16[0]; if (n_ybuf > 1u) pb += y_blk_sz;
 
+        /* Put strip zero at the high end so its DMA can run alongside
+         * the last ping-pong X preparation without growing either overlay. */
+        uint8_t *wbuf[3];
+        uint8_t *weight_base = pb;
+        pb += n_wbuf * w_blk_sz;
         const uint32_t used_a = (uint32_t)(pa - vtcm);
         /* A record stays live until the previous HVX combine has read its
          * scales. Use spare overlay space for a third strip when available. */
         uint32_t depth = n_wbuf;
         if ((uint64_t)n_cb * nkb >= 3u && (uint64_t)(pb - vtcm) + w_blk_sz <= vtcm_bytes) {
-            wbuf[depth++] = pb;
+            ++depth;
             pb += w_blk_sz;
         }
+        for (uint32_t i = 0; i < depth; ++i)
+            wbuf[i] = weight_base + (depth - 1u - i) * w_blk_sz;
         const uint32_t used_b = (uint32_t)(pb - vtcm);
         st->vtcm_used = used_a > used_b ? used_a : used_b;
         if (st->vtcm_used > vtcm_bytes) {
@@ -2083,6 +2102,8 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
 
             /* ===== Phase A: HVX unpack/FWHT64 + dynamic quantize into act_ub[nkb] ===== */
             const uint32_t n_chunks = (Rb64 + R_prep - 1u) / R_prep;
+            uint32_t w_seq[3] = { 0u };
+            uint32_t primed = 0u;
             const uint32_t total_pk = reuse ? 0u : n_chunks * nkb;
             uint32_t x_seq[2] = { 0u, 0u };
             if (!reuse) {
@@ -2115,6 +2136,15 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 }
                 st->wait_pcycles += w8a8_wait(dq, &popped, x_seq[xb]);
 
+                if (pk + 1u == total_pk && wbuf[0] >= pa) {
+                    const uint32_t bytes = C32 * rec_b;
+                    if (!dma_queue_push(dq, dma_make_data(wbuf[0], w_ddr), bytes, bytes, bytes, 1)) {
+                        rc = OXN_GEMM_EDMA;
+                        break;
+                    }
+                    w_seq[0] = pushed++;
+                    primed = 1u;
+                }
                 const uint64_t d0 = w8a8_cycles();
                 struct w8a8_prep_job pj;
                 pj.x_raw         = x_raw[xb];
@@ -2144,17 +2174,17 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 st->deq_pcycles += w8a8_cycles() - d0;
             }
             if (rc) break;
-            if (popped < pushed) st->wait_pcycles += w8a8_wait(dq, &popped, pushed - 1u);
+            /* All X transfers were joined at x_seq. Leave the speculative
+             * weight transfer in flight until the normal w_seq consumer. */
 
             /* ===== Phase B: flattened cross-cb 4-way pipeline =====
              * Overlaps UDMA weight prefetch, HMX INT8 dot, HVX fused combine+FP16,
              * and UDMA output writeback continuously across all (cb, kb) steps! */
-            uint32_t w_seq[3]   = { 0u };
             uint32_t out_seq[2] = { 0u, 0u };
             int out_valid[2]    = { 0, 0 };
 
             /* Prime every live weight strip. */
-            for (uint32_t ps = 0; ps < depth; ++ps) {
+            for (uint32_t ps = primed; ps < depth; ++ps) {
                 const uint32_t pcb     = ps / nkb;
                 const uint32_t pkb     = ps - pcb * nkb;
                 const uint32_t pc0     = pcb * C32;
@@ -2320,7 +2350,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             if (popped < pushed) st->wait_pcycles += w8a8_wait(dq, &popped, pushed - 1u);
         }
         if (prev && !rc && n_rb64 == 1u) {
-            *prev = (struct oxn_w8a8_input){ x_ddr, T, K, K_blk, flags };
+            *prev = (struct oxn_w8a8_input){ x_ddr, T, K, K_blk, pack_flags };
         }
         st->rblk = R64 * 2u;
         st->cblk = C32;

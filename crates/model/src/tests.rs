@@ -4381,3 +4381,63 @@ fn qwen35moe_moe_fused_and_kv8_fattn_q8() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Trace consumes the original float intermediates, disabling the Wave 5
+/// shortcuts. Compare every lane and the committed KV and recurrent slots.
+#[test]
+fn wave5_dense_and_moe_match_traced_steps() {
+    for (dense, nt) in [(true, 2), (false, 1), (false, 3)] {
+        let (dir, path) = mini_paths(&format!("wave5-{dense}-{nt}"));
+        if dense {
+            crate::testkit::mini_dense_model(&path)
+        }
+        let mut opt = mini_opts(&dir);
+        opt.sha_from_env = false;
+        let (plan, ws, pool) = mini_engine_parts(&path, &opt, nt);
+        let cfg = EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let reference = Engine::new(
+            &plan,
+            &ws,
+            EngineConfig {
+                trace: true,
+                ..cfg.clone()
+            },
+        )
+        .unwrap();
+        let engine = Engine::with_options(
+            &plan,
+            &ws,
+            cfg,
+            EngineOptions {
+                verify_lanes: 8,
+                mtp: None,
+                kv_type: None,
+            },
+        )
+        .unwrap();
+        for lanes in 1..=8 {
+            let tokens: Vec<_> = (0..lanes)
+                .map(|i| ((i * 13 + lanes * 3) % 64) as u32)
+                .collect();
+            let ids = engine.verify(&pool, &tokens);
+            for (i, &token) in tokens.iter().enumerate() {
+                let expected = reference.step(&pool, token);
+                reference.trace.as_ref().unwrap().take();
+                assert_eq!(ids[i], expected);
+                assert!(
+                    same_bits(engine.logits_lane(i), reference.logits()),
+                    "dense={dense}, nt={nt} T={lanes}, lane={i}"
+                );
+                assert!(same_bits(engine.hidden(i), reference.hidden(0)));
+            }
+            engine.commit(lanes);
+            assert!(same_state(&engine.dump_state(), &reference.dump_state()));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
