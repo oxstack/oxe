@@ -1,3 +1,5 @@
+#include "tsunami_d_asm.inc"
+
 // CPU Partitioned Union-Pool QSA Turbo (`qsa_union.inc`).
 //
 // Included by `flash_graph.cpp` for `qwen4_attention` prefill (`n_rows >= 8`, GQA=8, Q8_0 K,
@@ -13,7 +15,7 @@
 //            packing or dequantization! Q quantized per-32-block to Q8_0 once per group in
 //            pre-interleaved 2x8 SMMLA layout -> ~1.86 TFLOP/s on 8 Oryon cores!).
 //          * Softmax: exact FP32 online FlashAttention-2 softmax.
-//          * PV: `8x16` FP16 `LD1R + FMLA.8h` micro-kernel (`fold = 32` into FP32 accumulators),
+//          * PV: `8x16` FP16 `FMLA.8h` micro-kernel (`fold = 32` into FP32 accumulators),
 //            loading & dequantizing each V row ONCE across all 64 query heads and touching `O`
 //            ONCE per 64-key chunk.
 //        - `solo_pos[qt][]` (`popcount(mask) == 1`): keys unique to a single token, folded into
@@ -586,7 +588,7 @@ static void qwen4_attention_qsa_union(
                 for (int64_t db = 0; db < QSA_DBLK; ++db) vst1q_f16(&sc.vp[db][r][0], z16);
             }
 
-            // 3d. PV: 8x16 FP16 LD1R+FMLA (fold=32 keys, up to 2 halves per 64-key chunk -> ONE O load/rescale/store!).
+            // 3d. PV: 8x16 FP16 FMLA (fold=32 keys, up to 2 halves per 64-key chunk -> ONE O load/rescale/store!).
             for (int64_t cb = 0; cb < n_panels; ++cb) {
                 const uint16_t pbits = (uint16_t) (3u << (2 * cb));
                 if ((chunk_or & pbits) == 0u) continue;
@@ -597,25 +599,45 @@ static void qwen4_attention_qsa_union(
                 const bool rescale = (c0 > 0);
                 const int64_t n_rb0 = std::min<int64_t>(4, n_rb);
 
+#ifdef FG_TSUNAMI_D_ASM
+                static_assert(QSA_CH == 64);
+                const bool pv_asm = fg_tsunami_d_enabled();
+                unsigned blocks = 0;
+                if (pv_asm) {
+                    for (int64_t rb = 0; rb < n_rb; ++rb) {
+                        if (blk8_mask[rb] & pbits) blocks |= 1u << rb;
+                    }
+                }
+#endif
                 for (int64_t db = 0; db < QSA_DBLK; ++db) {
                     float16x8_t h0[8][2], h1[8][2];
                     bool has0 = false, has1 = false;
-                    for (int64_t rb = 0; rb < n_rb0; ++rb) {
-                        if ((blk8_mask[rb] & pbits) == 0u) continue;
-                        if (!has0) {
-                            qsa_k8_dup<true> (h0, &sc.vp[db][rb * 8][0], &sc.p[cb][rb * 8][0]);
-                            has0 = true;
-                        } else {
-                            qsa_k8_dup<false>(h0, &sc.vp[db][rb * 8][0], &sc.p[cb][rb * 8][0]);
+#ifdef FG_TSUNAMI_D_ASM
+                    if (pv_asm) {
+                        has0 = (blocks & 15) != 0;
+                        has1 = (blocks >> 4) != 0;
+                        if (has0) fg_qsa_pv_half(h0, sc.vp[db][0], sc.p[cb][0], blocks & 15);
+                        if (has1) fg_qsa_pv_half(h1, sc.vp[db][32], sc.p[cb][32], blocks >> 4);
+                    } else
+#endif
+                    {
+                        for (int64_t rb = 0; rb < n_rb0; ++rb) {
+                            if ((blk8_mask[rb] & pbits) == 0u) continue;
+                            if (!has0) {
+                                qsa_k8_dup<true> (h0, &sc.vp[db][rb * 8][0], &sc.p[cb][rb * 8][0]);
+                                has0 = true;
+                            } else {
+                                qsa_k8_dup<false>(h0, &sc.vp[db][rb * 8][0], &sc.p[cb][rb * 8][0]);
+                            }
                         }
-                    }
-                    for (int64_t rb = 4; rb < n_rb; ++rb) {
-                        if ((blk8_mask[rb] & pbits) == 0u) continue;
-                        if (!has1) {
-                            qsa_k8_dup<true> (h1, &sc.vp[db][rb * 8][0], &sc.p[cb][rb * 8][0]);
-                            has1 = true;
-                        } else {
-                            qsa_k8_dup<false>(h1, &sc.vp[db][rb * 8][0], &sc.p[cb][rb * 8][0]);
+                        for (int64_t rb = 4; rb < n_rb; ++rb) {
+                            if ((blk8_mask[rb] & pbits) == 0u) continue;
+                            if (!has1) {
+                                qsa_k8_dup<true> (h1, &sc.vp[db][rb * 8][0], &sc.p[cb][rb * 8][0]);
+                                has1 = true;
+                            } else {
+                                qsa_k8_dup<false>(h1, &sc.vp[db][rb * 8][0], &sc.p[cb][rb * 8][0]);
+                            }
                         }
                     }
                     if (!has0 && !has1) continue;
