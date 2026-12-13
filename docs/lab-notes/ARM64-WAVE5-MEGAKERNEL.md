@@ -163,8 +163,8 @@ streaming leaf to expose the cost of decoding the existing row-major layout.
 
 ## Repository checks on air
 
-On `ade0fe3`, the workspace command `cargo test --locked --workspace --exclude qwen4exp`
-reported 1,314 passed, 83 ignored and zero failures. The eleven Wave 5
+On `ee586ba`, the workspace command `cargo test --locked --workspace --exclude qwen4exp`
+reported 1,315 passed, 83 ignored and zero failures. The eleven Wave 5
 cases were also run together in release mode with ignored cases enabled.
 Formatting, the environment documentation test and the SDK tree scan passed.
 
