@@ -9,6 +9,7 @@ build = "build.rs"
 
 [dependencies]
 gguf = { path = "../gguf" }
+oxe2 = { path = "../../tools/oxe2" }
 tokenizer = { path = "../tokenizer" }
 kernels-sys = { path = "../kernels-sys" }
 oxn = { path = "../oxn", optional = true }

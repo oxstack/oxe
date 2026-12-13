@@ -278,7 +278,10 @@ fn scalar_size(vtype: u32) -> Option<usize> {
     })
 }
 
-fn value(c: &mut Cursor, vtype: u32) -> Result<Value> {
+fn value(c: &mut Cursor, vtype: u32, depth: u8) -> Result<Value> {
+    if depth > 32 {
+        return err("GGUF metadata array nesting exceeds 32");
+    }
     fn b<'a>(c: &mut Cursor<'a>, n: usize) -> Result<&'a [u8]> {
         c.take(n)
     }
@@ -304,7 +307,7 @@ fn value(c: &mut Cursor, vtype: u32) -> Result<Value> {
                     c.take(len)?;
                 } else {
                     for _ in 0..n {
-                        value(c, item)?;
+                        value(c, item, depth + 1)?;
                     }
                 }
                 Value::LongArray {
@@ -312,7 +315,11 @@ fn value(c: &mut Cursor, vtype: u32) -> Result<Value> {
                     len: n,
                 }
             } else {
-                Value::Array((0..n).map(|_| value(c, item)).collect::<Result<_>>()?)
+                Value::Array(
+                    (0..n)
+                        .map(|_| value(c, item, depth + 1))
+                        .collect::<Result<_>>()?,
+                )
             }
         }
         10 => Value::U64(c.u64()?),
@@ -346,7 +353,7 @@ pub fn parse_header(buf: &[u8]) -> Result<Header> {
     for _ in 0..n_kv {
         let key = c.string()?;
         let vt = c.u32()?;
-        metadata.push((key, value(&mut c, vt)?));
+        metadata.push((key, value(&mut c, vt, 0)?));
     }
     let mut tensors = Vec::with_capacity(n_tensors as usize);
     for _ in 0..n_tensors {

@@ -49,6 +49,8 @@ fn main() {
         .include(&generated)
         .flag(CPU_ARCH)
         .file(csrc.join("oxe_quants.c"))
+        .file(csrc.join("oxe_cohort_kv.c"))
+        .file(csrc.join("oxe_exact_delta.c"))
         .flag("-std=gnu11")
         .compile("oxe_ggml_c");
 

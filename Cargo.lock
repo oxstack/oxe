@@ -770,6 +770,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxe2"
+version = "0.5.18"
+dependencies = [
+ "gguf",
+ "sha2",
+]
+
+[[package]]
 name = "oxn"
 version = "0.5.18"
 dependencies = [
@@ -866,6 +874,7 @@ dependencies = [
  "gguf",
  "kernels-sys",
  "libc",
+ "oxe2",
  "oxn",
  "sched",
  "serde_json",
