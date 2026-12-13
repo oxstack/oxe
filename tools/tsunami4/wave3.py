@@ -18,7 +18,7 @@ def check_leaves(args, directory):
     seen = set()
     for source in sources:
         obj = directory / source.with_suffix(".o").name
-        subprocess.run([args.cxx, "-march=armv8.6-a+i8mm+dotprod", "-DKERNELS_SYS_WAVE2",
+        subprocess.run([args.cxx, "-march=armv8.6-a+i8mm+dotprod+fp16", "-DKERNELS_SYS_WAVE2",
                         "-c", source, "-o", obj], check=True)
         listing = subprocess.check_output([args.objdump, "-d", obj], text=True)
         current = None

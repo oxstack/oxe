@@ -10,7 +10,7 @@ unsafe extern "C" {
 }
 
 #[cfg(draft_asm)]
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("OXE_ASM_KERNELS").is_none_or(|v| v != "off"))
 }

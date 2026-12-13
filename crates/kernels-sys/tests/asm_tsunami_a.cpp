@@ -27,13 +27,15 @@ static void check(int type, int nb, int rows, int pass, int only = 0, int reps =
     const int group = type == 80 ? 4 : 8;
     const int k = type == 80 ? QK8_0 : QK_K;
     const int stride = group * (type == 3 ? sizeof(block_q3_K) :
+                                type == 4 ? sizeof(block_q4_K) :
+                                type == 6 ? sizeof(block_q6_K) :
                                 type == 5 ? sizeof(block_q5_K) : sizeof(block_q8_0));
     std::vector<uint8_t> weights(size_t(nb)*rows/group*stride);
     for (int b = 0; b < nb*(rows/group); ++b) {
         auto *p = weights.data() + b*stride;
         for (int i = 0; i < stride; ++i)
             p[i] = pass == 2 ? (b%2 ? 0 : 255) : bits();
-        for (int i = 0; i < (type == 5 ? 16 : group); ++i) {
+        for (int i = 0; i < ((type == 4 || type == 5) ? 16 : group); ++i) {
             uint16_t h = half_bits(pass, i+b);
             memcpy(p+2*i, &h, 2);
         }
@@ -94,7 +96,7 @@ static void check(int type, int nb, int rows, int pass, int only = 0, int reps =
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 4) return 2;
     int type = atoi(argv[1]);
-    if (type != 3 && type != 5 && type != 80) return 2;
+    if (type != 3 && type != 4 && type != 6 && type != 5 && type != 80) return 2;
     if (argc >= 3) {
         int nl = atoi(argv[2]), reps = argc == 4 ? atoi(argv[3]) : 0;
         if (nl < 1 || nl > 16 || reps < 0) return 2;

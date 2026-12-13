@@ -1363,6 +1363,7 @@ pub fn f32_to_f16(x: &[f32], y: &mut [u16]) {
 }
 
 pub mod draft;
+pub mod fused;
 
 /// Safe wrappers of the ported ops (see csrc/oxe_ops.cpp for the upstream function each mirrors).
 pub mod ops {

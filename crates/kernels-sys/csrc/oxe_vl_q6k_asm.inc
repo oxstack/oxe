@@ -12,51 +12,37 @@ OXE_VL_INLINE void oxe_q6k_dots(const uint8_t *l, const uint8_t *h, const int8_t
     // Replicate each signed scale into two words, then sign extend with SSHR.
     const uint8x16_t repeat = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1};
     asm volatile(R"(
-        .macro group ptr, base, off, w0, w1, sc, a0, a1, a2, a3
+        // Each 64-byte activation record feeds two independent dots.
+        // Interleave low/high halves of two pairs before either MLA.
+        .macro group ptr, base, a, b
         .if %c[np] > \base
-        ldp q12, q13, [\ptr, #(\base*64 + \off)]
+        ld1 {v12.16b-v15.16b}, [\ptr], #64
         movi v8.4s, #0
-        .if %c[np] > \base+1
-        ldp q14, q15, [\ptr, #(\base*64 + \off + 64)]
         movi v9.4s, #0
-        .endif
-        .if %c[np] > \base+2
-        ldp q16, q17, [\ptr, #(\base*64 + \off + 128)]
+        .if %c[np] > \base+1
+        ld1 {v16.16b-v19.16b}, [\ptr], #64
         movi v10.4s, #0
-        .endif
-        .if %c[np] > \base+3
-        ldp q18, q19, [\ptr, #(\base*64 + \off + 192)]
         movi v11.4s, #0
         .endif
-        smmla v8.4s, \w0, v12.16b
+        smmla v8.4s, v20.16b, v12.16b
+        smmla v9.4s, v22.16b, v14.16b
         .if %c[np] > \base+1
-        smmla v9.4s, \w0, v14.16b
+        smmla v10.4s, v20.16b, v16.16b
+        smmla v11.4s, v22.16b, v18.16b
         .endif
-        .if %c[np] > \base+2
-        smmla v10.4s, \w0, v16.16b
-        .endif
-        .if %c[np] > \base+3
-        smmla v11.4s, \w0, v18.16b
-        .endif
-        smmla v8.4s, \w1, v13.16b
+        smmla v8.4s, v21.16b, v13.16b
+        smmla v9.4s, v23.16b, v15.16b
         .if %c[np] > \base+1
-        smmla v9.4s, \w1, v15.16b
+        smmla v10.4s, v21.16b, v17.16b
+        smmla v11.4s, v23.16b, v19.16b
         .endif
-        .if %c[np] > \base+2
-        smmla v10.4s, \w1, v17.16b
-        .endif
-        .if %c[np] > \base+3
-        smmla v11.4s, \w1, v19.16b
-        .endif
-        mla \a0, v8.4s, \sc
+        mla \a, v8.4s, v26.4s
         .if %c[np] > \base+1
-        mla \a1, v9.4s, \sc
+        mla \b, v10.4s, v26.4s
         .endif
-        .if %c[np] > \base+2
-        mla \a2, v10.4s, \sc
-        .endif
-        .if %c[np] > \base+3
-        mla \a3, v11.4s, \sc
+        mla \a, v9.4s, v27.4s
+        .if %c[np] > \base+1
+        mla \b, v11.4s, v27.4s
         .endif
         .endif
         .endm
@@ -89,14 +75,12 @@ OXE_VL_INLINE void oxe_q6k_dots(const uint8_t *l, const uint8_t *h, const int8_t
         sub v21.16b, v21.16b, v30.16b
         sub v22.16b, v22.16b, v30.16b
         sub v23.16b, v23.16b, v30.16b
-        group \ptr, 0,  0, v20.16b, v21.16b, v26.4s, %0.4s, %1.4s, %2.4s, %3.4s
-        group \ptr, 4,  0, v20.16b, v21.16b, v26.4s, %4.4s, %5.4s, %6.4s, %7.4s
-        group \ptr, 0, 32, v22.16b, v23.16b, v27.4s, %0.4s, %1.4s, %2.4s, %3.4s
-        group \ptr, 4, 32, v22.16b, v23.16b, v27.4s, %4.4s, %5.4s, %6.4s, %7.4s
+        group \ptr, 0, %0.4s, %1.4s
+        group \ptr, 2, %2.4s, %3.4s
+        group \ptr, 4, %4.4s, %5.4s
+        group \ptr, 6, %6.4s, %7.4s
         .if (\sb & 1)
-        add \ptr, \ptr, #(%c[np]*192)
-        .else
-        add \ptr, \ptr, #(%c[np]*64)
+        add \ptr, \ptr, #(%c[np]*128)
         .endif
         .endm
         movi v28.16b, #3
