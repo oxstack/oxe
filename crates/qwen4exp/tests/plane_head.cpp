@@ -1,5 +1,75 @@
 // Run with tools/tsunami4/plane_survival.py. This binary alone retains both
 // layouts to shadow every selection. No graph or GGUF loader dependencies.
+#include <cstdint>
+#include <sys/syscall.h>
+constexpr uint64_t trace_tag = 0x54354136;
+
+#ifdef PLANE_QEMU_PLUGIN
+// Host side of --trace-lines. Compile separately from the ARM test. The
+// single-vCPU guest announces regions through unused getpid arguments.
+// Record guest loads, including unaligned vector loads crossing a line.
+// No load instrumentation in the target dot or selection loops.
+#include <qemu-plugin.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+int qemu_plugin_version = QEMU_PLUGIN_VERSION;
+struct Region {
+    uint64_t base = 0, size = 0;
+    std::vector<uint8_t> seen;
+    void reset(uint64_t address, uint64_t bytes) {
+        base = address;
+        size = bytes;
+        seen.assign(((base % 64) + bytes + 63) / 64, 0);
+    }
+    void load(uint64_t address, unsigned bytes) {
+        if (address - base >= size) return;
+        if (bytes > size - (address - base)) std::abort();
+        seen[address / 64 - base / 64] = 1;
+        seen[(address + bytes - 1) / 64 - base / 64] = 1;
+    }
+    size_t lines() const { return std::count(seen.begin(), seen.end(), 1); }
+};
+static Region full, high, low;
+static bool tracing;
+static void on_read(unsigned, qemu_plugin_meminfo_t info, uint64_t addr, void *) {
+    if (!tracing) return;
+    unsigned bytes = 1u << qemu_plugin_mem_size_shift(info);
+    if (bytes > 64) std::abort();
+    full.load(addr, bytes);
+    high.load(addr, bytes);
+    low.load(addr, bytes);
+}
+static void translate(qemu_plugin_tb *tb, void *) {
+    for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++)
+        qemu_plugin_register_vcpu_mem_cb(qemu_plugin_tb_get_insn(tb, i), on_read,
+                                         QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_R, nullptr);
+}
+static void marker(unsigned, int64_t, uint64_t tag, uint64_t a, uint64_t b, uint64_t c,
+                   uint64_t blocks, uint64_t expected, uint64_t, uint64_t, void *) {
+    if (tag != trace_tag) return;
+    if (blocks) {
+        if (tracing || blocks > (512u << 20) / 210 || c % 64) std::abort();
+        full.reset(a, blocks * 210);
+        high.reset(b, blocks * 146);
+        low.reset(c, blocks * 64);
+        tracing = true;
+    } else {
+        if (!tracing) std::abort();
+        tracing = false;
+        const size_t f = full.lines(), h = high.lines(), l = low.lines();
+        std::fprintf(stderr, "weight-lines %zu %zu %zu\n", f, h, l);
+        if (f != full.seen.size() || h != high.seen.size() || l != expected) std::abort();
+    }
+}
+int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *, int, char **) {
+    qemu_plugin_register_vcpu_tb_trans_cb(id, translate, nullptr);
+    qemu_plugin_register_vcpu_syscall_cb(id, marker, nullptr);
+    return 0;
+}
+#else
 #include "../csrc/plane_head.inc"
 #include <chrono>
 #include <cstdio>
@@ -376,6 +446,11 @@ static Result replay(const Fixture &f, const Activation *x, int k, int workers, 
             insert(best.data(), k, h);
     };
     Result r{};
+#ifdef PLANE_TRACE
+    // Count the two disjoint layouts over exactly one paired pass. Exclude
+    // repacking, the shadow bounds sweep and any reads by the checker.
+    syscall(SYS_getpid, trace_tag, f.repack.data(), f.hi.data(), f.lo.data(), f.hi.size(), 0UL);
+#endif
     if (reverse) {
         r.split_ms = timed(split);
         r.full_ms = timed(full);
@@ -383,6 +458,9 @@ static Result replay(const Fixture &f, const Activation *x, int k, int workers, 
         r.full_ms = timed(full);
         r.split_ms = timed(split);
     }
+#ifdef PLANE_TRACE
+    syscall(SYS_getpid, trace_tag, 0UL, 0UL, 0UL, 0UL, traffic[0].low_blocks);
+#endif
     verify(scores.data(), f.rows, best.data(), k);
     // Independent timed pass with the same activation summaries. Write
     // one bound per row, like the exhaustive kernel writes one score.
@@ -422,6 +500,9 @@ int main(int argc, char **argv) {
     const auto offset = number(argv[8], 1LL << 44);
     CHECK(nb && rows && rows % 8 == 0 && count && workers && k && jobs && workers * jobs <= 64);
     CHECK(rows / 8 / workers * 8 >= k && size_t(rows) * nb * 210 <= (512u << 20));
+#ifdef PLANE_TRACE
+    CHECK(workers == 1 && jobs == 1);
+#endif
     Fixture f(rows, nb);
     const bool synthetic = std::strcmp(argv[7], "-") == 0;
     std::ifstream vectors;
@@ -465,3 +546,4 @@ int main(int argc, char **argv) {
         printf("%zu,%llu,%.6f,%.6f,%.6f\n", f.raw.size(), (unsigned long long)r.bytes, r.full_ms, r.split_ms,
                r.bounds_ms);
 }
+#endif // PLANE_QEMU_PLUGIN

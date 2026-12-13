@@ -4,8 +4,9 @@ r"""Offline Q6_K differential and paired head benchmark. Run from the repo root.
   python3 tools/tsunami4/plane_survival.py
   python3 tools/tsunami4/plane_survival.py --qemu /tmp/oxe-arm14
   python3 tools/tsunami4/plane_survival.py --bench --workers 12 --count 30
+  python3 tools/tsunami4/plane_survival.py --qemu /tmp/oxe-arm14 --bench --trace-lines
 
-The last command is the Yoga smoke benchmark (synthetic uniform Q6 codes,
+The 12-worker command is the Yoga smoke benchmark (synthetic uniform Q6 codes,
 Gaussian activations). Supply --model, --offset (byte offset of the checked
 type-14 tensor), --rows, --width and --hidden for real data. The latter file
 contains contiguous little-endian fp32 vectors *after* final normalization.
@@ -38,6 +39,12 @@ A separate bounds-only pass reuses activation summaries and checks every
 upper bound against the corresponding exhaustive logit outside the timer.
 Parallel low-line counts depend on when workers publish exact thresholds.
 
+The optional --trace-lines check uses dynamic qemu-aarch64, QEMU plugin
+API 7 headers, host g++ and pkg-config with glib-2.0. Use one job and one
+worker. It counts distinct 64-byte lines actually loaded by ARM instructions
+in each weight region and checks the number of low lines against the selector.
+Trace runs include instrumentation overhead and are unsuitable for timing.
+
 Weight traffic counts unique requested bytes in the two streams. Each low
 block is one aligned 64-byte line. The dense stream is read in full. This
 excludes activation/scratch traffic, speculative prefetch, eviction and reuse.
@@ -57,7 +64,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def build(binary, cross):
+def build(binary, cross, trace):
     arm = cross or platform.machine() == "aarch64"
     compiler = cross / "bin/aarch64-none-linux-gnu-g++" if cross else "g++"
     flags = ["-O3", "-std=gnu++17", "-fno-fast-math", "-DNDEBUG", "-pthread",
@@ -70,12 +77,21 @@ def build(binary, cross):
         flags += ["-march=native", "-ffp-contract=off"]
     if cross:
         flags.append("-static")
+    if trace:
+        plugin = binary.with_suffix(".so")
+        includes = subprocess.check_output(["pkg-config", "--cflags", "glib-2.0"], text=True).split()
+        subprocess.run(["g++", "-std=gnu++17", "-O3", "-shared", "-fPIC", "-DPLANE_QEMU_PLUGIN",
+                        *includes, "crates/qwen4exp/tests/plane_head.cpp", "-o", plugin],
+                       cwd=ROOT, check=True)
+        flags.append("-DPLANE_TRACE")
     subprocess.run([compiler, *flags, "crates/qwen4exp/tests/plane_head.cpp",
                     "-o", binary], cwd=ROOT, check=True)
+    if trace:
+        return ["qemu-aarch64", "-cpu", "max", "-plugin", plugin, binary]
     return ["qemu-aarch64-static", "-cpu", "max", binary] if cross else [binary]
 
 
-def report(data, args):
+def report(data, args, lines):
     results = list(csv.DictReader(io.StringIO(data)))
     full = int(results[0]["full_bytes"])
     blocks = args.rows * (args.width // 256)
@@ -89,6 +105,23 @@ def report(data, args):
           f"saved {1 - statistics.mean(requested) / full:.4%}")
     print(f"Low-line survival median {statistics.median(survival):.4%}, "
           f"max {max(survival):.4%}, below 5% on {sum(r < .05 for r in survival)} vectors")
+    if args.trace_lines:
+        if len(lines) != args.count:
+            raise RuntimeError("missing paired QEMU load traces")
+        full_lines = sum(f for f, _, _ in lines)
+        split_lines = sum(h + l for _, h, l in lines)
+        print(f"Traced unique weight lines over {args.count} pairs, full {full_lines:,}, "
+              f"split {split_lines:,}, saved {1 - split_lines / full_lines:.4%}")
+        print(f"Cold line footprint in bytes, full {64 * full_lines:,}, split {64 * split_lines:,}")
+        if args.csv:
+            with args.csv.open("w", newline="") as output:
+                writer = csv.writer(output)
+                writer.writerow(["full_bytes", "plane_bytes", "full_lines", "high_lines", "low_lines"])
+                for total, counts in zip(requested, lines):
+                    writer.writerow([full, total, *counts])
+        return
+    if args.csv:
+        args.csv.write_text(data)
     for name in ("full_ms", "plane_ms", "bounds_ms"):
         values = sorted(float(r[name]) for r in results)
         print(f"{name} median {statistics.median(values):.3f}, "
@@ -97,13 +130,12 @@ def report(data, args):
     print(f"Median paired bounds/full time {ratio:.2%}")
     if statistics.median(survival) > .40 or ratio > .85:
         print("Stop before assembly on this configuration. Keep exhaustive dispatch.")
-    if args.csv:
-        args.csv.write_text(data)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--qemu", type=Path, help="Arm GNU toolchain root")
+    p.add_argument("--trace-lines", action="store_true", help="verify ARM weight loads with a QEMU plugin")
     p.add_argument("--bench", action="store_true")
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--jobs", type=int, default=1)
@@ -116,6 +148,8 @@ def main():
     p.add_argument("--hidden", type=Path)
     p.add_argument("--csv", type=Path)
     args = p.parse_args()
+    if args.trace_lines and (not args.qemu or args.jobs != 1 or args.workers != 1):
+        p.error("--trace-lines requires --qemu, one worker and one job")
     if bool(args.model) != bool(args.hidden) or args.width % 256 or args.rows % 8:
         p.error("provide both model and hidden or neither, width divisible by 256 and rows by 8")
     if not (0 < args.rows <= 524288 and 0 < args.width <= 12288 and 0 < args.count <= 100000
@@ -127,13 +161,22 @@ def main():
                        args.model.stat().st_size < args.offset + args.rows * args.width // 256 * 210):
         p.error("input too short for the requested shape")
     with tempfile.TemporaryDirectory() as tmp:
-        cmd = build(Path(tmp) / "plane_head", args.qemu.resolve() if args.qemu else None)
-        if not args.bench and not args.model:
+        cmd = build(Path(tmp) / "plane_head", args.qemu.resolve() if args.qemu else None, args.trace_lines)
+        if not args.bench and not args.model and not args.trace_lines:
             subprocess.run(cmd, check=True)
             return
         params = [args.rows, args.width // 256, args.count, args.k, args.workers,
                   args.jobs, args.model or "-", args.offset, args.hidden or "-"]
-        report(subprocess.check_output([*cmd, *map(str, params)], text=True), args)
+        run = subprocess.run([*cmd, *map(str, params)], text=True, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE if args.trace_lines else None)
+        lines = []
+        for line in (run.stderr or "").splitlines():
+            if line.startswith("weight-lines "):
+                lines.append(tuple(map(int, line.split()[1:])))
+            else:
+                print(line)
+        run.check_returncode()
+        report(run.stdout, args, lines)
 
 
 if __name__ == "__main__":
