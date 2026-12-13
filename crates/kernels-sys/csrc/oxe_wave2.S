@@ -196,7 +196,7 @@ entry oxe_w2_q8k
     subs w4, w4, #1
     b.ne 2b
 .Lreduce:
-.macro pack_q8k extrema=0
+.macro pack_q8k extrema=0,table=0
 .if \extrema
     // Negative and positive extrema already reduced. Scan only for
     // opposite-sign ties, where the first occurrence selects the sign.
@@ -250,6 +250,10 @@ entry oxe_w2_q8k
     cbz w6, 5f
     cmp w6, #255
     b.eq 5f
+.if \table
+    adr x6,.Lw5_bytes
+    ldr q26,[x6]
+.endif
 .Lbytes\@:
     ldp q0, q1, [x0]
     ldp q2, q3, [x0, #32]
@@ -262,9 +266,13 @@ entry oxe_w2_q8k
     fmla v5.4s, v1.4s, v28.s[0]
     fmla v6.4s, v2.4s, v28.s[0]
     fmla v7.4s, v3.4s, v28.s[0]
+.if \table
+    tbl v0.16b,{v4.16b-v7.16b},v26.16b
+.else
     uzp1 v0.8h, v4.8h, v5.8h
     uzp1 v1.8h, v6.8h, v7.8h
     uzp1 v0.16b, v0.16b, v1.16b
+.endif
     saddlv h1, v0.16b
     str q0, [x4], #16
     str h1, [x5], #2
@@ -794,7 +802,7 @@ finish oxe_w2_top1
     dup v22.4s, v18.s[3]
 .endm
 // v0 input, v5 output. v23..31 preserved.
-.macro exp4 cached=0
+.macro exp4 cached=0,normal=0
     mov v1.16b, v19.16b
 .if \cached
     mov v2.16b, v25.16b
@@ -808,10 +816,15 @@ finish oxe_w2_top1
     shl v1.4s, v1.4s, #23
     fmls v0.4s, v4.4s, v16.s[2]
     facgt v6.4s, v4.4s, v20.4s
+.if \normal
+    orr v21.16b,v21.16b,v6.16b
+.endif
     add v5.4s, v1.4s, v22.4s
     fmls v0.4s, v4.4s, v16.s[3]
+.if !\normal
     umaxv s7, v6.4s
     fmov w6, s7
+.endif
     fmla v2.4s, v0.4s, v17.s[2]
     fmla v3.4s, v0.4s, v18.s[0]
     fmul v7.4s, v0.4s, v0.4s
@@ -819,6 +832,7 @@ finish oxe_w2_top1
     fmla v2.4s, v3.4s, v7.4s
     fmla v0.4s, v2.4s, v7.4s
     fmla v5.4s, v0.4s, v5.4s
+.if !\normal
     cbz w6, 8f
     fcmle v2.4s, v4.4s, #0.0
     movi v3.4s, #0x82, lsl #24
@@ -833,6 +847,7 @@ finish oxe_w2_top1
     bit v5.16b, v1.16b, v6.16b
     bit v5.16b, v3.16b, v4.16b
 8:
+.endif
 .endm
 
 entry oxe_w2_silu
@@ -873,6 +888,7 @@ finish oxe_w2_soft_exp
 #include "oxe_wave3_loops.S"
 #ifdef KERNELS_SYS_WAVE4
 #include "oxe_wave4_fused.S"
+#include "oxe_wave5_megakernel.S"
 #endif
 #include "oxe_wave4_oryon.S"
 #endif

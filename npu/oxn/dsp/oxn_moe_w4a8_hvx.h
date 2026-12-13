@@ -63,13 +63,14 @@ static __attribute__((noinline)) void moe_w4a8_unpack_col_hvx(
     HVX_Vector       *pout  = (HVX_Vector *)dst_wt;
     const uint32_t n_vec    = nkt * 4u; /* nkt is even -> n_vec multiple of 8 */
     #pragma clang loop unroll(disable)
-    for (uint32_t i = 0; i < n_vec; i += 2u) {
-        const HVX_Vector p0 = pin[i + 0u];
-        const HVX_Vector p1 = pin[i + 1u];
-        pout[2u * i + 0u]   = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(p0, mask0f), v8);
-        pout[2u * i + 1u]   = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(p0, 4), v8);
-        pout[2u * i + 2u]   = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(p1, mask0f), v8);
-        pout[2u * i + 3u]   = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(p1, 4), v8);
+    for (uint32_t kt = 0; kt < nkt; ++kt) {
+        #pragma unroll
+        for (uint32_t lane = 0; lane < 4u; ++lane) {
+            const uint32_t i = kt * 4u + lane;
+            const HVX_Vector p = pin[i];
+            pout[2u * i]      = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(p, mask0f), v8);
+            pout[2u * i + 1u] = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(p, 4), v8);
+        }
     }
     const uint32_t sc0       = (uint32_t)(9 - (int32_t)shift + 15) << 10;
     const uint32_t sc1       = (uint32_t)(1 - (int32_t)shift + 15) << 10;
@@ -1110,8 +1111,9 @@ static __attribute__((noinline)) void moe_w4a8_pipe_work(struct moe_w4a8_pipe_jo
         const uint32_t mode   = j->comb_mode;
 
         if (mode == W4A8_COMB_UP_SWIGLU) {
-            const uint32_t total_q   = R64 * 16u;
-            const uint32_t real_rows = R * 32u;
+            /* Only real quads feed the fused scale/SwiGLU/amax path.
+             * Don't contend for eight no-op atomic claims on odd R. */
+            const uint32_t total_q   = R * 8u;
             const uint32_t Cb        = j->comb_Cb;
             const int merge_amax     = (int)j->comb_merge_amax;
             /* Skew quad stride by +128 B to eliminate 32-bank VTCM conflicts across 4 workers! */
@@ -1121,7 +1123,6 @@ static __attribute__((noinline)) void moe_w4a8_pipe_work(struct moe_w4a8_pipe_jo
                 if (q >= total_q) break;
                 const uint32_t r64 = q >> 4;
                 const uint32_t g   = q & 15u;
-                if (r64 * 64u + g * 4u >= real_rows) continue;
                 uint8_t *gbuf_q = j->comb_dst + (size_t)q * q_stride_b + (size_t)c0 * 256u;
                 moe_w4a8_up_swiglu_quad_hvx(gbuf_q, j->amax_part + q,
                                             j->comb_out0, j->comb_out1,

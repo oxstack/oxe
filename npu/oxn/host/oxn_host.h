@@ -43,6 +43,8 @@ int oxn_host_window_admit(const struct oxn_host*h,int session,size_t bytes,char*
  *   -9 session reserve or session URI failed (session 1..), -10 atexit() registration failed.
  * On failure *out is NULL and everything set up so far (every session) has been torn down. */
 int      oxn_host_open(struct oxn_host ** out, int n_sessions, char * err, size_t errlen);
+/* All raw CMD attempts on this handle, including diagnostics and setup. */
+uint64_t oxn_host_invoke_count(const struct oxn_host * h);
 /* Number of sessions of the object (0 for NULL). */
 int      oxn_host_sessions(const struct oxn_host * h);
 /* VTCM bytes of session 0. */

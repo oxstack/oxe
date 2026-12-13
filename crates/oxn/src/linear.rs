@@ -246,7 +246,7 @@ struct Session {
 
 struct BackendState {
     be: Box<dyn Backend>,
-    /// Lazily allocated 4 KiB command buffer per session for `OXN_OP_BATCH` (`BATCH_MAX * 64` bytes).
+    /// One shared command mapping per session, including full passes.
     batch_cmd: Vec<Option<Buf>>,
     /// For multi-session backends (`sessions > 1`), the single session currently holding
     /// `OXN_RES_HOLD` (VTCM+HMX). `None` for single-session backends (permanently `HOLD` at
@@ -285,25 +285,49 @@ impl BackendState {
         if let Some(buf) = *slot {
             return Ok(buf);
         }
-        let buf = self.be.alloc(session, 4096)?;
+        let size = if self.be.supports_full_pass() {
+            crate::FULL_PASS_MAX * std::mem::size_of::<BatchCmd>()
+        } else {
+            PAGE
+        };
+        let buf = self.be.alloc(session, size)?;
         *slot = Some(buf);
         Ok(buf)
     }
 
     fn run_batch_cmds(&mut self, session: usize, cmds: &[BatchCmd]) -> Result<GemmStats, String> {
+        self.submit(session, cmds, false)
+    }
+
+    fn submit(
+        &mut self,
+        session: usize,
+        cmds: &[BatchCmd],
+        full: bool,
+    ) -> Result<GemmStats, String> {
         if cmds.is_empty() {
             return Err("npu: empty batch command list".into());
         }
         if !self.be.supports_batch() {
             return Err("oxn: batch unsupported by backend".into());
         }
+        let (limit, flags) = if full {
+            if cmds.len() > crate::FULL_PASS_MAX || !self.be.supports_full_pass() {
+                return Err("npu: full pass too long or unsupported".into());
+            }
+            (crate::FULL_PASS_MAX, crate::BATCH_F_FULL_PASS)
+        } else {
+            (BATCH_MAX as usize, 0)
+        };
         let cmd_buf = self.batch_cmd_buf(session)?;
         self.ensure_hold_session(session)?;
         let mut tot = GemmStats::default();
-        for chunk in cmds.chunks(BATCH_MAX as usize) {
+        for chunk in cmds.chunks(limit) {
             let bytes = std::mem::size_of_val(chunk);
-            debug_assert!(bytes <= cmd_buf.len);
-            // SAFETY: `cmd_buf.len == 4096 >= BATCH_MAX * 64 >= bytes` and `self` holds exclusive mutex access.
+            if bytes > cmd_buf.len {
+                return Err("npu: short command mapping".into());
+            }
+            // SAFETY: checked mapped length and exclusive backend access.
             unsafe {
                 ptr::copy_nonoverlapping(chunk.as_ptr() as *const u8, cmd_buf.ptr, bytes);
             }
@@ -313,7 +337,7 @@ impl BackendState {
                     cmd_slot: cmd_buf.slot,
                     cmd_off: 0,
                     count: chunk.len() as u32,
-                    flags: 0,
+                    flags,
                 },
             )?;
             tot.wall_s += s.wall_s;
@@ -984,8 +1008,24 @@ impl NpuCtx {
         }
     }
 
+    /// Submit resident commands in order, or fail without splitting. After setup
+    /// (capability query, mapping and session HOLD), this issues one FastRPC call.
+    /// Adjacent W8A8 projections may share an input. Chain outputs via slot/offset.
+    pub fn run_full_pass(&self, session: usize, cmds: &[BatchCmd]) -> Result<GemmStats, String> {
+        if self.packing_failed {
+            return Err("npu: discard context after packing failure".into());
+        }
+        let stats = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?
+            .submit(session, cmds, true)?;
+        self.record_gemm_stats(1, &stats);
+        Ok(stats)
+    }
+
     /// Execute a slice of [`BatchCmd`] descriptors on `session` in a single `OXN_OP_BATCH` ioctl
-    /// (splitting into chunks of `BATCH_MAX = 64` if longer), using the session's cached 4 KiB
+    /// (splitting into chunks of `BATCH_MAX = 64` if longer), using the session's cached
     /// command buffer.
     pub fn run_batch_cmds(&self, session: usize, cmds: &[BatchCmd]) -> Result<GemmStats, String> {
         if self.packing_failed {
@@ -1572,7 +1612,7 @@ impl NpuCtx {
         b.be.alloc(session, bytes)
     }
 
-    /// Allocate (or return the cached) 4 KiB `OXN_OP_BATCH` command-list buffer for `session`,
+    /// Allocate (or return the cached) `OXN_OP_BATCH` command-list buffer for `session`,
     /// sharing one FastRPC slot across `NpuCtx::run`, `NpuCtx::run_swiglu_and_down`, and callers.
     pub fn alloc_batch_cmd_buf(&self, session: usize) -> Result<Buf, String> {
         let mut b = self
@@ -1589,6 +1629,13 @@ impl NpuCtx {
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?;
+        if b.batch_cmd
+            .get(buf.session as usize)
+            .and_then(|slot| *slot)
+            .is_some_and(|cmd| cmd.slot == buf.slot)
+        {
+            return Err("npu: session owns the command buffer".into());
+        }
         b.be.free_last(buf)
     }
 
@@ -3655,6 +3702,43 @@ impl NpuOut {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wave16_full_pass_never_chunks_or_falls_back() {
+        for caps in [crate::CAP_BATCH, crate::CAPS_ALL] {
+            let ctx = NpuCtx::new(
+                Box::new(Emu::with_moe_caps(8 << 20, 1, caps)),
+                NpuConfig {
+                    act_bytes: 4096,
+                    out_bytes: 4096,
+                    ..emu_cfg(32 << 20, 1, WFmt::Fp16, 0)
+                },
+            )
+            .unwrap();
+            let buf = ctx.alloc_batch_cmd_buf(0).unwrap();
+            assert!(ctx.free_aux_buf(buf).is_err());
+            let cmd = BatchCmd::gemm(&GemmArgs {
+                x_slot: 0,
+                w_slot: 1,
+                y_slot: 2,
+                t: 32,
+                k: 32,
+                o: 32,
+                ..Default::default()
+            });
+            assert!(ctx.run_full_pass(0, &[]).is_err());
+            assert!(ctx.run_full_pass(0, &[cmd; 257]).is_err());
+            let result = ctx.run_full_pass(0, &[cmd; 256]);
+            if caps == crate::CAP_BATCH {
+                assert!(result.is_err());
+                assert_eq!(ctx.stats().calls, 0);
+            } else {
+                assert_eq!(result.unwrap().r, 256);
+                assert_eq!(ctx.stats().calls, 1);
+                assert_eq!(ctx.alloc_batch_cmd_buf(0).unwrap().slot, buf.slot);
+            }
+        }
+    }
+
     #[test]
     fn pick_c_minimises_weight_passes() {
         use crate::wfmt::WFmt::{Fp16, W8};

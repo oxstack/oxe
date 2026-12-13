@@ -181,7 +181,7 @@ entry oxe_w4_rms4
 finish oxe_w4_rms4
 
 // gate, up, packed output, width, tile. Pipeline two exp4 groups.
-.macro gate_pack name,mat
+.macro gate_pack name,mat,table=0
 entry \name
     poly_init
     mov x10,x0
@@ -199,16 +199,19 @@ entry \name
     movi v24.4s,#0
     dup v25.4s,v17.s[1]
     dup v31.4s,v17.s[3]
+.if \table
+    movi v21.4s,#0
+.endif
     mov w7,#32
 .Lgate_loop\@:
     ldp q30,q29,[x10],#32
     ldp q28,q27,[x11],#32
     fneg v0.4s,v30.4s
-    exp4 1
+    exp4 1,\table
     fadd v5.4s,v22.4s,v5.4s
     fneg v0.4s,v29.4s
     fdiv v26.4s,v30.4s,v5.4s
-    exp4 1
+    exp4 1,\table
     fadd v5.4s,v22.4s,v5.4s
     fmul v26.4s,v26.4s,v28.4s
     fdiv v5.4s,v29.4s,v5.4s
@@ -220,6 +223,20 @@ entry \name
     fmin v24.4s,v24.4s,v1.4s
     subs w7,w7,#1
     b.ne .Lgate_loop\@
+.if \table
+    // Check exceptional exponents once per block. If any lane needs the
+    // extended polynomial, replay this and remaining blocks via Wave 4.
+    umaxv s21,v21.4s
+    fmov w6,s21
+    cbz w6,.Lnormal\@
+    mov x2,x1
+    sub x0,x10,#1024
+    sub x1,x11,#1024
+    lsl x3,x16,#8
+    mov x4,x14
+    b oxe_w4_gate
+.Lnormal\@:
+.endif
     mov w6,#-127
     scvtf s30,w6
     fmov s31,#1.0
@@ -237,7 +254,7 @@ entry \name
     movi v27.4s,#0x40,lsl #16
     movi v29.4s,#0x4b,lsl #24
     orr v29.4s,#0x40,lsl #16
-    pack_q8k 1
+    pack_q8k 1,\table
 8:
     add x1,x1,#292
 .endif

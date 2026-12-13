@@ -73,6 +73,7 @@ extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
+    fn oxn_host_invoke_count(h: *const Opaque) -> u64;
     fn oxn_host_sessions(h: *const Opaque) -> c_int;
     fn oxn_host_vtcm_bytes(h: *const Opaque) -> u32;
     fn oxn_host_alloc_map(
@@ -314,6 +315,8 @@ fn err_text(buf: &[u8]) -> String {
 /// An open oxn device object: 1..8 FastRPC sessions on the DSP. One per process (the C library enforces it).
 pub struct Device {
     h: *mut Opaque,
+    caps: Option<u32>,
+    last_batch_vtcm: Option<u32>,
     imports: WeightImports,
     import_failed: bool,
     /// Multi-session PD currently holding `OXN_RES_HOLD` (released cleanly on drop).
@@ -341,6 +344,8 @@ impl Device {
         }
         let mut dev = Device {
             h,
+            caps: None,
+            last_batch_vtcm: None,
             imports: WeightImports::new(),
             import_failed: false,
             held_session: None,
@@ -679,8 +684,29 @@ impl Device {
         }
     }
 
+    /// Raw FastRPC command attempts across sessions, including setup and INFO.
+    /// Reading this host counter never invokes the DSP.
+    pub fn invoke_count(&self) -> u64 {
+        // SAFETY: Device owns the handle and the getter accepts null after close.
+        unsafe { oxn_host_invoke_count(self.h) }
+    }
+
+    /// Maximum kernel VTCM bytes reported by the last successful batch.
+    /// Command staging is transient and excluded from response word 8.
+    pub fn last_batch_vtcm(&self) -> Option<u32> {
+        self.last_batch_vtcm
+    }
+
     fn query_info_caps(&mut self) -> u32 {
-        self.diagnostic(None).map_or(0, |rsp| rsp.v[4])
+        // The loaded skeleton is fixed for the lifetime of this handle.
+        if let Some(caps) = self.caps {
+            return caps;
+        }
+        let Ok(rsp) = self.diagnostic(None) else {
+            return 0;
+        };
+        self.caps = Some(rsp.v[4]);
+        rsp.v[4]
     }
 
     /// Check a single OXN_OP_ECHO round trip on the first session.
@@ -1030,6 +1056,11 @@ impl Backend for Device {
         (self.query_info_caps() & crate::CAP_GEMM_NATIVE_QUANT) != 0
     }
 
+    fn supports_full_pass(&mut self) -> bool {
+        let mask = crate::CAP_BATCH | crate::CAP_FULL_PASS;
+        self.query_info_caps() & mask == mask
+    }
+
     fn supports_batch(&mut self) -> bool {
         (self.query_info_caps() & crate::CAP_BATCH) != 0
     }
@@ -1081,6 +1112,9 @@ impl Backend for Device {
         if session >= self.sessions() {
             return Err("batch session out of range".into());
         }
+        if b.flags & crate::BATCH_F_FULL_PASS != 0 && !self.supports_full_pass() {
+            return Err("device lacks full-pass support".into());
+        }
         let a = [b.cmd_slot, b.cmd_off, b.count, b.flags];
         let mut rsp = OxnRsp {
             status: 0,
@@ -1108,6 +1142,7 @@ impl Backend for Device {
             return Err(format!("oxn BATCH: {}", err_text(&err.map(|c| c as u8))));
         }
         let v = &rsp.v;
+        self.last_batch_vtcm = Some(v[8]);
         let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
         Ok(GemmStats {
             wall_s: wall,

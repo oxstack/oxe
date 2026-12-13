@@ -92,7 +92,8 @@ pub const CAP_ATTN_V2: u32 = 1 << 13;
 pub const CAP_W8A8_SWIGLU: u32 = 1 << 14;
 /// Wave 12: `OXN_MOE_W_W4A8` coarse-scale W4A8 INT8xINT8 HMX MoE (`kind = 7`, bit 15).
 pub const CAP_W4A8_MOE: u32 = 1 << 15;
-pub const CAPS_ALL: u32 = 0xffff;
+pub const CAP_FULL_PASS: u32 = 1 << 16;
+pub const CAPS_ALL: u32 = 0x1ffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -104,7 +105,9 @@ pub const HC_MAX_M: u32 = 512;
 
 /// `OXN_OP_BATCH` constants.
 pub const BATCH_MAX: u32 = 64;
-pub const BATCH_F_KNOWN: u32 = 0;
+pub const FULL_PASS_MAX: usize = 256;
+pub const BATCH_F_FULL_PASS: u32 = 1;
+pub const BATCH_F_KNOWN: u32 = BATCH_F_FULL_PASS;
 
 /// `OXN_OP_ATTN` (Wave 10/10B Hexagon v73 HMX FlashAttention-2) flags & constants
 /// (`npu/oxn/common/oxn_proto.h`, `npu/oxn/common/oxn_attn_check.h`).
@@ -973,6 +976,10 @@ pub trait Backend: Send {
     }
     /// True when the loaded accelerator skeleton advertises `OXN_OP_BATCH` (bit 7 of `OXN_OP_INFO` `v[4]`).
     fn supports_batch(&mut self) -> bool {
+        false
+    }
+    /// One submission for up to FULL_PASS_MAX commands, without legacy chunking.
+    fn supports_full_pass(&mut self) -> bool {
         false
     }
     /// Execute 45 TOPS INT8xINT8 HMX GEMM (`OXN_OP_GEMM_W8A8 = 18`).
