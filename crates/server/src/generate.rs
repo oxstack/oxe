@@ -118,40 +118,42 @@ impl GenParams {
     }
 }
 
-/// Default middle-token keep percentage for `:turbo` Skip-Token MoE (`L4..L-3`, `prompt >= 4K`,
-/// `chunk >= 512`) when `OXE_TURBO_SKIP_MOE` is unset or `auto`.
+/// Default middle-token keep percentage for opt-in `:turbo` Skip-Token MoE (`L4..L-3`,
+/// `prompt >= 4K`, `chunk >= 512`) when enabled via `OXE_TURBO_SKIP_MOE=on`.
 /// Tuned to `60%` after live 3-depth NIAH verification on both Qwen4-35B-A3B and MiniCPM5-15B-A2.5B.
 pub const TURBO_SKIP_MOE_DEFAULT_KEEP_PCT: usize = 60;
 pub const TURBO_SKIP_MOE_MIN_PROMPT: usize = 4096;
 pub const TURBO_SKIP_MOE_MIN_CHUNK: usize = 512;
 
-/// Parse `OXE_TURBO_SKIP_MOE` (`auto|off|<keep_pct>`):
-/// - unset / `""` / `"auto"` -> `Ok(Some(TURBO_SKIP_MOE_DEFAULT_KEEP_PCT))`
-/// - `"off"` / `"0"` / `"false"` / `"no"` / `"100"` -> `Ok(None)`
+/// Parse `OXE_TURBO_SKIP_MOE` (`off|auto|on|<keep_pct>`):
+/// - unset / `""` / `"off"` / `"auto"` / `"0"` / `"false"` / `"no"` / `"100"` -> `Ok(None)`
+///   (default keeps prompt prefill 100% `FastMode::Strict` across `:strict`, `:fast`, and `:turbo`)
+/// - `"on"` / `"true"` / `"yes"` -> `Ok(Some(TURBO_SKIP_MOE_DEFAULT_KEEP_PCT))`
 /// - `"1"`..=`"99"` -> `Ok(Some(pct))`
 /// - anything else -> `Err(reason)`
 pub fn parse_turbo_skip_moe(v: &str) -> Result<Option<usize>, String> {
     let t = v.trim().to_ascii_lowercase();
-    if t.is_empty() || t == "auto" {
-        return Ok(Some(TURBO_SKIP_MOE_DEFAULT_KEEP_PCT));
-    }
-    if matches!(t.as_str(), "off" | "0" | "false" | "no" | "100") {
+    if t.is_empty() || matches!(t.as_str(), "off" | "auto" | "0" | "false" | "no" | "100") {
         return Ok(None);
+    }
+    if matches!(t.as_str(), "on" | "true" | "yes") {
+        return Ok(Some(TURBO_SKIP_MOE_DEFAULT_KEEP_PCT));
     }
     match t.parse::<usize>() {
         Ok(n) if (1..=99).contains(&n) => Ok(Some(n)),
         Ok(n) => Err(format!(
-            "keep percentage {n} is outside 1..=99 (or auto|off)"
+            "keep percentage {n} is outside 1..=99 (or off|auto|on)"
         )),
-        Err(_) => Err("expected auto|off|1..=99".into()),
+        Err(_) => Err("expected off|auto|on|1..=99".into()),
     }
 }
 
-/// Resolve active `:turbo` Skip-Token MoE keep percentage from `OXE_TURBO_SKIP_MOE`.
+/// Resolve active opt-in `:turbo` Skip-Token MoE keep percentage from `OXE_TURBO_SKIP_MOE`.
+/// Defaults to `None` so prompt prefill always runs under `FastMode::Strict` unless explicitly opted in.
 pub fn turbo_skip_moe_keep_pct() -> Option<usize> {
     match std::env::var("OXE_TURBO_SKIP_MOE") {
         Ok(v) => parse_turbo_skip_moe(&v).unwrap_or(None),
-        Err(_) => Some(TURBO_SKIP_MOE_DEFAULT_KEEP_PCT),
+        Err(_) => None,
     }
 }
 
@@ -621,6 +623,9 @@ pub struct Worker<E: Engine> {
     /// then holds every state the legacy park / spill / shutdown would write, so the legacy cache is
     /// read-only, its existing entries still restore). Default true (as before) outside main.rs.
     pub legacy_writes: bool,
+    /// Opt-in `:turbo` Skip-Token MoE keep percentage (`OXE_TURBO_SKIP_MOE`, default `None` so
+    /// prompt prefill remains 100% `FastMode::Strict` unless explicitly opted in).
+    pub turbo_skip_moe: Option<usize>,
     /// test hook (usize::MAX in production): the optional snapshot writes of one persist stop after
     /// this many files, as when a request arrives between them
     pub opt_write_limit: usize,
@@ -1333,6 +1338,7 @@ impl<E: Engine> Worker<E> {
             strict_t1_tail: std::env::var("OXE_STRICT_T1_TAIL")
                 .map(|v| v.trim() == "1")
                 .unwrap_or(false),
+            turbo_skip_moe: turbo_skip_moe_keep_pct(),
             restore_bps: (0.83e9, 0.64e9),
             restores: 0,
         }
@@ -2360,7 +2366,7 @@ impl<E: Engine> Worker<E> {
                 && prompt_len >= TURBO_SKIP_MOE_MIN_PROMPT
                 && chunk.len() >= TURBO_SKIP_MOE_MIN_CHUNK
             {
-                turbo_skip_moe_keep_pct()
+                self.turbo_skip_moe
             } else {
                 None
             };
@@ -2430,7 +2436,7 @@ impl<E: Engine> Worker<E> {
                 && prompt_len >= TURBO_SKIP_MOE_MIN_PROMPT
                 && chunk.len() >= TURBO_SKIP_MOE_MIN_CHUNK
             {
-                turbo_skip_moe_keep_pct()
+                self.turbo_skip_moe
             } else {
                 None
             };
@@ -5216,13 +5222,15 @@ mod v055_ttft_tests {
         use crate::engine::{FastConfig, FastMode};
         use crate::state_store::{Identity, StateStore};
 
-        // 1. Validate OXE_TURBO_SKIP_MOE parser.
-        assert_eq!(parse_turbo_skip_moe("auto").unwrap(), Some(60));
-        assert_eq!(parse_turbo_skip_moe("").unwrap(), Some(60));
+        // 1. Validate OXE_TURBO_SKIP_MOE parser (default off/auto -> Strict prefill).
+        assert_eq!(parse_turbo_skip_moe("auto").unwrap(), None);
+        assert_eq!(parse_turbo_skip_moe("").unwrap(), None);
         assert_eq!(parse_turbo_skip_moe("off").unwrap(), None);
         assert_eq!(parse_turbo_skip_moe("0").unwrap(), None);
         assert_eq!(parse_turbo_skip_moe("false").unwrap(), None);
         assert_eq!(parse_turbo_skip_moe("100").unwrap(), None);
+        assert_eq!(parse_turbo_skip_moe("on").unwrap(), Some(60));
+        assert_eq!(parse_turbo_skip_moe("true").unwrap(), Some(60));
         assert_eq!(parse_turbo_skip_moe("65").unwrap(), Some(65));
         assert!(parse_turbo_skip_moe("101").is_err());
         assert!(parse_turbo_skip_moe("bogus").is_err());
@@ -5243,6 +5251,11 @@ mod v055_ttft_tests {
         let reply_toks = vec![20, 21, 22, 23];
         let eng = StubEngine::new(8192, tok.n_vocab(), tok.eos.unwrap(), reply_toks);
         let mut w = Worker::new(eng, 12);
+        assert_eq!(
+            w.turbo_skip_moe, None,
+            "default :turbo prompt prefill must stay 100% FastMode::Strict unless opted in"
+        );
+        w.turbo_skip_moe = Some(60);
         w.ubatch = 1024;
         let sid = w.engine.state_id().unwrap();
         let ident = Identity::new("test-model", &sid, w.ubatch, "", "test-build", false);
