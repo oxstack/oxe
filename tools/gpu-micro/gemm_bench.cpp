@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -38,6 +39,21 @@ int main(int argc, char ** argv) { try {
     std::vector<VkPhysicalDevice> devs(nd); VKC(vkEnumeratePhysicalDevices(instance, &nd, devs.data())); VkPhysicalDevice pd = devs[0];
     VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(pd, &props);
     std::printf("device=%s api=%u.%u.%u timestampPeriod=%f\n", props.deviceName, VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion), props.limits.timestampPeriod);
+    if (props.apiVersion < VK_API_VERSION_1_3) throw std::runtime_error("requires Vulkan 1.3");
+    VkPhysicalDeviceShaderIntegerDotProductFeatures features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES};
+    VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    features2.pNext = &features;
+    vkGetPhysicalDeviceFeatures2(pd, &features2);
+    if (!features.shaderIntegerDotProduct) throw std::runtime_error("no shaderIntegerDotProduct");
+    VkPhysicalDeviceShaderIntegerDotProductProperties dots{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES};
+    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props2.pNext = &dots;
+    vkGetPhysicalDeviceProperties2(pd, &props2);
+    const VkBool32 mixed = !dots.integerDotProduct4x8BitPackedSignedAccelerated &&
+                           dots.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
+    const bool verify = argc > 2 && std::string(argv[2]) == "--check";
+    std::printf("packed signed=%u mixed=%u use_mixed=%u\n", dots.integerDotProduct4x8BitPackedSignedAccelerated,
+                dots.integerDotProduct4x8BitPackedMixedSignednessAccelerated, mixed);
     uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, nullptr); std::vector<VkQueueFamilyProperties> qp(nq); vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp.data());
     uint32_t qi = 0; while (qi < nq && !(qp[qi].queueFlags & VK_QUEUE_COMPUTE_BIT)) qi++; if (qi == nq) throw std::runtime_error("no compute queue");
     float prio = 1; VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}; qci.queueFamilyIndex = qi; qci.queueCount = 1; qci.pQueuePriorities = &prio;
@@ -80,16 +96,42 @@ int main(int argc, char ** argv) { try {
         {5, "fp16 GEMM 4 tokens, 24-token ubatch", 8192, 2048, 24, 0},
     };
     std::printf("%-40s %6s %6s %5s %10s %10s %10s %9s\n", "case", "R", "K", "T", "gpu_ms", "wall_ms", "GMAC/s", "check");
-    for (const Case & c : cases) {
+    const Case checks[] = {
+        {2, "signed reference", 8, 33, 5, 0}, {2, "mixed", 8, 33, 5, 1},
+        {3, "signed reference", 8, 31, 7, 0}, {3, "mixed", 8, 31, 7, 1},
+        {3, "signed wrap", 8, 262147, 5, 0},
+        {3, "mixed wrap", 8, 262147, 5, 1},
+    };
+    const Case *run = verify ? checks : cases;
+    for (size_t i = 0; i < (verify ? std::size(checks) : std::size(cases)); i++) {
+        const Case &c = run[i];
+        const bool dot = c.mode == 2 || c.mode == 3;
+        const VkBool32 use_mixed = verify ? c.iters : mixed;
+        const uint32_t stride = (c.K + 3u) & ~3u;
         const bool f16 = c.mode == 4 || c.mode == 5; const VkDeviceSize esz = f16 ? 2 : 1;
-        Buf W = mkbuf(VkDeviceSize(c.R) * c.K * esz), X = mkbuf(VkDeviceSize(c.T) * c.K * esz), O = mkbuf(VkDeviceSize(c.R) * c.T * 4 + 64);
+        Buf W = mkbuf(VkDeviceSize(c.R) * (stride * esz + (dot ? 4 : 0))), X = mkbuf(VkDeviceSize(c.T) * stride * esz), O = mkbuf(VkDeviceSize(c.R) * c.T * 4 + 64);
         uint32_t seed = 7; auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed; };
         if (f16) { uint16_t * w = (uint16_t *) W.p, * x = (uint16_t *) X.p;
             for (VkDeviceSize i = 0; i < VkDeviceSize(c.R) * c.K; i++) w[i] = f2h(float(int(rnd() >> 16 & 0xff) - 128) / 1024.0f);
             for (VkDeviceSize i = 0; i < VkDeviceSize(c.T) * c.K; i++) x[i] = f2h(float(int(rnd() >> 16 & 0xff) - 128) / 128.0f);
         } else { uint8_t * w = (uint8_t *) W.p, * x = (uint8_t *) X.p;
-            for (VkDeviceSize i = 0; i < W.n; i++) w[i] = uint8_t(rnd() >> 16);
-            for (VkDeviceSize i = 0; i < X.n; i++) x[i] = uint8_t(rnd() >> 16); }
+            // Pack once outside the timed region, including zero tail lanes.
+            for (uint32_t r = 0; r < c.R; ++r) {
+                uint32_t bias = 0;
+                for (uint32_t k = 0; k < stride; ++k) {
+                    uint8_t v = verify && r < 2 ? (r ? 127 : 128) : uint8_t(rnd() >> 16);
+                    if (k >= c.K) v = 0;
+                    w[size_t(r) * stride + k] = v;
+                    bias -= 128u * int8_t(v);
+                }
+                if (dot) memcpy(w + size_t(c.R) * stride + r * 4, &bias, 4);
+            }
+            for (uint32_t t = 0; t < c.T; ++t)
+                for (uint32_t k = 0; k < stride; ++k) {
+                    uint8_t v = verify && t < 2 ? (t ? 127 : 128) : uint8_t(rnd() >> 16);
+                    x[size_t(t) * stride + k] = k < c.K ? v : 0;
+                }
+        }
         VkDescriptorBufferInfo dbi[3] = {{W.b, 0, W.n}, {X.b, 0, X.n}, {O.b, 0, O.n}}; VkWriteDescriptorSet wr[3]{};
         for (int i = 0; i < 3; i++) { wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].dstSet = ds; wr[i].dstBinding = i; wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i]; }
         vkUpdateDescriptorSets(dev, 3, wr, 0, nullptr);
@@ -97,6 +139,9 @@ int main(int argc, char ** argv) { try {
         size_t len = f.tellg(); std::vector<uint32_t> code(len / 4); f.seekg(0); f.read((char *) code.data(), len);
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; smci.codeSize = len; smci.pCode = code.data(); VkShaderModule sm; VKC(vkCreateShaderModule(dev, &smci, nullptr, &sm));
         VkComputePipelineCreateInfo pci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO}; pci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}; pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pci.stage.module = sm; pci.stage.pName = "main"; pci.layout = layout;
+        VkSpecializationMapEntry entry{0, 0, sizeof(use_mixed)};
+        VkSpecializationInfo spec{1, &entry, sizeof(use_mixed), &use_mixed};
+        if (dot) pci.stage.pSpecializationInfo = &spec;
         VkPipeline pipe; VKC(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &pci, nullptr, &pipe));
         const bool tok4 = c.mode == 3 || c.mode == 5; const uint64_t inv = (c.mode <= 1) ? uint64_t(c.R) * c.T : uint64_t(c.R) * (tok4 ? (c.T + 3) / 4 : c.T);
         std::vector<double> tg, tw;
@@ -115,18 +160,26 @@ int main(int argc, char ** argv) { try {
         const double mac = (c.mode <= 1) ? double(inv) * c.iters * 4.0 : double(c.R) * c.K * c.T;
         // check a sample of outputs against the CPU
         uint32_t bad = 0, n = 0; double maxrel = 0;
-        if (c.mode >= 2) for (uint32_t s = 0; s < 64; s++) { uint32_t t = (s * 37u) % c.T, r = (s * 101u) % c.R;
+        if (c.mode >= 2) for (uint32_t s = 0; s < (verify ? c.R * c.T : 64); s++) {
+            uint32_t t = verify ? s / c.R : (s * 37u) % c.T, r = verify ? s % c.R : (s * 101u) % c.R;
             if (f16) { const uint16_t * w = (const uint16_t *) W.p + size_t(r) * c.K, * x = (const uint16_t *) X.p + size_t(t) * c.K; double a = 0, sc = 0;
                 for (uint32_t k = 0; k < c.K; k++) { a += double(h2f(w[k])) * h2f(x[k]); sc += std::fabs(double(h2f(w[k])) * h2f(x[k])); }
                 const double g = ((const float *) O.p)[size_t(t) * c.R + r]; maxrel = std::max(maxrel, std::fabs(g - a) / (sc + 1e-9)); if (std::fabs(g - a) > 1e-3 * sc + 1e-4) bad++;
-            } else { const int8_t * w = (const int8_t *) W.p + size_t(r) * c.K, * x = (const int8_t *) X.p + size_t(t) * c.K; int32_t a = 0;
-                for (uint32_t k = 0; k < c.K; k++) a += int32_t(w[k]) * x[k]; if (((const int32_t *) O.p)[size_t(t) * c.R + r] != a) bad++; }
+            } else {
+                const auto *w = (const int8_t *) W.p + size_t(r) * stride;
+                const auto *x = (const int8_t *) X.p + size_t(t) * stride;
+                uint32_t a = 0;
+                for (uint32_t k = 0; k < c.K; k++) a += int32_t(w[k]) * x[k];
+                if (((const uint32_t *) O.p)[size_t(t) * c.R + r] != a) bad++;
+            }
             n++; }
         char chk[64]; if (c.mode < 2) std::snprintf(chk, sizeof chk, "-"); else if (f16) std::snprintf(chk, sizeof chk, "%u/%u bad, rel %.1e", bad, n, maxrel); else std::snprintf(chk, sizeof chk, "%u/%u bad", bad, n);
         std::printf("%-40s %6u %6u %5u %10.3f %10.3f %10.1f  %s\n", c.name, c.R, c.K, c.T, tg[2], tw[2], mac / (tg[2] * 1e-3) / 1e9, chk); std::fflush(stdout);
+        if (dot && bad) throw std::runtime_error("integer dot mismatch");
         vkDestroyPipeline(dev, pipe, nullptr); vkDestroyShaderModule(dev, sm, nullptr);
         for (Buf * b : {&W, &X, &O}) { vkUnmapMemory(dev, b->m); vkDestroyBuffer(dev, b->b, nullptr); vkFreeMemory(dev, b->m, nullptr); }
     }
+    if (verify) return 0;
     // sync cost: an (almost) empty dispatch, submit -> fence
     { Buf W = mkbuf(4096), X = mkbuf(4096), O = mkbuf(4096); VkDescriptorBufferInfo dbi[3] = {{W.b, 0, W.n}, {X.b, 0, X.n}, {O.b, 0, O.n}}; VkWriteDescriptorSet wr[3]{};
       for (int i = 0; i < 3; i++) { wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].dstSet = ds; wr[i].dstBinding = i; wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i]; }

@@ -7,6 +7,8 @@
 //! - The ported decode ops (RMSNorm, softmax, delta-net step, conv, RoPE, attention, ...),
 //!   which call ggml's own `vec.h`/`vec.cpp` helpers for bit-exactness with llama.cpp.
 
+pub mod exact_delta;
+
 use std::os::raw::c_int;
 
 pub const QK_K: usize = 256;
@@ -339,6 +341,8 @@ pub mod ffi {
             p16: *mut u16,
             out: *mut f32,
         );
+        /// One binary16 row against eight rows of n halves, n a positive multiple of 32.
+        pub fn oxe_cohort_dot8(x: *const u16, y: *const u16, n: c_int, out: *mut f32);
         /// Block of `ggml_vec_dot_f16` results, bit-identical per element (archived docs/lab-notes/M3-ATTN.md):
         /// out[r*ox + c*oy] = dot(n, x + r*xs, y + c*ys); optional per-column `n_full` tail rule.
         pub fn oxe_dot_f16_tile(

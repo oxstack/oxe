@@ -20,8 +20,15 @@ layout(binding = 0) readonly buffer WB { uint w[]; };      // [R][K/4], int8 x4
 layout(binding = 1) readonly buffer XB { uint x[]; };      // [T][K/4], int8 x4
 layout(binding = 2) writeonly buffer OB { int o[]; };      // [T][R]
 #endif
-// signed x signed through the accelerated mixed form: (w ^ 0x80) is w + 128 as unsigned
-int sdot(uint a, uint b) { return dotPacked4x8EXT(a ^ 0x80808080u, int(b)) - dotPacked4x8EXT(0x80808080u, int(b)); }
+#if MODE == 2 || MODE == 3
+// Rows are zero-padded to whole words. W ends with one -128*sum(W) per row.
+layout(constant_id = 0) const bool mixed = false;
+uint product(uint a, int weight) {
+    // Wrap in uint32, never saturate a partial sum.
+    if (mixed) return uint(dotPacked4x8EXT(a ^ 0x80808080u, weight));
+    return uint(dotPacked4x8EXT(int(a), weight));
+}
+#endif
 void main() {
     uint id = gl_GlobalInvocationID.x;
 #if MODE == 0
@@ -36,25 +43,25 @@ void main() {
     f16vec4 b = f16vec4(float16_t(0.999)), acc = f16vec4(float16_t(0.0));
     for (uint j = 0u; j < p.iters; j++) { acc = fma(a, b, acc); a = a * float16_t(0.9995) + float16_t(0.0003); }
     o[id] = int(float(acc.x + acc.y + acc.z + acc.w) * 16.0);
-#elif MODE == 2
-    uint r = id % p.R, t = id / p.R;
+#elif MODE == 2 || MODE == 3
+    const uint tokens = MODE == 3 ? 4u : 1u;
+    uint r = id % p.R, t = (id / p.R) * tokens;
     if (t >= p.T) return;
-    uint kw = p.K / 4u, wo = r * kw, xo = t * kw;
-    int s = 0;
-    for (uint k = 0u; k < kw; k++) s += sdot(w[wo + k], x[xo + k]);
-    o[t * p.R + r] = s;
-#elif MODE == 3
-    uint r = id % p.R, t4 = id / p.R;
-    if (t4 * 4u >= p.T) return;
-    uint kw = p.K / 4u, wo = r * kw, xo = t4 * 4u * kw;
-    ivec4 s = ivec4(0);
+    uint kw = (p.K + 3u) / 4u;
+    uvec4 s = uvec4(mixed ? w[p.R * kw + r] : 0u);
+    // Clamp unused token lanes to a valid row. Only store live outputs.
+    uvec4 base = min(t + uvec4(0, 1, 2, 3), uvec4(p.T - 1u)) * kw;
     for (uint k = 0u; k < kw; k++) {
-        uint a = w[wo + k] ^ 0x80808080u;
-        ivec4 b = ivec4(int(x[xo + k]), int(x[xo + kw + k]), int(x[xo + 2u * kw + k]), int(x[xo + 3u * kw + k]));
-        s += ivec4(dotPacked4x8EXT(a, b.x), dotPacked4x8EXT(a, b.y), dotPacked4x8EXT(a, b.z), dotPacked4x8EXT(a, b.w))
-           - ivec4(dotPacked4x8EXT(0x80808080u, b.x), dotPacked4x8EXT(0x80808080u, b.y), dotPacked4x8EXT(0x80808080u, b.z), dotPacked4x8EXT(0x80808080u, b.w));
+        int weight = int(w[r * kw + k]);
+        s.x += product(x[base.x + k], weight);
+#if MODE == 3
+        s.y += product(x[base.y + k], weight);
+        s.z += product(x[base.z + k], weight);
+        s.w += product(x[base.w + k], weight);
+#endif
     }
-    for (uint j = 0u; j < 4u; j++) o[(t4 * 4u + j) * p.R + r] = s[j];
+    for (uint j = 0u; j < min(tokens, p.T - t); j++)
+        o[(t + j) * p.R + r] = int(s[j]);
 #elif MODE == 4
     uint r = id % p.R, t = id / p.R;
     if (t >= p.T) return;

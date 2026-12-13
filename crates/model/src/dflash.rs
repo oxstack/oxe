@@ -12223,7 +12223,7 @@ fn f32_to_f16_slice(x: &[f32], y: &mut [u16]) {
 }
 
 /// IEEE 754 binary32 -> binary16 conversion (exact round-to-nearest-even, including subnormals).
-fn f32_to_f16_bits(v: f32) -> u16 {
+pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32;
@@ -13077,7 +13077,7 @@ unsafe fn matmul_q2k_q8k_in_job(
 }
 
 #[inline]
-fn f16_bits_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
     let sign = ((h as u32) & 0x8000) << 16;
     let exp = ((h >> 10) & 0x1f) as u32;
     let frac = (h & 0x03ff) as u32;
