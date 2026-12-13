@@ -232,9 +232,13 @@ struct Qwen4AttnShared {
     std::vector<int32_t> u_b_end;
     std::vector<uint32_t> u_b_mask;
     std::vector<int32_t> u_b_slot;
+    static constexpr int32_t MAX_WAVE_TB = 256; // Hard <= 4.0 MiB part_O cap at 16 heads x HEAD_D=256
     std::vector<Qwen4BucketSlice> blk_slices;
+    std::vector<float> run_M;
+    std::vector<float> run_S;
     int32_t lane_slot_off[FG_GRAPH_SLOTS + 1] = {};
     int32_t lane_nb[FG_GRAPH_SLOTS] = {};
+    int32_t wave_b_end = 0;
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     alignas(64) float16_t u_qh[FG_GRAPH_SLOTS][16][HEAD_D];
     alignas(64) float u_qd[FG_GRAPH_SLOTS][16][HEAD_D / 32];
@@ -2869,6 +2873,51 @@ static inline void qwen4_partition_lane_buckets(
     }
 }
 
+// Ascending online bucket-by-bucket merge: mathematically wave-invariant (0-ULP identical whether
+// all buckets run in one wave or bounded `MAX_WAVE_TB` waves for 128K-1M sparse QSA).
+static inline void qwen4_merge_head_buckets_online(
+    float * acc_O,
+    float & M,
+    float & S,
+    const float * part_M,
+    const float * part_S,
+    const float * part_O,
+    size_t base,
+    size_t stride_ms,
+    int64_t nbt
+) {
+    for (int64_t b = 0; b < nbt; ++b) {
+        const size_t idx = base + (size_t) b * stride_ms;
+        const float sb = part_S[idx];
+        if (sb == 0.0f) continue;
+        const float mb = part_M[idx];
+        const float * po = part_O + idx * HEAD_D;
+        if (S == 0.0f) {
+            M = mb;
+            S = sb;
+            std::memcpy(acc_O, po, HEAD_D * sizeof(float));
+        } else if (mb > M) {
+            const float alpha = expf(M - mb);
+            M = mb;
+            S = S * alpha + sb;
+            for (int64_t i = 0; i < HEAD_D; ++i) acc_O[i] = acc_O[i] * alpha + po[i];
+        } else {
+            const float beta = expf(mb - M);
+            S += sb * beta;
+            for (int64_t i = 0; i < HEAD_D; ++i) acc_O[i] += po[i] * beta;
+        }
+    }
+}
+
+static inline void qwen4_finalize_head_output(float * out, float S) {
+    if (S > 0.0f) {
+        const float inv = 1.0f / S;
+        for (int64_t i = 0; i < HEAD_D; ++i) out[i] *= inv;
+    } else {
+        std::fill(out, out + HEAD_D, 0.0f);
+    }
+}
+
 static inline void qwen4_merge_head_buckets(
     float * out,
     const float * part_M,
@@ -2878,37 +2927,12 @@ static inline void qwen4_merge_head_buckets(
     size_t stride_ms,
     int64_t nbt
 ) {
-    if (nbt <= 0) {
-        std::fill(out, out + HEAD_D, 0.0f);
-        return;
-    }
-    if (nbt == 1) {
-        const float sb = part_S[base];
-        const float inv = sb > 0.0f ? (1.0f / sb) : 0.0f;
-        const float * po = part_O + base * HEAD_D;
-        for (int64_t i = 0; i < HEAD_D; ++i) out[i] = po[i] * inv;
-        return;
-    }
     float M = -INFINITY;
-    for (int64_t b = 0; b < nbt; ++b) {
-        M = std::max(M, part_M[base + (size_t) b * stride_ms]);
-    }
-    std::fill(out, out + HEAD_D, 0.0f);
-    if (M == -INFINITY) return;
     float S = 0.0f;
-    for (int64_t b = 0; b < nbt; ++b) {
-        const size_t idx = base + (size_t) b * stride_ms;
-        const float sb = part_S[idx];
-        if (sb == 0.0f) continue;
-        const float w = expf(part_M[idx] - M);
-        S += sb * w;
-        const float * po = part_O + idx * HEAD_D;
-        for (int64_t i = 0; i < HEAD_D; ++i) out[i] += po[i] * w;
-    }
-    if (S > 0.0f) {
-        const float inv = 1.0f / S;
-        for (int64_t i = 0; i < HEAD_D; ++i) out[i] *= inv;
-    }
+    std::fill(out, out + HEAD_D, 0.0f);
+    if (nbt <= 0) return;
+    qwen4_merge_head_buckets_online(out, M, S, part_M, part_S, part_O, base, stride_ms, nbt);
+    qwen4_finalize_head_output(out, S);
 }
 
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
@@ -3035,36 +3059,8 @@ static void qwen4_attention_verify_union(
             i = k_end;
         }
         const int64_t nb = (int64_t) sh->u_b_start.size();
-        for (int64_t t = 0; t < n_eff; ++t) sh->lane_nb[t] = 0;
-        for (int64_t b = 0; b < nb; ++b) {
-            uint32_t bm = sh->u_b_mask[(size_t) b];
-            while (bm) {
-                const int t = __builtin_ctz(bm);
-                bm &= (bm - 1u);
-                sh->lane_nb[t]++;
-            }
-        }
-        int32_t total_tb = 0;
-        for (int64_t t = 0; t < n_eff; ++t) {
-            sh->lane_slot_off[t] = total_tb;
-            total_tb += sh->lane_nb[t];
-        }
-        sh->lane_slot_off[n_eff] = total_tb;
-        sh->u_b_slot.assign((size_t) nb * (size_t) FG_GRAPH_SLOTS, -1);
-        int32_t cur_slot[FG_GRAPH_SLOTS];
-        for (int64_t t = 0; t < n_eff; ++t) cur_slot[t] = sh->lane_slot_off[t];
-        for (int64_t b = 0; b < nb; ++b) {
-            uint32_t bm = sh->u_b_mask[(size_t) b];
-            while (bm) {
-                const int t = __builtin_ctz(bm);
-                bm &= (bm - 1u);
-                sh->u_b_slot[(size_t) b * (size_t) FG_GRAPH_SLOTS + (size_t) t] = cur_slot[t]++;
-            }
-        }
-        const size_t nslots = (size_t) std::max<int32_t>(1, total_tb) * (size_t) heads;
-        sh->part_M.resize(nslots);
-        sh->part_S.resize(nslots);
-        sh->part_O.resize(nslots * HEAD_D);
+        sh->run_M.assign((size_t) total_qh, -INFINITY);
+        sh->run_S.assign((size_t) total_qh, 0.0f);
     }
     sh->bar.wait(ith, nth);
 
@@ -3079,21 +3075,79 @@ static void qwen4_attention_verify_union(
         return;
     }
 
+    // Zero destination accumulators once before bounded-wave online bucket merges.
+    for (int64_t uh = ith; uh < total_qh; uh += nth) {
+        const int64_t h = uh % heads;
+        const int64_t t = uh / heads;
+        auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
+        std::fill(out, out + HEAD_D, 0.0f);
+    }
+
     thread_local std::unique_ptr<Qwen4VerifyUnionTls> tls_ptr;
     if (!tls_ptr) tls_ptr.reset(new Qwen4VerifyUnionTls());
     Qwen4VerifyUnionTls & tls = *tls_ptr;
 
     const int64_t nb = (int64_t) sh->u_b_start.size();
-    const int64_t total_units = n_kvh * nb;
     const int32_t * u_pos = sh->u_pos.data();
     const uint32_t * u_mask = sh->u_mask.data();
     const uint8x16_t mask4 = vdupq_n_u8(0x0Fu);
     const int8x16_t sub8   = vdupq_n_s8(8);
 
-    // Step 2: Parallel (kv_head, bucket) pass — each K and V row loaded & widened ONCE across all active lanes.
-    for (int64_t u = ith; u < total_units; u += nth) {
-        const int64_t g  = u % n_kvh;
-        const int64_t b  = u / n_kvh;
+    // Bounded-wave bucket loop: caps `part_O` at `MAX_WAVE_TB * heads * HEAD_D` (<= 4.0 MiB)
+    // even for 128K-1M sparse QSA across 25 lanes, with 0 extra barriers on normal <=16K runs.
+    for (int64_t b0 = 0; b0 < nb; ) {
+        if (ith == 0) {
+            int32_t wave_tb = 0;
+            int64_t b1 = b0;
+            while (b1 < nb) {
+                const int32_t cnt = __builtin_popcount(sh->u_b_mask[(size_t) b1]);
+                if (b1 > b0 && wave_tb + cnt > Qwen4AttnShared::MAX_WAVE_TB) break;
+                wave_tb += cnt;
+                ++b1;
+            }
+            sh->wave_b_end = (int32_t) b1;
+            const int64_t wave_nb = b1 - b0;
+            for (int64_t t = 0; t < n_eff; ++t) sh->lane_nb[t] = 0;
+            for (int64_t b = b0; b < b1; ++b) {
+                uint32_t bm = sh->u_b_mask[(size_t) b];
+                while (bm) {
+                    const int t = __builtin_ctz(bm);
+                    bm &= (bm - 1u);
+                    sh->lane_nb[t]++;
+                }
+            }
+            int32_t total_tb = 0;
+            for (int64_t t = 0; t < n_eff; ++t) {
+                sh->lane_slot_off[t] = total_tb;
+                total_tb += sh->lane_nb[t];
+            }
+            sh->lane_slot_off[n_eff] = total_tb;
+            sh->u_b_slot.assign((size_t) wave_nb * (size_t) FG_GRAPH_SLOTS, -1);
+            int32_t cur_slot[FG_GRAPH_SLOTS];
+            for (int64_t t = 0; t < n_eff; ++t) cur_slot[t] = sh->lane_slot_off[t];
+            for (int64_t b = b0; b < b1; ++b) {
+                uint32_t bm = sh->u_b_mask[(size_t) b];
+                while (bm) {
+                    const int t = __builtin_ctz(bm);
+                    bm &= (bm - 1u);
+                    sh->u_b_slot[(size_t) (b - b0) * (size_t) FG_GRAPH_SLOTS + (size_t) t] = cur_slot[t]++;
+                }
+            }
+            const size_t nslots = (size_t) std::max<int32_t>(1, total_tb) * (size_t) heads;
+            sh->part_M.resize(nslots);
+            sh->part_S.resize(nslots);
+            sh->part_O.resize(nslots * HEAD_D);
+        }
+        sh->bar.wait(ith, nth);
+        const int64_t b1 = (int64_t) sh->wave_b_end;
+        const int64_t wave_nb = b1 - b0;
+        const int64_t total_units = n_kvh * wave_nb;
+
+        // Step 2: Parallel (kv_head, bucket) pass — each K and V row loaded & widened ONCE across all active lanes.
+        for (int64_t u = ith; u < total_units; u += nth) {
+            const int64_t g  = u % n_kvh;
+            const int64_t wb = u / n_kvh;
+            const int64_t b  = b0 + wb;
         const int64_t j0 = sh->u_b_start[(size_t) b];
         const int64_t nc = sh->u_b_end[(size_t) b] - j0;
         const uint32_t b_mask = sh->u_b_mask[(size_t) b];
@@ -3221,7 +3275,7 @@ static void qwen4_attention_verify_union(
             while (bm) {
                 const int t = __builtin_ctz(bm);
                 bm &= (bm - 1u);
-                const int32_t slot = sh->u_b_slot[(size_t) b * (size_t) FG_GRAPH_SLOTS + (size_t) t];
+                const int32_t slot = sh->u_b_slot[(size_t) wb * (size_t) FG_GRAPH_SLOTS + (size_t) t];
                 const size_t sbase = (size_t) slot * (size_t) heads + (size_t) (g * 8);
                 const int cnt = act_cnt[t];
                 for (int q_i = 0; q_i < 8; ++q_i) {
@@ -3315,7 +3369,7 @@ static void qwen4_attention_verify_union(
                 const int t = __builtin_ctz(sm);
                 sm &= (sm - 1u);
                 const uint32_t bit = 1u << t;
-                const int32_t slot = sh->u_b_slot[(size_t) b * (size_t) FG_GRAPH_SLOTS + (size_t) t];
+                const int32_t slot = sh->u_b_slot[(size_t) wb * (size_t) FG_GRAPH_SLOTS + (size_t) t];
                 const size_t sbase = (size_t) slot * (size_t) heads + (size_t) (g * 8);
                 float * out_O = sh->part_O.data() + sbase * HEAD_D;
                 constexpr size_t out_O_stride = HEAD_D;
@@ -3364,18 +3418,30 @@ static void qwen4_attention_verify_union(
             }
         }
     }
-    sh->bar.wait(ith, nth);
+        sh->bar.wait(ith, nth);
 
-    // Step 3: Deterministic ascending `logical_pos >> 8` bucket merge per (token, head).
-    for (int64_t uh = ith; uh < total_qh; uh += nth) {
-        const int64_t h = uh % heads;
-        const int64_t t = uh / heads;
-        auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
-        const int32_t s0 = sh->lane_slot_off[t];
-        const int32_t nbt = sh->lane_nb[t];
-        qwen4_merge_head_buckets(
-            out, sh->part_M.data(), sh->part_S.data(), sh->part_O.data(),
-            (size_t) s0 * (size_t) heads + (size_t) h, (size_t) heads, (int64_t) nbt);
+        // Step 3: Deterministic ascending `logical_pos >> 8` online bucket merge per (token, head).
+        const bool is_last_wave = (b1 == nb);
+        for (int64_t uh = ith; uh < total_qh; uh += nth) {
+            const int64_t h = uh % heads;
+            const int64_t t = uh / heads;
+            auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
+            const int32_t s0 = sh->lane_slot_off[t];
+            const int32_t nbt = sh->lane_nb[t];
+            if (nbt > 0) {
+                qwen4_merge_head_buckets_online(
+                    out, sh->run_M[(size_t) uh], sh->run_S[(size_t) uh],
+                    sh->part_M.data(), sh->part_S.data(), sh->part_O.data(),
+                    (size_t) s0 * (size_t) heads + (size_t) h, (size_t) heads, (int64_t) nbt);
+            }
+            if (is_last_wave) {
+                qwen4_finalize_head_output(out, sh->run_S[(size_t) uh]);
+            }
+        }
+        if (!is_last_wave) {
+            sh->bar.wait(ith, nth);
+        }
+        b0 = b1;
     }
 }
 #endif
@@ -3439,51 +3505,77 @@ static void qwen4_attention_impl(
                 total_tb += (int32_t) lb.size();
             }
             sh->lane_slot_off[n_eff] = total_tb;
-            const size_t nslots = (size_t) std::max<int32_t>(1, total_tb) * (size_t) heads;
+            const size_t nslots = (size_t) std::max<int32_t>(1, std::min<int32_t>(total_tb, Qwen4AttnShared::MAX_WAVE_TB)) * (size_t) heads;
             sh->part_M.resize(nslots);
             sh->part_S.resize(nslots);
             sh->part_O.resize(nslots * HEAD_D);
+            sh->run_M.assign((size_t) (n_eff * heads), -INFINITY);
+            sh->run_S.assign((size_t) (n_eff * heads), 0.0f);
         }
         sh->bar.wait(ith, nth);
-        const int64_t total_tb = (int64_t) sh->blk_slices.size();
-        const int64_t total_units = total_tb * n_kvh;
-        for (int64_t u = ith; u < total_units; u += nth) {
-            const int64_t g = u % n_kvh;
-            const int64_t slot = u / n_kvh;
-            const Qwen4BucketSlice sl = sh->blk_slices[(size_t) slot];
-            const int64_t t = sl.lane;
-            const float * qs[16];
-            for (int64_t qi = 0; qi < groups; ++qi)
-                qs[qi] = (const float *) ((const char *) q->data + t * q->nb[1] + (g * groups + qi) * q->nb[2]);
-            float bM[16], bS[16];
-            const size_t sbase = (size_t) slot * (size_t) heads + (size_t) (g * groups);
-            const int32_t * pos_ptr = is_compact_sel
-                ? ((const int32_t *) ((const char *) mask->data + (size_t) t * mask->nb[1]) + 1 + sl.start)
-                : (sh->act_pos[t].data() + sl.start);
-            const float * bias_ptr = is_compact_sel ? nullptr : (sh->act_bias[t].data() + sl.start);
-            qwen4_attn_block_gqa(
-                qs, groups,
-                (const char *) k->data + g * k->nb[2], k->nb[1],
-                (const char *) v->data + g * v->nb[2], v->nb[1],
-                pos_ptr, bias_ptr, (int64_t) sl.len,
-                scale, is_q80, bM, bS, sh->part_O.data() + sbase * HEAD_D, HEAD_D, v_q40);
-            for (int64_t qi = 0; qi < groups; ++qi) {
-                sh->part_M[sbase + (size_t) qi] = bM[qi];
-                sh->part_S[sbase + (size_t) qi] = bS[qi];
-            }
-        }
-        sh->bar.wait(ith, nth);
-        // Merge buckets in deterministic ascending `logical_pos >> 8` order per (token, head)
         const int64_t nh_tot = n_eff * heads;
         for (int64_t uh = ith; uh < nh_tot; uh += nth) {
             const int64_t h = uh % heads;
             const int64_t t = uh / heads;
             auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
-            const int32_t s0 = sh->lane_slot_off[t];
-            const int32_t nbt = sh->lane_nb[t];
-            qwen4_merge_head_buckets(
-                out, sh->part_M.data(), sh->part_S.data(), sh->part_O.data(),
-                (size_t) s0 * (size_t) heads + (size_t) h, (size_t) heads, (int64_t) nbt);
+            std::fill(out, out + HEAD_D, 0.0f);
+        }
+        const int64_t total_tb = (int64_t) sh->blk_slices.size();
+        if (total_tb == 0) {
+            return;
+        }
+        for (int64_t w0 = 0; w0 < total_tb; w0 += Qwen4AttnShared::MAX_WAVE_TB) {
+            const int64_t w1 = std::min<int64_t>(total_tb, w0 + Qwen4AttnShared::MAX_WAVE_TB);
+            const int64_t wave_tb = w1 - w0;
+            const int64_t total_units = wave_tb * n_kvh;
+            for (int64_t u = ith; u < total_units; u += nth) {
+                const int64_t g = u % n_kvh;
+                const int64_t local_slot = u / n_kvh;
+                const Qwen4BucketSlice sl = sh->blk_slices[(size_t) (w0 + local_slot)];
+                const int64_t t = sl.lane;
+                const float * qs[16];
+                for (int64_t qi = 0; qi < groups; ++qi)
+                    qs[qi] = (const float *) ((const char *) q->data + t * q->nb[1] + (g * groups + qi) * q->nb[2]);
+                float bM[16], bS[16];
+                const size_t sbase = (size_t) local_slot * (size_t) heads + (size_t) (g * groups);
+                const int32_t * pos_ptr = is_compact_sel
+                    ? ((const int32_t *) ((const char *) mask->data + (size_t) t * mask->nb[1]) + 1 + sl.start)
+                    : (sh->act_pos[t].data() + sl.start);
+                const float * bias_ptr = is_compact_sel ? nullptr : (sh->act_bias[t].data() + sl.start);
+                qwen4_attn_block_gqa(
+                    qs, groups,
+                    (const char *) k->data + g * k->nb[2], k->nb[1],
+                    (const char *) v->data + g * v->nb[2], v->nb[1],
+                    pos_ptr, bias_ptr, (int64_t) sl.len,
+                    scale, is_q80, bM, bS, sh->part_O.data() + sbase * HEAD_D, HEAD_D, v_q40);
+                for (int64_t qi = 0; qi < groups; ++qi) {
+                    sh->part_M[sbase + (size_t) qi] = bM[qi];
+                    sh->part_S[sbase + (size_t) qi] = bS[qi];
+                }
+            }
+            sh->bar.wait(ith, nth);
+            const bool is_last_wave = (w1 == total_tb);
+            for (int64_t uh = ith; uh < nh_tot; uh += nth) {
+                const int64_t h = uh % heads;
+                const int64_t t = uh / heads;
+                auto * out = (float *) ((char *) dst->data + h * dst->nb[1] + t * dst->nb[2]);
+                const int64_t t0 = (int64_t) sh->lane_slot_off[t];
+                const int64_t t1 = t0 + (int64_t) sh->lane_nb[t];
+                const int64_t lo = std::max(t0, w0);
+                const int64_t hi = std::min(t1, w1);
+                if (lo < hi) {
+                    qwen4_merge_head_buckets_online(
+                        out, sh->run_M[(size_t) uh], sh->run_S[(size_t) uh],
+                        sh->part_M.data(), sh->part_S.data(), sh->part_O.data(),
+                        (size_t) (lo - w0) * (size_t) heads + (size_t) h, (size_t) heads, hi - lo);
+                }
+                if (is_last_wave) {
+                    qwen4_finalize_head_output(out, sh->run_S[(size_t) uh]);
+                }
+            }
+            if (!is_last_wave) {
+                sh->bar.wait(ith, nth);
+            }
         }
         return;
     }

@@ -477,6 +477,7 @@ impl PdUsage {
             .and_then(|v| v.get(session).copied().flatten())
     }
 
+    #[cfg(test)]
     fn active_hold_session(&self) -> Option<usize> {
         let s = self.held_session.load(Ordering::Acquire);
         if s >= 0 {
@@ -2540,6 +2541,7 @@ pub(crate) unsafe fn pack_moe_x_tile(
 /// # Safety
 /// `src_y` must be readable for `(rt + 1) * (k / 32) * 1024` u16 elements.
 /// `dst_of(m)` must return a valid writable `*mut f32` of length `k` for each `m < np`.
+#[cfg(test)]
 pub(crate) unsafe fn unpack_moe_y_tile(
     src_y: *const u16,
     k: usize,
@@ -6500,6 +6502,7 @@ impl Prefill {
         self.moe.get(s).copied().flatten()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn moe_staging(&self) -> Option<MoeStaging> {
         if self.is_failed() {
