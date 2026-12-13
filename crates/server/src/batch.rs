@@ -759,25 +759,28 @@ fn admit_primary_slot<E: Engine>(
     w.engine.set_fast_mode(FastMode::Strict);
     w.engine.set_sam_scope(req.gp.sam_scope.clone());
 
+    let fold_tail = !w.strict_t1_tail;
     let logits_res: Result<Vec<f32>, GenError> = (|| {
         if req.gp.cache_prompt && !req.gp.ephemeral {
             let t_res = Instant::now();
-            if let Some(lg) =
-                w.cache
-                    .try_exact_prompt_repeat_with_taint(&mut w.engine, &req.prompt, reuse)?
-            {
-                cache_n = n;
-                resume_src = if w.cache.last_src == "live" {
-                    "live"
-                } else {
-                    "ram"
-                };
-                resume_ms = ms_since(t_res);
-                return Ok(lg);
+            if fold_tail {
+                if let Some(lg) =
+                    w.cache
+                        .try_exact_prompt_repeat_with_taint(&mut w.engine, &req.prompt, reuse)?
+                {
+                    cache_n = n;
+                    resume_src = if w.cache.last_src == "live" {
+                        "live"
+                    } else {
+                        "ram"
+                    };
+                    resume_ms = ms_since(t_res);
+                    return Ok(lg);
+                }
             }
             cache_n = w
                 .cache
-                .prepare_with_taint(&mut w.engine, &req.prompt, true, reuse)?;
+                .prepare_with_taint(&mut w.engine, &req.prompt, fold_tail, reuse)?;
             resume_ms = ms_since(t_res);
             resume_src = if cache_n == 0 {
                 "cold"
@@ -805,7 +808,7 @@ fn admit_primary_slot<E: Engine>(
                 pos = end;
             }
         }
-        if n - pos >= 2 {
+        if fold_tail && n - pos >= 2 {
             while pos < n {
                 if req.gp.cancelled() {
                     return Err(GenError::Cancelled);
@@ -827,6 +830,15 @@ fn admit_primary_slot<E: Engine>(
             }
             unreachable!()
         } else {
+            while pos + 1 < n {
+                if req.gp.cancelled() {
+                    return Err(GenError::Cancelled);
+                }
+                let end = (pos + step_toks).min(n - 1);
+                w.engine.prefill_quiet(&req.prompt[pos..end])?;
+                w.cache.appended(&req.prompt[pos..end]);
+                pos = end;
+            }
             if req.gp.cancelled() {
                 return Err(GenError::Cancelled);
             }
@@ -983,6 +995,7 @@ fn admit_extra_slot<E: Engine>(
         return None;
     }
 
+    let strict_t1_tail = w.strict_t1_tail;
     let oxe = downcast_oxe_mut(&mut w.engine);
     let mut extra = match slot_pool.pop() {
         Some(mut s) => {
@@ -1004,7 +1017,7 @@ fn admit_extra_slot<E: Engine>(
         &mut extra,
         &req.prompt,
         &splits,
-        false,
+        strict_t1_tail,
         capture_dspark_kv,
         req.gp.cancel.as_deref(),
     ) {

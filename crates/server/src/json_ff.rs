@@ -641,14 +641,24 @@ fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<us
         if types.is_empty() {
             return Err("JSON schema \"type\" array must not be empty".into());
         }
+        // Only 7 distinct JSON Schema primitive types exist; cap & deduplicate without cloning `obj`.
+        if types.len() > 7 {
+            return Err(format!(
+                "JSON schema \"type\" array has {} entries, exceeding limit (7)",
+                types.len()
+            ));
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(types.len());
         let mut branches = Vec::with_capacity(types.len());
         for t in types {
             let ts = t
                 .as_str()
                 .ok_or_else(|| "JSON schema \"type\" array elements must be strings".to_string())?;
-            let mut cloned = obj.clone();
-            cloned.insert("type".into(), Json::String(ts.to_string()));
-            branches.push(compile_node(&Json::Object(cloned), ctx, depth + 1)?);
+            if seen.contains(&ts) {
+                continue;
+            }
+            seen.push(ts);
+            branches.push(compile_typed_object(obj, Some(ts), ctx, depth + 1)?);
         }
         if branches.len() == 1 {
             return Ok(branches[0]);
@@ -669,6 +679,24 @@ fn compile_node(val: &Json, ctx: &mut CompileCtx<'_>, depth: usize) -> Result<us
         }
     });
 
+    compile_typed_object(obj, ty, ctx, depth)
+}
+
+fn compile_typed_object(
+    obj: &serde_json::Map<String, Json>,
+    ty: Option<&str>,
+    ctx: &mut CompileCtx<'_>,
+    depth: usize,
+) -> Result<usize, String> {
+    if depth > MAX_REF_DEPTH {
+        return Err("JSON schema nesting/$ref depth exceeded limit".into());
+    }
+    ctx.steps += 1;
+    if ctx.steps > MAX_COMPILE_STEPS {
+        return Err(format!(
+            "JSON schema compilation work budget exceeded ({MAX_COMPILE_STEPS} steps)"
+        ));
+    }
     match ty {
         Some("object") => {
             let mut req_names: Vec<String> = Vec::new();
@@ -1503,6 +1531,9 @@ impl JsonAutomaton {
                                 self.normalize();
                                 return true;
                             }
+                            if !max_i.is_none_or(|mx| mx > 0) {
+                                return false;
+                            }
                             // Start item 0 and delegate `b` to it!
                             *count = 1;
                             *phase = ArrPhase::AfterItem;
@@ -2124,21 +2155,23 @@ impl JsonAutomaton {
                     if *min_items == 0 {
                         set(&mut bits, b']');
                     }
-                    let mut sub = JsonAutomaton {
-                        schema: Arc::clone(&self.schema),
-                        stack: Vec::with_capacity(4),
-                        complete: false,
-                        budget_exceeded: false,
-                    };
-                    if *item_schema == usize::MAX {
-                        sub.stack.push(Frame::AnyValueStart);
-                    } else {
-                        sub.push_schema_node(*item_schema);
-                    }
-                    sub.normalize();
-                    let sb = sub.allowed_first_bytes_normalized();
-                    for i in 0..4 {
-                        bits[i] |= sb[i];
+                    if max_items.is_none_or(|mx| mx > 0) {
+                        let mut sub = JsonAutomaton {
+                            schema: Arc::clone(&self.schema),
+                            stack: Vec::with_capacity(4),
+                            complete: false,
+                            budget_exceeded: false,
+                        };
+                        if *item_schema == usize::MAX {
+                            sub.stack.push(Frame::AnyValueStart);
+                        } else {
+                            sub.push_schema_node(*item_schema);
+                        }
+                        sub.normalize();
+                        let sb = sub.allowed_first_bytes_normalized();
+                        for i in 0..4 {
+                            bits[i] |= sb[i];
+                        }
                     }
                 }
                 ArrPhase::AfterItem => {
@@ -5322,6 +5355,33 @@ mod tests {
                 "expected error mentioning {kw}, got: {err}"
             );
         }
+
+        // P1 Security: huge type-array must be rejected immediately without cloning schema.
+        let huge_types: Vec<Json> = (0..128).map(|_| Json::from("string")).collect();
+        let err = JsonSchema::from_value(&serde_json::json!({
+            "type": huge_types,
+            "description": "payload"
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("exceeding limit"),
+            "expected type-array limit error, got: {err}"
+        );
+
+        // P2: array with maxItems: 0 accepts only `[]` and rejects `[1]` (and masks non-`]` bytes).
+        let empty_arr = JsonSchema::from_value(&serde_json::json!({
+            "type": "array",
+            "items": { "type": "integer" },
+            "maxItems": 0
+        }))
+        .unwrap();
+        assert!(empty_arr.validate_json("[]").is_ok());
+        assert!(empty_arr.validate_json("[1]").is_err());
+        let mut auto = empty_arr.start_automaton();
+        assert!(auto.step_byte(b'['));
+        let mask = auto.allowed_first_bytes_normalized();
+        assert!((mask[(b']' >> 6) as usize] & (1u64 << (b']' & 63))) != 0);
+        assert!((mask[(b'1' >> 6) as usize] & (1u64 << (b'1' & 63))) == 0);
 
         // Still allowed when combined with enum/const!
         let bounded_enum = JsonSchema::from_value(&serde_json::json!({
