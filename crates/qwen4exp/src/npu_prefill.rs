@@ -1115,9 +1115,11 @@ enum AsyncDenseJob {
         down: NpuLinear,
         up: NpuLinear,
         act: NpuAct,
+        t: usize,
         scale: f32,
         pre_gated: bool,
         out_act_dst: Option<NpuAct>,
+        cross_mid_act: Option<NpuAct>,
     },
     ShexpChain {
         gate_up: NpuLinear,
@@ -2401,11 +2403,24 @@ impl Qwen4NpuPrefill {
                                     down,
                                     up,
                                     act,
+                                    t: t_rows,
                                     scale,
                                     pre_gated,
                                     out_act_dst,
+                                    cross_mid_act,
                                 } => {
-                                    if let Some(dst) = out_act_dst {
+                                    if down.session != up.session {
+                                        if let Some(ref mid_act) = cross_mid_act {
+                                            Self::run_hc_chain_cross_session(
+                                                &guard, &down, &up, &act, t_rows, scale, mid_act,
+                                            )
+                                        } else {
+                                            Err(
+                                                "qwen4-npu: cross-session hc_chain missing mid_act"
+                                                    .into(),
+                                            )
+                                        }
+                                    } else if let Some(dst) = out_act_dst {
                                         guard.hc_chain_to_act(
                                             &down, &up, &act, scale, pre_gated, &dst,
                                         )
@@ -2508,6 +2523,35 @@ impl Qwen4NpuPrefill {
     #[inline]
     pub fn moe_results_ready(&self) -> usize {
         self.moe_ready.load(Ordering::Relaxed)
+    }
+
+    /// Cross-session 2-step HMX fallback when `hc_down` and `hc_up` landed on adjacent CDSP
+    /// sessions across a multi-PD slab boundary: `lo = SiLU(scale * X * W_down^T)` on
+    /// `down.session`, then `gate = lo * W_up^T` (`[t, 4 * embd]`) on `up.session` so the
+    /// caller's `unpack_hc_mix_slice` completes without tripping `npu_failed`.
+    fn run_hc_chain_cross_session(
+        guard: &NpuCtx,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        act: &NpuAct,
+        t_rows: usize,
+        scale: f32,
+        mid_act: &NpuAct,
+    ) -> Result<NpuOut, String> {
+        let m = down.o;
+        let out1 = guard.run(down, act)?;
+        let mut lo = vec![0.0f32; t_rows * m];
+        if !Self::unpack_ptr_slice(&out1, m, t_rows, lo.as_mut_ptr(), None) {
+            return Err("qwen4-npu: nonfinite cross-session hc_down output".into());
+        }
+        for v in &mut lo {
+            let g = scale * *v;
+            *v = g / (1.0 + (-g).exp());
+        }
+        if !Self::pack_slice(mid_act, m, t_rows, &lo, None) {
+            return Err("qwen4-npu: nonfinite cross-session hc mid activation".into());
+        }
+        guard.run(up, mid_act)
     }
 
     fn drain_async(&self) {
@@ -5128,13 +5172,21 @@ impl Qwen4NpuPrefill {
                 act
             };
             self.drain_async();
-            let out_act_info = if use_pre_gated {
+            let same_sess = down.session == up.session;
+            let cross_mid_act = if !same_sess {
+                Some(self.acquire_ping_pong_act(up.session, t, up.k, up.kc)?)
+            } else {
+                None
+            };
+            let out_act_info = if use_pre_gated && same_sess {
                 self.prepare_hc_out_act_dst(down_name, down.session, t, embd)
             } else {
                 None
             };
             let ctx = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
-            let out = if let Some((_, _, ref dst)) = out_act_info {
+            let out = if let Some(ref mid_act) = cross_mid_act {
+                Self::run_hc_chain_cross_session(&ctx, down, up, &act, t, scale, mid_act)?
+            } else if let Some((_, _, ref dst)) = out_act_info {
                 ctx.hc_chain_to_act(down, up, &act, scale, true, dst)?
             } else if use_pre_gated {
                 ctx.hc_chain_pre_gated(down, up, &act, scale)?
@@ -5242,14 +5294,23 @@ impl Qwen4NpuPrefill {
                 self.drain_async();
                 let (down, up) = pair_opt.expect("pair present when ok");
                 let act = act_opt.expect("act present when ok");
-                let out_act_info = if use_pre_gated {
+                let same_sess = down.session == up.session;
+                let cross_mid_act = if !same_sess {
+                    Some(self.acquire_ping_pong_act(up.session, t, up.k, up.kc)?)
+                } else {
+                    None
+                };
+                let out_act_info = if use_pre_gated && same_sess {
                     self.prepare_hc_out_act_dst(down_name, down.session, t, embd)
                 } else {
                     None
                 };
                 out_act_meta = out_act_info.map(|(si, lid, _)| (si, down.session, lid));
                 let guard = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
-                let out = if let Some((_, _, ref dst)) = out_act_info {
+                let out = if let Some(ref mid_act) = cross_mid_act {
+                    Self::run_hc_chain_cross_session(&guard, down, up, &act, t, scale, mid_act)
+                        .map(Some)
+                } else if let Some((_, _, ref dst)) = out_act_info {
                     guard
                         .hc_chain_to_act(down, up, &act, scale, true, dst)
                         .map(Some)
@@ -5372,8 +5433,14 @@ impl Qwen4NpuPrefill {
                     ));
                 }
                 let act = self.consume_direct_act_for_session(down, t)?;
+                let same_sess = down.session == up.session;
+                let cross_mid_act = if !same_sess {
+                    Some(self.acquire_ping_pong_act(up.session, t, up.k, up.kc)?)
+                } else {
+                    None
+                };
                 self.drain_async();
-                let out_act_dst = if pre_gated {
+                let out_act_dst = if pre_gated && same_sess {
                     if let Some((slot_idx, layer_id, dst)) =
                         self.prepare_hc_out_act_dst(down_name, down.session, t, o / 4)
                     {
@@ -5408,9 +5475,11 @@ impl Qwen4NpuPrefill {
                     down: down.clone(),
                     up: up.clone(),
                     act,
+                    t,
                     scale,
                     pre_gated,
                     out_act_dst,
+                    cross_mid_act,
                 });
                 self.async_done.store(false, Ordering::Release);
                 self.async_cv.notify_all();
@@ -5437,8 +5506,14 @@ impl Qwen4NpuPrefill {
             if !Self::pack_slice(&act, k, t, xn, None) {
                 return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
             }
+            let same_sess = down.session == up.session;
+            let cross_mid_act = if !same_sess {
+                Some(self.acquire_ping_pong_act(up.session, t, up.k, up.kc)?)
+            } else {
+                None
+            };
             self.drain_async();
-            let out_act_dst = if pre_gated {
+            let out_act_dst = if pre_gated && same_sess {
                 if let Some((slot_idx, layer_id, dst)) =
                     self.prepare_hc_out_act_dst(down_name, down.session, t, o / 4)
                 {
@@ -5473,9 +5548,11 @@ impl Qwen4NpuPrefill {
                 down: down.clone(),
                 up: up.clone(),
                 act,
+                t,
                 scale,
                 pre_gated,
                 out_act_dst,
+                cross_mid_act,
             });
             self.async_done.store(false, Ordering::Release);
             self.async_cv.notify_all();
@@ -5542,8 +5619,14 @@ impl Qwen4NpuPrefill {
             if ith == 0 {
                 let (down, up) = pair_opt.expect("pair present when ok");
                 let act = act_opt.expect("act present when ok");
+                let same_sess = down.session == up.session;
+                let cross_mid_act = if !same_sess {
+                    Some(self.acquire_ping_pong_act(up.session, t, up.k, up.kc)?)
+                } else {
+                    None
+                };
                 self.drain_async();
-                let out_act_dst = if pre_gated {
+                let out_act_dst = if pre_gated && same_sess {
                     if let Some((slot_idx, layer_id, dst)) =
                         self.prepare_hc_out_act_dst(down_name, down.session, t, o / 4)
                     {
@@ -5578,9 +5661,11 @@ impl Qwen4NpuPrefill {
                     down: down.clone(),
                     up: up.clone(),
                     act,
+                    t,
                     scale,
                     pre_gated,
                     out_act_dst,
+                    cross_mid_act,
                 });
                 self.async_done.store(false, Ordering::Release);
                 self.async_cv.notify_all();
