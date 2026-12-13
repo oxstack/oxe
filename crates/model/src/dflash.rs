@@ -47,7 +47,7 @@
 //!    guaranteeing 100% bit-identical greedy output vs plain `Engine::step()`.
 
 use crate::desc::qtype;
-use crate::engine::{Engine, MAX_LANES};
+use crate::engine::{Engine, NanbeigeSplitVerifyMode, MAX_LANES};
 use crate::weights::{Layout, WeightRef};
 use gguf::{GgmlType, Gguf, TensorInfo, Value};
 use kernels_sys::{ActType, QType};
@@ -5491,6 +5491,17 @@ impl SpecCostModel {
         Self::for_model(160, 16)
     }
 
+    /// Dimensionless `V2_fixed / c2_tok` ratio for v0.5.17 Two-Wave Split-Loop strict verify
+    /// wave sizing, derived from the live calibrated cost model (Nanbeige4.3-3B prior ≈ `3.0`).
+    #[inline]
+    pub fn split_loop_fixed_to_tok_ratio(&self) -> f32 {
+        if self.c_tok > 0.1 {
+            ((self.v_fixed / self.c_tok) as f32).clamp(1.5, 3.5)
+        } else {
+            2.75
+        }
+    }
+
     /// Construct a verify cost model for a dense target scaled to `(n_layer, n_embd, n_ff)`.
     ///
     /// Anchored to live Snapdragon X measurements on Nanbeige4.3-3B (`44L × 3072 × 10752`:
@@ -9148,6 +9159,10 @@ pub struct DsparkStats {
     pub cheap_tree_steps: u64,
     pub reanchor_steps: u64,
     pub two_block_steps: u64,
+    pub split_loop_steps: u64,
+    pub split_loop_early_exits: u64,
+    pub split_loop_wave_b_runs: u64,
+    pub split_loop_lanes_skipped: u64,
     pub draft_s: f64,
     pub verify_s: f64,
     pub inject_s: f64,
@@ -17845,6 +17860,111 @@ fn dflash2_select_tree(
 // (Nanbeige4.3-3B-Dflash2 + compatible pure-attention OxeEngine targets)
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn split_loop_lanes_mask(n: usize) -> u32 {
+    if n >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << n) - 1
+    }
+}
+
+/// Compute `(p_enter_b, expected_wave_b_lanes)` for splitting a tree or linear chain of `n` nodes
+/// at causal prefix `0..m` (`1 <= m < n`).
+///
+/// Because `parents` is in topological order (`parents[ln] < ln`), every prefix `0..m` is a valid
+/// rooted subtree closed under parent pointers. Any verified path crossing from `0..m` into `m..n`
+/// enters through a unique crossing node `v >= m` whose parent is `< m`, and Wave B only executes
+/// the subtree rooted at `v` (pruning all dead sibling subtrees in `m..n`).
+pub fn split_loop_wave_b_stats(
+    n: usize,
+    parents: Option<&[i32]>,
+    survivals: &[f32],
+    m: usize,
+) -> (f32, f32) {
+    debug_assert!(m >= 1 && m < n && survivals.len() >= n);
+    let Some(pars) = parents else {
+        let p = survivals[m].clamp(0.0, 1.0);
+        return (p, p * (n - m) as f32);
+    };
+    let mut sub_sz = [1u32; MAX_LANES];
+    for ln in (m..n).rev() {
+        let par = pars[ln];
+        if par >= m as i32 {
+            sub_sz[par as usize] += sub_sz[ln];
+        }
+    }
+    let mut p_enter = 0.0f32;
+    let mut exp_rem = 0.0f32;
+    for ln in m..n {
+        let par = pars[ln];
+        if par >= 0 && (par as usize) < m {
+            let s = survivals[ln].clamp(0.0, 1.0);
+            p_enter += s;
+            exp_rem += s * sub_sz[ln] as f32;
+        }
+    }
+    (p_enter.min(1.0), exp_rem)
+}
+
+/// Select the optimal causal prefix width `m` (`Wave A = 0..m`) for **v0.5.17 Two-Wave Split-Loop
+/// Strict Verify** (`Arch::Nanbeige`), or `None` to stay single-wave (e.g. high-survival copy edits).
+///
+/// Expected Loop-2 + Head gain (in per-lane compute units) over single-wave `n`:
+/// `gain(m) = (n - m) - p_enter_b(m) * fixed_to_tok_ratio - expected_wave_b_lanes(m)`.
+pub fn choose_split_loop_wave_a(
+    n: usize,
+    parents: Option<&[i32]>,
+    survivals: &[f32],
+    mode: NanbeigeSplitVerifyMode,
+    fixed_to_tok_ratio: f32,
+) -> Option<usize> {
+    if survivals.len() < n {
+        return None;
+    }
+    let r = fixed_to_tok_ratio.clamp(1.5, 4.0);
+    match mode {
+        NanbeigeSplitVerifyMode::Off => None,
+        NanbeigeSplitVerifyMode::Auto => {
+            if n < 5 {
+                return None;
+            }
+            let min_m = 3usize;
+            let max_m = n - 2;
+            let mut best: Option<(usize, f32)> = None;
+            for m in min_m..=max_m {
+                let (p_enter, exp_rem) = split_loop_wave_b_stats(n, parents, survivals, m);
+                if p_enter > 0.50 {
+                    continue;
+                }
+                let gain = (n - m) as f32 - p_enter * r - exp_rem;
+                if gain >= 0.50 && best.is_none_or(|(_, bg)| gain > bg + 1e-4) {
+                    best = Some((m, gain));
+                }
+            }
+            best.map(|(m, _)| m)
+        }
+        NanbeigeSplitVerifyMode::On => {
+            if n < 4 {
+                return None;
+            }
+            let min_m = 2usize;
+            let max_m = n - 1;
+            let mut best: Option<(usize, f32)> = None;
+            for m in min_m..=max_m {
+                let (p_enter, exp_rem) = split_loop_wave_b_stats(n, parents, survivals, m);
+                let gain = (n - m) as f32 - p_enter * r - exp_rem;
+                if best.is_none_or(|(_, bg)| gain > bg + 1e-4) {
+                    best = Some((m, gain));
+                }
+            }
+            best.filter(|&(_, g)| g > 0.0)
+                .map(|(m, _)| m)
+                .or_else(|| Some((n / 2).clamp(2, 5.min(n - 1))))
+        }
+    }
+}
+
 const DFLASH2_KV_MAGIC: &[u8; 8] = b"DF2KV001";
 
 /// 100% lossless speculative decoding driver pairing a target [`Engine`] (e.g. `Nanbeige4.3-3B`
@@ -18292,6 +18412,270 @@ impl DFlash2Driver {
         }
     }
 
+    /// Decide whether v0.5.17 Two-Wave Split-Loop strict verify should run for `n` lanes at `pos0`,
+    /// returning `Some(wave_a_m)` when 100% bit-exact and expected-faster (or forced via
+    /// `OXE_NANBEIGE_SPLIT_VERIFY=1`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_split_loop_wave_a(
+        &self,
+        eng: &Engine,
+        pos0: usize,
+        n: usize,
+        max_depth: usize,
+        parents: Option<&[i32]>,
+        survivals: &[f32],
+        npu_active: bool,
+    ) -> Option<usize> {
+        let mode = eng.nanbeige_split_verify();
+        if mode == NanbeigeSplitVerifyMode::Off
+            || eng.plan.desc.num_loops < 2
+            || eng.plan.desc.n_recurrent() != 0
+            || eng.fast_loop1_cascade()
+            || eng.relax_delta() > 0.0
+            || npu_active
+            || !eng.split_loop_attn_invariant(pos0, max_depth, n)
+        {
+            return None;
+        }
+        choose_split_loop_wave_a(
+            n,
+            parents,
+            survivals,
+            mode,
+            self.cost_model.split_loop_fixed_to_tok_ratio(),
+        )
+    }
+
+    /// **v0.5.17 100% Bit-Exact Two-Wave Split-Loop Strict Verify (`Arch::Nanbeige`)**:
+    /// - Stage 1: Loop 1 (`0..n_blocks`, NO `Head`) across all `n` lanes.
+    /// - Stage 2 (Wave A): Loop 2 (`n_blocks..n_layer`) + `Head` on causal prefix `0..wave_a_m`.
+    /// - Evaluates exact strict verification along `0..wave_a_m`:
+    ///   - If the verified path terminates inside `0..wave_a_m`: commits immediately and skips
+    ///     `n - wave_a_m` lanes of Loop 2 + `lm_head` with 0-ULP bit-exact parity!
+    ///   - If the verified path matches a child `v_root >= wave_a_m`: compacts accepted `path_a` +
+    ///     surviving subtree rooted at `v_root` (pruning dead sibling subtrees for free), runs
+    ///     Stage 3 (Wave B) at `pos0 + path_a.len()` with `lane_offset = wave_a_m`, continues
+    ///     exact verification, commits, and restores `pend` so `rewind()` works identically.
+    ///
+    /// Returns `(commit_m, active_loop2_lanes, active_sibs, wave_b_ran)` and populates
+    /// `out`, `path[..commit_m]`, `orig_path[..commit_m]`.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_split_loop_strict<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        verify_pool: Option<&P>,
+        tokens: &[u32],
+        parents: Option<&[i32]>,
+        wave_a_m: usize,
+        path: &mut [usize; MAX_LANES],
+        orig_path: &mut [usize; MAX_LANES],
+        out: &mut Vec<u32>,
+    ) -> (usize, usize, usize, bool) {
+        let n = tokens.len();
+        let m = wave_a_m;
+        debug_assert!(m >= 1 && m < n);
+        let is_tree = parents.is_some_and(|p| (1..n).any(|i| p[i] != (i as i32) - 1));
+        let tree_parents = is_tree.then(|| parents.unwrap());
+        let pos0 = eng.pos();
+
+        // Stage 1: Loop 1 (`0..n_blocks`, head_mask = 0) across all `n` lanes.
+        let vpool1 = eng.select_verify_team_for(pool, verify_pool, n);
+        eng.verify_loop1_no_head(vpool1, tokens, tree_parents, &mut self.x_loop1_buf);
+
+        // Stage 2 (Wave A): Loop 2 (`n_blocks..n_layer`) + `Head` on causal prefix `0..m`.
+        let ne = eng.plan.desc.n_embd;
+        let is_tree_a = parents.is_some_and(|p| (1..m).any(|i| p[i] != (i as i32) - 1));
+        let tree_parents_a = is_tree_a.then(|| &parents.unwrap()[..m]);
+        let vpool_a = eng.select_verify_team_for(pool, verify_pool, m);
+        let g_a = eng.verify_loop2_wave(
+            vpool_a,
+            &tokens[..m],
+            &self.x_loop1_buf[..m * ne],
+            tree_parents_a,
+            split_loop_lanes_mask(m),
+            None,
+            0,
+            Some(n),
+        );
+        self.recycler.observe_verify(&tokens[..m], &g_a[..m]);
+        if let Some(p) = parents {
+            self.ouroboros
+                .harvest_verify_tree(&tokens[..m], &p[..m], &g_a[..m]);
+        } else {
+            self.ouroboros
+                .harvest_verify_linear(&tokens[..m], &g_a[..m]);
+        }
+
+        // Exact strict verification walk inside Wave A (`0..m`).
+        let mut commit_m = 1usize;
+        path[0] = 0;
+        orig_path[0] = 0;
+        let mut cur = 0usize;
+        let mut enter_wave_b_node: Option<usize> = None;
+        loop {
+            let pred_id = g_a[cur];
+            let mut next_lane = None;
+            if let Some(p) = parents {
+                for ln in (cur + 1)..n {
+                    if p[ln] == cur as i32 && tokens[ln] == pred_id {
+                        next_lane = Some(ln);
+                        break;
+                    }
+                }
+            } else if cur + 1 < n && tokens[cur + 1] == pred_id {
+                next_lane = Some(cur + 1);
+            }
+            match next_lane {
+                Some(ln) if ln < m => {
+                    out.push(tokens[ln]);
+                    path[commit_m] = ln;
+                    orig_path[commit_m] = ln;
+                    commit_m += 1;
+                    cur = ln;
+                }
+                Some(ln) => {
+                    enter_wave_b_node = Some(ln);
+                    break;
+                }
+                None => {
+                    out.push(pred_id);
+                    break;
+                }
+            }
+        }
+
+        // Early exit: verified path rejected inside Wave A -> skip Wave B completely!
+        let Some(v_root) = enter_wave_b_node else {
+            if is_tree_a {
+                eng.commit_tree(&path[..commit_m]);
+            } else {
+                eng.commit(commit_m);
+            }
+            self.stats.split_loop_steps += 1;
+            self.stats.split_loop_early_exits += 1;
+            self.stats.split_loop_lanes_skipped += (n - m) as u64;
+            let sibs = parents.map_or(0, |p| SpecCostModel::count_tree_siblings(&p[..m]));
+            return (commit_m, m, sibs, false);
+        };
+
+        // Stage 3 (Wave B): extract surviving subtree rooted at `v_root` inside `m..n`
+        // (automatically pruning all dead Wave-B sibling subtrees!).
+        let mut sub_orig = [0usize; MAX_LANES];
+        let mut sub_toks = [0u32; MAX_LANES];
+        let mut sub_parents = [-1i32; MAX_LANES];
+        let mut orig_to_sub = [usize::MAX; MAX_LANES];
+        let mut rem = 0usize;
+        self.surv_x_loop1_buf.clear();
+        if let Some(p) = parents {
+            for ln in v_root..n {
+                let include = if ln == v_root {
+                    true
+                } else {
+                    let par = p[ln];
+                    par >= v_root as i32 && orig_to_sub[par as usize] != usize::MAX
+                };
+                if !include {
+                    continue;
+                }
+                let s = rem;
+                sub_orig[s] = ln;
+                sub_toks[s] = tokens[ln];
+                sub_parents[s] = if ln == v_root {
+                    -1
+                } else {
+                    orig_to_sub[p[ln] as usize] as i32
+                };
+                orig_to_sub[ln] = s;
+                self.surv_x_loop1_buf
+                    .extend_from_slice(&self.x_loop1_buf[ln * ne..(ln + 1) * ne]);
+                rem += 1;
+            }
+        } else {
+            debug_assert_eq!(v_root, m);
+            rem = n - m;
+            for s in 0..rem {
+                let ln = m + s;
+                sub_orig[s] = ln;
+                sub_toks[s] = tokens[ln];
+                sub_parents[s] = if s == 0 { -1 } else { (s - 1) as i32 };
+            }
+            self.surv_x_loop1_buf
+                .extend_from_slice(&self.x_loop1_buf[m * ne..n * ne]);
+        }
+
+        let k_a = commit_m;
+        let pos_b0 = eng.prepare_loop2_wave_b(n, m, &path[..k_a], &sub_orig[..rem]);
+        let is_tree_b = (1..rem).any(|i| sub_parents[i] != (i as i32) - 1);
+        let vpool_b = eng.select_verify_team_for(pool, verify_pool, rem);
+        let g_b = eng.verify_loop2_wave(
+            vpool_b,
+            &sub_toks[..rem],
+            &self.surv_x_loop1_buf,
+            is_tree_b.then_some(&sub_parents[..rem]),
+            split_loop_lanes_mask(rem),
+            Some(pos_b0),
+            m,
+            None,
+        );
+        self.recycler.observe_verify(&sub_toks[..rem], &g_b[..rem]);
+        if is_tree_b {
+            self.ouroboros
+                .harvest_verify_tree(&sub_toks[..rem], &sub_parents[..rem], &g_b[..rem]);
+        } else {
+            self.ouroboros
+                .harvest_verify_linear(&sub_toks[..rem], &g_b[..rem]);
+        }
+
+        // Continue exact strict walk inside Wave B (`sub_orig[0] == v_root` is already accepted).
+        out.push(sub_toks[0]);
+        path[commit_m] = m;
+        orig_path[commit_m] = v_root;
+        commit_m += 1;
+        let mut path_b = [0usize; MAX_LANES];
+        path_b[0] = 0;
+        let mut k_b = 1usize;
+        let mut cur_b = 0usize;
+        loop {
+            let pred_id = g_b[cur_b];
+            let mut next_b = None;
+            for s in (cur_b + 1)..rem {
+                if sub_parents[s] == cur_b as i32 && sub_toks[s] == pred_id {
+                    next_b = Some(s);
+                    break;
+                }
+            }
+            match next_b {
+                Some(s) => {
+                    out.push(sub_toks[s]);
+                    path[commit_m] = m + s;
+                    orig_path[commit_m] = sub_orig[s];
+                    commit_m += 1;
+                    path_b[k_b] = s;
+                    k_b += 1;
+                    cur_b = s;
+                }
+                None => {
+                    out.push(pred_id);
+                    break;
+                }
+            }
+        }
+        if is_tree_b {
+            eng.commit_tree(&path_b[..k_b]);
+        } else {
+            eng.commit(k_b);
+        }
+        eng.finalize_split_loop_pend(pos0, n, commit_m);
+        self.stats.split_loop_steps += 1;
+        self.stats.split_loop_wave_b_runs += 1;
+        self.stats.split_loop_lanes_skipped += (n - m - rem) as u64;
+        let active_l2 = m + rem;
+        let sibs = parents.map_or(0, |p| SpecCostModel::count_tree_siblings(&p[..m]))
+            + SpecCostModel::count_tree_siblings(&sub_parents[..rem]);
+        (commit_m, active_l2, sibs, true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_linear_copy<P: Team + ?Sized>(
         &mut self,
@@ -18313,35 +18697,63 @@ impl DFlash2Driver {
         vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
         self.copy_survivals
             .fill_survivals(source, match_len, k, &mut surv[..n]);
-        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
-        let (g, active) = eng.verify_with_survivals(vpool, &vt[..n], None, &surv[..n]);
-        self.recycler.observe_verify(&vt[..active], &g[..active]);
-        self.ouroboros
-            .harvest_verify_linear(&vt[..active], &g[..active]);
-        let relaxed = eng.relax_delta() > 0.0;
-        let mut a = 0usize;
-        while a < k && a + 1 < active {
-            let d = self.sam_draft_buf[a];
-            let ok = if d == g[a] {
-                true
-            } else if relaxed {
-                let (pred_id, pred_val) = eng.gather_argmax_val(a);
-                eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
+        let npu_active = eng.npu_dense_verify_active(n);
+        let split_wave_a =
+            self.try_split_loop_wave_a(eng, p, n, n - 1, None, &surv[..n], npu_active);
+        let (a, active, drop_layer) = if let Some(wave_a_m) = split_wave_a {
+            let mut path = [0usize; MAX_LANES];
+            let mut orig_path = [0usize; MAX_LANES];
+            let (commit_m, active_l2, _, _) = self.verify_split_loop_strict(
+                eng,
+                pool,
+                verify_pool,
+                &vt[..n],
+                None,
+                wave_a_m,
+                &mut path,
+                &mut orig_path,
+                out,
+            );
+            let total_layers = eng.plan.desc.n_layer;
+            let dl = if active_l2 < n {
+                total_layers / eng.plan.desc.num_loops.max(1)
             } else {
-                false
+                total_layers
             };
-            if ok {
-                a += 1;
-            } else {
-                break;
+            (commit_m - 1, active_l2, dl)
+        } else {
+            let vpool = eng.select_verify_team_for(pool, verify_pool, n);
+            let (g, active) = eng.verify_with_survivals(vpool, &vt[..n], None, &surv[..n]);
+            self.recycler.observe_verify(&vt[..active], &g[..active]);
+            self.ouroboros
+                .harvest_verify_linear(&vt[..active], &g[..active]);
+            let relaxed = eng.relax_delta() > 0.0;
+            let mut a = 0usize;
+            while a < k && a + 1 < active {
+                let d = self.sam_draft_buf[a];
+                let ok = if d == g[a] {
+                    true
+                } else if relaxed {
+                    let (pred_id, pred_val) = eng.gather_argmax_val(a);
+                    eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
+                } else {
+                    false
+                };
+                if ok {
+                    a += 1;
+                } else {
+                    break;
+                }
             }
-        }
-        eng.commit(a + 1);
+            eng.commit(a + 1);
+            out.extend_from_slice(&self.sam_draft_buf[..a]);
+            out.push(g[a]);
+            (a, active, eng.last_verify_drop_layer())
+        };
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         self.copy_survivals.observe(source, k, a);
-        let drop_layer = eng.last_verify_drop_layer();
-        if eng.npu_dense_verify_active(n) {
+        if npu_active {
             self.npu_cost_model.observe_verify_tree_with_drop(
                 n,
                 active,
@@ -18375,8 +18787,6 @@ impl DFlash2Driver {
                 self.sam.extend(self.sam_draft_buf[i]);
             }
         }
-        out.extend_from_slice(&self.sam_draft_buf[..a]);
-        out.push(g[a]);
         self.model.observe_tokens(out);
         let t3 = Instant::now();
 
@@ -18414,75 +18824,108 @@ impl DFlash2Driver {
         let n = tree.len;
         let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
         let t1 = Instant::now();
-        let vpool = eng.select_verify_team_for(pool, verify_pool, n);
-        let (g, active) = eng.verify_with_survivals(
-            vpool,
-            &tree.tokens[..n],
+        let max_depth = tree.depth[..n].iter().copied().max().unwrap_or(0) as usize;
+        let npu_active = eng.npu_dense_verify_active(n);
+        let split_wave_a = self.try_split_loop_wave_a(
+            eng,
+            p,
+            n,
+            max_depth,
             is_tree.then_some(&tree.parents[..n]),
             &tree.survivals[..n],
+            npu_active,
         );
-        self.recycler
-            .observe_verify(&tree.tokens[..active], &g[..active]);
-        self.ouroboros.harvest_verify_tree(
-            &tree.tokens[..active],
-            &tree.parents[..active],
-            &g[..active],
-        );
-
         let mut path = [0usize; MAX_LANES];
-        let mut commit_m = 1usize;
-        path[0] = 0;
-        let mut cur = 0usize;
-        let relaxed = eng.relax_delta() > 0.0;
-        loop {
-            let (pred_id, pred_val) = if relaxed {
-                eng.gather_argmax_val(cur)
+        let mut orig_path = [0usize; MAX_LANES];
+        let (commit_m, active, active_sibs, drop_layer) = if let Some(wave_a_m) = split_wave_a {
+            let (cm, act_l2, sibs, _) = self.verify_split_loop_strict(
+                eng,
+                pool,
+                verify_pool,
+                &tree.tokens[..n],
+                is_tree.then_some(&tree.parents[..n]),
+                wave_a_m,
+                &mut path,
+                &mut orig_path,
+                out,
+            );
+            let total_layers = eng.plan.desc.n_layer;
+            let dl = if act_l2 < n {
+                total_layers / eng.plan.desc.num_loops.max(1)
             } else {
-                (g[cur], 0.0)
+                total_layers
             };
-            let mut next_lane = None;
-            let mut best_relaxed = f32::NEG_INFINITY;
-            for ln in (cur + 1)..active {
-                if tree.parents[ln] == cur as i32 {
-                    let tok = tree.tokens[ln];
-                    if tok == pred_id {
-                        next_lane = Some(ln);
-                        break;
-                    }
-                    if relaxed {
-                        if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
-                            if val > best_relaxed {
-                                best_relaxed = val;
-                                next_lane = Some(ln);
+            (cm, act_l2, sibs, dl)
+        } else {
+            let vpool = eng.select_verify_team_for(pool, verify_pool, n);
+            let (g, active) = eng.verify_with_survivals(
+                vpool,
+                &tree.tokens[..n],
+                is_tree.then_some(&tree.parents[..n]),
+                &tree.survivals[..n],
+            );
+            self.recycler
+                .observe_verify(&tree.tokens[..active], &g[..active]);
+            self.ouroboros.harvest_verify_tree(
+                &tree.tokens[..active],
+                &tree.parents[..active],
+                &g[..active],
+            );
+
+            let mut commit_m = 1usize;
+            path[0] = 0;
+            let mut cur = 0usize;
+            let relaxed = eng.relax_delta() > 0.0;
+            loop {
+                let (pred_id, pred_val) = if relaxed {
+                    eng.gather_argmax_val(cur)
+                } else {
+                    (g[cur], 0.0)
+                };
+                let mut next_lane = None;
+                let mut best_relaxed = f32::NEG_INFINITY;
+                for ln in (cur + 1)..active {
+                    if tree.parents[ln] == cur as i32 {
+                        let tok = tree.tokens[ln];
+                        if tok == pred_id {
+                            next_lane = Some(ln);
+                            break;
+                        }
+                        if relaxed {
+                            if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
+                                if val > best_relaxed {
+                                    best_relaxed = val;
+                                    next_lane = Some(ln);
+                                }
                             }
                         }
                     }
                 }
-            }
-            match next_lane {
-                Some(ln) => {
-                    out.push(tree.tokens[ln]);
-                    path[commit_m] = ln;
-                    commit_m += 1;
-                    cur = ln;
+                match next_lane {
+                    Some(ln) => {
+                        out.push(tree.tokens[ln]);
+                        path[commit_m] = ln;
+                        commit_m += 1;
+                        cur = ln;
+                    }
+                    None => {
+                        out.push(pred_id);
+                        break;
+                    }
                 }
-                None => {
-                    out.push(pred_id);
-                    break;
-                }
             }
-        }
+            if is_tree {
+                eng.commit_tree(&path[..commit_m]);
+            } else {
+                eng.commit(commit_m);
+            }
+            let sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
+            (commit_m, active, sibs, eng.last_verify_drop_layer())
+        };
         let a = commit_m - 1;
-        if is_tree {
-            eng.commit_tree(&path[..commit_m]);
-        } else {
-            eng.commit(commit_m);
-        }
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
-        let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
-        let drop_layer = eng.last_verify_drop_layer();
         self.cost_model.observe_verify_tree_with_drop(
             n,
             active,
@@ -18821,10 +19264,13 @@ impl DFlash2Driver {
             return;
         }
 
-        // 3. Target verification (tree or linear) with optional v0.5.11 Nanbeige cascaded
-        // split-loop verify (`:fast` / `:turbo` on CPU-only; skipped when HMX dense verify runs
-        // because HMX executes `T = 6..16` in ONE flat 32-row tile without extra Loop-1 head or
-        // risk of dropping `n_surv < 6` back to CPU!).
+        // 3. Target verification (tree or linear):
+        //    - `:fast` / `:turbo` CPU-only: v0.5.11 cascaded split-loop verify (`use_loop1_cascade`)
+        //    - `:strict` CPU-only Nanbeige: v0.5.17 100% bit-exact Two-Wave Split-Loop strict verify
+        //      (`split_wave_a = Some(m)`): runs Loop 1 (`head_mask=0`) on `0..n`, Wave A Loop 2 +
+        //      Head on causal prefix `0..m`, early-exiting on Wave A rejection and running Wave B
+        //      only on the surviving subtree when Wave A accepts into `m..n`!
+        //    - HMX dense verify (`npu_active`) or single-wave fallback: `verify_with_survivals`.
         let n = tree.len;
         let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
         let npu_active = eng.npu_dense_verify_active(n);
@@ -18833,6 +19279,21 @@ impl DFlash2Driver {
             && n >= 2
             && eng.plan.desc.n_recurrent() == 0
             && !npu_active;
+        let max_depth = tree.depth[..n].iter().copied().max().unwrap_or(0) as usize;
+        let split_wave_a = if !use_loop1_cascade {
+            self.try_split_loop_wave_a(
+                eng,
+                p,
+                n,
+                max_depth,
+                is_tree.then_some(&tree.parents[..n]),
+                &tree.survivals[..n],
+                npu_active,
+            )
+        } else {
+            None
+        };
+        let use_split_loop_strict = split_wave_a.is_some();
 
         let mut path = [0usize; MAX_LANES];
         let mut orig_path = [0usize; MAX_LANES];
@@ -19002,6 +19463,20 @@ impl DFlash2Driver {
             }
             let sibs = SpecCostModel::count_tree_siblings(&surv_parents[..n_surv]);
             (n_surv, sibs)
+        } else if let Some(wave_a_m) = split_wave_a {
+            let (cm, active_l2, sibs, _) = self.verify_split_loop_strict(
+                eng,
+                pool,
+                verify_pool,
+                &tree.tokens[..n],
+                is_tree.then_some(&tree.parents[..n]),
+                wave_a_m,
+                &mut path,
+                &mut orig_path,
+                out,
+            );
+            commit_m = cm;
+            (active_l2, sibs)
         } else {
             let vpool = eng.select_verify_team_for(pool, verify_pool, n);
             let (g, active) = eng.verify_with_survivals(
@@ -19075,7 +19550,7 @@ impl DFlash2Driver {
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
         let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
         let total_layers = eng.plan.desc.n_layer;
-        let drop_layer = if use_loop1_cascade && active < n {
+        let drop_layer = if (use_loop1_cascade || use_split_loop_strict) && active < n {
             total_layers / eng.plan.desc.num_loops.max(1)
         } else {
             eng.last_verify_drop_layer()
@@ -19104,7 +19579,11 @@ impl DFlash2Driver {
         self.cost_model.observe_tree_acceptance_for(
             &tree,
             &orig_path[..commit_m],
-            if use_loop1_cascade { n } else { active },
+            if use_loop1_cascade || use_split_loop_strict {
+                n
+            } else {
+                active
+            },
             true,
             fast,
         );
@@ -24102,5 +24581,381 @@ mod tests {
         let cpu_v8_before = cpu_cm.predict_verify_ms(8);
         npu_cm.observe_verify_tree_with_drop(15, 15, 0, 0, 44, 44, 82.0);
         assert_eq!(cpu_cm.predict_verify_ms(8), cpu_v8_before);
+    }
+
+    #[test]
+    fn v0517_split_loop_strict_causal_prefix_selection() {
+        let ratio = 3.0f32;
+        // 1. Low-survival prose chain (n=8): must split at causal prefix m in 3..=5.
+        let prose8 = [1.0f32, 0.70, 0.45, 0.25, 0.14, 0.08, 0.04, 0.02];
+        let m_prose =
+            choose_split_loop_wave_a(8, None, &prose8, NanbeigeSplitVerifyMode::Auto, ratio);
+        assert!(
+            matches!(m_prose, Some(m) if (3..=5).contains(&m)),
+            "expected prose8 causal prefix in 3..=5, got {m_prose:?}"
+        );
+        assert_eq!(
+            choose_split_loop_wave_a(8, None, &prose8, NanbeigeSplitVerifyMode::Off, ratio),
+            None,
+            "Off mode must never split"
+        );
+
+        // 2. High-survival copy edit (n=12): must stay single-wave (None) in Auto mode!
+        let copy12 = [
+            1.0f32, 0.96, 0.92, 0.88, 0.84, 0.80, 0.76, 0.72, 0.68, 0.64, 0.60, 0.56,
+        ];
+        assert_eq!(
+            choose_split_loop_wave_a(12, None, &copy12, NanbeigeSplitVerifyMode::Auto, ratio),
+            None,
+            "high-survival copy edit must stay single-wave in Auto mode"
+        );
+        // Forced On mode still splits deterministically for A/B testing.
+        assert!(
+            choose_split_loop_wave_a(12, None, &copy12, NanbeigeSplitVerifyMode::On, ratio)
+                .is_some(),
+            "On mode must force split when n >= 4"
+        );
+
+        // 3. Branching tree (n=8): Wave-B dead-sibling pruning makes expected_rem strictly smaller
+        //    than p_enter * (n - m), and Auto mode picks a valid topological prefix closed under parents!
+        let tree_pars = [-1i32, 0, 0, 1, 1, 2, 3, 3];
+        let tree_surv = [1.0f32, 0.55, 0.25, 0.35, 0.10, 0.12, 0.15, 0.06];
+        let (p_enter, exp_rem) = split_loop_wave_b_stats(8, Some(&tree_pars), &tree_surv, 4);
+        // Crossing edges out of 0..4 into 4..8 are 4(0.10, sz=1), 5(0.12, sz=1), 6(0.15, sz=1), 7(0.06, sz=1).
+        assert!((p_enter - 0.43).abs() < 1e-5, "p_enter={p_enter}");
+        assert!((exp_rem - 0.43).abs() < 1e-5, "exp_rem={exp_rem}");
+        let m_tree = choose_split_loop_wave_a(
+            8,
+            Some(&tree_pars),
+            &tree_surv,
+            NanbeigeSplitVerifyMode::Auto,
+            ratio,
+        );
+        assert!(
+            matches!(m_tree, Some(m) if (3..=6).contains(&m)),
+            "expected branching tree causal prefix in 3..=6, got {m_tree:?}"
+        );
+        // Every node in 0..m has parent < m (causal closure invariant).
+        let m_val = m_tree.unwrap();
+        for ln in 1..m_val {
+            assert!(
+                tree_pars[ln] >= 0 && (tree_pars[ln] as usize) < m_val,
+                "prefix 0..{m_val} violated causal parent closure at ln={ln}"
+            );
+        }
+    }
+
+    #[test]
+    fn v0517_dflash2_nanbeige_split_loop_strict_greedy_and_leviathan_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxe-v0517-dflash2-split-loop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target_path = dir.join("split_loop_target.gguf");
+        let draft_path = dir.join("split_loop_draft.gguf");
+        write_synthetic_nanbeige_target(&target_path);
+        write_synthetic_nanbeige_dflash2(&draft_path);
+
+        let opt = LoadOptions {
+            cache_dir: Some(dir.join("cache")),
+            progress: false,
+            threads: 2,
+            ..LoadOptions::default()
+        };
+        let loaded = crate::load::open(&target_path, 2, 256, &opt).unwrap();
+        let (plan, ws) = (&loaded.plan, &loaded.ws);
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let cfg = EngineConfig {
+            n_ctx: 256,
+            logits: true,
+            trace: false,
+            profile: false,
+        };
+        let prompt: Vec<u32> = vec![1, 5, 9, 13, 17, 5, 9, 13, 21, 25];
+        let n_gen = 28usize;
+
+        let make_driver = |mode: NanbeigeSplitVerifyMode, tree_mode: bool| {
+            let mut eng = Engine::with_options(
+                plan,
+                ws,
+                cfg.clone(),
+                EngineOptions {
+                    verify_lanes: MAX_LANES,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            eng.set_nanbeige_split_verify(mode);
+            let dmodel = DFlash2Model::load_with_ctx(
+                &draft_path,
+                &target_path,
+                plan.desc.n_layer,
+                plan.desc.n_embd,
+                plan.desc.n_vocab,
+                Some(256),
+                2,
+                true,
+                |tok, out| embed_token_from_weights(plan, ws, tok, out),
+            )
+            .unwrap();
+            let mut drv = DFlash2Driver::new(&mut eng, dmodel, 7).unwrap();
+            drv.tree_enabled = tree_mode;
+            drv.sam_enabled = true;
+            // Warm cost_model so Tree-DP drafts n >= 5 immediately instead of calibrating plain.
+            drv.cost_model.observe_verify(1, 52.0);
+            (eng, drv)
+        };
+
+        // ---- Part 1: T = 0 greedy 0-ULP parity (tree & linear, Off vs On vs Plain) ----
+        let plain_eng = Engine::new(plan, ws, cfg.clone()).unwrap();
+        let mut plain_toks = Vec::with_capacity(n_gen);
+        let mut plain_logits = Vec::with_capacity(n_gen);
+        let mut next = plain_eng.prefill(&pool, &prompt, 10).unwrap();
+        plain_toks.push(next);
+        plain_logits.push(plain_eng.logits().to_vec());
+        while plain_toks.len() < n_gen {
+            next = plain_eng.step(&pool, next);
+            plain_toks.push(next);
+            plain_logits.push(plain_eng.logits().to_vec());
+        }
+
+        for tree_mode in [true, false] {
+            let (eng_off, mut drv_off) = make_driver(NanbeigeSplitVerifyMode::Off, tree_mode);
+            let (eng_on, mut drv_on) = make_driver(NanbeigeSplitVerifyMode::On, tree_mode);
+
+            let run_greedy = |eng: &Engine, drv: &mut DFlash2Driver| {
+                let mut toks = Vec::with_capacity(n_gen);
+                let mut lgs = Vec::with_capacity(n_gen);
+                let mut cur = drv.prefill_batched(eng, &pool, &pool, &prompt, 10);
+                toks.push(cur);
+                lgs.push(eng.logits().to_vec());
+                let mut step_out = Vec::new();
+                while toks.len() < n_gen {
+                    drv.step(eng, &pool, cur, &mut step_out);
+                    let path = drv.last_path();
+                    assert_eq!(path.len(), step_out.len());
+                    for (i, &ln) in path.iter().enumerate() {
+                        if toks.len() < n_gen {
+                            toks.push(step_out[i]);
+                            lgs.push(eng.logits_lane(ln).to_vec());
+                        }
+                    }
+                    cur = *step_out.last().unwrap();
+                }
+                (toks, lgs)
+            };
+
+            let (toks_off, lgs_off) = run_greedy(&eng_off, &mut drv_off);
+            let (toks_on, lgs_on) = run_greedy(&eng_on, &mut drv_on);
+            assert_eq!(toks_off, plain_toks, "Off parity mismatch tree={tree_mode}");
+            assert_eq!(toks_on, plain_toks, "On parity mismatch tree={tree_mode}");
+            for i in 0..n_gen {
+                assert_eq!(
+                    lgs_on[i].len(),
+                    plain_logits[i].len(),
+                    "logits len mismatch step {i}"
+                );
+                assert!(
+                    lgs_on[i]
+                        .iter()
+                        .zip(&plain_logits[i])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "0-ULP greedy logits mismatch vs Plain at step {i} (tree={tree_mode})"
+                );
+                assert!(
+                    lgs_on[i]
+                        .iter()
+                        .zip(&lgs_off[i])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "0-ULP greedy logits mismatch vs Off at step {i} (tree={tree_mode})"
+                );
+            }
+            assert_eq!(drv_off.stats.split_loop_steps, 0);
+            assert!(
+                drv_on.stats.split_loop_steps > 0,
+                "expected split-loop strict verify to execute (tree={tree_mode})"
+            );
+            assert!(
+                drv_on.stats.split_loop_early_exits > 0
+                    && drv_on.stats.split_loop_lanes_skipped > 0,
+                "expected Wave-A early exits & skipped lanes (tree={tree_mode}): {:?}",
+                drv_on.stats
+            );
+        }
+
+        // ---- Part 2: Direct Wave-A early-exit AND Wave-B continuation skip accounting ----
+        {
+            let (eng, mut drv) = make_driver(NanbeigeSplitVerifyMode::On, true);
+            let first = drv.prefill_batched(&eng, &pool, &pool, &prompt, 10);
+            assert_eq!(first, plain_toks[0]);
+
+            // 2a. Branching tree where Wave A rejects inside 0..4 -> early exit skips 4 lanes!
+            let pars = [-1i32, 0, 0, 1, 2, 3, 3, 6];
+            let miss_toks = [
+                plain_toks[0],
+                (plain_toks[1] + 1) % 64,
+                (plain_toks[1] + 2) % 64,
+                7,
+                8,
+                9,
+                10,
+                11,
+            ];
+            let mut path = [0usize; MAX_LANES];
+            let mut orig_path = [0usize; MAX_LANES];
+            let mut out = Vec::new();
+            let (cm1, act1, _, wave_b1) = drv.verify_split_loop_strict(
+                &eng,
+                &pool,
+                None,
+                &miss_toks,
+                Some(&pars),
+                4,
+                &mut path,
+                &mut orig_path,
+                &mut out,
+            );
+            assert!(!wave_b1, "Wave B must be skipped on Wave-A rejection");
+            assert_eq!(cm1, 1);
+            assert_eq!(act1, 4);
+            assert_eq!(out, vec![plain_toks[1]]);
+            assert_eq!(drv.stats.split_loop_early_exits, 1);
+            assert_eq!(drv.stats.split_loop_lanes_skipped, 4);
+
+            // 2b. Next step: branching tree accepting `0 -> 1 -> 3 -> 6 -> 7` across Wave A into
+            //     Wave B (`sub = [6, 7]`), pruning dead Wave-B siblings `4, 5` (skipping 2 lanes)!
+            let hit_toks = [
+                plain_toks[1],
+                plain_toks[2],
+                (plain_toks[2] + 1) % 64,
+                plain_toks[3],
+                42,
+                (plain_toks[4] + 1) % 64,
+                plain_toks[4],
+                plain_toks[5],
+            ];
+            out.clear();
+            let (cm2, act2, _, wave_b2) = drv.verify_split_loop_strict(
+                &eng,
+                &pool,
+                None,
+                &hit_toks,
+                Some(&pars),
+                4,
+                &mut path,
+                &mut orig_path,
+                &mut out,
+            );
+            assert!(wave_b2, "Wave B must execute when Wave A accepts child v=6");
+            assert_eq!(cm2, 5);
+            assert_eq!(act2, 6); // 4 Wave A + 2 surviving Wave B (lanes 4, 5 pruned!)
+            assert_eq!(orig_path[..5], [0, 1, 3, 6, 7]);
+            assert_eq!(path[..5], [0, 1, 3, 4, 5]);
+            assert_eq!(out, plain_toks[2..7].to_vec());
+            assert_eq!(drv.stats.split_loop_wave_b_runs, 1);
+            assert_eq!(drv.stats.split_loop_lanes_skipped, 4 + 2);
+            for (i, &ln) in path[..5].iter().enumerate() {
+                assert!(
+                    eng.logits_lane(ln)
+                        .iter()
+                        .zip(&plain_logits[2 + i])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "Wave A+B tree logits mismatch at committed step {i} (ln={ln})"
+                );
+            }
+        }
+
+        // ---- Part 3: Seeded T > 0 Leviathan rejection sampling + rewind 0-ULP parity ----
+        // Mirrors `crates/server/src/generate.rs::leviathan_verify_batch` + `DFlash2Driver::rewind`!
+        let next_u01 = |state: &mut u64| -> f32 {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            ((z >> 40) as f32) * (1.0 / 16_777_216.0)
+        };
+        let run_leviathan = |mode: NanbeigeSplitVerifyMode| {
+            let (eng, mut drv) = make_driver(mode, true);
+            let mut rng = 0x5170_2026_u64;
+            let temp = 0.8f32;
+            let _ = drv.prefill_batched(&eng, &pool, &pool, &prompt, 10);
+            let first_probs = softmax_probs(eng.logits(), temp);
+            let mut cur = sample_softmax(eng.logits(), temp, next_u01(&mut rng));
+            let mut toks = vec![cur];
+            let mut lgs = vec![eng.logits().to_vec()];
+            let _ = first_probs;
+            let mut step_out = Vec::new();
+            while toks.len() < 20 {
+                drv.step(&eng, &pool, cur, &mut step_out);
+                let path = drv.last_path().to_vec();
+                let mut accepted_in_step = 0usize;
+                let mut rejected = false;
+                for i in 0..path.len() {
+                    let row = eng.logits_lane(path[i]);
+                    let probs = softmax_probs(row, temp);
+                    if i + 1 < path.len() {
+                        let d_tok = step_out[i];
+                        let p_d = probs[d_tok as usize];
+                        if next_u01(&mut rng) < p_d {
+                            toks.push(d_tok);
+                            lgs.push(row.to_vec());
+                            accepted_in_step += 1;
+                            if toks.len() >= 20 {
+                                drv.rewind(&eng, accepted_in_step);
+                                rejected = true;
+                                break;
+                            }
+                        } else {
+                            let res_tok =
+                                sample_residual(&probs, d_tok as usize, next_u01(&mut rng));
+                            toks.push(res_tok);
+                            lgs.push(row.to_vec());
+                            drv.rewind(&eng, accepted_in_step + 1);
+                            cur = res_tok;
+                            rejected = true;
+                            break;
+                        }
+                    } else {
+                        let bonus = sample_softmax(row, temp, next_u01(&mut rng));
+                        toks.push(bonus);
+                        lgs.push(row.to_vec());
+                        cur = bonus;
+                    }
+                }
+                if !rejected && toks.len() < 20 {
+                    // Bonus token already set `cur`.
+                }
+            }
+            (toks, lgs, rng, eng.pos(), drv.stats.split_loop_steps)
+        };
+
+        let (lt_off, ll_off, rng_off, pos_off, steps_off) =
+            run_leviathan(NanbeigeSplitVerifyMode::Off);
+        let (lt_on, ll_on, rng_on, pos_on, steps_on) = run_leviathan(NanbeigeSplitVerifyMode::On);
+        assert_eq!(lt_on, lt_off, "Leviathan T>0 sampled tokens diverged!");
+        assert_eq!(
+            rng_on, rng_off,
+            "Leviathan T>0 RNG draw order/state diverged!"
+        );
+        assert_eq!(pos_on, pos_off, "Leviathan T>0 final engine pos diverged!");
+        assert_eq!(steps_off, 0);
+        assert!(
+            steps_on > 0,
+            "expected split-loop verify during Leviathan T>0"
+        );
+        for i in 0..lt_on.len() {
+            assert!(
+                ll_on[i]
+                    .iter()
+                    .zip(&ll_off[i])
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "Leviathan T>0 0-ULP logits mismatch at step {i}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

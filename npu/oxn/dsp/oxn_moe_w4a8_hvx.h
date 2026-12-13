@@ -291,11 +291,12 @@ static __attribute__((noinline)) void moe_w4a8_quant_rowmajor_quad(
 
 static __attribute__((noinline)) void moe_w4a8_quant_pad_quad(
         uint8_t * restrict dst_cr, float * restrict sc4, uint32_t g, uint32_t nkt) {
+    /* Rows >= R*32 are never read by combine (d1 == NULL on odd R) and INT8xINT8 HMX has
+     * zero cross-row interaction or NaN/Inf, so only zeroing act_sc[m0..m0+3] is needed! */
+    (void)dst_cr;
+    (void)g;
+    (void)nkt;
     w4a8_store_sc4(sc4, 0.0f, 0.0f, 0.0f, 0.0f);
-    const HVX_Vector v128 = Q6_Vb_vsplat_R(128);
-    for (uint32_t kt = 0; kt < nkt; ++kt) {
-        ((HVX_Vector *)(dst_cr + (size_t)kt * OXN_W8A8_ACT_BYTES))[g] = v128;
-    }
 }
 
 static __attribute__((noinline)) void moe_w4a8_quant_work(struct moe_w4a8_quant_job *j) {
@@ -409,8 +410,9 @@ static __attribute__((noinline)) void moe_w4a8_swiglu_2tiles_hvx(
 
 /* =========================================================================
  * 5. Unified 1-barrier HVX pool job fusing:
- *      (a) W4 -> int8 weight unpack + prebuilt HMX bias + wt_sc copy
- *      (b) 2-pass HMX combine (+ optional fused Q15 SwiGLU)
+ *      (a) 2-pass HMX combine (+ optional fused Q15 SwiGLU) — runs FIRST so
+ *          T0 can launch async obuf DDR writeback immediately on comb_workers_done!
+ *      (b) W4 -> int8 weight unpack + prebuilt HMX bias + wt_sc copy
  *      (c) Optional next-expert activation quantization
  * ========================================================================= */
 struct moe_w4a8_pipe_job {
@@ -439,28 +441,14 @@ struct moe_w4a8_pipe_job {
     uint32_t       comb_c0;
     uint32_t       comb_shift;
     atomic_uint    next_comb;
+    atomic_uint    comb_workers_done;
 
     /* Subtask C: optional next-expert activation quant */
     struct moe_w4a8_quant_job *quant;
 };
 
 static __attribute__((noinline)) void moe_w4a8_pipe_work(struct moe_w4a8_pipe_job *j, uint32_t tid) {
-    if (j->unp_cols > 0u) {
-        const uint32_t cols  = j->unp_cols;
-        const uint32_t nkt   = j->unp_nkt;
-        const uint32_t strip = j->unp_strip;
-        const uint32_t shift = j->unp_shift;
-        const size_t wt_col_b = (size_t)nkt * OXN_W8A8_WT_BYTES;
-        for (;;) {
-            const uint32_t c = atomic_fetch_add_explicit(&j->next_unp, 1u, memory_order_relaxed);
-            if (c >= cols) break;
-            moe_w4a8_unpack_col_hvx(j->unp_wbuf + (size_t)c * wt_col_b,
-                                    j->unp_wt_sc + (size_t)c * 32u,
-                                    j->unp_wt_bias2 + (size_t)c * 128u,
-                                    j->unp_sbuf + (size_t)c * strip, nkt, shift);
-        }
-    }
-
+    /* Run combine FIRST so obuf is ready for async DDR writeback before unpack/quant finish! */
     if (j->comb_Cb > 0u) {
         const uint32_t R64    = j->comb_R64;
         const uint32_t R      = j->comb_R;
@@ -497,6 +485,24 @@ static __attribute__((noinline)) void moe_w4a8_pipe_work(struct moe_w4a8_pipe_jo
                 moe_w4a8_combine_2pass_tiles_hvx(dst0, dst1, o0, o1, as, ws, shift);
             }
         }
+        asm volatile("syncht" ::: "memory");
+        atomic_fetch_add_explicit(&j->comb_workers_done, 1u, memory_order_release);
+    }
+
+    if (j->unp_cols > 0u) {
+        const uint32_t cols  = j->unp_cols;
+        const uint32_t nkt   = j->unp_nkt;
+        const uint32_t strip = j->unp_strip;
+        const uint32_t shift = j->unp_shift;
+        const size_t wt_col_b = (size_t)nkt * OXN_W8A8_WT_BYTES;
+        for (;;) {
+            const uint32_t c = atomic_fetch_add_explicit(&j->next_unp, 1u, memory_order_relaxed);
+            if (c >= cols) break;
+            moe_w4a8_unpack_col_hvx(j->unp_wbuf + (size_t)c * wt_col_b,
+                                    j->unp_wt_sc + (size_t)c * 32u,
+                                    j->unp_wt_bias2 + (size_t)c * 128u,
+                                    j->unp_sbuf + (size_t)c * strip, nkt, shift);
+        }
     }
 
     if (j->quant) {
@@ -507,6 +513,151 @@ static __attribute__((noinline)) void moe_w4a8_pipe_work(struct moe_w4a8_pipe_jo
 static __attribute__((noinline)) void moe_w4a8_pipe_worker(void *arg, uint32_t tid, uint32_t nw) {
     (void)nw;
     moe_w4a8_pipe_work((struct moe_w4a8_pipe_job *)arg, tid);
+}
+
+/* =========================================================================
+ * 6. Wave 12B: Fused 1-barrier Up-tail combine + SwiGLU + mid_ub quant
+ *    (+ optional Down[0] weight unpack), eliminating the double serial HVX
+ *    barrier between Up and Down with ZERO HVX stack spills & ZERO swiglu_tmp!
+ * ========================================================================= */
+struct moe_w4a8_up_quant_job {
+    /* Optional fused Down[0] weight unpack */
+    int8_t        *unp_wbuf;
+    float         *unp_wt_sc;
+    uint32_t      *unp_wt_bias2;
+    const uint8_t *unp_sbuf;
+    uint32_t       unp_cols;
+    uint32_t       unp_nkt;
+    uint32_t       unp_strip;
+    uint32_t       unp_shift;
+    atomic_uint    next_unp;
+
+    /* Deferred Up tail combine + SwiGLU (columns [tail_c0 .. tail_c0 + tail_Cb)) */
+    const uint8_t *tail_out0;
+    const uint8_t *tail_out1;
+    const float   *tail_act_sc;
+    const float   *tail_wt_sc;
+    uint32_t       tail_c0;
+    uint32_t       tail_Cb;
+    uint32_t       tail_shift;
+
+    /* Output mid_ub + mid_sc quantization across all nkt_ff columns */
+    uint16_t      *gbuf;
+    uint8_t       *mid_ub;
+    float         *mid_sc;
+    uint32_t       R;
+    uint32_t       R64;
+    uint32_t       nkt_ff;
+    atomic_uint    next_quad;
+};
+
+static __attribute__((noinline)) void moe_w4a8_up_tail_swiglu_quad(
+        uint16_t * restrict gbuf_row,
+        const uint8_t * restrict out0,
+        const uint8_t * restrict out1,
+        const float * restrict act_scales_64,
+        const float * restrict wt_scales_base,
+        uint32_t r64, uint32_t R64, uint32_t g, uint32_t p0,
+        uint32_t c0, uint32_t Cb, uint32_t shift) {
+    const HVX_Vector v_z     = Q6_V_vzero();
+    const HVX_Vector a_lo    = Q6_Vqf32_vadd_VsfVsf(hvx_vmem(act_scales_64), v_z);
+    const HVX_Vector a_hi    = Q6_Vqf32_vadd_VsfVsf(hvx_vmem(act_scales_64 + 32u), v_z);
+    const HVX_Vector v_as_hf = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a_hi, a_lo)));
+    const uint32_t w01       = (uint32_t)Q6_R_vextract_VR(v_as_hf, (int32_t)(8u * g));
+    const uint32_t w23       = (uint32_t)Q6_R_vextract_VR(v_as_hf, (int32_t)(8u * g + 4u));
+    const uint32_t pa02      = (w01 & 0xffffu) | (w23 << 16);
+    const uint32_t pa13      = (w01 >> 16) | (w23 & 0xffff0000u);
+    const float pow2_s       = (float)(1u << shift);
+
+    #pragma clang loop unroll(disable)
+    for (uint32_t c = 0; c < Cb; ++c) {
+        const size_t idx         = (size_t)c * R64 + r64;
+        const HVX_Vector v0      = ((const HVX_Vector *)(out0 + idx * OXN_W8A8_OUT_BYTES))[g];
+        const HVX_Vector v1      = ((const HVX_Vector *)(out1 + idx * OXN_W8A8_OUT_BYTES))[g];
+        const HVX_Vector v_sw_qf = Q6_Vqf32_vmpy_VsfVsf(
+            hvx_vmem(wt_scales_base + (size_t)c * 32u), hvx_vec_splat_f32(pow2_s));
+        const HVX_Vector v_sw_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(v_sw_qf, v_sw_qf));
+        const HVX_VectorPair p01 = Q6_W_vshuff_VVR(v1, v0, -1);
+        const HVX_VectorPair d1  = Q6_W_vdeal_VVR(Q6_V_hi_W(p01), Q6_V_lo_W(p01), -2);
+        const HVX_Vector vs02    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(
+            Q6_Vhf_equals_Vh(Q6_V_lo_W(d1)), Q6_V_vsplat_R((int32_t)pa02)));
+        const HVX_Vector vs13    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(
+            Q6_Vhf_equals_Vh(Q6_V_hi_W(d1)), Q6_V_vsplat_R((int32_t)pa13)));
+        const HVX_VectorPair q02 = Q6_Wqf32_vmpy_VhfVhf(vs02, v_sw_hf);
+        const HVX_VectorPair q13 = Q6_Wqf32_vmpy_VhfVhf(vs13, v_sw_hf);
+        const HVX_Vector ua = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_V_lo_W(q13), Q6_V_lo_W(q02)));
+        const HVX_Vector ub = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_V_hi_W(q13), Q6_V_hi_W(q02)));
+
+        HVX_Vector *gd          = (HVX_Vector *)(gbuf_row + (size_t)(c0 + c) * OXN_TILE_ELMS + (size_t)p0 * 64u);
+        const HVX_Vector ga     = gd[0];
+        const HVX_Vector gb     = gd[1];
+        const HVX_VectorPair sp = oxn_moe_sigmoid_hf_pair(ga, gb);
+        const HVX_Vector sla    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(ga, Q6_V_lo_W(sp)));
+        const HVX_Vector slb    = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(gb, Q6_V_hi_W(sp)));
+        gd[0]                   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(sla, ua));
+        gd[1]                   = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(slb, ub));
+        asm volatile("" ::: "memory");
+    }
+}
+
+static __attribute__((noinline)) void moe_w4a8_up_quant_work(struct moe_w4a8_up_quant_job *j) {
+    if (j->unp_cols > 0u) {
+        const uint32_t cols   = j->unp_cols;
+        const uint32_t nkt    = j->unp_nkt;
+        const uint32_t strip  = j->unp_strip;
+        const uint32_t shift  = j->unp_shift;
+        const size_t wt_col_b = (size_t)nkt * OXN_W8A8_WT_BYTES;
+        for (;;) {
+            const uint32_t c = atomic_fetch_add_explicit(&j->next_unp, 1u, memory_order_relaxed);
+            if (c >= cols) break;
+            moe_w4a8_unpack_col_hvx(j->unp_wbuf + (size_t)c * wt_col_b,
+                                    j->unp_wt_sc + (size_t)c * 32u,
+                                    j->unp_wt_bias2 + (size_t)c * 128u,
+                                    j->unp_sbuf + (size_t)c * strip, nkt, shift);
+        }
+    }
+
+    const uint32_t R64       = j->R64;
+    const uint32_t limit     = R64 * 16u;
+    const uint32_t real_rows = j->R * 32u;
+    const uint32_t nkt_ff    = j->nkt_ff;
+    const uint32_t nb64      = nkt_ff >> 1;
+    const uint32_t tail_c0   = j->tail_c0;
+    const uint32_t tail_Cb   = j->tail_Cb;
+    const uint32_t t_shift   = j->tail_shift;
+
+    for (;;) {
+        const uint32_t q = atomic_fetch_add_explicit(&j->next_quad, 1u, memory_order_relaxed);
+        if (q >= limit) break;
+        const uint32_t r64 = q >> 4;
+        const uint32_t g   = q & 15u;
+        const uint32_t m0  = r64 * 64u + g * 4u;
+        uint8_t *dst_cr    = j->mid_ub + (size_t)r64 * nkt_ff * OXN_W8A8_ACT_BYTES;
+        float   *sc4       = j->mid_sc + m0;
+
+        if (m0 >= real_rows) {
+            moe_w4a8_quant_pad_quad(dst_cr, sc4, g, nkt_ff);
+            continue;
+        }
+        const uint32_t r32 = m0 >> 5;
+        const uint32_t p0  = (m0 & 31u) >> 1;
+        uint16_t *gbuf_row = j->gbuf + (size_t)r32 * nkt_ff * OXN_TILE_ELMS;
+        if (tail_Cb > 0u) {
+            moe_w4a8_up_tail_swiglu_quad(gbuf_row,
+                                         j->tail_out0, j->tail_out1,
+                                         j->tail_act_sc + (size_t)r64 * 64u,
+                                         j->tail_wt_sc,
+                                         r64, R64, g, p0,
+                                         tail_c0, tail_Cb, t_shift);
+        }
+        moe_w4a8_quant_tiles_quad(dst_cr, sc4, gbuf_row, g, p0, nb64);
+    }
+}
+
+static __attribute__((noinline)) void moe_w4a8_up_quant_worker(void *arg, uint32_t tid, uint32_t nw) {
+    (void)tid;
+    (void)nw;
+    moe_w4a8_up_quant_work((struct moe_w4a8_up_quant_job *)arg);
 }
 
 #endif /* OXN_MOE_W4A8_HVX_H */

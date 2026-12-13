@@ -967,24 +967,35 @@ pub unsafe fn gemm_generic_raw(
     }
 }
 
-/// Most lanes one [`gemv_lanes_raw`] call takes.
+/// Default Wave-A / legacy verify-lane width (8).
 pub const VL_MAX_LANES: usize = 8;
+
+/// Maximum single-unpack wide verify-lane width across `Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` (`1..=16`).
+pub const VL_WIDE_MAX_LANES: usize = 16;
 
 /// Most lanes one single-unpack [`gemv_q4k_lanes_raw`] call takes (1..=16).
 pub const VL_Q4K_MAX_LANES: usize = 16;
 
+/// Most lanes one single-unpack [`gemv_q5k_lanes_raw`] call takes (1..=16).
+pub const VL_Q5K_MAX_LANES: usize = 16;
+
 /// Most lanes one single-unpack [`gemv_q6k_lanes_raw`] call takes (1..=16).
 pub const VL_Q6K_MAX_LANES: usize = 16;
 
+/// Most lanes one single-pass [`gemv_q80_lanes_raw`] call takes (1..=16).
+pub const VL_Q80_MAX_LANES: usize = 16;
+
 /// Maximum single-pass verify-lane width supported for weight quant type `ty`.
-/// `Q4_K` and `Q6_K` use single-unpack 16-lane SMMLA (`NP = 5..8`); `Q8_0` has zero bit-unpacking
-/// and stays L1D-optimal at 8 lanes (`NP = 4`).
+/// All repacked SMMLA lane kernels (`Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`) support single-unpack
+/// 16-lane SMMLA (`NP = 5..8`).
 #[inline]
 pub const fn vl_max_lanes_for(ty: QType) -> usize {
     match ty {
+        QType::Q3K => VL_WIDE_MAX_LANES,
         QType::Q4K => VL_Q4K_MAX_LANES,
+        QType::Q5K => VL_Q5K_MAX_LANES,
         QType::Q6K => VL_Q6K_MAX_LANES,
-        _ => VL_MAX_LANES,
+        QType::Q8_0 => VL_Q80_MAX_LANES,
     }
 }
 
@@ -1008,6 +1019,35 @@ pub unsafe fn gemv_q4k_lanes_raw(
         return false;
     }
     ffi::oxe_vl_q4k_nlanes(
+        k as c_int,
+        outs.as_ptr(),
+        w,
+        acts.as_ptr(),
+        nl as c_int,
+        nc as c_int,
+    ) != 0
+}
+
+/// Single-unpack Q5_K verify-lane GEMV for `1..=16` lanes (`oxe_vl_q5k.inc`).
+/// For `9..=16` lanes, unpacks 5-bit weights, 6-bit scales, and mins ONCE and runs SMMLA across
+/// all lane pairs (`NP = 5..8`). Bitwise equal to [`gemv_raw`] per lane.
+///
+/// # Safety
+/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
+#[inline]
+pub unsafe fn gemv_q5k_lanes_raw(
+    k: usize,
+    outs: &[*mut f32],
+    w: *const u8,
+    acts: &[*const u8],
+    nc: usize,
+) -> bool {
+    debug_assert!(outs.len() == acts.len() && nc % QType::Q5K.nr() == 0 && k % QK_K == 0);
+    let nl = outs.len();
+    if !(1..=VL_Q5K_MAX_LANES).contains(&nl) || nc == 0 {
+        return false;
+    }
+    ffi::oxe_vl_q5k_nlanes(
         k as c_int,
         outs.as_ptr(),
         w,
@@ -1046,12 +1086,40 @@ pub unsafe fn gemv_q6k_lanes_raw(
     ) != 0
 }
 
-/// Verify-lane GEMV (csrc/oxe_vl.inc, OD-6b): `outs[l][0..nc) = W . acts[l]` for 2..=4 lanes over the
-/// same weight rows. The rows are read and unpacked once and dotted with the lanes in pairs (SMMLA).
-/// Bitwise equal to [`gemv_raw`] called once per lane (unit test `vl_gemv_bitwise`). One lane is
-/// accepted too (paired with itself; faster than [`gemv_raw`] only for Q6_K, about 1.15x on one
-/// thread with hot weights). Returns false, with nothing written, when there is no lane kernel for
-/// `ty` in this build or the lane count is outside 1..=4; the caller then runs [`gemv_raw`] per lane.
+/// Single-pass Q8_0 verify-lane GEMV for `1..=16` lanes (`oxe_vl_q80.inc`).
+/// Reads `block_q8_0x4` weights ONCE and runs SMMLA across all lane pairs (`NP = 1..8`).
+/// Bitwise equal to [`gemv_raw`] per lane.
+///
+/// # Safety
+/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
+#[inline]
+pub unsafe fn gemv_q80_lanes_raw(
+    k: usize,
+    outs: &[*mut f32],
+    w: *const u8,
+    acts: &[*const u8],
+    nc: usize,
+) -> bool {
+    debug_assert!(outs.len() == acts.len() && nc % QType::Q8_0.nr() == 0 && k % QK8_0 == 0);
+    let nl = outs.len();
+    if !(1..=VL_Q80_MAX_LANES).contains(&nl) || nc == 0 {
+        return false;
+    }
+    ffi::oxe_vl_q80_nlanes(
+        k as c_int,
+        outs.as_ptr(),
+        w,
+        acts.as_ptr(),
+        nl as c_int,
+        nc as c_int,
+    ) != 0
+}
+
+/// Verify-lane GEMV (csrc/oxe_vl.inc, OD-6b): `outs[l][0..nc) = W . acts[l]` for `1..=16` lanes
+/// over the same weight rows. The rows are read and unpacked once and dotted with the lanes in
+/// pairs (SMMLA). Bitwise equal to [`gemv_raw`] called once per lane (unit test `vl_gemv_bitwise`).
+/// Returns false, with nothing written, when there is no lane kernel for `ty` in this build or the
+/// lane count is outside `1..=vl_max_lanes_for(ty)`; the caller then runs [`gemv_raw`] per lane.
 ///
 /// # Safety
 /// As [`gemv_raw`] for every lane: `w` at `nc` rows of `k` weights, every `acts[l]` at
@@ -1068,7 +1136,7 @@ pub unsafe fn gemv_lanes_raw(
 ) -> bool {
     debug_assert!(outs.len() == acts.len() && nc % ty.nr() == 0 && k % ty.qk() == 0);
     let nl = outs.len();
-    if !(1..=VL_MAX_LANES).contains(&nl) || nc == 0 {
+    if !(1..=vl_max_lanes_for(ty)).contains(&nl) || nc == 0 {
         return false;
     }
     let t = match ty {

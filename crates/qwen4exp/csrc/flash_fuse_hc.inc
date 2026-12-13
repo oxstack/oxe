@@ -148,8 +148,8 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             if (gn == 1 && !repack_vl_1lane_ok(w->type)) {
                 repack_gemv(w->type, (int) K, dst_base, wp, act_fn(t0), (int) nc);
             } else {
-                float * outs[8];
-                const void * acts[8];
+                float * outs[16];
+                const void * acts[16];
                 for (int64_t i = 0; i < gn; ++i) {
                     outs[i] = dst_base + i * dst_stride;
                     acts[i] = act_fn(t0 + i);
@@ -180,11 +180,11 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                          auto && act_fn, float * dst_base, int64_t dst_stride, int64_t r0, int64_t r1, float scale) {
         if (r1 <= r0) return;
         const int64_t nc = r1 - r0;
-        const int64_t strip = (nt > 8 && fg_is_repacked(w)) ? repack_l2_strip(w) : nc;
+        const int64_t strip = (nt > 16 && fg_is_repacked(w)) ? repack_l2_strip(w) : nc;
         for (int64_t s0 = 0; s0 < nc; s0 += strip) {
             const int64_t sc = std::min<int64_t>(strip, nc - s0);
-            for (int64_t t0 = 0; t0 < nt; t0 += 8) {
-                const int64_t gn = std::min<int64_t>(8, nt - t0);
+            for (int64_t t0 = 0; t0 < nt; t0 += 16) {
+                const int64_t gn = std::min<int64_t>(16, nt - t0);
                 hc_matvec_slice(w, tr, K, act_fn, dst_base + t0 * dst_stride + r0 + s0, dst_stride, r0 + s0, sc, t0, gn, scale);
             }
         }
@@ -313,17 +313,17 @@ void fuse_hc_mix_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
         int64_t e0 = 0, e1 = 0;
         fuse_split(embd, ith, nth, align_u, e0, e1);
-        constexpr int64_t EB = 256;
-        // Strip-mine outer row slabs for nt > 8 so all HC slices of `wu` stay <= 256 KiB in L2
-        // across both t0=0..8 and t0=8..16 passes instead of re-reading DRAM.
-        const int64_t eb_step = (nt > 8 && fg_is_repacked(wu))
+        constexpr int64_t EB = 128;
+        // Strip-mine outer row slabs for nt > 16 so all HC slices of `wu` stay <= 256 KiB in L2
+        // across multi-pass 16-lane sweeps instead of re-reading DRAM (32 KiB L1 `gtmp`).
+        const int64_t eb_step = (nt > 16 && fg_is_repacked(wu))
             ? std::min<int64_t>(EB, std::max<int64_t>(align_u, ((repack_l2_strip(wu) / HC) / align_u) * align_u))
             : EB;
-        alignas(64) float gtmp[HC][8 * EB];
+        alignas(64) float gtmp[HC][16 * EB];
         for (int64_t eb0 = e0; eb0 < e1; eb0 += eb_step) {
             const int64_t en = std::min<int64_t>(eb_step, e1 - eb0);
-            for (int64_t t0 = 0; t0 < nt; t0 += 8) {
-                const int64_t gn = std::min<int64_t>(8, nt - t0);
+            for (int64_t t0 = 0; t0 < nt; t0 += 16) {
+                const int64_t gn = std::min<int64_t>(16, nt - t0);
                 for (int64_t s = 0; s < HC; ++s) {
                     hc_matvec_slice(wu, tu, R, lo_row, gtmp[s], en, s * embd + eb0, en, t0, gn, 1.0f);
                 }

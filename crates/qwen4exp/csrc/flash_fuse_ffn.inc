@@ -103,17 +103,17 @@ static void fuse_matvec_rows_at(const ggml_tensor * w, const char * qin, size_t 
     const int K = (int) w->ne[0];
     if (fg_is_repacked(w)) {
         const uint8_t * wp_base = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
-        const int64_t strip = (nt > 8) ? repack_l2_strip(w) : nc;
+        const int64_t strip = (nt > 16) ? repack_l2_strip(w) : nc;
         for (int64_t s0 = 0; s0 < nc; s0 += strip) {
             const int64_t sc = std::min<int64_t>(strip, nc - s0);
             const uint8_t * wp = wp_base + (size_t) s0 * w->nb[1];
-            for (int64_t t0 = 0; t0 < nt; t0 += 8) {
-                const int64_t gn = std::min<int64_t>(8, nt - t0);
+            for (int64_t t0 = 0; t0 < nt; t0 += 16) {
+                const int64_t gn = std::min<int64_t>(16, nt - t0);
                 if (gn == 1 && !repack_vl_1lane_ok(w->type)) {
                     repack_gemv(w->type, K, out + t0 * ldo + s0, wp, qin + (size_t) t0 * qin_stride, (int) sc);
                 } else {
-                    float * outs[8];
-                    const void * acts[8];
+                    float * outs[16];
+                    const void * acts[16];
                     for (int64_t i = 0; i < gn; ++i) {
                         outs[i] = out + (t0 + i) * ldo + s0;
                         acts[i] = qin + (size_t) (t0 + i) * qin_stride;
@@ -729,11 +729,11 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
     };
 
-    // S0 + S1: 2D-tiled 6x8 outer-product exact FP32 NEON SGEMM when weights are F32 and nt >= 16 (prefill),
-    // with 4x4 fallback for 9 <= nt < 16 or n_exp % 8 != 0.
-    // Decode/verify widths nt = 1..8 stay on the exact vec_dot path for bit-identical parity with T=1.
+    // S0 + S1: 2D-tiled 6x8 outer-product exact FP32 NEON SGEMM when weights are F32 and nt > FG_GRAPH_SLOTS (prefill),
+    // with 4x4 fallback when n_exp % 8 != 0.
+    // Decode/verify widths nt = 1..FG_GRAPH_SLOTS stay on the exact vec_dot path for 0-ULP bit-identical parity with T=1.
 #if defined(__ARM_NEON)
-    if (w->type == GGML_TYPE_F32 && nt >= 9 && (embd % 4) == 0 && (n_exp % 4) == 0 &&
+    if (w->type == GGML_TYPE_F32 && nt > FG_GRAPH_SLOTS && (embd % 4) == 0 && (n_exp % 4) == 0 &&
         ggml_is_contiguous(cur) && ggml_is_contiguous(w)) {
         const float * xp = (const float *) cur->data;
         const float * wp = (const float *) w->data;

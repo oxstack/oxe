@@ -26,6 +26,8 @@ pub const DEFAULT_MIN_TOKENS: usize = 32;
 thread_local! {
     static TEST_W4A8_MOE_MODE: std::cell::Cell<Option<oxn::wfmt::W4a8MoeMode>> =
         const { std::cell::Cell::new(None) };
+    static TEST_W8A8_CFG: std::cell::Cell<Option<oxn::wfmt::W8a8Config>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// RAII override for `OXN_W4A8_MOE` in unit tests so parallel tests never mutate process env.
@@ -49,6 +51,27 @@ impl Drop for TestW4a8MoeModeGuard {
     }
 }
 
+/// RAII override for `OXN_W8A8` in unit tests so parallel tests never mutate process env.
+#[cfg(test)]
+pub(crate) struct TestW8a8ConfigGuard {
+    prev: Option<oxn::wfmt::W8a8Config>,
+}
+
+#[cfg(test)]
+impl TestW8a8ConfigGuard {
+    pub(crate) fn set(cfg: oxn::wfmt::W8a8Config) -> Self {
+        let prev = TEST_W8A8_CFG.with(|c| c.replace(Some(cfg)));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestW8a8ConfigGuard {
+    fn drop(&mut self) {
+        TEST_W8A8_CFG.with(|c| c.set(self.prev));
+    }
+}
+
 /// Resolve Wave 12 W4A8 MoE opt-in mode (`OXN_W4A8_MOE=off|auto|1`, default `off` for `:strict`).
 #[inline]
 pub(crate) fn w4a8_moe_prepare_mode() -> oxn::wfmt::W4a8MoeMode {
@@ -57,6 +80,58 @@ pub(crate) fn w4a8_moe_prepare_mode() -> oxn::wfmt::W4a8MoeMode {
         return mode;
     }
     oxn::wfmt::w4a8_moe_env_mode()
+}
+
+/// Resolve Wave 11B W8A8 dense HMX opt-in config (`OXN_W8A8=off|auto|1|2pass|3pass|nofwht`,
+/// default `off` so `:strict` stays 100% bit-exact lossless).
+#[inline]
+pub(crate) fn w8a8_prepare_config() -> oxn::wfmt::W8a8Config {
+    #[cfg(test)]
+    if let Some(cfg) = TEST_W8A8_CFG.with(|c| c.get()) {
+        return cfg;
+    }
+    oxn::wfmt::w8a8_env_config()
+}
+
+/// Pick a valid Wave 11B W8A8 `k_blk` dividing both `k` and `kc` whose VTCM footprint fits
+/// `vtcm_bytes`. Keeps `k_blk = cfg.k_blk` (512) so 3-pass signed 24-bit HMX readouts
+/// (`512 * 127 * 127 = 8,258,048 < 2^23`) are mathematically wrap-proof on correlated rows.
+fn pick_w8a8_k_blk(
+    k: usize,
+    kc: usize,
+    cfg: oxn::wfmt::W8a8Config,
+    vtcm_bytes: usize,
+    swiglu: bool,
+) -> Option<u32> {
+    if k == 0 || kc == 0 {
+        return None;
+    }
+    let mut flags = oxn::W8A8_F_X_TILES;
+    if cfg.fwht64 {
+        flags |= oxn::W8A8_F_FWHT64;
+    }
+    if cfg.two_pass {
+        flags |= oxn::W8A8_F_2PASS;
+    }
+    if swiglu {
+        flags |= oxn::W8A8_F_SWIGLU;
+    } else {
+        flags |= oxn::W8A8_F_YCOL;
+    }
+    let kb = cfg.k_blk;
+    if kb == 0
+        || kb % 64 != 0
+        || kb > oxn::W8A8_MAX_K_BLK
+        || k % kb as usize != 0
+        || kc % kb as usize != 0
+    {
+        return None;
+    }
+    if vtcm_bytes >= oxn::w8a8_vtcm_min(kc as u32, kb, flags) {
+        Some(kb)
+    } else {
+        None
+    }
 }
 
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
@@ -774,6 +849,29 @@ impl WeightRows for Concat4WeightRows<'_> {
     }
 }
 
+/// Interleaved 32-row tile-pair weight source `[g_j, u_j]` required by Wave 11B `OXN_W8A8_F_SWIGLU`
+/// (`NpuCtx::run_swiglu_and_down`) for Qwen4 shared-expert `ffn_gate_shexp + ffn_up_shexp`.
+struct InterleavedSwigluWeightRows<'a> {
+    gate: GgufWeightRows<'a>,
+    up: GgufWeightRows<'a>,
+}
+
+impl WeightRows for InterleavedSwigluWeightRows<'_> {
+    fn shape(&self) -> (usize, usize) {
+        (self.gate.o + self.up.o, self.gate.k)
+    }
+    fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
+        let tile = row / 32;
+        let col = row % 32;
+        let pair_idx = tile / 2;
+        if (tile & 1) == 0 {
+            self.gate.read_row(pair_idx * 32 + col, dst)
+        } else {
+            self.up.read_row(pair_idx * 32 + col, dst)
+        }
+    }
+}
+
 /// Whether a 2-D dense trunk tensor should be offloaded to the NPU during prefill.
 /// Selects large dense projections (`attn_qkv`, `attn_gate`, `ssm_out`, `attn_q`, `attn_output`),
 /// shared-expert projections (`ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`), and HyperConnection
@@ -1166,7 +1264,13 @@ enum AsyncDenseJob {
         down: NpuLinear,
         act: NpuAct,
         t: usize,
+        /// Intermediate `[T, down.k]` view inside `sess.out` for same-session Wave 11B
+        /// `W8A8_F_SWIGLU -> down` (`run_swiglu_and_down`).
+        swiglu_mid_act: Option<NpuAct>,
+        /// Ping-pong activation buffer on `down.session` for cross-session 4-PD fallback.
         cross_mid_act: Option<NpuAct>,
+        /// True when `gate_up` was packed as interleaved `[g_j, u_j]` tiles for `W8A8_F_SWIGLU`.
+        w8a8_swiglu: bool,
     },
 }
 
@@ -1485,6 +1589,10 @@ pub struct Qwen4NpuPrefill {
     batch_supported: bool,
     hc_out_act_supported: bool,
     w8a8_supported: bool,
+    w8a8_swiglu_supported: bool,
+    w8a8_active: bool,
+    w8a8_cfg: oxn::wfmt::W8a8Config,
+    shexp_w8a8_swiglu: bool,
     mt_bar: SpinBarrier,
     tile_next: CacheLine<AtomicUsize>,
     mt_slot: UnsafeCell<MtSlot>,
@@ -1767,6 +1875,18 @@ impl Qwen4NpuPrefill {
 
         let want_hc_chain = ctx.supports_hc_chain();
         let want_hc_swiglu = ctx.supports_hc_swiglu();
+        let hc_swiglu_env = std::env::var("OXE_NPU_SHEXP_CHAIN")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let w8a8_cfg = w8a8_prepare_config();
+        let w8a8_supported = ctx.supports_w8a8();
+        let w8a8_swiglu_supported = ctx.supports_w8a8_swiglu();
+        let batch_supported = ctx.supports_batch();
+        let want_w8a8 =
+            w8a8_supported && w8a8_cfg.mode != oxn::wfmt::W8a8Mode::Off && fmt != WFmt::Fp16;
+        let want_shexp_w8a8_swiglu =
+            want_w8a8 && hc_swiglu_env && w8a8_swiglu_supported && batch_supported;
+        let mut shexp_w8a8_swiglu = false;
         let n_trunk_layers = weights
             .tensors
             .iter()
@@ -1904,7 +2024,27 @@ impl Qwen4NpuPrefill {
                                     (t.shape[1] + vt.shape[1] + qt.shape[1] + kt.shape[1]) as usize;
                                 let fused_name = format!("{prefix}.attn_kv_index_qk.fused");
                                 let pref = layer_pref(&fused_name);
-                                let placed = if fmt == WFmt::W8
+                                let w8a8_k_blk = if want_w8a8 {
+                                    pick_w8a8_k_blk(k, k, w8a8_cfg, vtcm_bytes as usize, false)
+                                } else {
+                                    None
+                                };
+                                let placed = if let Some(k_blk) = w8a8_k_blk {
+                                    let rows = Concat4WeightRows {
+                                        a: GgufWeightRows::new(t, &raw[..n1])?,
+                                        b: GgufWeightRows::new(vt, &raw2[..n2])?,
+                                        c: GgufWeightRows::new(qt, &raw3[..n3])?,
+                                        d: GgufWeightRows::new(kt, &raw4[..n4])?,
+                                    };
+                                    ctx.add_linear_w8a8_rows_on_session(
+                                        &fused_name,
+                                        &rows,
+                                        k_blk,
+                                        w8a8_cfg.fwht64,
+                                        w8a8_cfg.two_pass,
+                                        pref,
+                                    )?
+                                } else if fmt == WFmt::W8
                                     && t.ty == GgmlType::Q8_0
                                     && vt.ty == GgmlType::Q8_0
                                     && qt.ty == GgmlType::Q8_0
@@ -1957,43 +2097,98 @@ impl Qwen4NpuPrefill {
                         let o2 = ut.shape[1] as usize;
                         let fused_name = format!("{prefix}.ffn_gate_up_shexp.fused");
                         let pref = layer_pref(&fused_name);
-                        let placed =
-                            if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 && ut.ty == GgmlType::Q8_0
-                            {
-                                let mut comb = Vec::with_capacity(n1 + n2);
-                                comb.extend_from_slice(&raw[..n1]);
-                                comb.extend_from_slice(&raw2[..n2]);
-                                if want_hc_swiglu {
-                                    ctx.add_linear_w8_on_session(
-                                        &fused_name,
-                                        &comb,
-                                        o1 + o2,
-                                        k,
-                                        None,
-                                        pref,
-                                    )?
-                                } else {
-                                    ctx.add_linear_on_session(
-                                        &fused_name,
-                                        &comb,
-                                        o1 + o2,
-                                        k,
-                                        None,
-                                        pref,
-                                    )?
-                                }
-                            } else {
-                                let rows = ConcatWeightRows {
-                                    a: GgufWeightRows::new(t, &raw[..n1])?,
-                                    b: GgufWeightRows::new(ut, &raw2[..n2])?,
-                                };
-                                if want_hc_swiglu {
-                                    ctx.add_linear_rows_w8_on_session(&fused_name, &rows, pref)?
-                                } else {
-                                    ctx.add_linear_rows_on_session(&fused_name, &rows, pref)?
-                                }
+                        let shexp_swiglu_k_blk = if want_shexp_w8a8_swiglu
+                            && o1 == o2
+                            && (o1 + o2).is_multiple_of(64)
+                        {
+                            pick_w8a8_k_blk(k, k, w8a8_cfg, vtcm_bytes as usize, true).filter(
+                                |_| {
+                                    pick_w8a8_k_blk(o1, o1, w8a8_cfg, vtcm_bytes as usize, false)
+                                        .is_some()
+                                },
+                            )
+                        } else {
+                            None
+                        };
+                        let shexp_plain_w8a8_k_blk = if shexp_swiglu_k_blk.is_none()
+                            && want_w8a8
+                            && (!hc_swiglu_env || !want_hc_swiglu)
+                        {
+                            pick_w8a8_k_blk(k, k, w8a8_cfg, vtcm_bytes as usize, false)
+                        } else {
+                            None
+                        };
+                        let mut placed_interleaved = false;
+                        let placed = if let Some(k_blk) = shexp_swiglu_k_blk {
+                            let rows = InterleavedSwigluWeightRows {
+                                gate: GgufWeightRows::new(t, &raw[..n1])?,
+                                up: GgufWeightRows::new(ut, &raw2[..n2])?,
                             };
+                            let res = ctx.add_linear_w8a8_rows_on_session_aligned(
+                                &fused_name,
+                                &rows,
+                                k_blk,
+                                w8a8_cfg.fwht64,
+                                w8a8_cfg.two_pass,
+                                pref,
+                                2,
+                            )?;
+                            placed_interleaved = res.is_some();
+                            res
+                        } else if let Some(k_blk) = shexp_plain_w8a8_k_blk {
+                            let rows = ConcatWeightRows {
+                                a: GgufWeightRows::new(t, &raw[..n1])?,
+                                b: GgufWeightRows::new(ut, &raw2[..n2])?,
+                            };
+                            ctx.add_linear_w8a8_rows_on_session(
+                                &fused_name,
+                                &rows,
+                                k_blk,
+                                w8a8_cfg.fwht64,
+                                w8a8_cfg.two_pass,
+                                pref,
+                            )?
+                        } else if fmt == WFmt::W8
+                            && t.ty == GgmlType::Q8_0
+                            && ut.ty == GgmlType::Q8_0
+                        {
+                            let mut comb = Vec::with_capacity(n1 + n2);
+                            comb.extend_from_slice(&raw[..n1]);
+                            comb.extend_from_slice(&raw2[..n2]);
+                            if want_hc_swiglu {
+                                ctx.add_linear_w8_on_session(
+                                    &fused_name,
+                                    &comb,
+                                    o1 + o2,
+                                    k,
+                                    None,
+                                    pref,
+                                )?
+                            } else {
+                                ctx.add_linear_on_session(
+                                    &fused_name,
+                                    &comb,
+                                    o1 + o2,
+                                    k,
+                                    None,
+                                    pref,
+                                )?
+                            }
+                        } else {
+                            let rows = ConcatWeightRows {
+                                a: GgufWeightRows::new(t, &raw[..n1])?,
+                                b: GgufWeightRows::new(ut, &raw2[..n2])?,
+                            };
+                            if want_hc_swiglu {
+                                ctx.add_linear_rows_w8_on_session(&fused_name, &rows, pref)?
+                            } else {
+                                ctx.add_linear_rows_on_session(&fused_name, &rows, pref)?
+                            }
+                        };
                         if let Some(lin) = placed {
+                            if placed_interleaved {
+                                shexp_w8a8_swiglu = true;
+                            }
                             let strip = lin.dense_fmt().strip_bytes(lin.kc);
                             placed_bytes += (lin.k / lin.kc) * (lin.o / 32) * strip;
                             linears.insert(fused_name, lin);
@@ -2013,7 +2208,25 @@ impl Qwen4NpuPrefill {
                         let o2 = gt.shape[1] as usize;
                         let fused_name = format!("{prefix}.attn_qkv_gate.fused");
                         let pref = layer_pref(&fused_name);
-                        let placed = if fmt == WFmt::W8
+                        let w8a8_k_blk = if want_w8a8 {
+                            pick_w8a8_k_blk(k, k, w8a8_cfg, vtcm_bytes as usize, false)
+                        } else {
+                            None
+                        };
+                        let placed = if let Some(k_blk) = w8a8_k_blk {
+                            let rows = ConcatWeightRows {
+                                a: GgufWeightRows::new(t, &raw[..n1])?,
+                                b: GgufWeightRows::new(gt, &raw2[..n2])?,
+                            };
+                            ctx.add_linear_w8a8_rows_on_session(
+                                &fused_name,
+                                &rows,
+                                k_blk,
+                                w8a8_cfg.fwht64,
+                                w8a8_cfg.two_pass,
+                                pref,
+                            )?
+                        } else if fmt == WFmt::W8
                             && t.ty == GgmlType::Q8_0
                             && gt.ty == GgmlType::Q8_0
                         {
@@ -2061,13 +2274,35 @@ impl Qwen4NpuPrefill {
             } else {
                 default_pref
             };
+            let shexp_gu_is_w8a8 = t
+                .name
+                .strip_suffix(".ffn_down_shexp.weight")
+                .and_then(|prefix| linears.get(&format!("{prefix}.ffn_gate_up_shexp.fused")))
+                .is_some_and(|l| l.dense_fmt().is_w8a8());
             let keep_w8_for_hc = (want_hc_chain
                 && (t.name.ends_with(".hc_attn_down.weight")
                     || t.name.ends_with(".hc_attn_up.weight")
                     || t.name.ends_with(".hc_ffn_down.weight")
                     || t.name.ends_with(".hc_ffn_up.weight")))
-                || (want_hc_swiglu && t.name.ends_with(".ffn_down_shexp.weight"));
-            let placed = if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 {
+                || (want_hc_swiglu
+                    && t.name.ends_with(".ffn_down_shexp.weight")
+                    && !shexp_gu_is_w8a8);
+            let w8a8_k_blk = if want_w8a8 && !keep_w8_for_hc {
+                pick_w8a8_k_blk(k, k, w8a8_cfg, vtcm_bytes as usize, false)
+            } else {
+                None
+            };
+            let placed = if let Some(k_blk) = w8a8_k_blk {
+                let rows = GgufWeightRows::new(t, &raw[..nbytes])?;
+                ctx.add_linear_w8a8_rows_on_session(
+                    &t.name,
+                    &rows,
+                    k_blk,
+                    w8a8_cfg.fwht64,
+                    w8a8_cfg.two_pass,
+                    preferred_session,
+                )?
+            } else if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 {
                 if keep_w8_for_hc {
                     ctx.add_linear_w8_on_session(
                         &t.name,
@@ -2115,12 +2350,10 @@ impl Qwen4NpuPrefill {
             .map(|v| v != "0")
             .unwrap_or(true);
         let hc_pre_gated_supported = hc_pre_gated_env && ctx.supports_hc_pre_gated();
-        let hc_swiglu_env = std::env::var("OXE_NPU_SHEXP_CHAIN")
-            .map(|v| v != "0")
-            .unwrap_or(true);
         let hc_swiglu_supported = hc_swiglu_env && ctx.supports_hc_swiglu();
-        let batch_supported = ctx.supports_batch();
-        let w8a8_supported = ctx.supports_w8a8();
+        let w8a8_n_linears = linears.values().filter(|l| l.dense_fmt().is_w8a8()).count();
+        let w8a8_active = w8a8_n_linears > 0;
+        let shexp_w8a8_swiglu = shexp_w8a8_swiglu && w8a8_active;
         let hc_out_act_env = std::env::var("OXE_NPU_HC_OUT_ACT")
             .map(|v| v != "0")
             .unwrap_or(true);
@@ -2140,13 +2373,24 @@ impl Qwen4NpuPrefill {
         let direct_act_enabled = direct_act_env && hc_pre_gated_supported;
         if hc_chain_supported {
             eprintln!(
-                "qwen4-npu: fused in-VTCM HC chain enabled (OXN_OP_HC_CHAIN, pre_gated={}, swiglu={}, out_act={}, batch={}, w8a8={}, direct_act={})",
+                "qwen4-npu: fused in-VTCM HC chain enabled (OXN_OP_HC_CHAIN, pre_gated={}, swiglu={}, out_act={}, batch={}, w8a8={}, w8a8_active={}, shexp_w8a8_swiglu={}, direct_act={})",
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
                 hc_out_act_supported,
                 batch_supported,
                 w8a8_supported,
+                w8a8_active,
+                shexp_w8a8_swiglu,
                 direct_act_enabled
+            );
+        }
+        if w8a8_active {
+            eprintln!(
+                "qwen4-npu: Wave 11B W8A8 dense HMX enabled ({w8a8_n_linears}/{} linears, two_pass={}, fwht64={}, shexp_swiglu={})",
+                linears.len(),
+                w8a8_cfg.two_pass,
+                w8a8_cfg.fwht64,
+                shexp_w8a8_swiglu
             );
         }
         // Allocate per-session MoE FFN staging so every transformer layer runs dense + HC_CHAIN +
@@ -2238,6 +2482,10 @@ impl Qwen4NpuPrefill {
             batch_supported,
             hc_out_act_supported,
             w8a8_supported,
+            w8a8_swiglu_supported,
+            w8a8_active,
+            w8a8_cfg,
+            shexp_w8a8_swiglu,
             mt_bar: SpinBarrier::default(),
             tile_next: CacheLine(AtomicUsize::new(0)),
             mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -2466,10 +2714,8 @@ impl Qwen4NpuPrefill {
                                                 &guard, &down, &up, &act, t_rows, scale, mid_act,
                                             )
                                         } else {
-                                            Err(
-                                                "qwen4-npu: cross-session hc_chain missing mid_act"
-                                                    .into(),
-                                            )
+                                            Err("qwen4-npu: cross-session hc_chain missing mid_act"
+                                                .into())
                                         }
                                     } else if let Some(dst) = out_act_dst {
                                         guard.hc_chain_to_act(
@@ -2486,56 +2732,41 @@ impl Qwen4NpuPrefill {
                                     down,
                                     act,
                                     t: t_rows,
+                                    swiglu_mid_act,
                                     cross_mid_act,
+                                    w8a8_swiglu,
                                 } => {
                                     if gate_up.session == down.session {
-                                        guard.shexp_chain(&gate_up, &down, &act)
-                                    } else if let Some(mid_act) = cross_mid_act {
-                                        let m = down.k;
-                                        match guard.run(&gate_up, &act) {
-                                            Ok(out1) => {
-                                                let mut gu = vec![0.0f32; t_rows * (2 * m)];
-                                                if !Self::unpack_ptr_slice(
-                                                    &out1,
-                                                    2 * m,
-                                                    t_rows,
-                                                    gu.as_mut_ptr(),
-                                                    None,
-                                                ) {
-                                                    Err(
-                                                        "qwen4-npu: nonfinite cross-session shexp gate_up output"
-                                                            .into(),
-                                                    )
-                                                } else {
-                                                    let mut mid = vec![0.0f32; t_rows * m];
-                                                    for r in 0..t_rows {
-                                                        let src = &gu[r * 2 * m..(r + 1) * 2 * m];
-                                                        let dst = &mut mid[r * m..(r + 1) * m];
-                                                        for i in 0..m {
-                                                            let g = src[i];
-                                                            let u = src[m + i];
-                                                            dst[i] = (g / (1.0 + (-g).exp())) * u;
-                                                        }
-                                                    }
-                                                    if !Self::pack_slice(
-                                                        &mid_act, m, t_rows, &mid, None,
-                                                    ) {
-                                                        Err(
-                                                            "qwen4-npu: nonfinite cross-session shexp mid activation"
-                                                                .into(),
-                                                        )
-                                                    } else {
-                                                        guard.run(&down, &mid_act)
-                                                    }
-                                                }
+                                        if w8a8_swiglu && gate_up.dense_fmt().is_w8a8() {
+                                            if let Some(ref mid_act) = swiglu_mid_act {
+                                                guard.run_swiglu_and_down(
+                                                    &gate_up, &down, &act, mid_act,
+                                                )
+                                            } else if let Some(ref mid_act) = cross_mid_act {
+                                                Self::run_shexp_chain_two_step(
+                                                    &guard, &gate_up, &down, &act, t_rows, mid_act,
+                                                    true,
+                                                )
+                                            } else {
+                                                Err("qwen4-npu: W8A8 shexp_chain missing mid_act"
+                                                    .into())
                                             }
-                                            Err(e) => Err(e),
+                                        } else {
+                                            guard.shexp_chain(&gate_up, &down, &act)
                                         }
-                                    } else {
-                                        Err(
-                                            "qwen4-npu: cross-session shexp_chain missing mid_act"
-                                                .into(),
+                                    } else if let Some(ref mid_act) = cross_mid_act {
+                                        Self::run_shexp_chain_two_step(
+                                            &guard,
+                                            &gate_up,
+                                            &down,
+                                            &act,
+                                            t_rows,
+                                            mid_act,
+                                            w8a8_swiglu && gate_up.dense_fmt().is_w8a8(),
                                         )
+                                    } else {
+                                        Err("qwen4-npu: cross-session shexp_chain missing mid_act"
+                                            .into())
                                     }
                                 }
                             },
@@ -2603,6 +2834,44 @@ impl Qwen4NpuPrefill {
             return Err("qwen4-npu: nonfinite cross-session hc mid activation".into());
         }
         guard.run(up, mid_act)
+    }
+
+    /// Two-step HMX fallback for `shexp_chain` across a 4-PD session boundary (or when `sess.out`
+    /// cannot fit `mid_act` alongside `down`'s output): `gate_up -> host SwiGLU -> down`.
+    fn run_shexp_chain_two_step(
+        guard: &NpuCtx,
+        gate_up: &NpuLinear,
+        down: &NpuLinear,
+        act: &NpuAct,
+        t_rows: usize,
+        mid_act: &NpuAct,
+        interleaved_swiglu: bool,
+    ) -> Result<NpuOut, String> {
+        let m = down.k;
+        let out1 = guard.run(gate_up, act)?;
+        let mut gu = vec![0.0f32; t_rows * (2 * m)];
+        let unpacked = if interleaved_swiglu {
+            Self::unpack_ptr_slice_deinterleaved_swiglu(&out1, 2 * m, t_rows, gu.as_mut_ptr(), None)
+        } else {
+            Self::unpack_ptr_slice(&out1, 2 * m, t_rows, gu.as_mut_ptr(), None)
+        };
+        if !unpacked {
+            return Err("qwen4-npu: nonfinite cross-session shexp gate_up output".into());
+        }
+        let mut mid = vec![0.0f32; t_rows * m];
+        for r in 0..t_rows {
+            let src = &gu[r * 2 * m..(r + 1) * 2 * m];
+            let dst = &mut mid[r * m..(r + 1) * m];
+            for i in 0..m {
+                let g = src[i];
+                let u = src[m + i];
+                dst[i] = (g / (1.0 + (-g).exp())) * u;
+            }
+        }
+        if !Self::pack_slice(mid_act, m, t_rows, &mid, None) {
+            return Err("qwen4-npu: nonfinite cross-session shexp mid activation".into());
+        }
+        guard.run(down, mid_act)
     }
 
     fn drain_async(&self) {
@@ -2738,10 +3007,10 @@ impl Qwen4NpuPrefill {
         !self.failed.load(Ordering::Acquire) && self.hc_pre_gated_supported
     }
 
-    /// True when the loaded accelerator skeleton supports `OXN_HC_F_SWIGLU` (in-VTCM shared-expert
-    /// `gate||up -> HVX SwiGLU -> down` chain).
+    /// True when the loaded accelerator skeleton supports fused shared-expert SwiGLU chaining
+    /// (either `OXN_HC_F_SWIGLU` in-VTCM W8 or Wave 11B `OXN_W8A8_F_SWIGLU` via `OXN_OP_BATCH`).
     pub fn supports_hc_swiglu(&self) -> bool {
-        !self.failed.load(Ordering::Acquire) && self.hc_swiglu_supported
+        !self.failed.load(Ordering::Acquire) && (self.hc_swiglu_supported || self.shexp_w8a8_swiglu)
     }
 
     /// True when the loaded accelerator skeleton supports `OXN_OP_BATCH` multi-op command lists.
@@ -2758,6 +3027,43 @@ impl Qwen4NpuPrefill {
     /// True when the loaded accelerator skeleton supports `OXN_OP_GEMM_W8A8` 45 TOPS INT8 HMX.
     pub fn supports_w8a8(&self) -> bool {
         !self.failed.load(Ordering::Acquire) && self.w8a8_supported
+    }
+
+    /// True when the loaded accelerator skeleton supports Wave 11B `OXN_CAP_W8A8_SWIGLU`.
+    pub fn supports_w8a8_swiglu(&self) -> bool {
+        !self.failed.load(Ordering::Acquire) && self.w8a8_swiglu_supported
+    }
+
+    /// True when Wave 11B `W8A8` INT8 HMX dense prefill is active on one or more placed linears.
+    pub fn w8a8_active(&self) -> bool {
+        !self.failed.load(Ordering::Acquire) && self.w8a8_active
+    }
+
+    /// True when Qwen4 shared-expert FFN uses Wave 11B fused `OXN_W8A8_F_SWIGLU -> down`.
+    pub fn shexp_w8a8_swiglu_active(&self) -> bool {
+        !self.failed.load(Ordering::Acquire) && self.shexp_w8a8_swiglu
+    }
+
+    /// Stable arithmetic identity tag for Wave 11B W8A8 dense prefill (`"off"` when inactive so
+    /// default `:strict` caches stay unchanged; otherwise `"w8a8-{2p|3p}[-nofwht][-swiglu]"`).
+    pub fn w8a8_identity(&self) -> &'static str {
+        if !self.w8a8_active() {
+            return "off";
+        }
+        match (
+            self.w8a8_cfg.two_pass,
+            self.w8a8_cfg.fwht64,
+            self.shexp_w8a8_swiglu,
+        ) {
+            (false, true, false) => "w8a8-3p",
+            (false, true, true) => "w8a8-3p-swiglu",
+            (false, false, false) => "w8a8-3p-nofwht",
+            (false, false, true) => "w8a8-3p-nofwht-swiglu",
+            (true, true, false) => "w8a8-2p",
+            (true, true, true) => "w8a8-2p-swiglu",
+            (true, false, false) => "w8a8-2p-nofwht",
+            (true, false, true) => "w8a8-2p-nofwht-swiglu",
+        }
     }
 
     /// Count of dense / `shexp_chain` launches that consumed a pre-tiled `OXN_HC_F_OUT_ACT` buffer
@@ -3544,6 +3850,10 @@ impl Qwen4NpuPrefill {
         let hc_swiglu_supported = ctx.supports_hc_swiglu();
         let batch_supported = ctx.supports_batch();
         let w8a8_supported = ctx.supports_w8a8();
+        let w8a8_swiglu_supported = ctx.supports_w8a8_swiglu();
+        let w8a8_cfg = w8a8_prepare_config();
+        let w8a8_active = false;
+        let shexp_w8a8_swiglu = false;
         let hc_out_act_supported = false;
         let moe = if ctx.supports_moe_ffn() {
             Some(MoeStaging::separate(
@@ -3593,6 +3903,10 @@ impl Qwen4NpuPrefill {
             batch_supported,
             hc_out_act_supported,
             w8a8_supported,
+            w8a8_swiglu_supported,
+            w8a8_active,
+            w8a8_cfg,
+            shexp_w8a8_swiglu,
             mt_bar: SpinBarrier::default(),
             tile_next: CacheLine(AtomicUsize::new(0)),
             mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -3652,6 +3966,10 @@ impl Qwen4NpuPrefill {
         let hc_swiglu_supported = ctx.supports_hc_swiglu();
         let batch_supported = ctx.supports_batch();
         let w8a8_supported = ctx.supports_w8a8();
+        let w8a8_swiglu_supported = ctx.supports_w8a8_swiglu();
+        let w8a8_cfg = w8a8_prepare_config();
+        let w8a8_active = false;
+        let shexp_w8a8_swiglu = false;
         let hc_out_act_supported = false;
         let moe = if ctx.supports_moe_ffn() {
             let w = ctx.alloc_aux_buf(0, staging_w_bytes).unwrap();
@@ -3698,6 +4016,10 @@ impl Qwen4NpuPrefill {
             batch_supported,
             hc_out_act_supported,
             w8a8_supported,
+            w8a8_swiglu_supported,
+            w8a8_active,
+            w8a8_cfg,
+            shexp_w8a8_swiglu,
             mt_bar: SpinBarrier::default(),
             tile_next: CacheLine(AtomicUsize::new(0)),
             mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -4293,6 +4615,138 @@ impl Qwen4NpuPrefill {
         true
     }
 
+    #[inline]
+    fn is_interleaved_shexp_gu(&self, name: &str) -> bool {
+        self.shexp_w8a8_swiglu
+            && name.ends_with(".ffn_gate_up_shexp.fused")
+            && self
+                .linears
+                .get(name)
+                .is_some_and(|l| l.dense_fmt().is_w8a8())
+    }
+
+    fn unpack_ptr_slice_deinterleaved_swiglu(
+        out: &NpuOut,
+        o: usize,
+        t: usize,
+        y: *mut f32,
+        next: Option<&AtomicUsize>,
+    ) -> bool {
+        if !o.is_multiple_of(64) {
+            return Self::unpack_ptr_slice(out, o, t, y, next);
+        }
+        let m = o / 2;
+        let n_pairs = m / 32;
+        let n_full = t / 32;
+        let tail_start = n_full * 32;
+        let tail_n = t - tail_start;
+        let total = n_full + tail_n;
+        let mut tile_tmp = Vec::<f32>::new();
+        let mut row_tmp = Vec::<f32>::new();
+        let mut seq = 0usize;
+        loop {
+            let idx = match next {
+                Some(a) => a.fetch_add(1, Ordering::Relaxed),
+                None => {
+                    let i = seq;
+                    seq += 1;
+                    i
+                }
+            };
+            if idx >= total {
+                break;
+            }
+            if idx < n_full {
+                let rt = idx;
+                if tile_tmp.len() != 32 * o {
+                    tile_tmp.resize(32 * o, 0.0);
+                }
+                if !unsafe { out.tile_rows_checked(rt, 0, o, &mut tile_tmp) } {
+                    return false;
+                }
+                // SAFETY: disjoint 32-token row ranges across threads; `out` is valid between barriers.
+                let dst = unsafe { std::slice::from_raw_parts_mut(y.add(rt * 32 * o), 32 * o) };
+                for r in 0..32 {
+                    let srow = &tile_tmp[r * o..(r + 1) * o];
+                    let drow = &mut dst[r * o..(r + 1) * o];
+                    for j in 0..n_pairs {
+                        let g0 = j * 32;
+                        let s0 = (2 * j) * 32;
+                        drow[g0..g0 + 32].copy_from_slice(&srow[s0..s0 + 32]);
+                        drow[m + g0..m + g0 + 32].copy_from_slice(&srow[s0 + 32..s0 + 64]);
+                    }
+                }
+            } else {
+                let row = tail_start + (idx - n_full);
+                if row_tmp.len() != o {
+                    row_tmp.resize(o, 0.0);
+                }
+                if !unsafe { out.row_checked(row, 0, &mut row_tmp) } {
+                    return false;
+                }
+                // SAFETY: disjoint tail rows across threads.
+                let drow = unsafe { std::slice::from_raw_parts_mut(y.add(row * o), o) };
+                for j in 0..n_pairs {
+                    let g0 = j * 32;
+                    let s0 = (2 * j) * 32;
+                    drow[g0..g0 + 32].copy_from_slice(&row_tmp[s0..s0 + 32]);
+                    drow[m + g0..m + g0 + 32].copy_from_slice(&row_tmp[s0 + 32..s0 + 64]);
+                }
+            }
+        }
+        true
+    }
+
+    fn prepare_shexp_w8a8_mid_act(
+        &self,
+        gate_up: &NpuLinear,
+        down: &NpuLinear,
+        t: usize,
+    ) -> Option<NpuAct> {
+        if !self.shexp_w8a8_swiglu
+            || !self.batch_supported
+            || !self.w8a8_swiglu_supported
+            || gate_up.session != down.session
+            || !gate_up.dense_fmt().is_w8a8()
+            || gate_up.k != gate_up.kc
+            || gate_up.o != 2 * down.k
+            || !gate_up.o.is_multiple_of(64)
+            || down.kc == 0
+            || !down.k.is_multiple_of(down.kc)
+        {
+            return None;
+        }
+        let nchunks = down.k / down.kc;
+        let chunk_nt = ((2 * down.kc) / 32) as u32;
+        for c in 0..nchunks {
+            let ot_start = (c as u32) * chunk_nt;
+            if !gate_up
+                .blobs
+                .iter()
+                .any(|b| b.chunk == 0 && b.ot0 == ot_start && b.nt == chunk_nt)
+            {
+                return None;
+            }
+        }
+        let out_buf = self.pd_usage.out_buf(down.session)?;
+        let t_pad = (t + 31) & !31usize;
+        let out_bytes = t_pad
+            .checked_mul(down.o)?
+            .checked_mul(2)?
+            .checked_mul(nchunks)?;
+        let mid_off = (out_bytes + 127) & !127usize;
+        let mid_bytes = t_pad.checked_mul(down.k)?.checked_mul(2)?;
+        if mid_off.checked_add(mid_bytes)? > out_buf.len {
+            return None;
+        }
+        // SAFETY: `mid_off` is 128-byte aligned and `mid_off + mid_bytes <= out_buf.len`,
+        // strictly past `down`'s output region inside `sess.out`.
+        unsafe {
+            NpuAct::from_raw_prepacked_at(out_buf, mid_off as u32, down.session, t, down.k, down.kc)
+                .ok()
+        }
+    }
+
     fn eval(
         &self,
         name: &str,
@@ -4353,7 +4807,12 @@ impl Qwen4NpuPrefill {
         self.drain_async();
         let ctx = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
         let out = ctx.run(lin, &act)?;
-        if !Self::unpack_ptr_slice(&out, o, t, y.as_mut_ptr(), None) {
+        let unpacked = if self.is_interleaved_shexp_gu(name) {
+            Self::unpack_ptr_slice_deinterleaved_swiglu(&out, o, t, y.as_mut_ptr(), None)
+        } else {
+            Self::unpack_ptr_slice(&out, o, t, y.as_mut_ptr(), None)
+        };
+        if !unpacked {
             return Err("qwen4-npu: nonfinite output".into());
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -4514,7 +4973,18 @@ impl Qwen4NpuPrefill {
         };
         if ok_unpack {
             if let Some(out) = out_opt {
-                if !Self::unpack_ptr_slice(&out, o, t, y, Some(&self.tile_next.0)) {
+                let unpacked = if self.is_interleaved_shexp_gu(name) {
+                    Self::unpack_ptr_slice_deinterleaved_swiglu(
+                        &out,
+                        o,
+                        t,
+                        y,
+                        Some(&self.tile_next.0),
+                    )
+                } else {
+                    Self::unpack_ptr_slice(&out, o, t, y, Some(&self.tile_next.0))
+                };
+                if !unpacked {
                     self.unpack_err.store(true, Ordering::Release);
                 }
             }
@@ -4745,7 +5215,12 @@ impl Qwen4NpuPrefill {
                 (s.result.take().expect("result checked Some"), wait_us)
             };
             let out = run_res?;
-            if !Self::unpack_ptr_slice(&out, o, t, y, None) {
+            let unpacked = if self.is_interleaved_shexp_gu(name) {
+                Self::unpack_ptr_slice_deinterleaved_swiglu(&out, o, t, y, None)
+            } else {
+                Self::unpack_ptr_slice(&out, o, t, y, None)
+            };
+            if !unpacked {
                 return Err("qwen4-npu: nonfinite output".into());
             }
             self.calls.fetch_add(1, Ordering::Relaxed);
@@ -4801,7 +5276,18 @@ impl Qwen4NpuPrefill {
         };
         if ok_unpack {
             if let Some(out) = out_opt {
-                if !Self::unpack_ptr_slice(&out, o, t, y, Some(&self.tile_next.0)) {
+                let unpacked = if self.is_interleaved_shexp_gu(name) {
+                    Self::unpack_ptr_slice_deinterleaved_swiglu(
+                        &out,
+                        o,
+                        t,
+                        y,
+                        Some(&self.tile_next.0),
+                    )
+                } else {
+                    Self::unpack_ptr_slice(&out, o, t, y, Some(&self.tile_next.0))
+                };
+                if !unpacked {
                     self.unpack_err.store(true, Ordering::Release);
                 }
             }
@@ -5793,7 +6279,7 @@ impl Qwen4NpuPrefill {
         ith: usize,
         nth: usize,
     ) -> Result<(), String> {
-        if !self.hc_swiglu_supported {
+        if !self.supports_hc_swiglu() {
             return Err("qwen4-npu: OXN_HC_F_SWIGLU unsupported by skeleton".into());
         }
         // Zero-repack fast path: if the matching layer's `hc_ffn_chain` already wrote FP16
@@ -5824,7 +6310,15 @@ impl Qwen4NpuPrefill {
                             "qwen4-npu: shexp_chain shape mismatch for {gate_up_name}/{down_name}"
                         ));
                     }
-                    let cross_mid_act = if gate_up.session != down.session {
+                    let w8a8_swiglu = self.shexp_w8a8_swiglu && gate_up.dense_fmt().is_w8a8();
+                    let swiglu_mid_act = if w8a8_swiglu {
+                        self.prepare_shexp_w8a8_mid_act(gate_up, down, t)
+                    } else {
+                        None
+                    };
+                    let cross_mid_act = if gate_up.session != down.session
+                        || (w8a8_swiglu && swiglu_mid_act.is_none())
+                    {
                         Some(self.acquire_ping_pong_act(down.session, t, down.k, down.kc)?)
                     } else {
                         self.last_dense_session
@@ -5844,7 +6338,9 @@ impl Qwen4NpuPrefill {
                         down: down.clone(),
                         act: cached_act,
                         t,
+                        swiglu_mid_act,
                         cross_mid_act,
+                        w8a8_swiglu,
                     });
                     self.async_done.store(false, Ordering::Release);
                     self.async_cv.notify_all();
@@ -5876,11 +6372,18 @@ impl Qwen4NpuPrefill {
             if !Self::pack_slice(&act, k, t, x, None) {
                 return Err("qwen4-npu: nonfinite or fp16-overflow activation".into());
             }
-            let cross_mid_act = if gate_up.session != down.session {
-                Some(self.acquire_ping_pong_act(down.session, t, down.k, down.kc)?)
+            let w8a8_swiglu = self.shexp_w8a8_swiglu && gate_up.dense_fmt().is_w8a8();
+            let swiglu_mid_act = if w8a8_swiglu {
+                self.prepare_shexp_w8a8_mid_act(gate_up, down, t)
             } else {
                 None
             };
+            let cross_mid_act =
+                if gate_up.session != down.session || (w8a8_swiglu && swiglu_mid_act.is_none()) {
+                    Some(self.acquire_ping_pong_act(down.session, t, down.k, down.kc)?)
+                } else {
+                    None
+                };
             self.drain_async();
             let mut s = self
                 .async_slot
@@ -5893,7 +6396,9 @@ impl Qwen4NpuPrefill {
                 down: down.clone(),
                 act,
                 t,
+                swiglu_mid_act,
                 cross_mid_act,
+                w8a8_swiglu,
             });
             self.async_done.store(false, Ordering::Release);
             self.async_cv.notify_all();
@@ -5965,7 +6470,15 @@ impl Qwen4NpuPrefill {
             if ith == 0 {
                 let (gate_up, down) = pair_opt.expect("pair present when ok");
                 let act = act_opt.expect("act present when ok");
-                let cross_mid_act = if gate_up.session != down.session {
+                let w8a8_swiglu = self.shexp_w8a8_swiglu && gate_up.dense_fmt().is_w8a8();
+                let swiglu_mid_act = if w8a8_swiglu {
+                    self.prepare_shexp_w8a8_mid_act(gate_up, down, t)
+                } else {
+                    None
+                };
+                let cross_mid_act = if gate_up.session != down.session
+                    || (w8a8_swiglu && swiglu_mid_act.is_none())
+                {
                     Some(self.acquire_ping_pong_act(down.session, t, down.k, down.kc)?)
                 } else {
                     None
@@ -5982,7 +6495,9 @@ impl Qwen4NpuPrefill {
                     down: down.clone(),
                     act,
                     t,
+                    swiglu_mid_act,
                     cross_mid_act,
+                    w8a8_swiglu,
                 });
                 self.async_done.store(false, Ordering::Release);
                 self.async_cv.notify_all();
@@ -6235,7 +6750,7 @@ impl Qwen4NpuPrefill {
         }
         if !self.batch_supported
             || !self.hc_pre_gated_supported
-            || !self.hc_swiglu_supported
+            || !self.supports_hc_swiglu()
             || !self.hc_out_act_supported
         {
             return Err("qwen4-npu: batched HC_F_OUT_ACT -> shexp_chain unsupported".into());
@@ -6288,9 +6803,32 @@ impl Qwen4NpuPrefill {
         };
         self.drain_async();
         let ctx = self.ctx.lock().map_err(|_| "qwen4-npu: mutex poisoned")?;
-        let (mid_out, y_npu) = ctx.run_hc_chain_and_shexp(
-            hc_down, hc_up, &act, scale, true, shexp_gu, shexp_down, &mid_act,
-        )?;
+        let (mid_out, y_npu) = if shexp_gu.dense_fmt().is_w8a8() || shexp_down.dense_fmt().is_w8a8()
+        {
+            let mid_out = ctx.hc_chain_to_act(hc_down, hc_up, &act, scale, true, &mid_act)?;
+            let y_npu = if let Some(sw_mid) =
+                self.prepare_shexp_w8a8_mid_act(shexp_gu, shexp_down, t)
+            {
+                ctx.run_swiglu_and_down(shexp_gu, shexp_down, &mid_act, &sw_mid)?
+            } else {
+                let cross_mid =
+                    self.acquire_ping_pong_act(shexp_down.session, t, shexp_down.k, shexp_down.kc)?;
+                Self::run_shexp_chain_two_step(
+                    &ctx,
+                    shexp_gu,
+                    shexp_down,
+                    &mid_act,
+                    t,
+                    &cross_mid,
+                    self.shexp_w8a8_swiglu && shexp_gu.dense_fmt().is_w8a8(),
+                )?
+            };
+            (mid_out, y_npu)
+        } else {
+            ctx.run_hc_chain_and_shexp(
+                hc_down, hc_up, &act, scale, true, shexp_gu, shexp_down, &mid_act,
+            )?
+        };
         if let Some(m_out) = mixed_out {
             if !Self::unpack_ptr_slice(&mid_out, embd, t, m_out.as_mut_ptr(), None) {
                 return Err("qwen4-npu: nonfinite mixed output".into());
@@ -6870,6 +7408,10 @@ mod tests {
             batch_supported: false,
             hc_out_act_supported: false,
             w8a8_supported: false,
+            w8a8_swiglu_supported: false,
+            w8a8_active: false,
+            w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+            shexp_w8a8_swiglu: false,
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
@@ -7158,6 +7700,10 @@ mod tests {
                 batch_supported: false,
                 hc_out_act_supported: false,
                 w8a8_supported: false,
+                w8a8_swiglu_supported: false,
+                w8a8_active: false,
+                w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+                shexp_w8a8_swiglu: false,
                 mt_bar: SpinBarrier::default(),
                 tile_next: CacheLine(AtomicUsize::new(0)),
                 mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -7359,6 +7905,10 @@ mod tests {
             batch_supported: false,
             hc_out_act_supported: false,
             w8a8_supported: false,
+            w8a8_swiglu_supported: false,
+            w8a8_active: false,
+            w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+            shexp_w8a8_swiglu: false,
             moe_calls: AtomicU64::new(0),
             moe_experts: AtomicU64::new(0),
             moe_zero_copy_experts: AtomicU64::new(0),
@@ -7623,6 +8173,10 @@ mod tests {
                 batch_supported: false,
                 hc_out_act_supported: false,
                 w8a8_supported: false,
+                w8a8_swiglu_supported: false,
+                w8a8_active: false,
+                w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+                shexp_w8a8_swiglu: false,
                 moe_calls: AtomicU64::new(0),
                 moe_experts: AtomicU64::new(0),
                 moe_zero_copy_experts: AtomicU64::new(0),
@@ -8004,6 +8558,10 @@ mod tests {
                 batch_supported: false,
                 hc_out_act_supported: false,
                 w8a8_supported: false,
+                w8a8_swiglu_supported: false,
+                w8a8_active: false,
+                w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+                shexp_w8a8_swiglu: false,
                 moe_calls: AtomicU64::new(0),
                 moe_experts: AtomicU64::new(0),
                 moe_zero_copy_experts: AtomicU64::new(0),
@@ -8686,6 +9244,10 @@ mod tests {
             let hc_swiglu_supported = ctx.supports_hc_swiglu();
             let batch_supported = ctx.supports_batch();
             let w8a8_supported = ctx.supports_w8a8();
+            let w8a8_swiglu_supported = ctx.supports_w8a8_swiglu();
+            let w8a8_active = false;
+            let w8a8_cfg = oxn::wfmt::W8a8Config::default();
+            let shexp_w8a8_swiglu = false;
             let hc_out_buf = if enable_hc_out_act && ctx.supports_hc_out_act() {
                 vec![Some(
                     ctx.alloc_aux_buf(0, 2 * QWEN4_NPU_HC_OUT_HALF_BYTES)
@@ -8728,6 +9290,10 @@ mod tests {
                 batch_supported,
                 hc_out_act_supported,
                 w8a8_supported,
+                w8a8_swiglu_supported,
+                w8a8_active,
+                w8a8_cfg,
+                shexp_w8a8_swiglu,
                 mt_bar: SpinBarrier::default(),
                 tile_next: CacheLine(AtomicUsize::new(0)),
                 mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -9227,6 +9793,10 @@ mod tests {
             batch_supported: true,
             hc_out_act_supported: true,
             w8a8_supported: true,
+            w8a8_swiglu_supported: true,
+            w8a8_active: false,
+            w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+            shexp_w8a8_swiglu: false,
             mt_bar: SpinBarrier::default(),
             tile_next: CacheLine(AtomicUsize::new(0)),
             mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -9546,6 +10116,10 @@ mod tests {
             batch_supported: true,
             hc_out_act_supported: true,
             w8a8_supported: true,
+            w8a8_swiglu_supported: true,
+            w8a8_active: false,
+            w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+            shexp_w8a8_swiglu: false,
             mt_bar: SpinBarrier::default(),
             tile_next: CacheLine(AtomicUsize::new(0)),
             mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -10025,6 +10599,10 @@ mod tests {
                 batch_supported: true,
                 hc_out_act_supported: false,
                 w8a8_supported: true,
+                w8a8_swiglu_supported: true,
+                w8a8_active: false,
+                w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+                shexp_w8a8_swiglu: false,
                 mt_bar: SpinBarrier::default(),
                 tile_next: CacheLine(AtomicUsize::new(0)),
                 mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -10280,6 +10858,10 @@ mod tests {
                 batch_supported: true,
                 hc_out_act_supported: false,
                 w8a8_supported: false,
+                w8a8_swiglu_supported: false,
+                w8a8_active: false,
+                w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+                shexp_w8a8_swiglu: false,
                 mt_bar: SpinBarrier::default(),
                 tile_next: CacheLine(AtomicUsize::new(0)),
                 mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -10493,6 +11075,10 @@ mod tests {
             batch_supported: true,
             hc_out_act_supported: false,
             w8a8_supported: false,
+            w8a8_swiglu_supported: false,
+            w8a8_active: false,
+            w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+            shexp_w8a8_swiglu: false,
             mt_bar: SpinBarrier::default(),
             tile_next: CacheLine(AtomicUsize::new(0)),
             mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -10777,6 +11363,10 @@ mod tests {
             batch_supported: true,
             hc_out_act_supported: false,
             w8a8_supported: false,
+            w8a8_swiglu_supported: false,
+            w8a8_active: false,
+            w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+            shexp_w8a8_swiglu: false,
             mt_bar: SpinBarrier::default(),
             tile_next: CacheLine(AtomicUsize::new(0)),
             mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -11052,6 +11642,10 @@ mod tests {
             batch_supported: true,
             hc_out_act_supported: false,
             w8a8_supported: false,
+            w8a8_swiglu_supported: false,
+            w8a8_active: false,
+            w8a8_cfg: oxn::wfmt::W8a8Config::default(),
+            shexp_w8a8_swiglu: false,
             mt_bar: SpinBarrier::default(),
             tile_next: CacheLine(AtomicUsize::new(0)),
             mt_slot: UnsafeCell::new(MtSlot::default()),
@@ -11168,5 +11762,524 @@ mod tests {
             );
             assert_eq!(legacy.moe_w4a8_identity(), "strict");
         }
+    }
+
+    #[test]
+    fn v0517_qwen4_w8a8_env_and_k_blk_selection() {
+        // 1. Default (`None` / `off` / `0`) stays strictly `Off` so `:strict` is bit-exact.
+        assert_eq!(
+            oxn::wfmt::parse_w8a8_env(None).mode,
+            oxn::wfmt::W8a8Mode::Off
+        );
+        assert_eq!(
+            oxn::wfmt::parse_w8a8_env(Some("off")).mode,
+            oxn::wfmt::W8a8Mode::Off
+        );
+        assert_eq!(
+            oxn::wfmt::parse_w8a8_env(Some("0")).mode,
+            oxn::wfmt::W8a8Mode::Off
+        );
+        let auto = oxn::wfmt::parse_w8a8_env(Some("auto"));
+        assert_eq!(auto.mode, oxn::wfmt::W8a8Mode::Auto);
+        assert!(auto.fwht64 && !auto.two_pass && auto.k_blk == 512);
+        let on_2p = oxn::wfmt::parse_w8a8_env(Some("2pass"));
+        assert_eq!(on_2p.mode, oxn::wfmt::W8a8Mode::On);
+        assert!(on_2p.fwht64 && on_2p.two_pass);
+        let nofwht = oxn::wfmt::parse_w8a8_env(Some("nofwht"));
+        assert_eq!(nofwht.mode, oxn::wfmt::W8a8Mode::On);
+        assert!(!nofwht.fwht64 && !nofwht.two_pass);
+
+        // 2. Thread-local guard overrides `w8a8_prepare_config()` cleanly.
+        {
+            let _g = TestW8a8ConfigGuard::set(on_2p);
+            assert_eq!(w8a8_prepare_config(), on_2p);
+        }
+
+        // 3. `pick_w8a8_k_blk` keeps every Qwen4 dense trunk shape at wrap-proof `k_blk = 512`
+        //    (`512 * 127 * 127 = 8,258,048 < 2^23` for 3-pass signed 24-bit HMX readouts):
+        //    `attn_qkv_gate`/`attn_q`/`attn_kv_index_qk`/`shexp_gate_up` (K=2048),
+        //    `ssm_out`/`attn_output`/`eh_proj` (K=4096), `ffn_down_shexp` (K=512).
+        assert_eq!(pick_w8a8_k_blk(2048, 2048, auto, 8 << 20, false), Some(512));
+        assert_eq!(pick_w8a8_k_blk(2048, 2048, auto, 8 << 20, true), Some(512));
+        assert_eq!(pick_w8a8_k_blk(4096, 4096, auto, 8 << 20, false), Some(512));
+        assert_eq!(pick_w8a8_k_blk(512, 512, auto, 8 << 20, false), Some(512));
+        // `nofwht` stays on `cfg.k_blk = 512`.
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, nofwht, 8 << 20, true),
+            Some(512)
+        );
+        // Tight 1 MiB VTCM must still select wrap-proof `k_blk = 512` cleanly.
+        assert_eq!(pick_w8a8_k_blk(2048, 2048, auto, 1 << 20, true), Some(512));
+        // Unaligned K=300 cannot use W8A8.
+        assert_eq!(pick_w8a8_k_blk(300, 300, auto, 8 << 20, false), None);
+    }
+
+    #[test]
+    fn v0517_qwen4_w8a8_dense_shexp_swiglu_and_cross_session_parity() {
+        let cos = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += x as f64 * y as f64;
+                na += x as f64 * x as f64;
+                nb += y as f64 * y as f64;
+            }
+            dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+        };
+
+        // Deterministic Q8_0 row-major tensor generator (dimensions multiples of 64/512 for W8A8).
+        let mk_q8 = |rows: usize, cols: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
+            const SCALES: [(u16, f32); 4] = [
+                (0x2000, 1.0 / 128.0),
+                (0x2400, 1.0 / 64.0),
+                (0x2800, 1.0 / 32.0),
+                (0x2C00, 1.0 / 16.0),
+            ];
+            let mut raw = Vec::with_capacity(rows * (cols / 32) * 34);
+            let mut f32_w = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                for b in 0..(cols / 32) {
+                    let (d_f16, d) = SCALES[(r * 3 + b * 5 + seed) % SCALES.len()];
+                    raw.extend_from_slice(&d_f16.to_le_bytes());
+                    for i in 0..32 {
+                        let q = (((r * 17 + b * 11 + i * 7 + seed * 13) % 15) as i8) - 7;
+                        raw.push(q as u8);
+                        f32_w[r * cols + b * 32 + i] = d * (q as f32);
+                    }
+                }
+            }
+            (raw, f32_w)
+        };
+
+        let (k, m, o, t) = (512usize, 512usize, 512usize, 32usize);
+        let (g_raw, g_f32) = mk_q8(m, k, 1);
+        let (u_raw, u_f32) = mk_q8(m, k, 2);
+        let (d_raw, d_f32) = mk_q8(o, m, 3);
+
+        let ti_g = TensorInfo {
+            name: "blk.0.ffn_gate_shexp.weight".into(),
+            shape: vec![k as u64, m as u64],
+            ty: GgmlType::Q8_0,
+            offset: 0,
+        };
+        let ti_u = TensorInfo {
+            name: "blk.0.ffn_up_shexp.weight".into(),
+            shape: vec![k as u64, m as u64],
+            ty: GgmlType::Q8_0,
+            offset: 0,
+        };
+        let ti_d = TensorInfo {
+            name: "blk.0.ffn_down_shexp.weight".into(),
+            shape: vec![m as u64, o as u64],
+            ty: GgmlType::Q8_0,
+            offset: 0,
+        };
+
+        let mut x = vec![0.0f32; t * k];
+        for r in 0..t {
+            for c in 0..k {
+                x[r * k + c] = 0.04 * ((((r * 13 + c * 7) % 21) as f32) - 10.0);
+            }
+        }
+        // Exact FP32 reference for gate||up and full SwiGLU -> down.
+        let mut gu_ref = vec![0.0f32; t * (2 * m)];
+        let mut mid_ref = vec![0.0f32; t * m];
+        for r in 0..t {
+            for j in 0..m {
+                let mut sg = 0.0f32;
+                let mut su = 0.0f32;
+                for c in 0..k {
+                    sg += x[r * k + c] * g_f32[j * k + c];
+                    su += x[r * k + c] * u_f32[j * k + c];
+                }
+                gu_ref[r * 2 * m + j] = sg;
+                gu_ref[r * 2 * m + m + j] = su;
+                mid_ref[r * m + j] = (sg / (1.0 + (-sg).exp())) * su;
+            }
+        }
+        let mut dn_ref = vec![0.0f32; t * o];
+        for r in 0..t {
+            for j in 0..o {
+                let mut acc = 0.0f32;
+                for c in 0..m {
+                    acc += mid_ref[r * m + c] * d_f32[j * m + c];
+                }
+                dn_ref[r * o + j] = acc;
+            }
+        }
+
+        // Build both same-session (session 0 + 0: fused `W8A8_F_SWIGLU -> down` single batch!)
+        // and cross-session (session 0 + 1: 4-PD boundary fallback!) W8A8 instances.
+        for (cross_sess, two_pass) in [(false, false), (true, false), (false, true)] {
+            let ns = if cross_sess { 2 } else { 1 };
+            let pd_usage = Arc::new(PdUsage::new(ns));
+            let backend: Box<dyn Backend> = Box::new(BoundedBackend {
+                inner: Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, ns, oxn::CAPS_ALL)),
+                usage: Arc::clone(&pd_usage),
+            });
+            let mut ctx = NpuCtx::new(
+                backend,
+                NpuConfig {
+                    budget_bytes: 64 << 20,
+                    kc_max: 0,
+                    ycol: true,
+                    pack_threads: 1,
+                    cpu_rows_pct: 0,
+                    weights: WFmt::W8,
+                    max_blob_bytes: 32 << 20,
+                    audit: false,
+                    act_bytes: 4 << 20,
+                    out_bytes: 8 << 20,
+                },
+            )
+            .unwrap();
+            let gu_rows = InterleavedSwigluWeightRows {
+                gate: GgufWeightRows::new(&ti_g, &g_raw).unwrap(),
+                up: GgufWeightRows::new(&ti_u, &u_raw).unwrap(),
+            };
+            let dn_rows = GgufWeightRows::new(&ti_d, &d_raw).unwrap();
+            let gu_lin = ctx
+                .add_linear_w8a8_rows_on_session_aligned(
+                    "blk.0.ffn_gate_up_shexp.fused",
+                    &gu_rows,
+                    512,
+                    true,
+                    two_pass,
+                    Some(0),
+                    2,
+                )
+                .unwrap()
+                .unwrap();
+            let dn_sess = if cross_sess { 1 } else { 0 };
+            let dn_lin = ctx
+                .add_linear_w8a8_rows_on_session(
+                    "blk.0.ffn_down_shexp.weight",
+                    &dn_rows,
+                    512,
+                    true,
+                    two_pass,
+                    Some(dn_sess),
+                )
+                .unwrap()
+                .unwrap();
+            assert!(gu_lin.dense_fmt().is_w8a8());
+            assert!(dn_lin.dense_fmt().is_w8a8());
+            assert_eq!(gu_lin.session, 0);
+            assert_eq!(dn_lin.session, dn_sess);
+
+            let mut linears = HashMap::new();
+            linears.insert("blk.0.ffn_gate_up_shexp.fused".to_string(), gu_lin);
+            linears.insert("blk.0.ffn_down_shexp.weight".to_string(), dn_lin);
+            let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
+            let ctx = Arc::new(Mutex::new(ctx));
+            let (async_slot, async_cv, async_done, moe_ready, async_thread) =
+                Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+            let w8a8_cfg = oxn::wfmt::W8a8Config {
+                mode: oxn::wfmt::W8a8Mode::Auto,
+                k_blk: 512,
+                fwht64: true,
+                two_pass,
+            };
+            let npu = Qwen4NpuPrefill {
+                ctx,
+                act_bufs,
+                next_act_buf: (0..ns).map(|_| CacheLine(AtomicUsize::new(0))).collect(),
+                last_dense_session: AtomicUsize::new(0),
+                direct_act_enabled: false,
+                direct_act: DirectActSlot::default(),
+                direct_act_hits: AtomicU64::new(0),
+                hc_out_buf: vec![None; ns],
+                hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
+                hc_out_pending: HcOutPending::default(),
+                hc_out_act_hits: AtomicU64::new(0),
+                pd_usage,
+                linears,
+                moe: vec![None; ns],
+                n_trunk_layers: 40,
+                act_bytes: 4 << 20,
+                out_bytes: 8 << 20,
+                vtcm_bytes: 8 << 20,
+                moe_slab_supported: true,
+                moe_gather_rows_supported: true,
+                moe_w4a8_supported: false,
+                moe_w4a8_active: false,
+                hc_chain_supported: true,
+                hc_pre_gated_supported: true,
+                hc_swiglu_supported: true,
+                batch_supported: true,
+                hc_out_act_supported: false,
+                w8a8_supported: true,
+                w8a8_swiglu_supported: true,
+                w8a8_active: true,
+                w8a8_cfg,
+                shexp_w8a8_swiglu: true,
+                mt_bar: SpinBarrier::default(),
+                tile_next: CacheLine(AtomicUsize::new(0)),
+                mt_slot: UnsafeCell::new(MtSlot::default()),
+                async_slot,
+                async_cv,
+                async_done,
+                moe_ready,
+                async_thread: Some(async_thread),
+                pack_err: AtomicBool::new(false),
+                unpack_err: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+                calls: AtomicU64::new(0),
+                rows: AtomicU64::new(0),
+                moe_calls: AtomicU64::new(0),
+                moe_experts: AtomicU64::new(0),
+                moe_zero_copy_experts: AtomicU64::new(0),
+                qsa_attn: QsaAttnState::default(),
+                min_tokens: 32,
+                fmt: WFmt::W8,
+                placed_bytes: 0,
+            };
+
+            assert!(npu.w8a8_active());
+            assert!(npu.shexp_w8a8_swiglu_active());
+            assert_eq!(
+                npu.w8a8_identity(),
+                if two_pass {
+                    "w8a8-2p-swiglu"
+                } else {
+                    "w8a8-3p-swiglu"
+                }
+            );
+
+            // 1. Fused `shexp_chain` (`run_swiglu_and_down` on same session, 2-step on cross session).
+            let mut y = vec![0.0f32; t * o];
+            npu.launch_shexp_chain_mt(
+                "blk.0.ffn_gate_up_shexp.fused",
+                "blk.0.ffn_down_shexp.weight",
+                k,
+                m,
+                o,
+                t,
+                &x,
+                0,
+                1,
+            )
+            .expect("W8A8 shexp_chain launch must succeed");
+            npu.wait_shexp_chain_mt(o, t, y.as_mut_ptr(), 0, 1)
+                .expect("W8A8 shexp_chain wait must succeed");
+            let c_dn = cos(&y, &dn_ref);
+            assert!(
+                c_dn > 0.99,
+                "W8A8 shexp_chain (cross={cross_sess}, 2p={two_pass}) cos={c_dn:.6} <= 0.99"
+            );
+
+            // 2. Standalone `eval` of interleaved `ffn_gate_up_shexp.fused` must transparently
+            //    de-interleave `[g_j, u_j]` back into `[gate; up]` for non-DualPipe drain callers.
+            let mut gu_got = vec![0.0f32; t * (2 * m)];
+            npu.eval(
+                "blk.0.ffn_gate_up_shexp.fused",
+                k,
+                2 * m,
+                t,
+                &x,
+                &mut gu_got,
+            )
+            .expect("standalone W8A8 gate_up eval must succeed");
+            let c_gu = cos(&gu_got, &gu_ref);
+            assert!(
+                c_gu > 0.99,
+                "W8A8 de-interleaved gate_up (cross={cross_sess}, 2p={two_pass}) cos={c_gu:.6} <= 0.99"
+            );
+        }
+    }
+
+    #[test]
+    fn v0517_qwen4_w8a8_gguf_placement_respects_default_off_and_hc_w8() {
+        // Build a minimal valid GGUF v3 file with Qwen4 trunk dense tensors (Q8_0, shapes that
+        // satisfy `is_candidate_tensor`) to exercise `from_backend_and_weights_with_slab` end-to-end.
+        let dir =
+            std::env::temp_dir().join(format!("oxe-v0517-qwen4-w8a8-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let gguf_path = dir.join("mini_qwen4_w8a8.gguf");
+
+        let specs: &[(&str, u64, u64)] = &[
+            ("blk.0.attn_qkv.weight", 2048, 4096),
+            ("blk.0.attn_gate.weight", 2048, 4096),
+            ("blk.0.ssm_out.weight", 4096, 2048),
+            ("blk.0.ffn_gate_shexp.weight", 2048, 512),
+            ("blk.0.ffn_up_shexp.weight", 2048, 512),
+            ("blk.0.ffn_down_shexp.weight", 512, 2048),
+            ("blk.0.hc_attn_down.weight", 2048, 256),
+            ("blk.0.hc_attn_up.weight", 256, 2048),
+            ("blk.1.attn_q.weight", 2048, 4096),
+            ("blk.1.attn_output.weight", 4096, 2048),
+            ("blk.1.attn_k.weight", 2048, 256),
+            ("blk.1.attn_v.weight", 2048, 256),
+            ("blk.1.indexer.q_proj.weight", 2048, 256),
+            ("blk.1.indexer.k_proj.weight", 2048, 128),
+        ];
+        // Write GGUF v3 header + tensor infos + aligned zero-filled Q8_0 data.
+        let mut hdr = Vec::<u8>::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        hdr.extend_from_slice(&(specs.len() as u64).to_le_bytes()); // n_tensors
+        hdr.extend_from_slice(&0u64.to_le_bytes()); // n_kv = 0
+        let mut rel_off = 0u64;
+        let mut tensor_lens = Vec::with_capacity(specs.len());
+        for &(name, k, o) in specs {
+            hdr.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            hdr.extend_from_slice(name.as_bytes());
+            hdr.extend_from_slice(&2u32.to_le_bytes()); // ndims = 2
+            hdr.extend_from_slice(&k.to_le_bytes());
+            hdr.extend_from_slice(&o.to_le_bytes());
+            hdr.extend_from_slice(&8u32.to_le_bytes()); // GGML_TYPE_Q8_0 = 8
+            hdr.extend_from_slice(&rel_off.to_le_bytes());
+            let nbytes = (k / 32) * 34 * o;
+            let padded = nbytes.div_ceil(32) * 32;
+            tensor_lens.push((nbytes, padded));
+            rel_off += padded;
+        }
+        let data_off = hdr.len().div_ceil(32) * 32;
+        hdr.resize(data_off, 0);
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&gguf_path).expect("create temp gguf");
+            f.write_all(&hdr).unwrap();
+            let total_data: u64 = tensor_lens.iter().map(|&(_, p)| p).sum();
+            f.set_len(data_off as u64 + total_data).unwrap();
+        }
+        let gfile = gguf::Gguf::open(&gguf_path).expect("open temp gguf");
+        let tensors: Vec<(usize, TensorInfo)> = gfile
+            .header
+            .tensors
+            .iter()
+            .cloned()
+            .map(|t| (0usize, t))
+            .collect();
+        let weights = gguf::qwen4::Weights {
+            files: vec![gfile],
+            tensors,
+            mtp_tensors: Vec::new(),
+            resident_bytes: 0,
+            multipliers: [0; 3],
+            offsets: [0; 16],
+            vocab: [0; 16],
+            eos: 0,
+        };
+        let mut candidates: Vec<(usize, &TensorInfo)> = weights
+            .tensors
+            .iter()
+            .filter(|(_, t)| is_candidate_tensor(t))
+            .map(|(s, t)| (*s, t))
+            .collect();
+        candidates.sort_by_key(|(_, t)| candidate_priority(t));
+
+        // 1. `OXN_W8A8=off` (default `:strict`): zero W8A8 linears, identity == "off".
+        {
+            let _g = TestW8a8ConfigGuard::set(oxn::wfmt::W8a8Config::default());
+            let npu = Qwen4NpuPrefill::from_backend_and_weights_with_slab(
+                &weights,
+                &candidates,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 2, oxn::CAPS_ALL)),
+                WFmt::W8,
+                256 << 20,
+                32,
+                1,
+                32 << 20,
+            )
+            .expect("strict placement");
+            assert!(!npu.w8a8_active());
+            assert!(!npu.shexp_w8a8_swiglu_active());
+            assert_eq!(npu.w8a8_identity(), "off");
+            for (name, lin) in &npu.linears {
+                assert_eq!(
+                    lin.dense_fmt(),
+                    oxn::wfmt::DenseWFmt::W8,
+                    "strict mode must keep {name} on W8"
+                );
+            }
+        }
+
+        // 2. `OXN_W8A8=auto` with `CAPS_ALL` across 2 sessions:
+        //    dense linears + shexp (`W8A8_F_SWIGLU`) -> W8A8; HC chain weights stay W8!
+        {
+            let _g = TestW8a8ConfigGuard::set(oxn::wfmt::W8a8Config::safe_auto());
+            let npu = Qwen4NpuPrefill::from_backend_and_weights_with_slab(
+                &weights,
+                &candidates,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 2, oxn::CAPS_ALL)),
+                WFmt::W8,
+                256 << 20,
+                32,
+                1,
+                32 << 20,
+            )
+            .expect("W8A8 placement");
+            assert!(npu.w8a8_active());
+            assert!(npu.shexp_w8a8_swiglu_active());
+            assert_eq!(npu.w8a8_identity(), "w8a8-3p-swiglu");
+            for name in [
+                "blk.0.attn_qkv_gate.fused",
+                "blk.0.ssm_out.weight",
+                "blk.0.ffn_gate_up_shexp.fused",
+                "blk.0.ffn_down_shexp.weight",
+                "blk.1.attn_q.weight",
+                "blk.1.attn_output.weight",
+                "blk.1.attn_kv_index_qk.fused",
+            ] {
+                let lin = npu
+                    .linears
+                    .get(name)
+                    .unwrap_or_else(|| panic!("missing placed linear {name}"));
+                assert!(
+                    lin.dense_fmt().is_w8a8(),
+                    "{name} must use W8A8 under OXN_W8A8=auto (got {:?})",
+                    lin.dense_fmt()
+                );
+            }
+            for hc_name in ["blk.0.hc_attn_down.weight", "blk.0.hc_attn_up.weight"] {
+                let lin = npu.linears.get(hc_name).unwrap();
+                assert_eq!(
+                    lin.dense_fmt(),
+                    oxn::wfmt::DenseWFmt::W8,
+                    "{hc_name} must remain W8 for OXN_OP_HC_CHAIN"
+                );
+            }
+            // Same owning session for shexp pair!
+            assert_eq!(
+                npu.linears["blk.0.ffn_gate_up_shexp.fused"].session,
+                npu.linears["blk.0.ffn_down_shexp.weight"].session
+            );
+        }
+
+        // 3. `OXN_W8A8=auto` on skeleton lacking `CAP_W8A8_SWIGLU`: dense linears still run W8A8,
+        //    shexp stays W8 for `OXN_HC_F_SWIGLU`, identity == `"w8a8-3p"`.
+        {
+            let _g = TestW8a8ConfigGuard::set(oxn::wfmt::W8a8Config::safe_auto());
+            let caps = oxn::CAPS_ALL & !oxn::CAP_W8A8_SWIGLU;
+            let npu = Qwen4NpuPrefill::from_backend_and_weights_with_slab(
+                &weights,
+                &candidates,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, caps)),
+                WFmt::W8,
+                256 << 20,
+                32,
+                1,
+                32 << 20,
+            )
+            .expect("W8A8 without swiglu cap placement");
+            assert!(npu.w8a8_active());
+            assert!(!npu.shexp_w8a8_swiglu_active());
+            assert_eq!(npu.w8a8_identity(), "w8a8-3p");
+            assert!(npu.linears["blk.0.attn_qkv_gate.fused"]
+                .dense_fmt()
+                .is_w8a8());
+            assert!(npu.linears["blk.0.ssm_out.weight"].dense_fmt().is_w8a8());
+            assert_eq!(
+                npu.linears["blk.0.ffn_gate_up_shexp.fused"].dense_fmt(),
+                oxn::wfmt::DenseWFmt::W8
+            );
+            assert_eq!(
+                npu.linears["blk.0.ffn_down_shexp.weight"].dense_fmt(),
+                oxn::wfmt::DenseWFmt::W8
+            );
+        }
+
+        let _ = std::fs::remove_file(&gguf_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
