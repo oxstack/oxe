@@ -53,9 +53,10 @@ submissions and reduce overlap. Device performance needs remeasurement.
 The server can group multiple ubatches per cancellation check. With W8
 active, graph widths also affect the dense-causal attention decision,
 DualPipe split and expert histogram. Qwen4 NPU passes now have a fixed
-2,048-row maximum inside the request. The 5,503 quiet rows before the
-last prompt token split into 2,048 + 2,048 + 1,407 with either requested
-ubatch size. Cache identities changed to exclude prior prefill arithmetic.
+2,048-row maximum inside the request. Default folded prefill splits
+5,504 rows into 2,048 + 2,048 + 1,408 at either requested ubatch size.
+With a separate final token, the quiet prefix splits into 2,048 + 2,048 +
+1,407 and the final pass has one row. Cache identities changed to exclude prior prefill arithmetic.
 
 ## Release boundary
 
@@ -67,6 +68,29 @@ fresh processes, prefix reuse disabled and 65 greedy outputs. Compare
 the target logits and IDs for both ubatch settings, plain and speculative
 decoding and the two cache quotas. The M2 cannot establish the cause
 of that individual device run.
+
+### Device replay procedure
+
+The ignored server test below is an engine-level diagnostic for a device
+build. It was not run on M2. Set `OXE_MODEL_QWEN4` to the first target
+shard and `OXE_DFLASH2_MODEL` to the BF16 draft. Use the original gate's
+device environment with `MemorySwapMax=0` and the default folded tail.
+
+```sh
+cargo test --release --locked -p server --features flash-npu-device --lib \
+    qwen4_engine::qwen4_strict_gate::device_replay -- --exact --ignored --nocapture
+```
+
+The test checks the tokenized Rust source against the input SHA-256 in
+the original CSV. It runs eight serial children with a fresh engine each
+time. Four compare the winner and SHA-256 of every FP32 vocabulary row
+for 65 greedy outputs across plain and DFlash2 at both ubatch sizes.
+Four repeat the ID comparison with the optimized argmax APIs. The test
+reports the first differing position per case. It requires W8, 331
+linears, device activity, and at least two distinct automatically sized
+partial quotas among the full-logit runs. It cannot force the exact
+235/244 pair. Read the printed quotas before attributing a result to
+those settings. The original HTTP gate remains a separate release check.
 
 ## Native checks
 
@@ -143,6 +167,9 @@ No Wave 7 candidate was enabled or retained.
 `cargo test --locked --workspace --no-fail-fast` finished with 1,522
 passed, zero failed and 93 ignored. The separate NPU-prefill library
 run passed 243 tests with seven ignored, including the large quota test
-run separately above. All 38 enabled Qwen4 server tests with
-`flash-npu` passed. Formatting, both environment documentation tests
-and the tree scan passed.
+run separately above. The follow-up `flash-npu` server run filtered
+to `qwen4_engine::` passed 53 tests with four ignored. A synthetic
+fresh-process check preserved all 65 row fingerprints. The comparison
+test caught a one-ULP change in a losing logit at position 51 before
+the first changed winner at position 52. These are injected differences.
+Formatting, both environment documentation tests and the tree scan passed.

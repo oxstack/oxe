@@ -6375,6 +6375,10 @@ fn state_io_error(error: std::io::Error) -> EngineError {
     EngineError(format!("Qwen4 cache state: {error}"))
 }
 
+#[cfg(all(test, feature = "flash-npu"))]
+#[path = "tests_qwen4_strict_gate.rs"]
+mod qwen4_strict_gate;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6400,17 +6404,20 @@ mod tests {
 
     #[test]
     fn qwen4_npu_graph_passes_ignore_ubatch_grouping() {
-        // Quiet prefix followed by the isolated final prompt token.
-        let tokens = vec![0u32; 5503];
-        assert_eq!(graph_passes(&tokens, false).len(), 1);
-        for ub in [2048, 4096] {
-            for count in [1, crate::generate::CANCEL_UBATCHES, 4] {
-                let passes: Vec<_> = tokens
-                    .chunks(ub * count)
-                    .flat_map(|call| graph_passes(call, true))
-                    .map(<[u32]>::len)
-                    .collect();
-                assert_eq!(passes, [2048, 2048, 1407]);
+        // The default folds the final token into the last pass. Also cover
+        // the optional isolated T=1 tail and checkpoint before that token.
+        for n in [5504, 5503] {
+            let tokens = vec![0u32; n];
+            assert_eq!(graph_passes(&tokens, false).len(), 1);
+            for ub in [2048, 4096] {
+                for count in [1, crate::generate::CANCEL_UBATCHES, 4] {
+                    let passes: Vec<_> = tokens
+                        .chunks(ub * count)
+                        .flat_map(|call| graph_passes(call, true))
+                        .map(<[u32]>::len)
+                        .collect();
+                    assert_eq!(passes, [2048, 2048, n - 4096]);
+                }
             }
         }
     }

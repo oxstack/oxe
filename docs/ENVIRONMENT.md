@@ -240,6 +240,8 @@ Read only by tests, ignored tests and benches, never by a serving process.
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_MODEL_QWEN4` | server/src/tests_qwen4_strict_gate.rs, server/src/qwen4_engine.rs | path to the first target GGUF shard | Qwen4 real-model parity tests | test |
+| `OXE_TEST_QWEN4_REPLAY` | server/src/tests_qwen4_strict_gate.rs | internal JSON tuple of ubatch, speculative flag and full-logit flag | passed by the Qwen4 replay parent to one child only | test |
 | `OXE_TEST_MODEL` | server/src/tests.rs | path to a model GGUF | model for server tests that need one | test |
 | `OXE_TEST_DRAFT` | server/src/tests_horizon.rs | path to matching DSpark or DFlash2 GGUF | draft for the ignored paired strict decode tests with `OXE_TEST_MODEL` | test |
 | `OXE_TEST_CPUS` | server/src/tests.rs | CPU list; default `0-7` | CPUs for those server tests | test |
