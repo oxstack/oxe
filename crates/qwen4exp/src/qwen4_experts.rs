@@ -211,24 +211,28 @@ impl W4a8LayerHotCache {
     }
 }
 
-/// Minimum post-load `MemAvailable` headroom floor (5 GiB) below which `W4a8HostBank` refuses
-/// to allocate, keeping 32 GiB `MemorySwapMax=0` hosts strictly OOM-immune.
+/// Minimum OS `MemAvailable` headroom floor (2.50 GiB) kept strictly intact when carving
+/// `W4a8HostBank` BEFORE `cpu_arena` sizing, keeping 32 GiB `MemorySwapMax=0` hosts OOM-immune.
 #[cfg(feature = "npu-prefill")]
-const W4A8_HOST_BANK_SAFETY_FLOOR_BYTES: u64 = 5u64 << 30;
-/// Default upper cap (3 GiB) on the on-demand `W4a8HostBank` cache when `OXE_W4A8_HOST_BANK_MB`
-/// is unset (`min(post_load_avail - 5 GiB, 3 GiB)`).
+const W4A8_HOST_BANK_SAFETY_FLOOR_BYTES: u64 = 2560u64 << 20;
+/// Default upper cap (2.50 GiB ≈ 1,680 zero-repack slots) on the on-demand `W4a8HostBank` cache
+/// when `OXE_W4A8_HOST_BANK_MB` is unset (`min(2.50 GiB, avail_for_experts_after_hot / 4)`).
 #[cfg(feature = "npu-prefill")]
-const W4A8_HOST_BANK_DEFAULT_MAX_BYTES: u64 = 3u64 << 30;
+const W4A8_HOST_BANK_DEFAULT_MAX_BYTES: u64 = 2560u64 << 20;
 
-/// Compute the byte budget for Qwen4's RAM-headroom-bounded `W4a8HostBank`:
-/// - `OXE_W4A8_HOST_BANK_MB=0|off|false|no`: disabled (`0`).
-/// - Unset / empty / unparsable: `min(post_load_avail - 5 GiB, 3 GiB, max_useful)`.
-/// - Positive integer MiB `N`: `min(N MiB, post_load_avail - 5 GiB, max_useful)`.
-/// Always bounded strictly below `post_load_avail - 5 GiB` so `MemorySwapMax=0` hosts never OOM.
+/// Compute the byte budget for Qwen4's pre-arena-carved, RAM-headroom-bounded `W4a8HostBank`:
+/// - `OXE_W4A8_HOST_BANK_MB=0|off|false|no` or `n_w4a8_layers == 0`: disabled (`0`).
+/// - `avail_for_experts_after_hot` is the RAM pool left for `cpu_arena + w4a8_host_bank` AFTER
+///   reserving `max(os_floor, 2.50 GiB) + kv_budget_bytes + w4a8_hot_tier_bytes`.
+/// - `min_cpu_arena_bytes` is always preserved for `cpu_arena` so `cpu_arena + w4a8_host_bank`
+///   never overflows `free_for_experts`.
+/// - Unset / empty / unparsable: `min(2.50 GiB, avail_for_experts_after_hot / 4, carvable, max_useful)`.
+/// - Positive integer MiB `N`: `min(N MiB, carvable, max_useful)`.
 #[cfg(feature = "npu-prefill")]
 fn resolve_w4a8_host_bank_budget(
     env_val: Option<&str>,
-    post_load_avail_bytes: u64,
+    avail_for_experts_after_hot: u64,
+    min_cpu_arena_bytes: u64,
     n_w4a8_layers: usize,
 ) -> usize {
     if n_w4a8_layers == 0 {
@@ -237,13 +241,16 @@ fn resolve_w4a8_host_bank_budget(
     let max_useful = n_w4a8_layers
         .saturating_mul(EXPERTS)
         .saturating_mul(W4A8_EXP_BYTES);
-    let headroom = post_load_avail_bytes
-        .saturating_sub(W4A8_HOST_BANK_SAFETY_FLOOR_BYTES)
+    let carvable = avail_for_experts_after_hot
+        .saturating_sub(min_cpu_arena_bytes)
         .min(usize::MAX as u64) as usize;
-    if headroom < W4A8_EXP_BYTES {
+    if carvable < W4A8_EXP_BYTES {
         return 0;
     }
-    let default_cap = (W4A8_HOST_BANK_DEFAULT_MAX_BYTES as usize).min(headroom);
+    let quarter = (avail_for_experts_after_hot / 4).min(usize::MAX as u64) as usize;
+    let default_cap = (W4A8_HOST_BANK_DEFAULT_MAX_BYTES as usize)
+        .min(quarter)
+        .min(carvable);
     let requested = match env_val.map(str::trim) {
         None | Some("") => default_cap,
         Some(v) => {
@@ -258,7 +265,51 @@ fn resolve_w4a8_host_bank_budget(
             }
         }
     };
-    requested.min(headroom).min(max_useful)
+    requested.min(carvable).min(max_useful)
+}
+
+/// Pre-arena budget split for `W4a8HostBank` and `cpu_arena` (`(bank_budget, quota, cache_bytes)`).
+///
+/// - When `any_layer_w4a8` is `false` (`OXN_W4A8_MOE=off`, default `:strict`): reserves `0 B` for
+///   `W4a8HostBank` and gives `cpu_arena` the full `free_for_experts`.
+/// - When `any_layer_w4a8` is `true` (`OXN_W4A8_MOE=auto|1`): carves `W4a8HostBank` **BEFORE**
+///   sizing `cpu_arena` `quota`, subtracting `w4a8_alloc_bytes + bank_budget` (plus any extra
+///   margin needed to keep at least `max(os_floor, 2.50 GiB)` OS headroom) so total
+///   `cpu_arena + w4a8_host_bank + w4a8_hot_tier + kv` stays strictly inside the OS safety floor
+///   while reliably activating `~1,000–1,680` demand-paged zero-repack slots on 32 GiB hosts.
+#[cfg(feature = "npu-prefill")]
+#[allow(clippy::too_many_arguments)]
+fn plan_w4a8_pre_arena_budgets(
+    env_val: Option<&str>,
+    any_layer_w4a8: bool,
+    n_w4a8_layers: usize,
+    free_for_experts: u64,
+    os_floor: u64,
+    w4a8_alloc_bytes: u64,
+    total_sidecar_bytes: u64,
+    sum_slot: usize,
+) -> (usize, usize, usize) {
+    let min_budget = (2u64 << 30).min(total_sidecar_bytes);
+    let min_cpu_arena = ((32usize * sum_slot) as u64).max(min_budget);
+    if !any_layer_w4a8 || n_w4a8_layers == 0 {
+        let budget = free_for_experts.clamp(min_budget, total_sidecar_bytes);
+        let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
+        return (0, quota, quota * sum_slot);
+    }
+    let extra_floor = W4A8_HOST_BANK_SAFETY_FLOOR_BYTES.saturating_sub(os_floor);
+    let avail_after_hot = free_for_experts
+        .saturating_sub(extra_floor)
+        .saturating_sub(w4a8_alloc_bytes);
+    let bank_budget =
+        resolve_w4a8_host_bank_budget(env_val, avail_after_hot, min_cpu_arena, n_w4a8_layers);
+    let cpu_pool = if bank_budget > 0 {
+        avail_after_hot.saturating_sub(bank_budget as u64)
+    } else {
+        free_for_experts.saturating_sub(w4a8_alloc_bytes)
+    };
+    let budget = cpu_pool.clamp(min_budget, total_sidecar_bytes);
+    let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
+    (bank_budget, quota, quota * sum_slot)
 }
 
 #[cfg(feature = "npu-prefill")]
@@ -2112,7 +2163,7 @@ struct Shared {
     #[cfg(feature = "npu-prefill")]
     w4a8_hot: Vec<W4a8LayerHotCache>,
     /// RAM-headroom-bounded on-demand host cache of packed `OXN_MOE_W_W4A8` experts (`None` when
-    /// `OXN_W4A8_MOE=off`, `OXE_W4A8_HOST_BANK_MB=0`, or post-load `MemAvailable <= 5 GiB`).
+    /// `OXN_W4A8_MOE=off`, `OXE_W4A8_HOST_BANK_MB=0`, or insufficient RAM above OS floor).
     #[cfg(feature = "npu-prefill")]
     w4a8_host_bank: Option<W4a8HostBank>,
 }
@@ -2828,7 +2879,13 @@ impl Qwen4Experts {
         // deduct those bytes from `free_for_experts` before sizing `quota` so RSS stays bounded.
         // When W4A8 is off (default `:strict`), keep the exact existing unified hot-tier path.
         #[cfg(feature = "npu-prefill")]
-        let (hot_slices, quota, cache_bytes, main_n) = if any_layer_w4a8 {
+        let w4a8_bank_env = if any_layer_w4a8 {
+            std::env::var("OXE_W4A8_HOST_BANK_MB").ok()
+        } else {
+            None
+        };
+        #[cfg(feature = "npu-prefill")]
+        let (hot_slices, quota, cache_bytes, main_n, w4a8_host_bank_budget) = if any_layer_w4a8 {
             let hot_req_slots: Vec<usize> = geom
                 .iter()
                 .enumerate()
@@ -2875,17 +2932,26 @@ impl Qwen4Experts {
                     }
                 })
                 .sum();
-            let budget = free_for_experts
-                .saturating_sub(w4a8_alloc_bytes)
-                .clamp(2u64 << 30, total_sidecar_bytes);
-            let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
-            let cache_bytes = quota * sum_slot;
+            let n_w4a8_layers = layer_w4a8.iter().filter(|&&b| b).count();
+            // Carve `W4a8HostBank` BEFORE sizing `cpu_arena` `quota` so `cpu_arena` cannot consume
+            // all headroom down to `os_floor` and starve `W4a8HostBank`, while keeping total
+            // `cpu_arena + w4a8_host_bank + w4a8_hot_tier + kv` strictly inside the OS floor.
+            let (bank_budget, quota, cache_bytes) = plan_w4a8_pre_arena_budgets(
+                w4a8_bank_env.as_deref(),
+                true,
+                n_w4a8_layers,
+                free_for_experts,
+                os_floor,
+                w4a8_alloc_bytes,
+                total_sidecar_bytes,
+                sum_slot,
+            );
             let win_n = if quota < EXPERTS && quota >= 48 {
                 (quota / 8).clamp(16, 24)
             } else {
                 0
             };
-            (slices, quota, cache_bytes, quota - win_n)
+            (slices, quota, cache_bytes, quota - win_n, bank_budget)
         } else {
             let budget = free_for_experts.clamp(2u64 << 30, total_sidecar_bytes);
             let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
@@ -2918,7 +2984,7 @@ impl Qwen4Experts {
             } else {
                 Vec::new()
             };
-            (slices, quota, cache_bytes, main_n)
+            (slices, quota, cache_bytes, main_n, 0usize)
         };
         #[cfg(not(feature = "npu-prefill"))]
         let (quota, cache_bytes) = {
@@ -3138,28 +3204,29 @@ impl Qwen4Experts {
         #[cfg(feature = "npu-prefill")]
         let w4a8_host_bank: Option<W4a8HostBank> = if any_layer_w4a8 {
             let n_w4a8_layers = layer_w4a8.iter().filter(|&&b| b).count();
-            let post_load_avail = mi
-                .avail
+            let eff_floor = os_floor.max(W4A8_HOST_BANK_SAFETY_FLOOR_BYTES);
+            let bank = W4a8HostBank::new(w4a8_host_bank_budget, LAYERS, W4A8_EXP_BYTES);
+            let bank_mapped = bank.as_ref().map(|b| b.mapped_bytes()).unwrap_or(0) as u64;
+            let post_load_avail = effective_avail
                 .saturating_sub(arena_bytes as u64)
                 .saturating_sub(w4a8_hot_tier_bytes as u64)
+                .saturating_sub(bank_mapped)
                 .saturating_sub(kv_budget_bytes);
-            let env_val = std::env::var("OXE_W4A8_HOST_BANK_MB").ok();
-            let bank_budget =
-                resolve_w4a8_host_bank_budget(env_val.as_deref(), post_load_avail, n_w4a8_layers);
-            let bank = W4a8HostBank::new(bank_budget, LAYERS, W4A8_EXP_BYTES);
             if let Some(ref b) = bank {
                 eprintln!(
-                    "qwen4-r4: W4A8 host bank armed ({:.2} GiB budget, {} slots across {} layers, post-load MemAvailable {:.2} GiB, 5.00 GiB safety floor — demand-paged zero-repack cache)",
+                    "qwen4-r4: W4A8 host bank armed ({:.2} GiB pre-arena budget, {} slots across {} layers, post-load headroom {:.2} GiB, {:.2} GiB OS floor — demand-paged zero-repack cache)",
                     b.mapped_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
                     b.capacity,
                     n_w4a8_layers,
                     post_load_avail as f64 / (1024.0 * 1024.0 * 1024.0),
+                    eff_floor as f64 / (1024.0 * 1024.0 * 1024.0),
                 );
-            } else if bank_budget == 0 {
+            } else if w4a8_host_bank_budget == 0 {
                 eprintln!(
-                    "qwen4-r4: W4A8 host bank inactive (OXE_W4A8_HOST_BANK_MB={:?}, post-load MemAvailable {:.2} GiB, 5.00 GiB floor); using on-the-fly 1-pass W4A8 pack",
-                    env_val.as_deref().unwrap_or("auto"),
+                    "qwen4-r4: W4A8 host bank inactive (OXE_W4A8_HOST_BANK_MB={:?}, post-load headroom {:.2} GiB, {:.2} GiB OS floor); using on-the-fly 1-pass W4A8 pack",
+                    w4a8_bank_env.as_deref().unwrap_or("auto"),
                     post_load_avail as f64 / (1024.0 * 1024.0 * 1024.0),
+                    eff_floor as f64 / (1024.0 * 1024.0 * 1024.0),
                 );
             }
             bank
@@ -13401,54 +13468,161 @@ mod tests {
     fn v0517_w4a8_host_bank_budget_math() {
         let gib = 1u64 << 30;
         let mib = 1usize << 20;
+        let min_cpu = 2 * gib;
 
-        // 1. Strict 5 GiB safety floor: post-load `MemAvailable <= 5 GiB` always returns 0 (OOM-immune).
-        assert_eq!(resolve_w4a8_host_bank_budget(None, 0, LAYERS), 0);
-        assert_eq!(resolve_w4a8_host_bank_budget(None, 5 * gib, LAYERS), 0);
+        // 1. When avail_after_hot <= min_cpu_arena, carvable == 0 -> always returns 0 (OOM-immune).
+        assert_eq!(resolve_w4a8_host_bank_budget(None, 0, min_cpu, LAYERS), 0);
         assert_eq!(
-            resolve_w4a8_host_bank_budget(Some("2048"), 5 * gib, LAYERS),
+            resolve_w4a8_host_bank_budget(None, min_cpu, min_cpu, LAYERS),
+            0
+        );
+        assert_eq!(
+            resolve_w4a8_host_bank_budget(Some("2048"), min_cpu, min_cpu, LAYERS),
             0
         );
 
-        // 2. Default (unset) is `min(post_load_avail - 5 GiB, 3 GiB)`.
+        // 2. Default (unset) is `min(2.50 GiB, avail_after_hot / 4, carvable)`.
         assert_eq!(
-            resolve_w4a8_host_bank_budget(None, 7 * gib, LAYERS),
-            2usize << 30
+            resolve_w4a8_host_bank_budget(None, 6 * gib, min_cpu, LAYERS),
+            1536 * mib // 6 GiB / 4 = 1.5 GiB < 2.5 GiB
         );
         assert_eq!(
-            resolve_w4a8_host_bank_budget(None, 20 * gib, LAYERS),
-            3usize << 30
+            resolve_w4a8_host_bank_budget(None, 20 * gib, min_cpu, LAYERS),
+            2560 * mib // capped at 2.50 GiB
         );
 
         // 3. `OXE_W4A8_HOST_BANK_MB=0|off|false` explicitly disables the bank.
         for off in ["0", "off", "OFF", "false", "no"] {
             assert_eq!(
-                resolve_w4a8_host_bank_budget(Some(off), 20 * gib, LAYERS),
+                resolve_w4a8_host_bank_budget(Some(off), 20 * gib, min_cpu, LAYERS),
                 0
             );
         }
 
-        // 4. Explicit positive MiB override respects both the requested cap and the 5 GiB safety floor.
+        // 4. Explicit positive MiB override respects both requested cap and carvable headroom.
         assert_eq!(
-            resolve_w4a8_host_bank_budget(Some("1024"), 20 * gib, LAYERS),
+            resolve_w4a8_host_bank_budget(Some("1024"), 20 * gib, min_cpu, LAYERS),
             1024 * mib
         );
         assert_eq!(
-            resolve_w4a8_host_bank_budget(Some("6144"), 20 * gib, LAYERS),
+            resolve_w4a8_host_bank_budget(Some("6144"), 20 * gib, min_cpu, LAYERS),
             6144 * mib
         );
-        // Oversized request on tight 32 GiB host (7 GiB post-load avail) clamps to 2 GiB headroom!
+        // Oversized request on tight pool (4 GiB avail, 2 GiB min_cpu) clamps to 2 GiB carvable!
         assert_eq!(
-            resolve_w4a8_host_bank_budget(Some("8192"), 7 * gib, LAYERS),
+            resolve_w4a8_host_bank_budget(Some("8192"), 4 * gib, min_cpu, LAYERS),
             2usize << 30
         );
 
         // 5. Never exceeds `n_w4a8_layers * EXPERTS * W4A8_EXP_BYTES`, and 0 layers -> 0.
-        assert_eq!(resolve_w4a8_host_bank_budget(None, 20 * gib, 0), 0);
+        assert_eq!(resolve_w4a8_host_bank_budget(None, 20 * gib, min_cpu, 0), 0);
         assert_eq!(
-            resolve_w4a8_host_bank_budget(Some("4096"), 20 * gib, 1),
+            resolve_w4a8_host_bank_budget(Some("4096"), 20 * gib, min_cpu, 1),
             EXPERTS * W4A8_EXP_BYTES
         );
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn v0518_w4a8_host_bank_pre_arena_carving_32gib() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        // Simulated 32 GiB Snapdragon X host:
+        // - ~24 GiB MemAvailable before expert cache load
+        // - ~19 GiB Q4_K sidecar (40 layers * 256 experts * ~1.90 MiB/expert -> sum_slot = 76 MiB)
+        // - 1.0 GiB KV budget, 2.25 GiB os_floor (MemorySwapMax=0, no swap), 1.0 GiB W4A8 hot tier
+        let avail_before_load = 24 * gib;
+        let kv_budget = gib;
+        let os_floor = 2304 * mib; // 2.25 GiB
+        let free_for_experts = avail_before_load - os_floor - kv_budget; // 20.75 GiB
+        let sum_slot = (76 * mib) as usize;
+        let total_sidecar = (EXPERTS * sum_slot) as u64; // 19.0 GiB
+        let w4a8_hot_tier = gib;
+
+        // 1. OXN_W4A8_MOE=auto|1 (any_layer_w4a8=true): pre-arena carving activates cleanly!
+        let (bank_budget, quota, cpu_arena_bytes) = plan_w4a8_pre_arena_budgets(
+            None,
+            true,
+            LAYERS,
+            free_for_experts,
+            os_floor,
+            w4a8_hot_tier,
+            total_sidecar,
+            sum_slot,
+        );
+        assert_eq!(bank_budget, (2560 * mib) as usize);
+        let bank = W4a8HostBank::new(bank_budget, LAYERS, W4A8_EXP_BYTES)
+            .expect("W4a8HostBank must activate on 32 GiB host");
+        assert!(
+            (1000..=1700).contains(&bank.capacity),
+            "expected ~1,000-1,680 zero-repack slots on 32 GiB host, got {}",
+            bank.capacity
+        );
+        assert!(
+            matches!(bank.backing, HostBankBacking::Arena(_)),
+            "W4a8HostBank must stay demand-paged THP Arena"
+        );
+        let total_expert_mem =
+            (cpu_arena_bytes as u64) + (bank.mapped_bytes() as u64) + w4a8_hot_tier;
+        assert!(
+            total_expert_mem <= free_for_experts,
+            "cpu_arena ({cpu_arena_bytes}) + bank ({}) + hot ({w4a8_hot_tier}) must stay <= free_for_experts ({free_for_experts})",
+            bank.mapped_bytes()
+        );
+        let remaining_os_headroom = avail_before_load - total_expert_mem - kv_budget;
+        assert!(
+            remaining_os_headroom >= W4A8_HOST_BANK_SAFETY_FLOOR_BYTES,
+            "remaining OS headroom ({remaining_os_headroom}) must stay >= 2.50 GiB floor"
+        );
+        assert!(
+            quota >= 200,
+            "32 GiB host should keep high CPU arena residency alongside W4a8HostBank, got {quota}/{EXPERTS}"
+        );
+
+        // 2. OXN_W4A8_MOE=off (any_layer_w4a8=false): MUST reserve 0 B for W4a8HostBank!
+        let (bank_off, quota_off, arena_off) = plan_w4a8_pre_arena_budgets(
+            None,
+            false,
+            0,
+            free_for_experts,
+            os_floor,
+            0,
+            total_sidecar,
+            sum_slot,
+        );
+        assert_eq!(bank_off, 0);
+        assert_eq!(quota_off, EXPERTS);
+        assert_eq!(arena_off as u64, total_sidecar);
+
+        // 3. Explicit OXE_W4A8_HOST_BANK_MB=1024 is respected and stays inside free_for_experts.
+        let (bank_1g, quota_1g, arena_1g) = plan_w4a8_pre_arena_budgets(
+            Some("1024"),
+            true,
+            LAYERS,
+            free_for_experts,
+            os_floor,
+            w4a8_hot_tier,
+            total_sidecar,
+            sum_slot,
+        );
+        assert_eq!(bank_1g, gib as usize);
+        assert!((arena_1g as u64) + (bank_1g as u64) + w4a8_hot_tier <= free_for_experts);
+        assert!(quota_1g > quota);
+
+        // 4. Explicit OXE_W4A8_HOST_BANK_MB=0 disables the bank without deducting extra_floor.
+        let (bank_dis, quota_dis, arena_dis) = plan_w4a8_pre_arena_budgets(
+            Some("0"),
+            true,
+            LAYERS,
+            free_for_experts,
+            os_floor,
+            w4a8_hot_tier,
+            total_sidecar,
+            sum_slot,
+        );
+        assert_eq!(bank_dis, 0);
+        assert!(quota_dis >= quota_1g);
+        assert!((arena_dis as u64) + w4a8_hot_tier <= free_for_experts);
     }
 
     #[cfg(feature = "npu-prefill")]
