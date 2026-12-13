@@ -5,6 +5,7 @@
 pub mod api;
 pub mod batch;
 pub mod cache;
+mod cow_pool;
 pub mod echo;
 pub mod engine;
 pub mod fair;

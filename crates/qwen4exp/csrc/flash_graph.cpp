@@ -239,6 +239,9 @@ struct fg_model {
 // Plain T=1 keeps its own gallocr; all verify widths T=1..25 share ONE `verify_galloc` and single-owner DecCache::meta
 // (switching verify_galloc_owner resets old_owner so at most one verify slot holds ~11.5 MiB meta at any time).
 constexpr int FG_GRAPH_SLOTS = 25;
+constexpr float GDN_DELTA_TAG = -1.0f;
+#include "pending_gdn.inc"
+using GdnPending = PendingGdn<>;
 
 struct fg_ctx;
 
@@ -529,6 +532,7 @@ struct fg_ctx {
     }
     int gdn_bank = 0;
     bool gdn_delta_replay = true;
+    mutable GdnPending deferred; // serialization can materialize logically committed state
     void * s_alt_mem = nullptr;
     size_t s_alt_bytes = 0;
     float * s_alt_ptr[N_LAYER] = {};
@@ -575,6 +579,9 @@ struct fg_ctx {
         s_alt_bytes = total;
         char * p = (char *) mem;
         const int64_t hv = m->shape.value_heads;
+        const char * defer = std::getenv("OXE_GDN_DELTA_REPLAY");
+        if (defer && std::strcmp(defer, "defer") == 0 && n_rec == 30 && hv == 32 && gdn_delta_replay)
+            deferred.reserve();
         for (int il = 0; il < m->shape.layers; ++il) {
             if (!s_l[il]) continue;
             s_alt_ptr[il] = (float *) p;
@@ -600,7 +607,14 @@ struct fg_ctx {
 #pragma omp parallel for schedule(static) num_threads(nr < max_t ? (nr > 0 ? nr : 1) : max_t)
         for (int i = 0; i < nr; ++i) {
             const int il = rec[i];
-            std::memcpy(s_l[il]->data, s_alt_ptr[il], layer_bytes);
+            if (pend.two_bank && pend.rewind_ok && pend.committed > 1) {
+                // A raw save must not overwrite the pre-verify bank needed
+                // by a subsequent rewind. Both banks change roles together.
+                auto * first = static_cast<float *>(s_l[il]->data);
+                std::swap_ranges(first, first + layer_bytes / sizeof(float), s_alt_ptr[il]);
+            } else {
+                std::memcpy(s_l[il]->data, s_alt_ptr[il], layer_bytes);
+            }
         }
         gdn_bank = 0;
     }
@@ -7801,7 +7815,6 @@ static inline void fg_gdn_step_x4_from(
 // flash_mtp.inc gathers (k,v,g,b) in accepted path order for both commit and
 // rewind. Reuse v for the rounded delta, g for exp(g), and tag b outside the
 // sigmoid range. A whole layer uses one format, even for a one-node rewind.
-constexpr float GDN_DELTA_TAG = -1.0f;
 struct GdnJournal {
     float * delta = nullptr;
     float * decay = nullptr;
@@ -7817,7 +7830,7 @@ static inline void fg_gdn_steps_x4_linear(
     float * s_out, const float * s_in,
     const float * const * q_ptrs, const float * const * k_ptrs, const float * const * v_ptrs,
     const float * g_vals, const float * b_vals, float * const * aout_ptrs,
-    int m, int64_t S_v, GdnJournal journal = {}) {
+    int m, int64_t S_v, GdnJournal journal = {}, const GdnPending::Path * pending = nullptr) {
     if (!aout_ptrs && m > 0 && b_vals[0] == GDN_DELTA_TAG) {
         fg_gdn_delta_replay(s_out, s_in, k_ptrs, v_ptrs, g_vals, m, (int) S_v);
         return;
@@ -7832,11 +7845,12 @@ static inline void fg_gdn_steps_x4_linear(
     }
     alignas(64) float cur[4][128];
     for (int64_t j0 = 0; j0 < S_v; j0 += 4) {
-        fg_gdn_prfm_slab4(s_in, j0 + 4, S_v);
-        const float * in0 = s_in + (j0 + 0) * S_v;
-        const float * in1 = s_in + (j0 + 1) * S_v;
-        const float * in2 = s_in + (j0 + 2) * S_v;
-        const float * in3 = s_in + (j0 + 3) * S_v;
+        fg_gdn_prfm_slab4(pending ? pending->base : s_in, j0 + 4, S_v);
+        if (pending) pending->seed(cur, (int) j0);
+        const float * in0 = pending ? cur[0] : s_in + (j0 + 0) * S_v;
+        const float * in1 = pending ? cur[1] : s_in + (j0 + 1) * S_v;
+        const float * in2 = pending ? cur[2] : s_in + (j0 + 2) * S_v;
+        const float * in3 = pending ? cur[3] : s_in + (j0 + 3) * S_v;
         float * out0 = s_out + (j0 + 0) * S_v;
         float * out1 = s_out + (j0 + 1) * S_v;
         float * out2 = s_out + (j0 + 2) * S_v;
@@ -7875,7 +7889,7 @@ static inline void fg_gdn_steps_x4_tree(
     const float * const * q_ptrs, const float * const * k_ptrs, const float * const * v_ptrs,
     const float * g_vals, const float * b_vals, float * const * aout_ptrs,
     const int32_t * parent, const int32_t * branch_slot, int primary_leaf,
-    int T, int64_t S_v, GdnJournal journal = {}) {
+    int T, int64_t S_v, GdnJournal journal = {}, const GdnPending::Path * pending = nullptr) {
     const float scale = 1.0f / sqrtf((float) S_v);
     const int n = (int) S_v;
     const bool use_stnp = (s_out != s_in) && (((uintptr_t) s_out & 15u) == 0) && ((n & 7) == 0);
@@ -7887,11 +7901,12 @@ static inline void fg_gdn_steps_x4_tree(
     alignas(64) float cur[4][128];
     alignas(64) float br[FG_GRAPH_SLOTS][4][128];
     for (int64_t j0 = 0; j0 < S_v; j0 += 4) {
-        fg_gdn_prfm_slab4(s_in, j0 + 4, S_v);
-        const float * in0 = s_in + (j0 + 0) * S_v;
-        const float * in1 = s_in + (j0 + 1) * S_v;
-        const float * in2 = s_in + (j0 + 2) * S_v;
-        const float * in3 = s_in + (j0 + 3) * S_v;
+        fg_gdn_prfm_slab4(pending ? pending->base : s_in, j0 + 4, S_v);
+        if (pending) pending->seed(cur, (int) j0);
+        const float * in0 = pending ? cur[0] : s_in + (j0 + 0) * S_v;
+        const float * in1 = pending ? cur[1] : s_in + (j0 + 1) * S_v;
+        const float * in2 = pending ? cur[2] : s_in + (j0 + 2) * S_v;
+        const float * in3 = pending ? cur[3] : s_in + (j0 + 3) * S_v;
         float * out0 = s_out + (j0 + 0) * S_v;
         float * out1 = s_out + (j0 + 1) * S_v;
         float * out2 = s_out + (j0 + 2) * S_v;
@@ -9125,11 +9140,22 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         b_vals[t] = bv;
                         aout_ptrs[t] = dst_f + (size_t) ((b * T + t) * H_v + h) * (size_t) S_v;
                     }
-                    if (is_tree) {
-                        fg_gdn_steps_x4_tree(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs,
-                                             c->tree.parent, c->tree.branch_slot, c->tree.primary_leaf, (int) T_eff, S_v, journal);
+                    // The pending base aliases st_out. Each four-row seed is
+                    // complete and durable before primary output overwrites it.
+                    auto run_slab = [&](const GdnPending::Path * pending) {
+                        if (is_tree) {
+                            fg_gdn_steps_x4_tree(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs,
+                                                 c->tree.parent, c->tree.branch_slot, c->tree.primary_leaf, (int) T_eff, S_v, journal, pending);
+                        } else {
+                            fg_gdn_steps_x4_linear(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs, (int) T_eff, S_v, journal, pending);
+                        }
+                    };
+                    if (c->deferred.pending()) {
+                        auto path = c->deferred.head(il, (int) h);
+                        run_slab(&path);
+                        *path.done = true;
                     } else {
-                        fg_gdn_steps_x4_linear(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs, (int) T_eff, S_v, journal);
+                        run_slab(nullptr);
                     }
                 } else {
                     thread_local std::vector<float> branch_buf;
@@ -14643,6 +14669,7 @@ size_t fg_ctx_indexer_k_bytes(const fg_ctx * c) {
 }
 
 void fg_ctx_clear(fg_ctx * c) {
+    c->deferred.finish();
     c->invalidate_bounds();
     char * base = (char *) ggml_backend_buffer_get_base(c->sbuf);
     const size_t total = ggml_backend_buffer_get_size(c->sbuf);
@@ -14716,6 +14743,7 @@ int fg_selftest_abort(void) {
 }
 
 void fg_ctx_set_options(fg_ctx * c, const fg_options * o) {
+    c->deferred.finish();
     c->opts = *o;
 }
 void fg_ctx_profile_reset(fg_ctx * c) { c->prof.clear(); }
@@ -14751,7 +14779,9 @@ void fg_ctx_set_expert_async(fg_ctx * c, int on) {
 }
 
 void fg_ctx_set_gdn_delta_replay(fg_ctx * c, int on) {
-    if (c) c->gdn_delta_replay = (on != 0);
+    if (!c) return;
+    c->deferred.finish();
+    c->gdn_delta_replay = (on != 0);
 }
 
 void fg_ctx_set_dual_microbatch(fg_ctx * c, int on) {
@@ -14766,6 +14796,9 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
     if (!dst->kv_paged && !src->kv_paged &&
         ggml_backend_buffer_get_size(dst->sbuf) != ggml_backend_buffer_get_size(src->sbuf)) return -2;
     if (dst->kv_sbuf_off != src->kv_sbuf_off) return -2;
+    src->deferred.finish();
+    dst->deferred.finish();
+    dst->pend.rewind_ok = false;
     const uint32_t pos = (uint32_t) src->toks.size();
     // Copy recurrent state in full, and only active [0..pos) rows of each KV/indexer tensor so
     // untouched tail pages stay lazily unmapped via MADV_DONTNEED.
@@ -14863,12 +14896,15 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
 
 uint32_t fg_ctx_pos(const fg_ctx * c) { return (uint32_t) c->toks.size(); }
 void * fg_ctx_state_data(fg_ctx * c) {
+    c->deferred.finish();
     c->invalidate_bounds();
     c->normalize_gdn_bank0();
     return ggml_backend_buffer_get_base(c->sbuf);
 }
 void fg_ctx_get_tokens(const fg_ctx * c, int32_t * out) { std::copy(c->toks.begin(), c->toks.end(), out); }
 void fg_ctx_set_tokens(fg_ctx * c, const int32_t * toks, uint32_t n) {
+    c->deferred.finish();
+    c->pend.rewind_ok = false;
     c->invalidate_bounds();
     c->toks.assign(toks, toks + n);
     c->fresh = n == 0;
@@ -14893,6 +14929,7 @@ size_t fg_ctx_recurrent_bytes(const fg_ctx * c) {
     return n;
 }
 void fg_ctx_save_recurrent(const fg_ctx * c, void * buf) {
+    c->deferred.finish();
     const auto v = recurrent_slices(c);
     std::vector<size_t> offs(v.size());
     size_t off = 0;
@@ -14905,6 +14942,7 @@ void fg_ctx_save_recurrent(const fg_ctx * c, void * buf) {
     for (int i = 0; i < nv; ++i) std::memcpy((char *) buf + offs[i], v[i].first, v[i].second);
 }
 int fg_ctx_restore_recurrent(fg_ctx * c, const void * buf, uint32_t pos) {
+    c->deferred.finish();
     if (pos > c->toks.size()) return -1;
     c->gdn_bank = 0;
     const char * p = (const char *) buf;
@@ -15405,6 +15443,7 @@ size_t fg_ctx_compact_bytes(fg_ctx * c, uint32_t pos) {
     return n;
 }
 void fg_ctx_save_compact(fg_ctx * c, void * buf) {
+    c->deferred.finish();
     char * p = (char *) buf;
     if (c->kv_paged) {
         auto cb = [](void * user, const char * data, size_t n) -> int {
@@ -15423,6 +15462,7 @@ void fg_ctx_save_compact(fg_ctx * c, void * buf) {
 // FP-2 (v0.1.3): the bytes of fg_ctx_save_compact region by region through `cb` (no buffer of the whole state);
 // stops at the first non-zero return of `cb` and returns it.
 int fg_ctx_save_compact_cb(fg_ctx * c, int (*cb)(void * user, const char * data, size_t n), void * user) {
+    c->deferred.finish();
     int rc = 0;
     if (c->kv_paged) {
         const uint32_t pos = (uint32_t) c->toks.size();
@@ -15477,8 +15517,10 @@ int fg_ctx_save_compact_cb(fg_ctx * c, int (*cb)(void * user, const char * data,
     return rc;
 }
 int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
+    c->deferred.finish();
     c->invalidate_bounds();
     if (pos > c->n_ctx) return -1;
+    c->pend.rewind_ok = false;
     c->gdn_bank = 0;
     const char * p = (const char *) buf;
     if (c->kv_paged) {
@@ -16370,6 +16412,13 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
             if (ext->tree_parent[i] < 0 || ext->tree_parent[i] >= i) return -5;
         }
     }
+    // Only the next multi-row two-bank verify can consume a deferred
+    // base. All exits (including cancellation) join workers before drain.
+    if (vmode != 1 || n_tokens < 2) c->deferred.finish();
+    struct GdnGuard {
+        fg_ctx * c;
+        ~GdnGuard() { c->deferred.finish(); }
+    } gdn_guard{c};
     const bool allow_fast_decode = (vmode == 1) || (vmode == 0 && n_tokens == 1);
     // Always clear ephemeral tree/fast-decode execution flags on every exit path.
     struct TreeGuard {
@@ -20219,6 +20268,8 @@ void fg_ctx_set_verify_relax(fg_ctx * c, float delta, const uint32_t * strict_to
 
 void fg_ctx_set_verify_relax_v2(fg_ctx * c, float delta, float gap_lock, const uint32_t * strict_toks, int n_strict_toks) {
     if (!c) return;
+    // The server configures this at each fast/strict mode boundary.
+    c->deferred.finish();
     c->fused_am.relax_delta = (std::isfinite(delta) && delta > 0.0f) ? delta : 0.0f;
     c->fused_am.gap_lock = (std::isfinite(gap_lock) && gap_lock > 0.0f) ? gap_lock : 0.0f;
     if (strict_toks && n_strict_toks > 0) {

@@ -1,0 +1,409 @@
+//! Look one block ahead using the tentative suffix. Only the CPU target owns KV.
+use super::*;
+use model::engine::{Engine, EngineConfig, EngineOptions};
+use tokenizer::Tokenizer;
+
+const N: usize = 256;
+type Key = [u32; 8];
+type Block = [u32; 16];
+
+// Encode an ordered suffix as eight independent bipolar token fingerprints.
+fn encode(key: &Key, width: usize) -> Vec<f32> {
+    let mut x = Vec::with_capacity(width);
+    for &token in key {
+        let mut state = token.wrapping_add(1).wrapping_mul(0x9e3779b9);
+        for _ in 0..width / 8 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            x.push(if state & 1 == 0 { -1. } else { 1. });
+        }
+    }
+    x
+}
+struct Index<'a>(&'a [u32; N]);
+impl WeightRows for Index<'_> {
+    fn shape(&self) -> (usize, usize) {
+        (N, 1024)
+    }
+    fn read_row(&self, i: usize, dst: &mut [f32]) -> R<()> {
+        if i + 24 <= N {
+            dst.copy_from_slice(&encode(self.0[i..i + 8].try_into().unwrap(), 1024))
+        } else {
+            dst.fill(0.)
+        }
+        Ok(())
+    }
+}
+
+fn npu_index(prompt: &[u32; N]) -> R<impl FnMut(Key) -> R<Block> + Send + '_> {
+    let mut ctx = context()?;
+    // Short K blocks keep highly correlated bipolar matches in range.
+    let linear = ctx
+        .add_linear_w8a8_rows("suffix", &Index(prompt), 256, false, false)?
+        .ok_or("index placement")?;
+    Ok(move |key| {
+        let query = encode(&key, 1024);
+        let mut scores = [0.; N];
+        read(ctx.run(&linear, &act(&ctx, &query, 1024)?)?, &mut scores);
+        let start = top(&scores[..=N - 24]) + 8;
+        Ok(prompt[start..start + 16].try_into().unwrap())
+    })
+}
+
+fn gpu_index(prompt: &[u32; N]) -> R<impl FnMut(Key) -> R<Key> + Send + '_> {
+    let mut vk = VkGqaAttn::open()?;
+    let mut keys = vec![0.; N * 128];
+    let mut values = vec![0.; N * 128];
+    // V stores eight future tokens as bipolar bits of their first prompt index.
+    // A mixture of conflicting continuations still decodes to in-vocabulary IDs.
+    for i in 0..=N - 24 {
+        let key = prompt[i..i + 8].try_into().unwrap();
+        keys[i * 128..(i + 1) * 128].copy_from_slice(&encode(key, 128));
+        for j in 0..8 {
+            let id = prompt
+                .iter()
+                .position(|&t| t == prompt[i + 16 + j])
+                .unwrap();
+            for bit in 0..8 {
+                values[(j * 8 + bit) * N + i] = if id & (1 << bit) != 0 { 1. } else { -1. };
+            }
+        }
+    }
+    let (k, v) = (half(&keys), half(&values));
+    Ok(move |key| {
+        let mut q = encode(&key, 128).repeat(8);
+        // Ensemble of suffix lengths 1..8, with one head per length.
+        for (i, head) in q.chunks_exact_mut(128).enumerate() {
+            head[..(7 - i) * 16].fill(0.)
+        }
+        let mut out = vec![0.; 8 * 128];
+        // SAFETY: one query, eight D128 heads, one complete K and transposed V
+        // head of stride N. No input changes or drops until the synchronous wait.
+        unsafe {
+            vk.run_gqa_f16_vt(
+                1,
+                8,
+                1,
+                N,
+                N - 1,
+                0.5,
+                q.as_ptr(),
+                k.as_ptr(),
+                N * 128,
+                v.as_ptr(),
+                N,
+                out.as_mut_ptr(),
+            )?
+        }
+        Ok(std::array::from_fn(|j| {
+            let mut idx = 0;
+            for bit in 0..8 {
+                let vote: f32 = out.chunks_exact(128).map(|h| h[j * 8 + bit]).sum();
+                if vote > 0. {
+                    idx |= 1 << bit
+                }
+            }
+            prompt[idx]
+        }))
+    })
+}
+
+fn accepted(inputs: &[u32], winners: &[u32]) -> usize {
+    assert!(!inputs.is_empty() && winners.len() >= inputs.len());
+    1 + inputs[1..]
+        .iter()
+        .zip(winners)
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Step,
+    Lookup,
+    Latest,
+    Dual8,
+    Dual16,
+    Triple,
+    Reject,
+}
+struct Trace {
+    tokens: Vec<u32>,
+    logits: Vec<f32>,
+    calls: usize,
+    overlap: f64,
+}
+
+fn decode(
+    e: &mut impl target::Target,
+    tok: &Tokenizer,
+    prompt: &[u32; N],
+    mut next: u32,
+    mode: Mode,
+    npu: &Worker<Key, Block>,
+    gpu: &Worker<Key, Key>,
+    capture: bool,
+) -> R<Trace> {
+    let mut trace = Trace {
+        tokens: vec![],
+        logits: vec![],
+        calls: 0,
+        overlap: 0.,
+    };
+    let width = match mode {
+        Mode::Step => 1,
+        Mode::Dual8 => 8,
+        _ => 16,
+    };
+    let mut history = prompt.to_vec();
+    let mut pending = None;
+    while trace.tokens.len() < 64 && !tok.is_eog(next) {
+        let size = width.min(64 - trace.tokens.len());
+        if mode == Mode::Step {
+            trace.tokens.push(next);
+            next = e.step(next)?;
+            if capture {
+                trace.logits.extend_from_slice(e.logits(0))
+            }
+            trace.calls += 1;
+            continue;
+        }
+        let key: Key = history[history.len() - 8..].try_into().unwrap();
+        let launch = |k| {
+            if !matches!(mode, Mode::Lookup | Mode::Latest) {
+                npu.launch(k)?
+            }
+            if matches!(mode, Mode::Triple | Mode::Reject) {
+                gpu.launch(k)?
+            }
+            Ok::<_, String>(())
+        };
+        let collect = |k: Key| {
+            let mut block: Block = [0; 16];
+            let mut overlap = None;
+            if matches!(mode, Mode::Lookup | Mode::Latest) {
+                let mut rows = prompt.windows(24);
+                let start = if mode == Mode::Latest {
+                    rows.rposition(|s| s[..8] == k)
+                } else {
+                    rows.position(|s| s[..8] == k)
+                }
+                .unwrap_or(0)
+                    + 8;
+                block.copy_from_slice(&prompt[start..start + 16]);
+            } else {
+                let (a, b, first) = npu.join()?;
+                block = first;
+                if matches!(mode, Mode::Triple | Mode::Reject) {
+                    let (c, d, last) = gpu.join()?;
+                    block[8..].copy_from_slice(&last);
+                    overlap = Some((a.max(c), b.min(d)));
+                }
+            }
+            Ok::<_, String>((block, overlap))
+        };
+        let mut block = if let Some(b) = pending.take() {
+            b
+        } else {
+            launch(key)?;
+            collect(key)?.0
+        };
+        block[0] = next;
+        // Exercise a short commit, stale lookahead discard, and a partial final block.
+        if mode == Mode::Reject && trace.calls == 0 {
+            block[3] = 0;
+        }
+        let future: Key = block[width - 8..width].try_into().unwrap();
+        let more = trace.tokens.len() + size < 64;
+        if more {
+            launch(future)?
+        }
+        let start = Instant::now();
+        let winners = e.verify(&block[..size])?;
+        let end = Instant::now();
+        let mut count = accepted(&block[..size], &winners);
+        if let Some(i) = block[..count].iter().position(|&t| tok.is_eog(t)) {
+            count = i
+        }
+        e.commit(count)?;
+        trace.calls += 1;
+        trace.tokens.extend_from_slice(&block[..count]);
+        history.extend_from_slice(&block[..count]);
+        next = winners[count - 1];
+        if capture {
+            for lane in 0..count {
+                trace.logits.extend_from_slice(e.logits(lane))
+            }
+        }
+        if more {
+            let (candidate, span) = collect(future)?;
+            if let Some((a, b)) = span {
+                trace.overlap += b
+                    .min(end)
+                    .saturating_duration_since(a.max(start))
+                    .as_secs_f64()
+                    * 1e6
+            }
+            if count == size {
+                pending = Some(candidate)
+            }
+        }
+    }
+    Ok(trace)
+}
+
+pub fn live(path: &str, qwen: bool, conflict: bool) -> R<()> {
+    if std::env::var("OXE_VK_ATTN").as_deref() != Ok("0")
+        || std::env::var("OXE_VK_VERIFY").as_deref() != Ok("0")
+    {
+        return Err("disable target Vulkan attention and verify".into());
+    }
+    let tok = Tokenizer::from_gguf(path).map_err(|e| e.to_string())?;
+    let sequence = tok.encode(
+        " red green blue yellow orange purple black white",
+        false,
+        false,
+    );
+    println!("period={sequence:?}");
+    if sequence.len() != 8 {
+        return Err("expected eight-token period".into());
+    }
+    let mut prompt: [u32; N] = std::array::from_fn(|i| sequence[i % sequence.len()]);
+    // The earliest matching suffix has a stale second half.
+    if conflict {
+        prompt[16] = sequence[1];
+    }
+    if qwen {
+        return target::qwen(path, &tok, prompt);
+    }
+    let p = Pool::new(&[0, 1, 2, 3, 4, 5], Duration::from_millis(1)).map_err(|e| e.to_string())?;
+    let g = Gguf::open(path).map_err(|e| e.to_string())?;
+    if g.header.tensor("output.weight").ok_or("no head")?.shape != [2048, 130560] {
+        return Err("expected MiniCPM5-15B".into());
+    }
+
+    let l = model::load::open(&g.path, p.nthreads(), 512, &Default::default())?;
+    let e = Engine::with_options(
+        &l.plan,
+        &l.ws,
+        EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        },
+        EngineOptions {
+            verify_lanes: 16,
+            mtp: None,
+            kv_type: None,
+        },
+    )?;
+    if e.relax_delta() != 0. {
+        return Err("strict required".into());
+    }
+    let start = Instant::now();
+    let next = e.prefill(&p, &prompt, 256).ok_or("no prefill")?;
+    println!("prefill {:.2} us next={next}", us(start));
+    let mut target = target::Mini {
+        snapshot: e.save_recurrent(),
+        engine: e,
+        pool: &p,
+    };
+    replay(&mut target, &tok, prompt, next)
+}
+
+pub fn replay(e: &mut impl target::Target, tok: &Tokenizer, prompt: [u32; N], next: u32) -> R<()> {
+    let vocab = e.logits(0).len();
+    std::thread::scope(|s| -> R<()> {
+        let init = Instant::now();
+        let npu = Worker::new(s, 6, npu_index(&prompt)?);
+        let gpu = Worker::new(s, 7, gpu_index(&prompt)?);
+        println!("device setup_us={:.2}", us(init));
+        let mut reference: Option<Trace> = None;
+        let modes = [
+            Mode::Step,
+            Mode::Lookup,
+            Mode::Latest,
+            Mode::Dual8,
+            Mode::Dual16,
+            Mode::Triple,
+            Mode::Reject,
+        ];
+        let mut times = [const { Vec::new() }; 7];
+        for run in 0..6 {
+            for j in 0..modes.len() {
+                let i = (j + run) % modes.len();
+                let mode = modes[i];
+                e.restore()?;
+                let t = Instant::now();
+                let result = decode(e, tok, &prompt, next, mode, &npu, &gpu, run == 0)?;
+                let wall = us(t);
+                println!(
+                    "{mode:?} run={run} us={wall:.2} tokens={} calls={} overlap_us={:.2}",
+                    result.tokens.len(),
+                    result.calls,
+                    result.overlap
+                );
+                if result.tokens.len() != 64 || (mode == Mode::Reject && result.calls < 5) {
+                    return Err("incomplete rejection fixture".into());
+                }
+                if let Some(r) = &reference {
+                    if result.tokens != r.tokens {
+                        return Err("strict token mismatch".into());
+                    }
+                    if run == 0 {
+                        compare("logits", &r.logits, &result.logits, vocab)?;
+                        if r.logits
+                            .iter()
+                            .zip(&result.logits)
+                            .any(|(a, b)| a.to_bits() != b.to_bits())
+                        {
+                            return Err("strict logits mismatch".into());
+                        }
+                    }
+                } else {
+                    println!("{:?}", result.tokens);
+                    reference = Some(result)
+                }
+                if run > 0 {
+                    times[i].push(wall)
+                }
+            }
+        }
+        for (mode, v) in modes.into_iter().zip(times) {
+            println!("{mode:?} median_us={:.2}", median(v))
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn commit_stops_at_first_disagreement() {
+        for n in 1..=16 {
+            let inputs: Vec<_> = (0..n as u32).collect();
+            let mut winners: Vec<_> = (1..=n as u32).collect();
+            assert_eq!(accepted(&inputs, &winners), n);
+            for i in 0..n - 1 {
+                winners[i] = 999;
+                assert_eq!(accepted(&inputs, &winners), i + 1);
+                winners[i] = i as u32 + 1;
+            }
+        }
+    }
+    #[test]
+    fn index_last_row_and_padding() {
+        let prompt = std::array::from_fn(|i| i as u32);
+        let mut row = [1.; 1024];
+        Index(&prompt).read_row(N - 24, &mut row).unwrap();
+        assert_eq!(
+            row.as_slice(),
+            encode(&prompt[N - 24..N - 16].try_into().unwrap(), 1024)
+        );
+        Index(&prompt).read_row(N - 23, &mut row).unwrap();
+        assert_eq!(row, [0.; 1024]);
+    }
+}

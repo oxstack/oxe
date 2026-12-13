@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired strict CPU fork benchmark for Yoga and oscar-mini (stdlib only).
+"""Paired strict CPU or NPU-prefill fork benchmark for Yoga and oscar-mini (stdlib only).
 
 Start a fresh server per device with the same model, quantization and thread pinning.
   OXE_BATCH_MAX_SEQS=4 OXE_VK_ATTN=0 oxe-server -m "$MODEL" --spec-type none \
@@ -7,6 +7,11 @@ Start a fresh server per device with the same model, quantization and thread pin
   python3 tools/tsunami2/fork_bench.py --key-file "$KEYFILE" --pid "$PID"
   python3 tools/tsunami2/fork_bench.py --key-file "$KEYFILE" --matrix --trials 30 > paired.jsonl
 
+  python3 tools/tsunami2/fork_bench.py --key-file "$KEYFILE" --pool --shared 100 --lanes 1 --trials 30
+
+--pool primes lane zero, runs an unrelated request to replace live KV, then
+checks retained COW reuse. Compare on the same prefill backend. For partial
+sharing use a prefix that includes at least one retained call boundary.
 Cold here means no reused prompt tokens. SSD/model residency is separate.
 Each pair uses the same token IDs, seeds and cap. The cold control disables prompt
 caching, and the hot control uses separate session labels. Record server stderr for
@@ -62,12 +67,15 @@ def main():
     parser.add_argument("--shared", type=int, default=90)
     parser.add_argument("--lanes", type=int, choices=range(1, 5), default=4)
     parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--pool", action="store_true", help="measure retained prefix after unrelated work")
     parser.add_argument("--hot", action="store_true")
     parser.add_argument("--stagger", type=float, default=0, help="seconds between lane starts")
     parser.add_argument("--soak-seconds", type=float, default=0, help="minimum measured duration per cell")
     args = parser.parse_args()
     if min(args.length, args.trials, args.outputs) < 1 or not 0 <= args.shared <= 100 or args.stagger < 0:
         parser.error("use positive lengths, trials and outputs, nonnegative stagger and 0..100 shared")
+    if args.pool and (args.matrix or args.hot or args.length * args.shared // 100 < 512):
+        parser.error("--pool requires a single cold cell with at least 512 shared tokens")
     key = args.key_file.read_text().splitlines()[0].strip()
     rng = random.Random(73)
 
@@ -86,6 +94,7 @@ def main():
     for b, n, share, cap, temp, stagger, hot in cells:
         cell = dict(b=b, length=n, shared=share, cap=cap, temperature=temp, stagger=stagger, hot=hot)
         ratios = []
+        resumes = []
         missed = 0
         until = 0
         for trial in itertools.count(-1):
@@ -104,6 +113,9 @@ def main():
                     refs.append(json.load(r)["tokens"])
             times = {}
             for arm in rng.sample(["control", "fork"], 2):
+                if args.pool:
+                    with post(args.url, dict(bodies[0], n_predict=1), "trial") as r:
+                        r.read()
                 # Clear live KV without warming the measured prompt, or explicitly prime it.
                 prime = bodies[0] if hot else dict(bodies[0], prompt=[next(v for v in vocab if v != bodies[0]["prompt"][0])], cache_prompt=False)
                 with post(args.url, dict(prime, n_predict=1), "trial") as r:
@@ -147,29 +159,44 @@ def main():
                     rows = [f.result() for f in futures]
                 times[arm] = max(row["first"] for row in rows)
                 sources = [row["timings"]["resume_src"] for row in rows]
-                print(json.dumps(dict(**cell, trial=trial, arm=arm, lanes=rows, before=before,
+                if args.pool and arm == "fork":
+                    for lane_index, row in enumerate(rows):
+                        t = row["timings"]
+                        if t["resume_src"] != "cow" or t["cache_n"] < 512 or t["prompt_n"] + t["cache_n"] != n:
+                            raise RuntimeError(f"missing sealed prefix: {t}")
+                        if (lane_index == 0 or share == 100) and t["prompt_n"] != 0:
+                            raise RuntimeError("exact pool hit recomputed prompt tokens")
+                        if trial >= 0:
+                            resumes.append(t["resume_ms"])
+                print(json.dumps(dict(**cell, pool=args.pool, trial=trial, arm=arm, lanes=rows, before=before,
                                       after=stats(args.pid), last_first=times[arm],
                                       cohort_prompt_tps=b*n/times[arm], forks=sources.count("fork"),
+                                      pool_hits=sources.count("cow"),
                                       wall=max(row["done"] for row in rows))), flush=True)
-                if not hot and any(s not in ("cold", "fork") for s in sources):
+                if not hot and not args.pool and any(s not in ("cold", "fork", "cow") for s in sources):
                     raise RuntimeError("unexpected warm cache in cold trial")
-                if arm == "control" and "fork" in sources:
+                if args.pool and arm == "control" and any(row["timings"]["cache_n"] for row in rows):
+                    raise RuntimeError("pool control reused prompt tokens")
+                if arm == "control" and any(s in ("fork", "cow") for s in sources):
                     raise RuntimeError("control shared state")
-                if arm == "fork" and trial >= 0 and not hot and not stagger and share >= 90:
-                    missed += int(sources.count("fork") != b-1)
+                if arm == "fork" and trial >= 0 and not args.pool and not hot and not stagger and share >= 90:
+                    missed += int(sources.count("fork") + sources.count("cow") != b-1)
             if trial >= 0:
                 ratios.append(times["control"] / times["fork"])
         boot = [statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(2000)]
         lower = percentile(boot, .025) if len(ratios) >= 30 else None
         gate = None
-        if not hot and not stagger:
+        if not args.pool and not hot and not stagger:
             if b == 4 and share == 90:
                 gate = 2.0
             elif b == 1 or share == 0:
                 gate = 1/1.03
         passed = lower > gate if lower is not None and gate is not None else None
+        if args.pool:
+            passed = bool(resumes) and max(resumes) < 1
         failed += int(passed is False or missed == len(ratios))
-        print(json.dumps(dict(**cell, ratios=ratios, median=statistics.median(ratios),
+        print(json.dumps(dict(**cell, pool=args.pool, resume_p95_ms=percentile(resumes, .95),
+                              resume_max_ms=max(resumes, default=None), ratios=ratios, median=statistics.median(ratios),
                               incomplete_forks=missed, lower95=lower, gate=gate, passed=passed)), flush=True)
     if failed:
         raise SystemExit(f"{failed} cells missed the speed gate or never forked all lanes")

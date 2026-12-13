@@ -1,6 +1,12 @@
 //! Qwen4-35B-A3B text inference on OXE's native CPU graph, with repacked i8mm dense weights,
 //! R4/SMMLA LFU expert streaming, and optional built-in blk.40 MTP speculative decoding.
+#[path = "extent_tree.rs"]
+pub mod extent_tree;
+#[path = "proposal_spans.rs"]
+pub mod proposal_spans;
+
 use crate::engine::{Engine, EngineError, FastMode, Result};
+use proposal_spans::{Source, Trie};
 use qwen4exp::graph::{FgOptions, GraphCtx, GraphModel};
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
@@ -846,6 +852,7 @@ const MTP_TREE_TOPK: usize = 3;
 /// safe no-op rather than calling `fg_rewind` with `!p.rewind_ok` and dropping session state.
 struct SpecRewindWindow {
     last_len: usize,
+    full_rows: bool,
     last_path: [usize; qwen4exp::mtp_graph::MAX_VERIFY],
 }
 
@@ -853,6 +860,7 @@ impl SpecRewindWindow {
     fn new() -> Self {
         Self {
             last_len: 0,
+            full_rows: false,
             last_path: [0; qwen4exp::mtp_graph::MAX_VERIFY],
         }
     }
@@ -1246,7 +1254,6 @@ impl VerifyTree {
         out
     }
 
-    #[cfg(test)]
     fn is_branching(&self) -> bool {
         (1..self.len).any(|i| self.parents[i] != (i as i32) - 1)
     }
@@ -2510,6 +2517,8 @@ pub struct Qwen4Engine {
     spec_drafted: u64,
     spec_accepted: u64,
     spec_cost: ModeSpecCost,
+    extent: Option<Box<extent_tree::Request>>,
+    extent_identity: Option<(u64, u64)>,
     fast_relax_delta: f32,
     fast_gap_lock: f32,
     fast_moe_prune_tau: f32,
@@ -2546,6 +2555,42 @@ impl Drop for Qwen4Engine {
 }
 
 impl Qwen4Engine {
+    /// Local scheduling identity only. The target GGUF contains its tokenizer.
+    /// Caller supplies the current request generation, never an authentication key.
+    pub fn extent_binding(&self, epoch: u64) -> Option<proposal_spans::Binding> {
+        let (tokenizer, checkpoint) = self.extent_identity?;
+        Some(proposal_spans::Binding {
+            epoch,
+            tokenizer,
+            checkpoint,
+            neural: Source::DFlash2,
+            vocab: self.logits.len(),
+        })
+    }
+
+    /// Disabled by default. Install after strict prefill for one request only.
+    /// No target or draft KV is held by the planner.
+    pub fn install_extent_request(&mut self, request: extent_tree::Request) -> Result<()> {
+        if self.dflash2.is_none()
+            || self.is_fast_mode_active()
+            || self.extent_binding(request.binding().epoch) != Some(request.binding())
+            || request.snapshot.epoch != request.binding().epoch
+            || !(1..=16).contains(&request.rows)
+        {
+            return Err(EngineError("incompatible extent request".into()));
+        }
+        self.extent = Some(Box::new(request));
+        Ok(())
+    }
+
+    pub fn extent_request(&mut self) -> Option<&mut extent_tree::Request> {
+        self.extent.as_deref_mut()
+    }
+
+    pub fn end_extent_request(&mut self) {
+        self.extent = None;
+    }
+
     pub fn open(path: &Path, context: usize, threads: usize, threads_batch: usize) -> Result<Self> {
         Self::open_with_mtp_and_npu(path, context, threads, threads_batch, 0, &[], None)
     }
@@ -3126,6 +3171,16 @@ impl Qwen4Engine {
         if let Some(ref exp) = experts {
             spec_cost.set_expert_bytes(exp.avg_expert_bytes());
         }
+        let extent_identity = dflash2.as_ref().and_then(|_| {
+            use std::hash::{Hash, Hasher};
+            let mut target = std::collections::hash_map::DefaultHasher::new();
+            state_id.as_ref()?.hash(&mut target);
+            arith_id.hash(&mut target);
+            let m = draft_model?.metadata().ok()?;
+            let mut draft = std::collections::hash_map::DefaultHasher::new();
+            (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()).hash(&mut draft);
+            Some((target.finish(), draft.finish()))
+        });
         Ok(Self {
             ctx,
             _experts: experts,
@@ -3151,6 +3206,8 @@ impl Qwen4Engine {
             spec_drafted: 0,
             spec_accepted: 0,
             spec_cost,
+            extent: None,
+            extent_identity,
             fast_relax_delta: 0.0,
             fast_gap_lock: 0.0,
             fast_moe_prune_tau: 0.0,
@@ -3224,6 +3281,9 @@ impl Qwen4Engine {
         self.fast_moe_edge_last = moe_edge_last;
         self.fast_qsa_top_k = qsa_top_k;
         self.fast_vocab_cap = fast_vocab_cap;
+        if self.is_fast_mode_active() {
+            self.extent = None;
+        }
         self.spec_cost.set_fast(self.is_fast_mode_active());
         self.ctx.set_verify_relax_v2(
             self.fast_relax_delta,
@@ -3549,6 +3609,7 @@ impl Qwen4Engine {
         &mut self,
         token: u32,
         need_all_logits: bool,
+        choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         let pos = self.ctx.pos();
         let avail = self.context.saturating_sub(pos + 1);
@@ -3567,6 +3628,12 @@ impl Qwen4Engine {
             .verify_cap()
             .min(qwen4exp::mtp_graph::MAX_VERIFY)
             .min(1 + avail);
+        let verify_max_nodes = self.extent.as_ref().map_or(verify_max_nodes, |req| {
+            verify_max_nodes
+                .min(req.rows)
+                .min(req.outputs)
+                .min(proposal_spans::MAX_ROWS)
+        });
         let tree_verify_cap = verify_max_nodes.min(model::dflash::SPEC_TREE_MAX_VERIFY);
         let sam_max_draft = if df_depth >= single_cap {
             tree_verify_cap.saturating_sub(1)
@@ -3598,20 +3665,24 @@ impl Qwen4Engine {
         vtoks[0] = token as i32;
         parents[0] = -1;
 
+        if let Some(req) = self.extent.as_mut() {
+            req.start();
+        }
+        let mut pool = None;
         let mut ep_edges = [(0u32, 0u32); 8];
         let mut n_ep_edges = 0usize;
         let mut block2_ran = false;
         let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
         let (
-            draft_arm,
-            n_draft,
-            copy_source,
+            mut draft_arm,
+            mut n_draft,
+            mut copy_source,
             used_ws_sam,
             used_hybrid,
             copyro_arm,
-            surv_len,
-            surv_arr,
-            raw_surv_arr,
+            mut surv_len,
+            mut surv_arr,
+            mut raw_surv_arr,
             neural_draft_ms,
         ) = {
             let fast_active = self.fast_relax_delta > 0.0
@@ -3714,6 +3785,11 @@ impl Qwen4Engine {
                 } else {
                     base_k
                 };
+                let max_k = if self.extent.is_some() {
+                    max_k.min(budget - 1)
+                } else {
+                    max_k
+                };
                 let k = df.sam_draft_buf.len().min(max_k);
                 for i in 0..k {
                     vtoks[1 + i] = df.sam_draft_buf[i] as i32;
@@ -3744,7 +3820,7 @@ impl Qwen4Engine {
             } else {
                 let guard_dec = df.guard.decide();
                 let cheap_cand_cap = (budget * 2).clamp(16, model::dflash::TREE_DP_MAX_CAND);
-                let try_cheap_tree =
+                let mut try_cheap_tree =
                     |df: &mut Qwen4DFlash2, require_beat_neural: bool| -> Option<VerifyTree> {
                         if budget < 2 {
                             return None;
@@ -3795,6 +3871,9 @@ impl Qwen4Engine {
                             )
                         {
                             return None;
+                        }
+                        if self.extent.is_some() {
+                            pool = Some((None, cheap_cand, 0));
                         }
                         Some(VerifyTree::from_selected(&sel))
                     };
@@ -3880,6 +3959,8 @@ impl Qwen4Engine {
                                 (budget * 2).clamp(16, model::dflash::TREE_DP_MAX_CAND)
                             };
 
+                            let mut neural = None;
+                            let mut episodic_mask = 0;
                             let mut cand = if df.tree_enabled && neural_max_draft > 0 {
                                 let de = df.model.cfg.n_embd;
                                 let seed_embs: Option<&[f32]> = if model::dflash::query_copyro_seed(
@@ -3956,6 +4037,9 @@ impl Qwen4Engine {
                                 b1_draft_ms = dt_s * 1e3;
                                 self.spec_cost.observe_draft(b1_draft_ms);
 
+                                if self.extent.is_some() {
+                                    neural = Some(c);
+                                }
                                 if df.hybrid_tree_enabled && budget >= 2 {
                                     grafted_hybrid = graft_cheap_hints_into_candidate_tree(
                                         &df.sam,
@@ -3990,6 +4074,7 @@ impl Qwen4Engine {
                                             &c,
                                             ep_merge.touched_mask,
                                         );
+                                        episodic_mask = ep_merge.touched_mask;
                                         ep_edges = e;
                                         n_ep_edges = ne;
                                     }
@@ -4108,6 +4193,9 @@ impl Qwen4Engine {
                                 VerifyTree::from_selected(&sel)
                             };
 
+                            if self.extent.is_some() && df.conf_thresh <= 0. {
+                                pool = Some((Some(neural.unwrap_or(cand)), cand, episodic_mask));
+                            }
                             let n_nodes = vtree.len.min(verify_max_nodes);
                             for i in 0..n_nodes {
                                 vtoks[i] = vtree.tokens[i] as i32;
@@ -4135,6 +4223,102 @@ impl Qwen4Engine {
                 }
             }
         };
+        // Keep the existing arm arbitration (including plain calibration).
+        // All eligible arms share one bounded target-token proposal pool.
+        let copy = draft_arm == model::dflash::DraftArm::LinearCopy;
+        if let Some(req) = self.extent.as_mut().filter(|_| copy || pool.is_some()) {
+            let start = std::time::Instant::now();
+            let df = self.dflash2.as_ref().unwrap();
+            let binding = req.binding();
+            let mut trie = Trie::new(binding, df.sam.tokens(), token)
+                .ok_or_else(|| EngineError("invalid extent binding".into()))?;
+            let mut incumbent = VerifyTree::default();
+            incumbent.len = 1 + n_draft;
+            incumbent.parents = parents;
+            for i in 0..incumbent.len {
+                incumbent.tokens[i] = vtoks[i] as u32;
+            }
+            if let Some((neural, candidates, episodic_mask)) = pool {
+                if let Some(c) = neural {
+                    trie.import(&c, Source::DFlash2);
+                }
+                trie.import_hints(&candidates, episodic_mask);
+            } else {
+                let source = if used_ws_sam {
+                    Source::Workspace
+                } else {
+                    Source::Sam
+                };
+                for i in 1..incumbent.len {
+                    let confidence = if surv_len == 0 {
+                        0.99
+                    } else {
+                        (surv_arr[i] / surv_arr[i - 1].max(f32::EPSILON)).clamp(0., 1.)
+                    };
+                    trie.insert(
+                        binding,
+                        proposal_spans::Edge {
+                            parent: i - 1,
+                            token: incumbent.tokens[i],
+                            depth: i,
+                            source,
+                            confidence,
+                        },
+                    );
+                }
+            }
+            let tail_len = build_workspace_sam_tail(df.sam.tokens(), token, &mut tail_buf);
+            let tail = &tail_buf[..tail_len];
+            if df.sam_enabled && df.sam.len() == pos {
+                let mut hints = model::dflash::CandidateTree::root_only(token);
+                model::dflash::merge_sam_into_candidate_tree(
+                    &df.sam,
+                    token,
+                    2,
+                    model::dflash::TREE_DP_MAX_CAND,
+                    &mut hints,
+                );
+                trie.import(&hints, Source::Sam);
+            }
+            if df.episodic.is_enabled() {
+                let mut chain = Vec::with_capacity(15);
+                df.episodic
+                    .propose_chain(&tail[..tail.len() - 1], token, 15, &mut chain);
+                trie.chain(binding, Source::Episodic, &chain, 0.6);
+            }
+            req.edits.graft(&mut trie, tail);
+            if let Some(scope) = self.sam_scope.as_ref() {
+                for (_, branch) in scope.query_tree_branches(tail, 4, 2, sam_max_draft) {
+                    trie.chain(binding, Source::Workspace, &branch, 0.75);
+                }
+            }
+            if let Some(tree) = req.select(
+                trie,
+                &incumbent,
+                budget,
+                neural_draft_ms,
+                &self.spec_cost,
+                start,
+            ) {
+                if copy
+                    && (tree.len > incumbent.len
+                        || tree.tokens[..tree.len] != incumbent.tokens[..tree.len]
+                        || tree.is_branching())
+                {
+                    // Do not credit a different source's hit to the copy arm.
+                    draft_arm = model::dflash::DraftArm::CheapTree;
+                    copy_source = None;
+                }
+                for i in 0..tree.len {
+                    vtoks[i] = tree.tokens[i] as i32;
+                }
+                parents = tree.parents;
+                n_draft = tree.len - 1;
+                surv_len = tree.len;
+                surv_arr = tree.survivals;
+                raw_surv_arr = tree.raw_survivals;
+            }
+        }
         let used_sam = draft_arm == model::dflash::DraftArm::LinearCopy;
         let used_cheap_tree = draft_arm == model::dflash::DraftArm::CheapTree;
         let used_neural = draft_arm == model::dflash::DraftArm::NeuralPlusHints
@@ -4191,14 +4375,31 @@ impl Qwen4Engine {
             for i in 0..na {
                 all_am[i] = crate::sampling::argmax(&spec_lbuf[i * n_vocab..(i + 1) * n_vocab]);
             }
-            let cm = walk_verified_tree_path(
-                vslice,
-                pslice,
-                na,
-                |cur| all_am[cur],
-                &mut path,
-                &mut argmaxes,
-            );
+            let cm = if let Some(draw) = choose {
+                let tree = model::spec_tree::Tree::from_graph(vslice, pslice)
+                    .ok_or_else(|| EngineError("invalid sampled verify topology".into()))?;
+                let selected = tree.walk_active(na, |lane, point| {
+                    draw(
+                        lane,
+                        &spec_lbuf[lane * n_vocab..(lane + 1) * n_vocab],
+                        point,
+                    )
+                });
+                for (dst, &idx) in path.iter_mut().zip(selected.lanes()) {
+                    *dst = idx as i32;
+                }
+                argmaxes.extend_from_slice(selected.output());
+                selected.lanes().len()
+            } else {
+                walk_verified_tree_path(
+                    vslice,
+                    pslice,
+                    na,
+                    |cur| all_am[cur],
+                    &mut path,
+                    &mut argmaxes,
+                )
+            };
             let last_node = path[cm - 1] as usize;
             self.logits
                 .copy_from_slice(&self.spec_lbuf[last_node * n_vocab..(last_node + 1) * n_vocab]);
@@ -4307,6 +4508,10 @@ impl Qwen4Engine {
             self.lookup.push(tok_r);
         }
         self.spec_win.record_commit(commit_m, &path);
+        self.spec_win.full_rows = need_all_logits;
+        if let Some(req) = self.extent.as_mut() {
+            req.commit(n_active, &path[..commit_m], &argmaxes);
+        }
         self.spec_drafted += n_draft as u64;
         self.spec_accepted += accepted as u64;
 
@@ -4454,7 +4659,7 @@ impl Qwen4Engine {
             return Ok(None);
         }
         if self.dflash2.is_some() {
-            return self.run_dflash2_cycle(token, need_all_logits);
+            return self.run_dflash2_cycle(token, need_all_logits, None);
         }
         let pos = self.ctx.pos();
         let avail = self.context.saturating_sub(pos + 1);
@@ -4975,6 +5180,7 @@ impl Qwen4Engine {
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
         self.spec_win.record_commit(commit_m, &path);
+        self.spec_win.full_rows = need_all_logits;
 
         if used_pl {
             let pl_acc = if commit_m > 1 && path[1] == 1 {
@@ -5131,6 +5337,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn reset(&mut self) {
+        self.extent = None;
         self.ctx.clear();
         self.ctx.release_prefill_scratch();
         self.lookup.clear();
@@ -5174,11 +5381,21 @@ impl Engine for Qwen4Engine {
             df.hot_vocab.reset();
         }
     }
+    fn decode(&mut self, token: u32) -> Result<&[f32]> {
+        self.prefill_inner(&[token], false)?;
+        if let Some(req) = self.extent.as_mut() {
+            req.start();
+            req.commit(1, &[0], &[]);
+        }
+        Ok(&self.logits)
+    }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        self.extent = None;
         self.prefill_inner(tokens, false)?;
         Ok(&self.logits)
     }
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
+        self.extent = None;
         self.prefill_inner(tokens, true)
     }
     fn on_idle(&mut self) {
@@ -5200,6 +5417,37 @@ impl Engine for Qwen4Engine {
             );
         }
     }
+    fn decode_sampled_tree(
+        &mut self,
+        token: u32,
+        retain_logits: bool,
+        choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        if self.extent.is_none()
+            || self.is_fast_mode_active()
+            || !self.spec_enabled
+            || self.dflash2.is_none()
+        {
+            return Ok(None);
+        }
+        let _pause = self._experts.as_ref().map(|e| e.pause_prewarm());
+        self.spec_win.invalidate();
+        let Some((_, m, out)) = self.run_dflash2_cycle(token, true, Some(choose))? else {
+            return Ok(None);
+        };
+        let vocab = self.logits.len();
+        let rows = (0..m)
+            .map(|i| {
+                if !retain_logits {
+                    return Vec::new();
+                }
+                let lane = self.spec_win.node_at(i);
+                self.spec_lbuf[lane * vocab..(lane + 1) * vocab].to_vec()
+            })
+            .collect();
+        Ok(Some((out, rows)))
+    }
+
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
         let Some((extra, commit_m, _)) = self.run_spec_cycle(token, true)? else {
             return Ok(None);
@@ -5247,7 +5495,15 @@ impl Engine for Qwen4Engine {
             }
         }
         self.ctx.rewind(keep).map_err(EngineError)?;
-        if self.logits_dirty_row.is_some() {
+        self.extent = None;
+        // Save/restore must expose the retained row, including after an
+        // earlier save materialized (and cleared) a lazy argmax row.
+        if self.spec_win.full_rows {
+            let width = self.logits.len();
+            self.logits
+                .copy_from_slice(&self.spec_lbuf[keep_idx * width..(keep_idx + 1) * width]);
+            self.logits_dirty_row = None;
+        } else {
             self.logits_dirty_row = Some(keep_idx);
         }
         self.lookup.truncate(self.ctx.pos());
@@ -5321,6 +5577,7 @@ impl Engine for Qwen4Engine {
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
         let prev_pos = self.ctx.pos();
+        self.extent = None;
         self.spec_win.invalidate();
         self.logits_dirty_row = None;
         if self.sam_scope.is_some() {
@@ -5453,6 +5710,7 @@ impl Engine for Qwen4Engine {
         self.ctx
             .restore_segmented_snapshot(&toks_i32, &rec)
             .map_err(EngineError)?;
+        self.extent = None;
         self.spec_win.invalidate();
         if prev_pos > n_pos.saturating_add(256) || n_pos < 64 {
             self.spec_cost.reset();
@@ -5569,6 +5827,7 @@ impl Engine for Qwen4Engine {
         for (value, bytes) in self.logits.iter_mut().zip(logits.chunks_exact(4)) {
             *value = f32::from_le_bytes(bytes.try_into().unwrap());
         }
+        self.extent = None;
         self.spec_win.invalidate();
         if prev_pos > n_pos.saturating_add(256) || n_pos < 64 {
             self.spec_cost.reset();

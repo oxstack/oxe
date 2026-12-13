@@ -3219,7 +3219,7 @@ impl<'a> Engine<'a> {
     // ------------------------------------------------------------ shared building blocks
 
     /// RMS-norm rows of `src` (x or x1) into xn and quantise them for the activation types in
-    /// `ats` (forward_mul_mat layout) and, if `routed`, per row with `from_float` into actr.
+    /// `weights` (forward_mul_mat layout) and, if `routed`, per row with `from_float` into actr.
     /// Work split by 4-row groups. Ends with a barrier of phase `ph`.
     #[allow(clippy::too_many_arguments)]
     fn pf_norm_act(
@@ -3230,7 +3230,7 @@ impl<'a> Engine<'a> {
         src: &Sb<f32>,
         rows: Rows,
         wnorm: Tid,
-        ats: &[ActType],
+        weights: &[Tid],
         routed: Option<ActType>,
         l: usize,
         name: &str,
@@ -3239,6 +3239,12 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let de = d.n_embd;
         let w = self.ws.get(wnorm).f32_slice();
+        let ats = self.acts_of(weights);
+        // Full groups use the interleaved GEMM layout. Only the GEMV tail
+        // accepts row-major Q8_K, and MoE routing still reads float xn.
+        let fuse_tail = !rows.n.is_multiple_of(4)
+            && routed.is_none()
+            && weights.iter().all(|&id| self.only_q8k(self.ws.get(id)));
         let ng = rows.n.div_ceil(4);
         let full = rows.n - rows.n % 4;
         for g in share(pf, ts, ng, 1, ctx.tid) {
@@ -3247,10 +3253,26 @@ impl<'a> Engine<'a> {
                 // SAFETY: rows a..b of xn are owned by this thread; src rows are read-only here.
                 unsafe {
                     let s = src.s((rows.r0 + i) * de..(rows.r0 + i + 1) * de);
-                    ops::rms_norm_mul(s, w, pf.xn.s(i * de..(i + 1) * de), d.rms_eps);
+                    let xn = pf.xn.s(i * de..(i + 1) * de);
+                    if fuse_tail && a == full {
+                        let rb = ActType::Q8K.bytes(de);
+                        let dst = pf.act_k.s(i * rb..(i + 1) * rb);
+                        ops::rms_norm_mul_q8k(
+                            s,
+                            w,
+                            dst,
+                            (&mut xn[..QK_K]).try_into().unwrap(),
+                            d.rms_eps,
+                        );
+                    } else {
+                        ops::rms_norm_mul(s, w, xn, d.rms_eps);
+                    }
                 }
             }
-            for &at in ats {
+            if fuse_tail && a == full {
+                continue;
+            }
+            for &at in &ats {
                 let buf = if at == ActType::Q8K {
                     &pf.act_k
                 } else {
@@ -3722,7 +3744,6 @@ impl<'a> Engine<'a> {
         let trace = self.trace.is_some();
 
         // [1] attn_norm + activations of qkv / z / beta / alpha
-        let ats = self.acts_of(&[qkv, z, beta, alpha]);
         self.pf_norm_act(
             ctx,
             pf,
@@ -3730,7 +3751,7 @@ impl<'a> Engine<'a> {
             &pf.x,
             Rows { r0: 0, n },
             lt.attn_norm,
-            &ats,
+            &[qkv, z, beta, alpha],
             None,
             l,
             "attn_norm",
@@ -4595,11 +4616,7 @@ impl<'a> Engine<'a> {
         let trace = self.trace.is_some();
 
         // [1] norm + activations
-        let ats = if let Some(g) = gate {
-            self.acts_of(&[q, g, k, v])
-        } else {
-            self.acts_of(&[q, k, v])
-        };
+        let projections = [q, k, v, gate.unwrap_or(q)];
         self.pf_norm_act(
             ctx,
             pf,
@@ -4607,7 +4624,7 @@ impl<'a> Engine<'a> {
             &pf.x,
             Rows { r0: 0, n },
             lt.attn_norm,
-            &ats,
+            &projections[..3 + usize::from(gate.is_some())],
             None,
             l,
             "attn_norm",
@@ -6741,9 +6758,9 @@ impl<'a> Engine<'a> {
         let (_npu_gu, _t_npu_gu, _chunk_gu) = (false, 0usize, 0usize);
 
         // [1] post-attention norm (+ skip Q8_K quant for [0..t_npu_gu) when HMX handles them!)
-        let ats = self.acts_of(&[f.gate, f.up]);
         #[cfg(feature = "npu-prefill")]
         if npu_gu {
+            let ats = self.acts_of(&[f.gate, f.up]);
             self.pf_norm_act_sub(
                 pf,
                 ts,
@@ -6766,7 +6783,7 @@ impl<'a> Engine<'a> {
                 &pf.x1,
                 rows,
                 lt.post_norm,
-                &ats,
+                &[f.gate, f.up],
                 None,
                 l,
                 "attn_post_norm",
@@ -6781,7 +6798,7 @@ impl<'a> Engine<'a> {
             &pf.x1,
             rows,
             lt.post_norm,
-            &ats,
+            &[f.gate, f.up],
             None,
             l,
             "attn_post_norm",
@@ -6838,7 +6855,7 @@ impl<'a> Engine<'a> {
                 },
             );
             if !ok {
-                for &at in &ats {
+                for at in self.acts_of(&[f.gate, f.up]) {
                     let buf = self.act_buf(pf, at);
                     self.pf_quant_mat_range(pf, ts, at, xn, buf.p(0), 0, t_npu_gu, de, tid);
                 }
@@ -7162,7 +7179,6 @@ impl<'a> Engine<'a> {
 
         // [1] post-attention norm; activations for the shared expert (forward_mul_mat layout)
         //     and per row for the routed experts (forward_mul_mat_id: from_float)
-        let ats = self.acts_of(&[lt.gate_shexp, lt.up_shexp]);
         self.pf_norm_act(
             ctx,
             pf,
@@ -7170,7 +7186,7 @@ impl<'a> Engine<'a> {
             &pf.x1,
             rows,
             layer.post_norm,
-            &ats,
+            &[lt.gate_shexp, lt.up_shexp],
             Some(rat),
             l,
             "attn_post_norm",
@@ -15505,16 +15521,23 @@ impl<'a> Engine<'a> {
         if tid == 0 {
             // SAFETY: thread 0 writes xn row 0 and its activation; read after the barrier.
             unsafe {
-                ops::rms_norm_mul(
-                    pf.x.s(r * de..(r + 1) * de),
-                    self.ws.get(self.plan.out_norm).f32_slice(),
-                    pf.xn.s(0..de),
-                    d.rms_eps,
-                );
-                quantize_row_raw(at, pf.xn.p(0), pf.act_k.p(0), de);
-                if self.trace.is_some() {
+                let src = pf.x.s(r * de..(r + 1) * de);
+                let norm = self.ws.get(self.plan.out_norm).f32_slice();
+                let xn = pf.xn.s(0..de);
+                let act = pf.act_k.s(0..at.bytes(de));
+                if self.only_q8k(&w) {
+                    ops::rms_norm_mul_q8k(
+                        src,
+                        norm,
+                        act,
+                        (&mut xn[..QK_K]).try_into().unwrap(),
+                        d.rms_eps,
+                    );
+                } else {
+                    ops::rms_norm_mul(src, norm, xn, d.rms_eps);
+                    quantize_act(at, xn, act);
                     if let Some(t) = &self.trace {
-                        t.put("result_norm", None, de, 0, pf.xn.s(0..de));
+                        t.put("result_norm", None, de, 0, xn);
                     }
                 }
             }
@@ -15557,10 +15580,13 @@ impl<'a> Engine<'a> {
                     )
                 }
             };
-            for i in 0..nn {
-                if best.1 == u32::MAX || out[i] > best.0 {
-                    best = (out[i], (r0 + i) as u32);
-                }
+            // Prefill seeds from the first row even for -inf or NaN.
+            if best.1 == u32::MAX {
+                best = (out[0], r0 as u32);
+            }
+            let i = first_max(out);
+            if out[i] > best.0 {
+                best = (out[i], (r0 + i) as u32);
             }
             if self.cfg.logits {
                 // SAFETY: this thread owns logits rows r0..r0+nn.

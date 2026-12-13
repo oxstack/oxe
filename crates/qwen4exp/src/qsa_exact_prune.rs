@@ -90,12 +90,120 @@ impl<'a> ExactPrefix<'a> {
         scan: &mut QsaSharedIndexScan,
         branches: &[Branch<'_>],
     ) -> Result<Traffic, ScanError> {
-        scan.run(self.keys, branches, Some(&self.blocks), MAX_BRANCHES)
+        scan.run(self.keys, branches, Some(&self.blocks), MAX_BRANCHES, None)
+    }
+
+    pub(crate) fn pool_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Publish permanent rank prefixes after each block. A later prefix may
+    /// reorder previous winners. The consumer deduplicates by physical ID.
+    pub(crate) fn scan_releasing(
+        &self,
+        scan: &mut QsaSharedIndexScan,
+        branches: &[Branch<'_>],
+        release: &mut Release<'_>,
+    ) -> Result<Traffic, ScanError> {
+        scan.run(
+            self.keys,
+            branches,
+            Some(&self.blocks),
+            MAX_BRANCHES,
+            Some(release),
+        )
+    }
+}
+
+// The strongest four full blocks suffice for k <= 512 ranks. Include one
+// extra entry for the possibly short last block. Build the highest unseen
+// bounds backwards in visit order, separately per lane. This makes removal
+// O(1) even when another lane determines the next block. MAX_BLOCKS fits u16.
+const FRONT: usize = MAX_K.div_ceil(BLOCK) + 1;
+struct Frontier {
+    after: Vec<[u16; FRONT]>,
+    permanent: usize,
+}
+
+impl Frontier {
+    fn new(order: &[(f32, usize)], bound: impl Fn(usize) -> f32) -> Self {
+        let mut top = [u16::MAX; FRONT];
+        let mut after = vec![top; order.len()];
+        for (step, &(_, i)) in order.iter().enumerate().rev() {
+            after[step] = top;
+            if let Some(j) = top
+                .iter()
+                .position(|&b| b == u16::MAX || bound(i) > bound(b as usize))
+            {
+                top[j..].rotate_right(1);
+                top[j] = i as u16;
+            }
+        }
+        Self {
+            after,
+            permanent: 0,
+        }
+    }
+
+    fn certify(
+        &mut self,
+        lane: &mut Lane,
+        step: usize,
+        count: usize,
+        bound: impl Fn(usize) -> f32,
+    ) -> usize {
+        if self.permanent == lane.k {
+            return 0;
+        }
+        // The (k-r)th largest unresolved upper must be STRICTLY below
+        // score[r]. Equivalently r + count(upper >= score[r]) < k.
+        let k = lane.k;
+        let threshold = |rank: usize| {
+            let mut needed = k - rank;
+            for &b in &self.after[step] {
+                if b == u16::MAX {
+                    break;
+                }
+                let capacity = BLOCK.min(count - b as usize * BLOCK);
+                if capacity >= needed {
+                    return bound(b as usize);
+                }
+                needed -= capacity;
+            }
+            f32::NEG_INFINITY
+        };
+        // Permanent winners stay permanent: each new better witness
+        // consumes one previously counted challenger. Avoid sorting the
+        // heap until at least one additional rank can qualify.
+        let cutoff = threshold(self.permanent);
+        if lane
+            .best
+            .iter()
+            .filter(|p| p.score > cutoff)
+            .nth(self.permanent)
+            .is_none()
+        {
+            return 0;
+        }
+        lane.reduce();
+        lane.best.sort_unstable_by(by_rank);
+        while self.permanent < lane.best.len()
+            && lane.best[self.permanent].score > threshold(self.permanent)
+        {
+            self.permanent += 1;
+        }
+        self.permanent
     }
 }
 
 impl QsaSharedIndexScan {
-    pub(super) fn prune(&mut self, keys: &[PoolKey], blocks: &[Envelope], traffic: &mut Traffic) {
+    pub(super) fn prune(
+        &mut self,
+        keys: &[PoolKey],
+        blocks: &[Envelope],
+        traffic: &mut Traffic,
+        mut release: Option<&mut Release<'_>>,
+    ) {
         let n = self.lanes.len();
         // Comparing unsigned magnitudes also rejects both infinities and NaNs.
         if self.lanes.iter().any(|l| {
@@ -120,7 +228,12 @@ impl QsaSharedIndexScan {
             order.push((priority, i));
         }
         order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, i) in order {
+        let mut frontiers = release.as_ref().map(|_| {
+            (0..n)
+                .map(|b| Frontier::new(&order, |i| bounds[i * n + b]))
+                .collect::<Vec<_>>()
+        });
+        for (step, (_, i)) in order.into_iter().enumerate() {
             // Each tau is backed by k distinct exact witnesses. It can only
             // increase as more blocks, worker stripes or suffixes are merged.
             // Strict inequality keeps ties for the final ascending-ID rule.
@@ -128,17 +241,24 @@ impl QsaSharedIndexScan {
                 .lanes
                 .iter()
                 .enumerate()
-                .all(|(b, l)| bounds[i * n + b] < l.tau)
+                .any(|(b, l)| bounds[i * n + b] >= l.tau)
             {
-                continue;
+                let base = i * BLOCK;
+                self.stream(
+                    &keys[base..keys.len().min(base + BLOCK)],
+                    base,
+                    0..n,
+                    traffic,
+                );
             }
-            let base = i * BLOCK;
-            self.stream(
-                &keys[base..keys.len().min(base + BLOCK)],
-                base,
-                0..n,
-                traffic,
-            );
+            if let (Some(frontiers), Some(publish)) = (&mut frontiers, &mut release) {
+                for (b, lane) in self.lanes.iter_mut().enumerate() {
+                    let end = frontiers[b].certify(lane, step, keys.len(), |j| bounds[j * n + b]);
+                    if end > 0 {
+                        publish(b, &lane.best[..end]);
+                    }
+                }
+            }
             for lane in &mut self.lanes {
                 if lane.tau == f32::NEG_INFINITY && lane.best.len() >= lane.k {
                     lane.reduce();
@@ -196,7 +316,7 @@ pub(super) unsafe fn graph(
     SCAN.with(|scratch| {
         let mut scan = scratch.borrow_mut();
         if scan
-            .run(keys, &branches, Some(blocks), GRAPH_SLOTS)
+            .run(keys, &branches, Some(blocks), GRAPH_SLOTS, None)
             .is_err()
         {
             return false;
@@ -293,6 +413,74 @@ mod tests {
             assert_eq!(bits(&exhaustive), bits(&pruned));
         }
         traffic.shared_bytes
+    }
+
+    #[test]
+    fn every_release_survives_exhaustive_merge() {
+        let mut rng = Rng(97531);
+        for (n, kind) in [
+            (0, "empty"),
+            (127, "ties"),
+            (512, "edge"),
+            (513, "cluster"),
+            (2048, "random"),
+            (4099, "needle"),
+            (8193, "peaked"),
+            (8193, "ties"),
+        ] {
+            let keys = fixture(n.max(1), kind, &mut rng);
+            let keys = &keys[..n];
+            let prefix = ExactPrefix::new(keys).unwrap();
+            let suffix = fixture(521, "random", &mut rng);
+            let mut q = queries(16, kind, &mut rng);
+            let half = [[0x3c00; D]; HEADS];
+            if kind == "edge" {
+                q[2][0][4] = f32::INFINITY;
+            }
+            let branches: Vec<_> = q
+                .iter()
+                .enumerate()
+                .map(|(b, h)| Branch {
+                    query: if b % 2 == 0 {
+                        Query::F32(h)
+                    } else {
+                        Query::F16(&half)
+                    },
+                    suffix: &suffix[..[0, 1, 7, 521][b / 4]],
+                    top_k: [1, 127, 257, 512][b % 4],
+                })
+                .collect();
+            let mut reference = QsaSharedIndexScan::default();
+            reference.scan(keys, &branches).unwrap();
+            let mut scan = QsaSharedIndexScan::default();
+            let mut published = [0; 16];
+            prefix
+                .scan_releasing(&mut scan, &branches, &mut |b, winners| {
+                    assert!(winners.len() > published[b]);
+                    published[b] = winners.len();
+                    for p in winners {
+                        let expected = reference.selected(b).unwrap();
+                        let i = expected
+                            .binary_search_by_key(&p.id, |x| x.id)
+                            .expect("false certificate");
+                        assert_eq!(expected[i].score.to_bits(), p.score.to_bits());
+                    }
+                })
+                .unwrap();
+            for (b, &released) in published.iter().enumerate() {
+                let bits = |s: &QsaSharedIndexScan| {
+                    s.selected(b)
+                        .unwrap()
+                        .iter()
+                        .map(|p| (p.id, p.score.to_bits()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(bits(&scan), bits(&reference));
+                if n > 0 && kind != "edge" {
+                    assert_eq!(released, bits(&reference).len());
+                }
+            }
+        }
     }
 
     #[test]

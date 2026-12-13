@@ -891,16 +891,12 @@ impl FaQ8 {
             let mut score = f32::NEG_INFINITY;
             for &p in &[p0, p1] {
                 if p < self.pos0 {
-                    ffi::oxe_dot_q8_tile(
-                        hd as i32,
+                    super::kv8::score_local(
+                        hd,
                         self.k.add((kvh * self.n_ctx + p) * rb),
-                        rb as i64,
-                        1,
                         qc,
-                        rb as i64,
-                        group as i32,
+                        group,
                         scr.sparse_scores.as_mut_ptr(),
-                        1,
                         1,
                     );
                     for g in 0..group {
@@ -1164,17 +1160,13 @@ impl FaQ8 {
                     for (li, p) in (loc_start..loc_end).enumerate() {
                         let k = p - pos0;
                         let anc_ln = tr.anc[ln][k] as usize;
-                        ffi::oxe_dot_q8_tile(
-                            hd as i32,
+                        super::kv8::score_local(
+                            hd,
                             self.k_local[anc_ln].add(kvh * rb),
-                            rb as i64,
-                            1,
                             qc.add(ln * group * rb),
-                            rb as i64,
-                            group as i32,
+                            group,
                             s.add(ln * group * ss + (p - s0)),
-                            1,
-                            ss as i64,
+                            ss,
                         );
                         v_loc_ptrs[li] = scr.v_local.as_ptr().add(anc_ln * rb);
                     }
@@ -1239,17 +1231,13 @@ impl FaQ8 {
             let mut v_loc_ptrs = [std::ptr::null::<u8>(); MAX_LANES];
             for (li, p) in (loc_start..loc_end).enumerate() {
                 let i = p - pos0;
-                ffi::oxe_dot_q8_tile(
-                    hd as i32,
+                super::kv8::score_local(
+                    hd,
                     self.k_local[i].add(kvh * rb),
-                    rb as i64,
-                    1,
                     qc.add(i * group * rb),
-                    rb as i64,
-                    ((nl - i) * group) as i32,
+                    (nl - i) * group,
                     s.add(i * group * ss + (p - s0)),
-                    1,
-                    ss as i64,
+                    ss,
                 );
                 // Quantize this run's V row locally (zero race with designated vcache8 writer)
                 let dst = &mut scr.v_local[li * rb..(li + 1) * rb];
