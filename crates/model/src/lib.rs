@@ -20,6 +20,7 @@ pub mod mtp;
 pub mod npu_prefill;
 pub mod npu_rows;
 pub mod plan;
+pub mod spec_tree;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 pub mod vk_attn;
