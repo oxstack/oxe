@@ -1060,6 +1060,9 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2)
     };
+    let requested_model = model;
+    let model = model::load::source_path(std::path::Path::new(&requested_model));
+    let model = model.to_string_lossy().into_owned();
     // #23: refuse an absent/unsupported architecture here, from the GGUF header alone, before
     // the tokenizer, the engine or any weight mapping. The stub stays available only when the
     // caller asks for it with --engine stub.
@@ -1438,7 +1441,7 @@ fn main() {
             );
             #[allow(unused_mut)] // mutated only under feature "npu-prefill"
             let mut eng = server::oxe_engine::OxeEngine::open_head(
-                std::path::Path::new(&model),
+                std::path::Path::new(&requested_model),
                 head.as_deref(),
                 &cpus,
                 pcpus.as_deref(),

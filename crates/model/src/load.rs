@@ -6,6 +6,15 @@ use crate::weights::{LoadOptions, WeightStore};
 use gguf::Gguf;
 use std::path::Path;
 
+/// Tokenization, cache identity, MTP, and non-streaming operations use the source GGUF.
+pub fn source_path(model: &Path) -> std::borrow::Cow<'_, Path> {
+    if model.extension().is_some_and(|ext| ext == "oxe2") {
+        model.with_extension("gguf").into()
+    } else {
+        model.into()
+    }
+}
+
 pub struct Loaded {
     pub plan: Plan,
     pub ws: WeightStore,
@@ -26,12 +35,14 @@ pub fn open(
             "the oxe model engine needs aarch64 (this build serves --engine stub only)".into(),
         );
     }
-    let g = Gguf::open(model).map_err(|e| e.to_string())?;
+    let source = source_path(model);
+    let explicit = (source != model).then_some(model);
+    let g = Gguf::open(&source).map_err(|e| e.to_string())?;
     let desc = ModelDesc::from_header(&g.header)?;
     let plan = Plan::build(&g.header, &desc, nthreads, n_ctx.div_ceil(256) * 256)?;
     plan.check_coverage()?;
     let tensors = g.header.tensors.clone();
-    let ws = WeightStore::load(g, &plan, opt)?;
+    let ws = WeightStore::load_model(g, &plan, opt, explicit)?;
     Ok(Loaded { plan, ws, tensors })
 }
 

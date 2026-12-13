@@ -44,6 +44,7 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 | `OXE_TIMING_DIAG` | server/src/generate.rs | any value enables; unset: off | per-request timing split on stderr | tuning |
 | `OXE_TIMING_DIAG_WARMUP` | server/src/generate.rs | integer; unset or unparsable: 16 | warm-up requests skipped by `OXE_TIMING_DIAG` | tuning |
 | `OXE_MODEL_SHA256` | server/src/prefix_store.rs, model/src/weights.rs | 64 hex digits; unset: computed with `sha256sum` and cached | model identity for the state and prefix caches; a malformed value is an error in `weights.rs` and ignored by `prefix_store.rs` | option |
+| `OXE_OXE2_SIDECAR` | model/src/weights.rs | auto (default), on, off | use a verified sibling dense v2 image, require it, or disable streaming | option |
 
 ## Model engine (`oxe` path: `model`, `server`, `oxe-cli`)
 

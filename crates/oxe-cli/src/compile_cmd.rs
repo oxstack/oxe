@@ -13,6 +13,7 @@ use std::{
 const HELP: &str = "oxe compile [--strict] [--dense] MODEL.gguf --out MODEL.oxe2
 oxe compile --verify MODEL.oxe2 [--out RESTORED.gguf]
 oxe compile MODEL.gguf --prune-report TRACE.json|TRACE.csv --out REPORT.json
+Use --dense for v2 serving. Keep MODEL.gguf next to MODEL.oxe2.
 Outputs must be new files. See docs/OXE2.md for trace schema and qualification.";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

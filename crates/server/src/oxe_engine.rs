@@ -274,6 +274,9 @@ impl OxeEngine {
         // MemAvailable has >= 2 GiB headroom over the weight file, promote to Backing::Anon
         // (chunked copy + MADV_HUGEPAGE -> 2 MiB AnonHugePages); else Backing::File + thp_collapse.
         // OXE_MLOCK=1 (--mlock): lock the arena, or fail to start
+        let requested = model;
+        let source = model::load::source_path(requested);
+        let model = source.as_ref();
         let (backing, thp_collapse) = model::weights::resolve_thp_backing(model)?;
         let opt = LoadOptions {
             threads: cpus.len().max(1),
@@ -284,7 +287,7 @@ impl OxeEngine {
             cache_dir,
             ..LoadOptions::default()
         };
-        let (plan, ws) = model::load::open_static(model, cpus.len(), n_ctx, &opt)?;
+        let (plan, ws) = model::load::open_static(requested, cpus.len(), n_ctx, &opt)?;
         // OXE_IDLE_SPIN_US (diagnostic): how long idle decode workers spin before sleeping
         // (default 200 us, as `oxe bench`); between tokens the server's own work decides
         // whether the team sleeps

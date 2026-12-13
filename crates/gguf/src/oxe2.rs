@@ -1,5 +1,7 @@
 //! OXE2 strict v1 and opt-in dense v2. See docs/OXE2.md. All integer fields are little endian.
 mod dense;
+mod image;
+pub use image::{DenseImage, DenseMatrix};
 mod quant;
 pub mod tiles;
 use super::{check_bounds, parse_header, Error, Header, Result, TensorInfo};
@@ -17,9 +19,43 @@ use tiles::Tiles;
 
 const MAGIC: &[u8; 8] = b"OXE2\x01\0\0\0";
 const DENSE_MAGIC: &[u8; 8] = b"OXE2\x02\0\0\0";
+// Feature tag keeps the original v2 tensor selection and chunk boundaries readable.
+const PROJECTIONS: &[u8; 4] = b"PRJ1";
+
+fn header_crc(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
+
 const PAGE: usize = 4096;
 const MAX_BLOCKS: usize = 8192;
 const MAX_HEADER: usize = 32 << 20;
+const WINDOW: usize = 8 << 20;
+
+// Bound the resident validation window even for multi-GiB passthrough regions.
+fn discard(map: &Mmap, offset: usize, len: usize) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: immutable, read-only file mapping. Refaulting yields identical bytes.
+    unsafe {
+        let _ = map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, offset, len);
+    }
+}
+
+fn mapped_digest(map: &Mmap, len: usize) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for (i, chunk) in map[..len].chunks(WINDOW).enumerate() {
+        hash.update(chunk);
+        discard(map, i * WINDOW, chunk.len());
+    }
+    hash.finalize().into()
+}
+
 fn invalid() -> Error {
     Error("invalid OXE2 layout or certificate".into())
 }
@@ -61,14 +97,20 @@ impl Matrix<'_> {
     fn row_bytes(&self) -> usize {
         self.blocks * self.kind.size()
     }
-    fn chunks(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+    fn chunks(&self, projections: bool) -> impl Iterator<Item = std::ops::Range<usize>> {
         let rows = self.tensor.bytes() as usize / self.row_bytes();
         let step = MAX_BLOCKS / self.blocks;
+        // Keep four-row panels intact for widths like K=3072 and K=5120.
+        let step = if projections && step >= 4 {
+            step / 4 * 4
+        } else {
+            step
+        };
         (0..rows).step_by(step).map(move |i| i..rows.min(i + step))
     }
 }
 
-fn matrices(h: &Header) -> Result<Vec<Matrix<'_>>> {
+fn matrices(h: &Header, projections: bool) -> Result<Vec<Matrix<'_>>> {
     let mut names = HashMap::new();
     for t in &h.tensors {
         if names.insert(t.name.as_str(), t).is_some() || t.shape.is_empty() || t.shape.contains(&0)
@@ -79,7 +121,15 @@ fn matrices(h: &Header) -> Result<Vec<Matrix<'_>>> {
     let mut selected = Vec::new();
     for t in &h.tensors {
         let Some(kind) = Kind::of(t.ty) else { continue };
-        if t.name != "output.weight" && !t.name.ends_with("_exps.weight") {
+        if t.name != "output.weight"
+            && !t.name.ends_with("_exps.weight")
+            && !(projections
+                && t.shape.len() == 2
+                && t.name != "token_embd.weight"
+                && t.name.ends_with(".weight")
+                && t.shape[0] % 256 == 0
+                && t.shape[0] / 256 <= MAX_BLOCKS as u64)
+        {
             continue;
         }
         if t.shape.len() < 2 || t.shape[0] % 256 != 0 || t.shape[0] / 256 > MAX_BLOCKS as u64 {
@@ -117,14 +167,14 @@ impl Source {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let map = mapping(path.as_ref())?;
         let header = header(&map, map.len())?;
-        matrices(&header)?;
+        matrices(&header, false)?;
         Ok(Self { map, header })
     }
     pub fn header(&self) -> &Header {
         &self.header
     }
     pub fn digest(&self) -> [u8; 32] {
-        Sha256::digest(&self.map).into()
+        mapped_digest(&self.map, self.map.len())
     }
     pub fn compile(&self, out: impl Write) -> Result<()> {
         self.write_archive(out, false)
@@ -139,16 +189,21 @@ impl Source {
             hash: Sha256::new(),
             pos: 0,
         };
-        w.put(if dense { DENSE_MAGIC } else { MAGIC })?;
-        w.num(self.map.len())?;
-        w.put(&self.digest())?;
+        let mut header = Vec::from(if dense { *DENSE_MAGIC } else { *MAGIC });
+        header.extend((self.map.len() as u64).to_le_bytes());
+        header.extend(self.digest());
+        if dense {
+            header.extend(PROJECTIONS);
+            header.extend(header_crc(&header).to_le_bytes());
+        }
+        w.put(&header)?;
         w.align()?;
         let mut pos = 0;
-        for m in matrices(&self.header)? {
+        for m in matrices(&self.header, dense)? {
             w.put(self.map.get(pos..m.start).ok_or_else(invalid)?)?;
             w.align()?;
             pos = m.start;
-            for rows in m.chunks() {
+            for rows in m.chunks(dense) {
                 let start = pos;
                 let count = rows.len();
                 let mut flags = Vec::with_capacity(count);
@@ -265,6 +320,7 @@ pub struct Archive {
     size: usize,
     stats: Stats,
     dense: bool,
+    projections: bool,
 }
 impl Archive {
     /// Validate both SHA-256 certificates and the semantic index before exposing any view.
@@ -273,7 +329,7 @@ impl Archive {
         let (body, hash) = map.split_at(map.len().saturating_sub(32));
         if map.len() < PAGE * 3
             || !map.len().is_multiple_of(PAGE)
-            || Sha256::digest(body)[..] != *hash
+            || mapped_digest(&map, body.len())[..] != *hash
         {
             return Err(invalid());
         }
@@ -288,6 +344,13 @@ impl Archive {
         }
         let size = number(&mut b)?;
         take(&mut b, 32)?;
+        let projections = dense && b.starts_with(PROJECTIONS);
+        if projections {
+            take(&mut b, 4)?;
+            if take(&mut b, 4)? != header_crc(&map[..52]).to_le_bytes() {
+                return Err(invalid());
+            }
+        }
         align(&mut b)?;
         let header = header(b, size)?;
         let mut archive = Self {
@@ -296,6 +359,7 @@ impl Archive {
             size,
             stats: Stats::default(),
             dense,
+            projections,
         };
         archive.stats = archive.reconstruct(io::sink())?;
         Ok(archive)
@@ -320,13 +384,21 @@ impl Archive {
     fn walk<'a>(&'a self, mut emit: impl FnMut(Part<'a>) -> Result<()>) -> Result<()> {
         let mut b = &self.map[PAGE..self.map.len() - PAGE];
         let mut pos = 0;
-        for m in matrices(&self.header)? {
-            emit(Part::Raw(take(
-                &mut b,
-                m.start.checked_sub(pos).ok_or_else(invalid)?,
-            )?))?;
+        let mut released = 0;
+        let mut release_through = |end: usize| {
+            if end - released >= WINDOW {
+                discard(&self.map, released, end - released);
+                released = end;
+            }
+        };
+        for m in matrices(&self.header, self.projections)? {
+            let raw = take(&mut b, m.start.checked_sub(pos).ok_or_else(invalid)?)?;
+            for bytes in raw.chunks(WINDOW) {
+                emit(Part::Raw(bytes))?;
+                release_through(bytes.as_ptr() as usize - self.map.as_ptr() as usize + bytes.len());
+            }
             align(&mut b)?;
-            for rows in m.chunks() {
+            for rows in m.chunks(self.projections) {
                 let limit = rows.len() * m.row_bytes();
                 let mut directory = take(&mut b, 64)?;
                 align(&mut b)?;
@@ -347,10 +419,14 @@ impl Archive {
                     high: plane(&mut b, &mut directory, limit)?,
                     cold: plane(&mut b, &mut directory, limit)?,
                 }))?;
+                release_through(self.map.len() - PAGE - b.len());
             }
             pos = m.start + m.tensor.bytes() as usize;
         }
-        emit(Part::Raw(take(&mut b, self.size - pos)?))?;
+        for bytes in take(&mut b, self.size - pos)?.chunks(WINDOW) {
+            emit(Part::Raw(bytes))?;
+            release_through(bytes.as_ptr() as usize - self.map.as_ptr() as usize + bytes.len());
+        }
         align(&mut b)?;
         if !b.is_empty() {
             return Err(invalid());
@@ -400,7 +476,7 @@ impl Archive {
             hash.update(bytes);
             out.write_all(bytes).map_err(ioerr)
         })?;
-        for m in matrices(&self.header)? {
+        for m in matrices(&self.header, self.projections)? {
             if let Some((peer, _)) = m.peer {
                 if flags[&m.tensor.name].0.clone().finalize()
                     != flags[&peer.name].1.clone().finalize()
