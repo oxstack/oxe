@@ -3637,6 +3637,7 @@ impl Qwen4Engine {
     ///    gather `dflash_taps` along `path[0..commit_m]`, and update live SAM + `WorkspaceSam`.
     fn run_dflash2_cycle(
         &mut self,
+        triple: Option<&[u32; 16]>,
         token: u32,
         need_all_logits: bool,
         choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
@@ -3763,7 +3764,11 @@ impl Qwen4Engine {
             let sam_min_match = if fast_active { 3 } else { 5 };
             let ws_min_match = if fast_active { 4 } else { 6 };
             let sam_len_matches = df.sam.len() == pos;
-            let linear_copy_hit = if df.sam_enabled {
+            let linear_copy_hit = if let Some(block) = triple {
+                df.sam_draft_buf.clear();
+                df.sam_draft_buf.extend_from_slice(&block[1..]);
+                Some((model::dflash::LinearCopySource::Triple, 8, false))
+            } else if df.sam_enabled {
                 try_sam_bypass_reanchored(
                     &df.sam,
                     sam_len_matches,
@@ -4680,6 +4685,7 @@ impl Qwen4Engine {
     /// (with batched sibling `blk.40` calls and exact GDN+QSA tree verification).
     fn run_spec_cycle(
         &mut self,
+        triple: Option<&[u32; 16]>,
         token: u32,
         need_all_logits: bool,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
@@ -4689,7 +4695,7 @@ impl Qwen4Engine {
             return Ok(None);
         }
         if self.dflash2.is_some() {
-            return self.run_dflash2_cycle(token, need_all_logits, None);
+            return self.run_dflash2_cycle(triple, token, need_all_logits, None);
         }
         let pos = self.ctx.pos();
         let avail = self.context.saturating_sub(pos + 1);
@@ -4794,7 +4800,13 @@ impl Qwen4Engine {
             res.map_err(EngineError)
         };
 
-        if let Some(pl_n) = pl_chosen {
+        if let Some(block) = triple {
+            for i in 1..16 {
+                vtoks[i] = block[i] as i32;
+                parents[i] = (i - 1) as i32;
+            }
+            n_nodes = 16;
+        } else if let Some(pl_n) = pl_chosen {
             // Fast path: high-confidence verbatim copy streak -> pure zero-cost PromptLookup chain.
             if mtp_best.is_none() || self.lookup.hit_ewma >= 0.80 || max_nodes < 4 {
                 used_pl = true;
@@ -5474,7 +5486,7 @@ impl Engine for Qwen4Engine {
         }
         let _pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         self.spec_win.invalidate();
-        let Some((_, m, out)) = self.run_dflash2_cycle(token, true, Some(choose))? else {
+        let Some((_, m, out)) = self.run_dflash2_cycle(None, token, true, Some(choose))? else {
             return Ok(None);
         };
         let vocab = self.logits.len();
@@ -5491,7 +5503,7 @@ impl Engine for Qwen4Engine {
     }
 
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let Some((extra, commit_m, _)) = self.run_spec_cycle(token, true)? else {
+        let Some((extra, commit_m, _)) = self.run_spec_cycle(None, token, true)? else {
             return Ok(None);
         };
         let n_vocab = self.logits.len();
@@ -5503,8 +5515,41 @@ impl Engine for Qwen4Engine {
             .collect();
         Ok(Some((extra, rows)))
     }
+    fn triple_capable(&self) -> bool {
+        self.spec_enabled && self.verify_cap() >= 16 && self.extent.is_none()
+    }
+    fn decode_triple(
+        &mut self,
+        block: &[u32; 16],
+        retain: bool,
+    ) -> Result<Option<crate::engine::VerifiedBlock>> {
+        if !self.triple_capable()
+            || self.is_fast_mode_active()
+            || self.context.saturating_sub(self.ctx.pos()) < 16
+            || block.iter().any(|&t| t as usize >= self.logits.len())
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .run_spec_cycle(Some(block), block[0], retain)?
+            .map(|(e, m, g)| {
+                let width = self.logits.len();
+                let rows = if retain {
+                    (0..m)
+                        .map(|i| self.spec_lbuf[i * width..(i + 1) * width].to_vec())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                crate::engine::VerifiedBlock {
+                    extra: e,
+                    winners: g,
+                    rows,
+                }
+            }))
+    }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        let Some((extra, _commit_m, g)) = self.run_spec_cycle(token, false)? else {
+        let Some((extra, _commit_m, g)) = self.run_spec_cycle(None, token, false)? else {
             return Ok(None);
         };
         Ok(Some((extra, g)))

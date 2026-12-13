@@ -37,7 +37,22 @@ impl WeightRows for Index<'_> {
 }
 
 fn npu_index(prompt: &[u32; N]) -> R<impl FnMut(Key) -> R<Block> + Send + '_> {
-    let mut ctx = context()?;
+    // One 256 x 1024 index. Avoid the projection benchmark's large slabs.
+    let mut ctx = NpuCtx::new(
+        Box::new(device()?),
+        NpuConfig {
+            budget_bytes: 48 << 20,
+            kc_max: 0,
+            ycol: true,
+            pack_threads: 1,
+            cpu_rows_pct: 0,
+            weights: WFmt::W8,
+            max_blob_bytes: 32 << 20,
+            audit: false,
+            act_bytes: 1 << 20,
+            out_bytes: 1 << 20,
+        },
+    )?;
     // Short K blocks keep highly correlated bipolar matches in range.
     let linear = ctx
         .add_linear_w8a8_rows("suffix", &Index(prompt), 256, false, false)?
@@ -106,6 +121,65 @@ fn gpu_index(prompt: &[u32; N]) -> R<impl FnMut(Key) -> R<Key> + Send + '_> {
             }
             prompt[idx]
         }))
+    })
+}
+
+/// Private pipe protocol. One immutable request index per child. EOF joins
+/// both workers and releases FastRPC, including when the server disconnects.
+pub fn serve() -> R<()> {
+    use std::io::{Read, Write};
+    let start = Instant::now();
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let mut prompt = [0; N];
+    let mut word = [0; 4];
+    for token in &mut prompt {
+        input.read_exact(&mut word).map_err(|e| e.to_string())?;
+        *token = u32::from_le_bytes(word);
+    }
+    std::thread::scope(|s| -> R<()> {
+        let npu = Worker::new(s, 6, npu_index(&prompt)?);
+        let gpu = Worker::new(s, 7, gpu_index(&prompt)?);
+        let setup = start.elapsed();
+        let mut jobs = 0;
+        let mut overlap = Duration::ZERO;
+        let mut key = [0; 8];
+        while input.read_exact(&mut word).is_ok() {
+            key[0] = u32::from_le_bytes(word);
+            for token in &mut key[1..] {
+                input.read_exact(&mut word).map_err(|e| e.to_string())?;
+                *token = u32::from_le_bytes(word);
+            }
+            npu.launch(key)?;
+            gpu.launch(key)?;
+            let (a, b, mut block) = npu.join()?;
+            let (c, d, tail) = gpu.join()?;
+            overlap += b.min(d).saturating_duration_since(a.max(c));
+            jobs += 1;
+            block[8..].copy_from_slice(&tail);
+            let mut frame = [0; 64];
+            for (dst, token) in frame.chunks_exact_mut(4).zip(block) {
+                dst.copy_from_slice(&token.to_le_bytes());
+            }
+            output
+                .write_all(&frame)
+                .and_then(|_| output.flush())
+                .map_err(|e| e.to_string())?;
+        }
+        if std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let hwm = status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmHWM:"))
+                .unwrap_or("unknown")
+                .trim();
+            eprintln!(
+                "oxe-triple: jobs={jobs} device_overlap_us={} setup_us={} VmHWM={hwm}",
+                overlap.as_micros(),
+                setup.as_micros()
+            );
+        }
+        Ok(())
     })
 }
 

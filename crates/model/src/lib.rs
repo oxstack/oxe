@@ -23,6 +23,7 @@ pub mod plan;
 pub mod spec_tree;
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
+pub mod triple;
 pub mod vk_attn;
 pub mod weights;
 
