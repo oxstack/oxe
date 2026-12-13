@@ -9229,6 +9229,7 @@ mod mid_verify_tests {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: None,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -10549,6 +10550,7 @@ mod tests {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: None,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -10933,6 +10935,7 @@ mod tests {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: None,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -11487,6 +11490,7 @@ mod tests {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: None,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -12414,6 +12418,7 @@ mod tests {
                 moe_w_caches: Vec::new(),
                 #[cfg(feature = "npu-prefill")]
                 w4a8_hot: Vec::new(),
+                #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: None,
             }),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
