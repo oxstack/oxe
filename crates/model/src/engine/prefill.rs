@@ -8875,7 +8875,10 @@ impl<'a> Engine<'a> {
                 }
                 ctx.barrier();
             }
-            if !pf.npu_moe_unpack_err[slot_idx].load(Acquire) {
+            // When `!x_inited`, no pre-scan ran so `npu_moe_unpack_err` starts false; every worker
+            // must enter unconditionally so `share()` advances `ts.step` uniformly even if one
+            // worker hits a non-finite lane mid-unpack (when `x_inited`, the barrier above synced).
+            if !x_inited || !pf.npu_moe_unpack_err[slot_idx].load(Acquire) {
                 self.pf_moe_unpack_fused_range(
                     pf,
                     ts,
