@@ -101,11 +101,20 @@ entry oxe_w3_mat4
     absmax16
     subs w6,w6,#1
     b.ne 3b
-.macro pack_mat4
+.macro pack_mat4 extrema=0
+.if \extrema
+    // Negative and positive extrema already reduced. Scan only for
+    // opposite-sign ties, where the first occurrence selects the sign.
+    fneg s2,s1
+    fcmp s0,s2
+    fcsel s0,s0,s1,ge
+    b.ne 5f
+.else
     fmax v0.4s,v0.4s,v1.4s
     fmax v2.4s,v2.4s,v3.4s
     fmax v0.4s,v0.4s,v2.4s
     fmaxv s0,v0.4s
+.endif
     fcmp s0,#0.0
     movi v28.4s,#0
     b.eq 6f

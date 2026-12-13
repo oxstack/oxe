@@ -32,7 +32,7 @@ build() {
     "${prefix}gcc" "${flags[@]}" "${defs[@]}" -c csrc/oxe_wave2.S -o "$p.asm.o"
     "${OBJDUMP:-${prefix}objdump}" -d "$p.asm.o" >"$p.dis"
     if [[ $mode == on ]]; then
-        test "$(grep -c ' <oxe_w4_.*>:$' "$p.dis")" -eq 10
+        test "$(grep -Ec ' <oxe_w4_(lanes|rms4|gate4?|gdn_gate|(neox|pair)_(f16|q80)|router)>:$' "$p.dis")" -eq 10
         if grep -E '\b(w?sp|x29|bl|blr)\b' "$p.dis"; then exit 1; fi
     fi
     "${prefix}gcc" "${flags[@]}" "${defs[@]}" -c csrc/oxe_quants.c -o "$p.c.o"

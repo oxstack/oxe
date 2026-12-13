@@ -237,6 +237,30 @@ static void attention(int g, int d, int lanes, bool q8, int n, bool wide = false
     save(out);
 }
 
+// Exercise the long ordered scan independently of the timed call. Check both
+// sides of a prefix boundary, including exact equality, where > matters.
+static void check_cdf(const vector<float> &p) {
+    for (size_t skip : {size_t(0), size_t(63), size_t(64), size_t(65), p.size()/3, p.size()}) {
+        float sum = 0;
+        for (size_t i = 0; i < p.size(); ++i) {
+            if (i != skip) sum += p[i];
+            if (i > 260 && i % 8192 != 0 && i + 1 != p.size()) continue;
+            if (p.size() > 4096 && i < 260) continue;
+            for (float t : {nextafterf(sum, -INFINITY), sum, nextafterf(sum, INFINITY)}) {
+                float prefix = 0;
+                size_t last = 0;
+                for (size_t j = 0; j < p.size(); ++j) {
+                    if (j == skip) continue;
+                    prefix += p[j];
+                    last = j;
+                    if (prefix > t) break;
+                }
+                if (oxe_w4_cdf(p.data(), p.size(), skip, t) != last) abort();
+            }
+        }
+    }
+}
+
 static void sampling() {
     for (size_t n = 1; n <= 67; ++n) {
         vector<float> x(n);
@@ -259,6 +283,15 @@ static void sampling() {
     vector<float> x(n);
     for (auto &v : x)
         v = fabsf(rnd()) / n;
+    check_cdf(x);
+    for (float step : {0.f, 0x1p-26f, 0x1.8p-25f, 0x1p-25f, 0x1p-10f}) {
+        vector<float> edge(321, step);
+        edge[0] = 0.25f;
+        edge[64] = nextafterf(step, INFINITY);
+        edge[147] = -step;
+        edge[192] = 0.25f;
+        check_cdf(edge);
+    }
     vector<float> scores(16);
     vector<uint32_t> ids(16);
     auto select = [&] {

@@ -16,7 +16,9 @@ static inline __attribute__((always_inline)) void oxe_qk8(
         zip2 v\hi\().2d,v8.2d,v10.2d
         .endm
         .macro dot4 ptr,l,h
-        ld1 {v8.16b-v11.16b},[\ptr],#64
+        ldp q8,q9,[\ptr]
+        ldp q10,q11,[\ptr,#32]
+        add \ptr,\ptr,#64
         smmla v\l\().4s,v0.16b,v8.16b
         smmla v\h\().4s,v4.16b,v8.16b
         smmla v\l\().4s,v1.16b,v9.16b
@@ -41,8 +43,12 @@ static inline __attribute__((always_inline)) void oxe_qk8(
         .endr
     1:
         .if %c[packed]
-        ld1 {v0.16b-v3.16b},[%[k0]],#64
-        ld1 {v4.16b-v7.16b},[%[k1]],#64
+        ldp q0,q1,[%[k0]]
+        ldp q2,q3,[%[k0],#32]
+        add %[k0],%[k0],#64
+        ldp q4,q5,[%[k1]]
+        ldp q6,q7,[%[k1],#32]
+        add %[k1],%[k1],#64
         ldr q12,[%[k2]],#16
         .else
         ld1 {v12.h}[0],[%[k0]],#2

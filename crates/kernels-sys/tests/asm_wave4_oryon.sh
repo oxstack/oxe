@@ -69,14 +69,26 @@ test "$(wc -c <"$d/off.bin")" -eq 7626960
 cmp "$d/off.bin" "$d/on.bin"
 echo "Bitwise match across $(wc -c <"$d/on.bin") bytes"
 if [[ $1 == native ]]; then
+    first=1
     for mode in off on on off; do
         echo "$mode" >&2
-        for t in 4 6 80; do
-            for m in {1..16}; do
-                "${run[@]}" "$d/$mode-gemv" "$t" "$m" "${REPS:-20}" >/dev/null
+        # Include the actual timed shapes in the differential. Output
+        # serialization happens after each timer stops.
+        {
+            for t in 4 6 80; do
+                for m in {1..16}; do
+                    "${run[@]}" "$d/$mode-gemv" "$t" "$m" "${REPS:-20}"
+                done
             done
-        done
-        "${run[@]}" "$d/$mode-attn" "${REPS:-20}" >/dev/null
-        "${run[@]}" "$d/$mode-v" "${REPS:-20}" >/dev/null
+            "${run[@]}" "$d/$mode-attn" "${ATTN_REPS:-${REPS:-20}}"
+            "${run[@]}" "$d/$mode-v" "${REPS:-20}"
+        } > "$d/$mode.timed"
+        if (( ! first )); then
+            cmp "$d/reference.timed" "$d/$mode.timed"
+        else
+            mv "$d/$mode.timed" "$d/reference.timed"
+            first=0
+        fi
     done
+    echo "Timed shapes matched across $(wc -c <"$d/reference.timed") bytes"
 fi
