@@ -225,3 +225,157 @@ mod tests {
         assert!(cache.update(&[0; 34], 33).is_none());
     }
 }
+
+/// Try a sparse parent and child verify group directly on packed Q4_K rows.
+/// False leaves every output untouched so the caller can use wide SMMLA.
+///
+/// # Safety
+/// Same pointer validity, alignment and disjointness as
+/// [`crate::gemv_q4k_lanes_raw`]. Each activation is a quantized Q8_K row.
+pub unsafe fn try_q4k(
+    k: usize,
+    outs: &[*mut f32],
+    w: *const u8,
+    acts: &[*const u8],
+    rows: usize,
+) -> bool {
+    if !(2..=8).contains(&acts.len())
+        || outs.len() != acts.len()
+        || !(256..=8192).contains(&k)
+        || !k.is_multiple_of(256)
+        || rows == 0
+        || !rows.is_multiple_of(8)
+        || rows > i32::MAX as usize
+    {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        extern "C" {
+            fn oxe_delta_q4k(
+                k: i32,
+                out: *const *mut f32,
+                w: *const u8,
+                acts: *const *const u8,
+                nl: i32,
+                rows: i32,
+            ) -> i32;
+        }
+        // SAFETY: bounds checked above, pointer contract inherited from caller.
+        unsafe {
+            oxe_delta_q4k(
+                k as i32,
+                outs.as_ptr(),
+                w,
+                acts.as_ptr(),
+                acts.len() as i32,
+                rows as i32,
+            ) != 0
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = w;
+        false
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod packed_tests {
+    use super::*;
+    use crate::{gemv_q4k_lanes_raw, quantize_act};
+
+    fn check(nl: usize, rows: usize, reps: usize) {
+        let k = 2048;
+        let mut seed = 101u32;
+        let mut w: Vec<u8> = (0..rows * k / 256 * 144)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        for block in w.chunks_exact_mut(8 * 144) {
+            for pair in block[..32].chunks_exact_mut(2) {
+                pair[1] = 0x20 + (pair[1] & 7);
+            }
+        }
+        let mut a = vec![vec![0; ActType::Q8K.bytes(k)]; nl];
+        for (l, act) in a.iter_mut().enumerate() {
+            let mut x: Vec<_> = (0..k)
+                .map(|i| ((i % 101) as f32 - 50.) * (1 << l) as f32)
+                .collect();
+            for (b, block) in x.chunks_exact_mut(256).enumerate() {
+                block[0] = 128. * (1 << l) as f32;
+                if l > 0 {
+                    block[b * 32 + l] = -92. * (1 << l) as f32;
+                }
+            }
+            quantize_act(ActType::Q8K, &x, act);
+        }
+        let acts: Vec<_> = a.iter().map(|x| x.as_ptr()).collect();
+        let mut out = vec![vec![0f32; rows]; nl];
+        let mut baseline = out.clone();
+        let reference: Vec<_> = baseline.iter_mut().map(|o| o.as_mut_ptr()).collect();
+        // SAFETY: complete packed tiles and quantized rows, separate outputs.
+        assert!(unsafe { gemv_q4k_lanes_raw(k, &reference, w.as_ptr(), &acts, rows) });
+        let outs: Vec<_> = out.iter_mut().map(|o| o.as_mut_ptr()).collect();
+        // SAFETY: same allocations as above, retained until timing ends.
+        let invoke = |delta: bool| unsafe {
+            if delta {
+                try_q4k(k, &outs, w.as_ptr(), &acts, rows)
+            } else {
+                gemv_q4k_lanes_raw(k, &outs, w.as_ptr(), &acts, rows)
+            }
+        };
+        assert!(invoke(true), "nl={nl}");
+        for (x, y) in baseline.iter().flatten().zip(out.iter().flatten()) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        let mut elapsed = [0.; 2];
+        for r in 0..reps {
+            for which in [r % 2, 1 - r % 2] {
+                let t = std::time::Instant::now();
+                for _ in 0..16 {
+                    assert!(invoke(which == 1));
+                }
+                elapsed[which] += t.elapsed().as_secs_f64();
+            }
+        }
+        for (x, y) in baseline.iter().flatten().zip(out.iter().flatten()) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+        if reps > 0 {
+            eprintln!(
+                "nl={nl} rows={rows} baseline/delta s={elapsed:?} hash={:016x}",
+                out.iter()
+                    .flatten()
+                    .fold(0xcbf29ce484222325u64, |h, x| (h ^ x.to_bits() as u64)
+                        .wrapping_mul(0x100000001b3))
+            );
+        }
+        a[1][4] ^= 1;
+        a[1][5] ^= 1;
+        let acts: Vec<_> = a.iter().map(|x| x.as_ptr()).collect();
+        let outs: Vec<_> = out.iter_mut().map(|o| o.as_mut_ptr()).collect();
+        // SAFETY: changing codes preserves packed dimensions. Dense fallback must not write.
+        assert!(!unsafe { try_q4k(k, &outs, w.as_ptr(), &acts, rows) });
+        assert_eq!(out, baseline);
+    }
+    #[test]
+    fn packed_exact() {
+        for n in [2, 4, 8] {
+            check(n, 16, 0);
+        }
+    }
+    #[test]
+    #[ignore = "eight-core Oryon wall clock"]
+    fn packed_live() {
+        for n in [2, 4, 8] {
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(move || check(n, 256, 100));
+                }
+            });
+        }
+    }
+}

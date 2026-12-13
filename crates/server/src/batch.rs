@@ -1,6 +1,6 @@
-//! Continuous multi-slot agent batching (`B = 1..=4`, 100.0% strictly lossless).
+//! Continuous multi-slot agent batching (`B = 1..=8`, 100.0% strictly lossless).
 //!
-//! When `OXE_BATCH_MAX_SEQS` is `auto` (default, up to 4) or `2..=4`:
+//! When `OXE_BATCH_MAX_SEQS` is `auto` (default, up to 4) or `2..=8`:
 //! - A single active request (`B = 1`) takes the zero-overhead single-slot fast path (`PrefixCache`,
 //!   checkpoints, full-width `decode_spec_argmax` / `decode_argmax`) with only a single relaxed
 //!   atomic load per decode step to check for arriving peers.
@@ -32,18 +32,18 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use tokenizer::{StreamDecoder, Token, Tokenizer};
 
-/// Maximum concurrent sequences supported by continuous multi-slot batching (`1..=4`).
+/// Maximum concurrent sequences supported by continuous multi-slot batching (`1..=8`).
 pub const MAX_BATCH_SEQS: usize = MAX_BATCH_SLOTS;
 
-/// Parse `OXE_BATCH_MAX_SEQS` (`auto|off|1..=4`):
-/// - unset / `""` / `"auto"` -> `Ok(MAX_BATCH_SEQS)` (`4`)
+/// Parse `OXE_BATCH_MAX_SEQS` (`auto|off|1..=8`):
+/// - unset / `""` / `"auto"` -> `Ok(4)` (`4`)
 /// - `"0"` / `"1"` / `"off"` / `"false"` / `"no"` -> `Ok(1)` (disabled; pure legacy path)
-/// - `"2"`..=`"4"` -> `Ok(n)`
+/// - `"2"`..=`"8"` -> `Ok(n)`
 /// - anything else -> `Err(reason)`
 pub fn parse_batch_max_seqs(raw: &str) -> Result<usize, String> {
     let t = raw.trim().to_ascii_lowercase();
     if t.is_empty() || t == "auto" {
-        return Ok(MAX_BATCH_SEQS);
+        return Ok(4);
     }
     if matches!(t.as_str(), "0" | "1" | "off" | "false" | "no") {
         return Ok(1);
@@ -57,11 +57,11 @@ pub fn parse_batch_max_seqs(raw: &str) -> Result<usize, String> {
     }
 }
 
-/// Resolve `OXE_BATCH_MAX_SEQS` from the environment (default `auto` -> `MAX_BATCH_SEQS`).
+/// Resolve `OXE_BATCH_MAX_SEQS` from the environment (default `auto` -> 4).
 pub fn batch_max_seqs_from_env() -> usize {
     match std::env::var("OXE_BATCH_MAX_SEQS") {
         Ok(v) => parse_batch_max_seqs(&v).unwrap_or(1),
-        Err(_) => MAX_BATCH_SEQS,
+        Err(_) => 4,
     }
 }
 
@@ -647,7 +647,7 @@ impl ActiveSlot {
 
 /// Compute the exact prefill split boundaries matching `Worker::prefill_prompt` (including
 /// `w.msg_split` message boundaries and `pre_think`), ensuring 0-ULP bit-exact prefill KV and
-/// Token #1 logits between `B=1` legacy (`Worker::generate`) and batched `B=1..=4`.
+/// Token #1 logits between `B=1` legacy (`Worker::generate`) and batched `B=1..=8`.
 fn compute_prefill_splits(
     msg_split: bool,
     gp: &GenParams,
@@ -2260,6 +2260,15 @@ mod tests {
             Some(dir.join("cache")),
         )
         .unwrap();
+        (batch_test_state(eng, &target, max_seqs), dir)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn batch_test_state(
+        eng: OxeEngine,
+        target: &std::path::Path,
+        max_seqs: usize,
+    ) -> Arc<State<OxeEngine>> {
         let n_vocab = eng.n_vocab();
         let tok = test_tokenizer(n_vocab);
         let cfg = Config {
@@ -2277,7 +2286,78 @@ mod tests {
         w.cache = crate::cache::PrefixCache::new(4);
         let st = Arc::new(State::new(cfg, tok, w).unwrap());
         st.batch.set_max_seqs(max_seqs);
-        (st, dir)
+        st
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    #[ignore = "local MiniCPM5 GGUF, eight CPU workers"]
+    fn batch_live_cow_decode() {
+        let path = std::path::PathBuf::from(std::env::var("MOON_MODEL").unwrap());
+        let eng = OxeEngine::open_cache(
+            &path,
+            None,
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            None,
+            64,
+            1280,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!(eng.multi_slot_max_lanes() >= 8);
+        let st = batch_test_state(eng, &path, 8);
+        let prompt: Vec<u32> = (0..1024).map(|i| 2 + i % 57).collect();
+        for b in [2, 4, 8] {
+            let mut receivers = Vec::new();
+            for i in 0..b {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                receivers.push(rx);
+                st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    prompt: prompt.clone(),
+                    gp: GenParams {
+                        session: Some("live".into()),
+                        sam_scope: st.sam_scope(7, Some("live"), false),
+                        n_predict: 33,
+                        ignore_eos: true,
+                        spec_depth: Some(0),
+                        sampling: SamplingParams {
+                            temperature: 0.8,
+                            seed: 123 + i as u64,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    queued: Instant::now(),
+                    done_tx: tx,
+                    on_partial: Box::new(|_| true),
+                });
+            }
+            st.batch.pending_count.store(b, Release);
+            let mut worker = st.lock_worker();
+            let w = &mut *worker;
+            w.cache = crate::cache::PrefixCache::new(4);
+            w.cache.reset(&mut w.engine);
+            drive_oxe_batch(&st, w);
+            let mut hash = 0xcbf29ce484222325u64;
+            let mut ms = 0f64;
+            for (i, rx) in receivers.into_iter().enumerate() {
+                let got = rx.recv().unwrap().unwrap();
+                if i > 0 {
+                    assert_eq!(got.timings.resume_src, "fork");
+                    assert_eq!(got.timings.cache_n, prompt.len());
+                }
+                assert_eq!(got.tokens.len(), 33);
+                for tok in got.tokens {
+                    hash = (hash ^ tok as u64).wrapping_mul(0x100000001b3);
+                }
+                ms = ms.max(got.timings.predicted_ms);
+            }
+            eprintln!(
+                "server B={b} decode_ms={ms:.3} tok_s={:.2} token_hash={hash:016x}",
+                b as f64 * 32000. / ms
+            );
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2304,13 +2384,14 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn batch_fork_strict_cohorts() {
         for dspark in [false, true] {
-            let (st, dir) = make_minicpm5_state("fork", dspark, 4);
+            let (st, dir) = make_minicpm5_state("fork", dspark, 8);
             let prompt: Vec<u32> = (0..143).map(|i| 2 + (i * 13) % 59).collect();
             for (b, tail, temp, cap) in [
                 (2, false, 0.0, 6),
                 (3, true, 0.8, 6),
                 (4, false, 0.8, 6),
                 (4, true, 0.0, 1),
+                (8, false, 0.0, 4),
             ] {
                 if dspark && (tail || b != 2) {
                     continue;
@@ -2725,15 +2806,16 @@ mod tests {
 
     #[test]
     fn batch_env_parser_and_startup_check() {
-        assert_eq!(parse_batch_max_seqs("auto").unwrap(), MAX_BATCH_SEQS);
-        assert_eq!(parse_batch_max_seqs("").unwrap(), MAX_BATCH_SEQS);
+        assert_eq!(parse_batch_max_seqs("auto").unwrap(), 4);
+        assert_eq!(parse_batch_max_seqs("").unwrap(), 4);
         assert_eq!(parse_batch_max_seqs("off").unwrap(), 1);
         assert_eq!(parse_batch_max_seqs("0").unwrap(), 1);
         assert_eq!(parse_batch_max_seqs("1").unwrap(), 1);
         assert_eq!(parse_batch_max_seqs("2").unwrap(), 2);
         assert_eq!(parse_batch_max_seqs("3").unwrap(), 3);
         assert_eq!(parse_batch_max_seqs("4").unwrap(), 4);
-        assert!(parse_batch_max_seqs("5").is_err());
+        assert_eq!(parse_batch_max_seqs("8").unwrap(), 8);
+        assert!(parse_batch_max_seqs("9").is_err());
         assert!(parse_batch_max_seqs("bogus").is_err());
 
         let rep = crate::startup_check::check_env(&[("OXE_BATCH_MAX_SEQS".into(), "4".into())]);

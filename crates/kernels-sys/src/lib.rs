@@ -342,6 +342,7 @@ pub mod ffi {
             out: *mut f32,
         );
         /// One binary16 row against eight rows of n halves, n a positive multiple of 32.
+        pub fn oxe_cohort_dot8_strided(x: *const u16, y: *const u16, n: c_int, stride: i64, out: *mut f32);
         pub fn oxe_cohort_dot8(x: *const u16, y: *const u16, n: c_int, out: *mut f32);
         /// Block of `ggml_vec_dot_f16` results, bit-identical per element (archived docs/lab-notes/M3-ATTN.md):
         /// out[r*ox + c*oy] = dot(n, x + r*xs, y + c*ys); optional per-column `n_full` tail rule.
