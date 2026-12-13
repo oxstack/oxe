@@ -2383,7 +2383,7 @@ pub(crate) fn ensure_repack_ops() {
         let ops = FgRepackOps {
             plane_open: kernels_sys::open_plane_head,
             plane_close: kernels_sys::ffi::oxe_plane_close,
-            plane_topk: kernels_sys::ffi::oxe_plane_topk,
+            plane_topk: kernels_sys::ffi::oxe_plane_topk_global,
             repack_q4k: kernels_sys::ffi::oxe_repack_q4_K_8x8,
             repack_q5k: kernels_sys::ffi::oxe_repack_q5_K_8x8,
             repack_q6k: kernels_sys::ffi::oxe_repack_q6_K_8x8,

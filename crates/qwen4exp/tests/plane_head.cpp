@@ -429,6 +429,7 @@ static Activation quant(const float *x) {
 struct Result {
     uint64_t bytes;
     double full_ms, split_ms, bounds_ms;
+    Hit exhaustive[2], selected[2];
 };
 template <class F> static double timed(F fn) {
     using clock = std::chrono::steady_clock;
@@ -445,7 +446,7 @@ template <class F> static void parallel(int count, F fn) {
         t.join();
 }
 
-static Result replay(const Fixture &f, const Activation *x, int k, int workers, bool reverse) {
+static Result replay(const Fixture &f, const Activation *x, int k, int workers, bool reverse, bool local_only) {
     vector<float> scores(f.rows);
     vector<Hit> best(k, Hit{-INFINITY, -1}), local(k * workers);
     vector<Scratch> scratch(workers);
@@ -461,7 +462,7 @@ static Result replay(const Fixture &f, const Activation *x, int k, int workers, 
         Threshold threshold;
         parallel(workers, [&](int i) {
             Lane lane{x, local.data() + k * i};
-            if (workers > 1) lane.shared = &threshold;
+            if (workers > 1 && !local_only) lane.shared = &threshold;
             CHECK(plane_head::select(f.w, range(i), range(i + 1), &lane, 1, k, scratch[i], traffic[i]));
         });
         for (auto h : local)
@@ -487,6 +488,17 @@ static Result replay(const Fixture &f, const Activation *x, int k, int workers, 
     syscall(SYS_getpid, trace_tag, 0UL, 0UL, 0UL, 0UL, traffic[0].low_blocks);
 #endif
     verify(scores.data(), f.rows, best.data(), k);
+    if (k == 2) {
+        std::copy_n(best.data(), 2, r.selected);
+        std::fill_n(r.exhaustive, 2, Hit{-INFINITY, -1});
+        for (int id = 0; id < f.rows; ++id) {
+            Hit h{scores[id], id};
+            for (auto &slot : r.exhaustive)
+                if (h.score > slot.score || (h.score == slot.score && h.id < slot.id))
+                    std::swap(slot, h);
+        }
+        CHECK(!std::memcmp(r.exhaustive, r.selected, sizeof(r.selected)));
+    }
     // Independent timed pass with the same activation summaries. Write
     // one bound per row, like the exhaustive kernel writes one score.
     vector<float> upper(f.rows);
@@ -575,6 +587,36 @@ static void production() {
         for (int i = 0; i < 2; ++i)
             CHECK(best[i].id == full[i].id && same(best[i].score, full[i].score));
         CHECK(!oxe_plane_topk(head, 0, rows, acts, 17, 1, best, nullptr, nullptr, 0));
+        // Exercise real concurrent partitions, including ties in the
+        // zero prefix and watched rows below a published cutoff. Alternate
+        // the query order to catch stale floors between batches.
+        for (int nl : {1, 8, 16, 2, 1}) {
+            const void *queries[16];
+            std::copy_n(acts, 16, queries);
+            if (nl != 2) std::reverse(queries, queries + 16);
+            vector<OxeHit> parts(8 * nl * 2);
+            parallel(8, [&](int i) {
+                int begin = rows / 8 * i, end = begin + rows / 8;
+                OxeHit watched{NAN, begin};
+                int parent = nl - 1;
+                int count = i == 0 ? 1 : 0;
+                CHECK(oxe_plane_topk_global(head, begin, end, queries, nl, 2,
+                                             parts.data() + i * nl * 2, &watched, &parent, count));
+                if (count) CHECK(watched.score == 0);
+            });
+            for (int j = 0; j < nl; ++j) {
+                Hit expected[2] = {{0, 0}, {0, 1}};
+                Hit merged[2] = {{-INFINITY, -1}, {-INFINITY, -1}};
+                int lane = (static_cast<const Activation *>(queries[j]) - x.data()) / nb;
+                for (int i = 0; i < n; ++i) insert(expected, 2, {scores[lane * n + i], first + i});
+                for (int i = 0; i < 8; ++i)
+                    for (int k = 0; k < 2; ++k) {
+                        auto h = parts[(i * nl + j) * 2 + k];
+                        insert(merged, 2, {h.score, h.id});
+                    }
+                CHECK(!std::memcmp(merged, expected, sizeof(merged)));
+            }
+        }
         oxe_plane_close(head);
         printf("%d x 2048 production mapping, top-1/2/32, lanes 1..16 passed\n", rows);
     }
@@ -591,7 +633,9 @@ int main(int argc, char **argv) {
         test();
         return 0;
     }
-    CHECK(argc == 10);
+    CHECK(argc == 10 || argc == 12);
+    const bool packed = argc == 12 && !std::strcmp(argv[10], "q8");
+    const bool local_only = argc == 12 && !std::strcmp(argv[11], "local");
     auto number = [](const char *s, long long limit) {
         char *end = nullptr;
         auto v = std::strtoll(s, &end, 10);
@@ -631,6 +675,10 @@ int main(int argc, char **argv) {
     for (int base = 0; base < count; base += jobs) {
         int width = std::min(jobs, count - base);
         for (int i = 0; i < width; i++) {
+            if (packed) {
+                CHECK(vectors.read((char *)(acts.data() + i * nb), nb * sizeof(Activation)));
+                continue;
+            }
             if (synthetic) {
                 std::normal_distribution<float> normal;
                 for (auto &v : hidden)
@@ -641,13 +689,21 @@ int main(int argc, char **argv) {
                 acts[i * nb + b] = quant(hidden.data() + 256 * b);
         }
         parallel(width, [&](int i) {
-            results[base + i] = replay(f, acts.data() + i * nb, k, workers, (base + i) % 2);
+            results[base + i] = replay(f, acts.data() + i * nb, k, workers, (base + i) % 2, local_only);
         });
         if ((base + width) % 128 == 0) fprintf(stderr, "verified %d/%d\n", base + width, count);
     }
-    puts("full_bytes,plane_bytes,full_ms,plane_ms,bounds_ms");
-    for (auto r : results)
-        printf("%zu,%llu,%.6f,%.6f,%.6f\n", f.raw.size(), (unsigned long long)r.bytes, r.full_ms, r.split_ms,
+    puts("full_bytes,plane_bytes,full_ms,plane_ms,bounds_ms,full_top2,plane_top2");
+    for (auto r : results) {
+        printf("%zu,%llu,%.6f,%.6f,%.6f", f.raw.size(), (unsigned long long)r.bytes, r.full_ms, r.split_ms,
                r.bounds_ms);
+        for (auto hits : {r.exhaustive, r.selected}) {
+            putchar(',');
+            if (k == 2)
+                for (size_t i = 0; i < sizeof(r.selected); ++i)
+                    printf("%02x", reinterpret_cast<const unsigned char *>(hits)[i]);
+        }
+        putchar('\n');
+    }
 }
 #endif // PLANE_QEMU_PLUGIN

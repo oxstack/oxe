@@ -55,6 +55,7 @@ all logits, while the plane pass includes top-k selection.
 """
 import argparse
 import csv
+import hashlib
 import io
 import platform
 import re
@@ -134,6 +135,12 @@ def report(data, args, lines):
                 for total, counts in zip(requested, lines):
                     writer.writerow([full, total, *counts])
         return
+    if args.k == 2:
+        digests = [hashlib.sha256(b"".join(bytes.fromhex(r[key]) for r in results)).hexdigest()
+                   for key in ("full_top2", "plane_top2")]
+        if digests[0] != digests[1]:
+            raise RuntimeError("top-two digest mismatch")
+        print("GEMV and plane top-two SHA-256 (score f32, ID i32):", digests[0])
     if args.csv:
         args.csv.write_text(data)
     for name in ("full_ms", "plane_ms", "bounds_ms"):
@@ -162,6 +169,8 @@ def main():
     p.add_argument("--model", type=Path)
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--hidden", type=Path)
+    p.add_argument("--q8", action="store_true", help="--hidden contains packed 292-byte Q8_K blocks")
+    p.add_argument("--local", action="store_true", help="disable cross-worker threshold sharing")
     p.add_argument("--csv", type=Path)
     args = p.parse_args()
     if args.trace_lines and (not args.qemu or args.jobs != 1 or args.workers != 1):
@@ -173,7 +182,10 @@ def main():
             and 0 < args.k <= min(256, args.rows // 8 // args.workers * 8)
             and 0 <= args.offset <= 1 << 44 and args.rows * args.width // 256 * 210 <= 512 << 20):
         p.error("invalid shape, top-k, worker count, offset or weight budget (512 MiB per layout)")
-    if args.model and (args.hidden.stat().st_size < args.count * args.width * 4 or
+    if args.q8 and not args.hidden:
+        p.error("--q8 needs --hidden and --model")
+    vector_bytes = (args.width // 256) * 292 if args.q8 else args.width * 4
+    if args.model and (args.hidden.stat().st_size < args.count * vector_bytes or
                        args.model.stat().st_size < args.offset + args.rows * args.width // 256 * 210):
         p.error("input too short for the requested shape")
     with tempfile.TemporaryDirectory() as tmp:
@@ -185,7 +197,8 @@ def main():
             subprocess.run(cmd, check=True)
             return
         params = [args.rows, args.width // 256, args.count, args.k, args.workers,
-                  args.jobs, args.model or "-", args.offset, args.hidden or "-"]
+                  args.jobs, args.model or "-", args.offset, args.hidden or "-",
+                  "q8" if args.q8 else "f32", "local" if args.local else "shared"]
         run = subprocess.run([*cmd, *map(str, params)], text=True, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE if args.trace_lines else None)
         lines = []

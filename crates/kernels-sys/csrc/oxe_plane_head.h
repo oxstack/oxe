@@ -12,3 +12,8 @@ extern "C" void oxe_plane_close(OxePlane *head);
 // watch[nw] contains global token IDs, parents[nw] are dense lane indices.
 extern "C" bool oxe_plane_topk(const OxePlane *head, int begin, int end, const void *const *acts,
                                int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw);
+// Only for partitions merged over the entire vocabulary with identical
+// queries. A worker can skip rows below another worker's exact kth score.
+// Only the merged top k is exact. Watched scores are always exact.
+extern "C" bool oxe_plane_topk_global(const OxePlane *head, int begin, int end, const void *const *acts,
+                               int nl, int k, OxeHit *hits, OxeHit *watch, const int *parents, int nw);

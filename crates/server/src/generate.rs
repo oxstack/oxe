@@ -3933,7 +3933,7 @@ impl<E: Engine> Worker<E> {
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<bool, GenError> {
         if !run.prefill_only {
-            self.engine.set_fast_mode(p.fast_mode);
+            self.engine.set_decode_mode(p.fast_mode);
         }
         let res = self.gen_steps_inner(tok, p, run, on_partial, want_yield);
         self.engine.set_fast_mode(FastMode::Strict);

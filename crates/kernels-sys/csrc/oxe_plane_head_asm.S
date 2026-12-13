@@ -19,17 +19,13 @@
     ldp q20, q22, [x0, #(\offset*32)]
     movi v24.4s, #0
     movi v25.4s, #0
-    // Recenter both nibbles, then sign extend each with two zero LSBs.
+    // Recenter both nibbles and keep each in the high four bits.
     eor v20.16b, v20.16b, v30.16b
     eor v22.16b, v22.16b, v30.16b
     and v21.16b, v20.16b, v31.16b
     and v23.16b, v22.16b, v31.16b
     shl v20.16b, v20.16b, #4
     shl v22.16b, v22.16b, #4
-    sshr v21.16b, v21.16b, #2
-    sshr v23.16b, v23.16b, #2
-    sshr v20.16b, v20.16b, #2
-    sshr v22.16b, v22.16b, #2
 .endif
     movi v26.4s, #0
     movi v27.4s, #0
@@ -39,23 +35,9 @@
     sdot v27.4s, v23.16b, v19.16b
     sshll v6.4s, v7.4h, #0
     ext v7.16b, v7.16b, v7.16b, #8
-.if !\residual
-    ldr q20, [x3, #(\offset*16)]
-    ldr q21, [x3, #(\offset*16+64)]
-.endif
     addp v24.4s, v24.4s, v25.4s
     addp v26.4s, v26.4s, v27.4s
-.if !\residual
-    mul v20.4s, v20.4s, v6.4s
-    mul v21.4s, v21.4s, v6.4s
-.endif
     addp v24.4s, v24.4s, v26.4s
-.if !\residual
-    smin v22.4s, v20.4s, v21.4s
-    smax v23.4s, v20.4s, v21.4s
-    add v3.4s, v3.4s, v22.4s
-    add v4.4s, v4.4s, v23.4s
-.endif
     mla v2.4s, v24.4s, v6.4s
 .endm
 
@@ -67,6 +49,21 @@
     movi v2.4s, #0
     sshll v7.8h, v28.8b, #0
     fcvt s29, h29
+.if !\residual
+    ldp q16, q17, [x3]
+    ldp q18, q19, [x3, #32]
+    sshll2 v20.8h, v28.16b, #0
+    abs v21.8h, v7.8h
+    abs v22.8h, v20.8h
+    smull v3.4s, v16.4h, v7.4h
+    smull v4.4s, v18.4h, v21.4h
+    smlal2 v3.4s, v16.8h, v7.8h
+    smlal2 v4.4s, v18.8h, v21.8h
+    smlal v3.4s, v17.4h, v20.4h
+    smlal v4.4s, v19.4h, v22.4h
+    smlal2 v3.4s, v17.8h, v20.8h
+    smlal2 v4.4s, v19.8h, v22.8h
+.endif
     groups 0, \residual
     fmul s5, s5, s29
     groups 1, \residual
@@ -88,15 +85,21 @@ oxe_plane_interval:
     movi v31.16b, #0xf0
     movi v0.2s, #0
 1:
-    movi v3.4s, #0
-    movi v4.4s, #0
+    prfm pldl1keep, [x0, #1024]
+    prfm pldl1keep, [x0, #1088]
     block 0
-    addv s3, v3.4s
+    // Signed nibbles stay shifted by four through the dot (<= 2^29).
+    // Divide once per block to restore the two zero residual bits.
+    sshr v2.2s, v2.2s, #2
+    // center +/- radius is always even, including negative scales.
+    shsub v6.4s, v3.4s, v4.4s
+    shadd v4.4s, v3.4s, v4.4s
+    addv s3, v6.4s
     addv s4, v4.4s
     str s2, [x4], #4
     dup v2.2s, v2.s[0]
     zip1 v3.2s, v3.2s, v4.2s
-    add x3, x3, #128
+    add x3, x3, #64
     add v3.2s, v3.2s, v2.2s
     dup v5.2s, v5.s[0]
     scvtf v3.2s, v3.2s

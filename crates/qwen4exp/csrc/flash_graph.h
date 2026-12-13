@@ -66,6 +66,7 @@ typedef struct fg_expert_call {
     size_t src_nb1, src_nb2;
     float * dst;          // [rows, n_used, n_tokens]
     size_t dst_nb1, dst_nb2;
+    const float * router; // optional normalized [n_used, n_tokens], unified FETCH/BATCH only
 } fg_expert_call;
 typedef void (*fg_expert_fn)(const fg_expert_call * call, void * userdata);
 

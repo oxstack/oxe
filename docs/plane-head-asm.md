@@ -23,10 +23,22 @@ one group of 16, the missing contribution before scaling lies between three
 times the sum of negative activations and three times the sum of positive
 activations. The scan orders the endpoints after applying signed scales.
 It uses the same rounded multiplier, signed integer conversion, product
-and ordered addition as the full kernel. It expands the upper endpoint by
-one ULP. A row is skipped only if every lane loses strictly and no candidate
-is watched. Refinement adds the missing integer dot before conversion.
+and ordered addition as the full kernel. The single-lane scan compares
+the upper endpoint to the predecessor of the cutoff, equivalent to
+expanding that endpoint up one ULP. A watched row
+always receives an exact score. Refinement adds the missing integer dot
+before conversion.
 Equal scores favor the smaller vocabulary index.
+
+For multiple verify lanes, the engines prefer wide GEMV when available.
+For a full-vocabulary plane merge, the engines call `oxe_plane_topk_global`.
+Workers with byte-identical Q8_K batches on the same mapping share one
+atomic cutoff per lane. Each published cutoff has two distinct exact
+witnesses in one partition. It cannot exceed the global runner-up. A
+stale read can only increase work. Workers still fill two slots before
+pruning, and ties are refined. Only the merged result is guaranteed
+exact. Call `oxe_plane_topk` for a standalone partition. See the
+[X Plus measurements](lab-notes/X-PLUS-WAVE3-SHOWDOWN.md) for timing.
 
 Run from the checkout root with Arm GNU 14.3.1 and QEMU 11.1.3. The
 `--production` test requires a writable disk-backed HOME.
@@ -58,7 +70,7 @@ by a full-row call matched every logit on the second call, with the process
 switch both enabled and disabled. These checks cover head dispatch and
 row recovery on synthetic fixtures. They do not measure model quality.
 
-## Guest instruction and weight-load trace
+## Guest instruction and weight-load trace before X Plus tuning
 
 Use dynamic qemu-aarch64 with the matching plugin headers and glib development
 files. Run the following command once as shown and once with `--cpp`.
@@ -68,7 +80,7 @@ python3 tools/tsunami4/plane_survival.py --qemu /tmp/oxe-arm14 --trace-lines \
     --rows 8192 --width 2048 --count 2 --k 2
 ```
 
-Totals for two synthetic single-lane vectors, one worker, seed 42, with a
+The original totals for two synthetic single-lane vectors, one worker, seed 42, with a
 fresh line set for each vector follow. GEMV writes the full row. Each plane
 pass includes top-two selection. Counts include dispatch and timing overhead
 between markers and exclude repacking, quantization and shadow verification.

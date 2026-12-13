@@ -1,4 +1,6 @@
 // Built by tools/tsunami4/wave3.py from the production slab and journal.
+#include <chrono>
+#include <cstring>
 #define main pending_main
 #include "pending_gdn.cpp"
 #undef main
@@ -7,10 +9,26 @@ static void emit(const float *p, size_t count) {
     assert(std::fwrite(p, sizeof(float), count, stdout) == count);
 }
 
-int main() {
+template <class F> static void bench(const char *name, int count, F fn) {
+    using Clock = std::chrono::steady_clock;
+    double ns[11];
+    for (auto &sample : ns) {
+        const auto start = Clock::now();
+        for (int i = 0; i < count; ++i) {
+            fn();
+            asm volatile("" ::: "memory");
+        }
+        sample = std::chrono::duration<double, std::nano>(Clock::now() - start).count() / count;
+    }
+    std::sort(ns, ns + 11);
+    std::fprintf(stderr, "%s %s %.2f ns\n", fg_wave3_enabled() ? "on" : "off", name, ns[5]);
+}
+
+int main(int argc, char **argv) {
     assert(getauxval(AT_HWCAP) & HWCAP_ASIMDDP);
     assert(getauxval(AT_HWCAP2) & HWCAP2_I8MM);
-    assert(fg_wave3_enabled() == !std::getenv("OXE_ASM_KERNELS"));
+    const char *mode = std::getenv("OXE_ASM_KERNELS");
+    assert(fg_wave3_enabled() == (!mode || std::strcmp(mode, "off") != 0));
     constexpr int N = 16;
     float q[N][D], k[N][D], v[N][D], y[N][D], delta[N][D], decay[N], g[N], beta[N];
     const float *qp[N], *kp[N], *vp[N], *dp[N];
@@ -60,25 +78,47 @@ int main() {
             for (int i = 0; i < D; ++i)
                 q[j][i] = sample(j * D + i + 42) * gain;
         }
-        if (fg_wave3_enabled())
-            fg_w3_conv(taps, y[0], constants);
-        else
-            for (int i = 0; i < D; i += 4) {
-                auto a = vmulq_f32(vld1q_f32(q[0] + i), vld1q_f32(k[0] + i));
-                for (int j = 1; j < 4; ++j)
-                    a = vfmaq_f32(a, vld1q_f32(q[j] + i), vld1q_f32(k[j] + i));
-                vst1q_f32(y[0] + i, vmulq_f32(a, fg_neon_sigmoid_f32x4(a)));
-            }
+        auto conv = [&] {
+            if (fg_wave3_enabled())
+                fg_w3_conv(taps, y[0], constants);
+            else
+                for (int i = 0; i < D; i += 4) {
+                    auto a = vmulq_f32(vld1q_f32(q[0] + i), vld1q_f32(k[0] + i));
+                    for (int j = 1; j < 4; ++j)
+                        a = vfmaq_f32(a, vld1q_f32(q[j] + i), vld1q_f32(k[j] + i));
+                    vst1q_f32(y[0] + i, vmulq_f32(a, fg_neon_sigmoid_f32x4(a)));
+                }
+        };
+        conv();
         emit(y[0], D);
         double ss = fg_neon_sum_sq_f64(y[0], D);
         assert(std::fwrite(&ss, sizeof(ss), 1, stdout) == 1);
         const float eps = 1e-6f / D, inv = 1.f / sqrtf(D);
-        if (fg_wave3_enabled())
-            fg_w3_l2(y[0], y[1], eps, inv);
-        else {
-            const float scale = (1.f / sqrtf(float(ss / D) + eps)) * inv;
-            for (int i = 0; i < D; ++i)
-                y[1][i] = y[0][i] * scale;
+        auto l2 = [&] {
+            if (fg_wave3_enabled())
+                fg_w3_l2(y[0], y[1], eps, inv);
+            else {
+                const double sum = fg_neon_sum_sq_f64(y[0], D);
+                const float scale = (1.f / sqrtf(float(sum / D) + eps)) * inv;
+                for (int i = 0; i < D; ++i)
+                    y[1][i] = y[0][i] * scale;
+            }
+        };
+        l2();
+        if (argc == 2 && std::strcmp(argv[1], "--bench") == 0 && gain == 1.f) {
+            for (bool stream : {false, true})
+                bench(stream ? "stream" : "slab", 256, [&] {
+                    fg_gdn_step_x4_from(state.data(), base.data(), q[0], k[0], v[0], g[0], beta[0], D, y[2], stream);
+                });
+            bench("replay8", 128, [&] {
+                fg_gdn_delta_replay(replay.data(), base.data(), kp, dp, decay, 8, D);
+            });
+            bench("squares", 32768, [&] {
+                double sum = fg_neon_sum_sq_f64(y[0], D);
+                asm volatile("" : : "w"(sum));
+            });
+            bench("conv", 8192, conv);
+            bench("l2", 16384, l2);
         }
         emit(y[1], D);
     }

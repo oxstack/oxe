@@ -56,6 +56,7 @@ fn main() {
     let mut cpp = cc::Build::new();
     base(&mut cpp);
     if use_asm {
+        cpp.define("KERNELS_SYS_WAVE4_KV", None);
         cpp.define("KERNELS_SYS_WAVE2", None);
         cpp.define("KERNELS_SYS_Q4K_ASM", None);
         cpp.define("KERNELS_SYS_Q6K_ASM", None);
@@ -79,6 +80,7 @@ fn main() {
     let mut ops = cc::Build::new();
     base(&mut ops);
     if use_asm {
+        ops.define("KERNELS_SYS_WAVE4_KV", None);
         ops.define("KERNELS_SYS_WAVE2", None);
         ops.define("KERNELS_SYS_PFA2X_ASM", None);
     } else {
@@ -103,6 +105,8 @@ fn main() {
             .flag(CPU_ARCH)
             .define("KERNELS_SYS_WAVE2", None)
             .define("KERNELS_SYS_WAVE4", None)
+            .define("KERNELS_SYS_WAVE4_KV", None)
+            .file(csrc.join("oxe_wave4_kv_quant.S"))
             .file(csrc.join("oxe_wave2.S"))
             .compile("oxe_wave2");
     }
