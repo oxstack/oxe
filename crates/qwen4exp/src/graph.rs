@@ -3501,7 +3501,7 @@ unsafe extern "C" fn fg_metal_q80(
     use kernels_sys::{metal, QType};
     if !metal::prefill()
         || !(2048..=8192).contains(&k)
-        || !(128..=2048).contains(&rows)
+        || !(128..=4096).contains(&rows)
         || !(256..=2048).contains(&cols)
         || !(cols..=16384).contains(&stride)
         || !rows.is_multiple_of(4)

@@ -5051,7 +5051,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         // Worker zero owns a disjoint column strip. The normal graph
         // barrier joins CPU siblings before consuming the projection.
         if (!done && ith == 0 && wty == GGML_TYPE_Q8_0 &&
-            T4 >= 128 && T4 <= 2048 && nc >= 256 && nc <= 2048 &&
+            T4 >= 128 && T4 <= 4096 && nc >= 256 && nc <= 2048 &&
             nc % 32 == 0 && K >= 2048 && K <= 8192 && K % 32 == 0 &&
             R <= 16384 && w->nb[1] == act_rb) {
             done = fg_metal_q80(wp, pk, Y, K, T4, nc, bs);
