@@ -54,6 +54,7 @@ enum oxn_op {
     OXN_OP_ATTN   = 19, /* Wave 10 Hexagon v73 HMX FlashAttention-2; see common/oxn_attn_check.h */
     OXN_OP_Q4K_PROBE = 21, /* x,w,y slots, row tiles, column tiles, K blocks, lane count */
     OXN_OP_DOORBELL = 22, /* 16 KiB rpcmem slot */
+    OXN_OP_STREAM = 24, /* dedicated rpcmem fd, first sequence */
     OXN_OP_ECHO_LOOP = 23, /* count */
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
 };
@@ -77,7 +78,8 @@ enum oxn_op {
 #define OXN_CAP_W4A8_MOE             (1u << 15) /* Wave 12: OXN_MOE_W_W4A8 coarse-scale W4A8 INT8 HMX MoE */
 #define OXN_CAP_FULL_PASS            (1u << 16)
 #define OXN_CAP_VTCM_FFN             (1u << 17)
-#define OXN_CAPS_ALL                 0x3ffffu
+#define OXN_CAP_STREAM               (1u << 18)
+#define OXN_CAPS_ALL                 0x7ffffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -256,7 +258,19 @@ struct oxn_rsp {
     uint32_t pad;
 };
 
+/* Publish each payload before its sequence, on separate 64-byte lines. */
+#define OXN_RING_BYTES 16384
+struct oxn_mail {
+    struct oxn_cmd cmd;
+    volatile uint32_t req;
+    uint32_t reserved[15];
+    struct oxn_rsp rsp;
+    volatile uint32_t ack;
+    uint32_t padding[15];
+};
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct oxn_mail) * 64 == OXN_RING_BYTES, "ring layout");
 _Static_assert(sizeof(struct oxn_cmd) == 64, "oxn_cmd layout");
 _Static_assert(sizeof(struct oxn_rsp) == 64, "oxn_rsp layout");
 #endif

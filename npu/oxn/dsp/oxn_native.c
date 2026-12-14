@@ -11,6 +11,23 @@ static uint32_t au(uint32_t x){return(x+2047u)&~2047u;}
 static uint64_t wait_to(dma_queue*dq,uint32_t*pop,uint32_t seq){
  uint64_t t=cycles();while(*pop<=seq){dma_queue_pop(dq);(*pop)++;}return cycles()-t;
 }
+/* The native timing prototype runs with the pool parked and T0 explicitly
+ * holding HVX. Keep vector expansion out of the DMA/HMX driver. */
+static __attribute__((noinline)) int native_dequant_worker(
+    uint16_t *wb, const uint8_t *src, uint32_t count, uint32_t sk, uint32_t K, uint32_t kind) {
+    const uint32_t nkt = K / 32;
+    for (uint32_t c = 0; c < count; ++c) {
+        for (uint32_t k = 0; k < nkt; ++k) {
+            uint16_t *dst = wb + ((size_t)c * nkt + k) * 1024;
+            int rc = kind == 3
+                ? oxn_native_q3_tile_hvx(dst, src, (size_t)count * sk, K, count * 32, 1, 0, c * 32, k * 32)
+                : oxn_native_q4_tile_hvx(dst, src, (size_t)count * sk, K, count * 32, 1, 0, c * 32, k * 32);
+            if (rc) return rc;
+        }
+    }
+    return 0;
+}
+
 int oxn_native_batch(uint8_t*vtcm,uint32_t cap,dma_queue*dq,const uint16_t*x,const uint8_t*w,
  uint16_t*y,uint32_t T,uint32_t K,uint32_t O,uint32_t E,uint32_t kind,struct oxn_gemm_stats*st){
  uint64_t begin=cycles();memset(st,0,sizeof(*st));
@@ -40,11 +57,9 @@ int oxn_native_batch(uint8_t*vtcm,uint32_t cap,dma_queue*dq,const uint16_t*x,con
    uint32_t needed=ws;if(as>needed)needed=as;if(step>=2&&oldout[step&1]>needed)needed=oldout[step&1];
    st->wait_pcycles+=wait_to(dq,&pop,needed);
    uint64_t deq=cycles();
-   for(uint32_t c=0;c<count;c++)for(uint32_t k=0;k<nkt;k++){
-    uint16_t*dst=wb+((size_t)c*nkt+k)*1024;
-    int rc=kind==3?oxn_native_q3_tile_hvx(dst,sb[step&1],(size_t)count*sk,K,count*32,1,0,c*32,k*32)
-                  :oxn_native_q4_tile_hvx(dst,sb[step&1],(size_t)count*sk,K,count*32,1,0,c*32,k*32);
-    if(rc){while(pop<push){dma_queue_pop(dq);pop++;}return OXN_GEMM_EDIM;}
+   if (native_dequant_worker(wb, sb[step&1], count, sk, K, kind)) {
+    while(pop<push){dma_queue_pop(dq);pop++;}
+    return OXN_GEMM_EDIM;
    }
    asm volatile("syncht":::"memory");st->deq_pcycles+=cycles()-deq;
    if(cb+C<no){uint32_t next=no-cb-C<C?no-cb-C:C;PUSH(sb[(step+1)&1],w+(size_t)e*we+(cb+C)*sk,next*sk);ws=push-1;}

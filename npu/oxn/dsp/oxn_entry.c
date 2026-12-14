@@ -265,11 +265,14 @@ static int exec_hc_chain_locked(const struct oxn_cmd * c, struct oxn_gemm_stats 
 static int exec_native_batch_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
     uint32_t cap = c->a[11] ? c->a[11] : g.res.vtcm_bytes;
     if (cap > g.res.vtcm_bytes) cap = g.res.vtcm_bytes;
-    return oxn_native_batch(g.res.vtcm, cap, g.dq,
+    if (!oxn_hvx_t0_lock(&g.pool)) return OXN_E_RES_NOT_HELD;
+    int rc = oxn_native_batch(g.res.vtcm, cap, g.dq,
                             (const uint16_t *)(uintptr_t)(g.slot[c->a[0]].va + c->a[1]),
                             (const uint8_t  *)(uintptr_t)(g.slot[c->a[2]].va + c->a[3]),
                             (uint16_t       *)(uintptr_t)(g.slot[c->a[4]].va + c->a[5]),
                             c->a[6], c->a[7], c->a[8], c->a[9], c->a[10], st);
+    oxn_hvx_t0_unlock(&g.pool);
+    return rc;
 }
 
 static int exec_gemm_w8a8_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st,
@@ -718,17 +721,12 @@ static int op_native_batch(const struct oxn_cmd*c,struct oxn_rsp*r){
  for(unsigned i=0;i<OXN_MAX_SLOTS;i++)sv[i].bytes=g.slot[i].bytes;
  uint32_t detail=0;int rc=oxn_native_batch_check(c->a,sv,g.res.vtcm_bytes,&detail);
  if(rc)return fail(r,rc,detail);
- uint32_t cap=c->a[11]?c->a[11]:g.res.vtcm_bytes;
  uint64_t q0=HAP_perf_get_qtimer_count();
  if(g.perop){rc=oxn_res_op_begin(&g.res,&detail);if(rc)return fail(r,rc,detail);}
  rc=HAP_compute_res_hmx_lock(g.res.rctx);
  if(rc){if(g.perop)oxn_res_op_end(&g.res);return fail(r,OXN_E_HMX_LOCK,(uint32_t)rc);}
  struct oxn_gemm_stats st;
- rc=oxn_native_batch(g.res.vtcm,cap,g.dq,
-  (const uint16_t*)(uintptr_t)(g.slot[c->a[0]].va+c->a[1]),
-  (const uint8_t*)(uintptr_t)(g.slot[c->a[2]].va+c->a[3]),
-  (uint16_t*)(uintptr_t)(g.slot[c->a[4]].va+c->a[5]),
-  c->a[6],c->a[7],c->a[8],c->a[9],c->a[10],&st);
+ rc=exec_native_batch_locked(c,&st);
  HAP_compute_res_hmx_unlock(g.res.rctx);if(g.perop)oxn_res_op_end(&g.res);
  if(rc)return fail(r,OXN_E_GEMM_KERNEL,(uint32_t)rc);
  uint64_t us=HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count()-q0);
@@ -931,6 +929,47 @@ static int op_resmode(const struct oxn_cmd * c, struct oxn_rsp * r) {
     return 0;
 }
 
+/* One producer per session. The RPC holds cmd_mu for the entire burst.
+ * Snapshot the command before validation and keep all DMA under this T0. */
+static __attribute__((noinline)) int op_stream(const struct oxn_cmd *c, struct oxn_rsp *r) {
+    if (!g.started || !c->a[1]) return fail(r, OXN_E_MODE_ARGS, 0);
+    struct oxn_mail *ring = HAP_mmap(NULL, OXN_RING_BYTES, HAP_PROT_READ | HAP_PROT_WRITE,
+                                    0, (int)c->a[0], 0);
+    if (!ring || ring == (void *)-1) return fail(r, OXN_E_MMAP_FAIL, c->a[0]);
+    for (uint32_t seq = c->a[1]; seq; ++seq) {
+        struct oxn_mail *m = &ring[seq & 63];
+        uint64_t last = HAP_perf_get_qtimer_count();
+        do {
+            if (HAP_perf_get_qtimer_count() - last > 960000) goto park;
+            asm volatile("dccleaninva(%0)\n syncht" :: "r"(&m->req) : "memory");
+        } while (m->req != seq);
+        asm volatile("dccleaninva(%0)\n syncht" :: "r"(&m->cmd) : "memory");
+        struct oxn_cmd cmd = m->cmd;
+        struct oxn_rsp rsp = { .magic = OXN_MAGIC, .op = cmd.op };
+        if (cmd.ver != OXN_PROTO_VER) rsp.status = OXN_E_PROTO_VER;
+        else switch (cmd.op) {
+            case OXN_OP_STOP: break;
+            case OXN_OP_GEMM: rsp.status = op_gemm(&cmd, &rsp); break;
+            case OXN_OP_GEMM_W8A8: rsp.status = op_gemm_w8a8(&cmd, &rsp); break;
+            case OXN_OP_MOE_FFN: rsp.status = op_moe_ffn(&cmd, &rsp); break;
+            case OXN_OP_HC_CHAIN: rsp.status = op_hc_chain(&cmd, &rsp); break;
+            case OXN_OP_BATCH: rsp.status = op_batch(&cmd, &rsp); break;
+            case OXN_OP_ATTN: rsp.status = op_attn(&cmd, &rsp); break;
+            default: rsp.status = OXN_E_BAD_OP;
+        }
+        if (g.dq) { dma_queue_flush(g.dq); dmwait(); }
+        m->rsp = rsp;
+        asm volatile("dccleaninva(%0)\n syncht" :: "r"(&m->rsp) : "memory");
+        m->ack = seq;
+        asm volatile("dccleaninva(%0)\n syncht" :: "r"(&m->ack) : "memory");
+        r->v[0] = seq;
+        if (cmd.op == OXN_OP_STOP || rsp.status) break;
+    }
+park:
+    if (HAP_munmap(ring, OXN_RING_BYTES)) return fail(r, OXN_E_MUNMAP_ARGS, 0);
+    return 0;
+}
+
 static int do_cmd(oxn_remote_arg * pra) {
     if (pra[0].buf.nLen != sizeof(struct oxn_cmd) || pra[1].buf.nLen != sizeof(struct oxn_rsp) ||
         !pra[0].buf.pv || !pra[1].buf.pv) {
@@ -972,6 +1011,7 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_RESMODE: rc = op_resmode(c, r); break;
         case OXN_OP_PWRINFO: rc = op_pwrinfo(r); break;
         case OXN_OP_HMXCLK:  rc = op_hmxclk(c, r); break;
+        case OXN_OP_STREAM: rc = op_stream(c, r); break;
         case OXN_OP_DOORBELL: rc = op_doorbell(c, r); break;
         case OXN_OP_ECHO_LOOP: rc = op_echo_loop(c, r); break;
         case OXN_OP_Q4K_PROBE: rc = op_q4k_probe(c, r); used_dma = 1; break;
