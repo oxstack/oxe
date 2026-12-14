@@ -32,7 +32,12 @@ fn main() -> Result<(), String> {
         let ids: Vec<_> = (0..experts * 64)
             .map(|i| ((i * 37) % 2048) as u32)
             .collect();
-        let routes: Vec<_> = ids.chunks_exact(64).collect();
+        let routes: Vec<_> = ids
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .map(|r| r.as_slice())
+            .collect();
         let x: Vec<_> = (0..2048 * k)
             .map(|i| ((i * 97 % 251) as f32 - 125.) / 128.)
             .collect();
