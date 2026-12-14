@@ -1168,19 +1168,22 @@ pub const VL_MAX_LANES: usize = 8;
 /// Maximum single-unpack wide verify-lane width across `Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0` (`1..=16`).
 pub const VL_WIDE_MAX_LANES: usize = 16;
 
-/// Most lanes one single-unpack [`gemv_q4k_lanes_raw`] call takes (1..=16).
-pub const VL_Q4K_MAX_LANES: usize = 16;
+/// Maximum total lanes, processed in cache-resident panels of 16.
+pub const VL_PANEL_MAX_LANES: usize = 128;
 
-/// Most lanes one single-unpack [`gemv_q5k_lanes_raw`] call takes (1..=16).
-pub const VL_Q5K_MAX_LANES: usize = 16;
+/// Most lanes one [`gemv_q4k_lanes_raw`] call takes (1..=128).
+pub const VL_Q4K_MAX_LANES: usize = VL_PANEL_MAX_LANES;
 
-/// Most lanes one single-unpack [`gemv_q6k_lanes_raw`] call takes (1..=16).
-pub const VL_Q6K_MAX_LANES: usize = 16;
+/// Most lanes one [`gemv_q5k_lanes_raw`] call takes (1..=128).
+pub const VL_Q5K_MAX_LANES: usize = VL_PANEL_MAX_LANES;
 
-/// Most lanes one single-pass [`gemv_q80_lanes_raw`] call takes (1..=16).
-pub const VL_Q80_MAX_LANES: usize = 16;
+/// Most lanes one [`gemv_q6k_lanes_raw`] call takes (1..=128).
+pub const VL_Q6K_MAX_LANES: usize = VL_PANEL_MAX_LANES;
 
-/// Maximum single-pass verify-lane width supported for weight quant type `ty`.
+/// Most lanes one [`gemv_q80_lanes_raw`] call takes (1..=128).
+pub const VL_Q80_MAX_LANES: usize = VL_PANEL_MAX_LANES;
+
+/// Maximum verify-lane width supported for weight quant type `ty`.
 /// All repacked SMMLA lane kernels (`Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`) support single-unpack
 /// 16-lane SMMLA (`NP = 5..8`).
 #[inline]
@@ -1194,12 +1197,12 @@ pub const fn vl_max_lanes_for(ty: QType) -> usize {
     }
 }
 
-/// Single-unpack Q4_K verify-lane GEMV for `1..=16` lanes (`oxe_vl_q4k.inc`).
-/// For `9..=16` lanes, unpacks nibbles, 6-bit scales, and mins ONCE and runs SMMLA across all
+/// Q4_K verify-lane GEMV for `1..=128` lanes (`oxe_vl_q4k.inc`).
+/// For `9..=16` lanes, unpacks nibbles, 6-bit scales, and mins once per tile and runs SMMLA across all
 /// lane pairs (`NP = 5..8`). Bitwise equal to [`gemv_raw`] per lane.
 ///
 /// # Safety
-/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
+/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=128`.
 #[inline]
 #[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_q4k_lanes_raw(
@@ -1228,12 +1231,12 @@ pub unsafe fn gemv_q4k_lanes_raw(
     ) != 0
 }
 
-/// Single-unpack Q5_K verify-lane GEMV for `1..=16` lanes (`oxe_vl_q5k.inc`).
-/// For `9..=16` lanes, unpacks 5-bit weights, 6-bit scales, and mins ONCE and runs SMMLA across
+/// Q5_K verify-lane GEMV for `1..=128` lanes (`oxe_vl_q5k.inc`).
+/// For `9..=16` lanes, unpacks 5-bit weights, 6-bit scales, and mins once per tile and runs SMMLA across
 /// all lane pairs (`NP = 5..8`). Bitwise equal to [`gemv_raw`] per lane.
 ///
 /// # Safety
-/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
+/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=128`.
 #[inline]
 #[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_q5k_lanes_raw(
@@ -1258,12 +1261,12 @@ pub unsafe fn gemv_q5k_lanes_raw(
     ) != 0
 }
 
-/// Single-unpack Q6_K verify-lane GEMV for `1..=16` lanes (`oxe_vl_q6k.inc`).
-/// For `9..=16` lanes, unpacks `ql`/`qh`/`scales` ONCE and runs SMMLA against both lane halves
+/// Q6_K verify-lane GEMV for `1..=128` lanes (`oxe_vl_q6k.inc`).
+/// For `9..=16` lanes, unpacks `ql`/`qh`/`scales` once per tile and runs SMMLA against both lane halves
 /// `[0..7]` and `[8..15]`. Bitwise equal to [`gemv_raw`] per lane.
 ///
 /// # Safety
-/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
+/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=128`.
 #[inline]
 #[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_q6k_lanes_raw(
@@ -1288,12 +1291,12 @@ pub unsafe fn gemv_q6k_lanes_raw(
     ) != 0
 }
 
-/// Single-pass Q8_0 verify-lane GEMV for `1..=16` lanes (`oxe_vl_q80.inc`).
-/// Reads `block_q8_0x4` weights ONCE and runs SMMLA across all lane pairs (`NP = 1..8`).
+/// Q8_0 verify-lane GEMV for `1..=128` lanes (`oxe_vl_q80.inc`).
+/// Reads `block_q8_0x4` weights once per tile and runs SMMLA across all lane pairs (`NP = 1..8`).
 /// Bitwise equal to [`gemv_raw`] per lane.
 ///
 /// # Safety
-/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
+/// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=128`.
 #[inline]
 #[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_q80_lanes_raw(
@@ -1322,8 +1325,8 @@ pub unsafe fn gemv_q80_lanes_raw(
     ) != 0
 }
 
-/// Verify-lane GEMV (csrc/oxe_vl.inc, OD-6b): `outs[l][0..nc) = W . acts[l]` for `1..=16` lanes
-/// over the same weight rows. The rows are read and unpacked once and dotted with the lanes in
+/// Verify-lane GEMV (csrc/oxe_vl.inc, OD-6b): `outs[l][0..nc) = W . acts[l]` for `1..=128` lanes
+/// over the same weight rows. The rows are read and unpacked once per tile and dotted with the lanes in
 /// pairs (SMMLA). Bitwise equal to [`gemv_raw`] called once per lane (unit test `vl_gemv_bitwise`).
 /// Returns false, with nothing written, when there is no lane kernel for `ty` in this build or the
 /// lane count is outside `1..=vl_max_lanes_for(ty)`; the caller then runs [`gemv_raw`] per lane.
@@ -1417,14 +1420,14 @@ pub fn gemv_lanes_top1(
     if packed.is_empty() || packed.len() % (rb * ty.nr()) != 0 {
         return false;
     }
-    let mut inputs = [std::ptr::null(); VL_WIDE_MAX_LANES];
+    let mut inputs = [std::ptr::null(); VL_PANEL_MAX_LANES];
     for (p, a) in inputs.iter_mut().zip(acts) {
         *p = a.as_ptr();
     }
     winners.fill((0, f32::NEG_INFINITY));
     for (tile, weights) in packed.chunks(TILE * rb).enumerate() {
         let n = weights.len() / rb;
-        let mut outputs = [std::ptr::null_mut(); VL_WIDE_MAX_LANES];
+        let mut outputs = [std::ptr::null_mut(); VL_PANEL_MAX_LANES];
         for (p, row) in outputs.iter_mut().zip(scratch.chunks_exact_mut(TILE)) {
             *p = row.as_mut_ptr();
         }

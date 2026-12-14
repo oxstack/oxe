@@ -15885,7 +15885,7 @@ impl<'a> Engine<'a> {
                     gemv_raw(
                         w.qtype(),
                         de,
-                        self.logits.at(0, r.clone()).as_mut_ptr(),
+                        self.scratch.logits.at(0, r.clone()).as_mut_ptr(),
                         w.rows_ptr(0, r.start),
                         pf.act_k.p(0),
                         r.len(),
@@ -15938,7 +15938,7 @@ impl<'a> Engine<'a> {
             }
             if self.cfg.logits {
                 // SAFETY: this thread owns logits rows r0..r0+nn.
-                unsafe { self.logits.at(0, r0..r0 + nn).copy_from_slice(out) };
+                unsafe { self.scratch.logits.at(0, r0..r0 + nn).copy_from_slice(out) };
             }
             if let Some(t) = &self.trace {
                 t.put("result_output", None, d.n_vocab, r0, out);

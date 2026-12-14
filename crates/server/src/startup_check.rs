@@ -235,6 +235,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_FAIR_QUANTUM_MS", Kind::Uint(0, 600_000)),
     // Continuous multi-slot HTTP admission
     ("OXE_EXACT_MEMO", Kind::Word(&["off", "on"])),
+    ("OXE_BATCH_PROFILE", Kind::Bool01),
+    ("OXE_BATCH_NPU", Kind::Word(&["auto", "on", "off"])),
     ("OXE_HTTP_BATCH", Kind::Word(&["auto", "on", "off"])),
     ("OXE_BATCH_SPEC", Kind::Word(&["auto", "on", "off"])),
     ("OXE_HTTP_BATCH_US", Kind::Uint(0, 250)),

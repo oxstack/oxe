@@ -8578,10 +8578,18 @@ impl Prefill {
 
     // ------------------------------------------------------------ T=6..16 pure-dense speculative verify API
 
-    /// True if `key` is placed as a single dense linear on the NPU.
-    #[inline]
-    pub(crate) fn has_linear(&self, key: usize) -> bool {
-        !self.is_failed() && self.linears.contains_key(&key)
+    /// All workers must reach the same barrier even if worker zero
+    /// encounters a device failure while a peer is still entering the phase.
+    /// Placement is immutable. Only worker zero checks failure inside verify_*.
+    pub(crate) fn verify_resident(&self, key: usize) -> bool {
+        self.linears.contains_key(&key)
+    }
+
+    /// Separate Q and attention gate are stored as [Q | gate] in each row.
+    pub(crate) fn verify_q_gate_resident(&self, q: usize, gate: usize, width: usize) -> bool {
+        self.fused_linears.get(&(q, gate)).is_some_and(|f| {
+            !f.swiglu_interleaved && f.o_a == width && f.o_b == width && f.lin.o == 2 * width
+        })
     }
 
     /// Read whether the last `verify_*` call on `tid == 0` succeeded (safe on all threads after barrier).
@@ -8624,7 +8632,7 @@ impl Prefill {
         &sc.logits[ln * vocab..(ln + 1) * vocab]
     }
 
-    /// Run a single dense linear synchronously for `n <= 32` verify lanes (using `OXN_OP_BATCH`
+    /// Run a single dense linear synchronously for up to the configured row limit (using `OXN_OP_BATCH`
     /// automatically when the linear has multiple blobs and `cmd_buf` is available).
     unsafe fn run_verify_single(
         &self,
@@ -8686,6 +8694,7 @@ impl Prefill {
     pub(crate) unsafe fn verify_attn_qkv(
         &self,
         q_key: usize,
+        gate_key: Option<usize>,
         k_key: usize,
         v_key: usize,
         n: usize,
@@ -8697,7 +8706,11 @@ impl Prefill {
         if self.is_failed() || n < NPU_DENSE_VERIFY_MIN_T || n > self.cfg.max_rows {
             return false;
         }
-        let Some(lq) = self.linears.get(&q_key) else {
+        let query = match gate_key {
+            Some(g) => self.fused_linears.get(&(q_key, g)).map(|f| &f.lin),
+            None => self.linears.get(&q_key),
+        };
+        let Some(lq) = query else {
             return false;
         };
         self.drain_async();
@@ -12421,7 +12434,10 @@ mod tests {
         // verified to pick `kc_max == 4096` in `nanbeige_large_k_q6k_kc_tiling_3sess_and_4sess_parity`.
         assert_eq!(st.accelerator.unwrap().kc_max, 0);
         let lm_ptr = ws.get(plan.output).ptr;
-        assert!(pref.has_linear(lm_ptr), "lm_head must be placed on ns=1");
+        assert!(
+            pref.verify_resident(lm_ptr),
+            "lm_head must be placed on ns=1"
+        );
         assert_eq!(pref.lm_head_ptr, Some(lm_ptr));
         // `lm_head` itself does NOT fit `out_bytes = 256 KiB` at `n_a = 64` (`64*4096*2 = 512 KiB`),
         // yet `dense_dual_fits(64, 64)` MUST return true because `lm_head` never runs in `pf_layer_dual`!
@@ -12903,7 +12919,7 @@ mod tests {
         };
 
         let cpu = Engine::with_options(&plan, &ws, ecfg.clone(), eopt).unwrap();
-        let mut npu = Engine::with_options(&plan, &ws, ecfg, eopt).unwrap();
+        let mut npu = Engine::with_batch_rows(&plan, &ws, ecfg, eopt, 2, 64).unwrap();
         let be: Box<dyn oxn::Backend> =
             Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL));
         // NOTE: `dense_verify: false` (strict default)!
@@ -13003,6 +13019,38 @@ mod tests {
             );
         }
 
+        // Packed HMX must honor strict mode, the full-tile threshold and
+        // independent KV arenas even for rows above the tree-mask width.
+        npu.batch_npu = true;
+        let mut slots: Vec<_> = (0..8).map(|_| npu.alloc_slot_kv().unwrap()).collect();
+        let mut seqs: Vec<_> = slots
+            .iter_mut()
+            .map(|s| crate::engine::MultiSlotSeq {
+                slot: Some(s),
+                tokens: &chain_toks,
+            })
+            .collect();
+        let strict = npu.verify_multi_slot(&pool, &mut seqs);
+        assert_eq!(
+            npu.npu_prefill_stats().unwrap().verify_calls,
+            calls_before_revert
+        );
+        npu.set_fast_config(0.2, 0., 0, true);
+        npu.verify_multi_slot(&pool, &mut seqs[..3]);
+        assert_eq!(
+            npu.npu_prefill_stats().unwrap().verify_calls,
+            calls_before_revert
+        );
+        npu.verify_multi_slot(&pool, &mut seqs);
+        let calls = npu.npu_prefill_stats().unwrap().verify_calls;
+        assert!(calls > calls_before_revert);
+        for i in 8..64 {
+            assert_eq!(npu.logits_lane(i), npu.logits_lane(i % 8));
+        }
+        npu.set_fast_config(0., 0., 0, false);
+        let reverted = npu.verify_multi_slot(&pool, &mut seqs);
+        assert_eq!(npu.npu_prefill_stats().unwrap().verify_calls, calls);
+        assert_eq!(strict.argmax, reverted.argmax);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
