@@ -32,7 +32,9 @@
 #include <string.h>
 
 #if defined(QWEN4_LUT4_ASM) && defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8)
-#include "pf_tile_asm.inc"
+#define PF_WAVE11
+typedef void pf_expert_tile(const int8_t *, const int8_t *, const int16_t *, size_t, const float *, const float *, float *);
+extern pf_expert_tile pf_wave11_s32, pf_wave11_s16;
 #endif
 
 void pf_interleave(int8_t * dst, int g, int j, const int8_t * src, size_t n) {
@@ -149,15 +151,14 @@ PF_INLINE void pf_two_core(const int8_t * restrict x, const int8_t * restrict w,
 
 void pf_tile8x4_two(const int8_t * x, const int8_t * w, const int16_t * wsc, size_t nchunk, size_t nsub, size_t sub_steps,
                     const float * dx, const float * dw, float * y, ptrdiff_t ystride, int fused) {
-#ifdef PF_TWO
+#ifdef PF_WAVE11
     if (fused && ystride == 4) {
-        unsigned sub;
         if (nsub == 8 && sub_steps == 4) {
-            PF_TWO(8, PF_DOT_B);
+            pf_wave11_s32(x, w, wsc, nchunk, dx, dw, y);
             return;
         }
         if (nsub == 16 && sub_steps == 2) {
-            PF_TWO(16, "");
+            pf_wave11_s16(x, w, wsc, nchunk, dx, dw, y);
             return;
         }
     }

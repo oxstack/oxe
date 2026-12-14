@@ -53,6 +53,7 @@ fn main() {
         pf.define("QWEN4_LUT4_ASM", None)
             .define("FG_WAVE4", None)
             .file("csrc/pf_lut4.S")
+            .file("csrc/wave11_prefill.S")
             .file("csrc/iq4xs_decode.S")
             .file("csrc/oxe_lowrank_asm.S");
     } else {
@@ -105,6 +106,7 @@ fn main() {
         graph_cc
             .define("FG_WAVE6", None)
             .define("FG_WAVE8", None)
+            .file(csrc.join("wave11_prefill.S"))
             .file(csrc.join("wave8.S"))
             .file(csrc.join("wave9.S"))
             .file(wave6)
@@ -153,6 +155,7 @@ fn main() {
     // localization, independently of which server features consume the graph.
     if use_asm {
         for symbol in [
+            "pf_wave11_v4",
             "fg_w8_qk",
             "fg_w8_pv",
             "fg_w8_gdn",

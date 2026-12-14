@@ -84,10 +84,20 @@ static inline void fg_expand_v_asm(const uint8_t *src, float *dst, int blocks) {
 }
 #endif
 
+#ifdef FG_WAVE8
+extern "C" void pf_wave11_v4(const uint8_t *, float *);
+#endif
+
 template<bool Q4>
 static inline void fg_expand_v(const uint8_t *src, float *dst, int blocks) {
 #ifdef FG_WAVE4
     if (blocks <= 0) return;
+#ifdef FG_WAVE8
+    if (Q4 && blocks == 8) {
+        pf_wave11_v4(src, dst);
+        return;
+    }
+#endif
     if (!Q4 && (reinterpret_cast<uintptr_t>(dst) & 15) == 12)
         fg_expand_v_asm<Q4, true>(src, dst, blocks);
     else
