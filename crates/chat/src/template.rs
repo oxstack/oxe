@@ -384,6 +384,8 @@ impl ChatTemplate {
 
     /// Render with an explicit context object (already normalized, see [`crate::request`]).
     pub fn render_ctx(&self, ctx: &Json) -> Result<String, Error> {
+        #[cfg(test)]
+        crate::tests::RENDER_COUNT.with(|n| n.set(n.get() + 1));
         let t = self.env.get_template("chat")?;
         let base = Value::from(minijinja::value::Serde(ctx));
         if ctx.is_object() {
@@ -400,6 +402,8 @@ impl ChatTemplate {
     /// Render a pre-built minijinja context value, injecting `bos_token` and `eos_token`
     /// without cloning any `serde_json::Value`.
     pub(crate) fn render_value(&self, ctx: Value) -> Result<String, Error> {
+        #[cfg(test)]
+        crate::tests::RENDER_COUNT.with(|n| n.set(n.get() + 1));
         let t = self.env.get_template("chat")?;
         t.render(minijinja::context! {
             bos_token => self.bos_token.as_str(),

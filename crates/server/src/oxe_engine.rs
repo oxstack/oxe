@@ -1723,8 +1723,15 @@ impl OxeEngine {
         // weights. DSpark copies its own rows in addition to target KV.
         let sampler = self.n_vocab.saturating_mul(4 + 8 + 8);
         let draft = self.dspark.as_ref().map_or(0, |d| {
+            let taps = self
+                .eng
+                .hidden_tap_layers()
+                .len()
+                .saturating_mul(self.eng.plan.desc.n_embd)
+                .saturating_mul(4 * OXE_BATCH_PENDING_ROWS);
             d.kv_row_bytes()
                 .saturating_mul(mem.n_ctx.min(OXE_BATCH_DSPARK_MAX_CTX))
+                .saturating_add(taps)
         });
         // Keep the batch logit allowance: arena rows are demand-paged
         // and copied logits can outlive an individual verify call.
@@ -2192,6 +2199,26 @@ impl OxeEngine {
         allow_dspark: bool,
         out_drafts: &mut Vec<u32>,
     ) {
+        self.propose_bounded_drafts(
+            draft,
+            anchor_tok,
+            pos,
+            max_drafts,
+            if allow_dspark { max_drafts } else { 0 },
+            out_drafts,
+        );
+    }
+
+    /// Use a separate neural limit without repeating the SAM search on a miss.
+    pub(crate) fn propose_bounded_drafts(
+        &mut self,
+        draft: &mut OxeBatchDraft,
+        anchor_tok: u32,
+        pos: usize,
+        max_drafts: usize,
+        neural_cap: usize,
+        out_drafts: &mut Vec<u32>,
+    ) {
         out_drafts.clear();
         if max_drafts == 0 {
             return;
@@ -2199,7 +2226,7 @@ impl OxeEngine {
         // 1. Zero-RAM per-slot SAM verbatim continuation (instant on warm code edits).
         let min_match = if self.is_moe() {
             5
-        } else if allow_dspark && self.dspark.is_some() {
+        } else if neural_cap > 0 && self.dspark.is_some() {
             4
         } else {
             3
@@ -2212,7 +2239,7 @@ impl OxeEngine {
             return;
         }
         // 2. Per-slot DSpark draft when available and within compact KV swap window.
-        if !allow_dspark {
+        if neural_cap == 0 {
             return;
         }
         let Some(d) = &mut self.dspark else {
@@ -2224,7 +2251,10 @@ impl OxeEngine {
         {
             return;
         }
-        let k_max = max_drafts.min(d.depth).min(d.model.cfg.max_draft_tokens());
+        let k_max = max_drafts
+            .min(neural_cap)
+            .min(d.depth)
+            .min(d.model.cfg.max_draft_tokens());
         if k_max == 0 {
             return;
         }
@@ -2307,8 +2337,16 @@ impl OxeEngine {
             for &tok in seqs[s].tokens.iter().take(keep) {
                 drafts[s].sam.extend(tok);
             }
-            if record_taps && drafts[s].dspark_kv_pos > 0 && pos0 + keep <= OXE_BATCH_DSPARK_MAX_CTX
+            // A long SAM run can bypass neural drafting indefinitely. Drop
+            // an outdated snapshot instead of retaining the entire hidden history.
+            if drafts[s].dspark_pending_count + keep > OXE_BATCH_PENDING_ROWS
+                || pos0 + keep > OXE_BATCH_DSPARK_MAX_CTX
             {
+                drafts[s].dspark_kv_pos = 0;
+                drafts[s].dspark_pending_count = 0;
+                drafts[s].dspark_pending_taps.clear();
+            }
+            if record_taps && drafts[s].dspark_kv_pos > 0 {
                 if drafts[s].dspark_pending_count == 0 {
                     drafts[s].dspark_pending_pos = pos0;
                 }
@@ -2376,6 +2414,7 @@ impl OxeEngine {
 /// Max context length at which per-slot DSpark KV swapping stays active (`<= 20 MiB`/slot);
 /// longer contexts automatically stay on zero-RAM per-slot SAM + packed multi-slot verify.
 const OXE_BATCH_DSPARK_MAX_CTX: usize = 4096;
+const OXE_BATCH_PENDING_ROWS: usize = 16;
 
 /// Isolated per-slot speculative draft state (Suffix Automaton + optional DSpark KV buffer).
 pub struct OxeBatchDraft {
@@ -2396,6 +2435,15 @@ impl OxeBatchDraft {
             dspark_pending_taps: Vec::new(),
             dspark_pending_pos: 0,
             dspark_pending_count: 0,
+        }
+    }
+
+    /// Only for a fresh fork at the identical prompt boundary. Target-only
+    /// checkouts and partial draft snapshots cannot seed a neural proposal.
+    pub(crate) fn fork_dspark(&mut self, source: &Self, pos: usize) {
+        if source.dspark_kv_pos == pos && source.dspark_pending_count == 0 {
+            self.dspark_kv.clone_from(&source.dspark_kv);
+            self.dspark_kv_pos = pos;
         }
     }
 
