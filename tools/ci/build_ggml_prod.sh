@@ -24,6 +24,9 @@ PATCH=$ROOT/patches/flash-demand-mapping.patch
 mkdir -p "$WORK"
 WORK=$(cd "$WORK" && pwd)
 
+if ! command -v sha256sum >/dev/null; then
+  sha256sum() { shasum -a 256 "$@"; }
+fi
 echo "$PATCH_SHA256  $PATCH" | sha256sum -c -
 
 # Public HTTPS only: no inherited credential helper, headers, hooks or identity (lab docs/FLASH-REBUILD.md).
@@ -62,6 +65,9 @@ platform_flags=()
 if [[ $(uname -s) == Darwin ]]; then
   # The fused router requires ggml's sequential double sum, including on small rows.
   platform_flags=(-DGGML_ACCELERATE=OFF)
+  if ! printf 'int main(void){return 0;}\n' | cc -x c - $FLASH_FLAGS -o /dev/null 2>/dev/null; then
+    FLASH_FLAGS='-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme -U__ARM_FEATURE_SVE -U__ARM_FEATURE_SME'
+  fi
 fi
 # The qualified build used a GCC configured with --enable-default-pie (Arch), so its objects are
 # PIE and link into Rust's PIE executables. Fedora's GCC is not default-PIE: ask for it.

@@ -1085,7 +1085,7 @@ fn apple_wide() {
         let mut times = vec![];
         for _ in 0..7 {
             let start = std::time::Instant::now();
-            let actual = wide(&x, &w, k, n, threads);
+            let actual = wide(&x, &w, k, n, threads, None);
             times.push(start.elapsed());
             assert!(reference
                 .iter()

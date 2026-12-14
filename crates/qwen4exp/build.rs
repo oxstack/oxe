@@ -256,7 +256,12 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=oxf_flash_graph");
     if darwin {
-        println!("cargo:rustc-link-lib=dylib=omp");
+        let omp_static = PathBuf::from("/opt/homebrew/opt/libomp/lib/libomp.a");
+        if omp_static.exists() {
+            println!("cargo:rustc-link-lib=static=omp");
+        } else {
+            println!("cargo:rustc-link-lib=dylib=omp");
+        }
         println!("cargo:rustc-link-lib=framework=Accelerate");
         println!("cargo:rustc-link-lib=dylib=c++");
     } else {

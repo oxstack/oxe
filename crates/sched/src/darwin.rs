@@ -139,8 +139,13 @@ pub fn available_memory() -> io::Result<u64> {
         );
         mach_port_deallocate(libc::mach_task_self(), host);
         let page = libc::sysconf(libc::_SC_PAGESIZE);
-        if rc != 0 || page <= 0 || words < libc::HOST_VM_INFO64_COUNT {
-            return Err(io::Error::other("VM statistics unavailable"));
+        let min_words = ((std::mem::offset_of!(libc::vm_statistics64, inactive_count)
+            + size_of::<u32>())
+            / size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+        if rc != 0 || page <= 0 || words < min_words {
+            return Err(io::Error::other(format!(
+                "VM statistics unavailable (rc={rc}, words={words}, page={page})"
+            )));
         }
         Ok((u64::from(stats.free_count) + u64::from(stats.inactive_count)) * page as u64)
     }

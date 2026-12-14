@@ -38,14 +38,23 @@ cp "$ROOT/vendor/ggml-subset/LICENSE" "$STAGE/licenses/ggml-subset-LICENSE"
 packages=$("$ROOT/tools/ci/binary_packages.py" "$@")
 for package in $packages; do
   features=()
-  if [[ $platform == linux && $package == server ]]; then
-    if [[ -n ${FASTRPC_LICENSE:-} ]]; then
+  if [[ $package == server ]]; then
+    if [[ $platform == linux && -n ${FASTRPC_LICENSE:-} ]]; then
       features=(--features flash,flash-npu-device)
       cp "$FASTRPC_LICENSE" "$STAGE/licenses/fastrpc-LICENSE"
-    else
+      "$ROOT/tools/ci/flash_licenses.sh" package "${OXF_GGML_PROD:?expected the release ggml build directory}" "$STAGE"
+    elif [[ $platform == linux || -n ${OXF_GGML_PROD:-} ]]; then
       features=(--features flash)
+      "$ROOT/tools/ci/flash_licenses.sh" package "${OXF_GGML_PROD:?expected the release ggml build directory}" "$STAGE"
+      if [[ $platform == darwin ]]; then
+        libomp_lic=$(find -H /opt/homebrew/opt/libomp -maxdepth 3 \( -iname 'LICENSE*' -o -iname 'COPYING*' \) -type f 2>/dev/null | head -n1 || true)
+        if [[ -z $libomp_lic ]]; then
+          echo "error: libomp licence not found under /opt/homebrew/opt/libomp" >&2
+          exit 1
+        fi
+        cp "$libomp_lic" "$STAGE/licenses/libomp-LICENSE"
+      fi
     fi
-    "$ROOT/tools/ci/flash_licenses.sh" package "${OXF_GGML_PROD:?expected the release ggml build directory}" "$STAGE"
   fi
   (cd "$ROOT" && tools/ci/crate_licenses.sh "$package" "$STAGE/licenses/crates/$package" ${features[@]+"${features[@]}"})
 done
