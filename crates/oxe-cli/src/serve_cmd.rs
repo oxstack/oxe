@@ -362,7 +362,21 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     } else {
         String::new()
     };
-    let body = match read_body(request.into_body()).await {
+    let read = read_body(request.into_body());
+    let result = if image {
+        match tokio::time::timeout(Duration::from_secs(30), read).await {
+            Ok(result) => result,
+            Err(_) => {
+                return json_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    serde_json::json!({"error":{"message":"image upload timeout"}}),
+                )
+            }
+        }
+    } else {
+        read.await
+    };
+    let body = match result {
         Ok(body) => body,
         Err(error) => return error_response(error),
     };
@@ -2265,7 +2279,7 @@ fn prepare_model(
         startup_timeout: Duration::from_secs(startup_timeout_seconds.max(1)),
         health_interval: Duration::from_millis(250),
         unhealthy_limit: 2,
-        term_grace: Duration::from_secs(3),
+        term_grace: Duration::from_secs(if model.image() { 8 } else { 3 }),
         restart_backoff: Duration::from_secs(1),
         max_restarts: 0,
     };

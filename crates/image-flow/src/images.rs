@@ -524,6 +524,9 @@ struct Interruptible<'a> {
     cancel: &'a AtomicBool,
 }
 impl image_dit::ideogram46::Weights for Interruptible<'_> {
+    fn cancellation(&self) -> Option<&AtomicBool> {
+        Some(self.cancel)
+    }
     fn project_packed(&self, key: &str, x: &[f32], k: usize, o: usize) -> Option<Vec<f32>> {
         if self.cancel.load(Ordering::Relaxed) {
             return None;
@@ -598,7 +601,12 @@ impl Job {
             _ => Ok(()),
         }
     }
-    pub fn run(&self, manifest: &Manifest, mode: &str, cancel: &AtomicBool) -> Result<Value> {
+    pub fn run(
+        &self,
+        manifest: &Manifest,
+        mode: &str,
+        cancel: &std::sync::Arc<AtomicBool>,
+    ) -> Result<Value> {
         self.validate(manifest, mode)?;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
         let (width, height) = (self.width, self.height);
@@ -669,7 +677,10 @@ impl Job {
                                 Hmx::W8A8 => image_npu::plan::ImageFormat::W8A8,
                                 Hmx::Fp16 => image_npu::plan::ImageFormat::Fp16,
                             };
-                            image_npu::hybrid::IdeogramHmx::new(&source, &open_hmx, format)
+                            let mut hmx =
+                                image_npu::hybrid::IdeogramHmx::new(&source, &open_hmx, format);
+                            hmx.cancel = Some(cancel);
+                            hmx
                         });
                         let backend: &dyn image_dit::ideogram46::Weights = match &accelerated {
                             Some(h) => h,
@@ -691,7 +702,8 @@ impl Job {
                     rejected += cache.rejected;
                     drift = cache.last_relative_l1;
                     drop(cache);
-                    let dec = image_vae::VaeDecoder::from_safetensors(&st, 32)?;
+                    let dec = image_vae::VaeDecoder::from_safetensors(&st, 32)?
+                        .with_cancel(cancel.clone());
                     if !dec.fits_flux2_budget() {
                         return Err("VAE shape".into());
                     }
@@ -758,12 +770,17 @@ impl Job {
                         {
                             return Err("klein shape mismatch".into());
                         }
-                        crate::sampler::run_flow_inputs(&mut model, &inp, &mut |_, _, _| {})
+                        crate::full_ref::with_cancel(cancel, || {
+                            crate::sampler::run_flow_inputs(&mut model, &inp, &mut |_, _, _| {})
+                        })
                     };
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("image job cancelled".into());
+                    }
                     let nchw = crate::latent::tokens_to_nchw(&z, 128, grid.0, grid.1)?;
                     let latent =
                         crate::latent::diffusion_to_vae_latents(&nchw, 128, grid.0, grid.1)?;
-                    let dec = image_vae::load_decoder(vae)?;
+                    let dec = image_vae::load_decoder(vae)?.with_cancel(cancel.clone());
                     if !dec.fits_flux2_budget() {
                         return Err("VAE shape".into());
                     }

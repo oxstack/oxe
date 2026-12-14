@@ -70,8 +70,10 @@
     fmla v8.4s,v2.4s,v0.s[\j]
 .endif
 .ifnc \phase,decay
+.ifnc \store,discard
     \store q5,q6,[\dst,#\off]
     \store q7,q8,[\dst,#512+\off]
+.endif
 .endif
 .ifnc \phase,commit
     fmla v\a\().4s,v5.4s,v3.4s
@@ -157,6 +159,13 @@ entry fg_w3_slab
     cbz x7,2f
     str q0,[x7]
 2:
+    // A terminal side branch only needs its journal and attention.
+    // Keep the update in registers through the unchanged query fold.
+    cbnz x0,8f
+    cbz x6,6f
+    pass output,discard,x2,x0
+    b 5f
+8:
     cbz x6,3f
     cbz w14,4f
     pass output,stnp,x2,x0

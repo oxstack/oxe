@@ -49,6 +49,15 @@ int main(int argc, char **argv) {
             k[t][i] = sample(t * D + i + 17);
             v[t][i] = sample(t * D + i + 732);
         }
+        if (fg_wave3_enabled()) {
+            float expected[4], actual[4], journal[4], leaf[4];
+            fg_w3_slab(state.data(), nullptr, base.data(), q[t], k[t], v[t],
+                       expected, journal, expf(g[t]), beta[t], 0.125f);
+            fg_w3_slab(nullptr, nullptr, base.data(), q[t], k[t], v[t],
+                       actual, leaf, expf(g[t]), beta[t], 0.125f);
+            assert(!std::memcmp(expected, actual, sizeof actual));
+            assert(!std::memcmp(journal, leaf, sizeof leaf));
+        }
         const int n = t + 1;
         fg_gdn_steps_x4_linear(state.data(), base.data(), qp, kp, vp, g, beta, yp, n, D, {delta[0], decay, 1});
         emit(state.data(), D * D);

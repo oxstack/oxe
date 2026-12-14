@@ -107,6 +107,7 @@ unsafe impl<T> Sync for SendPtr<T> {}
 /// (Spawning scoped threads per stage costs about half a millisecond per stage at 12 threads,
 /// and a decode has some 150 parallel stages.)
 pub(super) struct Workers {
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     sh: Arc<Shared>,
     handles: Vec<std::thread::JoinHandle<()>>,
     run_lock: Mutex<()>,
@@ -177,6 +178,20 @@ impl Drop for PendingJob<'_> {
 }
 
 impl Workers {
+    fn check(&self) -> std::io::Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "image job cancelled",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(threads: usize) -> Workers {
         let sh = Arc::new(Shared {
             st: Mutex::new(State {
@@ -214,6 +229,7 @@ impl Workers {
             })
             .collect();
         Workers {
+            cancel: None,
             sh,
             handles,
             run_lock: Mutex::new(()),
@@ -223,6 +239,18 @@ impl Workers {
     /// Runs `f(i)` for `i in 0..n`, tasks taken from a shared counter by the workers and the
     /// caller. Every task writes only its own output, so results do not depend on the schedule.
     pub fn run(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        // Always join dispatched work. Output planes are initialized and
+        // discarded at the next stage boundary if any tasks were skipped.
+        let gated = |i| {
+            if !self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                f(i);
+            }
+        };
+        let f: &(dyn Fn(usize) + Sync) = &gated;
         if self.handles.is_empty() || n <= 1 {
             for i in 0..n {
                 f(i);
@@ -2138,7 +2166,10 @@ impl VaeDecoder {
     ) -> Result<(Vec<f32>, DecodeTimes), String> {
         let mut tm = DecodeTimes::default();
         let t_all = Instant::now();
-        let cx = Ctx::new(threads, self.groups, int8_conv(), winograd());
+        let mut cx = Ctx::new(threads, self.groups, int8_conv(), winograd());
+        cx.par.cancel = self.cancel.clone();
+        let check = || cx.par.check().map_err(|e| e.to_string());
+        check()?;
         if options.vulkan && !cx.int8 && !cx.wino {
             cx.gpu.replace(Some(Default::default()));
         }
@@ -2174,6 +2205,7 @@ impl VaeDecoder {
         x = resblock(&self.mid1, x, &cx);
         tm.push("mid_resnet_1", t0);
         let t0 = Instant::now();
+        check()?;
         x = attn_block(&self.mid_attn, x, &cx);
         tm.push("mid_attn", t0);
         let t0 = Instant::now();
@@ -2184,6 +2216,7 @@ impl VaeDecoder {
             for (li, level) in self.up.iter().enumerate() {
                 let t0 = Instant::now();
                 for b in level.blocks.iter().skip(usize::from(fused)) {
+                    check()?;
                     x = resblock(b, x, &cx);
                 }
                 tm.push(&format!("up_level{li}_resnets ({}x{})", x.h, x.w), t0);
@@ -2220,6 +2253,7 @@ impl VaeDecoder {
             tm.push("norm_out+conv_out", t0);
             out
         };
+        check()?;
         if let Some(gpu) = cx.gpu.take() {
             tm.vulkan_calls = gpu.calls;
         }
@@ -2389,6 +2423,23 @@ pub(super) mod testing {
     //! Layout converters and entry points for the unit tests and the kernel bench of `decoder.rs`.
     use super::*;
     use crate::decoder::Feat;
+
+    #[test]
+    fn cancellation_stops_submission_at_task_boundaries() {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut pool = Workers::new(2);
+        pool.cancel = Some(flag.clone());
+        let calls = AtomicUsize::new(0);
+        pool.run(512, &|_| {
+            flag.store(true, Ordering::Relaxed);
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!((1..=2).contains(&calls.load(Ordering::Relaxed)));
+        assert_eq!(
+            pool.check().unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+    }
 
     #[test]
     fn caller_unwind_waits_for_workers_and_leaves_the_pool_reusable() {

@@ -3882,7 +3882,6 @@ impl<E: Engine> Worker<E> {
                 && std::env::var_os("OXE_SPEC_HORIZON").is_none_or(|v| v == "auto")
                 && model::episodic::episodic_draft_mode_from_env()
                     == model::episodic::EpisodicDraftMode::Auto,
-            triple,
             t0,
             stats0,
             n_cached,
@@ -3911,6 +3910,12 @@ impl<E: Engine> Worker<E> {
             max_d,
             spec_table: self.spec_table.clone(),
             mtp_max_ctx: self.mtp_max_ctx,
+            ev: if (fast || audit) && triple.is_none() {
+                crate::ev_depth::Controller::for_request(&self.engine, p, self.spec_table.is_some())
+            } else {
+                None
+            },
+            triple,
             cur_depth: usize::MAX, // depth last set on the engine
             next_tok: None,
             logits,
@@ -4512,6 +4517,11 @@ impl<E: Engine> Worker<E> {
                             }
                         }
                     }
+                    if let Some(ev) = &run.ev {
+                        if depth > 0 {
+                            depth = ev.choose(depth, self.engine.n_past());
+                        }
+                    }
                     if depth > 0 && depth != run.cur_depth {
                         self.engine.spec_set_depth(depth);
                         run.cur_depth = depth;
@@ -4568,6 +4578,13 @@ impl<E: Engine> Worker<E> {
                         }
                     } else {
                         let spec = if run.spec_ok && popped.is_none() && depth > 0 {
+                            let measurement = run.ev.as_ref().map(|_| {
+                                (
+                                    self.engine.n_past(),
+                                    self.engine.neural_copy_rounds(),
+                                    Instant::now(),
+                                )
+                            });
                             let mut verified = None;
                             let mut trial = None;
                             if let Some(look) = run.triple.as_mut() {
@@ -4616,6 +4633,21 @@ impl<E: Engine> Worker<E> {
                                     (e, r.into_iter().map(NextRow::Logits).collect::<Vec<_>>())
                                 })
                             };
+                            if let (Some(ev), Some((past, before, start)), Some((extra, _))) =
+                                (&mut run.ev, measurement, &result)
+                            {
+                                let ms = start.elapsed().as_secs_f64() * 1000.;
+                                let attempted =
+                                    self.engine.spec_counters().0.saturating_sub(drafted0);
+                                ev.observe(
+                                    past,
+                                    before != self.engine.neural_copy_rounds(),
+                                    depth,
+                                    attempted.min(32) as usize,
+                                    extra.len(),
+                                    ms,
+                                );
+                            }
                             if let (Some(look), Some(start)) = (run.triple.as_mut(), trial) {
                                 look.observe(
                                     result.as_ref().map_or(1, |(e, _)| e.len() + 1),
@@ -4862,6 +4894,7 @@ pub struct GenRun {
     mtp_max_ctx: Option<usize>,
     /// depth last set on the engine
     cur_depth: usize,
+    ev: Option<Box<crate::ev_depth::Controller>>,
     next_tok: Option<u32>,
     logits: Vec<f32>,
     spec_q: std::collections::VecDeque<(u32, NextRow)>,
