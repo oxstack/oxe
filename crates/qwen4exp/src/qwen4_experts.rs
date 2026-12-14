@@ -6025,17 +6025,20 @@ impl Qwen4Experts {
             // collection. Never wait on a job skipped due to either pack error.
             let npu = &*self.npu.unwrap();
             let first = idx - idx % 2;
-            let paired = npu.full_pass_enabled() && first + 1 < sh_mut.moe_waves.len();
+            let (defer, ready_only) = npu.moe_pair_policy();
+            let has_pair = first + 1 < sh_mut.moe_waves.len();
+            let paired = defer && has_pair;
             if !paired || idx != first {
                 let group = &sh_mut.moe_waves[if paired { first } else { idx }..=idx];
                 let failed = group.iter().any(|wave| wave.failed.load(Acquire));
                 let result = if failed {
                     Ok(())
                 } else {
-                    npu.launch_moe_group(
+                    npu.launch_moe_banks(
                         st.x.session as usize,
                         group[0].args,
                         group.get(1).map(|wave| wave.args),
+                        (ready_only && has_pair).then_some(idx % 2),
                     )
                 };
                 if let Err(e) = &result {

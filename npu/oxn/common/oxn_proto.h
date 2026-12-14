@@ -72,7 +72,8 @@ enum oxn_op {
 #define OXN_CAP_W8A8_SWIGLU          (1u << 14) /* Wave 11B: OXN_W8A8_F_SWIGLU fused gate+up HVX SwiGLU */
 #define OXN_CAP_W4A8_MOE             (1u << 15) /* Wave 12: OXN_MOE_W_W4A8 coarse-scale W4A8 INT8 HMX MoE */
 #define OXN_CAP_FULL_PASS            (1u << 16)
-#define OXN_CAPS_ALL                 0x1ffffu
+#define OXN_CAP_VTCM_FFN             (1u << 17)
+#define OXN_CAPS_ALL                 0x3ffffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -85,7 +86,8 @@ enum {
 #define OXN_BATCH_MAX     64u
 #define OXN_FULL_PASS_MAX 256u
 #define OXN_BATCH_F_FULL_PASS 1u
-#define OXN_BATCH_F_KNOWN OXN_BATCH_F_FULL_PASS
+#define OXN_BATCH_F_VTCM_FFN 2u
+#define OXN_BATCH_F_KNOWN (OXN_BATCH_F_FULL_PASS | OXN_BATCH_F_VTCM_FFN)
 /* Resource modes. HOLD: acquire_cached once at START, kept for the whole session (one session
  * owns the NPU). PEROP: every GEMM/DMATEST does acquire_cached -> work -> release_cached, so
  * several sessions (PDs) can take turns on the one HMX unit; VTCM content does not survive
