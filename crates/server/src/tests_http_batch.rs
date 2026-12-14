@@ -15,6 +15,13 @@ use std::{
 };
 
 fn start<E: Engine>(engine: E) -> (Arc<State<E>>, u16, tokio::runtime::Runtime) {
+    start_with_memo(engine, false)
+}
+
+fn start_with_memo<E: Engine>(
+    engine: E,
+    memo: bool,
+) -> (Arc<State<E>>, u16, tokio::runtime::Runtime) {
     let mut w = Worker::new(engine, 4);
     w.ubatch = 64;
     w.msg_split = true;
@@ -32,7 +39,9 @@ fn start<E: Engine>(engine: E) -> (Arc<State<E>>, u16, tokio::runtime::Runtime) 
         idle_reprefill: false,
         engine_status: None,
     };
-    let st = Arc::new(State::new(cfg, synth_tokenizer_padded(6), w).unwrap());
+    let mut state = State::new(cfg, synth_tokenizer_padded(6), w).unwrap();
+    state.memo = memo.then(Default::default);
+    let st = Arc::new(state);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()
@@ -364,5 +373,44 @@ fn idle_sample() {
         let start = ticks();
         std::thread::sleep(Duration::from_secs(1));
         eprintln!("idle process ticks in 1s = {}", ticks() - start);
+    }
+}
+
+#[test]
+fn exact_memo_http() {
+    let tok = synth_tokenizer_padded(6);
+    let eng = StubEngine::new(
+        2048,
+        tok.n_vocab(),
+        tok.eos.unwrap(),
+        tok.encode("abcdef", false, true),
+    );
+    let (_st, port, _rt) = start_with_memo(eng, true);
+    let send = |tenant: &str, mode: &str, temp: f64, seed: u64| {
+        let body = json!({"prompt":"hello","max_tokens":3,"temperature":temp,"seed":seed,"return_tokens":true}).to_string();
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(socket,"POST /completion HTTP/1.0\r\nHost: localhost:{port}\r\nConnection: close\r\nAuthorization: Bearer test-key\r\nX-Oxe-Mode: {mode}\r\nX-Tenant: {tenant}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.contains(" 200 "), "{reply}");
+        serde_json::from_str::<Value>(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let first = send("a", "strict", 0., 7);
+    let hit = send("a", "strict", 0., 7);
+    assert_eq!(first["tokens"], hit["tokens"]);
+    assert_eq!(first["content"], hit["content"]);
+    assert_eq!(hit["timings"]["resume_src"], "memo", "{hit}");
+    for miss in [
+        first,
+        send("b", "strict", 0., 7),
+        send("a", "strict", 0., 8),
+        send("a", "strict", 0.5, 7),
+        send("a", "strict", 0.5, 7),
+        send("a", "fast", 0., 7),
+        send("a", "fast", 0., 7),
+        send("a", "turbo", 0., 7),
+        send("a", "turbo", 0., 7),
+    ] {
+        assert_ne!(miss["timings"]["resume_src"], "memo", "{miss}");
     }
 }

@@ -1,11 +1,13 @@
 //! Worker-owned Linux COW images. A pristine SlotKv pins the sealed memfd even
 //! after fork_prefill closes its fd. Never return a used mapping to this LRU.
 use crate::workspace_sam::WorkspaceSamScope;
-use model::engine::{Engine, SlotKv, MAX_BATCH_SLOTS};
+use model::engine::{Engine, SlotKv};
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
+// Keep the original idle mapping budget independent of live batch width.
+pub(crate) const POOL_FOLLOWERS: usize = 7;
 pub(crate) const MIN_TOKENS: usize = 512;
 const MAX_IMAGES: usize = 64;
 pub(crate) const RESERVE: usize = 512 << 20;
@@ -281,7 +283,7 @@ impl Pool {
         if !self.reserve(charge, growth, eng.n_ctx) {
             return;
         }
-        let Ok((views, _)) = eng.fork_prefill(MAX_BATCH_SLOTS - 1) else {
+        let Ok((views, _)) = eng.fork_prefill(POOL_FOLLOWERS) else {
             return;
         };
         let tokens = &req.tokens[..n];
@@ -314,7 +316,7 @@ impl Pool {
     }
 
     // Renew one pristine private mapping into a new set of eight. The
-    // model API closes the fd and caps each fork at seven followers.
+    // pool retains at most seven followers plus the original mapping.
     // with_slot_kv restores the live recurrent ring index even on unwind.
     fn refill(image: &mut Image, eng: &mut Engine<'_>, growth: usize) {
         #[cfg(target_os = "linux")]
@@ -326,7 +328,7 @@ impl Pool {
             })
         {
             if let Ok((views, _)) =
-                eng.with_slot_kv(&mut image.views[0], |e| e.fork_prefill(MAX_BATCH_SLOTS - 1))
+                eng.with_slot_kv(&mut image.views[0], |e| e.fork_prefill(POOL_FOLLOWERS))
             {
                 image.views.extend(views);
             }
