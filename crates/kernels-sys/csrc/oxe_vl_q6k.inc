@@ -18,6 +18,13 @@
 
 namespace {
 
+#ifdef KERNELS_SYS_WAVE12
+static_assert(sizeof(block_q6_Kx8) == 1680 && sizeof(block_q8_K) == 292);
+extern "C" void oxe_w12_q6(int, float *, const void *, const void *, int);
+OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const void * x, int nc) {
+    oxe_w12_q6(n, s, w, x, nc);
+}
+#else
 #ifdef KERNELS_SYS_Q6K_ASM
 #include "oxe_vl_q6k_decode_asm.inc"
 #endif
@@ -169,6 +176,7 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
         vst1q_f32(s0 + x * 8 + 4, acc47);
     }
 }
+#endif // KERNELS_SYS_WAVE12
 
 // Helper for (b, half, sb) outer, q = 0..4 inner on NP = 1..4 (2..8 lanes):
 // loads x_pre[b][half][sb][p] ONCE across all 4 row-pairs q = 0..4 with zero asm barriers.
