@@ -66,6 +66,7 @@ pub struct Emu {
     snapshot: Box<[BatchCmd]>,
     validating: bool,
     retain_input: bool,
+    ffn_edge: Option<Vec<u8>>,
     packed: Option<PackedInput>,
     batch_reuses: u32,
 }
@@ -90,6 +91,7 @@ impl Emu {
             snapshot: vec![BatchCmd::default(); crate::FULL_PASS_MAX].into_boxed_slice(),
             validating: false,
             retain_input: false,
+            ffn_edge: None,
             packed: None,
             batch_reuses: 0,
         }
@@ -673,6 +675,10 @@ impl Backend for Emu {
 
     fn supports_gemm_native_quant(&mut self) -> bool {
         (self.moe_caps & CAP_GEMM_NATIVE_QUANT) != 0
+    }
+
+    fn supports_vtcm_ffn(&mut self) -> bool {
+        self.moe_caps & crate::CAP_VTCM_FFN != 0
     }
 
     fn supports_full_pass(&mut self) -> bool {
@@ -1561,6 +1567,12 @@ impl Backend for Emu {
                 self.sessions.len()
             ));
         }
+        let resident = b.flags & crate::BATCH_F_VTCM_FFN != 0;
+        if resident
+            && (b.flags != crate::BATCH_F_VTCM_FFN || b.count != 2 || !self.supports_vtcm_ffn())
+        {
+            return Err("BATCH_ARGS: invalid or unsupported VTCM FFN".into());
+        }
         let full = b.flags & crate::BATCH_F_FULL_PASS != 0;
         if full && !self.supports_full_pass() {
             return Err("BATCH_ARGS: full pass unsupported".into());
@@ -1614,7 +1626,7 @@ impl Backend for Emu {
                 OP_HC_CHAIN => c.a[6],
                 _ => c.a[4],
             };
-            if full && output == b.cmd_slot {
+            if (full || resident) && output == b.cmd_slot {
                 return Err(format!("BATCH[{i}]: output aliases command store"));
             }
             if c.ver != OXN_PROTO_VER {
@@ -1716,12 +1728,20 @@ impl Backend for Emu {
         self.validating = false;
         checked?;
         let mut tot = GemmStats::default();
+        if resident {
+            let bytes = crate::ffn_edge_bytes(&self.snapshot[..count], self.vtcm)
+                .ok_or("BATCH_ARGS: invalid VTCM FFN edge")?;
+            self.ffn_edge = Some(vec![0; bytes]);
+        }
         self.batch_reuses = 0;
         for i in 0..count {
             let c = self.snapshot[i];
             self.retain_input = i + 1 < count && shared_activation(&c, &self.snapshot[i + 1]);
             let result = dispatch(self, i, &c);
             self.retain_input = false;
+            if result.is_err() || i + 1 == count {
+                self.ffn_edge = None;
+            }
             if result.is_err() {
                 self.packed = None;
             }
@@ -1883,11 +1903,15 @@ impl Backend for Emu {
             // Decode X[t][k] to FP32 (from HMX activation tiles or row-major FP16)
             let mut x = vec![0f32; t * k];
             {
-                let xb = unsafe {
-                    std::slice::from_raw_parts(
-                        tab[a.x_slot as usize].ptr.add(off[0] as usize),
-                        len[0] as usize,
-                    )
+                let xb = if let Some(edge) = self.ffn_edge.as_deref().filter(|_| !swiglu) {
+                    edge
+                } else {
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            tab[a.x_slot as usize].ptr.add(off[0] as usize),
+                            len[0] as usize,
+                        )
+                    }
                 };
                 if x_tiles {
                     for m in 0..t {
@@ -2015,7 +2039,14 @@ impl Backend for Emu {
                         let yh = f32_to_half((g_f16 * sig) * u_f16);
                         let pos = off[2] as usize + (tile * TILE_ELMS + tile_idx(m, nl)) * 2;
                         let bytes = yh.to_le_bytes();
-                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+                        if let Some(edge) = self.ffn_edge.as_mut() {
+                            let offset = pos - off[2] as usize;
+                            edge[offset..offset + 2].copy_from_slice(&bytes);
+                        } else {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2)
+                            };
+                        }
                     }
                 }
             }
@@ -3893,7 +3924,7 @@ mod tests {
     }
 
     #[test]
-    fn w8a8_swiglu_emu_parity_chained_batch_and_validation() {
+    fn wave18_w8a8_swiglu_emu_parity_chained_batch_and_validation() {
         use crate::{BatchArgs, BatchCmd, W8A8_F_SWIGLU};
 
         let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
@@ -4105,6 +4136,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(y_chained, read_u16(&y_sep_buf, 0, t * k));
+
+        let resident = BatchArgs {
+            cmd_slot: cmd_buf.slot,
+            cmd_off: 0,
+            count: 2,
+            flags: crate::BATCH_F_VTCM_FFN,
+        };
+        let poison = vec![0x7e01; t * ff];
+        write_u16(&mid_buf, 0, &poison);
+        write_u16(&y_buf, 0, &vec![0; t * k]);
+        emu.batch(0, &resident).unwrap();
+        assert_eq!(read_u16(&y_buf, 0, t * k), y_chained);
+        assert_eq!(read_u16(&mid_buf, 0, t * ff), poison);
+        assert!(emu.ffn_edge.is_none());
+        emu.moe_caps &= !crate::CAP_VTCM_FFN;
+        assert!(emu.batch(0, &resident).is_err());
+        emu.moe_caps |= crate::CAP_VTCM_FFN;
+        assert!(emu
+            .batch(
+                0,
+                &BatchArgs {
+                    count: 1,
+                    ..resident
+                }
+            )
+            .is_err());
+        for (i, field, value) in [
+            (1, 1, 128),
+            (0, 10, W8A8_F_SWIGLU | W8A8_F_YCOL),
+            (1, 10, 0),
+            (0, 12, 1 << 22),
+            (1, 7, u32::MAX),
+        ] {
+            let mut invalid = cmds;
+            invalid[i].a[field] = value;
+            assert!(crate::ffn_edge_bytes(&invalid, 8 << 20).is_none());
+        }
+        assert!(crate::ffn_edge_bytes(&cmds, (2 << 20) + (t * ff * 2) as u32 - 1).is_none());
 
         // 3. Rejections: O % 64 != 0, missing CAP_W8A8_SWIGLU, short Y buffer, Y overlap
         assert!(emu

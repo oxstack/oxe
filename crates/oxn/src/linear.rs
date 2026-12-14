@@ -299,7 +299,7 @@ impl BackendState {
         &mut self,
         session: usize,
         cmds: &[BatchCmd],
-        full: bool,
+        flags: u32,
     ) -> Result<GemmStats, String> {
         if cmds.is_empty() {
             return Err("npu: empty batch command list".into());
@@ -307,13 +307,13 @@ impl BackendState {
         if !self.be.supports_batch() {
             return Err("oxn: batch unsupported by backend".into());
         }
-        let (limit, flags) = if full {
+        let limit = if flags == crate::BATCH_F_FULL_PASS {
             if cmds.len() > crate::FULL_PASS_MAX || !self.be.supports_full_pass() {
                 return Err("npu: full pass too long or unsupported".into());
             }
-            (crate::FULL_PASS_MAX, crate::BATCH_F_FULL_PASS)
+            crate::FULL_PASS_MAX
         } else {
-            (BATCH_MAX as usize, 0)
+            BATCH_MAX as usize
         };
         let cmd_buf = self.batch_cmd_buf(session)?;
         self.ensure_hold_session(session)?;
@@ -382,7 +382,7 @@ impl MoeDispatch {
         ctx.backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?
-            .submit(self.session, &cmds[..count], true)
+            .submit(self.session, &cmds[..count], crate::BATCH_F_FULL_PASS)
     }
 
     /// A failed pass invalidates every participating bank. Never replay it.
@@ -415,6 +415,7 @@ impl MoeDispatch {
 
 pub struct NpuCtx {
     full_pass: bool,
+    vtcm_ffn: bool,
     backend: Mutex<BackendState>,
     cfg: NpuConfig,
     sess: Vec<Session>,
@@ -504,6 +505,8 @@ impl NpuCtx {
             && backend.supports_full_pass();
         Ok(NpuCtx {
             full_pass,
+            vtcm_ffn: std::env::var("OXN_WAVE18_FFN").is_ok_and(|s| s == "1")
+                && backend.supports_vtcm_ffn(),
             backend: Mutex::new(BackendState {
                 be: backend,
                 batch_cmd: vec![None; n],
@@ -1138,7 +1141,14 @@ impl NpuCtx {
         } else {
             cmds.len().div_ceil(BATCH_MAX as usize) as u64
         };
-        Ok((st.submit(session, cmds, full)?, calls))
+        Ok((
+            st.submit(
+                session,
+                cmds,
+                if full { crate::BATCH_F_FULL_PASS } else { 0 },
+            )?,
+            calls,
+        ))
     }
 
     /// Submit resident commands in order, or fail without splitting. After setup
@@ -1152,7 +1162,7 @@ impl NpuCtx {
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?
-            .submit(session, cmds, true)?;
+            .submit(session, cmds, crate::BATCH_F_FULL_PASS)?;
         self.record_gemm_stats(1, &stats);
         Ok(stats)
     }
@@ -1181,6 +1191,7 @@ impl NpuCtx {
     /// in row-major activation tile order (`ycol = 0`) writing half-width `h[T, down.k]` directly into
     /// `mid_act`, immediately followed by `down` reading `mid_act` and writing into the session output buffer.
     /// Zero host round-trip and zero CPU SwiGLU / repack!
+    /// Treat mid_act as scratch. Wave 18 can leave its mapped bytes unchanged.
     pub fn run_swiglu_and_down(
         &self,
         gate_up: &NpuLinear,
@@ -1376,7 +1387,13 @@ impl NpuCtx {
                 }
             }
             Self::push_linear_cmds(down, mid_act, out.slot, 0, &out_lay, vtcm, &mut cmds);
-            self.submit_prepared(&mut st, session, &cmds)?
+            // Only this builder owns the intermediate. Generic command lists
+            // promise observable writes, even for an identical pair.
+            if self.vtcm_ffn && crate::ffn_edge_bytes(&cmds, st.be.vtcm_bytes()).is_some() {
+                (st.submit(session, &cmds, crate::BATCH_F_VTCM_FFN)?, 1)
+            } else {
+                self.submit_prepared(&mut st, session, &cmds)?
+            }
         };
         self.record_gemm_stats(ioctls, &s);
         Ok(NpuOut {

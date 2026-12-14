@@ -139,7 +139,26 @@ fn wave16_full_size_cpu_differential() {
     );
 }
 
+#[test]
+fn wave18_private_edge_multiblock() {
+    mixed_pass(
+        &mut Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL),
+        Shape::Resident,
+    );
+}
+
+#[cfg(feature = "device")]
+#[test]
+#[ignore = "requires attended v73 device with Wave 18 skeleton"]
+fn wave18_live_differential() {
+    let mut device = crate::device::Device::open(1).unwrap();
+    assert!(device.supports_vtcm_ffn());
+    mixed_pass(&mut device, Shape::Resident);
+    device.close().unwrap();
+}
+
 enum Shape {
+    Resident,
     Small,
     MultiBlock,
     Throughput,
@@ -150,6 +169,8 @@ enum Shape {
 fn mixed_pass(be: &mut impl PassProbe, shape: Shape) {
     use crate::BATCH_F_FULL_PASS;
     let (rows, width, ff, expert_ff, nexp): (usize, usize, usize, usize, usize) = match shape {
+        // Odd final row tile, five down K-blocks and a short final column strip.
+        Shape::Resident => (96, 128, 640, 64, 3),
         Shape::Small => (64, 64, 64, 64, 2),
         Shape::MultiBlock => (128, 128, 512, 64, 2),
         Shape::Throughput => (1024, 2048, 8192, 512, 16),
@@ -232,8 +253,13 @@ fn mixed_pass(be: &mut impl PassProbe, shape: Shape) {
         y_slot: outputs[1].slot,
         ..q
     };
+    let readout = if matches!(shape, Shape::Resident) {
+        0
+    } else {
+        W8A8_F_2PASS
+    };
     let gu = GemmW8a8Args {
-        flags: W8A8_F_SWIGLU | W8A8_F_2PASS,
+        flags: W8A8_F_SWIGLU | readout,
         o: 2 * hidden,
         y_slot: outputs[2].slot,
         ..q
@@ -242,7 +268,7 @@ fn mixed_pass(be: &mut impl PassProbe, shape: Shape) {
         x_slot: outputs[2].slot,
         k: hidden,
         w_off: u32::try_from(gate_bytes).unwrap(),
-        flags: W8A8_F_X_TILES | W8A8_F_2PASS,
+        flags: W8A8_F_X_TILES | readout,
         y_slot: outputs[3].slot,
         ..q
     };
@@ -339,6 +365,23 @@ fn mixed_pass(be: &mut impl PassProbe, shape: Shape) {
         for i in 0..outputs.len() {
             check_output(i);
             write_u16(&outputs[i], 0, &vec![0x7e00; lengths[i]]);
+        }
+    }
+
+    if matches!(shape, Shape::Resident) {
+        upload(&cmds[2..4]);
+        let pair = BatchArgs {
+            count: 2,
+            flags: crate::BATCH_F_VTCM_FFN,
+            ..args
+        };
+        for _ in 0..2 {
+            verify_submit(be, &pair, 0);
+            check_output(3);
+            assert!(read_u16(&outputs[2], 0, lengths[2])
+                .iter()
+                .all(|&v| v == 0x7e00));
+            write_u16(&outputs[3], 0, &vec![0x7e00; lengths[3]]);
         }
     }
 

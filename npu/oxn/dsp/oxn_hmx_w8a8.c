@@ -1122,6 +1122,7 @@ static inline void hvx_quant_pack_4rows_inv(uint8_t * restrict dst_croutons,
  * 1/8 FWHT-64 factor directly into act_scales! */
 struct w8a8_prep_job {
     const uint16_t *x_raw;
+    uint32_t x_stride_tiles;
     float          *x_f32;
     uint8_t        *act_ub_kb;
     float          *act_scales_kb;
@@ -1274,7 +1275,7 @@ static __attribute__((noinline)) void w8a8_prep_worker(void *arg, uint32_t tid, 
             uint16_t *dst4_h = (uint16_t *)dst4;
             const uint32_t r32 = m0 >> 5;
             const uint32_t p0  = (m0 & 31u) >> 1;
-            const uint16_t *tbase = j->x_raw + (size_t)r32 * nkt_blk * OXN_TILE_ELMS;
+            const uint16_t *tbase = j->x_raw + (size_t)r32 * j->x_stride_tiles * OXN_TILE_ELMS;
             HVX_Vector vmh[4];
 
             #pragma unroll
@@ -1398,6 +1399,7 @@ struct w8a8_combine_job {
     int            first_kblk;
     int            ycol;
     int            swiglu;
+    uint32_t       h_stride_tiles;
     int            static_split;
     atomic_uint    next_tile;
 };
@@ -1453,12 +1455,12 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
             const uint32_t r32_1 = r32_0 + 1u;
             uint16_t *dst0 = j->y_fp16 + (j->ycol
                 ? ((size_t)p * R32 + r32_0) * OXN_TILE_ELMS
-                : ((size_t)r32_0 * Ch + p) * OXN_TILE_ELMS);
+                : ((size_t)r32_0 * j->h_stride_tiles + p) * OXN_TILE_ELMS);
             uint16_t *dst1 = NULL;
             if (r32_1 < R32) {
                 dst1 = j->y_fp16 + (j->ycol
                     ? ((size_t)p * R32 + r32_1) * OXN_TILE_ELMS
-                    : ((size_t)r32_1 * Ch + p) * OXN_TILE_ELMS);
+                    : ((size_t)r32_1 * j->h_stride_tiles + p) * OXN_TILE_ELMS);
             }
 
             if (j->two_pass) {
@@ -1634,7 +1636,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                       const uint16_t * x_ddr, const uint8_t * w_ddr, uint16_t * y_ddr,
                       uint32_t T, uint32_t K, uint32_t O, uint32_t K_blk,
                       uint32_t flags, uint32_t shift_plus_1,
-                      struct oxn_w8a8_input *prev, struct oxn_gemm_stats * st) {
+                      int resident_edge, struct oxn_w8a8_input *prev, struct oxn_gemm_stats * st) {
     const uint64_t t_start = w8a8_cycles();
     memset(st, 0, sizeof(*st));
 
@@ -1669,6 +1671,10 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     const uint32_t nkb     = K / K_blk;
     const uint32_t nkt_blk = K_blk / 32u;
     const uint32_t not_    = O / 32u;
+    /* A resident pair retains the original FP16 boundary. HVX workers
+     * address the full activation directly, bypassing both UDMA queues. */
+    const int local_x = resident_edge && !swiglu;
+    const int local_y = resident_edge && swiglu;
     const uint32_t not_out = swiglu ? (not_ >> 1) : not_;
     const uint32_t rec_b   = (uint32_t)oxn_w8a8_kblk_col_bytes(K_blk);
     const size_t   sc_off  = (size_t)nkt_blk * OXN_W8A8_WT_BYTES;
@@ -1712,7 +1718,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             const uint64_t w_blk_sz    = w8a8_au2048(C * rec_b);
             const uint64_t out_slot_sz = w8a8_au2048(n_passes * R * C * OXN_W8A8_OUT_BYTES);
             const uint64_t acc_sz      = (nkb > 1u) ? (uint64_t)w8a8_au2048(R * C * 64u * 32u * 4u) : 0ull;
-            const uint64_t y_blk_sz    = w8a8_au2048(2u * R * C_out * OXN_TILE_BYTES);
+            const uint64_t y_blk_sz    = local_y ? 0u : w8a8_au2048(2u * R * C_out * OXN_TILE_BYTES);
             const uint64_t ov_gemm     = (uint64_t)n_wbuf * w_blk_sz
                                        + 2ull * out_slot_sz + acc_sz + (uint64_t)n_ybuf * y_blk_sz;
             if (ov_gemm > avail) continue;
@@ -1720,7 +1726,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             /* Find largest Phase A prep chunk R_prep in 1..R that fits in avail */
             uint32_t rprep = 0u;
             for (uint32_t rp = R; rp >= 1u; --rp) {
-                const uint64_t x_raw_sz = w8a8_au2048(rp * 64u * K_blk * 2u);
+                const uint64_t x_raw_sz = local_x ? 0u : w8a8_au2048(rp * 64u * K_blk * 2u);
                 const uint64_t n_xbuf   = (nkb > 1u || rp < R) ? 2ull : 1ull;
                 if (n_xbuf * x_raw_sz + (uint64_t)x_f32_sz <= avail) {
                     rprep = rp;
@@ -1767,12 +1773,12 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 const uint32_t n_rb_c      = (n_r64 + R - 1u) / R;
                 const uint32_t n_xbuf      = ((uint64_t)n_rb_c * nkb > 1ull) ? 2u : 1u;
                 const uint32_t n_ybuf      = (n_rb_c > 1u) ? 2u : 1u;
-                const uint64_t x_raw_sz    = w8a8_au2048(R * 64u * K_blk * 2u);
+                const uint64_t x_raw_sz    = local_x ? 0u : w8a8_au2048(R * 64u * K_blk * 2u);
                 const uint64_t act_ub_sz   = w8a8_au2048(R * nkt_blk * OXN_W8A8_ACT_BYTES);
                 const uint64_t act_sc_sz   = w8a8_au2048(R * 64u * 4u);
                 const uint64_t out_slot_sz = w8a8_au2048(n_passes * R * C * OXN_W8A8_OUT_BYTES);
                 const uint64_t acc_sz      = (nkb > 1u) ? (uint64_t)w8a8_au2048(R * C * 64u * 32u * 4u) : 0ull;
-                const uint64_t y_blk_sz    = w8a8_au2048(2u * R * C_out * OXN_TILE_BYTES);
+                const uint64_t y_blk_sz    = local_y ? 0u : w8a8_au2048(2u * R * C_out * OXN_TILE_BYTES);
                 const uint64_t need_r      = (uint64_t)n_xbuf * x_raw_sz + act_ub_sz + act_sc_sz
                                            + out_slot_sz + acc_sz + (uint64_t)n_ybuf * y_blk_sz;
                 if (need_r <= avail) {
@@ -1828,7 +1834,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         wbuf_full[0] = p;                                   p += wfull_sz;
         wbuf_full[1] = (n_wbuf > 1u) ? p : wbuf_full[0];    if (n_wbuf > 1u) p += wfull_sz;
         float *x_f32        = (float *)p;                   p += x_f32_sz;
-        const uint32_t x_raw_sz = w8a8_au2048(R64 * 64u * K_blk * 2u);
+        const uint32_t x_raw_sz = local_x ? 0u : w8a8_au2048(R64 * 64u * K_blk * 2u);
         uint16_t *x_raw[2];
         x_raw[0] = (uint16_t *)p;                           p += x_raw_sz;
         x_raw[1] = (n_xbuf > 1u) ? (uint16_t *)p : x_raw[0]; if (n_xbuf > 1u) p += x_raw_sz;
@@ -1838,7 +1844,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         const uint32_t acc_sz = (nkb > 1u) ? w8a8_au2048(R64 * C32 * 64u * 32u * 4u) : 0u;
         float    *acc_f32     = acc_sz ? (float *)p : NULL; p += acc_sz;
         const uint32_t C32_out  = swiglu ? (C32 >> 1) : C32;
-        const uint32_t y_blk_sz = w8a8_au2048(2u * R64 * C32_out * OXN_TILE_BYTES);
+        const uint32_t y_blk_sz = local_y ? 0u : w8a8_au2048(2u * R64 * C32_out * OXN_TILE_BYTES);
         uint16_t *y_fp16[2];
         y_fp16[0] = (uint16_t *)p;                          p += y_blk_sz;
         y_fp16[1] = (n_ybuf > 1u) ? (uint16_t *)p : y_fp16[0]; if (n_ybuf > 1u) p += y_blk_sz;
@@ -1880,7 +1886,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
 
             /* Kick off first activation K-block prefetch for (rb64=0, kb=0) */
             uint32_t x_seq[2] = { 0u, 0u };
-            {
+            if (!local_x) {
                 const uint32_t Rb0  = (n_r64 < R64) ? n_r64 : R64;
                 const uint32_t R32_0 = (nrt < Rb0 * 2u) ? nrt : (Rb0 * 2u);
                 rc = w8a8_push_x_kblk(dq, &pushed, &popped, x_raw[0], x_ddr,
@@ -1899,7 +1905,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 const uint32_t xb    = step & 1u;
 
                 /* Prefetch next activation (rb64, kb) while prepping current step */
-                if (step + 1u < total_rk) {
+                if (!local_x && step + 1u < total_rk) {
                     const uint32_t nrb   = (step + 1u) / nkb;
                     const uint32_t nkb_i = (step + 1u) - nrb * nkb;
                     const uint32_t nr64_0 = nrb * R64;
@@ -1912,13 +1918,16 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     x_seq[xb ^ 1u] = pushed - 1u;
                 }
 
-                st->wait_pcycles += w8a8_wait(dq, &popped, x_seq[xb]);
+                if (!local_x) st->wait_pcycles += w8a8_wait(dq, &popped, x_seq[xb]);
 
                 /* HVX activation prep (1 K_blk -> act_ub_blk) */
                 {
                     const uint64_t d0 = w8a8_cycles();
                     struct w8a8_prep_job pj;
-                    pj.x_raw         = x_raw[xb];
+                    pj.x_stride_tiles = local_x ? nkt : nkt_blk;
+                    pj.x_raw = local_x
+                        ? x_ddr + ((size_t)r32_0 * nkt + kb * nkt_blk) * OXN_TILE_ELMS
+                        : x_raw[xb];
                     pj.x_f32         = x_f32;
                     pj.act_ub_kb     = act_ub_blk;
                     pj.act_scales_kb = act_sc_blk;
@@ -1981,7 +1990,10 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     cj.act_scales = act_sc_blk;
                     cj.wt_scales  = (const float *)(w_kb + sc_off);
                     cj.scale_stride = rec_b / sizeof(float);
-                    cj.y_fp16     = is_last_kb ? y_fp16[yb] : NULL;
+                    cj.h_stride_tiles = local_y ? not_out : (Cb >> 1);
+                    cj.y_fp16 = !is_last_kb ? NULL : local_y
+                        ? y_ddr + ((size_t)r32_0 * not_out + (c0 >> 1)) * OXN_TILE_ELMS
+                        : y_fp16[yb];
                     cj.R64        = Rb64;
                     cj.R32        = R32;
                     cj.Cb         = Cb;
@@ -2006,7 +2018,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     st->deq_pcycles += w8a8_cycles() - d0;
                 }
 
-                if (is_last_kb) {
+                if (is_last_kb && !local_y) {
                     rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_fp16[yb],
                                            r32_0, R32,
                                            swiglu ? (c0 >> 1) : c0,
@@ -2043,7 +2055,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
 
         /* Overlay A (Phase A activation prep with R_prep chunking + per-thread x_f32) */
         uint8_t  *pa = ov_base;
-        const uint32_t x_raw_sz = w8a8_au2048(R_prep * 64u * K_blk * 2u);
+        const uint32_t x_raw_sz = local_x ? 0u : w8a8_au2048(R_prep * 64u * K_blk * 2u);
         const uint32_t n_xbuf   = (nkb > 1u || R_prep < R64) ? 2u : 1u;
         uint16_t *x_raw[2];
         x_raw[0] = (uint16_t *)pa;                          pa += x_raw_sz;
@@ -2056,7 +2068,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         const uint32_t out_slot_sz = w8a8_au2048(n_passes * R64 * C32 * OXN_W8A8_OUT_BYTES);
         const uint32_t acc_sz      = (nkb > 1u) ? w8a8_au2048(R64 * C32 * 64u * 32u * 4u) : 0u;
         const uint32_t C32_out     = swiglu ? (C32 >> 1) : C32;
-        const uint32_t y_blk_sz    = w8a8_au2048(2u * R64 * C32_out * OXN_TILE_BYTES);
+        const uint32_t y_blk_sz    = local_y ? 0u : w8a8_au2048(2u * R64 * C32_out * OXN_TILE_BYTES);
 
         uint8_t  *out_slot[2];
         out_slot[0] = pb;                                   pb += out_slot_sz;
@@ -2106,7 +2118,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             uint32_t primed = 0u;
             const uint32_t total_pk = reuse ? 0u : n_chunks * nkb;
             uint32_t x_seq[2] = { 0u, 0u };
-            if (!reuse) {
+            if (!local_x && !reuse) {
                 const uint32_t rp_cnt0 = (Rb64 < R_prep) ? Rb64 : R_prep;
                 const uint32_t rp_R320 = (R32 < rp_cnt0 * 2u) ? R32 : (rp_cnt0 * 2u);
                 rc = w8a8_push_x_kblk(dq, &pushed, &popped, x_raw[0], x_ddr,
@@ -2123,7 +2135,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 const uint32_t rp_R32  = (R32 - rp * 2u) < (rp_cnt * 2u) ? (R32 - rp * 2u) : (rp_cnt * 2u);
                 const uint32_t xb      = pk & 1u;
 
-                if (pk + 1u < total_pk) {
+                if (!local_x && pk + 1u < total_pk) {
                     const uint32_t nch     = (pk + 1u) / nkb;
                     const uint32_t nkb_i   = (pk + 1u) - nch * nkb;
                     const uint32_t nrp     = nch * R_prep;
@@ -2134,7 +2146,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     if (rc) break;
                     x_seq[xb ^ 1u] = pushed - 1u;
                 }
-                st->wait_pcycles += w8a8_wait(dq, &popped, x_seq[xb]);
+                if (!local_x) st->wait_pcycles += w8a8_wait(dq, &popped, x_seq[xb]);
 
                 if (pk + 1u == total_pk && wbuf[0] >= pa) {
                     const uint32_t bytes = C32 * rec_b;
@@ -2147,7 +2159,10 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 }
                 const uint64_t d0 = w8a8_cycles();
                 struct w8a8_prep_job pj;
-                pj.x_raw         = x_raw[xb];
+                pj.x_stride_tiles = local_x ? nkt : nkt_blk;
+                pj.x_raw = local_x
+                    ? x_ddr + ((size_t)(r32_0 + rp * 2u) * nkt + kb * nkt_blk) * OXN_TILE_ELMS
+                    : x_raw[xb];
                 pj.x_f32         = x_f32;
                 pj.act_ub_kb     = act_ub + ((size_t)kb * Rb64 + rp) * nkt_blk * OXN_W8A8_ACT_BYTES;
                 pj.act_scales_kb = act_scales + ((size_t)kb * Rb64 + rp) * 64u;
@@ -2247,7 +2262,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     pool_pending = 0;
                     st->deq_pcycles += w8a8_cycles() - d0;
 
-                    if (pending_is_last) {
+                    if (pending_is_last && !local_y) {
                         const uint32_t pyb = pending_cb & 1u;
                         rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_fp16[pyb],
                                                r32_0, R32,
@@ -2294,7 +2309,10 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 cj.act_scales = act_scales + (size_t)kb * Rb64 * 64u;
                 cj.wt_scales  = (const float *)(wbuf[wb] + sc_off);
                 cj.scale_stride = rec_b / sizeof(float);
-                cj.y_fp16     = is_last_kb ? y_fp16[yb] : NULL;
+                cj.h_stride_tiles = local_y ? not_out : (Cb >> 1);
+                cj.y_fp16 = !is_last_kb ? NULL : local_y
+                    ? y_ddr + ((size_t)r32_0 * not_out + (c0 >> 1)) * OXN_TILE_ELMS
+                    : y_fp16[yb];
                 cj.R64        = Rb64;
                 cj.R32        = R32;
                 cj.Cb         = Cb;
@@ -2328,7 +2346,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     }
                     st->deq_pcycles += w8a8_cycles() - d0;
 
-                    if (is_last_kb) {
+                    if (is_last_kb && !local_y) {
                         rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_fp16[yb],
                                                r32_0, R32,
                                                swiglu ? (c0 >> 1) : c0,

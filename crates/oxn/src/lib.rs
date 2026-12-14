@@ -93,7 +93,8 @@ pub const CAP_W8A8_SWIGLU: u32 = 1 << 14;
 /// Wave 12: `OXN_MOE_W_W4A8` coarse-scale W4A8 INT8xINT8 HMX MoE (`kind = 7`, bit 15).
 pub const CAP_W4A8_MOE: u32 = 1 << 15;
 pub const CAP_FULL_PASS: u32 = 1 << 16;
-pub const CAPS_ALL: u32 = 0x1ffff;
+pub const CAP_VTCM_FFN: u32 = 1 << 17;
+pub const CAPS_ALL: u32 = 0x3ffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -107,7 +108,9 @@ pub const HC_MAX_M: u32 = 512;
 pub const BATCH_MAX: u32 = 64;
 pub const FULL_PASS_MAX: usize = 256;
 pub const BATCH_F_FULL_PASS: u32 = 1;
-pub const BATCH_F_KNOWN: u32 = BATCH_F_FULL_PASS;
+/// Exactly two W8A8 records. The SwiGLU result is private to the pair.
+pub const BATCH_F_VTCM_FFN: u32 = 2;
+pub const BATCH_F_KNOWN: u32 = BATCH_F_FULL_PASS | BATCH_F_VTCM_FFN;
 
 /// `OXN_OP_ATTN` (Wave 10/10B Hexagon v73 HMX FlashAttention-2) flags & constants
 /// (`npu/oxn/common/oxn_proto.h`, `npu/oxn/common/oxn_attn_check.h`).
@@ -731,6 +734,27 @@ pub struct BatchCmd {
 }
 const _: () = assert!(std::mem::size_of::<BatchCmd>() == 64);
 
+/// Mirrors oxn_ffn_edge_bytes. Per-op span and shape checks still apply.
+fn ffn_edge_bytes(cmds: &[BatchCmd], vtcm: u32) -> Option<usize> {
+    let [gate, down] = cmds else { return None };
+    let (g, d) = (&gate.a, &down.a);
+    let bytes = u64::from(g[6]) * u64::from(g[8]);
+    (gate.op == OP_GEMM_W8A8
+        && down.op == OP_GEMM_W8A8
+        && g[10] & (W8A8_F_SWIGLU | W8A8_F_YCOL) == W8A8_F_SWIGLU
+        && d[10] & (W8A8_F_SWIGLU | W8A8_F_X_TILES) == W8A8_F_X_TILES
+        && g[4..6] == d[0..2]
+        && g[6] == d[6]
+        && g[7] <= 8192
+        && d[7] <= 8192
+        && g[8] == 2 * d[7]
+        && g[12] == 0
+        && d[12] == 0
+        && (1..=2 << 20).contains(&bytes)
+        && bytes + (2 << 20) <= u64::from(vtcm))
+    .then_some(bytes as usize)
+}
+
 impl BatchCmd {
     pub const fn gemm(g: &GemmArgs) -> Self {
         Self {
@@ -976,6 +1000,10 @@ pub trait Backend: Send {
     }
     /// True when the loaded accelerator skeleton advertises `OXN_OP_BATCH` (bit 7 of `OXN_OP_INFO` `v[4]`).
     fn supports_batch(&mut self) -> bool {
+        false
+    }
+    /// Supports a private VTCM SwiGLU edge under a single batch lock.
+    fn supports_vtcm_ffn(&mut self) -> bool {
         false
     }
     /// One submission for up to FULL_PASS_MAX commands, without legacy chunking.

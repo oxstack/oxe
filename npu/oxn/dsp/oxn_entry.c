@@ -273,7 +273,7 @@ static int exec_native_batch_locked(const struct oxn_cmd * c, struct oxn_gemm_st
 }
 
 static int exec_gemm_w8a8_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st,
-                                  struct oxn_w8a8_input *prev) {
+                                  struct oxn_w8a8_input *prev, uint32_t edge_bytes) {
     /* oxn_w8a8_check rejects overlapping X/Y in a slot. Also invalidate
      * across distinct mappings of the same backing fd. */
     const uint32_t xs = c->a[OXN_W8A8_X_SLOT], ys = c->a[OXN_W8A8_Y_SLOT];
@@ -286,10 +286,19 @@ static int exec_gemm_w8a8_locked(const struct oxn_cmd * c, struct oxn_gemm_stats
     uint16_t       *y = (uint16_t       *)(uintptr_t)(g.slot[c->a[OXN_W8A8_Y_SLOT]].va + c->a[OXN_W8A8_Y_OFF]);
     uint32_t cap = c->a[OXN_W8A8_VTCM_CAP];
     if (!cap || cap > g.res.vtcm_bytes) cap = g.res.vtcm_bytes;
+    if (edge_bytes) {
+        /* Only the validated pair reaches here. Preserve the tail across
+         * both plans, even if they select different row and column strips. */
+        cap = (cap - edge_bytes) & ~2047u;
+        uint16_t *edge = (uint16_t *)((uint8_t *)g.res.vtcm + cap);
+        if (c->a[OXN_W8A8_FLAGS] & OXN_W8A8_F_SWIGLU) y = edge;
+        else x = edge;
+        prev = NULL;
+    }
     return oxn_gemm_w8a8_hmx(g.res.vtcm, cap, g.dq, &g.pool, x, w, y,
                              c->a[OXN_W8A8_T], c->a[OXN_W8A8_K], c->a[OXN_W8A8_O],
                              c->a[OXN_W8A8_K_BLK], c->a[OXN_W8A8_FLAGS],
-                             c->a[OXN_W8A8_SHIFT_PLUS_1], prev, st);
+                             c->a[OXN_W8A8_SHIFT_PLUS_1], edge_bytes != 0u, prev, st);
 }
 
 static int exec_attn_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
@@ -372,7 +381,7 @@ static int op_gemm_w8a8(const struct oxn_cmd * c, struct oxn_rsp * r) {
     int le = HAP_compute_res_hmx_lock(g.res.rctx);
     if (le != 0) { if (g.perop) oxn_res_op_end(&g.res); return fail(r, OXN_E_HMX_LOCK, (uint32_t) le); }
     struct oxn_gemm_stats st;
-    int rc = exec_gemm_w8a8_locked(c, &st, NULL);
+    int rc = exec_gemm_w8a8_locked(c, &st, NULL, 0u);
     HAP_compute_res_hmx_unlock(g.res.rctx);
     if (g.perop) oxn_res_op_end(&g.res);
     uint64_t q1 = HAP_perf_get_qtimer_count();
@@ -445,7 +454,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
             case OXN_OP_ATTN:         chk = oxn_attn_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             default:                  chk = OXN_E_BATCH_ARGS; sub_detail = sub->op; break;
         }
-        if (!chk && (c->a[OXN_BATCH_FLAGS] & OXN_BATCH_F_FULL_PASS)) {
+        if (!chk && c->a[OXN_BATCH_FLAGS]) {
             /* A replay must not rewrite its own command store. */
             const uint32_t y = sub->op == OXN_OP_ATTN ? sub->a[OXN_ATTN_O_SLOT] :
                                sub->op == OXN_OP_HC_CHAIN ? sub->a[OXN_HC_Y_SLOT] : sub->a[4];
@@ -458,6 +467,15 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
             if (g.perop) oxn_res_op_end(&g.res);
             r->v[6] = i;
             return fail(r, chk, sub_detail);
+        }
+    }
+
+    uint32_t edge_bytes = 0;
+    if (c->a[OXN_BATCH_FLAGS] & OXN_BATCH_F_VTCM_FFN) {
+        edge_bytes = oxn_ffn_edge_bytes(g.batch_cmds, g.res.vtcm_bytes);
+        if (!edge_bytes) {
+            if (g.perop) oxn_res_op_end(&g.res);
+            return fail(r, OXN_E_BATCH_ARGS, n_cmds);
         }
     }
 
@@ -489,7 +507,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
             case OXN_OP_NATIVE_BATCH: run_rc = exec_native_batch_locked(sub, &st); break;
             case OXN_OP_MOE_FFN:      run_rc = exec_moe_ffn_locked(sub, &st); break;
             case OXN_OP_HC_CHAIN:     run_rc = exec_hc_chain_locked(sub, &st); break;
-            case OXN_OP_GEMM_W8A8:    run_rc = exec_gemm_w8a8_locked(sub, &st, &prev); break;
+            case OXN_OP_GEMM_W8A8:    run_rc = exec_gemm_w8a8_locked(sub, &st, &prev, edge_bytes); break;
             case OXN_OP_ATTN:         run_rc = exec_attn_locked(sub, &st); break;
             default:                  run_rc = OXN_GEMM_EDIM; break;
         }
@@ -503,6 +521,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         tot_deq   += st.deq_pcycles;
         tot_steps = st.steps > UINT32_MAX - tot_steps ? UINT32_MAX : tot_steps + st.steps;
         last_rblk  = st.rblk;
+        st.vtcm_used += edge_bytes;
         if (st.vtcm_used > max_vtcm) max_vtcm = st.vtcm_used;
     }
 

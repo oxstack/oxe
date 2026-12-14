@@ -235,4 +235,20 @@ static inline void oxn_w8a8_pack_wt_from_f32(uint8_t * dst, const float * w,
     }
 }
 
+/* Wave 18. Call after checking both records. The shared edge is private
+ * scratch, never observable in the mapped slot. Keep 2 MiB for either
+ * strip planner, including double buffers and per-worker scratch. */
+static inline uint32_t oxn_ffn_edge_bytes(const struct oxn_cmd *pair, uint32_t vtcm) {
+    const uint32_t *g = pair[0].a, *d = pair[1].a;
+    if (pair[0].op != OXN_OP_GEMM_W8A8 || pair[1].op != OXN_OP_GEMM_W8A8 ||
+        (g[OXN_W8A8_FLAGS] & (OXN_W8A8_F_SWIGLU | OXN_W8A8_F_YCOL)) != OXN_W8A8_F_SWIGLU ||
+        (d[OXN_W8A8_FLAGS] & (OXN_W8A8_F_SWIGLU | OXN_W8A8_F_X_TILES)) != OXN_W8A8_F_X_TILES ||
+        g[OXN_W8A8_Y_SLOT] != d[OXN_W8A8_X_SLOT] || g[OXN_W8A8_Y_OFF] != d[OXN_W8A8_X_OFF] ||
+        g[OXN_W8A8_T] != d[OXN_W8A8_T] || g[OXN_W8A8_O] != 2ull * d[OXN_W8A8_K] ||
+        g[OXN_W8A8_K] > 8192u || d[OXN_W8A8_K] > 8192u ||
+        g[OXN_W8A8_VTCM_CAP] || d[OXN_W8A8_VTCM_CAP]) return 0;
+    const uint64_t bytes = (uint64_t)g[OXN_W8A8_T] * g[OXN_W8A8_O];
+    return bytes <= (2u << 20) && bytes + (2u << 20) <= vtcm ? (uint32_t)bytes : 0;
+}
+
 #endif /* OXN_W8A8_H */
