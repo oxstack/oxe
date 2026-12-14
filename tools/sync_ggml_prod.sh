@@ -5,6 +5,9 @@
 # CPU_REPACK/KleidiAI off; the build that reproduced the fixed353 SHA). No compilation here.
 #   tools/sync_ggml_prod.sh [BIGMOE_TREE]   (default: $BIGMOE_TREE)
 set -euo pipefail
+if ! command -v sha256sum >/dev/null; then
+  sha256sum() { shasum -a 256 "$@"; }
+fi
 SRC=${1:-${BIGMOE_TREE:?set BIGMOE_TREE to your BigMoeOnEdge checkout}}
 DST=${OXF_GGML_PROD:-$HOME/.cache/local-ai/snapdragon-engine/ggml-prod}
 BUILD=${BIGMOE_BUILD:-$SRC/build-flash}   # the CMake build directory of that tree

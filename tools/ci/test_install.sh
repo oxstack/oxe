@@ -1,6 +1,9 @@
 #!/bin/sh
 # Offline, unprivileged tests. Rewrite only the fixture copy's hardware paths.
 set -eu
+if ! command -v sha256sum >/dev/null 2>&1; then
+  sha256sum() { shasum -a 256 "$@"; }
+fi
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
