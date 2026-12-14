@@ -56,7 +56,7 @@
 //! post-op: activation, norm, re-quantisation), so the f32 output never leaves the cache.
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use apple::{enabled as sme_enabled, router as sme_router};
+pub use apple::{enabled as sme_enabled, forced as sme_forced, router as sme_router};
 
 use std::ops::Range;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
