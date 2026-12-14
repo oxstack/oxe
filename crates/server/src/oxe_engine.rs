@@ -3588,6 +3588,12 @@ impl Engine for OxeEngine {
             d.depth = depth.clamp(1, self.mtp_max_depth.max(1));
         }
     }
+    fn neural_copy_rounds(&self) -> Option<u64> {
+        self.dspark
+            .as_ref()
+            .map(|d| d.stats.sam_steps)
+            .or_else(|| self.dflash2.as_ref().map(|d| d.stats.sam_steps))
+    }
     fn spec_counters(&self) -> (u64, u64) {
         if let Some(d) = &self.dspark {
             return (d.stats.drafted, d.stats.accepted);

@@ -8141,6 +8141,19 @@ static inline void fg_gdn_steps_x4_tree(
             float * mid1 = direct_out ? cur[1] : row1;
             float * mid2 = direct_out ? cur[2] : row2;
             float * mid3 = direct_out ? cur[3] : row3;
+#ifdef FG_WAVE3
+            static const bool discard_leaf = [] {
+                const char * mode = std::getenv("OXE_VERIFY_PANELS");
+                return mode && std::strcmp(mode, "1") == 0;
+            }();
+            if (discard_leaf && !is_prim && my_slot < 0 && n == 128 && fg_wave3_enabled()) {
+                float * delta = journal.row(t, n);
+                fg_w3_slab(nullptr, nullptr, rin0, q_ptrs[t], k_ptrs[t], v_ptrs[t] + j0,
+                           aout_ptrs[t] ? aout_ptrs[t] + j0 : nullptr, delta ? delta + j0 : nullptr,
+                           vgetq_lane_f32(vgs[t], 0), b_vals[t], scale);
+                continue;
+            }
+#endif
             if (direct_out && use_stnp) {
                 fg_gdn_slab4_step<true>(row0, row1, row2, row3, mid0, mid1, mid2, mid3,
                                         rin0, rin1, rin2, rin3,

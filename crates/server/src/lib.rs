@@ -8,6 +8,7 @@ pub mod cache;
 mod cow_pool;
 pub mod echo;
 pub mod engine;
+mod ev_depth;
 pub mod fair;
 #[cfg(feature = "flash")]
 pub mod flash_engine;

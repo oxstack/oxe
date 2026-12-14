@@ -6111,6 +6111,9 @@ impl Engine for Qwen4Engine {
             m.depth = depth.clamp(1, m.max_depth);
         }
     }
+    fn neural_copy_rounds(&self) -> Option<u64> {
+        self.dflash2.as_ref().map(|d| d.sam_steps)
+    }
     fn spec_counters(&self) -> (u64, u64) {
         (self.spec_drafted, self.spec_accepted)
     }
