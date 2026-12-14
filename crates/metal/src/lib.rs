@@ -42,6 +42,7 @@ unsafe extern "C" {
         angles: *const f32,
         mapping: *mut u8,
         length: usize,
+        capacity: u32,
     ) -> *mut c_void;
     fn oxe_graph_seed(graph: *mut c_void, layer: u32, n: u32, k: *const u8, v: *const u8);
     fn oxe_graph_drop(graph: *mut c_void);
@@ -56,6 +57,7 @@ unsafe extern "C" {
         ctx: *mut c_void,
         prepare: Option<unsafe extern "C" fn(*mut c_void)>,
         matrix_verify: bool,
+        integer_prefill: bool,
     ) -> bool;
 }
 
@@ -84,7 +86,9 @@ struct Graph<'a> {
     _owner: &'a Loaded,
     handle: NonNull<c_void>,
     valid: usize,
+    capacity: usize,
     matrix_verify: bool,
+    integer_prefill: bool,
     bytes: usize,
 }
 
@@ -97,7 +101,10 @@ impl Drop for Graph<'_> {
 
 impl<'a> Graph<'a> {
     // Private: only accept a freshly opened, unmodified weight store.
-    fn open(model: &'a Loaded, bf16: bool) -> Result<Self, String> {
+    fn open(model: &'a Loaded, bf16: bool, capacity: usize) -> Result<Self, String> {
+        if !(512..=4096).contains(&capacity) || !capacity.is_multiple_of(64) {
+            return Err("invalid Metal graph capacity".into());
+        }
         let p = &model.plan;
         let d = &p.desc;
         if d.arch != "nanbeige"
@@ -184,7 +191,7 @@ impl<'a> Graph<'a> {
             + weights[2].bytes;
         // Compute shared RoPE coefficients once, using the engine's exact
         // frequency recurrence. The rotations themselves execute on GPU.
-        let mut angles = vec![0.; 512 * 128];
+        let mut angles = vec![0.; capacity * 128];
         for (pos, row) in angles.as_chunks_mut::<128>().0.iter_mut().enumerate() {
             // SAFETY: four sections, 128 rotary dimensions and 128 outputs.
             unsafe {
@@ -215,6 +222,7 @@ impl<'a> Graph<'a> {
                 angles.as_ptr(),
                 arena.base(),
                 arena.len(),
+                capacity as u32,
             )
         })
         .ok_or("Metal graph initialization failed")?;
@@ -222,14 +230,16 @@ impl<'a> Graph<'a> {
             _owner: model,
             handle,
             valid: 0,
+            capacity,
             matrix_verify: false,
+            integer_prefill: false,
             bytes,
         })
     }
 
     fn seed(&mut self, cpu: &Engine) -> Result<(), String> {
         let n = cpu.pos();
-        if n > 512 || cpu.kv_type() != model::engine::KvType::KV8 {
+        if n > self.capacity || cpu.kv_type() != model::engine::KvType::KV8 {
             return Err("expected Q8 KV within graph capacity".into());
         }
         self.valid = 0;
@@ -276,12 +286,12 @@ impl<'a> Graph<'a> {
         let ctx = lookahead.map_or(std::ptr::null_mut(), |v| {
             std::ptr::from_mut(v).cast::<c_void>()
         });
-        if !matches!(rows, 1 | 4 | 8..=512)
+        if !matches!(rows, 1 | 4 | 8..=4096)
             || features
                 .as_ref()
                 .is_some_and(|v| v.len() != rows * FEATURES)
             || prefix > self.valid
-            || prefix + rows > 512
+            || prefix + rows > self.capacity
             || tokens.iter().any(|&t| t as usize >= VOCAB)
             || audit.as_ref().is_some_and(|a| {
                 a.len()
@@ -311,6 +321,7 @@ impl<'a> Graph<'a> {
                 ctx,
                 (!ctx.is_null()).then_some(prepare),
                 self.matrix_verify,
+                self.integer_prefill,
             )
         };
         if !ok || ids.iter().any(|&t| t as usize >= VOCAB) {
@@ -326,7 +337,7 @@ impl<'a> Graph<'a> {
 pub fn qualify(path: &Path) -> Result<(), String> {
     let cpus = [7, 6, 5, 4, 3, 2, 1, 0];
     let model = model::load::open(path, cpus.len(), 512, &Default::default())?;
-    let mut graph = Graph::open(&model, false)?;
+    let mut graph = Graph::open(&model, false, 512)?;
     let pool = sched::Pool::new(&cpus, Duration::from_micros(50)).map_err(|e| e.to_string())?;
     let mut engine = Engine::with_options(
         &model.plan,
@@ -467,6 +478,7 @@ impl Quality {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
+    Integer,
     CpuPrefill,
     Overlap,
     Fp16Prefill,
@@ -478,17 +490,34 @@ pub enum Mode {
 /// the anchor plus seven guesses. Only a contiguous verified prefix may
 /// enter draft history. Unaccepted KV is overwritten on the next command.
 pub fn speculative(path: &Path, draft: &Path, mode: Mode) -> Result<(), String> {
+    speculative_prompt(path, draft, mode, None)
+}
+
+/// Optional pre-rendered input IDs from the server's apply-template route.
+/// Reserve room for the last eight-row speculative submission, including
+/// the unaccepted suffix. Keep the original 406-token probe unchanged.
+pub fn speculative_prompt(
+    path: &Path,
+    draft: &Path,
+    mode: Mode,
+    input: Option<&[u32]>,
+) -> Result<(), String> {
     use model::dflash::{embed_token_from_weights, DFlash2Model, ExternalLmHead};
+    let capacity = prompt_capacity(input)?;
     let cpus = [7, 6, 5, 4, 3, 2, 1, 0];
     let pool = sched::Pool::new(&cpus, Duration::from_micros(50)).map_err(|e| e.to_string())?;
-    let model = model::load::open(path, 8, 512, &Default::default())?;
-    let mut graph = Graph::open(&model, mode == Mode::Bf16)?;
-    let gpu_prefill = matches!(mode, Mode::Fp16Prefill | Mode::Fp16 | Mode::Bf16);
+    let model = model::load::open(path, 8, capacity, &Default::default())?;
+    let mut graph = Graph::open(&model, mode == Mode::Bf16, capacity)?;
+    let gpu_prefill = matches!(
+        mode,
+        Mode::Integer | Mode::Fp16Prefill | Mode::Fp16 | Mode::Bf16
+    );
     let overlap = mode == Mode::Overlap;
+    graph.integer_prefill = mode == Mode::Integer;
     graph.matrix_verify = matches!(mode, Mode::Fp16 | Mode::Bf16);
     let embed = |tok, out: &mut [f32]| embed_token_from_weights(&model.plan, &model.ws, tok, out);
     let mut neural =
-        DFlash2Model::load_with_ctx(draft, path, 44, 3072, VOCAB, Some(512), 8, true, embed)?;
+        DFlash2Model::load_with_ctx(draft, path, 44, 3072, VOCAB, Some(capacity), 8, true, embed)?;
     if neural.cfg.tap_layers != [1, 10, 22, 32, 40] || neural.cfg.max_draft_tokens() != 7 {
         return Err("expected canonical Nanbeige DFlash2 layers and depth".into());
     }
@@ -499,18 +528,23 @@ pub fn speculative(path: &Path, draft: &Path, mode: Mode) -> Result<(), String> 
         k: w.k,
         rows: w.rows,
     };
-    let mut text = String::new();
-    for i in 0..14 {
-        text.push_str(&format!(
-            "pub fn offset_{i}(x: i32) -> i32 {{\n    x + {i}\n}}\n\n"
-        ));
-    }
-    text.push_str("pub fn offset_14(x: i32) -> i32 {\n");
-    let tokenizer = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.to_string())?;
-    let prompt = tokenizer.encode(&text, true, true);
-    if prompt.len() != 406 {
-        return Err(format!("expected 406 input IDs, got {}", prompt.len()));
-    }
+    let prompt = if let Some(ids) = input {
+        ids.to_vec()
+    } else {
+        let mut text = String::new();
+        for i in 0..14 {
+            text.push_str(&format!(
+                "pub fn offset_{i}(x: i32) -> i32 {{\n    x + {i}\n}}\n\n"
+            ));
+        }
+        text.push_str("pub fn offset_14(x: i32) -> i32 {\n");
+        let tokenizer = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.to_string())?;
+        let prompt = tokenizer.encode(&text, true, true);
+        if prompt.len() != 406 {
+            return Err(format!("expected 406 input IDs, got {}", prompt.len()));
+        }
+        prompt
+    };
     let mut features = vec![0.; prompt.len() * FEATURES];
     let mut embedding = vec![0.; 3072];
     let mut result = Vec::with_capacity(65);
@@ -518,7 +552,7 @@ pub fn speculative(path: &Path, draft: &Path, mode: Mode) -> Result<(), String> 
         &model.plan,
         &model.ws,
         EngineConfig {
-            n_ctx: 512,
+            n_ctx: capacity,
             logits: true,
             trace: false,
             profile: false,
@@ -540,12 +574,14 @@ pub fn speculative(path: &Path, draft: &Path, mode: Mode) -> Result<(), String> 
     let mut quality = Quality::default();
     let mut first = None;
     if audit.is_some() && gpu_prefill {
-        cpu.prefill(&pool, &prompt, 512)
+        cpu.prefill(&pool, &prompt, capacity)
             .ok_or("audit prefill failed")?;
     }
     let now = Instant::now();
     if !gpu_prefill {
-        anchor = cpu.prefill(&pool, &prompt, 512).ok_or("prefill failed")?;
+        anchor = cpu
+            .prefill(&pool, &prompt, capacity)
+            .ok_or("prefill failed")?;
         graph.seed(&cpu)?;
         neural.push_target_features(&pool, cpu.tapped_prefill(), 0, prompt.len());
         if audit.is_some() {
@@ -662,8 +698,9 @@ pub fn speculative(path: &Path, draft: &Path, mode: Mode) -> Result<(), String> 
         hash.update(id.to_le_bytes());
     }
     println!(
-        "PP406={:.2} TG64={:.2} rounds={rounds} suffix_copies={copies} 65 IDs SHA256={:x}",
-        406. / pp.as_secs_f64(),
+        "PP{}={:.2} TG64={:.2} rounds={rounds} suffix_copies={copies} 65 IDs SHA256={:x}",
+        prompt.len(),
+        prompt.len() as f64 / pp.as_secs_f64(),
         64. / tg.as_secs_f64(),
         hash.finalize()
     );
@@ -677,4 +714,27 @@ pub fn speculative(path: &Path, draft: &Path, mode: Mode) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+fn prompt_capacity(input: Option<&[u32]>) -> Result<usize, String> {
+    match input {
+        None => Ok(512),
+        Some(ids)
+            if (9..=4025).contains(&ids.len()) && ids.iter().all(|&id| (id as usize) < VOCAB) =>
+        {
+            Ok((ids.len() + 71).next_multiple_of(64).max(512))
+        }
+        _ => Err("expected 9 to 4025 valid Nanbeige token IDs".into()),
+    }
+}
+
+#[test]
+fn capacity_reserves_verify_tail() {
+    assert_eq!(prompt_capacity(None), Ok(512));
+    assert_eq!(prompt_capacity(Some(&[0; 441])), Ok(512));
+    assert_eq!(prompt_capacity(Some(&[0; 442])), Ok(576));
+    assert_eq!(prompt_capacity(Some(&[0; 4025])), Ok(4096));
+    assert!(prompt_capacity(Some(&[0; 4026])).is_err());
+    assert!(prompt_capacity(Some(&[0; 8])).is_err());
+    assert!(prompt_capacity(Some(&[VOCAB as u32; 9])).is_err());
 }
