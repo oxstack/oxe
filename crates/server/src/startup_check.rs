@@ -233,7 +233,9 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_DEFAULT_MAX_TOKENS", Kind::Uint(0, 1 << 30)),
     // v0.2.0 fair time-slicing between generations (fair.rs; 0 = off)
     ("OXE_FAIR_QUANTUM_MS", Kind::Uint(0, 600_000)),
-    // v0.5.19 continuous multi-slot agent batching (batch.rs; auto|off|1..=4)
+    // Continuous multi-slot HTTP admission
+    ("OXE_HTTP_BATCH", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_HTTP_BATCH_US", Kind::Uint(0, 250)),
     ("OXE_BATCH_MAX_SEQS", Kind::Check(check_batch_max_seqs)),
     ("OXE_PREFILL_QUIET", Kind::Bool01),
     ("OXE_TIMING_DIAG_WARMUP", Kind::Uint(0, u64::MAX)),

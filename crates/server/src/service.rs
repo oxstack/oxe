@@ -225,6 +225,16 @@ impl<E: Engine> State<E> {
         })
     }
 
+    // Only the async finalizer may await a slow consumer on a shared
+    // driver. A full 256-frame lane must never block sibling commits.
+    fn partial_stall(&self) -> std::time::Duration {
+        if self.batch.handles_engine::<E>() && self.fair.quantum().is_none() {
+            std::time::Duration::ZERO
+        } else {
+            self.stream_stall
+        }
+    }
+
     /// Configure an optional `:turbo` alias advertised alongside the strict and `:fast` models.
     pub fn set_turbo_alias(&mut self, alias: Option<String>) {
         self.turbo_alias = alias.filter(|a| !a.trim().is_empty());
@@ -1841,6 +1851,9 @@ pub(crate) fn send_frame(
             Ok(()) => return true,
             Err(TrySendError::Closed(_)) => return false,
             Err(TrySendError::Full(f)) => {
+                if stall.is_zero() {
+                    return false;
+                }
                 if t0.elapsed() >= stall {
                     eprintln!("oxe-server: stream client took no data for {:.0} s: stream dropped, generation cancelled", stall.as_secs_f64());
                     return false;
@@ -2215,6 +2228,7 @@ async fn completion<E: Engine>(
     let st3 = st.clone();
     let session3 = session.clone();
     let stall = st.stream_stall;
+    let partial_stall = st.partial_stall();
     tokio::spawn(async move {
         let _cancel_guard = cancel_guard;
         let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0)); // probability rows streamed
@@ -2223,7 +2237,7 @@ async fn completion<E: Engine>(
             pr.decoding.store(true, Ordering::Relaxed);
             sent2.fetch_add(p.probs.len(), Ordering::Relaxed);
             let j = api::completion_partial(&p.text, p.n_decoded, n_prompt, &p.probs, post);
-            send_frame(&tx2, api::sse(&j), stall)
+            send_frame(&tx2, api::sse(&j), partial_stall)
         })
         .await;
         let frame = match res {
@@ -2446,6 +2460,7 @@ async fn v1_completion<E: Engine>(
     let st3 = st.clone();
     let session3 = session.clone();
     let stall = st.stream_stall;
+    let partial_stall = st.partial_stall();
     tokio::spawn(async move {
         let _cancel_guard = cancel_guard;
         let tally3 = tally2.clone();
@@ -2465,7 +2480,7 @@ async fn v1_completion<E: Engine>(
             send_frame(
                 &tx2,
                 api::sse(&api::text_chunk(&meta2, &text, None, logprobs)),
-                stall,
+                partial_stall,
             )
         })
         .await;
@@ -2741,6 +2756,7 @@ async fn chat_completion<E: Engine>(
     let sess = Arc::new(Mutex::new(sess0));
     let st2 = st.clone();
     let stall = st.stream_stall;
+    let partial_stall = st.partial_stall();
     let fast_sse = Arc::new(api::ChatChunkFast::new(&meta));
     // bytes of the turn's text fed to the stream parser (V014-SL-1: a length-cut turn is kept only
     // when that is all of it)
@@ -2765,7 +2781,7 @@ async fn chat_completion<E: Engine>(
             pr.decoding.store(true, Ordering::Relaxed);
             fed2.fetch_add(p.text.len(), Ordering::Relaxed);
             if !sent_role2.swap(true, Ordering::Relaxed)
-                && !send_frame(&tx2, fast_sse2.sse_role_chunk(), stall)
+                && !send_frame(&tx2, fast_sse2.sse_role_chunk(), partial_stall)
             {
                 return false;
             }
@@ -2787,13 +2803,13 @@ async fn chat_completion<E: Engine>(
                             attach_logprobs(&mut c, &mut pend2.lock().unwrap());
                             api::sse(&c)
                         };
-                        if !send_frame(&tx2, frame, stall) {
+                        if !send_frame(&tx2, frame, partial_stall) {
                             return false;
                         }
                     }
                 }
                 Err(e) => {
-                    let _ = send_frame(&tx2, api::sse(&api::error_json(500, &e)), stall);
+                    let _ = send_frame(&tx2, api::sse(&api::error_json(500, &e)), partial_stall);
                     return false;
                 }
             }
@@ -2819,7 +2835,14 @@ async fn chat_completion<E: Engine>(
             (Ok(Vec::new()), false)
         } else {
             let mut s = sess.lock().unwrap();
-            let d = s.feed("", true);
+            // The final decoder flush may have emitted text after the
+            // last partial. Feed it exactly once, alongside any held
+            // partial stop match that never became a complete stop.
+            let tail = r
+                .text
+                .get(fed.load(Ordering::Relaxed)..)
+                .unwrap_or_default();
+            let d = s.feed(tail, true);
             let has = !s.msg().tool_calls.is_empty();
             (d, has)
         };
