@@ -243,6 +243,11 @@ pub trait Engine: Send + 'static {
     /// W2 opt-in backend teardown while the worker owns its engine exclusively.
     /// Must complete before the process exits; ordinary engines own no devices.
     fn release_accelerators(&mut self) {}
+
+    /// Called exclusively between requests. Engines that opt in must wake in admit_request.
+    fn hibernate(&mut self) -> bool {
+        false
+    }
     /// Optional idle memory release hook called while the worker owns the engine exclusively
     /// after `--oxe-idle-release-secs` of inactivity. Engines with reloadable anonymous caches
     /// may drop physical pages (`MADV_DONTNEED`) without losing KV state.
@@ -754,6 +759,11 @@ impl Engine for StubEngine {
     }
     fn set_token_lock_tiers(&mut self, tiers: &[u8]) {
         self.token_lock_tiers = tiers.to_vec();
+    }
+    #[cfg(test)]
+    fn hibernate(&mut self) -> bool {
+        self.release_accelerators();
+        true
     }
     fn release_accelerators(&mut self) {
         self.released_accelerators += 1;
