@@ -5,7 +5,7 @@ import re
 import sys
 
 drivers = re.compile(
-    r"oxn_skel_handle_invoke|op_.*|probe_copy|exec_.*_locked|session_stop|power_(vote|release)|"
+    r"oxn_native_batch|oxn_skel_handle_invoke|op_.*|probe_copy|exec_.*_locked|session_stop|power_(vote|release)|"
     r"oxn_gemm_hmx[23]?|oxn_hmx_.*dot_block.*|oxn_gemm_w8a8_hmx|"
     r"oxn_(attn|hc_chain|moe_ffn|moe_w4a8|k1)_run|oxn_dmatest|"
     r"hc_run_.*|moe_.*run_proj|moe_w4a8_dot_block.*|attn_hmx_dot_strided|"
@@ -15,7 +15,19 @@ drivers = re.compile(
     r"w4a8_plan_view|hc_pick_.*|oxn_moe_init_lut_vtcm|"
     r"dma_queue_.*|dma_ring_.*|push|w4a8_run_prequant_pass"
 )
-required = {"oxn_skel_handle_invoke", "oxn_gemm_hmx3", "oxn_gemm_w8a8_hmx",
+# Reject vector instructions outside the known pool jobs, their vector
+# helpers and the K1 thread that acquires its own HVX unit. A new driver
+# cannot silently bypass the audit just because its name is unfamiliar.
+workers = re.compile(
+    r"execute|roof_worker|native_dequant_worker|oxn_q4k_worker|"
+    r"gemm_(deq_worker|swiglu_worker)|(?:gemm|moe)_deq_(lut4|q[456]k)_loop|"
+    r"oxn_hvx_w8a8_.*|w8a8_(prep|combine)_worker|"
+    r"moe_(repack|swiglu_rect|deq)_work(?:er)?|moe_swiglu_tile_hvx|"
+    r"moe_w4a8_.*(?:_work|_worker|_hvx|_quad|_ub)|"
+    r"hc_(silu|w8_deq|pregated_step)_worker|oxn_hc_pre_gated_tile|"
+    r"attn_(?:.*_worker|sm_.*|merge_body|epilogue_.*)"
+)
+required = {"oxn_native_batch", "op_stream", "oxn_skel_handle_invoke", "oxn_gemm_hmx3", "oxn_gemm_w8a8_hmx",
             "oxn_attn_run", "oxn_hc_chain_run", "oxn_moe_ffn_run"}
 vector = re.compile(r"\b(?:v\d+|q[0-3]|vmem\w*|vgather|vscatter)\b")
 # llvm-objdump cannot name all HMX forms yet. Validate parse bits and opcode
@@ -53,6 +65,8 @@ for line in sys.stdin:
     pending = int(address, 16) + 4 if op == "activation" else None
     if op:
         counts[op] += 1
+    if not driver and vector.search(text) and not workers.fullmatch(name or ""):
+        sys.exit(f"unclassified HVX in {name}: {line}")
     if driver and (vector.search(text) or ("<unknown>" in text and word and not op)):
         sys.exit(f"unsafe T0 instruction in {driver}: {line}")
 if pending or required - seen or set(packets.values()) - counts.keys():

@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,6 +53,11 @@ struct oxn_buf {
 
 /* One FastRPC session (user PD). */
 struct oxn_sess {
+    struct oxn_mail *ring;
+    struct oxn_host *owner;
+    pthread_t thread;
+    uint32_t seq, first, last;
+    int ring_fd, running, done, error;
     int dom;                                 /* effective domain id */
     remote_handle64 handle;
     int handle_open;
@@ -132,6 +138,114 @@ static int load_lib(struct oxn_host * h, char * err, size_t errlen) {
 }
 #undef SYM
 
+#ifdef __aarch64__
+static inline void sync_line(const volatile void *p) {
+    __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(p) : "memory");
+}
+
+static int stream_open(struct oxn_host *h, struct oxn_sess *s) {
+    s->ring = h->alloc(RPCMEM_HEAP_ID_SYSTEM_, RPCMEM_DEFAULT_FLAGS_, OXN_RING_BYTES);
+    if (!s->ring) return -1;
+    s->ring_fd = h->to_fd(s->ring);
+    memset(s->ring, 0, OXN_RING_BYTES);
+    for (unsigned i = 0; i < OXN_RING_BYTES; i += 64) sync_line((char *)s->ring + i);
+    if (s->ring_fd < 0 || h->mmap_(s->dom, s->ring_fd, s->ring, 0, OXN_RING_BYTES, FASTRPC_MAP_FD_DELAYED)) {
+        h->free_(s->ring);
+        s->ring = NULL;
+        return -1;
+    }
+    s->owner = h;
+    return 0;
+}
+
+/* The caller serializes commands. Only this helper enters FastRPC during
+ * a burst. done publishes the final sequence even on an idle-timeout race. */
+static void *stream_rpc(void *arg) {
+    struct oxn_sess *s = arg;
+    struct oxn_cmd cmd = { .op = OXN_OP_STREAM, .ver = OXN_PROTO_VER,
+                           .a = { (uint32_t)s->ring_fd, s->first } };
+    struct oxn_rsp rsp = {0};
+    remote_arg ra[2];
+    ra[0].buf.pv = &cmd; ra[0].buf.nLen = sizeof cmd;
+    ra[1].buf.pv = &rsp; ra[1].buf.nLen = sizeof rsp;
+    __atomic_fetch_add(&s->owner->invoke_count, 1, __ATOMIC_RELAXED);
+    int rc = s->owner->invoke(s->handle, OXN_SC_CMD, ra);
+    s->error = rc || rsp.status || rsp.magic != OXN_MAGIC || rsp.op != OXN_OP_STREAM;
+    s->last = rsp.v[0];
+    __atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int stream_join(struct oxn_sess *s) {
+    pthread_join(s->thread, NULL);
+    s->running = 0;
+    return s->error ? -1 : 0;
+}
+
+static int stream_cmd(struct oxn_sess *s, const struct oxn_cmd *cmd, struct oxn_rsp *rsp) {
+    const int stop = cmd->op == OXN_OP_STOP;
+    if (s->running && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
+        if (stream_join(s) || s->last != s->seq) return -1;
+    }
+    if (stop && !s->running) return 0;
+    if (s->seq == UINT32_MAX) return -1;
+    uint32_t seq = ++s->seq;
+    struct oxn_mail *m = &s->ring[seq & 63];
+    m->cmd = *cmd;
+    sync_line(&m->cmd);
+    m->req = seq;
+    sync_line(&m->req);
+    for (;;) {
+        if (!s->running) {
+            s->first = seq;
+            __atomic_store_n(&s->done, 0, __ATOMIC_RELAXED);
+            pthread_attr_t attr;
+            if (pthread_attr_init(&attr)) return -1;
+            int rc = pthread_attr_setstacksize(&attr, 256 * 1024);
+            if (!rc) rc = pthread_create(&s->thread, &attr, stream_rpc, s);
+            pthread_attr_destroy(&attr);
+            if (rc) return -1;
+            s->running = 1;
+        }
+        unsigned spins = 0;
+        for (;;) {
+            sync_line(&m->ack);
+            if (m->ack == seq) {
+                sync_line(&m->rsp);
+                *rsp = m->rsp;
+                if (stop && (stream_join(s) || s->last != seq)) return -1;
+                return 0;
+            }
+            if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
+                if (stream_join(s)) return -1;
+                if (s->last == seq) {
+                    sync_line(&m->rsp);
+                    *rsp = m->rsp;
+                    return 0;
+                }
+                /* Clean idle expiry before consumption. Never replay a failed RPC. */
+                if (s->last != seq - 1 || s->first == seq) return -1;
+                if (stop) return 0;
+                break;
+            }
+            if (++spins == 4096) {
+                nanosleep(&(struct timespec){ .tv_nsec = 10000 }, NULL);
+                spins = 0;
+            }
+        }
+    }
+}
+
+static int stream_stop(struct oxn_sess *s) {
+    struct oxn_cmd stop = { .op = OXN_OP_STOP, .ver = OXN_PROTO_VER };
+    struct oxn_rsp rsp = { .magic = OXN_MAGIC, .op = OXN_OP_STOP };
+    int rc = stream_cmd(s, &stop, &rsp);
+    if (s->running) stream_join(s);
+    if (rsp.magic != OXN_MAGIC || rsp.op != OXN_OP_STOP || rsp.status) return -1;
+    return rc;
+}
+#endif
+
 /* one raw CMD invoke on session si, no sticky check (used by teardown and by the session start) */
 static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
                    double * wall_s, char * err, size_t errlen, int check) {
@@ -144,9 +258,23 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
     remote_arg ra[2];
     ra[0].buf.pv = &c;   ra[0].buf.nLen = sizeof c;
     ra[1].buf.pv = rsp;  ra[1].buf.nLen = sizeof *rsp;
-    __atomic_fetch_add(&h->invoke_count, 1, __ATOMIC_RELAXED);
     const double t0 = now_s();
-    const int rc = h->invoke(h->s[si].handle, OXN_SC_CMD, ra);
+    int rc;
+    struct oxn_sess *s = &h->s[si];
+#ifdef __aarch64__
+    const int eligible = op == OXN_OP_GEMM || op == OXN_OP_GEMM_W8A8 || op == OXN_OP_BATCH ||
+                         op == OXN_OP_MOE_FFN || op == OXN_OP_HC_CHAIN || op == OXN_OP_ATTN;
+    if (s->ring && eligible) {
+        rc = stream_cmd(s, &c, rsp);
+    } else
+#endif
+    {
+#ifdef __aarch64__
+        if (s->running && stream_stop(s) && check) return fail(h, err, errlen, "stream stop failed");
+#endif
+        __atomic_fetch_add(&h->invoke_count, 1, __ATOMIC_RELAXED);
+        rc = h->invoke(s->handle, OXN_SC_CMD, ra);
+    }
     if (wall_s) *wall_s = now_s() - t0;
     if (!check) return rc;
     if (rc || rsp->status || rsp->magic != OXN_MAGIC || rsp->op != op) {
@@ -164,6 +292,7 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                        double * wall_s, char * err, size_t errlen) {
     if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
     if (na < 0 || na > OXN_NARGS || (na > 0 && !a)) return fail(h, err, errlen, "cmd: bad argument count %d", na);
+    if (op == OXN_OP_STREAM) return fail(h, err, errlen, "stream setup is internal");
     if (op == OXN_OP_Q4K_PROBE || op == OXN_OP_DOORBELL) {
         int out = op == OXN_OP_DOORBELL ? 0 : 2;
         if (na <= out || a[out] >= h->s[si].nbuf || h->s[si].bufs[a[out]].borrowed_readonly)
@@ -393,6 +522,11 @@ static int session_start(struct oxn_host * h, int si, int n_sessions, char * err
         set_err(err, errlen, "session %d: START reports HMX %u (need 1)", si, (unsigned) r.v[1]);
         return -8;
     }
+#ifdef __aarch64__
+    const char *door = getenv("OXN_DOORBELL");
+    if (door && !strcmp(door, "on") && (r.v[6] & OXN_CAP_STREAM) && stream_open(h, &h->s[si]))
+        return fail(h, err, errlen, "doorbell mapping failed");
+#endif
     const uint32_t poll_us = poll_mode_latency_us();
     if (poll_us > 0 && h->hctl) {
         struct remote_rpc_control_latency lat;
@@ -457,7 +591,7 @@ int oxn_host_failed(const struct oxn_host * h) { return h ? h->failed : 1; }
  * into more than one PD. Include partially detached mappings conservatively. */
 size_t oxn_host_window_bytes(const struct oxn_host*h,int session){
     if(!h||session<0||session>=h->n)return SIZE_MAX;
-    const struct oxn_sess*s=&h->s[session];size_t used=0;
+    const struct oxn_sess*s=&h->s[session];size_t used=s->ring ? OXN_RING_BYTES : 0;
     for(uint32_t i=0;i<s->nbuf;i++){const struct oxn_buf*b=&s->bufs[i];
         if(b->p&&(b->host_mapped||b->dsp_mapped)){if(b->bytes>SIZE_MAX-used)return SIZE_MAX;used+=b->bytes;}}
     return used;
@@ -567,6 +701,9 @@ int oxn_host_remap(struct oxn_host * h, int session, uint32_t slot, char * err, 
 
 int oxn_host_empty(struct oxn_host *h) {
     if (!h || h->failed || h->n < 1) return -1;
+#ifdef __aarch64__
+    if (h->s[0].running && stream_stop(&h->s[0])) { h->failed = 1; return -1; }
+#endif
     __atomic_fetch_add(&h->invoke_count, 1, __ATOMIC_RELAXED);
     int rc = h->invoke(h->s[0].handle, OXN_SC_EMPTY, NULL);
     if (rc) h->failed = 1;
@@ -631,6 +768,14 @@ void oxn_host_close(struct oxn_host * h) {
     /* teardown is allowed after a failure: direct invokes, errors ignored. Sessions in reverse order. */
     for (int si = h->n - 1; si >= 0; si--) {
         struct oxn_sess * s = &h->s[si];
+#ifdef __aarch64__
+        if (s->ring) {
+            stream_stop(s);
+            h->munmap_(s->dom, s->ring_fd, s->ring, OXN_RING_BYTES);
+            h->free_(s->ring);
+            s->ring = NULL;
+        }
+#endif
         for (int i = (int) s->nbuf - 1; i >= 0; i--) {
             struct oxn_buf * b = &s->bufs[i];
             if (b->dsp_mapped && s->handle_open) {
