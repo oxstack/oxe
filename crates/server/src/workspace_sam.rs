@@ -93,13 +93,19 @@ impl WorkspaceSamKey {
 /// Absent (`None`) on `ephemeral == true` requests and whenever `WorkspaceSam` is disabled.
 #[derive(Clone, Debug)]
 pub struct WorkspaceSamScope {
+    /// Set only by HTTP for a keyless listener bound to loopback.
+    pub(crate) local_loopback: bool,
     pub key: WorkspaceSamKey,
     pub store: Arc<WorkspaceSamStore>,
 }
 
 impl WorkspaceSamScope {
     pub fn new(key: WorkspaceSamKey, store: Arc<WorkspaceSamStore>) -> Self {
-        Self { key, store }
+        Self {
+            key,
+            store,
+            local_loopback: false,
+        }
     }
 
     pub(crate) fn reject_edges(&self, edges: &[model::episodic::RejectedEdge]) {

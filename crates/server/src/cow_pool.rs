@@ -121,6 +121,19 @@ impl Image {
             && self.strict_tail == req.strict_tail
     }
 
+    // LCP rounded down to a shared call boundary. The caller checks
+    // scope and excludes recurrent engines before using a partial image.
+    fn quiet_prefix(&self, req: &Request<'_>) -> usize {
+        let mut prefix = 0;
+        for (&end, (peer_end, last)) in self.ends.iter().zip(req.calls()) {
+            if last || end != peer_end || self.tokens[prefix..end] != req.tokens[prefix..end] {
+                break;
+            }
+            prefix = end;
+        }
+        prefix
+    }
+
     fn matches(&self, req: &Request<'_>) -> bool {
         let Some(prefix) = req.tokens.get(..self.tokens.len()) else {
             return false;
@@ -134,6 +147,15 @@ impl Image {
             && (prefix.len()<req.tokens.len() || !self.logits.is_empty())
             && req.calls().map(|c|c.0).take(self.ends.len()).eq(self.ends.iter().copied())
     }
+}
+
+// Only rewind a pristine private mapping. This also clears stale V rows.
+fn rewind(eng: &mut Engine<'_>, view: &mut SlotKv, prefix: usize) {
+    eng.with_slot_kv(view, |e| {
+        let mut snap = e.save_recurrent();
+        snap.pos = prefix;
+        e.restore_recurrent(&snap);
+    });
 }
 
 pub(crate) struct Pool {
@@ -326,13 +348,7 @@ impl Pool {
             }
             return Some((view, logits));
         }
-        let mut prefix = 0;
-        for (&end, (peer_end, last)) in image.ends.iter().zip(req.calls()) {
-            if last || end != peer_end || image.tokens[prefix..end] != req.tokens[prefix..end] {
-                break;
-            }
-            prefix = end;
-        }
+        let prefix = image.quiet_prefix(req);
         // Zeroing the private V suffix can fault in strided pages too.
         if prefix < MIN_TOKENS
             || headroom()?
@@ -346,11 +362,7 @@ impl Pool {
         if image.views.is_empty() {
             self.images.retain(|im| !im.views.is_empty());
         }
-        eng.with_slot_kv(&mut view, |e| {
-            let mut snap = e.save_recurrent();
-            snap.pos = prefix;
-            e.restore_recurrent(&snap);
-        });
+        rewind(eng, &mut view, prefix);
         Some((view, Arc::from([])))
     }
 
@@ -363,15 +375,33 @@ impl Pool {
         let mut best = None;
         let mut longest = 0;
         for (index, image) in self.images.iter().enumerate().rev() {
-            if image.tokens.len() > longest && image.matches(req) {
+            if image.tokens.len() < longest || !image.same_scope(req) {
+                continue;
+            }
+            // Prefer a saved boundary on ties. A full prompt can be the
+            // only image left after eviction or an extra-slot capture.
+            let prefix = if image.matches(req) {
+                image.tokens.len()
+            } else if eng.plan.desc.n_recurrent() == 0 && image.tokens.len() > longest {
+                image.quiet_prefix(req)
+            } else {
+                continue;
+            };
+            if prefix >= MIN_TOKENS && (prefix > longest || prefix == image.tokens.len()) {
                 best = Some(index);
-                longest = image.tokens.len();
+                longest = prefix;
                 if longest == req.tokens.len() {
                     break;
                 }
             }
         }
         let index = best?;
+        let discarded = self.images[index].tokens.len() - longest;
+        let growth = if discarded > 0 {
+            growth.saturating_add(resident(eng, discarded))
+        } else {
+            growth
+        };
         if headroom()? < RESERVE.saturating_add(growth) {
             self.clear();
             return None;
@@ -380,8 +410,13 @@ impl Pool {
         // Sustained traffic can consume all spare views before the driver
         // goes idle. Only renew the matching image in that case.
         Self::refill(&mut image, eng, growth);
-        let view = image.views.pop()?;
-        let logits = Arc::clone(&image.logits);
+        let mut view = image.views.pop()?;
+        let logits = if discarded > 0 {
+            rewind(eng, &mut view, longest);
+            Arc::from([])
+        } else {
+            Arc::clone(&image.logits)
+        };
         if !image.views.is_empty() {
             self.images.push_back(image);
         }

@@ -9,7 +9,7 @@
 //! compared in constant time; else 401.
 
 use crate::engine::Engine;
-use crate::service::{handle_hints_with_key_and_mode, Reply, State};
+use crate::service::{handle_for_tenant, Reply, State, Tenant};
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::header::HeaderMap;
@@ -367,6 +367,8 @@ pub async fn serve_with<E: Engine>(
     listener: TcpListener,
     access: Access,
 ) -> std::io::Result<()> {
+    // Trust the bound socket, never Host, the peer address or a zero hash alone.
+    let local_loopback = access.keys.is_empty() && listener.local_addr()?.ip().is_loopback();
     let access = Arc::new(access);
     loop {
         let (sock, _) = listener.accept().await?;
@@ -378,7 +380,7 @@ pub async fn serve_with<E: Engine>(
                 let st = st.clone();
                 let access = access.clone();
                 async move {
-                    let mut reply = answer(st, &access, req).await;
+                    let mut reply = answer(st, &access, local_loopback, req).await;
                     if let Ok(v) = hyper::header::HeaderValue::from_str(&request_id()) {
                         reply.headers_mut().insert("x-request-id", v);
                     }
@@ -397,6 +399,7 @@ pub async fn serve_with<E: Engine>(
 async fn answer<E: Engine>(
     st: Arc<State<E>>,
     access: &Access,
+    local_loopback: bool,
     req: Request<Incoming>,
 ) -> Response<RBody> {
     let method = req.method().as_str().to_string();
@@ -439,7 +442,11 @@ async fn answer<E: Engine>(
         snapshot_keep: snapshot_keep(req.headers()),
         fast_mode: mode_hdr == Some("fast"),
     };
-    let api_key_hash = access.api_key_hash(req.headers());
+    let tenant = if local_loopback {
+        Tenant::LocalLoopback
+    } else {
+        Tenant::KeyHash(access.api_key_hash(req.headers()))
+    };
     let capacity = body_capacity(
         req.headers()
             .get(hyper::header::CONTENT_LENGTH)
@@ -471,18 +478,8 @@ async fn answer<E: Engine>(
             };
         }
     }
-    match handle_hints_with_key_and_mode(
-        st,
-        &method,
-        &path,
-        &query,
-        &body,
-        session,
-        turn_kind,
-        ephemeral,
-        hints,
-        api_key_hash,
-        mode_hdr,
+    match handle_for_tenant(
+        st, &method, &path, &query, &body, session, turn_kind, ephemeral, hints, tenant, mode_hdr,
     )
     .await
     {
