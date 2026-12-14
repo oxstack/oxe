@@ -44,6 +44,8 @@ pub mod long_ctx;
 pub mod pfattn;
 mod prefill;
 mod restricted;
+#[cfg(feature = "llm-vulkan")]
+pub mod vulkan;
 use kv8::Kv8Scratch;
 pub use kv8::{KvType, PvMode};
 pub use pfattn::{AutoPolicy, GParams, PfAttn, PfKernel, PfPath, PgMk};
@@ -1536,6 +1538,8 @@ impl ScratchShape {
 
 #[expect(clippy::vec_box)]
 pub struct Engine<'a> {
+    #[cfg(feature = "llm-vulkan")]
+    vulkan: Option<Box<vulkan::Backend>>,
     #[cfg(feature = "hyperdrive")]
     gpu: crate::hyperdrive::Target,
     planes: std::sync::OnceLock<PlaneHead>,
@@ -2576,6 +2580,8 @@ impl<'a> Engine<'a> {
             pf_degrade: 0.0,
             moe_next: AtomicUsize::new(0),
             moe_fused: moe_fused_default(),
+            #[cfg(feature = "llm-vulkan")]
+            vulkan: None,
             #[cfg(feature = "hyperdrive")]
             gpu: crate::hyperdrive::Target::new(),
             planes: std::sync::OnceLock::new(),
@@ -6643,6 +6649,12 @@ impl<'a> Engine<'a> {
                 (PhaseKind::MoeDown, Work::MoeDown { rows }) => {
                     self.moe_down(tss, l, rows.clone(), run.lane_offset)
                 }
+                #[cfg(feature = "llm-vulkan")]
+                (PhaseKind::DenseGateUp, Work::DenseGateUp { .. })
+                    if self.vk_dense(ctx, tss, l) =>
+                {
+                    skip_next_dense_down = true;
+                }
                 (PhaseKind::DenseGateUp, Work::DenseGateUp { rows }) => {
                     #[cfg(feature = "npu-prefill")]
                     if npu_dense_verify && self.dense_ffn_npu_verify(ctx, tss, l, tid) {
@@ -6840,6 +6852,10 @@ impl<'a> Engine<'a> {
     // The mixer publishes its projection without the residual only when
     // every worker will consume it into private xin before the dense down.
     fn defer_dense_add(&self, l: usize, lanes: usize) -> bool {
+        #[cfg(feature = "llm-vulkan")]
+        if self.vk_layer(l).is_some() {
+            return false;
+        }
         lanes <= 16
             && kernels_sys::fused::enabled()
             && matches!(&self.layer(l).ffn,Ffn::Dense(f)
@@ -11363,6 +11379,49 @@ impl<'a> Engine<'a> {
         let n = self.maybe_drop_lanes(run, tss, l, tid);
         let tss = &mut tss[..n];
         let mut sh_quantized = false;
+        #[cfg(feature = "llm-vulkan")]
+        if let Some(v) = self.vk_layer(l) {
+            if tid == 0 {
+                let k = d.n_expert_used;
+                let routes = tss
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, ts)| {
+                        ts.ids[..ts.k_eff]
+                            .iter()
+                            .enumerate()
+                            .map(move |(j, &e)| (e as usize, i * k + j))
+                    })
+                    .collect();
+                let ok = v.routed(
+                    l,
+                    ne,
+                    routes,
+                    |s| &tss[s / k].xn[..ne],
+                    |s, y| {
+                        // SAFETY: worker zero owns all routed slots until the barrier.
+                        unsafe {
+                            self.scratch
+                                .epart
+                                .at(s / k, s % k * ne..(s % k + 1) * ne)
+                                .copy_from_slice(y);
+                        }
+                    },
+                );
+                v.ok.store(ok, Release);
+            }
+            // The other workers can run the shared expert concurrently.
+            if tid != 0 || nt == 1 {
+                let workers = (nt - 1).max(1);
+                let i = tid.saturating_sub(1);
+                let split = |j| (ne / 8 * j / workers) * 8;
+                self.moe_fused_shexp_chunk(tss, l, split(i)..split(i + 1), &mut sh_quantized, nt);
+            }
+            self.ibar(ctx);
+            if v.ok.load(Acquire) {
+                return n;
+            }
+        }
         let k0 = tss[0].k_eff;
         if n == 1 && k0 % nt == 0 {
             let j0 = k0 * tid / nt;

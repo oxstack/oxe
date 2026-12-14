@@ -14,6 +14,7 @@ const KERNEL: Kernel = Kernel {
     // Four Y workgroups per lane, matching mixed.comp.
     groups: Some([ROW_LIMIT as u32 / 64, LANE_LIMIT as u32 * 4]),
     cache_readback: true,
+    ffn: false,
 };
 
 pub struct Mixed(Queue);
@@ -115,6 +116,7 @@ impl Prefill {
             code: include_bytes!(concat!(env!("OUT_DIR"), "/dense.spv")),
             groups: None,
             cache_readback: true,
+            ffn: false,
         };
         // SAFETY: shader dimensions are limited by upload and submit.
         let queue = unsafe { Queue::init(None, kernel) }.map_err(|e| format!("prefill: {e:?}"))?;

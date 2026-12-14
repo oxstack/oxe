@@ -2,6 +2,8 @@
 #![cfg(any(feature = "suffix", feature = "hyperdrive", feature = "image"))]
 #[cfg(feature = "image")]
 pub mod image;
+#[cfg(feature = "image")]
+pub mod llm;
 type R<T> = Result<T, String>;
 #[cfg(feature = "hyperdrive")]
 use oxn::shared_memory::MutableMemory;
@@ -80,6 +82,7 @@ struct Kernel {
     // of binding 0, allowing one recorded command for all dense shapes.
     groups: Option<[u32; 2]>,
     cache_readback: bool,
+    ffn: bool,
 }
 
 struct Queue {
@@ -148,6 +151,7 @@ impl Suffix {
             code: CODE,
             groups: Some([HEADS as u32, 1]),
             cache_readback: false,
+            ffn: false,
         };
         let mut q =
             unsafe { Queue::init(shared, kernel) }.map_err(|e| format!("Vulkan suffix: {e:?}"))?;
@@ -315,6 +319,9 @@ impl Queue {
             let mut duplicate = None;
             let mut flags =
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            if kernel.ffn {
+                flags |= vk::MemoryPropertyFlags::DEVICE_LOCAL;
+            }
             if let Some(memory) = external {
                 if req.size != size {
                     return Err(vk::Result::ERROR_INVALID_EXTERNAL_HANDLE);
@@ -458,6 +465,20 @@ impl Queue {
             d.cmd_dispatch(self.cmd, x, y, 1);
         } else {
             d.cmd_dispatch_indirect(self.cmd, self.buffers[0].handle, 0);
+            if kernel.ffn {
+                d.cmd_pipeline_barrier(
+                    self.cmd,
+                    COMPUTE,
+                    COMPUTE,
+                    Default::default(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+                    &[],
+                    &[],
+                );
+                d.cmd_dispatch_indirect(self.cmd, self.buffers[0].handle, 12);
+            }
         }
         if self.shared.is_some() {
             d.cmd_pipeline_barrier(

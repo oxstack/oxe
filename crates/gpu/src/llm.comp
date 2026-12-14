@@ -1,0 +1,157 @@
+#version 460
+#ifdef COOP
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+layout(local_size_x=32) in;
+// Two indirect commands followed by the layer descriptor and expert schedule.
+layout(std430,binding=0) readonly buffer Input {
+    int first, panels, one, second, count, z;
+    int de, ff, gate, up, down, guType, downType, width, hidden;
+    int expert[256];
+    float x[];
+};
+layout(std430,binding=1) readonly buffer Weights { uint packedW[]; };
+layout(std430,binding=2) buffer Scratch { float y[]; };
+
+int octet(int p) { return int(packedW[p>>2] >> (8*(p&3))) & 255; }
+float scaleAt(int p) { return unpackHalf2x16(packedW[p>>2])[(p>>1)&1]; }
+float loadW(int start,int i,int fmt) {
+    if(fmt==8) {
+        int p=start+i/32*34;
+        return scaleAt(p)*float((octet(p+2+i%32)^128)-128);
+    }
+    int j=i%256;
+    if(fmt==14) {
+        int p=start+i/256*210;
+        int group=(j/32)%4;
+        int lo=octet(p+j/128*64+(group%2)*32+j%32);
+        int hi=octet(p+128+j/128*32+j%32);
+        int q=((lo>>(4*(group/2)))&15) | (((hi>>(2*group))&3)<<4);
+        int s=(octet(p+192+j/16)^128)-128;
+        return scaleAt(p+208)*float(s*(q-32));
+    }
+    int p=start+i/256*144, g=j/32, slot=g%4;
+    int a=octet(p+4+slot), b=octet(p+8+slot), c=octet(p+12+slot);
+    int s=g<4 ? a&63 : (c&15)|((a>>6)<<4);
+    int m=g<4 ? b&63 : (c>>4)|((b>>6)<<4);
+    int q=(octet(p+16+g/2*32+j%32)>>(4*(g%2)))&15;
+    return scaleAt(p)*float(s*q)-scaleAt(p+2)*float(m);
+}
+
+#ifdef COOP
+shared float16_t tileX[256],tileW[64],tileU[64];
+shared float result[256],other[256];
+#define ACC coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseAccumulator>
+#else
+shared vec2 partial[32];
+#endif
+
+// Each Q4_K block starts on a 16-byte boundary. Share the header
+// across the subgroup and consume both nibbles of each code byte.
+layout(std430,binding=1) readonly buffer VectorView { uvec4 packed16[]; };
+vec2 q4(int base,int i,int lane) {
+    int p=base+i/256*144, g=i/32%8;
+    uvec4 header=packed16[p/16];
+    int pair=octet(p+16+g/2*32+lane);
+    uvec3 h=header.yzw>>(8*(g%4));
+    uint scale=g<4 ? h.x&0x3f3f : (h.z&0x0f0f)|((h.x>>2)&0x3030);
+    uint bias=g<4 ? h.y&0x3f3f : ((h.z>>4)&0x0f0f)|((h.y>>2)&0x3030);
+    vec2 dm=unpackHalf2x16(header.x);
+    return dm.x*vec2(scale&255,scale>>8)*vec2(pair&15,pair>>4)-dm.y*vec2(bias&255,bias>>8);
+}
+
+// Adjacent lanes consume adjacent bytes. Each lane extracts four Q6
+// values from two low bytes and a single high byte per half block.
+vec4 q6(int p,int lane,int halfBlock) {
+    int lo=p+halfBlock*64+lane;
+    int a=octet(lo), b=octet(lo+32), h=octet(p+128+halfBlock*32+lane);
+    ivec4 q=ivec4(a&15,b&15,a>>4,b>>4) | ((ivec4(h,h>>2,h>>4,h>>6)&3)<<4);
+    int s=p+192+halfBlock*8+lane/16;
+    ivec4 factors=(ivec4(octet(s),octet(s+2),octet(s+4),octet(s+6))^128)-128;
+    return scaleAt(p+208)*vec4(factors*(q-32));
+}
+
+void main() {
+    int lane=int(gl_LocalInvocationIndex), panel=int(gl_WorkGroupID.y);
+    bool gu=int(gl_NumWorkGroups.x)==first;
+    int k=gu?de:ff, n=gu?ff:de, start=gu?gate:down, fmt=gu?guType:downType;
+    int col=int(gl_WorkGroupID.x)*min(width,8), row=panel*width;
+    int base=(expert[panel]*n+col)*k;
+    int dst=(gu?0:hidden)+row*n+col;
+#ifdef COOP
+    if(width>=8) {
+        ACC a[4],b[4];
+        for(int r=0;r<4;r++) { a[r]=ACC(0.); b[r]=ACC(0.); }
+        for(int t=0;t<k;t+=8) {
+            for(int i=lane;i<64;i+=32) {
+                int pos=i/8*k+t+i%8;
+                for(int r=0;r<width/8;r++) {
+                    int index=(row+8*r)*k+pos;
+                    tileX[64*r+i]=float16_t(gu?x[index]:y[index]);
+                }
+                tileW[i]=float16_t(loadW(start,base+pos,fmt));
+                if(gu) tileU[i]=float16_t(loadW(up,base+pos,fmt));
+            }
+            barrier();
+            coopmat<float16_t,gl_ScopeSubgroup,8,8,gl_MatrixUseA> u;
+            coopmat<float16_t,gl_ScopeSubgroup,8,8,gl_MatrixUseB> v;
+            coopmat<float16_t,gl_ScopeSubgroup,8,8,gl_MatrixUseB> w;
+            coopMatLoad(v,tileW,0,8,gl_CooperativeMatrixLayoutColumnMajor);
+            if(gu) coopMatLoad(w,tileU,0,8,gl_CooperativeMatrixLayoutColumnMajor);
+            for(int r=0;r<width/8;r++) {
+                coopMatLoad(u,tileX,64*r,8,gl_CooperativeMatrixLayoutRowMajor);
+                a[r]=coopMatMulAdd(u,v,a[r]);
+                if(gu) b[r]=coopMatMulAdd(u,w,b[r]);
+            }
+            barrier();
+        }
+        for(int r=0;r<width/8;r++) {
+            coopMatStore(a[r],result,64*r,8,gl_CooperativeMatrixLayoutRowMajor);
+            if(gu) coopMatStore(b[r],other,64*r,8,gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        for(int i=lane;i<width*8;i+=32) {
+            float g=result[i];
+            y[dst+i/8*n+i%8]=gu ? g/(1.+exp(-g))*other[i] : g;
+        }
+        return;
+    }
+#endif
+    vec2 sum=vec2(0.);
+    if(fmt==14) {
+        for(int t=0;t<k;t+=128) {
+            int i=row*k+t+lane;
+            vec4 v=gu?vec4(x[i],x[i+32],x[i+64],x[i+96])
+                     :vec4(y[i],y[i+32],y[i+64],y[i+96]);
+            int p=(base+t)/256*210;
+            int blockHalf=t/128%2;
+            sum.x+=dot(q6(start+p,lane,blockHalf),v);
+            if(gu) sum.y+=dot(q6(up+p,lane,blockHalf),v);
+        }
+    } else if(fmt==12) {
+        for(int t=0;t<k;t+=64) {
+            int i=row*k+t+lane;
+            vec2 v=gu?vec2(x[i],x[i+32]):vec2(y[i],y[i+32]);
+            sum.x+=dot(q4(start,base+t,lane),v);
+            if(gu) sum.y+=dot(q4(up,base+t,lane),v);
+        }
+    } else for(int i=lane;i<k;i+=32) {
+        float v=gu?x[row*k+i]:y[row*k+i];
+        sum.x+=loadW(start,base+i,fmt)*v;
+        if(gu) sum.y+=loadW(up,base+i,fmt)*v;
+    }
+#ifdef COOP
+    sum=subgroupAdd(sum);
+#else
+    partial[lane]=sum;
+    for(int stride=16;stride>0;stride/=2) {
+        barrier();
+        if(lane<stride) partial[lane]+=partial[lane+stride];
+    }
+    if(lane==0) sum=partial[0];
+#endif
+    if(lane==0) y[dst]=gu ? sum.x/(1.+exp(-sum.x))*sum.y : sum.x;
+}
