@@ -4,6 +4,7 @@ fn main() {
     }
     if cfg!(feature = "hyperdrive") {
         compile("src/mixed.comp", "mixed.spv");
+        compile("src/dense.comp", "dense.spv");
     }
 }
 fn compile(src: &str, name: &str) {

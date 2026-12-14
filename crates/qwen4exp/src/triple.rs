@@ -82,6 +82,29 @@ unsafe fn head_tile(
     }
 }
 
+// The graph keeps the boxed target and dense arena alive through the final
+// worker barrier. A failed submission leaves the C++ worker its entire strip.
+#[no_mangle]
+unsafe extern "C" fn fg_qwen_prefill_strip(
+    target: *const QwenTarget,
+    bits: i32,
+    wp: *const u8,
+    x: *const u8,
+    y: *mut f32,
+    stride: usize,
+    cols: usize,
+    m: usize,
+) -> bool {
+    let ty = match bits {
+        4 => QType::Q4K,
+        6 => QType::Q6K,
+        _ => return false,
+    };
+    // SAFETY: repack_mm_op supplies a graph-owned target and complete
+    // interleaved groups. Worker zero owns the first cols output columns.
+    unsafe { (*target).prefill_strip(ty, wp, x, y, stride, cols, m) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

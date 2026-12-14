@@ -12,7 +12,7 @@ const KERNEL: Kernel = Kernel {
     ],
     code: include_bytes!(concat!(env!("OUT_DIR"), "/mixed.spv")),
     // Four Y workgroups per lane, matching mixed.comp.
-    groups: [ROW_LIMIT as u32 / 64, LANE_LIMIT as u32 * 4],
+    groups: Some([ROW_LIMIT as u32 / 64, LANE_LIMIT as u32 * 4]),
     cache_readback: true,
 };
 
@@ -88,6 +88,115 @@ impl Mixed {
                 q.buffers[2].mapped.unwrap().as_ptr().cast(),
                 rows * acts.len() * nb * (if q4 { 9 } else { 1 }),
             )
+        })
+    }
+}
+
+const MAX: usize = 2048;
+const ARENA: usize = 64 << 20;
+struct Panel {
+    offset: usize,
+    rows: usize,
+    nb: usize,
+    q4: bool,
+}
+
+/// Dense prefill queue. Panel indices live until this queue is dropped.
+pub struct Prefill {
+    queue: Queue,
+    panels: Vec<Panel>,
+    used: usize,
+    pending: usize,
+}
+impl Prefill {
+    pub fn open() -> R<Self> {
+        let kernel = Kernel {
+            lengths: [32 + MAX * BLOCK_LIMIT * 292, ARENA, MAX * MAX * 4],
+            code: include_bytes!(concat!(env!("OUT_DIR"), "/dense.spv")),
+            groups: None,
+            cache_readback: true,
+        };
+        // SAFETY: shader dimensions are limited by upload and submit.
+        let queue = unsafe { Queue::init(None, kernel) }.map_err(|e| format!("prefill: {e:?}"))?;
+        Ok(Self {
+            queue,
+            panels: vec![],
+            used: 0,
+            pending: 0,
+        })
+    }
+    pub fn upload(&mut self, q4: bool, rows: usize, nb: usize, w: &[u8]) -> Option<usize> {
+        if self.queue.failed
+            || self.panels.len() >= 512
+            || !(8..=MAX).contains(&rows)
+            || !rows.is_multiple_of(8)
+            || !(1..=BLOCK_LIMIT).contains(&nb)
+            || w.len() != rows * nb * if q4 { 144 } else { 210 }
+            || w.len() > ARENA - self.used
+        {
+            return None;
+        }
+        // SAFETY: no work in flight and the append fits the mapped arena.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                w.as_ptr(),
+                self.queue.buffers[1].mapped?.as_ptr().add(self.used),
+                w.len(),
+            )
+        };
+        self.panels.push(Panel {
+            offset: self.used / 4,
+            rows,
+            nb,
+            q4,
+        });
+        self.used += w.len();
+        Some(self.panels.len() - 1)
+    }
+    /// Input is dense Q8_Kx4, including the interleaved 16-element sums.
+    pub fn submit(&mut self, id: usize, m: usize, x: &[u8]) -> R<()> {
+        let p = self.panels.get(id).ok_or("unknown panel")?;
+        if self.queue.failed
+            || !(4..=MAX).contains(&m)
+            || !m.is_multiple_of(4)
+            || x.len() != m * p.nb * 292
+        {
+            return Err("bad prefill submit".into());
+        }
+        // SAFETY: the header and checked activation span fit binding zero.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.queue.buffers[0].mapped.unwrap().as_ptr(),
+                32 + x.len(),
+            )
+        };
+        // Dispatch is bounded by 16 x 512 groups, even for the largest panel.
+        for (d, v) in dst[..32].as_chunks_mut::<4>().0.iter_mut().zip([
+            p.rows.div_ceil(128),
+            m / 4,
+            1,
+            p.rows,
+            m,
+            p.nb,
+            p.q4 as usize,
+            p.offset,
+        ]) {
+            d.copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        dst[32..].copy_from_slice(x);
+        self.queue.submit()?;
+        self.pending = m * p.rows;
+        Ok(())
+    }
+    pub fn join(&mut self) -> R<&[f32]> {
+        let len = std::mem::take(&mut self.pending);
+        if len == 0 {
+            return Err("no prefill submission".into());
+        }
+        self.queue.wait()?;
+        // SAFETY: a completed dispatch wrote exactly len contiguous floats.
+        Ok(unsafe {
+            std::slice::from_raw_parts(self.queue.buffers[2].mapped.unwrap().as_ptr().cast(), len)
         })
     }
 }

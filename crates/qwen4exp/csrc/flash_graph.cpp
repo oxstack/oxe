@@ -242,6 +242,9 @@ struct fg_tok_cache {
 };
 
 struct fg_model {
+#ifdef FG_HYPERDRIVE
+    const void *prefill_target = nullptr;
+#endif
     AsyncPlane planes;
     ModelShape shape = flash_shape;
     ggml_context * ctx = nullptr;
@@ -4473,6 +4476,7 @@ void repack_pack_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
 // dst: F32 [R, ...]; src[0] = repacked w [K, R]; src[1] = x F32 (T<=4 or exact) OR pack I8 (T>=5)
 #ifdef FG_HYPERDRIVE
+extern "C" bool fg_qwen_prefill_strip(const void *, int, const uint8_t *, const uint8_t *, float *, size_t, size_t, size_t);
 extern "C" size_t fg_qwen_mixed_head(int, const uint8_t *, const uint8_t *, float *, size_t, size_t, size_t);
 #endif
 
@@ -4917,7 +4921,18 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const uint8_t * pk = (const uint8_t *) src1->data;
         const int64_t T4 = (T / 4) * 4;
         const int64_t rem = T - T4;
-        if (T4 > 0) {
+        bool done = false;
+#ifdef FG_HYPERDRIVE
+        // Packed dense input only. Worker zero owns [0,nc) and joins
+        // before processing any tail. Other workers retain their ranges.
+        if (ith == 0 && am_ctx && am_ctx->m && am_ctx->m->prefill_target &&
+            T4 >= 128 && T4 <= 2048 && K == 2048 && R <= 16384 &&
+            (wty == GGML_TYPE_Q4_K || wty == GGML_TYPE_Q6_K)) {
+            done = fg_qwen_prefill_strip(am_ctx->m->prefill_target, repack_vl_ty(wty),
+                                         wp, pk, Y, bs, nc, T4);
+        }
+#endif
+        if (T4 > 0 && !done) {
             repack_gemm(wty, (int) K, Y + r0, bs, wp, pk, (int) T4, (int) nc);
         }
         if (rem == 1) {
@@ -10625,8 +10640,12 @@ struct G {
                     pf_packs[key] = pack;
                 }
                 ggml_tensor * a[2] = {w, pack};
+                void *owner = nullptr;
+#ifdef FG_HYPERDRIVE
+                if (m.prefill_target && T >= 128) owner = &c;
+#endif
                 return ggml_custom_4d(ctx0, GGML_TYPE_F32, R, x->ne[1], x->ne[2], x->ne[3], a, 2, repack_mm_op,
-                                      GGML_N_TASKS_MAX, nullptr);
+                                      GGML_N_TASKS_MAX, owner);
             }
             ggml_tensor * a[2] = {w, x};
             if (w == m.output) {
@@ -14426,6 +14445,12 @@ fg_model * fg_model_new(const fg_tensor_ref * refs, int n, const fg_region * reg
     m->ple_eos = ple->eos;
     return m;
 }
+
+#ifdef FG_HYPERDRIVE
+extern "C" void fg_set_prefill_target(fg_model *m, const void *target) {
+    m->prefill_target = target;
+}
+#endif
 
 void fg_model_free(fg_model * m) {
     if (!m) return;

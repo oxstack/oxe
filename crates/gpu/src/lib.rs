@@ -72,7 +72,9 @@ impl AsFd for External {
 struct Kernel {
     lengths: [usize; 3],
     code: &'static [u8],
-    groups: [u32; 2],
+    // None reads a validated VkDispatchIndirectCommand at offset zero
+    // of binding 0, allowing one recorded command for all dense shapes.
+    groups: Option<[u32; 2]>,
     cache_readback: bool,
 }
 
@@ -139,7 +141,7 @@ impl Suffix {
         let kernel = Kernel {
             lengths: [INDEX_BYTES, 128, size_of::<Output>()],
             code: CODE,
-            groups: [HEADS as u32, 1],
+            groups: Some([HEADS as u32, 1]),
             cache_readback: false,
         };
         let mut q =
@@ -278,7 +280,12 @@ impl Queue {
             let size = b.len as u64;
             let external = self.shared.as_ref().filter(|_| n == 0);
             let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(DMA);
-            let mut ci = vk::BufferCreateInfo::default().size(size).usage(STORAGE);
+            let usage = if n == 0 && kernel.groups.is_none() {
+                STORAGE | vk::BufferUsageFlags::INDIRECT_BUFFER
+            } else {
+                STORAGE
+            };
+            let mut ci = vk::BufferCreateInfo::default().size(size).usage(usage);
             if external.is_some() {
                 ci = ci.push_next(&mut ext);
             }
@@ -430,7 +437,11 @@ impl Queue {
         let bind = vk::PipelineBindPoint::COMPUTE;
         d.cmd_bind_pipeline(self.cmd, bind, self.pipeline);
         d.cmd_bind_descriptor_sets(self.cmd, bind, self.layout, 0, &sets, &[]);
-        d.cmd_dispatch(self.cmd, kernel.groups[0], kernel.groups[1], 1);
+        if let Some([x, y]) = kernel.groups {
+            d.cmd_dispatch(self.cmd, x, y, 1);
+        } else {
+            d.cmd_dispatch_indirect(self.cmd, self.buffers[0].handle, 0);
+        }
         if self.shared.is_some() {
             d.cmd_pipeline_barrier(
                 self.cmd,
@@ -469,6 +480,10 @@ impl Queue {
         };
     }
     fn dispatch(&mut self) -> R<()> {
+        self.submit()?;
+        self.wait()
+    }
+    fn submit(&mut self) -> R<()> {
         // SAFETY: single owner, prerecording fixes all bindings. Poison on
         // failure so a failed fence wait can never lead to host reuse.
         self.failed = true;
@@ -478,7 +493,14 @@ impl Queue {
             let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
             d.reset_fences(&[self.done])
                 .and_then(|_| d.queue_submit(self.queue, &submits, self.done))
-                .and_then(|_| d.wait_for_fences(&[self.done], true, u64::MAX))
+                .map_err(|e| format!("mixed submit: {e:?}"))
+        }
+    }
+    fn wait(&mut self) -> R<()> {
+        // SAFETY: same exclusive queue and submitted fence.
+        unsafe {
+            self.device
+                .wait_for_fences(&[self.done], true, u64::MAX)
                 .map_err(|e| format!("mixed dispatch: {e:?}"))?;
             self.failed = false;
             Ok(())
