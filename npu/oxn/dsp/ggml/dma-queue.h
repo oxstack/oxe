@@ -152,14 +152,16 @@ bool        dma_queue_push_fallback_1d(dma_queue * q, dma_data ddata, size_t dst
 
 // TODO: technically we don't need these and could use Q6_dmstart/wait/etc instead
 // but those do not seem to always compiler properly.
+// The hardware reads the descriptor through its address. Keep all descriptor
+// stores before release and keep the compiler from reusing loads across DMA.
 static inline void dmstart(void * next) {
-    asm volatile(" release(%0):at" : : "r"(next));
-    asm volatile(" dmstart(%0)" : : "r"(next));
+    asm volatile(" release(%0):at" : : "r"(next) : "memory");
+    asm volatile(" dmstart(%0)" : : "r"(next) : "memory");
 }
 
 static inline void dmlink(void * cur, void * next) {
-    asm volatile(" release(%0):at" : : "r"(next));
-    asm volatile(" dmlink(%0, %1)" : : "r"(cur), "r"(next));
+    asm volatile(" release(%0):at" : : "r"(next) : "memory");
+    asm volatile(" dmlink(%0, %1)" : : "r"(cur), "r"(next) : "memory");
 }
 
 static inline unsigned int dmpoll(void) {
@@ -315,6 +317,8 @@ static inline dma_data dma_ring_pop(dma_ring * r) {
         }
     }
 
+    // The already-done path skips dmpoll and its compiler memory barrier.
+    asm volatile("" ::: "memory");
     htp_trace_event_stop(r->trace, HTP_TRACE_EVT_DMA, r->pop_idx);
 
     r->pop_idx = (r->pop_idx + 1) & r->idx_mask;
