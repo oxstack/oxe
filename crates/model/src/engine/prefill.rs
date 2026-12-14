@@ -15836,6 +15836,24 @@ impl<'a> Engine<'a> {
         let rows = rows.start * g..rows.end * g;
         let mut best = (f32::NEG_INFINITY, u32::MAX);
         let chunk = self.plan.head_chunk;
+        if let Some(ids) = self.head_rows.first() {
+            for r in super::restricted::panels(ids, g, rows) {
+                // SAFETY: disjoint aligned subsets of the same worker range as below.
+                unsafe {
+                    gemv_raw(
+                        w.qtype(),
+                        de,
+                        self.logits.at(0, r.clone()).as_mut_ptr(),
+                        w.rows_ptr(0, r.start),
+                        pf.act_k.p(0),
+                        r.len(),
+                    )
+                };
+            }
+            // SAFETY: worker tid owns this slot. The caller ignores argmax.
+            unsafe { pf.argmax.s(tid * 16..tid * 16 + 1)[0] = best };
+            return;
+        }
         let mut r0 = rows.start;
         while r0 < rows.end {
             let nn = chunk.min(rows.end - r0);

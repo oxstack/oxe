@@ -43,6 +43,7 @@ mod kv8;
 pub mod long_ctx;
 pub mod pfattn;
 mod prefill;
+mod restricted;
 use kv8::Kv8Scratch;
 pub use kv8::{KvType, PvMode};
 pub use pfattn::{AutoPolicy, GParams, PfAttn, PfKernel, PfPath, PgMk};
@@ -1172,6 +1173,7 @@ pub struct Engine<'a> {
     #[cfg(feature = "hyperdrive")]
     gpu: crate::hyperdrive::Target,
     planes: std::sync::OnceLock<PlaneHead>,
+    head_rows: Vec<Vec<u32>>,
     argmax_scopes: std::sync::Arc<AtomicUsize>,
     pub plan: &'a Plan,
     ws: &'a WeightStore,
@@ -2422,6 +2424,7 @@ impl<'a> Engine<'a> {
             #[cfg(feature = "hyperdrive")]
             gpu: crate::hyperdrive::Target::new(),
             planes: std::sync::OnceLock::new(),
+            head_rows: Vec::new(),
             argmax_scopes: std::sync::Arc::default(),
             argmax: LBuf {
                 raw: Raw::new(&state, argmax.0, argmax.1),
@@ -12128,6 +12131,32 @@ impl<'a> Engine<'a> {
             .is_some_and(|p| p.cpu_f32_selected(w.ptr, true));
         #[cfg(not(feature = "npu-prefill"))]
         let alternate = false;
+        if !mtp && !self.head_rows.is_empty() {
+            let g = if w.is_f32() { 1 } else { w.qtype().nr() };
+            for (ln, ts) in tss.iter_mut().enumerate() {
+                if mask & (1 << ln) == 0 {
+                    continue;
+                }
+                let act = if w.is_f32() {
+                    std::ptr::null()
+                } else {
+                    ts.acts.get(w.qtype(), &ts.xn)
+                };
+                for r in restricted::panels(&self.head_rows[ln + lane_off], g, rows.clone()) {
+                    // SAFETY: panel ranges are disjoint subsets of this worker's head partition.
+                    let dst = unsafe { self.logits.at(ln + lane_off, r.clone()) };
+                    self.mv(&w, 0, r, dst.as_mut_ptr(), ts.xn.as_ptr(), act);
+                }
+                // No argmax consumer: the server masks and samples in vocabulary order.
+                // SAFETY: same per-thread slots as the exhaustive head below.
+                unsafe {
+                    self.argmax
+                        .at(ln + lane_off, tid * 16..tid * 16 + 2)
+                        .fill((f32::NEG_INFINITY, u32::MAX));
+                }
+            }
+            return;
+        }
         let mut selected = false;
         if !alternate
             && d.arch == "minicpm5_moe"
@@ -14150,6 +14179,67 @@ mod w5c_tests {
                     check(tree, if winner == 2 { fork } else { 8 });
                 }
             }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn restricted_head_forward_bits() {
+        let dir = std::env::temp_dir().join(format!("oxe-legal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for nanbeige in [false, true] {
+            let path = dir.join(format!("{nanbeige}.gguf"));
+            if nanbeige {
+                write_nanbeige_mini_model(&path, false);
+            } else {
+                write_minicpm5_6layer_model(&path);
+            }
+            let (plan, ws, pool) = load_test_parts(&path, 4);
+            let make = || {
+                Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: 8,
+                        mtp: None,
+                        kv_type: None,
+                    },
+                )
+                .unwrap()
+            };
+            let full = make();
+            let mut sparse = make();
+            let ids = vec![0, 1, 8, 31, plan.desc.n_vocab as u32 - 1];
+            let check = |a: &[f32], b: &[f32]| {
+                for &id in &ids {
+                    assert_eq!(a[id as usize].to_bits(), b[id as usize].to_bits());
+                }
+            };
+            full.prefill(&pool, &[7, 4, 5], 8);
+            sparse.with_head_rows(std::slice::from_ref(&ids), |e| {
+                e.prefill(&pool, &[7, 4, 5], 8)
+            });
+            check(full.logits(), sparse.logits());
+            full.step(&pool, 9);
+            sparse.with_head_rows(std::slice::from_ref(&ids), |e| e.step(&pool, 9));
+            check(full.logits(), sparse.logits());
+            let toks = [4, 23, 5, 17, 9];
+            let parents = [-1, 0, 1, 0, 3];
+            full.verify_tree(&pool, &toks, &parents);
+            sparse.with_head_rows(
+                &[ids.clone(), vec![], ids.clone(), vec![], ids.clone()],
+                |e| e.verify_tree(&pool, &toks, &parents),
+            );
+            for ln in [0, 2, 4] {
+                check(full.logits_lane(ln), sparse.logits_lane(ln));
+            }
+            for e in [&full, &sparse] {
+                e.commit_tree(&[0, 3, 4]);
+                e.step(&pool, 13);
+            }
+            assert!(same_bits(full.logits(), sparse.logits()));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

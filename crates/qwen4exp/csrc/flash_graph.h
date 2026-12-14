@@ -188,6 +188,7 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src);
 // position (tokens in the state) and the recurrent snapshot (GDN conv/ssm + PLE history; KV and
 // the indexer cache stay in place). restore: pos <= current position; the state becomes that after
 // token pos-1 (the snapshot must have been taken at pos).
+void fg_head_rows(fg_ctx * c, int lane, const uint32_t * ids, size_t n);
 uint32_t fg_ctx_pos(const fg_ctx * c);
 // raw state (fg_ctx_state_bytes bytes) and the token history: save / load a whole sequence state
 void * fg_ctx_state_data(fg_ctx * c);
@@ -318,6 +319,7 @@ int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, f
 
 // Speculative tree verification & batched top-K MTP drafting (flash_mtp.inc)
 int fg_verify_tree(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int n_threads, float * logits_all, float * h_all);
+int fg_verify_legal(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int nth, float * scores, size_t count);
 int fg_verify_tree_argmax(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int n_threads, int32_t * argmax_out, float * h_all);
 int fg_commit_tree(fg_ctx * c, const int32_t * path, int m);
 int fg_mtp_step_topk(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t pos0, int n_threads,
