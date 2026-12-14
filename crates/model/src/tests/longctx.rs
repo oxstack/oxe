@@ -147,10 +147,12 @@ fn synth_state_shift(e: &Engine, n_pos: usize, rec: &[u8], shift: usize) -> Vec<
                 }
             }
         }
-        if kv.v8() {
+        if kv.packed_v() {
             for h in 0..kvh {
                 for p in 0..n_pos {
-                    b.extend(q8(&synth_row(ai, h, p + shift, hd, false)));
+                    let off = b.len();
+                    b.resize(off + kv.packed_v_bytes(hd), 0);
+                    kv.pack_v(&synth_row(ai, h, p + shift, hd, false), &mut b[off..]);
                 }
             }
         } else {
@@ -244,7 +246,13 @@ fn long_ctx_validation_and_buffer_sizing() {
 
     let (dir, plan, ws, _, pool) = long_parts("size", 2, false);
     let d = &plan.desc;
-    for kv in [KvType::F16, KvType::K8, KvType::V8, KvType::KV8] {
+    for kv in [
+        KvType::F16,
+        KvType::K8,
+        KvType::V8,
+        KvType::KV8,
+        KvType::K8V4,
+    ] {
         for n in [512usize, 32_768, 40_001, 65_536, 131_072, 262_144] {
             for lanes in [0usize, 4] {
                 let e = long_engine(&plan, &ws, n, kv, lanes, None);
@@ -261,7 +269,13 @@ fn long_ctx_validation_and_buffer_sizing() {
     let q = ctx_mem(d, 65_536, KvType::KV8, 1, 1, 1).kv_per_pos;
     assert_eq!((f, q), (2 * 2 * 128 * 2, 2 * 2 * 136));
     // state_bytes == the bytes write_state writes, every KV type (the prefix store's floor check)
-    for kv in [KvType::F16, KvType::K8, KvType::V8, KvType::KV8] {
+    for kv in [
+        KvType::F16,
+        KvType::K8,
+        KvType::V8,
+        KvType::KV8,
+        KvType::K8V4,
+    ] {
         let e = long_engine(&plan, &ws, 1024, kv, 0, None);
         for t in 0..37u32 {
             e.step(&pool, t % 64);
@@ -499,7 +513,13 @@ fn long_ctx_decode_verify_rollback_every_kv_type_at_70k() {
     let n_ctx = 131_072;
     let toks = [7u32, 21, 3, 50, 11, 4];
     let mut base = 0f32;
-    for kv in [KvType::F16, KvType::K8, KvType::V8, KvType::KV8] {
+    for kv in [
+        KvType::F16,
+        KvType::K8,
+        KvType::V8,
+        KvType::KV8,
+        KvType::K8V4,
+    ] {
         let a = long_engine(&plan, &ws, n_ctx, kv, 4, None);
         let rec = rec_bytes(&a, &pool);
         let blob = synth_state(&a, n_pos, &rec);
@@ -618,7 +638,13 @@ fn long_ctx_decode_verify_rollback_every_kv_type_at_70k() {
 fn long_ctx_state_round_trip_beyond_32k() {
     let (dir, plan, ws, _, pool) = long_parts("rt", 2, false);
     let n_pos = 40_960;
-    for kv in [KvType::F16, KvType::K8, KvType::V8, KvType::KV8] {
+    for kv in [
+        KvType::F16,
+        KvType::K8,
+        KvType::V8,
+        KvType::KV8,
+        KvType::K8V4,
+    ] {
         let a = long_engine(&plan, &ws, 65_536, kv, 0, None);
         let rec = rec_bytes(&a, &pool);
         a.read_state(&mut &synth_state(&a, n_pos, &rec)[..], n_pos)
@@ -749,7 +775,13 @@ fn state_blocks_round_trip_bitwise() {
     for mtp in [false, true] {
         let (dir, plan, ws, mw, pool) = long_parts(if mtp { "p2rt-mtp" } else { "p2rt" }, 2, mtp);
         let a: Vec<u32> = (0..700).map(|i| (i * 13 + 7) % 64).collect();
-        for kv in [KvType::F16, KvType::K8, KvType::V8, KvType::KV8] {
+        for kv in [
+            KvType::F16,
+            KvType::K8,
+            KvType::V8,
+            KvType::KV8,
+            KvType::K8V4,
+        ] {
             let decode = |e: &Engine, n: usize| -> Vec<Vec<f32>> {
                 let mut tok = 5u32;
                 (0..n)
@@ -760,7 +792,8 @@ fn state_blocks_round_trip_bitwise() {
                     .collect()
             };
             let lanes = if mtp { 2 } else { 0 };
-            let src = long_engine(&plan, &ws, 1024, kv, lanes, mw.as_ref());
+            let src_ctx = if kv == KvType::K8V4 { 131072 } else { 1024 };
+            let src = long_engine(&plan, &ws, src_ctx, kv, lanes, mw.as_ref());
             // turn checkpoint at 600 (taken while prefilling), head at 700
             src.prefill(&pool, &a[..600], 256).unwrap();
             let turn = src.save_recurrent();
@@ -797,7 +830,8 @@ fn state_blocks_round_trip_bitwise() {
                 (700usize, &head, &want_state, &want),
                 (600, &turn_s, &want_turn_state, &want_turn),
             ] {
-                let dst = long_engine(&plan, &ws, 1024, kv, lanes, mw.as_ref());
+                let dst_ctx = if kv == KvType::K8V4 { 262144 } else { 1024 };
+                let dst = long_engine(&plan, &ws, dst_ctx, kv, lanes, mw.as_ref());
                 // a used engine (other content first): the load must not depend on what was there
                 dst.prefill(
                     &pool,

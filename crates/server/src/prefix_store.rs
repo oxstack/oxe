@@ -1046,6 +1046,40 @@ mod v055_prefix_sam_tests {
     use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
 
     #[test]
+    fn mixed_kv_restart_isolation_and_eviction() {
+        use crate::state_store::{chain, Identity};
+        use model::engine::KvType;
+        let dir = std::env::temp_dir().join(format!("oxe-kv-restart-{}", std::process::id()));
+        let tokens = vec![9; 256];
+        let replacement = vec![8; 256];
+        let mut keys = std::collections::HashSet::new();
+        for flag in ["f16", "q8_0", "q4_0"] {
+            let id = KvType::parse(flag).unwrap().state_tag();
+            let state = Identity::new("model", &id, 256, "", "", false);
+            assert!(keys.insert(chain(&state.hash, &tokens).pop().unwrap()));
+            let open = || PrefixStore::open(&dir, id.clone(), 3000, 16).unwrap();
+            let mut st = open();
+            assert!(!st.contains(&tokens));
+            st.save_async(tokens.clone(), vec![1; 1024]);
+            st.flush();
+            assert!(open().contains(&tokens));
+        }
+        let id = KvType::K8V4.state_tag();
+        let mut st = PrefixStore::open(&dir, id.clone(), 3000, 16).unwrap();
+        st.save_async(replacement.clone(), vec![2; 1024]);
+        st.flush();
+        let restarted = PrefixStore::open(&dir, id, 3000, 16).unwrap();
+        assert!(restarted.contains(&replacement));
+        assert!(!restarted.contains(&tokens));
+        for kv in [KvType::F16, KvType::KV8] {
+            assert!(PrefixStore::open(&dir, kv.state_tag(), 3000, 16)
+                .unwrap()
+                .contains(&tokens));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn load_and_seed_populates_workspace_sam_on_cold_restart_and_skips_ephemeral() {
         let dir = std::env::temp_dir().join(format!(
             "oxe-v055-pfx-sam-{}-{}",

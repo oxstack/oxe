@@ -1548,6 +1548,78 @@ impl OxeEngine {
     pub fn ctx_mem(&self) -> model::engine::CtxMem {
         self.eng.ctx_mem()
     }
+    /// Sample before loading weights so already faulted pages are not billed twice.
+    pub fn launch_headroom(
+        path: &Path,
+        ctx: usize,
+        park: usize,
+        dec: usize,
+        pf: usize,
+    ) -> std::result::Result<Option<usize>, String> {
+        use model::engine::{ctx_mem, validate_n_ctx, KvType};
+        if validate_n_ctx(ctx, 0)? < crate::cow_pool::LONG_CTX {
+            return Ok(None);
+        }
+        let free = crate::cow_pool::headroom();
+        let source = model::load::source_path(path);
+        let g = gguf::Gguf::open(&source).map_err(|e| e.to_string())?;
+        let d = model::desc::ModelDesc::from_header(&g.header)?;
+        let capacity = validate_n_ctx(ctx, d.n_ctx_train)?;
+        let kv = KvType::for_model(&d)?;
+        // Estimate the single lane before repacking. Recheck with the actual
+        // verify lanes, draft and arena lengths before accepting HTTP traffic.
+        let base = ctx_mem(&d, capacity, kv, d.n_attention(), 1, 1);
+        let file = std::fs::metadata(&source).map_err(|e| e.to_string())?.len();
+        let weights = usize::try_from(file).map_err(|_| "weight size overflow")?;
+        crate::cow_pool::require(
+            free,
+            &[
+                weights,
+                base.total(dec, pf),
+                park,
+                crate::cow_pool::reserve(capacity),
+            ],
+        )?;
+        Ok(free)
+    }
+
+    pub fn admit_launch(
+        &self,
+        free: Option<usize>,
+        park: usize,
+        sidecar: Option<&Path>,
+    ) -> std::result::Result<(), String> {
+        let m = self.ctx_mem();
+        if m.n_ctx < crate::cow_pool::LONG_CTX {
+            return Ok(());
+        }
+        let weights = self.eng.weights().arena.len();
+        let draft = if let Some(d) = &self.dflash2 {
+            // DFlash2 weight_bytes includes the sliding KV allocation.
+            d.model.weight_bytes()
+        } else if let Some(d) = &self.dspark {
+            d.model
+                .weight_bytes()
+                .saturating_add(d.kv_row_bytes().saturating_mul(m.n_ctx))
+        } else if self.mtp.is_some() {
+            let bytes = sidecar
+                .map(std::fs::metadata)
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .map_or(0, |s| s.len());
+            usize::try_from(bytes).map_err(|_| "sidecar size overflow")?
+        } else {
+            0
+        };
+        let scratch = self.batch_scratch_bytes(1).saturating_sub(m.decode_scratch);
+        let floor = crate::cow_pool::reserve(m.n_ctx);
+        let arenas = self.eng.arena_bytes();
+        let required =
+            crate::cow_pool::require(free, &[weights, draft, arenas, scratch, park, floor])?;
+        eprintln!("oxe-server: long context admission bytes weights={weights} draft={draft} arenas={arenas} scratch={scratch} park={park} reserve={floor} total={required}");
+        Ok(())
+    }
+
     /// The MTP driver after a recurrent restore: the snapshot's exact driver state (G3); a
     /// snapshot without one (or that does not fit) only re-syncs (drafts only, output unchanged).
     fn restore_mtp(&mut self, m: Option<&MtpState>) {
@@ -2331,6 +2403,28 @@ impl OxeBatchSlot {
 impl Engine for OxeEngine {
     type Snapshot = OxeSnapshot;
 
+    fn admit_request(&mut self, prompt: usize, predict: i64) -> Result<()> {
+        let ctx = self.eng.n_ctx;
+        if ctx < crate::cow_pool::LONG_CTX {
+            return Ok(());
+        }
+        let limit = prompt
+            .saturating_add(usize::try_from(predict).unwrap_or(ctx))
+            .min(ctx);
+        // Reuse already charged anonymous pages. Shared images may remain
+        // pinned across a reset, so their private replacement costs full price.
+        let growth = crate::cow_pool::resident(
+            &self.eng,
+            limit.saturating_sub(self.eng.private_kv_positions()),
+        );
+        let scratch = self.batch_scratch_bytes(1);
+        let floor = crate::cow_pool::reserve(ctx);
+        self.cow_pool
+            .trim_for(growth.saturating_add(scratch).saturating_add(floor));
+        crate::cow_pool::require(crate::cow_pool::headroom(), &[growth, scratch, floor])
+            .map(|_| ())
+            .map_err(EngineError)
+    }
     fn n_ctx(&self) -> usize {
         self.eng.n_ctx
     }

@@ -793,7 +793,7 @@ fn fork_fits(oxe: &OxeEngine, lanes: usize, prefix: usize, longest: usize) -> bo
         available
             >= need
                 .saturating_add(oxe.batch_scratch_bytes(lanes))
-                .saturating_add(crate::cow_pool::RESERVE)
+                .saturating_add(crate::cow_pool::reserve(oxe.n_ctx()))
     })
 }
 
@@ -1008,6 +1008,10 @@ fn admit_primary_slot<E: Engine>(
         return Ok(None);
     }
 
+    if let Err(e) = w.engine.admit_request(n, req.gp.n_predict) {
+        let _ = req.done_tx.send(Err(GenError::Engine(e)));
+        return Ok(None);
+    }
     let t0 = Instant::now();
     let reuse = taint_reuse(req.gp.fast_mode);
     let mut cache_n = 0usize;
@@ -1653,7 +1657,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 break;
             };
             let total_commitment = already_reserved_kv_bytes.saturating_add(needed_kv_bytes);
-            if avail.saturating_sub(crate::cow_pool::RESERVE) < total_commitment {
+            if avail.saturating_sub(crate::cow_pool::reserve(n_ctx)) < total_commitment {
                 break;
             }
             let Some(req) = st.batch.pop_pending() else {

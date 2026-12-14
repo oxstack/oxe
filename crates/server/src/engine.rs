@@ -173,6 +173,10 @@ pub trait Engine: Send + 'static {
 
     /// Maximum sequence length (KV slots).
     fn n_ctx(&self) -> usize;
+    /// Check remaining memory commitments before mutating the primary slot.
+    fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
+        Ok(())
+    }
     fn n_vocab(&self) -> usize;
     /// Number of tokens currently in the state.
     fn n_past(&self) -> usize;

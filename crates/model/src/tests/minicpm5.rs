@@ -377,7 +377,7 @@ fn minicpm5_determinism_prefill_verify_kv8_and_state_roundtrip() {
     assert!(same_state(&dec.dump_state(), &pf.dump_state()));
 
     // 3. Batched prefill (>4 tokens) + KV8 + snapshot/restore + write_state/read_state
-    for kv in [KvType::F16, KvType::KV8] {
+    for kv in [KvType::F16, KvType::KV8, KvType::K8V4] {
         let e1 = Engine::with_options(
             &plan,
             &ws,

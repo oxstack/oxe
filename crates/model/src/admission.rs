@@ -248,7 +248,7 @@ mod tests {
     fn components_add_up_to_the_engine_total() {
         for mtp in [false, true] {
             let (dir, g) = header("sum", mtp);
-            for kv in [KvType::F16, KvType::KV8] {
+            for kv in [KvType::F16, KvType::KV8, KvType::K8V4] {
                 let r = report(
                     &g.header,
                     &Request {
