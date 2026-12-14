@@ -1,0 +1,30 @@
+#version 460
+// Four adjacent NHWC pixels by four outputs. Weights use the CPU's
+// [output block][tap][input channel][16] packing, following the bias.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0,std430) readonly buffer A { int h,w,k,n; vec4 a[]; };
+layout(binding=1,std430) readonly buffer B { vec4 b[]; };
+layout(binding=2,std430) writeonly buffer C { vec4 c[]; };
+void main(){
+    int i=int(gl_GlobalInvocationID.y)*4, j=int(gl_GlobalInvocationID.x);
+    if(i>=h*w || j>=n/4) return;
+    vec4 acc[4]=vec4[4](b[j],b[j],b[j],b[j]);
+    for(int t=0;t<9;t++){
+        int y=i/w+t/3-1;
+        if(y<0||y>=h)continue;
+        for(int z=0;z<k;z+=4){
+            int base=n/4+((j/4*9+t)*k+z)*4+j%4;
+            vec4 w0=b[base],w1=b[base+4],w2=b[base+8],w3=b[base+12];
+            for(int r=0;r<4;r++){
+                int x=i%w+r+t%3-1;
+                if(x<0||x>=w)continue;
+                vec4 u=a[(y*w+x)*(k/4)+z/4];
+                acc[r]=fma(u.xxxx,w0,acc[r]);
+                acc[r]=fma(u.yyyy,w1,acc[r]);
+                acc[r]=fma(u.zzzz,w2,acc[r]);
+                acc[r]=fma(u.wwww,w3,acc[r]);
+            }
+        }
+    }
+    for(int r=0;r<4;r++)c[(i+r)*(n/4)+j]=acc[r];
+}

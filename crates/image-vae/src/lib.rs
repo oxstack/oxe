@@ -1,4 +1,4 @@
-//! FLUX.2 VAE decoder in Rust (std + serde_json only), ported from the decode path of
+//! FLUX.2 VAE decoder in Rust, ported from the decode path of
 //! sd.cpp (`model/vae/auto_encoder_kl.hpp`, `model/vae/vae.hpp`,
 //! `pipeline/diffusion_engine.cpp`, `runtime/preprocessing.hpp`).
 //!

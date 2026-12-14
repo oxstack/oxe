@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Image engine (FLUX.2 klein DiT): M0 single-stream block prototype, f32 reference and int8 SMMLA fast path"
 
 [dependencies]
+oxe-gpu = { path = "../gpu", features = ["image"] }
 gguf = { path = "../gguf" }
 sched = { path = "../sched" }
 int8-gemm = { path = "../int8-gemm" }

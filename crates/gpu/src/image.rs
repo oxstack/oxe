@@ -1,0 +1,442 @@
+//! Synchronous image kernels. No FastRPC imports or integer-dot requirements.
+use super::*;
+use half::{f16, slice::HalfFloatSliceExt};
+
+const CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/conv.spv"));
+const QCOOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qcoop.spv"));
+const QTILE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qtile.spv"));
+const TILE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tile.spv"));
+const COOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coop.spv"));
+
+pub fn explicit() -> bool {
+    std::env::var("OXE_IMAGE_VULKAN").as_deref() == Ok("on")
+}
+pub fn enabled() -> bool {
+    matches!(
+        std::env::var("OXE_IMAGE_VULKAN").as_deref(),
+        Err(std::env::VarError::NotPresent) | Ok("auto" | "on")
+    )
+}
+
+// SAFETY: the extension and its feature are checked before querying its shapes.
+unsafe fn supports_coop(ctx: &Context, p: vk::PhysicalDevice) -> bool {
+    use vk::ComponentTypeKHR as T;
+    let i = &ctx.instance;
+    if !i.enumerate_device_extension_properties(p).is_ok_and(|ext| {
+        ext.iter()
+            .any(|e| e.extension_name_as_c_str().ok() == Some(khr::cooperative_matrix::NAME))
+    }) {
+        return false;
+    }
+    let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut stages = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
+    i.get_physical_device_properties2(
+        p,
+        &mut vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut sub)
+            .push_next(&mut stages),
+    );
+    let mut f = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+    i.get_physical_device_features2(
+        p,
+        &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f),
+    );
+    sub.subgroup_size == 32
+        && stages
+            .cooperative_matrix_supported_stages
+            .contains(vk::ShaderStageFlags::COMPUTE)
+        && f.cooperative_matrix != 0
+        && khr::cooperative_matrix::Instance::new(&ctx._entry, i)
+            .get_physical_device_cooperative_matrix_properties(p)
+            .is_ok_and(|props| {
+                props.iter().any(|s| {
+                    (s.m_size, s.n_size, s.k_size) == (8, 8, 8)
+                        && s.scope == vk::ScopeKHR::SUBGROUP
+                        && s.saturating_accumulation == 0
+                        && (s.a_type, s.b_type, s.c_type, s.result_type)
+                            == (T::FLOAT16, T::FLOAT16, T::FLOAT32, T::FLOAT32)
+                })
+            })
+}
+
+fn open(code: &'static [u8], lengths: [usize; 3], groups: [u32; 2]) -> Option<Queue> {
+    if code.is_empty() || groups.iter().any(|&v| v == 0 || v > 65535) {
+        return None;
+    }
+    // SAFETY: each private caller checks the exact shader layout and dispatch
+    // bounds. Context owns the loader until after Queue's device teardown.
+    unsafe {
+        // Avoid a loader search for every layer on a CPU-only host.
+        static LOADER: std::sync::OnceLock<Option<Entry>> = std::sync::OnceLock::new();
+        let entry = LOADER.get_or_init(|| Entry::load().ok()).clone()?;
+        let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
+        let instance = entry
+            .create_instance(
+                &vk::InstanceCreateInfo::default().application_info(&app),
+                None,
+            )
+            .ok()?;
+        let ctx = Context {
+            _entry: entry,
+            instance,
+        };
+        let i = &ctx.instance;
+        let (p, family) = i
+            .enumerate_physical_devices()
+            .ok()?
+            .into_iter()
+            .find_map(|p| {
+                let prop = i.get_physical_device_properties(p);
+                if prop.api_version < vk::API_VERSION_1_2
+                    || prop.device_type == vk::PhysicalDeviceType::CPU
+                    || lengths
+                        .iter()
+                        .any(|&l| l > prop.limits.max_storage_buffer_range as usize)
+                {
+                    return None;
+                }
+                i.get_physical_device_queue_family_properties(p)
+                    .iter()
+                    .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                    .map(|q| (p, q as u32))
+            })?;
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&[1.])];
+        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        let mut storage =
+            vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
+        let mut fp = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
+        let mut coop =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        // SPIR-V cooperative matrix modules use the Vulkan memory model.
+        let mut memory_model =
+            vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
+        let exts = [khr::cooperative_matrix::NAME.as_ptr()];
+        if code != CONV {
+            info = info.push_next(&mut storage).push_next(&mut fp);
+        }
+        if code == COOP || code == QCOOP {
+            if !supports_coop(&ctx, p) {
+                return None;
+            }
+            info = info
+                .push_next(&mut coop)
+                .push_next(&mut memory_model)
+                .enabled_extension_names(&exts);
+        }
+        let device = i.create_device(p, &info, None).ok()?;
+        Queue::from_device(
+            ctx,
+            device,
+            p,
+            family,
+            None,
+            Kernel {
+                lengths,
+                code,
+                groups: Some(groups),
+                cache_readback: true,
+            },
+        )
+        .ok()
+    }
+}
+
+impl Queue {
+    // SAFETY: internal callers use only plain numeric types. All mappings
+    // start aligned and are exclusively borrowed between fence waits.
+    unsafe fn mapped<T>(&mut self, index: usize) -> &mut [T] {
+        let b = &self.buffers[index];
+        std::slice::from_raw_parts_mut(
+            b.mapped.unwrap().as_ptr().cast(),
+            b.len / std::mem::size_of::<T>(),
+        )
+    }
+    fn shape(&mut self, shape: [usize; 4]) {
+        // SAFETY: both shaders reserve 16 bytes before the activation data.
+        unsafe {
+            self.mapped::<u32>(0)[..4].copy_from_slice(&shape.map(|v| v as u32));
+        }
+    }
+    fn read(&mut self, offset: usize, out: &mut [f32]) {
+        // SAFETY: called only after a successful fence wait.
+        unsafe {
+            out.copy_from_slice(&self.mapped::<f32>(2)[offset..offset + out.len()]);
+        }
+    }
+}
+
+/// One bounded set of reusable staging buffers per decode.
+#[derive(Default)]
+pub struct Convolver {
+    cached: Option<([usize; 3], Queue)>,
+    unavailable: bool,
+    pub calls: usize,
+}
+impl Convolver {
+    /// CPU-packed 3x3 weights, 16 output channels per block.
+    pub fn run(
+        &mut self,
+        x: &[f32],
+        w: usize,
+        k: usize,
+        weights: &[f32],
+        bias: &[f32],
+        out: &mut [f32],
+    ) -> bool {
+        let n = bias.len();
+        if self.unavailable
+            || !(4..=8192).contains(&w)
+            || !w.is_multiple_of(4)
+            || !(4..=512).contains(&k)
+            || !k.is_multiple_of(4)
+            || !(16..=512).contains(&n)
+            || !n.is_multiple_of(16)
+            || weights.len() != 9 * k * n
+            || !x.len().is_multiple_of(w * k)
+        {
+            return false;
+        }
+        let h = x.len() / (w * k);
+        if !(1..=8192).contains(&h) || out.len() != h * w * n {
+            return false;
+        }
+        // At most 32 MiB per plane including the two halo rows.
+        let rows = ((32 << 20) / (4 * w * k.max(n))).min(64);
+        if rows < 3 {
+            return false;
+        }
+        let lengths = [
+            16 + 4 * rows * w * k,
+            4 * (weights.len() + n),
+            4 * rows * w * n,
+        ];
+        if self.cached.as_ref().is_none_or(|(l, _)| *l != lengths) {
+            self.cached = None;
+            let Some(q) = open(
+                CONV,
+                lengths,
+                [n.div_ceil(32) as u32, (w * rows).div_ceil(32) as u32],
+            ) else {
+                self.unavailable = true;
+                return false;
+            };
+            self.cached = Some((lengths, q));
+        }
+        let q = &mut self.cached.as_mut().unwrap().1;
+        // SAFETY: exact lengths checked above. No dispatch is pending.
+        unsafe {
+            let b = q.mapped::<f32>(1);
+            b[..n].copy_from_slice(bias);
+            b[n..].copy_from_slice(weights);
+        }
+        for start in (0..h).step_by(rows - 2) {
+            let end = (start + rows - 2).min(h);
+            let lo = start.saturating_sub(1);
+            let hi = (end + 1).min(h);
+            q.shape([hi - lo, w, k, n]);
+            // SAFETY: hi-lo <= rows, after the four-word header.
+            unsafe {
+                q.mapped::<f32>(0)[4..4 + (hi - lo) * w * k]
+                    .copy_from_slice(&x[lo * w * k..hi * w * k]);
+            }
+            if q.dispatch().is_err() {
+                self.cached = None;
+                self.unavailable = true;
+                return false;
+            }
+            q.read((start - lo) * w * n, &mut out[start * w * n..end * w * n]);
+        }
+        self.calls += 1;
+        true
+    }
+}
+
+/// A projection is split along M. The same packed weights serve every panel.
+pub fn project(x: &[f32], weights: &[f32], k: usize, n: usize) -> Option<Vec<f32>> {
+    if !enabled() || k.checked_mul(n)? != weights.len() {
+        return None;
+    }
+    gemm(x, k, n, 0, |q| {
+        // SAFETY: exactly k*n half values, before submission.
+        unsafe {
+            q.mapped::<f16>(1).convert_from_f32_slice(weights);
+        }
+    })
+}
+
+/// Borrowed GGML rows in output-major order.
+#[derive(Clone, Copy)]
+pub enum Quantized<'a> {
+    Q4K(&'a [u8]),
+    Q8(&'a [u8]),
+}
+
+pub fn project_quantized(
+    x: &[f32],
+    weights: Quantized<'_>,
+    k: usize,
+    n: usize,
+) -> Option<Vec<f32>> {
+    let (format, bytes, block, size) = match weights {
+        Quantized::Q4K(b) => (4, b, 256, 144),
+        Quantized::Q8(b) => (8, b, 32, 34),
+    };
+    if !enabled()
+        || !k.is_multiple_of(block)
+        || bytes.len() != (k / block).checked_mul(n)?.checked_mul(size)?
+    {
+        return None;
+    }
+    gemm(x, k, n, format, |q| q.write(1, bytes))
+}
+
+fn gemm(
+    x: &[f32],
+    k: usize,
+    n: usize,
+    format: usize,
+    pack: impl FnOnce(&mut Queue),
+) -> Option<Vec<f32>> {
+    if !(32..=16384).contains(&k)
+        || !(32..=16384).contains(&n)
+        || !k.is_multiple_of(32)
+        || !n.is_multiple_of(32)
+        || !x.len().is_multiple_of(k)
+        || k * n > 64 << 20
+    {
+        return None;
+    }
+    let m = x.len() / k;
+    if !(256..=131072).contains(&m) || m * n > 512 << 20 {
+        return None;
+    }
+    let rows = m.next_multiple_of(32).min(2048);
+    let (coop, tile, len) = match format {
+        4 => (QCOOP, QTILE, k * n / 256 * 144),
+        8 => (QCOOP, QTILE, k * n / 32 * 34),
+        _ => (COOP, TILE, 2 * k * n),
+    };
+    let lengths = [16 + 2 * rows * k, len, 4 * rows * n];
+    let groups = [(n / 32) as u32, (rows / 32) as u32];
+    let mut q = open(coop, lengths, groups).or_else(|| open(tile, lengths, groups))?;
+    pack(&mut q);
+    let mut out = Vec::new();
+    out.try_reserve_exact(m * n).ok()?;
+    out.resize(m * n, 0.);
+    for (input, output) in x.chunks(rows * k).zip(out.chunks_mut(rows * n)) {
+        q.shape([(input.len() / k).next_multiple_of(32), k, n, format]);
+        // SAFETY: binding 0 holds rows*k halves after a 16-byte header.
+        let a = unsafe { &mut q.mapped::<f16>(0)[8..] };
+        a[..input.len()].convert_from_f32_slice(input);
+        a[input.len()..input.len().next_multiple_of(32 * k)].fill(f16::ZERO);
+        q.dispatch().ok()?;
+        q.read(0, output);
+        if output.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn invalid_shapes_fall_back_before_upload() {
+        assert!(project(&[], &[], usize::MAX, 32).is_none());
+        assert!(project(&[0.; 32 * 255], &[0.; 32 * 32], 32, 32).is_none());
+        assert!(project_quantized(&[], Quantized::Q4K(&[0; 144]), 256, 32).is_none());
+        assert!(project_quantized(&[], Quantized::Q8(&[]), 0, usize::MAX).is_none());
+        assert!(!Convolver::default().run(&[], usize::MAX, 4, &[], &[], &mut []));
+    }
+
+    #[test]
+    #[ignore = "requires cooperative matrix and tiled Vulkan"]
+    fn packed_projections() {
+        // Identity input exposes each scale, minimum and code independently.
+        let (m, k, n) = (256, 256, 32);
+        for format in [4, 8] {
+            let mut bytes = vec![];
+            let mut expected = vec![0.; m * n];
+            for col in 0..n {
+                if format == 4 {
+                    bytes.extend([0, 0x3c, 0, 0x38]);
+                    // scales 1,2,3,4,21,38,55,8 and minima 5,6,7,8,25,42,59,12
+                    bytes.extend([65, 130, 195, 4, 69, 134, 199, 8, 0x95, 0xa6, 0xb7, 0xc8]);
+                    bytes.extend((0..128).map(|i| (i + col * 7) as u8));
+                    for r in 0..k {
+                        let g = r / 32;
+                        let packed = (r / 64 * 32 + r % 32 + col * 7) as u8;
+                        let code = (packed >> (4 * (g % 2))) & 15;
+                        expected[r * n + col] = f32::from(code)
+                            * [1., 2., 3., 4., 21., 38., 55., 8.][g]
+                            - 0.5 * [5., 6., 7., 8., 25., 42., 59., 12.][g];
+                    }
+                } else {
+                    for r in 0..k {
+                        if r % 32 == 0 {
+                            bytes.extend([0, 0x38]);
+                        }
+                        let code = (r + col) as u8;
+                        bytes.push(code);
+                        expected[r * n + col] = f32::from(code as i8) * 0.5;
+                    }
+                }
+            }
+            for shader in [QTILE, QCOOP] {
+                let mut q = open(shader, [16 + 2 * m * k, bytes.len(), 4 * m * n], [1, 8]).unwrap();
+                q.shape([m, k, n, format]);
+                q.write(1, &bytes);
+                // SAFETY: first upload to binding 0 after the header.
+                let input = unsafe { &mut q.mapped::<f16>(0)[8..] };
+                input.fill(f16::ZERO);
+                for r in 0..k {
+                    input[r * k + r] = f16::ONE;
+                }
+                q.dispatch().unwrap();
+                let mut out = vec![0.; m * n];
+                q.read(0, &mut out);
+                for (i, (a, b)) in out.iter().zip(&expected).enumerate() {
+                    assert_eq!(a, b, "format={format}, index={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires hardware Vulkan FP16"]
+    fn throughput() {
+        let (m, k, n) = (1152, 4608, 4608);
+        for (name, code) in [("tile", TILE), ("coop", COOP)] {
+            let mut q = open(
+                code,
+                [16 + 2 * m * k, 2 * k * n, 4 * m * n],
+                [(n / 32) as u32, (m / 32) as u32],
+            )
+            .expect(name);
+            q.shape([m, k, n, 0]);
+            // SAFETY: fill both coherent inputs before the first submit.
+            unsafe {
+                q.mapped::<f16>(0)[8..].fill(f16::from_f32(0.125));
+                q.mapped::<f16>(1).fill(f16::from_f32(0.25));
+            }
+            q.dispatch().unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..5 {
+                q.dispatch().unwrap();
+            }
+            let secs = start.elapsed().as_secs_f64() / 5.;
+            let mut y = vec![0.; m * n];
+            q.read(0, &mut y);
+            eprintln!(
+                "{name} {} ms {} TFLOP/s sample {}",
+                secs * 1000.,
+                2. * (m * k * n) as f64 / secs / 1e12,
+                y[0]
+            );
+            assert!(y.iter().all(|&v| v == 144.));
+        }
+    }
+}

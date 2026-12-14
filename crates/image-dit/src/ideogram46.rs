@@ -1,7 +1,26 @@
 //! Compact, single-sample Ideogram 4.6 forward. Padding never enters the graph.
 use crate::reference::dot;
 type Result<T> = std::result::Result<T, String>;
+/// Upper bounds on simultaneously mapped storage, in bytes (VAE, DiT).
+pub fn vulkan_scratch(strict: bool) -> (u64, u64) {
+    if !oxe_gpu::image::enabled() {
+        return (0, 0);
+    }
+    (
+        80 << 20,
+        if strict && !oxe_gpu::image::explicit() {
+            0
+        } else {
+            320 << 20
+        },
+    )
+}
+pub use oxe_gpu::image::{project_quantized, Quantized};
 pub trait Weights {
+    /// Optional native GGML block rows, also readable through tensor on fallback.
+    fn project_packed(&self, _key: &str, _x: &[f32], _k: usize, _o: usize) -> Option<Vec<f32>> {
+        None
+    }
     fn tensor(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>>;
     /// Optional device backend for block linears, in [tokens, channels] order.
     fn project(&self, _name: &str, _x: &[f32], _k: usize, _o: usize) -> Result<Option<Vec<f32>>> {
@@ -18,6 +37,7 @@ pub struct Graph {
     ada: usize,
     threads: usize,
     margin: Option<f32>,
+    vulkan: bool,
 }
 pub struct Context {
     prefix: Vec<f32>,
@@ -351,12 +371,14 @@ impl Graph {
             layers: 34,
             cond: 53248,
             ada: 512,
+            vulkan: oxe_gpu::image::explicit(),
             margin: None,
             threads: threads.clamp(1, 16),
         }
     }
     /// Explicitly enable approximate CPU block GEMMs and bounded tile pruning.
     pub fn accelerated(mut self, turbo: bool) -> Self {
+        self.vulkan = oxe_gpu::image::enabled();
         self.margin = Some(if turbo { 8. } else { 10. });
         self
     }
@@ -383,7 +405,21 @@ impl Graph {
             }
             return Ok(y);
         }
+        let use_gpu = self.vulkan && !bias && x.len() / k >= 256;
+        if use_gpu {
+            if let Some(y) = w.project_packed(&key, x, k, o) {
+                if y.len() != x.len() / k * o {
+                    return Err("packed backend shape mismatch".into());
+                }
+                return Ok(y);
+            }
+        }
         let mat = w.tensor(&key, &[o, k])?;
+        if use_gpu {
+            if let Some(y) = oxe_gpu::image::project(x, &mat, k, o) {
+                return Ok(y);
+            }
+        }
         #[cfg(target_arch = "aarch64")]
         if self.margin.is_some()
             && !bias
@@ -697,6 +733,7 @@ pub fn miniature(threads: usize) -> Graph {
         layers: 2,
         cond: 52,
         ada: 8,
+        vulkan: false,
         margin: None,
         threads: threads.clamp(1, 4),
     }
@@ -899,4 +936,76 @@ fn full_4k_key_walk_has_fixed_score_scratch() {
     // key sequence for just the first query, including the wide accumulator.
     let qkv = [1., 0., 0.75].repeat(65536);
     assert_eq!(online_rows(&qkv, 1, 1, 1, 1, None), [0.75]);
+}
+
+#[test]
+#[ignore = "production dimensions, run with OXE_IMAGE_VULKAN=on"]
+fn vulkan_block_parity() {
+    struct Synthetic;
+    impl Weights for Synthetic {
+        fn tensor(&self, _: &str, shape: &[usize]) -> Result<Vec<f32>> {
+            let scale = 1. / (shape[shape.len() - 1] as f32).sqrt();
+            Ok(if shape.len() == 1 {
+                vec![1.; shape[0]]
+            } else {
+                (0..shape.iter().product::<usize>())
+                    .map(|i| {
+                        (((i as u32).wrapping_mul(2654435761) >> 16) as f32 / 32768. - 1.) * scale
+                    })
+                    .collect()
+            })
+        }
+    }
+
+    let gpu = Graph::native(8);
+    assert!(gpu.vulkan);
+    let cpu = Graph {
+        vulkan: false,
+        ..gpu
+    };
+    for n in [1152, 4224] {
+        let run = |graph: Graph| {
+            let start = std::time::Instant::now();
+            let y = graph.benchmark_block(&Synthetic, n).unwrap();
+            eprintln!(
+                "L={n} vulkan={} {} s",
+                graph.vulkan,
+                start.elapsed().as_secs_f64()
+            );
+            y
+        };
+        let a = run(cpu);
+        let b = run(gpu);
+        let mut max = 0f32;
+        let mut err = 0.;
+        let mut norm = 0.;
+        for (x, y) in a.into_iter().zip(b) {
+            assert!(x.is_finite() && y.is_finite());
+            max = max.max((x - y).abs());
+            err += f64::from(x - y).powi(2);
+            norm += f64::from(x).powi(2);
+        }
+        let rel = (err / norm).sqrt();
+        eprintln!("L={n} relative L2={rel} max={max}");
+        assert!(rel > 0. && rel < 0.05);
+    }
+}
+
+#[test]
+fn wide_projection_fallback() {
+    // All products are exactly representable on both paths. Exercise an
+    // incomplete final tile without needing a Vulkan loader in CI.
+    struct Ones;
+    impl Weights for Ones {
+        fn tensor(&self, _: &str, shape: &[usize]) -> Result<Vec<f32>> {
+            Ok(vec![1.; shape.iter().product()])
+        }
+    }
+    let graph = Graph {
+        vulkan: true,
+        ..miniature(1)
+    };
+    let x = vec![0.25; 257 * 32];
+    let out = graph.linear(&Ones, "proj", &x, 32, 32, false).unwrap();
+    assert_eq!(out, vec![8.; 257 * 32]);
 }

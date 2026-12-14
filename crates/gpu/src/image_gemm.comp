@@ -1,0 +1,94 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#ifdef QCOOP
+#define COOP
+#define QUANT
+#endif
+#ifdef COOP
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#endif
+#ifdef QUANT
+// GGML Q8_0 and Q4_K blocks. Each half scale is two-byte aligned.
+layout(binding=1,std430) readonly buffer B { uint data[]; };
+int octet(int offset){
+    return int(data[offset/4]>>(8*(offset%4)))&255;
+}
+float scaleAt(int offset){
+    return unpackHalf2x16(data[offset/4])[(offset/2)%2];
+}
+float weight(int pos,int format){
+    if(format==8){
+        int base=pos/32*34;
+        return scaleAt(base)*float((octet(base+2+pos%32)^128)-128);
+    }
+    int base=pos/256*144, g=(pos/32)%8, slot=g%4;
+    int lo=octet(base+4+slot), hi=octet(base+8+slot);
+    int extra=octet(base+12+slot);
+    int sc=g<4 ? lo&63 : (extra&15)|((lo>>6)<<4);
+    int mn=g<4 ? hi&63 : (extra>>4)|((hi>>6)<<4);
+    int q=(octet(base+16+g/2*32+pos%32)>>(4*(g%2)))&15;
+    return scaleAt(base)*float(sc*q)-scaleAt(base+2)*float(mn);
+}
+#endif
+#ifdef COOP
+layout(local_size_x=32) in;
+layout(binding=0,std430) readonly buffer A { int m,k,n,pad; float16_t a[]; };
+#ifdef QUANT
+shared float16_t decoded[32*8];
+#else
+layout(binding=1,std430) readonly buffer B { float16_t b[]; };
+#endif
+layout(binding=2,std430) writeonly buffer C { float c[]; };
+// One full subgroup reuses each A and B fragment four times.
+#define ACC coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseAccumulator>
+void main(){
+    int i=int(gl_WorkGroupID.y)*32,j=int(gl_WorkGroupID.x)*32;
+    if(i>=m)return;
+    ACC acc[4][4];
+    for(int r=0;r<4;r++)for(int s=0;s<4;s++)acc[r][s]=ACC(0.);
+    for(int z=0;z<k;z+=8){
+        coopmat<float16_t,gl_ScopeSubgroup,8,8,gl_MatrixUseB> v[4];
+#ifdef QUANT
+        int lane=int(gl_LocalInvocationIndex);
+        for(int t=0;t<8;t++)decoded[lane*8+t]=float16_t(weight((j+lane)*k+z+t,pad));
+        barrier();
+        for(int s=0;s<4;s++)coopMatLoad(v[s],decoded,s*64,8,gl_CooperativeMatrixLayoutColumnMajor);
+        barrier();
+#else
+        for(int s=0;s<4;s++)coopMatLoad(v[s],b,(j+s*8)*k+z,k,gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        for(int r=0;r<4;r++){
+            coopmat<float16_t,gl_ScopeSubgroup,8,8,gl_MatrixUseA> u;
+            coopMatLoad(u,a,(i+r*8)*k+z,k,gl_CooperativeMatrixLayoutRowMajor);
+            for(int s=0;s<4;s++)acc[r][s]=coopMatMulAdd(u,v[s],acc[r][s]);
+        }
+    }
+    for(int r=0;r<4;r++)for(int s=0;s<4;s++)
+        coopMatStore(acc[r][s],c,(i+r*8)*n+j+s*8,n,gl_CooperativeMatrixLayoutRowMajor);
+}
+#else
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0,std430) readonly buffer A { int m,k,n,pad; f16vec4 a[]; };
+#ifndef QUANT
+layout(binding=1,std430) readonly buffer B { f16vec4 b[]; };
+#endif
+layout(binding=2,std430) writeonly buffer C { vec4 c[]; };
+void main(){
+    int i=int(gl_GlobalInvocationID.y)*4,j=int(gl_GlobalInvocationID.x);
+    if(i>=m)return;
+    vec4 acc[4]=vec4[4](vec4(0),vec4(0),vec4(0),vec4(0));
+    for(int z=0;z<k/4;z++){
+        mat4 v;
+#ifdef QUANT
+        for(int s=0;s<4;s++)for(int t=0;t<4;t++)
+            v[s][t]=float(float16_t(weight((j*4+s)*k+z*4+t,pad)));
+#else
+        for(int s=0;s<4;s++)v[s]=vec4(b[(j*4+s)*(k/4)+z]);
+#endif
+        for(int r=0;r<4;r++)acc[r]+=vec4(a[(i+r)*(k/4)+z])*v;
+    }
+    for(int r=0;r<4;r++)c[(i+r)*(n/4)+j]=acc[r];
+}
+#endif
