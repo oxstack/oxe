@@ -40,9 +40,6 @@ pub struct OxeEngine {
     prefill_pool: Option<DetachedPool>,
     ubatch: usize,
     n_vocab: usize,
-    /// High-water mark of reusable decode/logit scratch bytes already admitted
-    /// (whose resident pages already reduce `headroom()` on subsequent requests).
-    admitted_decode_scratch: usize,
     /// MTP speculation (None = off)
     mtp: Option<MtpDriver>,
     /// DFlash / DSpark block-diffusion speculation (None = off; mutually exclusive with `mtp`/`dflash2`)
@@ -594,7 +591,6 @@ impl OxeEngine {
             #[cfg(test)]
             http_states: None,
             n_vocab: plan.desc.n_vocab,
-            admitted_decode_scratch: 0,
             cow_pool: crate::cow_pool::Pool::new(),
             eng,
             pool,
@@ -1680,19 +1676,14 @@ impl OxeEngine {
         self.eng.estimate_slot_kv_bytes(seq_tokens)
     }
 
-    /// Reusable engine-wide decode and multi-slot logit arenas retained across calls.
+    /// Total decode footprint, including thread vectors allocated at engine construction.
     pub(crate) fn reusable_decode_scratch_bytes(&self) -> usize {
         let mem = self.eng.ctx_mem();
         let dec = self.pool.nthreads();
-        mem.decode_scratch
-            .saturating_add(
-                mem.decode_per_thread
-                    .saturating_mul(dec.max(self.eng.verify_nthreads())),
-            )
-            .saturating_add(
-                self.n_vocab
-                    .saturating_mul(4 * (self.multi_slot_max_lanes() + 2)),
-            )
+        mem.decode_scratch.saturating_add(
+            mem.decode_per_thread
+                .saturating_mul(dec.max(self.eng.verify_nthreads())),
+        )
     }
 
     /// Total prefill thread scratch footprint across decode and prefill pools.
@@ -1704,7 +1695,7 @@ impl OxeEngine {
             .saturating_mul(dec.saturating_add(pf))
     }
 
-    /// Transient per-lane sampler and DSpark draft working memory.
+    /// Per-lane sampler and DSpark working memory plus one batch logit allowance.
     pub(crate) fn per_lane_scratch_bytes(&self, lanes: usize) -> usize {
         let mem = self.eng.ctx_mem();
         // Per sampler: adjusted logits, (token, logit) candidates and f64
@@ -1714,7 +1705,15 @@ impl OxeEngine {
             d.kv_row_bytes()
                 .saturating_mul(mem.n_ctx.min(OXE_BATCH_DSPARK_MAX_CTX))
         });
-        sampler.saturating_add(draft).saturating_mul(lanes)
+        // Keep the batch logit allowance: arena rows are demand-paged
+        // and copied logits can outlive an individual verify call.
+        let logits = self
+            .n_vocab
+            .saturating_mul(4 * (self.multi_slot_max_lanes() + 2));
+        sampler
+            .saturating_add(draft)
+            .saturating_mul(lanes)
+            .saturating_add(logits)
     }
 
     /// The verifier reuses one arena across lanes. Reserve the full working
@@ -1725,17 +1724,16 @@ impl OxeEngine {
             .saturating_add(self.per_lane_scratch_bytes(lanes))
     }
 
-    /// Additional scratch commitment excluding reusable prefill (`Pf`) buffers
-    /// already allocated on `Core` and decode arenas already admitted.
+    /// Thread vectors are already allocated by Core. Only credit retained
+    /// prefill buffers and the tiled decode columns actually written so far.
     pub(crate) fn additional_scratch_bytes(&self, lanes: usize) -> usize {
-        let pf_extra = self
-            .prefill_scratch_bytes()
-            .saturating_sub(self.eng.retained_pf_scratch_bytes());
-        let dec_extra = self
-            .reusable_decode_scratch_bytes()
-            .saturating_sub(self.admitted_decode_scratch);
-        pf_extra
-            .saturating_add(dec_extra)
+        let mem = self.eng.ctx_mem();
+        self.prefill_scratch_bytes()
+            .saturating_sub(self.eng.retained_pf_scratch_bytes())
+            .saturating_add(
+                mem.decode_scratch
+                    .saturating_sub(self.eng.touched_decode_scratch_bytes()),
+            )
             .saturating_add(self.per_lane_scratch_bytes(lanes))
     }
 
@@ -2451,15 +2449,13 @@ impl Engine for OxeEngine {
             &self.eng,
             limit.saturating_sub(self.eng.private_kv_positions()),
         );
-        let decode_scratch = self.reusable_decode_scratch_bytes();
         let scratch = self.additional_scratch_bytes(1);
         let floor = crate::cow_pool::reserve(ctx);
         self.cow_pool
             .trim_for(growth.saturating_add(scratch).saturating_add(floor));
         crate::cow_pool::require(crate::cow_pool::headroom(), &[growth, scratch, floor])
-            .map_err(EngineError)?;
-        self.admitted_decode_scratch = self.admitted_decode_scratch.max(decode_scratch);
-        Ok(())
+            .map(|_| ())
+            .map_err(EngineError)
     }
     fn n_ctx(&self) -> usize {
         self.eng.n_ctx
@@ -3523,6 +3519,62 @@ pub fn format_npu_fallback_warning(mode: &str, err: &str, cma: Option<CmaMemInfo
              falling back to CPU prefill (cause: {err}; set OXE_NPU_STRICT=1 to fail instead)"
         ),
     }
+}
+
+#[test]
+#[cfg_attr(
+    not(target_arch = "aarch64"),
+    ignore = "requires ARM attention kernels"
+)]
+fn decode_scratch_admission_tracks_writes() {
+    let ctx = crate::cow_pool::LONG_CTX;
+    let dir = std::env::temp_dir().join(format!("oxe-scratch-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    let path = dir.join("mini.gguf");
+    model::testkit::mini_model_ctx(&path, false, ctx as u32);
+    let mut server =
+        OxeEngine::open_cache(&path, None, &[0], None, 64, ctx, 0, Some(dir.join("cache")))
+            .unwrap();
+    let core = &mut server.eng;
+    core.set_attn_legacy(false);
+    core.set_attn_fused(false);
+    core.set_attn_tiled_min_kv(0);
+    core.set_kv8_fused(true);
+    let total = core.ctx_mem().decode_scratch;
+    assert_eq!(core.touched_decode_scratch_bytes(), 0);
+    core.prefill(&server.pool, &[7; 32], 32).unwrap();
+    assert_eq!(core.touched_decode_scratch_bytes(), 0);
+    assert_eq!(
+        server.additional_scratch_bytes(1),
+        total + server.per_lane_scratch_bytes(1)
+    );
+
+    server.eng.reset();
+    for _ in 0..10 {
+        server.eng.step(&server.pool, 7);
+    }
+    let touched = server.eng.touched_decode_scratch_bytes();
+    assert!(touched > 0 && touched < total / 100);
+    assert_eq!(
+        server.additional_scratch_bytes(1),
+        total - touched + server.per_lane_scratch_bytes(1)
+    );
+
+    // Restoring a long prefix writes KV alone. Only the last step writes
+    // the full attention columns of this single-lane engine.
+    server
+        .eng
+        .read_state(&mut std::io::repeat(0), ctx - 1)
+        .unwrap();
+    assert_eq!(server.eng.touched_decode_scratch_bytes(), touched);
+    server.eng.step(&server.pool, 7);
+    server.eng.reset();
+    assert_eq!(server.eng.touched_decode_scratch_bytes(), total);
+    assert_eq!(
+        server.additional_scratch_bytes(1),
+        server.per_lane_scratch_bytes(1)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(test)]

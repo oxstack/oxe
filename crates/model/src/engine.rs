@@ -1100,6 +1100,72 @@ impl Drop for PlaneHead {
     }
 }
 
+/// Each tiled attention lane has independent score and probability columns.
+/// Only worker zero advances these counters, after the existing write barriers.
+#[derive(Default)]
+struct DecodeScratch {
+    scores: AtomicUsize,
+    probabilities: AtomicUsize,
+    v_chunks: AtomicUsize,
+}
+
+impl DecodeScratch {
+    fn record_rows(&self, scores: usize, probabilities: usize) {
+        if scores > self.scores.load(Relaxed) {
+            self.scores.store(scores, Relaxed);
+        }
+        if probabilities > self.probabilities.load(Relaxed) {
+            self.probabilities.store(probabilities, Relaxed);
+        }
+    }
+
+    fn record_chunks(&self, chunks: usize) {
+        if chunks > self.v_chunks.load(Relaxed) {
+            self.v_chunks.store(chunks, Relaxed);
+        }
+    }
+
+    fn touched_bytes(&self, n_ctx: usize, stride: usize, heads: usize, hd: usize) -> usize {
+        // A full column also covers the sub-page gap to the next column.
+        let extent = |n: &AtomicUsize| match n.load(Relaxed).min(n_ctx) {
+            n if n == n_ctx => stride,
+            n => n,
+        };
+        heads
+            * (4 * extent(&self.scores)
+                + 2 * extent(&self.probabilities)
+                + 4 * hd * self.v_chunks.load(Relaxed))
+    }
+}
+
+#[test]
+fn decode_scratch_tracks_independent_lane_extents() {
+    let ctx = 131_072;
+    let stride = ctx + DEC_ATT_PAD;
+    let lanes = [DecodeScratch::default(), DecodeScratch::default()];
+    let bytes = || {
+        lanes
+            .iter()
+            .map(|l| l.touched_bytes(ctx, stride, 32, 128))
+            .sum::<usize>()
+    };
+    assert_eq!(bytes(), 0);
+    for n in 1..=10 {
+        lanes[0].record_rows(n, 32);
+    }
+    assert_eq!(bytes(), 32 * (10 * 4 + 32 * 2));
+    lanes[0].record_chunks(1);
+    lanes[0].record_rows(1, 32);
+    assert_eq!(bytes(), 32 * (10 * 4 + 32 * 2 + 128 * 4));
+    let chunks = ctx / kv8::PV_CHUNK;
+    let full_lane = 32 * (stride * 6 + chunks * 128 * 4);
+    for (i, lane) in lanes.iter().enumerate() {
+        lane.record_rows(ctx, ctx);
+        lane.record_chunks(chunks);
+        assert_eq!(bytes(), (i + 1) * full_lane);
+    }
+}
+
 pub struct Engine<'a> {
     #[cfg(feature = "hyperdrive")]
     gpu: crate::hyperdrive::Target,
@@ -1224,6 +1290,7 @@ pub struct Engine<'a> {
     /// (col * n_ctx).
     aq16: Raw<u16>,
     agate: Raw<f32>,
+    decode_hwm_pos: Box<[DecodeScratch]>,
     akq: Raw<f32>,
     ap16: Raw<u16>,
     /// column stride (elements) of akq / ap16 in the tiled decode attention: n_ctx, or
@@ -2372,6 +2439,7 @@ impl<'a> Engine<'a> {
             cohort: cohort::Mode::from_env(d),
             aq16: Raw::new(&state, aq16.0, aq16.1),
             agate: Raw::new(&state, agate.0, agate.1),
+            decode_hwm_pos: (0..lanes).map(|_| DecodeScratch::default()).collect(),
             akq: Raw::new(&state, akq.0, akq.1),
             ap16: Raw::new(&state, ap16.0, ap16.1),
             acs,
@@ -3696,6 +3764,16 @@ impl<'a> Engine<'a> {
         } else {
             self.pos()
         }
+    }
+
+    /// Tiled decode/verify scratch written so far. These pages survive KV
+    /// resets and rewinds. Prefill and fused attention use separate buffers.
+    pub fn touched_decode_scratch_bytes(&self) -> usize {
+        let d = &self.plan.desc;
+        self.decode_hwm_pos
+            .iter()
+            .map(|lane| lane.touched_bytes(self.n_ctx, self.acs, d.n_head, d.head_dim))
+            .sum()
     }
 
     /// Context-sized prefill thread scratch bytes currently allocated and
@@ -8338,6 +8416,11 @@ impl<'a> Engine<'a> {
             }
         }
         self.ibar(ctx);
+        if tid == 0 {
+            for i in 0..nl {
+                self.decode_hwm_pos[ln0 + i].record_rows(pos0 + i + 1, n32);
+            }
+        }
         // [3] outputs
         if self.kv.v8() && self.kv8_fused {
             let ncol = nl * group;
@@ -8365,6 +8448,12 @@ impl<'a> Engine<'a> {
                 }
             }
             self.ibar(ctx);
+            if tid == 0 {
+                // Partial output columns restart at zero for each sequence.
+                for lane in &self.decode_hwm_pos[..nl] {
+                    lane.record_chunks(nch);
+                }
+            }
             for r in nkv * hd * tid / nth..nkv * hd * (tid + 1) / nth {
                 let (kvh, dd) = (r / hd, r % hd);
                 let c0 = self.acol(kvh * group, ln0);
@@ -9382,6 +9471,12 @@ impl<'a> Engine<'a> {
             }
         }
         self.ibar(ctx);
+        if tid == 0 {
+            for ln in 0..nl {
+                let depth = tree.map_or(ln, |tr| tr.depth[ln] as usize);
+                self.decode_hwm_pos[ln].record_rows(pos0 + depth + 1, n32);
+            }
+        }
         // [3] outputs: V^T rows (kvh, dim) split evenly over the threads; all lanes and heads of
         //     the KV head per row; O = out * sigmoid(gate)
         if self.kv.v8() && self.kv8_fused {
@@ -9478,6 +9573,12 @@ impl<'a> Engine<'a> {
                 }
             }
             self.ibar(ctx);
+            if tid == 0 {
+                // Partial output columns restart at zero for each sequence.
+                for lane in &self.decode_hwm_pos[..nl] {
+                    lane.record_chunks(nch);
+                }
+            }
             if let Some(out_rows) = fused_out_rows {
                 debug_assert_eq!(nl, 1);
                 let ts0 = &mut tss[0];
