@@ -37,6 +37,7 @@ const PAGE: usize = 4096;
 const MAX_BLOCKS: usize = 8192;
 const MAX_HEADER: usize = 32 << 20;
 const WINDOW: usize = 8 << 20;
+const MAX_DECODERS: usize = 4;
 
 // Bound the resident validation window even for multi-GiB passthrough regions.
 fn discard(map: &Mmap, offset: usize, len: usize) {
@@ -99,14 +100,17 @@ impl Matrix<'_> {
     }
     fn chunks(&self, projections: bool) -> impl Iterator<Item = std::ops::Range<usize>> {
         let rows = self.tensor.bytes() as usize / self.row_bytes();
-        let step = MAX_BLOCKS / self.blocks;
-        // Keep four-row panels intact for widths like K=3072 and K=5120.
-        let step = if projections && step >= 4 {
-            step / 4 * 4
-        } else {
-            step
-        };
+        let step = chunk_rows(self.blocks, projections);
         (0..rows).step_by(step).map(move |i| i..rows.min(i + step))
+    }
+}
+
+fn chunk_rows(blocks: usize, projections: bool) -> usize {
+    let step = MAX_BLOCKS / blocks;
+    if projections && step >= 4 {
+        step / 4 * 4
+    } else {
+        step
     }
 }
 
@@ -221,7 +225,12 @@ impl Source {
                 let raw = &self.map[start..pos];
                 let planes = if dense && count.is_multiple_of(4) && flags.iter().all(|&f| f == 0) {
                     let data = m.kind.pack_dense(raw, m.blocks);
-                    [(1, vec![255]), (data.len(), data), (0, vec![]), (0, vec![])]
+                    [
+                        (1, vec![if matches!(m.kind, Kind::Q6) { 254 } else { 255 }]),
+                        (data.len(), data),
+                        (0, vec![]),
+                        (0, vec![]),
+                    ]
                 } else {
                     let mut p = Planes::default();
                     for (row, f) in raw.chunks_exact(m.row_bytes()).zip(flags) {
@@ -385,7 +394,14 @@ impl Archive {
         let mut b = &self.map[PAGE..self.map.len() - PAGE];
         let mut pos = 0;
         let mut released = 0;
-        let mut release_through = |end: usize| {
+        // A decoder may still be reading any of the last four chunks.
+        // Discarding these immediately lets workers fault old pages back
+        // in behind the cursor and grow RSS with the size of the image.
+        let mut recent = [0usize; MAX_DECODERS];
+        let mut next = 0;
+        let mut release_through = |current: usize| {
+            let end = std::mem::replace(&mut recent[next], current);
+            next = (next + 1) % MAX_DECODERS;
             if end - released >= WINDOW {
                 discard(&self.map, released, end - released);
                 released = end;
@@ -404,7 +420,7 @@ impl Archive {
                 align(&mut b)?;
                 let index = plane(&mut b, &mut directory, limit)?;
                 let low_limit = if self.dense && index.raw() == Some(&[255][..]) {
-                    rows.len() * m.blocks * m.kind.dense_bytes()
+                    rows.len() * m.blocks * if matches!(m.kind, Kind::Q6) { 274 } else { 148 }
                 } else {
                     limit
                 };
@@ -441,40 +457,84 @@ impl Archive {
         };
         let mut hash = Sha256::new();
         let mut flags = HashMap::<String, (Sha256, Sha256)>::new();
-        self.walk(|part| {
-            let buffer;
-            let bytes = match part {
-                Part::Raw(b) => b,
-                Part::Packed(c) => {
-                    let pair = flags.entry(c.name.to_owned()).or_default();
-                    buffer = if self.dense && c.index.raw() == Some(&[255][..]) {
-                        if c.high.decoded_len() != 0 || c.cold.decoded_len() != 0 {
-                            return Err(invalid());
-                        }
-                        let stride = c.blocks_per_row * c.kind.size();
-                        let mut buf = vec![0; stride * c.rows.len()];
-                        c.kind.restore_dense(
-                            c.low.raw().ok_or_else(invalid)?,
-                            c.blocks_per_row,
-                            &mut buf,
-                        )?;
-                        for row in buf.chunks_exact(stride) {
-                            if c.kind.silent_row(row) {
-                                return Err(invalid());
+        let mut write = |bytes: &[u8]| {
+            hash.update(bytes);
+            out.write_all(bytes).map_err(ioerr)
+        };
+        // Decode independent dense chunks concurrently. The owner always
+        // folds bytes in file order, including passthrough and sparse gaps.
+        // At most four chunks (8192 blocks each) can be in flight.
+        std::thread::scope(|scope| -> Result<()> {
+            let workers = if self.dense && self.map.len() >= WINDOW {
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(MAX_DECODERS)
+            } else {
+                0
+            };
+            let mut queues = Vec::new();
+            for _ in 0..workers {
+                let (send, jobs) = std::sync::mpsc::sync_channel::<Chunk<'_>>(1);
+                let (results, recv) = std::sync::mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        for c in jobs {
+                            if results.send(c.restore_panel()).is_err() {
+                                break;
                             }
+                        }
+                    })
+                    .map_err(ioerr)?;
+                queues.push((send, recv));
+            }
+            let mut submitted = 0usize;
+            let mut completed = 0usize;
+            let mut drain =
+                |until: usize, write: &mut dyn FnMut(&[u8]) -> Result<()>| -> Result<()> {
+                    while completed < until {
+                        let buf = queues[completed % workers]
+                            .1
+                            .recv()
+                            .map_err(|_| invalid())??;
+                        write(&buf)?;
+                        completed += 1;
+                    }
+                    Ok(())
+                };
+            self.walk(|part| {
+                match part {
+                    Part::Packed(c) if self.dense && c.panel_bytes().is_some() => {
+                        let pair = flags.entry(c.name.to_owned()).or_default();
+                        for _ in c.rows.clone() {
                             pair.0.update([0]);
                             pair.1.update([0]);
                             stats.active_rows += 1;
                         }
-                        buf
-                    } else {
-                        c.restore(&mut stats, pair)?
-                    };
-                    &buffer
+                        if workers == 0 {
+                            write(&c.restore_panel()?)?;
+                        } else {
+                            drain((submitted + 1).saturating_sub(workers), &mut write)?;
+                            queues[submitted % workers]
+                                .0
+                                .send(c)
+                                .map_err(|_| invalid())?;
+                            submitted += 1;
+                        }
+                    }
+                    other => {
+                        drain(submitted, &mut write)?;
+                        match other {
+                            Part::Raw(bytes) => write(bytes)?,
+                            Part::Packed(c) => {
+                                let pair = flags.entry(c.name.to_owned()).or_default();
+                                write(&c.restore(&mut stats, pair)?)?;
+                            }
+                        }
+                    }
                 }
-            };
-            hash.update(bytes);
-            out.write_all(bytes).map_err(ioerr)
+                Ok(())
+            })?;
+            drain(submitted, &mut write)
         })?;
         for m in matrices(&self.header, self.projections)? {
             if let Some((peer, _)) = m.peer {
@@ -497,6 +557,36 @@ enum Part<'a> {
     Packed(Chunk<'a>),
 }
 impl Chunk<'_> {
+    /// Raw bytes per block. Marker 255 includes legacy expanded Q6 panels.
+    pub fn panel_bytes(&self) -> Option<usize> {
+        match (self.kind, self.index.raw()?) {
+            (Kind::Q6, [255]) => Some(274),
+            (Kind::Q6, [254]) | (Kind::Q4, [255]) => Some(self.kind.dense_bytes()),
+            _ => None,
+        }
+    }
+
+    fn restore_panel(&self) -> Result<Vec<u8>> {
+        if self.high.decoded_len() != 0 || self.cold.decoded_len() != 0 {
+            return Err(invalid());
+        }
+        let stride = self.blocks_per_row * self.kind.size();
+        let mut buf = vec![0; stride * self.rows.len()];
+        self.kind.restore_dense(
+            self.panel_bytes() == Some(274),
+            self.low.raw().ok_or_else(invalid)?,
+            self.blocks_per_row,
+            &mut buf,
+        )?;
+        if buf
+            .chunks_exact(stride)
+            .any(|row| self.kind.silent_row(row))
+        {
+            return Err(invalid());
+        }
+        Ok(buf)
+    }
+
     fn restore(&self, stats: &mut Stats, flags: &mut (Sha256, Sha256)) -> Result<Vec<u8>> {
         let mut p = Streams {
             index: &self.index.decode(),

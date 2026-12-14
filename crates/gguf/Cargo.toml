@@ -12,3 +12,7 @@ sha2.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+# RustCrypto gates its runtime-detected ARM SHA-256 backend on this feature.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }

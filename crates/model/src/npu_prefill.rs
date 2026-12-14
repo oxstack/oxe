@@ -16066,6 +16066,7 @@ mod tests {
             }
         }
         let mk_wref = |buf: &[f32], rows: usize, cols: usize| WeightRef {
+            projection: None,
             ptr: buf.as_ptr() as usize,
             layout: Layout::F32,
             k: cols,
@@ -17323,6 +17324,7 @@ mod tests {
             }
         }
         let mk_wref = |v: &[f32], rows: usize, kk: usize, ne: usize| WeightRef {
+            projection: None,
             ptr: v.as_ptr() as usize,
             bytes: std::mem::size_of_val(v),
             rows,

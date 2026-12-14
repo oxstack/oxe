@@ -26,7 +26,7 @@ oxe-server --engine oxe --model model.gguf
 
 The explicit path selects a companion. The same-stem GGUF supplies model
 metadata, tokenizer, cache identity, and the existing native fallback for
-prefill, multi-lane verification and unsupported weights. The CLI's model
+prefill and unsupported weights. The CLI's model
 loader accepts the same paths. Keep both files immutable while mapped.
 
 * `OXE_OXE2_SIDECAR=auto` (default) checks for a sibling on supported builds.
@@ -39,22 +39,34 @@ loader accepts the same paths. Keep both files immutable while mapped.
 Verification reads the image and the actual source GGUF, matches SHA-256
 independently of cache overrides, and checks reconstructed bytes and row
 flags. Budget for this startup I/O. The image and native cache stay file-backed.
-Linux discards validation pages in windows. A small index maps projection
-rows to offsets. There is no heap copy of the model. When single-lane
-decode follows prefill or wide verification, the loader advises Linux to
+The source and archive hashes run concurrently. AArch64 builds use
+hardware SHA-256 when available. Up to four workers restore dense chunks
+while the owner hashes the results in file order. Each worker can have
+one chunk of at most 8192 blocks in flight. Linux drops completed
+validation windows from the mapping. This advice allows refaults from
+the filesystem cache. The reader keeps the final partial window mapped.
+
+The loader resolves each projection once. A row number selects the
+chunk by division and the panel by a checked offset into the immutable
+mapping. There is no heap copy of the model. When decode or verification
+through 16 lanes follows native prefill, the loader advises Linux to
 release whole native cache pages for the indexed projections. Switching
 back releases resident OXE2 pages. Consecutive jobs in the same layout
 keep their pages warm. Explicitly locked native weights stay pinned.
 The native cache still needs disk space. Page release is advisory and the
 OS can keep data from both files in the filesystem cache.
 
-Single-lane CPU projections on Linux AArch64 use Wave 6 directly from
-four-row panels with Q8_K activations. Partial chunks and flattened expert
-ranges are supported. A gap, unsupported CPU, disabled ASM, or incompatible
+Linux AArch64 CPU projections read four-row panels directly with Q8_K
+activations. Wave 7 covers 2–16 lanes sharing the same projection,
+including tokens routed to the same expert. At 13–16 lanes the engine
+prefers its native wide kernel for Q4_K projections with at most 512 rows
+per expert when available. Partial chunks and flattened expert ranges
+are supported. A gap, unsupported CPU, disabled ASM, or incompatible
 floating-point contraction falls back to the original packed GEMV. Q8_0
 and other passthrough tensors keep their native path. The x86_64 build
 supports compilation and verification and retains its stub-only server.
-The Wave 6 speedups describe the kernels alone. Check the number of indexed
+The [Wave 7 measurements](lab-notes/ARM64-WAVE7-WIDE-VERIFY.md) cover
+individual kernels and verified image opening. Check the number of indexed
 projections in the `oxe2_matrices` field of `oxe cache --model model.gguf`.
 
 ## Optional dense panels (strict v2)
@@ -75,8 +87,8 @@ A final incomplete panel uses the lossless v1 representation.
 
 A chunk with a whole number of four-row
 panels and no silent rows or silent partners uses one raw index byte
-`0xff`, a raw low plane, and empty high and cold planes. All other chunks
-use the v1 representation. A panel contains consecutive K blocks. Within
+(`0xff` for Q4_K or `0xfe` for compact Q6_K), a raw low plane, and empty
+high and cold planes. All other chunks use the v1 representation. A panel contains consecutive K blocks. Within
 each block the row number varies fastest for each metadata field and each
 four-byte code word. All fields are little endian.
 
@@ -84,13 +96,22 @@ four-byte code word. All fields are little endian.
   scale bytes precede eight groups of four unsigned minima. Both are
   bounded by 63. Next come four binary16 scales and four binary16 minimum
   scales, then the 32 four-byte words of nibble codes interleaved by row.
-* Q6_K uses 1096 bytes per panel block. Sixteen groups of four signed
-  scale bytes precede four binary16 scales and 64 four-byte words of
-  centered codes per row, in activation order. Each code is in −32..31.
+* Compact Q6_K uses 840 bytes per panel block. Sixteen groups of four
+  signed scales precede four binary16 scales. Split the 16 groups of
+  codes into consecutive quartets. Each quartet stores three 64-byte
+  planes interleaved by four-byte word, then row. For a fixed coordinate,
+  let `a,b,c,d` be the four centered codes as six-bit two’s complement.
+  Plane `i` stores `([a,b,c][i] << 2) | ((d >> (2*i)) & 3)`. The reader
+  sign-extends the upper six bits and assembles the fourth group from
+  the three low pairs.
+* Older `0xff` Q6_K panels retain the same metadata followed by 1024
+  signed bytes in activation order. These images remain readable for
+  restore and single-lane execution. Recompile for compact wide verify.
+  Readers predating Wave 7 reject the compact marker.
 
-This increases raw storage per 256 weights from 144 to 148 bytes for
-Q4_K and from 210 to 274 for Q6_K, before page padding. Zero groups in
-dense panels stay in the live stream. The reader checks code ranges,
+Per 256 weights, Q4_K uses 148 bytes versus 144 in GGUF and compact
+Q6_K uses 210 bytes in both formats. Directory and page padding are extra.
+Zero groups in dense panels stay in the live stream. The reader checks code ranges,
 reconstructs the original packing, verifies paired row flags and checks
 both certificates. The 8192-block limit still applies. See the
 [Wave 6 measurements](lab-notes/ARM64-WAVE6-UNLEASHED.md) for workload

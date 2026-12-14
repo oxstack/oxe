@@ -223,7 +223,7 @@ fn staging(n: usize, t: usize, bench: bool, record: &mut Vec<u8>) {
     let new = |x: &mut [f32], q: &mut [u8], tile: &mut [f32; 256], add: bool| {
         let mut xs = x.chunks_exact_mut(n);
         let mut qs = q.chunks_exact_mut(bytes);
-        let mut rows: [Lane; 8] = std::array::from_fn(|i| Lane {
+        let mut rows: [Lane; 16] = std::array::from_fn(|i| Lane {
             x: xs.next().unwrap_or_default(),
             add: (i < t && add).then(|| &a[i * n..(i + 1) * n]),
             packed: qs.next().unwrap_or_default(),
@@ -289,7 +289,7 @@ fn staging(n: usize, t: usize, bench: bool, record: &mut Vec<u8>) {
 fn staging_parity() {
     if fused::enabled() {
         for n in [256, 768, 2048] {
-            for t in 1..=8 {
+            for t in 1..=16 {
                 staging(n, t, false, &mut vec![])
             }
         }
@@ -301,7 +301,7 @@ fn staging_speed() {
     for n in [256, 512] {
         staging(n, 1, true, &mut vec![])
     }
-    for t in 1..=8 {
+    for t in 1..=16 {
         staging(2048, t, true, &mut vec![])
     }
 }
@@ -318,10 +318,11 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
     let ty = if q6 { QType::Q6K } else { QType::Q4K };
     let id = if q6 { GgmlType::Q6_K } else { GgmlType::Q4_K };
     // The two dense v2 runs reuse v1 distributions 4 and 0.
+    let wide = pattern == 11;
     let dense = pattern >= 9;
     let pattern = match pattern {
         9 => 4,
-        10 => 0,
+        10 | 11 => 0,
         p => p,
     };
     let mut seed = 65791u32;
@@ -461,6 +462,113 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
     let mut chunks = Vec::new();
     archive.visit(|c| chunks.push(c)).unwrap();
     assert_eq!(chunks.iter().map(|c| c.rows.len()).sum::<usize>(), rows);
+    if wide {
+        let lanes: Vec<_> = (0..16)
+            .map(|i| {
+                let mut a = vec![0; act.len()];
+                let mut x = data(k + i);
+                if !bench {
+                    match i {
+                        0 => x.fill(-1.),
+                        1 => {
+                            x[i] = -4.;
+                            x[i + 1] = 4.;
+                        }
+                        2 => x.fill(0.),
+                        _ => {}
+                    }
+                }
+                quantize_act(ActType::Q8K, &x[i..], &mut a);
+                a
+            })
+            .collect();
+        let mut storage = vec![0];
+        for m in (if bench { 1 } else { 2 })..=16usize {
+            let a: Vec<_> = lanes[..m].iter().map(Vec::as_slice).collect();
+            let ap: Vec<_> = a.iter().map(|v| v.as_ptr()).collect();
+            let mut expected = vec![0.; rows * m];
+            let mut actual = vec![42.; rows * m + 2];
+            let resident = |expected: &mut [f32]| {
+                let mut yp = [std::ptr::null_mut(); 16];
+                for (p, y) in yp.iter_mut().zip(expected.chunks_exact_mut(rows)) {
+                    *p = y.as_mut_ptr();
+                }
+                let f = if q6 {
+                    kernels_sys::gemv_q6k_lanes_raw
+                } else {
+                    kernels_sys::gemv_q4k_lanes_raw
+                };
+                // SAFETY: full native rows and m disjoint destinations.
+                assert!(unsafe { f(k, &yp[..m], packed.as_ptr(), &ap, rows) });
+            };
+            resident(&mut expected);
+            if !bench {
+                record.extend(expected.iter().flat_map(|x| x.to_le_bytes()));
+            }
+            if !fused::enabled() {
+                continue;
+            }
+            let reference = bits(&expected);
+            let shifted: Vec<_> = a.iter().map(|v| [&[0][..], *v].concat()).collect();
+            let a: Vec<_> = if bench {
+                a
+            } else {
+                shifted.iter().map(|v| &v[1..]).collect()
+            };
+            for mm in [true, false] {
+                if (!mm && m == 1) || (bench && mm && q6 && !matches!(m, 1 | 2 | 4 | 8)) {
+                    continue;
+                }
+                let mut run = |out: &mut [f32]| {
+                    for c in &chunks {
+                        let mut ys = out.chunks_exact_mut(rows).map(|y| &mut y[c.rows.clone()]);
+                        let mut y: [&mut [f32]; 16] =
+                            std::array::from_fn(|_| ys.next().unwrap_or_default());
+                        if m == 1 {
+                            assert!(stream_gemv(c, a[0], y[0]));
+                        } else if bench {
+                            assert!(stream_lanes(c, &a, &mut y[..m], mm));
+                        } else {
+                            use gguf::oxe2::{tiles::Tiles, Chunk};
+                            storage.truncate(1);
+                            storage.extend(c.low.raw().unwrap());
+                            let shifted = Chunk {
+                                rows: c.rows.clone(),
+                                low: Tiles::parse(&storage[1..], storage.len() - 1).unwrap(),
+                                ..*c
+                            };
+                            assert!(stream_lanes(&shifted, &a, &mut y[..m], mm));
+                            assert!(!stream_lanes(c, &a[1..], &mut y[..m], mm));
+                            let mut short = a.clone();
+                            short[0] = &short[0][1..];
+                            assert!(!stream_lanes(c, &short, &mut y[..m], mm));
+                            let truncated = Chunk {
+                                rows: c.rows.clone(),
+                                low: Tiles::parse(&storage[2..], storage.len() - 2).unwrap(),
+                                ..*c
+                            };
+                            assert!(!stream_lanes(&truncated, &a, &mut y[..m], mm));
+                        }
+                    }
+                };
+                actual[1..=rows * m].fill(f32::NAN);
+                run(&mut actual[1..=rows * m]);
+                for (i, (v, w)) in actual[1..=rows * m].iter().zip(&reference).enumerate() {
+                    assert_eq!(v.to_bits(), *w, "{ty:?} K={k} M={m} mm={mm} i={i}");
+                }
+                assert_eq!((actual[0], actual[rows * m + 1]), (42., 42.));
+                if bench {
+                    timed(
+                        &format!("{ty:?} K={k} R={rows} M={m} mm={mm}"),
+                        (32000000 / (k * rows * m)).max(2),
+                        || resident(&mut expected),
+                        || run(&mut actual[1..=rows * m]),
+                    );
+                }
+            }
+        }
+        return;
+    }
     let baseline = |out: &mut [f32]| {
         // SAFETY: interleaved groups of eight complete rows and a full Q8_K vector.
         unsafe {
@@ -510,7 +618,7 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
     }
     for c in &chunks {
         if dense {
-            assert_eq!(c.index.raw(), Some(&[255][..]));
+            assert_eq!(c.panel_bytes(), Some(c.kind.dense_bytes()));
             if !bench {
                 use gguf::oxe2::{tiles::Tiles, Chunk};
                 let mut bytes = vec![0];
@@ -623,7 +731,7 @@ fn cross_build() {
         recurrent(n, false, &mut record);
     }
     for n in [256, 768, 2048] {
-        for t in 1..=8 {
+        for t in 1..=16 {
             staging(n, t, false, &mut record);
         }
     }
@@ -637,6 +745,11 @@ fn cross_build() {
             for pattern in [9, 10] {
                 streaming_at(q6, pattern, 72, false, &mut record, k);
             }
+        }
+    }
+    for q6 in [false, true] {
+        for k in [256, 768, 2048, 3072] {
+            streaming_at(q6, 11, 72, false, &mut record, k);
         }
     }
     use std::io::Write;
@@ -728,6 +841,33 @@ fn dense6_speed() {
             for pattern in [9, 10] {
                 streaming(q6, pattern, rows, true, &mut vec![]);
             }
+        }
+    }
+}
+#[test]
+fn wide7_parity() {
+    for q6 in [false, true] {
+        for (k, rows) in [(256, 8), (768, 72), (2048, 1032), (3072, 64), (4352, 8)] {
+            streaming_at(q6, 11, rows, false, &mut vec![], k);
+        }
+    }
+}
+#[test]
+#[ignore]
+fn wide7_speed() {
+    for (k, rows) in [(2048, 8192), (2048, 512), (3072, 512), (3072, 10752)] {
+        for q6 in [false, true] {
+            streaming_at(q6, 11, rows, true, &mut vec![], k);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn wide7_dram() {
+    for (k, rows) in [(2048, 40960), (3072, 28672)] {
+        for q6 in [false, true] {
+            streaming_at(q6, 11, rows, true, &mut vec![], k);
         }
     }
 }
