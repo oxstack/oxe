@@ -390,6 +390,9 @@ impl RefModel {
 
     /// Same as [`DitBackend::forward`], also recording the requested taps.
     pub fn forward_with_taps(&mut self, input: &ModelInput, taps: &mut Taps) -> Vec<f32> {
+        if cancelled() {
+            return input.img.clone();
+        }
         self.ensure_txt(input);
         let emb = &self.txt_cache.as_ref().expect("txt cache set above").emb;
         self.run(input, emb, taps)
@@ -470,6 +473,9 @@ impl RefModel {
 
         // 4. double blocks (joint attention, text tokens first)
         for i in 0..d.n_double {
+            if cancelled() {
+                return Ok(input.img.clone());
+            }
             let (ni, nt) = with_double(self, i, |blk| {
                 double_block_a(
                     b,
@@ -493,6 +499,9 @@ impl RefModel {
         // 5. single blocks on the concatenation (text first)
         let mut x = [txt, img].concat();
         for i in 0..d.n_single {
+            if cancelled() {
+                return Ok(input.img.clone());
+            }
             if i == 0 {
                 if let Some(t) = taps.single0_in.as_mut() {
                     *t = x.clone();
@@ -1103,6 +1112,33 @@ pub(crate) fn linear_a(
     linear_rows(w, in_dim, out_dim, &xr, rows, threads)
 }
 
+thread_local! {
+    static REQUEST: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+// The blocking image request dispatches scoped row teams from one thread.
+// Clone the request flag into each team without changing the reference API.
+pub(crate) fn with_cancel<T>(
+    flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST.set(self.0.take());
+        }
+    }
+    let _restore = Restore(REQUEST.replace(Some(flag.clone())));
+    f()
+}
+
+fn cancelled() -> bool {
+    REQUEST.with_borrow(|r| {
+        r.as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    })
+}
+
 /// Splits `n` rows into contiguous ranges, one per thread; `f(start, end, out)` fills `out`
 /// (`(end-start) * width` values). Each row is computed independently, so the result does not
 /// depend on the thread count.
@@ -1114,6 +1150,20 @@ where
     if n == 0 {
         return out;
     }
+    let flag = REQUEST.with_borrow(Clone::clone);
+    let f = |start: usize, end: usize, out: &mut [f32]| {
+        if let Some(c) = &flag {
+            for (i, stripe) in out.chunks_mut(width * TOKEN_GROUP).enumerate() {
+                if c.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let first = start + i * TOKEN_GROUP;
+                f(first, (first + TOKEN_GROUP).min(end), stripe);
+            }
+        } else {
+            f(start, end, out);
+        }
+    };
     let t = threads.max(1).min(n);
     if t == 1 {
         f(0, n, &mut out);
@@ -1208,3 +1258,12 @@ pub fn timestep_embedding(t: f32, dim: usize, max_period: f32, time_factor: f32)
 #[cfg(test)]
 #[path = "full_ref_tests.rs"]
 mod tests;
+
+#[test]
+fn cancelled_rows_do_not_leak_into_next_request() {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    with_cancel(&flag, || {
+        par_rows(32, 2, 2, |_, _, _| panic!("cancelled row ran"));
+    });
+    assert_eq!(par_rows(2, 1, 1, |_, _, out| out.fill(1.)), [1., 1.]);
+}

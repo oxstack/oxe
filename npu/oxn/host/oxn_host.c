@@ -47,6 +47,7 @@ struct oxn_buf {
     int fd;
     size_t bytes;
     int host_mapped;   /* fastrpc_mmap done */
+    int pending;       /* DSP may own this slot until detach or close */
     int dsp_mapped;    /* OXN_OP_MMAP done */
     int borrowed_readonly; /* CPU allocation owned independently, never freed here */
 };
@@ -620,7 +621,7 @@ size_t oxn_host_window_bytes(const struct oxn_host*h,int session){
     if(!h||session<0||session>=h->n)return SIZE_MAX;
     const struct oxn_sess*s=&h->s[session];size_t used=s->ring ? OXN_RING_BYTES : 0;
     for(uint32_t i=0;i<s->nbuf;i++){const struct oxn_buf*b=&s->bufs[i];
-        if(b->p&&(b->host_mapped||b->dsp_mapped)){if(b->bytes>SIZE_MAX-used)return SIZE_MAX;used+=b->bytes;}}
+        if(b->p&&(b->host_mapped||b->pending||b->dsp_mapped)){if(b->bytes>SIZE_MAX-used)return SIZE_MAX;used+=b->bytes;}}
     return used;
 }
 int oxn_host_set_window_limit(struct oxn_host*h,size_t bytes,char*err,size_t errlen){
@@ -672,13 +673,12 @@ int oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t 
 
     struct oxn_rsp r;
     const uint32_t a[3] = { (uint32_t) b->fd, (uint32_t) bytes, sl };
-    if (raw_cmd(h, session, OXN_OP_MMAP, a, 3, &r, NULL, err, errlen, 1)) {
-        h->munmap_(s->dom, b->fd, b->p, bytes);
-        h->free_(b->p);
-        memset(b, 0, sizeof *b);
-        return -1;
-    }
+    /* Publish ownership before dispatch. A missing reply cannot prove
+     * the remote mapping did not complete. Quarantine until teardown. */
     s->nbuf++;
+    b->pending = 1;
+    if (checked_cmd(h, session, OXN_OP_MMAP, a, 3, &r, NULL, err, errlen)) return -1;
+    b->pending = 0;
     b->dsp_mapped = 1;
     s->sv[sl].bytes = (uint32_t) bytes;
     *slot = sl;
@@ -720,7 +720,9 @@ int oxn_host_remap(struct oxn_host * h, int session, uint32_t slot, char * err, 
     b->host_mapped = 1;
     struct oxn_rsp rsp;
     const uint32_t a[3] = { (uint32_t) b->fd, (uint32_t) b->bytes, slot };
+    b->pending = 1;
     if (checked_cmd(h, session, OXN_OP_MMAP, a, 3, &rsp, NULL, err, errlen)) return -1;
+    b->pending = 0;
     b->dsp_mapped = 1;
     s->sv[slot].bytes = (uint32_t) b->bytes;
     return 0;
@@ -796,30 +798,40 @@ void oxn_host_close(struct oxn_host * h) {
     for (int si = h->n - 1; si >= 0; si--) {
         struct oxn_sess * s = &h->s[si];
 #ifdef __aarch64__
-        if (s->ring) {
-            stream_stop(s);
-            h->munmap_(s->dom, s->ring_fd, s->ring, OXN_RING_BYTES);
-            h->free_(s->ring);
-            s->ring = NULL;
-        }
+        if (s->ring && s->running) stream_stop(s);
 #endif
         for (int i = (int) s->nbuf - 1; i >= 0; i--) {
             struct oxn_buf * b = &s->bufs[i];
-            if (b->dsp_mapped && s->handle_open) {
+            if ((b->pending || b->dsp_mapped) && s->handle_open) {
                 struct oxn_rsp r;
-                const uint32_t a[1] = { (uint32_t) i };
-                raw_cmd(h, si, OXN_OP_MUNMAP, a, 1, &r, NULL, NULL, 0, 0);
+                const uint32_t a = (uint32_t) i;
+                if (!raw_cmd(h, si, OXN_OP_MUNMAP, &a, 1, &r, NULL, NULL, 0, 1))
+                    b->pending = b->dsp_mapped = 0;
             }
-            if (b->host_mapped) h->munmap_(s->dom, b->fd, b->p, b->bytes);
-            if (b->p && !b->borrowed_readonly) h->free_(b->p);
+            if (b->host_mapped && !h->munmap_(s->dom, b->fd, b->p, b->bytes))
+                b->host_mapped = 0;
         }
+#ifdef __aarch64__
+        if (s->ring) h->munmap_(s->dom, s->ring_fd, s->ring, OXN_RING_BYTES);
+#endif
         if (s->handle_open) {
             struct oxn_rsp r;
             raw_cmd(h, si, OXN_OP_STOP, NULL, 0, &r, NULL, NULL, 0, 0);
-            h->close_(s->handle);
-            s->handle_open = 0;
+            if (!h->close_(s->handle)) s->handle_open = 0;
         }
+        /* Do not lose the owner on double failure. Keep the poisoned
+         * session and its outstanding allocations until process exit. */
+        for (uint32_t i = 0; i < s->nbuf; i++) {
+            struct oxn_buf * b = &s->bufs[i];
+            if (s->handle_open && (b->host_mapped || b->pending || b->dsp_mapped)) continue;
+            if (b->p && !b->borrowed_readonly) h->free_(b->p);
+            b->p = NULL;
+        }
+#ifdef __aarch64__
+        if (!s->handle_open && s->ring) h->free_(s->ring);
+#endif
     }
+    for (int i = 0; i < h->n; i++) if (h->s[i].handle_open) return;
     free(h);
 }
 
@@ -877,7 +889,9 @@ int oxn_host_import_weight(struct oxn_host*h,int session,int fd,void*ptr,size_t 
     int rc=h->mmap_(s->dom,fd,ptr,0,bytes,FASTRPC_MAP_FD_DELAYED);
     if(rc)return fail(h,err,errlen,"import fastrpc_mmap: 0x%x",(unsigned)rc);
     b->host_mapped=1;struct oxn_rsp rsp;const uint32_t a[3]={(uint32_t)fd,(uint32_t)bytes,sl};
+    b->pending=1;
     if(checked_cmd(h,session,OXN_OP_MMAP,a,3,&rsp,NULL,err,errlen))return -1;
+    b->pending=0;
     b->dsp_mapped=1;s->sv[sl].bytes=(uint32_t)bytes;return 0;
 }
 int oxn_host_release_weight(struct oxn_host*h,int session,uint32_t slot,char*err,size_t errlen){

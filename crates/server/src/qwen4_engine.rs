@@ -2220,7 +2220,7 @@ fn token_lock_tier(tok: u32, strict_tokens: &[u32], tok_tiers: &[u8]) -> u8 {
 /// if tier(pred)==0 || tier(cand)==0 || (gap_lock > 0 && (max_val - second_val) >= gap_lock):
 ///     delta_eff = 0.0
 /// else:
-///     delta_eff = relax_delta * tier_scale(pred) * clamp(1.0 - gap12 / gap_lock, 0.25, 1.0)
+///     delta_eff = relax_delta * tier_scale(min(tier(pred), tier(cand))) * clamp(1.0 - gap12 / gap_lock, 0.25, 1.0)
 /// ```
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -2246,7 +2246,7 @@ fn effective_relax_delta(
     if gap_lock.is_finite() && gap_lock > 0.0 && gap12 >= gap_lock {
         return 0.0;
     }
-    let tier_scale = match pred_tier {
+    let tier_scale = match pred_tier.min(cand_tier) {
         0 => 0.0,
         1 => 0.35,
         _ => 1.0,
@@ -8685,6 +8685,11 @@ mod tests {
         // - pred TIGHT (scale 0.35), gap12 = 0.0 -> delta_eff = 0.35
         let d3 = effective_relax_delta(1.0, 2.0, 10.0, 10.0, 20, 31, &[], &tiers);
         assert!((d3 - 0.35).abs() < 1e-6, "got {d3}");
+
+        assert_eq!(
+            effective_relax_delta(1.0, 2.0, 10.0, 10.0, 31, 20, &[], &tiers),
+            d3
+        );
 
         // End-to-end tree walk with gap_lock + 2-bit tiers:
         // Chain 0 -> 1(tok=31) -> 2(tok=32); node 0 pred=30 (max=10.0, sec=9.5, gap12=0.5),

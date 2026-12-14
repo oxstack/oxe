@@ -118,6 +118,7 @@ struct UpLevel {
 /// The decoder. `decode` is pure: the same input always yields the same output,
 /// and the output does not depend on `threads`.
 pub struct VaeDecoder {
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     groups: usize,
     post_quant: Conv,
     conv_in: Conv,
@@ -1398,6 +1399,11 @@ fn flux_decoder_layouts() {
 }
 
 impl VaeDecoder {
+    pub fn with_cancel(mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
     /// Builds the decoder from `decoder.*` tensors of a safetensors file.
     /// `groups` is the GroupNorm group count (sd.cpp uses 32).
     pub fn from_safetensors(st: &SafeTensors, groups: usize) -> Result<VaeDecoder, String> {
@@ -1508,6 +1514,7 @@ impl VaeDecoder {
         }
 
         Ok(VaeDecoder {
+            cancel: None,
             groups,
             post_quant,
             conv_in,
@@ -1801,6 +1808,7 @@ mod tests {
                 });
             }
             let dec = VaeDecoder {
+                cancel: None,
                 groups: 32,
                 post_quant,
                 conv_in,

@@ -4892,12 +4892,14 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                                 if (gap_factor < 0.25f) gap_factor = 0.25f;
                                 if (gap_factor > 1.0f) gap_factor = 1.0f;
                             }
-                            const float delta_eff = rdelta * tier_scale(pred_tier) * gap_factor;
-                            const float thresh = wave_a_max[cur] - delta_eff;
                             float best_cv = -INFINITY;
                             for (int ln = cur + 1; ln < (int) T_eff; ++ln) {
                                 if (am_ctx->fused_am.parents[ln] == cur) {
-                                    if (tok_tier(am_ctx->fused_am.toks[ln]) == 0u) continue;
+                                    const auto tier = std::min(pred_tier, tok_tier(am_ctx->fused_am.toks[ln]));
+                                    if (tier == 0u) continue;
+                                    const float margin = rdelta * tier_scale(tier) * gap_factor;
+                                    if (margin <= 0.0f) continue;
+                                    const float thresh = wave_a_max[cur] - margin;
                                     const float cv = am_ctx->fused_am.cand_val[ln];
                                     if (cv >= thresh && cv > best_cv) {
                                         best_cv = cv;
@@ -20977,6 +20979,18 @@ int fg_selftest_verify_relax(int nth) {
         ggml_graph_compute_with_ctx(ctx, gf7a, nth);
         if (!fc->fused_am.done || !fc->fused_am.two_wave_skip_b) {
             std::fprintf(stderr, "fg_selftest_verify_relax FAIL case7a cand HARD_LOCK failed\n");
+            ok = false;
+        }
+        // 7d: candidate (alt3) TIGHT (tier=1, scale 0.35) with delta = gap3 * 2.0 -> delta_eff = 0.70 * gap3 < gap3 -> skip Wave B!
+        auto tiers_d = make_tiers(2u);
+        set_tier(tiers_d, alt3, 1u);
+        setup_case(gap3 * 2.0f, 0.0f, nullptr, 0, &tiers_d, /*need_logits=*/false);
+        ggml_tensor * y7d = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, fc.get());
+        ggml_cgraph * gf7d = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf7d, y7d);
+        ggml_graph_compute_with_ctx(ctx, gf7d, nth);
+        if (!fc->fused_am.done || !fc->fused_am.two_wave_skip_b) {
+            std::fprintf(stderr, "fg_selftest_verify_relax FAIL case7d TIGHT reject failed\n");
             ok = false;
         }
         // 7b: pred (ref_am[3]) TIGHT (tier=1, scale 0.35) with delta = gap3 * 2.0 -> delta_eff = 0.70 * gap3 < gap3 -> skip Wave B!
