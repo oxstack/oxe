@@ -363,7 +363,7 @@ jobs:
       - name: Model-free tests (macOS arm64 core crates; i8mm kernel suites when hardware supports FEAT_I8MM)
         run: |
           ulimit -c 0
-          RUST_TEST_THREADS=4 cargo test --release --locked --no-fail-fast -p sched -p oxe-supervisor -p oxe-gpu
+          RUST_TEST_THREADS=4 cargo test --release --locked --no-fail-fast -p sched -p oxe-supervisor -p oxe-gpu -p audio-realtime
           if [[ "$(sysctl -n hw.optional.arm.FEAT_I8MM 2>/dev/null || echo 0)" == "1" ]]; then
             cargo test --release --locked --no-fail-fast -p kernels-sys -p image-vae
           else

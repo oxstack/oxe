@@ -55,7 +55,10 @@ usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--a
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
-Children start on private loopback ports. Image jobs may retain a sleeping chat child. Non-loopback listeners require both --allow-remote and --api-key-file PATH
+Audio fixtures expose GET /props, WS /v1/realtime, POST /v1/audio/speech and
+POST /v1/audio/transcriptions. They generate test signals only.
+Children start on private loopback ports. Image and audio jobs can retain a sleeping chat child.
+Non-loopback listeners require both --allow-remote and --api-key-file PATH
 (or OXE_API_KEY_FILE). With a key file, every route requires Authorization: Bearer KEY.
 Use one key per line.
 SIGTERM and SIGINT stop the listener, stop the engine child (TERM, grace, KILL, wait) and exit 0.";
@@ -210,7 +213,7 @@ async fn serve(host: Arc<Host>, address: SocketAddr, keys: Vec<Vec<u8>>) -> io::
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     eprintln!(
         "oxe serve: listening on http://{address}/v1 ({} model(s), engine {})",
-        host.models.len(),
+        host.cfg.models.len(),
         host.binary.display()
     );
     loop {
@@ -231,6 +234,7 @@ async fn serve(host: Arc<Host>, address: SocketAddr, keys: Vec<Vec<u8>>) -> io::
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, service)
+                .with_upgrades()
                 .await;
         });
     }
@@ -304,6 +308,20 @@ async fn handle(
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())
         }
+        (&Method::GET, "/props") => {
+            let models = host.models_body();
+            let audio: Vec<_> = models["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v.get("oxe_hints").is_some())
+                .collect();
+            json_response(StatusCode::OK, json!({"oxe_hints":{"audio_models":audio}}))
+        }
+        (&Method::GET, "/v1/realtime")
+        | (&Method::POST, "/v1/audio/speech" | "/v1/audio/transcriptions") => {
+            audio(request, host).await
+        }
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
             json_response(StatusCode::OK, host.models_body())
         }
@@ -316,7 +334,7 @@ async fn handle(
         }
         (&Method::GET, "/") => json_response(
             StatusCode::OK,
-            json!({"service": "oxe", "models": host.models.len()}),
+            json!({"service": "oxe", "models": host.cfg.models.len()}),
         ),
         (method, path) => openai_error(
             StatusCode::NOT_FOUND,
@@ -324,6 +342,82 @@ async fn handle(
             "invalid_request_error",
             "not_found",
         ),
+    }
+}
+
+async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBody> {
+    static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Ok(_slot) = UPLOADS.try_acquire() else {
+        return busy_response();
+    };
+    let (model, job) = match server::realtime::parse(request).await {
+        Ok(v) => v,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                e.into(),
+                "invalid_request_error",
+                "invalid_audio",
+            )
+        }
+    };
+    let Some(kind) = host
+        .cfg
+        .models
+        .get(&model)
+        .and_then(ModelConfig::audio_kind)
+    else {
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "unknown audio model".into(),
+            "invalid_request_error",
+            "model_not_found",
+        );
+    };
+    if matches!(job, server::realtime::Job::Socket(..)) && kind != "realtime" {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "expected realtime model".into(),
+            "invalid_request_error",
+            "wrong_modality",
+        );
+    }
+    let Ok(Ok(lease)) =
+        tokio::time::timeout(Duration::from_secs(2), host.gate.acquire_operation()).await
+    else {
+        return busy_response();
+    };
+    let full = host.cfg.models[&model].model == Path::new("s2-q8-fixture-v1");
+    let needs_model = full && !matches!(job, server::realtime::Job::Transcript(..));
+    let admitted = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let required = if needs_model { 6u64 << 30 } else { 256 << 20 };
+        let mut resident = host.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if resident.status().pid.is_some() {
+            host.pool.clear();
+            host.clear_healthy();
+            let released = host.hibernate(&resident);
+            resident
+                .transient(&lease, required, released, Instant::now())?
+                .finish_transient()?;
+        }
+        let sample = host.probe.host()?;
+        if sample
+            .available_bytes
+            .min(oxe_supervisor::memory::image_headroom()?)
+            < required
+            || (needs_model
+                && cfg!(target_os = "linux")
+                && (!sample.swap_limit_zero || sample.swap_current_bytes != 0))
+        {
+            return Err(io::Error::other("insufficient audio headroom"));
+        }
+        drop(resident);
+        server::realtime::Worker::start(needs_model, lease)
+    })
+    .await;
+    match admitted {
+        Ok(Ok(worker)) => server::realtime::respond(model, job, worker),
+        _ => busy_response(),
     }
 }
 
@@ -429,7 +523,9 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
             "model_not_found",
         );
     };
-    if host.cfg.models[&base_id].image() != image {
+    if host.cfg.models[&base_id].audio_kind().is_some()
+        || host.cfg.models[&base_id].image() != image
+    {
         return openai_error(
             StatusCode::BAD_REQUEST,
             "wrong endpoint for model".into(),
@@ -1660,7 +1756,7 @@ impl Host {
                 binary.display()
             ));
         }
-        if !binary.is_file() {
+        if !binary.is_file() && cfg.models.values().any(|m| m.audio_kind().is_none()) {
             return Err(format!(
                 "engine binary {} is missing; install oxe-server beside oxe or set `binary` in the config",
                 binary.display()
@@ -1716,6 +1812,9 @@ impl Host {
         }
         base_environment.extend(cfg.environment.clone());
         for (id, model) in &cfg.models {
+            if model.audio_kind().is_some() {
+                continue;
+            }
             let fast_alias = model.resolved_fast_alias(id);
             if let Some(ref fa) = fast_alias {
                 if cfg.models.contains_key(fa) || route_base.contains_key(fa) {
@@ -1811,6 +1910,9 @@ impl Host {
     fn models_body(&self) -> Value {
         let mut data = Vec::with_capacity(self.cfg.models.len() + self.route_base.len());
         let row = |id: &str, model: &ModelConfig| {
+            if let Some(kind) = model.audio_kind() {
+                return json!({"id":id,"object":"model","kind":kind,"created":0,"owned_by":"local","oxe_hints":server::realtime::hints(kind=="realtime",model.model==Path::new("s2-q8-fixture-v1"))});
+            }
             if model.image() {
                 return json!({"id":id,"object":"model","kind":"image","created":0,"owned_by":"local"});
             }

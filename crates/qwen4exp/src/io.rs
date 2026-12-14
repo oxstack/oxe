@@ -1102,14 +1102,25 @@ mod tests {
     use crate::uring::{open_direct, Arena};
     use std::io::Write;
 
-    fn scratch(name: &str, bytes: usize) -> std::path::PathBuf {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir(self.0.parent().unwrap());
+        }
+    }
+
+    fn scratch(name: &str, bytes: usize) -> Scratch {
         let dir = std::env::temp_dir().join(format!("oxf-io-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("f.bin");
+        let p = Scratch(dir.join("f.bin"));
         let data: Vec<u8> = (0..bytes)
             .map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[3])
             .collect();
-        std::fs::File::create(&p).unwrap().write_all(&data).unwrap();
+        std::fs::File::create(&p.0)
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
         p
     }
 
@@ -1128,7 +1139,7 @@ mod tests {
     #[test]
     fn short_read_fails_the_slot_not_the_process() {
         let p = scratch("short", 64 << 10);
-        let Ok(fd) = open_direct(&p) else { return };
+        let Ok(fd) = open_direct(&p.0) else { return };
         let q = Arc::new(IoQueue::new());
         let h = spawn(
             q.clone(),
@@ -1174,7 +1185,7 @@ mod tests {
     #[test]
     fn trace_stamps_each_completed_read() {
         let p = scratch("stamps", 4 << 20);
-        let Ok(fd) = open_direct(&p) else { return };
+        let Ok(fd) = open_direct(&p.0) else { return };
         for workers in [1usize, 3] {
             let q = Arc::new(IoQueue::new());
             let t = IoTuning {
@@ -1241,7 +1252,7 @@ mod tests {
     #[test]
     fn idle_thread_parks_and_wakes_on_push() {
         let p = scratch("park", 64 << 10);
-        let Ok(fd) = open_direct(&p) else { return };
+        let Ok(fd) = open_direct(&p.0) else { return };
         let q = Arc::new(IoQueue::new());
         let h = spawn(
             q.clone(),
@@ -1349,7 +1360,7 @@ mod tests {
     #[test]
     fn striped_read_is_byte_identical() {
         let p = scratch("stripe", 8 << 20);
-        let Ok(fd) = open_direct(&p) else { return };
+        let Ok(fd) = open_direct(&p.0) else { return };
         for tuning in [
             "cpus=0,0,0;split=3;min=65536",
             "cpus=0,0,0,0;split=4;align=262144",
@@ -1411,7 +1422,7 @@ mod tests {
     #[test]
     fn striped_short_read_fails_the_slot() {
         let p = scratch("stripeshort", 1 << 20);
-        let Ok(fd) = open_direct(&p) else { return };
+        let Ok(fd) = open_direct(&p.0) else { return };
         let q = Arc::new(IoQueue::new());
         let t = IoTuning {
             cpus: vec![usize::MAX; 4],
@@ -1455,7 +1466,7 @@ mod tests {
     #[expect(clippy::needless_range_loop)]
     fn queued_prefetch_is_promoted() {
         let p = scratch("promote", 4 << 20);
-        let Ok(fd) = open_direct(&p) else { return };
+        let Ok(fd) = open_direct(&p.0) else { return };
         let q0 = IoQueue::new();
         let dummy = AtomicU8::new(PENDING);
         assert_eq!(
@@ -1525,7 +1536,7 @@ mod tests {
     #[expect(clippy::needless_range_loop)]
     fn push_batch_multi_worker_reads_exact() {
         let p = scratch("batch", 2 << 20);
-        let Ok(fd) = open_direct(&p) else { return };
+        let Ok(fd) = open_direct(&p.0) else { return };
         let q = Arc::new(IoQueue::new());
         let t = IoTuning {
             cpus: vec![usize::MAX; 4],
@@ -1594,7 +1605,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn idle_four_workers_consume_near_zero_cpu_and_wake_on_push() {
         let p = scratch("idle4", 1 << 20);
-        let Ok(fd) = open_direct(&p) else { return };
+        let Ok(fd) = open_direct(&p.0) else { return };
         let q = Arc::new(IoQueue::new());
         let t = IoTuning {
             cpus: vec![usize::MAX; 4],
@@ -1673,7 +1684,7 @@ mod tests {
     #[test]
     fn rocket_multi_worker_fixed_buf_and_madv_dontneed_parity() {
         let p = scratch("rocket-fbuf", 4 << 20);
-        let Ok(fd) = open_direct(&p) else { return };
+        let Ok(fd) = open_direct(&p.0) else { return };
         let arena = Arena::new(2 << 20, true).unwrap();
         let reg_len = 512 << 10; // 512 KiB x 2 workers = 1 MiB (fits 8 MiB RLIMIT_MEMLOCK under parallel tests)
         let q = Arc::new(IoQueue::new());
@@ -1776,7 +1787,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn rocket_idle_four_workers_consume_near_zero_cpu_and_wake_on_push() {
         let p = scratch("rocket-idle4", 1 << 20);
-        let Ok(fd) = open_direct(&p) else { return };
+        let Ok(fd) = open_direct(&p.0) else { return };
         let q = Arc::new(IoQueue::new());
         let t = IoTuning {
             cpus: vec![usize::MAX; 4],
