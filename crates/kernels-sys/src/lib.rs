@@ -1808,6 +1808,7 @@ mod native_expert_tests {
             (128, 12, 12),
             (256, 68, 72),
             (512, 128, 128),
+            (1024, 64, 64),
         ] {
             let mut w_raw = vec![0u8; QType::Q8_0.row_bytes(k) * nc];
             let mut w_f32 = vec![0f32; k];

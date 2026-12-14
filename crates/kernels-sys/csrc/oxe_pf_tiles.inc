@@ -32,12 +32,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <type_traits>
+#include <stddef.h>
 
 #define OXE_PF_INLINE static inline __attribute__((always_inline))
 
 // rows decoded per chunk and tokens per block (multiples of 8)
 #define OXE_PF_RC 64
 #define OXE_PF_TB 64
+
+#ifdef KERNELS_SYS_WAVE11
+extern "C" void oxe_wave11_unpack4(const uint8_t *, int8_t *, int8_t *);
+extern "C" void oxe_wave11_q4k(const int8_t *, const int8_t *, const void *, const float *, float *, float *,
+                                const uint8x16_t *, const int8x16_t *);
+extern "C" void oxe_wave11_q6k(const int8_t *, const int8_t *, const void *, const float *, float *, float *);
+#endif
 
 namespace {
 
@@ -67,8 +75,13 @@ struct oxe_pf_q4k_wblk {
     float   dmin[4];         // f32(dmin) of the 4 rows
 };
 
+#ifdef KERNELS_SYS_WAVE11
+static_assert(offsetof(oxe_pf_q4k_wblk, sc) == 1024 && offsetof(oxe_pf_q4k_wblk, mins) == 1088 &&
+              offsetof(oxe_pf_q4k_wblk, d) == 1120 && offsetof(oxe_pf_q4k_wblk, dmin) == 1136);
+#endif
+
 // decode one block_q4_Kx8 or block_q5_Kx8 (8 interleaved rows) into two quads
-template <bool IS_Q5>
+template <bool IS_Q5, bool WAVE11>
 OXE_PF_INLINE void oxe_pf_qk_dense_decode(const typename std::conditional<IS_Q5, block_q5_Kx8, block_q4_Kx8>::type * w,
                                           oxe_pf_q4k_wblk * o /* [2] */) {
     const uint8x16_t  m4b  = vdupq_n_u8(0x0f);
@@ -90,6 +103,9 @@ OXE_PF_INLINE void oxe_pf_qk_dense_decode(const typename std::conditional<IS_Q5,
             }
         }
     }
+#ifdef KERNELS_SYS_WAVE11
+    if constexpr (WAVE11) oxe_wave11_unpack4(w->qs, o[0].codes, o[1].codes);
+#endif
     for (int sb = 0; sb < 4; sb++) {
         for (int blk = 0; blk < 2; blk++) {
             const int sub = sb * 2 + blk;
@@ -103,6 +119,9 @@ OXE_PF_INLINE void oxe_pf_qk_dense_decode(const typename std::conditional<IS_Q5,
                 o[r >> 2].mins[((r >> 1) & 1) * 16 + (r & 1) * 8 + sub] = (int8_t) mn[r];
             }
         }
+#ifdef KERNELS_SYS_WAVE11
+        if constexpr (WAVE11) continue;
+#endif
         for (int k = 0; k < 4; k++) {
             for (int cp = 0; cp < 4; cp++) {
                 // [row 2cp: weights sb*64 + k*8 .. +8 (low nibbles) and +32 (high nibbles), row 2cp+1: same]
@@ -217,9 +236,11 @@ OXE_PF_INLINE void oxe_pf_q4k_tile(const int8_t * xa, const int8_t * xb, const u
     }
 }
 
-template <bool IS_Q5>
+// Keep one retained allocation per thread across both Q4_K schedules.
+static thread_local oxe_pf_scratch q45_scratch;
+
+template <bool IS_Q5, bool WAVE11 = false>
 static void oxe_pf_gemm_q45_run(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
-    static thread_local oxe_pf_scratch scratch;
     typedef typename std::conditional<IS_Q5, block_q5_Kx8, block_q4_Kx8>::type xblock;
     const int nb = n / QK_K;
     if (nr <= 0 || nc <= 0) {
@@ -228,7 +249,7 @@ static void oxe_pf_gemm_q45_run(int n, float * s, size_t bs, const void * vx, co
     const size_t wbytes = (size_t) (OXE_PF_RC / 4) * nb * sizeof(oxe_pf_q4k_wblk);
     const size_t wpad   = (wbytes + 63) & ~(size_t) 63;
     const size_t fbytes = (size_t) OXE_PF_TB * OXE_PF_RC * sizeof(float);
-    char *       mem    = (char *) scratch.get(wpad + fbytes);
+    char *       mem    = (char *) q45_scratch.get(wpad + fbytes);
     oxe_pf_q4k_wblk * wd = (oxe_pf_q4k_wblk *) mem;  // [b][quad]
     float *           F  = (float *) (mem + wpad);   // [token quad][row quad][16]: tile layout
     const xblock *       W = (const xblock *) vx;
@@ -240,10 +261,15 @@ static void oxe_pf_gemm_q45_run(int n, float * s, size_t bs, const void * vx, co
         for (int g = 0; g < ncq / 2; g++) {
             const xblock * wg = W + (size_t) (c0 / 8 + g) * nb;
             for (int b = 0; b < nb; b++) {
-                oxe_pf_q4k_wblk tmp[2];
-                oxe_pf_qk_dense_decode<IS_Q5>(wg + b, tmp);
-                wd[(size_t) b * ncq + 2 * g]     = tmp[0];
-                wd[(size_t) b * ncq + 2 * g + 1] = tmp[1];
+                auto * dst = wd + (size_t) b * ncq + 2 * g;
+                if constexpr (WAVE11) {
+                    oxe_pf_qk_dense_decode<IS_Q5, true>(wg + b, dst);
+                } else {
+                    oxe_pf_q4k_wblk tmp[2];
+                    oxe_pf_qk_dense_decode<IS_Q5, false>(wg + b, tmp);
+                    dst[0] = tmp[0];
+                    dst[1] = tmp[1];
+                }
             }
         }
         for (int t0 = 0; t0 < nr; t0 += OXE_PF_TB) {
@@ -266,9 +292,15 @@ static void oxe_pf_gemm_q45_run(int n, float * s, size_t bs, const void * vx, co
                     vst1q_f32(dx + 4, vld1q_f32(a1->d));
                     for (int cq = 0; cq < ncq; cq++) {
                         // token pairs 0,1 live in F quad tq, pairs 2,3 in quad tq+1 (contiguous per row quad)
-                        float f[32];
                         float * fa = F + ((size_t) tq * ncq + cq) * 16;
                         float * fb = F + ((size_t) (tq + 1) * ncq + cq) * 16;
+#ifdef KERNELS_SYS_WAVE11
+                        if constexpr (WAVE11) {
+                            oxe_wave11_q4k(a0->qs, a1->qs, wb + cq, dx, fa, fb, blo, bhi);
+                            continue;
+                        }
+#endif
+                        float f[32];
                         for (int i = 0; i < 16; i += 4) {
                             vst1q_f32(f + i, vld1q_f32(fa + i));
                             vst1q_f32(f + 16 + i, vld1q_f32(fb + i));
@@ -314,6 +346,14 @@ extern "C" {
 
 // Drop-in for ggml_gemm_q4_K_8x8_q8_K (same arguments, same bits).
 void oxe_pf_gemm_q4_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+#ifdef KERNELS_SYS_WAVE11
+    // Packing savings are measurable at 64 tokens. At larger M the
+    // original tile ties or wins once the pack cost is amortized.
+    if (nr == 64) {
+        oxe_pf_gemm_q45_run<false, true>(n, s, bs, vx, vy, nr, nc);
+        return;
+    }
+#endif
     oxe_pf_gemm_q45_run<false>(n, s, bs, vx, vy, nr, nc);
 }
 
@@ -406,6 +446,10 @@ struct oxe_pf_q3k_wblk {
     float   d[4];
     float   pad[4];
 };
+
+#ifdef KERNELS_SYS_WAVE11
+static_assert(offsetof(oxe_pf_q3k_wblk, sc) == 1024 && offsetof(oxe_pf_q3k_wblk, d) == 1152);
+#endif
 
 // The tile of the "16 sub-blocks of 16 weights, one integer scale each, one float update per
 // block" types (Q3_K, Q6_K). Token pair p: codes at xq[p] + step * XS ([a: 8 codes, b: 8 codes]),
@@ -788,25 +832,32 @@ static void oxe_pf_mmid_run(int n, float * const * orow, const void * vx, const 
 
 // Dense driver: s[t * bs + c] = W[c] . a[t] for t < nr (multiple of 4), c < nc (multiple of 8), tokens
 // in 4-row interleaved q8_K groups (the forward_mul_mat layout). Block-major per (64-row chunk,
-// 64-token block): one decoded 256-block of the chunk serves all token groups of the block.
+// 64- or 128-token block): one decoded 256-block of the chunk serves all token groups of the block.
 template <class T>
 static void oxe_pf_dense_run(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     static thread_local oxe_pf_scratch scratch;
     typedef typename T::wblk wblk;
+    // Reuse each decoded block across twice as many token groups.
+    // At most 16 KiB more F scratch per thread, independent of K.
+#ifdef KERNELS_SYS_WAVE11
+    const int tb = nr >= 256 ? 128 : OXE_PF_TB;
+#else
+    const int tb = OXE_PF_TB;
+#endif
     const int nb = n / QK_K;
     if (nr <= 0 || nc <= 0) {
         return;
     }
     const size_t wbytes = (((size_t) (OXE_PF_RC / 4) * sizeof(wblk)) + 63) & ~(size_t) 63;
-    char *       mem    = (char *) scratch.get(wbytes + (size_t) (OXE_PF_TB / 8) * (OXE_PF_RC / 4) * 32 * sizeof(float));
+    char *       mem    = (char *) scratch.get(wbytes + (size_t) (tb / 8) * (OXE_PF_RC / 4) * 32 * sizeof(float));
     wblk *       wd     = (wblk *) mem;              // [quad] of the current block
     float *      F      = (float *) (mem + wbytes);  // [token octet][quad][(2p + q) * 4]
     const typename T::xblock * W = (const typename T::xblock *) vx;
     const block_q8_Kx4 *       A = (const block_q8_Kx4 *) vy;
     for (int c0 = 0; c0 < nc; c0 += OXE_PF_RC) {
         const int ncq = ((nc - c0) < OXE_PF_RC ? (nc - c0) : OXE_PF_RC) / 4;
-        for (int t0 = 0; t0 < nr; t0 += OXE_PF_TB) {
-            const int ntq  = ((nr - t0) < OXE_PF_TB ? (nr - t0) : OXE_PF_TB) / 4;  // 4-token groups
+        for (int t0 = 0; t0 < nr; t0 += tb) {
+            const int ntq  = ((nr - t0) < tb ? (nr - t0) : tb) / 4;  // 4-token groups
             const int ngrp = (ntq + 1) / 2;                                           // octets (the last may be a quad)
             for (int i = 0; i < ngrp * ncq * 32; i += 4) {
                 vst1q_f32(F + i, vdupq_n_f32(0));
@@ -827,6 +878,18 @@ static void oxe_pf_dense_run(int n, float * s, size_t bs, const void * vx, const
                         xd[2 * h + 1] = a->d + 2;
                     }
                     float * f = F + (size_t) gi * ncq * 32;
+#ifdef KERNELS_SYS_WAVE11
+                    if (np == 4 && nr >= 256) {
+                        float dx[8];
+                        vst1q_f32(dx, vld1q_f32(xd[0]));
+                        vst1q_f32(dx + 4, vld1q_f32(xd[2]));
+                        for (int cq = 0; cq < ncq; cq++) {
+                            float * out = f + cq * 32;
+                            oxe_wave11_q6k(xq[0], xq[2], wd + cq, dx, out, out + 16);
+                        }
+                        continue;
+                    }
+#endif
                     if (np == 4) {
                         for (int cq = 0; cq < ncq; cq++) { T::template tile_k4<4>(xq, xd, wd + cq, f + cq * 32); }
                     } else {
@@ -970,6 +1033,9 @@ OXE_PF_INLINE void oxe_pf_q80_tile_4x8(const block_q8_0x4 * a0,
     oxe_pf_q80_accum_quad(f01, c02, c03, c12, c13, ad0, bd1);
 }
 
+#ifdef KERNELS_SYS_WAVE11
+extern "C" void oxe_wave11_q80(const void *, const void *, const void *, int, float *, size_t);
+#endif
 static void oxe_pf_q80_dense_run(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     if (nr <= 0 || nc <= 0) {
         return;
@@ -977,6 +1043,22 @@ static void oxe_pf_q80_dense_run(int n, float * s, size_t bs, const void * vx, c
     const int nb = n / QK8_0;
     const block_q8_0x4 * B = (const block_q8_0x4 *) vx;
     const block_q8_0x4 * A = (const block_q8_0x4 *) vy;
+#ifdef KERNELS_SYS_WAVE11
+    static_assert(sizeof(block_q8_0x4) == 136 && offsetof(block_q8_0x4, qs) == 8);
+    // Bound weight reuse distance even for very wide output matrices.
+    if (nr >= 64 && nr % 8 == 0 && nc % 4 == 0 && nb > 0) {
+        for (int c0 = 0; c0 < nc; c0 += 64) {
+            const int width = nc - c0 < 64 ? nc - c0 : 64;
+            for (int t = 0; t < nr; t += 8) {
+                const auto * a = A + (size_t) (t / 4) * nb;
+                for (int c = c0; c < c0 + width; c += 4) {
+                    oxe_wave11_q80(a, a + nb, B + (size_t) (c / 4) * nb, nb, s + (size_t) t * bs + c, bs * sizeof(float));
+                }
+            }
+        }
+        return;
+    }
+#endif
     alignas(64) float F[16 * 16 * 16];
     float32x4_t ad[16], bd[16];
     for (int c0 = 0; c0 < nc; c0 += 64) {

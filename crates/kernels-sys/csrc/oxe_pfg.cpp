@@ -157,8 +157,19 @@ static inline void pg_k8(float16x8_t (&acc)[PG_MR][2], const __fp16 * bp, const 
 // T[8][16] (f32, contiguous rows of 16) = sum over k < K (a multiple of 8, >= 8) of B[i][k] A[k][c]:
 // f16 chains of FOLD consecutive k (absolute: k0 = 0, FOLD, ..), each folded into f32.
 // Bp: packed B (64 values per 8 k), Ap: A rows [k][16].
+#ifdef KERNELS_SYS_WAVE11
+extern "C" void oxe_wave11_pg(int, const __fp16 *, const __fp16 *, float *, int);
+#endif
 template <int FOLD, int MK>
 static void pg_mk(int K, const __fp16 * Bp, const __fp16 * Ap, float * T) {
+#ifdef KERNELS_SYS_WAVE11
+    if constexpr (MK == 0) {
+        if (K > 0 && K % 8 == 0) {
+            oxe_wave11_pg(K, Bp, Ap, T, FOLD);
+            return;
+        }
+    }
+#endif
     for (int k0 = 0; k0 < K; k0 += FOLD) {
         float16x8_t acc[PG_MR][2];
         pg_k8<MK, true>(acc, Bp + (int64_t) k0 * 8, Ap + (int64_t) k0 * PG_NR);
