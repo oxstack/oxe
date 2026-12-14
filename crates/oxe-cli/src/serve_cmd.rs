@@ -10,12 +10,12 @@ use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use oxe_supervisor::admission;
 use oxe_supervisor::child_auth::ChildAuth;
 use oxe_supervisor::lifecycle::{Lifecycle, MemorySample, Model, Policy, RequestLease};
 use oxe_supervisor::memory::MemorySource;
 use oxe_supervisor::queue::AdmissionError;
 use oxe_supervisor::Config as LaunchConfig;
+use oxe_supervisor::{admission, client_auth};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -51,14 +51,15 @@ const FORWARD_HEADERS: &[(&str, &str)] = &[
 ];
 
 const USAGE: &str = "\
-usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote]
+usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 POST /v1/images/generations and POST /v1/images/edits.
 One oxe-server child is resident at a time and is started on demand on a private loopback
-port. Loopback-only by default; --allow-remote permits a non-loopback --listen address.
-Any Authorization bearer token is accepted and ignored.
+port. Non-loopback listeners require both --allow-remote and --api-key-file PATH
+(or OXE_API_KEY_FILE). With a key file, every route requires Authorization: Bearer KEY.
+Use one key per line.
 SIGTERM and SIGINT stop the listener, stop the engine child (TERM, grace, KILL, wait) and exit 0.";
 
 pub fn image(args: &[String]) -> Result<(), String> {
@@ -95,6 +96,7 @@ pub fn run(args: &[String]) -> ! {
     let mut config = models_cmd::default_config_path();
     let mut listen: Option<String> = None;
     let mut allow_remote = false;
+    let mut api_key_file = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -105,6 +107,10 @@ pub fn run(args: &[String]) -> ! {
             "--listen" => {
                 i += 1;
                 listen = Some(value(args, i, "--listen").to_string());
+            }
+            "--api-key-file" => {
+                i += 1;
+                api_key_file = Some(value(args, i, "--api-key-file").to_owned());
             }
             "--allow-remote" => allow_remote = true,
             "-h" | "--help" => {
@@ -139,9 +145,10 @@ pub fn run(args: &[String]) -> ! {
         .listen
         .parse()
         .unwrap_or_else(|_| fail(&format!("--listen {}: expected IP:PORT", cfg.listen)));
-    if !address.ip().is_loopback() && !cfg.allow_remote {
+    let keys = client_auth::load_keys(api_key_file, "oxe serve").unwrap_or_else(|e| fail(&e));
+    if !address.ip().is_loopback() && (!cfg.allow_remote || keys.is_empty()) {
         fail(&format!(
-            "refusing non-loopback listen address {}; pass --allow-remote (and an API key on the client side) if you really want that",
+            "refusing non-loopback listen address {}; requires --allow-remote and --api-key-file PATH (or OXE_API_KEY_FILE)",
             address
         ));
     }
@@ -150,14 +157,19 @@ pub fn run(args: &[String]) -> ! {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(&format!("tokio runtime: {e}")));
-    if let Err(error) = runtime.block_on(serve(host, address)) {
+    if let Err(error) = runtime.block_on(serve(host, address, keys)) {
         fail(&format!("serve: {error}"));
     }
     std::process::exit(0)
 }
 
-async fn serve(host: Arc<Host>, address: SocketAddr) -> io::Result<()> {
+async fn serve(host: Arc<Host>, address: SocketAddr, keys: Vec<Vec<u8>>) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
+    let address = listener.local_addr()?;
+    let access = Arc::new(ClientAccess {
+        loopback_port: address.ip().is_loopback().then_some(address.port()),
+        keys,
+    });
     // SIGTERM (systemd stop, `kill`) and SIGINT (Ctrl-C) both stop accepting, then take the
     // engine down through the supervisor's own stop path instead of leaving it orphaned.
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -175,11 +187,13 @@ async fn serve(host: Arc<Host>, address: SocketAddr) -> io::Result<()> {
         };
         let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
+        let access = access.clone();
         let host = host.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request| {
                 let host = host.clone();
-                async move { Ok::<_, Infallible>(handle(request, host).await) }
+                let access = access.clone();
+                async move { Ok::<_, Infallible>(handle(request, host, &access).await) }
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, service)
@@ -194,7 +208,64 @@ async fn serve(host: Arc<Host>, address: SocketAddr) -> io::Result<()> {
         .unwrap_or_else(|error| Err(io::Error::other(format!("shutdown task: {error}"))))
 }
 
-async fn handle(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBody> {
+struct ClientAccess {
+    loopback_port: Option<u16>,
+    keys: Vec<Vec<u8>>,
+}
+
+impl ClientAccess {
+    fn rejection(&self, headers: &hyper::HeaderMap) -> Option<Response<ServeBody>> {
+        if let Some(port) = self.loopback_port {
+            let hosts = headers.get_all("host").iter().map(|v| v.as_bytes());
+            if let Err(message) = client_auth::check_host(hosts, port, &[]) {
+                return Some(openai_error(
+                    StatusCode::FORBIDDEN,
+                    message.into(),
+                    "invalid_request_error",
+                    "invalid_host",
+                ));
+            }
+        }
+        if self.keys.is_empty() {
+            return None;
+        }
+        // Compare every pair, independent of which file entry matches.
+        let mut matched = false;
+        for token in headers
+            .get_all("authorization")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(client_auth::bearer_token)
+        {
+            for key in &self.keys {
+                matched |= client_auth::ct_eq(token, key);
+            }
+        }
+        if matched {
+            return None;
+        }
+        let mut reply = openai_error(
+            StatusCode::UNAUTHORIZED,
+            "Invalid API Key".into(),
+            "authentication_error",
+            "invalid_api_key",
+        );
+        reply.headers_mut().insert(
+            "WWW-Authenticate",
+            hyper::header::HeaderValue::from_static("Bearer"),
+        );
+        Some(reply)
+    }
+}
+
+async fn handle(
+    request: Request<Incoming>,
+    host: Arc<Host>,
+    access: &ClientAccess,
+) -> Response<ServeBody> {
+    if let Some(reply) = access.rejection(request.headers()) {
+        return reply;
+    }
     match (request.method(), request.uri().path()) {
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())

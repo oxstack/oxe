@@ -3,6 +3,7 @@
 
 pub mod admission;
 pub mod child_auth;
+pub mod client_auth;
 mod configured;
 pub mod engine;
 #[cfg(any(test, feature = "testkit"))]

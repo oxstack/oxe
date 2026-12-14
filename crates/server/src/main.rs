@@ -987,29 +987,11 @@ fn main() {
         }
     }
     // B1: API key (fails closed: a named but unusable key file stops the server)
-    let api_key_file = api_key_file.or_else(|| {
-        std::env::var("OXE_API_KEY_FILE")
-            .ok()
-            .filter(|v| !v.is_empty())
-    });
-    if let Some(p) = &api_key_file {
-        use std::os::unix::fs::PermissionsExt;
-        match std::fs::read_to_string(p)
-            .map_err(|e| e.to_string())
-            .and_then(|t| server::http::parse_key_file(&t))
-        {
-            Ok(k) => api_keys.extend(k),
-            Err(e) => {
-                eprintln!("oxe-server: API key file {p}: {e}");
-                std::process::exit(2)
-            }
-        }
-        if let Ok(m) = std::fs::metadata(p) {
-            if m.permissions().mode() & 0o077 != 0 {
-                eprintln!(
-                    "oxe-server: WARNING: API key file {p} is readable by other users (chmod 600)"
-                );
-            }
+    match oxe_supervisor::client_auth::load_keys(api_key_file, "oxe-server") {
+        Ok(keys) => api_keys.extend(keys),
+        Err(e) => {
+            eprintln!("oxe-server: {e}");
+            std::process::exit(2)
         }
     }
     if api_keys.iter().any(|k| k.is_empty()) {

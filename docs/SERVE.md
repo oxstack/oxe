@@ -5,13 +5,19 @@ child. Any client that speaks the OpenAI chat-completions wire can use it: the `
 (`--wire chat_completions`), Codex, Claude Code through `ox`, or plain `curl`.
 
 ```
-oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote]
+oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 ```
 
-The default config path is `${XDG_CONFIG_HOME:-$HOME/.config}/oxe/models.toml`. The listener
-is loopback-only; a non-loopback `--listen` needs `--allow-remote`. Any `Authorization` bearer
-token is accepted and ignored (clients like `ox` require one), so keep the listener on loopback
-or put your own authenticating proxy in front of it.
+The default config path is `${XDG_CONFIG_HOME:-$HOME/.config}/oxe/models.toml`. By default,
+the listener accepts loopback requests without a key. Send the bound port in the Host header
+with `127.0.0.1`, `localhost`, or `[::1]` (the port is optional on port 80).
+
+A non-loopback listener requires both `--allow-remote` (or `allow_remote = true`) and
+`--api-key-file PATH` (defaults to `OXE_API_KEY_FILE`). Store one key per line and use
+`chmod 600` on the file. Blank lines are ignored. An empty or unreadable file stops startup.
+With a key file, send `Authorization: Bearer KEY` on every route, including health checks,
+even on loopback. The child uses a separate supervisor-generated key. Use a TLS proxy
+for remote traffic because the listener speaks plain HTTP.
 
 ## Endpoints
 
@@ -215,8 +221,8 @@ OXE_API_KEY=local-only ox provider add oxe \
   --env-key OXE_API_KEY
 ```
 
-The key is a placeholder: `oxe serve` accepts any bearer token. Keep it set so `ox` sends the
-header it expects.
+The `local-only` placeholder works on keyless loopback listeners. When a key file is
+configured, set `OXE_API_KEY` in the client environment to one of its keys.
 
 ## Running as a user service
 
