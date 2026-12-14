@@ -1,3 +1,6 @@
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 // flash_graph: the qwen4exp (Qwen3.8-Flash-Next) forward pass as a ggml graph, op for op the graph
 // production builds (llama.cpp 04ff7df src/models/qwen4exp.cpp + the llama-graph.cpp helpers it
 // calls, BigMoeOnEdge 930b2c9 context settings), computed by the PRODUCTION ggml-base/ggml-cpu
@@ -4485,6 +4488,10 @@ extern "C" bool fg_qwen_prefill_strip(const void *, int, const uint8_t *, const 
 extern "C" size_t fg_qwen_mixed_head(int, const uint8_t *, const uint8_t *, float *, size_t, size_t, size_t);
 #endif
 
+#if defined(__APPLE__) && defined(__aarch64__) && TARGET_OS_OSX
+extern "C" int fg_metal_q80(const uint8_t *, const uint8_t *, float *, size_t, size_t, size_t, size_t);
+#endif
+
 void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -5038,6 +5045,16 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             (wty == GGML_TYPE_Q4_K || wty == GGML_TYPE_Q6_K)) {
             done = fg_qwen_prefill_strip(am_ctx->m->prefill_target, repack_vl_ty(wty),
                                          wp, pk, Y, bs, nc, T4);
+        }
+#endif
+#if defined(__APPLE__) && defined(__aarch64__) && TARGET_OS_OSX
+        // Worker zero owns a disjoint column strip. The normal graph
+        // barrier joins CPU siblings before consuming the projection.
+        if (!done && ith == 0 && wty == GGML_TYPE_Q8_0 &&
+            T4 >= 128 && T4 <= 2048 && nc >= 256 && nc <= 2048 &&
+            nc % 32 == 0 && K >= 2048 && K <= 8192 && K % 32 == 0 &&
+            R <= 16384 && w->nb[1] == act_rb) {
+            done = fg_metal_q80(wp, pk, Y, K, T4, nc, bs);
         }
 #endif
         if (T4 > 0 && !done) {
