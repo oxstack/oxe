@@ -47,7 +47,7 @@ Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and
               "maxGiB": 7.35,
               "basis": "Reported peak VmHWM · 16K context · oxe v0.6.0"
             },
-            "detail": "Compact resident model (Q6_K + DFlash2, 16K configured context) that leaves over 8 GiB free on 16 GiB systems. In v0.6.0 on 12-core X Elite, 2.4K prefill reached 413.6 tok/s strict / 441.6 warm strict (5.82x–6.21x llama.cpp; Wave 20 W8A8 hit 361.5 tok/s), cold code edit reached 50.7 tok/s strict, and warm code edit reached 94.2 tok/s strict (9.24x llama.cpp) and 97.2 tok/s :fast (9.53x llama.cpp).",
+            "detail": "Compact resident model (Q6_K + DFlash2, 16K configured context) that leaves over 8 GiB free on 16 GiB systems. In v0.6.0 on 12-core X Elite, 2.4K prefill reached 413.6 tok/s strict and 441.6 tok/s on :turbo (strict prefill arithmetic; 5.82x–6.21x llama.cpp; Wave 20 W8A8 hit 361.5 tok/s), cold code edit reached 50.7 tok/s strict, and warm code edit reached 94.2 tok/s strict (9.24x llama.cpp) and 97.2 tok/s :fast (9.53x llama.cpp).",
             "evidence": {
               "label": "See the v0.6.0 Nanbeige results",
               "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
@@ -80,7 +80,7 @@ Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and
               "maxGiB": 22.05,
               "basis": "Reported peak VmHWM · 16K context · 256/256 resident · oxe v0.6.0"
             },
-            "detail": "Run the 35B MoE flagship with all 256/256 experts resident and 331 W8 NPU device linears enabled via 2 GiB CMA (22.05 GiB peak VmHWM on X Elite 12c, 21.49 GiB on X Plus 8c; 22–23 GiB at 1M SSD-paged context verified in v0.5.18). In v0.6.0 reached 266.8 cold / 354.3 warm strict tok/s on 5.5K prefill (4.78x–6.35x llama.cpp), 44.3 strict / 64.1 :turbo fresh Rust, 105.3 strict / 130.8 :fast cold edit (6.34x–7.88x llama.cpp), and 137.3 strict / 145.8 :turbo warm edit (8.27x–8.78x llama.cpp).",
+            "detail": "Run the 35B MoE flagship with all 256/256 experts resident and 331 W8 NPU device linears enabled via 2 GiB CMA (22.05 GiB peak VmHWM on X Elite 12c, 21.49 GiB on X Plus 8c; 22–23 GiB at 1M SSD-paged context verified in v0.5.18). In v0.6.0 reached 266.8 strict / 338.0 :fast / 354.3 :turbo tok/s on 5.5K prefill (strict prefill arithmetic; 4.78x–6.35x llama.cpp), 44.3 strict / 64.1 :turbo fresh Rust, 105.3 strict / 130.8 :fast cold edit (6.34x–7.88x llama.cpp), and 137.3 strict / 145.8 :turbo warm edit (8.27x–8.78x llama.cpp).",
             "evidence": {
               "label": "See the v0.6.0 Qwen4 dual-silicon showcase",
               "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
@@ -220,8 +220,8 @@ Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and
       "context": "Nanbeige4.3-3B Q6_K · 2,414-token uncached Rust prompt · Hexagon v73 HMX Wave 20 (ub=4096)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 strict (12-core X Elite: 413.6 cold / 441.6 warm strict)", "value": 441.6, "highlight": true },
-        { "label": "oxe v0.6.0 strict (8-core X Plus: 354.5 cold / 388.4 plain)", "value": 354.5 },
+        { "label": "oxe v0.6.0 :turbo (12-core X Elite, strict prefill arithmetic)", "value": 441.6, "highlight": true },
+        { "label": "oxe v0.6.0 strict (12-core X Elite 413.6 / 8-core X Plus 354.5)", "value": 413.6 },
         { "label": "llama.cpp (Oryon CPU baseline)", "value": 71.1 }
       ],
       "evidence": {
@@ -254,8 +254,9 @@ Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and
       "context": "Qwen4-35B-A3B UD-Q4_K_S · 5,548-token uncached Rust prompt · 256/256 resident experts + 331 W8 NPU linears (cma=2G, strict lossless prefill)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 strict warm (12-core X Elite, 15.7 s TTFT vs 99.5 s llama.cpp)", "value": 354.3, "highlight": true },
-        { "label": "oxe v0.6.0 strict cold (12-core X Elite 266.8 / 8-core X Plus 312.6 warm)", "value": 266.8 },
+        { "label": "oxe v0.6.0 :turbo (12-core X Elite, strict prefill arithmetic, 15.7 s TTFT)", "value": 354.3, "highlight": true },
+        { "label": "oxe v0.6.0 :fast (8-core X Plus, strict prefill arithmetic)", "value": 312.6 },
+        { "label": "oxe v0.6.0 strict (12-core X Elite 266.8 / 8-core X Plus 200.6)", "value": 266.8 },
         { "label": "llama.cpp (Oryon CPU baseline, 99.5 s TTFT)", "value": 55.8 }
       ],
       "evidence": {
