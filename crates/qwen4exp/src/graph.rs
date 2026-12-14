@@ -1938,13 +1938,17 @@ impl GraphCtx {
     }
     /// Recurrent snapshot written into a caller-owned buffer (reuses pages across cycles).
     pub fn save_recurrent_into(&self, dst: &mut Vec<u8>) -> usize {
-        // SAFETY: buffer sized by the context.
+        // SAFETY: both functions walk the same recurrent_slices for this
+        // context. The writer copies every slice at its cumulative byte
+        // offset and joins the OpenMP team before returning. Only then
+        // expose the initialized bytes. Avoid a serial zero-fill before
+        // the parallel copy, including on the first touch of fresh pages.
         unsafe {
             let need = fg_ctx_recurrent_bytes(self.c);
-            if dst.len() != need {
-                dst.resize(need, 0);
-            }
+            dst.clear();
+            dst.reserve_exact(need);
             fg_ctx_save_recurrent(self.c, dst.as_mut_ptr() as *mut c_void);
+            dst.set_len(need);
             self.pos()
         }
     }

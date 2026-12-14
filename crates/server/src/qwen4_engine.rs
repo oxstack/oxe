@@ -3448,6 +3448,19 @@ impl Qwen4Engine {
         }
     }
 
+    fn snapshot_into(&mut self, mut rec: Vec<u8>) -> Result<Qwen4Snapshot> {
+        self.flush_mtp_catchup()?;
+        let pos = self.ctx.save_recurrent_into(&mut rec);
+        let mtp = self.mtp.as_ref().map(|m| (m.synced, m.pending_h.clone()));
+        let toks = self.ctx.tokens_u32();
+        Ok(Qwen4Snapshot {
+            pos,
+            rec,
+            mtp,
+            toks,
+        })
+    }
+
     /// Flush any deferred blk.40 prefill/prompt-lookup catch-up pass.
     fn flush_mtp_catchup(&mut self) -> Result<()> {
         #[cfg(feature = "flash-npu")]
@@ -5926,16 +5939,12 @@ impl Engine for Qwen4Engine {
         self.sam_scope = scope;
     }
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
-        self.flush_mtp_catchup()?;
-        let (pos, rec) = self.ctx.save_recurrent();
-        let mtp = self.mtp.as_ref().map(|m| (m.synced, m.pending_h.clone()));
-        let toks = self.ctx.tokens_u32();
-        Ok(Qwen4Snapshot {
-            pos,
-            rec,
-            mtp,
-            toks,
-        })
+        self.snapshot_into(Vec::new())
+    }
+    fn snapshot_reuse(&mut self, old: Self::Snapshot) -> Result<Self::Snapshot> {
+        // Recycle only storage from the evicted point, never its position,
+        // token history or draft state.
+        self.snapshot_into(old.rec)
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
         let prev_pos = self.ctx.pos();
@@ -6933,6 +6942,35 @@ mod tests {
             r2.timings.cache_n > 0,
             "session state must survive spec_rewind + plain decode without being dropped"
         );
+    }
+
+    #[test]
+    fn qwen4_recurrent_reuse_overwrites_evicted_point() {
+        let Some(path) = std::env::var_os("OXE_MODEL_QWEN4") else {
+            return;
+        };
+        let mut engine = Qwen4Engine::open(Path::new(&path), 256, 4, 6).unwrap();
+        engine.prefill(&[42, 126, 819, 2048]).unwrap();
+        let mut old = engine.snapshot().unwrap();
+        let storage = old.rec.as_ptr();
+        old.rec.fill(0xa5);
+        engine.prefill(&[69]).unwrap();
+        let reused = engine.snapshot_reuse(old).unwrap();
+        assert_eq!(reused.rec.as_ptr(), storage);
+        let fresh = engine.snapshot().unwrap();
+        assert_eq!(reused.pos, fresh.pos);
+        assert_eq!(reused.toks, fresh.toks);
+        assert_eq!(reused.mtp, fresh.mtp);
+        assert!(reused.rec == fresh.rec);
+        drop(fresh);
+        let next = engine.prefill(&[126]).unwrap().to_vec();
+        engine.restore(&reused).unwrap();
+        assert!(engine
+            .prefill(&[126])
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(next.iter().map(|x| x.to_bits())));
     }
 
     #[test]
