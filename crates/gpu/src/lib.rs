@@ -1,10 +1,14 @@
 //! Exclusive, fence-serialized Vulkan queues for the suffix and target kernels.
-#![cfg(any(feature = "suffix", feature = "hyperdrive"))]
+#![cfg(any(feature = "suffix", feature = "hyperdrive", feature = "image"))]
+#[cfg(feature = "image")]
+pub mod image;
 type R<T> = Result<T, String>;
 #[cfg(feature = "hyperdrive")]
 use oxn::shared_memory::MutableMemory;
 
-use ash::{ext, khr, vk, Device, Entry, Instance};
+#[cfg(any(feature = "suffix", feature = "hyperdrive"))]
+use ash::ext;
+use ash::{khr, vk, Device, Entry, Instance};
 #[cfg(feature = "suffix")]
 use oxn::shared_memory::SharedMemory;
 use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
@@ -60,11 +64,11 @@ enum External {
 }
 impl AsFd for External {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        match self {
+        match *self {
             #[cfg(feature = "suffix")]
-            Self::Index(m) => m.as_fd(),
+            Self::Index(ref m) => m.as_fd(),
             #[cfg(feature = "hyperdrive")]
-            Self::Activations(m) => m.as_fd(),
+            Self::Activations(ref m) => m.as_fd(),
         }
     }
 }
@@ -122,6 +126,7 @@ impl Drop for Queue {
     }
 }
 
+#[cfg(any(test, feature = "suffix", feature = "hyperdrive"))]
 fn mixed_only(feature: bool, mixed: bool, signed: bool) -> bool {
     feature && mixed && !signed
 }
@@ -163,6 +168,7 @@ impl Suffix {
 }
 
 impl Queue {
+    #[cfg(any(feature = "suffix", feature = "hyperdrive"))]
     unsafe fn init(shared: Option<External>, kernel: Kernel) -> Result<Self, vk::Result> {
         let entry = Entry::load().map_err(|_| vk::Result::ERROR_INCOMPATIBLE_DRIVER)?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
@@ -244,6 +250,17 @@ impl Queue {
             info = info.enabled_extension_names(&extensions);
         }
         let device = i.create_device(pd, &info, None)?;
+        Self::from_device(context, device, pd, family, shared, kernel)
+    }
+
+    unsafe fn from_device(
+        context: Context,
+        device: Device,
+        pd: vk::PhysicalDevice,
+        family: u32,
+        shared: Option<External>,
+        kernel: Kernel,
+    ) -> Result<Self, vk::Result> {
         let queue = device.get_device_queue(family, 0);
         let mut s = Self {
             failed: false,

@@ -25,6 +25,7 @@
 //! The channel-major path of `decoder.rs` is kept as `VaeDecoder::decode_timed_channel_major`
 //! (A/B reference).
 
+mod stream;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -292,6 +293,7 @@ pub(super) struct Ctx {
     pub int8: bool,
     /// Winograd form for the plain 3x3 f32 convolutions (off while `int8`).
     pub wino: bool,
+    gpu: RefCell<Option<oxe_gpu::image::Convolver>>,
     prof: RefCell<[f64; 6]>,
 }
 
@@ -304,6 +306,7 @@ impl Ctx {
             par: Workers::new(threads),
             groups,
             int8,
+            gpu: RefCell::default(),
             prof: RefCell::new([0.0; 6]),
         }
     }
@@ -789,6 +792,34 @@ pub(super) fn conv_f32(conv: &Conv, x: &F, up: bool, residual: Option<&F>, cx: &
         assert_eq!((r.c, r.h, r.w), (cout, oh, ow), "residual shape");
     }
     let mut out = cx.pool.take(oh * ow * cout);
+    if !up
+        && conv.k == 3
+        && cout >= 16
+        && h * w >= 256
+        && cx.gpu.borrow_mut().as_mut().is_some_and(|gpu| {
+            gpu.run(
+                x.data(),
+                w,
+                x.c,
+                conv.packed(),
+                &conv.b,
+                &mut out[..h * w * cout],
+            )
+        })
+    {
+        if let Some(r) = residual {
+            for (v, b) in out.iter_mut().zip(r.data()) {
+                *v += b;
+            }
+        }
+        cx.add(Kind::ConvF32, t0);
+        return F {
+            c: cout,
+            h,
+            w,
+            d: out,
+        };
+    }
     let g = Gemm {
         xd: x.data(),
         h,
@@ -1255,7 +1286,7 @@ const ATT_SCORE_BYTES: usize = 2 << 20;
 /// matrix), softmax in place (max-subtracted, `exp_fast`), then `[nq][c]` (V as the weight
 /// matrix). One task = one query block with its own score buffer; the block size does not depend
 /// on the thread count, so neither does the result.
-fn attention_gemm(q: &[f32], k: &[f32], v: &[f32], l: usize, c: usize, cx: &Ctx) -> Vec<f32> {
+fn attention_gemm(q: &[f32], k: Vec<f32>, v: Vec<f32>, l: usize, c: usize, cx: &Ctx) -> Vec<f32> {
     let scale = 1.0 / (c as f32).sqrt();
     let one = [Phase {
         a: 0,
@@ -1270,6 +1301,7 @@ fn attention_gemm(q: &[f32], k: &[f32], v: &[f32], l: usize, c: usize, cx: &Ctx)
             kp[((j / GC) * c + ci) * GC + j % GC] = k[j * c + ci];
         }
     }
+    drop(k);
     // V as GEMM weights: output channel = channel, input = key: [channel block][l][GC]
     let nbc = c.div_ceil(GC);
     let mut vp = vec![0f32; nbc * l * GC];
@@ -1278,6 +1310,7 @@ fn attention_gemm(q: &[f32], k: &[f32], v: &[f32], l: usize, c: usize, cx: &Ctx)
             vp[((ch / GC) * l + j) * GC + ch % GC] = v[j * c + ch];
         }
     }
+    drop(v);
     let zero_k = vec![0f32; nbk * GC];
     let zero_c = vec![0f32; nbc * GC];
     let nq = (ATT_SCORE_BYTES / (4 * l)).clamp(TP, 128) & !(TP - 1);
@@ -2063,11 +2096,12 @@ fn attn_block(a: &Attn, x: F, cx: &Ctx) -> F {
     let k = conv_f32(&a.k, &xn, false, None, cx);
     let v = conv_f32(&a.v, &xn, false, None, cx);
     let t0 = Instant::now();
-    let o = attention_gemm(q.data(), k.data(), v.data(), l, c, cx);
+    cx.pool.give(xn.d);
+    let o = attention_gemm(q.data(), k.d, v.d, l, c, cx);
     cx.add(Kind::Attn, t0);
     let ot = F { c, h, w, d: o };
     let out = conv_f32(&a.proj, &ot, false, Some(&x), cx);
-    for f in [xn, q, k, v, x] {
+    for f in [q, x] {
         cx.pool.give(f.d);
     }
     out
@@ -2087,6 +2121,10 @@ fn upsample_conv(conv: &Conv, x: F, cx: &Ctx) -> F {
     o
 }
 
+pub(super) struct DecodeOptions {
+    pub vulkan: bool,
+    pub stream: bool,
+}
 impl VaeDecoder {
     /// The channel-last decode (inputs already validated by `decode_timed`).
     pub(super) fn decode_nhwc(
@@ -2096,10 +2134,14 @@ impl VaeDecoder {
         h: usize,
         w: usize,
         threads: usize,
-    ) -> (Vec<f32>, DecodeTimes) {
+        options: DecodeOptions,
+    ) -> Result<(Vec<f32>, DecodeTimes), String> {
         let mut tm = DecodeTimes::default();
         let t_all = Instant::now();
         let cx = Ctx::new(threads, self.groups, int8_conv(), winograd());
+        if options.vulkan && !cx.int8 && !cx.wino {
+            cx.gpu.replace(Some(Default::default()));
+        }
         let base_c = channels / (PATCH * PATCH);
         let (hh, ww) = (PATCH * h, PATCH * w);
         let t0 = Instant::now();
@@ -2137,37 +2179,50 @@ impl VaeDecoder {
         let t0 = Instant::now();
         x = resblock(&self.mid2, x, &cx);
         tm.push("mid_resnet_2", t0);
-        let mut fused = false;
-        for (li, level) in self.up.iter().enumerate() {
-            let t0 = Instant::now();
-            for b in level.blocks.iter().skip(usize::from(fused)) {
-                x = resblock(b, x, &cx);
-            }
-            tm.push(&format!("up_level{li}_resnets ({}x{})", x.h, x.w), t0);
-            if let Some(up) = &level.upsample {
+        let out = 'decode: {
+            let mut fused = false;
+            for (li, level) in self.up.iter().enumerate() {
                 let t0 = Instant::now();
-                let next = self.up.get(li + 1).and_then(|level| level.blocks.first());
-                fused = !cx.int8 && !cx.wino && x.n() >= (1 << 26) && next.is_some();
-                x = if let Some(b) = next.filter(|_| fused) {
-                    upsample_block(up, x, b, &cx)
-                } else {
-                    upsample_conv(up, x, &cx)
-                };
-                tm.push(&format!("up_level{li}_upsample_conv"), t0);
+                for b in level.blocks.iter().skip(usize::from(fused)) {
+                    x = resblock(b, x, &cx);
+                }
+                tm.push(&format!("up_level{li}_resnets ({}x{})", x.h, x.w), t0);
+                if li == 0 && options.stream && !cx.int8 && !cx.wino {
+                    let start = Instant::now();
+                    let out = stream::finish(self, x, &cx)
+                        .map_err(|e| format!("VAE stripe scratch: {e}"))?;
+                    tm.push("streamed upsampling and RGB", start);
+                    break 'decode out;
+                }
+                if let Some(up) = &level.upsample {
+                    let t0 = Instant::now();
+                    let next = self.up.get(li + 1).and_then(|level| level.blocks.first());
+                    fused = !cx.int8 && !cx.wino && x.n() >= (1 << 26) && next.is_some();
+                    x = if let Some(b) = next.filter(|_| fused) {
+                        upsample_block(up, x, b, &cx)
+                    } else {
+                        upsample_conv(up, x, &cx)
+                    };
+                    tm.push(&format!("up_level{li}_upsample_conv"), t0);
+                }
             }
-        }
-        let t0 = Instant::now();
-        group_norm_inplace(&mut x, &self.norm_out, true, &cx);
-        let y = conv_f32(&self.conv_out, &x, false, None, &cx);
-        // channel-last [H][W][3] -> the public [3][H][W]
-        let (oc, oh, ow) = (y.c, y.h, y.w);
-        let mut out = vec![0f32; oc * oh * ow];
-        for (i, px) in y.data().chunks_exact(oc).enumerate() {
-            for (ch, v) in px.iter().enumerate() {
-                out[ch * oh * ow + i] = *v;
+            let t0 = Instant::now();
+            group_norm_inplace(&mut x, &self.norm_out, true, &cx);
+            let y = conv_f32(&self.conv_out, &x, false, None, &cx);
+            // channel-last [H][W][3] -> the public [3][H][W]
+            let (oc, oh, ow) = (y.c, y.h, y.w);
+            let mut out = vec![0f32; oc * oh * ow];
+            for (i, px) in y.data().chunks_exact(oc).enumerate() {
+                for (ch, v) in px.iter().enumerate() {
+                    out[ch * oh * ow + i] = *v;
+                }
             }
+            tm.push("norm_out+conv_out", t0);
+            out
+        };
+        if let Some(gpu) = cx.gpu.take() {
+            tm.vulkan_calls = gpu.calls;
         }
-        tm.push("norm_out+conv_out", t0);
         tm.total = t_all.elapsed().as_secs_f64();
         let prof = cx.prof.borrow();
         let known: f64 = prof.iter().sum();
@@ -2179,7 +2234,7 @@ impl VaeDecoder {
             };
             tm.kinds.push((name.to_string(), secs));
         }
-        (out, tm)
+        Ok((out, tm))
     }
 }
 
@@ -2417,7 +2472,14 @@ pub(super) mod testing {
         c: usize,
         threads: usize,
     ) -> Vec<f32> {
-        attention_gemm(q, k, v, l, c, &Ctx::new(threads, 1, false, false))
+        attention_gemm(
+            q,
+            k.to_vec(),
+            v.to_vec(),
+            l,
+            c,
+            &Ctx::new(threads, 1, false, false),
+        )
     }
 
     pub fn conv_int8(conv: &Conv, x: &F, up: bool, residual: Option<&F>, threads: usize) -> F {
