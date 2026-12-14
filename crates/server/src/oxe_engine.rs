@@ -1679,13 +1679,13 @@ impl OxeEngine {
     /// Maximum packed lanes supported by this engine for multi-slot verify.
     #[inline]
     pub fn multi_slot_max_lanes(&self) -> usize {
-        self.eng.lanes()
+        self.eng.max_batch_rows()
     }
 
     /// True when this engine can pack `B >= 2` concurrent sequences into one shared weight pass.
     #[inline]
     pub fn supports_multi_slot(&self) -> bool {
-        self.eng.lanes() >= 2
+        self.eng.max_batch_rows() >= 2
     }
 
     /// True when this engine has a loaded DSpark drafter that can propose multi-token drafts per
@@ -1763,12 +1763,13 @@ impl OxeEngine {
             .saturating_add(self.per_lane_scratch_bytes(lanes))
     }
 
-    /// Thread vectors are already allocated by Core. Only credit retained
+    /// Reserve packed growth before admitting peers. Only credit retained
     /// prefill and tiled decode scratch up to their written extents.
     pub(crate) fn additional_scratch_bytes(&self, lanes: usize) -> usize {
         let mem = self.eng.ctx_mem();
         self.prefill_scratch_bytes()
             .saturating_sub(self.eng.retained_pf_scratch_bytes())
+            .saturating_add(self.eng.packed_growth_bytes())
             .saturating_add(
                 mem.decode_scratch
                     .saturating_sub(self.eng.touched_decode_scratch_bytes()),

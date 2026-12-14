@@ -1200,24 +1200,9 @@ fn decode_scratch_tracks_independent_lane_extents() {
     }
 }
 
-#[expect(clippy::vec_box)]
-pub struct Engine<'a> {
-    #[cfg(feature = "hyperdrive")]
-    gpu: crate::hyperdrive::Target,
-    planes: std::sync::OnceLock<PlaneHead>,
-    head_rows: Vec<Vec<u32>>,
-    route_forest: bool,
-    reject_witness: bool,
-    head_live: AtomicU32,
-    argmax_scopes: std::sync::Arc<AtomicUsize>,
-    pub plan: &'a Plan,
-    ws: &'a WeightStore,
-    pub cfg: EngineConfig,
-    pub n_ctx: usize,
+// The mapping and all views into it are replaced together between packed runs.
+struct LaneScratch {
     _state: Mapping,
-    fork_range: ForkRange,
-    shared_prefix: bool,
-    _kv_arena: Mapping,
     x2: LBuf<f32>,
     x1: LBuf<f32>,
     o: LBuf<f32>,
@@ -1233,10 +1218,6 @@ pub struct Engine<'a> {
     /// L1-fused expert-parallel MoE partials: per lane, (k_used + 1) x n_embd f32
     /// (slots 0..k_used = routed experts in slot order, slot k_used = shared expert).
     epart: LBuf<f32>,
-    /// Dynamic work-stealing counter for MoeFused (reset by tid 0 before MoeRouter barrier).
-    moe_next: AtomicUsize,
-    /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=0` disables for A/B; default ON).
-    moe_fused: bool,
     logits: LBuf<f32>,
     argmax: LBuf<(f32, u32)>,
     rope: LBuf<f32>,
@@ -1244,6 +1225,338 @@ pub struct Engine<'a> {
     hout: LBuf<f32>,
     /// MTP input hidden state per lane
     hin: LBuf<f32>,
+    /// int8 V: raw V rows per lane (f32), quantised after the AttnQkv barrier by the designated
+    /// writer of the KV head (whole Q8_0 blocks; the V row split of the plan is by 8 rows)
+    vraw: LBuf<f32>,
+    /// fused int8 K: Q8_0 query columns (as `aq16`, row_bytes(head_dim) bytes each)
+    aq8: Raw<u8>,
+    /// fused int8 V: per (KV head, 256-position chunk) partial outputs [col][dim], reduced in
+    /// chunk order after a barrier (thread-count invariant)
+    vpart: Raw<f32>,
+    fpart: Raw<f32>,
+    fml: Raw<f32>,
+    /// Tiled attention (archived docs/lab-notes/M3-ATTN.md), columns in [kv head][lane][query head in group] order:
+    /// f16 q (col * head_dim), sigmoid gate (col * head_dim), scores and f16 probabilities
+    /// (col * n_ctx).
+    aq16: Raw<u16>,
+    agate: Raw<f32>,
+    decode_hwm_pos: Box<[DecodeScratch]>,
+    akq: Raw<f32>,
+    ap16: Raw<u16>,
+    /// column stride (elements) of akq / ap16 in the tiled decode attention: n_ctx, or
+    /// n_ctx + DEC_ATT_PAD with OXE_DEC_ATTN_PAD=1 (with a power-of-two n_ctx the group's columns
+    /// otherwise share one L1 set; the prefill twin is OXE_PF_TILES bit 4 on moe-prefill).
+    /// Only addresses change: the results are bit-identical either way.
+    acs: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ScratchShape {
+    n_ctx: usize,
+    kv: KvType,
+    hq_blk: usize,
+    hsh_blk: usize,
+    row_split_qkv: bool,
+    acs: usize,
+    logits: bool,
+    mtp_width: usize,
+}
+
+impl ScratchShape {
+    fn allocate(self, d: &ModelDesc, lanes: usize, n: usize) -> Result<LaneScratch, String> {
+        let Self {
+            n_ctx,
+            kv,
+            hq_blk,
+            hsh_blk,
+            row_split_qkv,
+            acs,
+            logits,
+            ..
+        } = self;
+        let hd = d.head_dim;
+        let att_width = d.n_head * hd;
+        let k_used = d.n_expert_used;
+        let mut c = Carve { off: 0 };
+        let x2 = c.lanes::<f32>(d.n_embd, lanes);
+        let x1 = c.lanes::<f32>(d.n_embd, lanes);
+        let o = c.lanes::<f32>(d.ssm_d_inner.max(att_width), lanes);
+        let kraw = c.lanes::<f32>(d.n_head_kv * hd, lanes);
+        let qraw = c.lanes::<f32>(if row_split_qkv { att_width } else { 0 }, lanes);
+        let graw = c.lanes::<f32>(if row_split_qkv { att_width } else { 0 }, lanes);
+        let router = c.lanes::<f32>(d.n_expert, lanes);
+        // the shared expert's h row, or the dense FFN's (a model has one of the two)
+        let ff_row = d.ff_shexp.max(d.ff_dense);
+        let hsh = c.lanes::<f32>(ff_row, lanes);
+        let hsh_q = c.lanes::<u8>(ff_row / QK_K * hsh_blk, lanes);
+        let h = c.lanes::<f32>(k_used * d.ff_exp, lanes);
+        let hq = c.lanes::<u8>(k_used * d.ff_exp / QK_K * hq_blk, lanes);
+        let epart = c.lanes::<f32>(
+            if k_used > 0 {
+                (k_used + 1) * d.n_embd
+            } else {
+                0
+            },
+            lanes,
+        );
+        let logits = c.lanes::<f32>(if logits { d.n_vocab } else { 0 }, lanes);
+        let argmax = c.lanes::<(f32, u32)>(n * 16, lanes);
+        let rope = c.lanes::<f32>(hd, lanes);
+        let hout = c.lanes::<f32>(d.n_embd, lanes);
+        let hin = c.lanes::<f32>(d.n_embd, lanes);
+        let aq16 = c.take::<u16>(lanes * att_width);
+        let agate = c.take::<f32>(lanes * att_width);
+        let akq = c.take::<f32>(lanes * d.n_head * acs);
+        let ap16 = c.take::<u16>(lanes * d.n_head * acs);
+        let vraw = c.lanes::<f32>(if kv.packed_v() { d.n_head_kv * hd } else { 0 }, lanes);
+        let group = d.n_head / d.n_head_kv;
+        let aq8 = c.take::<u8>(if kv.k8() {
+            lanes * d.n_head * kv8::row_bytes(hd)
+        } else {
+            0
+        });
+        let vpart = c.take::<f32>(if kv.v8() {
+            d.n_head_kv * (n_ctx / kv8::PV_CHUNK) * lanes * group * hd
+        } else {
+            0
+        });
+        // O-70 / kv8 fused attention partials (after every other buffer; untouched pages unless fused runs)
+        let fused_kv_ok = !kv.any8() || kv == KvType::KV8;
+        let fpart = c.take::<f32>(if !fused_kv_ok {
+            0
+        } else {
+            fattn::part_len(n_ctx, d.n_head_kv, group, hd, lanes)
+        });
+        let fml = c.take::<f32>(if !fused_kv_ok {
+            0
+        } else {
+            fattn::ml_len(n_ctx, d.n_head_kv, group, lanes)
+        });
+        let state = Mapping::anon(c.off, true).map_err(|e| format!("state arena: {e}"))?;
+        // Keep decode/verify attention scratch 4 KiB demand-paged (no 2 MiB THP bloat on untouched
+        // rows/chunks when `attn_fused` runs or context < n_ctx, saving ~80-100 MiB RSS at 16 lanes).
+        if akq.1 > 0 {
+            advise_no_thp(&state, akq.0, akq.1 * 4);
+        }
+        if ap16.1 > 0 {
+            advise_no_thp(&state, ap16.0, ap16.1 * 2);
+        }
+        if vpart.1 > 0 {
+            advise_no_thp(&state, vpart.0, vpart.1 * 4);
+        }
+        if fpart.1 > 0 {
+            advise_no_thp(&state, fpart.0, fpart.1 * 4);
+        }
+        if fml.1 > 0 {
+            advise_no_thp(&state, fml.0, fml.1 * 4);
+        }
+        let f = |p: (usize, usize)| Raw::<f32>::new(&state, p.0, p.1);
+        let lf = |p: (usize, usize, usize)| LBuf {
+            raw: Raw::<f32>::new(&state, p.0, p.1),
+            stride: p.2,
+        };
+        let lu = |p: (usize, usize, usize)| LBuf {
+            raw: Raw::<u8>::new(&state, p.0, p.1),
+            stride: p.2,
+        };
+        let scratch = LaneScratch {
+            x2: lf(x2),
+            x1: lf(x1),
+            o: lf(o),
+            kraw: lf(kraw),
+            qraw: lf(qraw),
+            graw: lf(graw),
+            router: lf(router),
+            hsh: lf(hsh),
+            hsh_q: lu(hsh_q),
+            h: lf(h),
+            hq: lu(hq),
+            epart: lf(epart),
+            logits: lf(logits),
+            argmax: LBuf {
+                raw: Raw::new(&state, argmax.0, argmax.1),
+                stride: argmax.2,
+            },
+            rope: lf(rope),
+            hout: lf(hout),
+            hin: lf(hin),
+            vraw: lf(vraw),
+            aq8: Raw::new(&state, aq8.0, aq8.1),
+            vpart: f(vpart),
+            fpart: f(fpart),
+            fml: f(fml),
+            aq16: Raw::new(&state, aq16.0, aq16.1),
+            agate: Raw::new(&state, agate.0, agate.1),
+            decode_hwm_pos: (0..lanes).map(|_| DecodeScratch::default()).collect(),
+            akq: Raw::new(&state, akq.0, akq.1),
+            ap16: Raw::new(&state, ap16.0, ap16.1),
+            acs,
+            _state: state,
+        };
+        if !d.has_attn_gate && att_width > 0 {
+            // Ungated attention (e.g. Nanbeige): fill agate once with 1.0f32 so tiled/fused
+            // `x * gate` kernels are bit-exact identity without per-token gate writes.
+            // SAFETY: exclusive ownership during construction.
+            unsafe { scratch.agate.at(0..lanes * att_width).fill(1.0) };
+        }
+        Ok(scratch)
+    }
+
+    fn thread(self, plan: &Plan, lanes: usize, is_lane0: bool) -> ThreadState {
+        let Self {
+            n_ctx,
+            kv,
+            hq_blk,
+            hsh_blk,
+            mtp_width,
+            ..
+        } = self;
+        let d = &plan.desc;
+        let hd = d.head_dim;
+        let att_width = d.n_head * hd;
+        let k_used = d.n_expert_used;
+        let hv = d.ssm_head_v_dim();
+        let ff_row = d.ff_shexp.max(d.ff_dense);
+        let wide = d
+            .n_embd
+            .max(d.ssm_d_inner)
+            .max(att_width)
+            .max(d.ff_exp)
+            .max(ff_row)
+            .max(mtp_width);
+        ThreadState {
+            xin: vec![0.0; d.n_embd],
+            xn: vec![0.0; d.n_embd],
+            acts: Acts::new(wide),
+            qkv: vec![0.0; d.ssm_conv_channels()],
+            conv: vec![0.0; d.ssm_conv_channels()],
+            z: vec![0.0; d.ssm_d_inner],
+            zs: vec![0.0; hv],
+            alpha: vec![0.0; d.ssm_n_vheads.div_ceil(8) * 8],
+            beta: vec![0.0; d.ssm_n_vheads.div_ceil(8) * 8],
+            gate: vec![0.0; d.ssm_n_vheads],
+            beta_s: vec![0.0; d.ssm_n_vheads],
+            delta: vec![0.0; hv],
+            gdn_out: vec![0.0; hv],
+            tmpn: vec![0.0; hv.max(hd)],
+            qg: vec![0.0; 2 * att_width],
+            q: vec![0.0; att_width],
+            aq16_local: Vec::new(),
+            aq8_local: Vec::new(),
+            kn: vec![0.0; hd],
+            k16: vec![0; d.n_head_kv * hd],
+            q16: vec![0; hd],
+            kq: if is_lane0 {
+                vec![0.0; n_ctx]
+            } else {
+                Vec::new()
+            },
+            mask: if is_lane0 {
+                vec![0.0; n_ctx]
+            } else {
+                Vec::new()
+            },
+            wp: if is_lane0 {
+                vec![0.0; n_ctx]
+            } else {
+                Vec::new()
+            },
+            p16: if is_lane0 { vec![0; n_ctx] } else { Vec::new() },
+            aout: vec![0.0; hd],
+            gsig: vec![0.0; hd],
+            kq8: vec![
+                0;
+                if kv.any8() {
+                    d.n_head_kv * kv8::row_bytes(hd)
+                } else {
+                    0
+                }
+            ],
+            kv8s: if is_lane0 && kv.any8() {
+                Kv8Scratch::new(kv, hd, lanes * (d.n_head / d.n_head_kv))
+            } else {
+                Kv8Scratch::empty()
+            },
+            kv8acc: if is_lane0 && kv.packed_v() {
+                vec![0.0; kv8::QK * lanes * (d.n_head / d.n_head_kv)]
+            } else {
+                Vec::new()
+            },
+            fa: fattn::FaScratch::default(),
+            o_local: if is_lane0 {
+                vec![0.0; att_width]
+            } else {
+                Vec::new()
+            },
+            pbst: Vec::new(),
+            tree_q16: Vec::new(),
+            tree_kq: Vec::new(),
+            tree_p16: Vec::new(),
+            tree_v8: Vec::new(),
+            tmp: vec![
+                0.0;
+                d.n_embd
+                    .max(plan.head_chunk)
+                    .max(2 * att_width)
+                    .max(d.ssm_conv_channels())
+            ],
+            g: vec![0.0; QK_K.max(ff_row).max(d.ff_exp)],
+            u: vec![0.0; QK_K.max(ff_row).max(d.ff_exp)],
+            probs: vec![0.0; d.n_expert],
+            pwp: vec![0.0; d.n_expert],
+            ids: vec![0; k_used],
+            iscr: vec![0; d.n_expert],
+            w: vec![0.0; k_used],
+            k_eff: k_used,
+            sh_gate: 0.0,
+            dtmp: vec![0.0; (k_used + 1) * d.n_embd],
+            moe_h: vec![0.0; d.ff_exp.max(d.ff_shexp)],
+            moe_hq: vec![0; (d.ff_exp / QK_K) * hq_blk],
+            sh_hq: vec![0; (d.ff_shexp / QK_K) * hsh_blk],
+            moe_tasks: if is_lane0 {
+                Vec::with_capacity(lanes * k_used)
+            } else {
+                Vec::new()
+            },
+            cat: vec![0.0; mtp_width],
+            uni_e: if is_lane0 {
+                Vec::with_capacity(lanes * k_used)
+            } else {
+                Vec::new()
+            },
+            uni_u: if is_lane0 {
+                Vec::with_capacity(lanes * k_used * (d.ff_exp / QK_K))
+            } else {
+                Vec::new()
+            },
+            prof: Prof::default(),
+        }
+    }
+}
+
+#[expect(clippy::vec_box)]
+pub struct Engine<'a> {
+    #[cfg(feature = "hyperdrive")]
+    gpu: crate::hyperdrive::Target,
+    planes: std::sync::OnceLock<PlaneHead>,
+    head_rows: Vec<Vec<u32>>,
+    route_forest: bool,
+    reject_witness: bool,
+    head_live: AtomicU32,
+    argmax_scopes: std::sync::Arc<AtomicUsize>,
+    pub plan: &'a Plan,
+    ws: &'a WeightStore,
+    pub cfg: EngineConfig,
+    pub n_ctx: usize,
+    scratch: LaneScratch,
+    shape: ScratchShape,
+    fork_range: ForkRange,
+    shared_prefix: bool,
+    _kv_arena: Mapping,
+    /// Dynamic work-stealing counter for MoeFused (reset by tid 0 before MoeRouter barrier).
+    moe_next: AtomicUsize,
+    /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=0` disables for A/B; default ON).
+    moe_fused: bool,
     conv_state: Raw<f32>,
     ssm_state: Raw<f32>,
     kcache: Raw<u16>,
@@ -1264,19 +1577,11 @@ pub struct Engine<'a> {
     kv_gen: AtomicU64,
     /// attention layers with KV (the MTP layer included)
     n_att: usize,
-    /// int8 V: raw V rows per lane (f32), quantised after the AttnQkv barrier by the designated
-    /// writer of the KV head (whole Q8_0 blocks; the V row split of the plan is by 8 rows)
-    vraw: LBuf<f32>,
     /// int8 reads through the fused kernels (`oxe_dot_q8_tile` / `oxe_pv_q8`; `OXE_KV8_FUSED=0`:
     /// the f16-scratch first version)
     kv8_fused: bool,
     /// kernel of the fused int8 V . p (`OXE_KV8_PV`; `Fast` and `Ref` are bit-identical)
     kv8_pv: kv8::PvMode,
-    /// fused int8 K: Q8_0 query columns (as `aq16`, row_bytes(head_dim) bytes each)
-    aq8: Raw<u8>,
-    /// fused int8 V: per (KV head, 256-position chunk) partial outputs [col][dim], reduced in
-    /// chunk order after a barrier (thread-count invariant)
-    vpart: Raw<f32>,
     /// O-70 fused decode / verify attention (f16 KV only; `OXE_ATTN=fused`, default off): per
     /// (KV head, chunk) partial outputs and (max, sum) pairs, see [`fattn`]
     attn_fused: bool,
@@ -1297,8 +1602,6 @@ pub struct Engine<'a> {
     /// (bench metadata: a requested arm can never be mislabelled); one cache line per thread slot
     pf_kunits: Vec<sched::Padded<[std::sync::atomic::AtomicU64; 4]>>,
     pf_attn_threads: usize,
-    fpart: Raw<f32>,
-    fml: Raw<f32>,
     /// test hook: int8 decode attention through the straightforward f32 reference
     #[cfg(any(test, feature = "f32-reference"))]
     attn_ref: Option<AttnRef>,
@@ -1324,19 +1627,6 @@ pub struct Engine<'a> {
     /// tests: scale the fa2 / fa2x prefill unit outputs by (1 + this) (a degraded candidate)
     #[cfg(test)]
     pf_degrade: f32,
-    /// Tiled attention (archived docs/lab-notes/M3-ATTN.md), columns in [kv head][lane][query head in group] order:
-    /// f16 q (col * head_dim), sigmoid gate (col * head_dim), scores and f16 probabilities
-    /// (col * n_ctx).
-    aq16: Raw<u16>,
-    agate: Raw<f32>,
-    decode_hwm_pos: Box<[DecodeScratch]>,
-    akq: Raw<f32>,
-    ap16: Raw<u16>,
-    /// column stride (elements) of akq / ap16 in the tiled decode attention: n_ctx, or
-    /// n_ctx + DEC_ATT_PAD with OXE_DEC_ATTN_PAD=1 (with a power-of-two n_ctx the group's columns
-    /// otherwise share one L1 set; the prefill twin is OXE_PF_TILES bit 4 on moe-prefill).
-    /// Only addresses change: the results are bit-identical either way.
-    acs: usize,
     /// OXE_ATTN_STATS=1: count 32-position probability blocks of the tiled decode attention
     /// (total, all exactly zero, all below 2^-10): skippable V^T . p work at long context
     att_stats: Option<[AtomicU64; 3]>,
@@ -1355,7 +1645,7 @@ pub struct Engine<'a> {
     attn_out: AttnOut,
     /// T=1 `AttnCore + AttnOut` fusion (`OXE_ATTN_OUT_FUSED=1|0`, default ON): merges attention
     /// partials into thread-local L1 `o_local` and immediately runs row-split `o_proj`, saving
-    /// 1 barrier per attention layer and eliminating `self.o` DRAM round-trips (100% bit-exact).
+    /// 1 barrier per attention layer and eliminating `self.scratch.o` DRAM round-trips (100% bit-exact).
     attn_out_fused: bool,
     /// OD-2: decode / verify delta-net recurrence through the fused 4-row step
     /// (`oxe_gated_delta_net_step_f32_x4`, prefill bit 64); bitwise equal. Default on; `OXE_DEC_FUSED_DN=0` = off.
@@ -1382,6 +1672,7 @@ pub struct Engine<'a> {
     hw: AtomicUsize,
     pub trace: Option<Trace>,
     lanes: usize,
+    max_batch_rows: usize,
     n_slots: usize,
     cur_slot: AtomicUsize,
     /// last verify run: (pos0, slot of lane 0, lanes, lanes committed so far or 0)
@@ -1460,15 +1751,23 @@ unsafe impl Sync for Engine<'_> {}
 
 impl Drop for Engine<'_> {
     fn drop(&mut self) {
-        for m in [&self._state, &self._kv_arena] {
-            let base = m.base() as usize;
-            let end = base.saturating_add(m.len());
-            // SAFETY: Engine is being dropped between runs; evict any cached Vulkan host imports
-            // and persistent split-Q8 KV entries pointing into our mappings before they unmap.
-            unsafe {
-                crate::vk_attn::evict_host_range(base, end);
-            }
-        }
+        evict_mapping(&self._kv_arena);
+    }
+}
+
+impl Drop for LaneScratch {
+    fn drop(&mut self) {
+        evict_mapping(&self._state);
+    }
+}
+
+fn evict_mapping(m: &Mapping) {
+    let base = m.base() as usize;
+    let end = base.saturating_add(m.len());
+    // SAFETY: Mappings are dropped between runs; evict any cached Vulkan host imports
+    // and persistent split-Q8 KV entries pointing into our mappings before they unmap.
+    unsafe {
+        crate::vk_attn::evict_host_range(base, end);
     }
 }
 
@@ -2068,21 +2367,9 @@ impl<'a> Engine<'a> {
         let dec_nt = plan.nthreads;
         let n_ctx = validate_n_ctx(cfg.n_ctx, d.n_ctx_train)?;
         let hd = d.head_dim;
-        let att_width = d.n_head * hd;
         let hv = d.ssm_head_v_dim();
-        let k_used = d.n_expert_used;
         // MTP engines get every lane for catch-up runs (prompt seeding); verify uses n_slots
         let (n_slots, lanes) = lane_shape(opt.mtp.is_some(), opt.verify_lanes);
-        let verify_phases =
-            if verify_nthreads > dec_nt && n_slots >= Self::VERIFY_UNCLAMP_MIN_TOKENS {
-                Some((verify_nthreads, Plan::build_phases(d, verify_nthreads)))
-            } else {
-                None
-            };
-        let n = verify_phases.as_ref().map_or(dec_nt, |(vnt, _)| *vnt);
-        if n > 255 || d.ssm_conv_kernel > 16 {
-            return Err("thread count or conv kernel beyond the engine limits".into());
-        }
         if lanes > MAX_LANES {
             return Err(format!("{lanes} lanes > MAX_LANES {MAX_LANES}"));
         }
@@ -2091,7 +2378,18 @@ impl<'a> Engine<'a> {
         {
             return Err(format!("unsupported packed row capacity {batch_rows}"));
         }
-        let lanes = lanes.max(batch_rows);
+        let max_batch_rows = lanes.max(batch_rows);
+        let verify_phases =
+            if verify_nthreads > dec_nt && max_batch_rows >= Self::VERIFY_UNCLAMP_MIN_TOKENS {
+                Some((verify_nthreads, Plan::build_phases(d, verify_nthreads)))
+            } else {
+                None
+            };
+        let n = verify_phases.as_ref().map_or(dec_nt, |(vnt, _)| *vnt);
+        if n > 255 || d.ssm_conv_kernel > 16 {
+            return Err("thread count or conv kernel beyond the engine limits".into());
+        }
+
         // (routed down, down over a full FFN row in hsh): the MoE's experts and shared expert,
         // or the dense FFN's down (no routed experts)
         let mut downs: Vec<(Option<Tid>, Tid)> = plan
@@ -2150,47 +2448,16 @@ impl<'a> Engine<'a> {
             d.n_head_kv * hd * v_stride
         };
 
-        let mut c = Carve { off: 0 };
-        let x2 = c.lanes::<f32>(d.n_embd, lanes);
-        let x1 = c.lanes::<f32>(d.n_embd, lanes);
-        let o = c.lanes::<f32>(d.ssm_d_inner.max(att_width), lanes);
-        let kraw = c.lanes::<f32>(d.n_head_kv * hd, lanes);
         let row_split_qkv = plan.has_row_split_qkv()
             || verify_phases.as_ref().is_some_and(|(_, ph)| {
                 ph.iter()
                     .any(|p| matches!(p.work.first(), Some(Work::AttnQkvRowSplit { .. })))
             });
-        let qraw = c.lanes::<f32>(if row_split_qkv { att_width } else { 0 }, lanes);
-        let graw = c.lanes::<f32>(if row_split_qkv { att_width } else { 0 }, lanes);
-        let router = c.lanes::<f32>(d.n_expert, lanes);
-        // the shared expert's h row, or the dense FFN's (a model has one of the two)
-        let ff_row = d.ff_shexp.max(d.ff_dense);
-        let hsh = c.lanes::<f32>(ff_row, lanes);
-        let hsh_q = c.lanes::<u8>(ff_row / QK_K * hsh_blk, lanes);
-        let h = c.lanes::<f32>(k_used * d.ff_exp, lanes);
-        let hq = c.lanes::<u8>(k_used * d.ff_exp / QK_K * hq_blk, lanes);
-        let epart = c.lanes::<f32>(
-            if k_used > 0 {
-                (k_used + 1) * d.n_embd
-            } else {
-                0
-            },
-            lanes,
-        );
-        let logits = c.lanes::<f32>(if cfg.logits { d.n_vocab } else { 0 }, lanes);
-        let argmax = c.lanes::<(f32, u32)>(n * 16, lanes);
-        let rope = c.lanes::<f32>(hd, lanes);
-        let hout = c.lanes::<f32>(d.n_embd, lanes);
-        let hin = c.lanes::<f32>(d.n_embd, lanes);
-        let aq16 = c.take::<u16>(lanes * att_width);
-        let agate = c.take::<f32>(lanes * att_width);
         let acs = if dec_attn_pad_default() {
             n_ctx + DEC_ATT_PAD
         } else {
             n_ctx
         };
-        let akq = c.take::<f32>(lanes * d.n_head * acs);
-        let ap16 = c.take::<u16>(lanes * d.n_head * acs);
         // int8 KV (after every f16-mode buffer, so the f16 arena layout is unchanged)
         let (k8_len, v8_len) = (
             if kv.k8() { kv8_len } else { 0 },
@@ -2200,30 +2467,18 @@ impl<'a> Engine<'a> {
                 0
             },
         );
-        let vraw = c.lanes::<f32>(if kv.packed_v() { d.n_head_kv * hd } else { 0 }, lanes);
-        let group = d.n_head / d.n_head_kv;
-        let aq8 = c.take::<u8>(if kv.k8() {
-            lanes * d.n_head * kv8::row_bytes(hd)
-        } else {
-            0
-        });
-        let vpart = c.take::<f32>(if kv.v8() {
-            d.n_head_kv * (n_ctx / kv8::PV_CHUNK) * lanes * group * hd
-        } else {
-            0
-        });
-        // O-70 / kv8 fused attention partials (after every other buffer; untouched pages unless fused runs)
-        let fused_kv_ok = !kv.any8() || kv == KvType::KV8;
-        let fpart = c.take::<f32>(if !fused_kv_ok {
-            0
-        } else {
-            fattn::part_len(n_ctx, d.n_head_kv, group, hd, lanes)
-        });
-        let fml = c.take::<f32>(if !fused_kv_ok {
-            0
-        } else {
-            fattn::ml_len(n_ctx, d.n_head_kv, group, lanes)
-        });
+
+        let shape = ScratchShape {
+            n_ctx,
+            kv,
+            hq_blk,
+            hsh_blk,
+            row_split_qkv,
+            acs,
+            logits: cfg.logits,
+            mtp_width: if opt.mtp.is_some() { 2 * d.n_embd } else { 0 },
+        };
+        let scratch = shape.allocate(d, lanes, n)?;
         // Sequence KV + recurrent state live in their own arena so `swap_slot_kv` is an O(1)
         // memory-safe arena swap with zero overhead on `B=1`.
         let mut c_kv = Carve { off: 0 };
@@ -2233,46 +2488,11 @@ impl<'a> Engine<'a> {
         let vcache = c_kv.take::<u16>(n_att * v_len);
         let kcache8 = c_kv.take::<u8>(n_att * k8_len);
         let vcache8 = c_kv.take::<u8>(n_att * v8_len);
-        let state = Mapping::anon(c.off, true).map_err(|e| format!("state arena: {e}"))?;
         let kv_arena =
             Mapping::anon(c_kv.off.max(64), true).map_err(|e| format!("kv arena: {e}"))?;
         if !kv_v_thp() && vcache.1 > 0 {
             advise_no_thp(&kv_arena, vcache.0, vcache.1 * 2);
         }
-        // Keep decode/verify attention scratch 4 KiB demand-paged (no 2 MiB THP bloat on untouched
-        // rows/chunks when `attn_fused` runs or context < n_ctx, saving ~80-100 MiB RSS at 16 lanes).
-        if akq.1 > 0 {
-            advise_no_thp(&state, akq.0, akq.1 * 4);
-        }
-        if ap16.1 > 0 {
-            advise_no_thp(&state, ap16.0, ap16.1 * 2);
-        }
-        if vpart.1 > 0 {
-            advise_no_thp(&state, vpart.0, vpart.1 * 4);
-        }
-        if fpart.1 > 0 {
-            advise_no_thp(&state, fpart.0, fpart.1 * 4);
-        }
-        if fml.1 > 0 {
-            advise_no_thp(&state, fml.0, fml.1 * 4);
-        }
-        let f = |p: (usize, usize)| Raw::<f32>::new(&state, p.0, p.1);
-        let lf = |p: (usize, usize, usize)| LBuf {
-            raw: Raw::<f32>::new(&state, p.0, p.1),
-            stride: p.2,
-        };
-        let lu = |p: (usize, usize, usize)| LBuf {
-            raw: Raw::<u8>::new(&state, p.0, p.1),
-            stride: p.2,
-        };
-        let mtp_width = if opt.mtp.is_some() { 2 * d.n_embd } else { 0 };
-        let wide = d
-            .n_embd
-            .max(d.ssm_d_inner)
-            .max(att_width)
-            .max(d.ff_exp)
-            .max(ff_row)
-            .max(mtp_width);
         let mut att_index = index_of(d, LayerKind::Attention);
         let mtp = opt.mtp.map(|w| {
             att_index.push(n_att - 1);
@@ -2284,113 +2504,6 @@ impl<'a> Engine<'a> {
                 entry_rows,
             }
         });
-        let new_ts = |is_lane0: bool| ThreadState {
-            xin: vec![0.0; d.n_embd],
-            xn: vec![0.0; d.n_embd],
-            acts: Acts::new(wide),
-            qkv: vec![0.0; d.ssm_conv_channels()],
-            conv: vec![0.0; d.ssm_conv_channels()],
-            z: vec![0.0; d.ssm_d_inner],
-            zs: vec![0.0; hv],
-            alpha: vec![0.0; d.ssm_n_vheads.div_ceil(8) * 8],
-            beta: vec![0.0; d.ssm_n_vheads.div_ceil(8) * 8],
-            gate: vec![0.0; d.ssm_n_vheads],
-            beta_s: vec![0.0; d.ssm_n_vheads],
-            delta: vec![0.0; hv],
-            gdn_out: vec![0.0; hv],
-            tmpn: vec![0.0; hv.max(hd)],
-            qg: vec![0.0; 2 * att_width],
-            q: vec![0.0; att_width],
-            aq16_local: Vec::new(),
-            aq8_local: Vec::new(),
-            kn: vec![0.0; hd],
-            k16: vec![0; d.n_head_kv * hd],
-            q16: vec![0; hd],
-            kq: if is_lane0 {
-                vec![0.0; n_ctx]
-            } else {
-                Vec::new()
-            },
-            mask: if is_lane0 {
-                vec![0.0; n_ctx]
-            } else {
-                Vec::new()
-            },
-            wp: if is_lane0 {
-                vec![0.0; n_ctx]
-            } else {
-                Vec::new()
-            },
-            p16: if is_lane0 { vec![0; n_ctx] } else { Vec::new() },
-            aout: vec![0.0; hd],
-            gsig: vec![0.0; hd],
-            kq8: vec![
-                0;
-                if kv.any8() {
-                    d.n_head_kv * kv8::row_bytes(hd)
-                } else {
-                    0
-                }
-            ],
-            kv8s: if is_lane0 && kv.any8() {
-                Kv8Scratch::new(kv, hd, lanes * (d.n_head / d.n_head_kv))
-            } else {
-                Kv8Scratch::empty()
-            },
-            kv8acc: if is_lane0 && kv.packed_v() {
-                vec![0.0; kv8::QK * lanes * (d.n_head / d.n_head_kv)]
-            } else {
-                Vec::new()
-            },
-            fa: fattn::FaScratch::default(),
-            o_local: if is_lane0 {
-                vec![0.0; att_width]
-            } else {
-                Vec::new()
-            },
-            pbst: Vec::new(),
-            tree_q16: Vec::new(),
-            tree_kq: Vec::new(),
-            tree_p16: Vec::new(),
-            tree_v8: Vec::new(),
-            tmp: vec![
-                0.0;
-                d.n_embd
-                    .max(plan.head_chunk)
-                    .max(2 * att_width)
-                    .max(d.ssm_conv_channels())
-            ],
-            g: vec![0.0; QK_K.max(ff_row).max(d.ff_exp)],
-            u: vec![0.0; QK_K.max(ff_row).max(d.ff_exp)],
-            probs: vec![0.0; d.n_expert],
-            pwp: vec![0.0; d.n_expert],
-            ids: vec![0; k_used],
-            iscr: vec![0; d.n_expert],
-            w: vec![0.0; k_used],
-            k_eff: k_used,
-            sh_gate: 0.0,
-            dtmp: vec![0.0; (k_used + 1) * d.n_embd],
-            moe_h: vec![0.0; d.ff_exp.max(d.ff_shexp)],
-            moe_hq: vec![0; (d.ff_exp / QK_K) * hq_blk],
-            sh_hq: vec![0; (d.ff_shexp / QK_K) * hsh_blk],
-            moe_tasks: if is_lane0 {
-                Vec::with_capacity(lanes * k_used)
-            } else {
-                Vec::new()
-            },
-            cat: vec![0.0; mtp_width],
-            uni_e: if is_lane0 {
-                Vec::with_capacity(lanes * k_used)
-            } else {
-                Vec::new()
-            },
-            uni_u: if is_lane0 {
-                Vec::with_capacity(lanes * k_used * (d.ff_exp / QK_K))
-            } else {
-                Vec::new()
-            },
-            prof: Prof::default(),
-        };
         let e = Engine {
             #[cfg(feature = "f32-reference")]
             f32_reference: None,
@@ -2408,11 +2521,8 @@ impl<'a> Engine<'a> {
             v8_len,
             kv_gen: AtomicU64::new(1),
             n_att,
-            vraw: lf(vraw),
             kv8_fused: kv8::fused_from_env(),
             kv8_pv: kv8::pv_mode_from_env(),
-            aq8: Raw::new(&state, aq8.0, aq8.1),
-            vpart: f(vpart),
             // On minicpm5_moe and nanbeige + KvType::KV8, single-pass fattn_q8 saves barriers/token
             // and eliminates akq/ap16 DRAM scratch traffic; OXE_ATTN=tiled overrides. On nanbeige,
             // start fattn_q8 at n_kv >= 1024 to eliminate the 2.3K context decode cliff.
@@ -2445,8 +2555,6 @@ impl<'a> Engine<'a> {
                 .map(|_| sched::Padded(Default::default()))
                 .collect(),
             pf_attn_threads: pfattn::pf_attn_threads_from_env(),
-            fpart: f(fpart),
-            fml: f(fml),
             #[cfg(any(test, feature = "f32-reference"))]
             attn_ref: None,
             #[cfg(any(test, feature = "f32-reference"))]
@@ -2461,21 +2569,8 @@ impl<'a> Engine<'a> {
             pf_ctr: Default::default(),
             #[cfg(test)]
             pf_degrade: 0.0,
-            x2: lf(x2),
-            x1: lf(x1),
-            o: lf(o),
-            kraw: lf(kraw),
-            qraw: lf(qraw),
-            graw: lf(graw),
-            router: lf(router),
-            hsh: lf(hsh),
-            hsh_q: lu(hsh_q),
-            h: lf(h),
-            hq: lu(hq),
-            epart: lf(epart),
             moe_next: AtomicUsize::new(0),
             moe_fused: moe_fused_default(),
-            logits: lf(logits),
             #[cfg(feature = "hyperdrive")]
             gpu: crate::hyperdrive::Target::new(),
             planes: std::sync::OnceLock::new(),
@@ -2484,13 +2579,6 @@ impl<'a> Engine<'a> {
             reject_witness: std::env::var("OXE_REJECT_WITNESS").as_deref() == Ok("on"),
             head_live: AtomicU32::new(u32::MAX),
             argmax_scopes: std::sync::Arc::default(),
-            argmax: LBuf {
-                raw: Raw::new(&state, argmax.0, argmax.1),
-                stride: argmax.2,
-            },
-            rope: lf(rope),
-            hout: lf(hout),
-            hin: lf(hin),
             conv_state: Raw::new(&kv_arena, conv_state.0, conv_state.1),
             ssm_state: Raw::new(&kv_arena, ssm_state.0, ssm_state.1),
             kcache: Raw::new(&kv_arena, kcache.0, kcache.1),
@@ -2501,12 +2589,6 @@ impl<'a> Engine<'a> {
             cohort_hits: AtomicUsize::new(0),
             exact_delta: std::env::var("OXE_EXACT_DELTA").as_deref() == Ok("1"),
             cohort: cohort::Mode::from_env(d),
-            aq16: Raw::new(&state, aq16.0, aq16.1),
-            agate: Raw::new(&state, agate.0, agate.1),
-            decode_hwm_pos: (0..lanes).map(|_| DecodeScratch::default()).collect(),
-            akq: Raw::new(&state, akq.0, akq.1),
-            ap16: Raw::new(&state, ap16.0, ap16.1),
-            acs,
             att_stats: std::env::var_os("OXE_ATTN_STATS")
                 .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]),
             attn_tiled: std::env::var("OXE_ATTN")
@@ -2535,14 +2617,17 @@ impl<'a> Engine<'a> {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(ATTN_TILED_MIN_KV),
-            _state: state,
+            scratch,
+            shape,
             fork_range: ForkRange::default(),
             shared_prefix: false,
             _kv_arena: kv_arena,
             threads: (0..n)
                 .map(|_| {
                     Box::new(UnsafeCell::new(
-                        (0..lanes).map(|ln| new_ts(ln == 0)).collect(),
+                        (0..lanes)
+                            .map(|ln| shape.thread(plan, lanes, ln == 0))
+                            .collect(),
                     ))
                 })
                 .collect(),
@@ -2559,6 +2644,7 @@ impl<'a> Engine<'a> {
             },
             cfg,
             lanes,
+            max_batch_rows,
             n_slots,
             cur_slot: AtomicUsize::new(0),
             pend: Default::default(),
@@ -2595,12 +2681,6 @@ impl<'a> Engine<'a> {
             ssm_len_all: n_rec * ssm_len,
             pf: [Mutex::new(None), Mutex::new(None)],
         };
-        if !d.has_attn_gate && att_width > 0 {
-            // Ungated attention (e.g. Nanbeige): fill agate once with 1.0f32 so tiled/fused
-            // `x * gate` kernels are bit-exact identity without per-token gate writes.
-            // SAFETY: exclusive ownership during construction.
-            unsafe { e.agate.at(0..lanes * att_width).fill(1.0) };
-        }
         // Pre-build the MiniCPM5 Q6_K bit-plane output head at model load time instead of lazily
         // on the first generated token (which otherwise stalls request #1 by ~1 s during O_TMPFILE
         // packing + fdatasync and skews speculative draft budgeting).
@@ -3077,7 +3157,7 @@ impl<'a> Engine<'a> {
     const ATTN_OUT_FUSED_MAX_PART_FLOATS: usize = 262_144;
 
     /// Whether a 1-lane decode step at position `last` fuses `AttnCore + AttnOut` into a single
-    /// barrier-free phase (eliminating 1 barrier per attention layer and `self.o` DRAM traffic,
+    /// barrier-free phase (eliminating 1 barrier per attention layer and `self.scratch.o` DRAM traffic,
     /// 100% bit-exact with the unfused path).
     #[inline]
     fn can_fuse_attn_out(&self, last: usize) -> bool {
@@ -3331,7 +3411,7 @@ impl<'a> Engine<'a> {
     }
     /// Column stride of the decode attention scratch (n_ctx, or padded with OXE_DEC_ATTN_PAD=1).
     pub fn attn_col_stride(&self) -> usize {
-        self.acs
+        self.scratch.acs
     }
     pub fn attn_tiled(&self) -> bool {
         self.kv.any8() || (self.attn_tiled && self.trace.is_none())
@@ -3554,7 +3634,7 @@ impl<'a> Engine<'a> {
         // (kvh, pos) is the only writer of that cache row and nobody reads it before the next barrier.
         unsafe {
             self.kv.pack_v(
-                self.vraw.at(ln, kvh * hd..(kvh + 1) * hd),
+                self.scratch.vraw.at(ln, kvh * hd..(kvh + 1) * hd),
                 vcache8.at(at..at + rb),
             )
         };
@@ -3812,7 +3892,9 @@ impl<'a> Engine<'a> {
             kv: self.kcache.len * 2 + self.vcache.len * 2 + self.kcache8.len + self.vcache8.len,
             kv_per_pos: self.n_att * d.n_head_kv * (k + v),
             recurrent: (self.conv_state.len + self.ssm_state.len) * 4,
-            decode_scratch: self.akq.len * 4 + self.ap16.len * 2 + self.vpart.len * 4,
+            decode_scratch: self.scratch.akq.len * 4
+                + self.scratch.ap16.len * 2
+                + self.scratch.vpart.len * 4,
             decode_per_thread: per_thread,
             prefill_per_thread: prefill::pf_ctx_bytes(
                 d,
@@ -3837,9 +3919,10 @@ impl<'a> Engine<'a> {
     /// resets and rewinds. Prefill and fused attention use separate buffers.
     pub fn touched_decode_scratch_bytes(&self) -> usize {
         let d = &self.plan.desc;
-        self.decode_hwm_pos
+        self.scratch
+            .decode_hwm_pos
             .iter()
-            .map(|lane| lane.touched_bytes(self.n_ctx, self.acs, d.n_head, d.head_dim))
+            .map(|lane| lane.touched_bytes(self.n_ctx, self.scratch.acs, d.n_head, d.head_dim))
             .sum()
     }
 
@@ -3862,7 +3945,10 @@ impl<'a> Engine<'a> {
     /// Include alignment, lane buffers and fused attention partials omitted
     /// from CtxMem. The two mappings also contain KV and decode scratch.
     pub fn arena_bytes(&self) -> usize {
-        self._state.len().saturating_add(self._kv_arena.len())
+        self.scratch
+            ._state
+            .len()
+            .saturating_add(self._kv_arena.len())
     }
 
     /// Attention layers with KV (the MTP layer included when the engine has one).
@@ -4595,7 +4681,7 @@ impl<'a> Engine<'a> {
     pub fn logits_lane(&self, ln: usize) -> &[f32] {
         // SAFETY: read between runs.
         unsafe {
-            self.logits.at(
+            self.scratch.logits.at(
                 ln,
                 0..if self.cfg.logits {
                     self.plan.desc.n_vocab
@@ -4610,7 +4696,7 @@ impl<'a> Engine<'a> {
     /// output_norm(x) after a step/verify, the MTP's shared_head_norm(x) after an MTP run.
     pub fn hidden(&self, ln: usize) -> &[f32] {
         // SAFETY: read between runs.
-        unsafe { self.hout.at(ln, 0..self.plan.desc.n_embd) }
+        unsafe { self.scratch.hout.at(ln, 0..self.plan.desc.n_embd) }
     }
 
     /// Read-only access to the target model's weight store (used by shared-embedding/head drafters
@@ -4683,7 +4769,7 @@ impl<'a> Engine<'a> {
                 1.0,
                 d.n_ctx_train as i32,
                 0,
-                self.rope.ptr_at(ln, 0),
+                self.scratch.rope.ptr_at(ln, 0),
             );
         }
     }
@@ -4694,11 +4780,11 @@ impl<'a> Engine<'a> {
     }
 
     /// Gather global `(best_id, best_val, second_val)` across all worker threads for lane `ln`
-    /// from the 0-byte-overhead `self.argmax` slots (`t*16` = best1, `t*16+1` = best2).
+    /// from the 0-byte-overhead `self.scratch.argmax` slots (`t*16` = best1, `t*16+1` = best2).
     pub fn gather_argmax_top2(&self, ln: usize) -> (u32, f32, f32) {
         let nt = self.last_run_nthreads.load(Relaxed);
         // SAFETY: all writers finished (join barrier).
-        let am = unsafe { self.argmax.at(ln, 0..nt * 16) };
+        let am = unsafe { self.scratch.argmax.at(ln, 0..nt * 16) };
         // threads own ascending row ranges: the first strict maximum over threads in order is
         // the first strict maximum in row order; nothing above -inf (all -inf or NaN) -> row 0,
         // as sampling::argmax
@@ -4734,7 +4820,7 @@ impl<'a> Engine<'a> {
 
     /// Run only Loop 1 (`0..n_blocks`) for one token at `pos` on a looped transformer
     /// (`num_loops >= 2`, e.g. `Arch::Nanbeige`), optionally computing `output_norm` + `output.weight`
-    /// when `with_head` is true. Leaves Loop-1 KV populated at `pos` and `self.x2` holding the
+    /// when `with_head` is true. Leaves Loop-1 KV populated at `pos` and `self.scratch.x2` holding the
     /// exact post-Loop-1 hidden state without advancing `self.pos`.
     fn decode_loop1_only<P: Team + ?Sized>(&self, pool: &P, token: u32, with_head: bool) -> u32 {
         let d = &self.plan.desc;
@@ -4849,7 +4935,7 @@ impl<'a> Engine<'a> {
             self.pos.store(pos0 + step, Relaxed);
             let next_tok = self.decode_loop1_only(pool, cur_tok, true);
             // SAFETY: thread_run finished; lane 0 x2 holds exact post-Loop-1 hidden state.
-            let h = unsafe { self.x2.at(0, 0..ne) };
+            let h = unsafe { self.scratch.x2.at(0, 0..ne) };
             x_loop1_out[step * ne..(step + 1) * ne].copy_from_slice(h);
             drafts.push(next_tok);
             cur_tok = next_tok;
@@ -4858,7 +4944,7 @@ impl<'a> Engine<'a> {
         self.pos.store(pos0 + max_k, Relaxed);
         let _ = self.decode_loop1_only(pool, cur_tok, false);
         // SAFETY: thread_run finished; lane 0 x2 holds exact post-Loop-1 hidden state.
-        let h_last = unsafe { self.x2.at(0, 0..ne) };
+        let h_last = unsafe { self.scratch.x2.at(0, 0..ne) };
         x_loop1_out[max_k * ne..(max_k + 1) * ne].copy_from_slice(h_last);
         self.pos.store(pos0, Relaxed);
         drafts
@@ -4970,7 +5056,7 @@ impl<'a> Engine<'a> {
         ); MAX_LANES];
         for ln in 0..n {
             // SAFETY: thread_run finished; lane `ln` x2 holds exact post-Loop-1 hidden state.
-            let h = unsafe { self.x2.at(ln, 0..ne) };
+            let h = unsafe { self.scratch.x2.at(ln, 0..ne) };
             x_loop1_out[ln * ne..(ln + 1) * ne].copy_from_slice(h);
             let (id, v1, v2) = self.gather_argmax_top2(ln);
             let cand = if ln == 0 {
@@ -5079,7 +5165,7 @@ impl<'a> Engine<'a> {
         x_loop1_out.resize(n * ne, 0.0);
         for ln in 0..n {
             // SAFETY: thread_run finished; lane `ln` x2 holds exact post-Loop-1 hidden state.
-            let h = unsafe { self.x2.at(ln, 0..ne) };
+            let h = unsafe { self.scratch.x2.at(ln, 0..ne) };
             x_loop1_out[ln * ne..(ln + 1) * ne].copy_from_slice(h);
         }
     }
@@ -5394,7 +5480,7 @@ impl<'a> Engine<'a> {
     }
 
     /// **Loop-2-Only Batched Verification** for Loop-1-Cached Self-Speculation & v0.5.11 Cascaded
-    /// Split-Loop Verify (`Arch::Nanbeige`): preloads `self.x2[0..n]` from `x_loop1` (computed by
+    /// Split-Loop Verify (`Arch::Nanbeige`): preloads `self.scratch.x2[0..n]` from `x_loop1` (computed by
     /// [`Engine::draft_loop1_cached`] or [`Engine::verify_loop1_cached`], which already populated
     /// Loop-1 KV `0..n_blocks` at `pos0..pos0+n`), runs ONLY Loop 2 (`l = n_blocks..n_layer`:
     /// `inter_loop_norm` -> `blk.0..n_blocks-1` -> optional `output.weight` on lanes in `head_mask`)
@@ -5491,7 +5577,8 @@ impl<'a> Engine<'a> {
             self.rope_init(ln, pos + depth);
             // SAFETY: no run in flight; lane `ln` x2 feeds Loop 2 (`layer_entry` at `l = n_blocks`).
             unsafe {
-                self.x2
+                self.scratch
+                    .x2
                     .at(ln, 0..ne)
                     .copy_from_slice(&x_loop1[ln * ne..(ln + 1) * ne]);
             }
@@ -5887,6 +5974,81 @@ impl<'a> Engine<'a> {
         self.pend[3].store(m, Relaxed);
     }
 
+    /// Maximum packed width advertised to the scheduler, including unallocated rows.
+    pub fn max_batch_rows(&self) -> usize {
+        self.max_batch_rows
+    }
+
+    /// Admission allowance for a future packed run. The new arena replaces the
+    /// old one before use. Count the extra rows plus fresh per-worker vectors.
+    pub fn packed_growth_bytes(&self) -> usize {
+        let extra = self.max_batch_rows - self.lanes;
+        if extra == 0 {
+            return 0;
+        }
+        let d = &self.plan.desc;
+        // Only non-recurrent, non-MTP targets grow. Allow for Q/K/V, activations,
+        // FFN intermediates, routed outputs, quantization and allocator padding.
+        let width = d
+            .n_embd
+            .max(d.n_head * d.head_dim)
+            .max(d.ff_exp)
+            .max(d.ff_dense)
+            .max(d.ff_shexp)
+            .max(d.n_expert)
+            .max(QK_K);
+        let worker = (24 + d.n_expert_used)
+            .saturating_mul(width)
+            .saturating_add(self.plan.head_chunk)
+            .saturating_mul(4)
+            .saturating_add(std::mem::size_of::<ThreadState>());
+        self.scratch
+            ._state
+            .len()
+            .div_ceil(self.lanes)
+            .saturating_add(worker.saturating_mul(self.threads.len()))
+            .saturating_add(self.hidden_tap.stride().saturating_mul(4))
+            .saturating_mul(extra)
+    }
+
+    // Only scratch is disposable here. Keep the live slot arenas, worker profiles,
+    // prefill taps and single-sequence verify depth intact.
+    #[cold]
+    fn ensure_packed_lanes(&mut self, needed: usize) {
+        let lanes = needed.min(self.max_batch_rows);
+        let d = &self.plan.desc;
+        let scratch = self
+            .shape
+            .allocate(d, lanes, self.threads.len())
+            .expect("packed scratch arena");
+        let assignments = lanes * d.n_expert_used;
+        let columns = lanes * (d.n_head / d.n_head_kv);
+        for worker in &mut self.threads {
+            let states = worker.get_mut();
+            states.resize_with(lanes, || self.shape.thread(self.plan, lanes, false));
+            let first = &mut states[0];
+            first
+                .moe_tasks
+                .reserve_exact(assignments.saturating_sub(first.moe_tasks.len()));
+            first
+                .uni_e
+                .reserve_exact(assignments.saturating_sub(first.uni_e.len()));
+            first
+                .uni_u
+                .reserve_exact((assignments * (d.ff_exp / QK_K)).saturating_sub(first.uni_u.len()));
+            if self.kv.any8() {
+                first.kv8s = Kv8Scratch::new(self.kv, d.head_dim, columns);
+            }
+            if self.kv.packed_v() {
+                first.kv8acc.resize(kv8::QK * columns, 0.0);
+            }
+        }
+        let tap_len = lanes * self.hidden_tap.stride();
+        self.hidden_tap.lane_buf.get_mut().resize(tap_len, 0.0);
+        self.scratch = scratch;
+        self.lanes = lanes;
+    }
+
     /// Strictly-lossless multi-slot packed decode/verify (`B = 1..=MAX_BATCH_SLOTS`):
     /// packs active tokens from `seqs` (each with its own independent [`SlotKv`] or the primary KV
     /// when `slot == None`, and its own logical `pos0`) into ONE shared `thread_run` pass over ONE
@@ -5896,7 +6058,7 @@ impl<'a> Engine<'a> {
     /// produces 0-ULP bit-identical logits/argmax to isolated `B=1` execution. Positions do not
     /// advance until [`Engine::commit_multi_slot`].
     pub fn verify_multi_slot<P: Team + ?Sized>(
-        &self,
+        &mut self,
         pool: &P,
         seqs: &mut [MultiSlotSeq<'_>],
     ) -> MultiSlotVerifyOut {
@@ -5906,7 +6068,7 @@ impl<'a> Engine<'a> {
     /// Collect scheduling hints only when the driver has multiple sweeps to fill.
     #[expect(clippy::needless_range_loop)]
     pub fn verify_multi_slot_with_routes<P: Team + ?Sized>(
-        &self,
+        &mut self,
         pool: &P,
         seqs: &mut [MultiSlotSeq<'_>],
         collect: bool,
@@ -5921,6 +6083,14 @@ impl<'a> Engine<'a> {
             (1..=MAX_BATCH_SLOTS).contains(&n_seqs),
             "verify_multi_slot expects 1..={MAX_BATCH_SLOTS} sequences, got {n_seqs}"
         );
+        let needed = seqs.iter().map(|seq| seq.tokens.len()).sum::<usize>();
+        assert!(
+            needed <= self.max_batch_rows,
+            "packed batch exceeds configured capacity"
+        );
+        if needed > self.lanes {
+            self.ensure_packed_lanes(needed);
+        }
         let phases = self.phases_for_pool(pool);
         let mut toks_buf = [0u32; MAX_BATCH_ROWS];
         let mut lane_starts = [0usize; MAX_BATCH_SLOTS];
@@ -6112,7 +6282,7 @@ impl<'a> Engine<'a> {
         let ne = self.plan.desc.n_embd;
         for (ln, h) in hs.iter().enumerate() {
             // SAFETY: no run in flight.
-            unsafe { self.hin.at(ln, 0..ne).copy_from_slice(&h[..ne]) };
+            unsafe { self.scratch.hin.at(ln, 0..ne).copy_from_slice(&h[..ne]) };
             self.rope_init(ln, pos0 + ln);
         }
         let run = Run {
@@ -6154,7 +6324,7 @@ impl<'a> Engine<'a> {
         let ne = self.plan.desc.n_embd;
         for (ln, h) in hs.iter().enumerate() {
             // SAFETY: no run in flight.
-            unsafe { self.hin.at(ln, 0..ne).copy_from_slice(&h[..ne]) };
+            unsafe { self.scratch.hin.at(ln, 0..ne).copy_from_slice(&h[..ne]) };
             self.rope_init(ln, pos0 + ln);
         }
         let run = Run {
@@ -6444,7 +6614,7 @@ impl<'a> Engine<'a> {
                 (PhaseKind::AttnOut, Work::AttnOut { rows }) => {
                     #[cfg(feature = "npu-prefill")]
                     if npu_dense_verify && self.mixer_out_npu_verify(ctx, tss, l, tid) {
-                        // Done on Hexagon HMX; `phase.barrier_after` publishes `self.x1`.
+                        // Done on Hexagon HMX; `phase.barrier_after` publishes `self.scratch.x1`.
                     } else {
                         self.mixer_out(tss, l, tid, rows.clone());
                     }
@@ -6608,7 +6778,7 @@ impl<'a> Engine<'a> {
             }
         } else {
             // SAFETY: x2 complete (MoeDown/DenseDown barrier) and read-only until the next Down.
-            let prev = unsafe { self.x2.at(ln, 0..self.plan.desc.n_embd) };
+            let prev = unsafe { self.scratch.x2.at(ln, 0..self.plan.desc.n_embd) };
             if self.plan.desc.inter_loop_norm_after(l - 1) {
                 let w = self.w(self.plan.out_norm).f32_slice();
                 ops::rms_norm_mul(prev, w, &mut ts.xin, self.plan.desc.rms_eps);
@@ -6689,8 +6859,9 @@ impl<'a> Engine<'a> {
             }
             ts.acts.ok = [true, false];
             // SAFETY: projection complete since the mixer barrier, read-only until next layer.
-            let add = post
-                .then(|| unsafe { std::slice::from_raw_parts(self.x1.ptr_at(ln, 0), d.n_embd) });
+            let add = post.then(|| unsafe {
+                std::slice::from_raw_parts(self.scratch.x1.ptr_at(ln, 0), d.n_embd)
+            });
             kernels_sys::wave5::Lane {
                 x: &mut ts.xin,
                 add,
@@ -6739,7 +6910,7 @@ impl<'a> Engine<'a> {
             let [a, b, c, e] = group else { unreachable!() };
             let src = if post {
                 // SAFETY: x1 is complete after the mixer barrier, read-only through this phase.
-                std::array::from_fn(|i| unsafe { &*self.x1.at(g * 4 + i, 0..d.n_embd) })
+                std::array::from_fn(|i| unsafe { &*self.scratch.x1.at(g * 4 + i, 0..d.n_embd) })
             } else {
                 [
                     a.xin.as_slice(),
@@ -7067,7 +7238,7 @@ impl<'a> Engine<'a> {
             self.embed(ts, toks[ln]);
             ops::rms_norm_mul(&ts.xin, en, &mut ts.cat[..ne], d.rms_eps);
             // SAFETY: hin written before the run, read-only during it.
-            let h = unsafe { self.hin.at(ln, 0..ne) };
+            let h = unsafe { self.scratch.hin.at(ln, 0..ne) };
             ops::rms_norm_mul(h, hn, &mut ts.cat[ne..2 * ne], d.rms_eps);
             ts.acts.invalidate();
         }
@@ -7084,7 +7255,7 @@ impl<'a> Engine<'a> {
                 ts.acts.get(w.qtype(), &ts.cat)
             };
             xs[ln] = ts.cat.as_ptr();
-            outs[ln] = self.x2.ptr_at(ln, rows.start);
+            outs[ln] = self.scratch.x2.ptr_at(ln, rows.start);
         }
         self.mv_lanes(&w, 0, rows, n, &outs[..n], &xs[..n], &acts[..n]);
         for ts in tss.iter_mut() {
@@ -7339,7 +7510,7 @@ impl<'a> Engine<'a> {
                     }
                     if mega {
                         // SAFETY: only this worker produces value head vh.
-                        let out = unsafe { self.o.at(ln, vh * hv..(vh + 1) * hv) };
+                        let out = unsafe { self.scratch.o.at(ln, vh * hv..(vh + 1) * hv) };
                         let offsets = [kh * ds, (nk + kh) * ds, 2 * nk * ds + vh * hv];
                         let head = kernels_sys::wave5::GdnHead {
                             history: offsets.map(|i| history(i..i + hv)),
@@ -7399,7 +7570,7 @@ impl<'a> Engine<'a> {
                         );
                     }
                     // SAFETY: O rows of value head vh are owned by this thread.
-                    let o = unsafe { self.o.at(ln, vh * hv..(vh + 1) * hv) };
+                    let o = unsafe { self.scratch.o.at(ln, vh * hv..(vh + 1) * hv) };
                     if kernels_sys::fused::gdn_gate(
                         &ts.gdn_out,
                         wn,
@@ -7433,7 +7604,7 @@ impl<'a> Engine<'a> {
         let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: O is complete (previous barrier) and read-only in this phase.
-            let o = unsafe { self.o.at(ln, 0..width) };
+            let o = unsafe { self.scratch.o.at(ln, 0..width) };
             ts.acts.invalidate();
             acts[ln] = if w.is_f32() {
                 std::ptr::null()
@@ -7447,7 +7618,7 @@ impl<'a> Engine<'a> {
         for (ln, ts) in tss.iter_mut().enumerate() {
             ts.acts.invalidate();
             // SAFETY: this thread owns rows of x1.
-            let x1 = unsafe { self.x1.at(ln, rows.clone()) };
+            let x1 = unsafe { self.scratch.x1.at(ln, rows.clone()) };
             if self.defer_dense_add(l, n) {
                 x1.copy_from_slice(&ts.tmp[..rows.len()]);
                 continue;
@@ -7461,7 +7632,7 @@ impl<'a> Engine<'a> {
                 if tid == 0 {
                     // SAFETY: as above.
                     self.tr("attn_out_input", Some(l), width, 0, unsafe {
-                        self.o.at(ln, 0..width)
+                        self.scratch.o.at(ln, 0..width)
                     });
                 }
             }
@@ -7469,7 +7640,7 @@ impl<'a> Engine<'a> {
     }
 
     /// T=1 `AttnOut` fused directly on top of thread-local L1 `ts.o_local` (100% bit-identical to
-    /// [`Self::mixer_out`] reading `self.o`, without a barrier or DRAM round-trip).
+    /// [`Self::mixer_out`] reading `self.scratch.o`, without a barrier or DRAM round-trip).
     fn mixer_out_1lane_from_local(&self, ts: &mut ThreadState, l: usize, rows: Range<usize>) {
         let d = &self.plan.desc;
         let Mixer::Attention { out: wid, .. } = self.layer(l).mixer else {
@@ -7494,7 +7665,7 @@ impl<'a> Engine<'a> {
         );
         ts.acts.invalidate();
         // SAFETY: this thread owns rows of x1[0].
-        let x1 = unsafe { self.x1.at(0, rows.clone()) };
+        let x1 = unsafe { self.scratch.x1.at(0, rows.clone()) };
         if self.defer_dense_add(l, 1) {
             x1.copy_from_slice(&ts.tmp[..rows.len()]);
             return;
@@ -7562,7 +7733,7 @@ impl<'a> Engine<'a> {
         let wqn = q_norm.map(|id| self.w(id).f32_slice());
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: rope cache written before the run, read-only.
-            let cache = unsafe { self.rope.at(ln, 0..hd) };
+            let cache = unsafe { self.scratch.rope.at(ln, 0..hd) };
             for h in qheads.clone() {
                 if let Some(wqn) = wqn {
                     if gate.is_some() || !d.has_attn_gate {
@@ -7603,12 +7774,12 @@ impl<'a> Engine<'a> {
                     unsafe {
                         ops::fp32_to_fp16(
                             &ts.q[h * hd..(h + 1) * hd],
-                            self.aq16.at(c * hd..(c + 1) * hd),
+                            self.scratch.aq16.at(c * hd..(c + 1) * hd),
                         );
                         if d.has_attn_gate {
                             ops::sigmoid(
                                 self.attn_gate_slice(&ts.qg, h),
-                                self.agate.at(c * hd..(c + 1) * hd),
+                                self.scratch.agate.at(c * hd..(c + 1) * hd),
                             );
                         }
                         if self.kv.k8() {
@@ -7616,7 +7787,7 @@ impl<'a> Engine<'a> {
                             let rb = kv8::row_bytes(hd);
                             kv8::quant_row(
                                 &ts.q[h * hd..(h + 1) * hd],
-                                self.aq8.at(c * rb..(c + 1) * rb),
+                                self.scratch.aq8.at(c * rb..(c + 1) * rb),
                             );
                         }
                     }
@@ -7676,11 +7847,11 @@ impl<'a> Engine<'a> {
         if !q_rows.is_empty() {
             let wq = *self.w(q);
             self.mv_xn_lanes(tss, &wq, 0, q_rows.clone(), |ln, _| {
-                self.qraw.ptr_at(ln, q_rows.start)
+                self.scratch.qraw.ptr_at(ln, q_rows.start)
             });
             let wg = *self.w(gate_tid);
             self.mv_xn_lanes(tss, &wg, 0, q_rows.clone(), |ln, _| {
-                self.graw.ptr_at(ln, q_rows.start)
+                self.scratch.graw.ptr_at(ln, q_rows.start)
             });
         }
         self.attn_kv(tss, l, pos0, k_rows, v_rows, multi_slot);
@@ -7700,11 +7871,11 @@ impl<'a> Engine<'a> {
         let wqn = q_norm.map(|id| self.w(id).f32_slice());
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: rope cache read-only; qraw/graw complete since the AttnQkv barrier.
-            let cache = unsafe { self.rope.at(ln, 0..hd) };
+            let cache = unsafe { self.scratch.rope.at(ln, 0..hd) };
             for h in qheads.clone() {
                 // SAFETY: qraw/graw complete since the AttnQkv barrier, read-only here.
-                let qr = unsafe { self.qraw.at(ln, h * hd..(h + 1) * hd) };
-                let gr = unsafe { self.graw.at(ln, h * hd..(h + 1) * hd) };
+                let qr = unsafe { self.scratch.qraw.at(ln, h * hd..(h + 1) * hd) };
+                let gr = unsafe { self.scratch.graw.at(ln, h * hd..(h + 1) * hd) };
                 ts.qg[h * hd..(h + 1) * hd].copy_from_slice(gr);
                 if let Some(wqn) = wqn {
                     ops::rms_norm_mul(qr, wqn, &mut ts.q[h * hd..(h + 1) * hd], eps);
@@ -7728,7 +7899,7 @@ impl<'a> Engine<'a> {
                     unsafe {
                         ops::sigmoid(
                             &ts.qg[h * hd..(h + 1) * hd],
-                            self.agate.at(c * hd..(c + 1) * hd),
+                            self.scratch.agate.at(c * hd..(c + 1) * hd),
                         );
                     }
                 }
@@ -7766,7 +7937,7 @@ impl<'a> Engine<'a> {
         // raw K rows (normalised and roped by the attention threads after the barrier)
         let wk = *self.w(k);
         self.mv_xn_lanes(tss, &wk, 0, k_rows.clone(), |ln, _| {
-            self.kraw.ptr_at(ln, k_rows.start)
+            self.scratch.kraw.ptr_at(ln, k_rows.start)
         });
         // V rows straight into the (transposed) V cache at `pos`
         if !v_rows.is_empty() {
@@ -7774,13 +7945,13 @@ impl<'a> Engine<'a> {
             if self.kv.packed_v() {
                 // int8 V: raw rows (quantised whole after the barrier, see `store_v8`)
                 self.mv_xn_lanes(tss, &wv, 0, v_rows.clone(), |ln, _| {
-                    self.vraw.ptr_at(ln, v_rows.start)
+                    self.scratch.vraw.ptr_at(ln, v_rows.start)
                 });
                 if self.trace.is_some() {
                     for ln in 0..tss.len() {
                         // SAFETY: this thread's rows of vraw.
                         self.tr("Vcur", Some(l), d.n_head_kv * hd, v_rows.start, unsafe {
-                            self.vraw.at(ln, v_rows.clone())
+                            self.scratch.vraw.at(ln, v_rows.clone())
                         });
                     }
                 }
@@ -7844,8 +8015,8 @@ impl<'a> Engine<'a> {
             for (local_ln, ts) in tss_s.iter_mut().enumerate() {
                 let gln = ln0 + local_ln;
                 // SAFETY: kraw complete (AttnQkv barrier); rope cache read-only.
-                let kr = unsafe { self.kraw.at(gln, kvh * hd..(kvh + 1) * hd) };
-                let cache = unsafe { self.rope.at(gln, 0..hd) };
+                let kr = unsafe { self.scratch.kraw.at(gln, kvh * hd..(kvh + 1) * hd) };
+                let cache = unsafe { self.scratch.rope.at(gln, 0..hd) };
                 if let Some(wkn) = wkn {
                     ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
                 } else {
@@ -7977,7 +8148,7 @@ impl<'a> Engine<'a> {
                     };
                     // SAFETY: column (ln, h) owned by this thread; published by ibar below.
                     unsafe {
-                        ops::sigmoid(gslice, self.agate.at(c * hd..(c + 1) * hd));
+                        ops::sigmoid(gslice, self.scratch.agate.at(c * hd..(c + 1) * hd));
                     }
                 }
             }
@@ -8060,7 +8231,7 @@ impl<'a> Engine<'a> {
             }
         }
         let agate_ptr = if d.has_attn_gate {
-            self.agate.ptr_at(0)
+            self.scratch.agate.ptr_at(0)
         } else {
             std::ptr::null()
         };
@@ -8075,8 +8246,8 @@ impl<'a> Engine<'a> {
                     self.v_stride,
                     agate_ptr,
                     self.lanes,
-                    self.o.ptr_at(0, 0),
-                    self.o.stride,
+                    self.scratch.o.ptr_at(0, 0),
+                    self.scratch.o.stride,
                     tid,
                     nth,
                 );
@@ -8093,8 +8264,8 @@ impl<'a> Engine<'a> {
                     self.n_ctx * rb,
                     agate_ptr,
                     self.lanes,
-                    self.o.ptr_at(0, 0),
-                    self.o.stride,
+                    self.scratch.o.ptr_at(0, 0),
+                    self.scratch.o.stride,
                     tid,
                     nth,
                 );
@@ -8213,14 +8384,14 @@ impl<'a> Engine<'a> {
                 let pos = pos0_s;
                 let n_kv = padded_n_kv(pos, self.n_ctx);
                 // SAFETY: rope cache read-only during the run.
-                let cache = unsafe { self.rope.at(ln0, 0..hd) };
+                let cache = unsafe { self.scratch.rope.at(ln0, 0..hd) };
                 let mut cur_kvh = usize::MAX;
                 for h in qheads.clone() {
                     let kvh = h / group;
                     if kvh != cur_kvh {
                         cur_kvh = kvh;
                         // SAFETY: kraw complete (AttnQkv barrier), read-only here.
-                        let kr = unsafe { self.kraw.at(ln0, kvh * hd..(kvh + 1) * hd) };
+                        let kr = unsafe { self.scratch.kraw.at(ln0, kvh * hd..(kvh + 1) * hd) };
                         if let Some(wkn) = wkn {
                             ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
                         } else {
@@ -8320,10 +8491,10 @@ impl<'a> Engine<'a> {
             let gln = ln0 + local_ln;
             let ts = &mut tss[gln];
             // SAFETY: rope cache read-only during the run.
-            let cache = unsafe { self.rope.at(gln, 0..hd) };
+            let cache = unsafe { self.scratch.rope.at(gln, 0..hd) };
             for kvh in 0..nkv {
                 // SAFETY: kraw complete (AttnQkv barrier), read-only here.
-                let kr = unsafe { self.kraw.at(gln, kvh * hd..(kvh + 1) * hd) };
+                let kr = unsafe { self.scratch.kraw.at(gln, kvh * hd..(kvh + 1) * hd) };
                 if let Some(wkn) = wkn {
                     ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
                 } else {
@@ -8380,7 +8551,7 @@ impl<'a> Engine<'a> {
                 let aq8_base = if qkv_row_split {
                     tss[0].aq8_local.as_ptr()
                 } else {
-                    self.aq8.ptr_at(0) as *const u8
+                    self.scratch.aq8.ptr_at(0) as *const u8
                 };
                 unsafe {
                     if a < b.min(pos0) {
@@ -8392,9 +8563,9 @@ impl<'a> Engine<'a> {
                             aq8_base.add(c0 * rb),
                             rb as i64,
                             (nl * group) as i32,
-                            self.akq.ptr_at(c0 * self.acs + a),
+                            self.scratch.akq.ptr_at(c0 * self.scratch.acs + a),
                             1,
-                            self.acs as i64,
+                            self.scratch.acs as i64,
                         );
                     }
                     for p in a.max(pos0)..b {
@@ -8404,8 +8575,10 @@ impl<'a> Engine<'a> {
                             tss[ln0 + i].kq8[kvh * rb..].as_ptr(),
                             aq8_base.add((c0 + i * group) * rb),
                             (nl - i) * group,
-                            self.akq.ptr_at((c0 + i * group) * self.acs + p),
-                            self.acs,
+                            self.scratch
+                                .akq
+                                .ptr_at((c0 + i * group) * self.scratch.acs + p),
+                            self.scratch.acs,
                         );
                     }
                 }
@@ -8416,7 +8589,7 @@ impl<'a> Engine<'a> {
                 let aq16_c0 = if qkv_row_split {
                     unsafe { ts0.aq16_local.as_ptr().add(c0 * hd) }
                 } else {
-                    self.aq16.ptr_at(c0 * hd) as *const u16
+                    self.scratch.aq16.ptr_at(c0 * hd) as *const u16
                 };
                 unsafe {
                     kv8::scores_q8(
@@ -8427,8 +8600,8 @@ impl<'a> Engine<'a> {
                         aq16_c0,
                         hd,
                         nl * group,
-                        self.akq.ptr_at(c0 * self.acs + a),
-                        self.acs,
+                        self.scratch.akq.ptr_at(c0 * self.scratch.acs + a),
+                        self.scratch.acs,
                         &mut ts0.kv8s,
                         !d.has_qk_norm,
                     );
@@ -8442,7 +8615,7 @@ impl<'a> Engine<'a> {
             let aq16_base = if qkv_row_split {
                 tss[0].aq16_local.as_ptr()
             } else {
-                self.aq16.ptr_at(0) as *const u16
+                self.scratch.aq16.ptr_at(0) as *const u16
             };
             let mut p = if self.kv.k8() { b.min(pos0).max(a) } else { a };
             while p < b.min(pos0) {
@@ -8456,9 +8629,9 @@ impl<'a> Engine<'a> {
                         aq16_base.add(c0 * hd),
                         hd as i64,
                         (nl * group) as i32,
-                        self.akq.ptr_at(c0 * self.acs + p),
+                        self.scratch.akq.ptr_at(c0 * self.scratch.acs + p),
                         1,
-                        self.acs as i64,
+                        self.scratch.acs as i64,
                         std::ptr::null(),
                     );
                 }
@@ -8475,9 +8648,11 @@ impl<'a> Engine<'a> {
                         aq16_base.add((c0 + i * group) * hd),
                         hd as i64,
                         ((nl - i) * group) as i32,
-                        self.akq.ptr_at((c0 + i * group) * self.acs + p),
+                        self.scratch
+                            .akq
+                            .ptr_at((c0 + i * group) * self.scratch.acs + p),
                         1,
-                        self.acs as i64,
+                        self.scratch.acs as i64,
                         std::ptr::null(),
                     );
                 }
@@ -8494,13 +8669,13 @@ impl<'a> Engine<'a> {
             let c = self.acol(h, ln0 + local_ln);
             unsafe {
                 ffi::oxe_attn_softmax_row_f16(
-                    self.akq.ptr_at(c * self.acs),
+                    self.scratch.akq.ptr_at(c * self.scratch.acs),
                     pos as i32,
                     padded_n_kv(pos, n_ctx) as i32,
                     scale,
                     ts0.wp.as_mut_ptr(),
                     ts0.mask.as_mut_ptr(),
-                    self.ap16.ptr_at(c * self.acs),
+                    self.scratch.ap16.ptr_at(c * self.scratch.acs),
                     n32 as i32,
                 );
             }
@@ -8508,7 +8683,7 @@ impl<'a> Engine<'a> {
         self.ibar(ctx);
         if tid == 0 {
             for i in 0..nl {
-                self.decode_hwm_pos[ln0 + i].record_rows(pos0 + i + 1, n32);
+                self.scratch.decode_hwm_pos[ln0 + i].record_rows(pos0 + i + 1, n32);
             }
         }
         // [3] outputs
@@ -8529,10 +8704,10 @@ impl<'a> Engine<'a> {
                         hd,
                         q0,
                         q1,
-                        self.ap16.ptr_at(c0 * self.acs),
-                        self.acs,
+                        self.scratch.ap16.ptr_at(c0 * self.scratch.acs),
+                        self.scratch.acs,
                         ncol,
-                        self.vpart.ptr_at((kvh * all + ch) * cap),
+                        self.scratch.vpart.ptr_at((kvh * all + ch) * cap),
                         &mut ts0.kv8s,
                     );
                 }
@@ -8540,7 +8715,7 @@ impl<'a> Engine<'a> {
             self.ibar(ctx);
             if tid == 0 {
                 // Partial output columns restart at zero for each sequence.
-                for lane in &self.decode_hwm_pos[..nl] {
+                for lane in &self.scratch.decode_hwm_pos[..nl] {
                     lane.record_chunks(nch);
                 }
             }
@@ -8550,13 +8725,17 @@ impl<'a> Engine<'a> {
                 for col in 0..ncol {
                     let mut acc = 0f32;
                     for ch in 0..nch {
-                        acc +=
-                            unsafe { *self.vpart.ptr_at((kvh * all + ch) * cap + col * hd + dd) };
+                        acc += unsafe {
+                            *self
+                                .scratch
+                                .vpart
+                                .ptr_at((kvh * all + ch) * cap + col * hd + dd)
+                        };
                     }
                     let (local_ln, h) = (col / group, kvh * group + col % group);
                     unsafe {
-                        *self.o.ptr_at(ln0 + local_ln, h * hd + dd) =
-                            acc * *self.agate.ptr_at((c0 + col) * hd + dd);
+                        *self.scratch.o.ptr_at(ln0 + local_ln, h * hd + dd) =
+                            acc * *self.scratch.agate.ptr_at((c0 + col) * hd + dd);
                     }
                 }
             }
@@ -8585,8 +8764,8 @@ impl<'a> Engine<'a> {
                             r,
                             re,
                             n32,
-                            self.ap16.ptr_at(c0 * self.acs),
-                            self.acs,
+                            self.scratch.ap16.ptr_at(c0 * self.scratch.acs),
+                            self.scratch.acs,
                             ncol,
                             ts0.kv8acc.as_mut_ptr(),
                             &mut ts0.kv8s,
@@ -8598,9 +8777,9 @@ impl<'a> Engine<'a> {
                         let gc = c0 + col;
                         for dd in r..re {
                             unsafe {
-                                *self.o.ptr_at(ln0 + local_ln, h * hd + dd) = ts0.kv8acc
+                                *self.scratch.o.ptr_at(ln0 + local_ln, h * hd + dd) = ts0.kv8acc
                                     [(dd - r) * ncol + col]
-                                    * *self.agate.ptr_at(gc * hd + dd);
+                                    * *self.scratch.agate.ptr_at(gc * hd + dd);
                             }
                         }
                     }
@@ -8630,8 +8809,8 @@ impl<'a> Engine<'a> {
                             kv.vcache.ptr_at(vbase + r * self.v_stride),
                             self.v_stride as i64,
                             (re - r) as i32,
-                            self.ap16.ptr_at(c0 * self.acs),
-                            self.acs as i64,
+                            self.scratch.ap16.ptr_at(c0 * self.scratch.acs),
+                            self.scratch.acs as i64,
                             ncol as i32,
                             out.as_mut_ptr(),
                             ncol as i64,
@@ -8646,8 +8825,8 @@ impl<'a> Engine<'a> {
                             kv.vcache.ptr_at(vbase + r * self.v_stride),
                             self.v_stride as i64,
                             (re - r) as i32,
-                            self.ap16.ptr_at(c0 * self.acs),
-                            self.acs as i64,
+                            self.scratch.ap16.ptr_at(c0 * self.scratch.acs),
+                            self.scratch.acs as i64,
                             ncol as i32,
                             out.as_mut_ptr(),
                             ncol as i64,
@@ -8662,8 +8841,9 @@ impl<'a> Engine<'a> {
                     let gc = c0 + col;
                     for dd in r..re {
                         unsafe {
-                            *self.o.ptr_at(ln0 + local_ln, h * hd + dd) =
-                                out[(dd - r) * ncol + col] * *self.agate.ptr_at(gc * hd + dd);
+                            *self.scratch.o.ptr_at(ln0 + local_ln, h * hd + dd) = out
+                                [(dd - r) * ncol + col]
+                                * *self.scratch.agate.ptr_at(gc * hd + dd);
                         }
                     }
                 }
@@ -8695,14 +8875,14 @@ impl<'a> Engine<'a> {
             let mut vraw = [std::ptr::null::<f32>(); MAX_LANES];
             for i in 0..nl {
                 k_local[i] = tss[ln0 + i].kq8.as_ptr();
-                vraw[i] = self.vraw.ptr_at(ln0 + i, 0);
+                vraw[i] = self.scratch.vraw.ptr_at(ln0 + i, 0);
             }
             let ts0 = &mut tss[0];
             let rb = kv8::row_bytes(hd);
             let q8_base = if qkv_row_split {
                 ts0.aq8_local.as_ptr()
             } else {
-                self.aq8.ptr_at(0) as *const u8
+                self.scratch.aq8.ptr_at(0) as *const u8
             };
             let fa = fattn::FaQ8 {
                 hd,
@@ -8719,12 +8899,12 @@ impl<'a> Engine<'a> {
                 vraw,
                 // SAFETY: `ln0 * group` shifts column base cleanly to `self.acol(kvh * group, ln0)`.
                 q8: unsafe { q8_base.add(ln0 * group * rb) },
-                gate: self.agate.ptr_at(ln0 * group * hd),
+                gate: self.scratch.agate.ptr_at(ln0 * group * hd),
                 cpk: self.lanes * group,
-                part: self.fpart.ptr_at(0),
-                ml: self.fml.ptr_at(0),
-                out: self.o.ptr_at(ln0, 0),
-                out_ls: self.o.stride,
+                part: self.scratch.fpart.ptr_at(0),
+                ml: self.scratch.fml.ptr_at(0),
+                out: self.scratch.o.ptr_at(ln0, 0),
+                out_ls: self.scratch.o.stride,
                 fast_max_mid_chunks: 0,
             };
             unsafe {
@@ -8744,7 +8924,7 @@ impl<'a> Engine<'a> {
         let q16_base = if qkv_row_split {
             ts0.aq16_local.as_ptr()
         } else {
-            self.aq16.ptr_at(0) as *const u16
+            self.scratch.aq16.ptr_at(0) as *const u16
         };
         let fa = fattn::Fa {
             hd,
@@ -8761,12 +8941,12 @@ impl<'a> Engine<'a> {
             v_stride: self.v_stride,
             // SAFETY: `ln0 * group` shifts column base cleanly to `self.acol(kvh * group, ln0)`.
             q16: unsafe { q16_base.add(ln0 * group * hd) },
-            gate: self.agate.ptr_at(ln0 * group * hd),
+            gate: self.scratch.agate.ptr_at(ln0 * group * hd),
             cpk: self.lanes * group,
-            part: self.fpart.ptr_at(0),
-            ml: self.fml.ptr_at(0),
-            out: self.o.ptr_at(ln0, 0),
-            out_ls: self.o.stride,
+            part: self.scratch.fpart.ptr_at(0),
+            ml: self.scratch.fml.ptr_at(0),
+            out: self.scratch.o.ptr_at(ln0, 0),
+            out_ls: self.scratch.o.stride,
             fast_max_mid_chunks: 0,
         };
         unsafe {
@@ -8853,14 +9033,14 @@ impl<'a> Engine<'a> {
             let pos = pos0;
             let n_kv = padded_n_kv(pos, self.n_ctx);
             // SAFETY: rope cache read-only during the run.
-            let cache = unsafe { self.rope.at(0, 0..hd) };
+            let cache = unsafe { self.scratch.rope.at(0, 0..hd) };
             let mut cur_kvh = usize::MAX;
             for h in qheads.clone() {
                 let kvh = h / group;
                 if kvh != cur_kvh {
                     cur_kvh = kvh;
                     // SAFETY: kraw complete (AttnQkv barrier), read-only here.
-                    let kr = unsafe { self.kraw.at(0, kvh * hd..(kvh + 1) * hd) };
+                    let kr = unsafe { self.scratch.kraw.at(0, kvh * hd..(kvh + 1) * hd) };
                     if let Some(wkn) = wkn {
                         ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
                         if self.trace.is_some() && qheads.contains(&(kvh * group)) {
@@ -9096,7 +9276,7 @@ impl<'a> Engine<'a> {
                         }
                         for hi in 0..nh {
                             let h = h0 + hi;
-                            let o = unsafe { self.o.at(ln, h * hd + r..h * hd + re) };
+                            let o = unsafe { self.scratch.o.at(ln, h * hd + r..h * hd + re) };
                             for dd in 0..nr {
                                 o[dd] = out[dd * nh + hi];
                             }
@@ -9108,7 +9288,7 @@ impl<'a> Engine<'a> {
                     for hi in 0..nh {
                         let h = h0 + hi;
                         ops::sigmoid(self.attn_gate_slice(&ts0.qg, h), &mut ts0.gsig);
-                        let o = unsafe { self.o.at(0, h * hd..(h + 1) * hd) };
+                        let o = unsafe { self.scratch.o.at(0, h * hd..(h + 1) * hd) };
                         for j in 0..hd {
                             o[j] *= ts0.gsig[j];
                         }
@@ -9118,7 +9298,7 @@ impl<'a> Engine<'a> {
                         for hi in 0..nh {
                             let h = h0 + hi;
                             ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
-                            let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
+                            let o = unsafe { self.scratch.o.at(ln, h * hd..(h + 1) * hd) };
                             for j in 0..hd {
                                 o[j] *= ts.gsig[j];
                             }
@@ -9187,7 +9367,7 @@ impl<'a> Engine<'a> {
         let h_end = h_start + group;
         for ln in 0..nl {
             // SAFETY: rope cache read-only; qraw complete since AttnQkv barrier.
-            let cache = unsafe { self.rope.at(ln, 0..hd) };
+            let cache = unsafe { self.scratch.rope.at(ln, 0..hd) };
             for h in h_start..h_end {
                 let c = self.acol(h, ln);
                 if qheads.contains(&h) {
@@ -9202,7 +9382,7 @@ impl<'a> Engine<'a> {
                         kv8::quant_row(q_ready, &mut ts0.aq8_local[c * rb..(c + 1) * rb]);
                     }
                 } else {
-                    let qr = unsafe { self.qraw.at(ln, h * hd..(h + 1) * hd) };
+                    let qr = unsafe { self.scratch.qraw.at(ln, h * hd..(h + 1) * hd) };
                     let qbuf = &mut ts0.tmp[..hd];
                     if let Some(wqn) = wqn {
                         ops::rms_norm_mul(qr, wqn, qbuf, d.rms_eps);
@@ -9260,10 +9440,10 @@ impl<'a> Engine<'a> {
         // owner of query head kvh*group). Nobody reads these cache rows during this run.
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: rope cache read-only during the run.
-            let cache = unsafe { self.rope.at(ln, 0..hd) };
+            let cache = unsafe { self.scratch.rope.at(ln, 0..hd) };
             for kvh in 0..nkv {
                 // SAFETY: kraw complete (AttnQkv barrier), read-only here.
-                let kr = unsafe { self.kraw.at(ln, kvh * hd..(kvh + 1) * hd) };
+                let kr = unsafe { self.scratch.kraw.at(ln, kvh * hd..(kvh + 1) * hd) };
                 if let Some(wkn) = wkn {
                     ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
                 } else {
@@ -9355,7 +9535,7 @@ impl<'a> Engine<'a> {
                 let aq8_base = if qkv_row_split {
                     tss[0].aq8_local.as_ptr()
                 } else {
-                    self.aq8.ptr_at(0) as *const u8
+                    self.scratch.aq8.ptr_at(0) as *const u8
                 };
                 // fused int8: Q8_0 K rows x Q8_0 query columns (ggml vec_dot_q8_0_q8_0 per element)
                 // SAFETY: cache rows < pos0 complete and read-only; aq8 complete (AttnQkv barrier
@@ -9371,9 +9551,9 @@ impl<'a> Engine<'a> {
                             aq8_base.add(c0 * rb),
                             rb as i64,
                             (nl * group) as i32,
-                            self.akq.ptr_at(c0 * self.acs + a),
+                            self.scratch.akq.ptr_at(c0 * self.scratch.acs + a),
                             1,
-                            self.acs as i64,
+                            self.scratch.acs as i64,
                         );
                     }
                     // this run's rows: the local Q8_0 copy (the bytes the cache row holds)
@@ -9390,8 +9570,10 @@ impl<'a> Engine<'a> {
                                     tss[anc_ln].kq8[kvh * rb..].as_ptr(),
                                     aq8_base.add((c0 + ln * group) * rb),
                                     group,
-                                    self.akq.ptr_at((c0 + ln * group) * self.acs + p),
-                                    self.acs,
+                                    self.scratch
+                                        .akq
+                                        .ptr_at((c0 + ln * group) * self.scratch.acs + p),
+                                    self.scratch.acs,
                                 );
                             }
                         }
@@ -9403,8 +9585,10 @@ impl<'a> Engine<'a> {
                                 tss[i].kq8[kvh * rb..].as_ptr(),
                                 aq8_base.add((c0 + i * group) * rb),
                                 (nl - i) * group,
-                                self.akq.ptr_at((c0 + i * group) * self.acs + p),
-                                self.acs,
+                                self.scratch
+                                    .akq
+                                    .ptr_at((c0 + i * group) * self.scratch.acs + p),
+                                self.scratch.acs,
                             );
                         }
                     }
@@ -9418,7 +9602,7 @@ impl<'a> Engine<'a> {
                 let aq16_c0 = if qkv_row_split {
                     unsafe { ts0.aq16_local.as_ptr().add(c0 * hd) }
                 } else {
-                    self.aq16.ptr_at(c0 * hd) as *const u16
+                    self.scratch.aq16.ptr_at(c0 * hd) as *const u16
                 };
                 // SAFETY: as below; the scratch is this thread's.
                 unsafe {
@@ -9430,8 +9614,8 @@ impl<'a> Engine<'a> {
                         aq16_c0,
                         hd,
                         nl * group,
-                        self.akq.ptr_at(c0 * self.acs + a),
-                        self.acs,
+                        self.scratch.akq.ptr_at(c0 * self.scratch.acs + a),
+                        self.scratch.acs,
                         &mut ts0.kv8s,
                         !d.has_qk_norm,
                     );
@@ -9445,7 +9629,7 @@ impl<'a> Engine<'a> {
             let aq16_base = if qkv_row_split {
                 tss[0].aq16_local.as_ptr()
             } else {
-                self.aq16.ptr_at(0) as *const u16
+                self.scratch.aq16.ptr_at(0) as *const u16
             };
             // cache rows (< pos0): every lane attends to them
             let mut p = if self.kv.k8() { b.min(pos0).max(a) } else { a };
@@ -9462,9 +9646,9 @@ impl<'a> Engine<'a> {
                         aq16_base.add(c0 * hd),
                         hd as i64,
                         (nl * group) as i32,
-                        self.akq.ptr_at(c0 * self.acs + p),
+                        self.scratch.akq.ptr_at(c0 * self.scratch.acs + p),
                         1,
-                        self.acs as i64,
+                        self.scratch.acs as i64,
                         std::ptr::null(),
                     );
                 }
@@ -9489,9 +9673,11 @@ impl<'a> Engine<'a> {
                                 aq16_base.add((c0 + ln * group) * hd),
                                 hd as i64,
                                 group as i32,
-                                self.akq.ptr_at((c0 + ln * group) * self.acs + p),
+                                self.scratch
+                                    .akq
+                                    .ptr_at((c0 + ln * group) * self.scratch.acs + p),
                                 1,
-                                self.acs as i64,
+                                self.scratch.acs as i64,
                                 std::ptr::null(),
                             );
                         }
@@ -9510,9 +9696,11 @@ impl<'a> Engine<'a> {
                             aq16_base.add((c0 + i * group) * hd),
                             hd as i64,
                             ((nl - i) * group) as i32,
-                            self.akq.ptr_at((c0 + i * group) * self.acs + p),
+                            self.scratch
+                                .akq
+                                .ptr_at((c0 + i * group) * self.scratch.acs + p),
                             1,
-                            self.acs as i64,
+                            self.scratch.acs as i64,
                             std::ptr::null(),
                         );
                     }
@@ -9535,20 +9723,23 @@ impl<'a> Engine<'a> {
             // written only by this thread; wp / mask are this thread's scratch (>= n_ctx).
             unsafe {
                 ffi::oxe_attn_softmax_row_f16(
-                    self.akq.ptr_at(c * self.acs),
+                    self.scratch.akq.ptr_at(c * self.scratch.acs),
                     pos as i32,
                     padded_n_kv(pos, n_ctx) as i32,
                     scale,
                     ts0.wp.as_mut_ptr(),
                     ts0.mask.as_mut_ptr(),
-                    self.ap16.ptr_at(c * self.acs),
+                    self.scratch.ap16.ptr_at(c * self.scratch.acs),
                     n32 as i32,
                 );
             }
             if let Some(st) = &self.att_stats {
                 // SAFETY: column c's probabilities were just written by this thread.
                 let pr = unsafe {
-                    std::slice::from_raw_parts(self.ap16.ptr_at(c * self.acs) as *const u16, n32)
+                    std::slice::from_raw_parts(
+                        self.scratch.ap16.ptr_at(c * self.scratch.acs) as *const u16,
+                        n32,
+                    )
                 };
                 let (mut z, mut t) = (0u64, 0u64);
                 let full = (pos + 1) / 32; // blocks entirely at positions <= pos
@@ -9566,7 +9757,7 @@ impl<'a> Engine<'a> {
         if tid == 0 {
             for ln in 0..nl {
                 let depth = tree.map_or(ln, |tr| tr.depth[ln] as usize);
-                self.decode_hwm_pos[ln].record_rows(pos0 + depth + 1, n32);
+                self.scratch.decode_hwm_pos[ln].record_rows(pos0 + depth + 1, n32);
             }
         }
         // [3] outputs: V^T rows (kvh, dim) split evenly over the threads; all lanes and heads of
@@ -9594,7 +9785,10 @@ impl<'a> Engine<'a> {
                     let n_cached = q1.min(pos0).saturating_sub(q0);
                     for ln in 0..nl {
                         let col0 = ln * group;
-                        let dst = self.vpart.ptr_at((kvh * all + ch) * cap + col0 * hd);
+                        let dst = self
+                            .scratch
+                            .vpart
+                            .ptr_at((kvh * all + ch) * cap + col0 * hd);
                         unsafe {
                             if tr.linear[ln] {
                                 kv8::pv_chunk(
@@ -9603,8 +9797,8 @@ impl<'a> Engine<'a> {
                                     hd,
                                     q0,
                                     q1,
-                                    self.ap16.ptr_at((c0 + col0) * self.acs),
-                                    self.acs,
+                                    self.scratch.ap16.ptr_at((c0 + col0) * self.scratch.acs),
+                                    self.scratch.acs,
                                     group,
                                     dst,
                                     &mut ts0.kv8s,
@@ -9635,8 +9829,10 @@ impl<'a> Engine<'a> {
                                     hd,
                                     0,
                                     clen,
-                                    self.ap16.ptr_at((c0 + col0) * self.acs + q0),
-                                    self.acs,
+                                    self.scratch
+                                        .ap16
+                                        .ptr_at((c0 + col0) * self.scratch.acs + q0),
+                                    self.scratch.acs,
                                     group,
                                     dst,
                                     &mut ts0.kv8s,
@@ -9656,10 +9852,10 @@ impl<'a> Engine<'a> {
                         hd,
                         q0,
                         q1,
-                        self.ap16.ptr_at(c0 * self.acs),
-                        self.acs,
+                        self.scratch.ap16.ptr_at(c0 * self.scratch.acs),
+                        self.scratch.acs,
                         ncol,
-                        self.vpart.ptr_at((kvh * all + ch) * cap),
+                        self.scratch.vpart.ptr_at((kvh * all + ch) * cap),
                         &mut ts0.kv8s,
                     );
                 }
@@ -9667,7 +9863,7 @@ impl<'a> Engine<'a> {
             self.ibar(ctx);
             if tid == 0 {
                 // Partial output columns restart at zero for each sequence.
-                for lane in &self.decode_hwm_pos[..nl] {
+                for lane in &self.scratch.decode_hwm_pos[..nl] {
                     lane.record_chunks(nch);
                 }
             }
@@ -9684,11 +9880,15 @@ impl<'a> Engine<'a> {
                             for ch in 0..nch {
                                 // SAFETY: partials complete (barrier), read-only.
                                 acc += unsafe {
-                                    *self.vpart.ptr_at((kvh * all + ch) * cap + g * hd + dd)
+                                    *self
+                                        .scratch
+                                        .vpart
+                                        .ptr_at((kvh * all + ch) * cap + g * hd + dd)
                                 };
                             }
                             // SAFETY: gate complete; o_local is thread-private.
-                            dst[dd] = acc * unsafe { *self.agate.ptr_at((c0 + g) * hd + dd) };
+                            dst[dd] =
+                                acc * unsafe { *self.scratch.agate.ptr_at((c0 + g) * hd + dd) };
                         }
                     }
                 }
@@ -9702,14 +9902,18 @@ impl<'a> Engine<'a> {
                     let mut acc = 0f32;
                     for ch in 0..nch {
                         // SAFETY: partials complete (barrier), read-only.
-                        acc +=
-                            unsafe { *self.vpart.ptr_at((kvh * all + ch) * cap + col * hd + dd) };
+                        acc += unsafe {
+                            *self
+                                .scratch
+                                .vpart
+                                .ptr_at((kvh * all + ch) * cap + col * hd + dd)
+                        };
                     }
                     let (ln, h) = (col / group, kvh * group + col % group);
                     // SAFETY: gate complete; O element (lane ln, head h, dim dd) owned by this thread.
                     unsafe {
-                        *self.o.ptr_at(ln, h * hd + dd) =
-                            acc * *self.agate.ptr_at((c0 + col) * hd + dd)
+                        *self.scratch.o.ptr_at(ln, h * hd + dd) =
+                            acc * *self.scratch.agate.ptr_at((c0 + col) * hd + dd)
                     };
                 }
             }
@@ -9753,8 +9957,8 @@ impl<'a> Engine<'a> {
                                 r,
                                 re,
                                 p_blk,
-                                self.ap16.ptr_at(c0 * self.acs),
-                                self.acs,
+                                self.scratch.ap16.ptr_at(c0 * self.scratch.acs),
+                                self.scratch.acs,
                                 ncol,
                                 ts0.kv8acc.as_mut_ptr(),
                                 &mut ts0.kv8s,
@@ -9796,8 +10000,10 @@ impl<'a> Engine<'a> {
                                     r,
                                     re,
                                     tail_n,
-                                    self.ap16.ptr_at((c0 + col0) * self.acs + p_blk),
-                                    self.acs,
+                                    self.scratch
+                                        .ap16
+                                        .ptr_at((c0 + col0) * self.scratch.acs + p_blk),
+                                    self.scratch.acs,
                                     group,
                                     ts0.kv8acc.as_mut_ptr().add(col0),
                                     ncol,
@@ -9812,9 +10018,9 @@ impl<'a> Engine<'a> {
                             let gc = c0 + col;
                             for dd in r..re {
                                 unsafe {
-                                    *self.o.ptr_at(ln, h * hd + dd) = ts0.kv8acc
+                                    *self.scratch.o.ptr_at(ln, h * hd + dd) = ts0.kv8acc
                                         [(dd - r) * ncol + col]
-                                        * *self.agate.ptr_at(gc * hd + dd)
+                                        * *self.scratch.agate.ptr_at(gc * hd + dd)
                                 };
                             }
                         }
@@ -9832,8 +10038,8 @@ impl<'a> Engine<'a> {
                             r,
                             re,
                             n32,
-                            self.ap16.ptr_at(c0 * self.acs),
-                            self.acs,
+                            self.scratch.ap16.ptr_at(c0 * self.scratch.acs),
+                            self.scratch.acs,
                             ncol,
                             ts0.kv8acc.as_mut_ptr(),
                             &mut ts0.kv8s,
@@ -9846,8 +10052,9 @@ impl<'a> Engine<'a> {
                         for dd in r..re {
                             // SAFETY: as in the f16 path below.
                             unsafe {
-                                *self.o.ptr_at(ln, h * hd + dd) = ts0.kv8acc[(dd - r) * ncol + col]
-                                    * *self.agate.ptr_at(gc * hd + dd)
+                                *self.scratch.o.ptr_at(ln, h * hd + dd) = ts0.kv8acc
+                                    [(dd - r) * ncol + col]
+                                    * *self.scratch.agate.ptr_at(gc * hd + dd)
                             };
                         }
                     }
@@ -9893,8 +10100,8 @@ impl<'a> Engine<'a> {
                             self.vcache.ptr_at(vbase + r * self.v_stride),
                             self.v_stride as i64,
                             nr as i32,
-                            self.ap16.ptr_at(c0 * self.acs),
-                            self.acs as i64,
+                            self.scratch.ap16.ptr_at(c0 * self.scratch.acs),
+                            self.scratch.acs as i64,
                             ncol as i32,
                             pb_tree,
                             ts0.pbst.as_mut_ptr() as *mut u8,
@@ -9943,8 +10150,10 @@ impl<'a> Engine<'a> {
                                 vptr,
                                 vstr as i64,
                                 nr as i32,
-                                self.ap16.ptr_at((c0 + col0) * self.acs + p_blk),
-                                self.acs as i64,
+                                self.scratch
+                                    .ap16
+                                    .ptr_at((c0 + col0) * self.scratch.acs + p_blk),
+                                self.scratch.acs as i64,
                                 group as i32,
                                 ts0.pbst.as_mut_ptr().add(col0 * 4) as *mut u8,
                                 (ncol * 4) as i32,
@@ -9960,8 +10169,9 @@ impl<'a> Engine<'a> {
                             let gc = c0 + col0 + g;
                             for dd in r..re {
                                 unsafe {
-                                    *self.o.ptr_at(ln, h * hd + dd) =
-                                        out[(dd - r) * group + g] * *self.agate.ptr_at(gc * hd + dd)
+                                    *self.scratch.o.ptr_at(ln, h * hd + dd) = out
+                                        [(dd - r) * group + g]
+                                        * *self.scratch.agate.ptr_at(gc * hd + dd)
                                 };
                             }
                         }
@@ -9984,8 +10194,8 @@ impl<'a> Engine<'a> {
                             self.vcache.ptr_at(vbase + r * self.v_stride),
                             self.v_stride as i64,
                             (re - r) as i32,
-                            self.ap16.ptr_at(c0 * self.acs),
-                            self.acs as i64,
+                            self.scratch.ap16.ptr_at(c0 * self.scratch.acs),
+                            self.scratch.acs as i64,
                             ncol as i32,
                             out.as_mut_ptr(),
                             ncol as i64,
@@ -10000,8 +10210,8 @@ impl<'a> Engine<'a> {
                             self.vcache.ptr_at(vbase + r * self.v_stride),
                             self.v_stride as i64,
                             (re - r) as i32,
-                            self.ap16.ptr_at(c0 * self.acs),
-                            self.acs as i64,
+                            self.scratch.ap16.ptr_at(c0 * self.scratch.acs),
+                            self.scratch.acs as i64,
                             ncol as i32,
                             out.as_mut_ptr(),
                             ncol as i64,
@@ -10018,8 +10228,8 @@ impl<'a> Engine<'a> {
                         // SAFETY: gate complete (AttnQkv barrier); O element (lane ln, head h,
                         // dim dd) is written only by the owner of V^T row (kvh, dd).
                         unsafe {
-                            *self.o.ptr_at(ln, h * hd + dd) =
-                                out[(dd - r) * ncol + col] * *self.agate.ptr_at(gc * hd + dd)
+                            *self.scratch.o.ptr_at(ln, h * hd + dd) = out[(dd - r) * ncol + col]
+                                * *self.scratch.agate.ptr_at(gc * hd + dd)
                         };
                     }
                 }
@@ -10055,13 +10265,13 @@ impl<'a> Engine<'a> {
             let mut vraw = [std::ptr::null::<f32>(); MAX_LANES];
             for (i, ts) in tss.iter().enumerate() {
                 k_local[i] = ts.kq8.as_ptr();
-                vraw[i] = self.vraw.ptr_at(i, 0);
+                vraw[i] = self.scratch.vraw.ptr_at(i, 0);
             }
             let ts0 = &mut tss[0];
             let q8_ptr = if qkv_row_split {
                 ts0.aq8_local.as_ptr()
             } else {
-                self.aq8.ptr_at(0) as *const u8
+                self.scratch.aq8.ptr_at(0) as *const u8
             };
             let fa = fattn::FaQ8 {
                 hd,
@@ -10077,12 +10287,12 @@ impl<'a> Engine<'a> {
                 v: self.vcache8.ptr_at(self.v8row(ai, 0, 0)),
                 vraw,
                 q8: q8_ptr,
-                gate: self.agate.ptr_at(0),
+                gate: self.scratch.agate.ptr_at(0),
                 cpk: self.lanes * group,
-                part: self.fpart.ptr_at(0),
-                ml: self.fml.ptr_at(0),
-                out: self.o.ptr_at(0, 0),
-                out_ls: self.o.stride,
+                part: self.scratch.fpart.ptr_at(0),
+                ml: self.scratch.fml.ptr_at(0),
+                out: self.scratch.o.ptr_at(0, 0),
+                out_ls: self.scratch.o.stride,
                 fast_max_mid_chunks: self.fast_max_mid_chunks,
             };
             // SAFETY: cached K/V rows < pos0 complete and read-only; local K rows and vraw complete
@@ -10138,7 +10348,7 @@ impl<'a> Engine<'a> {
         let q16_ptr = if qkv_row_split {
             ts0.aq16_local.as_ptr()
         } else {
-            self.aq16.ptr_at(0) as *const u16
+            self.scratch.aq16.ptr_at(0) as *const u16
         };
         let fa = fattn::Fa {
             hd,
@@ -10154,12 +10364,12 @@ impl<'a> Engine<'a> {
             vt: self.vcache.ptr_at(self.vrow(ai, 0)),
             v_stride: self.v_stride,
             q16: q16_ptr,
-            gate: self.agate.ptr_at(0),
+            gate: self.scratch.agate.ptr_at(0),
             cpk: self.lanes * group,
-            part: self.fpart.ptr_at(0),
-            ml: self.fml.ptr_at(0),
-            out: self.o.ptr_at(0, 0),
-            out_ls: self.o.stride,
+            part: self.scratch.fpart.ptr_at(0),
+            ml: self.scratch.fml.ptr_at(0),
+            out: self.scratch.o.ptr_at(0, 0),
+            out_ls: self.scratch.o.stride,
             fast_max_mid_chunks: self.fast_max_mid_chunks,
         };
         // SAFETY: cache rows < pos0 complete and read-only; the local K rows are this thread's
@@ -10200,7 +10410,7 @@ impl<'a> Engine<'a> {
         for ln in 0..nl {
             for h in qheads.clone() {
                 // SAFETY: O rows of our query heads; nobody else touches them until the next barrier.
-                let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
+                let o = unsafe { self.scratch.o.at(ln, h * hd..(h + 1) * hd) };
                 for x in o.iter_mut() {
                     *x *= 1.0 + self.fused_degrade;
                 }
@@ -10249,7 +10459,7 @@ impl<'a> Engine<'a> {
                     &mut out,
                 );
                 // SAFETY: complete after the barrier; read only.
-                let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
+                let o = unsafe { self.scratch.o.at(ln, h * hd..(h + 1) * hd) };
                 if d.has_attn_gate {
                     ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut gate);
                     for j in 0..hd {
@@ -10310,7 +10520,7 @@ impl<'a> Engine<'a> {
                 }
                 f(&q, k, v, pos + 1, hd, scale, &mut ts.aout);
                 // SAFETY: O rows of our query heads.
-                let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
+                let o = unsafe { self.scratch.o.at(ln, h * hd..(h + 1) * hd) };
                 if d.has_attn_gate {
                     ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
                     for j in 0..hd {
@@ -10386,7 +10596,7 @@ impl<'a> Engine<'a> {
             );
         }
         // SAFETY: O rows of our query heads.
-        let o = unsafe { self.o.at(ln, h * hd..(h + 1) * hd) };
+        let o = unsafe { self.scratch.o.at(ln, h * hd..(h + 1) * hd) };
         if d.has_attn_gate {
             ops::sigmoid(self.attn_gate_slice(&ts.qg, h), &mut ts.gsig);
             for j in 0..hd {
@@ -10506,7 +10716,7 @@ impl<'a> Engine<'a> {
             acts[i] = ts.acts.get(wg.qtype(), &ts.xn);
             g[i] = ts.g[..256].as_mut_ptr();
             u[i] = ts.u[..256].as_mut_ptr();
-            dst[i] = self.hsh_q.ptr_at(i, ActType::Q8K.bytes(row));
+            dst[i] = self.scratch.hsh_q.ptr_at(i, ActType::Q8K.bytes(row));
         }
         // SAFETY: shared_packed and split_rows give this thread exclusive
         // ownership of complete blocks per lane. Each scratch row and
@@ -10544,7 +10754,7 @@ impl<'a> Engine<'a> {
         let wr = *self.w(lt.router);
         // this thread owns router logits `rows`
         self.mv_xn_lanes(tss, &wr, 0, rows.clone(), |ln, _| {
-            self.router.ptr_at(ln, rows.start)
+            self.scratch.router.ptr_at(ln, rows.start)
         });
         // shared-expert gate (redundant on every thread); un-gated (1.0) when absent
         if let Some(sg_tid) = lt.shexp_gate {
@@ -10573,7 +10783,8 @@ impl<'a> Engine<'a> {
                     let at = ActType::Q8K;
                     // SAFETY: split_rows assigns complete disjoint blocks in this case.
                     let q = unsafe {
-                        self.hsh_q
+                        self.scratch
+                            .hsh_q
                             .at(ln, at.bytes(sh_rows.start)..at.bytes(sh_rows.end))
                     };
                     assert!(kernels_sys::wave5::gate(
@@ -10585,14 +10796,14 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 // SAFETY: this thread owns h_shared rows `sh_rows`.
-                let hs = unsafe { self.hsh.at(ln, sh_rows.clone()) };
+                let hs = unsafe { self.scratch.hsh.at(ln, sh_rows.clone()) };
                 ops::swiglu(&ts.g[..n], &ts.u[..n], hs);
             }
         }
         if self.trace.is_some() {
             // SAFETY: own rows.
             self.tr("ffn_moe_logits", Some(l), d.n_expert, rows.start, unsafe {
-                self.router.at(0, rows.clone())
+                self.scratch.router.at(0, rows.clone())
             });
             if tid == 0 {
                 self.tr(
@@ -10617,7 +10828,7 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
         // SAFETY: router logits complete (MoeRouter barrier), read-only here.
-        let lg = unsafe { self.router.at(ln, 0..d.n_expert) };
+        let lg = unsafe { self.scratch.router.at(ln, 0..d.n_expert) };
         if self.trace.is_none()
             && lt.exp_probs_b.is_none()
             && d.expert_weights_norm
@@ -10895,7 +11106,7 @@ impl<'a> Engine<'a> {
 
     /// L1-fused expert-parallel MoE: execute one complete routed expert `e` across all lanes
     /// `users = [(ln, slot_j), ...]`: gate(ff_exp) + up(ff_exp) -> SwiGLU (L1) -> quantize (L1) ->
-    /// full contiguous down(n_embd) -> slot-indexed `self.epart[ln][slot_j * n_embd..]`.
+    /// full contiguous down(n_embd) -> slot-indexed `self.scratch.epart[ln][slot_j * n_embd..]`.
     fn moe_fused_one_expert(
         &self,
         tss: &mut [ThreadState],
@@ -11016,13 +11227,13 @@ impl<'a> Engine<'a> {
                 quantize_act(down_at, &ts.moe_h[..ff_exp], &mut ts.moe_hq[..hq_bytes]);
             }
             ad[i] = ts.moe_hq.as_ptr();
-            od[i] = self.epart.ptr_at(ln, j * ne);
+            od[i] = self.scratch.epart.ptr_at(ln, j * ne);
         }
         self.mv_lanes(&wd, e, 0..ne, nu, &od[..nu], &nulls[..nu], &ad[..nu]);
     }
 
-    /// L1-fused MoE shared-expert down chunk: quantizes `self.hsh` once per thread into `sh_hq`
-    /// and computes `down_shexp[rows]` into `self.epart[ln][k * n_embd + rows.start..]`.
+    /// L1-fused MoE shared-expert down chunk: quantizes `self.scratch.hsh` once per thread into `sh_hq`
+    /// and computes `down_shexp[rows]` into `self.scratch.epart[ln][k * n_embd + rows.start..]`.
     fn moe_fused_shexp_chunk(
         &self,
         tss: &mut [ThreadState],
@@ -11047,7 +11258,7 @@ impl<'a> Engine<'a> {
         if !packed && !*sh_quantized {
             for (ln, ts) in tss.iter_mut().enumerate() {
                 // SAFETY: hsh complete since the MoeRouter barrier, read-only here.
-                let hs = unsafe { self.hsh.at(ln, 0..ff_sh) };
+                let hs = unsafe { self.scratch.hsh.at(ln, 0..ff_sh) };
                 quantize_act(sh_at, hs, &mut ts.sh_hq[..hsh_bytes]);
             }
             *sh_quantized = true;
@@ -11056,9 +11267,9 @@ impl<'a> Engine<'a> {
         let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
         let nulls = [std::ptr::null(); MAX_BATCH_ROWS];
         for (ln, ts) in tss.iter().enumerate() {
-            outs[ln] = self.epart.ptr_at(ln, k * ne + rows.start);
+            outs[ln] = self.scratch.epart.ptr_at(ln, k * ne + rows.start);
             acts[ln] = if packed {
-                self.hsh_q.ptr_at(ln, 0)
+                self.scratch.hsh_q.ptr_at(ln, 0)
             } else {
                 ts.sh_hq.as_ptr()
             };
@@ -11124,7 +11335,7 @@ impl<'a> Engine<'a> {
     ///   across 12-core Yoga).
     /// - 1-lane with `k < nt` or multi-lane verify: O(U) bucket-by-`nu` work-stealing with hot
     ///   `nu >= 5` token-half splitting and fine-grained `down_shexp` chunks.
-    ///   Writes slot-indexed partials into `self.epart`; reduced deterministically in slot order
+    ///   Writes slot-indexed partials into `self.scratch.epart`; reduced deterministically in slot order
     ///   after ONE barrier in the next phase entry (`moe_reduce_into_xin`).
     #[expect(clippy::manual_is_multiple_of)]
     fn moe_fused_run(
@@ -11172,7 +11383,7 @@ impl<'a> Engine<'a> {
                 self.moe_fused_one_expert(tss, l, e, &[(0, j)]);
             }
             // Wave 2 Part A: all `nt` cores cooperate on `(rem * ff_exp) / 8` 8-row groups of
-            // `gate+up` for experts `full..k`, writing SwiGLU into L2-hot `self.h[0][0..rem*ff_exp]`.
+            // `gate+up` for experts `full..k`, writing SwiGLU into L2-hot `self.scratch.h[0][0..rem*ff_exp]`.
             let lt = self.layer(l).moe();
             let (wg, wu, wd) = (
                 *self.w(lt.gate_exps),
@@ -11208,8 +11419,8 @@ impl<'a> Engine<'a> {
                     let e = ts.ids[full + ri] as usize;
                     self.mv_lanes(&wg, e, r0..r1, 1, &[ts.g.as_mut_ptr()], &[xp], &[ag]);
                     self.mv_lanes(&wu, e, r0..r1, 1, &[ts.u.as_mut_ptr()], &[xp], &[au]);
-                    // SAFETY: thread owns [ri * ff_exp + r0 .. ri * ff_exp + r1) of self.h[0].
-                    let dst = unsafe { self.h.at(0, ri * ff_exp + r0..ri * ff_exp + r1) };
+                    // SAFETY: thread owns [ri * ff_exp + r0 .. ri * ff_exp + r1) of self.scratch.h[0].
+                    let dst = unsafe { self.scratch.h.at(0, ri * ff_exp + r0..ri * ff_exp + r1) };
                     ops::swiglu(&ts.g[..nr], &ts.u[..nr], dst);
                 }
             }
@@ -11231,15 +11442,15 @@ impl<'a> Engine<'a> {
                     let r0 = a * 8;
                     let r1 = b * 8;
                     let e = tss[0].ids[full + ri] as usize;
-                    // SAFETY: self.h[0][ri*ff_exp..(ri+1)*ff_exp] complete since ibar, read-only.
-                    let hrow = unsafe { self.h.at(0, ri * ff_exp..(ri + 1) * ff_exp) };
+                    // SAFETY: self.scratch.h[0][ri*ff_exp..(ri+1)*ff_exp] complete since ibar, read-only.
+                    let hrow = unsafe { self.scratch.h.at(0, ri * ff_exp..(ri + 1) * ff_exp) };
                     let ad = if wd.is_f32() {
                         std::ptr::null()
                     } else {
                         quantize_act(down_at, hrow, &mut tss[0].moe_hq[..hq_bytes]);
                         tss[0].moe_hq.as_ptr()
                     };
-                    let od = self.epart.ptr_at(0, (full + ri) * ne + r0);
+                    let od = self.scratch.epart.ptr_at(0, (full + ri) * ne + r0);
                     self.mv_lanes(&wd, e, r0..r1, 1, &[od], &[hrow.as_ptr()], &[ad]);
                 }
             }
@@ -11426,7 +11637,7 @@ impl<'a> Engine<'a> {
         n
     }
 
-    /// Deterministic slot-order reduction of `self.epart` + `self.x1` directly into `ts.xin`
+    /// Deterministic slot-order reduction of `self.scratch.epart` + `self.scratch.x1` directly into `ts.xin`
     /// (bit-identical to `moe_down`'s sequential reduction + `layer_entry`/`head` copy, with
     /// zero extra barrier).
     fn moe_reduce_into_xin(
@@ -11447,8 +11658,8 @@ impl<'a> Engine<'a> {
         };
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: epart[ln][0..(k+1)*ne] complete (MoeFused barrier); x1 read-only here.
-            let ep = unsafe { self.epart.at(ln, 0..(k + 1) * ne) };
-            let x1 = unsafe { self.x1.at(ln, 0..ne) };
+            let ep = unsafe { self.scratch.epart.at(ln, 0..(k + 1) * ne) };
+            let x1 = unsafe { self.scratch.x1.at(ln, 0..ne) };
             let sg = ts.sh_gate;
             let k_eff = ts.k_eff;
             let w0 = ts.w[0];
@@ -11639,10 +11850,10 @@ impl<'a> Engine<'a> {
                 let ts = &mut tss[ln];
                 let off = j * d.ff_exp + b * QK_K;
                 // SAFETY: unit (lane, j, b) owns h[off..off+256] and its activation block.
-                let hb = unsafe { self.h.at(ln, off..off + QK_K) };
+                let hb = unsafe { self.scratch.h.at(ln, off..off + QK_K) };
                 let qoff = (j * bpe + b) * hq_blk;
                 // SAFETY: as above.
-                let qb = unsafe { self.hq.at(ln, qoff..qoff + hq_blk) };
+                let qb = unsafe { self.scratch.hq.at(ln, qoff..qoff + hq_blk) };
                 if !(self.only_q8k(self.w(lt.down_exps))
                     && kernels_sys::wave5::gate(&ts.g[..QK_K], &ts.u[..QK_K], qb, &mut ts.moe_h))
                 {
@@ -11661,8 +11872,8 @@ impl<'a> Engine<'a> {
             if nt - 1 - (b % nt) == tid {
                 for ln in 0..n {
                     // SAFETY: h_shared read-only here; block b's activation is owned by this thread.
-                    let hs = unsafe { self.hsh.at(ln, b * QK_K..(b + 1) * QK_K) };
-                    let qb = unsafe { self.hsh_q.at(ln, b * hsh_blk..(b + 1) * hsh_blk) };
+                    let hs = unsafe { self.scratch.hsh.at(ln, b * QK_K..(b + 1) * QK_K) };
+                    let qb = unsafe { self.scratch.hsh_q.at(ln, b * hsh_blk..(b + 1) * hsh_blk) };
                     quantize_act(sh_at, hs, qb);
                 }
             }
@@ -11689,7 +11900,7 @@ impl<'a> Engine<'a> {
             let k_eff = ts.k_eff;
             for j in 0..k_eff {
                 let e = ts.ids[j] as usize;
-                let act = self.hq.ptr_at(0, j * bpe * hq_blk) as *const u8;
+                let act = self.scratch.hq.ptr_at(0, j * bpe * hq_blk) as *const u8;
                 let out = ts.dtmp[j * d.n_embd..].as_mut_ptr();
                 // SAFETY: h activations complete (MoeGateUp barrier); see mv().
                 self.prof_w(&wd, rows.len());
@@ -11704,7 +11915,7 @@ impl<'a> Engine<'a> {
                 for ln in 0..n {
                     if let Some(j) = Self::slot_of(&tss[ln], e) {
                         outs[nu] = tss[ln].dtmp[j * d.n_embd..].as_mut_ptr();
-                        acts[nu] = self.hq.ptr_at(ln, j * bpe * hq_blk) as *const u8;
+                        acts[nu] = self.scratch.hq.ptr_at(ln, j * bpe * hq_blk) as *const u8;
                         nu += 1;
                     }
                 }
@@ -11724,7 +11935,7 @@ impl<'a> Engine<'a> {
         let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
         for (ln, ts) in tss.iter_mut().enumerate() {
             outs[ln] = ts.dtmp[k * d.n_embd..].as_mut_ptr();
-            acts[ln] = self.hsh_q.ptr_at(ln, 0) as *const u8;
+            acts[ln] = self.scratch.hsh_q.ptr_at(ln, 0) as *const u8;
         }
         self.mv_lanes(
             &wsd,
@@ -11737,8 +11948,8 @@ impl<'a> Engine<'a> {
         );
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: x1 read-only in this phase; this thread owns rows of x2.
-            let x1 = unsafe { self.x1.at(ln, rows.clone()) };
-            let x2 = unsafe { self.x2.at(ln, rows.clone()) };
+            let x1 = unsafe { self.scratch.x1.at(ln, rows.clone()) };
+            let x2 = unsafe { self.scratch.x2.at(ln, rows.clone()) };
             let sg = ts.sh_gate;
             let k_eff = ts.k_eff;
             for i in 0..nr {
@@ -11805,7 +12016,7 @@ impl<'a> Engine<'a> {
         };
         for (ln, ts) in tss.iter_mut().enumerate().skip(done) {
             // SAFETY: x1 complete (mixer barrier); read-only until the next mixer phase.
-            let x1 = unsafe { self.x1.at(ln, 0..d.n_embd) };
+            let x1 = unsafe { self.scratch.x1.at(ln, 0..d.n_embd) };
             if fused {
                 self.norm_q8k(ts, Some(x1), wid);
             } else {
@@ -11851,7 +12062,7 @@ impl<'a> Engine<'a> {
                     acts[ln] = &ts.acts.q8k[..8 * 292];
                     // SAFETY: the phase assigns disjoint row ranges and
                     // each lane has its own intermediate and packed buffers.
-                    dst[ln] = unsafe { self.hsh.at(ln, rows.clone()) };
+                    dst[ln] = unsafe { self.scratch.hsh.at(ln, rows.clone()) };
                 }
                 if sidecar.gate_up(&wg, &wu, rows.clone(), &acts[..lanes], &mut dst[..lanes]) {
                     self.prof_w(&wg, n);
@@ -11859,8 +12070,11 @@ impl<'a> Engine<'a> {
                     let at = ActType::Q8K;
                     for (ln, h) in dst[..lanes].iter().enumerate() {
                         // SAFETY: same ownership as h, in whole Q8_K blocks.
-                        let q =
-                            unsafe { self.hsh_q.at(ln, at.bytes(rows.start)..at.bytes(rows.end)) };
+                        let q = unsafe {
+                            self.scratch
+                                .hsh_q
+                                .at(ln, at.bytes(rows.start)..at.bytes(rows.end))
+                        };
                         quantize_act(at, h, q);
                     }
                     return;
@@ -11873,9 +12087,9 @@ impl<'a> Engine<'a> {
         let blk = at.bytes(QK_K);
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: this thread owns h rows `rows` and their activation blocks.
-            let h = unsafe { self.hsh.at(ln, rows.clone()) };
+            let h = unsafe { self.scratch.hsh.at(ln, rows.clone()) };
             let (b0, b1) = (rows.start / QK_K, rows.end / QK_K);
-            let q = unsafe { self.hsh_q.at(ln, b0 * blk..b1 * blk) };
+            let q = unsafe { self.scratch.hsh_q.at(ln, b0 * blk..b1 * blk) };
             if self.only_q8k(self.w(f.down))
                 && kernels_sys::wave5::gate(&ts.g[..n], &ts.u[..n], q, h)
             {
@@ -11921,7 +12135,7 @@ impl<'a> Engine<'a> {
         for (ln, ts) in tss.iter_mut().enumerate() {
             outs[ln] = ts.dtmp.as_mut_ptr();
             // SAFETY: the h activations are complete (DenseGateUp barrier) and read-only here.
-            acts[ln] = self.hsh_q.ptr_at(ln, 0) as *const u8;
+            acts[ln] = self.scratch.hsh_q.ptr_at(ln, 0) as *const u8;
         }
         self.mv_lanes(&wd, 0, rows.clone(), n, &outs[..n], &nulls[..n], &acts[..n]);
         for (ln, ts) in tss.iter_mut().enumerate() {
@@ -11929,9 +12143,9 @@ impl<'a> Engine<'a> {
             let x1 = if self.defer_dense_add(l, n) {
                 &ts.xin[rows.clone()]
             } else {
-                unsafe { &*self.x1.at(ln, rows.clone()) }
+                unsafe { &*self.scratch.x1.at(ln, rows.clone()) }
             };
-            let x2 = unsafe { self.x2.at(ln, rows.clone()) };
+            let x2 = unsafe { self.scratch.x2.at(ln, rows.clone()) };
             for i in 0..nr {
                 x2[i] = ts.dtmp[i] + x1[i]; // ffn_out + residual (l_out)
             }
@@ -12033,12 +12247,13 @@ impl<'a> Engine<'a> {
             for (ln, ts) in tss.iter_mut().enumerate() {
                 if !xin_ready {
                     // SAFETY: last layer complete, thread-local destination.
-                    ts.xin.copy_from_slice(unsafe { self.x2.at(ln, 0..ne) });
+                    ts.xin
+                        .copy_from_slice(unsafe { self.scratch.x2.at(ln, 0..ne) });
                 }
                 self.norm(ts, None, run.head_norm);
                 if tid == 0 {
                     // SAFETY: only worker zero publishes hidden rows.
-                    unsafe { self.hout.at(ln, 0..ne).copy_from_slice(&ts.xn) };
+                    unsafe { self.scratch.hout.at(ln, 0..ne).copy_from_slice(&ts.xn) };
                 }
             }
             let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_BATCH_ROWS];
@@ -12051,14 +12266,20 @@ impl<'a> Engine<'a> {
                     head_top2(slice, start, &mut best[ln], &mut second[ln]);
                     if self.cfg.logits {
                         // SAFETY: each worker owns a disjoint vocabulary range.
-                        unsafe { self.logits.at(ln, start..end).copy_from_slice(slice) };
+                        unsafe {
+                            self.scratch
+                                .logits
+                                .at(ln, start..end)
+                                .copy_from_slice(slice)
+                        };
                     }
                 }
             }
             for ln in 0..active {
                 // SAFETY: disjoint per-worker slots, gathered after dispatch.
                 unsafe {
-                    self.argmax
+                    self.scratch
+                        .argmax
                         .at(ln, tid * 16..tid * 16 + 2)
                         .copy_from_slice(&[best[ln], second[ln]])
                 };
@@ -12264,7 +12485,7 @@ impl<'a> Engine<'a> {
             if !xin_ready {
                 // SAFETY: x2 of the last layer complete (MoeDown/DenseDown barrier).
                 ts.xin
-                    .copy_from_slice(unsafe { self.x2.at(ln, 0..d.n_embd) });
+                    .copy_from_slice(unsafe { self.scratch.x2.at(ln, 0..d.n_embd) });
             }
             if fused {
                 self.norm_q8k(ts, None, norm);
@@ -12274,7 +12495,8 @@ impl<'a> Engine<'a> {
             if tid == 0 {
                 // SAFETY: thread 0 writes h_nextn; read only between runs.
                 unsafe {
-                    self.hout
+                    self.scratch
+                        .hout
                         .at(ln + lane_off, 0..d.n_embd)
                         .copy_from_slice(&ts.xn)
                 };
@@ -12318,13 +12540,14 @@ impl<'a> Engine<'a> {
                 };
                 for r in restricted::panels(&self.head_rows[ln + lane_off], g, rows.clone()) {
                     // SAFETY: panel ranges are disjoint subsets of this worker's head partition.
-                    let dst = unsafe { self.logits.at(ln + lane_off, r.clone()) };
+                    let dst = unsafe { self.scratch.logits.at(ln + lane_off, r.clone()) };
                     self.mv(&w, 0, r, dst.as_mut_ptr(), ts.xn.as_ptr(), act);
                 }
                 // No argmax consumer: the server masks and samples in vocabulary order.
                 // SAFETY: same per-thread slots as the exhaustive head below.
                 unsafe {
-                    self.argmax
+                    self.scratch
+                        .argmax
                         .at(ln + lane_off, tid * 16..tid * 16 + 2)
                         .fill((f32::NEG_INFINITY, u32::MAX));
                 }
@@ -12407,7 +12630,7 @@ impl<'a> Engine<'a> {
         }
         // T=1 unchunked LM-head fast path: eliminates head_chunk=256 fragmentation (36-120x
         // redundant q8_pre hoisting + prefetch stalls per thread) and streams directly into
-        // `self.logits` when enabled (zero copy, 100% bit-identical).
+        // `self.scratch.logits` when enabled (zero copy, 100% bit-identical).
         if !selected && mask != 0 && mask & (mask - 1) == 0 && !rows.is_empty() {
             let ln = mask.trailing_zeros() as usize;
             let ts = &mut tss[ln];
@@ -12421,7 +12644,7 @@ impl<'a> Engine<'a> {
             if self.cfg.logits && draft.is_none() && self.trace.is_none() {
                 self.prof_w(&w, rows.len());
                 // SAFETY: this thread owns `logits[ln + lane_off][rows]`; rows are a valid multiple of nr.
-                let out_slice = unsafe { self.logits.at(ln + lane_off, rows.clone()) };
+                let out_slice = unsafe { self.scratch.logits.at(ln + lane_off, rows.clone()) };
                 self.mv(
                     &w,
                     0,
@@ -12459,7 +12682,8 @@ impl<'a> Engine<'a> {
                     if self.cfg.logits && draft.is_none() {
                         // SAFETY: this thread owns logits rows r..r+c.
                         unsafe {
-                            self.logits
+                            self.scratch
+                                .logits
                                 .at(ln + lane_off, r..r + c)
                                 .copy_from_slice(&ts.tmp[..c])
                         };
@@ -12527,9 +12751,9 @@ impl<'a> Engine<'a> {
                     }
                 }
             };
-            // Multi-lane unchunked direct-to-`self.logits` fast path (v0.5.15 Track 4):
-            // When `n_mask <= vl_max` (`16` for Q4_K/Q6_K/Q8_0, `8` for Q3_K/Q5_K) and `self.logits`
-            // is allocated, run ONE single wide SMMLA call directly into `self.logits[ln][rows]` —
+            // Multi-lane unchunked direct-to-`self.scratch.logits` fast path (v0.5.15 Track 4):
+            // When `n_mask <= vl_max` (`16` for Q4_K/Q6_K/Q8_0, `8` for Q3_K/Q5_K) and `self.scratch.logits`
+            // is allocated, run ONE single wide SMMLA call directly into `self.scratch.logits[ln][rows]` —
             // eliminating 80x-260x redundant `x_pre` hoisting + prefetch stalls + `ts.tmp` copies!
             let mut direct_done = false;
             if vl_head
@@ -12549,7 +12773,12 @@ impl<'a> Engine<'a> {
                     }
                     ga[g] = ts.acts.get(w.qtype(), &ts.xn);
                     // SAFETY: this thread owns `logits[ln + lane_off][rows]`; lanes are distinct buffers.
-                    go[g] = unsafe { self.logits.at(ln + lane_off, rows.clone()).as_mut_ptr() };
+                    go[g] = unsafe {
+                        self.scratch
+                            .logits
+                            .at(ln + lane_off, rows.clone())
+                            .as_mut_ptr()
+                    };
                     g += 1;
                 }
                 debug_assert_eq!(g, n_mask);
@@ -12560,7 +12789,8 @@ impl<'a> Engine<'a> {
                             continue;
                         }
                         // SAFETY: this thread owns `logits[ln + lane_off][rows]`.
-                        let out_slice = unsafe { self.logits.at(ln + lane_off, rows.clone()) };
+                        let out_slice =
+                            unsafe { self.scratch.logits.at(ln + lane_off, rows.clone()) };
                         let b = &mut best[ln];
                         let b2 = &mut best2[ln];
                         head_top2(out_slice, rows.start, b, b2);
@@ -12637,7 +12867,8 @@ impl<'a> Engine<'a> {
                         if self.cfg.logits && draft.is_none() {
                             // SAFETY: this thread owns logits rows r..r+c.
                             unsafe {
-                                self.logits
+                                self.scratch
+                                    .logits
                                     .at(ln + lane_off, r..r + c)
                                     .copy_from_slice(&ts.tmp[..c])
                             };
@@ -12666,7 +12897,10 @@ impl<'a> Engine<'a> {
             };
             // SAFETY: argmax slots tid*16..tid*16+2 of lane ln + lane_off are ours (0 B extra DRAM).
             unsafe {
-                let slot = self.argmax.at(ln + lane_off, tid * 16..tid * 16 + 2);
+                let slot = self
+                    .scratch
+                    .argmax
+                    .at(ln + lane_off, tid * 16..tid * 16 + 2);
                 slot[0] = b1;
                 slot[1] = b2;
             }
@@ -12744,7 +12978,7 @@ impl<'a> Engine<'a> {
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: verify_scratch.q and rope cache are read-only until next verify call.
             let q_row = unsafe { npu.verify_q_row(ln, q_stride) };
-            let cache = unsafe { self.rope.at(ln, 0..hd) };
+            let cache = unsafe { self.scratch.rope.at(ln, 0..hd) };
             for h in qheads.clone() {
                 if gate.is_some() || !d.has_attn_gate {
                     ts.q[h * hd..(h + 1) * hd].copy_from_slice(&q_row[h * hd..(h + 1) * hd]);
@@ -12786,19 +13020,19 @@ impl<'a> Engine<'a> {
                     unsafe {
                         ops::fp32_to_fp16(
                             &ts.q[h * hd..(h + 1) * hd],
-                            self.aq16.at(c * hd..(c + 1) * hd),
+                            self.scratch.aq16.at(c * hd..(c + 1) * hd),
                         );
                         if d.has_attn_gate {
                             ops::sigmoid(
                                 self.attn_gate_slice(&ts.qg, h),
-                                self.agate.at(c * hd..(c + 1) * hd),
+                                self.scratch.agate.at(c * hd..(c + 1) * hd),
                             );
                         }
                         if self.kv.k8() {
                             let rb = kv8::row_bytes(hd);
                             kv8::quant_row(
                                 &ts.q[h * hd..(h + 1) * hd],
-                                self.aq8.at(c * rb..(c + 1) * rb),
+                                self.scratch.aq8.at(c * rb..(c + 1) * rb),
                             );
                         }
                     }
@@ -12814,7 +13048,8 @@ impl<'a> Engine<'a> {
                     // SAFETY: verify_scratch.k read-only; this thread owns `k_rows` of `kraw`.
                     unsafe {
                         let kr = npu.verify_k_row(ln, kvw);
-                        self.kraw
+                        self.scratch
+                            .kraw
                             .at(ln, k_rows.clone())
                             .copy_from_slice(&kr[k_rows.clone()]);
                     }
@@ -12824,7 +13059,8 @@ impl<'a> Engine<'a> {
                     unsafe {
                         let vr = npu.verify_v_row(ln, kvw);
                         if self.kv.packed_v() {
-                            self.vraw
+                            self.scratch
+                                .vraw
                                 .at(ln, v_rows.clone())
                                 .copy_from_slice(&vr[v_rows.clone()]);
                         } else {
@@ -12870,14 +13106,14 @@ impl<'a> Engine<'a> {
             return false;
         }
         if tid == 0 {
-            // SAFETY: self.o complete (AttnCore barrier); tid == 0 writes self.x1 before ibar.
+            // SAFETY: self.scratch.o complete (AttnCore barrier); tid == 0 writes self.scratch.x1 before ibar.
             unsafe {
                 npu.verify_dense_out(
                     w.ptr,
                     tss.len(),
-                    |ln| self.o.ptr_at(ln, 0),
+                    |ln| self.scratch.o.ptr_at(ln, 0),
                     |ln| tss[ln].xin.as_ptr(),
-                    |ln| self.x1.ptr_at(ln, 0),
+                    |ln| self.scratch.x1.ptr_at(ln, 0),
                 );
             }
         }
@@ -12903,7 +13139,7 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         self.post_norm(tss, l, tid);
         if tid == 0 {
-            // SAFETY: self.x1 complete; tid == 0 writes self.x2 + hidden_tap before ibar.
+            // SAFETY: self.scratch.x1 complete; tid == 0 writes self.scratch.x2 + hidden_tap before ibar.
             let ok = unsafe {
                 npu.verify_dense_ffn(
                     wg.ptr,
@@ -12914,8 +13150,8 @@ impl<'a> Engine<'a> {
                     d.ff_dense,
                     self.npu_verify_req,
                     |ln| tss[ln].xn.as_ptr(),
-                    |ln| self.x1.ptr_at(ln, 0),
-                    |ln| self.x2.ptr_at(ln, 0),
+                    |ln| self.scratch.x1.ptr_at(ln, 0),
+                    |ln| self.scratch.x2.ptr_at(ln, 0),
                 )
             };
             if ok {
@@ -12923,7 +13159,7 @@ impl<'a> Engine<'a> {
                     for ln in 0..tss.len() {
                         // SAFETY: tid == 0 just wrote full x2[ln][0..n_embd] before barrier.
                         unsafe {
-                            let x2 = self.x2.at(ln, 0..d.n_embd);
+                            let x2 = self.scratch.x2.at(ln, 0..d.n_embd);
                             self.hidden_tap.write_lane_rows(ln, slot, 0, x2);
                         }
                     }
@@ -12959,12 +13195,17 @@ impl<'a> Engine<'a> {
             if !xin_ready {
                 // SAFETY: x2 of last layer complete (barrier).
                 ts.xin
-                    .copy_from_slice(unsafe { self.x2.at(ln, 0..d.n_embd) });
+                    .copy_from_slice(unsafe { self.scratch.x2.at(ln, 0..d.n_embd) });
             }
             self.norm(ts, None, norm);
             if tid == 0 {
                 // SAFETY: tid == 0 writes hout; read only between runs.
-                unsafe { self.hout.at(ln, 0..d.n_embd).copy_from_slice(&ts.xn) };
+                unsafe {
+                    self.scratch
+                        .hout
+                        .at(ln, 0..d.n_embd)
+                        .copy_from_slice(&ts.xn)
+                };
             }
         }
         if tid == 0 {
@@ -12998,7 +13239,12 @@ impl<'a> Engine<'a> {
             let slice = &lg[rows.clone()];
             if self.cfg.logits {
                 // SAFETY: this thread owns logits[ln][rows].
-                unsafe { self.logits.at(ln, rows.clone()).copy_from_slice(slice) };
+                unsafe {
+                    self.scratch
+                        .logits
+                        .at(ln, rows.clone())
+                        .copy_from_slice(slice)
+                };
             }
             let b = &mut best[ln];
             let b2 = &mut best2[ln];
@@ -13015,7 +13261,7 @@ impl<'a> Engine<'a> {
         for (ln, b) in best.iter().enumerate().take(tss.len()) {
             // SAFETY: argmax slots tid*16..tid*16+2 of lane ln are ours.
             unsafe {
-                let slot = self.argmax.at(ln, tid * 16..tid * 16 + 2);
+                let slot = self.scratch.argmax.at(ln, tid * 16..tid * 16 + 2);
                 slot[0] = *b;
                 slot[1] = best2[ln];
             }
@@ -16331,7 +16577,7 @@ mod w5c_tests {
             // 6 experts are very small (-5.0) -> normalized weights for bottom 6 are << 0.035!
             // Also include 3 medium experts (-1.0) in a second check to test intermediate k_eff.
             let write_logits = |e: &Engine, vals: &[f32]| unsafe {
-                e.router.at(0, 0..d.n_expert).copy_from_slice(vals);
+                e.scratch.router.at(0, 0..d.n_expert).copy_from_slice(vals);
             };
             // Case A: 8 strong (+4.0) + 24 tiny (-6.0) -> bottom 8 of top-16 are < 0.035,
             // so pruning MUST stop at hard floor `min_k = 10`!
@@ -16517,11 +16763,11 @@ mod w5c_tests {
         // Override thread 0's argmax slots to plant a controlled gap12 = 1.0 (v1=10.0, v2=9.0).
         unsafe {
             for t in 0..plan.nthreads {
-                let s = eng.argmax.at(0, t * 16..t * 16 + 2);
+                let s = eng.scratch.argmax.at(0, t * 16..t * 16 + 2);
                 s[0] = (f32::NEG_INFINITY, u32::MAX);
                 s[1] = (f32::NEG_INFINITY, u32::MAX);
             }
-            let s0 = eng.argmax.at(0, 0..2);
+            let s0 = eng.scratch.argmax.at(0, 0..2);
             s0[0] = (10.0, 0);
             s0[1] = (9.0, 4);
         }
@@ -16558,7 +16804,12 @@ mod w5c_tests {
         for v in lg_base.iter_mut().take(16) {
             *v = 2.0;
         }
-        unsafe { eng.router.at(0, 0..d.n_expert).copy_from_slice(&lg_base) };
+        unsafe {
+            eng.scratch
+                .router
+                .at(0, 0..d.n_expert)
+                .copy_from_slice(&lg_base)
+        };
         {
             let all = unsafe { &mut *eng.threads[0].get() };
             eng.route_all(&mut all[..1], l0);
@@ -16597,8 +16848,14 @@ mod w5c_tests {
             lg_ln1[e] = -1.5; // singleton tail for lane 1
         }
         unsafe {
-            eng.router.at(0, 0..d.n_expert).copy_from_slice(&lg_ln0);
-            eng.router.at(1, 0..d.n_expert).copy_from_slice(&lg_ln1);
+            eng.scratch
+                .router
+                .at(0, 0..d.n_expert)
+                .copy_from_slice(&lg_ln0);
+            eng.scratch
+                .router
+                .at(1, 0..d.n_expert)
+                .copy_from_slice(&lg_ln1);
         }
         {
             let all = unsafe { &mut *eng.threads[0].get() };
@@ -16936,6 +17193,59 @@ mod w5c_tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn multi_slot_shallow_draft_grows_on_larger_verify_team() {
+        let dir = std::env::temp_dir().join(format!("oxe-shallow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige.gguf");
+        write_nanbeige_mini_model(&path, false);
+        let (plan, ws, decode) = load_test_parts(&path, 2);
+        let verify = Pool::new(&[0, 1, 2], Duration::ZERO).unwrap();
+        for verify_lanes in [2, 3] {
+            let options = || EngineOptions {
+                verify_lanes,
+                mtp: None,
+                kv_type: Some(KvType::KV8),
+            };
+            let reference = Engine::with_options(&plan, &ws, cfg512(), options()).unwrap();
+            let mut packed =
+                Engine::with_batch_rows(&plan, &ws, cfg512(), options(), 3, MAX_BATCH_ROWS)
+                    .unwrap();
+            assert_eq!(packed.lanes(), verify_lanes);
+            assert_eq!(packed.verify_nthreads(), 3);
+            let mut slot = packed.alloc_slot_kv().unwrap();
+            let mut seqs = [
+                MultiSlotSeq {
+                    slot: None,
+                    tokens: &[3, 5],
+                },
+                MultiSlotSeq {
+                    slot: Some(&mut slot),
+                    tokens: &[7, 11],
+                },
+            ];
+            let team = packed.select_verify_team_for(&decode, Some(&verify), 4);
+            assert_eq!(team.nthreads(), 3);
+            let out = packed.verify_multi_slot(team, &mut seqs);
+            assert_eq!(packed.lanes(), 4);
+            assert_eq!(packed.verify_lanes(), verify_lanes);
+            for (i, seq) in seqs.iter().enumerate() {
+                reference.reset();
+                for (j, &token) in seq.tokens.iter().enumerate() {
+                    let row = 2 * i + j;
+                    assert_eq!(reference.step(&decode, token), out.argmax[row]);
+                    assert_eq!(reference.logits().len(), packed.logits_lane(row).len());
+                    assert!(reference
+                        .logits()
+                        .iter()
+                        .zip(packed.logits_lane(row))
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -17765,7 +18075,7 @@ mod w5c_tests {
                         &ws,
                         cfg.clone(),
                         EngineOptions {
-                            verify_lanes: 16,
+                            verify_lanes: MAX_LANES,
                             mtp: None,
                             kv_type: Some(kv_type),
                         },
@@ -17774,6 +18084,24 @@ mod w5c_tests {
                     )
                     .unwrap();
                     wide.set_hidden_tap(&[0, 1]);
+                    let base = Engine::with_options(
+                        &plan,
+                        &ws,
+                        cfg.clone(),
+                        EngineOptions {
+                            verify_lanes: MAX_LANES,
+                            mtp: None,
+                            kv_type: Some(kv_type),
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(wide.max_batch_rows(), MAX_BATCH_ROWS);
+                    assert_eq!(wide.lanes(), MAX_LANES);
+                    assert_eq!(wide.arena_bytes(), base.arena_bytes());
+                    assert!(wide.packed_growth_bytes() > 0);
+                    wide.step(&pool, 1);
+                    assert_eq!(wide.lanes(), MAX_LANES);
+                    assert_eq!(wide.arena_bytes(), base.arena_bytes());
                     let mut slots: Vec<_> =
                         (0..32).map(|_| wide.alloc_slot_kv().unwrap()).collect();
                     let tokens: Vec<[u32; 4]> = (0..32).map(|i| [i + 1, 8, 32 - i, 12]).collect();
@@ -17786,6 +18114,8 @@ mod w5c_tests {
                         })
                         .collect();
                     let result = wide.verify_multi_slot(&pool, &mut seqs);
+                    assert_eq!(wide.lanes(), MAX_BATCH_ROWS);
+                    assert_eq!(wide.packed_growth_bytes(), 0);
                     let reference = make_eng();
                     for (i, t) in tokens.iter().enumerate() {
                         reference.reset();

@@ -50,7 +50,8 @@ impl Engine<'_> {
                 if last != Some(p) {
                     if !xin_ready {
                         // SAFETY: same completed final-layer rows as head(), worker zero only.
-                        ts.xin.copy_from_slice(unsafe { self.x2.at(p, 0..w.k) });
+                        ts.xin
+                            .copy_from_slice(unsafe { self.scratch.x2.at(p, 0..w.k) });
                     }
                     self.norm(ts, None, run.head_norm);
                     last = Some(p);

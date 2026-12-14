@@ -228,3 +228,42 @@ HMX verify calls, and completed at 35.90 tok/s aggregate (1.12 per slot,
 VmHWM was 5,613 MiB with zero swap. CmaFree was 1,953,152 KiB before
 and after. Twenty of 32 relaxed outputs matched strict. The prefill
 failure did not recur in the retry. Its underlying cause is unresolved.
+
+## Matched strict CPU rerun with lazy scratch
+
+On the same Snapdragon X Plus 8c, both `d0176f0` and the fix used
+`cargo build --release --locked -p server --bin oxe-server` with default
+features, `OXE_BATCH_PROFILE` unset (`profile: false`) and zero swap.
+Three pairs per model ran baseline then candidate, each in a fresh process
+with the prompt, 32-token limit, streaming client and memory scope above.
+Widths ran in order 1, 2, 32. Values are median aggregate tok/s and median
+cumulative VmHWM in MiB. Ratios compare same-width medians. SHA-256 counts
+compare each candidate completion with the same baseline slot and repeat.
+
+| Model | B | Base tok/s | Lazy tok/s | Ratio | Base MiB | Lazy MiB | SHA-256 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MiniCPM5 + DSpark | 1 | 57.52 | 64.61 | 1.12× | 10469.6 | 10472.2 | 3/3 |
+| MiniCPM5 + DSpark | 2 | 67.97 | 66.91 | 0.98× | 10469.6 | 10472.2 | 6/6 |
+| MiniCPM5 + DSpark | 32 | 108.53 | 101.28 | 0.93× | 10469.6 | 10472.2 | 96/96 |
+| Nanbeige + DFlash2 | 1 | 22.65 | 22.15 | 0.98× | 5032.9 | 5031.6 | 3/3 |
+| Nanbeige + DFlash2 | 2 | 23.13 | 28.02 | 1.21× | 5034.9 | 5039.5 | 6/6 |
+| Nanbeige + DFlash2 | 32 | 21.81 | 55.06 | 2.52× | 5122.9 | 5521.0 | 96/96 |
+
+Both drafters started with 32 lanes. The miniature MiniCPM5 test checks
+equal arena bytes against a 32-lane engine at startup and after a solo
+step, then grows to 128 rows and checks logit and tap bits. The shallow
+Nanbeige test verifies four rows on three workers with two decode workers
+and two or three base lanes. Every logit bit matched isolated steps.
+Growth retains the largest requested scratch until engine teardown.
+
+Nanbeige B=1 used 1.3 MiB less median VmHWM. Its throughput ranged from
+20.75 to 23.29 tok/s on baseline and 21.00 to 22.69 on the candidate.
+The median fell 2.2%. At B=32 the gain was 2.52× with 398 MiB more peak
+memory. MiniCPM5 B=32 fell 6.7%. These runs establish output parity
+but do not establish identical process peaks or zero throughput regression.
+
+A separate Nanbeige B=1 check raised the limit to 64 tokens and alternated
+launch order across seven fresh-process pairs, candidate first in pair one.
+Median throughput rose from 23.56 to 24.19 tok/s (+2.7%) and median VmHWM
+fell from 5027.5 to 5026.4 MiB. All seven hashes matched. The direction
+of the solo throughput difference changed with the measurement window.

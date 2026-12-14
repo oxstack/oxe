@@ -133,7 +133,10 @@ impl Engine<'_> {
                     let c = self.acol(h, ln) * hd;
                     // SAFETY: only this head's owner packs its Q before the barrier.
                     unsafe {
-                        ops::fp32_to_fp16(&ts.q[h * hd..(h + 1) * hd], self.aq16.at(c..c + hd));
+                        ops::fp32_to_fp16(
+                            &ts.q[h * hd..(h + 1) * hd],
+                            self.scratch.aq16.at(c..c + hd),
+                        );
                     }
                 }
             }
@@ -176,12 +179,12 @@ impl Engine<'_> {
                                 hd,
                                 staging.as_ptr(),
                                 rows,
-                                self.aq16.ptr_at(col * hd),
+                                self.scratch.aq16.ptr_at(col * hd),
                                 hd,
                                 (end - first) * group,
-                                self.akq.ptr_at(col * self.acs + i),
+                                self.scratch.akq.ptr_at(col * self.scratch.acs + i),
                                 1,
-                                self.acs,
+                                self.scratch.acs,
                             );
                         }
                     }
@@ -201,12 +204,12 @@ impl Engine<'_> {
                                 hd,
                                 s.kv.kcache.ptr_at(base + i * hd),
                                 end - start,
-                                self.aq16.ptr_at(c * hd),
+                                self.scratch.aq16.ptr_at(c * hd),
                                 hd,
                                 n * group,
-                                self.akq.ptr_at(c * self.acs + i),
+                                self.scratch.akq.ptr_at(c * self.scratch.acs + i),
                                 1,
-                                self.acs,
+                                self.scratch.acs,
                             );
                         }
                     }
@@ -224,13 +227,13 @@ impl Engine<'_> {
             // SAFETY: disjoint columns, lane-zero scratch has n_ctx entries.
             unsafe {
                 ffi::oxe_attn_softmax_row_f16(
-                    self.akq.ptr_at(c * self.acs),
+                    self.scratch.akq.ptr_at(c * self.scratch.acs),
                     pos as i32,
                     n as i32,
                     1. / (hd as f32).sqrt(),
                     ts.wp.as_mut_ptr(),
                     ts.mask.as_mut_ptr(),
-                    self.ap16.ptr_at(c * self.acs),
+                    self.scratch.ap16.ptr_at(c * self.scratch.acs),
                     n as i32,
                 );
             }
@@ -240,7 +243,8 @@ impl Engine<'_> {
             for s in seqs {
                 for ln in s.lane_start..s.lane_end {
                     let pos = s.kv.pos0 + (ln - s.lane_start);
-                    self.decode_hwm_pos[ln].record_rows(pos + 1, padded_n_kv(pos, self.n_ctx));
+                    self.scratch.decode_hwm_pos[ln]
+                        .record_rows(pos + 1, padded_n_kv(pos, self.n_ctx));
                 }
             }
         }
@@ -279,8 +283,8 @@ impl Engine<'_> {
                                 padded_n_kv(s.kv.pos0 + lane, self.n_ctx),
                                 ts.p16.as_ptr(),
                                 1,
-                                self.ap16.ptr_at((c + offset) * self.acs),
-                                self.acs,
+                                self.scratch.ap16.ptr_at((c + offset) * self.scratch.acs),
+                                self.scratch.acs,
                                 group,
                                 ts.tmp.as_mut_ptr().add(offset),
                                 group,
@@ -289,11 +293,11 @@ impl Engine<'_> {
                         }
                         for col in 0..n * group {
                             let gate = if d.has_attn_gate {
-                                *self.agate.ptr_at((c + col) * hd + j)
+                                *self.scratch.agate.ptr_at((c + col) * hd + j)
                             } else {
                                 1.
                             };
-                            *self.o.ptr_at(
+                            *self.scratch.o.ptr_at(
                                 s.lane_start + col / group,
                                 (k * group + col % group) * hd + j,
                             ) = ts.tmp[col] * gate;
