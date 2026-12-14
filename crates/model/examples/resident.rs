@@ -124,6 +124,9 @@ fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> 
         false,
         embed,
     )?;
+    if !matches!(draft.vocab_mode,model::dflash::DFlash2Vocab::Static(n) if n<166144) {
+        return Err("the resident experiment requires the hot vocabulary draft head".into());
+    }
     if draft.cfg.tap_hc_mixed || draft.tap_dim() != draft.cfg.tap_layers.len() * 3072 {
         return Err("unsupported draft taps".into());
     }
@@ -132,6 +135,8 @@ fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> 
     let mut pos = prompt.len();
     let mut anchor = best(&gpu.forward(prompt, false)?);
     draft.push_target_features(&pool, gpu.taps(), 0, pos);
+    draft.observe_tokens(prompt);
+    draft.observe_tokens(&[anchor]);
     let mut ids = vec![anchor];
     let mut embedding = vec![0.; 3072];
     let mut blocks = 0;
@@ -141,7 +146,9 @@ fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> 
         embed(anchor, &mut embedding)?;
         let proposal = draft.draft_block(&pool, anchor, &embedding, pos, 7, None);
         let mut block = vec![anchor];
-        block.extend_from_slice(&proposal.tokens[..proposal.len.min(steps - ids.len())]);
+        // Keep the eight-row cooperative kernel on the final partial
+        // block. Discard unconsumed inputs along with any rejected suffix.
+        block.extend_from_slice(&proposal.tokens[..proposal.len.min(511 - pos)]);
         let logits = gpu.forward(&block, true)?;
         proposed += block.len() - 1;
         blocks += 1;
@@ -150,7 +157,7 @@ fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> 
             anchor = best(row);
             ids.push(anchor);
             committed += 1;
-            if block.get(committed) != Some(&anchor) {
+            if ids.len() > steps || block.get(committed) != Some(&anchor) {
                 break;
             }
         }
@@ -161,6 +168,7 @@ fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> 
             pos,
             committed,
         );
+        draft.observe_tokens(&ids[ids.len() - committed..]);
         pos += committed;
     }
     let elapsed = start.elapsed();
@@ -175,7 +183,7 @@ fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let path = Path::new(args.get(1).ok_or(
-        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [compact|stream] [profile]",
+        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT",
     )?);
     let n = args.get(2).map_or(Ok(64), |v| v.parse::<usize>())?;
     let steps = args.get(3).map_or(Ok(64), |v| v.parse::<usize>())?;
@@ -193,7 +201,7 @@ fn main() -> Result<()> {
     if args.iter().skip(4).any(|s| {
         !matches!(
             s.as_str(),
-            "q8-act" | "q8-attn" | "stream" | "profile" | "gpu" | "compact" | "warm-cpu"
+            "packed" | "q8-act" | "q8-attn" | "stream" | "profile" | "gpu" | "compact" | "warm-cpu"
         )
     }) {
         return Err("unknown option".into());
@@ -216,14 +224,20 @@ fn main() -> Result<()> {
         None
     };
     let stream = args.iter().skip(4).any(|s| s == "stream");
-    let mut gpu = if stream {
-        if compact {
-            return Err("stream preserves the original weights".into());
+    let packed = args.iter().skip(4).any(|s| s == "packed");
+    let mut gpu = if stream || packed {
+        if compact || (stream && packed) {
+            return Err("choose one weight layout".into());
         }
         let budget = model::weights::mem_available_bytes()
             .ok_or("memory budget unavailable")?
             .saturating_sub(1536 << 20);
-        oxe_gpu::resident::Resident::streamed(gguf::Gguf::open(path)?, budget)?
+        let file = gguf::Gguf::open(path)?;
+        if packed {
+            oxe_gpu::resident::Resident::packed(&file, budget)?
+        } else {
+            oxe_gpu::resident::Resident::streamed(file, budget)?
+        }
     } else {
         model::resident_target(path, compact)?
     };

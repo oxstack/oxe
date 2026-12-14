@@ -442,6 +442,26 @@ fn vector_block(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// Compress each signed strip into three words. Their spare high bits
+/// carry code 15. Retain the original 18 scale bytes once per block.
+fn triple_block(src: &[u8], dst: &mut [u8]) {
+    let mut aligned = [0u8; 256];
+    vector_block(src, &mut aligned);
+    for (strip, packed) in aligned
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<12>().0)
+    {
+        packed.copy_from_slice(&strip[..12]);
+        for (j, word) in packed.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            word[3] |= ((strip[15] >> (j * 2)) & 3) << 6;
+        }
+    }
+    dst[192..210].copy_from_slice(&src[192..]);
+    dst[210..].fill(0);
+}
+
 // The final six MiniCPM5 MoE layers share one set of staging buffers.
 // Preserve expert numbers so that the router and combine need no remapping.
 fn streamed_projection(name: &str) -> Option<&str> {
@@ -511,6 +531,7 @@ impl Streaming {
 struct Builder<'a> {
     g: &'a mut Gpu,
     stream: Option<&'a mut Streaming>,
+    triples: bool,
     file: &'a gguf::Gguf,
     compact: bool,
     weights: HashMap<String, (usize, u32)>,
@@ -583,7 +604,11 @@ impl Builder<'_> {
             && name != "token_embd.weight"
             && dims[0].is_multiple_of(self.g.width * 16)
         {
-            (self.g.repack(data, 210, 256, vector_block)?, VECTOR)
+            if self.triples {
+                (self.g.repack(data, 210, 212, triple_block)?, TRIPLES)
+            } else {
+                (self.g.repack(data, 210, 256, vector_block)?, VECTOR)
+            }
         } else {
             (self.g.alloc(length.into(), Some(data))?, format)
         };
@@ -741,14 +766,27 @@ impl Resident {
     /// With compact enabled, routed MiniCPM5 Q4_K codes are rounded to
     /// three-bit midpoints. This changes weights and is only for diagnostics.
     pub fn open(file: &gguf::Gguf, budget: u64, compact: bool) -> Result<Self> {
-        Self::build(file, budget, compact, None)
+        Self::build(file, budget, compact, false, None)
+    }
+    /// Lossless, word-aligned 212-byte Q6_K blocks for Nanbeige.
+    pub fn packed(file: &gguf::Gguf, budget: u64) -> Result<Self> {
+        if file.header.architecture() != Some("nanbeige") {
+            return Err("packed requires Nanbeige".into());
+        }
+        Self::build(file, budget, false, true, None)
     }
     pub fn streamed(file: gguf::Gguf, budget: u64) -> Result<Self> {
         if file.header.architecture() != Some("minicpm5_moe") {
             return Err("streaming requires MiniCPM5".into());
         }
         let mut stream = Streaming::default();
-        let mut target = Self::build(&file, budget.min(7680 << 20), false, Some(&mut stream))?;
+        let mut target = Self::build(
+            &file,
+            budget.min(7680 << 20),
+            false,
+            false,
+            Some(&mut stream),
+        )?;
         target.stream = Some((file, stream));
         Ok(target)
     }
@@ -756,6 +794,7 @@ impl Resident {
         file: &gguf::Gguf,
         budget: u64,
         compact: bool,
+        triples: bool,
         mut stream: Option<&mut Streaming>,
     ) -> Result<Self> {
         let mini = match file.header.architecture() {
@@ -846,7 +885,7 @@ impl Resident {
                         (t.bytes() / 144).checked_mul(112)?
                     }
                     14 if !mini && t.name != "token_embd.weight" => {
-                        (t.bytes() / 210).checked_mul(256)?
+                        (t.bytes() / 210).checked_mul(if triples { 212 } else { 256 })?
                     }
                     _ => t.bytes(),
                 };
@@ -872,6 +911,7 @@ impl Resident {
         let passes = Builder {
             g: &mut gpu,
             stream,
+            triples,
             file,
             compact,
             weights: HashMap::new(),
@@ -1112,28 +1152,30 @@ impl Resident {
                             }
                             let batch = count - skip;
                             if !routed && batch.is_multiple_of(8) {
-                                *tile =
-                                    if matches!(*fmt, VECTOR | EIGHT) && batch.is_multiple_of(16) {
-                                        16
-                                    } else {
-                                        8
-                                    };
+                                *tile = if matches!(*fmt, VECTOR | TRIPLES | EIGHT)
+                                    && batch.is_multiple_of(16)
+                                {
+                                    16
+                                } else {
+                                    8
+                                };
                             }
-                            *cooperative =
-                                g.cooperative && *tile > 1 && matches!(*fmt, VECTOR | EIGHT);
+                            *cooperative = g.cooperative
+                                && *tile > 1
+                                && matches!(*fmt, VECTOR | TRIPLES | EIGHT);
                             if *cooperative && batch.is_multiple_of(32) {
                                 *tile = 32;
                             }
                             let split = if *n > 65535 { 4 } else { 1 };
                             (
                                 *n / split
-                                    / if *tile > 1 && matches!(*fmt, VECTOR | EIGHT) {
+                                    / if *tile > 1 && matches!(*fmt, VECTOR | TRIPLES | EIGHT) {
                                         if *cooperative {
                                             16
                                         } else {
                                             g.width
                                         }
-                                    } else if !routed && matches!(*fmt, VECTOR | EIGHT) {
+                                    } else if !routed && matches!(*fmt, VECTOR | TRIPLES | EIGHT) {
                                         if *dst == H {
                                             2
                                         } else {
@@ -1281,6 +1323,9 @@ mod tests {
         let src: [u8; 210] = std::array::from_fn(|j| (j as u8).wrapping_mul(73).wrapping_add(17));
         let mut dst = [0; 256];
         vector_block(&src, &mut dst);
+        let mut packed = [0u8; 212];
+        triple_block(&src, &mut packed);
+        assert_eq!(&packed[192..210], &src[192..]);
         for i in 0..256 {
             let base = i / 16 * 16;
             let j = i % 16;
@@ -1294,6 +1339,16 @@ mod tests {
             assert_eq!(((word >> shift) & 63) ^ 32, u32::from(expected));
             assert_eq!(&dst[base + 12..base + 14], &src[208..]);
             assert_eq!(dst[base + 14], src[192 + i / 16]);
+            let group = i / 16 * 12;
+            let words = |j: usize| {
+                u32::from_le_bytes(packed[group + 4 * j..group + 4 * j + 4].try_into().unwrap())
+            };
+            let q = if j == 15 {
+                (words(0) >> 30) | ((words(1) >> 30) << 2) | ((words(2) >> 30) << 4)
+            } else {
+                (words(j / 5) >> shift) & 63
+            };
+            assert_eq!(q ^ 32, u32::from(expected));
         }
     }
     #[test]

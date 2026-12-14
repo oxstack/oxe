@@ -5,6 +5,7 @@ use std::collections::HashMap;
 type Id = u32;
 pub(super) const COMPACT: u32 = 100;
 pub(super) const EIGHT: u32 = 102;
+pub(super) const TRIPLES: u32 = 103;
 pub(super) const VECTOR: u32 = 101;
 const U: Id = 2;
 const F: Id = 3;
@@ -432,20 +433,41 @@ impl Shader {
             );
         }
 
-        let ptr = self.val(Spv::AccessChain, 36, &[b, self.u(0), self.div(i, 16)]);
-        let vec = self.val(Spv::Load, 32, &[ptr]);
-        let [a, b, c, d] = [0, 1, 2, 3].map(|j| self.val(Spv::CompositeExtract, U, &[vec, j]));
-        let h = self.val(Spv::ExtInst, 6, &[1, 62, d]);
-        let factor = self.mul(
-            self.val(Spv::CompositeExtract, F, &[h, 0]),
-            self.signed(self.bits(d, self.u(16), 8)),
-        );
+        let (factor, a, b, c, last) = if fmt == TRIPLES {
+            let buffer = if b == 37 { W } else { UP };
+            let base = self.times(self.div(i, 256), 212);
+            let group = self.rem(self.div(i, 16), 16);
+            let index = self.add(self.div(base, 4), self.times(group, 3));
+            let [a, b, c] = [0, 1, 2].map(|v| self.read(buffer, self.plus(index, v)));
+            let factor = self.mul(
+                self.half(buffer, self.plus(base, 208)),
+                self.signed(self.octet(buffer, self.plus(self.add(base, group), 192))),
+            );
+            let d = self.add(
+                self.bits(a, self.u(30), 2),
+                self.add(
+                    self.times(self.bits(b, self.u(30), 2), 4),
+                    self.times(self.bits(c, self.u(30), 2), 16),
+                ),
+            );
+            (factor, a, b, c, d)
+        } else {
+            let ptr = self.val(Spv::AccessChain, 36, &[b, self.u(0), self.div(i, 16)]);
+            let vec = self.val(Spv::Load, 32, &[ptr]);
+            let [a, b, c, d] = [0, 1, 2, 3].map(|j| self.val(Spv::CompositeExtract, U, &[vec, j]));
+            let h = self.val(Spv::ExtInst, 6, &[1, 62, d]);
+            let factor = self.mul(
+                self.val(Spv::CompositeExtract, F, &[h, 0]),
+                self.signed(self.bits(d, self.u(16), 8)),
+            );
+            (factor, a, b, c, self.bits(d, self.u(24), 6))
+        };
         (
             factor,
             (0..16)
                 .map(|j| {
                     let (word, offset) = if j == 15 {
-                        (d, 24)
+                        (last, 0)
                     } else {
                         ([a, b, c][j / 5], 6 * (j as u32 % 5))
                     };
@@ -639,7 +661,7 @@ impl Shader {
         match op {
             Op::Mat {
                 tile: 1,
-                fmt: VECTOR | EIGHT,
+                fmt: VECTOR | TRIPLES | EIGHT,
                 dst: Q | K | V | G | R | H | LOGITS,
                 ..
             } => self.decode(op, col, row, z, lane),
@@ -726,7 +748,7 @@ impl Shader {
                 // During prefill each lane owns a column, broadcasting the
                 // same activation addresses across the subgroup. Decode
                 // splits K among lanes and reduces each dot product.
-                let wide = tile > 1 && matches!(fmt, VECTOR | EIGHT);
+                let wide = tile > 1 && matches!(fmt, VECTOR | TRIPLES | EIGHT);
                 let col = if wide { linear } else { col };
                 let routed = dst == PANEL || dst == MIX;
                 let output = if routed {
@@ -753,7 +775,7 @@ impl Shader {
                 let target = if routed { panel_row } else { first };
                 let stride = if wide {
                     16
-                } else if matches!(fmt, VECTOR | EIGHT) {
+                } else if matches!(fmt, VECTOR | TRIPLES | EIGHT) {
                     16 * width
                 } else if fmt == 0 {
                     width
@@ -765,7 +787,7 @@ impl Shader {
                     &vec![self.f(0.); (tile * if pair { 2 } else { 1 }) as usize],
                     |block, acc| {
                         let mut a = acc.to_vec();
-                        if matches!(fmt, VECTOR | EIGHT) {
+                        if matches!(fmt, VECTOR | TRIPLES | EIGHT) {
                             let c = if wide {
                                 self.times(block, 16)
                             } else {
@@ -1069,7 +1091,7 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
         loop_control: if matches!(
             op,
             Op::Mat {
-                fmt: 0 | VECTOR | EIGHT,
+                fmt: 0 | VECTOR | TRIPLES | EIGHT,
                 ..
             }
         ) {
@@ -1259,6 +1281,26 @@ mod tests {
                     src: H,
                     d: 10752,
                     block: 256,
+                },
+                Op::Mat {
+                    fmt: TRIPLES,
+                    k: 3072,
+                    n: 10752,
+                    src: Y,
+                    dst: H,
+                    pair: true,
+                    tile: 32,
+                    cooperative: true,
+                },
+                Op::Mat {
+                    fmt: TRIPLES,
+                    k: 3072,
+                    n: 10752,
+                    src: Y,
+                    dst: H,
+                    pair: true,
+                    tile: 1,
+                    cooperative: false,
                 },
                 Op::Tap(2, 9216),
                 Op::Embed(2048, 12),
