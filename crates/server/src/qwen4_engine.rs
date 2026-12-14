@@ -3494,7 +3494,7 @@ impl Qwen4Engine {
     /// Flush any deferred blk.40 prefill/prompt-lookup catch-up pass.
     fn flush_mtp_catchup(&mut self) -> Result<()> {
         #[cfg(feature = "flash-npu")]
-        let _npu_lease = self._npu.as_deref().map(|n| n.begin_prefill_lease());
+        let _npu_lease = self._npu.as_deref().map(|n| n.begin_prefill_lease(0));
         let Some(m) = &mut self.mtp else {
             return Ok(());
         };
@@ -3584,7 +3584,19 @@ impl Qwen4Engine {
             self.threads_batch
         };
         #[cfg(feature = "flash-npu")]
-        let _npu_lease = self._npu.as_deref().map(|n| n.begin_prefill_lease());
+        let _npu_lease = self._npu.as_deref().map(|n| {
+            let stream_tokens = if tokens.len() >= qwen4exp::npu_prefill::PREFILL_STREAM_MIN
+                && self
+                    ._experts
+                    .as_ref()
+                    .is_some_and(|e| e.supports_auto_prefill_stream())
+            {
+                tokens.len()
+            } else {
+                0
+            };
+            n.begin_prefill_lease(stream_tokens)
+        });
         if let Some(m) = &mut self.mtp {
             if m.synced {
                 let pos0 = self.ctx.pos();

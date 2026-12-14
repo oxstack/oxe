@@ -3661,6 +3661,18 @@ impl Qwen4Experts {
         self.quota_per_layer >= EXPERTS
     }
 
+    /// Only the streamed Q4_K_S expert layout cleared the v73 prefill audit.
+    /// In particular, the fully resident IQ2_M run differed in its logit digest.
+    #[cfg(feature = "npu-prefill")]
+    pub fn supports_auto_prefill_stream(&self) -> bool {
+        !self.is_fully_resident()
+            && self.geom.len() == LAYERS
+            && self
+                .geom
+                .iter()
+                .all(|g| matches!(g.gate_w, W::Q4K | W::Iq4Xs) && matches!(g.down_w, W::Q5K))
+    }
+
     /// Average DRAM footprint (bytes) of one routed expert (`gate + up + down`) across layers.
     pub fn avg_expert_bytes(&self) -> usize {
         if self.geom.is_empty() {
@@ -11807,6 +11819,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn auto_prefill_stream_requires_streamed_four_bit_experts() {
+        let (mut g, backing, _) = q4_fixture(1, 1, 32);
+        let mut engine = test_engine(g, &backing);
+        // Exercise only the layout decision, without evaluating synthetic weights.
+        g.down_w = W::Q5K;
+        engine.geom = vec![g; LAYERS];
+        engine.geom[0].gate_w = W::Iq4Xs;
+        engine.quota_per_layer = EXPERTS - 1;
+        assert!(engine.supports_auto_prefill_stream());
+        engine.quota_per_layer = EXPERTS;
+        assert!(!engine.supports_auto_prefill_stream());
+        engine.quota_per_layer -= 1;
+        engine.geom[0].gate_w = W::Iq2S;
+        assert!(!engine.supports_auto_prefill_stream());
     }
 
     fn q4_fixture(n_exp: usize, nt: usize, half_scale: u8) -> (LayerGeom, Vec<u8>, Vec<f32>) {

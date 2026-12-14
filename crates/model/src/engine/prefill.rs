@@ -2991,7 +2991,10 @@ impl<'a> Engine<'a> {
         // SAFETY: no run in flight; initialize optional `OXE_PF_TRACE` Chrome-trace recorder.
         unsafe { *pf.pf_trace.get() = PfTracer::from_env() };
         #[cfg(feature = "npu-prefill")]
-        let _hmx_lease = self.npu_prefill.as_ref().map(|p| p.begin_prefill_lease());
+        let _hmx_lease = self
+            .npu_prefill
+            .as_ref()
+            .map(|p| p.begin_prefill_lease(&d.arch, n));
         pool.run_job(&|ctx: &mut Ctx| {
             self.pf_thread(ctx, pf, toks, p0, tap_off, last, all_rows, redo_last)
         });

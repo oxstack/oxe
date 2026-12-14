@@ -947,6 +947,9 @@ pub struct GemmStats {
 }
 
 pub trait Backend: Send {
+    /// Bracket multi-token prefill. Device backends join any automatic stream on exit.
+    fn prefill_stream(&mut self, _active: bool) {}
+
     fn name(&self) -> &'static str;
     /// Number of sessions (independent address spaces on the accelerator), 1 or more.
     fn sessions(&self) -> usize;

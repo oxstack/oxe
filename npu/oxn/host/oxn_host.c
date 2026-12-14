@@ -58,6 +58,7 @@ struct oxn_sess {
     pthread_t thread;
     uint32_t seq, first, last;
     int ring_fd, running, done, error;
+    int auto_stream, stream_enabled;
     int dom;                                 /* effective domain id */
     remote_handle64 handle;
     int handle_open;
@@ -246,6 +247,26 @@ static int stream_stop(struct oxn_sess *s) {
 }
 #endif
 
+/* Serialized by the backend mutex. Keep the mapping across passes but
+ * always join the outstanding STREAM invoke, even after a command error. */
+void oxn_host_prefill(struct oxn_host *h, int active) {
+#ifdef __aarch64__
+    for (int i = 0; i < h->n; ++i) {
+        struct oxn_sess *s = &h->s[i];
+        if (!s->auto_stream) continue;
+        if (active && !s->ring && stream_open(h, s)) {
+            s->auto_stream = 0; /* Mapping failed before dispatch. Keep using FastRPC. */
+            continue;
+        }
+        s->stream_enabled = active;
+        if (!active && s->running && stream_stop(s)) h->failed = 1;
+    }
+#else
+    (void)h;
+    (void)active;
+#endif
+}
+
 /* one raw CMD invoke on session si, no sticky check (used by teardown and by the session start) */
 static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
                    double * wall_s, char * err, size_t errlen, int check) {
@@ -264,7 +285,7 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
 #ifdef __aarch64__
     const int eligible = op == OXN_OP_GEMM || op == OXN_OP_GEMM_W8A8 || op == OXN_OP_BATCH ||
                          op == OXN_OP_MOE_FFN || op == OXN_OP_HC_CHAIN || op == OXN_OP_ATTN;
-    if (s->ring && eligible) {
+    if (s->stream_enabled && eligible) {
         rc = stream_cmd(s, &c, rsp);
     } else
 #endif
@@ -524,8 +545,14 @@ static int session_start(struct oxn_host * h, int si, int n_sessions, char * err
     }
 #ifdef __aarch64__
     const char *door = getenv("OXN_DOORBELL");
-    if (door && !strcmp(door, "on") && (r.v[6] & OXN_CAP_STREAM) && stream_open(h, &h->s[si]))
-        return fail(h, err, errlen, "doorbell mapping failed");
+    if (r.v[6] & OXN_CAP_STREAM) {
+        struct oxn_sess *s = &h->s[si];
+        s->auto_stream = !door || !strcmp(door, "auto");
+        if (door && !strcmp(door, "on")) {
+            if (stream_open(h, s)) return fail(h, err, errlen, "doorbell mapping failed");
+            s->stream_enabled = 1;
+        }
+    }
 #endif
     const uint32_t poll_us = poll_mode_latency_us();
     if (poll_us > 0 && h->hctl) {
