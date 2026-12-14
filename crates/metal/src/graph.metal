@@ -191,9 +191,9 @@ kernel void winner(device const float *logits, device uint *ids,
 }
 
 // Audit hidden states without a host wait or changing the command boundary.
-kernel void tap_hidden(device const float *x, device float *taps, constant uint &layer,
+kernel void tap_hidden(device const float *x, device float *taps, constant uint2 &layer,
                        uint2 p [[thread_position_in_grid]]) {
-    taps[(p.y * 44 + layer) * 3072 + p.x] = x[p.y * 3072 + p.x];
+    taps[(p.y * layer.y + layer.x) * 3072 + p.x] = x[p.y * 3072 + p.x];
 }
 
 // Eight lanes cooperate on a pair of channels. Three aligned 16-byte

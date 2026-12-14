@@ -233,6 +233,14 @@ fn wide(
     let n = x.len() / k;
     let w = Packed::from_f32(mat, o, k, 256);
     let mut y = vec![0.; n.next_multiple_of(8) * o];
+    // One streaming owner avoids competing SMMLA workers falling back
+    // while the matrix engine is leased. Retain bounded activation tiles.
+    #[cfg(target_os = "macos")]
+    let threads = if int8_gemm::sme_forced() && o.is_multiple_of(32) && n >= 32 {
+        1
+    } else {
+        threads
+    };
     parallel(&mut y, 64 * o, threads, |i, panel| {
         if cancelled(cancel) {
             return;

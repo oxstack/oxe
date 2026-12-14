@@ -55,11 +55,17 @@ pub fn enabled() -> bool {
     *ENABLE.get_or_init(|| {
         matches!(
             std::env::var("OXE_METAL").as_deref(),
-            Err(std::env::VarError::NotPresent) | Ok("on" | "auto")
+            Err(std::env::VarError::NotPresent) | Ok("on" | "auto" | "sme")
         ) && feature(c"hw.optional.arm.FEAT_SME")
             && feature(c"hw.optional.arm.FEAT_SME2")
     })
 }
+/// Explicit CPU-only qualification of the quantized SME paths.
+pub fn forced() -> bool {
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE.get_or_init(|| enabled() && std::env::var("OXE_METAL").as_deref() == Ok("sme"))
+}
+
 // Called after check_pair, only for single-level overwrite.
 pub(super) fn run(
     x: &Packed,
