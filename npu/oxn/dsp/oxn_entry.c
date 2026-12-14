@@ -843,6 +843,10 @@ static __attribute__((noinline)) void roof_worker(void *ctx, uint32_t tid, uint3
     for (int i = 0; i < 8; ++i) sink[8 * tid + i] = a[i];
 }
 
+#ifdef OXN_JIT_LAB
+#include "oxn_jit_lab.h"
+#endif
+
 static __attribute__((noinline)) int op_roof(const struct oxn_cmd *c, struct oxn_rsp *r) {
     uint32_t mode = c->a[0];
     if (!mode || mode > 3) return fail(r, OXN_E_MODE_ARGS, mode);
@@ -994,6 +998,9 @@ static int do_cmd(oxn_remote_arg * pra) {
     int used_dma = 0;
     switch (c->op) {
         case OXN_OP_ECHO:   r->v[0] = c->a[0]; r->v[1] = OXN_MAGIC; rc = 0; break;
+#ifdef OXN_JIT_LAB
+        case 0x4a49: rc = op_jit_lab(c, r); break;
+#endif
         case OXN_OP_START:  rc = op_start(c, r); break;
         case OXN_OP_STOP:   session_stop(); rc = 0; break;
         case OXN_OP_MMAP:   rc = op_mmap(c, r); break;

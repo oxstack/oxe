@@ -102,6 +102,9 @@ fn hvx_and_negative_audits() {
 fn no_spills_or_branch_and_exact_panel_coverage() {
     for (m, n, k) in [
         (32, 32, 32),
+        (64, 32, 64),
+        (64, 256, 2048),
+        (128, 512, 2048),
         (64, 96, 2048),
         (96, 128, 2560),
         (64, 64, 2016),
