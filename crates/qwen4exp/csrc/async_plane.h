@@ -2,7 +2,7 @@
 #include <atomic>
 #include <cstddef>
 #include <thread>
-#include <system_error>
+#include <exception>
 
 struct OxePlane;
 
@@ -22,8 +22,8 @@ class AsyncPlane {
             builder = std::thread([this, packed, bytes, rows, open] {
                 ready.store(open(packed, bytes, rows), std::memory_order_release);
             });
-        } catch (const std::system_error &) {
-            // Thread unavailable. Keep using the packed projection.
+        } catch (const std::exception &) {
+            // Thread resources or allocation unavailable. Keep using the packed projection.
         }
     }
 
