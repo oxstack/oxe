@@ -295,6 +295,11 @@ pub trait Engine: Send + 'static {
             .decode_spec(token)?
             .map(|(e, rows)| (e, rows.iter().map(|r| crate::sampling::argmax(r)).collect())))
     }
+    /// Can a final strict greedy winner use plain decode without changing
+    /// the engine's resumable state? Stateful draft drivers opt in individually.
+    fn plain_final_argmax(&self) -> bool {
+        false
+    }
     /// A strict linear draft. The first token is already chosen by the target.
     fn triple_capable(&self) -> bool {
         false

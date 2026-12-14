@@ -83,6 +83,8 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *, int, char **) 
 }
 #else
 #include "../csrc/plane_head.inc"
+#include "../csrc/async_plane.h"
+#include <future>
 #include "../../kernels-sys/csrc/oxe_plane_head.h"
 #include <chrono>
 #include <cstdio>
@@ -561,7 +563,12 @@ static void production() {
             }
 #endif
         CHECK(!oxe_plane_open(src, bytes - 1, rows));
-        auto *head = oxe_plane_open(src, bytes, rows);
+        AsyncPlane plane;
+        plane.start(src, bytes, rows, oxe_plane_open, oxe_plane_close);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!plane.get() && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        auto *head = plane.get();
         CHECK(head);
         CHECK(!munmap(src, bytes));
         OxeHit best[16 * 32];
@@ -617,9 +624,41 @@ static void production() {
                 CHECK(!std::memcmp(merged, expected, sizeof(merged)));
             }
         }
-        oxe_plane_close(head);
+        plane.finish();
         printf("%d x 2048 production mapping, top-1/2/32, lanes 1..16 passed\n", rows);
     }
+}
+
+// Explicitly hold conversion open while the caller polls. Also exercise
+// destruction while a conversion is still pending and failed opens.
+static void async_test() {
+    static std::promise<void> gate;
+    static int closed = 0;
+    static int sentinel;
+    auto open = [](const void *, size_t, int) {
+        gate.get_future().wait();
+        return reinterpret_cast<OxePlane *>(&sentinel);
+    };
+    auto close = [](OxePlane *p) {
+        CHECK(p == reinterpret_cast<OxePlane *>(&sentinel));
+        ++closed;
+    };
+    {
+        AsyncPlane plane;
+        plane.start(nullptr, 0, 0, open, close);
+        plane.start(nullptr, 0, 0, open, close);
+        CHECK(!plane.get());
+        gate.set_value();
+        plane.finish();
+        CHECK(!plane.get() && closed == 1);
+    }
+    {
+        AsyncPlane plane;
+        plane.start(nullptr, 0, 0, [](const void *, size_t, int) -> OxePlane * {
+            return nullptr;
+        }, close);
+    }
+    CHECK(closed == 1);
 }
 
 // Args provided by plane_survival.py. Raw post-norm hidden states are read
@@ -630,6 +669,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc == 1) {
+        async_test();
         test();
         return 0;
     }

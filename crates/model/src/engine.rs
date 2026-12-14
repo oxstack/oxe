@@ -13566,6 +13566,107 @@ mod w5c_tests {
     }
 
     #[test]
+    fn horizon_binary_0ulp_walk_and_committed_kv() {
+        use crate::dflash::{horizon::select_binary, CandidateTree};
+        let dir = std::env::temp_dir().join(format!("oxe-horizon2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("target.gguf");
+        write_minicpm5_6layer_model(&file);
+        let (plan, ws, pool) = load_test_parts(&file, 2);
+        for kv_type in [None, Some(KvType::KV8)] {
+            let make = || {
+                let eng = Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: 16,
+                        kv_type,
+                        mtp: None,
+                    },
+                )
+                .unwrap();
+                for tok in [3, 11, 27, 5, 42] {
+                    eng.step(&pool, tok);
+                }
+                eng
+            };
+            let serial = make();
+            let mut greedy = vec![7];
+            for i in 0..8 {
+                greedy.push(serial.step(&pool, greedy[i]));
+            }
+            for fork in 1..=7 {
+                // Make either child win or force a correction. Both paths
+                // continue to depth seven, even when the first child loses.
+                for winner in 0..3 {
+                    let mut c = CandidateTree::root_only(greedy[0]);
+                    for (i, &tok) in greedy.iter().enumerate().take(fork).skip(1) {
+                        c.push(i - 1, tok, 0.99).unwrap();
+                    }
+                    for side in 0..2 {
+                        let mut parent = fork - 1;
+                        for (i, &tok) in greedy.iter().enumerate().take(8).skip(fork) {
+                            let t = if i == fork && side != winner {
+                                (tok + side + 1) % plan.desc.n_vocab as u32
+                            } else {
+                                tok
+                            };
+                            parent = c.push(parent, t, 0.50 - side as f32 * 0.02).unwrap();
+                        }
+                    }
+                    let tree = select_binary(&c, 16).to_dspark_tree();
+                    assert_eq!(tree.len, c.len);
+                    assert_eq!(tree.len, 16 - fork);
+                    let spec = fattn::TreeSpec::from_parents(&tree.parents[..tree.len]).unwrap();
+                    for lane in 0..tree.len {
+                        assert_eq!(spec.depth[lane], tree.depth[lane]);
+                        let mut mask = 0u16;
+                        let mut node = lane;
+                        for depth in (0..=tree.depth[lane] as usize).rev() {
+                            assert_eq!(spec.anc[lane][depth] as usize, node);
+                            mask |= 1 << node;
+                            if depth > 0 {
+                                node = tree.parents[node] as usize;
+                            }
+                        }
+                        assert_eq!(spec.mask[lane], mask);
+                    }
+                    let eng = make();
+                    let g =
+                        eng.verify_tree(&pool, &tree.tokens[..tree.len], &tree.parents[..tree.len]);
+                    let mut path = [0; MAX_LANES];
+                    let mut out = Vec::new();
+                    let m = tree.walk_verified(&eng, &g[..tree.len], &mut path, &mut out);
+                    assert_eq!(m, if winner == 2 { fork } else { 8 });
+                    assert_eq!(out, greedy[1..=m]);
+                    let linear = make();
+                    let reference = linear.verify(&pool, &greedy[..m]);
+                    for (i, &lane) in path[..m].iter().enumerate() {
+                        assert_eq!(g[lane], reference[i]);
+                        assert!(same_bits(eng.logits_lane(lane), linear.logits_lane(i)));
+                    }
+                    eng.commit_tree(&path[..m]);
+                    linear.commit(m);
+                    let state = |e: &Engine| {
+                        let mut bytes = Vec::new();
+                        e.write_state(&mut bytes).unwrap();
+                        bytes
+                    };
+                    assert_eq!(eng.pos(), linear.pos());
+                    assert!(
+                        state(&eng) == state(&linear),
+                        "KV fork={fork} winner={winner}"
+                    );
+                    assert_eq!(eng.step(&pool, greedy[m]), linear.step(&pool, greedy[m]));
+                    assert!(same_bits(eng.logits(), linear.logits()));
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn minicpm5_verify_tree_commit_tree_bit_identical_f16_and_kv8() {
         let dir = std::env::temp_dir().join(format!("oxe-w5c-tree-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

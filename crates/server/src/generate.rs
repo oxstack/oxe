@@ -4378,6 +4378,16 @@ impl<E: Engine> Worker<E> {
                         run.spec_q.clear();
                     }
                     let mut depth = run.depth_at(p, self.engine.n_past());
+                    // The anchor supplies the last winner. Avoid verifying a
+                    // block that would immediately have to be rewound.
+                    if run.fast
+                        && !p.fast_mode.is_fast()
+                        && p.n_predict > 0
+                        && p.n_predict - 1 == run.n_decoded as i64
+                        && self.engine.plain_final_argmax()
+                    {
+                        depth = 0;
+                    }
                     // MTP guard: while it refuses, this token is decoded without speculation (`decode`
                     // keeps the MTP state following every token, so drafting can come back)
                     if depth > 0 && run.spec_ok && popped.is_none() {
@@ -5435,6 +5445,9 @@ mod v055_ttft_tests {
         }
         impl Engine for BurstSpec {
             type Snapshot = StubSnapshot;
+            fn plain_final_argmax(&self) -> bool {
+                true
+            }
             fn n_ctx(&self) -> usize {
                 self.inner.n_ctx()
             }
@@ -5514,6 +5527,14 @@ mod v055_ttft_tests {
             },
             4,
         );
+        // Only the final winner is missing after the first emission.
+        // No speculative block should be submitted or rewound.
+        let mut short = greedy();
+        short.n_predict = 2;
+        let result = spec.generate(&tok, &prompt, &short, &mut |_| true).unwrap();
+        assert_eq!(result.tokens, r_plain.tokens[..2]);
+        assert!(spec.engine.appended.is_empty());
+
         let mut spec_text = String::new();
         let mut spec_emits = 0usize;
         let mut first_n_decoded = 0usize;
