@@ -22,6 +22,10 @@ namespace {
 static_assert(sizeof(block_q6_Kx8) == 1680 && sizeof(block_q8_K) == 292);
 extern "C" void oxe_w12_q6(int, float *, const void *, const void *, int);
 OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const void * x, int nc) {
+#ifdef KERNELS_SYS_WAVE14
+    if (oxe_w14_dense(n, nc) || (n == 2048 && (nc == 151936 || nc == 248320)))
+        return oxe_w14_q6(n, s, w, x, nc);
+#endif
     oxe_w12_q6(n, s, w, x, nc);
 }
 #else
