@@ -361,24 +361,7 @@ impl Shader {
             );
         }
         let p = self.times(self.div(i, 256), if fmt == COMPACT { 112 } else { 144 });
-        let header = self.add(p, self.rem(g, 4));
-        let c = self.octet(b, self.plus(header, 12));
-        let param = |offset, shift| {
-            let a = self.octet(b, self.plus(header, offset));
-            let high = self.add(
-                self.bits(c, self.u(shift), 4),
-                self.times(self.div(a, 64), 16),
-            );
-            self.float(self.val(
-                Spv::Select,
-                U,
-                &[
-                    self.val(Spv::ULessThan, BOOL, &[g, self.u(4)]),
-                    self.rem(a, 64),
-                    high,
-                ],
-            ))
-        };
+        let (scale, minimum) = self.q4_params(b, p, g);
         let q = if fmt == COMPACT {
             let word = self.add(self.div(p, 4), self.times(g, 3));
             let mut q = self.f(0.5);
@@ -397,13 +380,83 @@ impl Shader {
             );
             self.float(self.bits(packed, self.times(self.rem(g, 2), 4), 4))
         };
-        self.sub(
-            self.mul(self.half(b, p), self.mul(param(4, 0), q)),
+        self.sub(self.mul(scale, q), minimum)
+    }
+
+    fn q4_params(&self, b: Id, p: Id, g: Id) -> (Id, Id) {
+        let header = self.add(p, self.rem(g, 4));
+        let c = self.octet(b, self.plus(header, 12));
+        let param = |offset, shift| {
+            let a = self.octet(b, self.plus(header, offset));
+            let high = self.add(
+                self.bits(c, self.u(shift), 4),
+                self.times(self.div(a, 64), 16),
+            );
+            self.float(self.val(
+                Spv::Select,
+                U,
+                &[
+                    self.val(Spv::ULessThan, BOOL, &[g, self.u(4)]),
+                    self.rem(a, 64),
+                    high,
+                ],
+            ))
+        };
+        (
+            self.mul(self.half(b, p), param(4, 0)),
             self.mul(self.half(b, self.plus(p, 2)), param(8, 4)),
         )
     }
 
+    // Native GGUF strips are 16-aligned in K. Every lane shares one
+    // scale across its strip, even at the half-block boundary of Q6_K.
     fn vector_weights(&self, b: Id, i: Id, fmt: u32) -> Vec<Id> {
+        let buffer = if b == 37 { W } else { UP };
+        if fmt == 12 {
+            let p = self.times(self.div(i, 256), 144);
+            let g = self.rem(self.div(i, 32), 8);
+            let (scale, minimum) = self.q4_params(buffer, p, g);
+            let offset = self.add(
+                self.plus(p, 16),
+                self.add(self.times(self.div(g, 2), 32), self.rem(i, 32)),
+            );
+            let ptr = self.val(Spv::AccessChain, 36, &[b, self.u(0), self.div(offset, 16)]);
+            let vec = self.val(Spv::Load, 32, &[ptr]);
+            let shift = self.times(self.rem(g, 2), 4);
+            return (0..4)
+                .flat_map(|j| {
+                    let word = self.val(Spv::CompositeExtract, U, &[vec, j]);
+                    (0..4).map(move |byte| {
+                        let code = self.bits(word, self.plus(shift, byte * 8), 4);
+                        self.sub(self.mul(scale, self.float(code)), minimum)
+                    })
+                })
+                .collect();
+        }
+        if fmt == 14 {
+            let p = self.times(self.div(i, 256), 210);
+            let j = self.rem(i, 256);
+            let half = self.div(j, 128);
+            let lo = self.add(p, self.add(self.times(half, 64), self.rem(j, 64)));
+            let hi = self.add(
+                self.plus(p, 128),
+                self.add(self.times(half, 32), self.rem(j, 32)),
+            );
+            let ls = self.times(self.rem(self.div(j, 64), 2), 4);
+            let hs = self.times(self.rem(self.div(j, 32), 4), 2);
+            let scale = self.mul(
+                self.half(buffer, self.plus(p, 208)),
+                self.signed(self.octet(buffer, self.add(self.plus(p, 192), self.div(j, 16)))),
+            );
+            return (0..16)
+                .map(|t| {
+                    let l = self.bits(self.octet(buffer, self.plus(lo, t)), ls, 4);
+                    let h = self.bits(self.octet(buffer, self.plus(hi, t)), hs, 2);
+                    let q = self.add(l, self.times(h, 16));
+                    self.mul(scale, self.sub(self.float(q), self.f(32.)))
+                })
+                .collect();
+        }
         let (scale, w) = self.vector_codes(b, i, fmt);
         w.into_iter().map(|v| self.mul(scale, v)).collect()
     }
@@ -623,6 +676,24 @@ impl Shader {
                 acc
             },
         );
+        // A single projection already has the requested row-major layout.
+        // Write fragments straight to the arena, bypassing the shared epilogue.
+        if !pair {
+            for (i, &sum) in sums.iter().enumerate() {
+                let i = i as u32;
+                let base = self.add(self.times(self.plus(first, i / 2 * 8), n), col);
+                self.emit(
+                    Spv::MatrixStore,
+                    &[
+                        self.ptr(DATA, self.plus(base, dst + i % 2 * 8)),
+                        sum,
+                        self.u(0),
+                        self.u(n),
+                    ],
+                );
+            }
+            return;
+        }
         barrier();
         for (i, &sum) in sums.iter().enumerate() {
             let i = i as u32;
@@ -636,11 +707,7 @@ impl Shader {
         for t in 0..tile / 2 {
             let read = |base| self.val(Spv::Load, F, &[shared(self.plus(lane, base + t * 32))]);
             let x = read(0);
-            let y = if pair {
-                self.mul(self.mul(x, self.sigmoid(x)), read(512))
-            } else {
-                x
-            };
+            let y = self.mul(self.mul(x, self.sigmoid(x)), read(512));
             self.put(
                 dst,
                 self.add(
@@ -773,9 +840,11 @@ impl Shader {
                     first
                 };
                 let target = if routed { panel_row } else { first };
+                let strips = matches!(fmt, VECTOR | TRIPLES | EIGHT)
+                    || (tile == 1 && matches!(fmt, 12 | 14) && k.is_multiple_of(16 * width));
                 let stride = if wide {
                     16
-                } else if matches!(fmt, VECTOR | TRIPLES | EIGHT) {
+                } else if strips {
                     16 * width
                 } else if fmt == 0 {
                     width
@@ -787,7 +856,7 @@ impl Shader {
                     &vec![self.f(0.); (tile * if pair { 2 } else { 1 }) as usize],
                     |block, acc| {
                         let mut a = acc.to_vec();
-                        if matches!(fmt, VECTOR | TRIPLES | EIGHT) {
+                        if strips {
                             let c = if wide {
                                 self.times(block, 16)
                             } else {
@@ -1091,7 +1160,7 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
         loop_control: if matches!(
             op,
             Op::Mat {
-                fmt: 0 | VECTOR | TRIPLES | EIGHT,
+                fmt: 0 | 12 | 14 | VECTOR | TRIPLES | EIGHT,
                 ..
             }
         ) {
@@ -1339,6 +1408,22 @@ mod tests {
                                 pair,
                                 tile,
                                 cooperative,
+                            })
+                        }),
+                )
+                .chain(
+                    [12, 14, VECTOR, TRIPLES, EIGHT]
+                        .into_iter()
+                        .flat_map(|fmt| {
+                            [(true, 32), (false, 64)].map(|(pair, tile)| Op::Mat {
+                                fmt,
+                                k: 2048,
+                                n: 512,
+                                src: Y,
+                                dst: if pair { H } else { Q },
+                                pair,
+                                tile,
+                                cooperative: true,
                             })
                         }),
                 )

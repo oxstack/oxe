@@ -1137,6 +1137,7 @@ impl Resident {
                         Op::Mat {
                             n,
                             dst,
+                            pair,
                             tile,
                             fmt,
                             cooperative,
@@ -1151,39 +1152,41 @@ impl Resident {
                                 skip = count - 1;
                             }
                             let batch = count - skip;
-                            if !routed && batch.is_multiple_of(8) {
-                                *tile = if matches!(*fmt, VECTOR | TRIPLES | EIGHT)
-                                    && batch.is_multiple_of(16)
-                                {
-                                    16
-                                } else {
-                                    8
-                                };
-                            }
+                            let packed = matches!(*fmt, VECTOR | TRIPLES | EIGHT);
                             *cooperative = g.cooperative
-                                && *tile > 1
-                                && matches!(*fmt, VECTOR | TRIPLES | EIGHT);
-                            if *cooperative && batch.is_multiple_of(32) {
-                                *tile = 32;
-                            }
+                                && !routed
+                                && batch.is_multiple_of(8)
+                                && (packed || matches!(*fmt, 12 | 14));
+                            // Paired gate/up has twice the live accumulators. A 64-row
+                            // pair spills on G14G and exceeds the shared epilogue.
+                            *tile = if *cooperative && batch == 64 && !*pair {
+                                64
+                            } else if *cooperative && batch.is_multiple_of(32) {
+                                32
+                            } else if !routed
+                                && (packed || *cooperative)
+                                && batch.is_multiple_of(16)
+                            {
+                                16
+                            } else if !routed && batch.is_multiple_of(8) {
+                                8
+                            } else {
+                                1
+                            };
                             let split = if *n > 65535 { 4 } else { 1 };
+                            let columns = if *cooperative {
+                                16
+                            } else if !packed || routed {
+                                1
+                            } else if *tile > 1 {
+                                g.width
+                            } else if *pair {
+                                2
+                            } else {
+                                4
+                            };
                             (
-                                *n / split
-                                    / if *tile > 1 && matches!(*fmt, VECTOR | TRIPLES | EIGHT) {
-                                        if *cooperative {
-                                            16
-                                        } else {
-                                            g.width
-                                        }
-                                    } else if !routed && matches!(*fmt, VECTOR | TRIPLES | EIGHT) {
-                                        if *dst == H {
-                                            2
-                                        } else {
-                                            4
-                                        }
-                                    } else {
-                                        1
-                                    },
+                                *n / split / columns,
                                 batch / *tile,
                                 if routed { 16 } else { split },
                             )
@@ -1299,6 +1302,158 @@ impl Resident {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn projection(
+        mut gpu: Gpu,
+        emb: usize,
+        w: usize,
+        fmt: u32,
+        k: u32,
+        n: u32,
+    ) -> Result<Resident> {
+        // These fixtures use only the embedding and logits regions. For
+        // Klein W2, X extends through unused intermediate scratch.
+        assert!(X + k * BATCH <= LOGITS);
+        let passes = vec![
+            Pass {
+                op: Op::Embed(k, 0),
+                set: gpu.descriptor(emb, emb)?,
+                kv: 0,
+            },
+            Pass {
+                op: Op::Mat {
+                    fmt,
+                    k,
+                    n,
+                    src: X,
+                    dst: LOGITS,
+                    pair: false,
+                    tile: 1,
+                    cooperative: false,
+                },
+                set: gpu.descriptor(w, w)?,
+                kv: 0,
+            },
+        ];
+        Ok(Resident {
+            gpu,
+            stream: None,
+            passes,
+            vocab: n,
+            len: 0,
+            failed: false,
+            submits: 0,
+            profile: false,
+            tap_stride: 0,
+            taps: vec![],
+        })
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan subgroup FP32 8x8x8 cooperative matrices"]
+    fn klein_q8_projections() -> Result<()> {
+        // FLUX.2 Klein 4B single-stream W1 and W2. Exercise real strides
+        // and output sizes with exactly representable synthetic products.
+        for (k, n) in [(3072, 27648), (12288, 3072)] {
+            let mut gpu = Gpu::new(256 << 20)?;
+            assert!(gpu.cooperative);
+            gpu.alloc(u64::from(LOGITS + n * BATCH) * 4, None)?;
+            gpu.alloc(4, None)?;
+            let input: Vec<_> = (0..k * BATCH)
+                .flat_map(|i| ((i / k + 1) as f32).to_le_bytes())
+                .collect();
+            let emb = gpu.alloc(input.len() as u64, Some(&input))?;
+            let mut data = Vec::with_capacity((k * n / 32 * 34) as usize);
+            for col in 0..n {
+                for _ in 0..k / 32 {
+                    data.extend([0, 56]);
+                    data.extend([if col % 2 == 0 { 1 } else { 255 }; 32]);
+                }
+            }
+            let w = gpu.repack(&data, 272, 272, vector_eight)?;
+            let mut model = projection(gpu, emb, w, EIGHT, k, n)?;
+            let ids: Vec<_> = (0..BATCH).collect();
+            model.forward(&ids, true)?;
+            let start = Instant::now();
+            for _ in 0..1536 / BATCH {
+                model.truncate(0);
+                let output = model.forward(&ids, true)?;
+                for (row, values) in output.chunks_exact(n as usize).enumerate() {
+                    let v = (row + 1) as f32 * k as f32 * 0.5;
+                    assert!(values
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|&pair| pair == [v, -v]));
+                }
+            }
+            eprintln!(
+                "Klein K={k} N={n} 24 batches including readback and validation {:?}",
+                start.elapsed()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan subgroup FP32 8x8x8 cooperative matrices"]
+    fn native_strips_match_one_hot_products() -> Result<()> {
+        // Two consecutive blocks exercise both alignments of 210-byte Q6_K.
+        // Every output column carries a different code pattern.
+        const D: usize = 512;
+        for fmt in [12, 14] {
+            let mut gpu = Gpu::new(64 << 20)?;
+            assert!(gpu.cooperative);
+            gpu.alloc(4 * (LOGITS as u64 + D as u64 * BATCH as u64), None)?;
+            gpu.alloc(4, None)?;
+            let identity: Vec<_> = (0..D * D)
+                .flat_map(|i| (if i / D == i % D { 1f32 } else { 0. }).to_le_bytes())
+                .collect();
+            let emb = gpu.alloc(identity.len() as u64, Some(&identity))?;
+            let mut data = vec![];
+            let mut expected = vec![0.; D * D];
+            for col in 0..D {
+                for block in 0..2 {
+                    let byte = |i: usize| (i * 73 + col * 7 + block * 17) as u8;
+                    if fmt == 12 {
+                        data.extend([
+                            0, 60, 0, 56, 65, 130, 195, 4, 69, 134, 199, 8, 0x95, 0xa6, 0xb7, 0xc8,
+                        ]);
+                        data.extend((0..128).map(byte));
+                    } else {
+                        data.extend((0..208).map(byte));
+                        data.extend([0, 60]);
+                    }
+                    for i in 0..256 {
+                        let g = i / 32;
+                        expected[(block * 256 + i) * D + col] = if fmt == 12 {
+                            let q = (byte(g / 2 * 32 + i % 32) >> (4 * (g % 2))) & 15;
+                            f32::from(q) * [1., 2., 3., 4., 21., 38., 55., 8.][g]
+                                - 0.5 * [5., 6., 7., 8., 25., 42., 59., 12.][g]
+                        } else {
+                            let lo = byte(i / 128 * 64 + i % 64) >> (4 * (g / 2 % 2));
+                            let hi = byte(128 + i / 128 * 32 + i % 32) >> (2 * (g % 4));
+                            (f32::from((lo & 15) | ((hi & 3) << 4)) - 32.)
+                                * f32::from(byte(192 + i / 16) as i8)
+                        };
+                    }
+                }
+            }
+            let w = gpu.alloc(data.len() as u64, Some(&data))?;
+            let mut model = projection(gpu, emb, w, fmt, D as u32, D as u32)?;
+            let ids: Vec<_> = (0..D as u32).collect();
+            for rows in [1, 8, 32, 64] {
+                model.truncate(0);
+                for (tokens, want) in ids.chunks(rows).zip(expected.chunks(rows * D)) {
+                    let got = model.forward(tokens, true)?;
+                    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+                        assert_eq!(a, b, "fmt={fmt} rows={rows} start={} index={i}", tokens[0]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn only_tail_experts_reuse_staging() {
         for layer in 0..28 {
