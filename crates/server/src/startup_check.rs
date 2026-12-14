@@ -303,6 +303,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_EX_POOL", Kind::Any),
     ("OXE_KV_V_THP", Kind::Any),
     ("OXE_LOOKUP_LANES", Kind::Any),
+    ("OXE_REJECT_WITNESS", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_ROUTE_FOREST", Kind::Word(&["auto", "on", "off"])),
     ("OXE_MID_VERIFY_DROP", Kind::Any),
     ("OXE_MODEL_QWEN4", Kind::Any),
     ("OXE_MOE_MULTIWAVE", Kind::Any),
