@@ -211,30 +211,45 @@ fn finish(
 ) -> bool {
     let width = if q4 { 9 } else { 1 };
     let group = if q4 { 1152 } else { 1680 };
-    for (i, y) in out.iter_mut().enumerate() {
-        let x = xs[i / rows];
-        let row = i % rows;
-        let mut sum = 0f32;
+    // Decode each packed group's scales once across all activation lanes.
+    // Keep the original order of FP32 operations within each output.
+    for base in (0..rows).step_by(8) {
+        let mut scales = [[0.; 8]; BLOCK_LIMIT];
+        let mut mins = [[0.; 8]; BLOCK_LIMIT];
         for b in 0..nb {
-            let off = (row / 8 * nb + b) * group + row % 8 * 2;
+            let off = (base / 8 * nb + b) * group;
             let half = |o: usize| oxn::tiles::half_to_f32(u16::from_le_bytes([w[o], w[o + 1]]));
-            let a = b * Q8K_BLOCK_BYTES;
-            let dx = f32::from_le_bytes(x[a..a + 4].try_into().unwrap());
-            let scale = half(off) * dx;
-            let d = &dots[(i * nb + b) * width..];
-            if q4 {
-                for &v in &d[..8] {
-                    sum = scale.mul_add(v as f32, sum);
+            for r in 0..8 {
+                scales[b][r] = half(off + 2 * r);
+                if q4 {
+                    mins[b][r] = half(off + 16 + 2 * r);
                 }
-                sum -= d[8] as f32 * (half(off + 16) * dx);
-            } else {
-                sum += d[0] as f32 * scale;
             }
         }
-        if !sum.is_finite() {
-            return false;
+        for (lane, x) in xs.iter().enumerate() {
+            let start = lane * rows + base;
+            let mut sums = [0f32; 8];
+            for b in 0..nb {
+                let a = b * Q8K_BLOCK_BYTES;
+                let dx = f32::from_le_bytes(x[a..a + 4].try_into().unwrap());
+                for r in 0..8 {
+                    let scale = scales[b][r] * dx;
+                    let d = &dots[((start + r) * nb + b) * width..];
+                    if q4 {
+                        for &v in &d[..8] {
+                            sums[r] = scale.mul_add(v as f32, sums[r]);
+                        }
+                        sums[r] -= d[8] as f32 * (mins[b][r] * dx);
+                    } else {
+                        sums[r] += d[0] as f32 * scale;
+                    }
+                }
+            }
+            if !sums.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            out[start..start + 8].copy_from_slice(&sums);
         }
-        *y = sum;
     }
     true
 }
@@ -298,6 +313,112 @@ impl Target {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "requires live mixed-dot Vulkan and twelve ARM cores"]
+    fn live_mixed_tiles() {
+        use std::time::Instant;
+        const N: usize = 384;
+        const PART: usize = N / 12;
+        const REPS: usize = 64;
+        let mut gpu = Mixed::open(None).unwrap();
+        let mut seed = 123456789u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        };
+        for (q, bytes) in [(QType::Q4K, 144), (QType::Q6K, 210)] {
+            let q4 = q == QType::Q4K;
+            for nb in [4, 8] {
+                let mut w = vec![0; N * nb * bytes];
+                w.fill_with(&mut random);
+                for block in w.chunks_exact_mut(8 * bytes) {
+                    for i in 0..if q4 { 16 } else { 8 } {
+                        block[2 * i + 1] = 0x20 + random() % 20;
+                    }
+                }
+                let mut input = vec![0; 16 * nb * 292];
+                for row in input.chunks_exact_mut(nb * 292) {
+                    let x: Vec<_> = (0..256 * nb)
+                        .map(|_| (random() as i8 as f32) / 17.)
+                        .collect();
+                    kernels_sys::quantize_act(q.act(), &x, row);
+                }
+                for m in [1, 8, 16] {
+                    let xs: Vec<_> = input.chunks_exact(nb * 292).take(m).collect();
+                    let mut got = vec![0.; N * m];
+                    let mut run = || {
+                        let dots = gpu.dots(q4, N, nb, &w, &xs).unwrap();
+                        assert!(finish(q4, N, nb, &w, &xs, dots, &mut got));
+                    };
+                    run();
+                    let start = Instant::now();
+                    for _ in 0..REPS {
+                        run();
+                    }
+                    let device = start.elapsed();
+                    let mut cpu = vec![0.; N * m];
+                    let gate = &std::sync::Barrier::new(13);
+                    let elapsed = std::thread::scope(|scope| {
+                        for (weights, out) in w
+                            .chunks_exact(PART * nb * bytes)
+                            .zip(cpu.chunks_exact_mut(m * PART))
+                        {
+                            let xs = &xs;
+                            scope.spawn(move || {
+                                let acts: Vec<_> = xs.iter().map(|a| a.as_ptr()).collect();
+                                let ptrs: Vec<_> =
+                                    out.chunks_exact_mut(PART).map(|a| a.as_mut_ptr()).collect();
+                                let gemv = || {
+                                    // SAFETY: complete packed groups, full Q8_K inputs and
+                                    // PART writable disjoint floats per lane and worker.
+                                    unsafe {
+                                        kernels_sys::gemv_lanes_raw(
+                                            q,
+                                            256 * nb,
+                                            &ptrs,
+                                            weights.as_ptr(),
+                                            &acts,
+                                            PART,
+                                        )
+                                    }
+                                };
+                                let mut ok = gemv();
+                                gate.wait();
+                                gate.wait();
+                                for _ in 0..REPS {
+                                    ok &= gemv();
+                                }
+                                gate.wait();
+                                assert!(ok);
+                            });
+                        }
+                        gate.wait();
+                        let start = Instant::now();
+                        gate.wait();
+                        gate.wait();
+                        start.elapsed()
+                    });
+                    for (i, part) in cpu.chunks_exact(PART).enumerate() {
+                        let offset = i % m * N + i / m * PART;
+                        assert!(
+                            exact(part, &got[offset..offset + PART]),
+                            "{q:?} nb={nb} m={m} part={i}"
+                        );
+                    }
+                    let us = |d: std::time::Duration| d.as_secs_f64() * 1e6 / REPS as f64;
+                    eprintln!(
+                        "{q:?} k={} m={m} cpu_us={:.2} gpu_us={:.2}",
+                        nb * 256,
+                        us(elapsed),
+                        us(device)
+                    );
+                }
+            }
+        }
+    }
 
     // The same scalar decoder is checked against the device's SPIR-V.
     include!("../../gpu/src/oracle.rs");
@@ -379,6 +500,7 @@ mod tests {
             k: nb * 256,
             rows,
             n_expert: 1,
+            projection: None,
             bytes: bytes.len(),
         };
         let mut input = vec![0; lanes * nb * 292];
@@ -407,6 +529,25 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn mixed_block_reduction_matches_arm_bits() {
+        check_sites(target(&Arc::new(()), false));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "requires live mixed-dot Vulkan"]
+    fn live_mixed_sites() {
+        check_sites(Target {
+            enabled: true,
+            device: OnceLock::from(Mutex::new(Some(Device {
+                queue: Box::new(Mixed::open(None).unwrap()),
+                checked: [false; 6],
+                audit: true,
+            }))),
+        });
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn check_sites(t: Target) {
         let mut seed = 123456789u32;
         let mut random = || {
             seed ^= seed << 13;
@@ -414,10 +555,8 @@ mod tests {
             seed ^= seed << 5;
             seed as u8
         };
-        let live = Arc::new(());
-        let t = target(&live, false);
         for (q, bytes) in [(QType::Q4K, 144), (QType::Q6K, 210)] {
-            let mut w = vec![0; 16 * 8 * bytes];
+            let mut w = vec![0; 2 * 16 * 8 * bytes];
             w.fill_with(&mut random);
             for block in w.chunks_exact_mut(8 * bytes) {
                 for i in 0..if q == QType::Q4K { 16 } else { 8 } {
@@ -429,7 +568,8 @@ mod tests {
                 layout: Layout::Packed(q),
                 k: 2048,
                 rows: 16,
-                n_expert: 1,
+                n_expert: 2,
+                projection: None,
                 bytes: w.len(),
             };
             let mut input = vec![0; 16 * 8 * 292];
@@ -437,25 +577,23 @@ mod tests {
                 let x: Vec<_> = (0..2048).map(|_| (random() as i8 as f32) / 17.).collect();
                 kernels_sys::quantize_act(q.act(), &x, row);
             }
-            let acts: Vec<_> = input.chunks_exact(8 * 292).map(|r| r.as_ptr()).collect();
+            let mut acts: Vec<_> = input.chunks_exact(8 * 292).map(|r| r.as_ptr()).collect();
             let mut out = [[0.; 16]; 16];
             let ptrs = out.each_mut().map(|r| r.as_mut_ptr());
-            // The ARM mock always audits against the actual wide kernel.
-            // SAFETY: live packed groups and disjoint output rows.
-            for lanes in 8..=16 {
-                assert_eq!(
-                    unsafe {
-                        t.run(
-                            Site::Head,
-                            &weight,
-                            0,
-                            0..16,
-                            &acts[..lanes],
-                            &ptrs[..lanes],
-                        )
-                    },
-                    16
-                );
+            // Audit both contiguous head lanes and routed lanes of expert 1.
+            for (site, expert) in [(Site::Head, 0), (Site::Expert, 1)] {
+                if expert == 1 {
+                    acts.reverse();
+                }
+                // SAFETY: live packed groups and disjoint output rows.
+                for lanes in 8..=16 {
+                    assert_eq!(
+                        unsafe {
+                            t.run(site, &weight, expert, 0..16, &acts[..lanes], &ptrs[..lanes])
+                        },
+                        16
+                    );
+                }
             }
         }
     }

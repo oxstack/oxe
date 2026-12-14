@@ -11,7 +11,9 @@ const KERNEL: Kernel = Kernel {
         ROW_LIMIT * LANE_LIMIT * BLOCK_LIMIT * 9 * 4,
     ],
     code: include_bytes!(concat!(env!("OUT_DIR"), "/mixed.spv")),
-    groups: [ROW_LIMIT as u32 / 64, LANE_LIMIT as u32],
+    // Four Y workgroups per lane, matching mixed.comp.
+    groups: [ROW_LIMIT as u32 / 64, LANE_LIMIT as u32 * 4],
+    cache_readback: true,
 };
 
 pub struct Mixed(Queue);
@@ -132,6 +134,10 @@ mod tests {
         };
         for (q4, rows, lanes, nb) in [
             (true, 24, 8, 3),
+            (true, 512, 1, 8),
+            (false, 512, 1, 8),
+            (true, 512, 8, 8),
+            (false, 512, 8, 8),
             (false, 512, 16, 16),
             (true, 512, 16, 16),
             (false, 8, 9, 1),

@@ -7,10 +7,12 @@ layout(binding=1,std430) readonly buffer Weights { uint w[]; };
 layout(binding=2,std430) writeonly buffer Output { int sums[]; };
 
 void main() {
-    uint row = gl_GlobalInvocationID.x, lane = gl_GlobalInvocationID.y;
+    // Four independent K-block stripes per lane. The host preserves
+    // block order in the final FP32 reduction.
+    uint row = gl_GlobalInvocationID.x, lane = gl_GlobalInvocationID.y / 4u;
     if (row >= rows || lane >= lanes) return;
     uint r = row % 8;
-    for (uint b=0; b<nb; ++b) {
+    for (uint b=gl_GlobalInvocationID.y % 4u; b<nb; b+=4u) {
         uint outIdx = (lane*rows+row)*nb+b;
         uint a = (lane*nb+b)*73+1;
         if (q4 != 0) {
