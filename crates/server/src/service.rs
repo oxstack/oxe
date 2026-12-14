@@ -102,6 +102,7 @@ pub struct State<E: Engine> {
     pub fair: crate::fair::Fair,
     /// continuous multi-slot agent batching (`batch.rs`; `OXE_BATCH_MAX_SEQS`, default `auto` = 4)
     pub batch: crate::batch::BatchCoordinator,
+    pub(crate) memo: Option<Mutex<crate::memo::Memo>>,
     /// the diagnostic env knobs, read once by the worker (`OXE_SERVER_LEGACY` ...)
     pub diag: crate::generate::DiagKnobs,
     /// v0.5.4: tenant-scoped cross-turn Suffix Automaton LRU (`workspace_sam.rs`; `OXE_WORKSPACE_SAM`)
@@ -219,6 +220,9 @@ impl<E: Engine> State<E> {
             work: Default::default(),
             fair: crate::fair::Fair::from_env(),
             batch: crate::batch::BatchCoordinator::from_env(),
+            memo: std::env::var("OXE_EXACT_MEMO")
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"))
+                .then(Default::default),
             workspace_sam: Arc::new(crate::workspace_sam::WorkspaceSamStore::from_env()),
             turbo_alias,
             tok_cut_cache: Mutex::new(Vec::with_capacity(TOK_CUT_CACHE_CAP)),
@@ -1047,6 +1051,7 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
         hints,
         Tenant::KeyHash(api_key_hash),
         header_mode,
+        None,
     )
     .await
 }
@@ -1088,6 +1093,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
     hints: Hints,
     tenant: Tenant,
     header_mode: Option<&str>,
+    digest: Option<crate::prefix_store::Sha256>,
 ) -> Reply {
     let header_mode = header_mode.or_else(|| hints.fast_mode.then_some("fast"));
     // exact paths like llama-server (REVIEW S4: a trimmed `/v1/chat/completions/` ran as a chat
@@ -1115,7 +1121,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 Err(r) => return r,
             };
             if ephemeral {
-                v1_completion(st, b, None, true, false, tenant, header_mode).await
+                v1_completion(st, b, None, true, false, tenant, header_mode, None).await
             } else {
                 v1_completion(
                     st,
@@ -1125,6 +1131,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     hints.snapshot_keep,
                     tenant,
                     header_mode,
+                    digest,
                 )
                 .await
             }
@@ -1389,6 +1396,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     return Ok(json!({"budget_bytes": s.budget, "used_bytes": s.refresh_usage(), "freed_bytes": freed, "legacy_stores": if w.legacy_off.is_some() { "off" } else { "on" }}));
                 }
                 let scope = b.get("scope").and_then(Json::as_str).unwrap_or("all").to_string();
+                if let Some(memo) = &st2.memo { memo.lock().unwrap().clear(); }
                 // Purge in-memory turn-prefix tokenization LRU so cleared sessions leave zero text behind.
                 st2.tok_cut_cache
                     .lock()
@@ -1546,6 +1554,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 hints.snapshot_keep && !ephemeral,
                 tenant,
                 header_mode,
+                digest,
             )
             .await
         }
@@ -1555,7 +1564,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 Err(r) => return r,
             };
             if ephemeral {
-                chat_completion(st, b, None, None, true, false, tenant, header_mode).await
+                chat_completion(st, b, None, None, true, false, tenant, header_mode, None).await
             } else {
                 chat_completion(
                     st,
@@ -1566,6 +1575,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     hints.snapshot_keep,
                     tenant,
                     header_mode,
+                    digest,
                 )
                 .await
             }
@@ -1637,6 +1647,31 @@ fn gen_error_json(e: GenError) -> Json {
         Reply::Json(_, j) => j,
         _ => unreachable!(),
     }
+}
+
+/// Only completed non-streaming requests can bypass the worker.
+async fn run_final<E: Engine>(
+    st: &Arc<State<E>>,
+    prompt: Vec<Token>,
+    gp: GenParams,
+    digest: Option<crate::prefix_store::Sha256>,
+) -> Result<GenResult, GenError> {
+    let mut miss = None;
+    if let (Some(memo), Some(key)) = (
+        &st.memo,
+        digest.and_then(|h| crate::memo::key(h, &gp, &prompt)),
+    ) {
+        let (epoch, hit) = memo.lock().unwrap().lookup(&key, &gp);
+        if let Some(result) = hit {
+            return Ok(result);
+        }
+        miss = Some((memo, epoch, key));
+    }
+    let result = run_blocking(st.clone(), prompt, gp, |_| true).await?;
+    if let Some((memo, epoch, key)) = miss {
+        memo.lock().unwrap().insert(epoch, key, &result);
+    }
+    Ok(result)
 }
 
 /// Run the generation on a blocking thread. For streams the first event decides between an
@@ -2199,6 +2234,7 @@ async fn completion<E: Engine>(
     snapshot_keep: bool,
     tenant: Tenant,
     header_mode: Option<&str>,
+    digest: Option<crate::prefix_store::Sha256>,
 ) -> Reply {
     if let Some(m) = unsupported_constraint(&b) {
         return bad(m);
@@ -2251,10 +2287,10 @@ async fn completion<E: Engine>(
         .and_then(Json::as_bool)
         .unwrap_or(false);
     if !stream {
-        return match run_blocking(st.clone(), prompt, gp.clone(), |_| true).await {
+        return match run_final(&st, prompt, gp.clone(), digest).await {
             Ok(r) => {
                 // CACHE-PERFECT P2 after the reply, as chat (the write runs off the request path)
-                if !ephemeral {
+                if !ephemeral && r.timings.resume_src != "memo" {
                     spawn_persist(&st, session.clone(), req_no);
                 }
                 Reply::Json(
@@ -2364,6 +2400,7 @@ async fn v1_completion<E: Engine>(
     snapshot_keep: bool,
     tenant: Tenant,
     header_mode: Option<&str>,
+    digest: Option<crate::prefix_store::Sha256>,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
         return Reply::Json(400, j);
@@ -2483,12 +2520,12 @@ async fn v1_completion<E: Engine>(
     });
     let echo_chars = echo.as_deref().map_or(0, |e| e.chars().count());
     if !stream {
-        let r = match run_blocking(st.clone(), prompt, gp, |_| true).await {
+        let r = match run_final(&st, prompt, gp, digest).await {
             Ok(r) => r,
             Err(e) => return gen_error_reply(e),
         };
         // CACHE-PERFECT P2 after the reply, as the native route (the write runs off the request path)
-        if !ephemeral {
+        if !ephemeral && r.timings.resume_src != "memo" {
             spawn_persist(&st, session.clone(), req_no);
         }
         let mut offset = echo_chars;
@@ -2596,6 +2633,7 @@ async fn chat_completion<E: Engine>(
     snapshot_keep: bool,
     tenant: Tenant,
     header_mode: Option<&str>,
+    digest: Option<crate::prefix_store::Sha256>,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
         return Reply::Json(400, j);
@@ -2765,7 +2803,7 @@ async fn chat_completion<E: Engine>(
     let gen_prompt = pc.applied.generation_prompt.clone();
     let prompt_kept = prompt.clone();
     if !stream {
-        let mut r = match run_blocking(st.clone(), prompt, gp, |_| true).await {
+        let mut r = match run_final(&st, prompt, gp, digest).await {
             Ok(r) => r,
             Err(e) => return gen_error_reply(e),
         };
@@ -2783,7 +2821,9 @@ async fn chat_completion<E: Engine>(
             if !prefill_only {
                 st.echo_record(&prompt_kept, sess.msg(), &r, session.as_deref(), true);
             }
-            spawn_persist(&st, session.clone(), req_no);
+            if r.timings.resume_src != "memo" {
+                spawn_persist(&st, session.clone(), req_no);
+            }
         }
         let fin_reason = api::finish_reason(r.stop, !sess.msg().tool_calls.is_empty());
         if !ephemeral && !prefill_only && matches!(fin_reason, "stop" | "tool_calls") {

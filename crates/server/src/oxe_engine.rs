@@ -557,9 +557,7 @@ impl OxeEngine {
                     if batch_max > 1 && (plan.desc.n_recurrent() == 0 || explicit_batch) {
                         // Allocate up to 16 lanes (one full SMMLA pass) so B=2..4 non-speculative
                         // servers also unlock zero-RAM per-slot SAM drafting on warm code edits.
-                        (batch_max * 4)
-                            .clamp(batch_max, 16)
-                            .min(model::engine::MAX_LANES)
+                        (batch_max * 4).min(16).min(model::engine::MAX_LANES)
                     } else {
                         1
                     };
@@ -2310,11 +2308,20 @@ impl OxeEngine {
         &mut self,
         seqs: &mut [model::engine::MultiSlotSeq<'_>],
     ) -> model::engine::MultiSlotVerifyOut {
+        self.multi_slot_verify_with_routes(seqs, false)
+    }
+
+    pub(crate) fn multi_slot_verify_with_routes(
+        &mut self,
+        seqs: &mut [model::engine::MultiSlotSeq<'_>],
+        collect_routes: bool,
+    ) -> model::engine::MultiSlotVerifyOut {
         let total: usize = seqs.iter().map(|s| s.tokens.len()).sum();
         let vteam = self
             .eng
             .select_verify_team_for(&self.pool, self.prefill_pool.as_ref(), total);
-        self.eng.verify_multi_slot(vteam, seqs)
+        self.eng
+            .verify_multi_slot_with_routes(vteam, seqs, collect_routes)
     }
 
     /// Commit `keep_counts` per sequence after [`OxeEngine::multi_slot_verify`], recording

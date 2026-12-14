@@ -523,7 +523,7 @@ pub struct Timings {
     pub json_ff_jumps: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct GenResult {
     /// full generated text (stop word removed)
     pub text: String,

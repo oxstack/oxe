@@ -722,7 +722,9 @@ impl NanbeigeSplitVerifyMode {
 }
 
 /// Maximum number of concurrent independent sequences packed into one multi-slot verify pass.
-pub const MAX_BATCH_SLOTS: usize = 8;
+pub const MAX_BATCH_SLOTS: usize = 16;
+/// A COW image can span several independent verifier sweeps.
+pub const MAX_FORK_SLOTS: usize = 32;
 
 // A mapping can remain MAP_PRIVATE after its original contents have changed.
 // Track the surviving immutable range separately from mapping ownership.
@@ -764,13 +766,30 @@ struct MultiSlotSeqMeta {
 }
 
 struct MultiSlotRun {
+    routes: Option<[[AtomicU64; 4]; MAX_BATCH_SLOTS]>,
     cohorts: [cohort::Group; MAX_BATCH_SLOTS],
     n_seqs: usize,
     seqs: [MultiSlotSeqMeta; MAX_BATCH_SLOTS],
     lane_seq: [(u8, u8); MAX_LANES],
 }
 
-/// Independent sequence KV + recurrent state for multi-slot continuous batching (`B = 2..=8`).
+impl MultiSlotRun {
+    // Only team member zero writes. The dispatch join publishes the masks.
+    // Collisions affect scheduling only. Never observe unverified draft rows.
+    fn observe_routes(&self, states: &[ThreadState], layer: usize) {
+        let Some(routes) = &self.routes else { return };
+        for (seq, row) in self.seqs[..self.n_seqs].iter().zip(routes) {
+            let ts = &states[seq.lane_start];
+            let mut mask = 0u64;
+            for &id in &ts.ids[..ts.k_eff] {
+                mask |= 1u64 << ((id as u32).wrapping_mul(0x9e3779b9) >> 26);
+            }
+            row[layer % 4].store(mask, Relaxed);
+        }
+    }
+}
+
+/// Independent sequence KV + recurrent state for multi-slot continuous batching (`B = 2..=16`).
 /// Matches the engine's exact KV & recurrent buffer layout using demand-paged 4 KiB anonymous
 /// memory so untouched context positions consume 0 physical RAM.
 pub struct SlotKv {
@@ -949,6 +968,8 @@ pub struct MultiSlotSeq<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct MultiSlotVerifyOut {
     pub argmax: [u32; MAX_LANES],
+    /// Four recent layer buckets for committed anchors only. Scheduling hint.
+    pub routes: [[u64; 4]; MAX_BATCH_SLOTS],
     pub lane_starts: [usize; MAX_BATCH_SLOTS],
     pub lane_counts: [usize; MAX_BATCH_SLOTS],
     pub n_seqs: usize,
@@ -3924,7 +3945,7 @@ impl<'a> Engine<'a> {
         let invalid = || Error::other("invalid prefill fork layout");
         let pos = self.pos();
         let cur = self.cur_slot.load(Relaxed);
-        if !(1..MAX_BATCH_SLOTS).contains(&followers)
+        if !(1..MAX_FORK_SLOTS).contains(&followers)
             || pos == 0
             || pos > self.n_ctx
             || cur >= self.n_slots
@@ -5843,11 +5864,21 @@ impl<'a> Engine<'a> {
     /// Every sequence attends strictly to its own KV prefix (zero cross-tenant KV leakage) and
     /// produces 0-ULP bit-identical logits/argmax to isolated `B=1` execution. Positions do not
     /// advance until [`Engine::commit_multi_slot`].
-    #[expect(clippy::needless_range_loop)]
     pub fn verify_multi_slot<P: Team + ?Sized>(
         &self,
         pool: &P,
         seqs: &mut [MultiSlotSeq<'_>],
+    ) -> MultiSlotVerifyOut {
+        self.verify_multi_slot_with_routes(pool, seqs, false)
+    }
+
+    /// Collect scheduling hints only when the driver has multiple sweeps to fill.
+    #[expect(clippy::needless_range_loop)]
+    pub fn verify_multi_slot_with_routes<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        seqs: &mut [MultiSlotSeq<'_>],
+        collect: bool,
     ) -> MultiSlotVerifyOut {
         #[cfg(feature = "f32-reference")]
         assert!(
@@ -5951,6 +5982,8 @@ impl<'a> Engine<'a> {
             [cohort::Group::default(); MAX_BATCH_SLOTS]
         };
         let ms = MultiSlotRun {
+            routes: collect
+                .then(|| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)))),
             cohorts,
             n_seqs,
             seqs: metas,
@@ -5981,6 +6014,9 @@ impl<'a> Engine<'a> {
             *o = self.gather_argmax(ln);
         }
         MultiSlotVerifyOut {
+            routes: ms.routes.map_or([[0; 4]; MAX_BATCH_SLOTS], |rows| {
+                rows.map(|row| row.map(AtomicU64::into_inner))
+            }),
             argmax,
             lane_starts,
             lane_counts,
@@ -11069,6 +11105,11 @@ impl<'a> Engine<'a> {
         let ne = d.n_embd;
         let nt = ctx.nthreads;
         self.route_all(tss, l);
+        if tid == 0 {
+            if let Some(ms) = run.multi_slot {
+                ms.observe_routes(tss, l);
+            }
+        }
         let n = self.maybe_drop_lanes(run, tss, l, tid);
         let tss = &mut tss[..n];
         let mut sh_quantized = false;
@@ -11433,6 +11474,11 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
         self.route_all(tss, l);
+        if tid == 0 {
+            if let Some(ms) = run.multi_slot {
+                ms.observe_routes(tss, l);
+            }
+        }
         let n = self.maybe_drop_lanes(run, tss, l, tid);
         let tss = &mut tss[..n];
         if self.trace.is_some() && tid == 0 {
