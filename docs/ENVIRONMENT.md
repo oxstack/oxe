@@ -271,3 +271,4 @@ Read only by tests, ignored tests and benches, never by a serving process.
 | `OXE_KBENCH_LAYERS` | model/tests/fattn_kbench.rs | integer | layer count of the attention bench | test |
 | `OXE_KBENCH_CTX` | model/tests/fattn_kbench.rs | integer | context length of the attention bench | test |
 | `OXE_KBENCH_CH` | model/tests/fattn_kbench.rs | integer | chunk size of the attention bench | test |
+| `OXE_WAVE_ASM` | `1` | `0`, `1` — Wave 12 differential test harness (`crates/kernels-sys/tests/wave12.sh`) reference selector (`0` = C/NO_ASM_KERNELS reference, `1` = Wave 2–11 ASM reference); test-only. |
