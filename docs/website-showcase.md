@@ -80,22 +80,26 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       {
         "id": "elite",
         "title": "Snapdragon X Elite 12c",
-        "detail": "Linux · Hexagon prefill. All 20 strict responses matched plain. The CPU reference comes from the earlier Snapdragon suite. This run timed plain oxe as its control."
+        "detail": "Linux · Hexagon prefill. All 20 strict responses matched plain. The CPU reference comes from the earlier Snapdragon suite. This run timed plain oxe as its control.",
+        "intent": "Run a resident 35B model"
       },
       {
         "id": "plus",
         "title": "Snapdragon X Plus 8c",
-        "detail": "Linux · Preview build 329009e. Strict matched 194/194 controls including batch slots. On the Qwen4 summary follow-up, llama.cpp CPU led 16.7 to 12.4 tok/s."
+        "detail": "Linux · Preview build 329009e. Strict matched 194/194 controls including batch slots. On the Qwen4 summary follow-up, llama.cpp CPU led 16.7 to 12.4 tok/s.",
+        "intent": "Compare coding workloads on eight cores"
       },
       {
         "id": "m4",
         "title": "Apple M4 Pro · macOS",
-        "detail": "CPU with eligible SME2 · 15/15 strict matches. Metal led every summary prefill. Qwen4 cold edits finished in 4.97 s on oxe versus 6.14 s on Metal. Metal finished cold MiniCPM5 and Nanbeige edits first."
+        "detail": "CPU with eligible SME2 · 15/15 strict matches. Metal led every summary prefill. Qwen4 cold edits finished in 4.97 s on oxe versus 6.14 s on Metal. Metal finished cold MiniCPM5 and Nanbeige edits first.",
+        "intent": "Choose between CPU and Metal"
       },
       {
         "id": "m2",
         "title": "Apple M2 · Linux",
-        "detail": "CPU · 14/14 strict matches. Archived llama.cpp Vulkan runs offloaded 16/29 MiniCPM5 layers and all 45 Nanbeige layers. Both relaxed modes changed all 14 responses."
+        "detail": "CPU · 14/14 strict matches. Archived llama.cpp Vulkan runs offloaded 16/29 MiniCPM5 layers and all 45 Nanbeige layers. Both relaxed modes changed all 14 responses.",
+        "intent": "Code within 16 GiB"
       }
     ]
   },
@@ -803,7 +807,13 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       ]
     ],
     "url": "https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/docs/lab-notes/WAVE-HMX-IMAGE-10X.md"
-  }
+  },
+  "platforms": [
+    "Snapdragon X · Linux",
+    "Apple Silicon · macOS",
+    "Apple Silicon · Linux"
+  ],
+  "verification": "100% of tested strict greedy responses matched plain oxe · X Elite 20/20 · X Plus 194/194 including batch checks · M4 Pro 15/15 · M2 14/14"
 }
 ```
 
