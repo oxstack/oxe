@@ -94,7 +94,8 @@ pub const CAP_W8A8_SWIGLU: u32 = 1 << 14;
 pub const CAP_W4A8_MOE: u32 = 1 << 15;
 pub const CAP_FULL_PASS: u32 = 1 << 16;
 pub const CAP_VTCM_FFN: u32 = 1 << 17;
-pub const CAPS_ALL: u32 = 0x3ffff;
+pub const CAP_STREAM: u32 = 1 << 18;
+pub const CAPS_ALL: u32 = 0x7ffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
