@@ -1204,7 +1204,7 @@ pub struct Engine<'a> {
     att_stats: Option<[AtomicU64; 3]>,
     #[cfg(test)]
     delta_hits: AtomicUsize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testkit"))]
     cohort_hits: AtomicUsize,
     exact_delta: bool,
     cohort: cohort::Mode,
@@ -2328,7 +2328,7 @@ impl<'a> Engine<'a> {
             vcache: Raw::new(&kv_arena, vcache.0, vcache.1),
             #[cfg(test)]
             delta_hits: AtomicUsize::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testkit"))]
             cohort_hits: AtomicUsize::new(0),
             exact_delta: std::env::var("OXE_EXACT_DELTA").as_deref() == Ok("1"),
             cohort: cohort::Mode::from_env(d),
@@ -3719,6 +3719,19 @@ impl<'a> Engine<'a> {
             .saturating_add(page_cushion)
             .min(kv_full_bytes);
         fixed_bytes.saturating_add(demand_kv)
+    }
+
+    /// Number of immutable rows backed by the same sealed image as the primary.
+    pub fn shared_prefix_rows(&self, slot: &SlotKv) -> usize {
+        self.fork_range.common(&slot.fork_range)
+    }
+
+    /// Force the cohort path in integration tests without mutating the
+    /// process environment. Return the number of scans since the last reset.
+    #[cfg(feature = "testkit")]
+    pub fn test_cohort_scans(&mut self) -> usize {
+        self.cohort = cohort::Mode::On;
+        self.cohort_hits.swap(0, Relaxed)
     }
 
     /// Freeze just the initialized rows of a completed strict prefill. One sparse,
@@ -7825,7 +7838,7 @@ impl<'a> Engine<'a> {
                 seq.kv.pos0 + nl <= 32768 && !self.fused_at(seq.kv.pos0 + nl - 1, nl)
             })
         {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testkit"))]
             if ctx.tid == 0 {
                 self.cohort_hits.fetch_add(1, Relaxed);
             }

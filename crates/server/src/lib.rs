@@ -79,3 +79,6 @@ mod tests_thinking_budget;
 
 pub mod json_ff;
 mod thinking_budget;
+
+#[cfg(test)]
+mod tests_http_batch;

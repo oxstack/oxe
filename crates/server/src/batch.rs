@@ -29,7 +29,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokenizer::{StreamDecoder, Token, Tokenizer};
 
 /// Maximum concurrent sequences supported by continuous multi-slot batching (`1..=8`).
@@ -57,12 +57,40 @@ pub fn parse_batch_max_seqs(raw: &str) -> Result<usize, String> {
     }
 }
 
-/// Resolve `OXE_BATCH_MAX_SEQS` from the environment (default `auto` -> 4).
-pub fn batch_max_seqs_from_env() -> usize {
-    match std::env::var("OXE_BATCH_MAX_SEQS") {
-        Ok(v) => parse_batch_max_seqs(&v).unwrap_or(1),
-        Err(_) => 4,
+// Resolve once at engine construction and again for the matching coordinator.
+// An explicit legacy cap (including off) always wins over "on".
+fn http_limit(mode: &str, cap: Option<&str>) -> usize {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "on" if cap
+            .is_none_or(|v| v.trim().is_empty() || v.trim().eq_ignore_ascii_case("auto")) =>
+        {
+            MAX_BATCH_SEQS
+        }
+        "auto" | "on" => parse_batch_max_seqs(cap.unwrap_or("auto")).unwrap_or(1),
+        _ => 1,
     }
+}
+
+pub fn batch_max_seqs_from_env() -> usize {
+    http_limit(
+        &std::env::var("OXE_HTTP_BATCH").unwrap_or_else(|_| "auto".into()),
+        std::env::var("OXE_BATCH_MAX_SEQS").ok().as_deref(),
+    )
+}
+
+fn eligible(gp: &GenParams) -> bool {
+    gp.fast_mode == FastMode::Strict
+        && !gp.ephemeral
+        && !gp.snap_keep
+        && gp.snap_at.is_none()
+        && gp.n_predict != 0
+        && gp.json_schema.is_none()
+}
+
+// Sampled speculation can consume a different RNG stream even when both
+// algorithms preserve the target distribution. Keep serial replay exact.
+fn compatible(gp: &GenParams, sampled_spec: bool) -> bool {
+    eligible(gp) && !(sampled_spec && gp.sampling.temperature > 0.0 && gp.spec_depth != Some(0))
 }
 
 struct PendingReq {
@@ -87,6 +115,12 @@ pub struct BatchCoordinator {
     max_seqs: AtomicUsize,
     pending_count: AtomicUsize,
     q: Mutex<BatchQueue>,
+    arrivals: std::sync::Condvar,
+    window: Duration,
+    #[cfg(test)]
+    pub(crate) peak_verified: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) forked: AtomicUsize,
 }
 
 impl BatchCoordinator {
@@ -95,11 +129,24 @@ impl BatchCoordinator {
             max_seqs: AtomicUsize::new(max_seqs.clamp(1, MAX_BATCH_SEQS)),
             pending_count: AtomicUsize::new(0),
             q: Mutex::new(BatchQueue::default()),
+            arrivals: std::sync::Condvar::new(),
+            window: Duration::ZERO,
+            #[cfg(test)]
+            peak_verified: AtomicUsize::new(0),
+            #[cfg(test)]
+            forked: AtomicUsize::new(0),
         }
     }
 
     pub fn from_env() -> Self {
-        Self::new(batch_max_seqs_from_env())
+        let mut batch = Self::new(batch_max_seqs_from_env());
+        let micros = std::env::var("OXE_HTTP_BATCH_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(250);
+        batch.window = Duration::from_micros(micros);
+        batch
     }
 
     #[inline]
@@ -136,6 +183,11 @@ impl BatchCoordinator {
         self.max_seqs() > 1 && std::any::TypeId::of::<E>() == std::any::TypeId::of::<OxeEngine>()
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending_count.load(Ordering::Acquire)
+    }
+
     fn pop_pending(&self) -> Option<PendingReq> {
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         let req = q.pending.pop_front()?;
@@ -143,23 +195,35 @@ impl BatchCoordinator {
         Some(req)
     }
 
-    fn peek_pending_non_ephemeral_budget_tokens(&self, n_ctx: usize) -> Option<usize> {
+    // Only wait after a second request exists. Anchor the deadline to its
+    // enqueue time so repeated boundaries and spurious wakeups cannot extend it.
+    fn coalesce(&self, capacity: usize) {
+        if self.window.is_zero() || capacity < 2 {
+            return;
+        }
         let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        let req = q.pending.iter().find(|r| !r.gp.ephemeral)?;
-        let extra_pred = if req.gp.n_predict >= 0 {
-            req.gp.n_predict as usize
-        } else {
-            n_ctx.saturating_sub(req.prompt.len())
+        let Some(first) = q.pending.front().filter(|r| eligible(&r.gp)) else {
+            return;
         };
-        Some(req.prompt.len().saturating_add(extra_pred).min(n_ctx))
+        let left = self.window.saturating_sub(first.queued.elapsed());
+        if !left.is_zero() && q.pending.len() < capacity {
+            drop(
+                self.arrivals
+                    .wait_timeout_while(q, left, |q| q.pending.len() < capacity)
+                    .unwrap_or_else(|p| p.into_inner()),
+            );
+        }
     }
 
-    fn pop_pending_non_ephemeral(&self) -> Option<PendingReq> {
-        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        let pos = q.pending.iter().position(|r| !r.gp.ephemeral)?;
-        let req = q.pending.remove(pos)?;
-        self.pending_count.store(q.pending.len(), Release);
-        Some(req)
+    // Only the driver removes requests. Never skip a serial waiter, even
+    // under sustained load from strict clients.
+    fn next_budget(&self, ctx: usize, sampled_spec: bool) -> Option<usize> {
+        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let req = q
+            .pending
+            .front()
+            .filter(|r| compatible(&r.gp, sampled_spec))?;
+        Some(request_limit(req, ctx))
     }
 
     fn finish_driver_if_empty(&self) -> bool {
@@ -259,6 +323,7 @@ where
         q.cancel_flags.retain(|w| w.strong_count() > 0);
         q.cancel_flags.push(Arc::downgrade(&cancel_flag));
         q.pending.push_back(req);
+        st.batch.arrivals.notify_one();
         st.batch.pending_count.store(q.pending.len(), Release);
         if q.driver_active {
             false
@@ -602,7 +667,11 @@ impl ActiveSlot {
         Ok(has_next)
     }
 
-    fn send_ok(self) {
+    fn send_ok(mut self) {
+        // Match Worker::gen_end when a length cut splits a UTF-8 sequence.
+        if self.stop != StopType::Word {
+            self.generated.push_str(&self.dec.finish());
+        }
         let predicted_ms = ms_since(self.t_decode_start);
         let tx = self.done_tx;
         let res = GenResult {
@@ -670,20 +739,6 @@ fn compute_prefill_splits(
     splits
 }
 
-/// True when a single-request (`B=1`, no concurrent peers) should take `Worker::generate` directly
-/// so every specialized server feature (state store, disk park, ephemeral hold, H4 snapshot hint,
-/// H6 prefill-only, `:fast`/`:turbo`) runs through its exact untouched code path.
-fn should_delegate_solo_to_worker<E: Engine>(w: &Worker<E>, req: &PendingReq) -> bool {
-    req.gp.n_predict == 0
-        || req.gp.ephemeral
-        || req.gp.snap_keep
-        || req.gp.fast_mode.is_fast()
-        || w.states.is_some()
-        || w.store.is_some()
-        || w.sessions.is_some()
-        || w.ledger.is_some()
-}
-
 /// Only the authenticated workspace handle qualifies. A session header alone
 /// is client controlled, and the default scope is not consent to share.
 fn fork_scope(req: &PendingReq, ctx: usize) -> Option<&crate::workspace_sam::WorkspaceSamScope> {
@@ -696,13 +751,8 @@ fn fork_scope(req: &PendingReq, ctx: usize) -> Option<&crate::workspace_sam::Wor
         && session != crate::workspace_sam::DEFAULT_SCOPE_KEY
         && session == scope.key.scope_key
         && scope.store.is_enabled()
-        && !gp.ephemeral
+        && eligible(gp)
         && gp.cache_prompt
-        && gp.fast_mode == FastMode::Strict
-        && !gp.snap_keep
-        && gp.snap_at.is_none()
-        && gp.json_schema.is_none()
-        && gp.n_predict != 0
         && !gp.cancelled()
         && !req.prompt.is_empty()
         && req.prompt.len() < ctx)
@@ -733,7 +783,12 @@ fn fork_fits(oxe: &OxeEngine, lanes: usize, prefix: usize, longest: usize) -> bo
     let resident = |n| crate::cow_pool::resident(oxe.core_engine(), n);
     let need = resident(prefix)
         .saturating_add(lanes.saturating_mul(resident(longest.saturating_sub(prefix))));
-    crate::cow_pool::headroom().is_some_and(|available| available >= need.saturating_add(64 << 20))
+    crate::cow_pool::headroom().is_some_and(|available| {
+        available
+            >= need
+                .saturating_add(oxe.batch_scratch_bytes(lanes))
+                .saturating_add(crate::cow_pool::RESERVE)
+    })
 }
 
 fn request_limit(r: &PendingReq, ctx: usize) -> usize {
@@ -821,11 +876,15 @@ impl ForkGroup {
                 .saturating_mul(crate::generate::CANCEL_UBATCHES.max(1));
             let n = req.prompt.len();
             let splits = compute_prefill_splits(w.msg_split, &req.gp, 0, n);
+            st.batch.coalesce(self.max_seqs.saturating_sub(1));
             let q = st.batch.q.lock().unwrap_or_else(|p| p.into_inner());
             let mut common = n;
             self.longest = request_limit(req, ctx);
             let mut count = 0;
             for peer in q.pending.iter().take(self.max_seqs.saturating_sub(1)) {
+                if !compatible(&peer.gp, w.mtp_sampled && w.engine.spec_max_depth() > 0) {
+                    break;
+                }
                 let Some(other) = fork_scope(peer, ctx) else {
                     break;
                 };
@@ -900,6 +959,8 @@ impl ForkGroup {
         if let Some(lg) = logits {
             self.logits.extend_from_slice(lg);
         }
+        #[cfg(test)]
+        st.batch.forked.fetch_add(slots.len(), Ordering::Relaxed);
         for slot in slots {
             self.ready
                 .push((st.batch.pop_pending().expect("sole batch consumer"), slot));
@@ -1044,7 +1105,10 @@ fn admit_primary_slot<E: Engine>(
             // Capture complete prompts and natural divergence points. Avoid
             // quadratic copies of every intermediate chunk on long contexts.
             if let Some(key) = &cow {
-                if !req.gp.cancelled()
+                // Recapturing a private suffix replaces the live mapping
+                // and breaks group_by_image for the shared prefix.
+                if forks.ready.is_empty()
+                    && !req.gp.cancelled()
                     && untainted
                     && w.cache.strict_taint_pos().is_none()
                     && (last
@@ -1058,13 +1122,7 @@ fn admit_primary_slot<E: Engine>(
                         oxe.core_engine(),
                         request_limit(&req, n_ctx) - end,
                     );
-                    let pending = forks.ready.iter().fold(growth, |total, (peer, view)| {
-                        total.saturating_add(crate::cow_pool::resident(
-                            oxe.core_engine(),
-                            request_limit(peer, n_ctx).saturating_sub(view.pos()),
-                        ))
-                    });
-                    oxe.capture_cow(key, lg.as_deref(), pending);
+                    oxe.capture_cow(key, lg.as_deref(), growth);
                 }
             }
             if let Some(lg) = lg {
@@ -1251,7 +1309,7 @@ fn admit_extra_slot<E: Engine>(
     let key = cow_request(oxe, &req, w.ubatch, strict_t1_tail, &splits);
     let pooled = key.as_ref().filter(|_| fork.is_none()).and_then(|key| {
         let growth = crate::cow_pool::resident(oxe.core_engine(), request_limit(&req, n_ctx));
-        oxe.checkout_cow(key, growth.saturating_add(reserved))
+        oxe.join_cow(key, growth.saturating_add(reserved))
     });
     let resume_ms = ms_since(t0);
     let from_pool = pooled.is_some();
@@ -1307,7 +1365,7 @@ fn admit_extra_slot<E: Engine>(
             return None;
         }
     };
-    if let Some(key) = key.filter(|_| shared < n && !req.gp.cancelled()) {
+    if let Some(key) = key.filter(|_| !forked && !req.gp.cancelled()) {
         let growth = crate::cow_pool::resident(oxe.core_engine(), request_limit(&req, n_ctx) - n);
         oxe.capture_extra_cow(
             &mut extra.kv,
@@ -1431,7 +1489,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
     let (supports_ms, engine_max_lanes) = {
         let oxe = downcast_oxe_mut(&mut w.engine);
-        (oxe.supports_multi_slot(), oxe.multi_slot_max_lanes())
+        (
+            oxe.supports_multi_slot() && oxe.can_fork(w.ubatch),
+            oxe.multi_slot_max_lanes(),
+        )
     };
     let max_seqs = st
         .batch
@@ -1440,7 +1501,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         .min(engine_max_lanes.max(1));
     let worker_persistence_active =
         w.states.is_some() || w.store.is_some() || w.sessions.is_some() || w.ledger.is_some();
-    if !supports_ms || max_seqs <= 1 || worker_persistence_active {
+    let sampled_spec = w.mtp_sampled && w.engine.spec_max_depth() > 0;
+    // The grouped prefill policy can change the serial call grid.
+    let custom_grid = model::engine::pf_group() == 0 && model::engine::pf_group_thresholds().1 != 0;
+    if !supports_ms || max_seqs <= 1 || worker_persistence_active || custom_grid {
         while let Some(mut req) = st.batch.pop_pending() {
             if req.gp.cancelled() {
                 let _ = req.done_tx.send(Err(GenError::Cancelled));
@@ -1480,12 +1544,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     crate::cow_pool::resident(oxe.core_engine(), request_limit(&req, n_ctx));
                 oxe.cow_pool.trim_for(growth);
             }
-            // Always preserve `Worker::generate`'s enter_ephemeral/leave_ephemeral lifecycle for
-            // ephemeral LAN-share requests, even when peers are queued; also use zero-overhead
-            // solo delegation for specialized requests when no peer is queued.
-            if req.gp.ephemeral
-                || (!st.batch.has_pending() && should_delegate_solo_to_worker(w, &req))
-            {
+            // Serial-only policies apply just as much when peers are queued.
+            if !compatible(&req.gp, sampled_spec) {
                 req.gp.queue_ms = ms_since(req.queued);
                 let res = w.generate(&st.tok, &req.prompt, &req.gp, &mut *req.on_partial);
                 let _ = req.done_tx.send(res);
@@ -1513,7 +1573,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     oxe.capture_primary_draft(&first.all_tokens, &mut first.primary_draft);
                 }
                 let reserved = max_seqs
-                    .saturating_mul(crate::cow_pool::resident(oxe.core_engine(), forks.longest));
+                    .saturating_mul(crate::cow_pool::resident(oxe.core_engine(), forks.longest))
+                    .saturating_add(oxe.batch_scratch_bytes(max_seqs));
                 for (peer, slot) in forks.ready {
                     if let Some(s) = admit_extra_slot(
                         st,
@@ -1535,13 +1596,15 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             continue;
         }
 
-        // 2. Admit newly arrived non-ephemeral pending requests up to `max_seqs` (dynamic join!),
+        if !serial && active.len() < max_seqs && st.batch.has_pending() {
+            st.batch.coalesce(max_seqs - active.len());
+        }
+        // 2. Admit newly arrived strict pending requests up to `max_seqs` (dynamic join!),
         //    gating each extra slot against physical/cgroup KV memory headroom minus aggregate
         //    remaining KV commitments of all already-active demand-paged slots so concurrent
         //    short-prompt/no-limit requests can never OOM-kill the server under `MemorySwapMax=0`.
         while !serial && active.len() < max_seqs && st.batch.has_pending() {
-            let Some(next_target_toks) = st.batch.peek_pending_non_ephemeral_budget_tokens(n_ctx)
-            else {
+            let Some(next_target_toks) = st.batch.next_budget(n_ctx, sampled_spec) else {
                 break;
             };
             let (needed_kv_bytes, already_reserved_kv_bytes) = {
@@ -1564,7 +1627,10 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                         )
                     })
                     .fold(0usize, usize::saturating_add);
-                (needed, reserved)
+                (
+                    needed,
+                    reserved.saturating_add(oxe.batch_scratch_bytes(active.len() + 1)),
+                )
             };
             let Some(avail) = crate::cow_pool::headroom() else {
                 break;
@@ -1573,7 +1639,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             if avail.saturating_sub(crate::cow_pool::RESERVE) < total_commitment {
                 break;
             }
-            let Some(req) = st.batch.pop_pending_non_ephemeral() else {
+            let Some(req) = st.batch.pop_pending() else {
                 break;
             };
             let target_b =
@@ -1645,6 +1711,11 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
                     let done = active.remove(0);
+                    #[cfg(test)]
+                    if step_res.is_ok() {
+                        downcast_oxe_mut(&mut w.engine)
+                            .record_http_state(done.gp.sampling.seed, None);
+                    }
                     // Keep PrefixCache synced only on clean completion when Slot 0 stayed untouched.
                     if step_res.is_ok() && done.cache_live_synced && done.extra.is_none() {
                         if let Some(tp) = done.fast_taint_pos {
@@ -1799,6 +1870,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             oxe.multi_slot_verify(&mut seqs)
         };
 
+        #[cfg(test)]
+        st.batch.peak_verified.fetch_max(b, Ordering::Relaxed);
         // Independently verify / sample each slot and collect exact commit counts!
         let mut keep_counts = [1usize; MAX_BATCH_SEQS];
         let mut slot_status = [SlotStep::Continue; MAX_BATCH_SEQS];
@@ -1951,6 +2024,11 @@ fn retire_slot<E: Engine>(
     slot_pool: &mut Vec<OxeBatchSlot>,
     cancelled: bool,
 ) {
+    #[cfg(test)]
+    if !cancelled {
+        downcast_oxe_mut(&mut w.engine)
+            .record_http_state(dead.gp.sampling.seed, dead.extra.as_mut());
+    }
     if let Some(ex) = dead.extra.take() {
         recycle(slot_pool, ex);
         return;
@@ -2679,6 +2757,30 @@ mod tests {
         assert_eq!(hit.timings.cache_n, 512);
         assert_eq!(hit.timings.prompt_n, 17);
         let partial = bits(w);
+        // A divergent request arrives *after* prefill. The first token
+        // callback publishes it for the next boundary with no timing race.
+        w.engine.reset_http_test();
+        let first = enqueue(&p, 7, false, false);
+        let late = enqueue(&tail, 7, false, false);
+        {
+            let mut q = st.batch.q.lock().unwrap();
+            let mut follower = q.pending.pop_back();
+            st.batch.pending_count.store(1, Release);
+            let state = Arc::clone(&st);
+            q.pending.front_mut().unwrap().on_partial = Box::new(move |_| {
+                if let Some(req) = follower.take() {
+                    state.batch.q.lock().unwrap().pending.push_back(req);
+                    state.batch.pending_count.store(1, Release);
+                }
+                true
+            });
+        }
+        drive_oxe_batch(&st, w);
+        assert_eq!(first.recv().unwrap().unwrap().tokens, a.tokens);
+        let joined = late.recv().unwrap().unwrap();
+        assert_eq!(joined.timings.cache_n, 512);
+        assert_eq!(joined.tokens, hit.tokens);
+        assert!(w.engine.reset_http_test() > 0);
         w.engine.cow_pool.limit = 0;
         let cold = run(w, &tail, 7, false, false).unwrap();
         assert_eq!(cold.timings.cache_n, 0);
@@ -2805,7 +2907,54 @@ mod tests {
     }
 
     #[test]
+    fn strict_fifo_does_not_skip_serial_requests() {
+        use crate::engine::FastConfig;
+        let batch = BatchCoordinator::new(8);
+        for mode in [
+            FastMode::NearLossless(FastConfig::default_near_lossless()),
+            FastMode::Turbo(FastConfig::default_turbo()),
+            FastMode::Strict,
+        ] {
+            let (done_tx, _) = std::sync::mpsc::sync_channel(1);
+            batch.q.lock().unwrap().pending.push_back(PendingReq {
+                prompt: vec![1, 2],
+                gp: GenParams {
+                    fast_mode: mode,
+                    n_predict: 3,
+                    ..Default::default()
+                },
+                queued: Instant::now(),
+                done_tx,
+                on_partial: Box::new(|_| true),
+            });
+        }
+        for _ in 0..2 {
+            assert!(batch.next_budget(32, false).is_none());
+            assert!(batch.pop_pending().unwrap().gp.fast_mode.is_fast());
+        }
+        assert_eq!(batch.next_budget(32, false), Some(5));
+    }
+
+    #[test]
     fn batch_env_parser_and_startup_check() {
+        assert_eq!(http_limit("off", Some("8")), 1);
+        assert_eq!(http_limit("on", None), 8);
+        assert_eq!(http_limit("auto", None), 4);
+        assert_eq!(http_limit("on", Some("off")), 1);
+        assert_eq!(http_limit("on", Some("2")), 2);
+        for (mode, us, valid) in [
+            ("on", "250", true),
+            ("auto", "0", true),
+            ("off", "1", true),
+            ("yes", "0", false),
+            ("on", "251", false),
+        ] {
+            let result = crate::startup_check::check_env(&[
+                ("OXE_HTTP_BATCH".into(), mode.into()),
+                ("OXE_HTTP_BATCH_US".into(), us.into()),
+            ]);
+            assert_eq!(result.errors.is_empty(), valid);
+        }
         assert_eq!(parse_batch_max_seqs("auto").unwrap(), 4);
         assert_eq!(parse_batch_max_seqs("").unwrap(), 4);
         assert_eq!(parse_batch_max_seqs("off").unwrap(), 1);

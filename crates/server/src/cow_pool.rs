@@ -114,14 +114,18 @@ struct Image {
 }
 
 impl Image {
-    fn matches(&self, req: &Request<'_>) -> bool {
-        let Some(prefix) = req.tokens.get(..self.tokens.len()) else {
-            return false;
-        };
+    fn same_scope(&self, req: &Request<'_>) -> bool {
         self.scope.key == req.scope.key
             && Arc::ptr_eq(&self.scope.store, &req.scope.store)
             && self.ubatch == req.ubatch
             && self.strict_tail == req.strict_tail
+    }
+
+    fn matches(&self, req: &Request<'_>) -> bool {
+        let Some(prefix) = req.tokens.get(..self.tokens.len()) else {
+            return false;
+        };
+        self.same_scope(req)
             && self.hash == hash(prefix)
             && self.tokens.as_ref() == prefix
             // A completed output call can supply a quiet prefix on the
@@ -288,6 +292,66 @@ impl Pool {
         for image in &mut self.images {
             Self::refill(image, eng, 0);
         }
+    }
+
+    // A late arrival can share the primary's *complete* sealed image even
+    // when its user turn differs. Rewind only an unused private view, never
+    // the running lane. Recurrent state cannot be truncated this way.
+    pub(crate) fn join_live(
+        &mut self,
+        eng: &mut Engine<'_>,
+        req: &Request<'_>,
+        growth: usize,
+    ) -> Option<(SlotKv, Arc<[f32]>)> {
+        if eng.plan.desc.n_recurrent() != 0 {
+            return None;
+        }
+        let image = self.images.iter_mut().rev().find(|im| {
+            im.same_scope(req)
+                && im
+                    .views
+                    .last()
+                    .is_some_and(|v| eng.shared_prefix_rows(v) >= im.tokens.len())
+        })?;
+        if image.matches(req) {
+            // Consume the last pristine mapping too. Refilling would give
+            // that lane a different image just before the B=8 scan.
+            if headroom()? < RESERVE.saturating_add(growth) {
+                return None;
+            }
+            let view = image.views.pop()?;
+            let logits = Arc::clone(&image.logits);
+            if image.views.is_empty() {
+                self.images.retain(|im| !im.views.is_empty());
+            }
+            return Some((view, logits));
+        }
+        let mut prefix = 0;
+        for (&end, (peer_end, last)) in image.ends.iter().zip(req.calls()) {
+            if last || end != peer_end || image.tokens[prefix..end] != req.tokens[prefix..end] {
+                break;
+            }
+            prefix = end;
+        }
+        // Zeroing the private V suffix can fault in strided pages too.
+        if prefix < MIN_TOKENS
+            || headroom()?
+                < RESERVE
+                    .saturating_add(growth)
+                    .saturating_add(resident(eng, image.tokens.len() - prefix))
+        {
+            return None;
+        }
+        let mut view = image.views.pop()?;
+        if image.views.is_empty() {
+            self.images.retain(|im| !im.views.is_empty());
+        }
+        eng.with_slot_kv(&mut view, |e| {
+            let mut snap = e.save_recurrent();
+            snap.pos = prefix;
+            e.restore_recurrent(&snap);
+        });
+        Some((view, Arc::from([])))
     }
 
     pub(crate) fn checkout(

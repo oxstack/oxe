@@ -31,6 +31,8 @@ use std::path::Path;
 use std::time::Duration;
 
 pub struct OxeEngine {
+    #[cfg(test)]
+    pub(crate) http_states: Option<std::collections::BTreeMap<u64, Vec<u8>>>,
     eng: Core<'static>,
     pub(crate) cow_pool: crate::cow_pool::Pool,
     pool: DetachedPool,
@@ -547,8 +549,10 @@ impl OxeEngine {
                 (eng, Some(d), None, None, None)
             } else {
                 let batch_max = crate::batch::batch_max_seqs_from_env();
-                let explicit_batch = std::env::var_os("OXE_BATCH_MAX_SEQS")
-                    .is_some_and(|v| !v.to_string_lossy().eq_ignore_ascii_case("auto"));
+                let explicit_batch = std::env::var("OXE_HTTP_BATCH")
+                    .is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"))
+                    || std::env::var_os("OXE_BATCH_MAX_SEQS")
+                        .is_some_and(|v| !v.to_string_lossy().eq_ignore_ascii_case("auto"));
                 let batch_lanes =
                     if batch_max > 1 && (plan.desc.n_recurrent() == 0 || explicit_batch) {
                         // Allocate up to 16 lanes (one full SMMLA pass) so B=2..4 non-speculative
@@ -584,6 +588,8 @@ impl OxeEngine {
             d.set_indent_table(indent_table.clone());
         }
         Ok(OxeEngine {
+            #[cfg(test)]
+            http_states: None,
             n_vocab: plan.desc.n_vocab,
             cow_pool: crate::cow_pool::Pool::new(),
             eng,
@@ -1598,6 +1604,35 @@ impl OxeEngine {
         self.eng.estimate_slot_kv_bytes(seq_tokens)
     }
 
+    /// The verifier reuses one arena across lanes. Reserve the full working
+    /// set once even when its pages have not yet faulted in.
+    pub(crate) fn batch_scratch_bytes(&self, lanes: usize) -> usize {
+        let mem = self.eng.ctx_mem();
+        let dec = self.pool.nthreads();
+        let pf = self.prefill_pool.as_ref().map_or(0, |p| p.nthreads());
+        // Per sampler: adjusted logits, (token, logit) candidates and f64
+        // weights. DSpark copies its own rows in addition to target KV.
+        let sampler = self.n_vocab.saturating_mul(4 + 8 + 8);
+        let draft = self.dspark.as_ref().map_or(0, |d| {
+            d.kv_row_bytes()
+                .saturating_mul(mem.n_ctx.min(OXE_BATCH_DSPARK_MAX_CTX))
+        });
+        mem.decode_scratch
+            .saturating_add(sampler.saturating_add(draft).saturating_mul(lanes))
+            .saturating_add(
+                mem.decode_per_thread
+                    .saturating_mul(dec.max(self.eng.verify_nthreads())),
+            )
+            .saturating_add(
+                mem.prefill_per_thread
+                    .saturating_mul(dec.saturating_add(pf)),
+            )
+            .saturating_add(
+                self.n_vocab
+                    .saturating_mul(4 * (self.multi_slot_max_lanes() + 2)),
+            )
+    }
+
     // The standard emu backend only advertises GEMM. Exercise real attention
     // staging too, without changing the CLI's emulator or device defaults.
     #[cfg(all(
@@ -1678,6 +1713,16 @@ impl OxeEngine {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (kv, req, logits, growth);
+    }
+
+    pub(crate) fn join_cow(
+        &mut self,
+        req: &crate::cow_pool::Request<'_>,
+        growth: usize,
+    ) -> Option<(model::engine::SlotKv, std::sync::Arc<[f32]>)> {
+        self.cow_pool
+            .join_live(&mut self.eng, req, growth)
+            .or_else(|| self.checkout_cow(req, growth))
     }
 
     pub(crate) fn checkout_cow(
@@ -2175,6 +2220,28 @@ impl OxeEngine {
     #[inline]
     pub fn multi_slot_logits_lane(&self, ln: usize) -> &[f32] {
         self.eng.logits_lane(ln)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_http_test(&mut self) -> usize {
+        self.cow_pool.clear();
+        self.http_states = Some(Default::default());
+        self.eng.test_cohort_scans()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_http_state(&mut self, seed: u64, extra: Option<&mut OxeBatchSlot>) {
+        if let Some(states) = &mut self.http_states {
+            let mut bytes = Vec::new();
+            if let Some(slot) = extra {
+                self.eng
+                    .with_slot_kv(&mut slot.kv, |e| e.write_state(&mut bytes))
+                    .unwrap();
+            } else {
+                self.eng.write_state(&mut bytes).unwrap();
+            }
+            states.insert(seed, bytes);
+        }
     }
 
     /// Borrow the inner `model::Engine` (used by unit tests and `batch.rs` slot bookkeeping).

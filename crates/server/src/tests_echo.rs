@@ -1346,7 +1346,7 @@ async fn echo_length_cut_turn_held_back_text_and_edits_are_not_spliced() {
     let tok = synth_tokenizer();
     let kw = json!({"enable_thinking": false, "preserve_thinking": false});
     let m1 = json!([{"role":"system","content":SYS},{"role":"user","content":"hi"}]);
-    // streamed: "Hell" ends in a partial match of the stop word "ll!", so the client got "He" only
+    // streamed: "Hell" ends in a partial match of the stop word "ll!", so only "He" is sent before finalization
     let s = st(vec![tok.encode("Hello there", false, true)], false);
     let mut b1 = body(m1.clone(), kw.clone());
     b1["max_tokens"] = json!(4);
@@ -1372,7 +1372,7 @@ async fn echo_length_cut_turn_held_back_text_and_edits_are_not_spliced() {
     assert_eq!(
         s.echo.lock().unwrap().n_records(),
         0,
-        "text held back from the stream: no record"
+        "tail held until stream finalization: no record"
     );
     // the same turn non-streamed: the whole text is in the reply, so it is kept
     let s = st(vec![tok.encode("Hello there", false, true)], false);
