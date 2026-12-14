@@ -329,6 +329,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_PREWARM", Kind::Any),
     ("OXE_QSA_UNION", Kind::Any),
     ("OXE_QSA_VERIFY_UNION", Kind::Any),
+    ("OXE_QWEN4_COLD_VAULT", Kind::Word(&["auto", "on", "off"])),
     ("OXE_QWEN4_KV_PAGE_DIR", Kind::Any),
     ("OXE_QWEN4_NVME_KV", Kind::Any),
     ("OXE_QWEN4_NVME_KV_CACHE_MB", Kind::Any),

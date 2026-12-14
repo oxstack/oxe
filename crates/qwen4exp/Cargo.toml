@@ -17,6 +17,7 @@ sched = { path = "../sched" }
 libc.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 
 [features]
 npu-prefill = ["dep:oxn"]
