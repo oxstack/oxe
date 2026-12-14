@@ -1105,6 +1105,44 @@ fn sidecar_image(
 }
 
 impl Sidecar {
+    pub(crate) fn gate_up(
+        &self,
+        g: &WeightRef,
+        u: &WeightRef,
+        rows: std::ops::Range<usize>,
+        acts: &[&[u8]],
+        outs: &mut [&mut [f32]],
+    ) -> bool {
+        // The X1 two-lane i8mm path has a different cost model.
+        if !self.streaming.load(Relaxed)
+            || (acts.len() == 2 && self.panel_lanes < 16)
+            || outs.len() > 2
+            || outs.iter().any(|y| y.len() != rows.len())
+        {
+            return false;
+        }
+        let lookup = |w: &WeightRef| self.image.matrix_at(w.projection?.get() as usize - 1);
+        let (Some(gate), Some(up)) = (lookup(g), lookup(u)) else {
+            return false;
+        };
+        // Clip both mappings at the same logical row. If either mapping
+        // has a hole the caller recomputes the entire destination.
+        gate.visit(rows.clone(), |a| {
+            up.visit(a.rows.clone(), |b| {
+                if a.rows != b.rows {
+                    return false;
+                }
+                let start = a.rows.start - rows.start;
+                let lanes = outs.len();
+                let mut dst: [&mut [f32]; 2] = [&mut [], &mut []];
+                for (y, row) in dst.iter_mut().zip(outs.iter_mut()) {
+                    *y = &mut row[start..start + a.rows.len()];
+                }
+                kernels_sys::wave9::dense(&a, &b, acts, &mut dst[..lanes])
+            })
+        })
+    }
+
     /// # Safety
     /// Each activation spans Q8_K(w.k) bytes and each output exclusively
     /// owns rows.len() floats. Both arrays have the same length in 2..=16.

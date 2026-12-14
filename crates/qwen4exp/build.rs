@@ -103,6 +103,7 @@ fn main() {
             .define("FG_WAVE6", None)
             .define("FG_WAVE8", None)
             .file(csrc.join("wave8.S"))
+            .file(csrc.join("wave9.S"))
             .file(wave6)
             .define("FG_WAVE3", None)
             .define("FG_WAVE4", None)
@@ -145,6 +146,19 @@ fn main() {
     let all = out.join("fg_prod_all.o");
     let mut ld = Command::new("ld");
     ld.arg("-r").arg("--wrap=GOMP_barrier").arg("-o").arg(&all);
+    // ld -r otherwise accepts missing assembly definitions. Check before
+    // localization, independently of which server features consume the graph.
+    if use_asm {
+        for symbol in [
+            "fg_w8_qk",
+            "fg_w8_pv",
+            "fg_w8_gdn",
+            "fg_w9_qk2",
+            "fg_w9_combine",
+        ] {
+            ld.arg(format!("--require-defined={symbol}"));
+        }
+    }
     for o in objs.iter().chain(pf_objs.iter()) {
         ld.arg(o);
     }

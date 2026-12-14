@@ -10768,15 +10768,50 @@ impl<'a> Engine<'a> {
             og[i] = ts.g.as_mut_ptr();
             ou[i] = ts.u.as_mut_ptr();
         }
-        self.mv_lanes(&wg, e, 0..ff_exp, nu, &og[..nu], &xs[..nu], &ag[..nu]);
-        self.mv_lanes(&wu, e, 0..ff_exp, nu, &ou[..nu], &xs[..nu], &au[..nu]);
-
+        // A verify batch often routes only one token to this expert.
+        // Keep the shared-panel lane GEMV whenever there are multiple users.
+        let fused = nu == 1
+            && ne == 2048
+            && ff_exp == 512
+            && self.ws.sidecar.is_none()
+            && self.only_q8k(&wg)
+            && self.only_q8k(&wu)
+            && wg.qtype() == wu.qtype()
+            && matches!(wg.qtype(), QType::Q4K | QType::Q6K)
+            && wg.k == ne
+            && wu.k == ne
+            && wg.rows == ff_exp
+            && wu.rows == ff_exp
+            && ag[0] == au[0]
+            && {
+                let h = &mut tss[users[0].0].moe_h[..ff_exp];
+                // SAFETY: same packed expert and complete cached activation
+                // spans as mv_lanes below. The worker exclusively owns h.
+                unsafe {
+                    kernels_sys::wave9::expert(
+                        wg.qtype(),
+                        wg.rows_ptr(e, 0),
+                        wu.rows_ptr(e, 0),
+                        ag[0],
+                        h.as_mut_ptr(),
+                    )
+                }
+            };
+        if fused {
+            self.prof_w(&wg, ff_exp);
+            self.prof_w(&wu, ff_exp);
+        } else {
+            self.mv_lanes(&wg, e, 0..ff_exp, nu, &og[..nu], &xs[..nu], &ag[..nu]);
+            self.mv_lanes(&wu, e, 0..ff_exp, nu, &ou[..nu], &xs[..nu], &au[..nu]);
+        }
         let mut od = [std::ptr::null_mut(); MAX_LANES];
         let mut ad = [std::ptr::null(); MAX_LANES];
         let nulls = [std::ptr::null(); MAX_LANES];
         for (i, &(ln, j)) in users.iter().enumerate() {
             let ts = &mut tss[ln];
-            if !(self.only_q8k(&wd)
+            if fused {
+                quantize_act(down_at, &ts.moe_h[..ff_exp], &mut ts.moe_hq[..hq_bytes]);
+            } else if !(self.only_q8k(&wd)
                 && kernels_sys::wave5::gate(
                     &ts.g[..ff_exp],
                     &ts.u[..ff_exp],
@@ -11578,6 +11613,39 @@ impl<'a> Engine<'a> {
         };
         let (wg, wu) = (*self.w(f.gate), *self.w(f.up));
         let n = rows.len();
+        if let Some(sidecar) = &self.ws.sidecar {
+            let lanes = tss.len();
+            if self.only_q8k(&wg)
+                && self.only_q8k(&wu)
+                && self.only_q8k(self.w(f.down))
+                && wg.k == 2048
+                && wu.k == 2048
+                && wg.qtype() == wu.qtype()
+                && matches!((wg.qtype(), lanes), (QType::Q6K, 1) | (QType::Q4K, 2))
+            {
+                let mut acts: [&[u8]; 2] = [&[], &[]];
+                let mut dst: [&mut [f32]; 2] = [&mut [], &mut []];
+                for (ln, ts) in tss.iter_mut().enumerate() {
+                    ts.acts.get(wg.qtype(), &ts.xn);
+                    acts[ln] = &ts.acts.q8k[..8 * 292];
+                    // SAFETY: the phase assigns disjoint row ranges and
+                    // each lane has its own intermediate and packed buffers.
+                    dst[ln] = unsafe { self.hsh.at(ln, rows.clone()) };
+                }
+                if sidecar.gate_up(&wg, &wu, rows.clone(), &acts[..lanes], &mut dst[..lanes]) {
+                    self.prof_w(&wg, n);
+                    self.prof_w(&wu, n);
+                    let at = ActType::Q8K;
+                    for (ln, h) in dst[..lanes].iter().enumerate() {
+                        // SAFETY: same ownership as h, in whole Q8_K blocks.
+                        let q =
+                            unsafe { self.hsh_q.at(ln, at.bytes(rows.start)..at.bytes(rows.end)) };
+                        quantize_act(at, h, q);
+                    }
+                    return;
+                }
+            }
+        }
         self.mv_xn_lanes(tss, &wg, 0, rows.clone(), |_, ts| ts.g.as_mut_ptr());
         self.mv_xn_lanes(tss, &wu, 0, rows.clone(), |_, ts| ts.u.as_mut_ptr());
         let at = self.w(f.down).qtype().act();
