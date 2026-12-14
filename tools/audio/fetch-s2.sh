@@ -1,0 +1,31 @@
+#!/bin/sh
+# For private research use after reviewing the pinned Fish Audio Research License.
+set -eu
+umask 077
+base=https://huggingface.co/fishaudio/s2-pro/resolve/1de9996b6be38b745688de084d87a5633f714e4e
+dest=${1:?provide a private directory outside the checkout}
+mkdir -p "$dest"
+cd "$dest"
+if [ "$(df -Pk . | awk 'END {print $4}')" -lt 10000000 ]; then
+    echo 'Need 10 GB free for S2-Pro' >&2
+    exit 1
+fi
+for name in LICENSE.md config.json model.safetensors.index.json; do
+    curl --retry 3 -fsSL "$base/$name" -o "$name"
+done
+for n in 1 2; do
+    name=model-0000$n-of-00002.safetensors
+    case $n in
+        1) hash=c4218e8ac93be83b35eee30b4f94cb2e9b5ecff40f3e21611438d2f4f8804aad ;;
+        2) hash=76738d23465deaac431433232c0762908cc99a6eddc3d49f67307d92680827be ;;
+    esac
+    if [ ! -f "$name" ]; then
+        curl --retry 3 -fLsS -C - "$base/$name?download=true" -o "$name.part"
+        mv "$name.part" "$name"
+    fi
+    if command -v sha256sum >/dev/null; then
+        echo "$hash  $name" | sha256sum -c -
+    else
+        echo "$hash  $name" | shasum -a 256 -c -
+    fi
+done
