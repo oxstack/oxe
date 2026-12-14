@@ -258,6 +258,7 @@ pub struct Lifecycle {
     policy: Policy,
     stop_reason: Option<StopReason>,
     closed: bool,
+    parked_rss: Option<u64>,
 }
 impl Lifecycle {
     /// Sample this process's host/cgroup memory and attach the owned child to a no-swap
@@ -293,6 +294,7 @@ impl Lifecycle {
             policy,
             stop_reason: None,
             closed: false,
+            parked_rss: None,
         }
     }
     pub fn status(&self) -> Status<'_> {
@@ -395,6 +397,7 @@ impl Lifecycle {
             return Err(io::Error::other("local engine is shutting down"));
         }
         if self.status().state == State::Ready && self.status().model == Some(model.name.as_str()) {
+            self.parked_rss = None;
             if retain_ready {
                 self.control = Some(lease);
                 self.retain_ready = true;
@@ -535,6 +538,57 @@ impl Lifecycle {
         result?;
         self.attach(now)
     }
+    /// Prepare a one-shot worker under the caller's existing operation lease.
+    /// Keep a hibernated child only after a measured release and fresh admission.
+    pub fn transient(
+        &mut self,
+        request: &RequestLease,
+        required: u64,
+        released: Option<(u64, u64, MemorySample)>,
+        now: Instant,
+    ) -> io::Result<Lifecycle> {
+        if !self.owns(request) || self.control.is_some() || self.closed {
+            return Err(io::Error::other("exclusive model operation required"));
+        }
+        // Consecutive images share the first measured high-water mark.
+        self.parked_rss = released.and_then(|(before, after, sample)| {
+            let baseline = self.parked_rss.unwrap_or(before);
+            (self.status().state == State::Ready
+                && after < baseline
+                && sample.admit(required).is_ok())
+            .then_some(baseline)
+        });
+        if self.parked_rss.is_none() {
+            self.next = None;
+            self.stop(now, StopReason::Switch)?;
+            self.wait_for_stop()?;
+            self.supervisor = None;
+            self.model = None;
+            self.guard = None;
+            self.scope = None;
+        }
+        let mut job = Lifecycle::new(0, Policy { idle_timeout: None });
+        job.platform = self.platform.clone();
+        Ok(job)
+    }
+
+    /// Run only on a blocking thread. Drive the configured TERM grace through reap.
+    fn wait_for_stop(&mut self) -> io::Result<()> {
+        if let Some(child) = &mut self.supervisor {
+            while child.pid().is_some() {
+                child.poll(Instant::now(), || Ok(false))?;
+                if child.pid().is_some() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn finish_transient(mut self) -> io::Result<()> {
+        self.shutdown(Instant::now())?;
+        self.wait_for_stop()
+    }
+
     pub fn unload(&mut self, now: Instant) -> io::Result<()> {
         self.retain_ready = false;
         if self.control.is_none() {
@@ -564,6 +618,7 @@ impl Lifecycle {
     }
     fn stop(&mut self, now: Instant, reason: StopReason) -> io::Result<()> {
         self.ready.store(false, Ordering::Release);
+        self.parked_rss = None;
         self.stop_reason = Some(reason);
         if let Some(s) = &mut self.supervisor {
             s.stop(now)?;
@@ -753,6 +808,85 @@ mod tests {
             "request release must start a fresh idle interval"
         );
         assert!(queue.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn transient_preserves_only_measured_no_swap_residents() {
+        let mut owner = Lifecycle::new(1, Policy::default());
+        let sample = MemorySample {
+            available_bytes: 800,
+            swap_free_bytes: 0,
+            psi_full_avg10: 0.,
+            swap_current_bytes: 0,
+            swap_limit_zero: true,
+            oom_events: 0,
+            host_oom_kills: 0,
+            pids_max_events: 0,
+        };
+        let model = Model {
+            name: "chat".into(),
+            required_available_bytes: 500,
+            config: Config {
+                environment: Default::default(),
+                executable: "/bin/sleep".into(),
+                arguments: vec!["60".into()],
+                startup_timeout: Duration::from_secs(10),
+                health_interval: Duration::from_secs(1),
+                unhealthy_limit: 2,
+                term_grace: Duration::from_secs(1),
+                restart_backoff: Duration::from_secs(1),
+                max_restarts: 0,
+            },
+        };
+        for (after, fresh, keep) in [
+            (10, sample, true),
+            (100, sample, false),
+            (
+                10,
+                MemorySample {
+                    available_bytes: 499,
+                    ..sample
+                },
+                false,
+            ),
+            (
+                10,
+                MemorySample {
+                    swap_current_bytes: 1,
+                    ..sample
+                },
+                false,
+            ),
+            (
+                10,
+                MemorySample {
+                    swap_limit_zero: false,
+                    ..sample
+                },
+                false,
+            ),
+        ] {
+            let now = Instant::now();
+            owner.load(model.clone(), now, Ok(sample)).unwrap();
+            owner.poll(now, Ok(sample), || Ok(true)).unwrap();
+            let pid = owner.status().pid.unwrap();
+            let lease = owner.try_request().unwrap();
+            owner
+                .transient(&lease, 500, Some((100, after, fresh)), now)
+                .unwrap()
+                .finish_transient()
+                .unwrap();
+            assert_eq!(owner.status().pid, keep.then_some(pid));
+            assert!(owner.try_request().is_err());
+            if keep {
+                owner
+                    .transient(&lease, 500, Some((after, after, fresh)), now)
+                    .unwrap()
+                    .finish_transient()
+                    .unwrap();
+                assert_eq!(owner.status().pid, Some(pid));
+            }
+        }
     }
 
     #[test]

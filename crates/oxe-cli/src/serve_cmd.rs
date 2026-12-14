@@ -1,7 +1,6 @@
-//! `oxe serve`: one OpenAI-compatible listener over one supervised `oxe-server` child.
+//! `oxe serve`: one OpenAI-compatible listener over supervised local engines.
 //!
-//! One model is resident at a time. A request is routed by its `model` field; switching waits
-//! for the active lease, stops the old child and admits the new launch profile (memory first).
+//! One lease serializes chat and image jobs. An image may retain a sleeping chat child.
 //! SSE bytes pass through unchanged, including `:` comments and in-stream error events.
 use crate::models_cmd::{self, Config, ModelConfig};
 use bytes::Bytes;
@@ -56,8 +55,7 @@ usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--a
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 POST /v1/images/generations and POST /v1/images/edits.
-One oxe-server child is resident at a time and is started on demand on a private loopback
-port. Non-loopback listeners require both --allow-remote and --api-key-file PATH
+Children start on private loopback ports. Image jobs may retain a sleeping chat child. Non-loopback listeners require both --allow-remote and --api-key-file PATH
 (or OXE_API_KEY_FILE). With a key file, every route requires Authorization: Bearer KEY.
 Use one key per line.
 SIGTERM and SIGINT stop the listener, stop the engine child (TERM, grace, KILL, wait) and exit 0.";
@@ -368,11 +366,16 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
         Ok(body) => body,
         Err(error) => return error_response(error),
     };
+    let mut image_job = None;
     let model = if image {
         let parsed = image_flow::images::parse(&ct, &body, path.ends_with("/edits"));
         forwarded_headers.push(("Content-Type", ct));
         match parsed {
-            Ok(job) => job.model,
+            Ok(job) => {
+                let id = job.model.clone();
+                image_job = Some(job);
+                id
+            }
             Err(e) => {
                 return openai_error(
                     StatusCode::BAD_REQUEST,
@@ -422,7 +425,12 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     if !has_oxe_mode && host.is_turbo_alias(&model) {
         forwarded_headers.push(("X-Oxe-Mode", "turbo".to_string()));
     }
-    let active = match host.acquire(&base_id).await {
+    let acquired = if let Some(job) = image_job {
+        host.acquire_image(&base_id, job).await
+    } else {
+        host.acquire(&base_id).await
+    };
+    let active = match acquired {
         Ok(active) => active,
         Err(ServeError::Busy) => return busy_response(),
         Err(ServeError::Unknown) => {
@@ -1508,7 +1516,8 @@ struct Endpoint {
 }
 
 struct Active {
-    _lease: RequestLease,
+    lease: Option<RequestLease>,
+    image: Option<Lifecycle>,
     pid: u32,
     host: Arc<Host>,
 }
@@ -1517,7 +1526,8 @@ impl Active {
     fn new(lease: RequestLease, pid: u32, host: Arc<Host>) -> Self {
         host.active_requests.fetch_add(1, Ordering::AcqRel);
         Self {
-            _lease: lease,
+            lease: Some(lease),
+            image: None,
             pid,
             host,
         }
@@ -1526,7 +1536,22 @@ impl Active {
 
 impl Drop for Active {
     fn drop(&mut self) {
-        self.host.active_requests.fetch_sub(1, Ordering::AcqRel);
+        if let Some(image) = self.image.take() {
+            let host = self.host.clone();
+            let lease = self.lease.take();
+            // Even on disconnect, finish TERM and reap before admitting the next turn.
+            tokio::task::spawn_blocking(move || {
+                host.pool.clear();
+                host.clear_healthy();
+                if let Err(e) = image.finish_transient() {
+                    eprintln!("oxe serve: image shutdown: {e}");
+                }
+                host.active_requests.fetch_sub(1, Ordering::AcqRel);
+                drop(lease);
+            });
+        } else {
+            self.host.active_requests.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -1798,6 +1823,100 @@ impl Host {
         json!({"object": "list", "data": data})
     }
 
+    fn hibernate(&self, lifecycle: &Lifecycle) -> Option<(u64, u64, MemorySample)> {
+        use oxe_supervisor::memory::process_rss_bytes;
+        let status = lifecycle.status();
+        let pid = status.pid?;
+        let endpoint = self.endpoints.get(status.model?)?;
+        let before = process_rss_bytes(pid)?;
+        let started = Instant::now();
+        let mut reply = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .new_agent()
+            .post(format!(
+                "http://127.0.0.1:{}/internal/hibernate",
+                endpoint.port
+            ))
+            .header("Authorization", format!("Bearer {}", endpoint.token))
+            .send_empty()
+            .ok()?;
+        let body = reply
+            .body_mut()
+            .with_config()
+            .limit(4096)
+            .read_to_string()
+            .ok()?;
+        let v: Value = serde_json::from_str(&body).ok()?;
+        if v["status"] != "hibernated" {
+            return None;
+        }
+        let after = process_rss_bytes(pid)?;
+        let mut sample = self.probe.child(pid).ok()?;
+        sample.available_bytes = sample
+            .available_bytes
+            .min(oxe_supervisor::memory::image_headroom().ok()?);
+        eprintln!("oxe serve: hibernate pid={pid} rss_bytes={before}->{after} cache_n={} elapsed_ms={:.2}",v["cache_n"].as_u64()?,started.elapsed().as_secs_f64()*1000.);
+        Some((before, after, sample))
+    }
+
+    async fn acquire_image(
+        self: &Arc<Self>,
+        id: &str,
+        job: image_flow::images::Job,
+    ) -> Result<Active, ServeError> {
+        let lease = self
+            .gate
+            .acquire_operation()
+            .await
+            .map_err(|_| ServeError::Busy)?;
+        let host = self.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut model = host.models[&id].clone();
+            let manifest = image_flow::images::Manifest::open(&host.cfg.models[&id].model)
+                .map_err(ServeError::Engine)?;
+            let mode = if job.model == id { "strict" } else { "fast" };
+            let needed = job.required(&manifest, mode).map_err(ServeError::Engine)?;
+            model.required_available_bytes = model.required_available_bytes.max(needed);
+            let mut resident = host.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            host.pool.clear();
+            host.clear_healthy();
+            let mut projected = host
+                .probe
+                .host()
+                .map_err(|e| ServeError::Engine(e.to_string()))?;
+            if let Some(pid) = resident.status().pid {
+                projected.available_bytes = projected.available_bytes.saturating_add(
+                    oxe_supervisor::memory::process_rss_bytes(pid).unwrap_or_default(),
+                );
+            }
+            if projected.available_bytes < model.required_available_bytes {
+                return Err(ServeError::Engine("insufficient memory for image".into()));
+            }
+            let released = host.hibernate(&resident);
+            let mut image = resident
+                .transient(
+                    &lease,
+                    model.required_available_bytes,
+                    released,
+                    Instant::now(),
+                )
+                .map_err(|e| ServeError::Engine(e.to_string()))?;
+            image
+                .load(model, Instant::now(), host.probe.host())
+                .map_err(|e| ServeError::Engine(e.to_string()))?;
+            let pid = host.wait_ready(&mut image, &id)?;
+            let mut active = Active::new(lease, pid, host.clone());
+            active.image = Some(image);
+            Ok(active)
+        })
+        .await
+        .map_err(|e| ServeError::Engine(e.to_string()))?
+    }
+
     async fn acquire(self: &Arc<Self>, id: &str) -> Result<Active, ServeError> {
         if !self.models.contains_key(id) {
             return Err(ServeError::Unknown);
@@ -1849,6 +1968,16 @@ impl Host {
         lifecycle
             .load_reserved(lease, model, Instant::now(), host_sample)
             .map_err(|error| ServeError::Engine(error.to_string()))?;
+        let pid = self.wait_ready(&mut lifecycle, id)?;
+        self.record_healthy(pid, Instant::now());
+        let lease = lifecycle
+            .take_ready_request()
+            .ok_or_else(|| ServeError::Engine("engine ready without its load lease".into()))?;
+        self.start_ticker();
+        Ok(Active::new(lease, pid, self.clone()))
+    }
+
+    fn wait_ready(&self, lifecycle: &mut Lifecycle, id: &str) -> Result<u32, ServeError> {
         let pid = loop {
             let pid = lifecycle.status().pid;
             let current = lifecycle.status().model.map(str::to_owned);
@@ -1874,12 +2003,7 @@ impl Host {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        self.record_healthy(pid, Instant::now());
-        let lease = lifecycle
-            .take_ready_request()
-            .ok_or_else(|| ServeError::Engine("engine ready without its load lease".into()))?;
-        self.start_ticker();
-        Ok(Active::new(lease, pid, self.clone()))
+        Ok(pid)
     }
 
     fn start_ticker(self: &Arc<Self>) {

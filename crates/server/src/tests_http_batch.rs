@@ -414,3 +414,24 @@ fn exact_memo_http() {
         assert_ne!(miss["timings"]["resume_src"], "memo", "{miss}");
     }
 }
+
+#[test]
+fn hibernate_http_keeps_live_tokens_and_rejects_missing_key() {
+    let tok = synth_tokenizer_padded(6);
+    let mut engine = StubEngine::new(2048, tok.n_vocab(), tok.eos.unwrap(), vec![]);
+    engine.prefill(&[1, 2, 3]).unwrap();
+    let (state, port, _rt) = start(engine);
+    for (auth, status) in [("", "401"), ("Authorization: Bearer test-key\r\n", "200")] {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(socket,"POST /internal/hibernate HTTP/1.1\r\nHost: localhost:{port}\r\n{auth}Connection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let mut reply = String::new();
+        socket.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
+        if status == "200" {
+            assert!(reply.contains("\"cache_n\":3"));
+        }
+    }
+    let w = state.lock_worker();
+    assert_eq!(w.engine.released_accelerators, 1);
+    assert_eq!(w.engine.tokens, [1, 2, 3]);
+}

@@ -318,6 +318,8 @@ pub enum Manifest {
         transformer: PathBuf,
         text_encoder: PathBuf,
         vae: PathBuf,
+        #[serde(default)]
+        npu_encoder: bool,
     },
     #[cfg(debug_assertions)]
     #[serde(rename = "test-fixture")]
@@ -341,7 +343,7 @@ impl Manifest {
         Ok(m)
     }
     /// Peak of disjoint stages. The transformer is read one matrix at a time
-    /// for Ideogram. Klein's reference path expands the whole DiT to f32.
+    /// for Ideogram. Klein maps the GGUF and expands one block at a time.
     pub fn required(&self) -> Result<u64> {
         let (text, dit, vae) = match self {
             Self::Ideogram {
@@ -351,11 +353,13 @@ impl Manifest {
                 text_encoder,
                 transformer,
                 vae,
+                ..
             } => {
-                if bytes(transformer)? > 18 << 30 {
+                let mapped = bytes(transformer)?;
+                if mapped > 18 << 30 {
                     return Err("oversize klein".into());
                 }
-                (text_encoder, 24 << 30, vae)
+                (text_encoder, mapped + (4 << 30), vae)
             }
             #[cfg(debug_assertions)]
             Self::Test => return Ok(512 << 20),
@@ -567,7 +571,7 @@ impl Job {
                 let planes = if mode == "strict" { 8 } else { 12 };
                 (3 << 30) + rows * 4608 * 4 * planes
             }
-            Manifest::Klein { .. } => (8 << 30) + rows * 3072 * 4 * 20,
+            Manifest::Klein { .. } => base.max(8 << 30) + rows * 3072 * 4 * 20,
             #[cfg(debug_assertions)]
             Manifest::Test => return Ok(base),
         };
@@ -709,18 +713,33 @@ impl Job {
                     text_encoder,
                     transformer,
                     vae,
+                    npu_encoder,
                 } => {
                     if !refs.is_empty() {
                         return Err("klein supports generation only".into());
                     }
-                    let te = qwen3_te::encode_prompt(
-                        text_encoder,
-                        &self.prompt,
-                        qwen3_te::TeBackend::CpuF32,
-                        threads,
-                        512,
-                    )
-                    .map_err(|_| "klein prompt or encoder unsupported")?;
+                    // Keep strict arithmetic unchanged. One bounded placement leaves
+                    // CMA room for activation, output and FastRPC command buffers.
+                    let backend = if *npu_encoder && mode != "strict" {
+                        qwen3_te::TeBackend::Npu {
+                            backend: open_hmx()?,
+                            opts: qwen3_te::npu::NpuOpts {
+                                weights: oxn::wfmt::WFmt::W8,
+                                budget_bytes: 320 << 20,
+                                kc_max: 0,
+                                pack_threads: threads,
+                                io_threads: threads,
+                            },
+                        }
+                    } else {
+                        qwen3_te::TeBackend::CpuF32
+                    };
+                    let te =
+                        qwen3_te::encode_prompt(text_encoder, &self.prompt, backend, threads, 512)
+                            .map_err(|e| format!("klein encoder: {e:?}"))?;
+                    if *npu_encoder && mode != "strict" {
+                        eprintln!("klein encoder: {}", te.summary["linears"]);
+                    }
                     let inp = crate::FlowInputs {
                         n_img: count,
                         n_txt: te.n,

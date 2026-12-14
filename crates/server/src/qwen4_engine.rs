@@ -2528,6 +2528,10 @@ pub struct Qwen4Engine {
     _npu: Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
     _gpu: Option<Box<qwen4exp::vk_prefill::Qwen4VkPrefill>>,
     _model: GraphModel,
+    sleeping: bool,
+    expert_path: Option<std::path::PathBuf>,
+    #[cfg(feature = "flash-npu")]
+    npu_profile: Option<(String, bool, &'static str, bool, &'static str)>,
     context: usize,
     threads: usize,
     threads_verify: usize,
@@ -2591,6 +2595,81 @@ impl Drop for Qwen4Engine {
 }
 
 impl Qwen4Engine {
+    #[cfg(feature = "flash-npu")]
+    fn attach_npu(ctx: &mut GraphCtx, npu: &Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>) {
+        if let Some(npu) = npu {
+            let ud =
+                (&**npu as *const qwen4exp::npu_prefill::Qwen4NpuPrefill) as *mut std::ffi::c_void;
+            // SAFETY: `_npu` is boxed (stable heap address) and dropped after `ctx`.
+            unsafe {
+                ctx.set_npu_mm_fn(
+                    Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::callback()),
+                    ud,
+                    npu.min_tokens,
+                );
+                ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
+                ctx.set_npu_hc_mix_fn(
+                    Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
+                    ud,
+                );
+                if npu.supports_hc_chain() {
+                    ctx.set_npu_hc_chain_fn(
+                        Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_chain_mix_callback()),
+                        ud,
+                    );
+                }
+            };
+        }
+    }
+
+    fn open_experts(
+        ctx: &mut GraphCtx,
+        weights: &gguf::qwen4::Weights,
+        path: &Path,
+        has_mtp: bool,
+        #[cfg(feature = "flash-npu")] npu: Option<&qwen4exp::npu_prefill::Qwen4NpuPrefill>,
+    ) -> std::result::Result<Box<qwen4exp::qwen4_experts::Qwen4Experts>, String> {
+        // 256K Context & Lower RAM Pack:
+        // - Collapsed redundant `dcs` gallocr arenas (-150..220 MiB)
+        // - Shrunk `ThreadScratch` 64 -> num_cpus (-40..80 MiB)
+        // - Skipped `blk.40` MTP when DFlash2 is active (-593..810 MiB)
+        // - `MADV_DONTNEED` on `token_embd` + cold PLE shard mmap pages (-150..300 MiB)
+        // Keep `kv_reserve` soft window at 768 MiB (lazily faulted KV/indexer pages) so
+        // 256K contexts cleanly retain 256/256 resident experts on 32 GiB RAM (~22.3 GiB RSS).
+        let base_scratch = if has_mtp { 224u64 << 20 } else { 160u64 << 20 };
+        let kv_reserve = (ctx.state_bytes() as u64).saturating_sub(768u64 << 20);
+        let extra_buf = base_scratch.saturating_add(kv_reserve);
+        #[cfg(feature = "flash-npu")]
+        let exp_res =
+            qwen4exp::qwen4_experts::Qwen4Experts::open_with_npu(weights, path, extra_buf, npu);
+        #[cfg(not(feature = "flash-npu"))]
+        let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open(weights, path, extra_buf);
+        let mut exp = exp_res?;
+
+        #[cfg(feature = "flash-npu")]
+        if let Some(npu) = npu {
+            // SAFETY: `_experts` is declared before `_npu` on `Qwen4Engine` and dropped first.
+            unsafe {
+                exp.set_npu(npu as *const qwen4exp::npu_prefill::Qwen4NpuPrefill);
+            }
+        }
+        let (al_ptr, surv_ptr, en_ptr) = ctx.verify_drop_handles();
+        // SAFETY: cleared in `Drop for Qwen4Engine` before `ctx` drops.
+        unsafe {
+            exp.set_verify_drop_handles(al_ptr, surv_ptr, en_ptr);
+        }
+        let ud = (&*exp as *const qwen4exp::qwen4_experts::Qwen4Experts) as *mut std::ffi::c_void;
+        // SAFETY: `_experts` is boxed (stable heap address) and dropped after `ctx`.
+        unsafe {
+            ctx.set_expert_fn(Some(qwen4exp::qwen4_experts::Qwen4Experts::callback()), ud);
+        }
+        ctx.set_expert_async(true);
+        if qwen4exp::qwen4_experts::Qwen4Experts::prewarm_enabled_from_env() {
+            qwen4exp::qwen4_experts::Qwen4Experts::start_background_prewarm(&mut exp);
+        }
+        Ok(exp)
+    }
+
     /// Local scheduling identity only. The target GGUF contains its tokenizer.
     /// Caller supplies the current request generation, never an authentication key.
     pub fn extent_binding(&self, epoch: u64) -> Option<proposal_spans::Binding> {
@@ -2863,29 +2942,7 @@ impl Qwen4Engine {
             );
         }
         #[cfg(feature = "flash-npu")]
-        if let Some(ref npu) = npu {
-            let ud =
-                (&**npu as *const qwen4exp::npu_prefill::Qwen4NpuPrefill) as *mut std::ffi::c_void;
-            // SAFETY: `_npu` is boxed (stable heap address) and dropped after `ctx`.
-            unsafe {
-                ctx.set_npu_mm_fn(
-                    Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::callback()),
-                    ud,
-                    npu.min_tokens,
-                );
-                ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
-                ctx.set_npu_hc_mix_fn(
-                    Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
-                    ud,
-                );
-                if npu.supports_hc_chain() {
-                    ctx.set_npu_hc_chain_fn(
-                        Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_chain_mix_callback()),
-                        ud,
-                    );
-                }
-            };
-        }
+        Self::attach_npu(&mut ctx, &npu);
         if let Some(ref gpu) = gpu {
             let ud =
                 (&**gpu as *const qwen4exp::vk_prefill::Qwen4VkPrefill) as *mut std::ffi::c_void;
@@ -3067,58 +3124,15 @@ impl Qwen4Engine {
             None
         };
         let experts = if cfg!(target_arch = "aarch64") {
-            // 256K Context & Lower RAM Pack:
-            // - Collapsed redundant `dcs` gallocr arenas (-150..220 MiB)
-            // - Shrunk `ThreadScratch` 64 -> num_cpus (-40..80 MiB)
-            // - Skipped `blk.40` MTP when DFlash2 is active (-593..810 MiB)
-            // - `MADV_DONTNEED` on `token_embd` + cold PLE shard mmap pages (-150..300 MiB)
-            // Keep `kv_reserve` soft window at 768 MiB (lazily faulted KV/indexer pages) so
-            // 256K contexts cleanly retain 256/256 resident experts on 32 GiB RAM (~22.3 GiB RSS).
-            let base_scratch = if mtp.is_some() {
-                224u64 << 20
-            } else {
-                160u64 << 20
-            };
-            let kv_reserve = (ctx.state_bytes() as u64).saturating_sub(768u64 << 20);
-            let extra_buf = base_scratch.saturating_add(kv_reserve);
-            #[cfg(feature = "flash-npu")]
-            let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open_with_npu(
+            match Self::open_experts(
+                &mut ctx,
                 &weights,
                 path,
-                extra_buf,
+                mtp.is_some(),
+                #[cfg(feature = "flash-npu")]
                 npu.as_deref(),
-            );
-            #[cfg(not(feature = "flash-npu"))]
-            let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open(&weights, path, extra_buf);
-            match exp_res {
-                Ok(mut exp) => {
-                    #[cfg(feature = "flash-npu")]
-                    if let Some(ref npu) = npu {
-                        // SAFETY: `_experts` is declared before `_npu` on `Qwen4Engine` and dropped first.
-                        unsafe {
-                            exp.set_npu(&**npu as *const qwen4exp::npu_prefill::Qwen4NpuPrefill);
-                        }
-                    }
-                    let (al_ptr, surv_ptr, en_ptr) = ctx.verify_drop_handles();
-                    // SAFETY: cleared in `Drop for Qwen4Engine` before `ctx` drops.
-                    unsafe {
-                        exp.set_verify_drop_handles(al_ptr, surv_ptr, en_ptr);
-                    }
-                    let ud = (&*exp as *const qwen4exp::qwen4_experts::Qwen4Experts)
-                        as *mut std::ffi::c_void;
-                    // SAFETY: `_experts` is boxed (stable heap address) and dropped after `ctx`.
-                    unsafe {
-                        ctx.set_expert_fn(
-                            Some(qwen4exp::qwen4_experts::Qwen4Experts::callback()),
-                            ud,
-                        );
-                    }
-                    ctx.set_expert_async(true);
-                    if qwen4exp::qwen4_experts::Qwen4Experts::prewarm_enabled_from_env() {
-                        qwen4exp::qwen4_experts::Qwen4Experts::start_background_prewarm(&mut exp);
-                    }
-                    Some(exp)
-                }
+            ) {
+                Ok(exp) => Some(exp),
                 Err(e) => {
                     eprintln!("qwen4-r4: disabled ({e}); falling back to mapped experts");
                     None
@@ -3222,6 +3236,18 @@ impl Qwen4Engine {
         });
         Ok(Self {
             ctx,
+            sleeping: false,
+            expert_path: experts.as_ref().map(|_| path.to_owned()),
+            #[cfg(feature = "flash-npu")]
+            npu_profile: effective_npu_mode.map(|mode| {
+                (
+                    mode.to_owned(),
+                    mtp_attached,
+                    qsa_attn_tag,
+                    w4a8_moe_active,
+                    w8a8_dense_tag,
+                )
+            }),
             _experts: experts,
             #[cfg(feature = "flash-npu")]
             _npu: npu,
@@ -5632,6 +5658,90 @@ impl Engine for Qwen4Engine {
     fn set_token_lock_tiers(&mut self, tiers: &[u8]) {
         self.configure_token_lock_tiers(tiers);
     }
+    fn hibernate(&mut self) -> bool {
+        if self.sleeping {
+            return true;
+        }
+        if self.expert_path.is_none() || self.state_id.is_none() {
+            return false;
+        }
+        self.release_accelerators();
+        self.ctx.release_prefill_scratch();
+        self._model.release_weight_pages();
+        self.sleeping = true;
+        true
+    }
+    fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
+        if !self.sleeping {
+            return Ok(());
+        }
+        let path = self.expert_path.as_ref().unwrap();
+        let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
+        let mut suffix = String::new();
+        for shard in &weights.files {
+            let m = shard
+                .file()
+                .metadata()
+                .map_err(|e| EngineError(e.to_string()))?;
+            use std::fmt::Write as _;
+            write!(
+                suffix,
+                " shard={}:{}:{}:{}.{}",
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.ctime(),
+                m.ctime_nsec()
+            )
+            .unwrap();
+        }
+        if weights.files.len() != self._model.maps.len()
+            || !self.state_id.as_ref().unwrap().ends_with(&suffix)
+        {
+            return Err(EngineError(
+                "Qwen4 weights changed during hibernation".into(),
+            ));
+        }
+        #[cfg(feature = "flash-npu")]
+        let npu = if let Some((mode, mtp, qsa, moe, dense)) = &self.npu_profile {
+            let n = qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
+                &weights,
+                mode,
+                qwen4exp::npu_prefill::DEFAULT_MIN_TOKENS,
+                *mtp,
+            )
+            .map_err(EngineError)?;
+            if (
+                n.qsa_attn_identity(),
+                n.moe_w4a8_active(),
+                n.w8a8_identity(),
+            ) != (*qsa, *moe, *dense)
+            {
+                return Err(EngineError("Qwen4 accelerator profile changed".into()));
+            }
+            Some(n)
+        } else {
+            None
+        };
+        self._experts = Some(
+            Self::open_experts(
+                &mut self.ctx,
+                &weights,
+                path,
+                self.mtp.is_some(),
+                #[cfg(feature = "flash-npu")]
+                npu.as_deref(),
+            )
+            .map_err(EngineError)?,
+        );
+        #[cfg(feature = "flash-npu")]
+        {
+            self._npu = npu;
+            Self::attach_npu(&mut self.ctx, &self._npu);
+        }
+        self.sleeping = false;
+        Ok(())
+    }
     fn release_accelerators(&mut self) {
         #[cfg(feature = "flash-npu")]
         {
@@ -5645,27 +5755,32 @@ impl Engine for Qwen4Engine {
                 self.ctx.set_npu_hc_chain_fn(None, std::ptr::null_mut());
                 self.ctx.set_npu_shexp_chain_fn(None, std::ptr::null_mut());
                 self.ctx.set_npu_direct_act_fn(None, std::ptr::null_mut());
-                self.ctx.set_expert_fn(None, std::ptr::null_mut());
             }
-            // 2. Stop prewarm thread and drop `_experts` BEFORE `_npu` (hot experts hold rpcmem).
-            if let Some(mut exp) = self._experts.take() {
-                exp.stop_prewarm();
-                // SAFETY: clearing verify drop handles and NPU raw pointer before dropping.
-                unsafe {
-                    exp.set_verify_drop_handles(
-                        std::ptr::null_mut(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                    );
-                    exp.set_npu(std::ptr::null());
-                }
-                drop(exp);
+        }
+        // SAFETY: worker is exclusive and all graph calls have returned.
+        unsafe {
+            self.ctx.set_expert_fn(None, std::ptr::null_mut());
+        }
+        // 2. Stop prewarm thread and drop `_experts` BEFORE `_npu` (hot experts hold rpcmem).
+        if let Some(mut exp) = self._experts.take() {
+            exp.stop_prewarm();
+            // SAFETY: clearing verify drop handles and NPU raw pointer before dropping.
+            unsafe {
+                exp.set_verify_drop_handles(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+                #[cfg(feature = "flash-npu")]
+                exp.set_npu(std::ptr::null());
             }
-            // 3. Drop `_npu` so all Hexagon FastRPC CDSP sessions close cleanly.
-            if let Some(npu) = self._npu.take() {
-                drop(npu);
-                eprintln!("qwen4-npu: released Hexagon FastRPC CDSP sessions");
-            }
+            drop(exp);
+        }
+        // 3. Drop `_npu` so all Hexagon FastRPC CDSP sessions close cleanly.
+        #[cfg(feature = "flash-npu")]
+        if let Some(npu) = self._npu.take() {
+            drop(npu);
+            eprintln!("qwen4-npu: released Hexagon FastRPC CDSP sessions");
         }
     }
     fn reset(&mut self) {

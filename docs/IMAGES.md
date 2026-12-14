@@ -1,6 +1,6 @@
 # Local image generation and edits
 
-This branch adds experimental image workers to `oxe serve`. One loopback listener routes chat and images by model ID. A switch goes through the supervisor's existing request lease, child shutdown, memory checks and authenticated startup. Image jobs release their weights and scratch at completion. The next chat request starts the chat worker again.
+One loopback listener routes chat and images by model ID. A Qwen4 conversation can stay in RAM while a short-lived worker generates or edits an image.
 
 Choose `4k` for a square **4096×4096** image or `3840x2160` for UHD. For a first run, try 512×512. Attention still has quadratic compute cost, and a large request can take hours. The [Snapdragon X Plus lab note](lab-notes/V070-IMAGE-HYPERDRIVE-4K.md) reports measured synthetic blocks and separate projections. Full checkpoint generation, quality and peak memory at 4K remain unverified. Use matching client and server builds.
 
@@ -53,7 +53,7 @@ For FLUX.2 klein generation, register another image section pointing to a JSON m
 }
 ```
 
-Klein uses the existing CPU reference sampler with four steps by default. All aliases currently use that same sampler. Klein reference edits are unsupported.
+Klein runs four steps by default and supports generation only. The [Q8_0 transformer](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF), [Qwen3-4B Q8_0](https://huggingface.co/unsloth/Qwen3-4B-GGUF) and [FLUX.2 VAE](https://huggingface.co/unsloth/FLUX.2-VAE) can be used directly. The decoder accepts both native and Diffusers names. With an attended v73 device, matching DSP library and a server built with `flash-npu-device`, add `"npu_encoder":true` to the manifest to place a subset of Qwen3 projections on Hexagon for `:fast` and `:turbo`. This changes arithmetic. The strict encoder, transformer and decoder use CPU.
 
 ## Generate and edit
 
@@ -86,6 +86,50 @@ req = urllib.request.Request("http://127.0.0.1:8090/v1/images/edits",
 with urllib.request.urlopen(req, timeout=7200) as response:
     result = json.load(response)
 pathlib.Path("green.png").write_bytes(base64.b64decode(result["data"][0]["b64_json"]))
+```
+
+## Returning to Qwen4 after an image
+
+One request lease covers the switch, inference, response and image worker shutdown. On a generation or edit request, the supervisor sends `POST /internal/hibernate` on the chat child's private loopback port using its bearer key. The public proxy does not route that path. A standalone server without a configured key refuses it.
+
+At a request boundary Qwen4 joins expert prewarming, drops the expert cache and FastRPC resources, releases prefill scratch and advises the kernel to discard read-only shard pages with `MADV_DONTNEED`. The graph, repacked dense weights, draft model, KV, recurrent state, session history and WorkspaceSam remain in the original process. The supervisor checks the change in RSS, available memory and no-swap policy before retaining that child. Consecutive image jobs can share the sleeping child. Unsupported engines, failed release or insufficient headroom use the ordinary stop path. A configured prefix cache may help on restart, subject to its existing save thresholds and strict-mode limits.
+
+The next chat request rebuilds the expert cache and reopens the original accelerator profile before inference. A matching conversation can reuse its live prefix. New messages and template suffixes still need prefill. Edited history, context limits and strict-mode taint can limit reuse. Compare `timings.cache_n` with the supervisor's hibernation log and `timings.prompt_n` with the new suffix. See the [live test](lab-notes/V070-CHAT-IMAGE-HIBERNATION.md).
+
+### Codex or local agent recipe
+
+Register a Qwen4 alias named `chat` and the edit-capable `ideogram-46` model above. Give the agent the following Python tool in its workspace. Keep the same message list and session header. Use a path in the workspace for the tool result so the chat history stays small. For Klein generation set `model="klein:fast"` and omit the edit call.
+
+```python
+import base64, json, pathlib, urllib.request
+
+def post(route, **payload):
+    request = urllib.request.Request("http://127.0.0.1:8090/v1/" + route,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "X-Oxe-Session": "project-card"})
+    with urllib.request.urlopen(request, timeout=7200) as response:
+        return json.load(response)
+
+def artwork(prompt, output, source=None, model="ideogram-46"):
+    job = dict(model=model, prompt=prompt, size="512x512", seed=7)
+    if source:
+        job["image"] = [base64.b64encode(pathlib.Path(source).read_bytes()).decode()]
+    result = post("images/edits" if source else "images/generations", **job)
+    pathlib.Path(output).write_bytes(base64.b64decode(result["data"][0]["b64_json"], validate=True))
+    return output
+
+messages = []
+def turn(text):
+    messages.append(dict(role="user", content=text))
+    reply = post("chat/completions", model="chat", messages=messages, temperature=0)
+    messages.append(reply["choices"][0]["message"])
+    print(reply["timings"]["cache_n"], "tokens reused")
+    return messages[-1]["content"]
+
+prompt = turn("Write a short image prompt for a fox logo for our Rust project.")
+artwork(prompt, "fox.png")
+asset = artwork("Use green ink and preserve the silhouette", "logo.png", "fox.png")
+print(turn(f"The tool saved {asset}. Write the README Markdown to embed it."))
 ```
 
 ## Semantics and limits

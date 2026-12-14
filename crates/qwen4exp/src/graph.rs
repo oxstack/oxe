@@ -993,6 +993,15 @@ impl GraphModel {
         })
     }
 
+    /// Discard only the read-only shard mappings. Repacked arenas and GraphCtx state are separate.
+    pub fn release_weight_pages(&self) {
+        for shard in &self.maps {
+            // SAFETY: same live mapping and length used by Mapped::drop. MAP_SHARED and
+            // PROT_READ ensure that future faults recover identical bytes from the file.
+            unsafe { libc::madvise(shard.ptr.cast(), shard.len, libc::MADV_DONTNEED) };
+        }
+    }
+
     /// Release clean mmap PTEs on cold PLE / `token_embd.weight` shard mappings shadowed by
     /// `PleIo` O_DIRECT and `fg_tok_cache` (read-only page-aligned `MADV_DONTNEED`).
     pub fn release_cold_mmap_pages(&self) {

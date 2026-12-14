@@ -92,6 +92,11 @@ model="{root}/image.json"
             except ConnectionRefusedError:
                 time.sleep(0.05)
         assert {"art", "art:fast", "art:turbo", "chat"} <= ids
+        # The supervisor must never forward internal child controls.
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", "/internal/hibernate", b"")
+        assert conn.getresponse().status == 404
+        conn.close()
         chat = {"model": "chat", "prompt": "a", "max_tokens": 1}
         request("completions", chat)
         gen = "images/generations"
