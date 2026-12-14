@@ -1046,8 +1046,29 @@ pub(crate) struct Sidecar {
     image: gguf::oxe2::DenseImage,
     count: usize,
     streaming: AtomicBool,
+    panel_lanes: usize,
     // Whole pages inside the corresponding immutable native cache tensors.
     packed_pages: Vec<std::ops::Range<usize>>,
+}
+
+// Keep a single weight layout throughout an adaptive verify sequence.
+// Switching on every small/large step would repeatedly discard and refault
+// both mappings. The X1 resident kernels win above these continuous ranges
+// (see docs/lab-notes/X-ELITE-WAVE7-OXE2-LIVE.md).
+fn is_x1_elite(compatible: &[u8]) -> bool {
+    compatible.split(|&b| b == 0).any(|s| s == b"qcom,x1e80100")
+}
+
+fn panel_lanes(compatible: &[u8], q6_only: bool) -> usize {
+    if is_x1_elite(compatible) {
+        if q6_only {
+            4
+        } else {
+            2
+        }
+    } else {
+        16
+    }
 }
 
 fn sidecar_image(
@@ -1119,10 +1140,14 @@ impl Sidecar {
                 // SAFETY: visit clips every chunk to the requested range.
                 *dst = unsafe { std::slice::from_raw_parts_mut(src.add(offset), chunk.rows.len()) };
             }
-            // Indexed SDOT won on compact Q6 and small Q4 tiles. Wide Q4
-            // combines SDOT with i8mm minimum corrections when supported.
-            let mixed = matches!(chunk.kind, gguf::oxe2::Kind::Q4) && acts.len() >= 5;
-            kernels_sys::wave5::stream_lanes(&chunk, &a[..acts.len()], &mut y[..outs.len()], mixed)
+            let q4 = matches!(chunk.kind, gguf::oxe2::Kind::Q4);
+            // X1 benefits from paired activations at Q4 M=2 and Q6 M=4.
+            let i8mm = if self.panel_lanes < 16 {
+                q4 || acts.len() == 4
+            } else {
+                q4 && acts.len() >= 5
+            };
+            kernels_sys::wave5::stream_lanes(&chunk, &a[..acts.len()], &mut y[..outs.len()], i8mm)
         })
     }
 
@@ -1197,6 +1222,18 @@ impl WeightStore {
             return Self::load_ids(g, Self::ids(plan), Some(plan.embd), opt, "");
         };
         let ids = Self::ids(plan);
+        let compatible =
+            std::fs::read("/sys/firmware/devicetree/base/compatible").unwrap_or_default();
+        // MiniCPM5 on X1 faults large, disjoint expert working sets when
+        // prefill and decode alternate layouts. Keep the native backing
+        // policy and bit-plane head after mandatory verification above.
+        if plan.desc.arch == "minicpm5_moe" && is_x1_elite(&compatible) {
+            drop(image);
+            if opt.progress {
+                eprintln!("load: verified OXE2 v2, using native MiniCPM5 weights on X1 Elite");
+            }
+            return Self::load_ids(g, ids, Some(plan.embd), opt, "");
+        }
         let names: Vec<_> = ids
             .iter()
             .filter_map(|&id| {
@@ -1245,7 +1282,14 @@ impl WeightStore {
                 u32::try_from(index + 1).map_err(|_| "too many OXE2 projections")?,
             );
         }
+        let q6_only = names
+            .iter()
+            .all(|&(id, _)| matches!(store.get(id).layout, Layout::Packed(QType::Q6K)));
+        // Validation leaves the final windows mapped. Start with the native
+        // layout resident even when this engine never switches to panels.
+        image.release_pages();
         store.sidecar = Some(Box::new(Sidecar {
+            panel_lanes: panel_lanes(&compatible, q6_only),
             image,
             count: names.len(),
             streaming: AtomicBool::new(false),
@@ -1258,6 +1302,15 @@ impl WeightStore {
             );
         }
         Ok(store)
+    }
+
+    /// Whether this engine's verify capacity permits direct panel reads.
+    /// On X1 keep wide engines on native weights even during short steps.
+    #[inline]
+    pub fn streams_for_capacity(&self, capacity: usize) -> bool {
+        self.sidecar
+            .as_ref()
+            .is_some_and(|s| s.panel_lanes == 16 || capacity <= s.panel_lanes)
     }
 
     /// Called by the owner before starting workers. Keep consecutive jobs
@@ -1289,8 +1342,8 @@ impl WeightStore {
         sidecar.streaming.store(streaming, Relaxed);
     }
 
-    pub(crate) fn streams(&self, w: &WeightRef) -> bool {
-        w.projection.is_some()
+    pub(crate) fn streams(&self, w: &WeightRef, capacity: usize) -> bool {
+        w.projection.is_some() && self.streams_for_capacity(capacity)
     }
 
     /// Number of loaded projections with at least one streaming panel.
@@ -2322,6 +2375,15 @@ mod real_native_reader_tests {
 #[cfg(test)]
 mod n1_tests {
     use super::*;
+
+    #[test]
+    fn x1_panel_limits_are_specific_to_the_soc_and_layout() {
+        let yoga = b"lenovo,yoga-slim7x\0qcom,x1e80100\0";
+        assert_eq!(panel_lanes(yoga, true), 4);
+        assert_eq!(panel_lanes(yoga, false), 2);
+        assert_eq!(panel_lanes(b"other,qcom,x1e80100\0", true), 16);
+        assert_eq!(panel_lanes(b"", false), 16);
+    }
 
     fn f32_ref(ptr: usize, bytes: usize) -> WeightRef {
         WeightRef {

@@ -133,29 +133,16 @@ pub fn norm(
         let n = lanes[0].x.len();
         let add = lanes[0].add.is_some();
         assert!(n > 0 && n.is_multiple_of(256) && w.len() >= n && tile.len() >= 256);
-        let mut rows = [Row {
-            x: std::ptr::null_mut(),
-            add: std::ptr::null(),
-            packed: std::ptr::null_mut(),
-        }; 16];
-        for (r, l) in rows.iter_mut().zip(lanes.iter_mut()) {
+        let row = |l: &mut Lane<'_>| {
             assert!(l.x.len() == n && l.packed.len() >= crate::ActType::Q8K.bytes(n));
             assert_eq!(l.add.map(|a| a.len()), add.then_some(n));
-            *r = Row {
+            Row {
                 x: l.x.as_mut_ptr(),
                 add: l.add.map_or(std::ptr::null(), |a| a.as_ptr()),
                 packed: l.packed.as_mut_ptr(),
-            };
-        }
-        let mut pending = &rows[..lanes.len()];
-        while !pending.is_empty() {
-            let count = if pending.len() >= 8 {
-                8
-            } else {
-                pending.len().min(4)
-            };
-            let (group, tail) = pending.split_at(count);
-            pending = tail;
+            }
+        };
+        let mut run = |group: &[Row]| {
             // SAFETY: rows are disjoint and sized above, including the optional addends.
             unsafe {
                 oxe_w5_norm(
@@ -167,6 +154,28 @@ pub fn norm(
                     projections.as_ptr(),
                     eps,
                 )
+            }
+        };
+        // Decode needs only one descriptor. Clearing a 16-entry table
+        // costs more than the packing gain on short Oryon rows.
+        if let [lane] = lanes {
+            run(&[row(lane)]);
+            return true;
+        }
+        let mut rows = [Row {
+            x: std::ptr::null_mut(),
+            add: std::ptr::null(),
+            packed: std::ptr::null_mut(),
+        }; 8];
+        for chunk in lanes.chunks_mut(8) {
+            for (r, l) in rows.iter_mut().zip(chunk.iter_mut()) {
+                *r = row(l);
+            }
+            let group = &rows[..chunk.len()];
+            if group.len() == 8 {
+                run(group);
+            } else {
+                group.chunks(4).for_each(&mut run);
             }
         }
         return true;

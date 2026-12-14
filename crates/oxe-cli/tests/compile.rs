@@ -335,7 +335,9 @@ fn dense_serving() {
     model::testkit::mini_dense_model(&source);
     let g = Gguf::open(&source).unwrap();
     #[cfg(target_arch = "aarch64")]
-    let baseline = decode(&source, &dir, false);
+    let baseline = decode(&source, &dir, false, 16);
+    #[cfg(target_arch = "aarch64")]
+    let narrow = decode(&source, &dir, false, 2);
     run(&dir, &["--dense", "tiny.gguf", "--out", "tiny.oxe2"], true);
     run(
         &dir,
@@ -392,8 +394,9 @@ fn dense_serving() {
     drop(image);
     #[cfg(target_arch = "aarch64")]
     {
-        assert_eq!(baseline, decode(&path, &dir, true));
-        assert_eq!(baseline, decode(&source, &dir, true));
+        assert_eq!(baseline, decode(&path, &dir, true, 16));
+        assert_eq!(baseline, decode(&source, &dir, true, 16));
+        assert_eq!(narrow, decode(&source, &dir, true, 2));
         let cache = |mode: &str, file: &str| {
             Command::new(env!("CARGO_BIN_EXE_oxe"))
                 .current_dir(&dir)
@@ -435,7 +438,7 @@ fn dense_serving() {
         let stale = dir.join("other.oxe2");
         fs::hard_link(&path, &stale).unwrap();
         assert!(model::load::open(&stale, 1, 512, &Default::default()).is_err());
-        decode(&other, &dir, false);
+        decode(&other, &dir, false, 16);
     }
     let mut bytes = fs::read(&path).unwrap();
     bytes[52] ^= 1; // corrupt header CRC, repair outer digest
@@ -449,7 +452,7 @@ fn dense_serving() {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
+fn decode(model: &Path, dir: &Path, compiled: bool, capacity: usize) -> Vec<u32> {
     use model::{
         engine::{Engine, EngineConfig, EngineOptions},
         weights::LoadOptions,
@@ -474,7 +477,7 @@ fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
             profile: false,
         },
         EngineOptions {
-            verify_lanes: 16,
+            verify_lanes: capacity,
             ..Default::default()
         },
     )
@@ -515,25 +518,27 @@ fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
             }
         }
     };
-    check_residency(true);
+    let direct = loaded.ws.streams_for_capacity(capacity);
+    assert!(capacity > 2 || !compiled || !kernels_sys::fused::enabled() || direct);
+    check_residency(direct);
     bits.push(engine.prefill(&pool, &[3, 4, 5], 16).unwrap());
     bits.extend(engine.logits().iter().map(|v| v.to_bits()));
     check_residency(false);
     bits.push(engine.step(&pool, 6));
     bits.extend(engine.logits().iter().map(|v| v.to_bits()));
-    check_residency(true);
-    for n in [2, 3, 4, 8, 15, 16] {
+    check_residency(direct);
+    for n in 2..=capacity {
         let tokens: Vec<_> = (0..n).map(|i| (i % 7 + 1) as u32).collect();
         bits.extend_from_slice(&engine.verify(&pool, &tokens)[..n]);
         for lane in 0..n {
             bits.extend(engine.logits_lane(lane).iter().map(|v| v.to_bits()));
         }
         engine.commit(n);
-        check_residency(true);
+        check_residency(direct);
     }
     bits.push(engine.step(&pool, 9));
     bits.extend(engine.logits().iter().map(|v| v.to_bits()));
-    check_residency(true);
+    check_residency(direct);
     bits
 }
 
