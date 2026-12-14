@@ -112,6 +112,31 @@ impl GenParams {
             .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    /// Dense prefill quantizes complete four-row groups differently from
+    /// its GEMV tail. A branch inside a prompt must restart on the cold
+    /// group grid, relative to the most recent split and ubatch.
+    fn prefill_rewind(
+        &self,
+        limit: usize,
+        n: usize,
+        ubatch: usize,
+        messages: bool,
+        pre_think: bool,
+    ) -> usize {
+        let base = self
+            .msg_starts
+            .iter()
+            .copied()
+            .chain(self.first_user)
+            .filter(|_| messages)
+            .chain(self.pre_think.filter(|_| pre_think))
+            .filter(|&x| x <= limit && x < n - 1)
+            .max()
+            .unwrap_or(0);
+        let in_ubatch = (limit - base) % ubatch;
+        limit - in_ubatch % 4
+    }
+
     fn note_progress(&self, done: usize, total: Option<usize>) {
         if let Some(pr) = &self.progress {
             if let Some(t) = total {
@@ -2918,6 +2943,10 @@ impl<E: Engine> Worker<E> {
         // `load_cancellable_cow` skips the shared leading blocks in 0.00 ms!
         let mut deferred_reset = false;
         let mut pre_plan: Option<(Vec<RestoreSrc>, Option<crate::state_store::Plan>)> = None;
+        let msg_split = self.msg_split;
+        let pre_think = self.cache.max_pre > 0;
+        let u = self.ubatch.max(1);
+        let align = |limit| p.prefill_rewind(limit, prompt.len(), u, msg_split, pre_think);
         let mut n_cached = if p.cache_prompt
             && self.engine.kv_row_bytes() > 0
             && self.states.as_ref().is_some_and(|s| s.budget > 0)
@@ -2940,12 +2969,17 @@ impl<E: Engine> Worker<E> {
                 pre_plan = Some((order, sp));
                 0
             } else {
-                self.cache
-                    .prepare_with_taint(&mut self.engine, prompt, p.cache_prompt, reuse)?
+                self.cache.prepare_aligned(
+                    &mut self.engine,
+                    prompt,
+                    p.cache_prompt,
+                    reuse,
+                    align,
+                )?
             }
         } else {
             self.cache
-                .prepare_with_taint(&mut self.engine, prompt, p.cache_prompt, reuse)?
+                .prepare_aligned(&mut self.engine, prompt, p.cache_prompt, reuse, align)?
         };
         self.last_first_user = p.first_user;
         if pre.is_some() && n_cached > 0 {
@@ -3092,13 +3126,11 @@ impl<E: Engine> Worker<E> {
         // cancel cuts (prefill_chunks): on the grid schedule the checkpoint grid `base + k*u`; on the
         // message schedule each segment's own start (segments start at message starts and the
         // engine chunks a call by `u` from its start), so a cut never moves a ubatch boundary
-        let u = self.ubatch.max(1);
         let grid_base = if self.cache.clean && n_cached % u == 0 {
             0
         } else {
             n_cached
         };
-        let msg_split = self.msg_split;
         // past an exact point off the lattice the state is no longer that of a cold grid prefill
         let mut off_grid = false;
         for (pos, prio) in splits {
@@ -4853,6 +4885,23 @@ mod v055_ttft_tests {
     use crate::prefix_store::PrefixStore;
     use crate::sampling::SamplingParams;
     use crate::tests_echo::synth_tokenizer;
+
+    #[test]
+    fn prefill_rewind_follows_cold_splits() {
+        let p = GenParams {
+            first_user: Some(891),
+            msg_starts: vec![1, 911, 919],
+            pre_think: Some(917),
+            ..Default::default()
+        };
+        let rewind = |limit, u, messages, think| p.prefill_rewind(limit, 920, u, messages, think);
+        assert_eq!(rewind(897, 2048, true, true), 895);
+        assert_eq!(rewind(897, 2048, false, true), 896);
+        assert_eq!(rewind(903, 10, true, true), 901);
+        assert_eq!(rewind(911, 2048, true, true), 911);
+        assert_eq!(rewind(919, 2048, true, true), 917);
+        assert_eq!(rewind(918, 2048, true, false), 915);
+    }
 
     #[test]
     fn horizon_edit_window() {
