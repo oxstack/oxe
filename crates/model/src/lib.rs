@@ -37,3 +37,16 @@ mod tests;
 
 #[cfg(feature = "npu-prefill")]
 pub(crate) mod cpu_recurrent;
+
+/// Experimental private target with its own bounded KV and no strict-state export.
+#[cfg(feature = "resident")]
+pub fn resident_target(
+    path: &std::path::Path,
+    compact: bool,
+) -> Result<oxe_gpu::resident::Resident, Box<dyn std::error::Error>> {
+    let file = gguf::Gguf::open(path)?;
+    let budget = weights::mem_available_bytes()
+        .ok_or("memory budget unavailable")?
+        .saturating_sub(1536 << 20);
+    oxe_gpu::resident::Resident::open(&file, budget, compact)
+}

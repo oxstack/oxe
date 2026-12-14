@@ -7,6 +7,7 @@ publish.workspace = true
 description = "qwen35moe descriptor, load-time repack, static per-token plan and the M0 timing executor"
 
 [features]
+resident = ["dep:oxe-gpu", "oxe-gpu/jit"]
 llm-vulkan = ["dep:oxe-gpu", "oxe-gpu/image"]
 hyperdrive = ["dep:oxe-gpu", "oxe-gpu/hyperdrive", "npu-prefill"]
 npu-prefill = []
@@ -31,3 +32,7 @@ tokenizer = { path = "../tokenizer" }
 [[example]]
 name = "vulkan_llm"
 required-features = ["llm-vulkan"]
+
+[[example]]
+name = "resident"
+required-features = ["resident"]
