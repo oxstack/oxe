@@ -1,0 +1,929 @@
+{
+  "scheduling_trial": {
+    "m2129": {
+      "vocab": 130560,
+      "token_sha256": "1db86642b08f1f78780fa40721198c2180b578a703b522c07d6aff780c8ba01e",
+      "logit_sha256": "118565aec13f4ae16151a79ec18b3610d5c5d1f359295fc1a6c02a2c2f05261a",
+      "15-a": {
+        "prefill": 562.9412806698637,
+        "decode": 63.83166913651489,
+        "VmHWM_KiB": 10855604,
+        "residual_ms": 1.918,
+        "fmt": "w8",
+        "moe_calls": 259,
+        "moe_experts": 4696,
+        "moe_zero_copy_experts": 4696,
+        "moe_hot_slots_per_layer": 161,
+        "moe_w4a8_layers": 27,
+        "cycles": {
+          "gemm": [
+            112,
+            418849569,
+            374666233,
+            3271179,
+            17051031
+          ],
+          "batch": [
+            2,
+            37964615,
+            26789065,
+            7287478,
+            1482474
+          ],
+          "attn": [
+            28,
+            255370524,
+            68198808,
+            135561019,
+            781883
+          ],
+          "moe": [
+            259,
+            855964718,
+            319082280,
+            333369147,
+            22283629
+          ]
+        }
+      },
+      "15-t": {
+        "prefill": 390.1159743255138,
+        "decode": 64.7408638304404,
+        "VmHWM_KiB": 11263284,
+        "residual_ms": 1.956,
+        "fmt": "w8",
+        "moe_calls": 259,
+        "moe_experts": 4696,
+        "moe_zero_copy_experts": 4307,
+        "moe_hot_slots_per_layer": 126,
+        "moe_w4a8_layers": 27
+      },
+      "trial-a": {
+        "prefill": 574.7562547204878,
+        "decode": 39.713270714948344,
+        "VmHWM_KiB": 10894740,
+        "residual_ms": 1.836,
+        "fmt": "w8",
+        "moe_calls": 259,
+        "moe_experts": 4696,
+        "moe_zero_copy_experts": 4696,
+        "moe_hot_slots_per_layer": 161,
+        "moe_w4a8_layers": 27,
+        "cycles": {
+          "gemm": [
+            112,
+            418683075,
+            374671609,
+            3264153,
+            16931857
+          ],
+          "batch": [
+            2,
+            37970962,
+            26786266,
+            7284898,
+            1492096
+          ],
+          "attn": [
+            28,
+            255349293,
+            68207994,
+            135602288,
+            820078
+          ],
+          "moe": [
+            259,
+            873983897,
+            319412650,
+            351840970,
+            22063956
+          ]
+        }
+      },
+      "trial-t": {
+        "prefill": 609.2089675169713,
+        "decode": 60.50019951621352,
+        "VmHWM_KiB": 11062340,
+        "residual_ms": 1.751,
+        "fmt": "w8",
+        "moe_calls": 259,
+        "moe_experts": 4696,
+        "moe_zero_copy_experts": 4696,
+        "moe_hot_slots_per_layer": 161,
+        "moe_w4a8_layers": 27
+      }
+    },
+    "m4064": {
+      "vocab": 130560,
+      "token_sha256": "a2dd78205f852539a67210ef6e18112151f00780f3e06d4dd193700146a2ad46",
+      "logit_sha256": "a2ac4a481eb6064b44566fa1ea90089c5001be4c6b11629d2b6b9f5520400d1b",
+      "15-a": {
+        "prefill": 466.589509600639,
+        "decode": 43.787974269252175,
+        "VmHWM_KiB": 11754560,
+        "residual_ms": 2.024,
+        "fmt": "w8",
+        "moe_calls": 727,
+        "moe_experts": 10080,
+        "moe_zero_copy_experts": 10080,
+        "moe_hot_slots_per_layer": 161,
+        "moe_w4a8_layers": 27,
+        "cycles": {
+          "gemm": [
+            112,
+            791667766,
+            700541437,
+            6672913,
+            34199298
+          ],
+          "batch": [
+            2,
+            19542028,
+            16179911,
+            374870,
+            1523557
+          ],
+          "attn": [
+            28,
+            867576454,
+            259926251,
+            477452520,
+            1057335
+          ],
+          "moe": [
+            468,
+            1662298525,
+            591622696,
+            632502122,
+            48875106
+          ]
+        }
+      },
+      "15-t": {
+        "prefill": 446.1819590173411,
+        "decode": 43.55158069203965,
+        "VmHWM_KiB": 12116580,
+        "residual_ms": 2.798,
+        "fmt": "w8",
+        "moe_calls": 727,
+        "moe_experts": 10080,
+        "moe_zero_copy_experts": 9282,
+        "moe_hot_slots_per_layer": 126,
+        "moe_w4a8_layers": 27
+      },
+      "trial-a": {
+        "prefill": 468.8122552595557,
+        "decode": 43.467797729674025,
+        "VmHWM_KiB": 11809548,
+        "residual_ms": 1.672,
+        "fmt": "w8",
+        "moe_calls": 727,
+        "moe_experts": 10080,
+        "moe_zero_copy_experts": 10080,
+        "moe_hot_slots_per_layer": 161,
+        "moe_w4a8_layers": 27,
+        "cycles": {
+          "gemm": [
+            112,
+            791608820,
+            700522000,
+            6685288,
+            34170708
+          ],
+          "batch": [
+            2,
+            19535714,
+            16187065,
+            368602,
+            1523788
+          ],
+          "attn": [
+            28,
+            867577136,
+            259960455,
+            477516337,
+            1071276
+          ],
+          "moe": [
+            468,
+            1685950895,
+            592311788,
+            657593711,
+            47812470
+          ]
+        }
+      },
+      "trial-t": {
+        "prefill": 489.1809564332306,
+        "decode": 39.33631868019622,
+        "VmHWM_KiB": 11957880,
+        "residual_ms": 2.452,
+        "fmt": "w8",
+        "moe_calls": 727,
+        "moe_experts": 10080,
+        "moe_zero_copy_experts": 10080,
+        "moe_hot_slots_per_layer": 161,
+        "moe_w4a8_layers": 27
+      }
+    },
+    "n2414": {
+      "vocab": 166144,
+      "token_sha256": "5e74918e0d908a0338b20a38d3da68c0038c4b9590fe429092d4025055c7e898",
+      "logit_sha256": "25beb99901224cb673cd8b84b0092e07269b6758185743fa108abfa47f10cf4c",
+      "15-a": {
+        "prefill": 181.51180988398474,
+        "decode": 11.416669807625093,
+        "VmHWM_KiB": 6582664,
+        "residual_ms": 2.327,
+        "fmt": "w8a8-3p-swiglu",
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 0,
+        "moe_w4a8_layers": 0,
+        "cycles": {
+          "batch": [
+            174,
+            13754824289,
+            2199644110,
+            11404776749,
+            36128218
+          ],
+          "w8a8": [
+            88,
+            2182912026,
+            329468202,
+            1823817184,
+            6959442
+          ],
+          "attn": [
+            44,
+            575612036,
+            128146747,
+            291240043,
+            3053856
+          ]
+        }
+      },
+      "15-t": {
+        "prefill": 182.74701637054162,
+        "decode": 11.476735608076313,
+        "VmHWM_KiB": 6539344,
+        "residual_ms": 1.954,
+        "fmt": "w8a8-3p-swiglu",
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 0,
+        "moe_w4a8_layers": 0
+      },
+      "trial-a": {
+        "prefill": 332.5648033044527,
+        "decode": 11.092423226399358,
+        "VmHWM_KiB": 6301376,
+        "residual_ms": 1.735,
+        "fmt": "w8a8-3p-swiglu",
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 0,
+        "moe_w4a8_layers": 0,
+        "cycles": {
+          "batch": [
+            174,
+            4884442809,
+            2214126020,
+            2520335582,
+            34408913
+          ],
+          "w8a8": [
+            88,
+            814224036,
+            332165618,
+            452056117,
+            6644539
+          ],
+          "attn": [
+            44,
+            575335843,
+            128169082,
+            291014028,
+            3097557
+          ]
+        }
+      },
+      "trial-t": {
+        "prefill": 343.2494291215269,
+        "decode": 11.71447763238682,
+        "VmHWM_KiB": 6574696,
+        "residual_ms": 1.686,
+        "fmt": "w8a8-3p-swiglu",
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 0,
+        "moe_w4a8_layers": 0
+      }
+    },
+    "q5548": {
+      "vocab": 248320,
+      "token_sha256": "aeea6931da2bd95ff3094df2e9ef3db02586c7709ff9cdd0bee8b2263c4c8e47",
+      "logit_sha256": "6dfc54898533b4a3d98991205ad55d385971b38ff345499b102a921950b41c22",
+      "15-a": {
+        "prefill": 185.654803003919,
+        "decode": 15.318348809923524,
+        "VmHWM_KiB": 19770836,
+        "residual_ms": 8.729,
+        "cycles": {
+          "hc": [
+            684,
+            4130654069,
+            688456627,
+            3148159713,
+            231978873
+          ],
+          "gemm": [
+            543,
+            2007881877,
+            1792454683,
+            11509637,
+            78823808
+          ],
+          "moe": [
+            671,
+            4635421946,
+            1286081633,
+            2858715169,
+            80978560
+          ],
+          "attn": [
+            20,
+            156891701,
+            58162034,
+            69186772,
+            898514
+          ]
+        },
+        "min_resident": 228,
+        "fmt": "w8"
+      },
+      "15-t": {
+        "prefill": 181.2697610392343,
+        "decode": 14.83389335044145,
+        "VmHWM_KiB": 19882800,
+        "residual_ms": 3.363,
+        "min_resident": 227,
+        "fmt": "w8"
+      },
+      "trial-a": {
+        "prefill": 174.3162399027999,
+        "decode": 17.523910914005622,
+        "VmHWM_KiB": 20190832,
+        "residual_ms": 2.786,
+        "cycles": {
+          "hc": [
+            684,
+            4128617157,
+            688477997,
+            3146678988,
+            232033117
+          ],
+          "gemm": [
+            543,
+            2007728855,
+            1792381745,
+            12024272,
+            78050566
+          ],
+          "moe": [
+            671,
+            4636569323,
+            1285899232,
+            2858593634,
+            80373755
+          ],
+          "attn": [
+            20,
+            156885667,
+            58141550,
+            69249404,
+            858340
+          ]
+        },
+        "min_resident": 232,
+        "fmt": "w8"
+      },
+      "trial-t": {
+        "prefill": 186.98820013072927,
+        "decode": 17.36082903112861,
+        "VmHWM_KiB": 20130048,
+        "residual_ms": 3.76,
+        "min_resident": 232,
+        "fmt": "w8"
+      }
+    }
+  },
+  "selected": {
+    "m2129": {
+      "vocab": 130560,
+      "token_sha256": "1db86642b08f1f78780fa40721198c2180b578a703b522c07d6aff780c8ba01e",
+      "logit_sha256": "118565aec13f4ae16151a79ec18b3610d5c5d1f359295fc1a6c02a2c2f05261a",
+      "15-a": {
+        "prefill": 389.2501849644569,
+        "decode": 59.00113903665614,
+        "VmHWM_KiB": 11103716,
+        "residual_ms": 1.682,
+        "fmt": "w8",
+        "moe_calls": 259,
+        "moe_experts": 4696,
+        "moe_zero_copy_experts": 4307,
+        "moe_hot_slots_per_layer": 126,
+        "moe_w4a8_layers": 27,
+        "cycles": {
+          "gemm": [
+            112,
+            418946940,
+            374642593,
+            3249394,
+            17240435
+          ],
+          "batch": [
+            2,
+            37977623,
+            26784042,
+            7294431,
+            1492848
+          ],
+          "attn": [
+            28,
+            255151308,
+            68194910,
+            135462180,
+            751012
+          ],
+          "moe": [
+            259,
+            855256936,
+            318962101,
+            333085713,
+            22043155
+          ]
+        }
+      },
+      "15-t": {
+        "prefill": 757.8568138077969,
+        "decode": 63.73024330592395,
+        "VmHWM_KiB": 11260448,
+        "residual_ms": 1.499,
+        "fmt": "w8",
+        "moe_calls": 259,
+        "moe_experts": 4696,
+        "moe_zero_copy_experts": 4696,
+        "moe_hot_slots_per_layer": 161,
+        "moe_w4a8_layers": 27
+      },
+      "20-a": {
+        "prefill": 401.9681255121074,
+        "decode": 61.466470327279985,
+        "VmHWM_KiB": 11084884,
+        "residual_ms": 2.077,
+        "fmt": "w8",
+        "moe_calls": 259,
+        "moe_experts": 4696,
+        "moe_zero_copy_experts": 4307,
+        "moe_hot_slots_per_layer": 126,
+        "moe_w4a8_layers": 27,
+        "cycles": {
+          "gemm": [
+            112,
+            418802249,
+            374653444,
+            3247067,
+            17193968
+          ],
+          "batch": [
+            2,
+            37989158,
+            26782982,
+            7301479,
+            1490521
+          ],
+          "attn": [
+            28,
+            255266562,
+            68206883,
+            135548842,
+            770575
+          ],
+          "moe": [
+            259,
+            865052366,
+            319737941,
+            342313650,
+            22319502
+          ]
+        }
+      },
+      "20-t": {
+        "prefill": 670.4468203005538,
+        "decode": 64.66449673691453,
+        "VmHWM_KiB": 11168992,
+        "residual_ms": 1.601,
+        "fmt": "w8",
+        "moe_calls": 259,
+        "moe_experts": 4696,
+        "moe_zero_copy_experts": 4696,
+        "moe_hot_slots_per_layer": 161,
+        "moe_w4a8_layers": 27
+      }
+    },
+    "m4064": {
+      "vocab": 130560,
+      "token_sha256": "39b27c94122a533d913b72b4047fc27560df85184309cee0ade2ba85e6c26890",
+      "logit_sha256": "3f3f732e6c66a5f6d121dc2bb90010b51c59e15eabde4fe8fef76e9c0247dad8",
+      "15-a": {
+        "prefill": 458.8183413177918,
+        "decode": 43.24071434966936,
+        "VmHWM_KiB": 11859964,
+        "residual_ms": 2.332,
+        "fmt": "w8",
+        "moe_calls": 727,
+        "moe_experts": 10011,
+        "moe_zero_copy_experts": 9262,
+        "moe_hot_slots_per_layer": 126,
+        "moe_w4a8_layers": 27,
+        "cycles": {
+          "gemm": [
+            112,
+            791902615,
+            700565709,
+            6637377,
+            34623864
+          ],
+          "batch": [
+            2,
+            19555026,
+            16186768,
+            373747,
+            1534755
+          ],
+          "attn": [
+            28,
+            867573911,
+            259865180,
+            477610640,
+            1116251
+          ],
+          "moe": [
+            468,
+            1665669524,
+            590457552,
+            634604201,
+            48180921
+          ]
+        }
+      },
+      "15-t": {
+        "prefill": 483.93009602994283,
+        "decode": 37.99740904111618,
+        "VmHWM_KiB": 12053444,
+        "residual_ms": 2.031,
+        "fmt": "w8",
+        "moe_calls": 727,
+        "moe_experts": 10011,
+        "moe_zero_copy_experts": 10011,
+        "moe_hot_slots_per_layer": 161,
+        "moe_w4a8_layers": 27
+      },
+      "20-a": {
+        "prefill": 447.5743273100646,
+        "decode": 43.29056906535301,
+        "VmHWM_KiB": 11960748,
+        "residual_ms": 2.069,
+        "fmt": "w8",
+        "moe_calls": 727,
+        "moe_experts": 10011,
+        "moe_zero_copy_experts": 9262,
+        "moe_hot_slots_per_layer": 126,
+        "moe_w4a8_layers": 27,
+        "cycles": {
+          "gemm": [
+            112,
+            791667815,
+            700488955,
+            6645354,
+            34465563
+          ],
+          "batch": [
+            2,
+            19547254,
+            16173773,
+            367595,
+            1540256
+          ],
+          "attn": [
+            28,
+            867277684,
+            259815337,
+            477406497,
+            1118145
+          ],
+          "moe": [
+            468,
+            1675410621,
+            591168264,
+            644819178,
+            47945966
+          ]
+        }
+      },
+      "20-t": {
+        "prefill": 494.20049673342027,
+        "decode": 22.6267080945937,
+        "VmHWM_KiB": 11959976,
+        "residual_ms": 1.986,
+        "fmt": "w8",
+        "moe_calls": 727,
+        "moe_experts": 10011,
+        "moe_zero_copy_experts": 10011,
+        "moe_hot_slots_per_layer": 161,
+        "moe_w4a8_layers": 27
+      }
+    },
+    "n2414": {
+      "vocab": 166144,
+      "token_sha256": "5e74918e0d908a0338b20a38d3da68c0038c4b9590fe429092d4025055c7e898",
+      "logit_sha256": "25beb99901224cb673cd8b84b0092e07269b6758185743fa108abfa47f10cf4c",
+      "15-a": {
+        "prefill": 185.28263338061527,
+        "decode": 10.597949137401656,
+        "VmHWM_KiB": 6674428,
+        "residual_ms": 1.874,
+        "fmt": "w8a8-3p-swiglu",
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 0,
+        "moe_w4a8_layers": 0,
+        "cycles": {
+          "batch": [
+            174,
+            13756012758,
+            2199645168,
+            11405940629,
+            36162160
+          ],
+          "w8a8": [
+            88,
+            2182420053,
+            329440473,
+            1823353027,
+            6965701
+          ],
+          "attn": [
+            44,
+            575402389,
+            128162089,
+            291117656,
+            3027481
+          ]
+        }
+      },
+      "15-t": {
+        "prefill": 185.7597324022554,
+        "decode": 11.684699158705167,
+        "VmHWM_KiB": 6689828,
+        "residual_ms": 1.738,
+        "fmt": "w8a8-3p-swiglu",
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 0,
+        "moe_w4a8_layers": 0
+      },
+      "20-a": {
+        "prefill": 367.54955604432143,
+        "decode": 11.46907732603325,
+        "VmHWM_KiB": 6674820,
+        "residual_ms": 2.006,
+        "fmt": "w8a8-3p-swiglu",
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 0,
+        "moe_w4a8_layers": 0,
+        "cycles": {
+          "batch": [
+            174,
+            4884331428,
+            2213988580,
+            2520492653,
+            34338070
+          ],
+          "w8a8": [
+            88,
+            814265993,
+            332105362,
+            452144388,
+            6650325
+          ],
+          "attn": [
+            44,
+            575601900,
+            128147585,
+            291275659,
+            3061270
+          ]
+        }
+      },
+      "20-t": {
+        "prefill": 359.9246781421464,
+        "decode": 11.734406953340184,
+        "VmHWM_KiB": 6678264,
+        "residual_ms": 1.894,
+        "fmt": "w8a8-3p-swiglu",
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 0,
+        "moe_w4a8_layers": 0
+      }
+    },
+    "q5548": {
+      "vocab": 248320,
+      "token_sha256": "aeea6931da2bd95ff3094df2e9ef3db02586c7709ff9cdd0bee8b2263c4c8e47",
+      "logit_sha256": "6dfc54898533b4a3d98991205ad55d385971b38ff345499b102a921950b41c22",
+      "15-a": {
+        "prefill": 183.91940274597664,
+        "decode": 14.71150156961914,
+        "VmHWM_KiB": 19643016,
+        "residual_ms": 4.124,
+        "cycles": {
+          "hc": [
+            684,
+            4124748603,
+            688408872,
+            3143052469,
+            231390733
+          ],
+          "gemm": [
+            543,
+            2007693460,
+            1792451971,
+            11481027,
+            78734764
+          ],
+          "moe": [
+            671,
+            4634350634,
+            1285710107,
+            2859062806,
+            79877001
+          ],
+          "attn": [
+            20,
+            156935794,
+            58176381,
+            69224521,
+            904024
+          ]
+        },
+        "min_resident": 223,
+        "fmt": "w8"
+      },
+      "15-t": {
+        "prefill": 201.9219552755077,
+        "decode": 15.469520096881547,
+        "VmHWM_KiB": 19843340,
+        "residual_ms": 2.435,
+        "min_resident": 226,
+        "fmt": "w8"
+      },
+      "20-a": {
+        "prefill": 183.5090952725185,
+        "decode": 8.151758040474316,
+        "VmHWM_KiB": 19871764,
+        "residual_ms": 2.57,
+        "cycles": {
+          "hc": [
+            684,
+            4129696763,
+            688475753,
+            3147795494,
+            231980260
+          ],
+          "gemm": [
+            543,
+            2008335826,
+            1792517610,
+            11502356,
+            79380079
+          ],
+          "moe": [
+            671,
+            4637012431,
+            1285411202,
+            2860445334,
+            81730492
+          ],
+          "attn": [
+            20,
+            156856152,
+            58158961,
+            69117580,
+            921206
+          ]
+        },
+        "min_resident": 227,
+        "fmt": "w8"
+      },
+      "20-t": {
+        "prefill": 199.00283211798782,
+        "decode": 12.517407489192438,
+        "VmHWM_KiB": 19733248,
+        "residual_ms": 2.665,
+        "min_resident": 224,
+        "fmt": "w8"
+      }
+    }
+  },
+  "probes": {
+    "n2414": {
+      "vocab": 166144,
+      "token_sha256": "5e74918e0d908a0338b20a38d3da68c0038c4b9590fe429092d4025055c7e898",
+      "logit_sha256": "25beb99901224cb673cd8b84b0092e07269b6758185743fa108abfa47f10cf4c",
+      "probe-a": {
+        "prefill": 156.06744857332913,
+        "decode": 2.968350886774148,
+        "VmHWM_KiB": 6415348,
+        "residual_ms": 3.565,
+        "fmt": "w8a8-3p-swiglu",
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 0,
+        "moe_w4a8_layers": 0,
+        "cycles": {
+          "batch": [
+            174,
+            13741938869,
+            2199654107,
+            11392489678,
+            33021260
+          ],
+          "w8a8": [
+            88,
+            2186659632,
+            329413576,
+            1827196121,
+            6587215
+          ],
+          "attn": [
+            44,
+            575556427,
+            128126037,
+            291253770,
+            2952201
+          ]
+        },
+        "prep": 917601985
+      },
+      "probe20-a": {
+        "prefill": 208.8989713597617,
+        "decode": 2.7715889121233035,
+        "VmHWM_KiB": 6662732,
+        "residual_ms": 1.57,
+        "fmt": "w8a8-3p-swiglu",
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 0,
+        "moe_w4a8_layers": 0,
+        "cycles": {
+          "batch": [
+            174,
+            4884656217,
+            2214075435,
+            2520494694,
+            34429588
+          ],
+          "w8a8": [
+            88,
+            814241630,
+            332166247,
+            452094235,
+            6661051
+          ],
+          "attn": [
+            44,
+            575125329,
+            128157725,
+            291030669,
+            2917681
+          ]
+        },
+        "prep": 917287070
+      }
+    }
+  }
+}
