@@ -110,8 +110,45 @@ struct BatchQueue {
     cancel_flags: Vec<Weak<AtomicBool>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchSpec {
+    Auto,
+    On,
+    Off,
+}
+
+impl BatchSpec {
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "on" => Self::On,
+            "off" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    // Reserve one anchor per slot. Keep the existing conservative neural
+    // policy for sparse models in auto, where extra rows route more experts.
+    fn budgets(self, lanes: usize, b: usize, moe: bool) -> (usize, usize) {
+        if self == Self::Off {
+            return (0, 0);
+        }
+        let sam = (lanes.min(16) / b).saturating_sub(1);
+        let neural = if moe && self == Self::Auto {
+            if b == 2 {
+                sam.min(3)
+            } else {
+                0
+            }
+        } else {
+            sam
+        };
+        (sam, neural)
+    }
+}
+
 /// Continuous multi-slot batch coordinator attached to [`State`].
 pub struct BatchCoordinator {
+    spec: BatchSpec,
     max_seqs: AtomicUsize,
     pending_count: AtomicUsize,
     q: Mutex<BatchQueue>,
@@ -120,12 +157,15 @@ pub struct BatchCoordinator {
     #[cfg(test)]
     pub(crate) peak_verified: AtomicUsize,
     #[cfg(test)]
+    peak_rows: AtomicUsize,
+    #[cfg(test)]
     pub(crate) forked: AtomicUsize,
 }
 
 impl BatchCoordinator {
     pub fn new(max_seqs: usize) -> Self {
         Self {
+            spec: BatchSpec::Auto,
             max_seqs: AtomicUsize::new(max_seqs.clamp(1, MAX_BATCH_SEQS)),
             pending_count: AtomicUsize::new(0),
             q: Mutex::new(BatchQueue::default()),
@@ -134,12 +174,15 @@ impl BatchCoordinator {
             #[cfg(test)]
             peak_verified: AtomicUsize::new(0),
             #[cfg(test)]
+            peak_rows: AtomicUsize::new(0),
+            #[cfg(test)]
             forked: AtomicUsize::new(0),
         }
     }
 
     pub fn from_env() -> Self {
         let mut batch = Self::new(batch_max_seqs_from_env());
+        batch.spec = BatchSpec::parse(&std::env::var("OXE_BATCH_SPEC").unwrap_or_default());
         let micros = std::env::var("OXE_HTTP_BATCH_US")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -665,6 +708,40 @@ impl ActiveSlot {
             }
         }
         Ok(has_next)
+    }
+
+    // Each winner commits its input row. The first mismatch or bonus
+    // becomes the next anchor and has no KV row until the next step.
+    fn verify_greedy(
+        &mut self,
+        tok: &Tokenizer,
+        chain: &[Token],
+        winners: &[Token],
+        pos: usize,
+        n_ctx: usize,
+        watchdog: usize,
+    ) -> (usize, SlotStep) {
+        self.pending_tok = None;
+        for (j, &winner) in winners.iter().enumerate() {
+            let keep = j + 1;
+            let matched = chain.get(keep) == Some(&winner);
+            // Flush every token so a disconnect or stop inside an accepted
+            // prefix has the same boundary as serial greedy streaming.
+            let result = self.accept_token(tok, winner, None, pos + keep, n_ctx, watchdog, false);
+            if matched && result.is_ok() {
+                self.draft_n_accepted += 1;
+            }
+            match result {
+                Ok(true) if matched => continue,
+                Ok(true) => {
+                    self.pending_tok = Some(winner);
+                    return (keep, SlotStep::Continue);
+                }
+                Ok(false) => return (keep, SlotStep::Done),
+                Err(_) => return (keep, SlotStep::Cancelled),
+            }
+        }
+        unreachable!("each chain has a final target winner")
     }
 
     fn send_ok(mut self) {
@@ -1476,6 +1553,9 @@ fn admit_extra_slot<E: Engine>(
         cache_live_synced: false,
     };
 
+    if let Some(trace) = &mut w.trace_logits {
+        trace.push(logits.clone());
+    }
     let (t1, p1, _, _) = slot.sample_from_logits(&logits);
     match slot.accept_token(&st.tok, t1, p1, n, n_ctx, w.repeat_watchdog, false) {
         Ok(true) => {
@@ -1538,6 +1618,15 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     let mut active: Vec<ActiveSlot> = Vec::with_capacity(MAX_BATCH_SEQS);
     let mut in_multi_slot_mode = false;
     let mut serial = false;
+    let spec = if downcast_oxe_mut(&mut w.engine)
+        .core_engine()
+        .recurrent_lens()
+        == (0, 0)
+    {
+        st.batch.spec
+    } else {
+        BatchSpec::Off
+    };
     let mut draft_buf: Vec<u32> = Vec::with_capacity(model::engine::MAX_LANES);
 
     loop {
@@ -1590,7 +1679,21 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 let reserved = max_seqs
                     .saturating_mul(crate::cow_pool::resident(oxe.core_engine(), forks.longest))
                     .saturating_add(oxe.additional_scratch_bytes(max_seqs));
-                for (peer, slot) in forks.ready {
+                let fork_neural = oxe.has_dspark_drafter()
+                    && spec
+                        .budgets(engine_max_lanes, 1 + forks.ready.len(), oxe.is_moe())
+                        .1
+                        > 0;
+                for (peer, mut slot) in forks.ready {
+                    if fork_neural && slot.pos() == peer.prompt.len() {
+                        if let Some(first) = active
+                            .first()
+                            .filter(|s| s.extra.is_none() && s.prompt == peer.prompt)
+                        {
+                            slot.draft
+                                .fork_dspark(&first.primary_draft, peer.prompt.len());
+                        }
+                    }
                     if let Some(s) = admit_extra_slot(
                         st,
                         w,
@@ -1672,7 +1775,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             }
             let capture_dspark_kv = {
                 let oxe = downcast_oxe_mut(&mut w.engine);
-                oxe.has_dspark_drafter() && (!oxe.is_moe() || target_b <= 2)
+                oxe.has_dspark_drafter()
+                    && spec.budgets(engine_max_lanes, target_b, oxe.is_moe()).1 > 0
             };
             if let Some(slot_s) = admit_extra_slot(
                 st,
@@ -1785,166 +1889,81 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             }
         }
 
-        // Compute per-slot lane budget fitting inside ONE 16-lane SMMLA pass (or up to engine
-        // verify_lanes when slots get zero-RAM SAM hits on warm code edits).
-        // On sparse MoE (`n_expert > 0`), each extra neural DSpark draft lane activates additional
-        // routed experts AND pays per-slot DSpark forward + KV swap latency; at `B >= 3` the
-        // guaranteed `B` anchor tokens already saturate the MoE sweet spot (~100 tok/s) while
-        // zero-cost SAM bursts up to `max_slot_budget` on warm edits (~180–250 tok/s).
-        let engine_lanes = oxe.multi_slot_max_lanes();
-        let smmla_cap = engine_lanes.min(16);
-        let base_slot_budget = (smmla_cap / b).max(1);
-        let is_moe = oxe.is_moe();
-        // On sparse MoE at `B >= 3`, keep packed lanes inside ONE 16-lane SMMLA pass (`smmla_cap`)
-        // so `B=4` never spills into a second 16-lane SMMLA pass over all 64 routed experts.
-        let max_slot_budget = if is_moe && b >= 3 {
-            base_slot_budget
-        } else {
-            (engine_lanes / b).max(1)
-        };
-        let allow_dspark = oxe.has_dspark_drafter() && base_slot_budget >= 2 && (!is_moe || b == 2);
-        // On MoE (`n_expert > 0`), false-positive short SAM matches (`min_match=3`) inflate active
-        // experts on fresh code; `min_match=5, min_avail=2` matches strict `OxeEngine` SAM and
-        // fires cleanly on real verbatim code edits while keeping fresh code at tight `T=B`.
-        let sam_min_match = if is_moe {
-            5
-        } else if allow_dspark {
-            4
-        } else {
-            3
-        };
-        let sam_min_avail = 2;
-
-        // Build proposed token chains per slot: `[anchor, draft_0, ...]`.
-        let mut proposed: Vec<Vec<u32>> = Vec::with_capacity(b);
-        for slot in &mut active {
+        let (sam_cap, neural_cap) = spec.budgets(engine_max_lanes, b, oxe.is_moe());
+        let strict_greedy = active.iter().all(|s| {
+            s.gp.fast_mode == FastMode::Strict
+                && s.gp.sampling.temperature == 0.0
+                && !s.needs_logits()
+        });
+        // All chains share a single bounded token buffer. No per-slot heap allocations.
+        let mut packed = [0u32; 16];
+        let mut ends = [0usize; MAX_BATCH_SEQS + 1];
+        for (i, slot) in active.iter_mut().enumerate() {
             let anchor = slot.pending_tok.expect("active slot missing pending_tok");
             let pos = slot.kv_pos(oxe);
-            let ctx_rem = n_ctx.saturating_sub(pos + 1);
-            let pred_rem = if slot.gp.n_predict >= 0 {
-                (slot.gp.n_predict as usize).saturating_sub(slot.n_decoded)
-            } else {
-                usize::MAX
-            };
-            let max_extra = if slot.greedy_spec_ok() && ctx_rem >= 1 && pred_rem >= 2 {
-                // Allow wider SAM burst up to `max_slot_budget` on warm edits, otherwise cap
-                // neural DSpark so MoE `B=2` stays compact (`<= 3` drafts/slot -> `<= 8` lanes)
-                // and dense models stay inside one 16-lane SMMLA pass.
-                let dspark_cap_raw = if is_moe {
-                    base_slot_budget.min(4).saturating_sub(1)
-                } else {
-                    base_slot_budget.saturating_sub(1)
-                };
-                let cap_dspark = dspark_cap_raw.min(ctx_rem).min(pred_rem.saturating_sub(1));
-                let cap_sam = max_slot_budget
-                    .saturating_sub(1)
-                    .min(ctx_rem)
-                    .min(pred_rem.saturating_sub(1));
-                draft_buf.clear();
-                if cap_sam > 0
-                    && slot.draft_mut().sam.try_draft(
-                        anchor,
-                        sam_min_match,
-                        sam_min_avail,
-                        cap_sam,
-                        &mut draft_buf,
-                    )
-                {
-                    // Zero-cost per-slot SAM hit!
-                } else if allow_dspark && cap_dspark > 0 {
-                    oxe.multi_slot_propose_drafts(
-                        slot.draft_mut(),
-                        anchor,
-                        pos,
-                        cap_dspark,
-                        true,
-                        &mut draft_buf,
-                    );
-                }
-                draft_buf.len()
-            } else {
-                draft_buf.clear();
-                0
-            };
-            let mut chain = Vec::with_capacity(1 + max_extra);
-            chain.push(anchor);
-            chain.extend_from_slice(&draft_buf[..max_extra]);
-            proposed.push(chain);
+            let remaining = usize::try_from(slot.gp.n_predict)
+                .unwrap_or(usize::MAX)
+                .saturating_sub(slot.n_decoded + 1);
+            let cap = sam_cap
+                .min(slot.gp.spec_depth.unwrap_or(usize::MAX))
+                .min(n_ctx.saturating_sub(pos + 1))
+                .min(remaining);
+            let start = ends[i];
+            packed[start] = anchor;
+            ends[i + 1] = start + 1;
+            if strict_greedy && cap > 0 {
+                oxe.propose_bounded_drafts(
+                    slot.draft_mut(),
+                    anchor,
+                    pos,
+                    cap,
+                    neural_cap.min(cap),
+                    &mut draft_buf,
+                );
+                ends[i + 1] += draft_buf.len();
+                packed[start + 1..ends[i + 1]].copy_from_slice(&draft_buf);
+            }
         }
+        let chain_at = |i: usize| &packed[ends[i]..ends[i + 1]];
 
         // Pack all `b` active sequences into ONE `verify_multi_slot` call!
         let verify_out = {
             let mut seqs: Vec<MultiSlotSeq<'_>> = active
                 .iter_mut()
-                .zip(proposed.iter())
+                .zip((0..b).map(chain_at))
                 .map(|(slot, chain)| MultiSlotSeq {
                     slot: slot.extra.as_mut().map(|ex| &mut ex.kv),
-                    tokens: chain.as_slice(),
+                    tokens: chain,
                 })
                 .collect();
             oxe.multi_slot_verify(&mut seqs)
         };
 
         #[cfg(test)]
-        st.batch.peak_verified.fetch_max(b, Ordering::Relaxed);
+        {
+            st.batch.peak_verified.fetch_max(b, Ordering::Relaxed);
+            st.batch.peak_rows.fetch_max(ends[b], Ordering::Relaxed);
+        }
         // Independently verify / sample each slot and collect exact commit counts!
         let mut keep_counts = [1usize; MAX_BATCH_SEQS];
         let mut slot_status = [SlotStep::Continue; MAX_BATCH_SEQS];
 
         for s in 0..b {
             let ln0 = verify_out.lane_starts[s];
-            let chain = &proposed[s];
+            let chain = chain_at(s);
             let slot = &mut active[s];
             let pos0 = slot.kv_pos(oxe);
             slot.draft_n += chain.len().saturating_sub(1) as u64;
 
             if !slot.needs_logits() {
-                // Greedy 0-ULP strict verification loop across proposed chain.
-                let mut j = 0usize;
-                loop {
-                    let g = verify_out.argmax[ln0 + j];
-                    let next_matches = j + 1 < chain.len() && chain[j + 1] == g;
-                    let kv_after = pos0 + j + 1;
-                    match slot.accept_token(
-                        &st.tok,
-                        g,
-                        None,
-                        kv_after,
-                        n_ctx,
-                        repeat_watchdog,
-                        next_matches,
-                    ) {
-                        Ok(true) => {
-                            if next_matches {
-                                slot.draft_n_accepted += 1;
-                                j += 1;
-                            } else {
-                                keep_counts[s] = j + 1;
-                                slot.pending_tok = Some(g);
-                                slot_status[s] = SlotStep::Continue;
-                                break;
-                            }
-                        }
-                        Ok(false) => {
-                            keep_counts[s] = j + 1;
-                            slot.pending_tok = None;
-                            slot_status[s] = SlotStep::Done;
-                            break;
-                        }
-                        Err(GenError::Cancelled) => {
-                            keep_counts[s] = j + 1;
-                            slot.pending_tok = None;
-                            slot_status[s] = SlotStep::Cancelled;
-                            break;
-                        }
-                        Err(_) => {
-                            keep_counts[s] = j + 1;
-                            slot.pending_tok = None;
-                            slot_status[s] = SlotStep::Cancelled;
-                            break;
-                        }
-                    }
-                }
+                (keep_counts[s], slot_status[s]) = slot.verify_greedy(
+                    &st.tok,
+                    chain,
+                    &verify_out.argmax[ln0..ln0 + chain.len()],
+                    pos0,
+                    n_ctx,
+                    repeat_watchdog,
+                );
             } else {
                 // Sampled (`T > 0`) / `n_probs` / penalties / `thinking_budget` path:
                 // reads the exact full f32 logits slice for lane `ln0` (0-ULP identical to B=1).
@@ -1975,19 +1994,19 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         {
             let mut seqs: Vec<MultiSlotSeq<'_>> = Vec::with_capacity(b);
             let mut drafts: Vec<&mut OxeBatchDraft> = Vec::with_capacity(b);
-            for (slot, chain) in active.iter_mut().zip(proposed.iter()) {
+            for (slot, chain) in active.iter_mut().zip((0..b).map(chain_at)) {
                 match slot.extra.as_mut() {
                     Some(ex) => {
                         seqs.push(MultiSlotSeq {
                             slot: Some(&mut ex.kv),
-                            tokens: chain.as_slice(),
+                            tokens: chain,
                         });
                         drafts.push(&mut ex.draft);
                     }
                     None => {
                         seqs.push(MultiSlotSeq {
                             slot: None,
-                            tokens: chain.as_slice(),
+                            tokens: chain,
                         });
                         drafts.push(&mut slot.primary_draft);
                     }
@@ -2292,7 +2311,6 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     use std::sync::Barrier;
 
-    #[cfg(target_arch = "aarch64")]
     fn test_tokenizer(n_vocab: usize, chat: bool) -> Tokenizer {
         use tokenizer::gguf_meta::Meta;
         let mut toks = Vec::with_capacity(n_vocab);
@@ -3581,52 +3599,313 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn spec_prompt(i: u32, shared: bool, dspark: bool) -> Vec<u32> {
+        let mut prompt = if shared {
+            (0..143).map(|j| 2 + (j * 13) % 59).collect::<Vec<u32>>()
+        } else {
+            vec![8 + i, 2, 5, 9, 13, 6, 11, 15, 19]
+        };
+        if !dspark {
+            // The fixture predicts 27 after this suffix. The earlier
+            // occurrence offers seven rows with mixed acceptance.
+            prompt.extend([6, 11, 15, 19, 27, 31, 52, 54, 33, 17, 61, 59, 6, 11, 15, 19]);
+        }
+        prompt
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    fn batch_spec_cold_parity() {
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for dspark in [true, false] {
+            let (mut st, dir) = make_minicpm5_state("batch-spec", dspark, 8);
+            Arc::get_mut(&mut st).unwrap().batch.spec = if dspark {
+                BatchSpec::On
+            } else {
+                BatchSpec::Auto
+            };
+            for shared in [false, true] {
+                let mut refs = Vec::new();
+                let mut w = st.lock_worker();
+                let w = &mut *w;
+                for i in 0..8 {
+                    let prompt = spec_prompt(i, shared, dspark);
+                    let gp = GenParams {
+                        session: Some("parity".into()),
+                        sam_scope: shared.then(|| st.sam_scope(7, Some("parity"), false).unwrap()),
+                        n_predict: 9,
+                        ignore_eos: true,
+                        cache_prompt: true,
+                        sampling: SamplingParams {
+                            temperature: 0.0,
+                            seed: i as u64,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let mut cold = gp.clone();
+                    cold.spec_depth = Some(0);
+                    cold.sam_scope = None;
+                    w.cache = crate::cache::PrefixCache::new(4);
+                    w.cache.reset(&mut w.engine);
+                    let mut stream = vec![];
+                    let result = w
+                        .generate(&st.tok, &prompt, &cold, &mut |p| {
+                            stream.push((p.token, p.n_decoded, p.text));
+                            true
+                        })
+                        .unwrap();
+                    let first = bits(w.cache.cached_prompt_logits(&prompt).unwrap());
+                    let mut kv = vec![];
+                    w.engine.core_engine().write_state(&mut kv).unwrap();
+                    assert_eq!(result.timings.cache_n, 0);
+                    refs.push((prompt, gp, result, stream, first, kv));
+                }
+                for b in [2, 4, 8] {
+                    w.cache = crate::cache::PrefixCache::new(4);
+                    w.cache.reset(&mut w.engine);
+                    w.engine.reset_http_test();
+                    w.trace_logits = Some(vec![]);
+                    st.batch.peak_verified.store(0, Release);
+                    st.batch.peak_rows.store(0, Release);
+                    let mut clients = vec![];
+                    for (prompt, gp, ..) in refs.iter().take(b) {
+                        let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
+                        let (tx, stream) = std::sync::mpsc::channel();
+                        st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                            prompt: prompt.clone(),
+                            gp: gp.clone(),
+                            queued: Instant::now(),
+                            done_tx,
+                            on_partial: Box::new(move |p| {
+                                tx.send((p.token, p.n_decoded, p.text)).is_ok()
+                            }),
+                        });
+                        clients.push((rx, stream));
+                    }
+                    st.batch.pending_count.store(b, Release);
+                    drive_oxe_batch(&st, w);
+                    assert_eq!(st.batch.peak_verified.load(Ordering::Relaxed), b);
+                    let peak = st.batch.peak_rows.load(Ordering::Relaxed);
+                    assert!(peak > b && peak <= 16);
+                    if !dspark {
+                        assert_eq!(peak, 16);
+                    }
+                    let rows = w.trace_logits.take().unwrap();
+                    let states = w.engine.http_states.as_ref().unwrap();
+                    for (i, (rx, stream)) in clients.into_iter().enumerate() {
+                        let got = rx.recv().unwrap().unwrap();
+                        let (_, _, cold, events, first, kv) = &refs[i];
+                        assert_eq!(got.tokens, cold.tokens);
+                        assert_eq!(got.text, cold.text);
+                        assert_eq!(stream.try_iter().collect::<Vec<_>>(), *events);
+                        assert_eq!(bits(&rows[i]), *first);
+                        assert!(&states[&(i as u64)] == kv, "KV B={b} slot={i}");
+                        if shared && i > 0 {
+                            assert_eq!(got.timings.resume_src, "fork");
+                        }
+                        assert!(got.timings.draft_n > 0, "B={b} slot={i}");
+                        if !dspark && i == 0 {
+                            assert!(got.timings.draft_n_accepted > 0);
+                        }
+                    }
+                }
+            }
+            drop(st);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    fn batch_spec_sse() {
+        use crate::service::{handle_hints_with_key, Reply};
+        use serde_json::{json, Value};
+        async fn stream(
+            st: Arc<State<OxeEngine>>,
+            prompt: Vec<u32>,
+            shared: bool,
+            packed: bool,
+        ) -> (Vec<Value>, u64) {
+            let body = json!({"prompt":prompt, "max_tokens":9,
+                    "ignore_eos":true,"temperature":0,"stream":true,"cache_prompt":shared && packed,
+                    "speculative":packed})
+            .to_string();
+            let Reply::Stream(mut rx) = handle_hints_with_key(
+                st,
+                "POST",
+                "/v1/completions",
+                "",
+                body.as_bytes(),
+                shared.then(|| "sse".to_owned()),
+                None,
+                false,
+                Default::default(),
+                7,
+            )
+            .await
+            else {
+                panic!("expected SSE")
+            };
+            let mut choices = vec![];
+            let mut drafted = 0;
+            while let Some(frame) = rx.recv().await {
+                for data in frame.lines().filter_map(|s| s.strip_prefix("data: ")) {
+                    if data == "[DONE]" {
+                        assert!(!choices.is_empty());
+                        return (choices, drafted);
+                    }
+                    let v: Value = serde_json::from_str(data).unwrap();
+                    assert!(v["choices"].is_array(), "{v}");
+                    choices.push(v["choices"].clone());
+                    drafted += v["timings"]["draft_n"].as_u64().unwrap_or(0);
+                }
+            }
+            panic!("missing DONE")
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        for dspark in [false, true] {
+            let (mut st, dir) = make_minicpm5_state("batch-sse", dspark, 1);
+            Arc::get_mut(&mut st).unwrap().batch.spec = BatchSpec::On;
+            for shared in [false, true] {
+                st.batch.set_max_seqs(1);
+                let request = |i: usize, packed: bool| {
+                    rt.spawn(stream(
+                        st.clone(),
+                        spec_prompt(i as u32, shared, dspark),
+                        shared,
+                        packed,
+                    ))
+                };
+                let serial: Vec<_> = (0..8)
+                    .map(|i| rt.block_on(request(i, false)).unwrap().0)
+                    .collect();
+                st.batch.set_max_seqs(8);
+                for b in [2, 4, 8] {
+                    let mut guard = st.lock_worker();
+                    let w = &mut *guard;
+                    w.cache = crate::cache::PrefixCache::new(4);
+                    w.cache.reset(&mut w.engine);
+                    w.engine.cow_pool.clear();
+                    st.batch.forked.store(0, Release);
+                    st.batch.peak_verified.store(0, Release);
+                    let requests: Vec<_> = (0..b).map(|i| request(i, true)).collect();
+                    let start = Instant::now();
+                    while st.batch.pending_len() < b {
+                        assert!(start.elapsed() < Duration::from_secs(30));
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    drop(guard);
+                    for (i, req) in requests.into_iter().enumerate() {
+                        let (choices, drafts) = rt.block_on(req).unwrap();
+                        assert_eq!(choices, serial[i]);
+                        assert!(drafts > 0);
+                    }
+                    assert_eq!(st.batch.peak_verified.load(Ordering::Relaxed), b);
+                    assert_eq!(
+                        st.batch.forked.load(Ordering::Relaxed),
+                        if shared { b - 1 } else { 0 }
+                    );
+                }
+            }
+            drop(st);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        drop(rt);
+    }
+
+    fn make_slot(mode: FastMode) -> ActiveSlot {
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let gp = GenParams {
+            fast_mode: mode,
+            ..Default::default()
+        };
+        ActiveSlot {
+            extra: None,
+            primary_draft: OxeBatchDraft::new(),
+            prompt: vec![2],
+            all_tokens: vec![2],
+            gp,
+            on_partial: Box::new(|_| true),
+            done_tx: tx,
+            sampler: Sampler::new(crate::sampling::SamplingParams::default()),
+            guard: None,
+            thinking_budget: None,
+            dec: StreamDecoder::default(),
+            generated: String::new(),
+            n_sent: 0,
+            tokens: Vec::new(),
+            probs_all: Vec::new(),
+            probs_sent: 0,
+            n_decoded: 0,
+            stop: StopType::None,
+            stopping_word: String::new(),
+            truncated: false,
+            pending_tok: Some(2),
+            fast_taint_pos: None,
+            queue_ms: 0.0,
+            cache_n: 0,
+            prompt_n: 1,
+            prompt_ms: 0.0,
+            t_decode_start: Instant::now(),
+            draft_n: 0,
+            draft_n_accepted: 0,
+            resume_src: "cold",
+            resume_ms: 0.0,
+            cache_live_synced: false,
+        }
+    }
+
+    #[test]
+    fn batch_spec_budgets() {
+        assert_eq!(BatchSpec::parse(" OFF "), BatchSpec::Off);
+        assert_eq!(BatchSpec::parse(""), BatchSpec::Auto);
+        for b in 2..=8 {
+            for lanes in b..=32 {
+                let (k, neural) = BatchSpec::On.budgets(lanes, b, true);
+                assert_eq!(neural, k);
+                assert!(b * (k + 1) <= lanes.min(16));
+                assert_eq!(BatchSpec::Off.budgets(lanes, b, false), (0, 0));
+            }
+        }
+        assert_eq!(BatchSpec::Auto.budgets(32, 2, true), (7, 3));
+        assert_eq!(BatchSpec::Auto.budgets(32, 4, true), (3, 0));
+    }
+
+    #[test]
+    fn batch_spec_mixed_walk() {
+        let tok = test_tokenizer(64, false);
+        let mut slots = std::array::from_fn::<_, 4, _>(|_| make_slot(FastMode::Strict));
+        slots[3].on_partial = Box::new(|p| p.n_decoded < 2);
+        let cases = [
+            ([2, 3, 4, 5], [3, 4, 5, 6], 4, SlotStep::Continue, Some(6)),
+            ([2, 3, 4, 5], [7, 4, 5, 6], 1, SlotStep::Continue, Some(7)),
+            ([2, 3, 1, 5], [3, 1, 5, 6], 2, SlotStep::Done, None),
+            ([2, 3, 4, 5], [3, 4, 5, 6], 2, SlotStep::Cancelled, None),
+        ];
+        for (slot, (chain, winners, keep, status, pending)) in slots.iter_mut().zip(cases) {
+            slot.gp.n_predict = 10;
+            let (rows, result) = slot.verify_greedy(&tok, &chain, &winners, 10, 128, 0);
+            assert_eq!(rows, keep);
+            assert!(result == status);
+            assert_eq!(slot.pending_tok, pending);
+            assert_eq!(slot.tokens, winners[..keep]);
+        }
+        assert_eq!(slots[0].draft_n_accepted, 3);
+        assert_eq!(slots[1].draft_n_accepted, 0);
+        assert_eq!(slots[2].stop, StopType::Eos);
+    }
+
     #[test]
     fn conservative_batch_mode_respects_strict_over_fast_over_turbo() {
         use crate::engine::FastConfig;
         let fast = FastMode::NearLossless(FastConfig::default_near_lossless());
         let turbo = FastMode::Turbo(FastConfig::default_turbo());
-        let make_slot = |mode: FastMode| {
-            let (tx, _rx) = std::sync::mpsc::sync_channel(1);
-            let gp = GenParams {
-                fast_mode: mode,
-                ..Default::default()
-            };
-            ActiveSlot {
-                extra: None,
-                primary_draft: OxeBatchDraft::new(),
-                prompt: vec![2],
-                all_tokens: vec![2],
-                gp,
-                on_partial: Box::new(|_| true),
-                done_tx: tx,
-                sampler: Sampler::new(crate::sampling::SamplingParams::default()),
-                guard: None,
-                thinking_budget: None,
-                dec: StreamDecoder::default(),
-                generated: String::new(),
-                n_sent: 0,
-                tokens: Vec::new(),
-                probs_all: Vec::new(),
-                probs_sent: 0,
-                n_decoded: 0,
-                stop: StopType::None,
-                stopping_word: String::new(),
-                truncated: false,
-                pending_tok: Some(2),
-                fast_taint_pos: None,
-                queue_ms: 0.0,
-                cache_n: 0,
-                prompt_n: 1,
-                prompt_ms: 0.0,
-                t_decode_start: Instant::now(),
-                draft_n: 0,
-                draft_n_accepted: 0,
-                resume_src: "cold",
-                resume_ms: 0.0,
-                cache_live_synced: false,
-            }
-        };
         // Turbo + Fast -> must NOT stay turbo; picks Fast's conservative thresholds.
         let mixed = [make_slot(turbo), make_slot(fast)];
         let got = resolve_conservative_batch_mode(&mixed);
