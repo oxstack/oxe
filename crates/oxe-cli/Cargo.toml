@@ -13,6 +13,7 @@ npu-prefill = ["model/npu-prefill", "dep:oxn"]
 npu-device = ["npu-prefill", "model/npu-device", "oxn/device"]
 
 [dependencies]
+image-flow = {path="../image-flow"}
 gguf = { path = "../gguf" }
 kernels-sys = { path = "../kernels-sys" }
 sched = { path = "../sched" }

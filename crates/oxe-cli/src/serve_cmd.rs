@@ -10,12 +10,12 @@ use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use oxe_supervisor::admission;
 use oxe_supervisor::child_auth::ChildAuth;
 use oxe_supervisor::lifecycle::{Lifecycle, MemorySample, Model, Policy, RequestLease};
 use oxe_supervisor::memory::MemorySource;
 use oxe_supervisor::queue::AdmissionError;
 use oxe_supervisor::Config as LaunchConfig;
+use oxe_supervisor::{admission, client_auth};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
@@ -51,19 +51,88 @@ const FORWARD_HEADERS: &[(&str, &str)] = &[
 ];
 
 const USAGE: &str = "\
-usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote]
+usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
-GET /health, GET /v1/models, POST /v1/chat/completions and POST /v1/completions.
+GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
+POST /v1/images/generations and POST /v1/images/edits.
 One oxe-server child is resident at a time and is started on demand on a private loopback
-port. Loopback-only by default; --allow-remote permits a non-loopback --listen address.
-Any Authorization bearer token is accepted and ignored.
+port. Non-loopback listeners require both --allow-remote and --api-key-file PATH
+(or OXE_API_KEY_FILE). With a key file, every route requires Authorization: Bearer KEY.
+Use one key per line.
 SIGTERM and SIGINT stop the listener, stop the engine child (TERM, grace, KILL, wait) and exit 0.";
+
+pub fn image(args: &[String]) -> Result<(), String> {
+    let usage =
+        "usage: oxe image [--api-key-file PATH] [--listen HOST:PORT] MODEL PROMPT OUTPUT.png [WIDTHxHEIGHT]";
+    let mut api_key_file: Option<String> = None;
+    let mut listen = "127.0.0.1:8090".to_string();
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("{usage}");
+                return Ok(());
+            }
+            "--api-key-file" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    return Err(format!("--api-key-file requires a path\n{usage}"));
+                };
+                api_key_file = Some(path.clone());
+            }
+            "--listen" => {
+                i += 1;
+                let Some(addr) = args.get(i) else {
+                    return Err(format!("--listen requires HOST:PORT\n{usage}"));
+                };
+                listen = addr.clone();
+            }
+            arg if arg.starts_with('-') => return Err(format!("unknown flag {arg}\n{usage}")),
+            arg => pos.push(arg),
+        }
+        i += 1;
+    }
+    if !(3..=4).contains(&pos.len()) {
+        return Err(usage.into());
+    }
+    let keys = client_auth::load_keys(api_key_file, "oxe image")?;
+    let body = json!({
+        "model": pos[0],
+        "prompt": pos[1],
+        "size": pos.get(3).copied().unwrap_or("auto"),
+    });
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .build()
+        .new_agent();
+    let url = format!("http://{listen}/v1/images/generations");
+    let mut req = agent.post(&url).header("Content-Type", "application/json");
+    if let Some(key) = keys.first() {
+        let token =
+            std::str::from_utf8(key).map_err(|_| "api key must be valid UTF-8".to_string())?;
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    let mut response = req
+        .send(body.to_string().as_bytes())
+        .map_err(|e| e.to_string())?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(16 << 20)
+        .read_to_vec()
+        .map_err(|e| e.to_string())?;
+    let png = image_flow::images::first_png(&bytes)?;
+    std::fs::write(pos[2], png).map_err(|e| e.to_string())
+}
 
 pub fn run(args: &[String]) -> ! {
     let mut config = models_cmd::default_config_path();
     let mut listen: Option<String> = None;
     let mut allow_remote = false;
+    let mut api_key_file = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -74,6 +143,10 @@ pub fn run(args: &[String]) -> ! {
             "--listen" => {
                 i += 1;
                 listen = Some(value(args, i, "--listen").to_string());
+            }
+            "--api-key-file" => {
+                i += 1;
+                api_key_file = Some(value(args, i, "--api-key-file").to_owned());
             }
             "--allow-remote" => allow_remote = true,
             "-h" | "--help" => {
@@ -108,9 +181,10 @@ pub fn run(args: &[String]) -> ! {
         .listen
         .parse()
         .unwrap_or_else(|_| fail(&format!("--listen {}: expected IP:PORT", cfg.listen)));
-    if !address.ip().is_loopback() && !cfg.allow_remote {
+    let keys = client_auth::load_keys(api_key_file, "oxe serve").unwrap_or_else(|e| fail(&e));
+    if !address.ip().is_loopback() && (!cfg.allow_remote || keys.is_empty()) {
         fail(&format!(
-            "refusing non-loopback listen address {}; pass --allow-remote (and an API key on the client side) if you really want that",
+            "refusing non-loopback listen address {}; requires --allow-remote and --api-key-file PATH (or OXE_API_KEY_FILE)",
             address
         ));
     }
@@ -119,14 +193,19 @@ pub fn run(args: &[String]) -> ! {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(&format!("tokio runtime: {e}")));
-    if let Err(error) = runtime.block_on(serve(host, address)) {
+    if let Err(error) = runtime.block_on(serve(host, address, keys)) {
         fail(&format!("serve: {error}"));
     }
     std::process::exit(0)
 }
 
-async fn serve(host: Arc<Host>, address: SocketAddr) -> io::Result<()> {
+async fn serve(host: Arc<Host>, address: SocketAddr, keys: Vec<Vec<u8>>) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
+    let address = listener.local_addr()?;
+    let access = Arc::new(ClientAccess {
+        loopback_port: address.ip().is_loopback().then_some(address.port()),
+        keys,
+    });
     // SIGTERM (systemd stop, `kill`) and SIGINT (Ctrl-C) both stop accepting, then take the
     // engine down through the supervisor's own stop path instead of leaving it orphaned.
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -144,11 +223,13 @@ async fn serve(host: Arc<Host>, address: SocketAddr) -> io::Result<()> {
         };
         let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
+        let access = access.clone();
         let host = host.clone();
         tokio::spawn(async move {
             let service = service_fn(move |request| {
                 let host = host.clone();
-                async move { Ok::<_, Infallible>(handle(request, host).await) }
+                let access = access.clone();
+                async move { Ok::<_, Infallible>(handle(request, host, &access).await) }
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, service)
@@ -163,7 +244,64 @@ async fn serve(host: Arc<Host>, address: SocketAddr) -> io::Result<()> {
         .unwrap_or_else(|error| Err(io::Error::other(format!("shutdown task: {error}"))))
 }
 
-async fn handle(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBody> {
+struct ClientAccess {
+    loopback_port: Option<u16>,
+    keys: Vec<Vec<u8>>,
+}
+
+impl ClientAccess {
+    fn rejection(&self, headers: &hyper::HeaderMap) -> Option<Response<ServeBody>> {
+        if let Some(port) = self.loopback_port {
+            let hosts = headers.get_all("host").iter().map(|v| v.as_bytes());
+            if let Err(message) = client_auth::check_host(hosts, port, &[]) {
+                return Some(openai_error(
+                    StatusCode::FORBIDDEN,
+                    message.into(),
+                    "invalid_request_error",
+                    "invalid_host",
+                ));
+            }
+        }
+        if self.keys.is_empty() {
+            return None;
+        }
+        // Compare every pair, independent of which file entry matches.
+        let mut matched = false;
+        for token in headers
+            .get_all("authorization")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(client_auth::bearer_token)
+        {
+            for key in &self.keys {
+                matched |= client_auth::ct_eq(token, key);
+            }
+        }
+        if matched {
+            return None;
+        }
+        let mut reply = openai_error(
+            StatusCode::UNAUTHORIZED,
+            "Invalid API Key".into(),
+            "authentication_error",
+            "invalid_api_key",
+        );
+        reply.headers_mut().insert(
+            "WWW-Authenticate",
+            hyper::header::HeaderValue::from_static("Bearer"),
+        );
+        Some(reply)
+    }
+}
+
+async fn handle(
+    request: Request<Incoming>,
+    host: Arc<Host>,
+    access: &ClientAccess,
+) -> Response<ServeBody> {
+    if let Some(reply) = access.rejection(request.headers()) {
+        return reply;
+    }
     match (request.method(), request.uri().path()) {
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())
@@ -171,7 +309,9 @@ async fn handle(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBo
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
             json_response(StatusCode::OK, host.models_body())
         }
-        (&Method::POST, "/v1/chat/completions") | (&Method::POST, "/v1/completions") => {
+        (&Method::POST, "/v1/images/generations" | "/v1/images/edits")
+        | (&Method::POST, "/v1/chat/completions")
+        | (&Method::POST, "/v1/completions") => {
             let path = request.uri().path().to_string();
             chat(request, host, path).await
         }
@@ -204,27 +344,63 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
             forwarded_headers.push((canonical, value.to_owned()));
         }
     }
+    let image = path.starts_with("/v1/images/");
+    static IMAGE_QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+    let _permit = if image {
+        match IMAGE_QUEUE.try_acquire() {
+            Ok(p) => Some(p),
+            Err(_) => return busy_response(),
+        }
+    } else {
+        None
+    };
+    let ct = if image {
+        request
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    } else {
+        String::new()
+    };
     let body = match read_body(request.into_body()).await {
         Ok(body) => body,
         Err(error) => return error_response(error),
     };
-    let model = match extract_model(&body) {
-        Ok(Some(model)) => model,
-        Ok(None) => {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "the request has no model field".into(),
-                "invalid_request_error",
-                "missing_model",
-            )
+    let model = if image {
+        let parsed = image_flow::images::parse(&ct, &body, path.ends_with("/edits"));
+        forwarded_headers.push(("Content-Type", ct));
+        match parsed {
+            Ok(job) => job.model,
+            Err(e) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    e,
+                    "invalid_request_error",
+                    "invalid_image_request",
+                )
+            }
         }
-        Err(error) => {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                format!("the request body is not JSON: {error}"),
-                "invalid_request_error",
-                "invalid_json",
-            )
+    } else {
+        match extract_model(&body) {
+            Ok(Some(model)) => model,
+            Ok(None) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "the request has no model field".into(),
+                    "invalid_request_error",
+                    "missing_model",
+                )
+            }
+            Err(error) => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("the request body is not JSON: {error}"),
+                    "invalid_request_error",
+                    "invalid_json",
+                )
+            }
         }
     };
     let Some(base_id) = host.resolve_base(&model).map(str::to_owned) else {
@@ -235,6 +411,14 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
             "model_not_found",
         );
     };
+    if host.cfg.models[&base_id].image() != image {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "wrong endpoint for model".into(),
+            "invalid_request_error",
+            "wrong_modality",
+        );
+    }
     if !has_oxe_mode && host.is_turbo_alias(&model) {
         forwarded_headers.push(("X-Oxe-Mode", "turbo".to_string()));
     }
@@ -762,8 +946,14 @@ fn build_upstream_head(
     let mut head = String::with_capacity(256);
     let _ = write!(
         head,
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nAuthorization: Bearer {token}\r\nContent-Length: {body_len}\r\n"
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\nAccept: text/event-stream\r\nAuthorization: Bearer {token}\r\nContent-Length: {body_len}\r\n"
     );
+    if !headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+    {
+        head.push_str("Content-Type: application/json\r\n");
+    }
     for (name, value) in headers {
         if value.contains(['\r', '\n']) {
             return Err("invalid request header value".into());
@@ -909,7 +1099,16 @@ async fn exchange_head(
 
     let mut acc = Vec::with_capacity(512);
     loop {
-        let (head_bytes, rest) = read_response_head(&stream, &mut acc).await?;
+        let (head_bytes, rest) = read_response_head(
+            &stream,
+            &mut acc,
+            if req_head.starts_with(b"POST /v1/images/") {
+                Duration::from_secs(7200)
+            } else {
+                UPSTREAM_SILENCE_TIMEOUT
+            },
+        )
+        .await?;
         let parsed = parse_response_head(&head_bytes).map_err(ExchangeError::Fatal)?;
         if (100..200).contains(&parsed.status) && parsed.status != 101 {
             // Skip interim 1xx informational responses (e.g. 100 Continue).
@@ -987,6 +1186,7 @@ async fn read_stream(stream: &tokio::net::TcpStream, buf: &mut [u8]) -> io::Resu
 async fn read_response_head(
     stream: &tokio::net::TcpStream,
     acc: &mut Vec<u8>,
+    timeout: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>), ExchangeError> {
     let mut chunk = [0u8; 4096];
     loop {
@@ -1001,8 +1201,7 @@ async fn read_response_head(
                 "engine response head is too large".into(),
             ));
         }
-        let read =
-            tokio::time::timeout(UPSTREAM_SILENCE_TIMEOUT, read_stream(stream, &mut chunk)).await;
+        let read = tokio::time::timeout(timeout, read_stream(stream, &mut chunk)).await;
         match read {
             Ok(Ok(0)) => {
                 if acc.is_empty() {
@@ -1028,7 +1227,7 @@ async fn read_response_head(
             Err(_) => {
                 return Err(ExchangeError::Fatal(format!(
                     "no bytes from the engine for {} ms",
-                    UPSTREAM_SILENCE_TIMEOUT.as_millis()
+                    timeout.as_millis()
                 )))
             }
         }
@@ -1572,6 +1771,9 @@ impl Host {
     fn models_body(&self) -> Value {
         let mut data = Vec::with_capacity(self.cfg.models.len() + self.route_base.len());
         let row = |id: &str, model: &ModelConfig| {
+            if model.image() {
+                return json!({"id":id,"object":"model","kind":"image","created":0,"owned_by":"local"});
+            }
             json!({
                 "id": id,
                 "object": "model",
@@ -1870,7 +2072,9 @@ fn prepare_model(
     let qwen4 = engine == "qwen4"
         || (engine == "oxe"
             && gguf::Gguf::open(&model.model).is_ok_and(|g| gguf::qwen4::is_35b(&g.header)));
-    let resident_bytes = if qwen4 {
+    let resident_bytes = if model.image() {
+        image_flow::images::Manifest::open(&model.model)?.required()?
+    } else if qwen4 {
         gguf::qwen4::Weights::open(&model.model)
             .map_err(|e| format!("models.{id}: {e}"))?
             .admission_resident_bytes()
@@ -1913,6 +2117,11 @@ fn prepare_model(
             word == "--fast-alias" || word.to_string_lossy().starts_with("--fast-alias=")
         }) {
             arguments.extend(["--fast-alias".into(), fa.into()]);
+        }
+    }
+    if model.image() {
+        if let Some(alias) = model.resolved_turbo_alias(id) {
+            arguments.extend(["--turbo-alias".into(), alias.into()]);
         }
     }
     let mut child_environment: BTreeMap<OsString, OsString> = environment

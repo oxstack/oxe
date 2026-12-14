@@ -941,3 +941,44 @@ fn encoder_identity_names_arith_file_and_size() {
 // v0.1.3 lane H tests live in their own file (conflict rule: new tests in new files)
 #[path = "tests_v013.rs"]
 mod v013;
+
+#[test]
+fn ideogram46_framing_and_taps() {
+    for edit in [false, true] {
+        let mut s = "<|im_start|>user\nabc<|im_end|>\n".to_owned();
+        if !edit {
+            s.push_str("<|im_start|>assistant\n")
+        }
+        let ids = super::ideogram_tokens(&FakeTok, "abc", edit).unwrap();
+        assert_eq!(ids, FakeTok.encode_piece(&s).unwrap());
+        let limit = 2048 - ids.len() + 3;
+        assert_eq!(
+            super::ideogram_tokens(&FakeTok, &"a".repeat(limit), edit)
+                .unwrap()
+                .len(),
+            2048
+        );
+        assert!(super::ideogram_tokens(&FakeTok, &"a".repeat(limit + 1), edit).is_err());
+    }
+    let mut taps: Vec<_> = (0..2 * 53248).map(|v| v as f32).collect();
+    super::tap_fastest(&mut taps);
+    for (i, v) in taps.into_iter().enumerate() {
+        assert_eq!(
+            v,
+            ((i / 53248) * 53248 + (i % 13) * 4096 + (i % 53248) / 13) as f32
+        );
+    }
+}
+#[test]
+fn ideogram46_bf16_rows() {
+    let t = gguf::TensorInfo {
+        name: "tiny".into(),
+        shape: vec![2, 2],
+        ty: gguf::GgmlType::BF16,
+        offset: 0,
+    };
+    let m = Mat::from_tensor(&t, &[0, 0, 0, 0, 128, 63, 0, 192]).unwrap();
+    let mut out = [0.; 2];
+    m.read_row(1, &mut out).unwrap();
+    assert_eq!(out, [1., -2.]);
+}

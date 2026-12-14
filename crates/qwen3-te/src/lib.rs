@@ -303,3 +303,58 @@ pub fn read_f32(path: &Path) -> Result<Vec<f32>, String> {
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect())
 }
+
+pub fn ideogram46(path: &Path, user: &str, edit: bool, threads: usize) -> Result<Vec<f32>, String> {
+    let tok = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.0)?;
+    let tokens = ideogram_tokens(&tok, user, edit)?;
+    drop(tok);
+    let n_real = tokens.len();
+    let input = prompt::Encoded {
+        tokens,
+        mask: vec![true; n_real],
+        n_real,
+    };
+    let g = gguf::Gguf::open(path).map_err(|e| e.0)?;
+    let expected = config::Qwen3Config {
+        hidden: 4096,
+        ff: 12288,
+        rope_theta: 5_000_000.,
+        ..config::Qwen3Config::qwen3_4b()
+    };
+    if config::Qwen3Config::from_header(&g.header)? != expected {
+        return Err("expected Qwen3-VL-8B language stack".into());
+    }
+    let w = weights::TeWeights::from_gguf(&g, 36)?;
+    let spec = KleinSpec {
+        out_layers: vec![1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 36],
+        min_len: 0,
+        ..KleinSpec::klein()
+    };
+    let (mut taps, _) = Encoder::new(&w, spec, threads)?.encode(
+        &CpuLinears {
+            w: &w,
+            threads,
+            mode: CpuMode::F32,
+        },
+        &input,
+    )?;
+    tap_fastest(&mut taps);
+    Ok(taps)
+}
+fn ideogram_tokens(tok: &dyn prompt::Tokenize, user: &str, edit: bool) -> Result<Vec<u32>, String> {
+    let suffix = if edit { "" } else { "<|im_start|>assistant\n" };
+    let tokens = tok.encode_piece(&format!("<|im_start|>user\n{user}<|im_end|>\n{suffix}"))?;
+    if !(1..=2048).contains(&tokens.len()) {
+        return Err("expected 1..2048 framed tokens".into());
+    }
+    Ok(tokens)
+}
+fn tap_fastest(taps: &mut [f32]) {
+    let mut tmp = vec![0.; 53248];
+    for row in taps.chunks_mut(53248) {
+        tmp.copy_from_slice(row);
+        for (i, v) in row.iter_mut().enumerate() {
+            *v = tmp[i % 13 * 4096 + i / 13];
+        }
+    }
+}

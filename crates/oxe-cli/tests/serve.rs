@@ -58,6 +58,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(("%x\r\n" % len(data)).encode() + data + b"\r\n")
         self.wfile.flush()
     def do_POST(self):
+        key = open(os.environ["OXE_API_KEY_FILE"]).read().strip()
+        if key == "local-only" or self.headers.get_all("Authorization") != ["Bearer " + key]:
+            return self.reply(401, b'{}')
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
         with open(os.path.join(run, alias + ".log"), "ab") as f:
@@ -153,22 +156,25 @@ impl Fixture {
         }
     }
 
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(OXE);
+        cmd.env_clear()
+            .env("HOME", &self.root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("OXE_SERVE_FAKE_MEMORY", "1")
+            .args(["serve", "--config"])
+            .arg(&self.config);
+        cmd
+    }
+
     fn start(&self) -> Serve {
-        // Hold the child in its guard from the first instruction: a panic during startup still
-        // ends `oxe serve` (and its engine) instead of leaking it into the next test run.
+        self.start_command(self.command())
+    }
+
+    fn start_command(&self, mut cmd: Command) -> Serve {
+        // Keep the guard live even if a startup assertion fails.
         let mut serve = Serve {
-            child: Command::new(OXE)
-                .env_clear()
-                .env("HOME", &self.root)
-                .env("PATH", "/usr/bin:/bin")
-                .env("OXE_SERVE_FAKE_MEMORY", "1")
-                .args([
-                    "serve",
-                    "--config",
-                    self.config.to_str().unwrap(),
-                    "--listen",
-                    &format!("127.0.0.1:{}", self.listen),
-                ])
+            child: cmd
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -178,6 +184,7 @@ impl Fixture {
         while Instant::now() < deadline {
             if let Ok(mut response) = agent()
                 .get(format!("http://127.0.0.1:{}/health", self.listen))
+                .header("Authorization", "Bearer local-only")
                 .call()
             {
                 let text = response.body_mut().read_to_string().unwrap_or_default();
@@ -492,8 +499,8 @@ fn client_disconnect_cancels_the_upstream_request() {
     let mut stream = TcpStream::connect(("127.0.0.1", fixture.listen)).unwrap();
     let body = br#"{"model":"endless","messages":[],"stream":true}"#;
     let head = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        fixture.listen, body.len()
     );
     stream.write_all(head.as_bytes()).unwrap();
     stream.write_all(body).unwrap();
@@ -511,27 +518,111 @@ fn client_disconnect_cancels_the_upstream_request() {
 }
 
 #[test]
-fn non_loopback_listen_is_refused_without_allow_remote() {
+fn non_loopback_requires_opt_in_and_nonempty_keys() {
     let fixture = Fixture::new(&[("tiny", "")]);
-    let port = free_port();
-    let output = Command::new(OXE)
-        .env_clear()
-        .env("HOME", &fixture.root)
-        .env("PATH", "/usr/bin:/bin")
-        .env("OXE_SERVE_FAKE_MEMORY", "1")
-        .args([
-            "serve",
-            "--config",
-            fixture.config.to_str().unwrap(),
-            "--listen",
-            &format!("0.0.0.0:{port}"),
-        ])
-        .output()
+    let file = fixture.root.join("keys");
+    std::fs::write(&file, "local-only").unwrap();
+    let remote = || {
+        let mut cmd = fixture.command();
+        cmd.args(["--listen", "0.0.0.0:0"]);
+        cmd
+    };
+    let refused = |cmd: &mut Command, reason: &str| {
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+    };
+    refused(remote().arg("--api-key-file").arg(&file), "--allow-remote");
+    refused(remote().arg("--allow-remote"), "--api-key-file");
+    std::fs::write(&file, "  \n\t").unwrap();
+    refused(
+        remote().arg("--allow-remote").env("OXE_API_KEY_FILE", file),
+        "holds no key",
+    );
+}
+
+fn headers_only(port: u16, method: &str, path: &str, host: &str, extra: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("refusing non-loopback"), "{stderr}");
-    assert!(stderr.contains("--allow-remote"), "{stderr}");
+    // Withhold the promised body. Polling it would send 100 Continue or time out.
+    let body = if method == "POST" {
+        "Expect: 100-continue\r\nContent-Length: 100\r\n"
+    } else {
+        ""
+    };
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{extra}{body}Connection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn authentication_precedes_body_and_child_launch() {
+    let fixture = Fixture::new(&[("tiny", "")]);
+    let file = fixture.root.join("keys");
+    std::fs::write(&file, "first-key\r\n  local-only  \n").unwrap();
+    let mut cmd = fixture.command();
+    cmd.env("OXE_API_KEY_FILE", fixture.root.join("missing"))
+        .arg("--api-key-file")
+        .arg(file);
+    let _serve = fixture.start_command(cmd);
+    let port = fixture.listen;
+    let host = format!("localhost:{port}");
+    for (method, path) in [
+        ("POST", "/v1/images/generations"),
+        ("POST", "/v1/images/edits"),
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/v1/completions"),
+        ("GET", "/v1/models"),
+        ("GET", "/models"),
+        ("GET", "/health"),
+    ] {
+        for auth in ["", "Authorization: Bearer wrong\r\n"] {
+            let reply = headers_only(port, method, path, &host, auth);
+            assert!(reply.starts_with("HTTP/1.1 401 "), "{path}: {reply}");
+            let error: Value =
+                serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(error["error"]["code"], "invalid_api_key");
+        }
+    }
+    assert!(!fixture.marker("tiny", ".pid").exists());
+    assert!(headers_only(
+        port,
+        "GET",
+        "/models",
+        &host,
+        "Authorization: bEaReR first-key\r\n"
+    )
+    .starts_with("HTTP/1.1 200 "));
+    assert_eq!(chat(port, "tiny").0, 200);
+}
+
+#[test]
+fn keyless_loopback_checks_host_and_bound_port() {
+    let fixture = Fixture::new(&[("tiny", "")]);
+    let _serve = fixture.start();
+    let port = fixture.listen;
+    for host in [
+        format!("foreign.example:{port}"),
+        "localhost:1".into(),
+        format!("localhost:{port}\r\nHost: localhost:{port}"),
+    ] {
+        assert!(
+            headers_only(port, "POST", "/v1/images/generations", &host, "")
+                .starts_with("HTTP/1.1 403 ")
+        );
+    }
+    assert!(
+        headers_only(port, "GET", "/models", &format!("[::1]:{port}"), "")
+            .starts_with("HTTP/1.1 200 ")
+    );
 }
 
 #[test]

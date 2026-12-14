@@ -6,6 +6,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+image-npu = { path = "../image-npu" }
+image = { version = "0.25", default-features = false, features = ["png","jpeg"] }
+base64 = "0.22"
+libm = "0.2"
+serde = { version="1", features=["derive"] }
 serde_json.workspace = true
 gguf = { path = "../gguf" }
 sched = { path = "../sched" }

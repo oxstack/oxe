@@ -690,3 +690,63 @@ fn safetensors_file_round_trip_decodes_identically() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }
+
+#[test]
+fn miniature_flux2_posterior_roundtrip() {
+    let cfg = Cfg {
+        z: 32,
+        mid: 128,
+        mults: &[1, 2, 4, 4],
+        blocks: 3,
+        groups: 32,
+    };
+    let mut g = Gen {
+        rng: Lcg(4),
+        t: make_tensors(cfg, 5),
+    };
+    g.conv("encoder.conv_in", 32, 3, 3);
+    let mut input = 32;
+    for (l, c) in [32, 64, 128, 128].into_iter().enumerate() {
+        for b in 0..2 {
+            g.resblock(&format!("encoder.down.{l}.block.{b}"), input, c);
+            input = c;
+        }
+        if l < 3 {
+            g.conv(&format!("encoder.down.{l}.downsample.conv"), c, c, 3)
+        }
+    }
+    g.resblock("encoder.mid.block_1", 128, 128);
+    g.attn("encoder.mid.attn_1", 128);
+    g.resblock("encoder.mid.block_2", 128, 128);
+    g.norm("encoder.norm_out", 128);
+    g.conv("encoder.conv_out", 64, 128, 3);
+    g.conv("encoder.quant_conv", 64, 64, 1);
+    let path = std::env::temp_dir().join(format!(
+        "oxe-vae-roundtrip-{}.safetensors",
+        std::process::id()
+    ));
+    write_safetensors(&path, &g.t);
+    let st = SafeTensors::streamed(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let input = image_vae::Rgb {
+        width: 32,
+        height: 32,
+        data: (0..32 * 32 * 3).map(|i| i as u8).collect(),
+    };
+    let mean = image_vae::decoder::encode_mean(&st, &input, 2).unwrap();
+    assert_eq!(mean.len(), 4 * 4 * 32);
+    assert_eq!(
+        mean,
+        image_vae::decoder::encode_mean(&st, &input, 1).unwrap()
+    );
+    let mut z = vec![0.; mean.len()];
+    for (i, &v) in mean.iter().enumerate() {
+        let (y, x, c) = (i / 128, i / 32 % 4, i % 32);
+        z[((c * 4 + y % 2 * 2 + x % 2) * 2 + y / 2) * 2 + x / 2] = v;
+    }
+    let dec = VaeDecoder::from_safetensors(&st, 32).unwrap();
+    let result = dec.decode(&z, 128, 2, 2, 2).unwrap();
+    assert_eq!(result.len(), input.data.len());
+    assert!(result.iter().all(|v| v.is_finite()));
+    assert_eq!(result, dec.decode(&z, 128, 2, 2, 1).unwrap());
+}

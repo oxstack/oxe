@@ -80,7 +80,19 @@ impl<T: Clone + Default> Pool<T> {
         }
     }
     fn give(&self, v: Vec<T>) {
-        self.0.lock().unwrap().push(v);
+        let mut free = self.0.lock().unwrap();
+        let bytes = std::mem::size_of::<T>();
+        if v.capacity().saturating_mul(bytes) <= 64 << 20
+            && free
+                .iter()
+                .map(|b| b.capacity())
+                .sum::<usize>()
+                .saturating_add(v.capacity())
+                .saturating_mul(bytes)
+                <= 256 << 20
+        {
+            free.push(v);
+        }
     }
 }
 
@@ -1498,6 +1510,9 @@ unsafe fn exp_fast_v(x: core::arch::aarch64::float32x4_t) -> core::arch::aarch64
 fn group_norm(x: &F, norm: &Norm, silu: bool, cx: &Ctx) -> F {
     let t0 = Instant::now();
     let co = gn_coef(x, norm, cx);
+    apply_global(x, &co, silu, cx, t0)
+}
+fn apply_global(x: &F, co: &GnCoef, silu: bool, cx: &Ctx, t0: Instant) -> F {
     let (c, h, w) = (x.c, x.h, x.w);
     let mut out = cx.pool.take(c * h * w);
     let op = SendPtr(out.as_mut_ptr());
@@ -1515,7 +1530,7 @@ fn group_norm(x: &F, norm: &Norm, silu: bool, cx: &Ctx) -> F {
                 op.0.add(y * w * c),
                 w * c,
                 c,
-                &co,
+                co,
                 silu,
             )
         }
@@ -1883,6 +1898,9 @@ fn norm_conv(
         q.release(cx);
         return o;
     }
+    if !owned && !cx.wino && x.h > 64 && residual.is_none() {
+        return striped(x, norm, conv, cx, 32);
+    }
     if owned {
         group_norm_inplace(x, norm, true, cx);
         conv_f32(conv, x, false, residual, cx)
@@ -2029,6 +2047,151 @@ impl VaeDecoder {
             tm.kinds.push((name.to_string(), secs));
         }
         (out, tm)
+    }
+}
+
+// Reduce over the entire frame once. Each band has its true neighbouring
+// rows, so the convolution sees zero padding only at the actual frame edge.
+fn striped(x: &F, norm: &Norm, conv: &Conv, cx: &Ctx, rows: usize) -> F {
+    let co = gn_coef(x, norm, cx);
+    let pitch = x.w * conv.cout;
+    let mut d = Vec::with_capacity(x.h * pitch);
+    for y in (0..x.h).step_by(rows) {
+        let end = (y + rows).min(x.h);
+        let lo = y.saturating_sub(1);
+        let hi = (end + 1).min(x.h);
+        let band = F {
+            h: hi - lo,
+            w: x.w,
+            c: x.c,
+            d: x.data()[lo * x.w * x.c..hi * x.w * x.c].to_vec(),
+        };
+        let a = apply_global(&band, &co, true, cx, Instant::now());
+        let b = conv_f32(conv, &a, false, None, cx);
+        d.extend_from_slice(&b.data()[(y - lo) * pitch..(end - lo) * pitch]);
+        cx.pool.give(a.d);
+        cx.pool.give(b.d);
+    }
+    F {
+        h: x.h,
+        w: x.w,
+        c: conv.cout,
+        d,
+    }
+}
+
+/// FLUX.2 posterior mean, NHWC, without sampling or latent normalization.
+pub fn encode_mean(
+    st: &crate::SafeTensors,
+    rgb: &crate::Rgb,
+    threads: usize,
+) -> Result<Vec<f32>, String> {
+    use super::{load_attn, load_conv, load_norm, load_resblock, Tensors};
+    let (h, w) = (rgb.height, rgb.width);
+    if !(32..=1024).contains(&h)
+        || !(32..=1024).contains(&w)
+        || h % 32 != 0
+        || w % 32 != 0
+        || rgb.data.len() != h * w * 3
+    {
+        return Err("invalid reference grid".into());
+    }
+    let mut t = Tensors::new();
+    for name in st.names().filter(|s| s.starts_with("encoder.")) {
+        t.insert(name.to_owned(), st.tensor_f32(name)?);
+    }
+    let base = load_conv(&mut t, "encoder.conv_in", 3)?;
+    if base.cin != 3 || !matches!(base.cout, 32 | 64 | 128) {
+        return Err("invalid encoder channels".into());
+    }
+    let ch = base.cout;
+    let mid = ch * 4;
+    let cx = Ctx::new(threads.clamp(1, 16), 32, false, false);
+    let input = F {
+        c: 3,
+        h,
+        w,
+        d: rgb.data.iter().map(|&a| a as f32 / 127.5 - 1.).collect(),
+    };
+    let conv = |t: &mut Tensors, key: &str, k: usize, x: &F, out: usize| -> Result<F, String> {
+        let c = load_conv(t, key, k)?;
+        if (c.cin, c.cout) != (x.c, out) {
+            return Err(format!("invalid {key}"));
+        }
+        Ok(conv_f32(&c, x, false, None, &cx))
+    };
+    let block = |t: &mut Tensors, key: &str, x: F, out: usize| -> Result<F, String> {
+        let b = load_resblock(t, key)?;
+        if (b.conv1.cin, b.conv2.cout) != (x.c, out) {
+            return Err(format!("invalid {key}"));
+        }
+        Ok(resblock(&b, x, &cx))
+    };
+    let mut x = conv_f32(&base, &input, false, None, &cx);
+    for (l, c) in [ch, 2 * ch, mid, mid].into_iter().enumerate() {
+        for b in 0..2 {
+            x = block(&mut t, &format!("encoder.down.{l}.block.{b}"), x, c)?
+        }
+        if l < 3 {
+            // Odd centres in a same-padded convolution implement right/bottom pad + stride 2.
+            let y = conv(
+                &mut t,
+                &format!("encoder.down.{l}.downsample.conv"),
+                3,
+                &x,
+                c,
+            )?;
+            let mut d = Vec::with_capacity(y.n() / 4);
+            for row in y.data().chunks(y.w * c).skip(1).step_by(2) {
+                for p in row.chunks(c).skip(1).step_by(2) {
+                    d.extend_from_slice(p)
+                }
+            }
+            x = F {
+                c,
+                h: y.h / 2,
+                w: y.w / 2,
+                d,
+            };
+        }
+    }
+    x = block(&mut t, "encoder.mid.block_1", x, mid)?;
+    let att = load_attn(&mut t, "encoder.mid.attn_1")?;
+    if att.q.cin != mid {
+        return Err("invalid encoder attention".into());
+    }
+    x = attn_block(&att, x, &cx);
+    x = block(&mut t, "encoder.mid.block_2", x, mid)?;
+    let norm = load_norm(&mut t, "encoder.norm_out")?;
+    if norm.w.len() != mid {
+        return Err("invalid encoder norm".into());
+    }
+    group_norm_inplace(&mut x, &norm, true, &cx);
+    x = conv(&mut t, "encoder.conv_out", 3, &x, 64)?;
+    x = conv(&mut t, "encoder.quant_conv", 1, &x, 64)?;
+    Ok(x.data()
+        .chunks(64)
+        .flat_map(|p| p[..32].iter().copied())
+        .collect())
+}
+
+#[test]
+fn halo_uses_full_frame_statistics() {
+    let cx = Ctx::new(2, 2, false, false);
+    let x = F {
+        c: 4,
+        h: 17,
+        w: 11,
+        d: (0..4 * 17 * 11).map(|i| (i as f32).sin()).collect(),
+    };
+    let norm = Norm {
+        w: vec![1.; 4],
+        b: vec![0.; 4],
+    };
+    let conv = Conv::new(vec![0.02; 4 * 8 * 9], vec![0.; 8], 8, 4, 3);
+    let full = conv_f32(&conv, &group_norm(&x, &norm, true, &cx), false, None, &cx);
+    for rows in [1, 4, 8] {
+        assert_eq!(striped(&x, &norm, &conv, &cx, rows).data(), full.data())
     }
 }
 

@@ -1,0 +1,792 @@
+//! Bounded Images API input shared by the supervisor and inference child.
+use crate::ideogram46::{Sampling, Shards, Stats};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use image::{ImageReader, RgbaImage};
+use image_dit::ideogram46::Graph;
+#[cfg(debug_assertions)]
+use image_dit::ideogram46::{miniature, Fixture};
+use image_vae::{Rgb, SafeTensors};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    io::Cursor,
+    path::{Path, PathBuf},
+};
+type Result<T> = std::result::Result<T, String>;
+
+struct Files(Vec<String>);
+impl<'de> Deserialize<'de> for Files {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Files;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("one to four base64 references")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> std::result::Result<Files, E> {
+                Ok(Files(vec![s.to_owned()]))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Files, A::Error> {
+                let mut files = vec![];
+                while let Some(s) = seq.next_element::<String>()? {
+                    if files.len() == 4 {
+                        return Err(serde::de::Error::custom("too many references"));
+                    }
+                    files.push(s)
+                }
+                Ok(Files(files))
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Fields {
+    model: String,
+    prompt: String,
+    size: Option<String>,
+    quality: Option<String>,
+    response_format: Option<String>,
+    output_format: Option<String>,
+    n: Option<usize>,
+    seed: Option<u64>,
+    steps: Option<usize>,
+    snapback: Option<bool>,
+    #[serde(alias = "images", alias = "image[]")]
+    image: Option<Files>,
+    mask: Option<String>,
+}
+pub struct Job {
+    pub model: String,
+    prompt: String,
+    width: usize,
+    height: usize,
+    seed: u64,
+    n: usize,
+    steps: Option<usize>,
+    refs: Vec<Vec<u8>>,
+    mask: Option<Vec<u8>>,
+    snapback: bool,
+    original_size: bool,
+}
+fn multipart(ct: &str, body: &[u8]) -> Result<Fields> {
+    let boundary = ct
+        .split(';')
+        .find_map(|s| s.trim().strip_prefix("boundary="))
+        .ok_or("missing boundary")?
+        .trim_matches('"');
+    if boundary.is_empty() || boundary.len() > 70 || boundary.contains(['\r', '\n']) {
+        return Err("invalid boundary".into());
+    }
+    let delim = format!("\r\n--{boundary}");
+    let mut tail = body
+        .strip_prefix(&delim.as_bytes()[2..])
+        .ok_or("bad opening boundary")?;
+    let mut fields = serde_json::Map::new();
+    let mut files = vec![];
+    while !tail.starts_with(b"--") {
+        let part = tail.strip_prefix(b"\r\n").ok_or("invalid multipart part")?;
+        let split = part
+            .windows(4)
+            .take(8192)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("invalid part headers")?;
+        let header = std::str::from_utf8(&part[..split]).map_err(|_| "invalid part header")?;
+        let name = header
+            .lines()
+            .find(|s| s.to_ascii_lowercase().starts_with("content-disposition:"))
+            .and_then(|s| s.split(';').find_map(|v| v.trim().strip_prefix("name=")))
+            .ok_or("missing part name")?
+            .trim_matches('"');
+        let data = &part[split + 4..];
+        let end = data
+            .windows(delim.len())
+            .position(|v| v == delim.as_bytes())
+            .ok_or("missing part boundary")?;
+        tail = &data[end + delim.len()..];
+        let bytes = &data[..end];
+        if matches!(name, "image" | "image[]") {
+            if files.len() >= 4 {
+                return Err("too many images".into());
+            }
+            files.push(STANDARD.encode(bytes));
+            continue;
+        }
+        let val = if name == "mask" {
+            Value::String(STANDARD.encode(bytes))
+        } else {
+            if bytes.len() > 16384 {
+                return Err("field too long".into());
+            }
+            let text = std::str::from_utf8(bytes).map_err(|_| "invalid field")?;
+            match name {
+                "n" | "steps" | "seed" => {
+                    json!(text.parse::<u64>().map_err(|_| "invalid integer")?)
+                }
+                "snapback" => json!(text.parse::<bool>().map_err(|_| "invalid snapback")?),
+                _ => json!(text),
+            }
+        };
+        if fields.len() > 14 || fields.insert(name.into(), val).is_some() {
+            return Err("duplicate or excessive fields".into());
+        }
+    }
+    if !files.is_empty() {
+        fields.insert("image".into(), json!(files));
+    }
+    serde_json::from_value(Value::Object(fields)).map_err(|_| "invalid multipart fields".into())
+}
+fn reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>> {
+    let mut r = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| "image format")?;
+    if !matches!(
+        r.format(),
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+    ) {
+        return Err("expected PNG or JPEG".into());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(32 << 20);
+    r.limits(limits);
+    Ok(r)
+}
+fn file(s: &str) -> Result<Vec<u8>> {
+    let s = s
+        .strip_prefix("data:image/png;base64,")
+        .or_else(|| s.strip_prefix("data:image/jpeg;base64,"))
+        .unwrap_or(s);
+    STANDARD.decode(s).map_err(|_| "invalid base64".into())
+}
+fn valid(w: usize, h: usize) -> bool {
+    (256..=1024).contains(&w) && (256..=1024).contains(&h)
+}
+pub fn parse(ct: &str, body: &[u8], edit: bool) -> Result<Job> {
+    if body.len() > 32 << 20 {
+        return Err("body too large".into());
+    }
+    let f: Fields = match ct.split(';').next().unwrap_or("").trim() {
+        "application/json" => {
+            serde_json::from_slice(body).map_err(|_| "invalid image request fields")?
+        }
+        "multipart/form-data" if edit => multipart(ct, body)?,
+        _ => return Err("unsupported media type".into()),
+    };
+    if f.model.is_empty()
+        || f.model.len() > 128
+        || f.prompt.trim().is_empty()
+        || f.prompt.len() > 16384
+    {
+        return Err("model and non-empty prompt required".into());
+    }
+    if f.response_format.as_deref().unwrap_or("b64_json") != "b64_json"
+        || f.output_format.as_deref().unwrap_or("png") != "png"
+        || !matches!(
+            f.quality.as_deref().unwrap_or("auto"),
+            "auto" | "standard" | "low" | "medium" | "high" | "hd"
+        )
+    {
+        return Err("unsupported output options".into());
+    }
+    let n = f.n.unwrap_or(1);
+    if !(1..=4).contains(&n) || f.steps.is_some_and(|s| !(1..=32).contains(&s)) {
+        return Err("expected n 1..4 and steps 1..32".into());
+    }
+    let files = f.image.map(|v| v.0).unwrap_or_default();
+    if files.len() > 4
+        || files.is_empty() == edit
+        || (!edit && (f.mask.is_some() || f.snapback.is_some()))
+    {
+        return Err("edits require 1..4 images, generations take none".into());
+    }
+    let mut refs = vec![];
+    let mut first = None;
+    let mut total = 0;
+    let mut rows = 0;
+    for s in files {
+        let b = file(&s)?;
+        total += b.len();
+        let (w, h) = reader(&b)?.into_dimensions().map_err(|_| "invalid image")?;
+        if !valid(w as usize, h as usize) || total > 20 << 20 {
+            return Err("reference dimensions or bytes exceed limit".into());
+        }
+        rows += (w / 32) * (h / 32);
+        first.get_or_insert((w as usize, h as usize));
+        refs.push(b)
+    }
+    if rows > 2048 {
+        return Err("too many reference tokens".into());
+    }
+    let (width, height) = match f.size.as_deref().unwrap_or("auto") {
+        "auto" => first
+            .map(|(w, h)| (w / 32 * 32, h / 32 * 32))
+            .unwrap_or((512, 512)),
+        s => {
+            let (w, h) = s.split_once('x').ok_or("invalid size")?;
+            (
+                w.parse().map_err(|_| "invalid width")?,
+                h.parse().map_err(|_| "invalid height")?,
+            )
+        }
+    };
+    if !valid(width, height) || width % 16 != 0 || height % 16 != 0 {
+        return Err("size must be 256..1024 per side and divisible by 16".into());
+    }
+    let mask = f.mask.as_deref().map(file).transpose()?;
+    let aligned = first == Some((width, height))
+        || matches!(f.size.as_deref(), None | Some("auto")) && first.is_some();
+    if (mask.is_some() || f.snapback == Some(true)) && !aligned {
+        return Err("restoration requires matching dimensions".into());
+    }
+    if let Some(m) = &mask {
+        if m.len() > 4 << 20
+            || !m.starts_with(b"\x89PNG")
+            || reader(m)?
+                .into_dimensions()
+                .ok()
+                .map(|(w, h)| (w as usize, h as usize))
+                != first
+            || !matches!(m.get(25), Some(4 | 6))
+        {
+            return Err("expected matching PNG mask".into());
+        }
+    }
+    Ok(Job {
+        model: f.model,
+        prompt: f.prompt,
+        width,
+        height,
+        seed: f.seed.unwrap_or_else(|| {
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .unwrap_or_default()
+                .as_nanos() as u64
+        }),
+        n,
+        steps: f.steps,
+        refs,
+        mask,
+        snapback: f.snapback.unwrap_or(aligned),
+        original_size: matches!(f.size.as_deref(), None | Some("auto")),
+    })
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum Hmx {
+    Fp16,
+    W8A8,
+}
+
+fn open_hmx() -> Result<Box<dyn oxn::Backend>> {
+    #[cfg(feature = "npu-device")]
+    {
+        Ok(Box::new(oxn::device::Device::open(1)?))
+    }
+    #[cfg(not(feature = "npu-device"))]
+    {
+        Err("HMX requires npu-device".into())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "architecture", deny_unknown_fields)]
+pub enum Manifest {
+    #[serde(rename = "ideogram-4.6")]
+    Ideogram {
+        transformer: PathBuf,
+        text_encoder: PathBuf,
+        vae: PathBuf,
+        stats: Stats,
+        #[serde(default)]
+        hmx: Option<Hmx>,
+    },
+    #[serde(rename = "flux2-klein")]
+    Klein {
+        transformer: PathBuf,
+        text_encoder: PathBuf,
+        vae: PathBuf,
+    },
+    #[cfg(debug_assertions)]
+    #[serde(rename = "test-fixture")]
+    Test,
+}
+fn bytes(p: &Path) -> Result<u64> {
+    std::fs::metadata(p)
+        .map(|m| m.len())
+        .map_err(|e| e.to_string())
+}
+impl Manifest {
+    pub fn open(p: &Path) -> Result<Self> {
+        if bytes(p)? > 65536 {
+            return Err("manifest too large".into());
+        }
+        let m: Self = serde_json::from_slice(&std::fs::read(p).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        if matches!(&m,Self::Ideogram{stats,..} if !stats.valid()) {
+            return Err("invalid latent statistics".into());
+        }
+        Ok(m)
+    }
+    /// Peak of disjoint stages. The transformer is read one matrix at a time
+    /// for Ideogram. Klein's reference path expands the whole DiT to f32.
+    pub fn required(&self) -> Result<u64> {
+        let (text, dit, vae) = match self {
+            Self::Ideogram {
+                text_encoder, vae, ..
+            } => (text_encoder, 6 << 30, vae),
+            Self::Klein {
+                text_encoder,
+                transformer,
+                vae,
+            } => {
+                if bytes(transformer)? > 18 << 30 {
+                    return Err("oversize klein".into());
+                }
+                (text_encoder, 24 << 30, vae)
+            }
+            #[cfg(debug_assertions)]
+            Self::Test => return Ok(512 << 20),
+        };
+        if bytes(vae)? > 512 << 20 {
+            return Err("oversize VAE".into());
+        }
+        let te = bytes(text)?
+            .checked_add(3 << 30)
+            .ok_or("text stage overflow")?;
+        Ok(te.max(dit).max(4 << 30))
+    }
+}
+fn decode(b: &[u8]) -> Result<RgbaImage> {
+    Ok(reader(b)?
+        .decode()
+        .map_err(|_| "invalid image")?
+        .into_rgba8())
+}
+fn resized(img: &RgbaImage) -> Rgb {
+    let (w, h) = (img.width() / 32 * 32, img.height() / 32 * 32);
+    let pixels = image::imageops::resize(img, w, h, image::imageops::FilterType::CatmullRom);
+    Rgb {
+        width: w as usize,
+        height: h as usize,
+        data: pixels.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect(),
+    }
+}
+// sRGB / D65 CIELAB. Apply a single colour offset measured outside the changed core.
+fn lab(p: &[u8]) -> [f32; 3] {
+    let [r, g, b] = [p[0], p[1], p[2]].map(|v| {
+        let x = v as f32 / 255.;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let [x, y, z] = [
+        (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047,
+        0.2126729 * r + 0.7151522 * g + 0.072175 * b,
+        (0.0193339 * r + 0.119192 * g + 0.9503041 * b) / 1.08883,
+    ]
+    .map(|x| {
+        if x > 0.008856 {
+            x.cbrt()
+        } else {
+            7.787 * x + 16. / 116.
+        }
+    });
+    [116. * y - 16., 500. * (x - y), 200. * (y - z)]
+}
+fn srgb([l, a, b]: [f32; 3]) -> [u8; 3] {
+    let t = (l + 16.) / 116.;
+    let [x, y, z] = [t + a / 500., t, t - b / 200.].map(|v| {
+        if v > 6. / 29. {
+            v * v * v
+        } else {
+            (v - 16. / 116.) / 7.787
+        }
+    });
+    let (x, z) = (x * 0.95047, z * 1.08883);
+    [
+        3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+        -0.969266 * x + 1.8760108 * y + 0.041556 * z,
+        0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
+    ]
+    .map(|v| {
+        let x = if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1. / 2.4) - 0.055
+        };
+        (255. * x).round_ties_even() as u8
+    })
+}
+fn match_shade(rgb: &mut [u8], src: &RgbaImage, dist: &[f32]) {
+    let mut sum = [0f64; 3];
+    let mut count = 0;
+    for (i, &r) in dist.iter().enumerate() {
+        if r > 0. && r < 60. {
+            let a = lab(&src.as_raw()[4 * i..]);
+            let b = lab(&rgb[3 * i..]);
+            for j in 0..3 {
+                sum[j] += f64::from(a[j] - b[j])
+            }
+            count += 1;
+        }
+    }
+    if count > 50 {
+        let offset = sum.map(|v| (v / count as f64) as f32);
+        for (p, &r) in rgb.chunks_mut(3).zip(dist) {
+            if r < 60. {
+                let mut color = lab(p);
+                for j in 0..3 {
+                    color[j] += offset[j]
+                }
+                p.copy_from_slice(&srgb(color))
+            }
+        }
+    }
+}
+
+/// Feather changed regions, then apply the independent API protection mask.
+fn restore(out: &mut Rgb, src: &RgbaImage, mask: Option<&RgbaImage>, snap: bool) {
+    let (w, h) = (out.width, out.height);
+    let mut dist = vec![0f32; w * h];
+    if snap {
+        let delta = image::ImageBuffer::<image::Luma<f32>, Vec<f32>>::from_fn(
+            w as u32,
+            h as u32,
+            |x, y| {
+                let i = (y as usize * w + x as usize) * 3;
+                let sum: u16 = out.data[i..i + 3]
+                    .iter()
+                    .zip(src[(x, y)].0)
+                    .map(|(&a, b)| a.abs_diff(b) as u16)
+                    .sum();
+                image::Luma([sum as f32 / 765.])
+            },
+        );
+        let blur = image::imageops::blur(&delta, 8.);
+        for (i, p) in blur.into_raw().into_iter().enumerate() {
+            if p < 15. / 255. && mask.is_none_or(|m| m.as_raw()[i * 4 + 3] >= 128) {
+                dist[i] = 60.
+            }
+        }
+        for dir in [1isize, -1] {
+            for k in 0..dist.len() {
+                let i = if dir > 0 { k } else { dist.len() - 1 - k };
+                for (dx, dy, c) in [
+                    (-1, 0, 1.),
+                    (0, -1, 1.),
+                    (-1, -1, 1.4),
+                    (1, -1, 1.4),
+                    (-2, -1, 2.1969),
+                    (2, -1, 2.1969),
+                    (-1, -2, 2.1969),
+                    (1, -2, 2.1969),
+                ] {
+                    let x = (i % w) as isize + dir * dx;
+                    let y = (i / w) as isize + dir * dy;
+                    if x >= 0 && x < w as isize && y >= 0 && y < h as isize {
+                        dist[i] = dist[i].min(dist[y as usize * w + x as usize] + c)
+                    }
+                }
+            }
+        }
+        match_shade(&mut out.data, src, &dist);
+    }
+    for (i, p) in out.data.chunks_mut(3).enumerate() {
+        let a = 1. - dist[i] / 60.;
+        let weight =
+            a * a * (3. - 2. * a) * (1. - mask.map_or(0., |m| m.as_raw()[4 * i + 3] as f32 / 255.));
+        for (v, &original) in p.iter_mut().zip(&src.as_raw()[i * 4..]) {
+            *v = (original as f32 + weight * (*v as f32 - original as f32)) as u8
+        }
+    }
+}
+
+use std::sync::atomic::{AtomicBool, Ordering};
+struct Interruptible<'a> {
+    backend: &'a dyn image_dit::ideogram46::Weights,
+    cancel: &'a AtomicBool,
+}
+impl image_dit::ideogram46::Weights for Interruptible<'_> {
+    fn tensor(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("image job cancelled".into());
+        }
+        self.backend.tensor(name, shape)
+    }
+    fn project(&self, name: &str, x: &[f32], k: usize, o: usize) -> Result<Option<Vec<f32>>> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("image job cancelled".into());
+        }
+        self.backend.project(name, x, k, o)
+    }
+}
+impl Job {
+    pub fn validate(&self, manifest: &Manifest, mode: &str) -> Result<()> {
+        match manifest {
+            Manifest::Ideogram { .. }
+                if mode == "strict" && self.steps.is_some_and(|n| n != 12) =>
+            {
+                Err("strict Ideogram requires 12 steps".into())
+            }
+            Manifest::Klein { .. } if !self.refs.is_empty() => {
+                Err("klein supports generation only".into())
+            }
+            _ => Ok(()),
+        }
+    }
+    pub fn run(&self, manifest: &Manifest, mode: &str, cancel: &AtomicBool) -> Result<Value> {
+        self.validate(manifest, mode)?;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
+        let (width, height) = (self.width, self.height);
+        let grid = (height / 16, width / 16);
+        let count = grid.0 * grid.1;
+        let steps = self
+            .steps
+            .unwrap_or(if matches!(manifest, Manifest::Klein { .. }) {
+                4
+            } else {
+                12
+            });
+        let threshold = match mode {
+            "fast" => 0.03,
+            "turbo" => 0.09,
+            _ => 0.,
+        };
+        let mut data = vec![];
+        let mut skips = 0;
+        let mut frozen = 0;
+        let mut rejected = 0;
+        let mut drift = 0.;
+        let refs = self
+            .refs
+            .iter()
+            .map(|b| decode(b))
+            .collect::<Result<Vec<_>>>()?;
+        let mask = self.mask.as_deref().map(decode).transpose()?;
+        for sample in 0..self.n {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("image job cancelled".into());
+            }
+            let seed = self.seed.wrapping_add(sample as u64);
+            let mut rgb = match manifest {
+                Manifest::Ideogram {
+                    text_encoder,
+                    transformer,
+                    vae,
+                    stats,
+                    hmx,
+                } => {
+                    let text = qwen3_te::ideogram46(
+                        text_encoder,
+                        &self.prompt,
+                        !refs.is_empty(),
+                        threads,
+                    )?;
+                    let mut packed = vec![];
+                    let mut grids = vec![];
+                    let st = SafeTensors::streamed(vae)?;
+                    for src in &refs {
+                        let img = resized(src);
+                        let (h, w) = (img.height / 32, img.width / 32);
+                        grids.push((h, w));
+                        stats.pack(
+                            &image_vae::decoder::encode_mean(&st, &img, threads)?,
+                            h,
+                            w,
+                            &mut packed,
+                        );
+                    }
+                    let (z, cache) = {
+                        let source = Shards::open(transformer)?;
+                        let accelerated = hmx.filter(|_| threshold > 0.).map(|fmt| {
+                            let format = match fmt {
+                                Hmx::W8A8 => image_npu::plan::ImageFormat::W8A8,
+                                Hmx::Fp16 => image_npu::plan::ImageFormat::Fp16,
+                            };
+                            image_npu::hybrid::IdeogramHmx::new(&source, &open_hmx, format)
+                        });
+                        let backend: &dyn image_dit::ideogram46::Weights = match &accelerated {
+                            Some(h) => h,
+                            None => &source,
+                        };
+                        let weights = Interruptible { backend, cancel };
+                        Sampling {
+                            graph: Graph::native(threads),
+                            weights: &weights,
+                            grid,
+                            steps,
+                            threshold,
+                        }
+                        .run(text, &packed, &grids, seed)?
+                    };
+                    skips += cache.skips;
+                    frozen += cache.frozen;
+                    rejected += cache.rejected;
+                    drift = cache.last_relative_l1;
+                    let dec = image_vae::VaeDecoder::from_safetensors(&st, 32)?;
+                    if dec.output_size(grid.0, grid.1) != (height, width) || dec.out_channels() != 3
+                    {
+                        return Err("VAE shape".into());
+                    }
+                    let planes = dec.decode(&stats.unpack(&z), 128, grid.0, grid.1, threads)?;
+                    let pixels = width * height;
+                    let data = (0..pixels * 3)
+                        .map(|i| {
+                            ((planes[(i % 3) * pixels + i / 3].clamp(-1., 1.) + 1.) * 127.5)
+                                .round_ties_even() as u8
+                        })
+                        .collect();
+                    Rgb {
+                        width,
+                        height,
+                        data,
+                    }
+                }
+                Manifest::Klein {
+                    text_encoder,
+                    transformer,
+                    vae,
+                } => {
+                    if !refs.is_empty() {
+                        return Err("klein supports generation only".into());
+                    }
+                    let te = qwen3_te::encode_prompt(
+                        text_encoder,
+                        &self.prompt,
+                        qwen3_te::TeBackend::CpuF32,
+                        threads,
+                        512,
+                    )
+                    .map_err(|_| "klein prompt or encoder unsupported")?;
+                    let inp = crate::FlowInputs {
+                        n_img: count,
+                        n_txt: te.n,
+                        img0: crate::noise::sdcpp_initial_tokens(seed, grid.0, grid.1, 128),
+                        txt: te.ctx,
+                        pe: crate::pe::flux2_pe(te.n, grid),
+                        sigmas: crate::schedule::flux2_sigmas(steps as u32, count)[..steps]
+                            .to_vec(),
+                        sigma_end: 0.,
+                    };
+                    let z = {
+                        let mut model = crate::RefModel::open(transformer, threads)?;
+                        let dims = model.dims();
+                        if (dims.ctx_dim, dims.in_ch, dims.out_ch) != (te.ctx_dim, 128, 128) {
+                            return Err("klein shape mismatch".into());
+                        }
+                        crate::sampler::run_flow_inputs(&mut model, &inp, &mut |_, _, _| {})
+                    };
+                    let nchw = crate::latent::tokens_to_nchw(&z, 128, grid.0, grid.1)?;
+                    let latent =
+                        crate::latent::diffusion_to_vae_latents(&nchw, 128, grid.0, grid.1)?;
+                    image_vae::decode_file(vae, &latent, 128, grid.0, grid.1, threads)?
+                }
+                #[cfg(debug_assertions)]
+                Manifest::Test => {
+                    if count > 256 {
+                        return Err("fixture size".into());
+                    }
+                    let mut text = vec![0.; 52];
+                    for (i, b) in self.prompt.bytes().enumerate() {
+                        text[i % 52] += b as f32 / 255.
+                    }
+                    let mut patches = vec![];
+                    for img in &refs {
+                        patches.extend(
+                            img.as_raw()
+                                .chunks(512)
+                                .take(512)
+                                .map(|c| c[0] as f32 / 255.),
+                        )
+                    }
+                    let (z, cache) = Sampling {
+                        graph: miniature(2),
+                        weights: &Fixture,
+                        grid,
+                        steps,
+                        threshold,
+                    }
+                    .run(text, &patches, &vec![(1, 1); refs.len()], seed)?;
+                    skips += cache.skips;
+                    frozen += cache.frozen;
+                    rejected += cache.rejected;
+                    drift = cache.last_relative_l1;
+                    Rgb {
+                        width,
+                        height,
+                        data: (0..width * height * 3)
+                            .map(|i| (128. + 32. * z[i % z.len()]) as u8)
+                            .collect(),
+                    }
+                }
+            };
+            if self.original_size && !refs.is_empty() {
+                let (ow, oh) = refs[0].dimensions();
+                if (ow as usize, oh as usize) != (width, height) {
+                    let generated =
+                        image::RgbImage::from_raw(width as u32, height as u32, rgb.data)
+                            .ok_or("output shape")?;
+                    rgb = Rgb {
+                        width: ow as usize,
+                        height: oh as usize,
+                        data: image::imageops::resize(
+                            &generated,
+                            ow,
+                            oh,
+                            image::imageops::FilterType::CatmullRom,
+                        )
+                        .into_raw(),
+                    };
+                }
+            }
+            if self.snapback || mask.is_some() {
+                restore(&mut rgb, &refs[0], mask.as_ref(), self.snapback)
+            }
+            data.push(json!({"b64_json":STANDARD.encode(image_vae::png::encode_png(&rgb)?)}));
+        }
+        Ok(
+            json!({"created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),"data":data,"oxe":{"mode":mode,"seed":self.seed,"steps":steps,"skips":skips,"rejected":rejected,"frozen_patches":frozen,"last_relative_l1":drift,"snapback":self.snapback}}),
+        )
+    }
+}
+
+pub fn first_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let result: Value = serde_json::from_slice(bytes).map_err(|_| "invalid image response")?;
+    let png = file(
+        result["data"][0]["b64_json"]
+            .as_str()
+            .ok_or("missing image")?,
+    )?;
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("invalid PNG response".into());
+    }
+    Ok(png)
+}
+#[test]
+fn snapback_mask_is_absolute() {
+    let mut rgb = Rgb {
+        width: 128,
+        height: 128,
+        data: vec![240; 128 * 128 * 3],
+    };
+    let src = RgbaImage::from_pixel(128, 128, image::Rgba([1, 2, 3, 255]));
+    let mut mask = src.clone();
+    mask[(64, 64)][3] = 0;
+    restore(&mut rgb, &src, Some(&mask), true);
+    for (i, p) in rgb.data.chunks(3).enumerate() {
+        if i == 64 * 128 + 64 {
+            assert_eq!(p, [240; 3])
+        } else {
+            assert_eq!(p, [1, 2, 3])
+        }
+    }
+}

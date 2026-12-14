@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
-  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4 (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
+  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|image (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
@@ -987,29 +987,11 @@ fn main() {
         }
     }
     // B1: API key (fails closed: a named but unusable key file stops the server)
-    let api_key_file = api_key_file.or_else(|| {
-        std::env::var("OXE_API_KEY_FILE")
-            .ok()
-            .filter(|v| !v.is_empty())
-    });
-    if let Some(p) = &api_key_file {
-        use std::os::unix::fs::PermissionsExt;
-        match std::fs::read_to_string(p)
-            .map_err(|e| e.to_string())
-            .and_then(|t| server::http::parse_key_file(&t))
-        {
-            Ok(k) => api_keys.extend(k),
-            Err(e) => {
-                eprintln!("oxe-server: API key file {p}: {e}");
-                std::process::exit(2)
-            }
-        }
-        if let Ok(m) = std::fs::metadata(p) {
-            if m.permissions().mode() & 0o077 != 0 {
-                eprintln!(
-                    "oxe-server: WARNING: API key file {p} is readable by other users (chmod 600)"
-                );
-            }
+    match oxe_supervisor::client_auth::load_keys(api_key_file, "oxe-server") {
+        Ok(keys) => api_keys.extend(keys),
+        Err(e) => {
+            eprintln!("oxe-server: {e}");
+            std::process::exit(2)
         }
     }
     if api_keys.iter().any(|k| k.is_empty()) {
@@ -1100,6 +1082,21 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2)
     };
+    if engine == "image" {
+        if let Err(e) = server::images::serve(
+            host,
+            port,
+            access,
+            model,
+            alias.unwrap_or_else(|| "image".into()),
+            fast_alias,
+            turbo_alias,
+        ) {
+            eprintln!("image engine: {e}");
+            std::process::exit(1)
+        }
+        return;
+    }
     let requested_model = model;
     let model = model::load::source_path(std::path::Path::new(&requested_model));
     let model = model.to_string_lossy().into_owned();

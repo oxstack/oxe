@@ -37,6 +37,7 @@ use std::time::Instant;
 use crate::safetensors::SafeTensors;
 
 mod nhwc;
+pub use nhwc::encode_mean;
 
 /// Un-patchify factor (sd.cpp `int64_t p = 2`).
 pub const PATCH: usize = 2;
@@ -1410,7 +1411,12 @@ impl VaeDecoder {
             return Err("vae: post_quant_conv / conv_in channel mismatch".into());
         }
         let mut ch = conv_in.cout;
-        if mid1.conv1.cin != ch || mid2.conv1.cin != ch || mid_attn.norm.w.len() != ch {
+        if mid1.conv1.cin != ch
+            || mid2.conv1.cin != ch
+            || mid1.conv2.cout != ch
+            || mid2.conv2.cout != ch
+            || mid_attn.norm.w.len() != ch
+        {
             return Err("vae: mid block channel mismatch".into());
         }
         for level in &up {
@@ -1422,6 +1428,13 @@ impl VaeDecoder {
                     ));
                 }
                 ch = b.conv2.cout;
+            }
+            if level
+                .upsample
+                .as_ref()
+                .is_some_and(|c| c.cin != ch || c.cout != ch)
+            {
+                return Err("vae: upsample channel mismatch".into());
             }
         }
         if norm_out.w.len() != ch || conv_out.cin != ch {

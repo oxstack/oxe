@@ -865,6 +865,76 @@ pub fn plan_json(windows: &[Window], cfg: &PlanConfig) -> Value {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Fp16,
+    W8A8,
+    W4A8,
+}
+/// One block per window. Token panels are capped at 512, including tails.
+/// Reserve the two activation buffers, output, and one command slot.
+pub fn ideogram46(format: ImageFormat, vtcm: usize) -> Result<Vec<Window>, String> {
+    if vtcm < 1 << 20 {
+        return Err("insufficient VTCM".into());
+    }
+    let mut cfg = PlanConfig::klein_default(512);
+    cfg.budget_bytes = GIB;
+    cfg.overhead_bytes = 320 * MIB;
+    cfg.act_reserve = ActReserve::PeakPerLinear;
+    cfg.act_elem_bytes = 2;
+    let mut windows = vec![];
+    for layer in 0..34 {
+        let mut block = vec![];
+        for (suffix, k, o, stage) in [
+            ("attention.qkv", 4608, 13824, 0),
+            ("attention.o", 4608, 4608, 1),
+            ("feed_forward.w1", 4608, 12288, 2),
+            ("feed_forward.w3", 4608, 12288, 2),
+            ("feed_forward.w2", 12288, 4608, 3),
+        ] {
+            let bytes = match format {
+                ImageFormat::Fp16 => 2 * k * o,
+                ImageFormat::W4A8 => k * o / 128 * 66,
+                ImageFormat::W8A8 => {
+                    if oxn::w8a8_vtcm_min(k as u32, 128, oxn::W8A8_F_X_TILES | oxn::W8A8_F_YCOL)
+                        > vtcm
+                    {
+                        return Err("W8A8 VTCM limit".into());
+                    }
+                    oxn::w8a8_weight_bytes(o as u32, k as u32, 128)
+                }
+            };
+            block.push(Linear {
+                name: format!("layers.{layer}.{suffix}.weight"),
+                in_dim: k,
+                out_dim: o,
+                stage: layer * 4 + stage,
+                segment: layer + usize::from(stage > 0),
+                offset: 0,
+                bytes: bytes as u64,
+            });
+        }
+        let mut group = plan_windows(&block, &cfg)?;
+        if group.len() != 1 || group[0].buffers + 3 > oxn::MAX_SLOTS - 1 {
+            return Err("block exceeds HMX session window".into());
+        }
+        group[0].index = layer;
+        windows.extend(group);
+    }
+    Ok(windows)
+}
+#[test]
+fn ideogram_windows() {
+    for format in [ImageFormat::Fp16, ImageFormat::W8A8, ImageFormat::W4A8] {
+        let plan = ideogram46(format, 8 << 20).unwrap();
+        assert_eq!(plan.len(), 34);
+        assert!(plan
+            .iter()
+            .all(|w| w.members.len() == 5 && w.weight_bytes + w.reserved_bytes <= GIB));
+        assert!(ideogram46(format, 1024).is_err())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

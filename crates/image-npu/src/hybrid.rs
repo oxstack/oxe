@@ -809,6 +809,62 @@ fn attention_f64_rows(
     out
 }
 
+/// One single-stream block at a time. A new window can only open after
+/// the previous synchronous publishes and all owned mappings are gone.
+pub struct IdeogramHmx<'a> {
+    source: &'a dyn image_dit::ideogram46::Weights,
+    open: &'a dyn Fn() -> Result<Box<dyn oxn::Backend>, String>,
+    format: crate::plan::ImageFormat,
+    current: std::cell::RefCell<Option<(usize, crate::backend::HmxWindow)>>,
+}
+impl<'a> IdeogramHmx<'a> {
+    pub fn new(
+        source: &'a dyn image_dit::ideogram46::Weights,
+        open: &'a dyn Fn() -> Result<Box<dyn oxn::Backend>, String>,
+        format: crate::plan::ImageFormat,
+    ) -> Self {
+        Self {
+            source,
+            open,
+            format,
+            current: Default::default(),
+        }
+    }
+}
+impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
+    fn tensor(&self, key: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
+        self.source.tensor(key, shape)
+    }
+    fn project(
+        &self,
+        key: &str,
+        x: &[f32],
+        k: usize,
+        o: usize,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let layer = key
+            .strip_prefix("layers.")
+            .and_then(|s| s.split('.').next()?.parse::<usize>().ok())
+            .filter(|&i| i < 34)
+            .ok_or("expected block linear")?;
+        let mut current = self.current.borrow_mut();
+        if current.as_ref().is_none_or(|(l, _)| *l != layer) {
+            *current = None;
+            *current = Some((
+                layer,
+                crate::backend::HmxWindow::new((self.open)()?, self.format)?,
+            ));
+        }
+        let weights = self.tensor(key, &[o, k])?;
+        current
+            .as_mut()
+            .unwrap()
+            .1
+            .project(key, x, k, o, &weights)
+            .map(Some)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
