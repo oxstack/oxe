@@ -52,7 +52,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
-| `OXE_PLANE_HEAD` | kernels-sys/src/lib.rs | auto, `off`, `0` or `false` disables | Exact Q6_K top-two CPU head for Qwen4-35B and MiniCPM5-15B on Linux AArch64. Multi-lane verification prefers the wide GEMV when available. First eligible request creates a reclaimable unnamed file under HOME (398 or 210 MiB respectively, removed on model close). Falls back to exhaustive GEMV for full logits, unsupported FP modes or unavailable storage. `OXE_ASM_KERNELS=off` builds the C++ path. | tuning |
+| `OXE_PLANE_HEAD` | kernels-sys/src/lib.rs | auto, `off`, `0` or `false` disables | Exact Q6_K top-two CPU head for Qwen4-35B and MiniCPM5-15B on Linux AArch64. Multi-lane verification prefers the wide GEMV when available. Model load prepares the head (asynchronously for Qwen4, with packed GEMV until ready) using a reclaimable unnamed file under HOME (398 or 210 MiB respectively, removed on model close). Falls back to exhaustive GEMV for full logits, unsupported FP modes or unavailable storage. `OXE_ASM_KERNELS=off` builds the C++ path. | tuning |
 | `OXE_KV_TYPE` | model/src/engine/kv8.rs | `f16` (default), `k8`, `v8`, `kv8`; `--cache-type-k/-v q8_0` sets it | KV cache element type; a bad value is an error | experiment |
 | `OXE_KV_VPAD` | model/src/engine.rs | integer, at most 4096; unset or unparsable: 32 | padding of V^T rows off the n_ctx stride | experiment |
 | `OXE_KV_V_THP` | model/src/engine.rs | `0` off; anything else or unset: on | transparent huge page advice on the V cache; no layout or result change | tuning |
