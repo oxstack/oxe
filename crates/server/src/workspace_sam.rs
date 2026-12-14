@@ -14,6 +14,9 @@
 //! - **Runtime kill-switch**: gated by `OXE_WORKSPACE_SAM` (default ON; `0`/`false`/`off`/`no`
 //!   disables all reads and writes with zero lock acquisition).
 
+mod context;
+pub(crate) use context::Lexicon;
+
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
@@ -234,6 +237,7 @@ struct OverflowEdge {
 /// Compact arena-packed generalized Suffix Automaton with bounded sliding ring retention.
 #[derive(Clone, Debug)]
 pub struct CompactSam {
+    context: context::ContextIndex,
     rejected: Vec<model::episodic::RejectedEdge>,
     tokens: Vec<u32>,
     states: Vec<CompactState>,
@@ -253,6 +257,7 @@ impl CompactSam {
     pub fn new(max_tokens: usize) -> Self {
         let cap = max_tokens.max(16);
         let mut sam = Self {
+            context: Default::default(),
             rejected: Vec::new(),
             tokens: Vec::new(),
             states: Vec::with_capacity(64),
@@ -275,6 +280,7 @@ impl CompactSam {
     }
 
     fn init_root(&mut self) {
+        self.context = Default::default();
         self.rejected.clear();
         self.states.clear();
         self.overflow.clear();
@@ -316,6 +322,7 @@ impl CompactSam {
         // HashMap bucket estimate: ~(key + val + ctrl byte) * capacity (~12-16 B/entry).
         let root_b = self.root_next.capacity() * (std::mem::size_of::<(u32, u32)>() + 4);
         tok_b
+            + self.context.bytes()
             + st_b
             + ov_b
             + root_b

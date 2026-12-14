@@ -14181,6 +14181,48 @@ mod w5c_tests {
                 assert!(same_bits(eng.logits(), &logits[m]));
                 assert!(state(&eng) == states[m + 1]);
             };
+            // A history proposal first disagrees at each possible draft depth.
+            // Full survival keeps all rows eligible for route pricing. The
+            // witness can suppress descendants, never the correction itself.
+            let mut fused = make();
+            fused.route_forest = true;
+            fused.reject_witness = true;
+            let _head = fused.argmax_head_scope();
+            for reject in 1..=15 {
+                fused.read_state(&mut states[0].as_slice(), base).unwrap();
+                let mut hint = greedy[1..16].to_vec();
+                hint[reject - 1] ^= 1;
+                let mut c = CandidateTree::root_only(greedy[0]);
+                let mut sources = crate::dflash::horizon::FusionSources::neural(&c);
+                sources.workspace(&mut c, &[(3, &hint)]);
+                let plan = crate::dflash::horizon::AdaptiveTreeBudget::default().select(
+                    &c,
+                    16,
+                    &sources,
+                    |_, _| 1.,
+                );
+                assert_eq!(plan.len, 16);
+                let tree = crate::spec_tree::Tree::from_graph(
+                    &plan.tokens.map(|t| t as i32),
+                    &plan.parents,
+                )
+                .unwrap();
+                let (got, active) = fused.verify_with_survivals(
+                    &pool,
+                    tree.tokens(),
+                    Some(tree.parents()),
+                    &[1.; 16],
+                );
+                let path = tree.walk_active(active, |i, _| got[i]);
+                assert_eq!(path.output(), &greedy[1..=reject]);
+                for &lane in path.lanes() {
+                    assert!(same_bits(fused.logits_lane(lane), &logits[lane]));
+                }
+                fused.commit_tree(path.lanes());
+                assert!(state(&fused) == states[reject]);
+                assert_eq!(fused.step(&pool, greedy[reject]), greedy[reject + 1]);
+                assert!(state(&fused) == states[reject + 1]);
+            }
             // Every legal chain width, including the anchor-only fallback.
             let controller = crate::dflash::horizon::AdaptiveTreeBudget::default();
             let mut c = CandidateTree::root_only(greedy[0]);

@@ -60,6 +60,12 @@ async fn sampled_tree_http_and_partial_rewind() {
     assert_eq!(got.tokens.len(), 9);
     assert_eq!(got.tokens, want.tokens);
     assert_eq!(w.trace_logits, serial.trace_logits);
+    let state = |engine: &OxeEngine| {
+        let mut bytes = Vec::new();
+        engine.eng.write_state(&mut bytes).unwrap();
+        bytes
+    };
+    assert!(state(&w.engine) == state(&serial.engine));
     assert_eq!(got.probs.len(), 9);
     for (a, b) in got.probs.iter().zip(&want.probs) {
         assert_eq!(a.prob.to_bits(), b.prob.to_bits());
@@ -318,5 +324,62 @@ fn strict_horizon_workspace_rejection() {
     driver.episodic.filter_copy(&prompt, anchor, &mut retry);
     assert!(retry.is_empty());
     assert!(scope.query_tree_branches(&tail, 6, 2, 15).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn magic3_signature_argmax_and_state() {
+    use crate::workspace_sam::{Lexicon, WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+    use sha2::{Digest, Sha256};
+    let dir = std::env::temp_dir().join(format!("oxe-signature-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("target.gguf");
+    let draft = dir.join("draft.gguf");
+    model::testkit::mini_minicpm5_model(&target);
+    model::testkit::mini_dspark_model(&draft);
+    let open = |d| {
+        OxeEngine::open_cache(&target, d, &[0], None, 8, 256, 7, Some(dir.join("cache"))).unwrap()
+    };
+    let mut serial = open(None);
+    let mut spec = open(Some(&draft));
+    let driver = spec.dspark.as_mut().unwrap();
+    driver.sam_enabled = true;
+    driver.tree_enabled = true;
+    driver.spec_tree = model::dflash::horizon::TreeMode::On;
+    spec.lexicon = Lexicon::build(&synthetic_tokenizer());
+    let prompt = [7, 13, 19, 23, 49, 40, 50];
+    serial.prefill(&prompt).unwrap();
+    spec.prefill(&prompt).unwrap();
+    let scope = WorkspaceSamScope::new(
+        WorkspaceSamKey::new(7, "signature"),
+        Arc::new(WorkspaceSamStore::with_limits(true, 1, 256)),
+    );
+    let anchor = 41;
+    // Construct a matching history for a renamed argument with a wrong second edge.
+    let first = serial.decode_argmax(anchor).unwrap();
+    let second = serial.decode_argmax(first).unwrap();
+    scope.observe_tokens(&[49, 40, 51, 41, first, second ^ 1]);
+    assert_eq!(
+        scope.fusion_hints(&spec.lexicon, &[49, 40, 50, 41], 15)[0].1,
+        [first, second ^ 1]
+    );
+    spec.set_sam_scope(Some(scope));
+    let (accepted, output) = spec.decode_spec_argmax(anchor).unwrap().unwrap();
+    assert_eq!(accepted.first(), Some(&first));
+    let mut reference = vec![first, second];
+    for &token in &accepted[1..] {
+        reference.push(serial.decode_argmax(token).unwrap());
+    }
+    assert_eq!(output, reference);
+    let hash =
+        |t: &[u32]| Sha256::digest(t.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>());
+    assert_eq!(hash(&output), hash(&reference));
+    eprintln!("signature greedy sha={:x}", hash(&output));
+    let state = |e: &OxeEngine| {
+        let mut bytes = Vec::new();
+        e.eng.write_state(&mut bytes).unwrap();
+        bytes
+    };
+    assert!(state(&spec) == state(&serial));
     std::fs::remove_dir_all(dir).unwrap();
 }

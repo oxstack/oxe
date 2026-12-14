@@ -78,6 +78,7 @@ pub const FUSION_HINT_CAP: usize = TREE_DP_MAX_CAND - 3;
 /// Track provenance before noisy-OR boosts can reorder neural siblings.
 #[derive(Default)]
 pub struct FusionSources {
+    confident_root: bool,
     primary: u32,
     history: u32,
     long_copy: u32,
@@ -93,6 +94,7 @@ impl FusionSources {
             }
         }
         Self {
+            confident_root: best[0] != 0 && c.raw_survivals[best[0]] >= 0.85,
             primary: best.into_iter().fold(0, |m, i| m | (1 << i)),
             history: 0,
             long_copy: 0,
@@ -100,24 +102,23 @@ impl FusionSources {
     }
 
     pub fn workspace(&mut self, c: &mut CandidateTree, hints: &[(usize, &[u32])]) {
-        super::merge_external_hints_into_candidate_tree(hints, FUSION_HINT_CAP, c);
-        for &(matched, chain) in hints {
-            if matched < 4 {
+        // A lone identifier piece or short signature is weak evidence. Reserve
+        // the candidate budget for neural continuations on confident roots.
+        for hint in hints {
+            if hint.0 < 4 && self.confident_root {
                 continue;
             }
-            let mut p = 0;
-            for &tok in chain.iter().take(15) {
-                let Some(i) =
-                    (p + 1..c.len).find(|&i| c.parents[i] == p as i32 && c.tokens[i] == tok)
-                else {
-                    break;
-                };
-                self.history |= 1 << i;
-                if matched >= 8 {
-                    self.long_copy |= 1 << i;
-                }
-                p = i;
-            }
+            super::merge_hints(
+                std::slice::from_ref(hint),
+                FUSION_HINT_CAP,
+                c,
+                |i, matched| {
+                    self.history |= 1 << i;
+                    if matched >= 8 {
+                        self.long_copy |= 1 << i;
+                    }
+                },
+            );
         }
     }
 
