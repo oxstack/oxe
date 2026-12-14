@@ -16,7 +16,7 @@ impl Drop for Cancel {
     }
 }
 struct Service {
-    stopping: Arc<AtomicBool>,
+    stopping: tokio::sync::watch::Sender<bool>,
     access: Access,
     models: Vec<(String, &'static str)>,
     manifest: Manifest,
@@ -66,15 +66,23 @@ impl Service {
             .and_then(|s| s.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let Ok(body) = Limited::new(req.into_body(), 32 << 20).collect().await else {
-            return error(413, "invalid or excessive body");
-        };
-        if self.stopping.load(Ordering::Relaxed) {
+        let mut stop = self.stopping.subscribe();
+        if *stop.borrow() {
             return error(503, "stopping");
         }
+        let body = match upload(
+            Limited::new(req.into_body(), 32 << 20).collect(),
+            std::time::Duration::from_secs(30),
+            &mut stop,
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err((status, message)) => return error(status, message),
+        };
         let guard = Cancel(Arc::new(AtomicBool::new(false)));
         let cancel = guard.0.clone();
-        let reply = tokio::task::spawn_blocking(move || {
+        let work = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let job = match parse(&ct, &body.to_bytes(), edit) {
                 Ok(j) => j,
@@ -86,11 +94,13 @@ impl Service {
             if let Err(e) = job.validate(&self.manifest, mode) {
                 return error(400, &e);
             }
-            let Ok(required) = job.required(&self.manifest,mode) else {
+            let Ok(required) = job.required(&self.manifest, mode) else {
                 return error(503, "image weights unavailable");
             };
-            let Ok(available)=oxe_supervisor::memory::image_headroom() else{return error(503,"image memory headroom unavailable")};
-            if available<required {
+            let Ok(available) = oxe_supervisor::memory::image_headroom() else {
+                return error(503, "image memory headroom unavailable");
+            };
+            if available < required {
                 return error(503, &format!("insufficient image memory: required {:.3} GiB ({required} bytes), available {:.3} GiB ({available} bytes)",required as f64/1073741824.,available as f64/1073741824.));
             }
             match job.run(&self.manifest, mode, &cancel) {
@@ -100,11 +110,8 @@ impl Service {
                     error(503, "image inference failed")
                 }
             }
-        })
-        .await
-        .unwrap_or_else(|_| error(500, "image worker failed"));
-        drop(guard);
-        reply
+        });
+        await_job(work, guard, &mut stop).await
     }
 }
 pub fn serve(
@@ -138,7 +145,7 @@ pub fn serve(
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                     .map_err(|e| e.to_string())?;
             let state = Arc::new(Service {
-                stopping: Arc::new(AtomicBool::new(false)),
+                stopping: tokio::sync::watch::channel(false).0,
                 access,
                 models,
                 manifest,
@@ -147,7 +154,12 @@ pub fn serve(
             loop {
                 let (stream, _) = tokio::select! {
                 accept=listener.accept()=>accept.map_err(|e|e.to_string())?,
-                _=term.recv()=>{state.stopping.store(true,Ordering::Relaxed);return Ok(())}
+                _=term.recv()=>{
+                    state.stopping.send_replace(true);
+                    // A disconnected request still holds the slot in spawn_blocking.
+                    let _drained = state.slot.acquire().await;
+                    return Ok(())
+                }
                 };
                 let state = state.clone();
                 tokio::spawn(async move {
@@ -161,4 +173,79 @@ pub fn serve(
                 });
             }
         })
+}
+
+async fn await_job(
+    mut work: tokio::task::JoinHandle<Reply>,
+    guard: Cancel,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> Reply {
+    let reply = tokio::select! {
+        result = &mut work => result,
+        _ = stop.changed() => {
+            guard.0.store(true, Ordering::Release);
+            work.await
+        }
+    }
+    .unwrap_or_else(|_| error(500, "image worker failed"));
+    drop(guard);
+    reply
+}
+
+async fn upload<T, E>(
+    body: impl std::future::Future<Output = Result<T, E>>,
+    limit: std::time::Duration,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<T, (u16, &'static str)> {
+    tokio::select! {
+        _ = stop.changed() => Err((503, "stopping")),
+        result = tokio::time::timeout(limit, body) => match result {
+            Ok(Ok(body)) => Ok(body),
+            Ok(Err(_)) => Err((413, "invalid or excessive body")),
+            Err(_) => Err((408, "image upload timeout")),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn incomplete_body_releases_admission() {
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let slot = Semaphore::new(1);
+        let result = async {
+            let _permit = slot.try_acquire().unwrap();
+            upload(
+                std::future::pending::<Result<(), ()>>(),
+                std::time::Duration::ZERO,
+                &mut stop,
+            )
+            .await
+        }
+        .await;
+        assert_eq!(result.unwrap_err().0, 408);
+        assert_eq!(slot.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_signals_and_drains_blocking_job() {
+        let (tx, mut stop) = tokio::sync::watch::channel(false);
+        let slot = Arc::new(Semaphore::new(1));
+        let permit = slot.clone().try_acquire_owned().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = Cancel(flag.clone());
+        let work = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let start = std::time::Instant::now();
+            while !flag.load(Ordering::Acquire) {
+                assert!(start.elapsed().as_secs() < 2);
+                std::thread::yield_now();
+            }
+            error(503, "cancelled")
+        });
+        tx.send_replace(true);
+        assert_eq!(await_job(work, guard, &mut stop).await.status(), 503);
+        assert_eq!(slot.available_permits(), 1);
+    }
 }

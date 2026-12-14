@@ -436,3 +436,18 @@ fn apple_implementer_only() {
     assert!(!apple_cpuinfo("CPU implementer : 0x610"));
     assert!(!apple_cpuinfo(&format!("{apple}CPU implementer : 0x51")));
 }
+
+#[test]
+fn workers_delayed_until_after_first_publish() {
+    let pool = Pool::start(&test_cpus(3), Duration::ZERO, |sh| {
+        while sh.epoch.load(Acquire) == 0 && !sh.shutdown.load(Acquire) {
+            std::thread::yield_now();
+        }
+    })
+    .unwrap();
+    let mask = AtomicUsize::new(0);
+    pool.run(|ctx| {
+        mask.fetch_or(1 << ctx.tid, Relaxed);
+    });
+    assert_eq!(mask.load(Relaxed), 7);
+}

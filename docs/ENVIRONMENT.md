@@ -12,6 +12,8 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_VERIFY_PANELS` | model/src/engine.rs, qwen4exp/csrc/flash_graph.cpp | `1` enables, default off | Test compact expert panel dispatch on oxe and omit terminal side-branch GDN state stores on Qwen4. | experiment |
+| `OXE_EV_DEPTH` | server/src/ev_depth.rs | `1` enables, default off | Request-local cost and conditional survival estimates for strict greedy neural speculation without a depth override or tune table. | experiment |
 | `OXE_API_KEY_FILE` | supervisor/src/client_auth.rs (oxe serve and oxe-server) | path; unset or empty: none | API key file used when `--api-key-file` is not given | option |
 | `OXE_API_KEY` | supervisor/src/native.rs, supervisor/src/configured.rs, oxe-cli/src/serve_cmd.rs | never read as a value | names starting with `OXE_API_KEY` are refused in a model's environment and never inherited by the engine child; `oxe serve` passes its own `OXE_API_KEY_FILE` | option |
 | `OXE_SERVE_FAKE_MEMORY` | oxe-cli/src/serve_cmd.rs | `1` enables; unset: off | test-only: `oxe serve` skips host memory sampling so the serve tests run without a cgroup. Never set it in a real service | experiment |

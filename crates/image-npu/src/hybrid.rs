@@ -812,6 +812,7 @@ fn attention_f64_rows(
 /// One single-stream block at a time. A new window can only open after
 /// the previous synchronous publishes and all owned mappings are gone.
 pub struct IdeogramHmx<'a> {
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     source: &'a dyn image_dit::ideogram46::Weights,
     open: &'a dyn Fn() -> Result<Box<dyn oxn::Backend>, String>,
     format: crate::plan::ImageFormat,
@@ -828,6 +829,7 @@ impl<'a> IdeogramHmx<'a> {
             open,
             format,
             current: Default::default(),
+            cancel: None,
         }
     }
 }
@@ -864,7 +866,7 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
             .as_mut()
             .unwrap()
             .1
-            .project(key, x, k, o, &weights)
+            .project(key, x, k, o, &weights, self.cancel)
             .map(Some)
     }
 }

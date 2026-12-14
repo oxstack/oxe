@@ -61,6 +61,7 @@ impl Plane {
     fn coefficients(&self, norm: &Norm, cx: &Ctx) -> io::Result<GnCoef> {
         let mut sums = Vec::with_capacity(self.h * 2 * self.c);
         for (y, end) in self.bands() {
+            cx.par.check()?;
             sums.extend(gn_rows(&self.rows(y, end)?, cx));
         }
         Ok(gn_reduce(&sums, self.h, self.w, self.c, norm, cx.groups))
@@ -97,11 +98,13 @@ impl Plane {
         let residual = Self::new(h, w, b.conv2.cout)?;
         let mut sums = Vec::with_capacity(h * 2 * b.conv1.cin);
         for (y, end) in hidden.bands() {
+            cx.par.check()?;
             let x = self.view(up, y, end, cx)?;
             sums.extend(gn_rows(&x, cx));
         }
         let co = gn_reduce(&sums, h, w, b.conv1.cin, &b.norm1, cx.groups);
         for (y, end) in hidden.bands() {
+            cx.par.check()?;
             let lo = y.saturating_sub(1);
             let x = self.view(up, lo, (end + 1).min(h), cx)?;
             let a = apply_global(&x, &co, true, cx, Instant::now());
@@ -119,6 +122,7 @@ impl Plane {
         drop(self);
         let co = hidden.coefficients(&b.norm2, cx)?;
         for (y, end) in hidden.bands() {
+            cx.par.check()?;
             let a = hidden.normalized_conv(y, end, &co, &b.conv2, cx)?;
             let mut skip = residual.rows(y, end)?;
             for (v, r) in skip.d.iter_mut().zip(a.data()) {
@@ -133,6 +137,7 @@ impl Plane {
 pub(super) fn finish(dec: &VaeDecoder, x: F, cx: &Ctx) -> io::Result<Vec<f32>> {
     let mut plane = Plane::new(x.h, x.w, x.c)?;
     for (y, end) in plane.bands() {
+        cx.par.check()?;
         plane.write(y, &x.data()[y * x.w * x.c..end * x.w * x.c])?;
     }
     drop(x);
@@ -146,6 +151,7 @@ pub(super) fn finish(dec: &VaeDecoder, x: F, cx: &Ctx) -> io::Result<Vec<f32>> {
     let n = plane.h * plane.w;
     let mut out = vec![0.; n * dec.conv_out.cout];
     for (y, end) in plane.bands() {
+        cx.par.check()?;
         let band = plane.normalized_conv(y, end, &co, &dec.conv_out, cx)?;
         for (i, px) in band.data().chunks_exact(band.c).enumerate() {
             for (ch, &v) in px.iter().enumerate() {

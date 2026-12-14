@@ -328,6 +328,10 @@ pub fn parse_cpu_list(s: &str) -> Result<Vec<usize>, String> {
 impl Pool {
     /// `cpus[i]` is the core of worker i; `None` entries are not supported (always pinned).
     pub fn new(cpus: &[usize], idle_spin: Duration) -> std::io::Result<Pool> {
+        Self::start(cpus, idle_spin, |_| {})
+    }
+
+    fn start(cpus: &[usize], idle_spin: Duration, ready: fn(&Shared)) -> std::io::Result<Pool> {
         let n = cpus.len();
         assert!(n >= 1);
         let shared = Arc::new(Shared {
@@ -355,8 +359,11 @@ impl Pool {
                     if let Err(e) = pin_current_thread(cpu) {
                         eprintln!("oxe-w{i}: pin to cpu {cpu} failed: {e}");
                     }
+                    // Readiness lets the leader publish epoch one immediately.
+                    let seen = sh.epoch.load(Acquire);
                     tids2[i].store(gettid(), Release);
-                    worker_loop(&sh, i);
+                    ready(&sh);
+                    worker_loop(&sh, i, seen);
                 });
             match spawned {
                 Ok(h) => handles.push(h),
@@ -486,8 +493,7 @@ fn run_job(sh: &Shared, tid: usize, sense: &mut u32) {
     std::mem::forget(guard); // normal return: disarm
 }
 
-fn worker_loop(sh: &Shared, tid: usize) {
-    let mut seen = sh.epoch.load(Acquire);
+fn worker_loop(sh: &Shared, tid: usize, mut seen: u32) {
     // SAFETY: slot tid belongs to this thread only.
     let sense = unsafe { &mut *sh.senses[tid].get() };
     loop {

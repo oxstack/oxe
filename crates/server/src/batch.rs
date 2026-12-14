@@ -554,6 +554,7 @@ fn group_round(active: &mut [ActiveSlot], width: usize) {
 
 /// Per-sequence decode state inside [`BatchCoordinator`].
 struct ActiveSlot {
+    ev: Option<Box<crate::ev_depth::Controller>>,
     affinity: Affinity,
     /// `None` => owns the engine's primary KV cache (Slot 0).
     /// `Some(slot)` => owns an isolated demand-paged [`OxeBatchSlot`] (Slots 1..B-1).
@@ -1386,6 +1387,7 @@ fn admit_primary_slot<E: Engine>(
     let sampler = Sampler::new(req.gp.sampling.clone());
     let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
     let mut slot = ActiveSlot {
+        ev: crate::ev_depth::Controller::for_request(&w.engine, &req.gp, w.spec_table.is_some()),
         extra: None,
         primary_draft: OxeBatchDraft::new(),
         all_tokens: req.prompt.clone(),
@@ -1601,6 +1603,7 @@ fn admit_extra_slot<E: Engine>(
     let sampler = Sampler::new(req.gp.sampling.clone());
     let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
     let mut slot = ActiveSlot {
+        ev: crate::ev_depth::Controller::for_request(&w.engine, &req.gp, w.spec_table.is_some()),
         extra: Some(extra),
         primary_draft: OxeBatchDraft::new(),
         all_tokens: req.prompt.clone(),
@@ -2271,9 +2274,30 @@ fn step_single_slot_fast<E: Engine>(
     let spec_before = w.engine.spec_counters();
 
     if slot.greedy_spec_ok() {
-        match w.engine.decode_spec_argmax(t) {
+        let measurement = slot.ev.as_ref().map(|ev| {
+            let cap = w.engine.spec_max_depth();
+            let depth = ev.choose(cap, pos0);
+            w.engine.spec_set_depth(depth);
+            (cap, depth, w.engine.neural_copy_rounds(), Instant::now())
+        });
+        let result = w.engine.decode_spec_argmax(t);
+        // A peer may arrive on the very next step, including on error.
+        if let Some((cap, ..)) = measurement {
+            w.engine.spec_set_depth(cap);
+        }
+        match result {
             Ok(Some((extra, g_vec))) => {
                 let spec_after = w.engine.spec_counters();
+                if let (Some(ev), Some((_, depth, before, start))) = (&mut slot.ev, measurement) {
+                    ev.observe(
+                        pos0,
+                        before != w.engine.neural_copy_rounds(),
+                        depth,
+                        spec_after.0.saturating_sub(spec_before.0).min(32) as usize,
+                        extra.len(),
+                        start.elapsed().as_secs_f64() * 1000.,
+                    );
+                }
                 slot.draft_n += spec_after.0.saturating_sub(spec_before.0);
                 slot.draft_n_accepted += spec_after.1.saturating_sub(spec_before.1);
                 let total = g_vec.len();
@@ -4189,6 +4213,7 @@ mod tests {
             ..Default::default()
         };
         ActiveSlot {
+            ev: None,
             affinity: Affinity::default(),
             extra: None,
             primary_draft: OxeBatchDraft::new(),

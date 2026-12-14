@@ -562,6 +562,7 @@ impl HmxWindow {
         k: usize,
         o: usize,
         w: &[f32],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<f32>, String> {
         if !(32..=13824).contains(&k)
             || !(32..=13824).contains(&o)
@@ -573,6 +574,9 @@ impl HmxWindow {
         {
             return Err("invalid image linear".into());
         }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("image job cancelled".into());
+        }
         let rows = Rows(w, k, self.format == crate::plan::ImageFormat::W4A8);
         let lin = if self.format != crate::plan::ImageFormat::Fp16 {
             self.ctx
@@ -583,6 +587,9 @@ impl HmxWindow {
         .ok_or_else(|| format!("HMX placement failed for {key}"))?;
         let mut y = vec![0.; x.len() / k * o];
         for (a, b) in x.chunks(512 * k).zip(y.chunks_mut(512 * o)) {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err("image job cancelled".into());
+            }
             let act = self.ctx.act(lin.session, 0, a.len() / k, k, lin.kc)?;
             for (i, r) in a.chunks(k).enumerate() {
                 // SAFETY: exclusive context, no outstanding command, checked whole 32-column tiles.
@@ -613,6 +620,16 @@ fn ideogram_hmx_tail() {
             format,
         )
         .unwrap();
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let cancelled = dev.project(
+            "tiny",
+            &[1.; 128],
+            128,
+            32,
+            &vec![0.125; 32 * 128],
+            Some(&flag),
+        );
+        assert_eq!(cancelled.unwrap_err(), "image job cancelled");
         let y = dev
             .project(
                 "tiny",
@@ -620,6 +637,7 @@ fn ideogram_hmx_tail() {
                 128,
                 32,
                 &vec![0.125; 32 * 128],
+                None,
             )
             .unwrap();
         assert!(y.iter().all(|x| (x - 16.).abs() < 0.3));

@@ -361,6 +361,10 @@ pub trait Engine: Send + 'static {
     /// caller's business: it simply does not call `decode_spec` (the MTP state stays in sync
     /// through `decode`).
     fn spec_set_depth(&mut self, _depth: usize) {}
+    /// Copy rounds for a neural proposer, or None for other engines.
+    fn neural_copy_rounds(&self) -> Option<u64> {
+        None
+    }
     /// Cumulative (drafted, accepted) draft tokens (llama-server `draft_n` counters).
     fn spec_counters(&self) -> (u64, u64) {
         (0, 0)

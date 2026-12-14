@@ -1561,6 +1561,7 @@ pub struct Engine<'a> {
     moe_next: AtomicUsize,
     /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=0` disables for A/B; default ON).
     moe_fused: bool,
+    verify_panels: bool,
     conv_state: Raw<f32>,
     ssm_state: Raw<f32>,
     kcache: Raw<u16>,
@@ -2582,6 +2583,7 @@ impl<'a> Engine<'a> {
             moe_fused: moe_fused_default(),
             #[cfg(feature = "llm-vulkan")]
             vulkan: None,
+            verify_panels: std::env::var("OXE_VERIFY_PANELS").as_deref() == Ok("1"),
             #[cfg(feature = "hyperdrive")]
             gpu: crate::hyperdrive::Target::new(),
             planes: std::sync::OnceLock::new(),
@@ -11135,6 +11137,21 @@ impl<'a> Engine<'a> {
         e: usize,
         users: &[(usize, usize)],
     ) {
+        // Common verify batches do not need eight 128-entry pointer tables.
+        if self.verify_panels && users.len() <= 16 {
+            self.expert_panel::<16>(tss, l, e, users);
+        } else {
+            self.expert_panel::<MAX_BATCH_ROWS>(tss, l, e, users);
+        }
+    }
+
+    fn expert_panel<const WIDTH: usize>(
+        &self,
+        tss: &mut [ThreadState],
+        l: usize,
+        e: usize,
+        users: &[(usize, usize)],
+    ) {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
         let (wg, wu, wd) = (
@@ -11148,11 +11165,11 @@ impl<'a> Engine<'a> {
         let hq_bytes = down_at.bytes(ff_exp);
         let nu = users.len();
 
-        let mut og = [std::ptr::null_mut(); MAX_BATCH_ROWS];
-        let mut ou = [std::ptr::null_mut(); MAX_BATCH_ROWS];
-        let mut xs = [std::ptr::null(); MAX_BATCH_ROWS];
-        let mut ag = [std::ptr::null(); MAX_BATCH_ROWS];
-        let mut au = [std::ptr::null(); MAX_BATCH_ROWS];
+        let mut og = [std::ptr::null_mut(); WIDTH];
+        let mut ou = [std::ptr::null_mut(); WIDTH];
+        let mut xs = [std::ptr::null(); WIDTH];
+        let mut ag = [std::ptr::null(); WIDTH];
+        let mut au = [std::ptr::null(); WIDTH];
         for (i, &(ln, _)) in users.iter().enumerate() {
             let ts = &mut tss[ln];
             ag[i] = if wg.is_f32() {
@@ -11228,9 +11245,9 @@ impl<'a> Engine<'a> {
             self.mv_lanes(&wg, e, 0..ff_exp, nu, &og[..nu], &xs[..nu], &ag[..nu]);
             self.mv_lanes(&wu, e, 0..ff_exp, nu, &ou[..nu], &xs[..nu], &au[..nu]);
         }
-        let mut od = [std::ptr::null_mut(); MAX_BATCH_ROWS];
-        let mut ad = [std::ptr::null(); MAX_BATCH_ROWS];
-        let nulls = [std::ptr::null(); MAX_BATCH_ROWS];
+        let mut od = [std::ptr::null_mut(); WIDTH];
+        let mut ad = [std::ptr::null(); WIDTH];
+        let nulls = [std::ptr::null(); WIDTH];
         for (i, &(ln, j)) in users.iter().enumerate() {
             let ts = &mut tss[ln];
             if fused && !packed {
@@ -11579,13 +11596,16 @@ impl<'a> Engine<'a> {
                 } else {
                     kernels_sys::VL_MAX_LANES
                 };
-            let split_min = if n > 16 {
-                MAX_BATCH_ROWS + 1
-            } else if t0.uni_e.len() < nt * 2 {
-                5
-            } else {
-                exp_vl_max + 1
-            };
+            // When the union can occupy the team, keep shared panels
+            // together even for 1..2 waves of work.
+            let split_min =
+                if n > 16 || (self.verify_panels && t0.uni_e.len() >= nt && n <= exp_vl_max) {
+                    MAX_BATCH_ROWS + 1
+                } else if t0.uni_e.len() < nt * 2 {
+                    5
+                } else {
+                    exp_vl_max + 1
+                };
             let mut bcnt = [0usize; MAX_BATCH_ROWS + 1];
             for &e in &t0.uni_e {
                 let c = counts[e as usize] as usize;
@@ -13742,6 +13762,8 @@ mod w4c_oryon_tests {
             ref_logits.push(base.logits().to_vec());
         }
 
+        // Restore the caller mask before sizing the next worker team.
+        drop(pool1);
         // Compare nt = 1, 8, 12 with MoeFused = true (nt = 12 exercises hybrid Wave-1/Wave-2 at k=16!)
         for nth in [1usize, 8, 12] {
             let (plan, ws, pool) = build_parts(&path, &dir, nth);
@@ -13778,20 +13800,24 @@ mod w4c_oryon_tests {
             )
             .unwrap();
             v.set_moe_fused(true);
-            v.verify(&pool, &toks[..8]);
-            for ln in 0..8 {
-                assert!(
-                    same_bits(v.logits_lane(ln), &ref_logits[ln]),
-                    "8-lane verify MoeFused nt={nth} lane={ln} differs from nt=1 unfused"
-                );
-            }
-            v.commit(5);
-            v.verify(&pool, &toks[5..12]);
-            for ln in 0..7 {
-                assert!(
-                    same_bits(v.logits_lane(ln), &ref_logits[5 + ln]),
-                    "7-lane verify MoeFused nt={nth} lane={ln} differs from nt=1 unfused"
-                );
+            for panels in [false, true] {
+                v.verify_panels = panels;
+                v.reset();
+                v.verify(&pool, &toks[..8]);
+                for ln in 0..8 {
+                    assert!(
+                        same_bits(v.logits_lane(ln), &ref_logits[ln]),
+                        "8-lane verify MoeFused nt={nth} lane={ln} differs from nt=1 unfused"
+                    );
+                }
+                v.commit(5);
+                v.verify(&pool, &toks[5..12]);
+                for ln in 0..7 {
+                    assert!(
+                        same_bits(v.logits_lane(ln), &ref_logits[5 + ln]),
+                        "7-lane verify MoeFused nt={nth} lane={ln} differs from nt=1 unfused"
+                    );
+                }
             }
         }
         std::fs::remove_dir_all(&dir).ok();
@@ -13829,6 +13855,8 @@ mod w4c_oryon_tests {
                 ref_logits.push(ref_eng.logits().to_vec());
             }
 
+            // Restore the caller mask before sizing the next worker team.
+            drop(pool1);
             for nth in [8usize, 12] {
                 let (plan, ws, pool) = build_parts(&path, &dir, nth);
                 assert_eq!(plan.has_row_split_qkv(), nth == 12);

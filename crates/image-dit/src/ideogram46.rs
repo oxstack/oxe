@@ -17,6 +17,9 @@ pub fn vulkan_scratch(strict: bool) -> (u64, u64) {
 }
 pub use oxe_gpu::image::{project_quantized, Quantized};
 pub trait Weights {
+    fn cancellation(&self) -> Option<&std::sync::atomic::AtomicBool> {
+        None
+    }
     /// Optional native GGML block rows, also readable through tensor on fallback.
     fn project_packed(&self, _key: &str, _x: &[f32], _k: usize, _o: usize) -> Option<Vec<f32>> {
         None
@@ -55,6 +58,9 @@ fn norm(x: &mut [f32], w: &[f32], eps: f32) {
             *v = *v * r * s
         }
     }
+}
+fn cancelled(flag: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
 fn parallel(y: &mut [f32], width: usize, threads: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
     use sched::Team;
@@ -100,8 +106,9 @@ type ScoreRow = [f32; TILE];
 
 /// Packed [Q|K|V] rows. A worker holds one query panel's running
 /// maxima and denominators and just one row of scores, even at 4K.
+#[cfg(test)]
 fn online(qkv: &[f32], d: usize, hd: usize, threads: usize, margin: Option<f32>) -> Vec<f32> {
-    online_rows(qkv, qkv.len() / (3 * d), d, hd, threads, margin)
+    online_rows(qkv, qkv.len() / (3 * d), d, hd, threads, margin, None)
 }
 
 fn online_rows(
@@ -111,6 +118,7 @@ fn online_rows(
     hd: usize,
     threads: usize,
     margin: Option<f32>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Vec<f32> {
     let n = qkv.len() / (3 * d);
     let mut att = vec![0.; queries * d];
@@ -142,6 +150,9 @@ fn online_rows(
             let mut sums = [0f64; TILE];
             let mut norms = [0f32; TILE];
             for (b, kv) in qkv.chunks(3 * d * TILE).enumerate() {
+                if cancelled(cancel) {
+                    return;
+                }
                 let len = kv.len() / (3 * d);
                 for (i, row) in dst.chunks_exact_mut(d).enumerate() {
                     let q = &qkv[(panel * TILE + i) * 3 * d + off..][..hd];
@@ -210,12 +221,22 @@ fn online_rows(
 }
 
 #[cfg(target_arch = "aarch64")]
-fn wide(x: &[f32], mat: &[f32], k: usize, o: usize, threads: usize) -> Vec<f32> {
+fn wide(
+    x: &[f32],
+    mat: &[f32],
+    k: usize,
+    o: usize,
+    threads: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Vec<f32> {
     use int8_gemm::{gemm, Order, Packed};
     let n = x.len() / k;
     let w = Packed::from_f32(mat, o, k, 256);
     let mut y = vec![0.; n.next_multiple_of(8) * o];
     parallel(&mut y, 64 * o, threads, |i, panel| {
+        if cancelled(cancel) {
+            return;
+        }
         let count = (n - i * 64).min(64);
         let a = Packed::from_f32(&x[i * 64 * k..][..count * k], count, k, 256);
         gemm(
@@ -427,7 +448,7 @@ impl Graph {
             && o.is_multiple_of(8)
             && std::arch::is_aarch64_feature_detected!("i8mm")
         {
-            return Ok(wide(x, &mat, k, o, self.threads));
+            return Ok(wide(x, &mat, k, o, self.threads, w.cancellation()));
         }
         let b = if bias {
             w.tensor(&format!("{name}.bias"), &[o])?
@@ -438,7 +459,11 @@ impl Graph {
         // Reuse an output weight row across a panel of tokens without
         // changing the reduction tree of any dot product.
         let rows = (x.len() / k).div_ceil(self.threads).clamp(1, 16);
+        let cancel = w.cancellation();
         parallel(&mut y, o * rows, self.threads, |i, panel| {
+            if cancelled(cancel) {
+                return;
+            }
             let input = &x[i * rows * k..];
             for (col, (m, bias)) in mat.chunks(k).zip(&b).enumerate() {
                 for (dst, src) in panel.chunks_mut(o).zip(input.chunks(k)) {
@@ -446,6 +471,9 @@ impl Graph {
                 }
             }
         });
+        if cancelled(cancel) {
+            return Err("image job cancelled".into());
+        }
         Ok(y)
     }
     fn indicate(&self, w: &dyn Weights, x: &mut [f32], out: bool, reference: bool) -> Result<()> {
@@ -546,7 +574,15 @@ impl Graph {
                 }
             }
         }
-        let att = online(&qkv, d, hd, self.threads, self.margin);
+        let att = online_rows(
+            &qkv,
+            qkv.len() / (3 * d),
+            d,
+            hd,
+            self.threads,
+            self.margin,
+            w.cancellation(),
+        );
         drop(qkv);
         self.linear(w, &format!("{key}.o"), &att, d, d, false)
     }
@@ -935,7 +971,7 @@ fn full_4k_key_walk_has_fixed_score_scratch() {
     // A 65536-square score matrix would consume 16 GiB. Walk the entire
     // key sequence for just the first query, including the wide accumulator.
     let qkv = [1., 0., 0.75].repeat(65536);
-    assert_eq!(online_rows(&qkv, 1, 1, 1, 1, None), [0.75]);
+    assert_eq!(online_rows(&qkv, 1, 1, 1, 1, None, None), [0.75]);
 }
 
 #[test]
