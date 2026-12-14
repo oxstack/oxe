@@ -643,7 +643,7 @@ pub fn bridge_chat_stream(
         let mut upstream_error: Option<Json> = None;
         let mut last_usage: Option<Json> = None;
         let mut last_timings: Option<Json> = None;
-        let mut completed_items: Vec<Json> = Vec::new();
+        let mut completed_items: BTreeMap<usize, Json> = BTreeMap::new();
 
         let send_ev = async |tx: &mpsc::Sender<String>, ev: &str, mut val: Json, seq: &mut u64| {
             if let Some(o) = val.as_object_mut() {
@@ -853,7 +853,7 @@ pub fn bridge_chat_stream(
                             {
                                 return;
                             }
-                            completed_items.push(item);
+                            completed_items.insert(reasoning_index, item);
                             reasoning_closed = true;
                         }
                         if !msg_open {
@@ -952,7 +952,7 @@ pub fn bridge_chat_stream(
                         {
                             return;
                         }
-                        completed_items.push(item);
+                        completed_items.insert(reasoning_index, item);
                         reasoning_closed = true;
                     }
                     for tc in tcs {
@@ -1106,7 +1106,7 @@ pub fn bridge_chat_stream(
             {
                 return;
             }
-            completed_items.push(item);
+            completed_items.insert(reasoning_index, item);
         }
         if msg_open {
             let item = json!({
@@ -1150,7 +1150,7 @@ pub fn bridge_chat_stream(
             {
                 return;
             }
-            completed_items.push(item);
+            completed_items.insert(msg_index, item);
         }
         for (idx, acc) in &mut tool_acc {
             if acc.closed || acc.name.is_empty() {
@@ -1258,7 +1258,7 @@ pub fn bridge_chat_stream(
             {
                 return;
             }
-            completed_items.push(done_item);
+            completed_items.insert(acc.output_index, done_item);
             acc.closed = true;
         }
 
@@ -1282,7 +1282,7 @@ pub fn bridge_chat_stream(
                 created_at,
                 &model,
                 "failed",
-                completed_items,
+                completed_items.into_values().collect(),
                 &msg_text,
                 last_usage.as_ref().map(|u| map_usage(Some(u))),
                 last_timings.as_ref(),
@@ -1315,7 +1315,7 @@ pub fn bridge_chat_stream(
             created_at,
             &model,
             status,
-            completed_items,
+            completed_items.into_values().collect(),
             &msg_text,
             Some(map_usage(last_usage.as_ref())),
             last_timings.as_ref(),
