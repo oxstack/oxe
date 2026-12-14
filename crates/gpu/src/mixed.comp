@@ -1,0 +1,62 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+// Packed ggml block_q4_Kx8 or block_q6_Kx8 and block_q8_K. No shader floating point.
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer Input { uint rows, lanes, nb, q4; int x[]; };
+layout(binding=1,std430) readonly buffer Weights { uint w[]; };
+layout(binding=2,std430) writeonly buffer Output { int sums[]; };
+
+void main() {
+    uint row = gl_GlobalInvocationID.x, lane = gl_GlobalInvocationID.y;
+    if (row >= rows || lane >= lanes) return;
+    uint r = row % 8;
+    for (uint b=0; b<nb; ++b) {
+        uint outIdx = (lane*rows+row)*nb+b;
+        uint a = (lane*nb+b)*73+1;
+        if (q4 != 0) {
+            // Q4_K MUL_MAT_ID needs the eight separate FMA inputs and
+            // one block bias, in contrast to Q6_K's single integer sum.
+            uint base = (row/8*nb+b)*288;
+            int bias = 0;
+            for (uint s=0; s<8; ++s) {
+                uint meta = base+8+3*s;
+                uint shift = 8*(r%4);
+                uint sc = w[meta] >> shift, mn = w[meta+1] >> shift;
+                uint ext = w[meta+2] >> shift;
+                sc = r<4 ? sc&63 : ((sc>>2)&48)|(ext&15);
+                mn = r<4 ? mn&63 : ((mn>>2)&48)|((ext>>4)&15);
+                int acc = 0, bs = 0;
+                for (uint j=0; j<8; ++j) {
+                    uint packed = w[base+32+s/2*64+j/2*16+r*2+j%2];
+                    uint codes = (packed >> (4*(s%2))) & 0x0f0f0f0fu;
+                    int q = x[a+s*8+j];
+                    acc += dotPacked4x8EXT(codes,q);
+                    bs += dotPacked4x8EXT(0x01010101u,q);
+                }
+                sums[9*outIdx+s] = int(sc)*acc;
+                bias += int(mn)*bs;
+            }
+            sums[9*outIdx+8] = bias;
+            continue;
+        }
+        uint base = (row/8*nb+b)*420;
+        int sum = 0;
+        for (uint s=0; s<16; ++s) {
+            int scale = bitfieldExtract(int(w[base+4+2*s+r/4]), int(8*(r%4)), 8);
+            int acc = 0;
+            for (uint j=0; j<4; ++j) {
+                uint pos = (s%2)*32 + (j/2)*16 + r*2 + j%2;
+                uint lo = w[base+36+(s/8)*128+((s/2)%2)*64+pos];
+                uint hi = w[base+292+(s/8)*64+pos];
+                uint codes = ((lo >> (4*((s/4)%2))) & 0x0f0f0f0fu)
+                           | (((hi >> (2*((s/2)%4))) & 0x03030303u) << 4);
+                int q = x[a+s*4+j];
+                acc += dotPacked4x8EXT(codes, q);
+                acc -= dotPacked4x8EXT(0x20202020u, q);
+            }
+            // |sum| <= 256*32*128*128 = 2^27.
+            sum += scale*acc;
+        }
+        sums[outIdx] = sum;
+    }
+}

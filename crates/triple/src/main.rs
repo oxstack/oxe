@@ -65,7 +65,7 @@ fn input(m: usize, k: usize) -> Vec<f32> {
         .collect()
 }
 
-mod adreno;
+use oxe_gpu as adreno;
 mod projection;
 mod reference;
 mod schedule;

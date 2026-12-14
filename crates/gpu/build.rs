@@ -1,8 +1,14 @@
-// Only the standalone helper builds this shader. The server remains SDK-free.
 fn main() {
-    let src = "src/suffix.comp";
+    if cfg!(feature = "suffix") {
+        compile("../triple/src/suffix.comp", "suffix.spv");
+    }
+    if cfg!(feature = "hyperdrive") {
+        compile("src/mixed.comp", "mixed.spv");
+    }
+}
+fn compile(src: &str, name: &str) {
     println!("cargo:rerun-if-changed={src}");
-    let spv = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("suffix.spv");
+    let spv = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(name);
     // SPIR-V 1.5 emits literal LocalSize without requiring maintenance4.
     let status = std::process::Command::new("glslangValidator")
         .args([
@@ -17,6 +23,6 @@ fn main() {
         ])
         .arg(spv)
         .status()
-        .expect("install glslang to build oxe-triple");
-    assert!(status.success(), "failed to compile the suffix shader");
+        .expect("install glslang to build Adreno shaders");
+    assert!(status.success(), "failed to compile {src}");
 }

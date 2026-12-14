@@ -7,6 +7,7 @@ publish.workspace = true
 description = "qwen35moe descriptor, load-time repack, static per-token plan and the M0 timing executor"
 
 [features]
+hyperdrive = ["dep:oxe-gpu", "npu-prefill"]
 npu-prefill = []
 f32-reference = []
 npu-device = ["npu-prefill", "oxn/device"]
@@ -14,6 +15,7 @@ npu-device = ["npu-prefill", "oxn/device"]
 testkit = []
 
 [dependencies]
+oxe-gpu = { path = "../gpu", features = ["hyperdrive"], optional = true }
 gguf = { path = "../gguf" }
 kernels-sys = { path = "../kernels-sys" }
 sched = { path = "../sched" }

@@ -1071,6 +1071,8 @@ impl Drop for PlaneHead {
 }
 
 pub struct Engine<'a> {
+    #[cfg(feature = "hyperdrive")]
+    gpu: crate::hyperdrive::Target,
     planes: std::sync::OnceLock<PlaneHead>,
     argmax_scopes: std::sync::Arc<AtomicUsize>,
     pub plan: &'a Plan,
@@ -2313,6 +2315,8 @@ impl<'a> Engine<'a> {
             moe_next: AtomicUsize::new(0),
             moe_fused: moe_fused_default(),
             logits: lf(logits),
+            #[cfg(feature = "hyperdrive")]
+            gpu: crate::hyperdrive::Target::new(),
             planes: std::sync::OnceLock::new(),
             argmax_scopes: std::sync::Arc::default(),
             argmax: LBuf {
@@ -11882,6 +11886,55 @@ impl<'a> Engine<'a> {
             } else {
                 1
             };
+            // Both the direct and chunked paths keep their existing lane
+            // order. Only worker zero's first tile can use the GPU.
+            let wide = |start: usize, count: usize, acts: &[*const u8], outs: &mut [*mut f32]| {
+                if acts.len() < 2 {
+                    return false;
+                }
+                // SAFETY: callers supply independent activation rows and
+                // matching disjoint output slices, each count floats long.
+                unsafe {
+                    #[cfg(feature = "hyperdrive")]
+                    let prefix = if self.gpu.enabled
+                        && tid == 0
+                        && start == rows.start
+                        && !mtp
+                        && !alternate
+                        && draft.is_none()
+                        && self.trace.is_none()
+                        && !self.ws.streams(&w)
+                    {
+                        self.gpu.run(
+                            crate::hyperdrive::Site::Head,
+                            &w,
+                            0,
+                            start..start + count,
+                            acts,
+                            outs,
+                        )
+                    } else {
+                        0
+                    };
+                    #[cfg(not(feature = "hyperdrive"))]
+                    let prefix = 0;
+                    if prefix == count {
+                        return true;
+                    }
+                    if prefix > 0 {
+                        for out in outs.iter_mut() {
+                            *out = out.add(prefix);
+                        }
+                    }
+                    let wp = w.rows_ptr(0, start + prefix);
+                    let n = count - prefix;
+                    match w.qtype() {
+                        QType::Q4K => kernels_sys::gemv_q4k_lanes_raw(w.k, outs, wp, acts, n),
+                        QType::Q6K => kernels_sys::gemv_q6k_lanes_raw(w.k, outs, wp, acts, n),
+                        q => kernels_sys::gemv_lanes_raw(q, w.k, outs, wp, acts, n),
+                    }
+                }
+            };
             // Multi-lane unchunked direct-to-`self.logits` fast path (v0.5.15 Track 4):
             // When `n_mask <= vl_max` (`16` for Q4_K/Q6_K/Q8_0, `8` for Q3_K/Q5_K) and `self.logits`
             // is allocated, run ONE single wide SMMLA call directly into `self.logits[ln][rows]` —
@@ -11909,34 +11962,7 @@ impl<'a> Engine<'a> {
                 }
                 debug_assert_eq!(g, n_mask);
                 self.prof_w(&w, rows.len());
-                // SAFETY: each lane writes its own owned `logits[ln + lane_off][rows]` slice; bitwise exact.
-                let ok = unsafe {
-                    match w.qtype() {
-                        QType::Q4K => kernels_sys::gemv_q4k_lanes_raw(
-                            w.k,
-                            &go[..g],
-                            w.rows_ptr(0, rows.start),
-                            &ga[..g],
-                            rows.len(),
-                        ),
-                        QType::Q6K => kernels_sys::gemv_q6k_lanes_raw(
-                            w.k,
-                            &go[..g],
-                            w.rows_ptr(0, rows.start),
-                            &ga[..g],
-                            rows.len(),
-                        ),
-                        _ => kernels_sys::gemv_lanes_raw(
-                            w.qtype(),
-                            w.k,
-                            &go[..g],
-                            w.rows_ptr(0, rows.start),
-                            &ga[..g],
-                            rows.len(),
-                        ),
-                    }
-                };
-                if ok {
+                if wide(rows.start, rows.len(), &ga[..g], &mut go[..g]) {
                     for ln in 0..tss.len() {
                         if mask & (1 << ln) == 0 {
                             continue;
@@ -11987,35 +12013,7 @@ impl<'a> Engine<'a> {
                             gm |= 1 << ln;
                             g += 1;
                             if g == vl_max || ln == last {
-                                // SAFETY: as mv() for every lane of the group; each lane writes its own ts.tmp.
-                                let ok = g > 1
-                                    && unsafe {
-                                        match w.qtype() {
-                                            QType::Q4K => kernels_sys::gemv_q4k_lanes_raw(
-                                                w.k,
-                                                &go[..g],
-                                                w.rows_ptr(0, r),
-                                                &ga[..g],
-                                                c,
-                                            ),
-                                            QType::Q6K => kernels_sys::gemv_q6k_lanes_raw(
-                                                w.k,
-                                                &go[..g],
-                                                w.rows_ptr(0, r),
-                                                &ga[..g],
-                                                c,
-                                            ),
-                                            _ => kernels_sys::gemv_lanes_raw(
-                                                w.qtype(),
-                                                w.k,
-                                                &go[..g],
-                                                w.rows_ptr(0, r),
-                                                &ga[..g],
-                                                c,
-                                            ),
-                                        }
-                                    };
-                                if ok {
+                                if wide(r, c, &ga[..g], &mut go[..g]) {
                                     done |= gm;
                                 }
                                 g = 0;
