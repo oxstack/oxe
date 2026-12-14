@@ -7,8 +7,13 @@
 //! - The ported decode ops (RMSNorm, softmax, delta-net step, conv, RoPE, attention, ...),
 //!   which call ggml's own `vec.h`/`vec.cpp` helpers for bit-exactness with llama.cpp.
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use int8_gemm::{sme_enabled, sme_router};
+
 pub mod exact_delta;
 pub mod forest;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod metal;
 pub mod witness;
 
 use std::os::raw::c_int;

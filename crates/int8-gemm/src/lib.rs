@@ -55,7 +55,12 @@
 //! block, walk all tokens in small batches and hand each finished f32 batch to a sink (the fused
 //! post-op: activation, norm, re-quantisation), so the f32 output never leaves the cache.
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use apple::{enabled as sme_enabled, router as sme_router};
+
 use std::ops::Range;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple;
 
 /// Build flags the C kernels were compiled with (`build.rs`; "none (not aarch64: kernels not built)"
 /// on a target that has no kernels).
@@ -516,6 +521,10 @@ pub fn gemm(
     check_pair(x, w, &tg, &rg, y.len(), ystride);
     if let Some(sub) = &w.sub {
         return gemm_two_level(x, w, sub, tg, rg, y, ystride, order, accumulate);
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if !accumulate && apple::enabled() && apple::run(x, w, &tg, &rg, y, ystride, order) {
+        return;
     }
     let gb = x.group_bytes();
     let (spc, nch) = (x.chunk / KS, x.nchunks());

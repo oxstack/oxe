@@ -13,3 +13,6 @@ cc.workspace = true
 
 [dependencies]
 gguf = { path = "../gguf" }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+int8-gemm = { path = "../int8-gemm" }

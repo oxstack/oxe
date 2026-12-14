@@ -1,6 +1,7 @@
 //! Spill large direct-FP32 feature maps to anonymous disk files. Only the
 //! current bands and whole-frame row sums are resident. Never spill to tmpfs.
 use super::*;
+#[cfg(not(target_os = "macos"))]
 use rustix::fs::{fadvise, Advice};
 use std::{fs::File, io, os::unix::fs::FileExt};
 
@@ -37,6 +38,7 @@ impl Plane {
         let end = offset + bytes.len() as u64;
         if offset >> 27 != end >> 27 || end == (self.h * self.w * self.c * 4) as u64 {
             self.file.sync_data()?;
+            #[cfg(not(target_os = "macos"))]
             let _ = fadvise(&self.file, 0, None, Advice::DontNeed);
         }
         Ok(())
