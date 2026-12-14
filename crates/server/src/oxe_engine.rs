@@ -780,6 +780,26 @@ impl OxeEngine {
     #[cfg(feature = "npu-prefill")]
     fn log_npu_prefill(&self) {
         if let Some(s) = self.eng.npu_prefill_stats() {
+            // Cumulative backend intervals can overlap across sessions.
+            if std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
+                if let Some(a) = &s.accelerator {
+                    eprintln!(
+                        "oxe-server: npu-profile {}",
+                        serde_json::json!({
+                            "gemm_calls": a.calls,
+                            "gemm_s": a.gemm_s,
+                            "dsp_us": a.dsp_us,
+                            "pcycles": a.pcycles,
+                            "hmx_pcycles": a.hmx_pcycles,
+                            "deq_cycles": a.deq_cycles,
+                            "input_s": s.input_s,
+                            "output_s": s.output_s,
+                            "lock_wait_s": s.lock_wait_s,
+                            "attn_calls": s.attn_calls
+                        })
+                    );
+                }
+            }
             eprintln!(
                 "oxe-server: npu-prefill {}",
                 serde_json::json!({
@@ -787,6 +807,8 @@ impl OxeEngine {
                     "prepared": s.prepared,
                     "calls": s.calls,
                     "rows": s.rows,
+                    "vtcm_ffn_submissions": s.vtcm_ffn_submissions,
+                    "moe_w4a8_layers": s.moe_w4a8_layers,
                     "moe_enabled": s.moe_enabled,
                     "moe_calls": s.moe_calls,
                     "moe_experts": s.moe_experts,

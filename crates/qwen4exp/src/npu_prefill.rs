@@ -1700,6 +1700,17 @@ impl Drop for Qwen4NpuPrefill {
             let _ = h.join();
         }
         let _ = self.release_hmx_lease();
+        // Sample only after the worker drains, outside the prefill critical path.
+        if std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
+            if let Ok(ctx) = self.ctx.lock() {
+                let a = ctx.stats();
+                eprintln!(
+                    "qwen4-npu: profile gemm_calls={} gemm_s={} dsp_us={} pcycles={} hmx_pcycles={} deq_cycles={} moe_calls={} moe_experts={} zero_copy={}",
+                    a.calls, a.gemm_s, a.dsp_us, a.pcycles, a.hmx_pcycles, a.deq_cycles,
+                    self.moe_calls(), self.moe_experts(), self.moe_zero_copy_experts()
+                );
+            }
+        }
     }
 }
 
