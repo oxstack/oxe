@@ -2,6 +2,7 @@
 // unit so the static make_block_* interleavers can be wrapped with row loops identical to
 // ggml's repack_<t>_to_<t>_8_bl (minus the ggml_tensor plumbing), and adds small helpers
 // used by the M0 timing runner.
+#include <cstdio>
 #include "repack_subset.cpp"
 
 // NR rows interleaved, blocks of QK values, interleave block IB bytes.

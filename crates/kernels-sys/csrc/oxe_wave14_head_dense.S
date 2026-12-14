@@ -254,7 +254,11 @@ asymmetric oxe_w14_q5,5
 // 256 * 128 * 128 * 128 = 2^29 bounds the scaled int32 sum.
 // SCVTF #2 cancels the exact factor before the original FP fold.
 .macro sixpair off,shift,a,b,c,d,lo,hi
+    .if apple_q6
+    ldp q16,q17,[x6,#(\lo+\off)]
+    .else
     ldnp q16,q17,[x6,#(\lo+\off)]
+    .endif
     ldp q18,q19,[x7,#(\hi+\off)]
     eor v18.16b,v18.16b,v31.16b
     eor v19.16b,v19.16b,v31.16b
@@ -310,7 +314,9 @@ asymmetric oxe_w14_q5,5
     mla v25.4s,v6.4s,v7.4s
 
 .endm
-start oxe_w14_q6,8,3
+.macro sixkernel name,apple
+.set apple_q6,\apple
+start \name,8,3
     movi v31.16b,#170
     movi v30.16b,#252
     mov w10,w0
@@ -318,6 +324,14 @@ start oxe_w14_q6,8,3
     movi v27.4s,#0
     cbz w10,4f
 2:  add x6,x2,#144
+    .if apple_q6
+    // One packed 1680-byte record ahead, in 64-byte steps.
+    .set hint,1680
+    .rept 27
+    prfm pldl1strm,[x2,#hint]
+    .set hint,hint+64
+    .endr
+    .endif
     add x7,x2,#1168
     add x8,x5,#4
     add x9,x8,#64
@@ -352,7 +366,9 @@ start oxe_w14_q6,8,3
     subs w10,w10,#1
     b.ne 2b
 4:  stp q26,q27,[x1]
-finish14 oxe_w14_q6
+finish14 \name
+.endm
+sixkernel oxe_w14_q6,0
 
 #if defined(WAVE14_TRIAL) && !defined(WAVE14_VERIFY)
 start oxe_w14_q80,5,2
@@ -460,5 +476,10 @@ oxe_w14_q80_pairs:
     b.ne 1b
 9:  ret
 .size oxe_w14_q80_pairs,.-oxe_w14_q80_pairs
+#endif
+
+// Append so every Oryon leaf keeps its original offset.
+#if !defined(WAVE14_VERIFY) && !defined(WAVE14_TRIAL)
+sixkernel oxe_apple_q6,1
 #endif
 .section .note.GNU-stack,"",%progbits

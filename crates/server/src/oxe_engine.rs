@@ -352,7 +352,7 @@ impl OxeEngine {
             }
             Err(_) => model::dflash::IndentReanchorTable::default(),
         };
-        let verify_nthreads = prefill_pool.as_ref().map_or(0, |p| p.nthreads());
+        let verify_nthreads = verify_pool(&prefill_pool).map_or(0, |p| p.nthreads());
         let batch_max = crate::batch::batch_max_seqs_from_env();
         let batch_rows = if batch_max > 1 && plan.desc.n_recurrent() == 0 {
             (batch_max * 8).min(model::engine::MAX_BATCH_ROWS)
@@ -850,7 +850,7 @@ fn small_prefill_tokens() -> usize {
         std::env::var("OXE_SMALL_PREFILL")
             .ok()
             .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0)
+            .unwrap_or_else(|| if sched::is_apple_silicon() { 63 } else { 0 })
     })
 }
 fn quiet_prefill() -> bool {
@@ -993,6 +993,12 @@ fn dflash2_prefill_batched(
     d.stats.prefill_s += (t1 - t0).as_secs_f64();
     d.stats.prefill_inject_s += (t2 - t1).as_secs_f64();
     d.stats.prefill_tokens += tokens.len() as u64;
+}
+
+// The mixed Apple team is for wide prompt batches only. Do not price
+// drafts for eight workers or enable an eight-worker verify schedule.
+fn verify_pool(prefill: &Option<DetachedPool>) -> Option<&DetachedPool> {
+    prefill.as_ref().filter(|_| !sched::is_apple_silicon())
 }
 
 /// The team for a prompt segment of `n_tokens` (fields, not `&self`: the caller also borrows `mtp`).
@@ -1207,9 +1213,9 @@ impl OxeEngine {
             d.copy_survivals
                 .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
             let t1 = std::time::Instant::now();
-            let vteam = self
-                .eng
-                .select_verify_team_for(&self.pool, self.prefill_pool.as_ref(), n);
+            let vteam =
+                self.eng
+                    .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
             let (g, active) = self
                 .eng
                 .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
@@ -1367,9 +1373,9 @@ impl OxeEngine {
             d.copy_survivals
                 .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
             let t1 = std::time::Instant::now();
-            let vteam = self
-                .eng
-                .select_verify_team_for(&self.pool, self.prefill_pool.as_ref(), n);
+            let vteam =
+                self.eng
+                    .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
             let (g, active) = self
                 .eng
                 .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
@@ -1509,9 +1515,9 @@ impl OxeEngine {
                 k,
                 &mut surv[..n],
             );
-            let vteam = self
-                .eng
-                .select_verify_team_for(&self.pool, self.prefill_pool.as_ref(), n);
+            let vteam =
+                self.eng
+                    .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
             let (g, active) = self
                 .eng
                 .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
@@ -2340,9 +2346,9 @@ impl OxeEngine {
         collect_routes: bool,
     ) -> model::engine::MultiSlotVerifyOut {
         let total: usize = seqs.iter().map(|s| s.tokens.len()).sum();
-        let vteam = self
-            .eng
-            .select_verify_team_for(&self.pool, self.prefill_pool.as_ref(), total);
+        let vteam =
+            self.eng
+                .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), total);
         self.eng
             .verify_multi_slot_with_routes(vteam, seqs, collect_routes)
     }
@@ -3260,7 +3266,7 @@ impl Engine for OxeEngine {
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
-                self.prefill_pool.as_ref(),
+                verify_pool(&self.prefill_pool),
                 token,
                 &hint_refs,
                 &mut out,
@@ -3309,7 +3315,7 @@ impl Engine for OxeEngine {
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
-                self.prefill_pool.as_ref(),
+                verify_pool(&self.prefill_pool),
                 token,
                 &hint_refs,
                 &mut out,
@@ -3328,7 +3334,7 @@ impl Engine for OxeEngine {
             d.step_with_verify_pool(
                 &self.eng,
                 &self.pool,
-                self.prefill_pool.as_ref(),
+                verify_pool(&self.prefill_pool),
                 token,
                 &mut out,
             );
@@ -3474,7 +3480,7 @@ impl Engine for OxeEngine {
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
-                self.prefill_pool.as_ref(),
+                verify_pool(&self.prefill_pool),
                 token,
                 &hint_refs,
                 &mut out,
@@ -3506,7 +3512,7 @@ impl Engine for OxeEngine {
             d.step_with_hints_and_verify_pool(
                 &self.eng,
                 &self.pool,
-                self.prefill_pool.as_ref(),
+                verify_pool(&self.prefill_pool),
                 token,
                 &hint_refs,
                 &mut out,
@@ -3520,7 +3526,7 @@ impl Engine for OxeEngine {
             d.step_with_verify_pool(
                 &self.eng,
                 &self.pool,
-                self.prefill_pool.as_ref(),
+                verify_pool(&self.prefill_pool),
                 token,
                 &mut out,
             );
