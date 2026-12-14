@@ -3077,12 +3077,13 @@ fn v0517_vl_16lane_all_types_bitwise() {
             ],
             QType::Q3K => &[(8, 512), (16, 2048)],
             _ => &[
-                (8, 512),   // nb = 2 (small)
-                (16, 2048), // nb = 8 (small, Qwen4 lm_head K=2048)
-                (16, 4096), // nb = 16 (small boundary)
-                (8, 5120),  // nb = 20 (large_k <= 48)
-                (8, 10752), // nb = 42 (large_k <= 48)
-                (8, 12800), // nb = 50 > 48 (fallback)
+                (2048, 512), // Qwen4 down, including the Wave 8 two-lane Q4_K leaf
+                (8, 512),    // nb = 2 (small)
+                (16, 2048),  // nb = 8 (small, Qwen4 lm_head K=2048)
+                (16, 4096),  // nb = 16 (small boundary)
+                (8, 5120),   // nb = 20 (large_k <= 48)
+                (8, 10752),  // nb = 42 (large_k <= 48)
+                (8, 12800),  // nb = 50 > 48 (fallback)
             ],
         };
         for &(ncols, k) in shapes {

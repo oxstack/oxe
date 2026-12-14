@@ -61,6 +61,8 @@ fn main() {
         cpp.define("KERNELS_SYS_WAVE4_KV", None);
         cpp.define("KERNELS_SYS_WAVE2", None);
         cpp.define("KERNELS_SYS_Q4K_ASM", None);
+        cpp.define("KERNELS_SYS_WAVE8_DOWN", None)
+            .file(csrc.join("oxe_wave8_down.S"));
         cpp.define("KERNELS_SYS_Q6K_ASM", None);
         cpp.define("KERNELS_SYS_PLANE_ASM", None)
             .file(csrc.join("oxe_plane_head_asm.S"));

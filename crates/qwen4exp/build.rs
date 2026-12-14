@@ -101,6 +101,8 @@ fn main() {
         println!("cargo:rerun-if-changed={}", wave6.display());
         graph_cc
             .define("FG_WAVE6", None)
+            .define("FG_WAVE8", None)
+            .file(csrc.join("wave8.S"))
             .file(wave6)
             .define("FG_WAVE3", None)
             .define("FG_WAVE4", None)

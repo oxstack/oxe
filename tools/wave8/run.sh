@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+prod=${OXF_GGML_PROD:-$HOME/.cache/local-ai/snapdragon-engine/ggml-prod}
+src=crates/qwen4exp/csrc
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# Use the original graph functions, including their original scratch layouts.
+git show fc2ee025fa226891d80216956ecdd93d5908f810:"$src"/flash_graph.cpp |
+    sed -n -e '/^struct Qwen4VerifyUnionTls/,/^\/\/ Preserve each lane/p' \
+           -e '/^static inline void qwen4_attn_block_gqa(/,/^}/p' \
+           -e '/^static inline void fg_gdn_steps_x4_linear(/,/^}/p' |
+    sed 's/Qwen4VerifyUnionTls/BaselineTls/g;s/qwen4_attention_verify_union/baseline_union/g;s/qwen4_attn_block_gqa(/baseline_block(/g;s/fg_gdn_steps_x4_linear/baseline_gdn/g' >"$tmp/baseline.inc"
+export OXE_ASM_KERNELS=on
+out=$(cargo build --locked -p kernels-sys --message-format=json |
+    python3 -c 'import sys,json
+for line in sys.stdin:
+    msg=json.loads(line)
+    if msg["reason"]=="build-script-executed" and "kernels-sys" in msg["package_id"]: print(msg["out_dir"])')
+g++ -O3 -DNDEBUG -std=c++17 -mcpu=oryon-1+rng+crc+nopauth+dotprod+i8mm+nosve+nosme -fopenmp \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections -I"$prod/include" -I"$src" -I"$tmp" \
+    -DFG_WAVE3 -DFG_WAVE4 -DFG_WAVE6 -DFG_WAVE8 tools/wave8/check.cpp "$src"/{wave8,oxe_gdn_qsa_asm}.S \
+    crates/kernels-sys/csrc/oxe_wave6_qwen.S -Wl,--start-group "$out"/*.a "$prod"/lib/libggml-base.a \
+    -Wl,--end-group -o "$tmp/check"
+OXE_ASM_KERNELS=off "$tmp/check" --check
+taskset -c "${1:-7}" "$tmp/check" "${@:2}"

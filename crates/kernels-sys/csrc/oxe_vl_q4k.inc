@@ -768,7 +768,44 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
 
 }  // namespace
 
+#if defined(KERNELS_SYS_WAVE8_DOWN) && !defined(__clang__)
+// GCC's NEON vmlsq emits a separately rounded multiply/subtract. The
+// Clang reference contracts this correction, so retain its normal path.
+struct OxeDownPair {
+    float d[2];
+    int16_t sums[16];
+};
+static_assert(sizeof(OxeDownPair) == 40 && sizeof(block_q4_Kx8) == 1152);
+extern "C" void oxe_w8_down2(const void *, const int8_t *, const OxeDownPair *, float *, float *, int);
+
+static __attribute__((noinline)) void oxe_down_pair_512(float * const *out, const void *w, const void * const *acts) {
+    OxeDownPair p[2];
+    alignas(64) int8_t x[1024];
+    for (int b = 0; b < 2; ++b) {
+        const auto &a = ((const block_q8_K *) acts[0])[b];
+        const auto &c = ((const block_q8_K *) acts[1])[b];
+        p[b].d[0] = a.d;
+        p[b].d[1] = c.d;
+        const auto sa = vpaddq_s16(vld1q_s16(a.bsums), vld1q_s16(a.bsums + 8));
+        const auto sc = vpaddq_s16(vld1q_s16(c.bsums), vld1q_s16(c.bsums + 8));
+        vst1q_s16(p[b].sums, vzip1q_s16(sa, sc));
+        vst1q_s16(p[b].sums + 8, vzip2q_s16(sa, sc));
+        for (int i = 0; i < 32; ++i) {
+            const auto pair = vcombine_s8(vld1_s8(a.qs + i * 8), vld1_s8(c.qs + i * 8));
+            vst1q_s8(x + b * 512 + i * 16, pair);
+        }
+    }
+    oxe_w8_down2(w, x, p, out[0], out[1], 256);
+}
+#endif
+
 static void oxe_vl_gemv_q4_K(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
+#if defined(KERNELS_SYS_WAVE8_DOWN) && !defined(__clang__)
+    if (n == 512 && nl == 2 && nc == 2048) {
+        oxe_down_pair_512(s, vx, vy);
+        return;
+    }
+#endif
     if (nl == 1) {
         oxe_vl_q4k_1lane_impl(n, s[0], vx, vy[0], nc);
     } else if (nl <= 2) {
