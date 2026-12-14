@@ -3261,3 +3261,35 @@ fn wave2_fused_head_and_rms() {
         assert_eq!(best[0], (0, 0.));
     }
 }
+
+#[test]
+fn wave13_expert_dispatch_matches_ggml() {
+    let mut rng = Rng::new(0x13_1d);
+    for ty in [QType::Q4K, QType::Q5K, QType::Q6K] {
+        for k in [512, 2048, 2560, 3072, 4096] {
+            let act = random_act(ActType::Q8K, k, &mut rng);
+            for n in [8, 64, 256, 2048] {
+                let rows = random_rows(ty, n, k, &mut rng);
+                let mut packed = vec![0; rows.len()];
+                repack(ty, &rows, &mut packed, n, k);
+                let mut want = vec![0.0; n];
+                let mut got = vec![f32::NAN; n];
+                gemv(ty, k, &mut want, &packed, &act);
+                // SAFETY: complete packed panels, one Q8_K activation and n outputs.
+                unsafe {
+                    gemv_expert_1lane_raw(
+                        ty,
+                        k,
+                        got.as_mut_ptr(),
+                        packed.as_ptr(),
+                        act.as_ptr(),
+                        n,
+                    );
+                }
+                for (i, (a, b)) in got.iter().zip(want).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{ty:?} {k}x{n} row {i}");
+                }
+            }
+        }
+    }
+}
