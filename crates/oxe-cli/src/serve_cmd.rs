@@ -54,7 +54,7 @@ usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--a
 
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
-POST /v1/images/generations and POST /v1/images/edits.
+POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
 Children start on private loopback ports. Image jobs may retain a sleeping chat child. Non-loopback listeners require both --allow-remote and --api-key-file PATH
 (or OXE_API_KEY_FILE). With a key file, every route requires Authorization: Bearer KEY.
 Use one key per line.
@@ -309,7 +309,8 @@ async fn handle(
         }
         (&Method::POST, "/v1/images/generations" | "/v1/images/edits")
         | (&Method::POST, "/v1/chat/completions")
-        | (&Method::POST, "/v1/completions") => {
+        | (&Method::POST, "/v1/completions")
+        | (&Method::POST, "/v1/responses" | "/responses") => {
             let path = request.uri().path().to_string();
             chat(request, host, path).await
         }

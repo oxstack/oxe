@@ -1580,6 +1580,64 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 .await
             }
         }
+        ("POST", "/v1/responses") | ("POST", "/responses") => {
+            let b = match parse() {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let prep = match crate::responses::parse_request(&b) {
+                Ok(p) => p,
+                Err(r) => return r,
+            };
+            let fallback_model = prep
+                .requested_model
+                .clone()
+                .unwrap_or_else(|| st.cfg.model_name.clone());
+            let eff_session = if ephemeral {
+                None
+            } else {
+                session.or(prep.prompt_cache_key)
+            };
+            let reply = if ephemeral {
+                chat_completion(
+                    st,
+                    prep.chat_body,
+                    None,
+                    None,
+                    true,
+                    false,
+                    tenant,
+                    header_mode,
+                    None,
+                )
+                .await
+            } else {
+                chat_completion(
+                    st,
+                    prep.chat_body,
+                    eff_session,
+                    turn_kind,
+                    false,
+                    hints.snapshot_keep,
+                    tenant,
+                    header_mode,
+                    digest,
+                )
+                .await
+            };
+            match reply {
+                Reply::Json(200, v) => Reply::Json(
+                    200,
+                    crate::responses::chat_json_to_response(&v, &prep.custom_tools),
+                ),
+                Reply::Json(code, v) => Reply::Json(code, v),
+                Reply::Stream(rx) => Reply::Stream(crate::responses::bridge_chat_stream(
+                    rx,
+                    fallback_model,
+                    prep.custom_tools,
+                )),
+            }
+        }
         _ => Reply::Json(404, api::error_json(404, "File Not Found")),
     }
 }
