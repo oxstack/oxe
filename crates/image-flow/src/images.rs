@@ -791,10 +791,15 @@ impl Job {
                         eprintln!("klein transformer load+pack {:?}", load.elapsed());
                         let mut step = std::time::Instant::now();
                         crate::full_ref::with_cancel(cancel, || {
-                            crate::sampler::run_flow_inputs(model, &inp, &mut |i, _, _| {
-                                eprintln!("klein step {i} {:?}", step.elapsed());
-                                step = std::time::Instant::now();
-                            })
+                            crate::sampler::run_flow_inputs_cancellable(
+                                model,
+                                &inp,
+                                cancel,
+                                &mut |i, _, _| {
+                                    eprintln!("klein step {i} {:?}", step.elapsed());
+                                    step = std::time::Instant::now();
+                                },
+                            )
                         })
                     };
                     let z = if packed_cpu {
@@ -836,9 +841,10 @@ impl Job {
                             Default::default(),
                             device,
                             true,
-                        )?;
+                        )?
+                        .with_cancel(cancel.clone());
                         drop(g);
-                        let result = sample(&mut model);
+                        let result = sample(&mut model)?;
                         if let Some(stats) = model.npu_stats() {
                             eprintln!("klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.3} last_step_calls={} dsp_us={}",
                                 stats.linears,stats.w8a8_linears,stats.cpu_linears,stats.weights_bytes,stats.pack_s,stats.calls,stats.dsp_us);
@@ -852,7 +858,7 @@ impl Job {
                         {
                             return Err("klein shape mismatch".into());
                         }
-                        sample(&mut model)
+                        sample(&mut model)?
                     };
                     if cancel.load(Ordering::Relaxed) {
                         return Err("image job cancelled".into());

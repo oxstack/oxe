@@ -27,8 +27,8 @@ use sched::Pool;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Stage clock of the block stages (nanoseconds, summed over a forward). `*_busy` is the sum of
@@ -1163,6 +1163,7 @@ pub struct FastModel<'p> {
     npu: Option<NpuCtx>,
     /// `OXI_NPU_STATS=1`, read at construction.
     npu_check: bool,
+    cancel: Option<Arc<AtomicBool>>,
     #[cfg(test)]
     legacy_delivery: bool,
 }
@@ -1397,6 +1398,7 @@ impl<'p> FastModel<'p> {
             last_times: ModelTimes::default(),
             npu,
             npu_check: npu_stats_env(),
+            cancel: None,
             #[cfg(test)]
             legacy_delivery: false,
         };
@@ -2043,6 +2045,17 @@ impl<'p> FastModel<'p> {
     }
 }
 
+impl FastModel<'_> {
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.load(Relaxed))
+    }
+}
+
 impl DitBackend for FastModel<'_> {
     fn name(&self) -> &'static str {
         "cpu-int8-smmla"
@@ -2055,6 +2068,9 @@ impl DitBackend for FastModel<'_> {
         assert_eq!(input.img.len(), n_img * self.img_in.k, "img shape");
         assert_eq!(input.txt.len(), n_txt * self.txt_in.k, "txt shape");
         assert_eq!(input.pe.len(), n * (hd / 2) * 4, "pe shape");
+        if self.cancelled() {
+            return vec![0.0; n_img * self.final_lin.rows];
+        }
         let mut times = ModelTimes::default();
         if let Some(ctx) = &self.npu {
             ctx.reset_step_stats();
@@ -2083,6 +2099,9 @@ impl DitBackend for FastModel<'_> {
         // double blocks
         let t0 = Instant::now();
         for db in &self.doubles {
+            if self.cancelled() {
+                return vec![0.0; n_img * self.final_lin.rows];
+            }
             let store = AttnStore::new(self.heads, hd, n, self.cfg.attn_prec);
             self.stream_qkv(
                 &db.txt,
@@ -2120,6 +2139,9 @@ impl DitBackend for FastModel<'_> {
         x.extend_from_slice(&img);
         drop(img);
         for sb in &self.singles {
+            if self.cancelled() {
+                return vec![0.0; n_img * self.final_lin.rows];
+            }
             self.single_block(sb, &mut x, n, &input.pe, &m_single, &mut times.attention);
         }
         times.single_blocks = t0.elapsed().as_secs_f64();
