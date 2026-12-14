@@ -96,6 +96,7 @@ pub trait LinearDevice {
 }
 
 /// Dot product with 8 independent lanes, same order as `image_flow::full_ref::dot`.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn dot8(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
@@ -584,6 +585,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn single_slot_in_order_pass_loads_each_window_each_pass() {
         let (p, _) = plan();
         let src = source();

@@ -225,6 +225,7 @@ fn validate_scale(data: &[u8], pos: usize) -> Option<()> {
     (s > 0.0 && s <= 1.0).then_some(())
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 fn mv(data: &[u8], pos: &mut usize, x: &[f32], out: &mut [f32], scalar: bool) {
     let scale = float(data, *pos);
     *pos += 4;

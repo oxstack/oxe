@@ -186,6 +186,7 @@ pub fn h2f(h: u16) -> f32 {
 
 /// Quantise `x` (len a multiple of 32) into Q8_0 `out` (len row_bytes(x.len())).
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub fn quant_row(x: &[f32], out: &mut [u8]) {
     debug_assert!(x.len() % QK == 0 && out.len() >= row_bytes(x.len()));
     // SAFETY: x has k floats, out has k/32 blocks.

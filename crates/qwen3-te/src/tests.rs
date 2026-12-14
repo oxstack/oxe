@@ -24,6 +24,7 @@ impl Rng {
 }
 
 /// Reference Q8_0 quantizer (ggml `quantize_row_q8_0_ref` layout: fp16 d, 32 x i8).
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn q8_bytes(x: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(x.len() / 32 * 34);
     for b in x.chunks_exact(32) {
@@ -142,6 +143,7 @@ fn input(n_real: usize, spec: &KleinSpec, vocab: usize) -> Encoded {
 }
 
 /// Independent forward in f64: plain loops, `-inf` masking, `powf` RoPE angles.
+#[expect(clippy::needless_range_loop)]
 fn naive(w: &TeWeights, spec: &KleinSpec, e: &Encoded) -> Vec<f32> {
     let c = &w.cfg;
     let (n, hdim, hd) = (e.tokens.len(), c.hidden, c.head_dim);
@@ -709,6 +711,7 @@ fn real_tokenizer_template_ids() {
 }
 
 /// Minimal GGUF v3 writer: string/u32/f32 metadata, F32 and Q8_0 tensors.
+#[expect(clippy::manual_is_multiple_of)]
 fn gguf_file(
     path: &std::path::Path,
     kv: &[(&str, KvVal)],

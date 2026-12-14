@@ -224,7 +224,7 @@ impl GraphModel {
                     1
                 };
                 let eligible = match t.ty.0 {
-                    12 | 13 | 14 => k.is_multiple_of(256) && r.is_multiple_of(8),
+                    12..=14 => k.is_multiple_of(256) && r.is_multiple_of(8),
                     8 if t.shape.len() == 2 => k.is_multiple_of(32) && r.is_multiple_of(4),
                     _ => false,
                 };
@@ -357,6 +357,7 @@ impl GraphModel {
         {
             const DRAFT_VOCAB: usize = 16_384;
             let n_vocab = out_t.shape[1] as usize;
+            #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
             let k = out_t.shape[0] as usize;
             let rb = (out_t.bytes() as usize) / n_vocab;
             let mut ids = Vec::<i32>::with_capacity(DRAFT_VOCAB);
@@ -402,6 +403,7 @@ impl GraphModel {
                 }
                 i += 1;
             }
+            #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
             let mut repacked = 0i32;
             #[cfg(target_arch = "aarch64")]
             {

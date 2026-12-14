@@ -6,6 +6,7 @@
 use super::{f32_to_half, half_to_f32};
 
 /// Flat u16 index of activation element (m, kk) for padded T, K and kc.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn ref_act_index(t_pad: usize, k: usize, kc: usize, m: usize, kk: usize) -> usize {
     assert!(m < t_pad && kk < k && kc % 32 == 0 && k % kc == 0);
     let kct = kc / 32;

@@ -297,8 +297,8 @@ impl Args {
             // N8: opt-in bounded read-only fault-in of the verified mapping (default off)
             fault_in: self.flag("fault-in").then(|| {
                 model::weights::FaultIn::new(
-                    self.num("fault-in-threads", 2) as usize,
-                    (self.num("fault-in-chunk-kib", 1024) as usize) << 10,
+                    self.num("fault-in-threads", 2),
+                    self.num("fault-in-chunk-kib", 1024) << 10,
                 )
             }),
             cancel: None,
@@ -317,6 +317,7 @@ impl Args {
 
 /// Every subcommand, in usage order. N3 (audit): main() dispatches from this table, so the usage
 /// line can no longer list fewer commands than the binary accepts.
+#[expect(clippy::type_complexity)]
 const COMMANDS: &[(&str, fn(&Args))] = &[
     ("gen", cmd_gen),
     ("trace", cmd_trace),
@@ -557,10 +558,7 @@ fn load_phases(info: &model::weights::LoadInfo) -> serde_json::Value {
 fn setup(a: &Args, n_ctx: usize) -> Setup {
     let cpus = a.cpus();
     let t0 = Instant::now();
-    #[cfg_attr(
-        not(any(feature = "npu-device", feature = "npu-prefill")),
-        allow(unused_mut)
-    )]
+    #[cfg_attr(not(feature = "npu-device"), allow(unused_mut))]
     let mut loaded =
         open(&a.requested_model(), cpus.len(), n_ctx, &a.load_opts()).unwrap_or_else(|e| die(&e));
     if let Some(mode) = a.get("shared-experts") {
@@ -1045,6 +1043,7 @@ fn cmd_compare(a: &Args) {
     );
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn cmd_verify(a: &Args) {
     let r = PathBuf::from(a.get("ref").unwrap_or_else(|| die("--ref")));
     let m = read_manifest(&r);
@@ -1129,6 +1128,7 @@ fn cmd_verify(a: &Args) {
 
 /// Parse llama.cpp's `llama_state_seq_get_data` output for a qwen35moe hybrid memory
 /// (llama_kv_cache::state_write then llama_memory_recurrent::state_write, one stream, one seq).
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn parse_llama_state(b: &[u8], n_att: usize, n_rec: usize) -> Result<StateDump, String> {
     struct R<'a> {
         b: &'a [u8],
@@ -1305,6 +1305,7 @@ fn cmp_state(r: &StateDump, o: &StateDump) -> serde_json::Value {
     })
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn read_logit_rows(p: &Path, n_vocab: usize) -> Vec<Vec<f32>> {
     let b = std::fs::read(p).unwrap_or_default();
     b.chunks_exact(4 * n_vocab)
@@ -1316,6 +1317,7 @@ fn read_logit_rows(p: &Path, n_vocab: usize) -> Vec<Vec<f32>> {
         .collect()
 }
 
+#[expect(clippy::needless_range_loop)]
 fn cmd_prefill_verify(a: &Args) {
     let r = PathBuf::from(a.get("ref").unwrap_or_else(|| die("--ref")));
     let m = read_manifest(&r);
@@ -1420,6 +1422,7 @@ fn cmd_prefill_verify(a: &Args) {
 /// FNV-1a 64 as an io::Write sink (prefill-bench --state-hash).
 struct Fnv(u64);
 impl std::io::Write for Fnv {
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         // 8 bytes per multiply (the word-wise variant): the state is hundreds of MB
         let mut h = self.0;
@@ -1443,6 +1446,7 @@ impl std::io::Write for Fnv {
 /// an arm; all arms share one process, one loaded model and one prefilled prefix, and the masks
 /// are interleaved rep by rep (order reversed on odd reps: A B B A), so an arm comparison needs no
 /// second model load. `--profile` adds the per-phase profile of each arm (timed reps only).
+#[expect(clippy::manual_is_multiple_of)]
 fn cmd_prefill_bench(a: &Args) {
     let list = |k: &str, d: usize| -> Vec<usize> {
         match a.get(k) {
@@ -3016,7 +3020,7 @@ fn cmd_bench_mtp(a: &Args) {
     // token-wise verify-run prefill (slow for long prompts)
     let mut x = if let Some(first) = loaded {
         first
-    } else if state_file.is_some() {
+    } else if let Some(path) = state_file {
         // built in chunks (as the server prefills), then saved
         let mut x = 0;
         for c in prompt.chunks(STATE_CHUNK) {
@@ -3030,7 +3034,7 @@ fn cmd_bench_mtp(a: &Args) {
         h.iter()
             .chain(&hl)
             .for_each(|v| extra.extend(v.to_le_bytes()));
-        state_file_save(state_file.unwrap(), &eng, &header, x, &extra);
+        state_file_save(path, &eng, &header, x, &extra);
         x
     } else if a.flag("batched-prompt") {
         drv.prefill_batched(&eng, &s.pool, &s.pool, &prompt, model::engine::UBATCH)

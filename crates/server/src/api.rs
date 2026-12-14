@@ -176,6 +176,7 @@ const MAX_STOP_BYTES: usize = 1024;
 
 /// Sampling / stopping parameters common to /completion and /v1/chat/completions
 /// (`params_from_json_cmpl`).
+#[expect(clippy::field_reassign_with_default)]
 pub fn gen_params(body: &Json, chat: bool) -> Result<GenParams, String> {
     let d = SamplingParams::default();
     let mut p = GenParams::default();

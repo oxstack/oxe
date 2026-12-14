@@ -202,28 +202,26 @@ pub fn optimal_stop_from_env() -> bool {
     if conf_thresh_from_env().is_some() {
         return false;
     }
-    match std::env::var("OXE_DSPARK_OPT_STOP")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "1" | "true" | "on" | "yes" => true,
-        _ => false,
-    }
+    matches!(
+        std::env::var("OXE_DSPARK_OPT_STOP")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "on" | "yes"
+    )
 }
 
 /// Whether O(1) Suffix Automaton (SAM) fast-path bypass is enabled (`OXE_DSPARK_SAM=1|0`, default `1`).
 pub fn sam_enabled_from_env() -> bool {
-    match std::env::var("OXE_DSPARK_SAM")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "0" | "false" | "off" | "no" => false,
-        _ => true,
-    }
+    !matches!(
+        std::env::var("OXE_DSPARK_SAM")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
 }
 
 /// Minimum SAM / N-gram match length merged into unified best-first trees
@@ -274,15 +272,14 @@ pub fn dspark_max_ctx_from_env() -> usize {
 /// Whether lossless best-first pairwise tree drafting is enabled for DSpark
 /// (`OXE_DSPARK_TREE=1|0`, default ON `1`). Setting `0` falls back to linear chain drafting.
 pub fn dspark_tree_enabled_from_env() -> bool {
-    match std::env::var("OXE_DSPARK_TREE")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "0" | "false" | "off" | "no" => false,
-        _ => true,
-    }
+    !matches!(
+        std::env::var("OXE_DSPARK_TREE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
 }
 
 /// Default survival floor for DSpark best-first tree expansion stopping (`tau_stop`).
@@ -291,15 +288,14 @@ pub const DEFAULT_DSPARK_TREE_TAU_STOP: f32 = 0.05;
 /// Whether lossless best-first pairwise tree drafting is enabled for DFlash2
 /// (`OXE_DFLASH2_TREE=1|0`, default ON `1`). Setting `0` falls back to linear chain drafting.
 pub fn dflash2_tree_enabled_from_env() -> bool {
-    match std::env::var("OXE_DFLASH2_TREE")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "0" | "false" | "off" | "no" => false,
-        _ => true,
-    }
+    !matches!(
+        std::env::var("OXE_DFLASH2_TREE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
 }
 
 /// Default survival floor for best-first tree expansion stopping (`tau_stop`).
@@ -325,15 +321,14 @@ pub const DEFAULT_DFLASH2_MAX_CTX: usize = 8192;
 /// Whether Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1|0`, default ON `1` when
 /// `max_verify >= 12` and Block 1 depth-7 survival `S_7 >= 0.55`) is enabled.
 pub fn spec_2block_enabled_from_env() -> bool {
-    match std::env::var("OXE_SPEC_2BLOCK")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "0" | "false" | "off" | "no" => false,
-        _ => true,
-    }
+    !matches!(
+        std::env::var("OXE_SPEC_2BLOCK")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    )
 }
 
 /// Returns `true` when `OXE_SPEC_2BLOCK` was explicitly forced ON (`1|true|on|yes`) by the user.
@@ -1015,6 +1010,7 @@ impl OutputWeightSource {
     }
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 fn output_src_row_bytes(ty: GgmlType, k: usize) -> Result<usize, String> {
     if let Some(q) = qtype(ty) {
         if k % q.qk() != 0 {
@@ -1295,6 +1291,7 @@ struct DraftVocabHead {
 
 impl DraftVocabHead {
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::manual_div_ceil, clippy::manual_is_multiple_of)]
     fn build_with_quant(
         target_gguf: &Path,
         markov_w2: &[u16],
@@ -1574,6 +1571,7 @@ impl DraftVocabHead {
     /// 8-row `Q4_K_8x8` groups in place (`< 1 ms` on prefill, `~5 us` per new decode token).
     /// Also tracks the high-ID token rate (`!in_static(tok)`) and auto-widens to full vocab
     /// cleanly when `auto_widen_enabled` is on and the miss EWMA exceeds `10%`.
+    #[expect(clippy::manual_div_ceil)]
     fn observe_tokens(
         &mut self,
         toks: &[u32],
@@ -2487,7 +2485,7 @@ impl DsparkModel {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "npu-prefill"))]
     pub(crate) fn last_logits(&self) -> &[f32] {
         &self.scratch.logits
     }
@@ -2558,6 +2556,7 @@ impl DsparkModel {
     /// - `full` / `0`: use full target `output.weight` (zero extra RAM).
     /// - Integer `N`: pinned `N` ASCII-first static core + `2,048` dynamic session slice.
     /// - Path to token-ID ranking file: pinned static IDs from file + `2,048` dynamic session slice.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn apply_draft_vocab_from_env(
         &mut self,
         target_gguf: &Path,
@@ -2797,6 +2796,7 @@ impl DsparkModel {
     ///
     /// Runs each chunk (up to 64 tokens) inside ONE single `pool.run_job` with 1 fused `inp_g`
     /// quantization shared across all `2 * n_layer` K/V projections.
+    #[cfg_attr(feature = "npu-prefill", expect(clippy::needless_range_loop))]
     pub fn push_target_features<P: Team + ?Sized>(
         &mut self,
         pool: &P,
@@ -3022,6 +3022,7 @@ impl DsparkModel {
     ///
     /// When `conf_thresh <= 0.0`, returns ALL `max_d` `(draft_tokens, confidences)` so callers
     /// (e.g. `SpecCostModel` optimal stopping) can pick the exact optimal prefix `k*`.
+    #[expect(clippy::too_many_arguments)]
     pub fn draft_block<P: Team + ?Sized>(
         &mut self,
         pool: &P,
@@ -3075,7 +3076,7 @@ impl DsparkModel {
 
     /// Run ONE single-job fused bidirectional block forward + 2-slice `lm_head` + parallel Top-64
     /// + rich best-first candidate tree expansion (`CandidateTree`, up to `TREE_DP_MAX_CAND = 32`
-    /// nodes) ready for exact Sequoia / OPT-Tree 2D Dynamic Programming!
+    ///   nodes) ready for exact Sequoia / OPT-Tree 2D Dynamic Programming!
     pub fn draft_block_candidate_tree<P: Team + ?Sized>(
         &mut self,
         pool: &P,
@@ -4598,13 +4599,14 @@ impl DsparkTreeDraft {
 
 /// Lossless best-first pairwise tree expansion over DSpark's already-computed Top-64 base logits
 /// + NEON `dot_bf16_bf16(w2, w1)` Markov transition scores + `conf_proj` confidence head
-/// (zero heap allocations):
+///   (zero heap allocations):
 /// - Root `0 = (x_anchor, parent = -1, depth = 0, S = 1.0)`.
 /// - Expands top-4 children of root and top-3 children of subsequent popped nodes, incorporating
 ///   `SIBLING_COST_BONUS = 1.15` for siblings while strictly preserving `prio(child) <= prio(parent)`
 ///   and non-increasing `survivals[0] >= survivals[1] >= ... >= survivals[len - 1]`.
 /// - Guarantees strictly topological order (`parents[i] < i`) and deduplicates under each parent.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop)]
 fn dspark_select_candidate_tree(
     x_anchor: u32,
     max_nodes: usize,
@@ -4931,6 +4933,7 @@ fn dspark_select_tree(
 }
 
 /// Exact Cauchy-Schwarz branch-and-bound over a 2-slice `DraftVocabHead` (debug mode).
+#[expect(clippy::needless_range_loop)]
 fn exact_markov_argmax_2slice(
     base_logits: &[f32],
     dh: &DraftVocabHead,
@@ -4992,6 +4995,7 @@ fn exact_markov_argmax_2slice(
 
 /// Extract Top-64 `(row_idx, logit)` from up to two disjoint column ranges `[r0..r1)` and `[d0..d1)`.
 #[inline]
+#[expect(clippy::needless_range_loop)]
 fn extract_top64_two_ranges(
     row: &[f32],
     r_static: std::ops::Range<usize>,
@@ -5043,6 +5047,7 @@ fn extract_top64_two_ranges(
 /// # Safety
 /// `partials` must point to at least `nth * MAX_LANES * MARKOV_TOP_K` initialized entries.
 #[inline]
+#[expect(clippy::needless_range_loop)]
 unsafe fn merge_top64_partials(
     partials: *const (u32, f32),
     nth: usize,
@@ -5097,6 +5102,7 @@ unsafe fn merge_top64_partials(
 /// `base_logits[v] + ||w1||_2 * ||w2[v]||_2 >= best_score`.
 ///
 /// Returns `(best_row_idx, num_rows_evaluated)`.
+#[expect(clippy::needless_range_loop)]
 pub fn exact_markov_argmax(
     base_logits: &[f32],
     markov_w2_bf16: &[u16],
@@ -5167,6 +5173,7 @@ pub fn exact_markov_argmax(
 
 /// Parallelized 100% exact Cauchy-Schwarz branch-and-bound argmax across `pool`.
 /// Returns bit-identical `(best_row_idx, total_evals)` to [`exact_markov_argmax`].
+#[expect(clippy::needless_range_loop)]
 pub fn exact_markov_argmax_parallel<P: Team + ?Sized>(
     pool: &P,
     base_logits: &[f32],
@@ -5435,6 +5442,7 @@ impl CandidateTree {
     }
 
     /// Build a `CandidateTree` from an existing `DsparkTreeDraft`.
+    #[expect(clippy::field_reassign_with_default)]
     pub fn from_dspark_tree(tree: &DsparkTreeDraft) -> Self {
         let n = tree.len.min(TREE_DP_MAX_CAND);
         let mut out = Self::default();
@@ -5455,6 +5463,7 @@ impl CandidateTree {
     }
 
     /// Build a `CandidateTree` from an existing `DFlash2TreeDraft`.
+    #[expect(clippy::field_reassign_with_default)]
     pub fn from_dflash2_tree(tree: &DFlash2TreeDraft) -> Self {
         let n = tree.len.min(TREE_DP_MAX_CAND);
         let mut out = Self::default();
@@ -5589,6 +5598,7 @@ impl Default for SelectedTree {
 
 impl SelectedTree {
     /// Convert into a `DsparkTreeDraft` (truncating to `MAX_LANES` if `len > MAX_LANES`).
+    #[expect(clippy::field_reassign_with_default)]
     pub fn to_dspark_tree(&self) -> DsparkTreeDraft {
         let n = self.len.min(MAX_LANES);
         let mut out = DsparkTreeDraft::default();
@@ -5604,6 +5614,7 @@ impl SelectedTree {
     }
 
     /// Convert into a `DFlash2TreeDraft` (truncating to `DFLASH2_MAX_TREE` if `len > DFLASH2_MAX_TREE`).
+    #[expect(clippy::field_reassign_with_default)]
     pub fn to_dflash2_tree(&self) -> DFlash2TreeDraft {
         let n = self.len.min(DFLASH2_MAX_TREE);
         let mut out = DFlash2TreeDraft::default();
@@ -7068,6 +7079,7 @@ impl SpecCostModel {
         self.select_optimal_subtree_2d_raw(cand, n, max_verify, cal, draft_ms.max(0.0), None)
     }
 
+    #[expect(clippy::needless_range_loop)]
     fn select_optimal_subtree_2d_raw(
         &self,
         cand: &CandidateTree,
@@ -7367,6 +7379,7 @@ impl SpecCostModel {
 }
 
 /// Solve a tiny 3x3 linear system `A x = b` via Gaussian elimination with partial pivoting.
+#[expect(clippy::needless_range_loop)]
 fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     for col in 0..3 {
         let mut pivot = col;
@@ -9144,6 +9157,7 @@ impl CoPyroBandit {
 
     /// Choose whether to seed prefix draft slots with copy tokens or use pure `[MASK]`.
     #[inline]
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn choose_arm(&self) -> CoPyroArm {
         if self.disabled {
             return CoPyroArm::MaskOnly;
@@ -9259,6 +9273,7 @@ impl DsparkSnapshot {
         Ok(())
     }
 
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     pub fn read(r: &mut dyn Read, expected_pos: usize) -> std::io::Result<Self> {
         let mut u = [0u8; 8];
         r.read_exact(&mut u)?;
@@ -9548,8 +9563,8 @@ impl CopySurvivalEstimator {
     /// suffer premature Mid-Verify Lane Drop or 2x Two-Wave `Head` overhead:
     /// - Cold start (`obs < 2`): `match_len >= 8`
     /// - Calibrated (`obs >= 2`): `empirical_rate >= 0.90`
-    /// Always `false` for `ReanchoredSam` (keeps full drop protection) and empirically diverging
-    /// copies (`obs >= 2 && empirical_rate < 0.90`).
+    ///   Always `false` for `ReanchoredSam` (keeps full drop protection) and empirically diverging
+    ///   copies (`obs >= 2 && empirical_rate < 0.90`).
     #[inline]
     pub fn is_high_confidence_exact(&self, source: LinearCopySource, match_len: usize) -> bool {
         if !matches!(
@@ -9993,6 +10008,7 @@ impl DsparkDriver {
     }
 
     #[inline]
+    #[expect(clippy::needless_range_loop)]
     fn set_linear_last_path(&mut self, len: usize) {
         let n = len.min(MAX_LANES);
         for i in 0..n {
@@ -10153,6 +10169,7 @@ impl DsparkDriver {
     }
 
     /// Deserialize complete DSpark KV cache + SAM token history for `load_state`.
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     pub fn load_kv(&mut self, r: &mut dyn Read, expected_pos: usize) -> std::io::Result<()> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
@@ -10441,6 +10458,7 @@ impl DsparkDriver {
     /// Execute Arm 1 (`DraftArm::LinearCopy`) verify with empirical per-source & match-length
     /// survivals so Mid-Verify Lane Drop and Two-Wave Conditional `Head` fire on early divergence.
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::needless_range_loop)]
     fn execute_linear_copy<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -10543,6 +10561,7 @@ impl DsparkDriver {
     /// Execute Arm 2 (`DraftArm::CheapTree`) verify (`0.00 ms` neural draft, exact target verify
     /// with Mid-Verify Lane Drop & Two-Wave `Head`, lazy tap queue, no neural guard update).
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::needless_range_loop)]
     fn execute_cheap_tree<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -10710,6 +10729,7 @@ impl DsparkDriver {
 
     /// Like [`Self::step_tree_with_hints`], automatically unclamping `T >= 4` speculative verify
     /// onto `verify_pool` (e.g. `prefill_pool`, 12c Yoga / 8c Mini) when wider than `pool`.
+    #[expect(clippy::needless_range_loop)]
     pub fn step_tree_with_hints_and_verify_pool<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -11178,6 +11198,7 @@ impl DsparkDriver {
 
     /// Like [`Self::step_with_hints`], automatically unclamping `T >= 4` speculative verify onto
     /// `verify_pool` (e.g. `prefill_pool`, 12c Yoga / 8c Mini) when wider than `pool`.
+    #[expect(clippy::needless_range_loop)]
     pub fn step_with_hints_and_verify_pool<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -11405,6 +11426,7 @@ impl DsparkDriver {
     }
 
     /// Standard 100% mathematically lossless speculative rejection sampling step for `temp > 0`.
+    #[expect(clippy::needless_range_loop)]
     pub fn step_sampled<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -11615,6 +11637,7 @@ fn small_matmul_mode() -> SmallMatmulMode {
 }
 
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 fn split_m_pad(m: usize) -> (usize, usize) {
     if m <= kernels_sys::VL_MAX_LANES && small_matmul_mode() == SmallMatmulMode::Vl {
         // Use single-pass `oxe_vl_gemv` (`gemv_lanes_raw`) across all `m <= VL_MAX_LANES` (8) lanes:
@@ -11807,7 +11830,7 @@ unsafe fn matmul_packed_in_job(
     }
 
     if rem > 0 {
-        if rem >= 2 && rem <= kernels_sys::VL_MAX_LANES {
+        if (2..=kernels_sys::VL_MAX_LANES).contains(&rem) {
             let mut outs = [std::ptr::null_mut(); kernels_sys::VL_MAX_LANES];
             let mut acts = [std::ptr::null(); kernels_sys::VL_MAX_LANES];
             for i in 0..rem {
@@ -11935,6 +11958,7 @@ unsafe fn matmul_weight_ref_in_job(
 /// Fused in-job context KV injection for a chunk of `n` tokens (`1..=64`), sharing ONE `inp_g`
 /// quantization across all `2 * n_layer` K/V projections and writing KV in parallel.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop)]
 unsafe fn inject_chunk_in_job(
     ctx: &mut Ctx,
     nth: usize,
@@ -12115,6 +12139,7 @@ unsafe fn inject_chunk_in_job(
 
 /// Zero-allocation bidirectional GQA attention called inside the persistent `pool.run_job`.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop)]
 unsafe fn bidirectional_attention_in_job(
     tid: usize,
     nth: usize,
@@ -12784,6 +12809,7 @@ fn fit_q4k_subblock_mse(sub: &[f32; 32]) -> (f32, f32) {
 
 /// Quantize one F32 row of length `k` (multiple of 256) into GGML `block_q4_K` (144 bytes/256 elems)
 /// using MSE-optimal per-sub-block `(scale, min)` search + closed-form least-squares refinement.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn quantize_row_q4_k(src: &[f32], dst: &mut [u8]) {
     const QK: usize = 256;
     const BLK_BYTES: usize = 144;
@@ -12968,6 +12994,7 @@ fn fit_q2k_subblock_mse(sub: &[f32; 16]) -> (f32, f32) {
 /// - `blk[16..80]`: 64 bytes of 2-bit codes striped 4 sub-blocks per 16-byte NEON chunk.
 /// - `blk[80..82]`: f16 superblock scale `d`.
 /// - `blk[82..84]`: f16 superblock min `dmin`.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn quantize_row_q2_k(src: &[f32], dst: &mut [u8]) {
     const QK: usize = 256;
     assert!(src.len() % QK == 0);
@@ -13047,6 +13074,7 @@ pub fn quantize_row_q2_k(src: &[f32], dst: &mut [u8]) {
 }
 
 /// Dequantize one `Q2_K` row back to F32 (used for accuracy & unit-test verification).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn dequantize_row_q2_k(src: &[u8], dst: &mut [f32]) {
     const QK: usize = 256;
     assert!(dst.len() % QK == 0);
@@ -13082,6 +13110,7 @@ pub fn dequantize_row_q2_k(src: &[u8], dst: &mut [f32]) {
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop)]
 unsafe fn q2k_q8k_rows_neon_sdot(
     w_base: *const u8,
     nb: usize,
@@ -13168,6 +13197,7 @@ unsafe fn q2k_q8k_rows_neon_sdot(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop)]
 unsafe fn q2k_q8k_rows_scalar(
     w_base: *const u8,
     nb: usize,
@@ -13305,6 +13335,7 @@ pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
     }
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn load_f32_vec(g: &Gguf, ti: &TensorInfo) -> Result<Box<[f32]>, String> {
     let data = g.tensor_data(ti);
     match ti.ty {
@@ -13328,6 +13359,7 @@ fn load_f32_vec(g: &Gguf, ti: &TensorInfo) -> Result<Box<[f32]>, String> {
     }
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn load_bf16_matrix(g: &Gguf, ti: &TensorInfo) -> Result<Box<[u16]>, String> {
     let data = g.tensor_data(ti);
     match ti.ty {
@@ -13376,6 +13408,7 @@ fn compute_bf16_row_norms(w: &[u16], rows: usize, rank: usize, nth: usize) -> Bo
     norms
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 fn load_dense_weight(
     g: &Gguf,
     ti: &TensorInfo,
@@ -13492,6 +13525,7 @@ fn load_dense_weight(
 }
 
 /// Parallel dense weight loader into 2 MiB THP-backed `Q4_K_8x8` / `Q8_0_4x8` (or BF16).
+#[expect(clippy::manual_is_multiple_of)]
 fn load_dense_weight_par(
     g: &Gguf,
     ti: &TensorInfo,
@@ -14022,6 +14056,7 @@ impl DFlash2VocabHead {
         )
     }
 
+    #[expect(clippy::manual_div_ceil)]
     fn build_inner(
         target_gguf: &Path,
         qtype: QType,
@@ -14252,6 +14287,7 @@ impl DFlash2VocabHead {
         self.widened_to_full = false;
     }
 
+    #[expect(clippy::manual_div_ceil)]
     fn observe_tokens(&mut self, toks: &[u32]) -> usize {
         if toks.is_empty() {
             return 0;
@@ -14667,6 +14703,7 @@ impl DFlash2Model {
     /// `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`).
     /// `embed_token` embeds a single target token ID into `out[0..target_n_embd]` (used once to
     /// cache `mask_token_id`'s embedding at load time).
+    #[expect(clippy::too_many_arguments)]
     pub fn load(
         draft_path: &Path,
         target_gguf: &Path,
@@ -14825,7 +14862,7 @@ impl DFlash2Model {
                 "DFlash2 selector_top_k={selector_top_k} outside 1..={DFLASH2_MAX_TOPK}"
             ));
         }
-        if block_size < 2 || block_size > DFLASH2_MAX_BLOCK {
+        if !(2..=DFLASH2_MAX_BLOCK).contains(&block_size) {
             return Err(format!(
                 "DFlash2 block_size={block_size} outside 2..={DFLASH2_MAX_BLOCK}"
             ));
@@ -14955,13 +14992,12 @@ impl DFlash2Model {
         // ~31.8 MiB on Nanbeige — cutting 54.6 / 81.7 MiB per draft step vs 32K `Q8_0` while
         // remaining 100% strictly lossless under target verification!), falling back to `Q8_0`
         // only when `OXE_DFLASH2_QUANT=bf16` or `n_embd` is not divisible by Q4_K's 256-block.
-        let vocab_qtype = if n_embd % QType::Q4K.qk() != 0 {
-            QType::Q8_0
-        } else if quant_env_set && quant == DFlash2Quant::Bf16 {
-            QType::Q8_0
-        } else {
-            QType::Q4K
-        };
+        let vocab_qtype =
+            if n_embd % QType::Q4K.qk() != 0 || (quant_env_set && quant == DFlash2Quant::Bf16) {
+                QType::Q8_0
+            } else {
+                QType::Q4K
+            };
 
         let mut layers = Vec::with_capacity(n_layer);
         for l in 0..n_layer {
@@ -15222,7 +15258,7 @@ impl DFlash2Model {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "npu-prefill"))]
     pub(crate) fn last_logits(&self) -> &[f32] {
         &self.scratch.logits
     }
@@ -15531,6 +15567,7 @@ impl DFlash2Model {
 
     /// Encode tapped hidden states `[count, n_taps * n_embd]` into the fixed 2048-slot ring KV.
     /// Automatically skips any prefix tokens outside the trailing `sliding_window` (`2048`)!
+    #[cfg_attr(feature = "npu-prefill", expect(clippy::needless_range_loop))]
     pub fn push_target_features<P: Team + ?Sized>(
         &mut self,
         pool: &P,
@@ -15558,9 +15595,7 @@ impl DFlash2Model {
         } else {
             (taps, start_pos, count)
         };
-        if eff_start > self.kv.logical_len {
-            self.kv.valid_start = eff_start;
-        } else if eff_start < self.kv.valid_start {
+        if eff_start > self.kv.logical_len || eff_start < self.kv.valid_start {
             self.kv.valid_start = eff_start;
         }
 
@@ -15992,9 +16027,9 @@ impl DFlash2Model {
         max_drafts: usize,
         external_lm_head: Option<ExternalLmHead>,
         seed_embs: Option<&[f32]>,
-        mut linear_out: Option<&mut DFlash2Draft>,
-        mut tree_out: Option<&mut DFlash2TreeDraft>,
-        mut cand_out: Option<&mut CandidateTree>,
+        linear_out: Option<&mut DFlash2Draft>,
+        tree_out: Option<&mut DFlash2TreeDraft>,
+        cand_out: Option<&mut CandidateTree>,
         tree_max_nodes: usize,
         tree_tau: f32,
         tree_tau_stop: f32,
@@ -16163,15 +16198,9 @@ impl DFlash2Model {
             let topk_glob_ptr = self.scratch.topk_global.as_mut_ptr() as usize;
             let topk_cnt_ptr = self.scratch.topk_counts.as_mut_ptr() as usize;
             let cond_ptr = self.scratch.cond_f32.as_mut_ptr() as usize;
-            let linear_out_ptr = linear_out
-                .as_deref_mut()
-                .map_or(0usize, |p| (p as *mut DFlash2Draft) as usize);
-            let tree_out_ptr = tree_out
-                .as_deref_mut()
-                .map_or(0usize, |p| (p as *mut DFlash2TreeDraft) as usize);
-            let cand_out_ptr = cand_out
-                .as_deref_mut()
-                .map_or(0usize, |p| (p as *mut CandidateTree) as usize);
+            let linear_out_ptr = linear_out.map_or(0usize, |p| (p as *mut DFlash2Draft) as usize);
+            let tree_out_ptr = tree_out.map_or(0usize, |p| (p as *mut DFlash2TreeDraft) as usize);
+            let cand_out_ptr = cand_out.map_or(0usize, |p| (p as *mut CandidateTree) as usize);
             let ext_lm_ptr = ext_lm.ptr as usize;
             let ext_lm_ty = ext_lm.ty;
             let ext_lm_k = ext_lm.k;
@@ -17447,6 +17476,7 @@ impl DFlash2Model {
 /// `W_0[b, tap, c] = base[tap * de + c] + D[b, 0, tap, c / group_size]`
 /// `x_tilde[b, c] = W_0[b, 0, c] * x_in[b, c] + (b >= 1 ? W_0[b, 1, c] * x_in[b - 1, c] : 0)`
 #[inline]
+#[expect(clippy::needless_range_loop)]
 fn apply_grouped_dynamic_causal_conv_pre(
     x_in_all: &[f32],
     d_all: &[f32],
@@ -17490,6 +17520,7 @@ fn apply_grouped_dynamic_causal_conv_pre(
 /// `W_1[b, tap, c] = base[(2 + tap) * de + c] + D[b, 1, tap, c / group_size]`
 /// `h[b, c] += W_1[b, 0, c] * y_sub[b, c] + (b >= 1 ? W_1[b, 1, c] * y_sub[b - 1, c] : 0)`
 #[inline]
+#[expect(clippy::needless_range_loop)]
 fn apply_grouped_dynamic_causal_conv_post_add(
     y_sub_all: &[f32],
     d_all: &[f32],
@@ -17531,6 +17562,7 @@ fn apply_grouped_dynamic_causal_conv_post_add(
 
 /// DFlash2 context KV injection into the fixed 2048-slot ring buffer inside an active `run_job`.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop)]
 unsafe fn inject_dflash2_chunk_in_job(
     ctx: &mut Ctx,
     nth: usize,
@@ -17713,6 +17745,7 @@ unsafe fn inject_dflash2_chunk_in_job(
 ///   (if `causal`, else `0..n_blk`).
 /// - Runs ONE `Q @ K^T` GEMM and ONE `V^T @ P` GEMM in both unwrapped and wrapped ring regimes!
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop)]
 unsafe fn causal_swa_ring_attention_in_job(
     tid: usize,
     nth: usize,
@@ -17942,6 +17975,7 @@ unsafe fn causal_swa_ring_attention_in_job(
 }
 
 /// Extract top-`dst.len()` `(index, value)` pairs over up to two index ranges (static + dynamic).
+#[expect(clippy::needless_range_loop)]
 fn extract_topk_two_ranges(
     row: &[f32],
     r0: std::ops::Range<usize>,
@@ -17988,6 +18022,7 @@ fn extract_topk_two_ranges(
     }
 }
 
+#[expect(clippy::needless_range_loop)]
 unsafe fn merge_topk_partials(
     partials: *const (u32, f32),
     nth: usize,
@@ -18037,6 +18072,7 @@ unsafe fn merge_topk_partials(
 
 /// Pure Rank-256 `top_k=16` sequential greedy selector + softmax survival probabilities `S_1..S_k`.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop)]
 fn dflash2_select_greedy(
     x_anchor: u32,
     n_draft: usize,
@@ -18099,6 +18135,7 @@ fn dflash2_select_greedy(
 /// - Keeps `SIBLING_COST_BONUS = 1.15` strictly internal to frontier candidate ordering.
 /// - Emits exact un-bonused joint survival probabilities `raw_survivals[i] = prod p(e)`.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::needless_range_loop)]
 fn dflash2_select_candidate_tree(
     x_anchor: u32,
     max_nodes: usize,
@@ -18624,6 +18661,7 @@ impl DFlash2Driver {
     }
 
     #[inline]
+    #[expect(clippy::needless_range_loop)]
     fn set_linear_last_path(&mut self, len: usize) {
         let n = len.min(MAX_LANES);
         for i in 0..n {
@@ -18754,6 +18792,7 @@ impl DFlash2Driver {
         Ok(())
     }
 
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     pub fn load_kv(&mut self, r: &mut dyn Read, expected_pos: usize) -> std::io::Result<()> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
@@ -19315,6 +19354,7 @@ impl DFlash2Driver {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::needless_range_loop)]
     fn execute_linear_copy<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -19461,6 +19501,7 @@ impl DFlash2Driver {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::needless_range_loop)]
     fn execute_cheap_tree<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -19657,6 +19698,7 @@ impl DFlash2Driver {
     /// Like [`Self::step_with_hints`], automatically unclamping `T >= 4` speculative verify and
     /// wide DFlash2 drafting onto `verify_pool` (e.g. `prefill_pool`, 12c Yoga / 8c Mini) when
     /// wider than `pool`, and using flat-tile HMX Tree-DP whenever `eng.npu_dense_verify_ready()`.
+    #[expect(clippy::needless_range_loop)]
     pub fn step_with_hints_and_verify_pool<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -20906,7 +20948,7 @@ mod tests {
 
         let prompt = [2u32, 7, 13, 19, 29, 31, 41, 53];
         let n_gen = 24usize;
-        let base_eng = Engine::new(&plan, &ws, cfg.clone()).unwrap();
+        let base_eng = Engine::new(plan, ws, cfg.clone()).unwrap();
         let mut base_toks = Vec::with_capacity(n_gen);
         let mut tok = base_eng.prefill(&pool, &prompt, 16).unwrap();
         base_toks.push(tok);
@@ -20921,8 +20963,8 @@ mod tests {
             .enumerate()
         {
             let mut eng = Engine::with_options(
-                &plan,
-                &ws,
+                plan,
+                ws,
                 cfg.clone(),
                 EngineOptions {
                     verify_lanes: 8,
@@ -21898,33 +21940,53 @@ mod tests {
 
         // Missing device -> None
         assert_eq!(
-            probe_npu_device_in(&dev, &[lib.clone()], &[dsp_user.clone(), dsp_sys.clone()]),
+            probe_npu_device_in(
+                &dev,
+                std::slice::from_ref(&lib),
+                &[dsp_user.clone(), dsp_sys.clone()]
+            ),
             None
         );
 
         // Device exists, lib missing -> None
         std::fs::write(&dev, b"").unwrap();
         assert_eq!(
-            probe_npu_device_in(&dev, &[lib.clone()], &[dsp_user.clone(), dsp_sys.clone()]),
+            probe_npu_device_in(
+                &dev,
+                std::slice::from_ref(&lib),
+                &[dsp_user.clone(), dsp_sys.clone()]
+            ),
             None
         );
 
         // Lib exists, shell/skel missing -> None
         std::fs::write(&lib, b"").unwrap();
         assert_eq!(
-            probe_npu_device_in(&dev, &[lib.clone()], &[dsp_user.clone(), dsp_sys.clone()]),
+            probe_npu_device_in(
+                &dev,
+                std::slice::from_ref(&lib),
+                &[dsp_user.clone(), dsp_sys.clone()]
+            ),
             None
         );
 
         // Shell in sys_dsp, skel in user_dsp -> Some!
         std::fs::write(dsp_sys.join("fastrpc_shell_unsigned_3"), b"").unwrap();
         assert_eq!(
-            probe_npu_device_in(&dev, &[lib.clone()], &[dsp_user.clone(), dsp_sys.clone()]),
+            probe_npu_device_in(
+                &dev,
+                std::slice::from_ref(&lib),
+                &[dsp_user.clone(), dsp_sys.clone()]
+            ),
             None
         );
         std::fs::write(dsp_user.join("liboxn_skel_v73.so"), b"").unwrap();
-        let info = probe_npu_device_in(&dev, &[lib.clone()], &[dsp_user.clone(), dsp_sys.clone()])
-            .expect("all NPU artifacts present");
+        let info = probe_npu_device_in(
+            &dev,
+            std::slice::from_ref(&lib),
+            &[dsp_user.clone(), dsp_sys.clone()],
+        )
+        .expect("all NPU artifacts present");
         assert_eq!(info.fastrpc_lib, lib);
         assert_eq!(
             info.dsp_library_path,
@@ -23288,6 +23350,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn merge_recycled_into_candidate_tree_grafts_and_feeds_tree_dp() {
         let mut ouro = OuroborosPool::new();
         ouro.push_phrase(&[1, 2, 30, 31, 32]);
@@ -23688,6 +23751,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let draft_path = dir.join("dspark.gguf");
         write_synthetic_dspark(&draft_path);
+        #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
         let model = DsparkModel::load_with_quant(&draft_path, 4, 256, 64, 512, 2, DsparkQuant::Q4K)
             .unwrap();
         #[cfg(target_arch = "aarch64")]
@@ -24447,6 +24511,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::field_reassign_with_default)]
     fn strict_and_fast_calibration_emas_are_isolated() {
         let mut cm = SpecCostModel::for_model(160, 16);
         let strict_cal0 = cm.calibration_factor_for(true, false);
@@ -24643,7 +24708,7 @@ mod tests {
         let mut low_s4 = CandidateTree::root_only(1);
         let mut par = 0usize;
         for d in 1..=7 {
-            let s = 0.80f32.powi(d as i32); // S_4 = 0.80^4 = 0.4096 < 0.60
+            let s = 0.80f32.powi(d); // S_4 = 0.80^4 = 0.4096 < 0.60
             par = low_s4.push(par, 10 + d as u32, s).unwrap();
         }
         let sel_low = cm.select_optimal_subtree_2d(&low_s4, 12, 1.0, 0.0);
@@ -24656,7 +24721,7 @@ mod tests {
         let mut high_s4 = CandidateTree::root_only(1);
         let mut par = 0usize;
         for d in 1..=8 {
-            let s = 0.94f32.powi(d as i32); // S_4 = 0.94^4 = 0.7807 >= 0.60
+            let s = 0.94f32.powi(d); // S_4 = 0.94^4 = 0.7807 >= 0.60
             par = high_s4.push(par, 20 + d as u32, s).unwrap();
         }
         let sel_high = cm.select_optimal_subtree_2d(&high_s4, 12, 1.0, 0.0);
@@ -24833,7 +24898,7 @@ mod tests {
         );
         // MoE early router-dispersion drop (surv < 0.25) estimates early/mid checkpoint.
         let d_moe = SpecCostModel::estimate_drop_layer(12, 4, 0.15, true, 40);
-        assert!(d_moe <= 16 && d_moe >= 4, "MoE drop layer={d_moe}");
+        assert!((4..=16).contains(&d_moe), "MoE drop layer={d_moe}");
 
         // Charging a dropped 12->4 pass at layer 20/40 attributes to effective width 8, NOT 4!
         let mut cm = SpecCostModel::for_model(256, 8);
@@ -25446,6 +25511,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn v0517_split_loop_strict_causal_prefix_selection() {
         let ratio = 3.0f32;
         // 1. Low-survival prose chain (n=8): must split at causal prefix m in 3..=5.

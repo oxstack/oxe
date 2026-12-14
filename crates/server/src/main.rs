@@ -303,6 +303,7 @@ fn main() {
     let mut oxe_cpus: Option<String> = None;
     let mut oxe_prefill_cpus: Option<String> = None;
     let mut oxe_npu_prefill: Option<String> = None;
+    #[cfg(feature = "npu-prefill")]
     let mut oxe_npu_go_file: Option<String> = None;
     let mut oxe_gpu_prefill: Option<String> = None;
     let mut kv_quant = None;
@@ -727,7 +728,15 @@ fn main() {
                     oxe_npu_prefill = Some(v);
                 }
             }
-            "--oxe-npu-go-file" => oxe_npu_go_file = Some(need(i)),
+            "--oxe-npu-go-file" => {
+                let path = need(i);
+                #[cfg(feature = "npu-prefill")]
+                {
+                    oxe_npu_go_file = Some(path);
+                }
+                #[cfg(not(feature = "npu-prefill"))]
+                let _ = path;
+            }
             "--oxe-gpu-prefill" => oxe_gpu_prefill = Some(need(i)),
             "--oxe-kv-quant" => {
                 let v = need(i);
@@ -1038,6 +1047,35 @@ fn main() {
         }
         flash_cache_auto = true;
     }
+    // All builds parse and validate Flash options. Only the Flash engine consumes them.
+    #[cfg(not(feature = "flash"))]
+    let _ = (
+        &flash_admit_harness,
+        &flash_cache_auto,
+        &flash_cache_lfu,
+        &flash_cache_pref,
+        &flash_desktop_floor,
+        &flash_exact,
+        &flash_fuse,
+        &flash_io_cpu,
+        &flash_io_cpu_prefill,
+        &flash_la_max,
+        &flash_la_pending,
+        &flash_lookahead,
+        &flash_pf_admit,
+        &flash_pf_max_pass,
+        &flash_pf_order,
+        &flash_pf_order_last,
+        &flash_pf_readahead,
+        &flash_psi_full,
+        &flash_psi_some,
+        &flash_quota_weights,
+        &flash_sidecar,
+        &flash_threads,
+        &flash_threads_batch,
+        &flash_threads_batch_set,
+        &flash_threads_set,
+    );
     // W5-C: print the `--flash-cache-gib auto` decision for this host now and exit (no model, QC-ADM)
     if flash_admit_dry_run {
         #[cfg(feature = "flash")]

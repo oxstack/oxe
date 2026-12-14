@@ -264,7 +264,7 @@ fn bench(args: &[String]) -> i32 {
     for _ in 0..reps {
         for (i, fast) in fasts.iter_mut().enumerate() {
             let (o, t) = fast.forward(&input, false);
-            if bests[i].map_or(true, |b| t.total < b.total) {
+            if bests[i].is_none_or(|b| t.total < b.total) {
                 bests[i] = Some(t);
             }
             runs[i].push(times_json(&t));

@@ -84,6 +84,7 @@ pub(crate) struct Reference {
     pub(crate) kv: Kv,
 }
 impl Reference {
+    #[expect(clippy::manual_is_multiple_of)]
     pub(crate) fn new(
         g: Gguf,
         sha: &str,

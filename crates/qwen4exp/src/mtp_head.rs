@@ -106,7 +106,7 @@ impl HeadFile {
         for t in &header.tensors {
             let bytes = t.bytes();
             let abs = header.data_offset + t.offset;
-            if abs.checked_add(bytes).map_or(true, |end| end > len as u64) {
+            if abs.checked_add(bytes).is_none_or(|end| end > len as u64) {
                 return Err(format!("{disp}: {}: data beyond end of file", t.name));
             }
             let ne = pad_shape(&t.shape)

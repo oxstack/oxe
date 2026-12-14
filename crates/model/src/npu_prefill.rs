@@ -678,6 +678,7 @@ pub const DENSE_PER_SESSION_TARGET_BYTES: usize = 700usize << 20;
 
 /// Estimate deduplicated dense weight bytes on Hexagon for `plan` and `g` under `weights`.
 /// Deduplicates shared physical block tensors (e.g. 2-loop `Arch::Nanbeige` counts 22 unique blocks).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn estimate_dense_weight_bytes(plan: &Plan, g: &gguf::Gguf, weights: WFmt) -> usize {
     let mut tids: BTreeSet<Tid> = BTreeSet::new();
     for l in &plan.layers {
@@ -738,6 +739,7 @@ pub fn estimate_dense_weight_bytes(plan: &Plan, g: &gguf::Gguf, weights: WFmt) -
 
 /// Estimate total Wave 12 `MOE_KIND_W4A8` routed + shared expert bytes across all MoE layers.
 /// Returns `0` for pure-dense models or shapes incompatible with `MOE_KIND_W4A8`.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn estimate_moe_w4a8_weight_bytes(plan: &Plan) -> usize {
     let d = &plan.desc;
     if !d.has_moe_ffn()
@@ -1146,7 +1148,7 @@ pub fn plan_hot_slabs_bfd(
             for (bi, (used, _)) in bins.iter().enumerate() {
                 if used + need <= max_slab_bytes {
                     let slack = max_slab_bytes - (used + need);
-                    if best_bin.map_or(true, |(_, bs)| slack < bs) {
+                    if best_bin.is_none_or(|(_, bs)| slack < bs) {
                         best_bin = Some((bi, slack));
                     }
                 }
@@ -1218,7 +1220,7 @@ pub fn pack_hot_slabs_into_bufs(
             for (bi, &cap) in buf_lens.iter().enumerate() {
                 if used[bi] + need <= cap {
                     let slack = cap - (used[bi] + need);
-                    if best_bin.map_or(true, |(_, bs)| slack < bs) {
+                    if best_bin.is_none_or(|(_, bs)| slack < bs) {
                         best_bin = Some((bi, slack));
                     }
                 }
@@ -1249,6 +1251,7 @@ pub fn pack_hot_slabs_into_bufs(
 ///
 /// Returns `(hot_n, per_layer_segments)` where `per_layer_segments[ei]` holds `(buf_idx, byte_off,
 /// slot_count)` segments whose `slot_count` values sum to `hot_n`.
+#[expect(clippy::type_complexity)]
 pub fn pack_hot_slabs_multi_slice(
     layer_slot_bytes: &[usize],
     max_slots_per_layer: usize,
@@ -1294,7 +1297,7 @@ pub fn pack_hot_slabs_multi_slice(
                     let free = cap.saturating_sub(used[bi]);
                     if free >= need {
                         let slack = free - need;
-                        if best_full.map_or(true, |(_, bs)| slack < bs) {
+                        if best_full.is_none_or(|(_, bs)| slack < bs) {
                             best_full = Some((bi, slack));
                         }
                     }
@@ -1428,6 +1431,7 @@ impl LayerHotCache {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::explicit_counter_loop, clippy::needless_range_loop)]
     fn new(
         slices: Vec<MoeHotSlice>,
         n_expert: usize,
@@ -1591,7 +1595,7 @@ impl LayerHotCache {
                     break;
                 }
                 let sc = self.freq[old_e as usize];
-                if sc < cand_score && victim_slot.map_or(true, |(_, bs)| sc < bs) {
+                if sc < cand_score && victim_slot.is_none_or(|(_, bs)| sc < bs) {
                     victim_slot = Some((s, sc));
                 }
             }
@@ -1878,6 +1882,7 @@ impl W4a8HostBank {
 }
 
 /// True if `w` can be packed on the fly into Wave 12 `OXN_MOE_W_W4A8` with valid byte size.
+#[expect(clippy::manual_is_multiple_of)]
 fn moe_w4a8_src_ok(w: WeightRef) -> bool {
     if w.rows == 0 || w.rows % 32 != 0 || w.k == 0 || w.k % 64 != 0 {
         return false;
@@ -2161,6 +2166,7 @@ fn resolve_npu_moe_pct(env_val: Option<&str>, gate_kind: u32, n: usize) -> usize
 /// hit zero-copy in `uB` on the same layer, and optional W9-1 `gather_x = Some((x_slot, x_base))`
 /// for DSP-side `OXN_MOE_F_GATHER_ROWS`.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::manual_is_multiple_of)]
 pub(crate) fn plan_moe_waves_with_window(
     n: usize,
     k: usize,
@@ -3119,6 +3125,7 @@ pub(crate) struct DenseQ6kLayer {
 /// `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`): finds the smallest `e_slices` in `1..=8` with
 /// `FF = e_slices * ff_slice`, `ff_slice % 256 == 0`, `ff_slice <= 4096`.
 /// For Nanbeige4.3-3B (`K = 3072, FF = 10752`), returns `Some((3, 3584))`.
+#[expect(clippy::manual_is_multiple_of)]
 pub(crate) fn dense_q6k_slice_plan(k: usize, ff: usize) -> Option<(usize, usize)> {
     if k == 0 || k % 256 != 0 || k > 4096 || ff == 0 || ff % 256 != 0 {
         return None;
@@ -3139,6 +3146,7 @@ pub(crate) fn dense_q6k_slice_plan(k: usize, ff: usize) -> Option<(usize, usize)
 ///
 /// # Safety
 /// `dst` must be writable for `2 * gate_mat_bytes + down_mat_bytes` bytes.
+#[expect(clippy::too_many_arguments)]
 unsafe fn copy_dense_q6k_slice(
     dst: *mut u8,
     wg: WeightRef,
@@ -3185,6 +3193,7 @@ unsafe fn copy_dense_q6k_slice(
 /// # Safety
 /// - `src_y_base` must be readable for `e_slices * y_slice_u16` u16 elements.
 /// - `add_base` and `dst_base` must be valid for `np * k` f32 elements and must not alias.
+#[expect(clippy::too_many_arguments)]
 pub(crate) unsafe fn unpack_moe_y_tile_sum_add(
     src_y_base: *const u16,
     y_slice_u16: usize,
@@ -3375,6 +3384,7 @@ unsafe fn add_f32_slice(src: *const f32, add: *const f32, dst: *mut f32, len: us
 }
 
 /// Largest multiple of 32 dividing `k` and `<= kc_max` (mirrors `oxn::linear::NpuCtx::kc_for`).
+#[expect(clippy::manual_is_multiple_of)]
 fn kc_for_limit(k: usize, kc_max: usize) -> usize {
     if kc_max == 0 {
         return k;
@@ -3396,6 +3406,7 @@ fn kc_for_limit(k: usize, kc_max: usize) -> usize {
 /// (1x weight stream) inside a single `OXN_OP_BATCH` ioctl, while leaving all `K <= 4096`
 /// linears unsplit (`kc == K`). Returns `0` when `w8a8_active` (W8A8 already K-tiles
 /// internally in FP32 by `k_blk = 512`) or when no dense linear has `K > 4096`.
+#[expect(clippy::manual_is_multiple_of)]
 fn pick_dense_kc_max(plan: &Plan, ws: &WeightStore, w8a8_active: bool) -> usize {
     if w8a8_active {
         return 0;
@@ -3819,6 +3830,7 @@ fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear, limit: usize) -> 
 ///   signed 24-bit HMX readouts are mathematically wrap-proof on correlated rows.
 /// - 2-pass (`cfg.two_pass && cfg.fwht64`): prefers larger K-blocks (`2048`/`1792`/`1024`) for
 ///   64-wide HVX combine efficiency, falling back cleanly to `cfg.k_blk` (default `512`).
+#[expect(clippy::manual_is_multiple_of)]
 fn pick_w8a8_k_blk(
     k: usize,
     kc: usize,
@@ -4428,6 +4440,11 @@ impl Prefill {
         }
     }
 
+    #[expect(
+        clippy::manual_is_multiple_of,
+        clippy::needless_range_loop,
+        clippy::type_complexity
+    )]
     pub(crate) fn prepare(
         plan: &Plan,
         ws: &WeightStore,
@@ -5756,8 +5773,7 @@ impl Prefill {
             && plan
                 .desc
                 .layers
-                .iter()
-                .any(|&k| k == crate::desc::LayerKind::Attention);
+                .contains(&crate::desc::LayerKind::Attention);
         if attn_supported && attn_mode != NpuAttnMode::Off && has_attn_hd {
             let (kv_pref, kv_min) = if plan.desc.n_embd < 1024 {
                 (4usize << 20, 1usize << 20)
@@ -9137,6 +9153,7 @@ impl Prefill {
             && self.cpu_f32.as_ref().is_some_and(|r| r.contains(key))
     }
     /// Same exclusive output ownership as the CPU dense unit / decode matvec.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) unsafe fn cpu_f32(
         &self,
         key: usize,
@@ -9648,6 +9665,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn plan_moe_waves_minicpm5_n1024_multi_wave_exceeds_85_pct() {
         // Real MiniCPM5-15B-A2.5B geometry at DualPipe `n_a = 512` (ub = 1024):
         // K = 2048, FF = 512 (Q4_K gate/up + Q6_K down ~= 2.04 MiB per expert), 160 active experts,
@@ -10003,7 +10021,7 @@ mod tests {
             kv_type: Some(KvType::KV8),
             ..Default::default()
         };
-        let cpu_kv8 = Engine::with_options(plan, ws, ecfg.clone(), kv8_opts.clone()).unwrap();
+        let cpu_kv8 = Engine::with_options(plan, ws, ecfg.clone(), kv8_opts).unwrap();
         let mut cpu_kv8_hid = Vec::new();
         let cpu_kv8_tok = cpu_kv8
             .prefill_ext(&pool, &toks256, 256, Some(&mut cpu_kv8_hid))
@@ -11192,7 +11210,7 @@ mod tests {
         };
 
         let toks: Vec<u32> = (0..128).map(|i| ((i * 19 + 5) % 64) as u32).collect();
-        let cpu = Engine::with_options(&plan, &ws, ecfg.clone(), eopt.clone()).unwrap();
+        let cpu = Engine::with_options(&plan, &ws, ecfg.clone(), eopt).unwrap();
         let mut cpu_hid = Vec::new();
         let cpu_tok = cpu
             .prefill_ext(&pool, &toks, 128, Some(&mut cpu_hid))
@@ -11223,7 +11241,7 @@ mod tests {
             dense_calls: Arc::clone(&dense_calls),
             max_alloc: Arc::clone(&max_alloc),
         });
-        let mut eng = Engine::with_options(&plan, &ws, ecfg.clone(), eopt.clone()).unwrap();
+        let mut eng = Engine::with_options(&plan, &ws, ecfg.clone(), eopt).unwrap();
         eng.enable_npu_prefill(
             &g,
             &ws.info.model_sha256,
@@ -11286,7 +11304,7 @@ mod tests {
 
         // Compare 4-session native Q6_K against opt-in 1-session `dense_q6k` on the exact same model:
         // must be strictly lossless (`cos >= 0.999999`, bit-identical logits & top-1)!
-        let mut eng_1s = Engine::with_options(&plan, &ws, ecfg.clone(), eopt.clone()).unwrap();
+        let mut eng_1s = Engine::with_options(&plan, &ws, ecfg.clone(), eopt).unwrap();
         let be_1s: Box<dyn Backend> =
             Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL));
         TEST_DENSE_Q6K_MOE.with(|c| c.set(Some(true)));
@@ -11618,6 +11636,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn plan_moe_waves_minicpm5_n2048_16mib_halfbank_exceeds_75_pct() {
         // Real MiniCPM5-15B-A2.5B geometry at `n = 2048` with strict Po2 `16 MiB` X/Y staging
         // (`8 MiB` half-bank = 64 tiles) and `32 MiB` W staging (`16 MiB` half-bank = 7 cold
@@ -12761,6 +12780,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn lever_c_per_request_npu_verify_toggle_and_strict_cpu_parity() {
         use crate::desc::ModelDesc;
         use crate::engine::{Engine, EngineConfig, EngineOptions};
@@ -13175,7 +13195,7 @@ mod tests {
         // pin Wave 10 HMX attention off so both arms execute the same CPU attention path.
         let _attn_off = TestNpuAttnGuard::new(NpuAttnMode::Off, None, None);
         let mk_npu = |dual_override: Option<bool>| -> Engine<'_> {
-            let mut eng = Engine::with_options(plan, ws, ecfg.clone(), eopt.clone()).unwrap();
+            let mut eng = Engine::with_options(plan, ws, ecfg.clone(), eopt).unwrap();
             eng.set_dual_microbatch(dual_override);
             eng.enable_npu_prefill(
                 &g,
@@ -13810,6 +13830,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks, clippy::needless_range_loop)]
     fn v0513_t1c_nanbeige_atomic_block_placement_3sess_and_4sess_zero_swiglu_splits() {
         use crate::engine::{Engine, EngineConfig};
         use crate::testkit::GgufWriter;
@@ -16413,6 +16434,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::assertions_on_constants)]
     fn v0518_max_prefill_rows_4096_ua_2048_and_coalesced_xyd_128_tiles() {
         use crate::engine::Engine;
 

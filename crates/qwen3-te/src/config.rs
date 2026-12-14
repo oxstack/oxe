@@ -82,6 +82,7 @@ impl Qwen3Config {
         Ok(c)
     }
 
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn check(&self) -> Result<(), String> {
         if self.hidden == 0
             || self.n_heads == 0

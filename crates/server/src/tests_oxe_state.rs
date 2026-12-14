@@ -8,11 +8,18 @@
 //! tokens with the same draft / accept counters, and a RAM restore of the same checkpoint equals
 //! the disk load.
 
+#[cfg(target_arch = "aarch64")]
 use crate::engine::Engine;
+#[cfg(target_arch = "aarch64")]
 use crate::oxe_engine::OxeEngine;
+#[cfg(target_arch = "aarch64")]
 use crate::state_store::{chain, snap_key, Identity, Manifest, Plan, SnapRef, StateStore, BLOCK};
-use std::path::{Path, PathBuf};
+#[cfg(target_arch = "aarch64")]
+use std::path::Path;
+#[cfg(target_arch = "aarch64")]
+use std::path::PathBuf;
 
+#[cfg(target_arch = "aarch64")]
 fn cpus() -> Vec<usize> {
     let n = std::thread::available_parallelism()
         .map(|v| v.get())
@@ -20,6 +27,7 @@ fn cpus() -> Vec<usize> {
     vec![n - 1]
 }
 
+#[cfg(target_arch = "aarch64")]
 fn engine(model: &Path, cache: &Path, depth: usize) -> OxeEngine {
     OxeEngine::open_cache(
         model,
@@ -36,6 +44,7 @@ fn engine(model: &Path, cache: &Path, depth: usize) -> OxeEngine {
 
 /// Greedy decode of `steps` engine calls from token `t`: the tokens, the final state bytes and the
 /// (drafted, accepted) counters since the start.
+#[cfg(target_arch = "aarch64")]
 fn run(e: &mut OxeEngine, mut t: u32, steps: usize) -> (Vec<u32>, Vec<u8>, (u64, u64)) {
     let c0 = e.spec_counters();
     let mut out = Vec::new();
@@ -55,6 +64,7 @@ fn run(e: &mut OxeEngine, mut t: u32, steps: usize) -> (Vec<u32>, Vec<u8>, (u64,
     (out, st, (c1.0 - c0.0, c1.1 - c0.1))
 }
 
+#[cfg(target_arch = "aarch64")]
 fn state(e: &mut OxeEngine) -> Vec<u8> {
     let mut b = Vec::new();
     e.save_state(&mut b).unwrap();

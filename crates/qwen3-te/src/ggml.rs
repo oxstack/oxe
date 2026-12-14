@@ -123,6 +123,10 @@ fn gemm_q(p: &Packed, a: &QAct, y: &mut [f32], threads: usize) {
     let groups = o / 4;
     let yp = SendPtr(y.as_mut_ptr());
     par_ranges(groups, threads, |gs| {
+        #[expect(
+            clippy::redundant_locals,
+            reason = "capture the Send wrapper, not its raw pointer field"
+        )]
         let yp = yp;
         if gs.is_empty() {
             return;

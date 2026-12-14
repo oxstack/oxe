@@ -966,6 +966,7 @@ pub fn configure(a: &mut Engine, b: &mut Engine) {
 /// at every top-1 disagreement: one step three ways (f32-attention reference, fused, tiled) over
 /// A's stored state, the tiled one checked to replay bit for bit. `on_pos(i, tiled, fused)` sees
 /// both continuous logit rows of every position.
+#[expect(clippy::type_complexity)]
 pub fn run_decode<P: Team + ?Sized>(
     a: &mut Engine,
     b: &mut Engine,

@@ -258,6 +258,7 @@ pub trait Engine: Send + 'static {
     /// `(extra, rows)`: `extra` are the additional tokens appended after `token` (each
     /// equal to the argmax of the row before it) and `rows[i]` the logits after the i-th
     /// appended token (`rows.len() == extra.len() + 1`).
+    #[expect(clippy::type_complexity)]
     fn decode_spec(&mut self, _token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
         Ok(None)
     }
@@ -266,6 +267,7 @@ pub trait Engine: Send + 'static {
     /// the bonus) and corresponding rows in path order. Only the anchor and outputs
     /// before the bonus enter KV. With retain_logits=false each row is an
     /// empty Vec, avoiding vocabulary copies. None consumes neither a token nor a draw.
+    #[expect(clippy::type_complexity)]
     fn decode_sampled_tree(
         &mut self,
         _token: u32,
@@ -280,6 +282,7 @@ pub trait Engine: Send + 'static {
     /// target logit rows and `draft_probs[i]` is the normalized draft probability distribution
     /// `q_i` (`len == n_vocab`) from which `extra[i]` was drawn. Returns `None` if the engine
     /// does not expose draft distributions (caller falls back to `decode_spec`).
+    #[expect(clippy::type_complexity)]
     fn decode_spec_probs(
         &mut self,
         _token: u32,

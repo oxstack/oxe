@@ -89,6 +89,7 @@ impl<'a> MtpEngine<'a> {
 }
 
 impl Target for MtpEngine<'_> {
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn verify(&mut self, toks: &[i32]) -> Result<Rows, String> {
         let n = toks.len();
         self.lbuf.resize(n * N_VOCAB, 0.0);

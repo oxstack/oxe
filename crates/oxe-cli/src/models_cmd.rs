@@ -999,7 +999,7 @@ margin_bytes = 1048576
         );
         // Round-trip through to_toml() preserves both fast_mode and explicit fast_alias.
         let reparsed = Config::parse(Path::new("/tmp/models.toml"), &cfg.to_toml()).unwrap();
-        assert_eq!(reparsed.models["qwen4"].fast_mode, true);
+        assert!(reparsed.models["qwen4"].fast_mode);
         assert_eq!(reparsed.models["qwen4"].fast_alias, None);
         assert_eq!(
             reparsed.models["minicpm5"].fast_alias.as_deref(),

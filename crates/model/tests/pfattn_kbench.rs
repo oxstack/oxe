@@ -87,7 +87,7 @@ struct Layer {
 impl Layer {
     fn new(n_ctx: usize) -> Layer {
         let v_stride = n_ctx + VPAD;
-        let mut r = Lcg(0xa99e_d0);
+        let mut r = Lcg(0x00a9_9ed0);
         let blk = f16s(&(0..(1 << 16) + 97).map(|_| r.f()).collect::<Vec<_>>());
         let fill = |n: usize, salt: usize| -> Vec<u16> {
             let mut v = vec![0u16; n];
@@ -476,7 +476,7 @@ struct PgLayer {
 impl PgLayer {
     fn new(n_ctx: usize) -> PgLayer {
         let v_stride = n_ctx + VPAD;
-        let mut r = Lcg(0x9f6_b);
+        let mut r = Lcg(0x9f6b);
         let blk = f16s(&(0..(1 << 16) + 97).map(|_| r.f()).collect::<Vec<_>>());
         let fill = |n: usize, salt: usize| -> Vec<u16> {
             let mut v = vec![0u16; n];
@@ -614,6 +614,7 @@ impl PgLayer {
 
 /// Replica of `Tile::run` (fa2, PFA_CH chunks) with phase timers: [0] QK, [1] fused chunk
 /// softmax + V^T . p, [2] online merge + normalisation.
+#[expect(clippy::neg_cmp_op_on_partial_ord)]
 unsafe fn fa2_unit(t: &Tile, b: &mut Fa2Buf, ph: &mut [f64; 5], prof: bool) {
     // SAFETY: the caller's contract (as Tile::run).
     unsafe {

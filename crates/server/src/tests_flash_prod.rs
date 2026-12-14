@@ -449,7 +449,7 @@ fn engine_error_mid_decode_drops_the_state() {
         .iter()
         .filter(|c| c.0 == "prefill" || c.0 == "decode")
         .count();
-    assert_eq!(
+    assert!(
         reference
             .engine
             .calls
@@ -457,7 +457,6 @@ fn engine_error_mid_decode_drops_the_state() {
             .filter(|c| c.0 == "decode")
             .count()
             >= 2,
-        true,
         "at least two decode steps"
     );
     assert!(ref_tokens.len() >= 3, "the script decodes a few tokens");

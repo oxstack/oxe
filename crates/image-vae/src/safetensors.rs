@@ -144,6 +144,7 @@ impl SafeTensors {
     }
 
     /// Returns `(shape, values)` for a tensor converted to f32.
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     pub fn tensor_f32(&self, name: &str) -> Result<(Vec<usize>, Vec<f32>), String> {
         let info = self
             .tensors

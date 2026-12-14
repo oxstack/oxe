@@ -711,6 +711,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     #[ignore = "requires live mixed-dot Vulkan and twelve ARM cores"]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn live_mixed_tiles() {
         use std::time::Instant;
         const N: usize = 384;
@@ -982,6 +983,7 @@ mod tests {
     }
 
     #[cfg(target_arch = "aarch64")]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn check_sites(t: Target) {
         let mut seed = 123456789u32;
         let mut random = || {

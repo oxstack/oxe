@@ -380,6 +380,7 @@ impl LogitsReader {
         }
         LogitsReader(f, vec![0u8; N_VOCAB * 4])
     }
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn next(&mut self) -> Option<Vec<f32>> {
         self.0.read_exact(&mut self.1).ok()?;
         Some(
@@ -400,6 +401,7 @@ fn pct(v: &[f64], p: f64) -> Option<f64> {
     Some(s[((s.len() - 1) as f64 * p).round() as usize])
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 fn run(a: &Args) {
     let home = PathBuf::from(std::env::var("HOME").unwrap());
     let model_dir = PathBuf::from(
@@ -1146,6 +1148,7 @@ fn prefill(a: &Args) {
 
 /// `flash-m3 bench-expert [--pairs N] [--reps R]`: one expert's gate (640 x 2560, IQ2_S / IQ3_XXS R4) and down
 /// (2560 x 640, IQ4_NL) against N tokens, single thread, random weights and activations.
+#[expect(clippy::needless_range_loop)]
 fn bench_expert(a: &Args) {
     use qwen4exp::ffi::{self, W};
     use std::ffi::c_void;
@@ -1326,6 +1329,7 @@ fn bench_expert(a: &Args) {
     );
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn read_fgd(p: &Path) -> Vec<f32> {
     let b = std::fs::read(p).unwrap_or_else(|e| die(&format!("{}: {e}", p.display())));
     if b.len() < 40 || &b[..4] != b"FGD1" || i32::from_le_bytes(b[4..8].try_into().unwrap()) != 0 {
@@ -1339,6 +1343,7 @@ fn read_fgd(p: &Path) -> Vec<f32> {
 
 /// Learned-lookahead training data (PROGRESS-M3 "Slotstream comparison"): teacher-forced decode over a text, dumping
 /// per step the input embedding and the final residual; the route trace (--route-trace) gives each step's experts.
+#[expect(clippy::manual_is_multiple_of)]
 fn export(a: &Args) {
     use qwen4exp::graph::Dump;
     let home = PathBuf::from(std::env::var("HOME").unwrap());

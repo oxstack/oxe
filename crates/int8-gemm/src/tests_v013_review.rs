@@ -217,9 +217,12 @@ fn softmax_pack_all_masked_chunk_is_negligible() {
             &mut scale,
         )
     };
-    assert!(sum.is_finite() && sum >= 0.0 && sum < 1e-36, "sum {sum:e}");
     assert!(
-        scale.is_finite() && scale >= 0.0 && scale < 1e-38,
+        sum.is_finite() && (0.0..1e-36).contains(&sum),
+        "sum {sum:e}"
+    );
+    assert!(
+        scale.is_finite() && (0.0..1e-38).contains(&scale),
         "scale {scale:e}"
     );
     for j in 0..16 {

@@ -46,6 +46,7 @@ impl<'a> Mat<'a> {
         }
     }
 
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn from_tensor(t: &TensorInfo, bytes: &'a [u8]) -> Result<Mat<'a>, String> {
         if t.shape.len() != 2 {
             return Err(format!(

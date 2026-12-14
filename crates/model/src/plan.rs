@@ -309,6 +309,7 @@ pub fn split(n: usize, parts: usize) -> Vec<Range<usize>> {
 }
 
 /// Split `rows` (a multiple of 8) into per-thread ranges of whole 8-row groups.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn split_rows(rows: usize, parts: usize) -> Vec<Range<usize>> {
     assert!(rows % 8 == 0, "rows {rows} not a multiple of 8");
     split(rows / 8, parts)
@@ -426,6 +427,7 @@ impl Plan {
     /// Build the static per-thread phase schedule for `desc` at thread count `nthreads`.
     /// Used by [`Plan::build`] and by `Engine`'s secondary `verify_team` schedule when
     /// wide speculative verify (`T >= 4`) unclamps onto the larger `prefill_pool`.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn build_phases(desc: &ModelDesc, nthreads: usize) -> Vec<Phase> {
         assert!(nthreads >= 1);
         let n = nthreads;

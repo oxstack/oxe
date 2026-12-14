@@ -177,6 +177,7 @@ extern "C" {
 }
 
 /// Pure host sample oracle; no DSP interaction. Bounds are checked again in C.
+#[expect(clippy::too_many_arguments)]
 pub fn native_reference_sample(
     w: &[u8],
     x: &[u16],
@@ -261,7 +262,7 @@ impl CpuMemoryPool {
         let mut err = [0 as c_char; ERR_LEN];
         let rc = unsafe { oxn_memory_pool_open(&mut h, err.as_mut_ptr(), ERR_LEN) };
         if rc != 0 || h.is_null() {
-            return Err(err_text(&err.map(|v| v as u8)));
+            return Err(err_text(&err));
         }
         Ok(Self { h: Mutex::new(h) })
     }
@@ -285,7 +286,7 @@ unsafe impl MemoryPool for CpuMemoryPool {
             )
         };
         if rc != 0 {
-            return Err(err_text(&err.map(|v| v as u8)));
+            return Err(err_text(&err));
         }
         Ok(RawMemory {
             ptr: p.cast(),
@@ -307,7 +308,10 @@ impl Drop for CpuMemoryPool {
     }
 }
 
-fn err_text(buf: &[u8]) -> String {
+// c_char is signed on x86_64 and unsigned on aarch64. Preserve the raw bytes on both.
+#[allow(clippy::unnecessary_cast)]
+fn err_text(err: &[c_char; ERR_LEN]) -> String {
+    let buf = err.map(|c| c as u8);
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
@@ -339,7 +343,7 @@ impl Device {
         let mut err = [0 as c_char; ERR_LEN];
         let rc = unsafe { oxn_host_open(&mut h, n_sessions as c_int, err.as_mut_ptr(), ERR_LEN) };
         if rc != 0 || h.is_null() {
-            let text = err_text(&err.map(|c| c as u8));
+            let text = err_text(&err);
             return Err(format!("oxn_host_open rc {rc}: {text}"));
         }
         let mut dev = Device {
@@ -374,7 +378,7 @@ impl Device {
         if rc == 0 {
             Ok(())
         } else {
-            Err(err_text(&err.map(|c| c as u8)))
+            Err(err_text(&err))
         }
     }
 
@@ -393,7 +397,7 @@ impl Device {
         if rc == 0 {
             Ok(())
         } else {
-            Err(err_text(&err.map(|c| c as u8)))
+            Err(err_text(&err))
         }
     }
 
@@ -407,7 +411,7 @@ impl Device {
     pub fn set_window_limit(&mut self, bytes: usize) -> Result<(), String> {
         let mut err = [0 as c_char; ERR_LEN];
         if unsafe { oxn_host_set_window_limit(self.h, bytes, err.as_mut_ptr(), ERR_LEN) } != 0 {
-            return Err(err_text(&err.map(|v| v as u8)));
+            return Err(err_text(&err));
         }
         Ok(())
     }
@@ -430,13 +434,14 @@ impl Device {
             oxn_host_window_admit(self.h, session as c_int, bytes, err.as_mut_ptr(), ERR_LEN)
         } != 0
         {
-            return Err(err_text(&err.map(|v| v as u8)));
+            return Err(err_text(&err));
         }
         Ok(())
     }
 
     /// Bounded native expert pricing batch, all experts in one projection RPC.
     /// Inputs and outputs are expert-major HMX tiles (Y column-major); no model hook.
+    #[expect(clippy::too_many_arguments)]
     pub fn native_batch(
         &mut self,
         x: Buf,
@@ -484,7 +489,7 @@ impl Device {
             )
         };
         if rc != 0 {
-            return Err(format!("native batch: {}", err_text(&err.map(|v| v as u8))));
+            return Err(format!("native batch: {}", err_text(&err)));
         }
         let v = rsp.v;
         let q = |i: usize| v[i] as u64 | ((v[i + 1] as u64) << 32);
@@ -534,7 +539,7 @@ impl Device {
         };
         if rc != 0 {
             self.import_failed = true;
-            return Err(err_text(&err.map(|v| v as u8)));
+            return Err(err_text(&err));
         }
         let h = self.imports.commit(session as u32, slot);
         if h.is_err() {
@@ -560,7 +565,7 @@ impl Device {
         };
         if rc != 0 {
             self.import_failed = true;
-            return Err(err_text(&err.map(|v| v as u8)));
+            return Err(err_text(&err));
         }
         self.imports.release_confirmed(&handle)
     }
@@ -593,7 +598,7 @@ impl Device {
             if self.failed() {
                 release_error = Some("failed device: imported detach uncertain".to_owned());
             } else if unsafe { oxn_host_drain_weights(self.h, err.as_mut_ptr(), ERR_LEN) } != 0 {
-                release_error = Some(err_text(&err.map(|v| v as u8)));
+                release_error = Some(err_text(&err));
             }
         }
         unsafe { oxn_host_close(self.h) };
@@ -644,7 +649,7 @@ impl Device {
         if rc != 0 {
             return Err(format!(
                 "oxn HMXCLK(s={session}, enable={enable}): {}",
-                err_text(&err.map(|c| c as u8))
+                err_text(&err)
             ));
         }
         Ok(rsp.v[0])
@@ -680,7 +685,7 @@ impl Device {
         if rc == 0 {
             Ok(rsp)
         } else {
-            Err(err_text(&err.map(|c| c as u8)))
+            Err(err_text(&err))
         }
     }
 
@@ -764,7 +769,7 @@ impl Device {
             )
         };
         if rc != 0 {
-            return Err(format!("oxn ATTN: {}", err_text(&err.map(|c| c as u8))));
+            return Err(format!("oxn ATTN: {}", err_text(&err)));
         }
         let v = &rsp.v;
         let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
@@ -821,10 +826,7 @@ impl Backend for Device {
             )
         };
         if rc != 0 {
-            return Err(format!(
-                "oxn_host_alloc_map: {}",
-                err_text(&err.map(|c| c as u8))
-            ));
+            return Err(format!("oxn_host_alloc_map: {}", err_text(&err)));
         }
         Ok(Buf {
             session: session as u32,
@@ -875,7 +877,7 @@ impl Backend for Device {
             )
         };
         if rc != 0 {
-            return Err(format!("oxn GEMM: {}", err_text(&err.map(|c| c as u8))));
+            return Err(format!("oxn GEMM: {}", err_text(&err)));
         }
         let v = &rsp.v;
         let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
@@ -941,7 +943,7 @@ impl Backend for Device {
             )
         };
         if rc != 0 {
-            return Err(format!("oxn MOE_FFN: {}", err_text(&err.map(|c| c as u8))));
+            return Err(format!("oxn MOE_FFN: {}", err_text(&err)));
         }
         let v = &rsp.v;
         let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
@@ -1021,7 +1023,7 @@ impl Backend for Device {
             )
         };
         if rc != 0 {
-            return Err(format!("oxn HC_CHAIN: {}", err_text(&err.map(|c| c as u8))));
+            return Err(format!("oxn HC_CHAIN: {}", err_text(&err)));
         }
         let v = &rsp.v;
         let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
@@ -1146,7 +1148,7 @@ impl Backend for Device {
             )
         };
         if rc != 0 {
-            return Err(format!("oxn BATCH: {}", err_text(&err.map(|c| c as u8))));
+            return Err(format!("oxn BATCH: {}", err_text(&err)));
         }
         let v = &rsp.v;
         self.last_batch_vtcm = Some(v[8]);
@@ -1212,10 +1214,7 @@ impl Backend for Device {
             )
         };
         if rc != 0 {
-            return Err(format!(
-                "oxn GEMM_W8A8: {}",
-                err_text(&err.map(|c| c as u8))
-            ));
+            return Err(format!("oxn GEMM_W8A8: {}", err_text(&err)));
         }
         let v = &rsp.v;
         let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
@@ -1254,7 +1253,7 @@ impl Backend for Device {
         if rc != 0 {
             return Err(format!(
                 "oxn_host_set_resmode(s={session}, hold={hold}): {}",
-                err_text(&err.map(|c| c as u8))
+                err_text(&err)
             ));
         }
         if hold {
@@ -1288,7 +1287,7 @@ impl Backend for Device {
                 "oxn_host_free_last(s={}, slot={}): {}",
                 buf.session,
                 buf.slot,
-                err_text(&err.map(|c| c as u8))
+                err_text(&err)
             ));
         }
         Ok(())
@@ -2615,6 +2614,7 @@ mod attn_device_tests {
         (raw, f32_out)
     }
 
+    #[expect(clippy::needless_range_loop)]
     fn build_q6k_8x8_bytes_only(o: usize, k: usize, seed: &mut u32) -> Vec<u8> {
         let nb = k / 256;
         let nstrips = o / 32;
@@ -2639,6 +2639,7 @@ mod attn_device_tests {
 
     #[test]
     #[ignore]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn wave11_live_hexagon_v73_accuracy_and_bench() {
         use crate::{
             moe_matrix_bytes, w8a8_weight_bytes, BatchArgs, BatchCmd, GemmArgs, GemmW8a8Args,
@@ -3635,6 +3636,7 @@ mod attn_device_tests {
     /// on MiniCPM5 (`160E`, `T=2048`, `K=2560, FF=640` & `K=2560, FF=1024`) and Qwen4 (`256E`, `T=2048`, `K=2048, FF=512`).
     #[test]
     #[ignore]
+    #[expect(clippy::needless_range_loop)]
     fn v0516_wave12_w4a8_moe_live_bench() {
         use crate::emu::Emu;
         use crate::wfmt::pack_moe_w4a8_from_f32;

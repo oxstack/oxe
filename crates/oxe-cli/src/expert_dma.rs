@@ -20,7 +20,7 @@ pub(super) fn run(a: &Args) -> Result<(), String> {
     }
     let q = w.qtype();
     let steps = a.num("runs", 16384);
-    if steps < 256 || steps > 16384 {
+    if !(256..=16384).contains(&steps) {
         return Err("runs256..16384 required".into());
     }
     let go = a.get("npu-go-file").ok_or("guard --npu-go-file required")?;

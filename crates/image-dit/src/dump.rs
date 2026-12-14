@@ -15,6 +15,7 @@ pub struct DumpTensor {
 }
 
 /// Read the single dump file for `tag` in `dir` (error if none or several match).
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn read_tag(dir: &Path, tag: &str) -> Result<DumpTensor, String> {
     let prefix = format!("{tag}.call");
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

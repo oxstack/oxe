@@ -302,6 +302,7 @@ fn mini_gguf_weight_cache() {
 /// N8: the opt-in fault-in covers the verified cache mapping exactly, leaves the cache file
 /// byte-identical, reports its own phase, and a cancelled load publishes nothing.
 #[test]
+#[expect(clippy::needless_range_loop)]
 fn mini_gguf_fault_in_is_bounded_and_read_only() {
     let (dir, path) = mini_paths("faultin");
     let mut opt = mini_opts(&dir);
@@ -1270,6 +1271,7 @@ fn bits_eq(a: &[f32], b: &[f32]) -> bool {
 /// verify(n) == n one-token steps, bit for bit, for every lane; partial commits roll the
 /// KV and the recurrent slots back exactly (rejected tails of random tokens), at 1-3 threads.
 #[test]
+#[expect(clippy::manual_is_multiple_of)]
 fn mini_verify_lanes_are_batch_invariant_with_rollback() {
     for nt in [1usize, 2, 3] {
         let (dir, _path, plan, ws, mw, pool) = mtp_setup(&format!("lanes{nt}"), nt);
@@ -2298,6 +2300,7 @@ fn mini_int8_kv_snapshot_and_mtp_rollback_replay() {
 
 /// (5) kv8 decode and prefill are thread-count invariant (1-3 threads): logits, ids, KV bytes.
 #[test]
+#[expect(clippy::type_complexity)]
 fn mini_int8_kv_is_thread_count_invariant() {
     let (dir, path) = mini_paths("kv8threads");
     std::env::set_var("OXE_MODEL_SHA256", "0".repeat(64));
@@ -3017,6 +3020,7 @@ fn mini_verify_lane_kernels_are_bit_identical() {
 /// Run once without and once with a rewind (keep one token) inside an on-stretch. Ids and every
 /// committed logit row are bit-identical to plain greedy decoding.
 #[test]
+#[expect(clippy::manual_is_multiple_of)]
 fn mini_mtp_switching_depth_mid_reply_is_identical_to_plain() {
     let (dir, _path, plan, ws, mw, pool) = mtp_setup("mtpswitch", 2);
     let cfg = EngineConfig {
@@ -3936,6 +3940,7 @@ fn fused_ref_attention_reference_matches_f32_and_sees_off_by_one() {
 /// written sequence state (KV + recurrent) is byte-identical. The state identity therefore must
 /// not (and does not: the knob is outside the state store's ARITH_KNOBS) change with the choice.
 #[test]
+#[expect(clippy::manual_is_multiple_of)]
 fn mini_dec_pb_attn_out_is_bit_identical() {
     use crate::engine::{AttnOut, EngineOptions, ATTN_OUT_PB_DEFAULT};
     assert_eq!(AttnOut::parse("legacy"), Some(AttnOut::Legacy));
@@ -4223,6 +4228,7 @@ fn mini_gguf_all_experts_used() {
 /// - Single-pass `fattn_q8` (`KvType::KV8` + `set_attn_fused(true)`) is thread-invariant,
 ///   batch-invariant, saves 2 barriers per attention layer vs tiled KV8, and matches tiled KV8.
 #[test]
+#[expect(clippy::needless_range_loop)]
 fn qwen35moe_moe_fused_and_kv8_fattn_q8() {
     let (dir, path, plan2, ws2, mw, pool2) = mtp_setup("q35_moefused_kv8", 2);
     let cfg = EngineConfig {

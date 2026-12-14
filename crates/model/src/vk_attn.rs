@@ -37,6 +37,7 @@ pub const VK_ATTN_GQA: usize = 8;
 
 /// True if `group = H / H_kv` is supported by `vk_attn` (`GQA = 6` or positive multiples of `8`).
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub const fn is_supported_group(group: usize) -> bool {
     group == 6 || (group >= VK_ATTN_GQA && group % VK_ATTN_GQA == 0)
 }
@@ -6361,6 +6362,7 @@ mod imp {
     }
 
     impl VkFns {
+        #[expect(clippy::missing_transmute_annotations)]
         unsafe fn load() -> Result<Self, String> {
             let soname = CString::new("libvulkan.so.1").unwrap();
             let lib = libc::dlopen(soname.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -7194,6 +7196,7 @@ mod imp {
             Ok((shader, pipe))
         }
 
+        #[expect(clippy::missing_transmute_annotations, clippy::needless_range_loop)]
         unsafe fn init_device() -> Result<Self, String> {
             let f = VkFns::load()?;
             let app_name = CString::new("oxe-vk-attn").unwrap();
@@ -7837,6 +7840,7 @@ mod imp {
 
         /// Non-blocking compute dispatch on `slot` (0 or 1). Caller must later call `wait_slot(slot)`
         /// before reading `slots[slot].buf_out` or reusing `slot`.
+        #[expect(clippy::too_many_arguments)]
         unsafe fn submit_slot(
             &mut self,
             slot: usize,
@@ -8031,6 +8035,9 @@ mod imp {
 
         /// Destroy all cached zero-copy `kcache`/`vcache`/`qf`/`o`/`gate` imports and persistent
         /// split-Q8 KV entries whose host pointer falls within `[start_addr, end_addr)`.
+        ///
+        /// # Safety
+        /// Complete all submissions using the affected host mappings before eviction.
         pub unsafe fn evict_host_range(&mut self, start_addr: usize, end_addr: usize) {
             if start_addr >= end_addr {
                 return;
@@ -8302,6 +8309,9 @@ mod imp {
 
         /// Destroy all cached zero-copy `kcache`/`vcache` `VkHostBuf` imports (waiting for any
         /// in-flight slots first).
+        ///
+        /// # Safety
+        /// Complete all submissions using the affected host mappings before eviction.
         #[allow(dead_code)]
         pub unsafe fn clear_kv_host_cache(&mut self) {
             let _ = self.wait_slot(0);
@@ -8795,7 +8805,12 @@ mod imp {
         /// optional fused `attn_gate * sigmoid` epilogue.
         ///
         /// Pass `slot = 0` or `slot = 1`; call [`Self::wait`] with the returned handle and `out`.
+        ///
+        /// # Safety
+        /// Use an idle slot. Keep all input buffers readable for the specified shapes
+        /// and strides, with imported memory mapped and unchanged until the matching wait.
         #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::manual_is_multiple_of)]
         pub unsafe fn submit_gqa_f16_vt(
             &mut self,
             slot: usize,
@@ -9037,7 +9052,12 @@ mod imp {
 
         /// Non-blocking 2-slot ping-pong submission for Q8_0 `K` and Q8_0 `V`, with optional
         /// fused `attn_gate * sigmoid` epilogue.
+        ///
+        /// # Safety
+        /// Use an idle slot. Keep all input buffers readable for the specified shapes
+        /// and strides, with imported memory mapped and unchanged until the matching wait.
         #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::manual_is_multiple_of)]
         pub unsafe fn submit_gqa_q8(
             &mut self,
             slot: usize,
@@ -9255,6 +9275,10 @@ mod imp {
 
         /// Wait for a pending async submission and copy results into `out` (unless zero-copy
         /// imported directly into `out`).
+        ///
+        /// # Safety
+        /// Use the pending handle from this engine exactly once. Provide exclusive,
+        /// writable output storage for the entire submitted tensor.
         pub unsafe fn wait(&mut self, pending: VkAttnPending, out: *mut f32) -> Result<(), String> {
             let res = self.wait_slot(pending.slot);
             for hb in pending.zc_bufs {
@@ -9280,6 +9304,10 @@ mod imp {
         /// Run dense causal GQA FlashAttention-2 with F16 `K [H_kv, n_ctx_k, 128]` and transposed
         /// F16 `V^T [H_kv * 128, v_stride]` (directly matching `Engine`'s KV cache layout!).
         /// Writes FP32 pre-gate output `[T, H, 128]` into `out`.
+        ///
+        /// # Safety
+        /// Ensure input pointers cover all rows and strides, keep imported memory live
+        /// through completion and provide exclusive storage for the full output tensor.
         #[allow(clippy::too_many_arguments)]
         pub unsafe fn run_gqa_f16_vt(
             &mut self,
@@ -9314,6 +9342,10 @@ mod imp {
         }
 
         /// Same as [`Self::run_gqa_f16_vt`], with optional fused `attn_gate * sigmoid` epilogue.
+        ///
+        /// # Safety
+        /// Ensure input pointers cover all rows and strides, keep imported memory live
+        /// through completion and provide exclusive storage for the full output tensor.
         #[allow(clippy::too_many_arguments)]
         pub unsafe fn run_gqa_f16_vt_gated(
             &mut self,
@@ -9352,6 +9384,10 @@ mod imp {
 
         /// Run dense causal GQA FlashAttention-2 with Q8_0 `K` and Q8_0 `V`
         /// (`[H_kv, n_ctx, 136]` per KV head). Writes FP32 pre-gate output `[T, H, 128]` into `out`.
+        ///
+        /// # Safety
+        /// Ensure input pointers cover all rows and strides, keep imported memory live
+        /// through completion and provide exclusive storage for the full output tensor.
         #[allow(clippy::too_many_arguments)]
         pub unsafe fn run_gqa_q8(
             &mut self,
@@ -9386,6 +9422,10 @@ mod imp {
         }
 
         /// Same as [`Self::run_gqa_q8`], with optional fused `attn_gate * sigmoid` epilogue.
+        ///
+        /// # Safety
+        /// Ensure input pointers cover all rows and strides, keep imported memory live
+        /// through completion and provide exclusive storage for the full output tensor.
         #[allow(clippy::too_many_arguments)]
         pub unsafe fn run_gqa_q8_gated(
             &mut self,
@@ -9469,6 +9509,7 @@ mod imp {
         /// `kvh_start .. kvh_start + kvh_count` (within `0..h_kv`), enabling concurrent GPU + CPU
         /// split execution across KV heads (e.g. 5 KV heads on Adreno || 3 KV heads on Oryon).
         #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::manual_is_multiple_of)]
         pub(crate) unsafe fn mt_prepare_head_range(
             &mut self,
             slot: usize,
@@ -10409,6 +10450,7 @@ mod imp {
         /// v_stride)` on an ICD exposing `VK_EXT_external_memory_host`, reuses cached `VkHostBuf`
         /// handles for `kcache`/`vcache` to eliminate per-step KV staging copies.
         #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::manual_is_multiple_of)]
         pub(crate) unsafe fn mt_verify_prepare(
             &mut self,
             is_q8: bool,
@@ -10829,6 +10871,7 @@ mod imp {
         /// `agate_col_fn`: when `agate_base` is non-null, column of `(hi, ln)` in `agate_base` is
         /// `((hi / group) * agate_lanes + ln) * group + (hi % group)` (matches `Engine::acol`).
         #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::needless_range_loop)]
         pub(crate) unsafe fn mt_verify_merge_f16_vt(
             &self,
             tree_masks: &[u16],
@@ -10925,6 +10968,7 @@ mod imp {
 
         /// Cooperative exact FP32 split-KV merge + exact tree/causal local suffix for Q8_0 KV.
         #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::needless_range_loop)]
         pub(crate) unsafe fn mt_verify_merge_q8(
             &self,
             tree_masks: &[u16],
@@ -11040,6 +11084,10 @@ mod imp {
         }
 
         /// Standalone synchronous Split-KV speculative tree/chain verify for F16 `K` + `V^T`.
+        ///
+        /// # Safety
+        /// Ensure input pointers cover all rows and strides, keep imported memory live
+        /// through completion and provide exclusive storage for the full output tensor.
         #[allow(clippy::too_many_arguments)]
         pub unsafe fn run_verify_f16_vt(
             &mut self,
@@ -11093,6 +11141,10 @@ mod imp {
         }
 
         /// Standalone synchronous Split-KV speculative tree/chain verify for Q8_0 `K` + `V`.
+        ///
+        /// # Safety
+        /// Ensure input pointers cover all rows and strides, keep imported memory live
+        /// through completion and provide exclusive storage for the full output tensor.
         #[allow(clippy::too_many_arguments)]
         pub unsafe fn run_verify_q8(
             &mut self,
@@ -11160,6 +11212,9 @@ mod imp {
 
     /// Evict cached host zero-copy imports and persistent split-Q8 KV staging buffers overlapping
     /// `[start_addr, end_addr)` if Vulkan has already been initialized. Zero-cost no-op otherwise.
+    ///
+    /// # Safety
+    /// Complete all submissions using the affected host mappings before eviction.
     pub unsafe fn evict_host_range(start_addr: usize, end_addr: usize) {
         if start_addr >= end_addr {
             return;
@@ -11187,6 +11242,10 @@ mod imp {
 
     /// Cooperative MT prepare (called ONLY by `ith == 0` before a barrier).
     /// Records slot readiness in `mt_slot_ok(slot)`.
+    ///
+    /// # Safety
+    /// Only the coordinator may prepare an idle slot. Keep imported buffers live
+    /// through completion and synchronize workers before staging.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_prepare(
         slot: usize,
@@ -11234,6 +11293,10 @@ mod imp {
 
     /// Cooperative MT prepare for a contiguous KV-head subset `kvh_start .. kvh_start + kvh_count`
     /// (`ith == 0` only, before a barrier). Records slot readiness in `mt_slot_ok(slot)`.
+    ///
+    /// # Safety
+    /// Only the coordinator may prepare an idle slot. Keep imported buffers live
+    /// through completion and synchronize workers before staging.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_prepare_head_range(
         slot: usize,
@@ -11290,6 +11353,10 @@ mod imp {
     }
 
     /// Cooperative MT staging for F16 `K` / `V^T` (called by ALL threads after `mt_prepare` barrier).
+    ///
+    /// # Safety
+    /// Stage only into prepared storage. Workers must own disjoint ranges and
+    /// keep source data readable for the configured dimensions and strides.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_stage_f16_vt(
         slot: usize,
@@ -11329,6 +11396,10 @@ mod imp {
     }
 
     /// Cooperative MT staging for F16 `K` / `V^T` over KV-head subset `kvh_start .. kvh_start + kvh_count`.
+    ///
+    /// # Safety
+    /// Stage only into prepared storage. Workers must own disjoint ranges and
+    /// keep source data readable for the configured dimensions and strides.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_stage_f16_vt_heads(
         slot: usize,
@@ -11372,6 +11443,10 @@ mod imp {
     }
 
     /// Cooperative MT staging for Q8_0 `K` / `V` (called by ALL threads after `mt_prepare` barrier).
+    ///
+    /// # Safety
+    /// Stage only into prepared storage. Workers must own disjoint ranges and
+    /// keep source data readable for the configured dimensions and strides.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_stage_q8(
         slot: usize,
@@ -11411,6 +11486,10 @@ mod imp {
     }
 
     /// Cooperative MT staging for Q8_0 `K` / `V` over KV-head subset `kvh_start .. kvh_start + kvh_count`.
+    ///
+    /// # Safety
+    /// Stage only into prepared storage. Workers must own disjoint ranges and
+    /// keep source data readable for the configured dimensions and strides.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_stage_q8_heads(
         slot: usize,
@@ -11454,6 +11533,10 @@ mod imp {
     }
 
     /// Non-blocking submit on `slot` (called ONLY by `ith == 0` after the staging barrier).
+    ///
+    /// # Safety
+    /// Only the coordinator may advance the prepared slot after the worker barrier.
+    /// Exclude concurrent access to the engine until the next barrier.
     pub unsafe fn mt_submit(slot: usize) -> bool {
         let st = global_state();
         let eng_opt = &mut *st.eng.get();
@@ -11473,6 +11556,10 @@ mod imp {
     }
 
     /// Wait for `slot` completion (called ONLY by `ith == 0` before the copy-out barrier).
+    ///
+    /// # Safety
+    /// Only the coordinator may advance the prepared slot after the worker barrier.
+    /// Exclude concurrent access to the engine until the next barrier.
     pub unsafe fn mt_wait(slot: usize) -> bool {
         let st = global_state();
         let eng_opt = &mut *st.eng.get();
@@ -11492,6 +11579,10 @@ mod imp {
     }
 
     /// Cooperative MT copy-out from `slot` into `out_dst` (called by ALL threads after `mt_wait` barrier).
+    ///
+    /// # Safety
+    /// Wait for completion first. Inputs must cover the configured dimensions
+    /// and each worker must have exclusive write access to its output range.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_copy_out(
         slot: usize,
@@ -11510,6 +11601,10 @@ mod imp {
 
     /// Cooperative MT copy-out from `slot` into `out_dst` for KV-head subset
     /// `kvh_start .. kvh_start + kvh_count` (leaving other heads untouched).
+    ///
+    /// # Safety
+    /// Wait for completion first. Inputs must cover the configured dimensions
+    /// and each worker must have exclusive write access to its output range.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_copy_out_heads(
         slot: usize,
@@ -11529,6 +11624,10 @@ mod imp {
     }
 
     /// Cooperative MT prepare for long-context Split-KV speculative verify (`ith == 0` only).
+    ///
+    /// # Safety
+    /// Only the coordinator may prepare an idle slot. Keep imported buffers live
+    /// through completion and synchronize workers before staging.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_verify_prepare(
         is_q8: bool,
@@ -11558,6 +11657,10 @@ mod imp {
 
     /// Cooperative MT query head staging for Split-KV verify (called by owning threads).
     #[inline]
+    ///
+    /// # Safety
+    /// Stage only into prepared storage. Workers must own disjoint ranges and
+    /// keep source data readable for the configured dimensions and strides.
     pub unsafe fn mt_verify_stage_q_head(ln: usize, hi: usize, q_head_f32: *const f32) {
         let st = global_state();
         if let Some(eng) = (*st.eng.get()).as_ref() {
@@ -11566,6 +11669,10 @@ mod imp {
     }
 
     /// Cooperative MT F16 prefix KV staging for Split-KV verify (all threads after prepare barrier).
+    ///
+    /// # Safety
+    /// Stage only into prepared storage. Workers must own disjoint ranges and
+    /// keep source data readable for the configured dimensions and strides.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_verify_stage_kv_f16_vt(
         k_base: *const u16,
@@ -11582,6 +11689,10 @@ mod imp {
     }
 
     /// Cooperative MT Q8_0 prefix KV staging for Split-KV verify (all threads after prepare barrier).
+    ///
+    /// # Safety
+    /// Stage only into prepared storage. Workers must own disjoint ranges and
+    /// keep source data readable for the configured dimensions and strides.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_verify_stage_kv_q8(
         k8_base: *const u8,
@@ -11598,6 +11709,10 @@ mod imp {
     }
 
     /// Submit + wait Split-KV verify kernel on slot 0 (`ith == 0` only, after staging barrier).
+    ///
+    /// # Safety
+    /// Only the coordinator may advance the prepared slot after the worker barrier.
+    /// Exclude concurrent access to the engine until the next barrier.
     pub unsafe fn mt_verify_submit_and_wait() -> bool {
         let st = global_state();
         let eng_opt = &mut *st.eng.get();
@@ -11617,6 +11732,10 @@ mod imp {
     }
 
     /// Cooperative MT exact FP32 split merge + tree/causal suffix for F16 KV (all threads).
+    ///
+    /// # Safety
+    /// Wait for completion first. Inputs must cover the configured dimensions
+    /// and each worker must have exclusive write access to its output range.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_verify_merge_f16_vt(
         tree_masks: &[u16],
@@ -11650,6 +11769,10 @@ mod imp {
     }
 
     /// Cooperative MT exact FP32 split merge + tree/causal suffix for Q8_0 KV (all threads).
+    ///
+    /// # Safety
+    /// Wait for completion first. Inputs must cover the configured dimensions
+    /// and each worker must have exclusive write access to its output range.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn mt_verify_merge_q8(
         tree_masks: &[u16],
@@ -11684,6 +11807,10 @@ mod imp {
 
     /// Global cached Vulkan GQA FlashAttention-2 dispatch for F16 KV (`V^T` layout).
     /// Returns `true` on success, `false` if Vulkan is unavailable or errors (caller falls back to CPU).
+    ///
+    /// # Safety
+    /// Ensure input pointers cover all rows and strides, keep imported memory live
+    /// through completion and provide exclusive storage for the full output tensor.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn try_run_f16_vt(
         t: usize,
@@ -11732,6 +11859,10 @@ mod imp {
 
     /// Global cached Vulkan GQA FlashAttention-2 dispatch for Q8_0 KV.
     /// Returns `true` on success, `false` on unavailability/failure (caller falls back to CPU).
+    ///
+    /// # Safety
+    /// Ensure input pointers cover all rows and strides, keep imported memory live
+    /// through completion and provide exclusive storage for the full output tensor.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn try_run_q8(
         t: usize,
@@ -11928,6 +12059,7 @@ mod imp {
         }
 
         #[test]
+        #[expect(clippy::manual_div_ceil, clippy::needless_range_loop)]
         fn vk_attn_live_adreno_minicpm5_parity_and_speed_5600() {
             let Ok(mut eng) = VkGqaAttn::open() else {
                 eprintln!("[vk_attn] skipping live GPU test (Vulkan compute device unavailable)");
@@ -12475,6 +12607,7 @@ mod imp {
         }
 
         #[test]
+        #[expect(clippy::needless_range_loop)]
         fn vk_attn_live_adreno_minicpm5_gqa16_parity() {
             let Ok(mut eng) = VkGqaAttn::open() else {
                 eprintln!(
@@ -12708,6 +12841,7 @@ mod imp {
         }
 
         #[test]
+        #[expect(clippy::needless_range_loop)]
         fn vk_attn_live_adreno_nanbeige_gqa6_parity() {
             let Ok(mut eng) = VkGqaAttn::open() else {
                 eprintln!(
@@ -13121,6 +13255,7 @@ mod imp {
         }
 
         #[test]
+        #[expect(clippy::needless_range_loop)]
         fn vk_attn_live_adreno_fused_gate_and_async_2slot_parity() {
             let Ok(mut eng) = VkGqaAttn::open() else {
                 eprintln!("[vk_attn] skipping live fused-gate/async test (Vulkan unavailable)");
@@ -13637,6 +13772,7 @@ mod imp {
         }
 
         #[test]
+        #[expect(clippy::needless_range_loop)]
         fn vk_attn_live_adreno_verify_t8_t16_tree_and_chain_parity_vs_fattn() {
             use crate::engine::{fattn, MAX_LANES};
 
@@ -14124,6 +14260,7 @@ mod imp {
         }
 
         #[test]
+        #[expect(clippy::needless_range_loop)]
         fn vk_attn_live_adreno_wave2_gqa6_minicpm5_and_verify_2k_4k() {
             let Ok(mut eng) = VkGqaAttn::open() else {
                 eprintln!(
@@ -14565,6 +14702,7 @@ mod imp {
         }
 
         #[test]
+        #[expect(clippy::needless_range_loop)]
         fn vk_attn_live_adreno_wave3_q8_gqa6_and_gqa8_parity_and_speed() {
             let Ok(mut eng) = VkGqaAttn::open() else {
                 eprintln!("[vk_attn Wave 3 Q8] skipped: no Vulkan compute device");
@@ -14915,6 +15053,7 @@ mod imp {
         }
 
         #[test]
+        #[expect(clippy::needless_range_loop)]
         fn vk_attn_live_adreno_mt_head_range_split_bit_exact_parity() {
             let Ok(mut eng) = VkGqaAttn::open() else {
                 eprintln!("[vk_attn head-range split] skipped: no Vulkan compute device");

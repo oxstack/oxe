@@ -21,6 +21,7 @@ pub const PARTIAL_BYTES_PER_ROW_BLOCK: u64 = (2 + 256) * 24 * 4;
 /// at a time, leftover full chunks form one pass, and the tail (`n_new % base`) is appended to
 /// the last pass only when it is even, at least 256 tokens, and the merged pass still fits in
 /// `max_pass`; otherwise the tail is its own final entry.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn plan_ubatches(n_new: usize, base: usize, max_pass: usize) -> Vec<usize> {
     if n_new == 0 {
         return Vec::new();
@@ -69,6 +70,7 @@ pub fn plan_ubatches(n_new: usize, base: usize, max_pass: usize) -> Vec<usize> {
 }
 
 /// Estimated extra bytes of one prefill pass of `n` tokens starting after `n_past` tokens.
+#[expect(clippy::manual_div_ceil)]
 fn pass_bytes(n: usize, n_past: usize, fused_attn: bool) -> u64 {
     let mut bytes = n as u64 * PER_TOKEN_BYTES;
     if !fused_attn {
@@ -112,7 +114,7 @@ pub fn mem_available_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: u64 = rest.trim().split_whitespace().next()?.parse().ok()?;
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
             return kb.checked_mul(1024);
         }
     }
@@ -338,8 +340,7 @@ pub fn swap_free_bytes() -> Option<u64> {
 fn meminfo_bytes(key: &str) -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let rest = text.lines().find_map(|l| l.strip_prefix(key))?;
-    rest.trim()
-        .split_whitespace()
+    rest.split_whitespace()
         .next()?
         .parse::<u64>()
         .ok()?
@@ -384,7 +385,7 @@ pub fn cap_passes(plan: &[usize], cap: usize) -> Vec<usize> {
         while piece > cap && piece % 4 == 0 && piece >= 512 {
             piece /= 2;
         }
-        out.extend(std::iter::repeat(piece).take(p / piece));
+        out.extend(std::iter::repeat_n(piece, p / piece));
     }
     out
 }
@@ -709,13 +710,14 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::manual_is_multiple_of)]
     fn max_pass_tokens_is_monotone_in_budget() {
         let mut prev = 0usize;
         let mut budget: u64 = 0;
         while budget <= 6 * GIB {
             let got = max_pass_tokens(2048, 8192, 0, budget, false);
             assert!(got >= prev, "budget {} gave {} after {}", budget, got, prev);
-            assert!(got % 2048 == 0 && got >= 2048 && got <= 8192);
+            assert!(got % 2048 == 0 && (2048..=8192).contains(&got));
             prev = got;
             budget += GIB / 16;
         }

@@ -299,6 +299,7 @@ fn unfilter_row(ftype: u8, cur: &mut [u8], prev: &[u8], bpp: usize) -> Result<()
 // ---------------------------------------------------------------------------
 
 /// Decodes a zlib stream and verifies its Adler-32 trailer when present.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn zlib_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < 2 {
         return Err("zlib: stream too short".into());
@@ -377,6 +378,7 @@ struct Huffman {
 impl Huffman {
     /// Canonical Huffman table from code lengths (0 = unused). Over-subscribed sets
     /// are rejected; incomplete sets are accepted (valid for single-code distance trees).
+    #[expect(clippy::needless_range_loop)]
     fn build(lengths: &[u8]) -> Result<Huffman, String> {
         let mut count = [0u16; 16];
         for &l in lengths {

@@ -343,6 +343,7 @@ impl W {
             W::Q2_0 => (64, 18),
         }
     }
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn row_bytes(self, k: usize) -> usize {
         let (qk, bb) = self.block();
         assert!(k % qk == 0, "{self:?}: k={k} not a multiple of {qk}");
@@ -419,6 +420,7 @@ pub unsafe fn gemv_vecdot(
 /// # Safety
 /// As [`gemv_vecdot`]; the slice must have been transformed by `slice_to_r4`.
 #[inline]
+#[expect(clippy::manual_is_multiple_of, clippy::too_many_arguments)]
 pub unsafe fn gemv_r4(
     ty: c_int,
     w: W,
@@ -457,6 +459,7 @@ pub unsafe fn gemv_f32(
 /// # Safety
 /// `base` must hold the rows.
 #[inline]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub unsafe fn gemv_bf16(
     base: *const u16,
     k: usize,
@@ -508,6 +511,7 @@ const KVALUES_IQ4NL: [i8; 16] = [
 
 /// Dequantise IQ4_NL blocks (18 B: fp16 d, 16 nibble bytes; low nibbles = weights 0-15,
 /// high nibbles = 16-31, as ggml's dequantize_row_iq4_nl).
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn dequant_iq4_nl(src: &[u8], out: &mut [f32]) {
     for (b, o) in src.chunks_exact(18).zip(out.chunks_exact_mut(32)) {
         let d = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));

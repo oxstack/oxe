@@ -62,6 +62,7 @@ struct Output {
     finish: String,
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 fn request(port: u16, i: usize, stream: bool, cancel: bool) -> (Output, Vec<u128>) {
     let body = json!({"model":"test:strict","messages":[
         {"role":"system","content":"x".repeat(530)},

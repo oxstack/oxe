@@ -1077,14 +1077,15 @@ async fn prefix_store_survives_restart() {
     let c = b["timings"]["cache_n"].as_u64().unwrap() as usize;
     assert_eq!(c, first_user / 16 * 16, "restored the anchor");
     assert_eq!(b["choices"][0]["message"], a["choices"][0]["message"]);
-    let w = st2.worker.lock().unwrap();
-    assert!(w
-        .engine
-        .calls
-        .iter()
-        .any(|c| c.0 == "load" && c.2 == first_user / 16 * 16));
-    assert_eq!(w.engine.tokens[..c], prompt[..c]);
-    drop(w);
+    {
+        let w = st2.worker.lock().unwrap();
+        assert!(w
+            .engine
+            .calls
+            .iter()
+            .any(|c| c.0 == "load" && c.2 == first_user / 16 * 16));
+        assert_eq!(w.engine.tokens[..c], prompt[..c]);
+    }
     // a different identity (other ubatch) does not see the entry
     let Some(st3) = state_with(&[], 16384, 4, 32, Some(&dir)) else {
         return;
@@ -2644,6 +2645,7 @@ impl Engine for SpecCancelStub {
 
 #[test]
 #[ignore = "needs the Ornith GGUF (tokenizer/template) in ~/.local/share/ai-stack/models/llm; run with --include-ignored where it exists"]
+#[expect(clippy::int_plus_one)]
 fn cancel_during_mtp_speculation_is_consistent() {
     let Some(m) = model() else { return };
     let tok = tokenizer::Tokenizer::from_gguf(m).unwrap();
@@ -2862,7 +2864,7 @@ fn store_prune_leaves_foreign_files_alone() {
         std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
-            .filter(|d| d.path().extension().map_or(false, |e| e == "bin"))
+            .filter(|d| d.path().extension().is_some_and(|e| e == "bin"))
             .count()
     };
     assert_eq!(n_bin(), 2 + 2 + 3);
@@ -2889,6 +2891,7 @@ fn store_prune_leaves_foreign_files_alone() {
 /// run at the context positions the policy allows.
 #[test]
 #[ignore = "needs the Ornith GGUF (tokenizer/template) in ~/.local/share/ai-stack/models/llm; run with --include-ignored where it exists"]
+#[expect(clippy::type_complexity)]
 fn ctx_adaptive_mtp_switch_mid_reply_matches_plain() {
     use crate::generate::SpecTable;
     let Some(m) = model() else { return };

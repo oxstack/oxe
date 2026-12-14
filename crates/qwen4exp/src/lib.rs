@@ -16,7 +16,8 @@ macro_rules! kernel_decls {
         }
         $(
             #[cfg(not(target_arch = "aarch64"))]
-            #[allow(unused_variables, dead_code, clippy::missing_safety_doc, clippy::too_many_arguments)]
+            // Stubs mirror the C symbol names, including quantization suffixes.
+            #[allow(non_snake_case, unused_variables, dead_code, clippy::missing_safety_doc, clippy::too_many_arguments)]
             $(#[$m])*
             $vis unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
                 panic!("qwen4exp: {} is an aarch64 kernel; this build has none", stringify!($name))

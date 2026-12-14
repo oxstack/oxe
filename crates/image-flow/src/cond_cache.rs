@@ -302,6 +302,7 @@ fn write_f32(path: &Path, v: &[f32]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn read_f32(path: &Path, count: usize) -> Result<Vec<f32>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() != count * 4 {
@@ -483,7 +484,7 @@ mod tests {
         let txt = dir.join("txt.f32");
         let full = std::fs::read(&txt).unwrap();
         std::fs::write(&txt, &full[..full.len() - 4]).unwrap();
-        let e = get(&root, &k).err().expect("truncated txt must fail");
+        let e = get(&root, &k).expect_err("truncated txt must fail");
         assert!(e.contains("txt.f32"), "{e}");
         std::fs::write(&txt, &full).unwrap();
         assert!(get(&root, &k).unwrap().is_some());
@@ -491,8 +492,7 @@ mod tests {
         // missing meta.json: incomplete entry
         std::fs::remove_file(dir.join("meta.json")).unwrap();
         assert!(get(&root, &k)
-            .err()
-            .expect("incomplete")
+            .expect_err("incomplete")
             .contains("incomplete"));
         std::fs::remove_dir_all(&root).ok();
     }
@@ -509,8 +509,7 @@ mod tests {
         )
         .unwrap();
         assert!(get(&root, &k)
-            .err()
-            .expect("steps mismatch")
+            .expect_err("steps mismatch")
             .contains("steps"));
         std::fs::remove_dir_all(&root).ok();
     }

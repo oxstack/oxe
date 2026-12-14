@@ -211,7 +211,7 @@ impl Linears for NpuLinears<'_, '_> {
             // one activation per (session, kc): q/k/v and gate/up share it when placed together
             if act
                 .as_ref()
-                .map_or(true, |a| a.0 != nl.session || a.1 != nl.kc)
+                .is_none_or(|a| a.0 != nl.session || a.1 != nl.kc)
             {
                 let t = Instant::now();
                 let a = ctx.act(nl.session, 0, n, k, nl.kc)?;
@@ -240,6 +240,10 @@ impl Linears for NpuLinears<'_, '_> {
             let full = n / 32;
             let op = SendPtr(out.as_mut_ptr());
             par_ranges(full, self.opts.io_threads, |rts| {
+                #[expect(
+                    clippy::redundant_locals,
+                    reason = "capture the Send wrapper, not its raw pointer field"
+                )]
                 let op = op;
                 for rt in rts {
                     // SAFETY: the run has finished and no other run starts while we read (ctx is locked);

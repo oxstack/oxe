@@ -948,6 +948,7 @@ pub const IM_END: &str = "<|im_end|>";
 /// equal length, and the delimiter text sits at each offset in `prompt` too). Returns
 /// (opener offsets, turn-end offsets), sorted; None when the check fails (the caller then treats
 /// the layout as unknown and never splices).
+#[expect(clippy::type_complexity)]
 pub fn template_marks(
     tmpl: &ChatTemplate,
     inp: &ChatInputs,

@@ -63,8 +63,8 @@ jobs:
     steps:
       # The fedora image ships no git, so actions/checkout would fall back to the REST source
       # archive without .git and every later `git ls-files` would fail. Install it first.
-      - name: Git before checkout (prevent REST archive fallback)
-        run: dnf -y -q install --setopt=install_weak_deps=False git-core
+      - name: Git and glslang before checkout (prevent REST archive fallback and build hyperdrive shaders)
+        run: dnf -y -q install --setopt=install_weak_deps=False git-core glslang
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -93,7 +93,10 @@ jobs:
       - name: Rust cache result
         run: echo "Rust cache exact hit = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
       - name: Clippy (whole workspace except the Flash crate; compiled C included)
-        run: cargo clippy --locked --workspace --exclude qwen4exp --all-targets
+        run: cargo clippy --locked --workspace --exclude qwen4exp --all-targets -- -D warnings
+      - name: Clippy (Hyperdrive)
+        # Both passes include oxn. Hyperdrive uses host-side NPU support without oxn/device.
+        run: cargo clippy --locked --workspace --exclude qwen4exp --all-targets --features hyperdrive -- -D warnings
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         # Only main seeds caches: PR and merge-group refs cannot share theirs.
         if: github.ref == 'refs/heads/main' && github.event_name != 'merge_group' && steps.rust-cache.outputs.cache-matched-key != format('{0}main', steps.rust-key.outputs.prefix)

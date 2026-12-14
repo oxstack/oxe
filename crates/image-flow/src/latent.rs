@@ -108,6 +108,7 @@ pub fn diffusion_to_vae_latents(
 }
 
 #[cfg(test)]
+#[expect(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -125,6 +126,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::identity_op)]
     fn token_layout_round_trip_and_element_order() {
         let (c, h, w) = (3usize, 2usize, 4usize);
         let tokens: Vec<f32> = (0..c * h * w).map(|i| i as f32).collect();
@@ -156,6 +158,7 @@ mod tests {
 pub const VAE_FACTOR: usize = 16;
 
 /// Latent grid `(h, w)` for an image size; errors unless both sides are multiples of 16.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn grid_for(width: usize, height: usize) -> Result<(usize, usize), String> {
     if width == 0 || height == 0 || width % VAE_FACTOR != 0 || height % VAE_FACTOR != 0 {
         return Err(format!(

@@ -261,6 +261,7 @@ fn rope_identity_and_quarter_turn() {
 }
 
 #[test]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn rope_preserves_pair_norms_for_rotations() {
     let mut rng = Rng::new(21);
     let mut x = rng.vec(8, 2.0);

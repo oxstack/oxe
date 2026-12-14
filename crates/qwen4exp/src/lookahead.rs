@@ -243,6 +243,7 @@ impl Lookahead {
 /// Check a table against the reference vectors written by tools/la_dense.py (LAV1): b"LAV1", u32 n, then per vector
 /// u32 T, u16 ids[3][10] (0xFFFF = no such layer), u32 n_out (<= 8), n_out x (u16 expert, i32 score) = the experts at
 /// or above thr[T], best first. Returns (vectors, mismatches).
+#[expect(clippy::needless_range_loop)]
 pub fn check_vectors(la: &mut Lookahead, v: &[u8]) -> Result<(usize, usize), String> {
     if v.len() < 8 || &v[..4] != b"LAV1" {
         return Err("vectors: not a LAV1 file".into());
@@ -338,6 +339,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::manual_is_multiple_of)]
     fn score_and_pick_match_a_naive_reference() {
         let bytes = table(0x1234_5678_9abc_def1);
         let mut la = Lookahead::from_bytes(&bytes, 2).unwrap();

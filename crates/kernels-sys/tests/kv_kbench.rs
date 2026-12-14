@@ -96,6 +96,7 @@ fn timed(nt: usize, reps: usize, f: &(dyn Fn(usize) + Sync)) -> f64 {
 
 #[test]
 #[ignore]
+#[expect(clippy::useless_vec)]
 fn kv_kbench_f16_vs_q8() {
     let reps: usize = std::env::var("OXE_KBENCH_REPS")
         .ok()

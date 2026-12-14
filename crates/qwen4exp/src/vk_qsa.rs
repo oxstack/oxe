@@ -180,10 +180,10 @@ mod imp {
     const VK_EXT_EXTERNAL_MEMORY_HOST_NAME: &str = "VK_EXT_external_memory_host";
 
     fn parse_vk_zerocopy_env(val: Option<&str>) -> bool {
-        match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-            Some("0") | Some("false") | Some("off") => false,
-            _ => true,
-        }
+        !matches!(
+            val.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("0") | Some("false") | Some("off")
+        )
     }
 
     fn zerocopy_enabled_from_env() -> bool {
@@ -3784,6 +3784,7 @@ mod imp {
     }
 
     impl VkFns {
+        #[expect(clippy::missing_transmute_annotations)]
         unsafe fn load() -> Result<Self, String> {
             let soname = CString::new("libvulkan.so.1").unwrap();
             let lib = libc::dlopen(soname.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -4295,6 +4296,7 @@ mod imp {
         }
 
         #[inline]
+        #[expect(clippy::too_many_arguments)]
         unsafe fn compute_fp(
             k_data: *const u8,
             k_nb1: usize,
@@ -5344,6 +5346,7 @@ mod imp {
         }
 
         #[inline]
+        #[expect(clippy::manual_div_ceil)]
         unsafe fn compute_union_start_and_ngrp(
             use_dp4a: bool,
             t: usize,
@@ -5806,6 +5809,7 @@ mod imp {
         }
 
         #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::manual_div_ceil)]
         unsafe fn submit_qsa_inner(
             &mut self,
             t: usize,
@@ -6550,6 +6554,9 @@ mod imp {
         }
 
         /// Clear the global synchronous `qwen4_attention` Vulkan QSA hook.
+        ///
+        /// # Safety
+        /// Finish all in-flight graph calls and exclude concurrent hook access before clearing.
         pub unsafe fn clear_fg_hook() {
             fg_set_vk_qsa_fn(None, null_mut());
         }
@@ -6570,6 +6577,9 @@ mod imp {
         }
 
         /// Clear the global asynchronous `FG_VK_QSA_LAUNCH` / `FG_VK_QSA_WAIT` hooks.
+        ///
+        /// # Safety
+        /// Finish all in-flight graph calls and exclude concurrent hook access before clearing.
         pub unsafe fn clear_fg_async_hooks() {
             GraphCtx::set_vk_qsa_async_fns(None, None, null_mut());
         }
@@ -6863,6 +6873,7 @@ mod imp {
             (max_abs, cos)
         }
 
+        #[expect(clippy::manual_div_ceil)]
         fn build_realistic_sel(t: usize, n_kv: usize, max_sel: usize) -> Vec<i32> {
             let stride = 1 + max_sel;
             let mut sel = vec![0i32; t * stride];
@@ -7746,7 +7757,7 @@ mod imp {
             // Trampoline gates `n_kv < min_n_kv` cleanly (returns 1 -> CPU fallback without touching userdata).
             let prev =
                 GLOBAL_VK_QSA_MIN_N_KV.swap(super::super::DEFAULT_AUTO_MIN_N_KV, Ordering::AcqRel);
-            let dummy = 1usize as *mut c_void;
+            let dummy = std::ptr::dangling_mut::<c_void>();
             let rc_sub = unsafe {
                 fg_vk_qsa_submit_trampoline(
                     32,

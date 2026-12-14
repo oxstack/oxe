@@ -232,6 +232,7 @@ impl<S> ParkedSession<S> {
 /// A parked session removed from [`RadixPrefixCache`] for unparking, carrying zero-copy `Arc`
 /// handles to its full-block KV buffers so an intervening `park()` + `fit_budget()` can never
 /// invalidate them before `unpark()` reads them.
+#[expect(clippy::type_complexity)]
 struct TakenSession<S> {
     session: ParkedSession<S>,
     /// `(block_hash, check, block_tokens, kv_block_arc, clean)` for blocks `0..n_full`.
@@ -365,7 +366,7 @@ impl<S> RadixPrefixCache<S> {
         self.identity_hash = hash;
         // Re-root cleanly if any non-root block nodes exist under the old hash chain.
         if self.nodes.iter().skip(1).any(Option::is_some) {
-            let root_sessions = self.node_mut(0).sessions.drain(..).collect::<Vec<_>>();
+            let root_sessions = std::mem::take(&mut self.node_mut(0).sessions);
             self.nodes.clear();
             self.free_ids.clear();
             let mut root = RadixNode::root();
@@ -1135,6 +1136,7 @@ impl<S> RadixPrefixCache<S> {
         dropped
     }
 
+    #[expect(clippy::type_complexity)]
     fn drain_all(&mut self) -> Vec<(Vec<u32>, Vec<u8>, Vec<(usize, S)>)> {
         let mut out = Vec::new();
         for n in self.nodes.iter_mut().flatten() {
@@ -1291,7 +1293,7 @@ fn persist_points<S>(snaps: Vec<Snap<S>>, n: usize) -> Vec<(usize, S)> {
         }
     }
     let mut v: Vec<(usize, S)> = hi.into_iter().chain(lo).map(|s| (s.pos, s.s)).collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.sort_by_key(|a| std::cmp::Reverse(a.0));
     v.dedup_by(|a, b| a.0 == b.0);
     v
 }
@@ -2384,7 +2386,7 @@ impl<S> PrefixCache<S> {
         let mut overrides = Vec::new();
         let mut new_live_blocks = Vec::with_capacity(n_full);
 
-        for (k, (h, plan)) in hs.into_iter().zip(plans.into_iter()).enumerate() {
+        for (k, (h, plan)) in hs.into_iter().zip(plans).enumerate() {
             let pin_this = k < anchor_blocks;
             let blk_tainted = strict_taint.is_some_and(|t| (k + 1) * RADIX_BLOCK > t);
             let blk_clean = clean && !blk_tainted;
@@ -2658,6 +2660,7 @@ impl<S> PrefixCache<S> {
     /// Load parked session `taken` and resume it at `pos` (its length or one of its checkpoints).
     /// For radix-backed sessions, performs a fast CoW fork: skips full KV blocks already live in
     /// the engine and loads only divergent KV blocks plus the recurrent/draft snapshot.
+    #[expect(clippy::needless_range_loop)]
     fn unpark<E: Engine<Snapshot = S>>(
         &mut self,
         eng: &mut E,
@@ -2773,6 +2776,7 @@ impl<S> PrefixCache<S> {
     }
 
     /// Take every parked session out for the session cache: `(tokens, state bytes, checkpoints)`.
+    #[expect(clippy::type_complexity)]
     pub fn drain_parked(&mut self) -> Vec<(Vec<u32>, Vec<u8>, Vec<(usize, S)>)> {
         self.radix.drain_all()
     }
@@ -3189,6 +3193,7 @@ mod kv_truncate_tests {
             }
             Ok(())
         }
+        #[expect(clippy::chunks_exact_to_as_chunks)]
         fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn std::io::Read) -> Result<()> {
             let mut buf = vec![0u8; (b - a) * 4];
             r.read_exact(&mut buf)

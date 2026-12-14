@@ -48,6 +48,7 @@ impl FlowInputs {
     }
 
     /// From a cached conditioning and an initial latent of `n_img * in_ch` values.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn from_conditioning(
         c: &Conditioning,
         img0: Vec<f32>,
@@ -90,6 +91,7 @@ impl FlowInputs {
 }
 
 /// Runs the Euler loop from a hand-over (see [`run_flow_inputs`]).
+#[expect(clippy::type_complexity)]
 pub fn run_flow(
     model: &mut dyn DitBackend,
     h: &Handoff,
@@ -100,6 +102,7 @@ pub fn run_flow(
 
 /// Runs the Euler loop from `inp.img0`. `on_step(i, x_before, model_out)` is called for each step.
 /// Returns the latent tokens `[n_img][in_ch]` after the last update.
+#[expect(clippy::type_complexity)]
 pub fn run_flow_inputs(
     model: &mut dyn DitBackend,
     inp: &FlowInputs,

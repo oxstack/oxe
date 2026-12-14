@@ -274,6 +274,7 @@ impl Fa {
     /// Populate `scr.sparse_chunks` with the sorted `[0, top_mid..., nch-3, nch-2, nch-1]`
     /// chunk indices for KV head `kvh` by probing 2 stride-128 landmark keys directly from `self.k`
     /// (`0 B` extra model/KV RAM, deterministic across all threads).
+    #[expect(clippy::needless_range_loop)]
     unsafe fn select_sparse_chunks(
         &self,
         kvh: usize,
@@ -406,6 +407,7 @@ impl Fa {
     ///
     /// # Safety
     /// As [`Self::chunks`].
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     pub unsafe fn chunks_stats_kq_f32_tree(
         &self,
         tid: usize,
@@ -837,6 +839,10 @@ impl FaQ8 {
     /// Populate `scr.sparse_chunks` with `[0, top_mid..., nch-3, nch-2, nch-1]` for Q8_0 KV head
     /// `kvh` using Quest `4×64` sub-page `(k_min, k_max)` bounding-box upper-bound recall
     /// (always pinning chunk 0 `pos < 4` sinks + last 3 recency chunks).
+    ///
+    /// # Safety
+    /// `kvh` must index a live head in `self.q8` with all query lanes readable
+    /// for the configured group size and head width throughout selection.
     pub unsafe fn select_sparse_chunks_quest(
         &self,
         kvh: usize,
@@ -872,6 +878,7 @@ impl FaQ8 {
 
     /// Populate `scr.sparse_chunks` with `[0, top_mid..., nch-3, nch-2, nch-1]` for Q8_0 KV head
     /// `kvh` by probing 2 stride-128 landmark keys directly from `self.k` (`0 B` extra RAM).
+    #[expect(clippy::needless_range_loop)]
     unsafe fn select_sparse_chunks(&self, kvh: usize, nch_full: usize, scr: &mut FaScratch) {
         let mid_end = nch_full - 3;
         let k_top = self.fast_max_mid_chunks;
@@ -1014,6 +1021,7 @@ impl FaQ8 {
     /// # Safety
     /// As [`Self::chunks_stats`].
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::chunks_exact_to_as_chunks, clippy::needless_range_loop)]
     pub unsafe fn chunks_stats_tree_long_ctx(
         &self,
         tid: usize,
@@ -1665,6 +1673,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn v0513_tree_spec_32_lanes_u32_mask() {
         let mut lin_parents = [-1i32; 32];
         for i in 1..32 {
@@ -1694,6 +1703,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn v0511_fattn_sparse_sink_local_top_landmarks_f16_and_q8() {
         let hd = 128usize;
         let rb = kv8::row_bytes(hd);
@@ -2155,6 +2165,7 @@ mod tests {
     ///   in `:fast` while `:strict` (`fast_max_mid_chunks = 0`) stays 100% bit-identical even if
     ///   Quest & DuoAttention masks are passed!
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn v0515_quest_4x64_needle_in_haystack_16k_beats_stride128_and_duo_strict_isolation() {
         use crate::engine::long_ctx::{DuoAttentionMask, QuestSubPageIndex};
 

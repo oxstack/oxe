@@ -27,11 +27,11 @@
 //!   n_tokens, created, atime, hint hash). Every snapshot in a manifest is consistent with the
 //!   manifest's block list (an edit that re-computes blocks drops the snapshots above it).
 //! - `echo/<group>.jsonl`: echo records (echo.rs, M3).
-//! Block / snapshot file = magic (`OXEBLK01` / `OXESNP01`), u32 version, 64 hex identity hash,
-//! u64 position (block start / snapshot position), u64 payload length, u64 payload Check64, then
-//! the payload (block: `kv_rows_save` of 256 rows; snapshot: u64 kv bytes, `kv_rows_save` of the
-//! partial block, `snap_save`). Everything is verified on load; a bad file is deleted with the
-//! manifest entries that need it, the engine is reset and the lookup falls back.
+//!   Block / snapshot file = magic (`OXEBLK01` / `OXESNP01`), u32 version, 64 hex identity hash,
+//!   u64 position (block start / snapshot position), u64 payload length, u64 payload Check64, then
+//!   the payload (block: `kv_rows_save` of 256 rows; snapshot: u64 kv bytes, `kv_rows_save` of the
+//!   partial block, `snap_save`). Everything is verified on load; a bad file is deleted with the
+//!   manifest entries that need it, the engine is reset and the lookup falls back.
 //!
 //! Crash consistency: every file is written to `.pending`, fsync'd, renamed, then the directory is
 //! fsync'd; manifests are written last. Start-up sweeps `.pending` files and blocks / snapshots no
@@ -2351,7 +2351,7 @@ pub fn thin(pos: Vec<(usize, bool)>, n: usize) -> Vec<usize> {
 /// cover the session (the old rule dropped the deepest points first and left the far past bare).
 /// Returns the kept positions, deepest first.
 pub fn thin_max(mut pos: Vec<(usize, bool)>, n: usize, max: usize) -> Vec<usize> {
-    pos.sort_by(|a, b| b.0.cmp(&a.0));
+    pos.sort_by_key(|a| std::cmp::Reverse(a.0));
     pos.dedup_by(|a, b| {
         if a.0 == b.0 {
             b.1 |= a.1;

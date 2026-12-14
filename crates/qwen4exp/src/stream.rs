@@ -176,6 +176,7 @@ pub struct StreamCounters {
     pub batch_stage_ns: [AtomicU64; 4],
 }
 
+#[expect(clippy::type_complexity)]
 pub struct Stream {
     pub cache: Cache,
     pub io: Arc<IoQueue>,
@@ -266,6 +267,7 @@ impl Stream {
 
     /// As `new`; `layer_weights` (48 values, e.g. tools/flash-quota-weights.txt) makes the slot COUNTS per layer
     /// proportional to them (floor 64, same byte budget); None = equal slot counts.
+    #[expect(clippy::neg_cmp_op_on_partial_ord)]
     pub fn new_with(
         s: &Shards,
         sidecar_path: &Path,
@@ -870,6 +872,7 @@ impl Stream {
     ///
     /// # Safety
     /// As `run`.
+    #[expect(clippy::needless_range_loop)]
     unsafe fn run_batch(&self, c: &FgExpertCall) {
         let l = c.il as usize;
         let k = self.lk[l];
@@ -1308,7 +1311,7 @@ fn order_experts_last_seen(
 
 /// Tile units of one expert: chunk `ch` (of `per`) has weight position `base + ch * n` (n = the expert's pair count,
 /// > 0). Returns the chunks whose position lies in the thread's weight range `[lo, hi)`. Over the threads' ranges
-/// (a partition of the total weight) every chunk of every expert is returned exactly once.
+/// > (a partition of the total weight) every chunk of every expert is returned exactly once.
 fn tile_chunks(base: usize, n: usize, per: usize, lo: usize, hi: usize) -> (usize, usize) {
     let ch0 = if lo <= base {
         0
@@ -1458,6 +1461,7 @@ impl Stream {
     ///
     /// # Safety
     /// As `run_batch` (called between its barriers: `b_aq` complete, output rows owned per unit).
+    #[expect(clippy::too_many_arguments)]
     unsafe fn down_tile(
         &self,
         c: &FgExpertCall,
@@ -1623,6 +1627,7 @@ mod tests {
 
     /// Synthetic IQ2_S / IQ4_NL layout (every layer alike) + a sparse sidecar with random experts 0..n_exp of layers
     /// 0 and 1, on the target directory's file system (O_DIRECT; on this machine dm-crypt). None if O_DIRECT is refused.
+    #[expect(clippy::chunks_exact_to_as_chunks, clippy::needless_range_loop)]
     pub(super) fn synth_stream(
         tag: &str,
         n_exp: usize,
@@ -1882,6 +1887,7 @@ mod tests {
     /// experts predict layer 1's exactly, so speculated reads are demanded (hits, pending or ready) and some are
     /// evicted unused; the reads really go through the IO thread (O_DIRECT sidecar).
     #[test]
+    #[expect(clippy::identity_op)]
     fn lookahead_per_token_ops_same_bits() {
         use crate::lookahead as la;
         use crate::model::N_EXPERT;
@@ -2500,6 +2506,7 @@ mod tests {
 
     /// PREFILL: the weight-based split of the tile units covers every (expert, chunk) exactly once and is balanced.
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn tile_chunks_cover_every_unit_once() {
         let mut x = 0x2545_f491_4f6c_dd1du64;
         let mut rnd = move || {
@@ -2547,6 +2554,7 @@ mod tests {
     /// ticket 002 regression: a >16-token prefill ubatch goes to the batched op, which must not be capped;
     /// the per-token kinds keep the MAX_TOKENS cap (fixed buffers).
     #[test]
+    #[expect(clippy::assertions_on_constants)]
     fn token_caps_per_kind() {
         assert_eq!(max_tokens(FG_EXP_BATCH), None);
         for k in [FG_EXP_FETCH, FG_EXP_UP, FG_EXP_GATE, FG_EXP_DOWN] {

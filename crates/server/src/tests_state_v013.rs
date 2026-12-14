@@ -18,7 +18,9 @@ use crate::engine::{Engine, StubEngine};
 use crate::generate::{GenParams, PersistMode, Worker};
 use crate::sampling::SamplingParams;
 use crate::service::{handle_policy, handle_request, Config, Reply, State};
-use crate::state_store::{thin_max, Plan, StateStore, BLOCK};
+#[cfg(target_arch = "aarch64")]
+use crate::state_store::StateStore;
+use crate::state_store::{thin_max, Plan, BLOCK};
 use crate::tests_echo::synth_tokenizer;
 use crate::tests_state::{files, ident, open, tmp};
 use crate::tests_state_p2b::{gen, toks, worker};
@@ -1063,6 +1065,7 @@ fn echo_compares_huge_numbers_exactly_and_reasoning_under_other_names() {
 
 // ---- the tiny synthetic hybrid model: bitwise resume -------------------------------------------
 
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn mini_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("oxe-v013-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -1076,6 +1079,7 @@ pub(crate) fn mini_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn mini_worker(
     dir: &Path,
     depth: usize,
@@ -1116,6 +1120,7 @@ pub(crate) fn mini_worker(
     w
 }
 
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn state_bytes<E: Engine>(e: &mut E) -> Vec<u8> {
     let mut b = Vec::new();
     e.save_state(&mut b).unwrap();
@@ -1123,6 +1128,7 @@ pub(crate) fn state_bytes<E: Engine>(e: &mut E) -> Vec<u8> {
 }
 
 /// (generated tokens, state bytes after, (drafted, accepted))
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn run_mini(
     w: &mut Worker<crate::oxe_engine::OxeEngine>,
     prompt: &[u32],

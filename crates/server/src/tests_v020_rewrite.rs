@@ -5,13 +5,19 @@
 //! state store, with and without the client's H6 idle prefill. Model-free.
 
 use crate::engine::Engine;
+#[cfg(target_arch = "aarch64")]
 use crate::generate::Worker;
-use crate::service::{handle_hints, Config, Hints, Reply, State};
+#[cfg(target_arch = "aarch64")]
+use crate::service::Config;
+use crate::service::{handle_hints, Hints, Reply, State};
+#[cfg(target_arch = "aarch64")]
 use crate::state_store::StateStore;
+#[cfg(target_arch = "aarch64")]
 use crate::tests_echo::{synth_tokenizer, synth_tokenizer_padded};
 use crate::tests_state::tmp;
 use crate::tests_state_v013::srv;
 use serde_json::{json, Value as Json};
+#[cfg(target_arch = "aarch64")]
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -225,6 +231,7 @@ async fn first_append_after_a_rewrite_keeps_every_token_stub() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn mini_state(
     dir: &Path,
     depth: usize,
