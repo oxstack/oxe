@@ -16,7 +16,16 @@ pub fn optional<'a>(p: &'a Value, k: &str, default: &'a str) -> &'a str {
     p.get(k).and_then(Value::as_str).unwrap_or(default)
 }
 pub fn blake2b(bytes: &[u8]) -> Result<String> {
-    let mut child = Command::new("b2sum")
+    #[cfg(target_os = "linux")]
+    let mut checksum = Command::new("b2sum");
+    // The portable boot fixtures also verify BLAKE2b on Darwin.
+    #[cfg(target_os = "macos")]
+    let mut checksum = {
+        let mut cmd = Command::new("/usr/bin/python3");
+        cmd.args(["-I","-c","import hashlib,sys\nh=hashlib.blake2b()\nfor block in iter(lambda:sys.stdin.buffer.read(65536),b''): h.update(block)\nprint(h.hexdigest())"]);
+        cmd
+    };
+    let mut child = checksum
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

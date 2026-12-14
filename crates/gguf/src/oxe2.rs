@@ -41,7 +41,6 @@ const MAX_DECODERS: usize = 4;
 
 // Bound the resident validation window even for multi-GiB passthrough regions.
 fn discard(map: &Mmap, offset: usize, len: usize) {
-    #[cfg(target_os = "linux")]
     // SAFETY: immutable, read-only file mapping. Refaulting yields identical bytes.
     unsafe {
         let _ = map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, offset, len);

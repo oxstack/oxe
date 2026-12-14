@@ -55,6 +55,7 @@ pub mod stream;
 pub mod trace;
 #[cfg(feature = "hyperdrive")]
 mod triple;
+#[cfg_attr(target_os = "macos", path = "pread.rs")]
 pub mod uring;
 pub mod vk_prefill;
 pub mod vk_qsa;

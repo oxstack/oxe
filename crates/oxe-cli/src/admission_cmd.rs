@@ -129,6 +129,11 @@ pub fn default_session_ram_bytes(mem_total: Option<u64>) -> u64 {
 }
 
 /// `(MemTotal, MemAvailable)` in bytes from /proc/meminfo; `None` where it cannot be read.
+#[cfg(target_os = "macos")]
+fn meminfo() -> (Option<u64>, Option<u64>) {
+    (sched::physical_memory(), sched::available_memory().ok())
+}
+#[cfg(target_os = "linux")]
 fn meminfo() -> (Option<u64>, Option<u64>) {
     let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let field = |name: &str| {

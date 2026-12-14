@@ -2,7 +2,7 @@
 # Package release binaries into one tarball with a usr/bin/ tree, the licences, the notices and a
 # README.txt.
 #   tools/ci/package.sh NAME VERSION DIST_DIR TARGET_DIR BIN [BIN...]
-# Writes DIST_DIR/NAME-VERSION-linux-aarch64.tar.gz and its .sha256.
+# Writes DIST_DIR/NAME-VERSION-PLATFORM-aarch64.tar.gz and its .sha256.
 # The licence scan covers the workspace package that owns each binary (binary_packages.py).
 # Used by .github/workflows/release-build.yml.
 set -euo pipefail
@@ -10,7 +10,15 @@ NAME=$1 VERSION=$2 DIST=$3 TARGET=$4
 shift 4
 [ $# -ge 1 ] || { echo "no binaries given" >&2; exit 2; }
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-STEM="$NAME-$VERSION-linux-aarch64"
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) platform=darwin ;;
+  Linux-*) platform=linux ;;
+  *) echo "unsupported build platform" >&2; exit 1 ;;
+esac
+if ! command -v sha256sum >/dev/null; then
+  sha256sum() { shasum -a 256 "$@"; }
+fi
+STEM="$NAME-$VERSION-$platform-aarch64"
 stage_root=$(mktemp -d)
 trap 'rm -rf -- "$stage_root"' EXIT
 STAGE=$stage_root/$STEM
@@ -22,7 +30,7 @@ for b in "$@"; do
 done
 # Build into fresh staging after any cache restore. Never pick up a local
 # skeleton from the checkout, the SDK build, or a previous target directory.
-if [[ ${BUNDLE_OPEN_LLVM:-0} == 1 ]]; then
+if [[ $platform == linux && ${BUNDLE_OPEN_LLVM:-0} == 1 ]]; then
   "$ROOT/tools/setup-hexagon-npu.sh" --open-llvm --build-only --out "$STAGE/usr/lib/oxe/dsp"
 fi
 cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/THIRD_PARTY_NOTICES" "$STAGE/"
@@ -30,7 +38,7 @@ cp "$ROOT/vendor/ggml-subset/LICENSE" "$STAGE/licenses/ggml-subset-LICENSE"
 packages=$("$ROOT/tools/ci/binary_packages.py" "$@")
 for package in $packages; do
   features=()
-  if [[ $package == server ]]; then
+  if [[ $platform == linux && $package == server ]]; then
     if [[ -n ${FASTRPC_LICENSE:-} ]]; then
       features=(--features flash,flash-npu-device)
       cp "$FASTRPC_LICENSE" "$STAGE/licenses/fastrpc-LICENSE"
@@ -39,8 +47,19 @@ for package in $packages; do
     fi
     "$ROOT/tools/ci/flash_licenses.sh" package "${OXF_GGML_PROD:?expected the release ggml build directory}" "$STAGE"
   fi
-  (cd "$ROOT" && tools/ci/crate_licenses.sh "$package" "$STAGE/licenses/crates/$package" "${features[@]}")
+  (cd "$ROOT" && tools/ci/crate_licenses.sh "$package" "$STAGE/licenses/crates/$package" ${features[@]+"${features[@]}"})
 done
+
+if [[ $platform == darwin ]]; then
+  cat > "$STAGE/README.txt" <<EOF
+$NAME $VERSION for macOS 15+ arm64 with I8MM and BF16
+Run usr/bin/oxe-server --model /path/to/model.gguf
+Model weights are supplied separately. See LICENSE, NOTICE and licenses/.
+EOF
+  COPYFILE_DISABLE=1 tar -C "$stage_root" -czf "$DIST/$STEM.tar.gz" "$STEM"
+  (cd "$DIST" && sha256sum "$STEM.tar.gz" > "$STEM.tar.gz.sha256")
+  exit 0
+fi
 
 # Highest glibc symbol version any binary needs.
 glibc=$(for b in "$STAGE"/usr/bin/*; do objdump -T "$b"; done | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n1)

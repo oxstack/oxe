@@ -5,6 +5,8 @@ Snapdragon X laptops and mini-PCs under Linux (aarch64), including native `Qwen4
 Flash SSD-streamed MoE execution. [Apple Silicon Linux](#apple-silicon-linux-preview)
 also supports CPU inference on the tested M2.
 
+For native CPU inference on macOS 15 or later, see [macOS arm64](#macos-arm64).
+
 For experimental local generation and editing on the same listener, see [Images](docs/IMAGES.md).
 
 ## Quick start on Snapdragon X
@@ -34,6 +36,23 @@ sudo omarchy-boot-cmdline set oxe-cma cma=2G@0x0-0x1000000000 && sudo omarchy-bo
 ```
 
 *(Verify after reboot with `grep -i cma /proc/meminfo` → `CmaTotal: 2097152 kB`. See [docs/SERVE.md](docs/SERVE.md#enabling-2-gib-cma-for-hexagon-npu-on-snapdragon-x-omarchy) for non-Omarchy distros and [Hexagon SDK details](#npu-crates-and-the-hexagon-sdk) below.)*
+
+## macOS arm64
+
+Use a native arm64 Rust toolchain and the command line developer tools. The CPU
+build needs DotProd, I8MM and BF16. Run the hardware probe before building.
+
+```sh
+sh install.sh --check
+cargo build --release --locked --bin oxe --bin oxe-server
+target/release/oxe-server --model /path/to/model.gguf --host 127.0.0.1 --port 8080
+```
+
+Use `target/release/oxe serve --help` for supervised serving and
+`target/release/oxe image --help` for image generation. Supply model weights
+separately. The Darwin archive installs user binaries without a system service.
+See the [native validation and benchmark notes](docs/lab-notes/V070-MACOS-APPLE-M4-PRO.md)
+for the optional Flash build, scheduling behavior and test scope.
 
 ## Apple Silicon Linux preview
 

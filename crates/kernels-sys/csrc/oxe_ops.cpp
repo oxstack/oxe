@@ -25,11 +25,11 @@ F16Steps oxe_w4_f16_1, oxe_w4_f16_2;
 using HalfPair = void(int, const ggml_fp16_t *, int64_t, int, const ggml_fp16_t *, int64_t, float *, int64_t);
 HalfPair oxe_w4_half2;
 // GCC contracts vsub(vmul(x, scale), max) in the production build.
-// Clang rounds the product first. Select here so mixed CC/CXX builds
+// Clang rounds the product first except with the Darwin ops contraction flag. Select here so mixed CC/CXX builds
 // follow the compiler that builds the intrinsics fallback.
 using ChunkWeights = float(const float *, ggml_fp16_t *, int, float, float);
 ChunkWeights oxe_w4_weights, oxe_w4_weights_split;
-#ifdef __clang__
+#if defined(__clang__) && !defined(__APPLE__)
 static constexpr auto chunk_weights = oxe_w4_weights_split;
 #else
 static constexpr auto chunk_weights = oxe_w4_weights;

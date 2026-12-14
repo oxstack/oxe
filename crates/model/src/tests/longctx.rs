@@ -901,6 +901,8 @@ fn numerics_epoch_golden_state() {
         // path (dotprod+i8mm+fp16+bf16, built i8mm+dotprod, same libm probe) and the same golden
         // (ci-arm64 run 43208505724 enforced it: unknown keys fail since P2b)
         ("4dbfb70103822fda", EPOCH, "14e529514cc0ba4c"),
+        // Darwin ARM64, dotprod build, libm probe 7d4498cf1ecc8d5e.
+        ("99cb4cace2889803", 2, "1e89051411ca4674"),
     ];
     let (dir, plan, ws, _, pool) = long_parts("golden", 2, false);
     let a: Vec<u32> = (0..600).map(|i| (i * 13 + 7) % 64).collect();

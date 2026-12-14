@@ -1,3 +1,4 @@
+#include "oxe_asm_macros.h"
 // Wave 14. Decode ABI matches oxe_vl_*_1lane (K, out, weights, act, N).
 // Verify trials take output and activation pointer arrays and a sixth M argument.
 // Asymmetric arithmetic adapted from Waves 12 and 13 (e827973).
@@ -6,9 +7,8 @@
 .text
 .macro start name,kshift,rshift
 .p2align 6
-.global \name
-.type \name,%function
-\name:
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
     cmp w0,#0
     b.lt 9f
     lsr w0,w0,#\kshift
@@ -43,7 +43,7 @@
     subs w4,w4,#1
     b.ne 1b
 9:  ret
-.size \name,.-\name
+OXE_FUNC_END(\name)
 .endm
 
 // Four independent row pairs, with separate chains for the two nibbles.
@@ -324,6 +324,7 @@ start \name,8,3
     movi v27.4s,#0
     cbz w10,4f
 2:  add x6,x2,#144
+#ifndef __APPLE__
     .if apple_q6
     // One packed 1680-byte record ahead, in 64-byte steps.
     .set hint,1680
@@ -332,6 +333,7 @@ start \name,8,3
     .set hint,hint+64
     .endr
     .endif
+#endif
     add x7,x2,#1168
     add x8,x5,#4
     add x9,x8,#64
@@ -400,9 +402,8 @@ finish14 oxe_w14_q80,16
 // Q8_0 verify. Keep both lanes live across all K blocks (including
 // the old 64-block tile boundary). Duplicate the last input for odd M.
 .p2align 6
-.global oxe_w14_q80_pairs
-.type oxe_w14_q80_pairs,%function
-oxe_w14_q80_pairs:
+OXE_FUNC_BEGIN(oxe_w14_q80_pairs)
+OXE_SYM(oxe_w14_q80_pairs):
     cmp w0,#32
     b.lt 9f
     cmp w5,#1
@@ -475,11 +476,11 @@ oxe_w14_q80_pairs:
     subs w4,w4,#1
     b.ne 1b
 9:  ret
-.size oxe_w14_q80_pairs,.-oxe_w14_q80_pairs
+OXE_FUNC_END(oxe_w14_q80_pairs)
 #endif
 
 // Append so every Oryon leaf keeps its original offset.
 #if !defined(WAVE14_VERIFY) && !defined(WAVE14_TRIAL)
 sixkernel oxe_apple_q6,1
 #endif
-.section .note.GNU-stack,"",%progbits
+OXE_STACK_NOTE

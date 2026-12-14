@@ -7,6 +7,9 @@ use std::{fmt, io, time::Instant};
 /// Attach an already owned child and validate its platform memory policy before readiness.
 /// macOS supplies a separate implementation; Linux cgroup rules are not portable.
 pub trait PlatformLauncher: Send + Sync {
+    fn requires_no_swap(&self) -> bool {
+        true
+    }
     fn requires_scope(&self) -> io::Result<bool> {
         Ok(false)
     }
@@ -412,5 +415,19 @@ mod tests {
                 !manager
             );
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PlatformLauncher for crate::memory::MemorySource {
+    fn requires_no_swap(&self) -> bool {
+        false
+    }
+    fn attach(&self, pid: u32, _gated: bool, deadline: Instant) -> io::Result<Attachment> {
+        before_startup_deadline(deadline)?;
+        Ok(Attachment {
+            sample: self.sample_child(pid)?,
+            scope: None,
+        })
     }
 }

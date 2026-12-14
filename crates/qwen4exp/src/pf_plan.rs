@@ -110,6 +110,11 @@ pub fn max_pass_tokens(
 }
 
 /// MemAvailable from /proc/meminfo in bytes (None if it cannot be read).
+#[cfg(target_os = "macos")]
+pub fn mem_available_bytes() -> Option<u64> {
+    sched::available_memory().ok()
+}
+#[cfg(target_os = "linux")]
 pub fn mem_available_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
@@ -337,6 +342,15 @@ pub fn swap_free_bytes() -> Option<u64> {
     meminfo_bytes("SwapFree:")
 }
 
+#[cfg(target_os = "macos")]
+fn meminfo_bytes(key: &str) -> Option<u64> {
+    match key {
+        "MemTotal:" => sched::physical_memory(),
+        "SwapFree:" => Some(0),
+        _ => None,
+    }
+}
+#[cfg(target_os = "linux")]
 fn meminfo_bytes(key: &str) -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let rest = text.lines().find_map(|l| l.strip_prefix(key))?;
@@ -360,6 +374,11 @@ pub fn parse_psi(text: &str) -> Option<(f64, f64)> {
 }
 
 /// Memory PSI now (some avg10, full avg10), or None when unreadable.
+#[cfg(target_os = "macos")]
+pub fn memory_psi() -> Option<(f64, f64)> {
+    None
+}
+#[cfg(target_os = "linux")]
 pub fn memory_psi() -> Option<(f64, f64)> {
     parse_psi(&std::fs::read_to_string("/proc/pressure/memory").ok()?)
 }
@@ -1110,6 +1129,9 @@ mod tests {
         assert_eq!(psi_pass_cap(12.5, 2.5, 10.0, 2.0), Some(256));
         assert_eq!(psi_pass_cap(5.0, 0.0, 10.0, 2.0), None);
         assert_eq!(psi_pass_cap(99.0, 99.0, 0.0, 0.0), None); // off
+        #[cfg(target_os = "macos")]
+        assert_eq!(memory_psi(), None);
+        #[cfg(target_os = "linux")]
         assert!(
             memory_psi().is_some(),
             "PSI should be readable on this kernel"

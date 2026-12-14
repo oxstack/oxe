@@ -20,8 +20,10 @@
 #include "ggml-cpu/vec.h"
 
 #include <arm_neon.h>
+#ifdef __linux__
 #include <linux/perf_event.h>
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 #include <cerrno>
@@ -456,6 +458,7 @@ double oxe_isa_tile_selftest(int kind, int K) {
 
 // CPU cycles of the calling thread (user mode), or -errno when the PMU event is not available.
 int oxe_isa_cycles_open(void) {
+#ifdef __linux__
     struct perf_event_attr a;
     memset(&a, 0, sizeof a);
     a.type = PERF_TYPE_HARDWARE;
@@ -465,6 +468,9 @@ int oxe_isa_cycles_open(void) {
     a.exclude_hv = 1;
     const long fd = syscall(__NR_perf_event_open, &a, 0, -1, -1, 0);
     return fd < 0 ? -errno : (int) fd;
+#else
+    return -ENOSYS;
+#endif
 }
 
 int64_t oxe_isa_cycles_read(int fd) {

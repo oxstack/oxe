@@ -263,6 +263,7 @@ pub struct VkMtZeroCopyHints {
 /// persistent layer's cached generation (`cached_gen`), requested generation (`req_gen`),
 /// previously staged valid prefix (`valid_pos`), and current prefill start position (`pos0`).
 #[inline]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) const fn persist_q8_stage_begin(
     cached_gen: u64,
     req_gen: u64,
@@ -15533,6 +15534,8 @@ mod imp {
         }
     }
 
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn evict_host_range(_start_addr: usize, _end_addr: usize) {}
 
     pub fn verify_zerocopy_active() -> bool {
@@ -15540,6 +15543,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_prepare(
         _slot: usize,
         _is_q8: bool,
@@ -15558,6 +15563,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_prepare_head_range(
         _slot: usize,
         _is_q8: bool,
@@ -15582,6 +15589,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_stage_f16_vt(
         _slot: usize,
         _t: usize,
@@ -15601,6 +15610,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_stage_f16_vt_heads(
         _slot: usize,
         _t: usize,
@@ -15622,6 +15633,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_stage_q8(
         _slot: usize,
         _t: usize,
@@ -15641,6 +15654,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_stage_q8_heads(
         _slot: usize,
         _t: usize,
@@ -15661,15 +15676,21 @@ mod imp {
     ) {
     }
 
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_submit(_slot: usize) -> bool {
         false
     }
 
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_wait(_slot: usize) -> bool {
         false
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_copy_out(
         _slot: usize,
         _t: usize,
@@ -15682,6 +15703,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_copy_out_heads(
         _slot: usize,
         _t: usize,
@@ -15696,6 +15719,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_verify_prepare(
         _is_q8: bool,
         _t: usize,
@@ -15708,9 +15733,13 @@ mod imp {
         false
     }
 
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_verify_stage_q_head(_ln: usize, _hi: usize, _q_head_f32: *const f32) {}
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_verify_stage_kv_f16_vt(
         _k_base: *const u16,
         _k_head_stride: usize,
@@ -15722,6 +15751,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_verify_stage_kv_q8(
         _k8_base: *const u8,
         _k8_head_stride: usize,
@@ -15732,11 +15763,15 @@ mod imp {
     ) {
     }
 
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_verify_submit_and_wait() -> bool {
         false
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_verify_merge_f16_vt(
         _tree_masks: &[u16],
         _k_base: *const u16,
@@ -15753,6 +15788,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn mt_verify_merge_q8(
         _tree_masks: &[u16],
         _k8_base: *const u8,
@@ -15769,6 +15806,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn try_run_f16_vt(
         _t: usize,
         _h: usize,
@@ -15787,6 +15826,8 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// # Safety
+    /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn try_run_q8(
         _t: usize,
         _h: usize,

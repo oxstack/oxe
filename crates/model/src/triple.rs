@@ -1,7 +1,8 @@
 //! Strict-only draft proposals. The optional sibling executable owns both
 //! devices. Only token IDs cross the pipe, never target state or logits.
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::{
-    fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -75,6 +76,11 @@ pub(crate) fn target_enabled() -> bool {
     mode() == Mode::On && std::env::var("OXN_ATTENDED").as_deref() == Ok("1")
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn headroom() -> Option<()> {
+    None
+}
+#[cfg(target_os = "linux")]
 pub(crate) fn headroom() -> Option<()> {
     const RESERVE: u64 = 1 << 30;
     let info = fs::read_to_string("/proc/meminfo").ok()?;

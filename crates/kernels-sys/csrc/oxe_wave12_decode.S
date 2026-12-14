@@ -1,11 +1,11 @@
+#include "oxe_asm_macros.h"
 // AAPCS64 leaf kernels. Same arguments as oxe_vl_*_1lane.
 // Process complete packed panels only. No activation scratch or saved registers.
 .text
 .macro start name, kshift, rshift
 .p2align 6
-.global \name
-.type \name,%function
-\name:
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
     cmp w0,#0
     b.lt 9f
     asr w0,w0,#\kshift
@@ -15,7 +15,7 @@
 .endm
 .macro finish12 name
 9:  ret
-.size \name,.-\name
+OXE_FUNC_END(\name)
 .endm
 
 // Four independent row pairs, with separate chains for the two nibbles.
@@ -247,4 +247,4 @@ start oxe_w12_q6,8,3
     b.ne 1b
 finish12 oxe_w12_q6
 
-.section .note.GNU-stack,"",%progbits
+OXE_STACK_NOTE

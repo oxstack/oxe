@@ -25,6 +25,9 @@ extern "C" void oxe_w12_q6(int, float *, const void *, const void *, int);
 extern "C" void oxe_apple_q6(int, float *, const void *, const void *, int);
 // Resolve once for native callers too (including the standalone VL harness).
 static const bool apple_q6 = [] {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return true;
+#else
     auto *info = std::fopen("/proc/cpuinfo", "r");
     if (!info) return false;
     char line[256];
@@ -37,6 +40,7 @@ static const bool apple_q6 = [] {
     }
     std::fclose(info);
     return found;
+#endif
 }();
 #endif
 OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const void * x, int nc) {

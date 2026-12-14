@@ -9,6 +9,7 @@ use std::sync::Arc;
 // Keep the original idle mapping budget independent of live batch width.
 pub(crate) const POOL_FOLLOWERS: usize = 7;
 pub(crate) const MIN_TOKENS: usize = 512;
+#[cfg(target_os = "linux")]
 const MAX_IMAGES: usize = 64;
 pub(crate) const RESERVE: usize = 512 << 20;
 
@@ -50,6 +51,11 @@ fn budget(mib: Option<&str>, total: usize) -> usize {
 
 // Account for every finite ancestor, including the service's enclosing slice.
 // Failure to read a required counter disables allocation.
+#[cfg(target_os = "macos")]
+pub(crate) fn headroom() -> Option<usize> {
+    sched::available_memory().ok()?.try_into().ok()
+}
+#[cfg(target_os = "linux")]
 pub(crate) fn headroom() -> Option<usize> {
     let mut free = usize::try_from(crate::prefix_store::proc_mem_available()?).ok()?;
     let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
@@ -135,6 +141,7 @@ struct Image {
     ends: Box<[usize]>,
     logits: Arc<[f32]>,
     views: Vec<SlotKv>,
+    #[cfg(target_os = "linux")]
     charge: usize,
 }
 
@@ -190,6 +197,9 @@ pub(crate) struct Pool {
 
 impl Pool {
     pub(crate) fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        let total = 0; // sealed prefix images are Linux-only
+        #[cfg(target_os = "linux")]
         let total = std::fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|s| {
@@ -226,6 +236,7 @@ impl Pool {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn reserve(&mut self, charge: usize, growth: usize, ctx: usize) -> bool {
         if charge > self.limit {
             return false;

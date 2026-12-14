@@ -1737,6 +1737,11 @@ pub(crate) struct W4a8HostBank {
     layers: Vec<W4a8LayerHost>,
 }
 
+#[cfg(target_os = "macos")]
+fn read_mem_available_bytes() -> Option<usize> {
+    sched::available_memory().ok()?.try_into().ok()
+}
+#[cfg(target_os = "linux")]
 fn read_mem_available_bytes() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {

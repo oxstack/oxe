@@ -3477,6 +3477,7 @@ fn pack_rows_blob(
                         let cpu = cpus[i % cpus.len()];
                         sched::pin_current_thread(cpu)
                             .map_err(|e| format!("npu pack: pin CPU {cpu}: {e}"))?;
+                        #[cfg(target_os = "linux")]
                         if sched::allowed_cpus() != 1 {
                             return Err(format!("npu pack: CPU {cpu} affinity was not applied"));
                         }
@@ -3533,6 +3534,7 @@ fn pack_blob(
                             let cpu = cpus[i % cpus.len()];
                             sched::pin_current_thread(cpu)
                                 .map_err(|e| format!("npu pack: pin CPU {cpu}: {e}"))?;
+                            #[cfg(target_os = "linux")]
                             if sched::allowed_cpus() != 1 {
                                 return Err(format!(
                                     "npu pack: CPU {cpu} affinity was not applied"
@@ -3619,6 +3621,7 @@ fn pack_w8a8_rows_blob(
                         let cpu = cpus[i % cpus.len()];
                         sched::pin_current_thread(cpu)
                             .map_err(|e| format!("npu pack: pin CPU {cpu}: {e}"))?;
+                        #[cfg(target_os = "linux")]
                         if sched::allowed_cpus() != 1 {
                             return Err(format!("npu pack: CPU {cpu} affinity was not applied"));
                         }
@@ -4237,6 +4240,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn pack_workers_escape_pool_caller_mask_without_changing_it() {
         let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
         let allowed = status

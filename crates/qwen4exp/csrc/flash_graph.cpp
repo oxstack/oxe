@@ -16242,7 +16242,9 @@ extern "C" void __wrap_GOMP_barrier(void) {
         g_tl_ex_barrier(g_tl_ex_bctx);
         return;
     }
+#ifndef __APPLE__
     __real_GOMP_barrier();
+#endif
 }
 
 static void ex_run_worker(int ith, int nth, fg_ex_barrier_fn barrier, void * bctx, void * ud) {

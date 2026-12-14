@@ -1,3 +1,4 @@
+#include "oxe_asm_macros.h"
 // Qwen's graph has its own exponential and f32 weights. This object is
 // linked only into the graph. Coefficients match fg_neon_exp_f32x4.
 .text
@@ -9,9 +10,8 @@
 // x0: eight score rows, x1: maxima, x2: sums, x3: transposed weights,
 // x4: positive number of cells, divisible by four.
 .p2align 5
-.global oxe_w6_qwen_soft8
-.type oxe_w6_qwen_soft8,%function
-oxe_w6_qwen_soft8:
+OXE_FUNC_BEGIN(oxe_w6_qwen_soft8)
+OXE_SYM(oxe_w6_qwen_soft8):
     fmov x11,d8
     fmov x12,d9
     fmov x13,d10
@@ -114,14 +114,13 @@ oxe_w6_qwen_soft8:
     fmov d10,x13
     fmov d11,x14
     ret
-.size oxe_w6_qwen_soft8,.-oxe_w6_qwen_soft8
+OXE_FUNC_END(oxe_w6_qwen_soft8)
 
 // Mode 1 online step. Keep the separate rescale rounding before the
 // V update. The graph computes the two factors with its original expf.
 .p2align 5
-.global oxe_w6_qwen_online
-.type oxe_w6_qwen_online,%function
-oxe_w6_qwen_online:
+OXE_FUNC_BEGIN(oxe_w6_qwen_online)
+OXE_SYM(oxe_w6_qwen_online):
     fmov s2,#1.0
     fcmp s0,s2
     b.eq 2f
@@ -160,5 +159,5 @@ oxe_w6_qwen_online:
     b 1b
 4:
     ret
-.size oxe_w6_qwen_online,.-oxe_w6_qwen_online
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(oxe_w6_qwen_online)
+OXE_STACK_NOTE

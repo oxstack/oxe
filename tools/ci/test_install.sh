@@ -10,7 +10,15 @@ sed "s|/proc/|$root/proc/|g; s|/sys/|$root/sys/|g; s|/dev/fastrpc|$root/dev/fast
 cd "$root"
 cat >bin/uname <<'MOCK'
 #!/bin/sh
-case $1 in -s) echo Linux ;; -m) echo "${arch:-aarch64}" ;; esac
+case $1 in -s) echo "${os:-Linux}" ;; -m) echo "${arch:-aarch64}" ;; esac
+MOCK
+cat >bin/sw_vers <<'MOCK'
+#!/bin/sh
+echo "${mock_version:-15.0}"
+MOCK
+cat >bin/sysctl <<'MOCK'
+#!/bin/sh
+case $2 in hw.physicalcpu) echo 12 ;; hw.memsize) echo 51539607552 ;; hw.optional.arm.FEAT_*) echo 1 ;; *) exit 1 ;; esac
 MOCK
 cat >bin/getconf <<'MOCK'
 #!/bin/sh
@@ -59,7 +67,7 @@ sh install.sh --dry-run >out
 for item in 'X Elite | 12c | 32 GiB' 'MemoryMax=28G' '--ctx-size 65536' '--ubatch-size 4096' '--oxe-npu-prefill auto'; do
     contains out "$item"
 done
-arch=x86_64 reject --check
+(arch=x86_64 reject --check)
 reject --model
 reject --model missing.gguf
 reject --unknown
@@ -94,7 +102,7 @@ echo bad >>"dist/$stem.tar.gz"
 reject --no-service
 tar czf "dist/$stem.tar.gz" "$stem"
 (cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
-attest=1 reject --no-service
+(attest=1 reject --no-service)
 [ ! -e "$HOME/.local/bin/oxe" ]
 mv bin/gh bin/gh.disabled
 reject --no-service
@@ -125,4 +133,17 @@ if command -v systemd-analyze >/dev/null; then XDG_RUNTIME_DIR="$root" systemd-a
 echo 'user unit' >"$unit"
 reject
 contains "$unit" 'user unit'
+stem=oxe-v1.2.3-darwin-aarch64
+mkdir -p "$stem/usr"
+cp -R oxe-v1.2.3-linux-aarch64/usr/bin "$stem/usr/"
+tar czf "dist/$stem.tar.gz" "$stem"
+(cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
+rm -f systemctl.log
+(os=Darwin arch=arm64 mock_version=14.6 reject --check)
+os=Darwin arch=arm64 sh install.sh --prefix "$root/darwin" >out
+contains out '48 GiB unified RAM'
+[ -x "$root/darwin/bin/oxe-server" ]
+[ -x "$root/darwin/bin/oxe" ]
+[ ! -e systemctl.log ]
+contains network "$stem.tar.gz"
 echo 'installer tests passed'

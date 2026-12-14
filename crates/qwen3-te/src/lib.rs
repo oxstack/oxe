@@ -113,7 +113,15 @@ pub struct TeOutput {
     pub summary: Value,
 }
 
-/// `VmRSS` and `VmHWM` of this process in KiB (Linux; `None` elsewhere).
+/// `VmRSS` and `VmHWM` of this process in KiB.
+#[cfg(target_os = "macos")]
+pub fn rss_kib() -> Option<(u64, u64)> {
+    Some((
+        sched::process_rss_bytes(std::process::id())? / 1024,
+        sched::peak_rss_bytes()? / 1024,
+    ))
+}
+#[cfg(target_os = "linux")]
 pub fn rss_kib() -> Option<(u64, u64)> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
     let f = |k: &str| {

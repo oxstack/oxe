@@ -60,12 +60,21 @@ trait Sample: Send + Sync {
 }
 impl Sample for MemorySource {
     fn sample(&self) -> io::Result<MemorySample> {
+        #[cfg(target_os = "macos")]
+        {
+            self.sample()
+        }
+        #[cfg(target_os = "linux")]
         self.sample().map_err(|_| {
             crate::platform::refused("host memory/PSI and cgroup v2 metadata readable")
         })
     }
     fn child(&self, pid: Option<u32>) -> io::Result<MemorySample> {
         pid.map_or_else(|| self.sample(), |pid| self.sample_child(pid))
+    }
+    #[cfg(target_os = "macos")]
+    fn platform(&self) -> Option<Arc<dyn crate::platform::PlatformLauncher>> {
+        Some(Arc::new(self.clone()))
     }
     #[cfg(target_os = "linux")]
     fn platform(&self) -> Option<Arc<dyn crate::platform::PlatformLauncher>> {
@@ -658,6 +667,17 @@ fn snapshot(lifecycle: &Lifecycle) -> LocalStatus {
 fn publish(inner: &Inner, lifecycle: &Lifecycle) {
     *inner.status.write().unwrap_or_else(|e| e.into_inner()) = snapshot(lifecycle);
 }
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn owns_port(pid: u32, address: SocketAddr) -> bool {
+    unsafe extern "C" {
+        fn oxe_owns_listener(pid: i32, port: u16) -> bool;
+    }
+    // SAFETY: scalar inputs only. The SDK query owns all its storage.
+    address.ip() == std::net::Ipv4Addr::LOCALHOST
+        && i32::try_from(pid).is_ok_and(|id| unsafe { oxe_owns_listener(id, address.port()) })
+}
+#[cfg(target_os = "linux")]
 fn owns_port(pid: u32, address: SocketAddr) -> bool {
     let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
         return false;
@@ -745,6 +765,17 @@ fn redact(mut error: OxaError, token: &str) -> OxaError {
 
 #[cfg(test)]
 mod tests {
+    fn reaped(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            !PathBuf::from(format!("/proc/{pid}")).exists()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None)
+                == Err(nix::errno::Errno::ESRCH)
+        }
+    }
     use super::*;
     use crate::fake::{FakeOpts, FakeServer, Fault, ScriptTurn, TestEnv};
     use crate::proto::{Finish, FrozenPrefix, WireMsg};
@@ -954,9 +985,7 @@ mod tests {
             assert_eq!(engine.status().pid, None);
             assert_eq!(engine.local_memory_status("fake-model"), None);
             assert!(wait_operation(engine.gate.acquire_operation(), &CancelToken::new()).is_ok());
-            assert!(
-                !PathBuf::from(format!("/proc/{}", scope.pid.load(Ordering::Acquire))).exists()
-            );
+            assert!(reaped(scope.pid.load(Ordering::Acquire)));
         }
     }
     fn prefix() -> FrozenPrefix {
@@ -1071,7 +1100,7 @@ mod tests {
         assert_eq!(engine.status().pid, Some(pid));
         engine.clear_hint("synthetic-child").unwrap();
         until(&engine, State::Stopped);
-        assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
+        assert!(reaped(pid));
         assert_eq!(
             std::fs::read_dir(env.work().join("private"))
                 .unwrap()
@@ -1204,7 +1233,7 @@ mod tests {
                 &ChatRequest::new(&prefix, &[], "fake-model"),
                 &CancelToken::new(),
                 &mut |_| {
-                    assert!(!PathBuf::from(format!("/proc/{interrupted_pid}")).exists());
+                    assert!(reaped(interrupted_pid));
                 },
             )
             .unwrap();
@@ -1294,9 +1323,9 @@ mod tests {
             .unwrap();
         let last = engine.status().pid.unwrap();
         assert_ne!(previous, last);
-        assert!(!PathBuf::from(format!("/proc/{previous}")).exists());
+        assert!(reaped(previous));
         drop(engine);
-        assert!(!PathBuf::from(format!("/proc/{last}")).exists());
+        assert!(reaped(last));
         assert_eq!(
             std::fs::read_dir(env.work().join("private"))
                 .unwrap()

@@ -553,6 +553,14 @@ fn cluster_of(cpu: usize) -> String {
     .unwrap_or_else(|| "?".into())
 }
 
+#[cfg(target_os = "macos")]
+fn kernel_release() -> Option<String> {
+    None
+}
+#[cfg(target_os = "linux")]
+fn kernel_release() -> Option<String> {
+    read_trim("/proc/sys/kernel/osrelease")
+}
 fn online_cpus() -> Vec<usize> {
     read_trim("/sys/devices/system/cpu/online")
         .and_then(|s| sched::parse_cpu_list(&s).ok())
@@ -562,6 +570,11 @@ fn online_cpus() -> Vec<usize> {
 }
 
 /// (implementer, parts, model name) from /proc/cpuinfo
+#[cfg(target_os = "macos")]
+fn cpu_ident() -> (String, Vec<String>, Option<String>) {
+    ("0x61".into(), Vec::new(), None)
+}
+#[cfg(target_os = "linux")]
 fn cpu_ident() -> (String, Vec<String>, Option<String>) {
     let txt = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let mut imp = String::new();
@@ -1155,7 +1168,7 @@ fn main() {
         "engine_commit": option_env!("OXE_GIT_COMMIT"),
         "machine": {"label": label, "oryon_numbers": qualcomm, "implementer": imp, "parts": parts, "model": model,
                     "features": feats.iter().map(|(n, h)| (n.to_string(), json!(h))).collect::<serde_json::Map<_, _>>(),
-                    "online": online_cpus(), "kernel": read_trim("/proc/sys/kernel/osrelease")},
+                    "online": online_cpus(), "kernel": kernel_release()},
         "timer": {"clock": "monotonic (CNTVCT, fixed frequency)", "cntfrq_hz": cntfrq},
         "freq_source": "cpufreq scaling_cur_freq after each sample (OS-reported, may be the request, not the clock)",
         "config": {"cores": o.cores, "single": o.single, "samples": o.cfg.samples, "sample_ms": o.cfg.sample.as_millis() as u64,

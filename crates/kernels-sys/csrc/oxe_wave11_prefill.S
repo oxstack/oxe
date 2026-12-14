@@ -1,3 +1,4 @@
+#include "oxe_asm_macros.h"
 // One 256-wide block, 8 tokens x 4 columns. No stack frame.
 // x0,x1 = activation quads, x2 = decoded weight block, x3 = dx,
 // x4,x5 = accumulator quads, x6,x7 = Q4 low/high bsum bytes.
@@ -61,9 +62,8 @@
 
 .macro dense name,q4
 .p2align 5
-.global \name
-.type \name,%function
-\name:
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
     add x8, x2, #1024
     mov w9, #(4 >> \q4)
     movi v24.4s, #0
@@ -128,7 +128,7 @@
     fold 28,29,0,x5,0,\q4
     fold 30,31,1,x5,32,\q4
     ret
-.size \name, .-\name
+OXE_FUNC_END(\name)
 .endm
 dense oxe_wave11_q4k,1
 dense oxe_wave11_q6k,0
@@ -136,9 +136,8 @@ dense oxe_wave11_q6k,0
 // Q8_0: retain all 32 FP32 outputs over K. x0,x1,x2 point to
 // 136-byte quads (4 half scales followed by 4 steps of 32 bytes).
 .p2align 5
-.global oxe_wave11_q80
-.type oxe_wave11_q80,%function
-oxe_wave11_q80:
+OXE_FUNC_BEGIN(oxe_wave11_q80)
+OXE_SYM(oxe_wave11_q80):
     .irp i,24,25,26,27,28,29,30,31
         movi v\i\().4s, #0
     .endr
@@ -192,7 +191,7 @@ oxe_wave11_q80:
     put 28,29
     put 30,31
     ret
-.size oxe_wave11_q80, .-oxe_wave11_q80
+OXE_FUNC_END(oxe_wave11_q80)
 
 // mk=0 packed [k][8] / [k][16]. One vector load supplies all eight
 // broadcasts. Alternate banks across steps and never read past the fold.
@@ -222,9 +221,8 @@ oxe_wave11_q80:
     \op v31.8h, v\b\().8h, v\c\().h[7]
 .endm
 
-.global oxe_wave11_pg
-.type oxe_wave11_pg,%function
-oxe_wave11_pg:
+OXE_FUNC_BEGIN(oxe_wave11_pg)
+OXE_SYM(oxe_wave11_pg):
     mov w5, #0
 1:
     cmp w0, w4
@@ -261,14 +259,13 @@ oxe_wave11_pg:
 4:
     cbnz w0, 1b
     ret
-.size oxe_wave11_pg, .-oxe_wave11_pg
+OXE_FUNC_END(oxe_wave11_pg)
 
 // Two quads per interleaved Q4_Kx8. Split each group of 64 weights
 // into low and high steps without scattering the two row pairs.
 .p2align 5
-.global oxe_wave11_unpack4
-.type oxe_wave11_unpack4,%function
-oxe_wave11_unpack4:
+OXE_FUNC_BEGIN(oxe_wave11_unpack4)
+OXE_SYM(oxe_wave11_unpack4):
     movi v7.16b, #15
     mov w3, #4
 1:
@@ -293,5 +290,5 @@ oxe_wave11_unpack4:
     subs w3, w3, #1
     b.ne 1b
     ret
-.size oxe_wave11_unpack4, .-oxe_wave11_unpack4
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(oxe_wave11_unpack4)
+OXE_STACK_NOTE

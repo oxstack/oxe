@@ -1,3 +1,4 @@
+#include "oxe_asm_macros.h"
 // Q6_K planes. AAPCS64 leaf kernels, v8-v15 untouched. Four independent
 // SDOT chains per 64 weights. ADDP collects four 16-weight group sums in
 // scale order. Never round until all 16 signed scales have been applied.
@@ -77,9 +78,8 @@
 
 // (High*, blocks, Activation*, Bounds*, partial*) -> {lower, upper}
 .p2align 5
-.global oxe_plane_interval
-.type oxe_plane_interval,%function
-oxe_plane_interval:
+OXE_FUNC_BEGIN(oxe_plane_interval)
+OXE_SYM(oxe_plane_interval):
 .Linterval:
     movi v30.16b, #0x88
     movi v31.16b, #0xf0
@@ -112,13 +112,12 @@ oxe_plane_interval:
     b.ne 1b
     mov s1, v0.s[1]
     ret
-.size oxe_plane_interval,.-oxe_plane_interval
+OXE_FUNC_END(oxe_plane_interval)
 
 // (High*, blocks, Activation*, partial*, Low*) -> score
 .p2align 5
-.global oxe_plane_refine
-.type oxe_plane_refine,%function
-oxe_plane_refine:
+OXE_FUNC_BEGIN(oxe_plane_refine)
+OXE_SYM(oxe_plane_refine):
 .Lrefine:
     movi v30.16b, #3
     fmov s0, wzr
@@ -133,13 +132,12 @@ oxe_plane_refine:
     fadd s0, s0, s2
     b.ne 1b
     ret
-.size oxe_plane_refine,.-oxe_plane_refine
+OXE_FUNC_END(oxe_plane_refine)
 
 // (Hit*, k, score, id). Stable descending score, ascending id on ties.
 .p2align 5
-.global oxe_plane_insert
-.type oxe_plane_insert,%function
-oxe_plane_insert:
+OXE_FUNC_BEGIN(oxe_plane_insert)
+OXE_SYM(oxe_plane_insert):
 .Linsert:
     add x3, x0, w1, uxtw #3
     mov x4, x3
@@ -167,15 +165,14 @@ oxe_plane_insert:
     str w2, [x3, #4]
 5:
     ret
-.size oxe_plane_insert,.-oxe_plane_insert
+OXE_FUNC_END(oxe_plane_insert)
 
 // Scan one contiguous partition. Private calls target local labels whose
 // clobbers are x0-x5 and caller-saved SIMD only. x6-x17 stay live throughout.
 // Return the number of refined rows, or -1 to discard the whole partition.
 .p2align 5
-.global oxe_plane_scan
-.type oxe_plane_scan,%function
-oxe_plane_scan:
+OXE_FUNC_BEGIN(oxe_plane_scan)
+OXE_SYM(oxe_plane_scan):
     mov x17, x30
     mov w12, w6
     mov w13, w7
@@ -208,7 +205,7 @@ oxe_plane_scan:
     cbnz w15, .Lcert_next
     // nextafter(upper,+inf), including both signed zeros.
     fmov w1, s1
-    fcmp s1, #0
+    fcmp s1, #0.0
     csel w1, wzr, w1, eq
     add w2, w1, #1
     sub w1, w1, #1
@@ -279,5 +276,5 @@ oxe_plane_scan:
 .Linvalid:
     mov w0, #-1
     ret x17
-.size oxe_plane_scan,.-oxe_plane_scan
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(oxe_plane_scan)
+OXE_STACK_NOTE

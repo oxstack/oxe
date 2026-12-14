@@ -213,7 +213,8 @@ impl Guard {
         }
         self.previous = now;
         self.loading = loading;
-        let immediate = !s.swap_limit_zero
+        let immediate = (!s.swap_limit_zero
+            && (cfg!(target_os = "linux") || self.baseline.swap_limit_zero))
             || s.swap_current_bytes != 0
             || s.oom_events > self.baseline.oom_events
             || s.host_oom_kills > self.baseline.host_oom_kills
@@ -265,6 +266,10 @@ impl Lifecycle {
     /// cgroup when the caller's own cgroup has no swap. This is the production memory mode
     /// for `oxe serve`; tests inject synthetic samples instead and leave the platform unset.
     pub fn use_host_memory(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.platform = Some(Arc::new(crate::memory::MemorySource::default()));
+        }
         #[cfg(target_os = "linux")]
         {
             self.platform = Some(Arc::new(crate::platform::LinuxLauncher(
@@ -450,17 +455,12 @@ impl Lifecycle {
             .model
             .as_ref()
             .map_or(0, |m| m.required_available_bytes);
-        #[cfg(target_os = "linux")]
         let rss = if self.platform.is_some() {
             crate::memory::process_rss_bytes(pid).unwrap_or(0)
         } else {
             0
         };
-        #[cfg(not(target_os = "linux"))]
-        let rss = {
-            let _ = pid;
-            0
-        };
+
         budget.max(rss)
     }
     fn admit(&self, sample: MemorySample, required: u64) -> io::Result<MemorySample> {
@@ -479,7 +479,9 @@ impl Lifecycle {
                     platform.attach(pid, gated, self.supervisor.as_ref().unwrap().deadline)
                 })
                 .and_then(|attached| {
-                    crate::platform::no_swap(attached.sample)?;
+                    if cfg!(target_os = "linux") || platform.requires_no_swap() {
+                        crate::platform::no_swap(attached.sample)?;
+                    }
                     self.supervisor.as_mut().unwrap().release()?;
                     Ok(attached)
                 }) {
@@ -627,7 +629,13 @@ impl Lifecycle {
     }
     pub(crate) fn memory_policy(&self) -> Option<&'static str> {
         (self.platform.is_some() && self.status().pid.is_some()).then_some(
-            if self.scope.is_some() {
+            if self
+                .platform
+                .as_ref()
+                .is_some_and(|p| !p.requires_no_swap())
+            {
+                "host"
+            } else if self.scope.is_some() {
                 "scope"
             } else {
                 "inherited"

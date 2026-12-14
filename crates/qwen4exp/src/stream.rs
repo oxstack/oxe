@@ -1245,6 +1245,11 @@ impl Stream {
     /// W4-I per-phase IO core: move the running IO worker threads (named `oxf-io`, `oxf-io1`, ...) to `cpus`
     /// (worker i -> cpus[i % len]); e.g. another core for a batched prefill than for decode. Placement only. Returns
     /// the number of threads moved. SQPOLL kernel threads, if any, are not touched.
+    #[cfg(target_os = "macos")]
+    pub fn set_io_cpus(&self, _: &[usize]) -> usize {
+        0
+    }
+    #[cfg(target_os = "linux")]
     pub fn set_io_cpus(&self, cpus: &[usize]) -> usize {
         if cpus.is_empty() {
             return 0;
@@ -2279,6 +2284,9 @@ mod tests {
         );
         // repeated pass: warm at layer 0 -> read-ahead for layer 1 (its history = the experts used above)
         let moved = st.set_io_cpus(&[0]);
+        #[cfg(target_os = "macos")]
+        assert_eq!(moved, 0);
+        #[cfg(target_os = "linux")]
         assert!(moved >= 1, "IO thread not found");
         assert!(
             same(&batch_op(&st, 0, &ids, &xs), &want[0])

@@ -230,6 +230,9 @@ pub(super) fn plan(
     let parse = || {
         let mut parts = profile.split('|');
         let width = parts.next()?.parse::<usize>().ok()?;
+        #[cfg(target_os = "macos")]
+        let device = std::env::consts::OS;
+        #[cfg(target_os = "linux")]
         let device = std::fs::read_to_string("/proc/device-tree/model").ok()?;
         if width != WIDTH.unwrap_or(10)
             || model.file_name()?.to_str()? != parts.next()?
