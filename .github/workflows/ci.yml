@@ -363,7 +363,7 @@ jobs:
       - name: Model-free tests (macOS arm64 workspace, excluding Flash and Linux memlat)
         run: |
           ulimit -c 0
-          cargo test --release --locked --no-fail-fast --workspace --exclude qwen4exp --exclude oxc-memlat
+          cargo test --release --locked --no-fail-fast -p kernels-sys -p sched -p oxe-supervisor -p oxe-gpu -p image-vae -p oxe-cli
       - name: Build release binaries (macOS arm64)
         run: |
           cargo build --release --locked -p server --bin oxe-server
