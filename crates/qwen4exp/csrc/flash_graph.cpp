@@ -349,6 +349,7 @@ static_assert(sizeof(FgQsaEnvelope) == 1028);
 extern "C" bool fg_qsa_exact_enabled();
 
 struct fg_ctx {
+    std::vector<std::vector<uint32_t>> head_rows;
     std::unique_ptr<FgQsaEnvelope[]> bounds[N_LAYER];
     size_t bound_count = 0;
     void invalidate_bounds() {
@@ -4874,6 +4875,30 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const size_t need = (size_t) T_eff * act_rb;
         if (qbuf.size() < need) qbuf.resize(need);
         const float * xp = (const float *) src1->data;
+        // Only the final packed output op carries these lists. Keep the
+        // production quantizer and one-lane dispatch, including its VL path.
+        if (am_ctx && am_ctx->m && w == am_ctx->m->output &&
+            (int64_t)am_ctx->head_rows.size() == T && T_eff == T) {
+            for (int64_t l = 0; l < T; ++l) {
+                const auto & ids = am_ctx->head_rows[l];
+                auto it = std::lower_bound(ids.begin(), ids.end(), r0);
+                if (it == ids.end() || *it >= r0 + nc) continue;
+                repack_quant_row(wty, xp + l * K, qbuf.data(), K);
+                while (it != ids.end() && *it < r0 + nc) {
+                    const int64_t first = *it / nr_grp * nr_grp;
+                    int64_t end = first + nr_grp;
+                    while (++it != ids.end() && *it < r0 + nc && *it < end + nr_grp)
+                        end = (*it / nr_grp + 1) * nr_grp;
+                    float * out = Y + l * bs + first;
+                    const void * act = qbuf.data();
+                    const uint8_t * panel = wp + (first - r0) * w->nb[1];
+                    if (!repack_vl_1lane_ok(wty) || !g_repack_ops.vl_gemv ||
+                        !g_repack_ops.vl_gemv(repack_vl_ty(wty), (int) K, &out, panel, &act, 1, (int)(end-first)))
+                        repack_gemv(wty, (int) K, out, panel, qbuf.data(), (int)(end-first));
+                }
+            }
+            return;
+        }
         if (T_eff == 1) {
             repack_quant_row(wty, xp, qbuf.data(), K);
             const int64_t skip = mixed_prefix(qbuf.data(), Y + r0, bs, nc, 1);
@@ -10740,6 +10765,12 @@ struct G {
                                   GGML_N_TASKS_MAX, nullptr);
         }
 #endif
+        // Unpacked F16 heads use ggml's own vec_dot and activation conversion.
+        if (w == m.output && w->type == GGML_TYPE_F16 && x->type == GGML_TYPE_F32 &&
+            x->ne[2] == 1 && x->ne[3] == 1 && ggml_is_contiguous(x)) {
+            ggml_tensor * a[2] = {w, x};
+            return ggml_custom_4d(ctx0, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, a, 2, mm_cols_op, GGML_N_TASKS_MAX, &c);
+        }
         // T2 verify (cols_exact, 2-16 columns): per-column vec_dot so every row equals its one-token decode
         if (cols_exact && x->ne[1] > 1) {
             if (x->ne[2] == 1 && x->ne[3] == 1 && w->ne[2] == 1 && w->ne[3] == 1 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x)) {
@@ -15052,6 +15083,13 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
     return 0;
 }
 
+// Synchronous context-owned copies. No Rust pointers survive the call.
+void fg_head_rows(fg_ctx * c, int lane, const uint32_t * ids, size_t n) {
+    if (lane < 0) { c->head_rows.clear(); return; }
+    GGML_ASSERT(lane < 16 && lane == (int)c->head_rows.size() && n <= 2048);
+    c->head_rows.emplace_back(ids, ids + n);
+}
+
 uint32_t fg_ctx_pos(const fg_ctx * c) { return (uint32_t) c->toks.size(); }
 void * fg_ctx_state_data(fg_ctx * c) {
     c->deferred.finish();
@@ -17354,6 +17392,10 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
             if (c->fused_am.val[th][0] > c->fused_am.val[best][0]) best = th;
         *ext->argmax_out = c->fused_am.idx[best][0];
         c->last_verify_n = 1;
+    } else if (logits && c->head_rows.size() == 1) {
+        for (uint32_t id : c->head_rows.front()) {
+            if (id < N_VOCAB) logits[id] = ((const float *)out->data)[id];
+        }
     } else if (logits) std::memcpy(logits, out->data, sizeof(float) * N_VOCAB);
     if (plain_am) c->fused_am.active = false;
     if (dump && dump->dir) {
@@ -20562,6 +20604,34 @@ int fg_selftest_verify_relax(int nth) {
     std::vector<float> ref_max((size_t) T, -INFINITY);
     std::vector<float> ref_sec((size_t) T, -INFINITY);
     std::vector<float> ref_logits((const float *) y_ref->data, (const float *) y_ref->data + (size_t) T * R);
+    // Real graph outputs, including first/last IDs, adjacent panel edges and forced lanes.
+    {
+        auto test = std::make_unique<fg_ctx>();
+        auto model = std::make_unique<fg_model>();
+        test->m = model.get();
+        model->output = w;
+        const uint32_t ids[] = {0, 7, 8, 129, 511};
+        for (int i = 0; i < T; ++i) fg_head_rows(test.get(), i, ids, i == 1 ? 0 : 5);
+        auto * half = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, K, R);
+        ggml_fp32_to_fp16_row(wf.data(), (ggml_fp16_t *)half->data, K*R);
+        ggml_tensor * args[2] = {half, x};
+        auto * ref = ggml_mul_mat(ctx, half, x);
+        auto * sel = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, args, 2, mm_cols_op, GGML_N_TASKS_MAX, test.get());
+        auto * packed = ggml_custom_4d(ctx, GGML_TYPE_F32, R, T, 1, 1, a, 2, repack_mm_head_op, GGML_N_TASKS_MAX, test.get());
+        auto * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, ref);
+        ggml_build_forward_expand(graph, sel);
+        ggml_build_forward_expand(graph, packed);
+        ggml_graph_compute_with_ctx(ctx, graph, nth);
+        for (int i = 0; i < T; ++i) for (auto id : test->head_rows[i]) {
+            size_t j = i * R + id;
+            if (std::memcmp((float *)sel->data+j, (float *)ref->data+j, sizeof(float)) ||
+                std::memcmp((float *)packed->data+j, ref_logits.data()+j, sizeof(float))) {
+                ggml_free(ctx);
+                return 1;
+            }
+        }
+    }
     for (int t = 0; t < (int) T; ++t) {
         int32_t best = fc->fused_am.idx[0][t];
         float bv = fc->fused_am.val[0][t];

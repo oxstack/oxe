@@ -5730,6 +5730,53 @@ impl Engine for Qwen4Engine {
         }
         Ok(&self.logits)
     }
+    fn restricted_logits(&mut self, tokens: &[u32], ids: &[u32]) -> Result<&[f32]> {
+        // DFlash observes the unmasked argmax for its own history.
+        if self.dflash2.is_none() {
+            self.ctx.set_head_rows(&[ids]);
+        }
+        if tokens.len() != 1 {
+            self.repair = None;
+            self.extent = None;
+        }
+        let result = self.prefill_inner(tokens, false, None);
+        self.ctx.set_head_rows(&[]);
+        result?;
+        if let Some(req) = self.extent.as_mut() {
+            req.start();
+            req.commit(1, &[0], &[]);
+        }
+        Ok(&self.logits)
+    }
+    fn constrained_lanes(&self) -> usize {
+        if self.mtp.is_some()
+            || self.dflash2.is_some()
+            || self.extent.is_some()
+            || self.repair.is_some()
+        {
+            0
+        } else {
+            16
+        }
+    }
+    fn verify_constrained(&mut self, tree: &mut crate::json_ff::DecisionTree) -> Result<()> {
+        self.spec_win.invalidate();
+        self.logits_dirty_row = None;
+        let tokens: Vec<_> = tree.tokens.iter().map(|&t| t as i32).collect();
+        tree.scores = self
+            .ctx
+            .verify_legal(&tokens, &tree.parents, self.threads, &tree.legal)
+            .map_err(EngineError)?;
+        Ok(())
+    }
+    fn commit_constrained(&mut self, tree: &crate::json_ff::DecisionTree) -> Result<()> {
+        let path: Vec<_> = tree.path.iter().map(|&i| i as i32).collect();
+        self.ctx.commit_tree(&path).map_err(EngineError)?;
+        let tokens: Vec<_> = tree.path.iter().map(|&i| tree.tokens[i]).collect();
+        self.lookup.extend(&tokens);
+        self.observe_workspace_sam(&tokens);
+        Ok(())
+    }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         self.repair = None;
         self.extent = None;

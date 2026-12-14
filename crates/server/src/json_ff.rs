@@ -3140,7 +3140,131 @@ impl VocabIndex {
 // Runtime Constrained State + Deterministic Fast-Forward Driver
 // ============================================================================
 
+/// One provisional verify. A lane consumes one token. Only decision
+/// boundaries have a legal list and a compact output row.
+#[derive(Default)]
+pub struct DecisionTree {
+    pub(crate) tokens: Vec<Token>,
+    pub(crate) parents: Vec<i32>,
+    pub(crate) legal: Vec<Vec<Token>>,
+    pub(crate) scores: Vec<Vec<f32>>,
+    pub(crate) path: Vec<usize>,
+}
+
+impl DecisionTree {
+    fn append(&mut self, mut parent: i32, tokens: &[Token], ids: Vec<Token>) -> usize {
+        for &t in tokens {
+            self.tokens.push(t);
+            self.parents.push(parent);
+            self.legal.push(Vec::new());
+            parent = (self.tokens.len() - 1) as i32;
+        }
+        self.legal[parent as usize] = ids;
+        parent as usize
+    }
+
+    /// Follow only tokens actually emitted by the ordinary sampler/FF driver.
+    pub(crate) fn follow(&mut self, tokens: &[Token], logits: &mut [f32]) -> bool {
+        let before = self.path.len();
+        for &t in tokens {
+            let parent = self.path.last().map_or(-1, |&i| i as i32);
+            let Some(i) =
+                (0..self.tokens.len()).find(|&i| self.parents[i] == parent && self.tokens[i] == t)
+            else {
+                self.path.truncate(before);
+                return false;
+            };
+            self.path.push(i);
+        }
+        let i = *self.path.last().unwrap();
+        if self.legal[i].is_empty() {
+            self.path.truncate(before);
+            return false;
+        }
+        logits.fill(f32::NEG_INFINITY);
+        for (&id, &v) in self.legal[i].iter().zip(&self.scores[i]) {
+            logits[id as usize] = v;
+        }
+        true
+    }
+}
+
+pub(crate) fn constrained_limit() -> usize {
+    match std::env::var("OXE_CONSTRAINED_TREE").as_deref() {
+        Ok("auto" | "on") | Err(_) => std::env::var("OXE_CONSTRAINED_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2048)
+            .min(2048),
+        _ => 0,
+    }
+}
+
+impl JsonConstrainedState {
+    pub(crate) fn restricted_ids(&mut self, limit: usize) -> Option<Vec<Token>> {
+        if limit == 0
+            || self.peek_forced_token().is_some()
+            || matches!(
+                self.automaton.mask_fast_path(),
+                MaskFastPath::StringBody { max_rem: None }
+            )
+        {
+            return None;
+        }
+        let n = self.compute_valid_mask();
+        (n > 0 && n <= limit).then(|| self.collect_ids(n))
+    }
+
+    pub(crate) fn compile_tree(
+        &self,
+        tok: &Tokenizer,
+        root: &[Token],
+        ids: &[Token],
+        limit: usize,
+        cap: usize,
+    ) -> Option<DecisionTree> {
+        let cap = cap.min(16);
+        if root.is_empty() || root.len() >= cap || ids.len() > cap - root.len() {
+            return None;
+        }
+        let mut tree = DecisionTree::default();
+        let root_lane = tree.append(-1, root, ids.to_vec());
+        let mut queue = VecDeque::from([(root_lane, self.clone())]);
+        while let Some((parent, state)) = queue.pop_front() {
+            if tree.legal[parent].len() > cap - tree.tokens.len() {
+                continue;
+            }
+            for id in tree.legal[parent].clone() {
+                if tree.tokens.len() == cap {
+                    break;
+                }
+                if state.vocab.is_eog(id) {
+                    continue;
+                }
+                let mut child = state.clone();
+                if !child.accept_token(tok, id)
+                    || child.pending_forced_len() >= cap - tree.tokens.len()
+                {
+                    continue;
+                }
+                let mut span = vec![id];
+                span.extend(child.peek_forced_run());
+                if !span[1..].iter().all(|&t| child.accept_token(tok, t)) {
+                    continue;
+                }
+                let Some(next) = child.restricted_ids(limit) else {
+                    continue;
+                };
+                let lane = tree.append(parent as i32, &span, next);
+                queue.push_back((lane, child));
+            }
+        }
+        (tree.tokens.len() > root.len()).then_some(tree)
+    }
+}
+
 /// Live per-request constrained JSON Schema decoder with exact deterministic fast-forward.
+#[derive(Clone)]
 pub struct JsonConstrainedState {
     vocab: Arc<VocabIndex>,
     automaton: JsonAutomaton,
@@ -3150,6 +3274,8 @@ pub struct JsonConstrainedState {
     forced_queue: VecDeque<Token>,
     /// Reusable valid-token bitset (`ceil(n_vocab / 64)` words) to avoid per-step allocation.
     valid_mask: Vec<u64>,
+    // Reuse the exact projection mask until the sampler advances the state.
+    valid_count: Option<usize>,
     ignore_eos: bool,
     /// Telemetry: total forced tokens emitted via canonical structural fast-forward.
     pub forced_tokens_emitted: usize,
@@ -3171,6 +3297,7 @@ impl JsonConstrainedState {
             scratch_auto,
             forced_queue: VecDeque::with_capacity(32),
             valid_mask: vec![0u64; n_words],
+            valid_count: None,
             ignore_eos,
             forced_tokens_emitted: 0,
             free_tokens_sampled: 0,
@@ -3245,6 +3372,7 @@ impl JsonConstrainedState {
     /// Accept token `t` into the constrained state, advancing the automaton and refreshing any
     /// newly forced structural envelope.
     pub fn accept_token(&mut self, tok: &Tokenizer, t: Token) -> bool {
+        self.valid_count = None;
         if let Some(&front) = self.forced_queue.front() {
             if front == t {
                 self.forced_queue.pop_front();
@@ -3277,6 +3405,15 @@ impl JsonConstrainedState {
     /// Compute the exact valid-token bitset for the current state and return the count of valid
     /// tokens. Uses the two-tier `VocabIndex` fast path (`< 0.2 ms` on 152K vocab).
     pub fn compute_valid_mask(&mut self) -> usize {
+        if let Some(count) = self.valid_count {
+            return count;
+        }
+        let count = self.build_mask();
+        self.valid_count = Some(count);
+        count
+    }
+
+    fn build_mask(&mut self) -> usize {
         if let Some(forced_t) = self.peek_forced_token() {
             self.valid_mask.fill(0);
             let idx = forced_t as usize;
@@ -3393,6 +3530,10 @@ impl JsonConstrainedState {
     /// Return all currently valid token IDs (useful for diagnostics and tests).
     pub fn valid_token_ids(&mut self) -> Vec<Token> {
         let count = self.compute_valid_mask();
+        self.collect_ids(count)
+    }
+
+    fn collect_ids(&self, count: usize) -> Vec<Token> {
         let mut out = Vec::with_capacity(count);
         for (wi, &word) in self.valid_mask.iter().enumerate() {
             let mut w = word;
@@ -3582,6 +3723,9 @@ mod tests {
         tokens: Vec<u32>,
         logits: Vec<f32>,
         lm_head_evals: usize,
+        tree_hits: usize,
+        provisional: usize,
+        trees: usize,
         engine_calls: usize,
     }
 
@@ -3593,6 +3737,9 @@ mod tests {
                 tokens: Vec::new(),
                 logits: vec![0.0; n_vocab],
                 lm_head_evals: 0,
+                tree_hits: 0,
+                provisional: 0,
+                trees: 0,
                 engine_calls: 0,
             }
         }
@@ -3625,10 +3772,11 @@ mod tests {
             self.n_vocab
         }
         fn n_past(&self) -> usize {
-            self.tokens.len()
+            self.tokens.len() + self.provisional
         }
         fn reset(&mut self) {
             self.tokens.clear();
+            self.provisional = 0;
         }
         fn prefill(&mut self, tokens: &[u32]) -> crate::engine::Result<&[f32]> {
             if self.tokens.len() + tokens.len() > self.n_ctx {
@@ -3639,6 +3787,45 @@ mod tests {
             self.lm_head_evals += 1;
             self.recompute_logits();
             Ok(&self.logits)
+        }
+        fn constrained_lanes(&self) -> usize {
+            16
+        }
+        fn verify_constrained(&mut self, tree: &mut DecisionTree) -> crate::engine::Result<()> {
+            assert!(tree.tokens.len() <= 16 && self.n_past() + tree.tokens.len() <= self.n_ctx);
+            self.engine_calls += 1;
+            self.trees += 1;
+            self.provisional = tree.tokens.len();
+            let base = self.tokens.len();
+            for (ln, ids) in tree.legal.iter().enumerate() {
+                if ids.is_empty() {
+                    tree.scores.push(Vec::new());
+                    continue;
+                }
+                let mut path = vec![ln];
+                while let Ok(parent) = usize::try_from(tree.parents[*path.last().unwrap()]) {
+                    path.push(parent);
+                }
+                self.tokens
+                    .extend(path.iter().rev().map(|&i| tree.tokens[i]));
+                self.recompute_logits();
+                tree.scores
+                    .push(ids.iter().map(|&i| self.logits[i as usize]).collect());
+                self.tokens.truncate(base);
+            }
+            Ok(())
+        }
+        fn commit_constrained(&mut self, tree: &DecisionTree) -> crate::engine::Result<()> {
+            self.provisional = 0;
+            self.tree_hits += tree
+                .path
+                .iter()
+                .filter(|&&i| !tree.legal[i].is_empty())
+                .count()
+                - 1;
+            self.tokens
+                .extend(tree.path.iter().map(|&i| tree.tokens[i]));
+            Ok(())
         }
         fn prefill_quiet(&mut self, tokens: &[u32]) -> crate::engine::Result<()> {
             if self.tokens.len() + tokens.len() > self.n_ctx {
@@ -3754,6 +3941,97 @@ mod tests {
         assert!(a2.step_byte(0xED));
         assert!(!a2.step_byte(0xA0)); // UTF-16 surrogate rejected!
         assert!(a2.step_byte(0x9F)); // valid 3-byte UTF-8 continuation accepted!
+    }
+
+    #[test]
+    fn constrained_tree_equivalence_and_truncation() {
+        let tok = make_test_tokenizer();
+        let prompt = tok.encode("Call:", false, false);
+        let schema = Arc::new(
+            JsonSchema::from_value(&json!({
+                "type":"object","additionalProperties":false,"required":["a","b"],
+                "properties":{"a":{"type":"boolean"},"b":{"enum":["a\"b","hello world","no"]},
+                "c":{"type":"array","minItems":1,"maxItems":2,"items":{"type":"boolean"}}}
+            }))
+            .unwrap(),
+        );
+        let mut trees = 0;
+        let mut hits = 0;
+        for temperature in [0., 0.85] {
+            for (n_predict, ctx) in [(4, 256), (9, 256), (15, 256), (80, 256), (80, 20)] {
+                let mut p = GenParams {
+                    json_schema: Some(schema.clone()),
+                    json_ff: false,
+                    n_predict,
+                    sampling: SamplingParams {
+                        seed: 132,
+                        temperature,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut full = Worker::new(CausalMockEngine::new(tok.n_vocab(), ctx), 64);
+                let mut sparse = Worker::new(CausalMockEngine::new(tok.n_vocab(), ctx), 64);
+                let a = full.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+                p.json_ff = true;
+                let b = sparse.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+                assert_eq!((a.text, a.tokens, a.stop), (b.text, b.tokens, b.stop));
+                assert_eq!(full.engine.tokens, sparse.engine.tokens);
+                assert_eq!(sparse.cache.tokens, sparse.engine.tokens);
+                assert_eq!(sparse.engine.provisional, 0);
+                trees += sparse.engine.trees;
+                hits += sparse.engine.tree_hits;
+            }
+        }
+        if constrained_limit() >= 256 {
+            assert!(trees > 0 && hits > 0);
+        }
+        let p = GenParams {
+            json_schema: Some(schema),
+            json_ff: true,
+            n_predict: 80,
+            ..Default::default()
+        };
+        for stop in 2..12 {
+            let mut worker = Worker::new(CausalMockEngine::new(tok.n_vocab(), 256), 64);
+            let result = worker.generate(&tok, &prompt, &p, &mut |row| row.n_decoded < stop);
+            assert!(matches!(result, Err(crate::generate::GenError::Cancelled)));
+            assert_eq!(worker.engine.provisional, 0);
+            assert_eq!(worker.engine.tokens, worker.cache.tokens);
+        }
+    }
+
+    #[test]
+    fn restricted_mask_ties_eog_and_distribution() {
+        use crate::sampling::{argmax, sample_distribution};
+        let tok = make_test_tokenizer();
+        let schema = JsonSchema::from_value(&json!({"type":"boolean"})).unwrap();
+        let mut js = JsonConstrainedState::new(&schema, &tok, false).unwrap();
+        let ids = js.restricted_ids(2048).unwrap();
+        assert!(ids.len() > 1 && js.restricted_ids(ids.len() - 1).is_none());
+        assert_eq!(ids, js.valid_token_ids());
+        let mut full = vec![8.; tok.n_vocab()];
+        let mut sparse = vec![f32::NEG_INFINITY; tok.n_vocab()];
+        for &i in &ids {
+            sparse[i as usize] = full[i as usize];
+        }
+        js.mask_logits(&mut full);
+        js.mask_logits(&mut sparse);
+        assert_eq!(argmax(&sparse), ids[0]);
+        assert_eq!(argmax(&full), argmax(&sparse));
+        let p = SamplingParams {
+            temperature: 0.8,
+            ..Default::default()
+        };
+        assert_eq!(
+            sample_distribution(&full, &p),
+            sample_distribution(&sparse, &p)
+        );
+        for t in tok.encode("true", false, false) {
+            assert!(js.accept_token(&tok, t));
+        }
+        let end = js.valid_token_ids();
+        assert!(!end.is_empty() && end.iter().all(|&t| tok.is_eog(t)));
     }
 
     #[test]

@@ -50,6 +50,7 @@ kernel_decls! {
         logits_all: *mut f32,
         h_all: *mut f32,
     ) -> c_int;
+    fn fg_verify_legal(c:*mut FgCtx,tokens:*const i32,parents:*const i32,n:c_int,nth:c_int,scores:*mut f32,count:usize)->c_int;
     fn fg_verify_tree_argmax(
         c: *mut FgCtx,
         tokens: *const i32,
@@ -572,6 +573,42 @@ impl GraphCtx {
             0 => Ok(()),
             r => Err(format!("fg_verify_tree: {r}")),
         }
+    }
+    /// Tree verify without a second vocabulary-sized logit buffer per lane.
+    pub fn verify_legal(
+        &mut self,
+        tokens: &[i32],
+        parents: &[i32],
+        nth: usize,
+        legal: &[Vec<u32>],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let n = tokens.len();
+        if !(1..=16).contains(&n) || n != parents.len() || n != legal.len() {
+            return Err("invalid legal tree width".into());
+        }
+        self.set_head_rows(&legal.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let mut scores = vec![0.; legal.iter().map(Vec::len).sum()];
+        // SAFETY: n validated token and parent slots, C checks score capacity against copied lists.
+        let rc = unsafe {
+            fg_verify_legal(
+                self.c,
+                tokens.as_ptr(),
+                parents.as_ptr(),
+                n as i32,
+                nth as i32,
+                scores.as_mut_ptr(),
+                scores.len(),
+            )
+        };
+        self.set_head_rows(&[]);
+        if rc != 0 {
+            return Err(format!("fg_verify_legal: {rc}"));
+        }
+        let mut scores = scores.into_iter();
+        Ok(legal
+            .iter()
+            .map(|ids| scores.by_ref().take(ids.len()).collect())
+            .collect())
     }
     /// Greedy speculative tree verify: computes exact parallel NEON argmax per tree node in C.
     pub fn verify_tree_argmax(

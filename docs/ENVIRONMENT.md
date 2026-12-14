@@ -271,3 +271,10 @@ Read only by tests, ignored tests and benches, never by a serving process.
 | `OXE_KBENCH_LAYERS` | model/tests/fattn_kbench.rs | integer | layer count of the attention bench | test |
 | `OXE_KBENCH_CTX` | model/tests/fattn_kbench.rs | integer | context length of the attention bench | test |
 | `OXE_KBENCH_CH` | model/tests/fattn_kbench.rs | integer | chunk size of the attention bench | test |
+
+### Constrained JSON projection
+
+| Variable | Source | Values | Purpose | Status |
+|---|---|---|---|---|
+| `OXE_CONSTRAINED_TREE` | server/src/json_ff.rs | `auto` (default), `on`, `off` | Auto and on enable legal-row projection and up to 16 provisional lanes for strict JSON Schema decoding with JSON fast-forward. Off retains full-head masking. Unsupported engines fall back. | experiment |
+| `OXE_CONSTRAINED_ROWS` | server/src/json_ff.rs | 0–2048 (default 2048) | Maximum legal set size per decision. Zero disables projection. Unrestricted string bodies use full logits. | experiment |
