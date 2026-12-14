@@ -20,7 +20,7 @@ trap 'rm -rf "$work"' EXIT
 src=$work/src
 git init -q "$src"
 git -C "$src" sparse-checkout init --cone
-git -C "$src" sparse-checkout set llvm clang lld cmake third-party libc
+git -C "$src" sparse-checkout set llvm clang lld cmake third-party libc mlir libunwind
 git -C "$src" remote add origin https://github.com/llvm/llvm-project.git
 git -C "$src" fetch --filter=blob:none --depth=1 origin "$rev"
 git -C "$src" checkout --detach "$rev"
