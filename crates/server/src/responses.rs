@@ -424,11 +424,16 @@ fn map_usage(chat_usage: Option<&Json>) -> Json {
         .and_then(|d| d.get("cached_tokens"))
         .and_then(Json::as_u64)
         .unwrap_or(0);
+    let reasoning = chat_usage
+        .and_then(|u| u.get("completion_tokens_details"))
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Json::as_u64)
+        .unwrap_or(0);
     json!({
         "input_tokens": prompt,
         "input_tokens_details": { "cached_tokens": cached },
         "output_tokens": completion,
-        "output_tokens_details": { "reasoning_tokens": 0 },
+        "output_tokens_details": { "reasoning_tokens": reasoning },
         "total_tokens": total,
     })
 }
@@ -674,8 +679,11 @@ pub fn bridge_chat_stream(
                     continue;
                 };
                 let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
+                if data.is_empty() {
                     continue;
+                }
+                if data == "[DONE]" {
+                    break 'outer;
                 }
                 let Ok(v) = serde_json::from_str::<Json>(data) else {
                     continue;
