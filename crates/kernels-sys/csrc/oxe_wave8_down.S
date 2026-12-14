@@ -1,8 +1,10 @@
+#include "oxe_asm_macros.h"
 .text
 .p2align 5
-.global oxe_w8_down2
+OXE_FUNC_BEGIN(oxe_w8_down2)
+#ifndef __APPLE__
 .hidden oxe_w8_down2
-.type oxe_w8_down2,%function
+#endif
 // x0 panels, x1 activation pairs [block][8][4][16],
 // x2 {float d[2],int16 sums[8][2]}[2], x3/x4 destination, w5 groups.
 .macro dots off
@@ -81,7 +83,7 @@
     fmla v10.4s,v18.4s,v\c\().4s
     fmla v11.4s,v19.4s,v\d\().4s
 .endm
-oxe_w8_down2:
+OXE_SYM(oxe_w8_down2):
     stp d8,d9,[sp,-64]!
     stp d10,d11,[sp,16]
     stp d12,d13,[sp,32]
@@ -147,5 +149,5 @@ oxe_w8_down2:
     ldp d14,d15,[sp,48]
     ldp d8,d9,[sp],64
     ret
-.size oxe_w8_down2,.-oxe_w8_down2
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(oxe_w8_down2)
+OXE_STACK_NOTE

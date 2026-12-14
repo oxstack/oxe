@@ -34,6 +34,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::os::raw::c_int;
 use std::os::unix::fs::FileExt;
+#[cfg(any(test, target_os = "linux"))]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
@@ -2560,6 +2561,16 @@ struct MemInfo {
     anon_total: u64,
 }
 
+#[cfg(target_os = "macos")]
+fn read_meminfo() -> MemInfo {
+    MemInfo {
+        total: sched::physical_memory().unwrap_or(0),
+        avail: sched::available_memory().unwrap_or(0),
+        swap_free: 0,
+        anon_total: 0,
+    }
+}
+#[cfg(target_os = "linux")]
 fn read_meminfo() -> MemInfo {
     let mut info = MemInfo {
         total: 16u64 << 30,
@@ -2594,6 +2605,11 @@ fn read_meminfo() -> MemInfo {
     info
 }
 
+#[cfg(target_os = "macos")]
+fn self_rss_and_anon_bytes() -> (u64, u64) {
+    (sched::process_rss_bytes(std::process::id()).unwrap_or(0), 0)
+}
+#[cfg(target_os = "linux")]
 fn self_rss_and_anon_bytes() -> (u64, u64) {
     let Ok(s) = std::fs::read_to_string("/proc/self/status") else {
         return (0, 0);
@@ -2730,7 +2746,7 @@ fn build_sidecar(
             .write(true)
             .create(true)
             .truncate(true)
-            .custom_flags(libc::O_DIRECT)
+            .custom_flags(crate::uring::DIRECT_FLAG)
             .open(&partial)
             .or_else(|_| {
                 std::fs::OpenOptions::new()
@@ -2742,7 +2758,10 @@ fn build_sidecar(
             .map_err(|e| format!("{}: {e}", partial.display()))?
     };
     // SAFETY: advisory fallocate on our owned fd.
-    unsafe { libc::posix_fallocate(wf.as_raw_fd(), 0, total as i64) };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::posix_fallocate(wf.as_raw_fd(), 0, total as i64)
+    };
 
     const CHUNK: usize = 32;
     let max_slot = geom.iter().map(|g| g.slot).max().unwrap_or(4096);
@@ -2807,6 +2826,7 @@ fn build_sidecar(
             fd.read_exact_at(&mut src_d, od)
                 .map_err(|e| format!("{dn}: {e}"))?;
             // Drop source shard pages so building the sidecar doesn't pollute page cache
+            #[cfg(target_os = "linux")]
             unsafe {
                 libc::posix_fadvise(
                     fg.as_raw_fd(),

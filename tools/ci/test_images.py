@@ -50,7 +50,8 @@ def png(result, mode):
 
 
 with tempfile.TemporaryDirectory() as home:
-    root = Path(home)
+    # The system temporary directory can start with a symlink on macOS.
+    root = Path(home).resolve()
     stub(root / "stub.gguf")
     (root / "image.json").write_text('{"architecture":"test-fixture"}')
     # Sparse file exercises refusal before any attempt to map or parse the model.
@@ -83,7 +84,7 @@ kind="image"
 model="{root}/image.json"
 """)
     process = subprocess.Popen(["target/debug/oxe", "serve", "--config", config],
-                               env=dict(os.environ, HOME=home, OXE_SERVE_FAKE_MEMORY="1"))
+                               env=dict(os.environ, HOME=str(root), OXE_SERVE_FAKE_MEMORY="1"))
     try:
         for _ in range(100):
             try:

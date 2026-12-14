@@ -87,6 +87,7 @@ fn pool_runs_jobs_and_counts_barriers() {
 
 /// Affinity: each worker's /proc status shows exactly its assigned CPU.
 #[test]
+#[cfg(target_os = "linux")]
 fn workers_are_pinned() {
     let cpus = test_cpus(2.min(std::thread::available_parallelism().unwrap().get()));
     let cpus: Vec<usize> = if cpus.len() == 2 && cpus[0] == cpus[1] {
@@ -318,6 +319,7 @@ fn worker_job_panic_aborts() {
 /// Dropping a pool gives the creating thread its CPU mask back, so threads it spawns later are
 /// not all stuck on `cpus[0]` (the oxi VAE ran its 12 threads on one core after the fast DiT).
 #[test]
+#[cfg(target_os = "linux")]
 fn drop_restores_caller_affinity() {
     std::thread::spawn(|| {
         let before = thread_affinity(0).unwrap();

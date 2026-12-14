@@ -1,4 +1,4 @@
-#![cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#![cfg(all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos")))]
 use kernels_sys::{ffi, fused, ops, wave5::*};
 use std::{hint::black_box, time::Instant};
 fn data(n: usize) -> Vec<f32> {

@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <array>
+#ifndef __APPLE__
 #include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -9,7 +12,6 @@
 #include <omp.h>
 #include <random>
 #include <sched.h>
-#include <sys/auxv.h>
 #include <unistd.h>
 
 using Decode = void(int, float *, const void *, const void *, int);
@@ -55,7 +57,8 @@ static unsigned char *matrix(size_t bytes) {
 
 void run(int t, int m, std::array<Decode *, 4> d, std::array<Wide *, 4> g,
          Decode *a, Decode *b) {
-  constexpr int k = 2048, n = 2048, threads = 4;
+  constexpr int k = 2048, n = 2048;
+  const int threads = omp_get_max_threads();
   int nb = k / (t == 80 ? 32 : 256), act = t == 80 ? 34 : 292,
       rec = t == 4   ? 1152
             : t == 5 ? 1408
@@ -159,6 +162,7 @@ static void sharing() {
 }
 
 int main() {
+#ifndef __APPLE__
   auto h = getauxval(AT_HWCAP), h2 = getauxval(AT_HWCAP2);
   if (!(h & HWCAP_CPUID) || !(h & HWCAP_ASIMDDP) || !(h2 & HWCAP2_I8MM) ||
       !(h & HWCAP_ASIMDHP))
@@ -174,6 +178,7 @@ int main() {
       abort();
   }
   sharing();
+#endif
   puts("VL W14 LDP LDP64 LDP128 [W12 W13]");
   for (int m : {1, 128}) {
     run(4, m, D(4), W(4), oxe_w12_q4, oxe_w13_q4_4);

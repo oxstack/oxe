@@ -1932,6 +1932,7 @@ pub fn kv_v_thp() -> bool {
 
 /// MADV_NOHUGEPAGE on the whole pages inside [off, off + len) of `m` (LC-8). Returns whether a
 /// range was advised (false: nothing page-sized inside, or the kernel refused).
+#[cfg(target_os = "linux")]
 fn advise_no_thp(m: &Mapping, off: usize, len: usize) -> bool {
     // SAFETY: sysconf has no preconditions.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
@@ -1944,6 +1945,10 @@ fn advise_no_thp(m: &Mapping, off: usize, len: usize) -> bool {
     unsafe { libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_NOHUGEPAGE) == 0 }
 }
 
+#[cfg(target_os = "macos")]
+fn advise_no_thp(_: &Mapping, _: usize, _: usize) -> bool {
+    false
+}
 pub fn set_kv_vpad(n: usize) {
     KV_VPAD.store(n.min(4096), Relaxed);
 }
@@ -3351,7 +3356,7 @@ impl<'a> Engine<'a> {
     }
 
     /// LC-8 test hook: (address, bytes) of the f16 V^T cache region in the state arena.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn v_region(&self) -> (usize, usize) {
         (self.vcache.ptr_at(0) as usize, self.vcache.len * 2)
     }

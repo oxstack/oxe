@@ -1,15 +1,15 @@
+#include "oxe_asm_macros.h"
 // AAPCS64 leaf kernels. Use only x0-x17, v0-v7 and v16-v31.
 #if defined(KERNELS_SYS_WAVE2) && !defined(NO_ASM_KERNELS)
 .text
 .macro entry name
     .p2align 4
-    .global \name
-    .type \name, %function
-\name:
+    OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
 .endm
 .macro finish name
     ret
-    .size \name, .-\name
+    OXE_FUNC_END(\name)
 .endm
 
 // Q8_0 keeps all 32 inputs live. Two divisions and FCVTNS match the
@@ -143,7 +143,7 @@ entry oxe_w2_rms_q8k
     mov x1, x2
     mov x2, x3
     b .Lq8k
-    .size oxe_w2_rms_q8k, .-oxe_w2_rms_q8k
+    OXE_FUNC_END(oxe_w2_rms_q8k)
 
 entry oxe_w2_q8k
     mov x6, xzr
@@ -913,4 +913,4 @@ finish oxe_w2_soft_exp
 #include "oxe_wave7.S"
 #include "oxe_wave9.S"
 #endif
-.section .note.GNU-stack,"",%progbits
+OXE_STACK_NOTE

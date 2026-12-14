@@ -679,6 +679,7 @@ fn atomic_stream(
         }
         f.sync_all().map_err(io)?;
         // SAFETY: valid fd; advisory (drop the written pages: no state in the page cache).
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::posix_fadvise(
                 std::os::fd::AsRawFd::as_raw_fd(&f),

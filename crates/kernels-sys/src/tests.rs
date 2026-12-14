@@ -3129,13 +3129,16 @@ fn vl_panel_all_types_bitwise() {
 
             let rb = at.bytes(k);
 
-            let mut x = tile_x(max_n, k, &mut rng);
+            // Q3_K accepts 16 lanes per call. Check every logical batch width,
+            // including all short tails, without widening the kernel ABI.
+            let batch = 128;
+            let mut x = tile_x(batch, k, &mut rng);
             for (i, v) in x[..k].iter_mut().enumerate() {
                 *v = if i % 2 == 0 { 3.0 } else { -3.0 };
             }
-            let mut acts = vec![0u8; max_n * rb];
-            let mut gemv_ref = vec![0f32; max_n * ncols];
-            for r in 0..max_n {
+            let mut acts = vec![0u8; batch * rb];
+            let mut gemv_ref = vec![0f32; batch * ncols];
+            for r in 0..batch {
                 quantize_act(at, &x[r * k..(r + 1) * k], &mut acts[r * rb..(r + 1) * rb]);
                 gemv(
                     ty,
@@ -3146,16 +3149,18 @@ fn vl_panel_all_types_bitwise() {
                 );
             }
 
-            for nl in 1..=max_n {
+            for nl in 1..=batch {
                 let mut out = vec![f32::NAN; nl * (ncols + 1)];
                 let outs: Vec<*mut f32> = (0..nl)
                     .map(|j| out[j * (ncols + 1)..].as_mut_ptr())
                     .collect();
                 let act_ptrs: Vec<*const u8> = (0..nl).map(|j| acts[j * rb..].as_ptr()).collect();
-                assert!(
-                    unsafe { gemv_lanes_raw(ty, k, &outs, packed.as_ptr(), &act_ptrs, ncols) },
-                    "gemv_lanes_raw({ty:?}) returned false for nl={nl} k={k}"
-                );
+                for (dst, src) in outs.chunks(max_n).zip(act_ptrs.chunks(max_n)) {
+                    assert!(
+                        unsafe { gemv_lanes_raw(ty, k, dst, packed.as_ptr(), src, ncols) },
+                        "gemv_lanes_raw({ty:?}) returned false for nl={nl} k={k}"
+                    );
+                }
                 for j in 0..nl {
                     for c in 0..ncols {
                         let got = out[j * (ncols + 1) + c];

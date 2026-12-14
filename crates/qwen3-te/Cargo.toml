@@ -21,3 +21,6 @@ serde_json.workspace = true
 [[bin]]
 name = "qwen3-te"
 path = "src/bin/qwen3-te.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sched = { path = "../sched" }

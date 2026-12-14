@@ -59,6 +59,17 @@ pub fn open_static(
 }
 
 /// Peak and current memory of this process from /proc/self/status and smaps_rollup (kB).
+#[cfg(target_os = "macos")]
+pub fn memory_report() -> Vec<(String, u64)> {
+    [
+        ("VmRSS", sched::process_rss_bytes(std::process::id())),
+        ("VmHWM", sched::peak_rss_bytes()),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key.to_string(), value? / 1024)))
+    .collect()
+}
+#[cfg(target_os = "linux")]
 pub fn memory_report() -> Vec<(String, u64)> {
     let mut out = Vec::new();
     if let Ok(s) = std::fs::read_to_string("/proc/self/status") {

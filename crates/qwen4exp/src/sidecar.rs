@@ -10,6 +10,7 @@ use crate::uring::Arena;
 use serde_json::json;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -155,13 +156,16 @@ pub fn build(s: &Shards, lay: &Layout, out: &Path) -> Result<serde_json::Value, 
             .write(true)
             .create(true)
             .truncate(true)
-            .custom_flags(libc::O_DIRECT)
+            .custom_flags(crate::uring::DIRECT_FLAG)
             .open(&partial)
             .map_err(|e| format!("{}: {e}", partial.display()))?
     };
     // preallocate so extents are contiguous where possible
     // SAFETY: plain syscall on our fd.
-    unsafe { libc::posix_fallocate(wf.as_raw_fd(), 0, lay.total as i64) };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::posix_fallocate(wf.as_raw_fd(), 0, lay.total as i64)
+    };
     let files: Vec<File> = s
         .paths
         .iter()
@@ -186,6 +190,7 @@ pub fn build(s: &Shards, lay: &Layout, out: &Path) -> Result<serde_json::Value, 
                     .map_err(|e| format!("{}: {e}", t.name))?;
                 // drop the source pages again (cgroup page cache)
                 // SAFETY: advisory syscall on our fd.
+                #[cfg(target_os = "linux")]
                 unsafe {
                     libc::posix_fadvise(
                         files[t.shard].as_raw_fd(),

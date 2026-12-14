@@ -1,3 +1,4 @@
+#include "oxe_asm_macros.h"
 // Direct v2 panels. x0 weights, x1 activation pointers, x2 destinations,
 // x3 blocks, x4 panels, x5 paired Q8 bytes (i8mm only). Each panel owns
 // four rows. v16..23 keep ordered FP results across all blocks. Save the
@@ -346,7 +347,7 @@ entry oxe_w7_dense6
     str x30,[sp,#16]
     mov x1,sp
     add x2,sp,#8
-    bl oxe_w7_single
+    bl OXE_SYM(oxe_w7_single)
     ldr x30,[sp,#16]
     add sp,sp,#32
 finish oxe_w7_dense6

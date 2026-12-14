@@ -498,6 +498,9 @@ impl Gguf {
     /// Unmap (MADV_DONTNEED) the pages of `len` bytes at `off` inside a tensor's data from this
     /// process (the page cache keeps them until [`Gguf::drop_cache`]); page-aligned inward.
     pub fn release_range(&self, t: &TensorInfo, off: usize, len: usize) {
+        #[cfg(target_os = "macos")]
+        const PAGE: usize = 16384;
+        #[cfg(not(target_os = "macos"))]
         const PAGE: usize = 4096;
         let start =
             self.mmap.as_ptr() as usize + (self.header.data_offset + t.offset) as usize + off;
@@ -513,6 +516,11 @@ impl Gguf {
     }
 
     /// Advise the kernel that a tensor's file pages can be dropped from the page cache.
+    #[cfg(target_os = "macos")]
+    pub fn drop_cache(&self, t: &TensorInfo) {
+        self.release_range(t, 0, t.bytes() as usize)
+    }
+    #[cfg(target_os = "linux")]
     pub fn drop_cache(&self, t: &TensorInfo) {
         use std::os::unix::io::AsRawFd;
         let start = (self.header.data_offset + t.offset) as i64;
@@ -524,9 +532,11 @@ impl Gguf {
 }
 
 extern "C" {
+    #[cfg(target_os = "linux")]
     fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
     fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
 }
+#[cfg(target_os = "linux")]
 unsafe fn libc_fadvise(fd: i32, off: i64, len: i64) {
     const POSIX_FADV_DONTNEED: i32 = 4;
     posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED);

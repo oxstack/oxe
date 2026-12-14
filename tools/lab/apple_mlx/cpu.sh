@@ -15,7 +15,7 @@ for s in stock 0 64 128; do
     for mode in decode verify; do
         flags=(-DWAVE14_TRIAL)
         if [[ $mode == verify ]]; then flags+=(-DWAVE14_VERIFY); fi
-        gcc -march=armv8.6-a+nosve "${flags[@]}" -c "$d/test.S" -o "$d/tmp"
+        gcc -I"$(dirname "$src")" -march=armv8.6-a+nosve "${flags[@]}" -c "$d/test.S" -o "$d/tmp"
         objcopy --prefix-symbols="${mode}${s}_" "$d/tmp" "$d/$mode$s.o"
     done
 done

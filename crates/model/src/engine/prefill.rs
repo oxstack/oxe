@@ -1643,7 +1643,7 @@ pub(crate) fn dual_ub_gpu_token_split(
 /// a 2-SP/3-SP Adreno X1-45 SoC (Snapdragon X Plus `qcom,x1p*`).
 /// Returns `Some(true)` for X1-85/X2 class, `Some(false)` for X1-45 class, or `None` when
 /// the device-tree string does not name a known Snapdragon X SKU.
-#[cfg(any(test, feature = "npu-prefill"))]
+#[cfg(any(test, all(feature = "npu-prefill", target_os = "linux")))]
 pub(crate) fn classify_adreno_x1_85_from_dt_compatible(compat: &str) -> Option<bool> {
     for entry in compat.split('\0') {
         let s = entry.trim().to_ascii_lowercase();
@@ -1660,7 +1660,7 @@ pub(crate) fn classify_adreno_x1_85_from_dt_compatible(compat: &str) -> Option<b
 /// True when this host has a 6-SP+ high-throughput Adreno GPU (12-core Snapdragon X Elite
 /// Adreno X1-85 or newer), detected once from `/proc/device-tree/compatible` (`qcom,x1e*` vs
 /// `qcom,x1p*`) with fallback to `nth > 8` when device-tree metadata is unavailable.
-#[cfg(feature = "npu-prefill")]
+#[cfg(all(feature = "npu-prefill", target_os = "linux"))]
 #[inline]
 pub(crate) fn is_adreno_x1_85_host(nth: usize) -> bool {
     static DT_X1_85: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
@@ -1670,6 +1670,11 @@ pub(crate) fn is_adreno_x1_85_host(nth: usize) -> bool {
         classify_adreno_x1_85_from_dt_compatible(&text)
     });
     dt.unwrap_or(nth > 8)
+}
+
+#[cfg(all(feature = "npu-prefill", target_os = "macos"))]
+pub(crate) fn is_adreno_x1_85_host(_: usize) -> bool {
+    false
 }
 
 /// Frontier C: Auto-tuned GPU/HMX DualPipe attention policy for `NpuAttnMode::Auto`.

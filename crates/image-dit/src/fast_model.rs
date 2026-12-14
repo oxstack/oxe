@@ -2227,12 +2227,7 @@ mod tests {
     #[test]
     fn emu_tile_delivery_matches_frozen_rowwise_model_with_tails_split_and_audit() {
         use crate::prod_fixture::Rng;
-        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
-        let allowed = status
-            .lines()
-            .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
-            .unwrap();
-        let cpus = sched::parse_cpu_list(allowed.trim()).unwrap();
+        let cpus = sched::online_allowed_cpus();
         let pool = Pool::new(&cpus[..cpus.len().min(2)], Duration::ZERO).unwrap();
         let src = tiny_source();
         for cpu_pct in [0, 25] {
@@ -2284,12 +2279,7 @@ mod tests {
     #[test]
     fn emu_plain_delivery_column_pieces_cover_tail_once_and_assemble_audit() {
         use crate::prod_fixture::{random_q8, Rng};
-        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
-        let allowed = status
-            .lines()
-            .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
-            .unwrap();
-        let cpus = sched::parse_cpu_list(allowed.trim()).unwrap();
+        let cpus = sched::online_allowed_cpus();
         let pool = Pool::new(&cpus[..cpus.len().min(2)], Duration::ZERO).unwrap();
         let mut model = tiny_npu(&tiny_source(), &pool, 0, true);
         let (n, o, k) = (62, 8224, 32); // Audited token 61 lies in a partial tile; also a 32-column tail.

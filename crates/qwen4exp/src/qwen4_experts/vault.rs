@@ -11,6 +11,11 @@ const HUGE: usize = 2 << 20;
 
 // Like server::cow_pool, respect finite parent slices. A missing
 // controller or unreadable counter disables the optional vault.
+#[cfg(target_os = "macos")]
+pub(super) fn cgroup_free() -> Option<u64> {
+    None
+}
+#[cfg(target_os = "linux")]
 pub(super) fn cgroup_free() -> Option<u64> {
     let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let group = groups.lines().find_map(|l| l.strip_prefix("0::/"))?;

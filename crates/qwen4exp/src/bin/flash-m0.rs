@@ -79,6 +79,11 @@ fn default_trace() -> PathBuf {
         })
 }
 
+#[cfg(target_os = "macos")]
+fn status_kib(key: &str) -> Option<u64> {
+    qwen4exp::cli::status_kib(key)
+}
+#[cfg(target_os = "linux")]
 fn status_kib(key: &str) -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
     s.lines()
@@ -88,6 +93,11 @@ fn status_kib(key: &str) -> Option<u64> {
         .parse()
         .ok()
 }
+#[cfg(target_os = "macos")]
+fn cgroup_file(name: &str) -> Option<String> {
+    qwen4exp::cli::cgroup_file(name)
+}
+#[cfg(target_os = "linux")]
 fn cgroup_file(name: &str) -> Option<String> {
     let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?;

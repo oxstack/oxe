@@ -1,12 +1,12 @@
+#include "oxe_asm_macros.h"
 // Wave 13, adapted from Wave 12 (21724c6) Q4_K/Q6_K panel arithmetic.
 // AAPCS64 leaf kernels. Same arguments as oxe_vl_*_1lane.
 // Process complete packed panels only. No activation scratch or saved registers.
 .text
 .macro start name
 .p2align 6
-.global \name
-.type \name,%function
-\name:
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
     cmp w0,#0
     b.lt 9f
     asr w0,w0,#8
@@ -16,7 +16,7 @@
 .endm
 .macro finish13 name
 9:  ret
-.size \name,.-\name
+OXE_FUNC_END(\name)
 .endm
 
 // The x8 packing places 8 bytes per row in each stripe. Compare
@@ -382,4 +382,4 @@ finish13 \name
     six oxe_w13_q6_\width
 .endr
 
-.section .note.GNU-stack,"",%progbits
+OXE_STACK_NOTE

@@ -409,6 +409,7 @@ fn o70_fused_cutoffs_lane_policy_and_stats() {
 }
 
 /// VmFlags of the /proc/self/smaps mapping that contains `addr`.
+#[cfg(target_os = "linux")]
 fn vma_flags(addr: usize) -> Option<String> {
     let s = std::fs::read_to_string("/proc/self/smaps").ok()?;
     let mut inside = false;
@@ -433,6 +434,7 @@ fn vma_flags(addr: usize) -> Option<String> {
 /// (VmFlags `nh`, not `hg`), the default keeps it THP (`hg`); results are the same bits. The
 /// effective line names the arm, so a receipt keeps the setting it was measured with.
 #[test]
+#[cfg(target_os = "linux")]
 fn lc8_v_region_thp_switch() {
     let (dir, plan, ws, _, pool) = long_parts("lc8", 1, false);
     let tk = toks(300, 9, 4);
@@ -534,6 +536,8 @@ fn numerics_epoch_golden_deep_tiled() {
         // Snapdragon X Elite laptop (Oryon) and the lab-arm64 helper (Apple M2, Asahi): the same kernel
         // path key as numerics_epoch_golden_state (recorded from ci-arm64 run 43242235946)
         ("4dbfb70103822fda", EPOCH, "dd6faf757a18be29"),
+        // Darwin ARM64, dotprod build, libm probe 7d4498cf1ecc8d5e.
+        ("99cb4cace2889803", 2, "3965e6264b48e791"),
     ];
     let (dir, plan, ws, _, pool) = long_parts("golddeep", 2, false);
     let tk = toks(300, 13, 7);

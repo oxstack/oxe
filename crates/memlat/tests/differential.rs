@@ -1,4 +1,6 @@
 //! Actual command results and on-disk bytes against the captured boot oracle.
+// Requires Linux mount namespaces and bubblewrap.
+#[cfg(target_os = "linux")]
 #[test]
 fn native_command_matches_captured_boot_fixtures() {
     let home = oxc_memlat::Temporary::directory("memlat-differential-home-").unwrap();

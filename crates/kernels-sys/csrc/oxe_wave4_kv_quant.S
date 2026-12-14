@@ -1,15 +1,15 @@
+#include "oxe_asm_macros.h"
 // Linux AAPCS64. Only caller-saved registers, including in the outer loops.
 #if defined(KERNELS_SYS_WAVE4_KV) && !defined(NO_ASM_KERNELS)
 .text
 .macro entry name
     .p2align 5
-    .global \name
-    .type \name, %function
-\name:
+    OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
 .endm
 .macro finish name
     ret
-    .size \name, .-\name
+    OXE_FUNC_END(\name)
 .endm
 
 // One K row (or transposed V channel), four Q (or probability) rows.
@@ -982,4 +982,4 @@ entry oxe_w4_cdf
     add x0,x3,x7,lsr #4
 finish oxe_w4_cdf
 #endif
-.section .note.GNU-stack,"",%progbits
+OXE_STACK_NOTE

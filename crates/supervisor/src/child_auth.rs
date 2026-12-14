@@ -4,7 +4,9 @@ use nix::sys::stat::{fstatat, mkdirat, Mode};
 use nix::unistd::{geteuid, unlinkat, UnlinkatFlags};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -76,6 +78,19 @@ impl ChildAuth {
         })();
         result.map(|()| auth)
     }
+    #[cfg(target_os = "macos")]
+    pub fn path(&self) -> PathBuf {
+        // Resolve the retained directory immediately before launch. A failed
+        // lookup must never fall back to a relative key path.
+        let mut base = PathBuf::new();
+        if nix::fcntl::fcntl(&self.directory, nix::fcntl::FcntlArg::F_GETPATH(&mut base)).is_err()
+            || !base.is_absolute()
+        {
+            return PathBuf::from("/dev/null/invalid");
+        }
+        base.join(&self.name)
+    }
+    #[cfg(target_os = "linux")]
     pub fn path(&self) -> PathBuf {
         // Anchor the child read to the retained directory, even if its pathname
         // is replaced. No inherited FD or secret in argv/environment is needed.

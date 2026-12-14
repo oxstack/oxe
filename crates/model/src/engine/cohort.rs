@@ -12,8 +12,11 @@ pub(super) enum Mode {
 
 impl Mode {
     pub(super) fn from_env(d: &ModelDesc) -> Self {
+        #[cfg(target_os = "macos")]
+        let _ = d;
         match std::env::var("OXE_COHORT_KV").as_deref() {
             Ok("1") => Self::On,
+            #[cfg(target_os = "linux")]
             Ok("auto") | Err(_)
                 if d.arch == "minicpm5_moe"
                     && (d.n_head, d.n_head_kv, d.head_dim, d.n_layer, d.n_embd)

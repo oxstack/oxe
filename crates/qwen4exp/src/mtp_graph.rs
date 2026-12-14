@@ -179,6 +179,7 @@ impl GraphModel {
         }
         use std::ffi::CString;
         use std::os::unix::fs::FileExt;
+        #[cfg(target_os = "linux")]
         use std::os::unix::io::AsRawFd;
 
         let total: usize = weights
@@ -204,6 +205,7 @@ impl GraphModel {
             f.read_exact_at(dst, file_off)
                 .map_err(|e| format!("{}: {e}", t.name))?;
             // SAFETY: advisory syscall on owned fd.
+            #[cfg(target_os = "linux")]
             unsafe {
                 libc::posix_fadvise(
                     f.as_raw_fd(),
@@ -394,6 +396,7 @@ impl GraphModel {
                 f.read_exact_at(&mut raw[start * rb..start * rb + run_bytes], file_off)
                     .map_err(|e| format!("output.weight mtp vocab: {e}"))?;
                 // Release source file pages so draft-vocab rows aren't double-cached in Linux page cache.
+                #[cfg(target_os = "linux")]
                 unsafe {
                     libc::posix_fadvise(
                         f.as_raw_fd(),

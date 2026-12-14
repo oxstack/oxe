@@ -11,6 +11,7 @@ use kernels_sys::{ActType, QType};
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::time::Instant;
 
@@ -127,6 +128,7 @@ impl Dense {
                     .map_err(|e| format!("{}: {e}", t.name))?;
             }
             // SAFETY: advisory syscall on our fd.
+            #[cfg(target_os = "linux")]
             unsafe {
                 libc::posix_fadvise(
                     f.as_raw_fd(),
