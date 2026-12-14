@@ -83,23 +83,28 @@ impl Write for DropBehind {
         let n = self.f.write(buf)?;
         self.off += n as u64;
         if self.off - self.done >= DROP_BEHIND {
-            use std::os::fd::AsRawFd;
-            let (fd, start, len) = (
-                self.f.as_raw_fd(),
-                self.done as i64,
-                (self.off - self.done) as i64,
-            );
-            // SAFETY: valid fd, a range of this file; advisory calls (errors ignored: best effort).
-            unsafe {
-                libc::sync_file_range(
-                    fd,
-                    start,
-                    len,
-                    libc::SYNC_FILE_RANGE_WAIT_BEFORE
-                        | libc::SYNC_FILE_RANGE_WRITE
-                        | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+            #[cfg(target_os = "macos")]
+            self.f.sync_data()?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                let (fd, start, len) = (
+                    self.f.as_raw_fd(),
+                    self.done as i64,
+                    (self.off - self.done) as i64,
                 );
-                libc::posix_fadvise(fd, start, len, libc::POSIX_FADV_DONTNEED);
+                // SAFETY: valid fd, a range of this file; advisory calls (errors ignored: best effort).
+                unsafe {
+                    libc::sync_file_range(
+                        fd,
+                        start,
+                        len,
+                        libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                            | libc::SYNC_FILE_RANGE_WRITE
+                            | libc::SYNC_FILE_RANGE_WAIT_AFTER,
+                    );
+                    libc::posix_fadvise(fd, start, len, libc::POSIX_FADV_DONTNEED);
+                }
             }
             self.done = self.off;
         }
@@ -128,6 +133,11 @@ impl Write for CheckedWriter<'_> {
 }
 
 /// MemAvailable from /proc/meminfo.
+#[cfg(target_os = "macos")]
+pub fn proc_mem_available() -> Option<u64> {
+    sched::available_memory().ok()
+}
+#[cfg(target_os = "linux")]
 pub fn proc_mem_available() -> Option<u64> {
     let s = fs::read_to_string("/proc/meminfo").ok()?;
     let l = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
@@ -139,6 +149,9 @@ pub fn proc_mem_available() -> Option<u64> {
 }
 
 /// Drop the page cache of `f` (whole file). Best effort.
+#[cfg(target_os = "macos")]
+fn drop_pages(_: &fs::File) {}
+#[cfg(target_os = "linux")]
 fn drop_pages(f: &fs::File) {
     use std::os::fd::AsRawFd;
     // SAFETY: valid open file descriptor.

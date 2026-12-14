@@ -712,6 +712,7 @@ impl GraphModel {
                     .map_err(|e| format!("{}: {e}", t.name))?;
                 // Release the source file pages so dense weights aren't double-cached in RAM.
                 // SAFETY: advisory syscall on our fd.
+                #[cfg(target_os = "linux")]
                 unsafe {
                     libc::posix_fadvise(
                         f.as_raw_fd(),

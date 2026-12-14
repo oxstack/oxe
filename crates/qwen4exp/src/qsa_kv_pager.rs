@@ -531,7 +531,7 @@ impl BackingFile {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in page_dir path"))?;
             let mut flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC;
             if direct {
-                flags |= libc::O_DIRECT;
+                flags |= crate::uring::DIRECT_FLAG;
             }
             // SAFETY: valid NUL-terminated path and flags.
             let fd = unsafe { libc::open(cpath.as_ptr(), flags, 0o600 as libc::c_uint) };

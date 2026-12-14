@@ -12,6 +12,7 @@ pub mod proto;
 pub use configured::{configured_engine, configured_local_engine, LOCAL_SETTING};
 pub mod launch_profile;
 pub mod lifecycle;
+#[cfg_attr(target_os = "macos", path = "darwin_memory.rs")]
 pub mod memory;
 pub mod native;
 pub mod platform;
@@ -246,10 +247,19 @@ impl Supervisor {
         self.begin_stop(now)
     }
 
-    fn signal(&self, signal: Signal) -> io::Result<()> {
-        if let Some(child) = &self.child {
+    fn signal(&mut self, signal: Signal) -> io::Result<()> {
+        if let Some(child) = &mut self.child {
             match killpg(Pid::from_raw(child.id() as i32), signal) {
                 Ok(()) | Err(Errno::ESRCH) => (),
+                // Darwin may report EPERM for an exiting group with a zombie leader.
+                #[cfg(target_os = "macos")]
+                Err(Errno::EPERM) => {
+                    // The kernel can reject the signal just before waitpid sees exit.
+                    std::thread::sleep(Duration::from_millis(1));
+                    if child.try_wait()?.is_none() {
+                        return Err(io::Error::from_raw_os_error(Errno::EPERM as i32));
+                    }
+                }
                 Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
             }
         }

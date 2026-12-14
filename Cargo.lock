@@ -257,7 +257,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chat"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "libc",
  "minijinja",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "gguf"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "memmap2",
  "serde_json",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "image-dit"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "gguf",
  "int8-gemm",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "image-flow"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "gguf",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "image-npu"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "image-dit",
  "image-flow",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "image-vae"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytemuck",
  "int8-gemm",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "int8-gemm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cc",
 ]
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "kernels-sys"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cc",
  "gguf",
@@ -832,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "gguf",
  "kernels-sys",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "oxc-memlat"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "libc",
  "regex",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "futures-util",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-gpu"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ash",
  "half",
@@ -940,12 +940,14 @@ dependencies = [
 
 [[package]]
 name = "oxe-supervisor"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-io",
+ "cc",
  "futures-lite",
  "nix",
  "oxe-supervisor",
+ "sched",
  "serde_json",
  "tokio",
  "ureq",
@@ -954,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "oxe2"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "gguf",
  "sha2",
@@ -962,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "oxn"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cc",
  "gguf",
@@ -1062,18 +1064,19 @@ dependencies = [
 
 [[package]]
 name = "qwen3-te"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "gguf",
  "kernels-sys",
  "oxn",
+ "sched",
  "serde_json",
  "tokenizer",
 ]
 
 [[package]]
 name = "qwen4exp"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cc",
  "gguf",
@@ -1145,7 +1148,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sched"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "libc",
 ]
@@ -1208,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bytes",
  "chat",
@@ -1331,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "tokenizer"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "serde_json",
 ]

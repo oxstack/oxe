@@ -1000,7 +1000,7 @@ extern "C" bool oxe_w6_q4k(int n, float *const *s, const void *vx, const void *c
                 return vpaddq_s16(vld1q_s16(r.bsums), vld1q_s16(r.bsums+8));
             };
             const auto sa = sums(a), sc = sums(c);
-            vst4q_s16(&t.sums[0][0], {sa, sc, sa, sc});
+            vst4q_s16(&t.sums[0][0], (int16x8x4_t{sa, sc, sa, sc}));
             for (int i = 0; i < 32; i += 2) {
                 const auto x = vld1q_s8(a.qs+8*i), y = vld1q_s8(c.qs+8*i);
                 t.q[i] = vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(x),vreinterpretq_s64_s8(y)));

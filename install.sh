@@ -11,35 +11,52 @@ usage() {
 }
 
 probe() {
-    [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ] ||
-        die 'requires Linux aarch64'
-    silicon=$(
-        for f in /proc/device-tree/compatible /sys/firmware/devicetree/base/compatible /sys/devices/soc0/machine /sys/devices/soc0/family /proc/cpuinfo; do
-            if [ -r "$f" ]; then tr '\000' '\n' < "$f"; fi
-        done | tr '[:upper:]' '[:lower:]'
-    )
-    cores=$(getconf _NPROCESSORS_ONLN)
-    npu=auto
-    case "$silicon" in
-        *x1p*|*"snapdragon x plus"*) chip='X Plus' ;;
-        *x1e*|*"snapdragon x elite"*) chip='X Elite' ;;
-        *"snapdragon x"*) chip=X ;;
-        *)
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64)
+            platform=darwin
+            version=$(sw_vers -productVersion)
+            [ "${version%%.*}" -ge 15 ] || die 'requires macOS 15 or later'
+            service=no
             npu=none
-            chip='ARM64 Linux'
-            if awk '$1 == "CPU" && $2 == "implementer" && $NF == "0x61" { apple=1 } END { exit !apple }' /proc/cpuinfo; then
-                chip='Apple Silicon Linux'
-            fi
-            for feature in asimddp asimdhp asimdfhm i8mm bf16; do
-                printf '%s\n' "$silicon" | grep -qw "$feature" || die "CPU requires $feature"
-            done ;;
+            cores=$(sysctl -n hw.physicalcpu)
+            for feature in I8MM BF16 DotProd; do
+                [ "$(sysctl -n "hw.optional.arm.FEAT_$feature")" = 1 ] || die "CPU requires $feature"
+            done
+            kb=$(($(sysctl -n hw.memsize) / 1024))
+            chip='macOS arm64'
+            ubatch=2048 ;;
+        Linux-aarch64)
+            platform=linux
+            silicon=$(
+                for f in /proc/device-tree/compatible /sys/firmware/devicetree/base/compatible /sys/devices/soc0/machine /sys/devices/soc0/family /proc/cpuinfo; do
+                    if [ -r "$f" ]; then tr '\000' '\n' < "$f"; fi
+                done | tr '[:upper:]' '[:lower:]'
+            )
+            cores=$(getconf _NPROCESSORS_ONLN)
+            npu=auto
+            case "$silicon" in
+                *x1p*|*"snapdragon x plus"*) chip='X Plus' ;;
+                *x1e*|*"snapdragon x elite"*) chip='X Elite' ;;
+                *"snapdragon x"*) chip=X ;;
+                *)
+                    npu=none
+                    chip='ARM64 Linux'
+                    if awk '$1 == "CPU" && $2 == "implementer" && $NF == "0x61" { apple=1 } END { exit !apple }' /proc/cpuinfo; then
+                        chip='Apple Silicon Linux'
+                    fi
+                    for feature in asimddp asimdhp asimdfhm i8mm bf16; do
+                        printf '%s\n' "$silicon" | grep -qw "$feature" || die "CPU requires $feature"
+                    done ;;
+            esac
+            case "$npu:$cores" in
+                auto:8) chip='X Plus'; ubatch=2048 ;;
+                auto:12) chip='X Elite'; ubatch=4096 ;;
+                *) ubatch=2048 ;;
+            esac
+            kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+            ;;
+        *) die 'requires Linux aarch64 or Darwin arm64' ;;
     esac
-    case "$npu:$cores" in
-        auto:8) chip='X Plus'; ubatch=2048 ;;
-        auto:12) chip='X Elite'; ubatch=4096 ;;
-        *) ubatch=2048 ;;
-    esac
-    kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
     if [ "$kb" -ge 29360128 ]; then
         tier=32; limit=28G; ctx=65536
     elif [ "$kb" -ge 12582912 ]; then
@@ -51,7 +68,11 @@ probe() {
         # Two grouped prompt microbatches share the 16 GiB M2 with the
         # resident target and draft. Keep the scratch below 4096 rows.
         if [ "$chip" = 'Apple Silicon Linux' ] && [ "$tier" = 16 ]; then ubatch=1024; fi
-        echo "$chip | ${cores}c | $tier GiB tier | CPU inference"
+        if [ "$platform" = darwin ]; then
+            echo "$chip | ${cores}c | $((kb / 1048576)) GiB unified RAM | CPU inference"
+        else
+            echo "$chip | ${cores}c | $tier GiB tier | CPU inference"
+        fi
         printf 'Quick start after installation: "%s/bin/oxe-server" --model /path/to/model.gguf\n' "$(shell_escape "$prefix")"
         return
     fi
@@ -74,13 +95,22 @@ probe() {
 
 fetch() { curl -q -fsSL --proto '=https' --retry 3 --connect-timeout 15 "$@"; }
 
+replace_file() {
+    if ! mv --version >/dev/null 2>&1; then
+        [ ! -d "$2" ] || die "refusing directory $2"
+        mv -fh "$1" "$2"
+    else
+        mv -fT "$1" "$2"
+    fi
+}
+
 release() {
     repo=oxstack/oxe
     url=https://github.com/$repo/releases
     latest=$(fetch -o /dev/null -w '%{url_effective}' "$url/latest")
     tag=${latest##*/}
     printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die 'invalid release tag'
-    stem=oxe-$tag-linux-aarch64
+    stem=oxe-$tag-$platform-aarch64
     asset=$stem.tar.gz
     fetch -o "$tmp/SHA256SUMS" "$url/download/$tag/SHA256SUMS"
     fetch -o "$tmp/$asset" "$url/download/$tag/$asset"
@@ -112,13 +142,13 @@ release() {
     if [ -e "$dsp" ] || [ -L "$dsp" ]; then
         [ -f "$dsp" ] && [ -s "$dsp" ] && [ ! -L "$dsp" ] || die 'invalid v73 skeleton'
         mkdir -p "$dest/dsp"
-        mv -fT "$dsp" "$dest/dsp/liboxn_skel_v73.so"
+        replace_file "$dsp" "$dest/dsp/liboxn_skel_v73.so"
         echo "Installed open LLVM v73 skeleton in $dest/dsp. Device firmware, shell and FastRPC are still required."
     fi
     for exe in oxe oxe-server; do
-        mv -fT "$tmp/$stem/usr/bin/$exe" "$dest/$exe"
+        replace_file "$tmp/$stem/usr/bin/$exe" "$dest/$exe"
         ln -s "$dest/$exe" "$tmp/$exe"
-        mv -fT "$tmp/$exe" "$prefix/bin/$exe"
+        replace_file "$tmp/$exe" "$prefix/bin/$exe"
     done
     echo "Installed oxe and oxe-server $tag in $dest"
 }
@@ -200,6 +230,9 @@ main() {
         examples
         return
     fi
+    if ! command -v sha256sum >/dev/null && command -v shasum >/dev/null; then
+        sha256sum() { shasum -a 256 "$@"; }
+    fi
     for tool in curl tar gzip sha256sum mktemp; do command -v "$tool" >/dev/null || die "missing $tool"; done
     if [ "$service" = yes ]; then
         systemctl --user show-environment >/dev/null || die 'user systemd unavailable, try --no-service'
@@ -221,7 +254,7 @@ main() {
     if [ "$service" = yes ]; then
         mkdir -p "$units" "$prefix/share/oxe"
         write_unit > "$tmp/oxe.service"
-        mv -fT "$tmp/oxe.service" "$unit"
+        replace_file "$tmp/oxe.service" "$unit"
         systemctl --user daemon-reload
         systemctl --user enable oxe.service
         if [ -f "$model" ]; then

@@ -95,6 +95,7 @@ extern "C" {
         out5: *mut f64,
     ) -> std::ffi::c_int;
 
+    #[cfg(target_os = "linux")]
     fn fg_set_vk_qsa_fn(fn_ptr: Option<FgVkQsaFn>, userdata: *mut std::ffi::c_void);
 }
 
@@ -8758,9 +8759,17 @@ mod imp {
             Err("vk-qsa: Linux only".into())
         }
 
+        /// # Safety
+        /// No hooks are installed on this platform. No pointer is accessed.
         pub unsafe fn install_fg_hook(_engine: &Self) {}
+        /// # Safety
+        /// No hooks are installed on this platform. No pointer is accessed.
         pub unsafe fn clear_fg_hook() {}
+        /// # Safety
+        /// No hooks are installed on this platform. No pointer is accessed.
         pub unsafe fn install_fg_async_hooks(_engine: &Self) {}
+        /// # Safety
+        /// No hooks are installed on this platform. No pointer is accessed.
         pub unsafe fn clear_fg_async_hooks() {}
     }
 

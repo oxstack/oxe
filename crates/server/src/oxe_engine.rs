@@ -3636,6 +3636,11 @@ pub fn parse_cma_meminfo(meminfo: &str) -> Option<CmaMemInfo> {
 }
 
 /// Read live `CmaTotal` / `CmaFree` from `/proc/meminfo` (returns `None` on non-Linux or if absent).
+#[cfg(target_os = "macos")]
+pub fn read_proc_cma_meminfo() -> Option<CmaMemInfo> {
+    None
+}
+#[cfg(target_os = "linux")]
 pub fn read_proc_cma_meminfo() -> Option<CmaMemInfo> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     parse_cma_meminfo(&text)

@@ -32,11 +32,16 @@ fn main() {
             .warnings(false);
         // cc adds its own -march/-mcpu for some targets only when asked; be explicit about none
         b.flag_if_supported("-fno-fast-math");
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+            b.flag("-ffp-contract=off");
+        }
     };
 
     println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
-    let use_asm = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
-        && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
+    let use_asm = matches!(
+        std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("linux" | "macos")
+    ) && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
         && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off");
 
     // ggml-cpu C items
@@ -91,6 +96,10 @@ fn main() {
     // ggml-cpu C++: upstream vec.cpp verbatim + the ported ops (against the upstream headers)
     let mut ops = cc::Build::new();
     base(&mut ops);
+    // Wave 6 score scaling requires a single rounding, unlike quantized GEMV.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        ops.flag("-ffp-contract=fast");
+    }
     if use_asm {
         ops.define("KERNELS_SYS_WAVE4_KV", None);
         ops.define("KERNELS_SYS_WAVE2", None);

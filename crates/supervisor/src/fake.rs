@@ -929,7 +929,7 @@ impl TestEnv {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos())
             .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "oxe-supervisor-test-{}_{}_{}",
             std::process::id(),
             n,

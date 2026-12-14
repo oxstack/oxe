@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -118,7 +119,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(models: &[(&str, &str)]) -> Fixture {
-        let root = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "oxe-serve-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -232,6 +233,7 @@ impl Serve {
     }
 
     /// SIGKILL: no handler, no destructor, no shutdown path — only the parent-death tie.
+    #[cfg(target_os = "linux")]
     fn kill_now(&mut self) {
         kill(Pid::from_raw(self.child.id() as i32), Signal::SIGKILL).unwrap();
     }
@@ -259,7 +261,24 @@ impl Drop for Serve {
     }
 }
 
+fn reaped(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        exited(pid)
+    }
+}
+
 /// True once `pid` is gone or a zombie: a killed child keeps a `/proc` entry until it is reaped.
+#[cfg(target_os = "macos")]
+fn exited(pid: u32) -> bool {
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None)
+        == Err(nix::errno::Errno::ESRCH)
+}
+#[cfg(target_os = "linux")]
 fn exited(pid: u32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
@@ -373,7 +392,7 @@ fn routing_by_model_streams_comments_and_switches_the_child() {
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("hello from other"), "{body}");
     assert!(
-        !Path::new(&format!("/proc/{first}")).exists(),
+        reaped(first),
         "the old child must be stopped before the new one is admitted"
     );
 }
@@ -419,7 +438,7 @@ fn idle_unload_stops_the_child_and_health_keeps_answering() {
     let pid = fixture.pid("tiny").expect("child pid");
     // idle_unload_seconds is 600 in this fixture; use the shipped default check instead: the
     // short-idle case runs below with its own config.
-    assert!(Path::new(&format!("/proc/{pid}")).exists());
+    assert!(!reaped(pid));
     let mut health = agent()
         .get(format!("http://127.0.0.1:{}/health", fixture.listen))
         .call()
@@ -441,13 +460,10 @@ fn idle_unload_after_the_configured_seconds() {
     assert_eq!(chat(fixture.listen, "tiny").0, 200);
     let pid = fixture.pid("tiny").expect("child pid");
     let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline && Path::new(&format!("/proc/{pid}")).exists() {
+    while Instant::now() < deadline && !reaped(pid) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(
-        !Path::new(&format!("/proc/{pid}")).exists(),
-        "idle unload did not stop the child"
-    );
+    assert!(reaped(pid), "idle unload did not stop the child");
     let mut health = agent()
         .get(format!("http://127.0.0.1:{}/health", fixture.listen))
         .call()
@@ -660,6 +676,7 @@ fn sigterm_stops_the_engine_child_and_exits_clean() {
 /// Regression: if `oxe serve` dies abruptly (SIGKILL: no handler, no destructor), the engine child
 /// must die with it through PR_SET_PDEATHSIG instead of running on forever.
 #[test]
+#[cfg(target_os = "linux")]
 fn sigkilled_serve_takes_the_engine_child_with_it() {
     let fixture = Fixture::new(&[("tiny", "")]);
     let mut serve = fixture.start();

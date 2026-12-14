@@ -58,12 +58,17 @@ pgit -C "$WORK/parent" add third_party/llama.cpp
 
 # The qualified CPU configuration (lab docs/FLASH-REBUILD.md, "Build with the qualified CPU configuration").
 FLASH_FLAGS='-mcpu=oryon-1+rng+crc+nopauth+dotprod+i8mm+nosve+nosme -U__ARM_FEATURE_SVE -U__ARM_FEATURE_SME'
+platform_flags=()
+if [[ $(uname -s) == Darwin ]]; then
+  # The fused router requires ggml's sequential double sum, including on small rows.
+  platform_flags=(-DGGML_ACCELERATE=OFF)
+fi
 # The qualified build used a GCC configured with --enable-default-pie (Arch), so its objects are
 # PIE and link into Rust's PIE executables. Fedora's GCC is not default-PIE: ask for it.
 if ! cc -v 2>&1 | grep -q -- --enable-default-pie; then
   FLASH_FLAGS="$FLASH_FLAGS -fPIE"
 fi
-cmake -S "$WORK/parent" -B "$WORK/build" -G Ninja \
+cmake -S "$WORK/parent" -B "$WORK/build" -G Ninja ${platform_flags[@]+"${platform_flags[@]}"} \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cc -DCMAKE_CXX_COMPILER=c++ \
   -DCMAKE_C_FLAGS="$FLASH_FLAGS" -DCMAKE_CXX_FLAGS="$FLASH_FLAGS" \
   -DBMOE_BUILD_CLI=ON -DBMOE_BUILD_SERVER=ON -DBMOE_BUILD_DESKTOP=OFF \

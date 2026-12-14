@@ -445,6 +445,18 @@ pub fn read_cpu_dir(id: usize, dir: &Path) -> CpuData {
 /// next to the tree.
 pub fn read_cpu_tree(root: &Path) -> std::io::Result<Vec<CpuData>> {
     let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    if root == Path::new("/sys/devices/system/cpu") {
+        let (p, e) = crate::darwin::topology();
+        return Ok((0..p + e)
+            .map(|id| CpuData {
+                id,
+                online: true,
+                capacity: Some(if id < p { 2 } else { 1 }),
+                l2_cluster: None,
+            })
+            .collect());
+    }
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();

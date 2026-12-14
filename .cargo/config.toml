@@ -8,4 +8,6 @@ jobs = 1
 [target.aarch64-unknown-linux-gnu]
 rustflags = ["-C", "target-cpu=oryon-1"]
 [env]
+# Darwin address waits require macOS 15. Keep Rust and native objects aligned.
+MACOSX_DEPLOYMENT_TARGET = "15.0"
 RUST_TEST_THREADS = "1"

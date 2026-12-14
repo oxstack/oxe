@@ -84,6 +84,16 @@ pub fn want_ok(want: &[i32], i: usize, next: i32) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn status_kib(key: &str) -> Option<u64> {
+    match key.trim_end_matches(':') {
+        "VmRSS" => sched::process_rss_bytes(std::process::id()),
+        "VmHWM" => sched::peak_rss_bytes(),
+        _ => None,
+    }
+    .map(|v| v / 1024)
+}
+#[cfg(target_os = "linux")]
 pub fn status_kib(key: &str) -> Option<u64> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
     s.lines()
@@ -94,6 +104,12 @@ pub fn status_kib(key: &str) -> Option<u64> {
         .ok()
 }
 
+#[cfg(target_os = "macos")]
+pub fn cgroup_file(name: &str) -> Option<String> {
+    let _ = name;
+    None
+}
+#[cfg(target_os = "linux")]
 pub fn cgroup_file(name: &str) -> Option<String> {
     let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?;
@@ -131,6 +147,11 @@ pub fn kld(ref_logits: &[f32], logits: &[f32]) -> (f64, bool) {
 }
 
 /// AnonHugePages of this process in KiB (/proc/self/smaps_rollup), for the FD-5 huge-page coverage check.
+#[cfg(target_os = "macos")]
+pub fn anon_huge_kib() -> Option<u64> {
+    None
+}
+#[cfg(target_os = "linux")]
 pub fn anon_huge_kib() -> Option<u64> {
     let t = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
     t.lines()

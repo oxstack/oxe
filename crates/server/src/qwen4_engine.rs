@@ -7403,6 +7403,11 @@ mod tests {
             .and_then(|s| s.parse().ok())
             .unwrap_or(8);
 
+        #[cfg(target_os = "macos")]
+        let read_vmrss_gib = || {
+            sched::process_rss_bytes(std::process::id()).unwrap_or(0) as f64 / (1u64 << 30) as f64
+        };
+        #[cfg(target_os = "linux")]
         let read_vmrss_gib = || -> f64 {
             let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
             for line in s.lines() {

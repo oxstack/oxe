@@ -1,3 +1,4 @@
+#include "oxe_asm_macros.h"
 // Included by oxe_wave2.S. AAPCS64 leaves. x0..17, v0..7 and v16..31 only.
 // A Q8_K scale depends on all 256 floats. Reuse one caller-owned 1 KiB
 // tile across all blocks/rows, folding absmax into production of the tile.
@@ -11,7 +12,7 @@ entry oxe_w4_lanes
     ldp x8,x9,[x0,#16]
     mov x5,xzr
     b .Lfold
-    .size oxe_w4_lanes,.-oxe_w4_lanes
+    OXE_FUNC_END(oxe_w4_lanes)
 
 // x0 rows (updated if residual supplied), x1 weights, x2 Q8_Kx4,
 // x3 width, x4 tile, x5 optional residual rows, s0 epsilon.
@@ -234,7 +235,7 @@ entry \name
     sub x1,x11,#1024
     lsl x3,x16,#8
     mov x4,x14
-    b oxe_w4_gate
+    b OXE_SYM(oxe_w4_gate)
 .Lnormal\@:
 .endif
     mov w6,#-127

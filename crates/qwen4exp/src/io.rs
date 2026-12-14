@@ -1577,6 +1577,7 @@ mod tests {
         unsafe { libc_close(fd) };
     }
 
+    #[cfg(target_os = "linux")]
     fn thread_cpu_ns(pt: libc::pthread_t) -> u64 {
         let mut cid: libc::clockid_t = 0;
         // SAFETY: `pt` is a live worker thread owned by the test until `h.join()`.
@@ -1594,6 +1595,7 @@ mod tests {
     /// Idle quiescence: 4 parked IO workers re-sleep on condvar timeout without re-spinning,
     /// burning near-zero CPU (< 5 ms over 300 ms wall) and still waking cleanly on push.
     #[test]
+    #[cfg(target_os = "linux")]
     fn idle_four_workers_consume_near_zero_cpu_and_wake_on_push() {
         let p = scratch("idle4", 1 << 20);
         let Ok(fd) = open_direct(&p) else { return };
@@ -1717,21 +1719,26 @@ mod tests {
         assert!(wait_state(&st, READY, 5000), "rocket read did not complete");
         let got = unsafe { std::slice::from_raw_parts(arena.ptr, reg_len) };
         assert_eq!(got, &pattern(1 << 20, reg_len)[..]);
-        assert!(
-            q.counters.fixed_file_workers.load(Relaxed) >= 2,
-            "expected upfront fixed_file registration on both Rocket workers"
-        );
-        assert!(
-            q.counters.sqpoll_workers.load(Relaxed) + q.counters.defer_workers.load(Relaxed) >= 2,
-            "expected Rocket workers to activate SQPOLL or DEFER_TASKRUN"
-        );
-        if crate::uring::probe_memlock_limit() >= (4 << 20) {
+        #[cfg(target_os = "macos")]
+        assert_eq!(q.counters.fixed_file_workers.load(Relaxed), 0);
+        #[cfg(target_os = "linux")]
+        {
             assert!(
-                q.counters.fixed_buf_bytes.load(Relaxed) >= reg_len as u64,
-                "expected READ_FIXED buffer registration within RLIMIT_MEMLOCK"
+                q.counters.fixed_file_workers.load(Relaxed) >= 2,
+                "expected upfront fixed_file registration on both Rocket workers"
             );
+            assert!(
+                q.counters.sqpoll_workers.load(Relaxed) + q.counters.defer_workers.load(Relaxed)
+                    >= 2,
+                "expected Rocket workers to activate SQPOLL or DEFER_TASKRUN"
+            );
+            if crate::uring::probe_memlock_limit() >= (4 << 20) {
+                assert!(
+                    q.counters.fixed_buf_bytes.load(Relaxed) >= reg_len as u64,
+                    "expected READ_FIXED buffer registration within RLIMIT_MEMLOCK"
+                );
+            }
         }
-
         // Unregister fixed buffers synchronously BEFORE `MADV_DONTNEED`, then verify a subsequent
         // read populates the freshly faulted anonymous pages bit-exact (no stale pinned pages!).
         q.unregister_fixed_buffers();
@@ -1773,6 +1780,7 @@ mod tests {
     /// threads sleep cleanly, burning near-zero CPU (< 5 ms over 300 ms wall) and waking promptly
     /// on the next demand read.
     #[test]
+    #[cfg(target_os = "linux")]
     fn rocket_idle_four_workers_consume_near_zero_cpu_and_wake_on_push() {
         let p = scratch("rocket-idle4", 1 << 20);
         let Ok(fd) = open_direct(&p) else { return };

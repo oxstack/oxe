@@ -12,6 +12,14 @@
 //! - `Barrier` is a centralised sense-reversing barrier on cache-line-padded atomics. The
 //!   last arriver bumps an episode counter, so barriers/token is measured, not assumed.
 
+#[cfg(target_os = "linux")]
+pub type Affinity = libc::cpu_set_t;
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(target_os = "macos")]
+pub use darwin::*;
+#[cfg(target_os = "macos")]
+use darwin::{futex_wait, futex_wake_all, in_mask};
 pub mod cli;
 pub mod decode_team;
 pub mod placement;
@@ -136,9 +144,10 @@ pub struct Pool {
     cpus: Vec<usize>,
     tids: Arc<Vec<AtomicU32>>,
     /// The creating thread's CPU mask before `new` pinned it (restored on drop), if readable.
-    caller_mask: Option<libc::cpu_set_t>,
+    caller_mask: Option<Affinity>,
 }
 
+#[cfg(any(test, target_os = "linux"))]
 fn apple_cpuinfo(info: &str) -> bool {
     let mut ids = info
         .lines()
@@ -152,6 +161,7 @@ fn apple_cpuinfo(info: &str) -> bool {
 
 /// Linux exposes the MIDR implementer without a privileged register read.
 /// Unknown and mixed-vendor hosts keep the existing placement policy.
+#[cfg(target_os = "linux")]
 pub fn is_apple_silicon() -> bool {
     static APPLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *APPLE.get_or_init(|| {
@@ -161,6 +171,7 @@ pub fn is_apple_silicon() -> bool {
 }
 
 /// Preserve sparse affinity masks (e.g. taskset -c 4-7).
+#[cfg(target_os = "linux")]
 pub fn online_allowed_cpus() -> Vec<usize> {
     match thread_affinity(0) {
         Ok(set) => (0..libc::CPU_SETSIZE as usize)
@@ -170,12 +181,14 @@ pub fn online_allowed_cpus() -> Vec<usize> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn in_mask(cpu: usize, set: &libc::cpu_set_t) -> bool {
     // SAFETY: the index is checked against the capacity of the CPU set.
     cpu < libc::CPU_SETSIZE as usize && unsafe { libc::CPU_ISSET(cpu, set) }
 }
 
 /// Pin the calling thread to one CPU.
+#[cfg(target_os = "linux")]
 pub fn pin_current_thread(cpu: usize) -> std::io::Result<()> {
     // SAFETY: cpu_set_t is plain data; CPU_SET writes within it; pid 0 = calling thread.
     unsafe {
@@ -189,6 +202,7 @@ pub fn pin_current_thread(cpu: usize) -> std::io::Result<()> {
 }
 
 /// CPU mask of thread `tid` (0 = the calling thread).
+#[cfg(target_os = "linux")]
 pub fn thread_affinity(tid: u32) -> std::io::Result<libc::cpu_set_t> {
     // SAFETY: cpu_set_t is plain data; the kernel writes at most its size.
     unsafe {
@@ -206,6 +220,7 @@ pub fn thread_affinity(tid: u32) -> std::io::Result<libc::cpu_set_t> {
 }
 
 /// Sets the CPU mask of thread `tid` (0 = the calling thread).
+#[cfg(target_os = "linux")]
 pub fn set_thread_affinity(tid: u32, set: &libc::cpu_set_t) -> std::io::Result<()> {
     // SAFETY: plain syscall on a valid cpu_set_t.
     unsafe {
@@ -222,6 +237,7 @@ pub fn set_thread_affinity(tid: u32, set: &libc::cpu_set_t) -> std::io::Result<(
 }
 
 /// Number of CPUs the calling thread may run on.
+#[cfg(target_os = "linux")]
 pub fn allowed_cpus() -> usize {
     match thread_affinity(0) {
         // SAFETY: CPU_COUNT reads the set only.
@@ -247,11 +263,13 @@ pub fn clamp_to_set(cpus: &[usize], allowed: impl Fn(usize) -> bool) -> (Vec<usi
     cpus.iter().copied().partition(|&c| allowed(c))
 }
 
+#[cfg(target_os = "linux")]
 pub fn gettid() -> u32 {
     // SAFETY: trivial syscall.
     unsafe { libc::syscall(libc::SYS_gettid) as u32 }
 }
 
+#[cfg(target_os = "linux")]
 fn futex_wait(addr: &AtomicU32, expected: u32) {
     // SAFETY: FUTEX_WAIT on a valid aligned u32; returns immediately if the value changed.
     unsafe {
@@ -265,6 +283,7 @@ fn futex_wait(addr: &AtomicU32, expected: u32) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn futex_wake_all(addr: &AtomicU32) {
     // SAFETY: FUTEX_WAKE on a valid aligned u32.
     unsafe {
@@ -793,7 +812,7 @@ impl CpuDmaLatencyGuard {
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests_affinity;
 #[cfg(test)]
 mod tests_cli;
@@ -802,7 +821,7 @@ mod tests_decode_team;
 #[cfg(test)]
 mod tests_placement;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests_detached_idle {
     use super::*;
     use std::sync::atomic::AtomicUsize;

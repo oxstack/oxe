@@ -99,22 +99,40 @@ fn main() {
     if cfg!(feature = "hyperdrive") {
         graph_cc.define("FG_HYPERDRIVE", None);
     }
-    if use_asm {
-        println!("cargo:rustc-cfg=qsa_asm");
+    let darwin = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    if use_asm || (darwin && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off")) {
         let wave6 = csrc.join("../../kernels-sys/csrc/oxe_wave6_qwen.S");
         println!("cargo:rerun-if-changed={}", wave6.display());
+        graph_cc.define("FG_WAVE6", None).file(wave6);
+    }
+    if use_asm {
+        println!("cargo:rustc-cfg=qsa_asm");
         graph_cc
-            .define("FG_WAVE6", None)
             .define("FG_WAVE8", None)
             .file(csrc.join("wave11_prefill.S"))
             .file(csrc.join("wave8.S"))
             .file(csrc.join("wave9.S"))
-            .file(wave6)
             .define("FG_WAVE3", None)
             .define("FG_WAVE4", None)
             .file(csrc.join("oxe_gdn_qsa_asm.S"));
     } else {
         graph_cc.define("PF_ATTN_INTRINSICS", None);
+    }
+    if darwin {
+        let omp = PathBuf::from("/opt/homebrew/opt/libomp");
+        graph_cc
+            .flag(CPU_ARCH)
+            .flag("-Xpreprocessor")
+            .flag("-fopenmp")
+            .include(omp.join("include"));
+        println!(
+            "cargo:rustc-link-search=native={}",
+            omp.join("lib").display()
+        );
+    } else {
+        graph_cc
+            .flag("-mcpu=oryon-1+rng+crc+nopauth+dotprod+i8mm+nosve+nosme")
+            .flag("-fopenmp");
     }
     let objs = graph_cc
         .cpp(true)
@@ -122,8 +140,6 @@ fn main() {
         .define("NDEBUG", None)
         .warnings(false)
         .flag("-std=c++17")
-        .flag("-mcpu=oryon-1+rng+crc+nopauth+dotprod+i8mm+nosve+nosme")
-        .flag("-fopenmp")
         .include(prod.join("include"))
         .include(&csrc)
         .file(csrc.join("flash_graph.cpp"))
@@ -150,7 +166,10 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let all = out.join("fg_prod_all.o");
     let mut ld = Command::new("ld");
-    ld.arg("-r").arg("--wrap=GOMP_barrier").arg("-o").arg(&all);
+    ld.arg("-r").arg("-o").arg(&all);
+    if !darwin {
+        ld.arg("--wrap=GOMP_barrier");
+    }
     // ld -r otherwise accepts missing assembly definitions. Check before
     // localization, independently of which server features consume the graph.
     if use_asm {
@@ -168,19 +187,53 @@ fn main() {
     for o in objs.iter().chain(pf_objs.iter()) {
         ld.arg(o);
     }
-    ld.arg("--start-group")
-        .arg(prod.join("lib/libggml-cpu.a"))
-        .arg(prod.join("lib/libggml-base.a"))
-        .arg("--end-group");
-    let st = ld.status().expect("ld -r");
-    assert!(st.success(), "ld -r failed");
-    let st = Command::new("objcopy")
-        .arg("-w")
-        .arg("--keep-global-symbol=fg_*")
-        .arg(&all)
-        .status()
-        .expect("objcopy");
-    assert!(st.success(), "objcopy failed");
+    if darwin {
+        ld.arg(prod.join("lib/libggml-cpu.a"))
+            .arg(prod.join("lib/libggml-base.a"));
+        assert!(
+            ld.status().expect("ld -r").success(),
+            "Mach-O graph link failed"
+        );
+        let symbols = Command::new("nm")
+            .args(["-gjU"])
+            .arg(&all)
+            .output()
+            .expect("nm");
+        assert!(symbols.status.success());
+        let exports = out.join("exports");
+        let names = String::from_utf8(symbols.stdout).unwrap();
+        std::fs::write(
+            &exports,
+            names
+                .lines()
+                .filter(|s| s.starts_with("_fg_"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        assert!(Command::new("nmedit")
+            .arg("-s")
+            .arg(exports)
+            .arg(&all)
+            .status()
+            .expect("nmedit")
+            .success());
+    } else {
+        ld.arg("--start-group")
+            .arg(prod.join("lib/libggml-cpu.a"))
+            .arg(prod.join("lib/libggml-base.a"))
+            .arg("--end-group");
+        let st = ld.status().expect("ld -r");
+        assert!(st.success(), "ld -r failed");
+        let st = Command::new("objcopy")
+            .arg("-w")
+            .arg("--keep-global-symbol=fg_*")
+            .arg(&all)
+            .status()
+            .expect("objcopy");
+        assert!(st.success(), "objcopy failed");
+    }
     let lib = out.join("liboxf_flash_graph.a");
     std::fs::remove_file(&lib).ok();
     let st = Command::new("ar")
@@ -192,12 +245,18 @@ fn main() {
     assert!(st.success(), "ar failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=oxf_flash_graph");
-    println!("cargo:rustc-link-lib=dylib=gomp");
-    println!("cargo:rustc-link-lib=dylib=stdc++");
-    // flash-m0 (timing prototype, dummy activations) still links kernels-sys's vendored repack
-    // kernels, which production's libggml-cpu.a also defines; its numerics are not checked, so it
-    // may take either copy. The exactness binaries never reference kernels-sys.
-    println!("cargo:rustc-link-arg-bin=flash-m0=-Wl,--allow-multiple-definition");
+    if darwin {
+        println!("cargo:rustc-link-lib=dylib=omp");
+        println!("cargo:rustc-link-lib=framework=Accelerate");
+        println!("cargo:rustc-link-lib=dylib=c++");
+    } else {
+        println!("cargo:rustc-link-lib=dylib=gomp");
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+        // flash-m0 (timing prototype, dummy activations) still links kernels-sys's vendored repack
+        // kernels, which production's libggml-cpu.a also defines; its numerics are not checked, so it
+        // may take either copy. The exactness binaries never reference kernels-sys.
+        println!("cargo:rustc-link-arg-bin=flash-m0=-Wl,--allow-multiple-definition");
+    }
     println!("cargo:rerun-if-changed={}", csrc.display());
     println!("cargo:rerun-if-changed={}", prod.join("MANIFEST").display());
     println!("cargo:rerun-if-changed={}", prod.join("lib").display());

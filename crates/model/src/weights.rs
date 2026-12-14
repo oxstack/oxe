@@ -76,6 +76,9 @@ impl Mapping {
         if ptr == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
+        #[cfg(target_os = "macos")]
+        let _ = hugepages;
+        #[cfg(target_os = "linux")]
         if hugepages {
             // SAFETY: advisory on our own mapping.
             unsafe { libc::madvise(ptr, len, libc::MADV_HUGEPAGE) };
@@ -903,11 +906,17 @@ pub enum Backing {
 pub const AUTO_THP_HEADROOM_BYTES: u64 = 2 << 30;
 
 /// Linux `MemAvailable` in bytes from `/proc/meminfo`, if readable.
+#[cfg(target_os = "linux")]
 pub fn mem_available_bytes() -> Option<u64> {
     let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
     parse_mem_available_bytes(&txt)
 }
 
+#[cfg(target_os = "macos")]
+pub fn mem_available_bytes() -> Option<u64> {
+    sched::available_memory().ok()
+}
+#[cfg(any(test, target_os = "linux"))]
 fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
@@ -1518,6 +1527,7 @@ impl WeightStore {
 
         let (arena, data_off) = match opt.backing {
             Backing::File => {
+                #[cfg(target_os = "linux")]
                 if opt.thp_collapse {
                     map.advise(libc::MADV_HUGEPAGE);
                     map.advise(25 /* MADV_COLLAPSE */);
@@ -1814,6 +1824,9 @@ fn lock_arena(m: &Mapping) -> Result<(), String> {
     ))
 }
 
+#[cfg(target_os = "macos")]
+fn fadvise_dontneed(_: &File, _: i64, _: i64) {}
+#[cfg(target_os = "linux")]
 fn fadvise_dontneed(f: &File, off: i64, len: i64) {
     use std::os::unix::io::AsRawFd;
     // SAFETY: advisory syscall on our own fd.
