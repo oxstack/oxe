@@ -100,7 +100,7 @@ inline float rotate_pair(float x, float2 angle, uint lane) {
     return x * angle.x + ((lane & 1) ? other : -other) * angle.y;
 }
 
-// b = {prefix, layer, capacity, unused}. Rotate adjacent pairs.
+// b = {prefix, layer, capacity, attention SIMD groups}. Rotate adjacent pairs.
 kernel void rotate_cache(device const float *q, device const float *k, device const float *v,
                          device Block *kv, constant uint4 &b, device Block *query, device const float2 *rope,
                          uint2 p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
@@ -118,14 +118,18 @@ kernel void rotate_cache(device const float *q, device const float *k, device co
 
 kernel void attend(device const Block *q, device const Block *kv, device float *out,
                    constant uint4 &b, uint2 p [[threadgroup_position_in_grid]],
+                   threadgroup float *scores [[threadgroup(0)]],
+                   uint group [[simdgroup_index_in_threadgroup]],
                    uint lane [[thread_index_in_simdgroup]]) {
     uint head = p.y * 48 + p.x;
     q += head * 4;
     kv += b.y * b.z * 64 + (p.x / 6) * 4;
-    threadgroup float scores[512];
+    // Split keys across groups, then split PV by output channel.
+    // A single head never spills its attention weights to device memory.
+    threadgroup float peaks[4];
     float peak = -INFINITY;
     uint n = b.x + p.y + 1;
-    for (uint j = 0; j < n; j++) {
+    for (uint j = group; j < n; j += b.w) {
         float score = 0;
         for (uint i = 0; i < 4; ++i) {
             device const Block &key = kv[j * 64 + i];
@@ -136,24 +140,30 @@ kernel void attend(device const Block *q, device const Block *kv, device float *
         if (lane == 0) scores[j] = score;
         peak = max(peak,score);
     }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    // oxe_w2_soft_exp rounds a four-score pairwise sum before adding
-    // it to a wide accumulator. Masked scores contribute positive zero.
-    float2 total = 0;
-    for (uint j = lane*4; j < n; j += 128) {
-        float4 terms = 0;
-        for (uint r = 0; r < 4 && j+r < n; ++r) {
-            terms[r] = exp_arm(scores[j+r] - peak);
-            scores[j+r] = terms[r];
+    if (lane == 0) peaks[group] = peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (group == 0) {
+        for (uint g = 1; g < b.w; ++g) peak = max(peak, peaks[g]);
+        // oxe_w2_soft_exp rounds a four-score pairwise sum before adding
+        // it to a wide accumulator. Masked scores contribute positive zero.
+        float2 total = 0;
+        for (uint j = lane*4; j < n; j += 128) {
+            float4 terms = 0;
+            for (uint r = 0; r < 4 && j+r < n; ++r) {
+                terms[r] = exp_arm(scores[j+r] - peak);
+                scores[j+r] = terms[r];
+            }
+            total = add_pair(total,float2((terms.x+terms.y)+(terms.z+terms.w),0));
         }
-        total = add_pair(total,float2((terms.x+terms.y)+(terms.z+terms.w),0));
+        for (uint delta = 16; delta; delta >>= 1)
+            total = add_pair(total,simd_shuffle_xor(total,delta));
+        float inv = quotient(1.f,total.x);
+        inv += (fma(-inv,total.x,1.f) - inv*total.y) / total.x;
+        if (lane == 0) peaks[0] = inv;
     }
-    for (uint delta = 16; delta; delta >>= 1)
-        total = add_pair(total,simd_shuffle_xor(total,delta));
-    float inv = quotient(1.f,total.x);
-    inv += (fma(-inv,total.x,1.f) - inv*total.y) / total.x;
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = 0; i < 4; ++i) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = peaks[0];
+    for (uint i = group; i < 4; i += b.w) {
         float sum = 0;
         // The CPU assigns KV8 PV work in 256-position chunks, then
         // merges the independently rounded partials in position order.
@@ -304,4 +314,88 @@ kernel void group_eight(device const uchar *w, device const char *x, device floa
                        constant uint4 &shape, uint2 pos [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
     q8_group<8>(w,x,out,shape,pos,lane);
+}
+
+// Research matrix path only. One SIMD group owns eight consecutive queries
+// for one head. Stream 32 positions at a time, keeping the unnormalized
+// output in registers and the online softmax state in the first eight lanes.
+// Shape = {prefix, layer, capacity, live rows}. KV remains in decode format.
+kernel void flash_prefill(device const Block *q, device const Block *kv, device float *out,
+                           constant uint4 &b, uint2 tile [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half queries[8*128], panel[32*128], prob[8*32];
+    threadgroup float scores[8*32], pv[8*128], factor[8];
+    uint start = tile.y * 8;
+    uint end = b.x + min(start + 8, b.w);
+    kv += b.y * b.z * 64 + tile.x / 6 * 4;
+    float result[32] = {};
+    for (uint i = 0; i < 32; ++i) {
+        uint t = min(start + i/4, b.w - 1);
+        device const Block &src = q[(t*48 + tile.x)*4 + i%4];
+        queries[i*32 + lane] = half(src.code[lane]) * src.scale;
+    }
+    float peak = -INFINITY, mass = 0;
+    for (uint base = 0; base < end; base += 32) {
+        for (uint i = 0; i < 128; ++i) {
+            uint t = base + i/4;
+            device const Block &src = kv[min(t, end-1)*64 + i%4];
+            panel[i*32 + lane] = half(src.code[lane]) * src.scale;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 dots[4];
+        for (uint j = 0; j < 4; ++j)
+            dots[j] = make_filled_simdgroup_matrix<float,8,8>(0.f);
+        for (uint k = 0; k < 128; k += 8) {
+            simdgroup_half8x8 a, key;
+            simdgroup_load(a, queries+k, 128);
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_load(key, panel+j*8*128+k, 128, ulong2(0), true);
+                simdgroup_multiply_accumulate(dots[j], a, key, dots[j]);
+            }
+        }
+        for (uint j = 0; j < 4; ++j)
+            simdgroup_store(dots[j], scores+j*8, 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane < 8) {
+            uint visible = min(end, b.x + start + lane + 1);
+            uint count = visible > base ? min(32u, visible - base) : 0;
+            float prev = peak;
+            for (uint j = 0; j < count; ++j)
+                peak = max(peak, scores[lane*32+j] * rsqrt(128.f));
+            float scale = exp(prev-peak);
+            factor[lane] = scale;
+            mass *= scale;
+            for (uint j = 0; j < 32; ++j) {
+                float value = j < count ? exp(scores[lane*32+j] * rsqrt(128.f) - peak) : 0.f;
+                mass += value;
+                prob[lane*32+j] = half(value);
+            }
+        }
+        for (uint i = 0; i < 128; ++i) {
+            uint t = base + i/4;
+            device const Block &src = kv[min(t, end-1)*64 + 32 + i%4];
+            panel[i*32 + lane] = half(src.code[lane]) * src.scale;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint col = 0; col < 128; col += 8) {
+            auto sum = make_filled_simdgroup_matrix<float,8,8>(0.f);
+            for (uint j = 0; j < 32; j += 8) {
+                simdgroup_half8x8 a, v;
+                simdgroup_load(a, prob+j, 32);
+                simdgroup_load(v, panel+j*128+col, 128);
+                simdgroup_multiply_accumulate(sum, a, v, sum);
+            }
+            simdgroup_store(sum, pv+col, 128);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0; i < 32; ++i)
+            result[i] = fma(result[i], factor[i/4], pv[i*32+lane]);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 32; ++i) {
+        uint t = start + i/4;
+        float norm = simd_shuffle(mass, i/4);
+        if (t < b.w)
+            out[(t*48+tile.x)*128 + i%4*32 + lane] = result[i] / norm;
+    }
 }

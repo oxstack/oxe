@@ -1,0 +1,173 @@
+// Run from the repo root after building with
+// clang++ -O2 -std=c++17 -fobjc-arc -framework Foundation -framework Metal tools/lab/macos/metal_prefill.mm
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <algorithm>
+#include <cmath>
+#include <random>
+#include <vector>
+
+struct Block {
+    __fp16 scale;
+    int8_t codes[32];
+};
+static_assert(sizeof(Block) == 34);
+
+// CPU control follows the four-vector reduction in fg_gdn_slab4_step.
+static float reduce16(const float *a) {
+    float r[4];
+    for (int i = 0; i < 4; ++i)
+        r[i] = (a[i]+a[i+8]) + (a[i+4]+a[i+12]);
+    return (r[0]+r[1]) + (r[2]+r[3]);
+}
+
+static bool check_gdn(id<MTLDevice> dev, id<MTLCommandQueue> queue, MTLCompileOptions *options) {
+    NSError *err = nil;
+    auto source = [NSString stringWithContentsOfFile:@"crates/metal/src/gdn.metal"
+                                            encoding:NSUTF8StringEncoding error:&err];
+    if (!source) return false;
+    auto lib = [dev newLibraryWithSource:source options:options error:&err];
+    auto fn = [lib newFunctionWithName:@"gdn_prefill"];
+    auto pipe = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+    if (!pipe || pipe.threadExecutionWidth != 32) {
+        NSLog(@"%@", err);
+        return false;
+    }
+    constexpr unsigned rows = 37;
+    std::mt19937 rng(73);
+    std::vector<float> q(rows*2048), k(q.size()), v(rows*4096), gates(rows*64);
+    std::vector<float> state(32*128*128), out(v.size());
+    for (auto *vec : {&q,&k,&v,&state})
+        for (float &x : *vec) x = (int(rng()%255)-127)/1024.f;
+    for (unsigned i = 0; i < gates.size(); i += 2) {
+        gates[i] = std::exp(-float(rng()%127)/512.f);
+        gates[i+1] = (rng()%256)/256.f;
+    }
+    auto cmd = [queue commandBuffer];
+    auto enc = [cmd computeCommandEncoder];
+    if (!enc) return false;
+    [enc setComputePipelineState:pipe];
+    id<MTLBuffer> buffers[6];
+    unsigned index = 0;
+    for (auto *vec : {&q,&k,&v,&gates,&state,&out}) {
+        buffers[index] = [dev newBufferWithBytes:vec->data() length:vec->size()*sizeof(float)
+                                         options:MTLResourceStorageModeShared];
+        if (!buffers[index]) return false;
+        [enc setBuffer:buffers[index] offset:0 atIndex:index];
+        ++index;
+    }
+    [enc setBytes:&rows length:sizeof(rows) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(64,32,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    [enc endEncoding];
+    [cmd commit];
+    for (unsigned t = 0; t < rows; ++t) {
+        for (unsigned h = 0; h < 32; ++h) {
+            unsigned x = (t*16+h%16)*128;
+            for (unsigned r = 0; r < 128; ++r) {
+                unsigned y = (t*32+h)*128+r;
+                float *s = state.data() + (h*128+r)*128;
+                float kdot[16] = {}, qdot[16] = {};
+                for (unsigned i = 0; i < 128; ++i) {
+                    s[i] *= gates[(t*32+h)*2];
+                    kdot[i%16] = std::fma(s[i],k[x+i],kdot[i%16]);
+                }
+                float delta = (v[y]-reduce16(kdot))*gates[(t*32+h)*2+1];
+                for (unsigned i = 0; i < 128; ++i) {
+                    s[i] = std::fma(k[x+i],delta,s[i]);
+                    qdot[i%16] = std::fma(s[i],q[x+i],qdot[i%16]);
+                }
+                out[y] = reduce16(qdot)*(1.f/std::sqrt(128.f));
+            }
+        }
+    }
+    [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+    return !memcmp(buffers[4].contents,state.data(),state.size()*sizeof(float)) &&
+           !memcmp(buffers[5].contents,out.data(),out.size()*sizeof(float));
+}
+
+int main() {
+    @autoreleasepool {
+        auto dev = MTLCreateSystemDefaultDevice();
+        NSError *err = nil;
+        auto src = [NSString stringWithContentsOfFile:@"crates/metal/src/graph.metal"
+                                             encoding:NSUTF8StringEncoding error:&err];
+        if (!src) return 1;
+        auto options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        auto lib = [dev newLibraryWithSource:src options:options error:&err];
+        auto fn = [lib newFunctionWithName:@"flash_prefill"];
+        auto pipeline = fn ? [dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+        if (!pipeline || pipeline.threadExecutionWidth != 32) {
+            NSLog(@"%@", err);
+            return 1;
+        }
+        auto queue = [dev newCommandQueue];
+        if (!check_gdn(dev, queue, options)) return 1;
+        puts("GDN state and output match bitwise");
+        std::mt19937 rng(42);
+        // Include a partially visible final key tile, an unaligned prefix,
+        // all GQA heads, and both sides of the old capacity boundary.
+        for (unsigned prefix : {0u, 5u, 499u, 2401u, 4059u}) {
+            constexpr unsigned rows = 37;
+            unsigned n = prefix + rows;
+            std::vector<Block> query(rows*192), kv(n*64);
+            for (auto *blocks : {&query, &kv}) {
+                for (auto &b : *blocks) {
+                    b.scale = (1 + rng()%8) / 512.f;
+                    for (auto &c : b.codes) c = int(rng()%255) - 127;
+                }
+            }
+            auto buffer = [&](std::vector<Block> &x) {
+                return [dev newBufferWithBytes:x.data() length:x.size()*sizeof(Block)
+                                       options:MTLResourceStorageModeShared];
+            };
+            auto q = buffer(query), cache = buffer(kv);
+            auto output = [dev newBufferWithLength:rows*6144*sizeof(float) options:MTLResourceStorageModeShared];
+            auto cmd = [queue commandBuffer];
+            auto enc = [cmd computeCommandEncoder];
+            if (!q || !cache || !output || !enc) return 1;
+            unsigned args[] = {prefix, 0, n, rows};
+            [enc setComputePipelineState:pipeline];
+            [enc setBuffer:q offset:0 atIndex:0];
+            [enc setBuffer:cache offset:0 atIndex:1];
+            [enc setBuffer:output offset:0 atIndex:2];
+            [enc setBytes:args length:sizeof(args) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(48,(rows+7)/8,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted) return 1;
+            double worst = 0;
+            for (unsigned t : {0u, 7u, 8u, 31u, 32u, rows-1}) {
+                for (unsigned h = 0; h < 48; ++h) {
+                    double sum[128] = {}, mass = 0;
+                    for (unsigned j = 0; j <= prefix+t; ++j) {
+                        const Block *k = &kv[j*64+h/6*4];
+                        double dot = 0;
+                        for (unsigned i = 0; i < 4; ++i) {
+                            auto &a = query[(t*48+h)*4+i];
+                            int d = 0;
+                            for (int c = 0; c < 32; ++c) d += a.codes[c]*k[i].codes[c];
+                            dot += double(d)*a.scale*k[i].scale;
+                        }
+                        double p = std::exp(dot/std::sqrt(128.));
+                        mass += p;
+                        for (int c = 0; c < 128; ++c) {
+                            auto &v = k[32+c/32];
+                            sum[c] += p*v.scale*v.codes[c%32];
+                        }
+                    }
+                    for (int c = 0; c < 128; ++c) {
+                        float y = static_cast<float *>(output.contents)[(t*48+h)*128+c];
+                        if (!std::isfinite(y)) return 1;
+                        worst = std::max(worst, std::abs(y-sum[c]/mass));
+                    }
+                }
+            }
+            printf("prefix=%u max_abs=%.8f\n", prefix, worst);
+            if (worst > 0.001) return 1;
+        }
+    }
+}
