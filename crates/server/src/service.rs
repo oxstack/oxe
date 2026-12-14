@@ -1034,6 +1034,60 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
     api_key_hash: u64,
     header_mode: Option<&str>,
 ) -> Reply {
+    handle_for_tenant(
+        st,
+        method,
+        path,
+        query,
+        body,
+        session,
+        turn_kind,
+        ephemeral,
+        hints,
+        Tenant::KeyHash(api_key_hash),
+        header_mode,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Tenant {
+    KeyHash(u64),
+    LocalLoopback,
+}
+
+impl Tenant {
+    fn scope<E: Engine>(
+        self,
+        st: &State<E>,
+        session: Option<&str>,
+        ephemeral: bool,
+    ) -> Option<crate::workspace_sam::WorkspaceSamScope> {
+        match self {
+            Self::KeyHash(hash) => st.sam_scope(hash, session, ephemeral),
+            Self::LocalLoopback => {
+                let mut scope = st.sam_scope(0, session, ephemeral)?;
+                scope.local_loopback = true;
+                Some(scope)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_for_tenant<E: Engine>(
+    st: Arc<State<E>>,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+    session: Option<String>,
+    turn_kind: Option<String>,
+    ephemeral: bool,
+    hints: Hints,
+    tenant: Tenant,
+    header_mode: Option<&str>,
+) -> Reply {
     let header_mode = header_mode.or_else(|| hints.fast_mode.then_some("fast"));
     // exact paths like llama-server (REVIEW S4: a trimmed `/v1/chat/completions/` ran as a chat
     // completion while the controller did not treat it as inference)
@@ -1060,7 +1114,7 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
                 Err(r) => return r,
             };
             if ephemeral {
-                v1_completion(st, b, None, true, false, 0, header_mode).await
+                v1_completion(st, b, None, true, false, tenant, header_mode).await
             } else {
                 v1_completion(
                     st,
@@ -1068,7 +1122,7 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
                     session,
                     false,
                     hints.snapshot_keep,
-                    api_key_hash,
+                    tenant,
                     header_mode,
                 )
                 .await
@@ -1489,7 +1543,7 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
                 if ephemeral { None } else { session },
                 ephemeral,
                 hints.snapshot_keep && !ephemeral,
-                if ephemeral { 0 } else { api_key_hash },
+                tenant,
                 header_mode,
             )
             .await
@@ -1500,7 +1554,7 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
                 Err(r) => return r,
             };
             if ephemeral {
-                chat_completion(st, b, None, None, true, false, 0, header_mode).await
+                chat_completion(st, b, None, None, true, false, tenant, header_mode).await
             } else {
                 chat_completion(
                     st,
@@ -1509,7 +1563,7 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
                     turn_kind,
                     false,
                     hints.snapshot_keep,
-                    api_key_hash,
+                    tenant,
                     header_mode,
                 )
                 .await
@@ -2141,7 +2195,7 @@ async fn completion<E: Engine>(
     session: Option<String>,
     ephemeral: bool,
     snapshot_keep: bool,
-    api_key_hash: u64,
+    tenant: Tenant,
     header_mode: Option<&str>,
 ) -> Reply {
     if let Some(m) = unsupported_constraint(&b) {
@@ -2158,7 +2212,7 @@ async fn completion<E: Engine>(
     gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;
     gp.session = session.clone();
-    gp.sam_scope = st.sam_scope(api_key_hash, session.as_deref(), ephemeral);
+    gp.sam_scope = tenant.scope(&st, session.as_deref(), ephemeral);
     let prompt_json = b
         .get("prompt")
         .cloned()
@@ -2306,7 +2360,7 @@ async fn v1_completion<E: Engine>(
     session: Option<String>,
     ephemeral: bool,
     snapshot_keep: bool,
-    api_key_hash: u64,
+    tenant: Tenant,
     header_mode: Option<&str>,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
@@ -2388,7 +2442,7 @@ async fn v1_completion<E: Engine>(
     gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;
     gp.session = session.clone();
-    gp.sam_scope = st.sam_scope(api_key_hash, session.as_deref(), ephemeral);
+    gp.sam_scope = tenant.scope(&st, session.as_deref(), ephemeral);
     let t_tok = std::time::Instant::now();
     let prompt = match st.tokenize_prompt(&prompt_json, true) {
         Ok(p) => p,
@@ -2538,7 +2592,7 @@ async fn chat_completion<E: Engine>(
     turn_kind: Option<String>,
     ephemeral: bool,
     snapshot_keep: bool,
-    api_key_hash: u64,
+    tenant: Tenant,
     header_mode: Option<&str>,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
@@ -2600,7 +2654,7 @@ async fn chat_completion<E: Engine>(
     };
     gp.tokenize_ms = crate::generate::ms_since(t_tok);
     gp.ephemeral = ephemeral;
-    gp.sam_scope = st.sam_scope(api_key_hash, session.as_deref(), ephemeral);
+    gp.sam_scope = tenant.scope(&st, session.as_deref(), ephemeral);
     let echo_json = (echo.blocks > 0).then(|| echo.to_json());
     // HISTORY-REWRITE: the history turns fed as rendered, kept after the request (EchoStore::adopt)
     let adopt = (!echo.unspliced.is_empty()).then(|| {
