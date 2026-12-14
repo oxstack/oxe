@@ -4602,7 +4602,8 @@ impl Qwen4Engine {
         self.spec_hbuf.resize(n * h_dim, 0.0);
 
         if surv_len > 0 {
-            self.ctx.set_verify_survival(&surv_arr[..surv_len]);
+            let greedy = !need_all_logits && choose.is_none() && !self.is_fast_mode_active();
+            self.ctx.arm_verify(&surv_arr[..surv_len], greedy);
         } else {
             self.ctx.set_verify_survival(&[]);
         }

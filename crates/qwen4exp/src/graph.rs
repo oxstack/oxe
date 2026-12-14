@@ -305,7 +305,7 @@ kernel_decls! {
     fn fg_ctx_dflash_taps_n(c: *const FgCtx) -> c_int;
     fn fg_ctx_dflash_taps_dim(c: *const FgCtx) -> c_int;
     fn fg_ctx_dflash_taps_ptr(c: *const FgCtx) -> *const f32;
-    fn fg_ctx_set_verify_survival(c: *mut FgCtx, surv: *const f32, n: c_int);
+    fn fg_ctx_set_verify_survival(c: *mut FgCtx, surv: *const f32, n: c_int, witness: bool);
     fn fg_ctx_active_lanes(c: *const FgCtx) -> c_int;
     fn fg_ctx_active_lanes_ptr(c: *mut FgCtx) -> *mut i32;
     fn fg_ctx_drop_layer(c: *const FgCtx) -> c_int;
@@ -1657,13 +1657,21 @@ impl GraphCtx {
 
     /// Arm 100% lossless Progressive Mid-Verify Lane Dropping for the next linear verify call.
     pub fn set_verify_survival(&mut self, surv: &[f32]) {
+        self.arm_verify(surv, false)
+    }
+
+    /// Only strict greedy verification may discard unreachable argmax rows.
+    pub fn arm_verify(&mut self, surv: &[f32], strict_greedy: bool) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let witness = strict_greedy
+            && *ON.get_or_init(|| std::env::var("OXE_REJECT_WITNESS").as_deref() == Ok("on"));
         let ptr = if surv.is_empty() {
             std::ptr::null()
         } else {
             surv.as_ptr()
         };
         // SAFETY: valid context and slice.
-        unsafe { fg_ctx_set_verify_survival(self.c, ptr, surv.len() as c_int) };
+        unsafe { fg_ctx_set_verify_survival(self.c, ptr, surv.len() as c_int, witness) };
     }
 
     /// Number of verify lanes that actually survived mid-verify lane dropping in the last verify call.

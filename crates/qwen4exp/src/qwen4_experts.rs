@@ -2523,6 +2523,7 @@ pub struct Qwen4Experts {
     npu: Option<*const crate::npu_prefill::Qwen4NpuPrefill>,
     verify_active_lanes: *mut std::sync::atomic::AtomicI32,
     verify_drop_layer: *mut std::sync::atomic::AtomicI32,
+    route_forest: bool,
     verify_lane_surv: *const f32,
     verify_drop_enabled: *const u8,
     routes: RouteCapture,
@@ -3622,6 +3623,7 @@ impl Qwen4Experts {
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
             verify_drop_layer: std::ptr::null_mut(),
+            route_forest: kernels_sys::forest::enabled(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             routes: RouteCapture::default(),
@@ -4091,21 +4093,22 @@ impl Qwen4Experts {
             return cur;
         }
         let surv = std::slice::from_raw_parts(self.verify_lane_surv, cur);
+        let routes = |t: usize| -> [i32; TOP_K] {
+            // Same strided router output as the expert callback, within cur <= nt.
+            let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
+            std::array::from_fn(|s| *row.add(s))
+        };
+        if self.route_forest {
+            return kernels_sys::forest::priced_width(surv, routes, |e| {
+                pool.all_warm || pool.is_resident(e)
+            })
+            .max(2);
+        }
         decide_mid_verify_active_lanes(
             cur,
             pool.all_warm,
             surv,
-            |t| {
-                let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
-                std::array::from_fn(|s| {
-                    let e = *row.add(s);
-                    if e < 0 {
-                        EXPERTS
-                    } else {
-                        e as usize
-                    }
-                })
-            },
+            |t| routes(t).map(|e| e as usize),
             |e| pool.is_resident(e),
         )
     }
@@ -10200,6 +10203,7 @@ mod mid_verify_tests {
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
             verify_drop_layer: std::ptr::null_mut(),
+            route_forest: kernels_sys::forest::enabled(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             routes: RouteCapture::default(),
@@ -11552,6 +11556,7 @@ mod tests {
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
             verify_drop_layer: std::ptr::null_mut(),
+            route_forest: kernels_sys::forest::enabled(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             routes: RouteCapture::default(),
@@ -11951,6 +11956,7 @@ mod tests {
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
             verify_drop_layer: std::ptr::null_mut(),
+            route_forest: kernels_sys::forest::enabled(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             routes: RouteCapture::default(),
@@ -12318,10 +12324,15 @@ mod tests {
             assert!(want.iter().all(|v| v.is_finite()));
 
             for all_warm in [true, false] {
-                for do_drop in [false, true] {
+                for (do_drop, priced) in [(false, false), (true, false), (true, true)] {
+                    exp.route_forest = priced;
                     // Only full-residency `all_warm=true` triggers `delta_exp >= 6` with all experts resident;
                     // for `all_warm=false` with all experts resident, `delta_miss == 0` so no drop occurs.
-                    let expect_nt = if all_warm && do_drop { drop_at } else { nt };
+                    let expect_nt = if (all_warm || priced) && do_drop {
+                        drop_at
+                    } else {
+                        nt
+                    };
                     unsafe {
                         let surv_mut = &mut *lane_surv.get();
                         for (t, slot) in surv_mut.iter_mut().enumerate() {
@@ -12834,6 +12845,7 @@ mod tests {
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
             verify_drop_layer: std::ptr::null_mut(),
+            route_forest: kernels_sys::forest::enabled(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             routes: RouteCapture::default(),
@@ -13778,6 +13790,7 @@ mod tests {
             npu: None,
             verify_active_lanes: std::ptr::null_mut(),
             verify_drop_layer: std::ptr::null_mut(),
+            route_forest: kernels_sys::forest::enabled(),
             verify_lane_surv: std::ptr::null(),
             verify_drop_enabled: std::ptr::null(),
             routes: RouteCapture::default(),
