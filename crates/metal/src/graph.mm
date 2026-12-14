@@ -30,10 +30,13 @@ enum Op {
     Q8Wide,
     Matrix,
     MatrixVerify,
+    Flash,
     Count
 };
-constexpr unsigned Capacity = 512, Rows = 512, Tensors = 3 + 22 * 9;
+constexpr unsigned Tensors = 3 + 22 * 9;
 struct Graph {
+    unsigned capacity;
+    Buffer tokenIds;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline[Count];
     Buffer arena;
@@ -41,7 +44,10 @@ struct Graph {
     uint32_t dims[Tensors][3];
     Buffer taps, rope, x, norm, packed, q, k, v, context, kv, gate, up, delta, logits, ids;
 
-    bool setup(const char *source, const Tensor *t, const float *angles, void *mapping, size_t length) {
+    bool setup(const char *source, const Tensor *t, const float *angles, void *mapping, size_t length, unsigned rows) {
+        if (rows < 512 || rows > 4096 || rows % 64)
+            return false;
+        capacity = rows;
         auto device = MTLCreateSystemDefaultDevice();
         if (!device.hasUnifiedMemory || device.recommendedMaxWorkingSetSize < (8ull << 30))
             return false;
@@ -58,7 +64,7 @@ struct Graph {
         NSArray *names = @[
             @"embed", @"rms", @"pack_act", @"rotate_cache", @"attend", @"residual", @"swiglu", @"winner",
             @"paired_one", @"paired_four", @"group_one", @"group_four", @"tap_hidden", @"paired_eight",
-            @"group_eight", @"matrix_panel", @"matrix_verify"
+            @"group_eight", @"matrix_panel", @"matrix_verify", @"flash_prefill"
         ];
         for (unsigned i = 0; i < Count; ++i) {
             auto fn = [lib newFunctionWithName:names[i]];
@@ -93,21 +99,24 @@ struct Graph {
             dims[i][2] = t[i].n;
         }
         auto alloc = [&](Buffer __strong &b, size_t width) {
-            b = [device newBufferWithLength:Rows * width * 4 options:MTLResourceStorageModeShared];
+            b = [device newBufferWithLength:capacity * width * 4 options:MTLResourceStorageModeShared];
             return b != nil;
         };
         rope = [device newBufferWithBytes:angles
-                                   length:Capacity * 128 * 4
+                                   length:capacity * 128 * 4
                                   options:MTLResourceStorageModeShared];
-        kv = [device newBufferWithLength:44 * Capacity * 64 * 34 options:MTLResourceStorageModeShared];
-        return rope && kv && alloc(taps, 5 * 3072) && alloc(x, 3072) && alloc(norm, 3072) &&
+        kv = [device newBufferWithLength:44 * capacity * 64 * 34 options:MTLResourceStorageModeShared];
+        logits = [device newBufferWithLength:8 * 166144 * 4 options:MTLResourceStorageModeShared];
+        return rope && kv && logits && alloc(tokenIds, 1) && alloc(taps, 5 * 3072) && alloc(x, 3072) && alloc(norm, 3072) &&
                alloc(packed, 10752) && alloc(q, 6144) && alloc(k, 1024) && alloc(v, 1024) &&
                alloc(context, 6144) && alloc(gate, 10752) && alloc(up, 10752) && alloc(delta, 3072) &&
-               alloc(logits, 8 * 166144 / Rows) && alloc(ids, 1);
+               alloc(ids, 1);
     }
 
     bool run(const uint32_t *tokens, unsigned rows, unsigned prefix, uint32_t *next, float *audit,
-             float *features, void *ctx, void (*prepare)(void *), bool matrixVerify) {
+             float *features, void *ctx, void (*prepare)(void *), bool matrixVerify, bool integerPrefill) {
+        if (!rows || prefix > capacity || rows > capacity - prefix)
+            return false;
         auto cmd = [queue commandBuffer];
         auto enc = [cmd computeCommandEncoder];
         if (!enc)
@@ -130,7 +139,7 @@ struct Graph {
         unsigned finalOffset = rows > 8 ? (rows-1)*3072*4 : 0;
         auto project = [&](unsigned i, Buffer input, Buffer dest, bool reuse = false) {
             auto d = dims[i];
-            if ((rows > 8 || (matrixVerify && rows == 8)) && i != 2) {
+            if (((rows > 8 && !integerPrefill) || (matrixVerify && rows == 8)) && i != 2) {
                 bind(rows == 8 ? MatrixVerify : Matrix, {arena, input, dest});
                 [enc setBufferOffset:offsets[i] atIndex:0];
                 uint32_t panel[] = {d[0], d[1], d[2], rows};
@@ -143,7 +152,11 @@ struct Graph {
                 return;
             }
             bool eight = d[0] == 8;
-            uint32_t shape[] = {d[0], d[1] / (eight ? 32u : 256u), d[2], rows};
+            // pack_act interleaves eight rows per block. The final group
+            // can read padding only within the 64-row-aligned workspace.
+            // Its unused outputs never enter attention or the final head.
+            unsigned width = rows > 8 ? 8 : rows;
+            uint32_t shape[] = {d[0], d[1] / (eight ? 32u : 256u), d[2], width};
             if (!reuse) {
                 bind(Pack, {input, packed});
                 if (i == 2 && finalOffset)
@@ -160,16 +173,20 @@ struct Graph {
                  {arena, packed, dest});
             [enc setBufferOffset:offsets[i] atIndex:0];
             [enc setBytes:shape length:sizeof(shape) atIndex:3];
-            send(d[2] / 8);
+            send(d[2] / 8, (rows + width - 1) / width);
         };
         bind(Embed, {arena, x});
         [enc setBufferOffset:offsets[0] atIndex:0];
-        [enc setBytes:tokens length:rows * sizeof(*tokens) atIndex:2];
+        // setBytes has a 4 KiB limit. Submissions are synchronous, so
+        // the same shared allocation can hold the next prompt.
+        memcpy(tokenIds.contents, tokens, rows * sizeof(*tokens));
+        [enc setBuffer:tokenIds offset:0 atIndex:2];
         send(96, rows);
         unsigned tapIndex = 0;
         for (unsigned l = 0; l < 44; ++l) {
             unsigned i = 3 + (l % 22) * 9;
-            uint32_t args[] = {prefix, l, Capacity, 0};
+            unsigned groups = rows > 8 && prefix + rows > 256 ? 4 : 1;
+            uint32_t args[] = {prefix, l, capacity, groups};
             rms(i, norm);
             project(i + 1, norm, q);
             project(i + 2, norm, k, dims[i + 1][0] == dims[i + 2][0]);
@@ -179,9 +196,18 @@ struct Graph {
             [enc setBuffer:packed offset:0 atIndex:5];
             [enc setBuffer:rope offset:0 atIndex:6];
             send(192, rows);
-            bind(Attention, {packed, kv, context});
-            [enc setBytes:args length:sizeof(args) atIndex:3];
-            send(48, rows);
+            if (rows > 8 && !integerPrefill) {
+                bind(Flash, {packed, kv, context});
+                args[3] = rows;
+                [enc setBytes:args length:sizeof(args) atIndex:3];
+                send(48, (rows + 7) / 8);
+            } else {
+                bind(Attention, {packed, kv, context});
+                [enc setBytes:args length:sizeof(args) atIndex:3];
+                [enc setThreadgroupMemoryLength:((prefix + rows + 3) & ~3u) * sizeof(float) atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(48, rows, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32 * groups, 1, 1)];
+            }
             project(i + 4, context, delta);
             bind(Add, {x, delta});
             send(rows * 96);
@@ -240,17 +266,17 @@ struct Graph {
 };
 
 extern "C" Graph *oxe_graph_open(const char *source, const Tensor *weights, const float *angles,
-                                 void *mapping, size_t length) {
+                                 void *mapping, size_t length, unsigned rows) {
     @autoreleasepool {
         std::unique_ptr<Graph> g(new (std::nothrow) Graph{});
-        return g && g->setup(source, weights, angles, mapping, length) ? g.release() : nullptr;
+        return g && g->setup(source, weights, angles, mapping, length, rows) ? g.release() : nullptr;
     }
 }
 extern "C" bool oxe_graph_run(Graph *g, const uint32_t *tokens, unsigned rows, unsigned prefix,
                               uint32_t *next, float *logits, float *features, void *ctx,
-                              void (*prepare)(void *), bool matrixVerify) {
+                              void (*prepare)(void *), bool matrixVerify, bool integerPrefill) {
     @autoreleasepool {
-        return g->run(tokens, rows, prefix, next, logits, features, ctx, prepare, matrixVerify);
+        return g->run(tokens, rows, prefix, next, logits, features, ctx, prepare, matrixVerify, integerPrefill);
     }
 }
 extern "C" void oxe_graph_drop(Graph *g) { delete g; }
@@ -259,7 +285,7 @@ extern "C" void oxe_graph_drop(Graph *g) { delete g; }
 // plane in [head][position][4 Q8_0 blocks] order. No in-flight commands.
 extern "C" void oxe_graph_seed(Graph *g, unsigned layer, unsigned n, const uint8_t *k,
                                const uint8_t *v) {
-    auto dst = static_cast<uint8_t *>(g->kv.contents) + layer * Capacity * 64 * 34;
+    auto dst = static_cast<uint8_t *>(g->kv.contents) + layer * g->capacity * 64 * 34;
     for (unsigned t = 0; t < n; ++t) {
         for (unsigned h = 0; h < 8; ++h) {
             size_t src = (h * n + t) * 136;

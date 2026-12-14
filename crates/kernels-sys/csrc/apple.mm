@@ -7,12 +7,14 @@ struct Panel {
     float *out;
     size_t wbytes, abytes;
     uint32_t shape[4];
+    const void *routes;
+    size_t routeBytes;
 };
 
 struct Executor {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pipeline[8];
+    id<MTLComputePipelineState> pipeline[9];
 
     explicit Executor(const char *source) {
         device = MTLCreateSystemDefaultDevice();
@@ -26,9 +28,9 @@ struct Executor {
                                         options:options
                                           error:&error];
         NSArray *names = @[
-            @"q4_decode", @"q4_dense", @"q4_lanes", @"q6_decode", @"q6_dense", @"q8_decode", @"q8_dense", @"matrix_panel"
+            @"q4_decode", @"q4_dense", @"q4_lanes", @"q6_decode", @"q6_dense", @"q8_decode", @"q8_dense", @"matrix_panel", @"routed_panel"
         ];
-        for (unsigned i = 0; i < 8; i++) {
+        for (unsigned i = 0; i < 9; i++) {
             if (lib)
                 pipeline[i] =
                     [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[i]]
@@ -75,14 +77,24 @@ extern "C" int oxe_panels(const char *source, const Panel *ops, size_t count) {
                 [enc endEncoding];
                 return 0;
             }
-            [enc setComputePipelineState:gpu.pipeline[op.shape[0] >= 7 ? 7 : op.shape[0]]];
+            [enc setComputePipelineState:gpu.pipeline[op.routes ? 8 : op.shape[0] >= 7 ? 7 : op.shape[0]]];
             [enc setBuffer:weights offset:offset atIndex:0];
             [enc setBuffer:acts offset:0 atIndex:1];
             [enc setBuffer:results[i] offset:0 atIndex:2];
             if (op.shape[0] >= 7) {
                 uint32_t args[] = {op.shape[0]-7, op.shape[1], op.shape[2], op.shape[3]};
+                if (op.routes) {
+                    auto tiles = [gpu.device newBufferWithBytes:op.routes length:op.routeBytes
+                                                        options:MTLResourceStorageModeShared];
+                    if (!tiles) {
+                        [enc endEncoding];
+                        return 0;
+                    }
+                    [enc setBuffer:tiles offset:0 atIndex:4];
+                    args[3] = uint32_t(op.abytes / (sizeof(float) * args[1]));
+                }
                 [enc setBytes:args length:sizeof(args) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(args[2]/64, args[3]/64, 1)
+                [enc dispatchThreadgroups:MTLSizeMake(args[2]/64, op.shape[3]/64, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 continue;
             }
