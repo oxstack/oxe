@@ -1,0 +1,145 @@
+#version 460
+#ifdef SUB
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#ifdef HALF
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#define V f16vec4
+#else
+#define V vec4
+#endif
+layout(binding=0,std430) readonly buffer A { V a[]; };
+layout(binding=1,std430) readonly buffer B { V b[]; };
+layout(binding=2,std430) writeonly buffer C { V c[]; };
+layout(push_constant) uniform Shape { int m; int k; int n; };
+
+#if defined(GEMM) || defined(CONV)
+// Four consecutive queries/pixels by four output channels per invocation.
+layout(local_size_x=8,local_size_y=8) in;
+void main(){
+    int i=int(gl_GlobalInvocationID.y)*4, j=int(gl_GlobalInvocationID.x);
+    V acc[4]=V[4](V(0),V(0),V(0),V(0));
+#ifdef CONV
+    for(int t=0;t<9;t++){
+        int y=i/m+t/3-1;
+        if(y<0||y>=m)continue;
+#else
+    int t=0;
+#endif
+        for(int z=0;z<k;z+=4){
+            int base=(t*k+z)*(n/4)+j;
+            V w0=b[base],w1=b[base+n/4],w2=b[base+2*n/4],w3=b[base+3*n/4];
+            for(int r=0;r<4;r++){
+#ifdef CONV
+                int x=i%m+r+t%3-1;
+                if(x<0||x>=m)continue;
+                int row=y*m+x;
+#else
+                int row=i+r;
+#endif
+                V u=a[(row*k+z)/4];
+                acc[r]=fma(u.xxxx,w0,acc[r]);
+                acc[r]=fma(u.yyyy,w1,acc[r]);
+                acc[r]=fma(u.zzzz,w2,acc[r]);
+                acc[r]=fma(u.wwww,w3,acc[r]);
+            }
+        }
+#ifdef CONV
+    }
+#endif
+    for(int r=0;r<4;r++)c[(i+r)*(n/4)+j]=acc[r];
+}
+#elif defined(SUB)
+// One 32-lane subgroup owns a query. Each lane keeps four output scalars.
+layout(local_size_x=32) in;
+void main(){
+    int i=int(gl_WorkGroupID.x),d=int(gl_SubgroupInvocationID);
+#ifdef WIDE
+    const int parts=2;
+#else
+    const int parts=1;
+#endif
+    vec4 q[parts],outv[parts];
+    for(int l=0;l<parts;l++){
+        q[l]=a[i*32*parts+d+32*l];
+        outv[l]=vec4(0);
+    }
+    float hi=-1e30,den=0;
+    for(int j=0;j<m;j+=8){
+        float s[8],h=hi;
+        for(int r=0;r<8;r++){
+            float dotq=0;
+            for(int l=0;l<parts;l++)dotq+=dot(q[l],b[(j+r)*32*parts+d+32*l]);
+            s[r]=subgroupAdd(dotq)*inversesqrt(128.0*parts);
+            h=max(h,s[r]);
+        }
+        float old=exp(hi-h);
+        den*=old;
+        for(int l=0;l<parts;l++)outv[l]*=old;
+        hi=h;
+        for(int r=0;r<8;r++){
+            float p=exp(s[r]-hi);
+            den+=p;
+            for(int l=0;l<parts;l++)outv[l]+=p*b[(m+j+r)*32*parts+d+32*l];
+        }
+    }
+    for(int l=0;l<parts;l++)c[i*32*parts+d+32*l]=outv[l]/den;
+}
+#elif defined(ATTN)
+// Online softmax with 32 queries sharing the key/value stream.
+// Q in A, K and V concatenated in B.
+layout(local_size_x=32) in;
+void main(){
+    int i=int(gl_GlobalInvocationID.x);
+    vec4 q[32],outv[32];
+    for(int d=0;d<32;d++){q[d]=a[i*32+d];outv[d]=vec4(0);}
+    float hi=-1e30,den=0;
+    for(int j=0;j<m;j++){
+        float s=0;
+        for(int d=0;d<32;d++)s+=dot(q[d],b[j*32+d]);
+        s*=inversesqrt(128.0);
+        float h=max(hi,s),old=exp(hi-h),p=exp(s-h);
+        den=den*old+p;
+        hi=h;
+        for(int d=0;d<32;d++)outv[d]=old*outv[d]+p*b[(m+j)*32+d];
+    }
+    for(int d=0;d<32;d++)c[i*32+d]=outv[d]/den;
+}
+#else
+layout(local_size_x=128) in;
+shared float partial[128];
+void main(){
+    int i=int(gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x), lane=int(gl_LocalInvocationID.x);
+    int width=k/4;
+    float ss=0;
+    for(int j=lane;j<width;j+=128){
+        vec4 v=a[i*width+j];
+        ss+=dot(v,v);
+    }
+    partial[lane]=ss;
+    barrier();
+    for(int s=64;s>0;s/=2){
+        if(lane<s)partial[lane]+=partial[lane+s];
+        barrier();
+    }
+    float inv=inversesqrt(partial[0]/float(k)+1e-6);
+    for(int j=lane;j<width;j+=128){
+        vec4 v=a[i*width+j]*inv;
+#ifdef NORM
+        c[i*width+j]=v;
+#elif defined(ADA)
+        c[i*width+j]=(v*(1+b[j])+b[j+width])*b[j+2*width];
+#else
+        // Precomputed cos,sin per axis and frequency.
+        int token=i/24;
+        int pos=j<16?token%64:token/64;
+        #ifdef ROPE3
+        if(j<8)pos=1;
+#endif
+        vec4 cs=b[pos*32+j];
+        c[i*width+j]=v*cs.xxzz+v.yxwz*vec4(-1,1,-1,1)*cs.yyww;
+#endif
+    }
+}
+#endif
