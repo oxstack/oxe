@@ -19,6 +19,7 @@
 #include <cmath>
 #include <mutex>
 #include "../../kernels-sys/csrc/oxe_plane_head.h"
+#include "async_plane.h"
 #include <cstring>
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -241,8 +242,7 @@ struct fg_tok_cache {
 };
 
 struct fg_model {
-    std::once_flag plane_once;
-    std::unique_ptr<OxePlane, void (*)(OxePlane *)> planes{nullptr, nullptr};
+    AsyncPlane planes;
     ModelShape shape = flash_shape;
     ggml_context * ctx = nullptr;
     std::vector<ggml_backend_buffer_t> bufs;
@@ -4542,10 +4542,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 // Keep the shared weight unpack for multi-lane verification.
                 (t_cnt == 1 || !g_repack_ops.vl_gemv) &&
                 g_repack_ops.plane_open && g_repack_ops.plane_close && g_repack_ops.plane_topk) {
-                std::call_once(model->plane_once, [&] {
-                    model->planes = decltype(model->planes)(
-                        g_repack_ops.plane_open(w->data, ggml_nbytes(w), R), g_repack_ops.plane_close);
-                });
+                auto *head = model->planes.get();
                 const void *acts[16];
                 OxeHit hits[32], watch[FG_GRAPH_SLOTS];
                 int parents[FG_GRAPH_SLOTS];
@@ -4554,7 +4551,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                     watch[j].id = int(r0 + cwatch[j].tok_rel);
                     parents[j] = cwatch[j].par_rel;
                 }
-                if (model->planes && g_repack_ops.plane_topk(model->planes.get(), r0, r0 + nc, acts,
+                if (head && g_repack_ops.plane_topk(head, r0, r0 + nc, acts,
                                                             t_cnt, 2, hits, watch, parents, n_cwatch)) {
                     for (int j = 0; j < t_cnt; ++j) {
                         am_ctx->fused_am.idx[ith][t_beg + j] = hits[2*j].id;
@@ -14255,6 +14252,7 @@ fg_model * fg_model_new(const fg_tensor_ref * refs, int n, const fg_region * reg
 
 void fg_model_free(fg_model * m) {
     if (!m) return;
+    m->planes.finish(); // before releasing any source buffers
     delete m->tok_cache;
     m->tok_cache = nullptr;
     fg_mtp_model_free(m);
@@ -17139,6 +17137,13 @@ int fg_model_mark_repacked(fg_model * m, const char * name) {
     auto it = m->by_name.find(name);
     if (it == m->by_name.end() || !it->second) return -1;
     it->second->extra = (void *) &g_repack_tag;
+    // GraphModel has joined all repackers and retains the dense arena until
+    // fg_model_free returns. No conversion or file I/O on the decode team.
+    auto *w = it->second;
+    if (w == m->output && w->type == GGML_TYPE_Q6_K && w->ne[0] == 2048 &&
+        w->ne[1] == 248320 && w->ne[2] == 1 && w->ne[3] == 1 && g_repack_ops.plane_topk) {
+        m->planes.start(w->data, ggml_nbytes(w), 248320, g_repack_ops.plane_open, g_repack_ops.plane_close);
+    }
     return 0;
 }
 

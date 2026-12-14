@@ -80,6 +80,7 @@ fn check_args_clean_env_prints_effective_config() {
             ("OXE_PF_TILES", "13"),
             ("OXE_VL", "15"),
             ("OXE_KV_VPAD", "32"),
+            ("OXE_SPEC_TREE", "on"),
         ],
         &["--check-args", "--engine", "stub", "--port", "8099"],
     )
@@ -96,6 +97,7 @@ fn check_args_clean_env_prints_effective_config() {
     assert_eq!(j["ok"], true);
     assert_eq!(j["env"]["OXE_PF_TILES"]["effective"], 13);
     assert_eq!(j["env"]["OXE_VL"]["effective"], 15);
+    assert_eq!(j["env"]["OXE_SPEC_TREE"]["effective"], "on");
     assert_eq!(j["flags_not_in_usage"].as_array().unwrap().len(), 0, "{t}");
 }
 
@@ -133,6 +135,7 @@ fn malformed_env_is_refused_at_start_and_by_check_args() {
         ("OXE_PF_GROUP", "two", "not a decimal integer"),
         ("OXE_VL", "16", "unknown bits"),
         ("OXE_KV_TYPE", "kv", "one of"),
+        ("OXE_SPEC_TREE", "yes", "one of"),
         ("OXE_DEC_ATTN_PAD", "O", "0 or 1"),
         ("OXE_KV_VPAD", "5000", "outside"),
         ("OXE_STREAM_STALL_SECS", "-1", "positive"),

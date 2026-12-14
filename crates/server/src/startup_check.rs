@@ -336,6 +336,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_SERVE_FAKE_MEMORY", Kind::Any),
     ("OXE_SKIP_PLAIN", Kind::Any),
     ("OXE_ROUTE_REPAIR", Kind::Word(&["auto", "0", "1"])),
+    ("OXE_SPEC_TREE", Kind::Word(&["auto", "on", "off"])),
     ("OXE_SPEC_HORIZON", Kind::Word(&["auto", "0", "1"])),
     ("OXE_SPEC_2BLOCK", Kind::Any),
     ("OXE_SPEC_COPYRO", Kind::Any),
