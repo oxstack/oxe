@@ -3638,27 +3638,35 @@ impl<'a> Engine<'a> {
                 let q = w.qtype();
                 let rb = q.act().bytes(k);
                 let full = n - n % 4;
-                if full > 0 {
+                #[cfg(feature = "hyperdrive")]
+                let skip = if self.gpu.enabled && c0 == 0 && !op.npu {
+                    self.gpu.dense(w, full, c1, op.act, op.out, op.os)
+                } else {
+                    0
+                };
+                #[cfg(not(feature = "hyperdrive"))]
+                let skip = 0;
+                if full > skip {
                     if op.tile {
                         kernels_sys::gemm_tile_raw(
                             q,
                             k,
-                            op.out.add(c0),
+                            op.out.add(skip * op.os + c0),
                             op.os,
                             w.rows_ptr(0, c0),
-                            op.act,
-                            full,
+                            op.act.add(skip * rb),
+                            full - skip,
                             c1 - c0,
                         );
                     } else {
                         gemm_raw(
                             q,
                             k,
-                            op.out.add(c0),
+                            op.out.add(skip * op.os + c0),
                             op.os,
                             w.rows_ptr(0, c0),
-                            op.act,
-                            full,
+                            op.act.add(skip * rb),
+                            full - skip,
                             c1 - c0,
                         );
                     }
@@ -9563,6 +9571,7 @@ impl<'a> Engine<'a> {
                 ffe,
                 ku,
                 false,
+                false,
             );
         }
         ctx.barrier();
@@ -9610,6 +9619,7 @@ impl<'a> Engine<'a> {
                 hrb,
                 de + DN_PAD,
                 1,
+                u == 0,
                 true,
             );
         }
@@ -15477,7 +15487,9 @@ impl<'a> Engine<'a> {
         ku: usize,
         per_row: bool,
     ) {
-        self.mmid_unit_slot(pf, ts, 0, mats, e, c0, c1, act, rb, out_w, ku, per_row);
+        self.mmid_unit_slot(
+            pf, ts, 0, mats, e, c0, c1, act, rb, out_w, ku, false, per_row,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -15494,6 +15506,7 @@ impl<'a> Engine<'a> {
         rb: usize,
         out_w: usize,
         ku: usize,
+        #[cfg_attr(not(feature = "hyperdrive"), allow(unused_variables))] gpu_unit: bool,
         per_row: bool,
     ) {
         // SAFETY: the expert's row list is read-only; the unit owns output columns c0..c1 of
@@ -15523,6 +15536,46 @@ impl<'a> Engine<'a> {
                         });
                     }
                 }
+                return;
+            }
+            // The down unit owns the first column panel for this
+            // expert. Submit a complete lane group while peers run the
+            // other units. The ordinary CPU kernel handles all leftovers.
+            #[cfg(feature = "hyperdrive")]
+            let list = if self.gpu.enabled
+                && per_row
+                && mats.len() == 1
+                && c0 == 0
+                && c1 <= oxe_gpu::ROW_LIMIT
+                && list.len() >= 8
+                && gpu_unit
+            {
+                let (w, out) = mats[0];
+                let lanes = list.len().min(oxe_gpu::LANE_LIMIT);
+                let mut acts = [std::ptr::null(); oxe_gpu::LANE_LIMIT];
+                let mut outs = [std::ptr::null_mut(); oxe_gpu::LANE_LIMIT];
+                for (i, &s) in list[..lanes].iter().enumerate() {
+                    acts[i] = act.add(s as usize * rb).cast_const();
+                    outs[i] = out.add(s as usize * out_w);
+                }
+                if self.gpu.run(
+                    crate::hyperdrive::Site::Expert,
+                    w,
+                    e,
+                    0..c1,
+                    &acts[..lanes],
+                    &outs[..lanes],
+                ) == c1
+                {
+                    &list[lanes..]
+                } else {
+                    &list[..]
+                }
+            } else {
+                &list[..]
+            };
+            #[cfg(feature = "hyperdrive")]
+            if list.is_empty() {
                 return;
             }
             let cnt = list.len();

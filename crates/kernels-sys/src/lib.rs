@@ -801,6 +801,23 @@ pub unsafe fn gemv_raw(ty: QType, k: usize, out: *mut f32, w: *const u8, a: *con
     }
 }
 
+/// Does the compiled ARM reference use separate multiply and add/subtract
+/// for the Q6_K accumulation and Q4_K minimum correction?
+pub fn split_quant_supported() -> bool {
+    #[cfg(draft_asm)]
+    {
+        unsafe extern "C" {
+            fn oxe_w6_split_quant() -> bool;
+        }
+        // SAFETY: the linked reference translation unit tests fixed constants.
+        unsafe { oxe_w6_split_quant() }
+    }
+    #[cfg(not(draft_asm))]
+    {
+        false
+    }
+}
+
 // Only these shapes showed a repeatable gain over the existing assembly.
 // Keep the original C entries available for direct A/B measurements.
 #[cfg(draft_asm)]
