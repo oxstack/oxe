@@ -914,6 +914,7 @@ dependencies = [
  "kernels-sys",
  "libc",
  "lz4_flex",
+ "model",
  "oxe2",
  "oxn",
  "sched",

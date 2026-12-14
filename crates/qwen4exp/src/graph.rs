@@ -494,6 +494,8 @@ pub(crate) fn tensor_in_mapping(off: u64, bytes: u64, len: usize) -> Result<(), 
 }
 
 pub struct GraphModel {
+    #[cfg(feature = "hyperdrive")]
+    _triple: Option<std::sync::Arc<::model::QwenTarget>>,
     pub(crate) m: *mut FgModel,
     pub maps: Vec<Mapped>,
     _dense_arena: Option<crate::uring::Arena>,
@@ -955,6 +957,12 @@ impl GraphModel {
             return Err("fg_model_new failed".into());
         }
         Ok(GraphModel {
+            #[cfg(feature = "hyperdrive")]
+            _triple: if ple.qwen4_35b != 0 {
+                crate::triple::attach()
+            } else {
+                None
+            },
             m,
             maps,
             _dense_arena: dense_arena,

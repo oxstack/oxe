@@ -52,6 +52,8 @@ pub mod qwen4_experts;
 pub mod sidecar;
 pub mod stream;
 pub mod trace;
+#[cfg(feature = "hyperdrive")]
+mod triple;
 pub mod uring;
 pub mod vk_prefill;
 pub mod vk_qsa;

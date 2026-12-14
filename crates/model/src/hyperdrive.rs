@@ -38,7 +38,7 @@ impl DotQueue for Mixed {
 
 struct Device {
     queue: Box<dyn DotQueue>,
-    checked: [bool; 6],
+    checked: [u16; 6],
     audit: bool,
 }
 
@@ -65,7 +65,7 @@ impl Device {
         eprintln!("hyperdrive mixed activation_dma={imported}");
         Some(Self {
             queue: Box::new(queue),
-            checked: [false; 6],
+            checked: [0; 6],
             audit: std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1"),
         })
     }
@@ -128,6 +128,30 @@ impl Target {
         if w.rows.checked_mul(stride) != Some(w.expert_bytes()) {
             return 0;
         }
+        self.dispatch(
+            site,
+            q4,
+            rows,
+            nb,
+            w.rows_ptr(expert, range.start),
+            acts,
+            outs,
+        )
+    }
+
+    // Caller has checked the packed group boundaries and lane count.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn dispatch(
+        &self,
+        site: Site,
+        q4: bool,
+        rows: usize,
+        nb: usize,
+        wp: *const u8,
+        acts: &[*const u8],
+        outs: &[*mut f32],
+    ) -> usize {
+        let stride = nb * if q4 { 144 } else { 210 };
         let Ok(mut slot) = self
             .device
             .get_or_init(|| Mutex::new(Device::open()))
@@ -140,7 +164,6 @@ impl Target {
         };
         // SAFETY: bounded aligned groups in a checked packed arena, immutable
         // activations remain owned by this worker until dispatch completes.
-        let wp = w.rows_ptr(expert, range.start);
         let weights = std::slice::from_raw_parts(wp, rows * stride);
         let mut xs: [&[u8]; LANE_LIMIT] = [&[]; LANE_LIMIT];
         for (x, &p) in xs.iter_mut().zip(acts) {
@@ -160,7 +183,8 @@ impl Target {
             return 0;
         }
         let index = site as usize * 2 + q4 as usize;
-        if !dev.checked[index] || dev.audit {
+        let bit = 1u16 << (acts.len() - 1);
+        if dev.checked[index] & bit == 0 || dev.audit {
             let mut reference = vec![0.; result.len()];
             let mut dst = [std::ptr::null_mut(); LANE_LIMIT];
             for (d, r) in dst.iter_mut().zip(reference.chunks_exact_mut(rows)) {
@@ -169,28 +193,85 @@ impl Target {
             let dst = &dst[..acts.len()];
             // SAFETY: same checked row range, private reference scratch.
             let ok = if q4 {
-                kernels_sys::gemv_q4k_lanes_raw(w.k, dst, wp, acts, rows)
+                kernels_sys::gemv_q4k_lanes_raw(nb * 256, dst, wp, acts, rows)
             } else {
-                kernels_sys::gemv_q6k_lanes_raw(w.k, dst, wp, acts, rows)
+                kernels_sys::gemv_q6k_lanes_raw(nb * 256, dst, wp, acts, rows)
             };
             if !ok || !exact(&result, &reference) {
                 eprintln!("hyperdrive parity failure {site:?}");
                 *slot = None;
                 return 0;
             }
-            if !dev.checked[index] {
+            if dev.checked[index] & bit == 0 {
                 eprintln!(
                     "hyperdrive verified {site:?} {:?} rows={rows} lanes={}",
-                    w.qtype(),
+                    if q4 { QType::Q4K } else { QType::Q6K },
                     acts.len()
                 );
-                dev.checked[index] = true;
+                dev.checked[index] |= bit;
             }
         }
         for (&out, src) in outs.iter().zip(result.chunks_exact(rows)) {
             std::ptr::copy_nonoverlapping(src.as_ptr(), out, rows);
         }
         rows
+    }
+}
+
+/// Qwen4 owns a disjoint row tile and can also submit short decode lanes.
+pub struct QwenTarget(Target);
+
+impl QwenTarget {
+    pub fn open() -> Option<Self> {
+        let target = Target::new();
+        if !target.enabled {
+            return None;
+        }
+        // Open before publishing to workers. A racing tile must never
+        // block behind driver initialization on the HMX overlap path.
+        let device = Device::open()?;
+        target.device.get_or_init(|| Mutex::new(Some(device)));
+        Some(Self(target))
+    }
+
+    /// Returns false if the caller must recompute the entire tile on CPU.
+    /// # Safety
+    /// `weights` covers rows packed 8x8 K=2048 weights of the indicated type.
+    /// Each input has eight Q8_K blocks. Outputs are exclusive, disjoint
+    /// arrays of at least rows floats until the call and any retry finish.
+    pub unsafe fn project(
+        &self,
+        head: bool,
+        ty: QType,
+        rows: usize,
+        weights: *const u8,
+        acts: &[*const u8],
+        outs: &[*mut f32],
+    ) -> bool {
+        if !self.0.enabled
+            || rows == 0
+            || rows > ROW_LIMIT
+            || !rows.is_multiple_of(8)
+            || acts.is_empty()
+            || acts.len() != outs.len()
+            || weights.is_null()
+            || acts.iter().any(|p| p.is_null())
+            || outs.iter().any(|p| p.is_null())
+        {
+            return false;
+        }
+        let q4 = match ty {
+            QType::Q4K => true,
+            QType::Q6K => false,
+            _ => return false,
+        };
+        let site = if head { Site::Head } else { Site::Expert };
+        acts.chunks(LANE_LIMIT)
+            .zip(outs.chunks(LANE_LIMIT))
+            .all(|(x, y)| {
+                // SAFETY: checked complete groups, disjoint lanes per caller.
+                unsafe { self.0.dispatch(site, q4, rows, 8, weights, x, y) == rows }
+            })
     }
 }
 
@@ -465,15 +546,25 @@ mod tests {
             enabled: true,
             device: OnceLock::from(Mutex::new(Some(Device {
                 queue,
-                checked: [true; 6],
+                checked: [u16::MAX; 6],
                 audit: cfg!(target_arch = "aarch64"),
             }))),
         }
     }
 
     fn exercise(t: &Target, q4: bool, lanes: usize, expected: usize) {
+        check_split(t, None, q4, lanes, expected);
+    }
+
+    fn check_split(
+        t: &Target,
+        qwen: Option<(&QwenTarget, bool)>,
+        q4: bool,
+        lanes: usize,
+        expected: usize,
+    ) {
         let rows = 520;
-        let nb = 2;
+        let nb = if qwen.is_some() { 8 } else { 2 };
         let size = if q4 { 1152 } else { 1680 };
         let mut bytes = vec![0; rows / 8 * nb * size];
         for group in bytes.chunks_exact_mut(size) {
@@ -517,12 +608,40 @@ mod tests {
         let mut out = vec![-1.; lanes * rows];
         let ptrs: Vec<_> = out.chunks_exact_mut(rows).map(|r| r.as_mut_ptr()).collect();
         // SAFETY: live packed test storage, one output slice per lane.
-        let prefix = unsafe { t.run(Site::Head, &w, 0, 0..rows, &acts, &ptrs) };
+        let prefix = if let Some((target, head)) = qwen {
+            // SAFETY: eight blocks per row, eight guard rows per lane.
+            usize::from(unsafe {
+                target.project(head, w.qtype(), ROW_LIMIT, bytes.as_ptr(), &acts, &ptrs)
+            }) * ROW_LIMIT
+        } else {
+            unsafe { t.run(Site::Head, &w, 0, 0..rows, &acts, &ptrs) }
+        };
         assert_eq!(prefix, expected);
         for (i, y) in out.chunks_exact(rows).enumerate() {
-            let reference = (i + 1) as f32 * 256. * 3. * if q4 { 0.5 } else { 1. };
+            let reference =
+                (i + 1) as f32 * 256. * (nb * (nb + 1) / 2) as f32 * if q4 { 0.5 } else { 1. };
             assert!(y[..prefix].iter().all(|&v| v == reference));
             assert!(y[prefix..].iter().all(|&v| v == -1.));
+        }
+    }
+
+    #[test]
+    fn qwen_overflow_and_vocab_split() {
+        for head in [false, true] {
+            for q4 in [false, true] {
+                let live = Arc::new(());
+                let gpu = QwenTarget(target(&live, false));
+                for m in [1, 8, 16, 64] {
+                    check_split(&gpu.0, Some((&gpu, head)), q4, m, ROW_LIMIT);
+                }
+                let guard = gpu.0.device.get().unwrap().lock().unwrap();
+                check_split(&gpu.0, Some((&gpu, head)), q4, 8, 0);
+                drop(guard);
+                drop(gpu);
+                let lost = QwenTarget(target(&live, true));
+                check_split(&lost.0, Some((&lost, head)), q4, 16, 0);
+                assert_eq!(Arc::strong_count(&live), 1);
+            }
         }
     }
 
@@ -540,7 +659,7 @@ mod tests {
             enabled: true,
             device: OnceLock::from(Mutex::new(Some(Device {
                 queue: Box::new(Mixed::open(None).unwrap()),
-                checked: [false; 6],
+                checked: [0; 6],
                 audit: true,
             }))),
         });
@@ -580,12 +699,29 @@ mod tests {
             let mut acts: Vec<_> = input.chunks_exact(8 * 292).map(|r| r.as_ptr()).collect();
             let mut out = [[0.; 16]; 16];
             let ptrs = out.each_mut().map(|r| r.as_mut_ptr());
-            // Audit both contiguous head lanes and routed lanes of expert 1.
+            // Audit both contiguous head lanes and routed lanes of expert 1,
+            // plus short Qwen lane counts (1..=7) against the linked ARM kernels.
             for (site, expert) in [(Site::Head, 0), (Site::Expert, 1)] {
                 if expert == 1 {
                     acts.reverse();
                 }
                 // SAFETY: live packed groups and disjoint output rows.
+                for lanes in 1..=7 {
+                    assert_eq!(
+                        unsafe {
+                            t.dispatch(
+                                site,
+                                q == QType::Q4K,
+                                16,
+                                8,
+                                weight.rows_ptr(expert, 0),
+                                &acts[..lanes],
+                                &ptrs[..lanes],
+                            )
+                        },
+                        16
+                    );
+                }
                 for lanes in 8..=16 {
                     assert_eq!(
                         unsafe {

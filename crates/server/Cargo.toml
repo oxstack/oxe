@@ -29,7 +29,7 @@ libc.workspace = true
 model = { path = "../model", features = ["testkit"] }
 
 [features]
-hyperdrive = ["model/hyperdrive"]
+hyperdrive = ["model/hyperdrive", "qwen4exp?/hyperdrive"]
 npu-prefill = ["model/npu-prefill", "dep:oxn"]
 npu-device = ["npu-prefill", "model/npu-device", "oxn/device"]
 # --engine flash: Qwen3.8-Flash-Next (links the production ggml objects, see crates/qwen4exp)

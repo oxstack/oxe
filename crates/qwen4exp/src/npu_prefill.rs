@@ -4456,7 +4456,12 @@ impl Qwen4NpuPrefill {
 
     /// Error-path recovery: unpack a `Direct-to-NpuAct` tile buffer back into row-major F32 `dst`
     /// if a direct-packed `hc_chain` fails at runtime and needs CPU fallback.
-    pub fn unpack_direct_act_mt(
+    ///
+    /// # Safety
+    /// All workers must join with the same live tile and destination.
+    /// Worker zero requires exclusive access to t*k initialized f32 values
+    /// at dst through the recovery barrier.
+    pub unsafe fn unpack_direct_act_mt(
         &self,
         xn_key: usize,
         t: usize,
@@ -4465,6 +4470,12 @@ impl Qwen4NpuPrefill {
         ith: usize,
         nth: usize,
     ) -> bool {
+        let Some(len) = t
+            .checked_mul(k)
+            .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
+        else {
+            return false;
+        };
         if dst.is_null()
             || self.act_bufs.is_empty()
             || self.direct_act.xn_key.load(Ordering::Acquire) != xn_key
@@ -4479,7 +4490,7 @@ impl Qwen4NpuPrefill {
             if let Some(pair) = self.act_bufs.get(sess) {
                 let buf = pair[buf_id];
                 if let Ok(act) = unsafe { NpuAct::from_raw_prepacked(buf, sess, t, k, k) } {
-                    let slice = unsafe { std::slice::from_raw_parts_mut(dst, t * k) };
+                    let slice = unsafe { std::slice::from_raw_parts_mut(dst, len) };
                     unsafe { act.unpack_to_f32(t, slice) };
                 }
             }
@@ -7389,6 +7400,8 @@ unsafe extern "C" fn npu_direct_act_cb(
             }
         }
         crate::graph::FG_DIRECT_ACT_UNPACK => {
+            // SAFETY: the graph owns the matching recovery tensor. Only
+            // worker zero writes it while the rest wait at the barrier.
             if npu.unpack_direct_act_mt(
                 xn_key,
                 t as usize,
