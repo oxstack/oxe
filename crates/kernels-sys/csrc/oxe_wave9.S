@@ -1,0 +1,487 @@
+// Native 8x8 panels. x0 gate, x1 up, x2 Q8_K, x3 dst,
+// w4 8-row groups, w5 256-column blocks. Reuse Wave 2's exact exp4.
+// v24..27 FP32 gate/up, v28..31 integer bias (Q4) or block sum (Q6).
+.macro gu_start
+    stp d8,d9,[sp,-64]!
+    stp d10,d11,[sp,16]
+    stp d12,d13,[sp,32]
+    stp d14,d15,[sp,48]
+    mov w15,w5
+1:
+    mov x7,x2
+    mov w8,w15
+    movi v24.4s,0
+    movi v25.4s,0
+    movi v26.4s,0
+    movi v27.4s,0
+2:
+    movi v28.4s,0
+    movi v29.4s,0
+    movi v30.4s,0
+    movi v31.4s,0
+    add x9,x7,4
+.endm
+
+.macro silu_pair gate,up
+    fsub v0.4s,v31.4s,v\gate\().4s
+    exp4
+    fadd v5.4s,v22.4s,v5.4s
+    fdiv v5.4s,v\gate\().4s,v5.4s
+    fmul v5.4s,v5.4s,v\up\().4s
+    str q5,[x3],16
+.endm
+
+.macro gu_end bytes
+    add x0,x0,\bytes
+    add x1,x1,\bytes
+    add x7,x7,292
+    subs w8,w8,1
+    bne 2b
+    poly_init
+    movi v31.4s,0
+    silu_pair 24,26
+    silu_pair 25,27
+    subs w4,w4,1
+    bne 1b
+    ldp d10,d11,[sp,16]
+    ldp d12,d13,[sp,32]
+    ldp d14,d15,[sp,48]
+    ldp d8,d9,[sp],64
+.endm
+
+.macro gu_scale w,off
+    ldr q16,[\w,#\off]
+    ldr s18,[x7]
+    fcvtl2 v17.4s,v16.8h
+    fcvtl v16.4s,v16.4h
+    fmul v16.4s,v16.4s,v18.s[0]
+    fmul v17.4s,v17.4s,v18.s[0]
+.endm
+
+.macro gu_block w,a,b,c,d,q4
+    gu_scale \w,(16*\q4)
+    scvtf v\c\().4s,v\c\().4s
+    scvtf v\d\().4s,v\d\().4s
+    fmul v16.4s,v16.4s,v\c\().4s
+    fmul v17.4s,v17.4s,v\d\().4s
+.if \q4
+    fsub v\a\().4s,v\a\().4s,v16.4s
+    fsub v\b\().4s,v\b\().4s,v17.4s
+.else
+    fadd v\a\().4s,v\a\().4s,v16.4s
+    fadd v\b\().4s,v\b\().4s,v17.4s
+.endif
+.endm
+
+.macro gu4_step ptr,lo,hi
+    ldp q16,q17,[\ptr],32
+    ldp q18,q19,[\ptr],32
+    and v20.16b,v16.16b,v23.16b
+    and v21.16b,v17.16b,v23.16b
+    and v22.16b,v18.16b,v23.16b
+    sdot v0.4s,v20.16b,v\lo\().16b
+    and v20.16b,v19.16b,v23.16b
+    ushr v16.16b,v16.16b,4
+    ushr v17.16b,v17.16b,4
+    ushr v18.16b,v18.16b,4
+    ushr v19.16b,v19.16b,4
+    sdot v1.4s,v21.16b,v\lo\().16b
+    sdot v2.4s,v22.16b,v\lo\().16b
+    sdot v3.4s,v20.16b,v\lo\().16b
+    sdot v4.4s,v16.16b,v\hi\().16b
+    sdot v5.4s,v17.16b,v\hi\().16b
+    sdot v6.4s,v18.16b,v\hi\().16b
+    sdot v7.4s,v19.16b,v\hi\().16b
+.endm
+.macro gu4_fold l,h,a,b,c,d,lane
+    ushll v18.4s,v20.4h,0
+    ushll2 v19.4s,v20.8h,0
+    smlal v\c\().4s,v21.4h,v1.h[\lane]
+    smlal2 v\d\().4s,v21.8h,v1.h[\lane]
+    mul v18.4s,v18.4s,v\l\().4s
+    mul v19.4s,v19.4s,v\h\().4s
+    scvtf v18.4s,v18.4s
+    scvtf v19.4s,v19.4s
+    fmla v\a\().4s,v16.4s,v18.4s
+    fmla v\b\().4s,v17.4s,v19.4s
+.endm
+.macro gu4_panel w,ptr,sc,a,b,c,d
+    movi v0.4s,0
+    movi v1.4s,0
+    movi v2.4s,0
+    movi v3.4s,0
+    movi v4.4s,0
+    movi v5.4s,0
+    movi v6.4s,0
+    movi v7.4s,0
+    gu4_step \ptr,8,12
+    gu4_step \ptr,9,13
+    gu4_step \ptr,10,14
+    gu4_step \ptr,11,15
+    addp v0.4s,v0.4s,v1.4s
+    addp v2.4s,v2.4s,v3.4s
+    addp v4.4s,v4.4s,v5.4s
+    addp v6.4s,v6.4s,v7.4s
+    ldr d1,[x14]
+    addp v1.4h,v1.4h,v1.4h
+    gu_scale \w,0
+    ldr q18,[\sc],16
+    ldr d19,[\sc],8
+    ldp q3,q5,[x17]
+    ldp q7,q22,[x17,32]
+    tbl v20.16b,{v18.16b,v19.16b},v3.16b
+    tbl v21.16b,{v18.16b,v19.16b},v5.16b
+    ushr v18.16b,v20.16b,6
+    ushl v21.16b,v21.16b,v7.16b
+    and v20.16b,v20.16b,v22.16b
+    sli v21.16b,v18.16b,4
+    trn1 v3.4s,v20.4s,v21.4s
+    trn2 v5.4s,v20.4s,v21.4s
+    ushll v20.8h,v3.8b,0
+    ushll v21.8h,v5.8b,0
+    gu4_fold 0,2,\a,\b,\c,\d,0
+    ushll2 v20.8h,v3.16b,0
+    ushll2 v21.8h,v5.16b,0
+    gu4_fold 4,6,\a,\b,\c,\d,1
+.endm
+
+.p2align 4
+.Lgu4_table:
+    .byte 0,1,2,3,4,5,6,7,12,13,14,15,16,17,18,19
+    .byte 8,9,10,11,8,9,10,11,20,21,22,23,20,21,22,23
+    .byte 0,0,0,0,-4,-4,-4,-4,0,0,0,0,-4,-4,-4,-4
+    .fill 16,1,63
+entry oxe_w9_gu4
+    adr x17,.Lgu4_table
+    gu_start
+    add x10,x0,128
+    add x11,x1,128
+    add x12,x0,32
+    add x13,x1,32
+    add x14,x7,260
+    movi v23.16b,15
+    mov w16,4
+3:
+    ld1r {v8.2d},[x9],8
+    ld1r {v9.2d},[x9],8
+    ld1r {v10.2d},[x9],8
+    ld1r {v11.2d},[x9],8
+    ld1r {v12.2d},[x9],8
+    ld1r {v13.2d},[x9],8
+    ld1r {v14.2d},[x9],8
+    ld1r {v15.2d},[x9],8
+    gu4_panel x0,x10,x12,24,25,28,29
+    gu4_panel x1,x11,x13,26,27,30,31
+    add x14,x14,8
+    subs w16,w16,1
+    bne 3b
+    gu_block x0,24,25,28,29,1
+    gu_block x1,26,27,30,31,1
+    gu_end 1152
+finish oxe_w9_gu4
+
+// Q6 high planes cover two subgroups, separated by 32 input codes.
+// Re-read the small plane from L1 to keep both activation halves live.
+.macro gu6_dot l,h,off,a,b,x,y,shift
+    ldr q16,[\l,#\off]
+    ldr q17,[\h,#\off]
+.if \shift
+    ushr v17.16b,v17.16b,2
+.endif
+    and v18.16b,v17.16b,v22.16b
+    and v17.16b,v17.16b,v21.16b
+    sri v18.16b,v16.16b,4
+    sli v16.16b,v17.16b,4
+    sub v18.16b,v18.16b,v23.16b
+    sub v16.16b,v16.16b,v23.16b
+    sdot v\b\().4s,v18.16b,v\y\().16b
+    sdot v\a\().4s,v16.16b,v\x\().16b
+.endm
+.macro gu6_fold s,off,a,b,c,d,i,j
+    ldr d16,[\s,#\off]
+    addp v17.4s,v\a\().4s,v\b\().4s
+    addp v18.4s,v\c\().4s,v\d\().4s
+    sshll v16.8h,v16.8b,0
+    sshll2 v19.4s,v16.8h,0
+    sshll v16.4s,v16.4h,0
+    mla v\i\().4s,v17.4s,v16.4s
+    mla v\j\().4s,v18.4s,v19.4s
+.endm
+.macro gu6_panel l,h,s,i,j,shift
+    movi v0.4s,0
+    movi v1.4s,0
+    movi v2.4s,0
+    movi v3.4s,0
+    movi v4.4s,0
+    movi v5.4s,0
+    movi v6.4s,0
+    movi v7.4s,0
+    gu6_dot \l,\h,0,0,4,8,10,\shift
+    gu6_dot \l,\h,16,1,5,8,10,\shift
+    gu6_dot \l,\h,32,2,6,8,10,\shift
+    gu6_dot \l,\h,48,3,7,8,10,\shift
+    gu6_dot \l,\h,64,0,4,9,11,\shift
+    gu6_dot \l,\h,80,1,5,9,11,\shift
+    gu6_dot \l,\h,96,2,6,9,11,\shift
+    gu6_dot \l,\h,112,3,7,9,11,\shift
+    gu6_fold \s,0,0,1,2,3,\i,\j
+    gu6_fold \s,32,4,5,6,7,\i,\j
+    add \l,\l,128
+    add \s,\s,8
+.endm
+.macro gu6_step shift
+    ld1r {v8.2d},[x9],8
+    ld1r {v9.2d},[x9],8
+    ld1r {v10.2d},[x6],8
+    ld1r {v11.2d},[x6],8
+    gu6_panel x10,x12,x14,28,29,\shift
+    gu6_panel x11,x13,x16,30,31,\shift
+    add x12,x12,128
+    add x13,x13,128
+.endm
+entry oxe_w9_gu6
+    gu_start
+    add x10,x0,144
+    add x11,x1,144
+    add x12,x0,1168
+    add x13,x1,1168
+    add x14,x0,16
+    add x16,x1,16
+    add x6,x9,64
+    movi v21.16b,3
+    movi v22.16b,48
+    movi v23.16b,32
+    mov w17,2
+3:
+    gu6_step 0
+    gu6_step 0
+    sub x12,x12,256
+    sub x13,x13,256
+    gu6_step 1
+    gu6_step 1
+    add x14,x14,32
+    add x16,x16,32
+    add x9,x9,64
+    add x6,x6,64
+    subs w17,w17,1
+    bne 3b
+    gu_block x0,24,25,28,29,0
+    gu_block x1,26,27,30,31,0
+    gu_end 1680
+finish oxe_w9_gu6
+
+// .oxe2 v2 four-row panels. v24/v25 carry the two accumulators.
+// x0,x1 advance together through a gate/up panel pair.
+.macro v2_init
+    mov w15,w5
+1:
+    movi v24.4s,0
+    movi v25.4s,0
+    mov x7,x2
+    mov w8,w15
+2:
+    mov x9,x0
+    mov x10,x1
+    ld1r {v4.4s},[x7],4
+    movi v26.4s,0
+    movi v27.4s,0
+.endm
+.macro v2_finish
+    add x7,x7,288
+    subs w8,w8,1
+    bne 2b
+    poly_init
+    movi v31.4s,0
+    silu_pair 24,25
+    subs w4,w4,1
+    bne 1b
+.endm
+.macro v2_six ptr,meta,sum,g
+    ldr q4,[\meta,#(4*\g)]
+    sshll v5.8h,v4.8b,0
+    sshll2 v6.8h,v4.16b,0
+    sshll v4.4s,v5.4h,0
+    sshll2 v5.4s,v5.8h,0
+    sshll2 v7.4s,v6.8h,0
+    sshll v6.4s,v6.4h,0
+    movi v28.4s,0
+    movi v29.4s,0
+    movi v30.4s,0
+    movi v31.4s,0
+    v2_six_dot \ptr,0
+    v2_six_dot \ptr,1
+    v2_six_dot \ptr,2
+    v2_six_dot \ptr,3
+    mla v\sum\().4s,v28.4s,v4.4s
+    mla v\sum\().4s,v29.4s,v5.4s
+    mla v\sum\().4s,v30.4s,v6.4s
+    mla v\sum\().4s,v31.4s,v7.4s
+.endm
+.macro v2_six_dot ptr,i
+    ldr q16,[\ptr,#(16*\i)]
+    ldr q17,[\ptr,#(16*\i+64)]
+    ldr q18,[\ptr,#(16*\i+128)]
+    mov v19.16b,v16.16b
+    sli v19.16b,v17.16b,2
+    sli v19.16b,v18.16b,4
+    shl v19.16b,v19.16b,2
+    sshr v16.16b,v16.16b,2
+    sshr v17.16b,v17.16b,2
+    sshr v18.16b,v18.16b,2
+    sshr v19.16b,v19.16b,2
+    sdot v28.4s,v16.16b,v0.4b[\i]
+    sdot v29.4s,v17.16b,v1.4b[\i]
+    sdot v30.4s,v18.16b,v2.4b[\i]
+    sdot v31.4s,v19.16b,v3.4b[\i]
+.endm
+entry oxe_w9_v2_gu6
+    v2_init
+    ldr d22,[x0,64]
+    ldr d23,[x1,64]
+    add x0,x0,72
+    add x1,x1,72
+    fcvtl v22.4s,v22.4h
+    fcvtl v23.4s,v23.4h
+    fmul v22.4s,v22.4s,v4.4s
+    fmul v23.4s,v23.4s,v4.4s
+    .irp g,0,4,8,12
+    ldp q0,q1,[x7,#(16*\g)]
+    ldp q2,q3,[x7,#(16*\g+32)]
+    v2_six x0,x9,26,\g
+    v2_six x1,x10,27,\g
+    add x0,x0,192
+    add x1,x1,192
+    .endr
+    scvtf v26.4s,v26.4s
+    scvtf v27.4s,v27.4s
+    fmul v26.4s,v26.4s,v22.4s
+    fmul v27.4s,v27.4s,v23.4s
+    fadd v24.4s,v24.4s,v26.4s
+    fadd v25.4s,v25.4s,v27.4s
+    v2_finish
+finish oxe_w9_v2_gu6
+// Direct Q4 v2. Two token rows and two projections. x0 gate, x1 up,
+// x2 activation pointers, x3 output pointers, w4 panels, w5 blocks.
+.macro dual_step ptr,l,h,v,w,i
+    ldp q20,q21,[\ptr],32
+    and v22.16b,v20.16b,v31.16b
+    and v23.16b,v21.16b,v31.16b
+    ushr v20.16b,v20.16b,4
+    ushr v21.16b,v21.16b,4
+    sdot v16.4s,v22.16b,v\l\().4b[\i]
+    sdot v17.4s,v20.16b,v\h\().4b[\i]
+    sdot v18.4s,v22.16b,v\v\().4b[\i]
+    sdot v19.4s,v20.16b,v\w\().4b[\i]
+    sdot v16.4s,v23.16b,v\l\().4b[(\i+1)]
+    sdot v17.4s,v21.16b,v\h\().4b[(\i+1)]
+    sdot v18.4s,v23.16b,v\v\().4b[(\i+1)]
+    sdot v19.4s,v21.16b,v\w\().4b[(\i+1)]
+.endm
+.macro dual_group p,m,a,b,c,d,s,t,g
+    movi v16.4s,0
+    movi v17.4s,0
+    movi v18.4s,0
+    movi v19.4s,0
+    dual_step \p,0,2,4,6,0
+    dual_step \p,0,2,4,6,2
+    dual_step \p,1,3,5,7,0
+    dual_step \p,1,3,5,7,2
+    ldr d20,[\m,#(4*\g)]
+    ldr d21,[\m,#(32+4*\g)]
+    uxtl v20.8h,v20.8b
+    uxtl v21.8h,v21.8b
+    uxtl2 v22.4s,v20.8h
+    uxtl v20.4s,v20.4h
+    mul v16.4s,v16.4s,v20.4s
+    mul v17.4s,v17.4s,v22.4s
+    mul v18.4s,v18.4s,v20.4s
+    mul v19.4s,v19.4s,v22.4s
+    smlal v\c\().4s,v21.4h,v14.h[\g]
+    smlal2 v\c\().4s,v21.8h,v14.h[(\g+1)]
+    smlal v\d\().4s,v21.4h,v15.h[\g]
+    smlal2 v\d\().4s,v21.8h,v15.h[(\g+1)]
+    scvtf v16.4s,v16.4s
+    scvtf v17.4s,v17.4s
+    scvtf v18.4s,v18.4s
+    scvtf v19.4s,v19.4s
+    fmla v\a\().4s,v\s\().4s,v16.4s
+    fmla v\b\().4s,v\t\().4s,v18.4s
+    fmla v\a\().4s,v\s\().4s,v17.4s
+    fmla v\b\().4s,v\t\().4s,v19.4s
+.endm
+.macro dual_scale p,a,b,off
+    ldr d\a,[\p,#\off]
+    fcvtl v\a\().4s,v\a\().4h
+    fmul v\b\().4s,v\a\().4s,v30.s[1]
+    fmul v\a\().4s,v\a\().4s,v30.s[0]
+.endm
+entry oxe_w9_v2_pair4
+    stp d8,d9,[sp,-64]!
+    stp d10,d11,[sp,16]
+    stp d12,d13,[sp,32]
+    stp d14,d15,[sp,48]
+    mov w15,w5
+    ldp x13,x14,[x3]
+1:
+    mov w8,w15
+    ldp x9,x10,[x2]
+    .irp i,8,9,10,11
+    movi v\i\().4s,0
+    .endr
+2:
+    movi v31.16b,15
+    .irp i,12,13,28,29
+    movi v\i\().4s,0
+    .endr
+    ldr s30,[x9],4
+    ld1 {v30.s}[1],[x10],4
+    dual_scale x0,24,25,64
+    dual_scale x1,26,27,64
+    ldp q20,q21,[x9,256]
+    ldp q22,q23,[x10,256]
+    addp v14.8h,v20.8h,v21.8h
+    addp v15.8h,v22.8h,v23.8h
+    mov x11,x0
+    mov x12,x1
+    add x0,x0,80
+    add x1,x1,80
+    .irp g,0,2,4,6
+    ldp q0,q1,[x9,#(32*\g)]
+    ldp q2,q3,[x9,#(32*\g+32)]
+    ldp q4,q5,[x10,#(32*\g)]
+    ldp q6,q7,[x10,#(32*\g+32)]
+    dual_group x0,x11,8,9,12,13,24,25,\g
+    dual_group x1,x12,10,11,28,29,26,27,\g
+    .endr
+    dual_scale x11,24,25,72
+    dual_scale x12,26,27,72
+    .irp i,12,13,28,29
+    scvtf v\i\().4s,v\i\().4s
+    .endr
+    fmul v24.4s,v24.4s,v12.4s
+    fmul v25.4s,v25.4s,v13.4s
+    fmul v26.4s,v26.4s,v28.4s
+    fmul v27.4s,v27.4s,v29.4s
+    fsub v8.4s,v8.4s,v24.4s
+    fsub v9.4s,v9.4s,v25.4s
+    fsub v10.4s,v10.4s,v26.4s
+    fsub v11.4s,v11.4s,v27.4s
+    add x9,x9,288
+    add x10,x10,288
+    subs w8,w8,1
+    bne 2b
+    poly_init
+    movi v31.4s,0
+    mov x3,x13
+    silu_pair 8,10
+    mov x13,x3
+    mov x3,x14
+    silu_pair 9,11
+    mov x14,x3
+    subs w4,w4,1
+    bne 1b
+    ldp d10,d11,[sp,16]
+    ldp d12,d13,[sp,32]
+    ldp d14,d15,[sp,48]
+    ldp d8,d9,[sp],64
+finish oxe_w9_v2_pair4

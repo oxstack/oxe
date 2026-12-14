@@ -4582,6 +4582,18 @@ impl Qwen4Experts {
         }
     }
 
+    // Same complete expert entry and Q8_K row contract as run_whole_expert_l1.
+    #[inline]
+    unsafe fn try_gate_up(g: &LayerGeom, ent: *const u8, x: *const u8, dst: *mut f32) -> bool {
+        let ExpertLayout::Repack8x8(ty) = g.gate_layout else {
+            return false;
+        };
+        const { assert!(FF_EXP == 512 && N_EMBD == 2048) };
+        // SAFETY: the validated entry stores two consecutive 512 x 2048
+        // matrices. The worker supplies an exclusive FF_EXP output row.
+        unsafe { kernels_sys::wave9::expert(ty, ent, ent.add(g.gate_bytes), x, dst) }
+    }
+
     #[inline]
     unsafe fn run_whole_expert_l1(
         g: &LayerGeom,
@@ -4597,27 +4609,29 @@ impl Qwen4Experts {
         let up_ptr = up_local.as_mut_ptr() as *mut f32;
         let act_ptr = act_local.as_mut_ptr() as *mut f32;
         let aq_ptr = aq_local.as_mut_ptr() as *mut u8;
-        Self::matvec_r4_or_dot(
-            g.gate_w,
-            g.gate_layout,
-            N_EMBD,
-            ent_ptr,
-            0,
-            FF_EXP,
-            xq_ptr,
-            gate_ptr,
-        );
-        Self::matvec_r4_or_dot(
-            g.gate_w,
-            g.gate_layout,
-            N_EMBD,
-            ent_ptr.add(g.gate_bytes),
-            0,
-            FF_EXP,
-            xq_ptr,
-            up_ptr,
-        );
-        fg_vec_swiglu(FF_EXP as c_int, act_ptr, gate_ptr, up_ptr);
+        if !Self::try_gate_up(g, ent_ptr, xq_ptr, act_ptr) {
+            Self::matvec_r4_or_dot(
+                g.gate_w,
+                g.gate_layout,
+                N_EMBD,
+                ent_ptr,
+                0,
+                FF_EXP,
+                xq_ptr,
+                gate_ptr,
+            );
+            Self::matvec_r4_or_dot(
+                g.gate_w,
+                g.gate_layout,
+                N_EMBD,
+                ent_ptr.add(g.gate_bytes),
+                0,
+                FF_EXP,
+                xq_ptr,
+                up_ptr,
+            );
+            fg_vec_swiglu(FF_EXP as c_int, act_ptr, gate_ptr, up_ptr);
+        }
         kernels_sys::quantize_row_raw(kernels_sys::ActType::Q8K, act_ptr, aq_ptr, FF_EXP);
         Self::matvec_r4_or_dot(
             g.down_w,
@@ -7026,57 +7040,71 @@ impl Qwen4Experts {
                                         .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
                                         as *mut f32;
                                 }
-                                if np == 1 {
-                                    Self::matvec_r4_or_dot(
-                                        g.gate_w,
-                                        g.gate_layout,
-                                        N_EMBD,
-                                        ent_ptr,
-                                        0,
-                                        FF_EXP,
-                                        acts[0],
-                                        g_outs[0],
-                                    );
-                                    Self::matvec_r4_or_dot(
-                                        g.gate_w,
-                                        g.gate_layout,
-                                        N_EMBD,
-                                        ent_ptr.add(g.gate_bytes),
-                                        0,
-                                        FF_EXP,
-                                        acts[0],
-                                        u_outs[0],
-                                    );
-                                } else {
-                                    Self::matvec_chunk_lanes(
-                                        g.gate_w,
-                                        g.gate_layout,
-                                        N_EMBD,
-                                        ent_ptr,
-                                        0,
-                                        FF_EXP,
-                                        &acts[..np],
-                                        &g_outs[..np],
-                                    );
-                                    Self::matvec_chunk_lanes(
-                                        g.gate_w,
-                                        g.gate_layout,
-                                        N_EMBD,
-                                        ent_ptr.add(g.gate_bytes),
-                                        0,
-                                        FF_EXP,
-                                        &acts[..np],
-                                        &u_outs[..np],
-                                    );
-                                }
-                                for i in 0..np {
-                                    fg_vec_swiglu(FF_EXP as c_int, act_base, g_outs[i], u_outs[i]);
+                                if np == 1 && Self::try_gate_up(&g, ent_ptr, acts[0], act_base) {
                                     kernels_sys::quantize_row_raw(
                                         kernels_sys::ActType::Q8K,
                                         act_base,
-                                        aq_base.add(i * aq_rb),
+                                        aq_base,
                                         FF_EXP,
                                     );
+                                } else {
+                                    if np == 1 {
+                                        Self::matvec_r4_or_dot(
+                                            g.gate_w,
+                                            g.gate_layout,
+                                            N_EMBD,
+                                            ent_ptr,
+                                            0,
+                                            FF_EXP,
+                                            acts[0],
+                                            g_outs[0],
+                                        );
+                                        Self::matvec_r4_or_dot(
+                                            g.gate_w,
+                                            g.gate_layout,
+                                            N_EMBD,
+                                            ent_ptr.add(g.gate_bytes),
+                                            0,
+                                            FF_EXP,
+                                            acts[0],
+                                            u_outs[0],
+                                        );
+                                    } else {
+                                        Self::matvec_chunk_lanes(
+                                            g.gate_w,
+                                            g.gate_layout,
+                                            N_EMBD,
+                                            ent_ptr,
+                                            0,
+                                            FF_EXP,
+                                            &acts[..np],
+                                            &g_outs[..np],
+                                        );
+                                        Self::matvec_chunk_lanes(
+                                            g.gate_w,
+                                            g.gate_layout,
+                                            N_EMBD,
+                                            ent_ptr.add(g.gate_bytes),
+                                            0,
+                                            FF_EXP,
+                                            &acts[..np],
+                                            &u_outs[..np],
+                                        );
+                                    }
+                                    for i in 0..np {
+                                        fg_vec_swiglu(
+                                            FF_EXP as c_int,
+                                            act_base,
+                                            g_outs[i],
+                                            u_outs[i],
+                                        );
+                                        kernels_sys::quantize_row_raw(
+                                            kernels_sys::ActType::Q8K,
+                                            act_base,
+                                            aq_base.add(i * aq_rb),
+                                            FF_EXP,
+                                        );
+                                    }
                                 }
                                 // Steal-1-ahead prefetch right before `down` on the last chunk so the
                                 // next expert's first 2 KiB of gate weights streams into L1/L2 while

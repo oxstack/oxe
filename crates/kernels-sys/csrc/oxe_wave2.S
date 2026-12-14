@@ -895,5 +895,6 @@ finish oxe_w2_soft_exp
 #include "oxe_wave6_q4k.S"
 #include "oxe_wave6_dense.S"
 #include "oxe_wave7.S"
+#include "oxe_wave9.S"
 #endif
 .section .note.GNU-stack,"",%progbits
