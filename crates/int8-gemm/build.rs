@@ -16,6 +16,28 @@ fn main() {
         return;
     }
     let dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("csrc");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        // Rust links with -nodefaultlibs. ACLE private ZA needs the compiler
+        // runtime's lazy save helper even when the caller has no active ZA.
+        let rt = cc::Build::new()
+            .get_compiler()
+            .to_command()
+            .arg("-print-libgcc-file-name")
+            .output()
+            .unwrap();
+        let path = std::path::PathBuf::from(String::from_utf8(rt.stdout).unwrap().trim());
+        println!(
+            "cargo:rustc-link-search=native={}",
+            path.parent().unwrap().display()
+        );
+        println!("cargo:rustc-link-lib=static=clang_rt.osx");
+        cc::Build::new()
+            .file(dir.join("apple_sme.c"))
+            .opt_level(3)
+            .flag("-march=armv8.6-a+nosve+sme2")
+            .flag("-ffp-contract=off")
+            .compile("oxe_sme");
+    }
     cc::Build::new()
         .file(dir.join("i8g_kernels.c"))
         .file(dir.join("i8g_sinks.c"))

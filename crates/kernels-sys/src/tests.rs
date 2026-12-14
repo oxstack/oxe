@@ -3320,3 +3320,151 @@ fn wave13_expert_dispatch_matches_ggml() {
         }
     }
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires Apple GPU"]
+fn metal_projections() {
+    let mut rng = Rng::new(321);
+    let (n, k) = (1024, 2048);
+    for q in [QType::Q4K, QType::Q6K, QType::Q8_0] {
+        let src = random_rows(q, n, k, &mut rng);
+        let mut w = vec![0; src.len()];
+        repack(q, &src, &mut w, n, k);
+        for m in [1, 4, 16, 128] {
+            let x: Vec<_> = (0..m * k).map(|_| rng.f32() * 2. - 1.).collect();
+            let mut a = vec![0; m * q.act().bytes(k)];
+            let mut cpu = vec![0.; m * n];
+            let mut gpu = cpu.clone();
+            // SAFETY: contiguous inputs and outputs have exactly m complete rows.
+            unsafe {
+                if m == 1 {
+                    quantize_row_raw(q.act(), x.as_ptr(), a.as_mut_ptr(), k);
+                } else {
+                    for t in (0..m).step_by(4) {
+                        quantize_mat4_raw(
+                            q.act(),
+                            x.as_ptr().add(t * k),
+                            a.as_mut_ptr().add(t * q.act().bytes(k)),
+                            k,
+                        );
+                    }
+                }
+            }
+            let now = std::time::Instant::now();
+            unsafe {
+                if m == 1 {
+                    gemv_raw(q, k, cpu.as_mut_ptr(), w.as_ptr(), a.as_ptr(), n);
+                } else {
+                    gemm_raw(q, k, cpu.as_mut_ptr(), n, w.as_ptr(), a.as_ptr(), m, n);
+                }
+            }
+            let elapsed = now.elapsed();
+            let mut ops = [metal::Projection {
+                q,
+                k,
+                weights: &w,
+                activations: &a,
+                output: &mut gpu,
+            }];
+            assert!(metal::execute(m, false, &mut ops));
+            let now = std::time::Instant::now();
+            assert!(metal::execute(m, false, &mut ops));
+            let duration = now.elapsed();
+            let diff = cpu
+                .iter()
+                .zip(&gpu)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            eprintln!(
+                "{q:?} M={m} CPU {elapsed:?} GPU {duration:?} mismatches {diff}, first {:?} {:?}",
+                cpu[0], gpu[0]
+            );
+            assert_eq!(diff, 0);
+            if m == 4 {
+                // Routed and speculative rows are independently quantized
+                // GEMVs. Q4_K has a different epilogue for dense GEMM.
+                let acts: Vec<_> = (0..4).map(|_| random_act(q.act(), k, &mut rng)).collect();
+                let ptrs = std::array::from_fn(|i| acts[i].as_ptr());
+                // SAFETY: exactly four rows of each quantized type.
+                unsafe {
+                    interleave_rows4_raw(q.act(), &ptrs, a.as_mut_ptr(), k);
+                    for (row, &act) in cpu.chunks_mut(n).zip(&ptrs) {
+                        gemv_raw(q, k, row.as_mut_ptr(), w.as_ptr(), act, n);
+                    }
+                }
+                let mut other = vec![0.; m * n];
+                let mut pair = [
+                    metal::Projection {
+                        q,
+                        k,
+                        weights: &w,
+                        activations: &a,
+                        output: &mut gpu,
+                    },
+                    metal::Projection {
+                        q,
+                        k,
+                        weights: &w,
+                        activations: &a,
+                        output: &mut other,
+                    },
+                ];
+                assert!(metal::execute(m, true, &mut pair));
+                for y in [gpu, other] {
+                    assert!(cpu.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "requires SME2"]
+fn router_fmopa() {
+    let mut rng = Rng::new(3421);
+    for (m, n, k) in [
+        (16, 16, 256),
+        (64, 32, 1536),
+        (256, 64, 2048),
+        (256, 160, 2048),
+        (256, 64, 4096),
+    ] {
+        let x: Vec<_> = (0..m * k).map(|_| rng.f32() * 2. - 1.).collect();
+        let w: Vec<_> = (0..n * k).map(|_| rng.f32() * 2. - 1.).collect();
+        let stride = n + 13;
+        let mut cpu = vec![1.0; m * stride];
+        let mut sme = cpu.clone();
+        let start = std::time::Instant::now();
+        // SAFETY: all row extents, stride padding and K are allocated above.
+        unsafe {
+            for _ in 0..10 {
+                for t in 0..m {
+                    for r in 0..n {
+                        cpu[t * stride + r] = ffi::oxe_vec_dot_f32(
+                            k as i32,
+                            w.as_ptr().add(r * k),
+                            x.as_ptr().add(t * k),
+                        );
+                    }
+                }
+            }
+            let neon = start.elapsed();
+            let start = std::time::Instant::now();
+            for _ in 0..10 {
+                assert!(sme_router(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    sme.as_mut_ptr(),
+                    stride,
+                    m,
+                    n,
+                    k
+                ));
+            }
+            eprintln!("{m}x{n}x{k}: NEON {neon:?}, FMOPA {:?}", start.elapsed());
+        }
+        assert!(cpu.iter().zip(sme).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}

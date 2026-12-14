@@ -24,6 +24,16 @@ fn main() {
     let upstream = generated.join("upstream");
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
 
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        cc::Build::new()
+            .cpp(true)
+            .flag("-std=c++17")
+            .flag("-fobjc-arc")
+            .file(csrc.join("apple.mm"))
+            .compile("oxe_metal");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
     let base = |b: &mut cc::Build| {
         b.opt_level(3)
             .define("NDEBUG", None)

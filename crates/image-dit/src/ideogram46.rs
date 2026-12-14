@@ -1009,3 +1009,48 @@ fn wide_projection_fallback() {
     let out = graph.linear(&Ones, "proj", &x, 32, 32, false).unwrap();
     assert_eq!(out, vec![8.; 257 * 32]);
 }
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+#[ignore = "timing probe for the Apple SME dispatch, run with OXE_METAL=off and auto"]
+fn apple_wide() {
+    use int8_gemm::{gemm, Order, Packed};
+    let (m, k, n) = (1024, 2048, 1024);
+    let data = |size| {
+        (0..size)
+            .map(|i: usize| ((i * 97 + i / 67) % 271) as f32 / 71. - 1.8)
+            .collect::<Vec<_>>()
+    };
+    let x = data(m * k);
+    let w = data(n * k);
+    let a = Packed::from_f32(&x, m, k, 256);
+    let b = Packed::from_f32(&w, n, k, 256);
+    let mut reference = vec![0.; m * n];
+    // One token group forces SMMLA independently of the selected backend.
+    for t in 0..a.groups() {
+        gemm(
+            &a,
+            &b,
+            t..t + 1,
+            0..b.groups(),
+            &mut reference[t * 8 * n..],
+            n,
+            Order::Fma,
+            false,
+        );
+    }
+    for threads in [1, 8, 12] {
+        let mut times = vec![];
+        for _ in 0..7 {
+            let start = std::time::Instant::now();
+            let actual = wide(&x, &w, k, n, threads);
+            times.push(start.elapsed());
+            assert!(reference
+                .iter()
+                .zip(actual)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        times.sort();
+        eprintln!("{threads} workers median {:?}", times[3]);
+    }
+}

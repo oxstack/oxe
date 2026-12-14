@@ -550,6 +550,12 @@ mod mixed;
 #[cfg(feature = "hyperdrive")]
 pub use mixed::*;
 
+#[cfg(target_os = "macos")]
+pub fn sync(_: std::os::fd::BorrowedFd<'_>, _: u64) -> R<()> {
+    Err("DMA-BUF sync requires Linux".into())
+}
+
+#[cfg(not(target_os = "macos"))]
 /// Bracket host writes to a FastRPC allocation.
 pub fn sync(fd: std::os::fd::BorrowedFd<'_>, flags: u64) -> R<()> {
     loop {

@@ -41,6 +41,8 @@ mod cohort;
 pub mod fattn;
 mod kv8;
 pub mod long_ctx;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal;
 pub mod pfattn;
 mod prefill;
 mod restricted;
@@ -12709,14 +12711,22 @@ impl<'a> Engine<'a> {
                 self.prof_w(&w, rows.len());
                 // SAFETY: this thread owns `logits[ln + lane_off][rows]`; rows are a valid multiple of nr.
                 let out_slice = unsafe { self.scratch.logits.at(ln + lane_off, rows.clone()) };
-                self.mv(
-                    &w,
-                    0,
-                    rows.clone(),
-                    out_slice.as_mut_ptr(),
-                    ts.xn.as_ptr(),
-                    act,
-                );
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let submitted = tid==0 && !mtp && !alternate && rows.len()>=4096 && kernels_sys::metal::forced()
+                    // SAFETY: this worker owns the head partition above.
+                    && unsafe{metal::lanes(&w,0,rows.clone(),&[act],&[out_slice.as_mut_ptr()])};
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                let submitted = false;
+                if !submitted {
+                    self.mv(
+                        &w,
+                        0,
+                        rows.clone(),
+                        out_slice.as_mut_ptr(),
+                        ts.xn.as_ptr(),
+                        act,
+                    );
+                }
                 head_top2(out_slice, rows.start, b, b2);
                 if cand_parent_mask & (1u32 << ln) != 0 {
                     for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
@@ -12775,6 +12785,18 @@ impl<'a> Engine<'a> {
                 // SAFETY: callers supply independent activation rows and
                 // matching disjoint output slices, each count floats long.
                 unsafe {
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    if tid == 0
+                        && start == rows.start
+                        && !mtp
+                        && !alternate
+                        && draft.is_none()
+                        && count >= 1024
+                        && kernels_sys::metal::forced()
+                        && metal::lanes(&w, 0, start..start + count, acts, outs)
+                    {
+                        return true;
+                    }
                     #[cfg(feature = "hyperdrive")]
                     let prefix = if self.gpu.enabled
                         && tid == 0
