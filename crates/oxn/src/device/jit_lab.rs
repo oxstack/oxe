@@ -29,9 +29,14 @@ fn live_fp16() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("hmxclk={}", dev.set_hmxclk(0, true)?);
     let buf = dev.alloc(0, 4 * 128 * 512)?;
-    for (index, (m, n, k)) in [(64, 32, 64), (64, 256, 2048), (128, 512, 2048)]
-        .into_iter()
-        .enumerate()
+    for (index, (m, n, k)) in [
+        (64, 32, 64),
+        (64, 256, 2048),
+        (128, 512, 2048),
+        (32, 256, 2048),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let start = Instant::now();
         let (name, image) = crate::hex_jit::kernel_image(m, n, k)?;
