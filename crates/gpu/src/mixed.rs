@@ -132,6 +132,9 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let qwen = [1, 8, 16, 64]
+            .into_iter()
+            .flat_map(|m| [(false, 512, m, 8), (true, 512, m, 8)]);
         for (q4, rows, lanes, nb) in [
             (true, 24, 8, 3),
             (true, 512, 1, 8),
@@ -141,24 +144,29 @@ mod tests {
             (false, 512, 16, 16),
             (true, 512, 16, 16),
             (false, 8, 9, 1),
-        ] {
+        ]
+        .into_iter()
+        .chain(qwen)
+        {
             let group = if q4 { 1152 } else { 1680 };
             let w = bytes(rows / 8 * nb * group);
             let x = bytes(lanes * nb * 292);
             let acts = x.chunks_exact(nb * 292).collect::<Vec<_>>();
-            let got = gpu.dots(q4, rows, nb, &w, &acts).unwrap();
-            let mut it = got.iter();
-            for a in acts {
-                for r in 0..rows {
-                    for b in 0..nb {
-                        let block = &w[(r / 8 * nb + b) * group..];
-                        for value in oracle(q4, block, &a[b * 292..], r % 8) {
-                            assert_eq!(it.next(), Some(&value), "q4={q4} row={r} block={b}");
+            for batch in acts.chunks(LANE_LIMIT) {
+                let got = gpu.dots(q4, rows, nb, &w, batch).unwrap();
+                let mut it = got.iter();
+                for a in batch {
+                    for r in 0..rows {
+                        for b in 0..nb {
+                            let block = &w[(r / 8 * nb + b) * group..];
+                            for value in oracle(q4, block, &a[b * 292..], r % 8) {
+                                assert_eq!(it.next(), Some(&value), "q4={q4} row={r} block={b}");
+                            }
                         }
                     }
                 }
+                assert_eq!(it.next(), None);
             }
-            assert_eq!(it.next(), None);
         }
     }
 }

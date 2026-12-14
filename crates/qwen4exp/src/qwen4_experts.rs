@@ -5053,6 +5053,26 @@ impl Qwen4Experts {
         if np == 0 {
             return;
         }
+        // The scheduler already removed HMX-owned experts. Only substitute
+        // the gate of this claimed CPU slice. On any failed lane group the
+        // normal paired path overwrites the entire gate before SwiGLU.
+        #[cfg(feature = "hyperdrive")]
+        if k == N_EMBD && rows == FF_EXP {
+            if let ExpertLayout::Repack8x8(
+                qt @ (kernels_sys::QType::Q4K | kernels_sys::QType::Q6K),
+            ) = layout
+            {
+                if let Some(target) = crate::triple::queue() {
+                    // SAFETY: live packed entry and per-worker scratch for all pairs.
+                    if target.project(false, qt, rows, w_gate, act_ptrs, gate_outs) {
+                        Self::matmul_expert(
+                            w, layout, k, rows, w_up, act_ptrs, up_outs, xc, xd, pf_scratch, sp,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
         // Share the packed activation pairs across both gate and up projections when using
         // multi-token tile kernels (saves redundant packs across all 40 layers).
         if let ExpertLayout::Repack8x8(qt) = layout {

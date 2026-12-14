@@ -95,6 +95,9 @@ fn main() {
     }
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
     let mut graph_cc = cc::Build::new();
+    if cfg!(feature = "hyperdrive") {
+        graph_cc.define("FG_HYPERDRIVE", None);
+    }
     if use_asm {
         println!("cargo:rustc-cfg=qsa_asm");
         let wave6 = csrc.join("../../kernels-sys/csrc/oxe_wave6_qwen.S");

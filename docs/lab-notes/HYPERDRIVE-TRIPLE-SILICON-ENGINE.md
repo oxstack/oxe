@@ -30,7 +30,7 @@ barrier. No background polling, new worker or speculative KV writer is added.
 All paths require packed groups of eight rows and K divisible by 256 up
 to 4096. Small subsets, incompatible formats, dense Q4_K (different GEMM
 order), trace or draft heads and single-token decode keep their existing
-kernels. This covers the `model` engine. Qwen4's separate streamed
+kernels. This covers the `model` engine. [Qwen4 mixed tiles](HYPERDRIVE-QWEN4-TRIPLE-SILICON.md) use the same dispatcher. Qwen4's separate streamed
 `qwen4exp` planner and its residency quotas are unchanged. The CPU tail is
 selected by the existing HMX planner, independently of Vulkan availability.
 Scheduling permits overlap. Host submissions alone do not establish

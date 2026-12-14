@@ -8,6 +8,7 @@ description = "Qwen3.8-Flash-Next (qwen4exp) M0 timing prototype: multi-shard GG
 build = "build.rs"
 
 [dependencies]
+model = { path = "../model", optional = true, features = ["hyperdrive"] }
 gguf = { path = "../gguf" }
 oxe2 = { path = "../../tools/oxe2" }
 tokenizer = { path = "../tokenizer" }
@@ -20,8 +21,9 @@ sha2.workspace = true
 lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 
 [features]
+hyperdrive = ["dep:model", "npu-prefill"]
 npu-prefill = ["dep:oxn"]
-npu-device = ["npu-prefill", "oxn/device"]
+npu-device = ["npu-prefill", "oxn/device", "model?/npu-device"]
 
 [build-dependencies]
 cc.workspace = true

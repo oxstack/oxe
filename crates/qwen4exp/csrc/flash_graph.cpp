@@ -4472,6 +4472,10 @@ void repack_pack_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 }
 
 // dst: F32 [R, ...]; src[0] = repacked w [K, R]; src[1] = x F32 (T<=4 or exact) OR pack I8 (T>=5)
+#ifdef FG_HYPERDRIVE
+extern "C" size_t fg_qwen_mixed_head(int, const uint8_t *, const uint8_t *, float *, size_t, size_t, size_t);
+#endif
+
 void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -4532,6 +4536,20 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const int64_t r0 = g0 * nr_grp;
     const int64_t nc = (g0 < g1) ? (g1 - g0) * nr_grp : 0;
     const uint8_t * wp = (const uint8_t *) w->data + (size_t) r0 * w->nb[1];
+
+    // Only worker zero may replace a prefix. Other workers keep their
+    // original packed/plane ranges, including the original tie order.
+    auto mixed_prefix = [&](const uint8_t * x, float * y, size_t stride, int64_t rows, int64_t lanes) -> int64_t {
+#ifdef FG_HYPERDRIVE
+        if (ith == 0 && am_ctx && am_ctx->m && w == am_ctx->m->output &&
+            (wty == GGML_TYPE_Q4_K || wty == GGML_TYPE_Q6_K) &&
+            K == 2048 && R == 248320 && act_rb == 8 * 292 && rows > 0) {
+            return fg_qwen_mixed_head(repack_vl_ty(wty), wp, x, y, stride,
+                                      std::min<int64_t>(512, rows), std::min<int64_t>(16, lanes));
+        }
+#endif
+        return 0;
+    };
 
     if (do_am) {
         // Fused L1-streaming matvec + NEON argmax + Two-Wave Conditional `Head` (`T_eff >= 5`):
@@ -4606,7 +4624,8 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             // Only the fused head consumes top two plus watched children. Keep
             // the original repack for full logits and lazy fg_verify_copy_row.
             auto *model = am_ctx->m;
-            if (!write_y && model && w == model->output && wty == GGML_TYPE_Q6_K &&
+            const int64_t prefix = mixed_prefix(qbuf.data(), strip_buf, strip_sz, std::min(strip_sz, nc), t_cnt);
+            if (!prefix && !write_y && model && w == model->output && wty == GGML_TYPE_Q6_K &&
                 K == 2048 && R == 248320 && t_cnt <= 16 && act_rb == 8 * 292 &&
                 // Keep the shared weight unpack for multi-lane verification.
                 (t_cnt == 1 || !g_repack_ops.vl_gemv) &&
@@ -4643,10 +4662,17 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         outs[l] = strip_buf + (size_t) l * (size_t) strip_sz;
                         acts[l] = qbuf.data() + (size_t) (lt0 + l) * act_rb;
                     }
-                    if (nl == 1 && !repack_vl_1lane_ok(wty)) {
-                        repack_gemv(wty, (int) K, outs[0], wsp, acts[0], (int) sc);
-                    } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wsp, acts, nl, (int) sc)) {
-                        for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wsp, acts[l], (int) sc);
+                    const int64_t skip = s0 == 0 && lt0 == 0 ? prefix : 0;
+                    const int count = (int) (sc - skip);
+                    if (count > 0) {
+                        const uint8_t * tail = wsp + skip * w->nb[1];
+                        for (int l = 0; l < nl; ++l) outs[l] += skip;
+                        if (nl == 1 && !repack_vl_1lane_ok(wty)) {
+                            repack_gemv(wty, (int) K, outs[0], tail, acts[0], count);
+                        } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, tail, acts, nl, count)) {
+                            for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], tail, acts[l], count);
+                        }
+                        for (int l = 0; l < nl; ++l) outs[l] -= skip;
                     }
                     if (n_cwatch > 0) {
                         for (int ci = 0; ci < n_cwatch; ++ci) {
@@ -4844,14 +4870,17 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const float * xp = (const float *) src1->data;
         if (T_eff == 1) {
             repack_quant_row(wty, xp, qbuf.data(), K);
+            const int64_t skip = mixed_prefix(qbuf.data(), Y + r0, bs, nc, 1);
+            if (skip == nc) return;
+            const uint8_t * tail = wp + skip * w->nb[1];
             if (repack_vl_1lane_ok(wty) && g_repack_ops.vl_gemv) {
-                float * out0 = Y + r0;
+                float * out0 = Y + r0 + skip;
                 const void * act0 = qbuf.data();
-                if (g_repack_ops.vl_gemv(repack_vl_ty(wty), (int) K, &out0, wp, &act0, 1, (int) nc)) {
+                if (g_repack_ops.vl_gemv(repack_vl_ty(wty), (int) K, &out0, tail, &act0, 1, (int) (nc - skip))) {
                     return;
                 }
             }
-            repack_gemv(wty, (int) K, Y + r0, wp, qbuf.data(), (int) nc);
+            repack_gemv(wty, (int) K, Y + r0 + skip, tail, qbuf.data(), (int) (nc - skip));
         } else {
             for (int64_t t = 0; t < T_eff; ++t) {
                 repack_quant_row(wty, xp + (size_t) t * K, qbuf.data() + (size_t) t * act_rb, K);
@@ -4867,16 +4896,19 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
                 for (int64_t t0 = 0; t0 < T_eff; t0 += 16) {
                     const int nl = (int) std::min<int64_t>(16, T_eff - t0);
+                    const int64_t skip = s0 == 0 && t0 == 0 ? mixed_prefix(qbuf.data(), Y + r0, bs, sc, nl) : 0;
+                    if (skip == sc) continue;
+                    const uint8_t * tail = wsp + skip * w->nb[1];
                     float * outs[16];
                     const void * acts[16];
                     for (int l = 0; l < nl; ++l) {
-                        outs[l] = Y + (size_t) (t0 + l) * bs + r0 + s0;
+                        outs[l] = Y + (size_t) (t0 + l) * bs + r0 + s0 + skip;
                         acts[l] = qbuf.data() + (size_t) (t0 + l) * act_rb;
                     }
                     if (nl == 1 && !repack_vl_1lane_ok(wty)) {
-                        repack_gemv(wty, (int) K, outs[0], wsp, acts[0], (int) sc);
-                    } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, wsp, acts, nl, (int) sc)) {
-                        for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], wsp, acts[l], (int) sc);
+                        repack_gemv(wty, (int) K, outs[0], tail, acts[0], (int) (sc - skip));
+                    } else if (!g_repack_ops.vl_gemv || !g_repack_ops.vl_gemv(vl_ty, (int) K, outs, tail, acts, nl, (int) (sc - skip))) {
+                        for (int l = 0; l < nl; ++l) repack_gemv(wty, (int) K, outs[l], tail, acts[l], (int) (sc - skip));
                     }
                 }
             }
