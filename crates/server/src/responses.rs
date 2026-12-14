@@ -184,6 +184,18 @@ pub fn parse_request(body: &Json) -> Result<PreparedResponses, Reply> {
             ));
         }
     }
+    if let Some(fmt) = obj
+        .get("text")
+        .and_then(|t| t.get("format"))
+        .filter(|f| !f.is_null())
+    {
+        let ty = fmt.get("type").and_then(Json::as_str).unwrap_or("");
+        if ty != "text" {
+            return Err(bad(format!(
+                "unsupported text.format type {ty:?} on /v1/responses; use /v1/chat/completions for structured outputs"
+            )));
+        }
+    }
 
     let mut messages: Vec<Json> = Vec::new();
     if let Some(inst) = obj.get("instructions").and_then(Json::as_str) {
