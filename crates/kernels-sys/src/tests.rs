@@ -3367,6 +3367,16 @@ fn metal_projections() {
                 activations: &a,
                 output: &mut gpu,
             }];
+            if m > 1 && sme_enabled() {
+                let now = std::time::Instant::now();
+                assert!(sme::project(m, false, &mut ops[0]));
+                eprintln!("{q:?} M={m} SME {:?}", now.elapsed());
+                assert!(cpu
+                    .iter()
+                    .zip(ops[0].output.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+                ops[0].output.fill(f32::NAN);
+            }
             assert!(metal::execute(m, false, &mut ops));
             let now = std::time::Instant::now();
             assert!(metal::execute(m, false, &mut ops));
@@ -3410,6 +3420,14 @@ fn metal_projections() {
                         output: &mut other,
                     },
                 ];
+                if sme_enabled() {
+                    assert!(sme::project(m, true, &mut pair[0]));
+                    assert!(cpu
+                        .iter()
+                        .zip(pair[0].output.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    pair[0].output.fill(f32::NAN);
+                }
                 assert!(metal::execute(m, true, &mut pair));
                 for y in [gpu, other] {
                     assert!(cpu.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()));

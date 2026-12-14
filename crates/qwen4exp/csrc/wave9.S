@@ -1,3 +1,4 @@
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
 // Two selected Q8_0 keys with the same lane mask. Keep both sets of
 // eight FP16 dots live across each Q load. The half-rounding points and
 // the upper + lower, pairwise, pairwise reduction are part of strict mode.
@@ -51,10 +52,11 @@
 
 // x0,x1 keys, x2 Q, x3 Q scales, x4 acc[16][2][8], w5 nonzero mask.
 .p2align 5
-.global fg_w9_qk2
+#ifndef __APPLE__
 .hidden fg_w9_qk2
-.type fg_w9_qk2,%function
-fg_w9_qk2:
+#endif
+OXE_FUNC_BEGIN(fg_w9_qk2)
+OXE_SYM(fg_w9_qk2):
     stp d8,d9,[sp,-64]!
     stp d10,d11,[sp,16]
     stp d12,d13,[sp,32]
@@ -126,15 +128,12 @@ fg_w9_qk2:
     ldp d14,d15,[sp,48]
     ldp d8,d9,[sp],64
     ret
-.size fg_w9_qk2,.-fg_w9_qk2
+OXE_FUNC_END(fg_w9_qk2)
 
 // x0 dst, x1 optional shared expert, x2 slot pointers, x3 weights,
 // x4 first byte, x5 positive 32-float tiles, x6 positive slot count.
 // Keep slot order. Separate FMUL/FADD, including shared expert last.
 .p2align 5
-.global fg_w9_combine
-.hidden fg_w9_combine
-.type fg_w9_combine,%function
 .macro add_tile
     fadd v0.4s,v0.4s,v16.4s
     fadd v1.4s,v1.4s,v17.4s
@@ -160,7 +159,11 @@ fg_w9_qk2:
     fmul v23.4s,v23.4s,v\w\().s[\lane]
     add_tile
 .endm
-fg_w9_combine:
+#ifndef __APPLE__
+.hidden fg_w9_combine
+#endif
+OXE_FUNC_BEGIN(fg_w9_combine)
+OXE_SYM(fg_w9_combine):
     // Common top-8 case. Check all weights before loading any slot.
     cmp x6,8
     bne 1f
@@ -262,5 +265,5 @@ fg_w9_combine:
     subs x5,x5,1
     bne 1b
     ret
-.size fg_w9_combine,.-fg_w9_combine
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(fg_w9_combine)
+OXE_STACK_NOTE

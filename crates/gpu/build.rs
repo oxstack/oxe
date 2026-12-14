@@ -1,5 +1,16 @@
 fn main() {
     if cfg!(feature = "image") {
+        if std::env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin") {
+            cc::Build::new()
+                .cpp(true)
+                .flag("-std=c++17")
+                .flag("-fobjc-arc")
+                .file("src/image_metal.mm")
+                .compile("oxe_image_metal");
+            println!("cargo:rerun-if-changed=src/image_metal.mm");
+            println!("cargo:rustc-link-lib=framework=Metal");
+            println!("cargo:rustc-link-lib=framework=Foundation");
+        }
         // CPU-only builders may lack glslang or its cooperative matrix support.
         for (src, name, flag) in [
             ("src/llm.comp", "llm.spv", "-DSCALAR"),

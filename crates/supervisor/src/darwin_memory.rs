@@ -1,6 +1,6 @@
 //! Host admission on Darwin. No cgroup, PSI or no-swap guarantees.
 use crate::lifecycle::MemorySample;
-pub(crate) use sched::process_rss_bytes;
+pub use sched::process_rss_bytes;
 use std::io;
 
 #[derive(Clone, Default)]

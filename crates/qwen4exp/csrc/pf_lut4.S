@@ -1,4 +1,5 @@
-// Four rows of block_lut4_r4 x 1..8 activation pairs, little-endian Linux.
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
+// Four rows of block_lut4_r4 x 1..8 activation pairs, little-endian AArch64.
 // v0..15 are integer sums, v16..23 the eight decoded row-pair vectors,
 // v24/25 signed scales, v26/27 dots, v28/29 X, v30 mask, v31 LUT.
 // Each iteration consumes four 8-byte slices of K from every lane. Keep
@@ -102,10 +103,11 @@
 .macro kernel n
     .set np, \n
     .p2align 4
-    .global pf_lut4_\n
-    .hidden pf_lut4_\n
-    .type pf_lut4_\n, %function
-pf_lut4_\n:
+#ifndef __APPLE__
+.hidden pf_lut4_\n
+#endif
+OXE_FUNC_BEGIN(pf_lut4_\n)
+OXE_SYM(pf_lut4_\n):
     .cfi_startproc
     bti c
     stp x19, x20, [sp, #-96]!
@@ -203,7 +205,7 @@ pf_lut4_\n:
     .cfi_def_cfa_offset 0
     ret
     .cfi_endproc
-    .size pf_lut4_\n, .-pf_lut4_\n
+    OXE_FUNC_END(pf_lut4_\n)
 .endm
 .irp n,1,2,3,4,5,6,7,8
     kernel \n
@@ -250,10 +252,11 @@ pf_lut4_\n:
 
 // x0 weights, x1 Q8_K, x2 destination, x3 blocks, x4 groups, v0 LUT.
 .p2align 4
-.global pf_lut4_decode
+#ifndef __APPLE__
 .hidden pf_lut4_decode
-.type pf_lut4_decode, %function
-pf_lut4_decode:
+#endif
+OXE_FUNC_BEGIN(pf_lut4_decode)
+OXE_SYM(pf_lut4_decode):
     .cfi_startproc
     bti c
     mul x9, x3, x4
@@ -296,15 +299,16 @@ pf_lut4_decode:
     b.ne 1b
     ret
     .cfi_endproc
-.size pf_lut4_decode, .-pf_lut4_decode
+OXE_FUNC_END(pf_lut4_decode)
 // Pack one 512-byte SMMLA block per Q8_K pair. Read each input pointer
 // once per pair. ST2 interleaves [a0,a1] and [b0,b1] as [a0,b0,a1,b1].
 // x0 scratch, x1 input pointers, x2 blocks, w3 pairs.
 .p2align 4
-.global pf_lut4_pack
+#ifndef __APPLE__
 .hidden pf_lut4_pack
-.type pf_lut4_pack, %function
-pf_lut4_pack:
+#endif
+OXE_FUNC_BEGIN(pf_lut4_pack)
+OXE_SYM(pf_lut4_pack):
     .cfi_startproc
     bti c
 1:
@@ -331,5 +335,5 @@ pf_lut4_pack:
     b.ne 1b
     ret
     .cfi_endproc
-.size pf_lut4_pack, .-pf_lut4_pack
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(pf_lut4_pack)
+OXE_STACK_NOTE

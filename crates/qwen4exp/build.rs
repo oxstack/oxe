@@ -46,10 +46,12 @@ fn main() {
     // PREFILL expert tiles (csrc/pf_expert.c + the tiles of pf_kernels.c), FMA contraction OFF: the fold is explicit
     let mut pf = cc::Build::new();
     println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
-    let use_asm = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    let darwin = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    let use_asm = (darwin || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux"))
         && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
         && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off");
     if use_asm {
+        println!("cargo:rerun-if-changed=../kernels-sys/csrc/oxe_asm_macros.h");
         pf.define("QWEN4_LUT4_ASM", None)
             .define("FG_WAVE4", None)
             .file("csrc/pf_lut4.S")
@@ -99,13 +101,10 @@ fn main() {
     if cfg!(feature = "hyperdrive") {
         graph_cc.define("FG_HYPERDRIVE", None);
     }
-    let darwin = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
-    if use_asm || (darwin && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off")) {
+    if use_asm {
         let wave6 = csrc.join("../../kernels-sys/csrc/oxe_wave6_qwen.S");
         println!("cargo:rerun-if-changed={}", wave6.display());
         graph_cc.define("FG_WAVE6", None).file(wave6);
-    }
-    if use_asm {
         println!("cargo:rustc-cfg=qsa_asm");
         graph_cc
             .define("FG_WAVE8", None)
@@ -172,15 +171,16 @@ fn main() {
     }
     // ld -r otherwise accepts missing assembly definitions. Check before
     // localization, independently of which server features consume the graph.
-    if use_asm {
-        for symbol in [
-            "pf_wave11_v4",
-            "fg_w8_qk",
-            "fg_w8_pv",
-            "fg_w8_gdn",
-            "fg_w9_qk2",
-            "fg_w9_combine",
-        ] {
+    let required = [
+        "pf_wave11_v4",
+        "fg_w8_qk",
+        "fg_w8_pv",
+        "fg_w8_gdn",
+        "fg_w9_qk2",
+        "fg_w9_combine",
+    ];
+    if use_asm && !darwin {
+        for symbol in required {
             ld.arg(format!("--require-defined={symbol}"));
         }
     }
@@ -202,6 +202,16 @@ fn main() {
         assert!(symbols.status.success());
         let exports = out.join("exports");
         let names = String::from_utf8(symbols.stdout).unwrap();
+        if use_asm {
+            for symbol in required {
+                assert!(
+                    names
+                        .lines()
+                        .any(|name| name.strip_prefix('_') == Some(symbol)),
+                    "missing {symbol}"
+                );
+            }
+        }
         std::fs::write(
             &exports,
             names
