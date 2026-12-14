@@ -364,6 +364,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GIT_COMMIT", Kind::Any),
     ("OXE_ATTN_STATS", Kind::Any),
     ("OXE_TIMING_DIAG", Kind::Any),
+    // Shared by the suffix helper and Hyperdrive (including Qwen4 gate and head tiles).
+    // Only attended "on" dispatches target tiles. Audit checks every tile.
     ("OXE_TRIPLE_AUDIT", Kind::Bool01),
     ("OXE_TRIPLE_SILICON", Kind::Word(&["auto", "on", "off"])),
     ("OXE_MTP_TRACE", Kind::Any),

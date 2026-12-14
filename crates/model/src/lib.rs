@@ -17,6 +17,8 @@ pub mod f32_reference;
 pub mod fused_ref;
 #[cfg(feature = "hyperdrive")]
 mod hyperdrive;
+#[cfg(feature = "hyperdrive")]
+pub use hyperdrive::QwenTarget;
 pub mod load;
 pub mod mtp;
 #[cfg(feature = "npu-prefill")]
