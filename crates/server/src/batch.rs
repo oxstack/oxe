@@ -1,4 +1,4 @@
-//! Continuous multi-slot agent batching (`B = 1..=32`, 100.0% strictly lossless).
+//! Continuous multi-slot agent batching (`B = 1..=32`, strict by default).
 //!
 //! When `OXE_BATCH_MAX_SEQS` is `auto` (default, up to 4) or `2..=32`:
 //! - A single active request (`B = 1`) takes the zero-overhead single-slot fast path (`PrefixCache`,
@@ -8,11 +8,12 @@
 //!   or joining mid-generation), each extra request gets an isolated [`OxeBatchSlot`] (4 KiB
 //!   demand-paged KV + isolated per-slot Suffix Automaton + isolated per-slot DSpark KV), prefills
 //!   strictly losslessly on the exact `B=1` ubatch grid, and packs its active tokens with the
-//!   other active slots into bounded shared `model::Engine::verify_multi_slot` 16-lane SMMLA passes over
+//!   other active slots into bounded shared `model::Engine::verify_multi_slot` 128-row tiled SMMLA passes over
 //!   ONE target weight store and ONE Oryon thread team.
 //! - Each slot reads and writes ONLY its own KV cache (zero cross-tenant KV leakage), enforces
 //!   per-slot `fast_taint_pos`, supports mid-generation cancellation and slot recycling, and
-//!   produces 0-ULP bit-identical logits / SHA-256 to isolated `B=1` execution.
+//!   preserves isolated `B=1` target arithmetic in strict mode. Relaxed batches
+//!   require explicit opt-in and never share approximate KV with strict requests.
 
 use crate::cache::TaintReuse;
 use crate::engine::{Engine, EngineError, FastMode};
@@ -24,7 +25,7 @@ use crate::oxe_engine::{OxeBatchDraft, OxeBatchSlot, OxeEngine};
 use crate::sampling::{token_prob, top_probs, Sampler};
 use crate::service::State;
 use crate::thinking_budget::Budget;
-use model::engine::{MultiSlotSeq, MAX_BATCH_SLOTS};
+use model::engine::{MultiSlotSeq, MAX_BATCH_ROWS, MAX_BATCH_SLOTS};
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -79,7 +80,8 @@ pub fn batch_max_seqs_from_env() -> usize {
 }
 
 fn eligible(gp: &GenParams) -> bool {
-    gp.fast_mode == FastMode::Strict
+    (gp.fast_mode == FastMode::Strict
+        || (model::engine::batch_npu_enabled() && gp.sampling.temperature == 0.0))
         && !gp.ephemeral
         && !gp.snap_keep
         && gp.snap_at.is_none()
@@ -132,7 +134,9 @@ impl BatchSpec {
         if self == Self::Off {
             return (0, 0);
         }
-        let sam = (lanes.min(MAX_BATCH_SLOTS) / b).saturating_sub(1);
+        let sam = (lanes / b)
+            .saturating_sub(1)
+            .min(model::engine::MAX_LANES - 1);
         let neural = if moe && self == Self::Auto {
             if b == 2 {
                 sam.min(3)
@@ -890,6 +894,7 @@ fn fork_scope(req: &PendingReq, ctx: usize) -> Option<&crate::workspace_sam::Wor
     };
     (allowed
         && scope.store.is_enabled()
+        && gp.fast_mode == FastMode::Strict
         && eligible(gp)
         && gp.cache_prompt
         && !gp.cancelled()
@@ -1082,7 +1087,9 @@ impl ForkGroup {
         let Some(count) = (1..=count).rev().find(|&n| {
             oxe.can_fork(w.ubatch) && fork_fits(oxe, free, n + 1, at, self.longest, self.max_probs)
         }) else {
-            self.serial = true;
+            // DFlash2 has no forkable draft state. Admit peers with
+            // independent target KV instead of serializing the whole queue.
+            self.serial = oxe.can_fork(w.ubatch);
             return;
         };
         let pooled = cow
@@ -1667,12 +1674,12 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     let (supports_ms, engine_max_lanes) = {
         let oxe = downcast_oxe_mut(&mut w.engine);
         (
-            oxe.supports_multi_slot() && oxe.can_fork(w.ubatch),
+            oxe.supports_multi_slot() && oxe.can_batch(w.ubatch),
             oxe.multi_slot_max_lanes(),
         )
     };
     let max_seqs = st.batch.max_seqs().clamp(1, MAX_BATCH_SEQS);
-    let lanes = engine_max_lanes.min(MAX_BATCH_SLOTS);
+    let lanes = engine_max_lanes;
     let worker_persistence_active =
         w.states.is_some() || w.store.is_some() || w.sessions.is_some() || w.ledger.is_some();
     let sampled_spec = w.mtp_sampled && w.engine.spec_max_depth() > 0;
@@ -1697,6 +1704,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_seqs);
     let mut in_multi_slot_mode = false;
     let mut serial = false;
+    let mut peak_rows = 0;
+    let mut peak_slots = 0;
     let spec = if downcast_oxe_mut(&mut w.engine)
         .core_engine()
         .recurrent_lens()
@@ -1890,6 +1899,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             continue;
         }
 
+        peak_slots = peak_slots.max(active.len());
         // 4. Single-slot (`B = 1`) zero-overhead fast path!
         if active.len() == 1 {
             if in_multi_slot_mode {
@@ -1974,7 +1984,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
 
         #[cfg(test)]
         st.batch.peak_active.fetch_max(total, Ordering::Relaxed);
-        let sweeps = total.div_ceil(lanes);
+        let sweeps = total.div_ceil(lanes.min(MAX_BATCH_SLOTS));
         let width = total.div_ceil(sweeps);
         let collect_routes = sweeps > 1 && oxe.is_moe();
         group_round(&mut active, width);
@@ -1985,13 +1995,13 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             // Use remainder rows for verified SAM proposals. Always reserve
             // the anchors and base budgets of all later slots in this sweep.
             let mut spare = if spec == BatchSpec::Off { 0 } else { lanes % b };
-            let strict_greedy = active.iter().all(|s| {
-                s.gp.fast_mode == FastMode::Strict
+            let greedy = active.iter().all(|s| {
+                (s.gp.fast_mode == FastMode::Strict || batch_mode.is_fast())
                     && s.gp.sampling.temperature == 0.0
                     && !s.needs_logits()
             });
             // All chains share a single bounded token buffer. No per-slot heap allocations.
-            let mut packed = [0u32; MAX_BATCH_SLOTS];
+            let mut packed = [0u32; MAX_BATCH_ROWS];
             let mut ends = [0usize; MAX_BATCH_SLOTS + 1];
             for (i, slot) in active.iter_mut().enumerate() {
                 let anchor = slot.pending_tok.expect("active slot missing pending_tok");
@@ -2000,13 +2010,14 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     .unwrap_or(usize::MAX)
                     .saturating_sub(slot.n_decoded + 1);
                 let cap = (sam_cap + usize::from(spare > 0))
+                    .min(model::engine::MAX_LANES - 1)
                     .min(slot.gp.spec_depth.unwrap_or(usize::MAX))
                     .min(n_ctx.saturating_sub(pos + 1))
                     .min(remaining);
                 let start = ends[i];
                 packed[start] = anchor;
                 ends[i + 1] = start + 1;
-                if strict_greedy && cap > 0 {
+                if greedy && cap > 0 {
                     oxe.propose_bounded_drafts(
                         slot.draft_mut(),
                         anchor,
@@ -2020,6 +2031,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     packed[start + 1..ends[i + 1]].copy_from_slice(&draft_buf);
                 }
             }
+            peak_rows = peak_rows.max(ends[b]);
             let chain_at = |i: usize| &packed[ends[i]..ends[i + 1]];
 
             // Pack all `b` active sequences into ONE `verify_multi_slot` call!
@@ -2161,6 +2173,24 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         }
     }
 
+    let core = downcast_oxe_mut(&mut w.engine).core_engine();
+    if core.cfg.profile && peak_slots > 0 {
+        let workers = core.profile_sum();
+        let mut work = [0u64; model::plan::PhaseKind::ALL.len()];
+        let mut wait = 0u64;
+        for worker in workers {
+            for (sum, ticks) in work.iter_mut().zip(worker.phase_work) {
+                *sum += ticks;
+            }
+            wait += worker.phase_wait.iter().sum::<u64>();
+        }
+        #[cfg(feature = "npu-prefill")]
+        let hmx = core.npu_prefill_stats().map_or(0, |s| s.verify_calls);
+        #[cfg(not(feature = "npu-prefill"))]
+        let hmx = 0;
+        eprintln!("oxe batch profile slots={peak_slots} peak_packed_rows={peak_rows} work={work:?} wait={wait} cumulative_hmx_verify_calls={hmx}");
+        core.reset_profile();
+    }
     // Batch drained: release physical pages of extra slots back to OS (0 B idle RSS bloat).
     for ex in &mut slot_pool {
         ex.release_pages();
@@ -4021,9 +4051,9 @@ mod tests {
                     drive_oxe_batch(&st, w);
                     assert_eq!(st.batch.peak_verified.load(Ordering::Relaxed), b);
                     let peak = st.batch.peak_rows.load(Ordering::Relaxed);
-                    assert!(peak > b && peak <= 16);
+                    assert!(peak > b && peak <= w.engine.multi_slot_max_lanes());
                     if !dspark {
-                        assert_eq!(peak, 16);
+                        assert!(peak >= 16.min(w.engine.multi_slot_max_lanes()));
                     }
                     let rows = w.trace_logits.take().unwrap();
                     let states = w.engine.http_states.as_ref().unwrap();
@@ -4200,15 +4230,15 @@ mod tests {
         assert_eq!(BatchSpec::parse(" OFF "), BatchSpec::Off);
         assert_eq!(BatchSpec::parse(""), BatchSpec::Auto);
         for b in 2..=MAX_BATCH_SLOTS {
-            for lanes in b..=32 {
+            for lanes in b..=MAX_BATCH_ROWS {
                 let (k, neural) = BatchSpec::On.budgets(lanes, b, true);
                 assert_eq!(neural, k);
-                assert!(b * (k + 1) <= lanes.min(16));
+                assert!(b * (k + 1) <= lanes);
                 assert_eq!(BatchSpec::Off.budgets(lanes, b, false), (0, 0));
             }
         }
-        assert_eq!(BatchSpec::Auto.budgets(32, 2, true), (7, 3));
-        assert_eq!(BatchSpec::Auto.budgets(32, 4, true), (3, 0));
+        assert_eq!(BatchSpec::Auto.budgets(32, 2, true), (15, 3));
+        assert_eq!(BatchSpec::Auto.budgets(32, 4, true), (7, 0));
     }
 
     #[test]
