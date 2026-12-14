@@ -10,7 +10,7 @@ v=vendor/ggml-subset
 arch=-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme
 asm=(-DKERNELS_SYS_WAVE2 -DKERNELS_SYS_Q4K_ASM -DKERNELS_SYS_Q6K_ASM
      -DKERNELS_SYS_WAVE4_KV -DKERNELS_SYS_WAVE8_DOWN -DKERNELS_SYS_WAVE11 -DKERNELS_SYS_PLANE_ASM)
-case ${OXE_WAVE_ASM:-1} in
+case ${WAVE12_REF_ASM:-1} in
   0) defs=(-DNO_ASM_KERNELS) ;;
   1) defs=("${asm[@]}") ;;
   *) exit 2 ;;

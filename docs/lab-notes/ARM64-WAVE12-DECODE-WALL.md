@@ -76,13 +76,13 @@ output row count.
 
 Run from the repository root with the base commit available locally.
 The test runner extracts the v0.6.0 shim and assembly from Git. Its
-`OXE_WAVE_ASM` setting selects the reference only. Both settings exercise
+`WAVE12_REF_ASM` setting selects the reference only. Both settings exercise
 the same new leaves. The engine continues to use `OXE_ASM_KERNELS=off`
 for an intrinsics build.
 
 ```sh
-OXE_WAVE_ASM=0 CPU=7 crates/kernels-sys/tests/wave12.sh
-OXE_WAVE_ASM=1 CPU=7 crates/kernels-sys/tests/wave12.sh --bench
+WAVE12_REF_ASM=0 CPU=7 crates/kernels-sys/tests/wave12.sh
+WAVE12_REF_ASM=1 CPU=7 crates/kernels-sys/tests/wave12.sh --bench
 cargo test --locked -p kernels-sys --test wave12
 OXE_ASM_KERNELS=off cargo test --locked -p kernels-sys --test wave12
 ```
