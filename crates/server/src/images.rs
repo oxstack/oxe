@@ -1,0 +1,163 @@
+//! Stateless image child. The owned permit follows blocking work on disconnect.
+use crate::http::Access;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{body::Incoming, Request, Response};
+use image_flow::images::{parse, Manifest};
+use serde_json::{json, Value};
+use std::{convert::Infallible, sync::Arc};
+use tokio::sync::Semaphore;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+struct Cancel(Arc<AtomicBool>);
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+struct Service {
+    stopping: Arc<AtomicBool>,
+    access: Access,
+    models: Vec<(String, &'static str)>,
+    manifest: Manifest,
+    slot: Arc<Semaphore>,
+}
+type Reply = Response<Full<Bytes>>;
+fn response(status: u16, v: Value) -> Reply {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(v.to_string())))
+        .unwrap()
+}
+fn error(status: u16, msg: &str) -> Reply {
+    response(
+        status,
+        json!({"error":{"message":msg,"type":if status>=500{"server_error"}else{"invalid_request_error"},"code":status,"param":null}}),
+    )
+}
+impl Service {
+    async fn answer(self: Arc<Self>, req: Request<Incoming>) -> Reply {
+        let path = req.uri().path();
+        if let Err((status, msg)) = self
+            .access
+            .check(req.method().as_str(), path, req.headers())
+        {
+            return error(status, msg);
+        }
+        let edit = match (req.method().as_str(), path) {
+            ("GET", "/health" | "/v1/health") => return response(200, json!({"status":"ok"})),
+            ("GET", "/v1/models" | "/models") => {
+                return response(
+                    200,
+                    json!({"object":"list","data":self.models.iter().map(|(id,_)|json!({"id":id,"object":"model","kind":"image","created":0,"owned_by":"local"})).collect::<Vec<_>>()}),
+                )
+            }
+            ("POST", "/v1/images/generations") => false,
+            ("POST", "/v1/images/edits") => true,
+            _ => return error(404, "unknown image route"),
+        };
+        let Ok(slot) = self.slot.clone().try_acquire_owned() else {
+            return error(429, "image worker busy");
+        };
+        let ct = req
+            .headers()
+            .get("content-type")
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let Ok(body) = Limited::new(req.into_body(), 32 << 20).collect().await else {
+            return error(413, "invalid or excessive body");
+        };
+        if self.stopping.load(Ordering::Relaxed) {
+            return error(503, "stopping");
+        }
+        let guard = Cancel(Arc::new(AtomicBool::new(false)));
+        let cancel = guard.0.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let job = match parse(&ct, &body.to_bytes(), edit) {
+                Ok(j) => j,
+                Err(e) => return error(400, &e),
+            };
+            let Some((_, mode)) = self.models.iter().find(|(id, _)| *id == job.model) else {
+                return error(404, "unknown image model");
+            };
+            if let Err(e) = job.validate(&self.manifest, mode) {
+                return error(400, &e);
+            }
+            let Ok(required) = self.manifest.required() else {
+                return error(503, "image weights unavailable");
+            };
+            if !oxe_supervisor::memory::image_headroom().is_ok_and(|n| n >= required) {
+                return error(503, "insufficient image memory");
+            }
+            match job.run(&self.manifest, mode, &cancel) {
+                Ok(v) => response(200, v),
+                Err(e) => {
+                    eprintln!("image worker: {e}");
+                    error(503, "image inference failed")
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| error(500, "image worker failed"));
+        drop(guard);
+        reply
+    }
+}
+pub fn serve(
+    host: String,
+    port: u16,
+    mut access: Access,
+    path: String,
+    id: String,
+    fast: Option<String>,
+    turbo: Option<String>,
+) -> Result<(), String> {
+    let manifest = Manifest::open(path.as_ref())?;
+    let mut models = vec![(id, "strict")];
+    if let Some(alias) = fast {
+        models.push((alias, "fast"))
+    }
+    if let Some(alias) = turbo {
+        models.push((alias, "turbo"))
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(async move {
+            let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+                .await
+                .map_err(|e| e.to_string())?;
+            access.port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .map_err(|e| e.to_string())?;
+            let state = Arc::new(Service {
+                stopping: Arc::new(AtomicBool::new(false)),
+                access,
+                models,
+                manifest,
+                slot: Arc::new(Semaphore::new(1)),
+            });
+            loop {
+                let (stream, _) = tokio::select! {
+                accept=listener.accept()=>accept.map_err(|e|e.to_string())?,
+                _=term.recv()=>{state.stopping.store(true,Ordering::Relaxed);return Ok(())}
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req| {
+                        let s = state.clone();
+                        async move { Ok::<_, Infallible>(s.answer(req).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        })
+}

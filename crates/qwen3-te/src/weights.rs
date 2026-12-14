@@ -14,6 +14,11 @@ pub enum Mat<'a> {
         k: usize,
         data: Cow<'a, [f32]>,
     },
+    Bf16 {
+        o: usize,
+        k: usize,
+        bytes: &'a [u8],
+    },
     F16 {
         o: usize,
         k: usize,
@@ -56,7 +61,11 @@ impl<'a> Mat<'a> {
             ));
         }
         let (k, o) = (t.shape[0] as usize, t.shape[1] as usize);
-        let want = |bpe_num: usize, bpe_den: usize| o * k * bpe_num / bpe_den;
+        let count = o
+            .checked_mul(k)
+            .filter(|n| *n <= usize::MAX / 4)
+            .ok_or("invalid text matrix dimensions")?;
+        let want = |bpe_num: usize, bpe_den: usize| count * bpe_num / bpe_den;
         let m = match t.ty {
             GgmlType::F32 => {
                 if bytes.len() != want(4, 1) || bytes.as_ptr() as usize % 4 != 0 {
@@ -70,6 +79,7 @@ impl<'a> Mat<'a> {
                     data: Cow::Borrowed(s),
                 }
             }
+            GgmlType::BF16 if bytes.len() == count * 2 => Mat::Bf16 { o, k, bytes },
             GgmlType::F16 => {
                 if bytes.len() != want(2, 1) {
                     return Err(format!("{}: F16 size", t.name));
@@ -103,7 +113,10 @@ impl<'a> Mat<'a> {
 impl WeightRows for Mat<'_> {
     fn shape(&self) -> (usize, usize) {
         match self {
-            Mat::F32 { o, k, .. } | Mat::F16 { o, k, .. } | Mat::Quant { o, k, .. } => (*o, *k),
+            Mat::Bf16 { o, k, .. }
+            | Mat::F32 { o, k, .. }
+            | Mat::F16 { o, k, .. }
+            | Mat::Quant { o, k, .. } => (*o, *k),
         }
     }
     fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
@@ -113,6 +126,14 @@ impl WeightRows for Mat<'_> {
         }
         match self {
             Mat::F32 { data, .. } => dst.copy_from_slice(&data[row * k..(row + 1) * k]),
+            Mat::Bf16 { bytes, .. } => {
+                for (v, &pair) in dst
+                    .iter_mut()
+                    .zip(bytes[row * k * 2..][..k * 2].as_chunks::<2>().0)
+                {
+                    *v = f32::from_bits(u32::from(u16::from_le_bytes(pair)) << 16);
+                }
+            }
             Mat::F16 { bytes, .. } => {
                 for (i, d) in dst.iter_mut().enumerate() {
                     let p = 2 * (row * k + i);
@@ -203,6 +224,9 @@ impl<'a> TeWeights<'a> {
         };
         let vec = |name: &str, len: usize| -> Result<Vec<f32>, String> {
             let t = tensor(name)?;
+            if t.shape.len() != 1 {
+                return Err(format!("invalid vector {name}"));
+            }
             let m = Mat::from_tensor(
                 &TensorInfo {
                     shape: vec![t.shape[0], 1],

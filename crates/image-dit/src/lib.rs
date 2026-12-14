@@ -24,6 +24,7 @@ pub mod reference;
 pub mod types;
 pub mod weights;
 
+pub mod ideogram46;
 #[cfg(test)]
 mod prod_fixture;
 #[cfg(test)]

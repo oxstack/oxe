@@ -100,44 +100,10 @@ pub struct Access {
     pub keys: Vec<Vec<u8>>,
 }
 
-const LOOPBACK_NAMES: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
-
-/// Split `name[:port]` (IPv6 in brackets) into a lower-case name and the port text.
-fn split_host_port(h: &str) -> (String, Option<&str>) {
-    let h = h.trim();
-    let (name, port) = if h.starts_with('[') {
-        match h.find(']') {
-            Some(e) => (&h[..=e], h[e + 1..].strip_prefix(':')),
-            None => (h, None),
-        }
-    } else {
-        match h.rsplit_once(':') {
-            Some((n, p)) => (n, Some(p)),
-            None => (h, None),
-        }
-    };
-    (name.to_ascii_lowercase(), port)
-}
-
-/// Constant-time byte comparison (the length is not secret; the content is).
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut d = 0u8;
-    for i in 0..a.len().max(b.len()) {
-        d |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0xff);
-    }
-    std::hint::black_box(d) == 0 && a.len() == b.len()
-}
+use oxe_supervisor::client_auth::{bearer_token, check_host, split_host_port, LOOPBACK_NAMES};
+pub use oxe_supervisor::client_auth::{ct_eq, parse_key_file};
 
 impl Access {
-    fn host_ok(&self, host: &str) -> bool {
-        let (name, port) = split_host_port(host);
-        let port_ok = match port {
-            Some(p) => p.parse::<u16>().ok() == Some(self.port),
-            None => self.port == 80,
-        };
-        port_ok && (LOOPBACK_NAMES.contains(&name.as_str()) || self.extra_hosts.contains(&name))
-    }
-
     /// `Origin` is same-site when its host is loopback (any port: the controller's own pages on
     /// 8092 are local) or an extra host; `null` and anything else is cross-site.
     fn origin_ok(&self, origin: &str) -> bool {
@@ -174,12 +140,8 @@ impl Access {
             .get_all("authorization")
             .iter()
             .filter_map(|v| v.to_str().ok())
-            .filter_map(|v| {
-                let (scheme, tok) = v.trim().split_once(' ')?;
-                scheme
-                    .eq_ignore_ascii_case("bearer")
-                    .then(|| tok.trim().as_bytes().to_vec())
-            });
+            .filter_map(bearer_token)
+            .map(<[u8]>::to_vec);
         let xkey = headers
             .get_all("x-api-key")
             .iter()
@@ -212,20 +174,8 @@ impl Access {
         path: &str,
         headers: &HeaderMap,
     ) -> Result<(), (u16, &'static str)> {
-        let hosts: Vec<&[u8]> = headers
-            .get_all("host")
-            .iter()
-            .map(|v| v.as_bytes())
-            .collect();
-        if hosts.len() > 1 {
-            return Err((403, "more than one Host header"));
-        }
-        if let Some(h) = hosts.first() {
-            match std::str::from_utf8(h) {
-                Ok(h) if self.host_ok(h) => {}
-                _ => return Err((403, "Host is not this loopback server (use 127.0.0.1, localhost or [::1] with the server port)")),
-            }
-        }
+        let hosts = headers.get_all("host").iter().map(|v| v.as_bytes());
+        check_host(hosts, self.port, &self.extra_hosts).map_err(|message| (403, message))?;
         for o in headers.get_all("origin") {
             if !o.to_str().map(|o| self.origin_ok(o)).unwrap_or(false) {
                 return Err((403, "cross-site requests are refused"));
@@ -295,21 +245,6 @@ pub fn oxe_mode_header(headers: &HeaderMap) -> Option<&'static str> {
         }
     }
     out
-}
-
-/// Parse an API key file (llama-server's `--api-key-file` format): every non-empty line,
-/// whitespace trimmed, is a key. An empty result is an error (fail closed).
-pub fn parse_key_file(text: &str) -> Result<Vec<Vec<u8>>, String> {
-    let keys: Vec<Vec<u8>> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| l.as_bytes().to_vec())
-        .collect();
-    if keys.is_empty() {
-        return Err("API key file holds no key".into());
-    }
-    Ok(keys)
 }
 
 /// Whether a `--host` bind address keeps the port on this machine: a loopback IP (`127.0.0.0/8`,

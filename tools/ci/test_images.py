@@ -1,0 +1,118 @@
+"""Run after cargo build --locked -p server -p oxe-cli. Uses no checkpoints."""
+import base64
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import zlib
+
+
+def stub(path):
+    def string(text):
+        data = text.encode()
+        return struct.pack("<Q", len(data)) + data
+
+    header = b"GGUF" + struct.pack("<IQQ", 3, 0, 6)
+    for key, value in [("general.architecture", "llama"), ("tokenizer.ggml.model", "gpt2"),
+                       ("tokenizer.ggml.pre", "qwen2")]:
+        header += string(key) + struct.pack("<I", 8) + string(value)
+    for name, words in [("tokens", ["<unk>", "a", "b", "Ġ", "Ġa", "Ġb", "hello"]), ("merges", [])]:
+        header += string("tokenizer.ggml." + name) + struct.pack("<IIQ", 9, 8, len(words))
+        header += b"".join(map(string, words))
+    header += string("tokenizer.ggml.eos_token_id") + struct.pack("<Ii", 5, 2)
+    path.write_bytes(header + bytes(-len(header) % 32))
+
+
+def request(route, body=None, content="application/json", status=200):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    if isinstance(body, dict):
+        body = json.dumps(body)
+    connection.request("GET" if body is None else "POST", "/v1/" + route, body, {"Content-Type": content})
+    response = connection.getresponse()
+    raw = response.read()
+    connection.close()
+    assert response.status == status, (response.status, raw[:300])
+    return json.loads(raw)
+
+
+def png(result, mode):
+    assert result["oxe"]["mode"] == mode
+    raw = base64.b64decode(result["data"][0]["b64_json"], validate=True)
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    assert struct.unpack(">II", raw[16:24]) == (256, 256)
+    assert zlib.decompress(raw[41:-16])
+    return raw
+
+
+with tempfile.TemporaryDirectory() as home:
+    root = Path(home)
+    stub(root / "stub.gguf")
+    (root / "image.json").write_text('{"architecture":"test-fixture"}')
+    # Sparse file exercises refusal before any attempt to map or parse the model.
+    with (root / "oversize").open("wb") as file:
+        file.truncate(40 << 30)
+    (root / "oom.json").write_text(json.dumps(dict(architecture="flux2-klein",
+        transformer=str(root / "stub.gguf"), text_encoder=str(root / "oversize"),
+        vae=str(root / "stub.gguf"))))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    config = root / "models.toml"
+    config.write_text(f"""
+listen="127.0.0.1:{port}"
+[models.chat]
+model="{root}/stub.gguf"
+arguments=["--engine","stub"]
+context_window=4096
+max_output=64
+[models.chat.allocation_budget]
+kv_bytes_per_position=1
+scratch_bytes=0
+mtp_state_bytes=0
+margin_bytes=1048576
+[models.oom]
+kind="image"
+model="{root}/oom.json"
+[models.art]
+kind="image"
+model="{root}/image.json"
+""")
+    process = subprocess.Popen(["target/debug/oxe", "serve", "--config", config],
+                               env=dict(os.environ, HOME=home, OXE_SERVE_FAKE_MEMORY="1"))
+    try:
+        for _ in range(100):
+            try:
+                ids = {m["id"] for m in request("models")["data"]}
+                break
+            except ConnectionRefusedError:
+                time.sleep(0.05)
+        assert {"art", "art:fast", "art:turbo", "chat"} <= ids
+        chat = {"model": "chat", "prompt": "a", "max_tokens": 1}
+        request("completions", chat)
+        gen = "images/generations"
+        edit = "images/edits"
+        job = dict(model="art", size="256x256", prompt="blue", steps=1, seed=17)
+        request(gen, {"model": "art"}, status=400)
+        request(gen, dict(job, size="99999x512"), status=400)
+        request(gen, dict(job, model="unknown"), status=404)
+        request(gen, dict(job, model="chat"), status=400)
+        request(edit, dict(job, image="malformed"), status=400)
+        request(gen, dict(job, model="oom"), status=503)
+        raw = png(request(gen, job), "strict")
+        assert png(request(gen, job), "strict") == raw
+        ref = base64.b64encode(raw).decode()
+        png(request(edit, dict(job, model="art:fast", image=[ref], snapback=False)), "fast")
+        body = b""
+        for name, value in [("image[]", raw), ("prompt", b"red"), ("steps", b"1"), ("model", b"art:turbo")]:
+            body += b'--abc\r\nContent-Disposition: form-data; name="' + name.encode() + b'"\r\n\r\n' + value + b"\r\n"
+        png(request(edit, body + b"--abc--\r\n", "multipart/form-data; boundary=abc"), "turbo")
+        request("completions", chat)
+        print("Image routes and chat → image → chat passed")
+    finally:
+        process.terminate()
+        process.wait(timeout=30)

@@ -4,6 +4,8 @@ High-throughput CPU + Hexagon NPU inference for large mixture-of-experts GGUF mo
 Snapdragon X laptops and mini-PCs under Linux (aarch64), including native `Qwen4-35B-A3B` and
 Flash SSD-streamed MoE execution.
 
+For experimental local generation and editing on the same listener, see [Images](docs/IMAGES.md).
+
 ## Quick start on Snapdragon X
 
 On **Linux aarch64** with Snapdragon X Plus or X Elite and 16 or 32 GiB RAM, install the latest stable release in one line without sudo:

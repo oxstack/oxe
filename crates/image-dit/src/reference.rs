@@ -389,7 +389,7 @@ pub(crate) fn silu(a: f32) -> f32 {
 /// Dot product: 8 independent f32 lanes over the element index, lanes summed in f64 at the end.
 #[inline]
 #[expect(clippy::chunks_exact_to_as_chunks)]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let main = n - n % 8;
