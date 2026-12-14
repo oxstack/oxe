@@ -10,6 +10,29 @@ pub(crate) const MIN_TOKENS: usize = 512;
 const MAX_IMAGES: usize = 64;
 pub(crate) const RESERVE: usize = 512 << 20;
 
+pub(crate) const LONG_CTX: usize = 131_072;
+
+/// Keep space for the desktop, driver allocations and transient page cache.
+pub(crate) fn reserve(ctx: usize) -> usize {
+    if ctx >= LONG_CTX {
+        5 << 30
+    } else {
+        RESERVE
+    }
+}
+
+pub(crate) fn require(free: Option<usize>, charges: &[usize]) -> Result<usize, String> {
+    let available = free.ok_or("long context: cannot read physical/cgroup memory headroom")?;
+    let required = charges
+        .iter()
+        .try_fold(0usize, |sum, &n| sum.checked_add(n))
+        .ok_or("long context: memory budget overflow")?;
+    if required > available {
+        return Err(format!("long context requires {required} bytes including reserve, only {available} available. Reduce context, batch lanes or session RAM"));
+    }
+    Ok(required)
+}
+
 fn budget(mib: Option<&str>, total: usize) -> usize {
     match mib {
         Some(v) => v
@@ -56,14 +79,14 @@ pub(crate) fn resident(eng: &Engine<'_>, n: usize) -> usize {
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .unwrap_or(65536)
         .max(4096);
-    let rows = d
-        .n_attention()
-        .saturating_mul(d.n_head_kv)
-        .saturating_mul(if eng.kv_type().v8() {
-            2
-        } else {
-            d.head_dim.saturating_add(1)
-        });
+    let rows =
+        eng.n_att()
+            .saturating_mul(d.n_head_kv)
+            .saturating_mul(if eng.kv_type().packed_v() {
+                2
+            } else {
+                d.head_dim.saturating_add(1)
+            });
     // Both ends of each strided row can be partial pages. Recurrent
     // state is two contiguous ranges. Include alignment between arenas.
     mem.kv_per_pos
@@ -201,7 +224,7 @@ impl Pool {
         }
     }
 
-    fn reserve(&mut self, charge: usize, growth: usize) -> bool {
+    fn reserve(&mut self, charge: usize, growth: usize, ctx: usize) -> bool {
         if charge > self.limit {
             return false;
         }
@@ -209,7 +232,7 @@ impl Pool {
             .images
             .iter()
             .fold(0usize, |sum, e| sum.saturating_add(e.charge));
-        let need = charge.saturating_add(growth).saturating_add(RESERVE);
+        let need = charge.saturating_add(growth).saturating_add(reserve(ctx));
         loop {
             if self.images.len() < MAX_IMAGES
                 && used <= self.limit - charge
@@ -255,7 +278,7 @@ impl Pool {
             .saturating_add((last + 1).saturating_mul(std::mem::size_of::<usize>()))
             .saturating_add(std::mem::size_of_val(logits.unwrap_or_default()))
             .saturating_add(16384);
-        if !self.reserve(charge, growth) {
+        if !self.reserve(charge, growth, eng.n_ctx) {
             return;
         }
         let Ok((views, _)) = eng.fork_prefill(MAX_BATCH_SLOTS - 1) else {
@@ -297,7 +320,9 @@ impl Pool {
         #[cfg(target_os = "linux")]
         if image.views.len() == 1
             && headroom().is_some_and(|free| {
-                free >= RESERVE.saturating_add(image.charge).saturating_add(growth)
+                free >= reserve(eng.n_ctx)
+                    .saturating_add(image.charge)
+                    .saturating_add(growth)
             })
         {
             if let Ok((views, _)) =
@@ -338,7 +363,7 @@ impl Pool {
         if image.matches(req) {
             // Consume the last pristine mapping too. Refilling would give
             // that lane a different image just before the B=8 scan.
-            if headroom()? < RESERVE.saturating_add(growth) {
+            if headroom()? < reserve(eng.n_ctx).saturating_add(growth) {
                 return None;
             }
             let view = image.views.pop()?;
@@ -352,7 +377,7 @@ impl Pool {
         // Zeroing the private V suffix can fault in strided pages too.
         if prefix < MIN_TOKENS
             || headroom()?
-                < RESERVE
+                < reserve(eng.n_ctx)
                     .saturating_add(growth)
                     .saturating_add(resident(eng, image.tokens.len() - prefix))
         {
@@ -402,7 +427,7 @@ impl Pool {
         } else {
             growth
         };
-        if headroom()? < RESERVE.saturating_add(growth) {
+        if headroom()? < reserve(eng.n_ctx).saturating_add(growth) {
             self.clear();
             return None;
         }
@@ -427,6 +452,46 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_kv_long_admission_boundaries() {
+        use model::engine::{ctx_mem_with, KvType, PfAttn};
+        let path = std::env::temp_dir().join(format!("oxe-long-admit-{}.gguf", std::process::id()));
+        model::testkit::mini_minicpm5_model(&path);
+        let g = gguf::Gguf::open(&path).unwrap();
+        let mut d = model::desc::ModelDesc::from_header(&g.header).unwrap();
+        d.n_head = 32;
+        std::fs::remove_file(path).unwrap();
+        for ctx in [131072, 262144] {
+            for (kv, row) in [
+                (KvType::F16, 28672),
+                (KvType::KV8, 15232),
+                (KvType::K8V4, 11648),
+            ] {
+                let m = ctx_mem_with(&d, ctx, kv, 28, 4, 4, PfAttn::Tiled);
+                assert_eq!(m.kv_per_pos, row);
+                let tail = 256 * row;
+                let charges = [14 << 30, m.total(8, 12), tail, reserve(ctx)];
+                let sum = charges.iter().sum::<usize>();
+                assert_eq!(require(Some(sum), &charges), Ok(sum));
+                assert!(require(Some(sum - 1), &charges).is_err());
+                assert!(require(None, &charges).is_err());
+                assert!(require(Some(sum), &[sum, tail]).is_err());
+            }
+        }
+        d.n_head = 48;
+        d.n_head_kv = 8;
+        for ctx in [131072, 262144] {
+            let m = ctx_mem_with(&d, ctx, KvType::K8V4, 44, 4, 4, PfAttn::Tiled);
+            assert_eq!(m.kv, 73216 * ctx);
+            let charges = [4 << 30, m.total(8, 12), reserve(ctx)];
+            assert!(require(Some(32 << 30), &charges).is_ok());
+            if ctx == 262144 {
+                assert!(require(Some(32 << 30), &[charges.iter().sum(), m.kv]).is_err());
+            }
+        }
+        assert!(require(Some(usize::MAX), &[usize::MAX, 1]).is_err());
+    }
+
     #[test]
     fn cow_pool_budget() {
         assert_eq!(budget(None, 16 << 30), 256 << 20);

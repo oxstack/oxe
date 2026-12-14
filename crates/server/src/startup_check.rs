@@ -201,7 +201,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_SMALL_PREFILL", Kind::Uint(0, u64::MAX)),
     (
         "OXE_KV_TYPE",
-        Kind::Word(&["f16", "k8", "v8", "kv8", "q8_0"]),
+        Kind::Word(&["f16", "k8", "v8", "kv8", "q8_0", "k8v4", "q4_0"]),
     ),
     (
         "OXE_KV8_PV",

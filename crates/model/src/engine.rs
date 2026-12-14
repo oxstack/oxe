@@ -780,6 +780,7 @@ pub struct SlotKv {
     v_len: usize,
     k8_len: usize,
     v8_len: usize,
+    packed_v_row: usize,
     conv_len_all: usize,
     ssm_len_all: usize,
     n_slots: usize,
@@ -806,6 +807,30 @@ impl Drop for SlotKv {
         // SAFETY: SlotKv is being dropped between runs; evict any cached Vulkan host imports.
         unsafe {
             crate::vk_attn::evict_host_range(base, end);
+        }
+    }
+}
+
+/// Packed V is head-major. Clearing the entire buffer on reset would
+/// fault in every unused page (or copy every private memfd page).
+fn clear_packed_v(bytes: &mut [u8], row: usize, ctx: usize, used: usize) {
+    if !bytes.is_empty() && used > 0 {
+        for head in bytes.chunks_exact_mut(row * ctx) {
+            head[..used * row].fill(0);
+        }
+    }
+}
+
+#[test]
+fn mixed_kv_reset_only_touches_written_rows() {
+    for ctx in [131072, 262144] {
+        for row in [18, 34] {
+            let mut bytes = vec![1; 2 * ctx * row];
+            clear_packed_v(&mut bytes, row, ctx, 257);
+            for head in bytes.chunks_exact(ctx * row) {
+                assert!(head[..257 * row].iter().all(|&v| v == 0));
+                assert!(head[257 * row..].iter().all(|&v| v == 1));
+            }
         }
     }
 }
@@ -868,7 +893,12 @@ impl SlotKv {
                 }
             }
             if hw > 0 && self.vcache8.len > 0 {
-                self.vcache8.at(0..self.vcache8.len).fill(0);
+                clear_packed_v(
+                    self.vcache8.at(0..self.vcache8.len),
+                    self.packed_v_row,
+                    self.n_ctx,
+                    hw,
+                );
             }
         }
         self.fork_range.end.store(0, Relaxed);
@@ -1070,6 +1100,72 @@ impl Drop for PlaneHead {
     }
 }
 
+/// Each tiled attention lane has independent score and probability columns.
+/// Only worker zero advances these counters, after the existing write barriers.
+#[derive(Default)]
+struct DecodeScratch {
+    scores: AtomicUsize,
+    probabilities: AtomicUsize,
+    v_chunks: AtomicUsize,
+}
+
+impl DecodeScratch {
+    fn record_rows(&self, scores: usize, probabilities: usize) {
+        if scores > self.scores.load(Relaxed) {
+            self.scores.store(scores, Relaxed);
+        }
+        if probabilities > self.probabilities.load(Relaxed) {
+            self.probabilities.store(probabilities, Relaxed);
+        }
+    }
+
+    fn record_chunks(&self, chunks: usize) {
+        if chunks > self.v_chunks.load(Relaxed) {
+            self.v_chunks.store(chunks, Relaxed);
+        }
+    }
+
+    fn touched_bytes(&self, n_ctx: usize, stride: usize, heads: usize, hd: usize) -> usize {
+        // A full column also covers the sub-page gap to the next column.
+        let extent = |n: &AtomicUsize| match n.load(Relaxed).min(n_ctx) {
+            n if n == n_ctx => stride,
+            n => n,
+        };
+        heads
+            * (4 * extent(&self.scores)
+                + 2 * extent(&self.probabilities)
+                + 4 * hd * self.v_chunks.load(Relaxed))
+    }
+}
+
+#[test]
+fn decode_scratch_tracks_independent_lane_extents() {
+    let ctx = 131_072;
+    let stride = ctx + DEC_ATT_PAD;
+    let lanes = [DecodeScratch::default(), DecodeScratch::default()];
+    let bytes = || {
+        lanes
+            .iter()
+            .map(|l| l.touched_bytes(ctx, stride, 32, 128))
+            .sum::<usize>()
+    };
+    assert_eq!(bytes(), 0);
+    for n in 1..=10 {
+        lanes[0].record_rows(n, 32);
+    }
+    assert_eq!(bytes(), 32 * (10 * 4 + 32 * 2));
+    lanes[0].record_chunks(1);
+    lanes[0].record_rows(1, 32);
+    assert_eq!(bytes(), 32 * (10 * 4 + 32 * 2 + 128 * 4));
+    let chunks = ctx / kv8::PV_CHUNK;
+    let full_lane = 32 * (stride * 6 + chunks * 128 * 4);
+    for (i, lane) in lanes.iter().enumerate() {
+        lane.record_rows(ctx, ctx);
+        lane.record_chunks(chunks);
+        assert_eq!(bytes(), (i + 1) * full_lane);
+    }
+}
+
 pub struct Engine<'a> {
     #[cfg(feature = "hyperdrive")]
     gpu: crate::hyperdrive::Target,
@@ -1194,6 +1290,7 @@ pub struct Engine<'a> {
     /// (col * n_ctx).
     aq16: Raw<u16>,
     agate: Raw<f32>,
+    decode_hwm_pos: Box<[DecodeScratch]>,
     akq: Raw<f32>,
     ap16: Raw<u16>,
     /// column stride (elements) of akq / ap16 in the tiled decode attention: n_ctx, or
@@ -1672,9 +1769,13 @@ pub fn ctx_mem_with_auto(
     let hd = d.head_dim;
     let rb = kv8::row_bytes(hd);
     let k_pos = if kv.k8() { rb } else { 2 * hd };
-    let v_pos = if kv.v8() { rb } else { 2 * hd };
+    let v_pos = if kv.packed_v() {
+        kv.packed_v_bytes(hd)
+    } else {
+        2 * hd
+    };
     let kv_per_pos = n_att * d.n_head_kv * (k_pos + v_pos);
-    let v_pad = if kv.v8() {
+    let v_pad = if kv.packed_v() {
         0
     } else {
         n_att * d.n_head_kv * hd * kv_vpad() * 2
@@ -1971,11 +2072,7 @@ impl<'a> Engine<'a> {
         let ssm_len = d.ssm_n_vheads * hv * hv;
         let kv = match opt.kv_type {
             Some(t) => t,
-            None => match std::env::var("OXE_KV_TYPE") {
-                Ok(_) => KvType::from_env()?,
-                Err(_) if d.arch == "nanbeige" && hd % kv8::QK == 0 => KvType::KV8,
-                Err(_) => KvType::F16,
-            },
+            None => KvType::for_model(d)?,
         };
         if kv.any8() && hd % kv8::QK != 0 {
             return Err(format!("int8 KV needs head_dim % 32 == 0 (head_dim {hd})"));
@@ -1987,7 +2084,7 @@ impl<'a> Engine<'a> {
         // one cache line) moves each row off its neighbours. Layout only: no result and no state
         // file changes (state files hold the first n positions of every row, not the stride).
         let v_stride = n_ctx + kv_vpad();
-        let v_len = if kv.v8() {
+        let v_len = if kv.packed_v() {
             0
         } else {
             d.n_head_kv * hd * v_stride
@@ -2037,9 +2134,13 @@ impl<'a> Engine<'a> {
         // int8 KV (after every f16-mode buffer, so the f16 arena layout is unchanged)
         let (k8_len, v8_len) = (
             if kv.k8() { kv8_len } else { 0 },
-            if kv.v8() { kv8_len } else { 0 },
+            if kv.packed_v() {
+                d.n_head_kv * n_ctx * kv.packed_v_bytes(hd)
+            } else {
+                0
+            },
         );
-        let vraw = c.lanes::<f32>(if kv.v8() { d.n_head_kv * hd } else { 0 }, lanes);
+        let vraw = c.lanes::<f32>(if kv.packed_v() { d.n_head_kv * hd } else { 0 }, lanes);
         let group = d.n_head / d.n_head_kv;
         let aq8 = c.take::<u8>(if kv.k8() {
             lanes * d.n_head * kv8::row_bytes(hd)
@@ -2172,11 +2273,11 @@ impl<'a> Engine<'a> {
                 }
             ],
             kv8s: if is_lane0 && kv.any8() {
-                Kv8Scratch::new(hd, lanes * (d.n_head / d.n_head_kv))
+                Kv8Scratch::new(kv, hd, lanes * (d.n_head / d.n_head_kv))
             } else {
                 Kv8Scratch::empty()
             },
-            kv8acc: if is_lane0 && kv.v8() {
+            kv8acc: if is_lane0 && kv.packed_v() {
                 vec![0.0; kv8::QK * lanes * (d.n_head / d.n_head_kv)]
             } else {
                 Vec::new()
@@ -2338,6 +2439,7 @@ impl<'a> Engine<'a> {
             cohort: cohort::Mode::from_env(d),
             aq16: Raw::new(&state, aq16.0, aq16.1),
             agate: Raw::new(&state, agate.0, agate.1),
+            decode_hwm_pos: (0..lanes).map(|_| DecodeScratch::default()).collect(),
             akq: Raw::new(&state, akq.0, akq.1),
             ap16: Raw::new(&state, ap16.0, ap16.1),
             acs,
@@ -2350,7 +2452,9 @@ impl<'a> Engine<'a> {
             dual_microbatch: None,
             attn_out: match std::env::var("OXE_ATTN_OUT") {
                 Ok(_) => AttnOut::from_env(),
-                Err(_) if d.arch == "nanbeige" && !kv.v8() => AttnOut::Pb(ATTN_OUT_PB_DEFAULT),
+                Err(_) if d.arch == "nanbeige" && !kv.packed_v() => {
+                    AttnOut::Pb(ATTN_OUT_PB_DEFAULT)
+                }
                 Err(_) => AttnOut::Legacy,
             },
             attn_out_fused: std::env::var("OXE_ATTN_OUT_FUSED")
@@ -3294,7 +3398,8 @@ impl<'a> Engine<'a> {
                             .flat_map(|x| x.to_le_bytes()),
                     );
                 }
-                if self.kv.v8() {
+                if self.kv.packed_v() {
+                    let rb = self.kv.packed_v_bytes(hd);
                     let at = ai * self.v8_len + h * self.n_ctx * rb;
                     v.extend_from_slice(self.vcache8.at(at..at + n * rb));
                 } else {
@@ -3339,16 +3444,14 @@ impl<'a> Engine<'a> {
                         *o = kv8::h2f(x);
                     }
                 }
-                if self.kv.v8() {
+                if self.kv.packed_v() {
+                    let rb = self.kv.packed_v_bytes(hd);
                     let at = ai * self.v8_len + (kvh * self.n_ctx + p) * rb;
-                    kv8::deq_f32(
-                        self.vcache8.at(at..at + rb),
-                        hd,
-                        &mut v[p * hd..(p + 1) * hd],
-                    );
+                    self.kv
+                        .unpack_v(self.vcache8.at(at..at + rb), &mut v[p * hd..(p + 1) * hd]);
                 }
             }
-            if !self.kv.v8() {
+            if !self.kv.packed_v() {
                 // f16 V^T: one contiguous row per dimension (read in storage order)
                 for j in 0..hd {
                     let at = self.vrow(ai, kvh * hd + j);
@@ -3367,10 +3470,10 @@ impl<'a> Engine<'a> {
         ai * self.k8_len + (kvh * self.n_ctx + p) * kv8::row_bytes(self.plan.desc.head_dim)
     }
 
-    /// Byte offset of the Q8_0 V row (attention layer ai, KV head kvh, position p).
+    /// Byte offset of the packed V row (attention layer ai, KV head kvh, position p).
     #[inline]
     fn v8row(&self, ai: usize, kvh: usize, p: usize) -> usize {
-        ai * self.v8_len + (kvh * self.n_ctx + p) * kv8::row_bytes(self.plan.desc.head_dim)
+        ai * self.v8_len + (kvh * self.n_ctx + p) * self.kv.packed_v_bytes(self.plan.desc.head_dim)
     }
 
     /// int8 V: quantise lane ln's raw V row of KV head kvh into the cache at `pos` (designated
@@ -3378,12 +3481,12 @@ impl<'a> Engine<'a> {
     #[inline(always)]
     fn store_v8_kv(&self, ln: usize, ai: usize, kvh: usize, pos: usize, vcache8: Raw<u8>) {
         let hd = self.plan.desc.head_dim;
-        let rb = kv8::row_bytes(hd);
+        let rb = self.kv.packed_v_bytes(hd);
         let at = self.v8row(ai, kvh, pos);
         // SAFETY: vraw rows complete and read-only after the barrier; the designated writer of
         // (kvh, pos) is the only writer of that cache row and nobody reads it before the next barrier.
         unsafe {
-            kv8::quant_row(
+            self.kv.pack_v(
                 self.vraw.at(ln, kvh * hd..(kvh + 1) * hd),
                 vcache8.at(at..at + rb),
             )
@@ -3506,7 +3609,12 @@ impl<'a> Engine<'a> {
                 }
             }
             // int8 V rows (per position; empty in f16 mode): zero as a fresh cache
-            self.vcache8.at(0..self.vcache8.len).fill(0);
+            clear_packed_v(
+                self.vcache8.at(0..self.vcache8.len),
+                self.kv.packed_v_bytes(self.plan.desc.head_dim),
+                self.n_ctx,
+                hw,
+            );
         }
         self.pos.store(0, Relaxed);
         self.kv_gen.fetch_add(1, Release);
@@ -3604,7 +3712,11 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let rb = kv8::row_bytes(d.head_dim);
         let k = if self.kv.k8() { rb } else { 2 * d.head_dim };
-        let v = if self.kv.v8() { rb } else { 2 * d.head_dim };
+        let v = if self.kv.packed_v() {
+            self.kv.packed_v_bytes(d.head_dim)
+        } else {
+            2 * d.head_dim
+        };
         self.n_att * d.n_head_kv * (k + v) * self.pos() + 4 * (self.conv_len_all + self.ssm_len_all)
     }
 
@@ -3623,7 +3735,11 @@ impl<'a> Engine<'a> {
         };
         let rb = kv8::row_bytes(d.head_dim);
         let k = if self.kv.k8() { rb } else { 2 * d.head_dim };
-        let v = if self.kv.v8() { rb } else { 2 * d.head_dim };
+        let v = if self.kv.packed_v() {
+            self.kv.packed_v_bytes(d.head_dim)
+        } else {
+            2 * d.head_dim
+        };
         CtxMem {
             n_ctx: self.n_ctx,
             kv: self.kcache.len * 2 + self.vcache.len * 2 + self.kcache8.len + self.vcache8.len,
@@ -3638,6 +3754,48 @@ impl<'a> Engine<'a> {
                 self.pf_path(),
             ),
         }
+    }
+
+    /// Anonymous rows already written are charged to this process. A
+    /// private view of a shared prefix may need a fresh arena on reset.
+    pub fn private_kv_positions(&self) -> usize {
+        if self.shared_prefix {
+            0
+        } else {
+            self.pos()
+        }
+    }
+
+    /// Tiled decode/verify scratch written so far. These pages survive KV
+    /// resets and rewinds. Prefill and fused attention use separate buffers.
+    pub fn touched_decode_scratch_bytes(&self) -> usize {
+        let d = &self.plan.desc;
+        self.decode_hwm_pos
+            .iter()
+            .map(|lane| lane.touched_bytes(self.n_ctx, self.acs, d.n_head, d.head_dim))
+            .sum()
+    }
+
+    /// Estimated prefill scratch bytes written and retained across calls,
+    /// based on the furthest position reached in each scratch slot.
+    pub fn retained_pf_scratch_bytes(&self) -> usize {
+        let d = &self.plan.desc;
+        let path = self.pf_path();
+        self.pf
+            .iter()
+            .map(|slot| {
+                slot.lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or(0, |p| p.written_ctx_bytes(d, path))
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Include alignment, lane buffers and fused attention partials omitted
+    /// from CtxMem. The two mappings also contain KV and decode scratch.
+    pub fn arena_bytes(&self) -> usize {
+        self._state.len().saturating_add(self._kv_arena.len())
     }
 
     /// Attention layers with KV (the MTP layer included when the engine has one).
@@ -3661,9 +3819,9 @@ impl<'a> Engine<'a> {
             return;
         }
         let d = &self.plan.desc;
-        if self.kv.v8() {
+        if self.kv.packed_v() {
             // int8 V rows (scale + quants) of the rejected positions
-            let rb = kv8::row_bytes(d.head_dim);
+            let rb = self.kv.packed_v_bytes(d.head_dim);
             for ai in 0..d.n_attention() {
                 for kvh in 0..d.n_head_kv {
                     let at = self.v8row(ai, kvh, a);
@@ -3771,13 +3929,18 @@ impl<'a> Engine<'a> {
         let heads = product(&[self.n_att, d.n_head_kv])?;
         let f16 = product(&[heads, self.n_ctx, d.head_dim])?;
         let packed = product(&[heads, self.n_ctx, kv8::row_bytes(d.head_dim)])?;
-        if self.v_stride < self.n_ctx && !self.kv.v8()
-            || (self.kv.k8() || self.kv.v8()) && !d.head_dim.is_multiple_of(kv8::QK)
+        if self.v_stride < self.n_ctx && !self.kv.packed_v()
+            || (self.kv.k8() || self.kv.packed_v()) && !d.head_dim.is_multiple_of(kv8::QK)
             || self.kcache.len != if self.kv.k8() { 0 } else { f16 }
             || self.kcache8.len != if self.kv.k8() { packed } else { 0 }
-            || self.vcache8.len != if self.kv.v8() { packed } else { 0 }
+            || self.vcache8.len
+                != if self.kv.packed_v() {
+                    product(&[heads, self.n_ctx, self.kv.packed_v_bytes(d.head_dim)])?
+                } else {
+                    0
+                }
             || self.vcache.len
-                != if self.kv.v8() {
+                != if self.kv.packed_v() {
                     0
                 } else {
                     product(&[heads, d.head_dim, self.v_stride])?
@@ -3900,6 +4063,7 @@ impl<'a> Engine<'a> {
             v_len: self.v_len,
             k8_len: self.k8_len,
             v8_len: self.v8_len,
+            packed_v_row: self.kv.packed_v_bytes(hd),
             conv_len_all: self.conv_len_all,
             ssm_len_all: self.ssm_len_all,
             n_slots: self.n_slots,
@@ -4033,11 +4197,7 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         // f16: the string of every earlier build (existing prefix stores and session files stay
         // valid); int8 types name themselves (kv=k8|v8|kv8), so no file is read across types
-        let kv = if self.kv.any8() {
-            format!("kv={}", self.kv.name())
-        } else {
-            "f16kv".to_string()
-        };
+        let kv = self.kv.state_tag();
         format!(
             "att={} kv_heads={} head_dim={} conv={} ssm={} {kv}",
             self.n_att, d.n_head_kv, d.head_dim, self.conv_len_all, self.ssm_len_all
@@ -4085,7 +4245,8 @@ impl<'a> Engine<'a> {
                         visit(bytes(self.kcache.at(at..at + n * hd)))?;
                     }
                 }
-                if self.kv.v8() {
+                if self.kv.packed_v() {
+                    let rb = self.kv.packed_v_bytes(hd);
                     for h in 0..d.n_head_kv {
                         let at = self.v8row(ai, h, 0);
                         visit(self.vcache8.at(at..at + n * rb))?;
@@ -4135,7 +4296,8 @@ impl<'a> Engine<'a> {
                         w.write_all(bytes(self.kcache.at(at..at + n * hd)))?;
                     }
                 }
-                if self.kv.v8() {
+                if self.kv.packed_v() {
+                    let rb = self.kv.packed_v_bytes(hd);
                     for h in 0..d.n_head_kv {
                         let at = self.v8row(ai, h, a);
                         w.write_all(self.vcache8.at(at..at + n * rb))?;
@@ -4189,7 +4351,8 @@ impl<'a> Engine<'a> {
                         r.read_exact(bytes(self.kcache.at(at..at + n * hd)))?;
                     }
                 }
-                if self.kv.v8() {
+                if self.kv.packed_v() {
+                    let rb = self.kv.packed_v_bytes(hd);
                     for h in 0..d.n_head_kv {
                         let at = self.v8row(ai, h, a);
                         r.read_exact(self.vcache8.at(at..at + n * rb))?;
@@ -4251,7 +4414,8 @@ impl<'a> Engine<'a> {
                         r.read_exact(bytes(self.kcache.at(at..at + n_pos * hd)))?;
                     }
                 }
-                if self.kv.v8() {
+                if self.kv.packed_v() {
+                    let rb = self.kv.packed_v_bytes(hd);
                     for h in 0..d.n_head_kv {
                         let at = self.v8row(ai, h, 0);
                         r.read_exact(self.vcache8.at(at..at + n_pos * rb))?;
@@ -4313,7 +4477,7 @@ impl<'a> Engine<'a> {
                 }
                 let mut vv = Vec::with_capacity(n_pos * kvw);
                 for j in 0..kvw {
-                    if self.kv.v8() {
+                    if self.kv.packed_v() {
                         break;
                     }
                     let at = self.vrow(ai, j);
@@ -4927,7 +5091,8 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                if self.kv.v8() {
+                if self.kv.packed_v() {
+                    let rb = self.kv.packed_v_bytes(hd);
                     for kvh in 0..nkv {
                         let sp = self.v8row(ai, kvh, src_pos);
                         let tp = self.v8row(ai, kvh, dst_pos);
@@ -5067,7 +5232,8 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                if self.kv.v8() {
+                if self.kv.packed_v() {
+                    let rb = self.kv.packed_v_bytes(hd);
                     for kvh in 0..nkv {
                         let sp = self.v8row(ai, kvh, src_pos);
                         let tp = self.v8row(ai, kvh, dst_pos);
@@ -5598,7 +5764,8 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                if self.kv.v8() {
+                if self.kv.packed_v() {
+                    let rb = self.kv.packed_v_bytes(hd);
                     for kvh in 0..nkv {
                         let s = self.v8row(ai, kvh, src_pos);
                         let t = self.v8row(ai, kvh, dst_pos);
@@ -6316,8 +6483,8 @@ impl<'a> Engine<'a> {
                 } else {
                     2 * hd
                 };
-                let vb = if self.kv.v8() {
-                    kv8::row_bytes(hd)
+                let vb = if self.kv.packed_v() {
+                    self.kv.packed_v_bytes(hd)
                 } else {
                     2 * hd
                 };
@@ -7515,7 +7682,7 @@ impl<'a> Engine<'a> {
         // V rows straight into the (transposed) V cache at `pos`
         if !v_rows.is_empty() {
             let wv = *self.w(v);
-            if self.kv.v8() {
+            if self.kv.packed_v() {
                 // int8 V: raw rows (quantised whole after the barrier, see `store_v8`)
                 self.mv_xn_lanes(tss, &wv, 0, v_rows.clone(), |ln, _| {
                     self.vraw.ptr_at(ln, v_rows.start)
@@ -7609,7 +7776,7 @@ impl<'a> Engine<'a> {
                     // SAFETY: designated writer of this row.
                     unsafe { kv.kcache.at(at..at + hd).copy_from_slice(&ts.k16[..hd]) };
                 }
-                if self.kv.v8() {
+                if self.kv.packed_v() {
                     self.store_v8_kv(gln, ai, kvh, pos0 + local_ln, kv.vcache8);
                 }
             }
@@ -8097,7 +8264,7 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
-                if self.kv.v8() && owner {
+                if self.kv.packed_v() && owner {
                     self.store_v8_kv(gln, ai, kvh, pos0 + local_ln, kv.vcache8);
                 }
             }
@@ -8249,6 +8416,11 @@ impl<'a> Engine<'a> {
             }
         }
         self.ibar(ctx);
+        if tid == 0 {
+            for i in 0..nl {
+                self.decode_hwm_pos[ln0 + i].record_rows(pos0 + i + 1, n32);
+            }
+        }
         // [3] outputs
         if self.kv.v8() && self.kv8_fused {
             let ncol = nl * group;
@@ -8276,6 +8448,12 @@ impl<'a> Engine<'a> {
                 }
             }
             self.ibar(ctx);
+            if tid == 0 {
+                // Partial output columns restart at zero for each sequence.
+                for lane in &self.decode_hwm_pos[..nl] {
+                    lane.record_chunks(nch);
+                }
+            }
             for r in nkv * hd * tid / nth..nkv * hd * (tid + 1) / nth {
                 let (kvh, dd) = (r / hd, r % hd);
                 let c0 = self.acol(kvh * group, ln0);
@@ -8305,12 +8483,13 @@ impl<'a> Engine<'a> {
             let a = my.start.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
             let b = my.end.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
             let c0 = self.acol(kvh * group, ln0);
-            if self.kv.v8() {
+            if self.kv.packed_v() {
                 let mut r = a;
                 while r < b {
                     let re = b.min((r / kv8::QK + 1) * kv8::QK);
                     unsafe {
-                        kv8::outputs_q8(
+                        kv8::outputs_packed(
+                            self.kv,
                             kv.vcache8.ptr_at(self.v8row(ai, kvh, 0)),
                             hd,
                             r,
@@ -9024,7 +9203,7 @@ impl<'a> Engine<'a> {
                         };
                     }
                 }
-                if self.kv.v8() && owner {
+                if self.kv.packed_v() && owner {
                     // read in step [3], after two barriers
                     self.store_v8(ln, ai, kvh, pos0 + ln);
                 }
@@ -9292,6 +9471,12 @@ impl<'a> Engine<'a> {
             }
         }
         self.ibar(ctx);
+        if tid == 0 {
+            for ln in 0..nl {
+                let depth = tree.map_or(ln, |tr| tr.depth[ln] as usize);
+                self.decode_hwm_pos[ln].record_rows(pos0 + depth + 1, n32);
+            }
+        }
         // [3] outputs: V^T rows (kvh, dim) split evenly over the threads; all lanes and heads of
         //     the KV head per row; O = out * sigmoid(gate)
         if self.kv.v8() && self.kv8_fused {
@@ -9388,6 +9573,12 @@ impl<'a> Engine<'a> {
                 }
             }
             self.ibar(ctx);
+            if tid == 0 {
+                // Partial output columns restart at zero for each sequence.
+                for lane in &self.decode_hwm_pos[..nl] {
+                    lane.record_chunks(nch);
+                }
+            }
             if let Some(out_rows) = fused_out_rows {
                 debug_assert_eq!(nl, 1);
                 let ts0 = &mut tss[0];
@@ -9447,9 +9638,9 @@ impl<'a> Engine<'a> {
             let a = my.start.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
             let b = my.end.max(kvh * hd).min((kvh + 1) * hd) - kvh * hd;
             let c0 = self.acol(kvh * group, 0);
-            if self.kv.v8() {
+            if self.kv.packed_v() {
                 // int8 V rows: per Q8_0 block of dims (at most 32 of them), positions [0, n32)
-                let rb = kv8::row_bytes(hd);
+                let rb = self.kv.packed_v_bytes(hd);
                 let mut r = a;
                 while r < b {
                     let re = b.min((r / kv8::QK + 1) * kv8::QK);
@@ -9463,7 +9654,8 @@ impl<'a> Engine<'a> {
                             ts0.tree_v8.resize(tail_n * rb, 0);
                         }
                         unsafe {
-                            kv8::outputs_q8(
+                            kv8::outputs_packed(
+                                self.kv,
                                 self.vcache8.ptr_at(self.v8row(ai, kvh, 0)),
                                 hd,
                                 r,
@@ -9505,7 +9697,8 @@ impl<'a> Engine<'a> {
                                 ts0.tree_v8.as_ptr()
                             };
                             unsafe {
-                                kv8::outputs_q8_strided(
+                                kv8::outputs_packed_strided(
+                                    self.kv,
                                     vptr,
                                     hd,
                                     r,
@@ -9540,7 +9733,8 @@ impl<'a> Engine<'a> {
                     // before barrier [1], rows beyond hold finite values (zero or quantised) with +0
                     // probabilities; the accumulators and scratch are this thread's.
                     unsafe {
-                        kv8::outputs_q8(
+                        kv8::outputs_packed(
+                            self.kv,
                             self.vcache8.ptr_at(self.v8row(ai, kvh, 0)),
                             hd,
                             r,
@@ -12244,7 +12438,7 @@ impl<'a> Engine<'a> {
                     // SAFETY: verify_scratch.v read-only; this thread owns `v_rows` of `vraw`/`vcache`.
                     unsafe {
                         let vr = npu.verify_v_row(ln, kvw);
-                        if self.kv.v8() {
+                        if self.kv.packed_v() {
                             self.vraw
                                 .at(ln, v_rows.clone())
                                 .copy_from_slice(&vr[v_rows.clone()]);
@@ -13714,9 +13908,10 @@ mod w5c_tests {
         // - f16 per-head (min_kv = 1024), f16 tiled (min_kv = 0, fused = false), f16 fused (fused = true)
         // - KV8 tiled (fused = false) and KV8 fused fattn_q8 (fused = true)
         for &(kv_type, attn_fused, force_tiled) in &[
-            (None, false, false),             // f16 per-head
-            (None, false, true),              // f16 tiled
-            (None, true, true),               // f16 fused Fa
+            (None, false, false), // f16 per-head
+            (None, false, true),  // f16 tiled
+            (None, true, true),   // f16 fused Fa
+            (Some(KvType::K8V4), false, true),
             (Some(KvType::KV8), false, true), // KV8 tiled
             (Some(KvType::KV8), true, true),  // KV8 fused FaQ8
         ] {
@@ -16776,7 +16971,13 @@ mod w5c_tests {
                 },
             )
             .unwrap();
-            for kv in [KvType::F16, KvType::K8, KvType::V8, KvType::KV8] {
+            for kv in [
+                KvType::F16,
+                KvType::K8,
+                KvType::V8,
+                KvType::KV8,
+                KvType::K8V4,
+            ] {
                 let make = || {
                     Engine::with_options(
                         &plan,
@@ -16872,7 +17073,7 @@ mod w5c_tests {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
         };
 
-        for kv_type in [KvType::F16, KvType::KV8] {
+        for kv_type in [KvType::F16, KvType::KV8, KvType::K8V4] {
             for nth in [1usize, 2, 4] {
                 let pool =
                     sched::Pool::new(&(0..nth).collect::<Vec<_>>(), std::time::Duration::ZERO)
