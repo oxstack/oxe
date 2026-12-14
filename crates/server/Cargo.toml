@@ -11,6 +11,11 @@ name = "oxe-server"
 path = "src/main.rs"
 
 [dependencies]
+audio-realtime = { path = "../audio-realtime" }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+base64 = "0.22"
+multer = "3"
 http-body-util="0.1"
 oxe-supervisor = {path="../supervisor"}
 image-flow = {path="../image-flow"}

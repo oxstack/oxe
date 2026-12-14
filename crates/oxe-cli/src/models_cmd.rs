@@ -47,6 +47,15 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    pub fn audio_kind(&self) -> Option<&str> {
+        match self.arguments.as_slice() {
+            [flag, kind] if flag == "--engine" && matches!(kind.as_str(), "audio" | "realtime") => {
+                Some(kind)
+            }
+            _ => None,
+        }
+    }
+
     pub fn image(&self) -> bool {
         self.arguments
             .windows(2)
@@ -193,17 +202,17 @@ impl Config {
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             };
-            let image = match table.get("kind").map(|v| v.as_str()) {
-                None | Some(Some("chat")) => false,
-                Some(Some("image")) => true,
+            let kind = match table.get("kind").map(|v| v.as_str()) {
+                None | Some(Some("chat")) => "chat",
+                Some(Some(k @ ("image" | "audio" | "realtime"))) => k,
                 _ => return Err(format!("models.{id}: invalid kind")),
             };
-            let (arguments, context_window, max_output, allocation_budget) = if image {
+            let (arguments, context_window, max_output, allocation_budget) = if kind != "chat" {
                 if !arguments.is_empty() {
-                    return Err(format!("models.{id}: image models use manifest options"));
+                    return Err(format!("models.{id}: {kind} models use manifest options"));
                 }
                 (
-                    vec!["--engine".to_owned(), "image".to_owned()],
+                    vec!["--engine".to_owned(), kind.to_owned()],
                     1,
                     1,
                     Budget {
@@ -284,6 +293,26 @@ impl Config {
                     )
                 })?,
             };
+            let audio = matches!(kind, "audio" | "realtime");
+            if audio
+                && (!matches!(model, "dual-ar-fixture-v1" | "s2-q8-fixture-v1")
+                    || fast_alias.is_some()
+                    || turbo_alias.is_some()
+                    || ["fast_mode", "turbo_mode"]
+                        .iter()
+                        .any(|key| table.get(key).and_then(|v| v.as_bool()) == Some(true)))
+            {
+                return Err(format!(
+                    "models.{id}: expected dual-ar-fixture-v1 or s2-q8-fixture-v1 without mode aliases"
+                ));
+            }
+            if !audio
+                && arguments
+                    .windows(2)
+                    .any(|a| a[0] == "--engine" && matches!(a[1].as_str(), "audio" | "realtime"))
+            {
+                return Err(format!("models.{id}: set kind for audio"));
+            }
             cfg.models.insert(
                 id.to_string(),
                 ModelConfig {
@@ -293,9 +322,9 @@ impl Config {
                     max_output,
                     allocation_budget,
                     fast_alias,
-                    fast_mode,
+                    fast_mode: fast_mode && !audio,
                     turbo_alias,
-                    turbo_mode,
+                    turbo_mode: turbo_mode && !audio,
                 },
             );
         }
@@ -344,7 +373,9 @@ impl Config {
         for (id, model) in &self.models {
             let mut table = toml_edit::Table::new();
             table["model"] = toml_edit::value(model.model.display().to_string());
-            if model.image() {
+            if let Some(kind) = model.audio_kind() {
+                table["kind"] = toml_edit::value(kind);
+            } else if model.image() {
                 table["kind"] = toml_edit::value("image");
             } else {
                 let mut arguments = toml_edit::Array::new();
@@ -988,6 +1019,20 @@ fn fail(message: &str) -> ! {
 mod fast_alias_tests {
     use super::*;
 
+    #[test]
+    fn voice_catalog_roundtrip() {
+        let path = Path::new("models.toml");
+        for kind in ["audio", "realtime"] {
+            let text = format!("[models.voice]\nkind='{kind}'\nmodel='dual-ar-fixture-v1'");
+            let cfg = Config::parse(path, &text).unwrap();
+            assert_eq!(cfg.models["voice"].audio_kind(), Some(kind));
+            assert_eq!(cfg.models["voice"].resolved_fast_alias("voice"), None);
+            assert_eq!(Config::parse(path, &cfg.to_toml()).unwrap(), cfg);
+            assert!(
+                Config::parse(path, &text.replace("dual-ar-fixture-v1", "unverified")).is_err()
+            );
+        }
+    }
     #[test]
     fn image_catalog_roundtrip() {
         let path = Path::new("models.toml");

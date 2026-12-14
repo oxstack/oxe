@@ -84,5 +84,6 @@ pub mod json_ff;
 mod thinking_budget;
 
 pub mod images;
+pub mod realtime;
 #[cfg(test)]
 mod tests_http_batch;
