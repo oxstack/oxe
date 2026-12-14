@@ -63,23 +63,59 @@ Use one key per line.
 SIGTERM and SIGINT stop the listener, stop the engine child (TERM, grace, KILL, wait) and exit 0.";
 
 pub fn image(args: &[String]) -> Result<(), String> {
-    let usage = "usage: oxe image MODEL PROMPT OUTPUT.png [WIDTHxHEIGHT]";
-    if args == ["--help"] {
-        println!("{usage}");
-        return Ok(());
+    let usage =
+        "usage: oxe image [--api-key-file PATH] [--listen HOST:PORT] MODEL PROMPT OUTPUT.png [WIDTHxHEIGHT]";
+    let mut api_key_file: Option<String> = None;
+    let mut listen = "127.0.0.1:8090".to_string();
+    let mut pos: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("{usage}");
+                return Ok(());
+            }
+            "--api-key-file" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    return Err(format!("--api-key-file requires a path\n{usage}"));
+                };
+                api_key_file = Some(path.clone());
+            }
+            "--listen" => {
+                i += 1;
+                let Some(addr) = args.get(i) else {
+                    return Err(format!("--listen requires HOST:PORT\n{usage}"));
+                };
+                listen = addr.clone();
+            }
+            arg if arg.starts_with('-') => return Err(format!("unknown flag {arg}\n{usage}")),
+            arg => pos.push(arg),
+        }
+        i += 1;
     }
-    if !(3..=4).contains(&args.len()) {
+    if !(3..=4).contains(&pos.len()) {
         return Err(usage.into());
     }
-    let body =
-        json!({"model":args[0],"prompt":args[1],"size":args.get(3).map_or("auto",String::as_str)});
-    let mut response = ureq::Agent::config_builder()
+    let keys = client_auth::load_keys(api_key_file, "oxe image")?;
+    let body = json!({
+        "model": pos[0],
+        "prompt": pos[1],
+        "size": pos.get(3).copied().unwrap_or("auto"),
+    });
+    let agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
         .build()
-        .new_agent()
-        .post("http://127.0.0.1:8090/v1/images/generations")
-        .header("Content-Type", "application/json")
+        .new_agent();
+    let url = format!("http://{listen}/v1/images/generations");
+    let mut req = agent.post(&url).header("Content-Type", "application/json");
+    if let Some(key) = keys.first() {
+        let token =
+            std::str::from_utf8(key).map_err(|_| "api key must be valid UTF-8".to_string())?;
+        req = req.header("Authorization", format!("Bearer {token}"));
+    }
+    let mut response = req
         .send(body.to_string().as_bytes())
         .map_err(|e| e.to_string())?;
     let bytes = response
@@ -89,7 +125,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
         .read_to_vec()
         .map_err(|e| e.to_string())?;
     let png = image_flow::images::first_png(&bytes)?;
-    std::fs::write(&args[2], png).map_err(|e| e.to_string())
+    std::fs::write(pos[2], png).map_err(|e| e.to_string())
 }
 
 pub fn run(args: &[String]) -> ! {

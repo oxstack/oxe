@@ -2,7 +2,7 @@
 use crate::lifecycle::MemorySample;
 use std::{
     fs, io,
-    path::{Component, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Clone)]
@@ -132,9 +132,35 @@ fn kib(text: &str, key: &str) -> io::Result<u64> {
 }
 
 /// Conservative job admission. Respect every finite cgroup ancestor,
-/// including a parent service slice when the child has no explicit limit.
+/// including the cgroup mount root in namespaced containers and any parent
+/// service slice when the child has no explicit limit.
 pub fn image_headroom() -> io::Result<u64> {
-    let mem = fs::read_to_string("/proc/meminfo")?;
+    image_headroom_in(Path::new("/proc"), Path::new("/sys/fs/cgroup"))
+}
+
+fn apply_cgroup_memory_limit(
+    group: &Path,
+    allow_missing_max: bool,
+    free: &mut u64,
+) -> io::Result<()> {
+    let limit = match fs::read_to_string(group.join("memory.max")) {
+        Ok(limit) => limit,
+        Err(e) if allow_missing_max && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if limit.trim() != "max" {
+        let used = scalar(&fs::read_to_string(group.join("memory.current"))?)?;
+        *free = (*free).min(
+            scalar(&limit)?
+                .saturating_sub(used)
+                .saturating_sub(256 << 20),
+        );
+    }
+    Ok(())
+}
+
+fn image_headroom_in(proc_root: &Path, cgroup_root: &Path) -> io::Result<u64> {
+    let mem = fs::read_to_string(proc_root.join("meminfo"))?;
     let mut free = kib(&mem, "MemAvailable:")?.saturating_sub(1 << 30);
     let physical = kib(&mem, "MemTotal:")?;
     free = free.min(if physical < 24 << 30 {
@@ -142,27 +168,21 @@ pub fn image_headroom() -> io::Result<u64> {
     } else {
         26 << 30
     });
-    let groups = fs::read_to_string("/proc/self/cgroup")?;
+    let groups = fs::read_to_string(proc_root.join("self/cgroup"))?;
     let relative = groups
         .lines()
         .find_map(|s| s.strip_prefix("0::/"))
         .ok_or_else(invalid)?;
-    let root = PathBuf::from("/sys/fs/cgroup");
-    let mut group = root.clone();
+    let mut group = cgroup_root.to_path_buf();
+    // On bare-metal hosts the mount root has no memory.max; inside a cgroup
+    // namespace (`0::/`) it holds the container's limit and must be enforced.
+    apply_cgroup_memory_limit(&group, true, &mut free)?;
     for part in PathBuf::from(relative).components() {
         let Component::Normal(p) = part else {
             return Err(invalid());
         };
         group.push(p);
-        let limit = fs::read_to_string(group.join("memory.max"))?;
-        if limit.trim() != "max" {
-            let used = scalar(&fs::read_to_string(group.join("memory.current"))?)?;
-            free = free.min(
-                scalar(&limit)?
-                    .saturating_sub(used)
-                    .saturating_sub(256 << 20),
-            );
-        }
+        apply_cgroup_memory_limit(&group, false, &mut free)?;
     }
     Ok(free)
 }
@@ -170,6 +190,20 @@ pub fn image_headroom() -> io::Result<u64> {
 mod tests {
     use super::*;
     use crate::fake::TestEnv;
+    #[test]
+    fn image_headroom_respects_cgroup_mount_root_limit() {
+        let env = TestEnv::new();
+        env.write("work/proc/self/cgroup", "0::/\n");
+        env.write(
+            "work/proc/meminfo",
+            "MemTotal: 32000000 kB\nMemAvailable: 28000000 kB\n",
+        );
+        env.write("work/cgroup/memory.max", &format!("{}\n", 4u64 << 30));
+        env.write("work/cgroup/memory.current", &format!("{}\n", 1u64 << 30));
+        let headroom =
+            image_headroom_in(&env.work().join("proc"), &env.work().join("cgroup")).unwrap();
+        assert_eq!(headroom, (3u64 << 30) - (256u64 << 20));
+    }
     #[test]
     fn kernel_samples_are_complete_and_fail_closed_on_malformed_or_missing_data() {
         let env = TestEnv::new();
