@@ -1385,13 +1385,11 @@ struct GnCoef {
 /// (one task per row), then combined per group in (row, channel) order: the result does not
 /// depend on the thread count. `var = E[v^2] - mean^2` in f64.
 fn gn_coef(x: &F, norm: &Norm, cx: &Ctx) -> GnCoef {
+    gn_reduce(&gn_rows(x, cx), x.h, x.w, x.c, norm, cx.groups)
+}
+
+fn gn_rows(x: &F, cx: &Ctx) -> Vec<f64> {
     let (c, h, w) = (x.c, x.h, x.w);
-    let groups = cx.groups;
-    assert!(
-        groups > 0 && c % groups == 0,
-        "group_norm: {c} channels, {groups} groups"
-    );
-    let cg = c / groups;
     let xd = x.data();
     let mut part = vec![0f64; h * 2 * c];
     let pp = SendPtr(part.as_mut_ptr());
@@ -1412,6 +1410,12 @@ fn gn_coef(x: &F, norm: &Norm, cx: &Ctx) -> GnCoef {
             }
         }
     });
+    part
+}
+
+fn gn_reduce(part: &[f64], h: usize, w: usize, c: usize, norm: &Norm, groups: usize) -> GnCoef {
+    assert!(groups > 0 && c.is_multiple_of(groups));
+    let cg = c / groups;
     let n = (cg * h * w) as f64;
     let mut co = GnCoef {
         mean: vec![0.0; c],
@@ -1912,8 +1916,130 @@ fn norm_conv(
     }
 }
 
+// Reuse the residual plane as the output. Only h needs halos because
+// the residual is pointwise. The full-frame normalization precedes all writes.
+fn finish_stripes(b: &ResBlock, mut h: F, mut residual: F, cx: &Ctx) -> F {
+    group_norm_inplace(&mut h, &b.norm2, true, cx);
+    let pitch = h.w * h.c;
+    for y in (0..h.h).step_by(16) {
+        let end = (y + 16).min(h.h);
+        let lo = y.saturating_sub(1);
+        let hi = (end + 1).min(h.h);
+        let band = band_copy(&h, lo, hi);
+        let out = conv_f32(&b.conv2, &band, false, None, cx);
+        for (r, &v) in residual.d[y * pitch..end * pitch]
+            .iter_mut()
+            .zip(&out.data()[(y - lo) * pitch..])
+        {
+            *r += v;
+        }
+    }
+    residual
+}
+fn band_copy(x: &F, lo: usize, hi: usize) -> F {
+    let pitch = x.w * x.c;
+    F {
+        w: x.w,
+        h: hi - lo,
+        c: x.c,
+        d: x.data()[lo * pitch..hi * pitch].to_vec(),
+    }
+}
+
+// The last upsample can produce 16 GiB at 4096² before the channel
+// reduction. Regenerate its bands instead of keeping that plane alive.
+// Pass 1 collects per-row statistics in global order. Pass 2 evaluates
+// both branches including a halo for each of the two convolutions.
+fn upsample_block(up: &Conv, x: F, b: &ResBlock, cx: &Ctx) -> F {
+    let (h, w, c) = (2 * x.h, 2 * x.w, up.cout);
+    let mut bands = Vec::new();
+    let band = |y: usize, end: usize| {
+        let lo = y.saturating_sub(2);
+        let hi = (end + 2).min(x.h);
+        (band_copy(&x, lo, hi), 2 * (y - lo))
+    };
+    let mut parts = Vec::with_capacity(h * 2 * c);
+    for y in (0..x.h).step_by(8) {
+        let end = (y + 8).min(x.h);
+        let (input, first) = band(y, end);
+        let a = conv_f32(up, &input, true, None, cx);
+        // Free each input band as the output grows in pass two.
+        bands.push((input, first, 2 * (end - y)));
+        let partial = gn_rows(&a, cx);
+        parts.extend_from_slice(&partial[first * 2 * c..][..(end - y) * 4 * c]);
+    }
+    drop(x);
+    let co = gn_reduce(&parts, h, w, c, &b.norm1, cx.groups);
+    let c = b.conv1.cout;
+    let mut hidden = F {
+        h,
+        w,
+        c,
+        d: Vec::with_capacity(h * w * c),
+    };
+    let mut skip = F {
+        h,
+        w,
+        c,
+        d: Vec::with_capacity(h * w * c),
+    };
+    for (input, first, count) in bands {
+        let a = conv_f32(up, &input, true, None, cx);
+        let norm = apply_global(&a, &co, true, cx, Instant::now());
+        let branch = conv_f32(&b.conv1, &norm, false, None, cx);
+        let residual = if let Some(sc) = &b.shortcut {
+            conv_f32(sc, &a, false, None, cx)
+        } else {
+            a
+        };
+        let keep = first * w * c..(first + count) * w * c;
+        hidden.d.extend_from_slice(&branch.data()[keep.clone()]);
+        skip.d.extend_from_slice(&residual.data()[keep]);
+    }
+    finish_stripes(b, hidden, skip, cx)
+}
+
+#[test]
+fn upsample_halos_match_full_residual() {
+    let cx = Ctx::new(2, 2, false, false);
+    let input = || F {
+        c: 8,
+        h: 19,
+        w: 7,
+        d: (0..8 * 19 * 7).map(|i| (i as f32).sin()).collect(),
+    };
+    let conv = |ci, co, k| {
+        Conv::new(
+            (0..ci * co * k * k)
+                .map(|i| (i as f32).cos() * 0.02)
+                .collect(),
+            vec![0.1; co],
+            co,
+            ci,
+            k,
+        )
+    };
+    let norm = |c| Norm {
+        w: vec![1.; c],
+        b: vec![0.2; c],
+    };
+    let up = conv(8, 8, 3);
+    let b = ResBlock {
+        norm1: norm(8),
+        conv1: conv(8, 4, 3),
+        norm2: norm(4),
+        conv2: conv(4, 4, 3),
+        shortcut: Some(conv(8, 4, 1)),
+    };
+    let full = resblock(&b, upsample_conv(&up, input(), &cx), &cx);
+    let striped = upsample_block(&up, input(), &b, &cx);
+    assert_eq!(full.data(), striped.data());
+}
 fn resblock(b: &ResBlock, mut x: F, cx: &Ctx) -> F {
     let mut h = norm_conv(&mut x, false, &b.norm1, &b.conv1, None, cx);
+    if !cx.int8 && !cx.wino && x.n() >= (1 << 26) && b.shortcut.is_none() {
+        return finish_stripes(b, h, x, cx);
+    }
     let out = match &b.shortcut {
         Some(sc) => {
             let scx = conv_f32(sc, &x, false, None, cx);
@@ -2011,15 +2137,22 @@ impl VaeDecoder {
         let t0 = Instant::now();
         x = resblock(&self.mid2, x, &cx);
         tm.push("mid_resnet_2", t0);
+        let mut fused = false;
         for (li, level) in self.up.iter().enumerate() {
             let t0 = Instant::now();
-            for b in &level.blocks {
+            for b in level.blocks.iter().skip(usize::from(fused)) {
                 x = resblock(b, x, &cx);
             }
             tm.push(&format!("up_level{li}_resnets ({}x{})", x.h, x.w), t0);
             if let Some(up) = &level.upsample {
                 let t0 = Instant::now();
-                x = upsample_conv(up, x, &cx);
+                let next = self.up.get(li + 1).and_then(|level| level.blocks.first());
+                fused = !cx.int8 && !cx.wino && x.n() >= (1 << 26) && next.is_some();
+                x = if let Some(b) = next.filter(|_| fused) {
+                    upsample_block(up, x, b, &cx)
+                } else {
+                    upsample_conv(up, x, &cx)
+                };
                 tm.push(&format!("up_level{li}_upsample_conv"), t0);
             }
         }
@@ -2088,8 +2221,8 @@ pub fn encode_mean(
 ) -> Result<Vec<f32>, String> {
     use super::{load_attn, load_conv, load_norm, load_resblock, Tensors};
     let (h, w) = (rgb.height, rgb.width);
-    if !(32..=1024).contains(&h)
-        || !(32..=1024).contains(&w)
+    if !(32..=4096).contains(&h)
+        || !(32..=4096).contains(&w)
         || h % 32 != 0
         || w % 32 != 0
         || rgb.data.len() != h * w * 3
@@ -2141,6 +2274,7 @@ pub fn encode_mean(
                 &x,
                 c,
             )?;
+            drop(x);
             let mut d = Vec::with_capacity(y.n() / 4);
             for row in y.data().chunks(y.w * c).skip(1).step_by(2) {
                 for p in row.chunks(c).skip(1).step_by(2) {

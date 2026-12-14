@@ -1482,6 +1482,21 @@ impl VaeDecoder {
         self.conv_out.cout
     }
 
+    /// Channel ceilings used by Images API memory admission (direct f32).
+    pub fn fits_flux2_budget(&self) -> bool {
+        self.latent_channels() == 128
+            && self.out_channels() == 3
+            && self.up.len() == 4
+            && self.conv_in.cout <= 512
+            && self
+                .up
+                .iter()
+                .zip([512, 512, 256, 128])
+                .all(|(level, max)| {
+                    !level.blocks.is_empty() && level.blocks.iter().all(|b| b.conv2.cout <= max)
+                })
+    }
+
     pub fn groups(&self) -> usize {
         self.groups
     }

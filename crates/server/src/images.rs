@@ -86,11 +86,12 @@ impl Service {
             if let Err(e) = job.validate(&self.manifest, mode) {
                 return error(400, &e);
             }
-            let Ok(required) = self.manifest.required() else {
+            let Ok(required) = job.required(&self.manifest,mode) else {
                 return error(503, "image weights unavailable");
             };
-            if !oxe_supervisor::memory::image_headroom().is_ok_and(|n| n >= required) {
-                return error(503, "insufficient image memory");
+            let Ok(available)=oxe_supervisor::memory::image_headroom() else{return error(503,"image memory headroom unavailable")};
+            if available<required {
+                return error(503, &format!("insufficient image memory: required {:.3} GiB ({required} bytes), available {:.3} GiB ({available} bytes)",required as f64/1073741824.,available as f64/1073741824.));
             }
             match job.run(&self.manifest, mode, &cancel) {
                 Ok(v) => response(200, v),

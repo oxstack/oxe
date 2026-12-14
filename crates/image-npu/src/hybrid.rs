@@ -855,6 +855,10 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
                 crate::backend::HmxWindow::new((self.open)()?, self.format)?,
             ));
         }
+        // Reject unexpected layouts before reading a potentially large matrix.
+        if !matches!((k, o), (4608, 13824 | 4608 | 12288) | (12288, 4608)) {
+            return Err("unexpected Ideogram block dimensions".into());
+        }
         let weights = self.tensor(key, &[o, k])?;
         current
             .as_mut()

@@ -505,13 +505,25 @@ pub(crate) struct HmxWindow {
     ctx: oxn::linear::NpuCtx,
     format: crate::plan::ImageFormat,
 }
-struct Rows<'a>(&'a [f32], usize);
+struct Rows<'a>(&'a [f32], usize, bool);
 impl oxn::linear::WeightRows for Rows<'_> {
     fn shape(&self) -> (usize, usize) {
         (self.0.len() / self.1, self.1)
     }
     fn read_row(&self, i: usize, out: &mut [f32]) -> Result<(), String> {
         out.copy_from_slice(&self.0[i * self.1..][..self.1]);
+        if self.2 {
+            // The dense v73 ABI has W8 records. Round to symmetric W4
+            // groups before expansion into those records, one row at a time.
+            for group in out.chunks_mut(128) {
+                let scale = group.iter().map(|x| x.abs()).fold(0f32, f32::max) / 7.;
+                if scale > 0. {
+                    for v in group {
+                        *v = (*v / scale).round_ties_even() * scale
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -525,9 +537,7 @@ impl HmxWindow {
             return Err("one image session required".into());
         }
         crate::plan::ideogram46(format, dev.vtcm_bytes() as usize)?;
-        if format == crate::plan::ImageFormat::W4A8 {
-            return Err("dense W4A8 unavailable on this ABI".into());
-        }
+
         let cfg = NpuConfig {
             budget_bytes: 640 << 20,
             kc_max: 0,
@@ -559,18 +569,18 @@ impl HmxWindow {
             || !o.is_multiple_of(32)
             || w.len() != k * o
             || !x.len().is_multiple_of(k)
-            || x.len() / k > 8192
+            || x.len() / k > 2048 + 20480 + 65536
         {
             return Err("invalid image linear".into());
         }
-        let rows = Rows(w, k);
-        let lin = if self.format == crate::plan::ImageFormat::W8A8 {
+        let rows = Rows(w, k, self.format == crate::plan::ImageFormat::W4A8);
+        let lin = if self.format != crate::plan::ImageFormat::Fp16 {
             self.ctx
                 .add_linear_w8a8_rows(key, &rows, 128, false, false)?
         } else {
             self.ctx.add_linear_rows_w8_on_session(key, &rows, None)?
         }
-        .ok_or("HMX placement failed")?;
+        .ok_or_else(|| format!("HMX placement failed for {key}"))?;
         let mut y = vec![0.; x.len() / k * o];
         for (a, b) in x.chunks(512 * k).zip(y.chunks_mut(512 * o)) {
             let act = self.ctx.act(lin.session, 0, a.len() / k, k, lin.kc)?;
@@ -596,6 +606,7 @@ fn ideogram_hmx_tail() {
     for format in [
         crate::plan::ImageFormat::Fp16,
         crate::plan::ImageFormat::W8A8,
+        crate::plan::ImageFormat::W4A8,
     ] {
         let mut dev = HmxWindow::new(
             Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAP_GEMM_W8A8)),

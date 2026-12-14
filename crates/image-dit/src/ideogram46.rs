@@ -17,6 +17,7 @@ pub struct Graph {
     cond: usize,
     ada: usize,
     threads: usize,
+    margin: Option<f32>,
 }
 pub struct Context {
     prefix: Vec<f32>,
@@ -36,6 +37,11 @@ fn norm(x: &mut [f32], w: &[f32], eps: f32) {
     }
 }
 fn parallel(y: &mut [f32], width: usize, threads: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    use sched::Team;
+    use std::sync::Mutex;
+    thread_local! {
+        static TEAM: std::cell::RefCell<Option<sched::DetachedPool>> = const {std::cell::RefCell::new(None)};
+    }
     let n = y.len().div_ceil(width);
     if n <= 1 || threads == 1 {
         for (i, r) in y.chunks_mut(width).enumerate() {
@@ -43,17 +49,168 @@ fn parallel(y: &mut [f32], width: usize, threads: usize, f: impl Fn(usize, &mut 
         }
         return;
     }
-    let chunk = n.div_ceil(threads);
-    std::thread::scope(|s| {
-        for (i, b) in y.chunks_mut(chunk * width).enumerate() {
-            let f = &f;
-            s.spawn(move || {
-                for (j, r) in b.chunks_mut(width).enumerate() {
-                    f(i * chunk + j, r)
+    TEAM.with_borrow_mut(|slot| {
+        if slot.as_ref().is_none_or(|pool| pool.nthreads() != threads) {
+            let (mut cpus, _) = sched::clamp_to_allowed(&(0..1024).collect::<Vec<_>>());
+            cpus.truncate(threads);
+            *slot = (!cpus.is_empty())
+                .then(|| sched::DetachedPool::new(&cpus, std::time::Duration::ZERO).ok())
+                .flatten();
+        }
+        let Some(pool) = slot else {
+            for (i, r) in y.chunks_mut(width).enumerate() {
+                f(i, r)
+            }
+            return;
+        };
+        let chunk = n.div_ceil(pool.nthreads());
+        let parts: Vec<_> = y.chunks_mut(chunk * width).map(Mutex::new).collect();
+        pool.run_job(&|c| {
+            if let Some(part) = parts.get(c.tid) {
+                for (j, r) in part.lock().unwrap().chunks_mut(width).enumerate() {
+                    f(c.tid * chunk + j, r)
                 }
-            });
+            }
+        });
+    })
+}
+
+const TILE: usize = 64;
+type ScoreRow = [f32; TILE];
+
+/// Packed [Q|K|V] rows. A worker holds one query panel's running
+/// maxima and denominators and just one row of scores, even at 4K.
+fn online(qkv: &[f32], d: usize, hd: usize, threads: usize, margin: Option<f32>) -> Vec<f32> {
+    online_rows(qkv, qkv.len() / (3 * d), d, hd, threads, margin)
+}
+
+fn online_rows(
+    qkv: &[f32],
+    queries: usize,
+    d: usize,
+    hd: usize,
+    threads: usize,
+    margin: Option<f32>,
+) -> Vec<f32> {
+    let n = qkv.len() / (3 * d);
+    let mut att = vec![0.; queries * d];
+    let scale = (hd as f32).sqrt().recip();
+    let heads = d / hd;
+    let bounds = margin.map(|_| {
+        let mut bounds = vec![0f32; n.div_ceil(TILE) * heads];
+        for (i, row) in qkv.chunks_exact(3 * d).enumerate() {
+            for (a, k) in row[d..2 * d].chunks_exact(hd).enumerate() {
+                let b = &mut bounds[i / TILE * heads + a];
+                *b = b.max(dot(k, k).sqrt());
+            }
+        }
+        bounds
+    });
+    parallel(&mut att, d * TILE, threads, |panel, dst| {
+        let mut scores: ScoreRow = [0f32; TILE];
+        // Avoid accumulating tens of thousands of V contributions in one f32
+        // chain. Long grids fold each tile into an f64 panel.
+        let mut panel_sum = if n > 8192 {
+            vec![0f64; TILE * hd]
+        } else {
+            vec![]
+        };
+        for a in 0..heads {
+            panel_sum.fill(0.);
+            let off = a * hd;
+            let mut maxima = [f32::NEG_INFINITY; TILE];
+            let mut sums = [0f64; TILE];
+            let mut norms = [0f32; TILE];
+            for (b, kv) in qkv.chunks(3 * d * TILE).enumerate() {
+                let len = kv.len() / (3 * d);
+                for (i, row) in dst.chunks_exact_mut(d).enumerate() {
+                    let q = &qkv[(panel * TILE + i) * 3 * d + off..][..hd];
+                    let old = maxima[i];
+                    if let (Some(bounds), Some(gap)) = (&bounds, margin) {
+                        if b == 0 {
+                            norms[i] = dot(q, q).sqrt() * scale
+                        }
+                        // Cauchy-Schwarz bounds every scaled logit in this key tile.
+                        if norms[i] * bounds[b * heads + a] < old - gap {
+                            continue;
+                        }
+                    }
+                    let mut top = old;
+                    for (s, r) in scores.iter_mut().zip(kv.chunks_exact(3 * d)) {
+                        *s = dot(q, &r[d + off..][..hd]) * scale;
+                        top = top.max(*s);
+                    }
+                    let out = &mut row[off..][..hd];
+                    if !panel_sum.is_empty() {
+                        out.fill(0.)
+                    }
+                    if top != old {
+                        let factor = (old - top).exp();
+                        sums[i] *= factor as f64;
+                        if panel_sum.is_empty() {
+                            for v in &mut *out {
+                                *v *= factor
+                            }
+                        } else {
+                            for v in &mut panel_sum[i * hd..][..hd] {
+                                *v *= factor as f64
+                            }
+                        }
+                        maxima[i] = top;
+                    }
+                    for (s, r) in scores[..len].iter().zip(kv.chunks_exact(3 * d)) {
+                        let p = (*s - top).exp();
+                        sums[i] += p as f64;
+                        for (v, &x) in out.iter_mut().zip(&r[2 * d + off..]) {
+                            *v += p * x
+                        }
+                    }
+                    if !panel_sum.is_empty() {
+                        for (acc, &v) in panel_sum[i * hd..][..hd].iter_mut().zip(out.iter()) {
+                            *acc += v as f64
+                        }
+                    }
+                }
+            }
+            for (i, (row, sum)) in dst.chunks_exact_mut(d).zip(sums).enumerate() {
+                if !panel_sum.is_empty() {
+                    for (v, &acc) in row[off..][..hd].iter_mut().zip(&panel_sum[i * hd..]) {
+                        *v = (acc / sum) as f32
+                    }
+                    continue;
+                }
+                let inv = sum.recip() as f32;
+                for v in &mut row[off..][..hd] {
+                    *v *= inv
+                }
+            }
         }
     });
+    att
+}
+
+#[cfg(target_arch = "aarch64")]
+fn wide(x: &[f32], mat: &[f32], k: usize, o: usize, threads: usize) -> Vec<f32> {
+    use int8_gemm::{gemm, Order, Packed};
+    let n = x.len() / k;
+    let w = Packed::from_f32(mat, o, k, 256);
+    let mut y = vec![0.; n.next_multiple_of(8) * o];
+    parallel(&mut y, 64 * o, threads, |i, panel| {
+        let count = (n - i * 64).min(64);
+        let a = Packed::from_f32(&x[i * 64 * k..][..count * k], count, k, 256);
+        gemm(
+            &a,
+            &w,
+            0..a.groups(),
+            0..w.groups(),
+            panel,
+            o,
+            Order::Fma,
+            false,
+        );
+    });
+    y.truncate(n * o);
+    y
 }
 /// Three full evaluations, on actual scheduler times. Predictions never enter history.
 #[derive(Default)]
@@ -65,6 +222,8 @@ pub struct Cache {
     pub skips: usize,
     pub rejected: usize,
     pub frozen: usize,
+    pub pruned: usize,
+    energy: Vec<f32>,
     pub last_relative_l1: f32,
 }
 impl Cache {
@@ -77,10 +236,15 @@ impl Cache {
             .enumerate()
             .map(|(i, row)| (i, dot(row, row)))
             .collect();
+        let previous = std::mem::replace(&mut self.energy, rank.iter().map(|r| r.1).collect());
         rank.sort_by(|a, b| b.1.total_cmp(&a.1));
         self.active = vec![false; rank.len()];
-        for (i, _) in rank.into_iter().take(keep) {
-            self.active[i] = true
+        for (position, (i, e)) in rank.into_iter().enumerate() {
+            // Keep changing regions even when they fall below the energy cutoff.
+            self.active[i] = position < keep
+                || previous
+                    .get(i)
+                    .is_some_and(|p| (e - p).abs() > 0.15 * e.max(*p))
         }
     }
     fn record(&mut self, t: f32, x: &[f32]) {
@@ -154,7 +318,27 @@ impl Cache {
             }
         }
         self.refresh = false;
-        self.probe = x.to_vec();
+        // Keep the previous probe for frozen patches so their last residual
+        // still reconstructs the last evaluated trunk output.
+        if self.probe.len() == x.len()
+            && self.history.back().is_some_and(|(_, v)| v.len() == x.len())
+            && self.active.len() == ctx.outputs
+        {
+            for (i, (dst, src)) in self
+                .probe
+                .chunks_mut(ctx.d)
+                .zip(x.chunks(ctx.d))
+                .enumerate()
+            {
+                if i.checked_sub(ctx.prefix.len() / ctx.d)
+                    .is_none_or(|j| self.active[j])
+                {
+                    dst.copy_from_slice(src)
+                }
+            }
+        } else {
+            self.probe = x.to_vec()
+        }
         false
     }
 }
@@ -167,8 +351,14 @@ impl Graph {
             layers: 34,
             cond: 53248,
             ada: 512,
+            margin: None,
             threads: threads.clamp(1, 16),
         }
+    }
+    /// Explicitly enable approximate CPU block GEMMs and bounded tile pruning.
+    pub fn accelerated(mut self, turbo: bool) -> Self {
+        self.margin = Some(if turbo { 8. } else { 10. });
+        self
     }
     fn linear(
         &self,
@@ -194,6 +384,15 @@ impl Graph {
             return Ok(y);
         }
         let mat = w.tensor(&key, &[o, k])?;
+        #[cfg(target_arch = "aarch64")]
+        if self.margin.is_some()
+            && !bias
+            && k.is_multiple_of(256)
+            && o.is_multiple_of(8)
+            && std::arch::is_aarch64_feature_detected!("i8mm")
+        {
+            return Ok(wide(x, &mat, k, o, self.threads));
+        }
         let b = if bias {
             w.tensor(&format!("{name}.bias"), &[o])?
         } else {
@@ -241,9 +440,10 @@ impl Graph {
         let mut pos: Vec<_> = (0..t).map(|i| [i; 3]).collect();
         let mut base = t;
         for (i, &(h, width)) in grids.iter().chain([&output]).enumerate() {
-            if !(1..=512).contains(&h)
-                || !(1..=512).contains(&width)
-                || pos.len() + h * width > 8192
+            if !(1..=256).contains(&h)
+                || !(1..=256).contains(&width)
+                || (i < grids.len()
+                    && (h > 128 || width > 128 || pos.len() - t + h * width > 20480))
             {
                 return Err("packed row limit".into());
             }
@@ -293,7 +493,7 @@ impl Graph {
         let d = self.d;
         let hd = d / self.heads;
         let half = hd / 2;
-        let n = h.len() / d;
+
         let mut qkv = self.linear(w, &format!("{key}.qkv"), h, d, 3 * d, false)?;
         for (a, s) in ["q", "k"].iter().enumerate() {
             let gain = w.tensor(&format!("{key}.norm_{s}.weight"), &[hd])?;
@@ -310,30 +510,78 @@ impl Graph {
                 }
             }
         }
-        let mut att = vec![0.; h.len()];
-        parallel(&mut att, d, self.threads, |i, r| {
-            let mut scores = vec![0.; n];
-            for (a, out) in r.chunks_mut(hd).enumerate() {
-                let off = a * hd;
-                let q = &qkv[i * 3 * d + off..][..hd];
-                let mut max = f32::NEG_INFINITY;
-                for (s, row) in scores.iter_mut().zip(qkv.chunks(3 * d)) {
-                    *s = dot(q, &row[d + off..][..hd]) / (hd as f32).sqrt();
-                    max = max.max(*s)
-                }
-                let mut sum = 0.;
-                for s in &mut scores {
-                    *s = (*s - max).exp();
-                    sum += *s
-                }
-                for (s, row) in scores.iter().zip(qkv.chunks(3 * d)) {
-                    for (y, v) in out.iter_mut().zip(&row[2 * d + off..]) {
-                        *y += s / sum * v
-                    }
-                }
-            }
-        });
+        let att = online(&qkv, d, hd, self.threads, self.margin);
+        drop(qkv);
         self.linear(w, &format!("{key}.o"), &att, d, d, false)
+    }
+    /// One production layer with synthetic prefix positions, for device benchmarks.
+    pub fn benchmark_block(&self, w: &dyn Weights, n: usize) -> Result<Vec<f32>> {
+        if !(1..=4224).contains(&n) {
+            return Err("benchmark row limit".into());
+        }
+        let ctx = Context {
+            prefix: vec![],
+            rope: (0..n * self.d / self.heads / 2)
+                .map(|i| (i as f32 * 0.001).sin_cos())
+                .collect(),
+            outputs: n,
+            d: self.d,
+        };
+        let mut x: Vec<_> = (0..n * self.d)
+            .map(|i| ((i * 31 % 509) as f32 - 254.) / 256.)
+            .collect();
+        self.block(w, &ctx, &mut x, &vec![0.25; self.ada], 0)?;
+        Ok(x)
+    }
+    fn block(
+        &self,
+        w: &dyn Weights,
+        ctx: &Context,
+        x: &mut [f32],
+        c: &[f32],
+        l: usize,
+    ) -> Result<()> {
+        let d = self.d;
+        let key = format!("layers.{l}");
+        let m = self.linear(
+            w,
+            &format!("{key}.adaln_modulation"),
+            c,
+            self.ada,
+            4 * d,
+            true,
+        )?;
+        for (a, branch) in ["attention", "ffn"].iter().enumerate() {
+            let mut h = x.to_vec();
+            norm(
+                &mut h,
+                &w.tensor(&format!("{key}.{branch}_norm1.weight"), &[d])?,
+                1e-5,
+            );
+            for (i, v) in h.iter_mut().enumerate() {
+                *v *= 1. + m[2 * a * d + i % d]
+            }
+            let mut y = if a == 0 {
+                self.attention(w, &format!("{key}.attention"), &h, ctx)?
+            } else {
+                let mut g =
+                    self.linear(w, &format!("{key}.feed_forward.w1"), &h, d, self.ff, false)?;
+                let u = self.linear(w, &format!("{key}.feed_forward.w3"), &h, d, self.ff, false)?;
+                for (v, b) in g.iter_mut().zip(u) {
+                    *v = silu(*v) * b
+                }
+                self.linear(w, &format!("{key}.feed_forward.w2"), &g, self.ff, d, false)?
+            };
+            norm(
+                &mut y,
+                &w.tensor(&format!("{key}.{branch}_norm2.weight"), &[d])?,
+                1e-5,
+            );
+            for (i, (v, b)) in x.iter_mut().zip(y).enumerate() {
+                *v += m[(2 * a + 1) * d + i % d].tanh() * b
+            }
+        }
+        Ok(())
     }
     pub fn velocity(
         &self,
@@ -347,7 +595,8 @@ impl Graph {
         if ctx.d != d || z.len() != ctx.outputs * 128 {
             return Err("latent shape".into());
         }
-        let mut x = ctx.prefix.clone();
+        let mut x = Vec::with_capacity(ctx.prefix.len() + d * ctx.outputs);
+        x.extend_from_slice(&ctx.prefix);
         let mut tokens = self.linear(w, "input_proj", z, 128, d, true)?;
         self.indicate(w, &mut tokens, true, false)?;
         x.extend(tokens);
@@ -361,59 +610,68 @@ impl Graph {
         let e = self.linear(w, "t_embedding.mlp_out", &e, d, d, true)?;
         let mut c = self.linear(w, "adaln_proj", &e, d, self.ada, true)?;
         c.iter_mut().for_each(|v| *v = silu(*v));
-        let mut reused = false;
-        for l in 0..self.layers {
-            let key = format!("layers.{l}");
-            let m = self.linear(
-                w,
-                &format!("{key}.adaln_modulation"),
-                &c,
-                self.ada,
-                4 * d,
-                true,
-            )?;
-            for (a, branch) in ["attention", "ffn"].iter().enumerate() {
-                let mut h = x.clone();
-                norm(
-                    &mut h,
-                    &w.tensor(&format!("{key}.{branch}_norm1.weight"), &[d])?,
-                    1e-5,
-                );
-                for (i, v) in h.iter_mut().enumerate() {
-                    *v *= 1. + m[2 * a * d + i % d]
-                }
-                let mut y = if a == 0 {
-                    self.attention(w, &format!("{key}.attention"), &h, ctx)?
-                } else {
-                    let mut g =
-                        self.linear(w, &format!("{key}.feed_forward.w1"), &h, d, self.ff, false)?;
-                    let u =
-                        self.linear(w, &format!("{key}.feed_forward.w3"), &h, d, self.ff, false)?;
-                    for (v, b) in g.iter_mut().zip(u) {
-                        *v = silu(*v) * b
+        self.block(w, ctx, &mut x, &c, 0)?;
+        let reused = cache
+            .as_mut()
+            .is_some_and(|(state, limit)| state.verify(&mut x, time, *limit, ctx));
+        if !reused {
+            let prefix = ctx.prefix.len() / d;
+            let mask = cache.as_ref().and_then(|(state, _)| {
+                let m = &state.active;
+                (m.len() == ctx.outputs
+                    && m.contains(&false)
+                    && state
+                        .history
+                        .back()
+                        .is_some_and(|(_, r)| r.len() == x.len()))
+                .then_some(m)
+            });
+            if let Some(mask) = mask {
+                // Compact once after the full probe. Keep original rotary positions
+                // and all conditioning rows. Scatter in reverse so x can be reused.
+                let half = d / self.heads / 2;
+                let mut rope = ctx.rope[..prefix * half].to_vec();
+                let mut kept = prefix;
+                for (j, &active) in mask.iter().enumerate() {
+                    if active {
+                        let i = prefix + j;
+                        x.copy_within(i * d..(i + 1) * d, kept * d);
+                        rope.extend_from_slice(&ctx.rope[i * half..][..half]);
+                        kept += 1;
                     }
-                    self.linear(w, &format!("{key}.feed_forward.w2"), &g, self.ff, d, false)?
+                }
+                let compact = Context {
+                    rope,
+                    d,
+                    prefix: vec![],
+                    outputs: kept - prefix,
                 };
-                norm(
-                    &mut y,
-                    &w.tensor(&format!("{key}.{branch}_norm2.weight"), &[d])?,
-                    1e-5,
-                );
-                for (i, (v, b)) in x.iter_mut().zip(y).enumerate() {
-                    *v += m[(2 * a + 1) * d + i % d].tanh() * b
+                for l in 1..self.layers {
+                    self.block(w, &compact, &mut x[..kept * d], &c, l)?
+                }
+                let state = &cache.as_ref().unwrap().0;
+                let residual = &state.history.back().unwrap().1;
+                let pruned = x.len() / d - kept;
+                for (j, &active) in mask.iter().enumerate().rev() {
+                    let at = (prefix + j) * d;
+                    if active {
+                        kept -= 1;
+                        x.copy_within(kept * d..(kept + 1) * d, at)
+                    } else {
+                        for i in at..at + d {
+                            x[i] = state.probe[i] + residual[i]
+                        }
+                    }
+                }
+                cache.as_mut().unwrap().0.pruned += pruned;
+            } else {
+                for l in 1..self.layers {
+                    self.block(w, ctx, &mut x, &c, l)?
                 }
             }
-            if l == 0
-                && cache
-                    .as_mut()
-                    .is_some_and(|(state, limit)| state.verify(&mut x, time, *limit, ctx))
-            {
-                reused = true;
-                break;
+            if let Some((state, _)) = cache {
+                state.record(time, &x)
             }
-        }
-        if let Some((state, _)) = cache.filter(|_| !reused) {
-            state.record(time, &x)
         }
         c.iter_mut().for_each(|v| *v = silu(*v));
         let scale = self.linear(w, "final_layer.adaln_modulation", &c, self.ada, d, true)?;
@@ -439,6 +697,7 @@ pub fn miniature(threads: usize) -> Graph {
         layers: 2,
         cond: 52,
         ada: 8,
+        margin: None,
         threads: threads.clamp(1, 4),
     }
 }
@@ -531,4 +790,113 @@ fn forecast_verify_and_region_refresh() {
     state.record(0.625, &[1.390625; 4]);
     assert!(!state.verify(&mut [9.; 4], 0.75, 0.01, &ctx));
     assert_eq!((state.skips, state.rejected, state.frozen), (1, 1, 1));
+}
+
+#[test]
+fn online_matches_dense_across_panels() {
+    assert_eq!(std::mem::size_of::<ScoreRow>(), 64 * 4);
+    let (n, d, hd) = (137, 32, 16);
+    let qkv: Vec<_> = (0..3 * n * d)
+        .map(|i| ((i * 179 % 4093) as f32 - 2046.) / 2048.)
+        .collect();
+    let got = online(&qkv, d, hd, 3, None);
+    assert_eq!(got.len(), n * d);
+    for (i, dst) in got.chunks_exact(d).enumerate() {
+        for a in (0..d).step_by(hd) {
+            let q = &qkv[i * 3 * d + a..][..hd];
+            let scores: Vec<_> = qkv
+                .chunks_exact(3 * d)
+                .map(|r| (dot(q, &r[d + a..][..hd]) as f64 / (hd as f64).sqrt()).exp())
+                .collect();
+            let sum = scores.iter().sum::<f64>();
+            for j in a..a + hd {
+                let want = scores
+                    .iter()
+                    .zip(qkv.chunks_exact(3 * d))
+                    .map(|(s, r)| s * r[2 * d + j] as f64)
+                    .sum::<f64>()
+                    / sum;
+                assert!((dst[j] as f64 - want).abs() < 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_relaxed_attention_skips_low_bound_tiles() {
+    let mut qkv = vec![];
+    for i in 0..128 {
+        qkv.extend(if i < 64 { [1., 12., 0.] } else { [1., 0., 1.] })
+    }
+    let dense = online(&qkv, 1, 1, 1, None);
+    assert!(dense.iter().all(|&x| x > 0.));
+    assert_eq!(online(&qkv, 1, 1, 1, Some(10.)), vec![0.; 128]);
+}
+
+#[test]
+fn non_skipped_trunk_compacts_only_outputs() {
+    #[derive(Default)]
+    struct Trace(std::cell::RefCell<Vec<usize>>);
+    impl Weights for Trace {
+        fn tensor(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+            Fixture.tensor(name, shape)
+        }
+        fn project(&self, _: &str, x: &[f32], k: usize, _: usize) -> Result<Option<Vec<f32>>> {
+            self.0.borrow_mut().push(x.len() / k);
+            Ok(None)
+        }
+    }
+    let w = Trace::default();
+    let g = miniature(1).accelerated(true);
+    let ctx = g
+        .prepare(&w, vec![0.; 104], &[0.; 512], &[(1, 1)], (2, 2))
+        .unwrap();
+    let mut cache = Cache::default();
+    g.velocity(&w, &ctx, &[0.1; 512], 0., Some((&mut cache, 0.)))
+        .unwrap();
+    w.0.borrow_mut().clear();
+    let mut v = [0.; 512];
+    v[128] = 2.;
+    v[384] = 1.;
+    cache.select_regions(&v, 2);
+    let y = g
+        .velocity(&w, &ctx, &[0.2; 512], 0.25, Some((&mut cache, 0.)))
+        .unwrap();
+    assert_eq!(y.len(), 512);
+    assert_eq!((cache.skips, cache.pruned), (0, 2));
+    assert_eq!(*w.0.borrow(), [7, 7, 7, 7, 7, 5, 5, 5, 5, 5]);
+}
+
+#[test]
+fn packed_4k_reference_budget() {
+    let g = miniature(1);
+    let grids = [(128, 128), (64, 64)];
+    let ctx = g
+        .prepare(
+            &Fixture,
+            vec![0.; 52],
+            &vec![0.; 20480 * 512],
+            &grids,
+            (256, 256),
+        )
+        .unwrap();
+    assert_eq!(ctx.outputs, 65536);
+    assert_eq!(ctx.rope.len(), (1 + 20480 + 65536) * 4);
+    assert!(g
+        .prepare(
+            &Fixture,
+            vec![0.; 52],
+            &[],
+            &[(128, 128), (65, 64)],
+            (256, 256)
+        )
+        .is_err());
+}
+
+#[test]
+fn full_4k_key_walk_has_fixed_score_scratch() {
+    // A 65536-square score matrix would consume 16 GiB. Walk the entire
+    // key sequence for just the first query, including the wide accumulator.
+    let qkv = [1., 0., 0.75].repeat(65536);
+    assert_eq!(online_rows(&qkv, 1, 1, 1, 1, None), [0.75]);
 }

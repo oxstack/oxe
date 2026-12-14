@@ -87,6 +87,11 @@ impl Sampling<'_> {
         seed: u64,
     ) -> Result<(Vec<f32>, Cache), String> {
         let (h, w) = self.grid;
+        let graph = if self.threshold >= 0.03 {
+            self.graph.accelerated(self.threshold > 0.05)
+        } else {
+            self.graph
+        };
         let ctx = self
             .graph
             .prepare(self.weights, text, refs, grids, self.grid)?;
@@ -99,8 +104,8 @@ impl Sampling<'_> {
                 0.
             };
             let cache = (self.threshold > 0.).then_some((&mut state, limit));
-            let v = self.graph.velocity(self.weights, &ctx, &z, t[0], cache)?;
-            if self.threshold > 0. && i + 1 >= self.steps / 2 {
+            let v = graph.velocity(self.weights, &ctx, &z, t[0], cache)?;
+            if self.threshold >= 0.03 && i + 1 >= self.steps / 2 {
                 state.select_regions(
                     &v,
                     if self.threshold > 0.05 {
