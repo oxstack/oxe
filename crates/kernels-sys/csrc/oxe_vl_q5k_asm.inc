@@ -248,6 +248,12 @@ struct OxeQ5 {
 // high bits per step. SLI/SRI insert nibbles without a separate low mask.
 template<bool Fused>
 static void oxe_vl_q5_decode(int n, float *s, const void *vx, const void *vy, int nc) {
+#ifdef KERNELS_SYS_WAVE14
+    // Preserve the compiler's minimum correction contract.
+    if constexpr (!Fused) {
+        if (oxe_w14_dense(n, nc)) return oxe_w14_q5(n, s, vx, vy, nc);
+    }
+#endif
     const uint8x16_t gather[] = {
         {0,1,2,3,4,5,6,7,12,13,14,15,16,17,18,19},
         {8,9,10,11,8,9,10,11,20,21,22,23,20,21,22,23},
