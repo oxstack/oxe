@@ -1,4 +1,26 @@
 fn main() {
+    if cfg!(feature = "image") {
+        // CPU-only builders may lack glslang or its cooperative matrix support.
+        for (src, name, flag) in [
+            ("src/image_conv.comp", "conv.spv", "-DCONV"),
+            ("src/image_gemm.comp", "tile.spv", "-DTILE"),
+            ("src/image_gemm.comp", "coop.spv", "-DCOOP"),
+            ("src/image_gemm.comp", "qcoop.spv", "-DQCOOP"),
+            ("src/image_gemm.comp", "qtile.spv", "-DQUANT"),
+        ] {
+            println!("cargo:rerun-if-changed={src}");
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(name);
+            if !std::process::Command::new("glslangValidator")
+                .args(["-V", "--target-env", "vulkan1.2", "-Os", flag, src, "-o"])
+                .arg(&out)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                println!("cargo:warning=Image Vulkan {name} unavailable, using fallback");
+                std::fs::write(out, []).unwrap();
+            }
+        }
+    }
     if cfg!(feature = "suffix") {
         compile("../triple/src/suffix.comp", "suffix.spv");
     }

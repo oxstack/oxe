@@ -1531,7 +1531,17 @@ impl VaeDecoder {
         threads: usize,
     ) -> Result<(Vec<f32>, DecodeTimes), String> {
         self.check_latent(z, channels, h, w)?;
-        Ok(self.decode_nhwc(z, channels, h, w, threads))
+        self.decode_nhwc(
+            z,
+            channels,
+            h,
+            w,
+            threads,
+            nhwc::DecodeOptions {
+                vulkan: oxe_gpu::image::enabled(),
+                stream: h * w > 8192 && self.fits_flux2_budget(),
+            },
+        )
     }
 
     fn check_latent(&self, z: &[f32], channels: usize, h: usize, w: usize) -> Result<(), String> {
@@ -1544,11 +1554,15 @@ impl VaeDecoder {
         if h == 0 || w == 0 {
             return Err("vae decode: empty latent".into());
         }
-        if z.len() != channels * h * w {
+        let expected = channels
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(w))
+            .ok_or("vae decode: latent size overflow")?;
+        if expected != z.len() {
             return Err(format!(
                 "vae decode: latent has {} values, expected {}",
                 z.len(),
-                channels * h * w
+                expected
             ));
         }
         Ok(())
@@ -1564,22 +1578,7 @@ impl VaeDecoder {
         w: usize,
         threads: usize,
     ) -> Result<(Vec<f32>, DecodeTimes), String> {
-        if channels != self.latent_channels() {
-            return Err(format!(
-                "vae decode: {channels} latent channels, decoder expects {}",
-                self.latent_channels()
-            ));
-        }
-        if h == 0 || w == 0 {
-            return Err("vae decode: empty latent".into());
-        }
-        if z.len() != channels * h * w {
-            return Err(format!(
-                "vae decode: latent has {} values, expected {}",
-                z.len(),
-                channels * h * w
-            ));
-        }
+        self.check_latent(z, channels, h, w)?;
         let mut tm = DecodeTimes::default();
         let t_all = Instant::now();
         let g = self.groups;
@@ -1634,6 +1633,7 @@ impl VaeDecoder {
 /// Wall-clock seconds per decode stage, in execution order.
 #[derive(Debug, Clone, Default)]
 pub struct DecodeTimes {
+    pub vulkan_calls: usize,
     pub stages: Vec<(String, f64)>,
     pub total: f64,
     /// Seconds per kind of work over the whole decode (channel-last path only; empty otherwise).
@@ -1685,6 +1685,130 @@ mod tests {
             for (i, c) in v.chunks(4).enumerate() {
                 assert!(c.iter().all(|&x| x == i as u32 + 1), "threads={threads}");
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a hardware Vulkan device and production-sized scratch"]
+    fn vulkan_decode_parity() {
+        for side in [64, 512, 1024] {
+            let mut seed = 123456789;
+            let c = if side == 64 { 32 } else { 512 };
+            let norm = |n| Norm {
+                w: vec![1.; n],
+                b: vec![0.; n],
+            };
+            let mut conv = |i: usize, o: usize, k: usize| {
+                let scale = 1. / ((i * k * k) as f32).sqrt();
+                Conv::new(
+                    rand_vec(i * o * k * k, &mut seed)
+                        .into_iter()
+                        .map(|x| x * scale)
+                        .collect(),
+                    rand_vec(o, &mut seed)
+                        .into_iter()
+                        .map(|x| x * 0.01)
+                        .collect(),
+                    o,
+                    i,
+                    k,
+                )
+            };
+            let post_quant = conv(32, 32, 1);
+            let conv_in = conv(32, c, 3);
+            let mid_attn = Attn {
+                norm: norm(c),
+                q: conv(c, c, 1),
+                k: conv(c, c, 1),
+                v: conv(c, c, 1),
+                proj: conv(c, c, 1),
+            };
+            let block = |i, o, conv: &mut dyn FnMut(usize, usize, usize) -> Conv| ResBlock {
+                norm1: norm(i),
+                conv1: conv(i, o, 3),
+                norm2: norm(o),
+                conv2: conv(o, o, 3),
+                shortcut: (i != o).then(|| conv(i, o, 1)),
+            };
+            let mid1 = block(c, c, &mut conv);
+            let mid2 = block(c, c, &mut conv);
+            let mut prev = c;
+            let mut up = vec![];
+            for (idx, o) in [c, c, c.min(256), c.min(128)].into_iter().enumerate() {
+                let blocks = (0..3)
+                    .map(|_| {
+                        let b = block(prev, o, &mut conv);
+                        prev = o;
+                        b
+                    })
+                    .collect();
+                up.push(UpLevel {
+                    blocks,
+                    upsample: (idx < 3).then(|| conv(o, o, 3)),
+                });
+            }
+            let dec = VaeDecoder {
+                groups: 32,
+                post_quant,
+                conv_in,
+                mid1,
+                mid2,
+                mid_attn,
+                up,
+                norm_out: norm(prev),
+                conv_out: conv(prev, 3, 3),
+            };
+            let l = side / 16;
+            let z = rand_vec(128 * l * l, &mut seed);
+            let (a, cpu) = dec
+                .decode_nhwc(
+                    &z,
+                    128,
+                    l,
+                    l,
+                    8,
+                    nhwc::DecodeOptions {
+                        vulkan: false,
+                        stream: false,
+                    },
+                )
+                .unwrap();
+            eprintln!("{side} CPU {}s", cpu.total);
+            let (b, gpu) = dec
+                .decode_nhwc(
+                    &z,
+                    128,
+                    l,
+                    l,
+                    8,
+                    nhwc::DecodeOptions {
+                        vulkan: true,
+                        stream: side == 64,
+                    },
+                )
+                .unwrap();
+            assert!(gpu.vulkan_calls > 0);
+            assert_eq!(a.len(), 3 * side * side);
+            assert_eq!(a.len(), b.len());
+            let rgb_a = crate::to_rgb(&a, side, side);
+            let rgb_b = crate::to_rgb(&b, side, side);
+            let mut max = 0f32;
+            let lsb = rgb_a
+                .data
+                .iter()
+                .zip(&rgb_b.data)
+                .map(|(&x, &y)| x.abs_diff(y))
+                .max()
+                .unwrap();
+            for (&x, &y) in a.iter().zip(&b) {
+                assert!(x.is_finite() && y.is_finite());
+                max = max.max((x - y).abs());
+            }
+            eprintln!(
+                "{side} GPU {}s calls={} max={max} lsb={lsb}",
+                gpu.total, gpu.vulkan_calls
+            );
+            assert!(max <= 1e-3 && lsb <= 1);
         }
     }
 

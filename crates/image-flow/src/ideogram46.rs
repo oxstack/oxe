@@ -1,5 +1,5 @@
 //! Staged Ideogram 4.6 sampling and patch layouts.
-use image_dit::ideogram46::{Cache, Graph, Weights};
+use image_dit::ideogram46::{Cache, Graph, Quantized, Weights};
 use image_vae::SafeTensors;
 use std::path::Path;
 
@@ -31,11 +31,17 @@ pub fn schedule(width: usize, height: usize, steps: usize) -> Result<Vec<f32>, S
         })
         .collect())
 }
-pub struct Shards(Vec<SafeTensors>);
+pub struct Shards(Vec<SafeTensors>, Option<gguf::Gguf>);
 impl Shards {
     pub fn open(path: &Path) -> Result<Self, String> {
         if path.is_file() {
-            return Ok(Self(vec![SafeTensors::streamed(path)?]));
+            if path.extension().is_some_and(|ext| ext == "gguf") {
+                return Ok(Self(
+                    vec![],
+                    Some(gguf::Gguf::open(path).map_err(|e| e.to_string())?),
+                ));
+            }
+            return Ok(Self(vec![SafeTensors::streamed(path)?], None));
         }
         let mut shards = vec![];
         for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
@@ -47,11 +53,80 @@ impl Shards {
                 shards.push(SafeTensors::streamed(&p)?)
             }
         }
-        Ok(Self(shards))
+        Ok(Self(shards, None))
+    }
+
+    fn quantized(&self, key: &str, k: usize, o: usize) -> Option<Quantized<'_>> {
+        let file = self.1.as_ref()?;
+        let t = file.header.tensor(key)?;
+        if t.shape != [k as u64, o as u64] {
+            return None;
+        }
+        match t.ty {
+            gguf::GgmlType::Q8_0 if k.is_multiple_of(32) => {
+                Some(Quantized::Q8(file.tensor_data(t)))
+            }
+            gguf::GgmlType::Q4_K if k.is_multiple_of(256) => {
+                Some(Quantized::Q4K(file.tensor_data(t)))
+            }
+            _ => None,
+        }
     }
 }
 impl Weights for Shards {
+    fn project_packed(&self, key: &str, x: &[f32], k: usize, o: usize) -> Option<Vec<f32>> {
+        let file = self.1.as_ref()?;
+        let t = file.header.tensor(key)?;
+        let rows = self.quantized(key, k, o)?;
+        let result = image_dit::ideogram46::project_quantized(x, rows, k, o);
+        file.release_range(t, 0, t.bytes() as usize);
+        result
+    }
     fn tensor(&self, key: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
+        if let Some(file) = &self.1 {
+            if let Some(t) = file.header.tensor(key) {
+                if !t
+                    .shape
+                    .iter()
+                    .copied()
+                    .eq(shape.iter().rev().map(|&x| x as u64))
+                {
+                    return Err(format!("bad shape for {key}"));
+                }
+                let data = file.tensor_data(t);
+                use gguf::GgmlType as Ty;
+                let result = match t.ty {
+                    Ty::F32 => data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&v| f32::from_le_bytes(v))
+                        .collect(),
+                    Ty::F16 => data
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&v| int8_gemm::f16_to_f32(u16::from_le_bytes(v)))
+                        .collect(),
+                    Ty::BF16 => data
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&v| f32::from_bits(u32::from(u16::from_le_bytes(v)) << 16))
+                        .collect(),
+                    _ => match shape {
+                        &[o, k] => match self.quantized(key, k, o) {
+                            Some(Quantized::Q8(b)) => image_dit::weights::dequant_q8_0(b, o, k),
+                            Some(Quantized::Q4K(b)) => dequant_q4(b),
+                            None => return Err(format!("unsupported matrix {key}")),
+                        },
+                        _ => return Err(format!("unsupported tensor {key}")),
+                    },
+                };
+                file.release_range(t, 0, t.bytes() as usize);
+                return Ok(result);
+            }
+        }
         if let Some(s) = self.0.iter().find(|s| s.info(key).is_some()) {
             if s.info(key).unwrap().shape != shape {
                 return Err(format!("bad shape for {key}"));
@@ -71,6 +146,33 @@ impl Weights for Shards {
         Err(format!("missing {key}"))
     }
 }
+// GGML Q4_K CPU fallback. Each pair of 32-value groups shares a byte
+// per position. Groups 4..7 store their upper scale bits in groups 0..3.
+fn dequant_q4(src: &[u8]) -> Vec<f32> {
+    let mut dst = Vec::with_capacity(src.len() / 144 * 256);
+    for b in src.as_chunks::<144>().0 {
+        let d = int8_gemm::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let min = int8_gemm::f16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+        for g in 0..8 {
+            let j = g % 4;
+            let (sc, mn) = if g < 4 {
+                (b[4 + j] & 63, b[8 + j] & 63)
+            } else {
+                (
+                    (b[12 + j] & 15) | ((b[4 + j] >> 6) << 4),
+                    (b[12 + j] >> 4) | ((b[8 + j] >> 6) << 4),
+                )
+            };
+            for &q in &b[16 + g / 2 * 32..][..32] {
+                dst.push(
+                    d * f32::from(sc) * f32::from((q >> (4 * (g % 2))) & 15) - min * f32::from(mn),
+                );
+            }
+        }
+    }
+    dst
+}
+
 pub struct Sampling<'a> {
     pub graph: Graph,
     pub weights: &'a dyn Weights,
@@ -223,4 +325,21 @@ fn reference_pack_and_output_unpatch() {
     assert_eq!(refs[128], 32.);
     let z = stats.unpack(&[1.; 128]);
     assert_eq!(&z[..5], &[2., 34., 66., 98., 3.]);
+}
+
+#[test]
+fn packed_q4_high_scale_bits_and_minima() {
+    let mut block = [0u8; 144];
+    block[..4].copy_from_slice(&[0, 0x3c, 0, 0x38]);
+    block[4..16].copy_from_slice(&[65, 130, 195, 4, 69, 134, 199, 8, 0x95, 0xa6, 0xb7, 0xc8]);
+    block[16..].fill(0x32);
+    let values = dequant_q4(&block);
+    for (group, expected) in values
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip([-0.5, 3., 2.5, 8., 29.5, 93., 80.5, 18.])
+    {
+        assert!(group.iter().all(|&v| v == expected));
+    }
 }

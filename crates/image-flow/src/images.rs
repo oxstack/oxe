@@ -520,6 +520,12 @@ struct Interruptible<'a> {
     cancel: &'a AtomicBool,
 }
 impl image_dit::ideogram46::Weights for Interruptible<'_> {
+    fn project_packed(&self, key: &str, x: &[f32], k: usize, o: usize) -> Option<Vec<f32>> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.backend.project_packed(key, x, k, o)
+    }
     fn tensor(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("image job cancelled".into());
@@ -542,8 +548,17 @@ impl Job {
             .checked_mul(self.height)
             .ok_or("image area overflow")? as u64;
         let rows = pixels / 256 + u64::from(self.reference_rows) + 2048;
-        // Two 128-channel planes. Consumed upsample bands are released progressively.
-        let decode = (2 << 30) + pixels * 1024;
+        // The direct FLUX.2 decoder spills large post-attention planes.
+        // Preserve the old conservative bound for other decoder shapes.
+        let decode = if matches!(manifest, Manifest::Ideogram { .. })
+            && pixels > 2048 * 1024
+            && !image_vae::decoder::int8_conv()
+            && !image_vae::decoder::winograd()
+        {
+            4 << 30
+        } else {
+            (2 << 30) + pixels * 1024
+        };
         let encode = (2 << 30) + u64::from(self.biggest_reference) * 1024;
         let dit = match manifest {
             Manifest::Ideogram { .. } => {
@@ -556,7 +571,14 @@ impl Job {
             #[cfg(debug_assertions)]
             Manifest::Test => return Ok(base),
         };
-        Ok(base.max(decode).max(encode).max(dit))
+        // A single image queue is live at a time. Allow two 32 MiB VAE
+        // stripes plus packed weights, or one panel of DiT activations,
+        // FP16 weights and FP32 output. No device cache survives the stage.
+        let (vae_scratch, dit_scratch) = image_dit::ideogram46::vulkan_scratch(mode == "strict");
+        Ok(base
+            .max(decode + vae_scratch)
+            .max(encode)
+            .max(dit + dit_scratch))
     }
 
     pub fn validate(&self, manifest: &Manifest, mode: &str) -> Result<()> {
@@ -861,7 +883,11 @@ fn memory_budget_scales_with_output_and_reference() {
         false,
     )
     .unwrap();
-    assert_eq!(job.required(&manifest, "strict").unwrap(), 18 << 30);
+    let (_, scratch) = image_dit::ideogram46::vulkan_scratch(true);
+    assert_eq!(
+        job.required(&manifest, "strict").unwrap(),
+        (3 << 30) + (65536 + 2048) * 4608 * 4 * 8 + scratch
+    );
     job.width = 512;
     job.height = 512;
     assert_eq!(job.required(&manifest, "strict").unwrap(), 6 << 30);
