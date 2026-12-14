@@ -697,6 +697,8 @@ struct fg_ctx {
         uint32_t strict_toks[32] = {}; // special-token lock list (EOG/EOS/<|im_end|>/<think>/</think>/<tool_call>/</tool_call>)
         int     n_strict_toks = 0;
         std::vector<uint8_t> tok_tiers; // packed 2-bit token tier table (0=HARD_LOCK 0.0, 1=TIGHT 0.35, 2/3=NORMAL 1.0)
+        bool    witness = false;
+        uint32_t live = 0;
         bool    has_surv = false;
         bool    two_wave_skip_b = false;
         bool    need_all_logits = false; // false in argmax verify: skips 8-16 MiB Y DRAM stores!
@@ -4586,19 +4588,82 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         }
 
+        // Worker zero probes at most 32 exact rows per live parent. Children
+        // are topologically ordered. A missing group never proves rejection.
+        auto & am = am_ctx->fused_am;
+        const bool probe = am.witness && am.has_surv && !write_y && am.relax_delta == 0 &&
+            T_eff > 1 && (wty == GGML_TYPE_Q6_K || wty == GGML_TYPE_Q4_K) && R % 8 == 0;
+        int lane[FG_GRAPH_SLOTS];
+        for (int j = 0; j < T_eff; ++j) lane[j] = j;
+        int count_live = (int) T_eff;
+        if (probe) {
+            if (ith == 0) {
+                if (qbuf.size() < act_rb) qbuf.resize(act_rb);
+                uint32_t live = (1u << T_eff) - 1;
+                for (int p = 0; p < T_eff; ++p) {
+                    int bases[4], n = 0, winner = -1;
+                    float scores[4][8], best = -INFINITY;
+                    auto visit = [&](int id) {
+                        if (id < 0 || id >= R || n == 4) return;
+                        const int base = id & ~7;
+                        for (int j = 0; j < n; ++j) if (bases[j] == base) return;
+                        if (!n) repack_quant_row(wty, xp + p * K, qbuf.data(), K);
+                        bases[n] = base;
+                        const auto * weights = (const uint8_t *) w->data + base * w->nb[1];
+                        repack_gemv(wty, (int) K, scores[n], weights, qbuf.data(), 8);
+                        for (int j = 0; j < 8; ++j) {
+                            const float v = scores[n][j];
+                            if (std::isfinite(v) && (v > best || (v == best && base+j < winner))) {
+                                best = v;
+                                winner = base+j;
+                            }
+                        }
+                        ++n;
+                    };
+                    for (int i = p+1; i < T_eff; ++i) {
+                        if (am.parents[i] != p) continue;
+                        if (!(live & (1u << p))) live &= ~(1u << i);
+                        else visit(am.toks[i]);
+                    }
+                    if (!n) continue;
+                    for (int i = 0; i < T_eff && n < 4; ++i) visit(am.toks[i]);
+                    for (int i = p+1; i < T_eff; ++i) {
+                        if (am.parents[i] != p) continue;
+                        const int id = am.toks[i];
+                        for (int j = 0; j < n; ++j) {
+                            if (bases[j] != (id & ~7)) continue;
+                            const float v = scores[j][id & 7];
+                            if (std::isfinite(v) && (best > v || (best == v && winner < id)))
+                                live &= ~(1u << i);
+                        }
+                    }
+                }
+                am.live = live;
+            }
+            am.bar.wait(ith, nth);
+            count_live = 0;
+            for (int j = 0; j < T_eff; ++j) {
+                if (am.live & (1u << j)) lane[count_live++] = j;
+                else {
+                    am.idx[ith][j] = -1;
+                    am.val[ith][j] = am.val2[ith][j] = -INFINITY;
+                }
+            }
+        }
+
         auto run_wave = [&](int64_t t_beg, int64_t t_cnt, int64_t strip_sz) {
             if (nc <= 0) {
                 for (int64_t j = 0; j < t_cnt; ++j) {
-                    am_ctx->fused_am.idx[ith][t_beg + j] = 0;
-                    am_ctx->fused_am.val[ith][t_beg + j] = -INFINITY;
-                    am_ctx->fused_am.val2[ith][t_beg + j] = -INFINITY;
+                    am_ctx->fused_am.idx[ith][lane[t_beg + j]] = 0;
+                    am_ctx->fused_am.val[ith][lane[t_beg + j]] = -INFINITY;
+                    am_ctx->fused_am.val2[ith][lane[t_beg + j]] = -INFINITY;
                 }
                 return;
             }
             const size_t need = (size_t) t_cnt * act_rb;
             if (qbuf.size() < need) qbuf.resize(need);
             for (int64_t j = 0; j < t_cnt; ++j) {
-                repack_quant_row(wty, xp + (size_t) (t_beg + j) * K, qbuf.data() + (size_t) j * act_rb, K);
+                repack_quant_row(wty, xp + (size_t) lane[t_beg + j] * K, qbuf.data() + (size_t) j * act_rb, K);
             }
             int32_t b_idx[FG_GRAPH_SLOTS];
             float   b_val[FG_GRAPH_SLOTS];
@@ -4631,7 +4696,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             // Only the fused head consumes top two plus watched children. Keep
             // the original repack for full logits and lazy fg_verify_copy_row.
             auto *model = am_ctx->m;
-            const int64_t prefix = mixed_prefix(qbuf.data(), strip_buf, strip_sz, std::min(strip_sz, nc), t_cnt);
+            const int64_t prefix = probe ? 0 : mixed_prefix(qbuf.data(), strip_buf, strip_sz, std::min(strip_sz, nc), t_cnt);
             if (!prefix && !write_y && model && w == model->output && wty == GGML_TYPE_Q6_K &&
                 K == 2048 && R == 248320 && t_cnt <= 16 && act_rb == 8 * 292 &&
                 // Keep the shared weight unpack for multi-lane verification.
@@ -4649,9 +4714,9 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 if (head && g_repack_ops.plane_topk(head, r0, r0 + nc, acts,
                                                             t_cnt, 2, hits, watch, parents, n_cwatch)) {
                     for (int j = 0; j < t_cnt; ++j) {
-                        am_ctx->fused_am.idx[ith][t_beg + j] = hits[2*j].id;
-                        am_ctx->fused_am.val[ith][t_beg + j] = hits[2*j].score;
-                        am_ctx->fused_am.val2[ith][t_beg + j] = hits[2*j+1].score;
+                        am_ctx->fused_am.idx[ith][lane[t_beg + j]] = hits[2*j].id;
+                        am_ctx->fused_am.val[ith][lane[t_beg + j]] = hits[2*j].score;
+                        am_ctx->fused_am.val2[ith][lane[t_beg + j]] = hits[2*j+1].score;
                     }
                     for (int j = 0; j < n_cwatch; ++j)
                         am_ctx->fused_am.cand_val[cwatch[j].ln] = watch[j].score;
@@ -4713,11 +4778,25 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 }
             }
             for (int64_t j = 0; j < t_cnt; ++j) {
-                am_ctx->fused_am.idx[ith][t_beg + j] = b_idx[j];
-                am_ctx->fused_am.val[ith][t_beg + j] = b_val[j];
-                am_ctx->fused_am.val2[ith][t_beg + j] = b_val2[j];
+                am_ctx->fused_am.idx[ith][lane[t_beg + j]] = b_idx[j];
+                am_ctx->fused_am.val[ith][lane[t_beg + j]] = b_val[j];
+                am_ctx->fused_am.val2[ith][lane[t_beg + j]] = b_val2[j];
             }
         };
+
+        if (count_live < T_eff) {
+            // Dense activation rows, sparse original output slots for the
+            // tree walker, lazy logits and pending recurrent state.
+            const int64_t strip = std::min<int64_t>(2048, STRIP_BUF_FLOATS / count_live / 8 * 8);
+            run_wave(0, count_live, strip);
+            if (ith == 0) {
+                am.nth = nth;
+                am.nt = lane[count_live - 1] + 1;
+                am_ctx->active_lanes.store(am.nt, std::memory_order_release);
+                am.done = true;
+            }
+            return;
+        }
 
         const int64_t wave_a = (T_eff > 8) ? 8 : 4;
         const float entry_thresh = (T_eff > 8) ? 0.35f : 0.25f;
@@ -17974,6 +18053,26 @@ int fg_selftest_two_wave_head(int nth) {
                 if (std::memcmp(r_got, r_ref, sizeof(float) * (size_t) R) != 0) ok = false;
             }
         }
+        // Make the earlier sibling lose inside its packed group. The
+        // later sibling wins and must retain its original row and winner.
+        fc->fused_am.need_all_logits = false;
+        fc->fused_am.witness = true;
+        for (int miss = 0; miss <= T; ++miss) {
+            fc->active_lanes.store((int) T);
+            fc->fused_am.done = false;
+            for (int i = 1; i < T; ++i)
+                fc->fused_am.toks[i] = ref_am[parents[i]] ^ (i == miss);
+            ggml_graph_compute_with_ctx(ctx, gf_ref, nth);
+            std::vector<int32_t> got;
+            reduce_am(*fc, (int) T, got);
+            if (!fc->fused_am.done) ok = false;
+            for (int i = 0; i < T; ++i) {
+                int j = i;
+                while (j > 0 && j != miss) j = parents[j];
+                const bool dead = miss > 0 && j == miss;
+                if (got[i] != (dead ? -1 : ref_am[i])) ok = false;
+            }
+        }
     };
 
     // T = 6 (4+2): tree 0->1->2->3->4 plus branch 2->5; entry_prob = 0.20 (<= 0.25) vs 0.30 (> 0.25).
@@ -20444,8 +20543,9 @@ const float * fg_ctx_dflash_taps_ptr(const fg_ctx * c) {
     return (c && c->dflash_taps.active && !c->dflash_taps.buf.empty()) ? c->dflash_taps.buf.data() : nullptr;
 }
 
-void fg_ctx_set_verify_survival(fg_ctx * c, const float * surv, int n) {
+void fg_ctx_set_verify_survival(fg_ctx * c, const float * surv, int n, bool witness) {
     if (!c) return;
+    c->fused_am.witness = witness;
     if (!surv || n <= 0) {
         c->lane_drop_armed = 0;
         return;
@@ -21378,6 +21478,20 @@ int fg_selftest_gdn_verify_slab(int nth) {
                 std::memcmp(got_st.data(), ref_all.data() + (size_t) prim * SE, SE * sizeof(float)) != 0) {
                 std::fprintf(stderr, "fg_selftest_gdn_verify_slab FAIL tree T=%d prim=%d\n", T, prim);
                 ok = false;
+            }
+            // A router may suspend a suffix between any two layers.
+            // Check every remaining primary state against the uncut tree.
+            for (int width = 2; width < T; ++width) {
+                std::fill(got_st.begin(), got_st.end(), 0.0f);
+                std::fill(got_out.begin(), got_out.end(), 0.0f);
+                const int keep = std::min(prim, width - 1);
+                fg_gdn_steps_x4_tree(got_st.data(), s0.data(), qp, kp, vp, g_all, b_all, aop,
+                                     parent, branch_slot, keep, width, S);
+                if (std::memcmp(got_out.data(), ref_out.data(), width * S * sizeof(float)) ||
+                    std::memcmp(got_st.data(), ref_all.data() + keep * SE, SE * sizeof(float))) {
+                    std::fprintf(stderr, "GDN prefix mismatch T=%d width=%d keep=%d\n", T, width, keep);
+                    ok = false;
+                }
             }
         }
     }

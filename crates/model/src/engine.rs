@@ -440,6 +440,8 @@ impl Acts {
     }
 }
 
+mod witness;
+
 struct ThreadState {
     xin: Vec<f32>,
     xn: Vec<f32>,
@@ -1174,6 +1176,9 @@ pub struct Engine<'a> {
     gpu: crate::hyperdrive::Target,
     planes: std::sync::OnceLock<PlaneHead>,
     head_rows: Vec<Vec<u32>>,
+    route_forest: bool,
+    reject_witness: bool,
+    head_live: AtomicU32,
     argmax_scopes: std::sync::Arc<AtomicUsize>,
     pub plan: &'a Plan,
     ws: &'a WeightStore,
@@ -2425,6 +2430,9 @@ impl<'a> Engine<'a> {
             gpu: crate::hyperdrive::Target::new(),
             planes: std::sync::OnceLock::new(),
             head_rows: Vec::new(),
+            route_forest: kernels_sys::forest::enabled(),
+            reject_witness: std::env::var("OXE_REJECT_WITNESS").as_deref() == Ok("on"),
+            head_live: AtomicU32::new(u32::MAX),
             argmax_scopes: std::sync::Arc::default(),
             argmax: LBuf {
                 raw: Raw::new(&state, argmax.0, argmax.1),
@@ -5577,6 +5585,7 @@ impl<'a> Engine<'a> {
     /// over lanes `0..t` and `survivals[t] < 0.25`, `active_lanes` shrinks to `t` for remaining
     /// layers `l..n_layer` and `Head`. 100% lossless for surviving lanes `0..active`.
     /// Returns `(argmax_per_lane, active_lanes)` with `argmax[active..MAX_LANES] == u32::MAX`.
+    /// In greedy witness scopes, unreachable interior branches also return u32::MAX.
     pub fn verify_with_survivals<P: Team + ?Sized>(
         &self,
         pool: &P,
@@ -5664,6 +5673,7 @@ impl<'a> Engine<'a> {
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
         self.sync_quest_index_if_fast(pos);
+        self.head_live.store(u32::MAX, Relaxed);
         let tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
             phases,
@@ -5686,9 +5696,12 @@ impl<'a> Engine<'a> {
         let active = run.active_lanes.load(Relaxed);
         self.last_verify_drop_layer
             .store(run.drop_layer.load(Relaxed), Relaxed);
+        let live = self.head_live.load(Relaxed);
         let mut out = [u32::MAX; MAX_LANES];
         for (ln, o) in out.iter_mut().enumerate().take(active) {
-            *o = self.gather_argmax(ln);
+            if live & (1 << ln) != 0 {
+                *o = self.gather_argmax(ln);
+            }
         }
         (out, active)
     }
@@ -10990,14 +11003,24 @@ impl<'a> Engine<'a> {
     /// and 100% lossless because causal/tree prefixes `0..t` never depend on dropped tail lanes.
     fn maybe_drop_lanes(&self, run: &Run, tss: &[ThreadState], l: usize, tid: usize) -> usize {
         let cur = tss.len();
-        if l < 4 || cur <= 3 {
+        if cur <= 2 {
             return cur;
         }
         let Some(surv) = run.survivals else {
             return cur;
         };
-        let mut active = cur;
-        while active > 3 {
+        let priced = self.route_forest && !self.is_fast_mode();
+        let mut active = if priced {
+            kernels_sys::forest::priced_width(
+                &surv[..cur],
+                |i| tss[i].ids[..tss[i].k_eff].iter().copied(),
+                |_| true,
+            )
+            .max(2)
+        } else {
+            cur
+        };
+        while !priced && l >= 4 && active > 3 {
             let t = active - 1;
             if surv.get(t).copied().unwrap_or(1.0) >= 0.25 {
                 break;
@@ -11917,6 +11940,32 @@ impl<'a> Engine<'a> {
         active: usize,
         xin_ready: bool,
     ) {
+        if mask == lanes_mask(active) && self.witness_enabled(run, active) {
+            if tid == 0 {
+                let live = self.witness_mask(run, &mut tss[..active], xin_ready);
+                self.head_live.store(live, Release);
+            }
+            self.ibar(ctx);
+            let live = self.head_live.load(Acquire);
+            if live != mask {
+                if tid == 0 {
+                    run.active_lanes
+                        .store((32 - live.leading_zeros()) as usize, Release);
+                }
+                self.head(
+                    run,
+                    tss,
+                    tid,
+                    rows,
+                    live,
+                    run.head_norm,
+                    false,
+                    xin_ready,
+                    true,
+                );
+                return;
+            }
+        }
         let parents = run.tree.as_ref().map(|s| &s.parents[..active]);
         let wave_a_opt = if !run.mtp && run.lane_offset == 0 {
             run.survivals
@@ -14525,6 +14574,98 @@ mod w5c_tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn witness_and_priced_tree_state() {
+        let path = std::env::temp_dir().join(format!("oxe-forest-{}.gguf", std::process::id()));
+        for moe in [false, true] {
+            if moe {
+                write_minicpm5_6layer_model(&path);
+            } else {
+                write_nanbeige_mini_model(&path, false);
+            }
+            let (plan, ws, pool) = load_test_parts(&path, 4);
+            let engine = || {
+                Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: 8,
+                        mtp: None,
+                        kv_type: None,
+                    },
+                )
+                .unwrap()
+            };
+            let seq = engine();
+            let a = seq.step(&pool, 3);
+            let b = seq.step(&pool, a);
+            let c = seq.step(&pool, b);
+            let toks = [3, a ^ 1, a, b, b ^ 1, c];
+            let parents = [-1, 0, 0, 2, 1, 3];
+            // Full logits and relaxed verification must not use witnesses.
+            for relaxed in [false, true] {
+                let mut eng = engine();
+                eng.reject_witness = true;
+                eng.route_forest = false;
+                let _scope = relaxed.then(|| eng.argmax_head_scope());
+                if relaxed {
+                    eng.set_fast_config(0.5, 0., 0, false);
+                }
+                let (got, n) = eng.verify_with_survivals(&pool, &toks, Some(&parents), &[1.; 6]);
+                assert_eq!(n, 6);
+                assert!(!got[..n].contains(&u32::MAX));
+            }
+            for priced in [false, true] {
+                let fixed = engine();
+                let expected = fixed.verify_tree(&pool, &toks, &parents);
+                let mut eng = engine();
+                eng.route_forest = priced;
+                eng.reject_witness = true;
+                let _scope = eng.argmax_head_scope();
+                let surv = if priced {
+                    [1., 1., 1., 1., 0., 0.]
+                } else {
+                    [1.; 6]
+                };
+                let (got, n) = eng.verify_with_survivals(&pool, &toks, Some(&parents), &surv);
+                assert_eq!(got[1], u32::MAX);
+                assert_eq!(got[4], u32::MAX);
+                let tree =
+                    crate::spec_tree::Tree::from_graph(&toks.map(|t| t as i32), &parents).unwrap();
+                let full = tree.walk(|i, _| expected[i]);
+                let selected = tree.walk_active(n, |i, _| got[i]);
+                let path = selected.lanes();
+                assert_eq!(
+                    path,
+                    &[0usize, 2, 3, 5][..if moe && priced { 3 } else { 4 }]
+                );
+                assert_eq!(selected.output(), &full.output()[..path.len()]);
+                assert_eq!(n, path.last().unwrap() + 1);
+                if moe && priced {
+                    assert!(eng.last_verify_drop_layer() < 4);
+                }
+                for &i in path {
+                    assert_eq!(got[i], expected[i]);
+                    assert!(same_bits(eng.logits_lane(i), fixed.logits_lane(i)));
+                }
+                eng.commit_tree(path);
+                fixed.commit_tree(path);
+                let state = |e: &Engine| {
+                    let mut bytes = Vec::new();
+                    e.write_state(&mut bytes).unwrap();
+                    bytes
+                };
+                assert!(state(&eng) == state(&fixed));
+                let next = expected[*path.last().unwrap()];
+                assert_eq!(eng.step(&pool, next), fixed.step(&pool, next));
+                assert!(same_bits(eng.logits(), fixed.logits()));
+                assert!(state(&eng) == state(&fixed));
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

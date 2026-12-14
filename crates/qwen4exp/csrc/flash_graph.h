@@ -339,7 +339,7 @@ int fg_ctx_dflash_taps_dim(const fg_ctx * c);
 const float * fg_ctx_dflash_taps_ptr(const fg_ctx * c);
 
 // Progressive Mid-Verify Lane Dropping (100% lossless linear verify early-drop)
-void fg_ctx_set_verify_survival(fg_ctx * c, const float * surv, int n);
+void fg_ctx_set_verify_survival(fg_ctx * c, const float * surv, int n, bool witness);
 int fg_ctx_active_lanes(const fg_ctx * c);
 int32_t * fg_ctx_active_lanes_ptr(fg_ctx * c);
 int fg_ctx_drop_layer(const fg_ctx * c);

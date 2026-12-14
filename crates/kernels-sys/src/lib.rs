@@ -8,6 +8,8 @@
 //!   which call ggml's own `vec.h`/`vec.cpp` helpers for bit-exactness with llama.cpp.
 
 pub mod exact_delta;
+pub mod forest;
+pub mod witness;
 
 use std::os::raw::c_int;
 
