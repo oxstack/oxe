@@ -500,6 +500,121 @@ impl<'a, D: LinearDevice> WindowedRunner<'a, D> {
     }
 }
 
+/// Exclusive ownership prevents activation/output reuse during a publish.
+pub(crate) struct HmxWindow {
+    ctx: oxn::linear::NpuCtx,
+    format: crate::plan::ImageFormat,
+}
+struct Rows<'a>(&'a [f32], usize);
+impl oxn::linear::WeightRows for Rows<'_> {
+    fn shape(&self) -> (usize, usize) {
+        (self.0.len() / self.1, self.1)
+    }
+    fn read_row(&self, i: usize, out: &mut [f32]) -> Result<(), String> {
+        out.copy_from_slice(&self.0[i * self.1..][..self.1]);
+        Ok(())
+    }
+}
+impl HmxWindow {
+    pub fn new(
+        dev: Box<dyn oxn::Backend>,
+        format: crate::plan::ImageFormat,
+    ) -> Result<Self, String> {
+        use oxn::linear::{NpuConfig, NpuCtx};
+        if dev.sessions() != 1 {
+            return Err("one image session required".into());
+        }
+        crate::plan::ideogram46(format, dev.vtcm_bytes() as usize)?;
+        if format == crate::plan::ImageFormat::W4A8 {
+            return Err("dense W4A8 unavailable on this ABI".into());
+        }
+        let cfg = NpuConfig {
+            budget_bytes: 640 << 20,
+            kc_max: 0,
+            ycol: true,
+            pack_threads: 4,
+            cpu_rows_pct: 0,
+            weights: oxn::wfmt::WFmt::Fp16,
+            max_blob_bytes: 128 << 20,
+            audit: false,
+            act_bytes: 16 << 20,
+            out_bytes: 16 << 20,
+        };
+        Ok(Self {
+            ctx: NpuCtx::new(dev, cfg)?,
+            format,
+        })
+    }
+    pub fn project(
+        &mut self,
+        key: &str,
+        x: &[f32],
+        k: usize,
+        o: usize,
+        w: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        if !(32..=13824).contains(&k)
+            || !(32..=13824).contains(&o)
+            || !k.is_multiple_of(32)
+            || !o.is_multiple_of(32)
+            || w.len() != k * o
+            || !x.len().is_multiple_of(k)
+            || x.len() / k > 8192
+        {
+            return Err("invalid image linear".into());
+        }
+        let rows = Rows(w, k);
+        let lin = if self.format == crate::plan::ImageFormat::W8A8 {
+            self.ctx
+                .add_linear_w8a8_rows(key, &rows, 128, false, false)?
+        } else {
+            self.ctx.add_linear_rows_w8_on_session(key, &rows, None)?
+        }
+        .ok_or("HMX placement failed")?;
+        let mut y = vec![0.; x.len() / k * o];
+        for (a, b) in x.chunks(512 * k).zip(y.chunks_mut(512 * o)) {
+            let act = self.ctx.act(lin.session, 0, a.len() / k, k, lin.kc)?;
+            for (i, r) in a.chunks(k).enumerate() {
+                // SAFETY: exclusive context, no outstanding command, checked whole 32-column tiles.
+                if !unsafe { act.put_checked(i, 0, r) } {
+                    return Err("invalid activation".into());
+                }
+            }
+            let out = self.ctx.run(&lin, &act)?;
+            for (i, r) in b.chunks_mut(o).enumerate() {
+                // SAFETY: synchronous run completed, exact output bounds, no other user of ctx.
+                if !unsafe { out.row_checked(i, 0, r) } {
+                    return Err("invalid HMX output".into());
+                }
+            }
+        }
+        Ok(y)
+    }
+}
+#[test]
+fn ideogram_hmx_tail() {
+    for format in [
+        crate::plan::ImageFormat::Fp16,
+        crate::plan::ImageFormat::W8A8,
+    ] {
+        let mut dev = HmxWindow::new(
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAP_GEMM_W8A8)),
+            format,
+        )
+        .unwrap();
+        let y = dev
+            .project(
+                "tiny",
+                &vec![1.; 513 * 128],
+                128,
+                32,
+                &vec![0.125; 32 * 128],
+            )
+            .unwrap();
+        assert!(y.iter().all(|x| (x - 16.).abs() < 0.3));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

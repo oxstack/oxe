@@ -1,0 +1,221 @@
+//! Staged Ideogram 4.6 sampling and patch layouts.
+use image_dit::ideogram46::{Cache, Graph, Weights};
+use image_vae::SafeTensors;
+use std::path::Path;
+
+pub fn schedule(width: usize, height: usize, steps: usize) -> Result<Vec<f32>, String> {
+    if !(1..=64).contains(&steps) || width == 0 || height == 0 {
+        return Err("invalid schedule".into());
+    }
+    let mu = 1.25 + 0.25 * (width as f64 * height as f64 / 262144.).ln();
+    let sigmoid = |v: f64| 1. / (1. + (-v).exp());
+    let step = 1. / steps as f32;
+    Ok((0..=steps)
+        .rev()
+        .map(|i| {
+            let u = if i < steps.div_ceil(2) {
+                i as f32 * step
+            } else {
+                (-((steps - i) as f32)).mul_add(step, 1.)
+            };
+            let (mut lo, mut hi) = (-10., 10.);
+            for _ in 0..60 {
+                let m = (lo + hi) * 0.5;
+                if 0.5 * libm::erfc(-m * std::f64::consts::FRAC_1_SQRT_2) < u as f64 {
+                    lo = m
+                } else {
+                    hi = m
+                }
+            }
+            (1. - sigmoid(mu + 2.25 * lo)).clamp(sigmoid(-9.), sigmoid(7.5)) as f32
+        })
+        .collect())
+}
+pub struct Shards(Vec<SafeTensors>);
+impl Shards {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if path.is_file() {
+            return Ok(Self(vec![SafeTensors::streamed(path)?]));
+        }
+        let mut shards = vec![];
+        for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
+            let p = entry.map_err(|e| e.to_string())?.path();
+            if p.extension().is_some_and(|e| e == "safetensors") {
+                if shards.len() >= 32 {
+                    return Err("too many shards".into());
+                }
+                shards.push(SafeTensors::streamed(&p)?)
+            }
+        }
+        Ok(Self(shards))
+    }
+}
+impl Weights for Shards {
+    fn tensor(&self, key: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
+        if let Some(s) = self.0.iter().find(|s| s.info(key).is_some()) {
+            if s.info(key).unwrap().shape != shape {
+                return Err(format!("bad shape for {key}"));
+            }
+            return Ok(s.tensor_f32(key)?.1);
+        }
+        if let Some(base) = key.strip_suffix(".attention.qkv.weight") {
+            let mut qkv = Vec::new();
+            for p in ["q", "k", "v"] {
+                qkv.extend(self.tensor(&format!("{base}.attention.to_{p}.weight"), &[4608, 4608])?)
+            }
+            return Ok(qkv);
+        }
+        if let Some(base) = key.strip_suffix(".attention.o.weight") {
+            return self.tensor(&format!("{base}.attention.to_out.0.weight"), shape);
+        }
+        Err(format!("missing {key}"))
+    }
+}
+pub struct Sampling<'a> {
+    pub graph: Graph,
+    pub weights: &'a dyn Weights,
+    pub grid: (usize, usize),
+    pub steps: usize,
+    pub threshold: f32,
+}
+impl Sampling<'_> {
+    pub fn run(
+        &self,
+        text: Vec<f32>,
+        refs: &[f32],
+        grids: &[(usize, usize)],
+        seed: u64,
+    ) -> Result<(Vec<f32>, Cache), String> {
+        let (h, w) = self.grid;
+        let ctx = self
+            .graph
+            .prepare(self.weights, text, refs, grids, self.grid)?;
+        let mut z = crate::noise::gaussian(seed, h * w * 128);
+        let mut state = Cache::default();
+        for (i, t) in schedule(w * 16, h * 16, self.steps)?.windows(2).enumerate() {
+            let limit = if i >= 2 && i + 2 < self.steps {
+                self.threshold
+            } else {
+                0.
+            };
+            let cache = (self.threshold > 0.).then_some((&mut state, limit));
+            let v = self.graph.velocity(self.weights, &ctx, &z, t[0], cache)?;
+            if self.threshold > 0. && i + 1 >= self.steps / 2 {
+                state.select_regions(
+                    &v,
+                    if self.threshold > 0.05 {
+                        (h * w).div_ceil(2)
+                    } else {
+                        (h * w * 3).div_ceil(4)
+                    },
+                );
+            }
+            for (a, b) in z.iter_mut().zip(v) {
+                *a += b * (t[1] - t[0]);
+            }
+            if !z.iter().all(|x| x.is_finite()) {
+                return Err("non-finite latent".into());
+            }
+        }
+        Ok((z, state))
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct Stats {
+    pub shift: Vec<f32>,
+    pub scale: Vec<f32>,
+}
+impl Stats {
+    pub fn valid(&self) -> bool {
+        self.shift.len() == 128
+            && self.scale.len() == 128
+            && self.scale.iter().all(|&s| s > 0. && s.is_finite())
+            && self.shift.iter().all(|s| s.is_finite())
+    }
+    pub(crate) fn pack(&self, mean: &[f32], h: usize, w: usize, out: &mut Vec<f32>) {
+        for y in 0..h {
+            for x in 0..w {
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        let p = ((y * 4 + dy) * w * 4 + x * 4 + dx) * 32;
+                        for c in 0..32 {
+                            let a = ((dy % 2) * 2 + dx % 2) * 32 + c;
+                            out.push((mean[p + c] - self.shift[a]) / self.scale[a])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pub(crate) fn unpack(&self, z: &[f32]) -> Vec<f32> {
+        let n = z.len() / 128;
+        let mut out = vec![0.; z.len()];
+        for (i, row) in z.chunks(128).enumerate() {
+            for (a, v) in row.iter().enumerate() {
+                out[(a % 32 * 4 + a / 32) * n + i] = v * self.scale[a] + self.shift[a];
+            }
+        }
+        out
+    }
+}
+#[test]
+fn increasing_time() {
+    let s = schedule(512, 512, 12).unwrap();
+    // Pinned scheduler.py, float32 view as i32, reversed into integration order.
+    assert_eq!(
+        s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        [
+            956392315, 1011768709, 1023469611, 1030886163, 1036569576, 1041960780, 1046743937,
+            1050759282, 1054623920, 1058080361, 1060595281, 1063096668, 1065343942
+        ]
+    );
+    assert_eq!(s.len(), 13);
+    assert!(s.windows(2).all(|p| p[0] < p[1]));
+    assert_eq!(s[0], 0.00012339458);
+    assert_eq!(s[12], 0.9994472);
+    assert_eq!(s[6], 0.22270013);
+}
+
+#[test]
+fn speca_refresh_and_strict_isolation() {
+    use image_dit::ideogram46::{miniature, Fixture};
+    let sample = |threshold| {
+        Sampling {
+            graph: miniature(1),
+            weights: &Fixture,
+            grid: (2, 3),
+            steps: 12,
+            threshold,
+        }
+        .run(vec![0.2; 104], &[0.1; 512], &[(1, 1)], 7)
+        .unwrap()
+    };
+    let (reference, strict) = sample(0.);
+    assert_eq!(strict.skips, 0);
+    let (exact, rejected) = sample(f32::MIN_POSITIVE);
+    assert_eq!(reference, exact);
+    assert!(rejected.rejected > 0);
+    let (predicted, hit) = sample(100.);
+    assert!(hit.skips > 0 && hit.frozen > 0);
+    assert_ne!(reference, predicted);
+    assert_eq!(predicted, sample(100.).0);
+    assert_eq!(reference, sample(0.).0);
+}
+
+#[test]
+fn reference_pack_and_output_unpatch() {
+    let stats = Stats {
+        shift: (0..128).map(|i| i as f32).collect(),
+        scale: vec![2.; 128],
+    };
+    let mean: Vec<_> = (0..512).map(|i| i as f32).collect();
+    let mut refs = vec![];
+    stats.pack(&mean, 1, 1, &mut refs);
+    assert_eq!(refs.len(), 512);
+    assert_eq!(refs[32], 0.);
+    assert_eq!(refs[64], 32.);
+    assert_eq!(refs[128], 32.);
+    let z = stats.unpack(&[1.; 128]);
+    assert_eq!(&z[..5], &[2., 34., 66., 98., 3.]);
+}

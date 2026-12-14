@@ -6,7 +6,7 @@
 //! are relative to the start of the data region.
 //!
 //! Supported dtypes for `tensor_f32`: F32, F16, BF16 (all little-endian).
-//! The whole file is read into memory with `std::fs::read`.
+//! Use `streamed` to limit residency to the header and individual tensor reads.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -22,6 +22,7 @@ pub struct TensorInfo {
 
 pub struct SafeTensors {
     data: Vec<u8>,
+    file: Option<std::fs::File>,
     /// Byte offset of the data region inside `data`.
     data_base: usize,
     tensors: BTreeMap<String, TensorInfo>,
@@ -37,6 +38,28 @@ impl SafeTensors {
 
     /// Parses an in-memory safetensors image.
     pub fn from_bytes(data: Vec<u8>) -> Result<SafeTensors, String> {
+        let size = data.len();
+        Self::parse(data, None, size)
+    }
+
+    /// Read only a bounded header. Payloads are fetched one tensor at a time.
+    pub fn streamed(path: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let size = usize::try_from(file.metadata().map_err(|e| e.to_string())?.len())
+            .map_err(|_| "file size")?;
+        let mut prefix = [0; 8];
+        file.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+        let n = u64::from_le_bytes(prefix);
+        if n > 8 << 20 {
+            return Err("oversize safetensors header".into());
+        }
+        let mut data = vec![0; 8 + n as usize];
+        data[..8].copy_from_slice(&prefix);
+        file.read_exact(&mut data[8..]).map_err(|e| e.to_string())?;
+        Self::parse(data, Some(file), size)
+    }
+    fn parse(data: Vec<u8>, file: Option<std::fs::File>, size: usize) -> Result<Self, String> {
         if data.len() < 8 {
             return Err("safetensors: file shorter than 8 bytes".into());
         }
@@ -60,7 +83,7 @@ impl SafeTensors {
             .as_object()
             .ok_or("safetensors: header is not a JSON object")?;
 
-        let data_len = data.len() - data_base;
+        let data_len = size.checked_sub(data_base).ok_or("short file")?;
         let mut tensors = BTreeMap::new();
         let mut metadata = None;
         for (name, value) in obj {
@@ -80,7 +103,7 @@ impl SafeTensors {
                 .iter()
                 .map(|d| {
                     d.as_u64()
-                        .map(|d| d as usize)
+                        .and_then(|d| usize::try_from(d).ok())
                         .ok_or_else(|| format!("safetensors: {name}: bad shape entry"))
                 })
                 .collect::<Result<Vec<usize>, String>>()?;
@@ -89,23 +112,26 @@ impl SafeTensors {
                 .and_then(|v| v.as_array())
                 .filter(|a| a.len() == 2)
                 .ok_or_else(|| format!("safetensors: {name}: missing data_offsets"))?;
-            let start = offs[0]
-                .as_u64()
-                .ok_or_else(|| format!("safetensors: {name}: bad data_offsets"))?
-                as usize;
-            let end = offs[1]
-                .as_u64()
-                .ok_or_else(|| format!("safetensors: {name}: bad data_offsets"))?
-                as usize;
+            let offset = |i: usize| {
+                offs[i]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| format!("safetensors: {name}: bad data_offsets"))
+            };
+            let start = offset(0)?;
+            let end = offset(1)?;
             if start > end || end > data_len {
                 return Err(format!(
                     "safetensors: {name}: data_offsets [{start},{end}) outside data region of {data_len} bytes"
                 ));
             }
-            let numel: usize = shape.iter().product();
+            let numel = shape
+                .iter()
+                .try_fold(1usize, |a, &b| a.checked_mul(b))
+                .ok_or("shape overflow")?;
             let elem = dtype_size(&dtype)
                 .ok_or_else(|| format!("safetensors: {name}: unsupported dtype {dtype}"))?;
-            if numel * elem != end - start {
+            if numel.checked_mul(elem) != Some(end - start) {
                 return Err(format!(
                     "safetensors: {name}: shape {shape:?} x {elem} bytes != {} bytes",
                     end - start
@@ -121,8 +147,18 @@ impl SafeTensors {
                 },
             );
         }
+        let mut ranges: Vec<_> = tensors
+            .values()
+            .filter(|t| t.data_end > t.data_start)
+            .map(|t| (t.data_start, t.data_end))
+            .collect();
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|a| a[0].1 > a[1].0) {
+            return Err("overlapping safetensors payloads".into());
+        }
         Ok(SafeTensors {
             data,
+            file,
             data_base,
             tensors,
             metadata,
@@ -150,7 +186,20 @@ impl SafeTensors {
             .tensors
             .get(name)
             .ok_or_else(|| format!("safetensors: tensor {name} not found"))?;
-        let bytes = &self.data[self.data_base + info.data_start..self.data_base + info.data_end];
+        let mut tmp;
+        let bytes = if let Some(f) = &self.file {
+            use std::os::unix::fs::FileExt;
+            let size = info.data_end - info.data_start;
+            if size > 1 << 30 {
+                return Err("tensor exceeds streaming window".into());
+            }
+            tmp = vec![0; size];
+            f.read_exact_at(&mut tmp, (self.data_base + info.data_start) as u64)
+                .map_err(|e| e.to_string())?;
+            &tmp[..]
+        } else {
+            &self.data[self.data_base + info.data_start..self.data_base + info.data_end]
+        };
         let values: Vec<f32> = match info.dtype.as_str() {
             "F32" => bytes
                 .chunks_exact(4)

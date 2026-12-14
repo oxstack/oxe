@@ -131,6 +131,41 @@ fn kib(text: &str, key: &str) -> io::Result<u64> {
     value.checked_mul(1024).ok_or_else(invalid)
 }
 
+/// Conservative job admission. Respect every finite cgroup ancestor,
+/// including a parent service slice when the child has no explicit limit.
+pub fn image_headroom() -> io::Result<u64> {
+    let mem = fs::read_to_string("/proc/meminfo")?;
+    let mut free = kib(&mem, "MemAvailable:")?.saturating_sub(1 << 30);
+    let physical = kib(&mem, "MemTotal:")?;
+    free = free.min(if physical < 24 << 30 {
+        12 << 30
+    } else {
+        26 << 30
+    });
+    let groups = fs::read_to_string("/proc/self/cgroup")?;
+    let relative = groups
+        .lines()
+        .find_map(|s| s.strip_prefix("0::/"))
+        .ok_or_else(invalid)?;
+    let root = PathBuf::from("/sys/fs/cgroup");
+    let mut group = root.clone();
+    for part in PathBuf::from(relative).components() {
+        let Component::Normal(p) = part else {
+            return Err(invalid());
+        };
+        group.push(p);
+        let limit = fs::read_to_string(group.join("memory.max"))?;
+        if limit.trim() != "max" {
+            let used = scalar(&fs::read_to_string(group.join("memory.current"))?)?;
+            free = free.min(
+                scalar(&limit)?
+                    .saturating_sub(used)
+                    .saturating_sub(256 << 20),
+            );
+        }
+    }
+    Ok(free)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -47,6 +47,12 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    pub fn image(&self) -> bool {
+        self.arguments
+            .windows(2)
+            .any(|a| a == ["--engine", "image"])
+    }
+
     /// Resolve the effective `:fast` alias for model `id`, if enabled.
     pub fn resolved_fast_alias(&self, id: &str) -> Option<String> {
         if let Some(alias) = self.fast_alias.as_deref().filter(|s| !s.is_empty()) {
@@ -187,21 +193,43 @@ impl Config {
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             };
-            let context_window = u32_arg(table.get("context_window"), id, "context_window", path)?;
-            let max_output = u32_arg(table.get("max_output"), id, "max_output", path)?;
-            if max_output > context_window {
-                return Err(format!(
+            let image = match table.get("kind").map(|v| v.as_str()) {
+                None | Some(Some("chat")) => false,
+                Some(Some("image")) => true,
+                _ => return Err(format!("models.{id}: invalid kind")),
+            };
+            let (arguments, context_window, max_output, allocation_budget) = if image {
+                if !arguments.is_empty() {
+                    return Err(format!("models.{id}: image models use manifest options"));
+                }
+                (
+                    vec!["--engine".to_owned(), "image".to_owned()],
+                    1,
+                    1,
+                    Budget {
+                        margin_bytes: 256 << 20,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                let context_window =
+                    u32_arg(table.get("context_window"), id, "context_window", path)?;
+                let max_output = u32_arg(table.get("max_output"), id, "max_output", path)?;
+                if max_output > context_window {
+                    return Err(format!(
                     "{}: models.{id}.max_output ({max_output}) exceeds context_window ({context_window})",
                     path.display()
                 ));
-            }
-            let budget_value = table.get("allocation_budget").ok_or_else(|| {
-                format!(
-                    "{}: models.{id}.allocation_budget is required",
-                    path.display()
-                )
-            })?;
-            let allocation_budget = budget_from_toml(budget_value, id, path)?;
+                }
+                let budget_value = table.get("allocation_budget").ok_or_else(|| {
+                    format!(
+                        "{}: models.{id}.allocation_budget is required",
+                        path.display()
+                    )
+                })?;
+                let allocation_budget = budget_from_toml(budget_value, id, path)?;
+                (arguments, context_window, max_output, allocation_budget)
+            };
             let fast_alias = match table.get("fast_alias") {
                 None => None,
                 Some(value) => {
@@ -316,22 +344,27 @@ impl Config {
         for (id, model) in &self.models {
             let mut table = toml_edit::Table::new();
             table["model"] = toml_edit::value(model.model.display().to_string());
-            let mut arguments = toml_edit::Array::new();
-            for argument in &model.arguments {
-                arguments.push(argument.as_str());
+            if model.image() {
+                table["kind"] = toml_edit::value("image");
+            } else {
+                let mut arguments = toml_edit::Array::new();
+                for argument in &model.arguments {
+                    arguments.push(argument.as_str());
+                }
+                table["arguments"] = toml_edit::value(arguments);
+                table["context_window"] = toml_edit::value(i64::from(model.context_window));
+                table["max_output"] = toml_edit::value(i64::from(model.max_output));
+                let mut budget = toml_edit::Table::new();
+                budget["kv_bytes_per_position"] =
+                    toml_edit::value(model.allocation_budget.kv_bytes_per_position as i64);
+                budget["scratch_bytes"] =
+                    toml_edit::value(model.allocation_budget.scratch_bytes as i64);
+                budget["mtp_state_bytes"] =
+                    toml_edit::value(model.allocation_budget.mtp_state_bytes as i64);
+                budget["margin_bytes"] =
+                    toml_edit::value(model.allocation_budget.margin_bytes as i64);
+                table["allocation_budget"] = toml_edit::Item::Table(budget);
             }
-            table["arguments"] = toml_edit::value(arguments);
-            table["context_window"] = toml_edit::value(i64::from(model.context_window));
-            table["max_output"] = toml_edit::value(i64::from(model.max_output));
-            let mut budget = toml_edit::Table::new();
-            budget["kv_bytes_per_position"] =
-                toml_edit::value(model.allocation_budget.kv_bytes_per_position as i64);
-            budget["scratch_bytes"] =
-                toml_edit::value(model.allocation_budget.scratch_bytes as i64);
-            budget["mtp_state_bytes"] =
-                toml_edit::value(model.allocation_budget.mtp_state_bytes as i64);
-            budget["margin_bytes"] = toml_edit::value(model.allocation_budget.margin_bytes as i64);
-            table["allocation_budget"] = toml_edit::Item::Table(budget);
             if let Some(fast_alias) = &model.fast_alias {
                 table["fast_alias"] = toml_edit::value(fast_alias.as_str());
             }
@@ -955,6 +988,15 @@ fn fail(message: &str) -> ! {
 mod fast_alias_tests {
     use super::*;
 
+    #[test]
+    fn image_catalog_roundtrip() {
+        let path = Path::new("models.toml");
+        let cfg =
+            Config::parse(path, "[models.card]\nkind='image'\nmodel='/srv/card.json'").unwrap();
+        let saved = cfg.to_toml();
+        assert!(!saved.contains("context_window"));
+        assert_eq!(Config::parse(path, &saved).unwrap(), cfg);
+    }
     #[test]
     fn fast_mode_auto_derives_alias_explicit_overrides_and_collisions_fail() {
         let toml = r#"

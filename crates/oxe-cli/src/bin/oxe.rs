@@ -3543,6 +3543,7 @@ fn main() {
         match raw.first().map(String::as_str) {
             Some("compile") => return compile_cmd::run(&raw[1..]),
             Some("admission") => admission_cmd::run(&raw[1..]),
+            Some("image") => return serve_cmd::image(&raw[1..]).unwrap_or_else(|e| die(&e)),
             Some("serve") => serve_cmd::run(&raw[1..]),
             Some("models") => models_cmd::run_models(&raw[1..]),
             Some("import-oxa") => models_cmd::run_import_oxa(&raw[1..]),

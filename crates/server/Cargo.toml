@@ -11,6 +11,9 @@ name = "oxe-server"
 path = "src/main.rs"
 
 [dependencies]
+http-body-util="0.1"
+oxe-supervisor = {path="../supervisor"}
+image-flow = {path="../image-flow"}
 gguf = { path = "../gguf" }
 oxn = { path = "../oxn", optional = true }
 tokenizer = { path = "../tokenizer" }
@@ -19,7 +22,7 @@ sched = { path = "../sched" }
 chat = { path = "../chat" }
 qwen4exp = { path = "../qwen4exp", optional = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "macros", "time", "signal"] }
 hyper = { version = "1.12.0", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 bytes = "1.12.1"
@@ -32,7 +35,7 @@ model = { path = "../model", features = ["testkit"] }
 [features]
 hyperdrive = ["model/hyperdrive", "qwen4exp?/hyperdrive"]
 npu-prefill = ["model/npu-prefill", "dep:oxn"]
-npu-device = ["npu-prefill", "model/npu-device", "oxn/device"]
+npu-device = ["npu-prefill", "model/npu-device", "oxn/device", "image-flow/npu-device"]
 # --engine flash: Qwen3.8-Flash-Next (links the production ggml objects, see crates/qwen4exp)
 flash = ["dep:qwen4exp"]
 flash-npu = ["flash", "npu-prefill", "qwen4exp/npu-prefill"]
