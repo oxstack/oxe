@@ -1,11 +1,11 @@
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
 // void oxe_lr_mv(i8 *packed, float *x, float *out, size_t rows, size_t cols, float scale)
 // 16 output rows per panel, consecutive columns. Four independent FP32 FMA
 // chains preserve scalar input order. Apply the matrix scale once per output.
 .text
 .p2align 4
-.global oxe_lr_mv
-.type oxe_lr_mv,%function
-oxe_lr_mv:
+OXE_FUNC_BEGIN(oxe_lr_mv)
+OXE_SYM(oxe_lr_mv):
     dup v0.4s, v0.s[0]
 1:
     mov x5, x1
@@ -42,5 +42,5 @@ oxe_lr_mv:
     subs x3, x3, #16
     b.ne 1b
     ret
-.size oxe_lr_mv, .-oxe_lr_mv
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(oxe_lr_mv)
+OXE_STACK_NOTE

@@ -1,4 +1,7 @@
 //! Synchronous image kernels. No FastRPC imports or integer-dot requirements.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "image_metal.rs"]
+pub mod metal;
 use super::*;
 use half::{f16, slice::HalfFloatSliceExt};
 
@@ -225,6 +228,11 @@ impl Convolver {
         let h = x.len() / (w * k);
         if !(1..=8192).contains(&h) || out.len() != h * w * n {
             return false;
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if metal::forced() && metal::conv([h, w, k, n], x, weights, bias, out) {
+            self.calls += 1;
+            return true;
         }
         // At most 32 MiB per plane including the two halo rows.
         let rows = ((32 << 20) / (4 * w * k.max(n))).min(64);

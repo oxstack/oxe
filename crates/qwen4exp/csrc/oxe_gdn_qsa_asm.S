@@ -1,15 +1,17 @@
-// Linux AAPCS64 leaf kernels. No stack. Preserve d8/d9 in x15/x17 in the paired slab.
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
+// AAPCS64 leaf kernels. No stack. Preserve d8/d9 in x15/x17 in the paired slab.
 .text
 .macro entry name
 .p2align 5
-.global \name
+#ifndef __APPLE__
 .hidden \name
-.type \name,%function
-\name:
+#endif
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
 .endm
 .macro finish name
     ret
-.size \name,.-\name
+OXE_FUNC_END(\name)
 .endm
 
 // Four rows by 128 floats. Keep four partials per row, matching red4.
@@ -144,7 +146,7 @@
 entry fg_w3_stream
     mov w14,#1
     b .Lslab
-.size fg_w3_stream,.-fg_w3_stream
+OXE_FUNC_END(fg_w3_stream)
 entry fg_w3_slab
     mov w14,#0
 .Lslab:
@@ -533,4 +535,4 @@ entry fg_w3_query_q8
     subs w2,w2,#1
     b.ne 1b
 finish fg_w3_query_q8
-.section .note.GNU-stack,"",%progbits
+OXE_STACK_NOTE

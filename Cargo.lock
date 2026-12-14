@@ -934,10 +934,23 @@ name = "oxe-gpu"
 version = "0.7.0"
 dependencies = [
  "ash",
+ "cc",
  "gguf",
  "half",
  "libc",
  "oxn",
+]
+
+[[package]]
+name = "oxe-metal"
+version = "0.7.0"
+dependencies = [
+ "cc",
+ "kernels-sys",
+ "model",
+ "sched",
+ "sha2",
+ "tokenizer",
 ]
 
 [[package]]

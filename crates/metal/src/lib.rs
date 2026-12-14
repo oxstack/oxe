@@ -1,0 +1,632 @@
+//! Research backend. No production engine or strict cache can consume its state.
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+use kernels_sys::QType;
+use model::{
+    engine::{Engine, EngineConfig, EngineOptions},
+    load::Loaded,
+    plan::{Ffn, Mixer},
+    weights::Layout,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::c_void,
+    path::Path,
+    ptr::NonNull,
+    time::{Duration, Instant},
+};
+
+const VOCAB: usize = 166144;
+const FEATURES: usize = 5 * 3072;
+const TAPS: usize = 44 * 3072;
+const SOURCE: &str = concat!(include_str!("graph.metal"), "\0");
+
+#[repr(C)]
+struct Tensor {
+    offset: usize,
+    bytes: usize,
+    q: u32,
+    k: u32,
+    n: u32,
+}
+
+unsafe extern "C" {
+    fn oxe_graph_open(
+        source: *const u8,
+        weights: *const Tensor,
+        angles: *const f32,
+        mapping: *mut u8,
+        length: usize,
+    ) -> *mut c_void;
+    fn oxe_graph_seed(graph: *mut c_void, layer: u32, n: u32, k: *const u8, v: *const u8);
+    fn oxe_graph_drop(graph: *mut c_void);
+    fn oxe_graph_run(
+        graph: *mut c_void,
+        tokens: *const u32,
+        rows: u32,
+        prefix: u32,
+        ids: *mut u32,
+        audit: *mut f32,
+        features: *mut f32,
+        ctx: *mut c_void,
+        prepare: Option<unsafe extern "C" fn(*mut c_void)>,
+    ) -> bool;
+}
+
+// Only committed history enters the index. Look up all eight possible
+// prefix lengths between submission and completion. A continuation can
+// replace a neural draft only when its anchor is the verified winner.
+#[derive(Default)]
+struct Lookahead {
+    history: model::dflash::SuffixAutomaton,
+    input: [u32; 8],
+    continuations: [Vec<u32>; 8],
+}
+
+unsafe extern "C" fn prepare(ctx: *mut c_void) {
+    // SAFETY: run_with_lookahead lends one exclusive Lookahead for this
+    // synchronous callback on the submitting thread.
+    let state = unsafe { &mut *ctx.cast::<Lookahead>() };
+    for (i, out) in state.continuations.iter_mut().enumerate() {
+        state
+            .history
+            .try_draft_slice_with_match_len(&state.input[..=i], 8, 8, 8, out);
+    }
+}
+
+struct Graph<'a> {
+    _owner: &'a Loaded,
+    handle: NonNull<c_void>,
+    valid: usize,
+    bytes: usize,
+}
+
+impl Drop for Graph<'_> {
+    fn drop(&mut self) {
+        // SAFETY: unique owner, synchronous submissions.
+        unsafe { oxe_graph_drop(self.handle.as_ptr()) }
+    }
+}
+
+impl<'a> Graph<'a> {
+    // Private: only accept a freshly opened, unmodified weight store.
+    fn open(model: &'a Loaded) -> Result<Self, String> {
+        let p = &model.plan;
+        let d = &p.desc;
+        if d.arch != "nanbeige"
+            || d.n_blocks != 22
+            || d.num_loops != 2
+            || p.layers.len() != 44
+            || d.n_head != 48
+            || d.n_head_kv != 8
+            || d.head_dim != 128
+            || d.n_rot != 128
+            || d.skip_loop_final_norm
+            || d.rope_freq_base != 120000000.
+            || d.rms_eps != 1e-5
+            || d.n_embd != 3072
+            || d.n_vocab != VOCAB
+            || d.ff_dense != 10752
+        {
+            return Err("expected Nanbeige 4.3 3B geometry".into());
+        }
+        let arena = &model.ws.arena;
+        let mut weights = Vec::with_capacity(201);
+        let mut load = |id, k: usize, n: usize, raw: bool| -> Result<(), String> {
+            let w = model.ws.get(id);
+            let (q, bytes) = match w.layout {
+                Layout::F32 if n == 1 && !raw => (0, 4 * k),
+                Layout::Raw(QType::Q8_0) if raw => (8, QType::Q8_0.row_bytes(k) * n),
+                Layout::Packed(ty @ (QType::Q6K | QType::Q8_0)) if !raw && n != 1 => {
+                    (if ty == QType::Q6K { 6 } else { 8 }, ty.row_bytes(k) * n)
+                }
+                _ => return Err(format!("unsupported layout for tensor {id}")),
+            };
+            if (w.k, w.rows, w.n_expert, w.bytes) != (k, n, 1, bytes) {
+                return Err(format!("bad tensor extent {id}"));
+            }
+            weights.push(Tensor {
+                offset: w
+                    .ptr
+                    .checked_sub(arena.base() as usize)
+                    .ok_or("weight outside mapped cache")?,
+                bytes,
+                q,
+                k: k as u32,
+                n: n as u32,
+            });
+            Ok(())
+        };
+        load(p.embd, 3072, VOCAB, true)?;
+        load(p.out_norm, 3072, 1, false)?;
+        load(p.output, 3072, VOCAB, false)?;
+        for layer in &p.layers[..22] {
+            let Mixer::Attention {
+                q,
+                k,
+                v,
+                out,
+                gate: None,
+                q_norm: None,
+                k_norm: None,
+            } = layer.mixer
+            else {
+                return Err("unexpected mixer".into());
+            };
+            let Ffn::Dense(f) = &layer.ffn else {
+                return Err("unexpected experts".into());
+            };
+            load(layer.attn_norm, 3072, 1, false)?;
+            load(q, 3072, 6144, false)?;
+            load(k, 3072, 1024, false)?;
+            load(v, 3072, 1024, false)?;
+            load(out, 6144, 3072, false)?;
+            load(layer.post_norm, 3072, 1, false)?;
+            load(f.gate, 3072, 10752, false)?;
+            load(f.up, 3072, 10752, false)?;
+            load(f.down, 10752, 3072, false)?;
+        }
+        assert_eq!(weights.len(), 201);
+        let bytes = weights[3..].iter().map(|t| t.bytes).sum::<usize>() * 2
+            + weights[1].bytes * 2
+            + weights[2].bytes;
+        // Compute shared RoPE coefficients once, using the engine's exact
+        // frequency recurrence. The rotations themselves execute on GPU.
+        let mut angles = vec![0.; 512 * 128];
+        for (pos, row) in angles.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+            // SAFETY: four sections, 128 rotary dimensions and 128 outputs.
+            unsafe {
+                kernels_sys::ffi::oxe_mrope_cache_init(
+                    pos as i64,
+                    [64, 0, 0, 0].as_ptr(),
+                    0,
+                    128,
+                    128,
+                    120000000.,
+                    1.,
+                    0.,
+                    1.,
+                    32.,
+                    1.,
+                    524288,
+                    0,
+                    row.as_mut_ptr(),
+                );
+            }
+        }
+        // SAFETY: 201 complete validated tensors in the live weight arena.
+        // The owner outlives all submitted work and the Metal arena view.
+        let handle = NonNull::new(unsafe {
+            oxe_graph_open(
+                SOURCE.as_ptr(),
+                weights.as_ptr(),
+                angles.as_ptr(),
+                arena.base(),
+                arena.len(),
+            )
+        })
+        .ok_or("Metal graph initialization failed")?;
+        Ok(Self {
+            _owner: model,
+            handle,
+            valid: 0,
+            bytes,
+        })
+    }
+
+    fn seed(&mut self, cpu: &Engine) -> Result<(), String> {
+        let n = cpu.pos();
+        if n > 512 || cpu.kv_type() != model::engine::KvType::KV8 {
+            return Err("expected Q8 KV within graph capacity".into());
+        }
+        self.valid = 0;
+        for l in 0..44 {
+            let (k, v) = cpu.kv_layer_bytes(l);
+            if k.len() != n * 8 * 136 || k.len() != v.len() {
+                return Err("invalid KV plane".into());
+            }
+            // SAFETY: complete host planes, in-range layer and prefix.
+            // The exclusive graph has no commands in flight.
+            unsafe {
+                oxe_graph_seed(
+                    self.handle.as_ptr(),
+                    l as u32,
+                    n as u32,
+                    k.as_ptr(),
+                    v.as_ptr(),
+                )
+            }
+        }
+        self.valid = n;
+        Ok(())
+    }
+
+    fn run(
+        &mut self,
+        prefix: usize,
+        tokens: &[u32],
+        audit: Option<&mut [f32]>,
+        features: Option<&mut [f32]>,
+    ) -> Result<Vec<u32>, String> {
+        self.run_with_lookahead(prefix, tokens, audit, features, None)
+    }
+
+    fn run_with_lookahead(
+        &mut self,
+        prefix: usize,
+        tokens: &[u32],
+        audit: Option<&mut [f32]>,
+        features: Option<&mut [f32]>,
+        lookahead: Option<&mut Lookahead>,
+    ) -> Result<Vec<u32>, String> {
+        let rows = tokens.len();
+        let ctx = lookahead.map_or(std::ptr::null_mut(), |v| {
+            std::ptr::from_mut(v).cast::<c_void>()
+        });
+        if !matches!(rows, 1 | 4 | 8)
+            || features
+                .as_ref()
+                .is_some_and(|v| v.len() != rows * FEATURES)
+            || prefix > self.valid
+            || prefix + rows > 512
+            || tokens.iter().any(|&t| t as usize >= VOCAB)
+            || audit
+                .as_ref()
+                .is_some_and(|a| a.len() != rows * (VOCAB + TAPS))
+        {
+            return Err("invalid graph request".into());
+        }
+        let mut ids = vec![0; rows];
+        // Rewind before encoding. A failed command can have partially written
+        // an arbitrary subset of KV slabs beyond the accepted prefix.
+        self.valid = prefix;
+        // SAFETY: all spans checked above. No pointer survives completion.
+        let ok = unsafe {
+            oxe_graph_run(
+                self.handle.as_ptr(),
+                tokens.as_ptr(),
+                rows as u32,
+                prefix as u32,
+                ids.as_mut_ptr(),
+                audit.map_or(std::ptr::null_mut(), |a| a.as_mut_ptr()),
+                features.map_or(std::ptr::null_mut(), |a| a.as_mut_ptr()),
+                ctx,
+                (!ctx.is_null()).then_some(prepare),
+            )
+        };
+        if !ok || ids.iter().any(|&t| t as usize >= VOCAB) {
+            return Err("Metal graph execution failed".into());
+        }
+        self.valid += rows;
+        Ok(ids)
+    }
+}
+
+/// Compare the full graph to strict teacher-forced decode, then measure
+/// warmed one-, four- and eight-row submissions with only GPU argmax readback.
+pub fn qualify(path: &Path) -> Result<(), String> {
+    let cpus = [7, 6, 5, 4, 3, 2, 1, 0];
+    let model = model::load::open(path, cpus.len(), 512, &Default::default())?;
+    let mut graph = Graph::open(&model)?;
+    let pool = sched::Pool::new(&cpus, Duration::from_micros(50)).map_err(|e| e.to_string())?;
+    let mut engine = Engine::with_options(
+        &model.plan,
+        &model.ws,
+        EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        },
+        EngineOptions::default(),
+    )?;
+    engine.set_hidden_tap(&(0..44).collect::<Vec<_>>());
+    let tokens: Vec<u32> = (1024..1088).collect();
+    let mut batch = vec![0.; 8 * (VOCAB + TAPS)];
+    let mut four = vec![0.; 4 * (VOCAB + TAPS)];
+    let mut one = vec![0.; VOCAB + TAPS];
+    let mut first_layer = None;
+    let mut max_abs = 0f32;
+    let mut unequal = 0;
+    let mut hits = 0;
+    let mut reference = Sha256::new();
+    let mut gpu = Sha256::new();
+    for (group, chunk) in tokens.as_chunks::<8>().0.iter().enumerate() {
+        let ids = graph.run(group * 8, chunk, Some(&mut batch), None)?;
+        for (half, input) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            let offset = half * 4;
+            let partial = graph.run(group * 8 + offset, input, Some(&mut four), None)?;
+            let start = offset * VOCAB;
+            let taps = 8 * VOCAB + offset * TAPS;
+            let expected = batch[start..start + 4 * VOCAB]
+                .iter()
+                .chain(&batch[taps..taps + 4 * TAPS]);
+            if partial != ids[offset..offset + 4]
+                || four
+                    .iter()
+                    .zip(expected)
+                    .any(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                return Err(format!("four-row divergence at {}", group * 8 + offset));
+            }
+        }
+        for (i, &token) in chunk.iter().enumerate() {
+            let pos = group * 8 + i;
+            let top = engine.step(&pool, token);
+            hits += usize::from(top == ids[i]);
+            let serial = graph.run(pos, &[token], Some(&mut one), None)?;
+            let serial_taps = &one[VOCAB..];
+            let batch_start = 8 * VOCAB + i * TAPS;
+            if !serial_taps
+                .iter()
+                .zip(&batch[batch_start..])
+                .all(|(&a, &b)| a.is_finite() && a.to_bits() == b.to_bits())
+            {
+                return Err(format!(
+                    "serial and batched hidden states diverged at {pos}"
+                ));
+            }
+            if first_layer.is_none() {
+                first_layer = engine
+                    .tapped_lane(0)
+                    .iter()
+                    .zip(serial_taps)
+                    .position(|(a, b)| a.to_bits() != b.to_bits())
+                    .map(|idx| (pos, idx / 3072));
+            }
+            if serial[0] != ids[i] {
+                return Err("serial and batched argmax disagree".into());
+            }
+            for ((&x, &y), &z) in engine.logits().iter().zip(&one).zip(&batch[i * VOCAB..]) {
+                if !x.is_finite() || !y.is_finite() || y.to_bits() != z.to_bits() {
+                    return Err(format!(
+                        "invalid or divergent GPU logit at row {pos}: {x} {y} {z}"
+                    ));
+                }
+                unequal += usize::from(x.to_bits() != y.to_bits());
+                reference.update(x.to_le_bytes());
+                gpu.update(y.to_le_bytes());
+                max_abs = max_abs.max((x - y).abs());
+            }
+        }
+        println!("n={} top1={hits} max_abs={max_abs} unequal={unequal} first divergence={first_layer:?} CPU={:x} GPU={:x}",(group+1)*8,reference.clone().finalize(),gpu.clone().finalize());
+    }
+    if first_layer.is_some() || unequal != 0 || hits != tokens.len() {
+        return Err("graph failed CPU parity".into());
+    }
+    for rows in [1, 4, 8] {
+        let now = Instant::now();
+        for i in 0..16 {
+            graph.run(8 + i * rows, &tokens[..rows], None, None)?;
+        }
+        let seconds = now.elapsed().as_secs_f64() / 16.;
+        println!(
+            "rows={rows} ms={:.3} rows/s={:.2} logical weight GB/s={:.2}",
+            seconds * 1e3,
+            rows as f64 / seconds,
+            graph.bytes as f64 / seconds / 1e9
+        );
+    }
+    Ok(())
+}
+
+/// Run an isolated greedy DFlash2 comparison. Each target command handles
+/// the anchor plus seven guesses. Only a contiguous verified prefix may
+/// enter draft history. Unaccepted KV is overwritten on the next command.
+pub fn speculative(
+    path: &Path,
+    draft: &Path,
+    gpu_prefill: bool,
+    overlap: bool,
+) -> Result<(), String> {
+    use model::dflash::{embed_token_from_weights, DFlash2Model, ExternalLmHead};
+    let cpus = [7, 6, 5, 4, 3, 2, 1, 0];
+    let pool = sched::Pool::new(&cpus, Duration::from_micros(50)).map_err(|e| e.to_string())?;
+    let model = model::load::open(path, 8, 512, &Default::default())?;
+    let mut graph = Graph::open(&model)?;
+    let embed = |tok, out: &mut [f32]| embed_token_from_weights(&model.plan, &model.ws, tok, out);
+    let mut neural =
+        DFlash2Model::load_with_ctx(draft, path, 44, 3072, VOCAB, Some(512), 8, true, embed)?;
+    if neural.cfg.tap_layers != [1, 10, 22, 32, 40] || neural.cfg.max_draft_tokens() != 7 {
+        return Err("expected canonical Nanbeige DFlash2 layers and depth".into());
+    }
+    let w = model.ws.get(model.plan.output);
+    let head = ExternalLmHead {
+        ty: w.qtype(),
+        ptr: w.ptr as *const u8,
+        k: w.k,
+        rows: w.rows,
+    };
+    let mut text = String::new();
+    for i in 0..14 {
+        text.push_str(&format!(
+            "pub fn offset_{i}(x: i32) -> i32 {{\n    x + {i}\n}}\n\n"
+        ));
+    }
+    text.push_str("pub fn offset_14(x: i32) -> i32 {\n");
+    let tokenizer = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.to_string())?;
+    let prompt = tokenizer.encode(&text, true, true);
+    if prompt.len() != 406 {
+        return Err(format!("expected 406 input IDs, got {}", prompt.len()));
+    }
+    let mut features = vec![0.; 8 * FEATURES];
+    let mut embedding = vec![0.; 3072];
+    let mut result = Vec::with_capacity(65);
+    let mut cpu = Engine::with_options(
+        &model.plan,
+        &model.ws,
+        EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        },
+        EngineOptions {
+            verify_lanes: 8,
+            ..Default::default()
+        },
+    )?;
+    cpu.set_hidden_tap(&neural.cfg.tap_layers);
+    let mut pos = 0;
+    let mut anchor = 0;
+    let mut audit = (std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1"))
+        .then(|| vec![0.; 8 * (VOCAB + TAPS)]);
+    let mut logits = Sha256::new();
+    let mut reference = Sha256::new();
+    let mut unequal = 0usize;
+    let mut top1 = 0;
+    let mut max_abs = 0f32;
+    let mut first = None;
+    if audit.is_some() && gpu_prefill {
+        cpu.prefill(&pool, &prompt, 512)
+            .ok_or("audit prefill failed")?;
+    }
+    let now = Instant::now();
+    if !gpu_prefill {
+        anchor = cpu.prefill(&pool, &prompt, 512).ok_or("prefill failed")?;
+        graph.seed(&cpu)?;
+        neural.push_target_features(&pool, cpu.tapped_prefill(), 0, prompt.len());
+        neural.observe_tokens(&prompt);
+        pos = prompt.len();
+        if audit.is_some() {
+            for v in cpu.logits() {
+                logits.update(v.to_le_bytes());
+            }
+        }
+    }
+    while pos < prompt.len() {
+        let rows = match prompt.len() - pos {
+            8.. => 8,
+            4.. => 4,
+            _ => 1,
+        };
+        let input = &prompt[pos..pos + rows];
+        let taps = &mut features[..rows * FEATURES];
+        let last = pos + rows == prompt.len();
+        let buf = if last {
+            audit.as_mut().map(|v| &mut v[..rows * (VOCAB + TAPS)])
+        } else {
+            None
+        };
+        anchor = graph.run(pos, input, buf, Some(taps))?[rows - 1];
+        if last {
+            if let Some(buf) = &audit {
+                for v in &buf[(rows - 1) * VOCAB..rows * VOCAB] {
+                    logits.update(v.to_le_bytes());
+                }
+            }
+        }
+        neural.push_target_features(&pool, taps, pos, rows);
+        neural.observe_tokens(input);
+        pos += rows;
+    }
+    if audit.is_some() {
+        top1 += usize::from(
+            cpu.logits()
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+                == Some(anchor as usize),
+        );
+        for v in cpu.logits() {
+            reference.update(v.to_le_bytes());
+        }
+        cpu.set_hidden_tap(&(0..44).collect::<Vec<_>>());
+    }
+    neural.observe_tokens(&[anchor]);
+    let pp = now.elapsed();
+    let now = Instant::now();
+    let mut rounds = 0;
+    let mut lookahead = Lookahead::default();
+    if overlap {
+        lookahead.history.extend_slice(&prompt);
+    }
+    let mut prepared: Option<usize> = None;
+    let mut copies = 0;
+    result.push(anchor);
+    while result.len() < 65 {
+        let mut input = [anchor; 8];
+        if let Some(index) = prepared {
+            let guess = &lookahead.continuations[index];
+            input[1..].copy_from_slice(&guess[1..]);
+            copies += 1;
+        } else {
+            embed(anchor, &mut embedding)?;
+            let draft = neural.draft_block(&pool, anchor, &embedding, pos, 7, Some(head));
+            if draft.len != 7 {
+                return Err("incomplete draft".into());
+            }
+            input[1..].copy_from_slice(&draft.tokens[..7]);
+        }
+        lookahead.input = input;
+        let ids = graph.run_with_lookahead(
+            pos,
+            &input,
+            audit.as_deref_mut(),
+            Some(&mut features),
+            overlap.then_some(&mut lookahead),
+        )?;
+        let accepted = ids
+            .iter()
+            .zip(&input[1..])
+            .take_while(|(a, b)| a == b)
+            .count();
+        let advance = (1 + accepted).min(65 - result.len());
+        result.extend_from_slice(&ids[..advance]);
+        neural.queue_target_features(&features[..advance * FEATURES], pos, advance);
+        neural.observe_tokens(&ids[..advance]);
+        if let Some(buf) = &audit {
+            for i in 0..advance {
+                let gold = cpu.step(&pool, input[i]);
+                top1 += usize::from(gold == ids[i]);
+                if first.is_none() {
+                    first = cpu
+                        .tapped_lane(0)
+                        .iter()
+                        .zip(&buf[8 * VOCAB + i * TAPS..])
+                        .position(|(a, b)| a.to_bits() != b.to_bits())
+                        .map(|idx| (pos + i, idx / 3072));
+                }
+                for (a, b) in cpu.logits().iter().zip(&buf[i * VOCAB..]) {
+                    if !a.is_finite() || !b.is_finite() {
+                        return Err("nonfinite comparison".into());
+                    }
+                    reference.update(a.to_le_bytes());
+                    logits.update(b.to_le_bytes());
+                    unequal += usize::from(a.to_bits() != b.to_bits());
+                    max_abs = max_abs.max((a - b).abs());
+                }
+            }
+        }
+        pos += advance;
+        graph.valid = pos;
+        anchor = ids[advance - 1];
+        if overlap {
+            lookahead.history.extend_slice(&input[..advance]);
+        }
+        let guess = &lookahead.continuations[advance - 1];
+        prepared = (guess.len() == 8 && guess[0] == anchor).then_some(advance - 1);
+        rounds += 1;
+    }
+    let tg = now.elapsed();
+    if audit.is_some() {
+        let actual = logits.finalize();
+        let expected = reference.finalize();
+        println!("65 logits SHA256={actual:x} CPU={expected:x} top1={top1} first={first:?} decode unequal={unequal} max_abs={max_abs}");
+        if actual != expected || first.is_some() || top1 != 65 {
+            return Err("trajectory failed CPU parity".into());
+        }
+    }
+    let mut hash = Sha256::new();
+    for id in &result {
+        hash.update(id.to_le_bytes());
+    }
+    println!(
+        "PP406={:.2} TG64={:.2} rounds={rounds} suffix_copies={copies} 65 IDs SHA256={:x}",
+        406. / pp.as_secs_f64(),
+        64. / tg.as_secs_f64(),
+        hash.finalize()
+    );
+    Ok(())
+}

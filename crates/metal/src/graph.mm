@@ -1,0 +1,246 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <memory>
+#include <new>
+#include <unistd.h>
+
+// The Rust loader checks every layout and extent before constructing a graph.
+// Tensor order: embedding, final norm, head, then 9 tensors per physical layer.
+struct Tensor {
+    size_t offset;
+    size_t bytes;
+    uint32_t q, k, n;
+};
+using Buffer = id<MTLBuffer>;
+enum Op {
+    Embed,
+    Norm,
+    Pack,
+    Rotate,
+    Attention,
+    Add,
+    Swi,
+    Max,
+    Q6,
+    Q6Batch,
+    Q8,
+    Q8Batch,
+    Tap,
+    Q6Wide,
+    Q8Wide,
+    Count
+};
+constexpr unsigned Capacity = 512, Rows = 8, Tensors = 3 + 22 * 9;
+struct Graph {
+    id<MTLCommandQueue> queue;
+    id<MTLComputePipelineState> pipeline[Count];
+    Buffer arena;
+    size_t offsets[Tensors];
+    uint32_t dims[Tensors][3];
+    Buffer taps, rope, x, norm, packed, q, k, v, context, kv, gate, up, delta, logits, ids;
+
+    bool setup(const char *source, const Tensor *t, const float *angles, void *mapping, size_t length) {
+        auto device = MTLCreateSystemDefaultDevice();
+        if (!device.hasUnifiedMemory || device.recommendedMaxWorkingSetSize < (8ull << 30))
+            return false;
+        queue = [device newCommandQueue];
+        if (!queue)
+            return false;
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        NSError *error = nil;
+        auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
+                                        options:options
+                                          error:&error];
+        NSArray *names = @[
+            @"embed", @"rms", @"pack_act", @"rotate_cache", @"attend", @"residual", @"swiglu", @"winner",
+            @"paired_one", @"paired_four", @"group_one", @"group_four", @"tap_hidden", @"paired_eight",
+            @"group_eight"
+        ];
+        for (unsigned i = 0; i < Count; ++i) {
+            auto fn = [lib newFunctionWithName:names[i]];
+            if (fn)
+                pipeline[i] = [device newComputePipelineStateWithFunction:fn error:&error];
+            if (pipeline[i].threadExecutionWidth != 32) {
+                if (error)
+                    fprintf(stderr, "Metal graph: %s\n", error.localizedDescription.UTF8String);
+                return false;
+            }
+        }
+        // The mapped cache owns the final partial page. Bind it once for
+        // the graph lifetime and use per-tensor offsets for both loops.
+        const size_t mask = getpagesize() - 1;
+        if (length == 0 || length > (6ull << 30) || (uintptr_t(mapping) & mask))
+            return false;
+        size_t rounded = (length + mask) & ~mask;
+        if (rounded > device.maxBufferLength)
+            return false;
+        arena = [device newBufferWithBytesNoCopy:mapping
+                                          length:rounded
+                                         options:MTLResourceStorageModeShared
+                                     deallocator:nil];
+        if (!arena)
+            return false;
+        for (unsigned i = 0; i < Tensors; ++i) {
+            if ((t[i].offset & 15) || t[i].offset > length || t[i].bytes > length - t[i].offset)
+                return false;
+            offsets[i] = t[i].offset;
+            dims[i][0] = t[i].q;
+            dims[i][1] = t[i].k;
+            dims[i][2] = t[i].n;
+        }
+        auto alloc = [&](Buffer __strong &b, size_t width) {
+            b = [device newBufferWithLength:Rows * width * 4 options:MTLResourceStorageModeShared];
+            return b != nil;
+        };
+        rope = [device newBufferWithBytes:angles
+                                   length:Capacity * 128 * 4
+                                  options:MTLResourceStorageModeShared];
+        kv = [device newBufferWithLength:44 * Capacity * 64 * 34 options:MTLResourceStorageModeShared];
+        return rope && kv && alloc(taps, 44 * 3072) && alloc(x, 3072) && alloc(norm, 3072) &&
+               alloc(packed, 10752) && alloc(q, 6144) && alloc(k, 1024) && alloc(v, 1024) &&
+               alloc(context, 6144) && alloc(gate, 10752) && alloc(up, 10752) && alloc(delta, 3072) &&
+               alloc(logits, 166144) && alloc(ids, 1);
+    }
+
+    bool run(const uint32_t *tokens, unsigned rows, unsigned prefix, uint32_t *next, float *audit,
+             float *features, void *ctx, void (*prepare)(void *)) {
+        auto cmd = [queue commandBuffer];
+        auto enc = [cmd computeCommandEncoder];
+        if (!enc)
+            return false;
+        auto bind = [&](Op op, std::initializer_list<Buffer> buffers) {
+            [enc setComputePipelineState:pipeline[op]];
+            unsigned i = 0;
+            for (auto b : buffers)
+                [enc setBuffer:b offset:0 atIndex:i++];
+        };
+        auto send = [&](unsigned groups, unsigned height = 1) {
+            [enc dispatchThreadgroups:MTLSizeMake(groups, height, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        };
+        auto rms = [&](unsigned i, Buffer dest) {
+            bind(Norm, {x, arena, dest});
+            [enc setBufferOffset:offsets[i] atIndex:1];
+            send(rows);
+        };
+        auto project = [&](unsigned i, Buffer input, Buffer dest, bool reuse = false) {
+            auto d = dims[i];
+            bool eight = d[0] == 8;
+            uint32_t shape[] = {d[0], d[1] / (eight ? 32u : 256u), d[2], rows};
+            if (!reuse) {
+                bind(Pack, {input, packed});
+                [enc setBytes:shape length:sizeof(shape) atIndex:2];
+                send(shape[1], rows);
+            }
+            bind(eight ? (rows == 1   ? Q8
+                          : rows == 4 ? Q8Batch
+                                      : Q8Wide)
+                       : (rows == 1   ? Q6
+                          : rows == 4 ? Q6Batch
+                                      : Q6Wide),
+                 {arena, packed, dest});
+            [enc setBufferOffset:offsets[i] atIndex:0];
+            [enc setBytes:shape length:sizeof(shape) atIndex:3];
+            send(d[2] / 8);
+        };
+        bind(Embed, {arena, x});
+        [enc setBufferOffset:offsets[0] atIndex:0];
+        [enc setBytes:tokens length:rows * sizeof(*tokens) atIndex:2];
+        send(96, rows);
+        for (unsigned l = 0; l < 44; ++l) {
+            unsigned i = 3 + (l % 22) * 9;
+            uint32_t args[] = {prefix, l, Capacity, 0};
+            rms(i, norm);
+            project(i + 1, norm, q);
+            project(i + 2, norm, k, dims[i + 1][0] == dims[i + 2][0]);
+            project(i + 3, norm, v, dims[i + 2][0] == dims[i + 3][0]);
+            bind(Rotate, {q, k, v, kv});
+            [enc setBytes:args length:sizeof(args) atIndex:4];
+            [enc setBuffer:packed offset:0 atIndex:5];
+            [enc setBuffer:rope offset:0 atIndex:6];
+            send(192, rows);
+            bind(Attention, {packed, kv, context});
+            [enc setBytes:args length:sizeof(args) atIndex:3];
+            send(48, rows);
+            project(i + 4, context, delta);
+            bind(Add, {x, delta});
+            send(rows * 96);
+            rms(i + 5, norm);
+            project(i + 6, norm, gate);
+            project(i + 7, norm, up, dims[i + 6][0] == dims[i + 7][0]);
+            bind(Swi, {gate, up});
+            send(rows * 336);
+            project(i + 8, gate, delta);
+            bind(Add, {x, delta});
+            send(rows * 96);
+            if (audit || (features && (l == 1 || l == 10 || l == 22 || l == 32 || l == 40))) {
+                bind(Tap, {x, taps});
+                [enc setBytes:&l length:4 atIndex:2];
+                send(96, rows);
+            }
+            if (l == 21) {
+                rms(1, norm);
+                std::swap(x, norm);
+            }
+        }
+        rms(1, norm);
+        project(2, norm, logits);
+        bind(Max, {logits, ids});
+        send(rows);
+        [enc endEncoding];
+        [cmd commit];
+        if (prepare)
+            prepare(ctx);
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted)
+            return false;
+        memcpy(next, ids.contents, rows * 4);
+        if (audit) {
+            memcpy(audit, logits.contents, rows * 166144 * 4);
+            memcpy(audit + rows * 166144, taps.contents, rows * 44 * 3072 * 4);
+        }
+        if (features) {
+            const unsigned layers[] = {1, 10, 22, 32, 40};
+            auto base = static_cast<const float *>(taps.contents);
+            for (unsigned t = 0; t < rows; ++t)
+                for (unsigned l : layers) {
+                    memcpy(features, base + (t * 44 + l) * 3072, 3072 * 4);
+                    features += 3072;
+                }
+        }
+        return true;
+    }
+};
+
+extern "C" Graph *oxe_graph_open(const char *source, const Tensor *weights, const float *angles,
+                                 void *mapping, size_t length) {
+    @autoreleasepool {
+        std::unique_ptr<Graph> g(new (std::nothrow) Graph{});
+        return g && g->setup(source, weights, angles, mapping, length) ? g.release() : nullptr;
+    }
+}
+extern "C" bool oxe_graph_run(Graph *g, const uint32_t *tokens, unsigned rows, unsigned prefix,
+                              uint32_t *next, float *logits, float *features, void *ctx,
+                              void (*prepare)(void *)) {
+    @autoreleasepool {
+        return g->run(tokens, rows, prefix, next, logits, features, ctx, prepare);
+    }
+}
+extern "C" void oxe_graph_drop(Graph *g) { delete g; }
+
+// Optional phase handoff, before the first GPU verify. CPU exports each
+// plane in [head][position][4 Q8_0 blocks] order. No in-flight commands.
+extern "C" void oxe_graph_seed(Graph *g, unsigned layer, unsigned n, const uint8_t *k,
+                               const uint8_t *v) {
+    auto dst = static_cast<uint8_t *>(g->kv.contents) + layer * Capacity * 64 * 34;
+    for (unsigned t = 0; t < n; ++t) {
+        for (unsigned h = 0; h < 8; ++h) {
+            size_t src = (h * n + t) * 136;
+            memcpy(dst + h * 136, k + src, 136);
+            memcpy(dst + (8 + h) * 136, v + src, 136);
+        }
+        dst += 64 * 34;
+    }
+}
