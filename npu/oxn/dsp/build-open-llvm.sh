@@ -6,11 +6,13 @@ export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
 bin=$HOME/.local/opt/oxe-open-llvm-hexagon/bin
 out=
+lab=0
 while (($#)); do
     case $1 in
         --llvm-bin) bin=${2:?missing LLVM bin directory}; shift 2 ;;
         --out) out=${2:?missing output directory}; shift 2 ;;
-        -h|--help) echo "Usage: $0 [--llvm-bin DIR] --out DIR"; exit ;;
+        --jit-lab) lab=1; shift ;;
+        -h|--help) echo "Usage: $0 [--llvm-bin DIR] [--jit-lab] --out DIR"; exit ;;
         *) echo "Unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -28,6 +30,7 @@ cc=("$bin/clang" -target hexagon-unknown-elf -mv73 -mhvx -mhvx-length=128B -mhmx
     -O2 -fno-strict-aliasing -fPIC -G0 -std=gnu11 -fvisibility=hidden -DNDEBUG -fno-stack-protector -ffreestanding -nostdinc
     -isystem "$("$bin/clang" -print-resource-dir)/include"
     -I"$work" -I"$abi" -I"$here" -I"$here/ggml" -I"$here/../common")
+if ((lab)); then cc+=(-DOXN_JIT_LAB); fi
 # Resolve existing include names only within this private build.
 redirect_headers() {
     local target=$1 name
@@ -96,10 +99,17 @@ needed=$(readelf -d "$so" | awk '/NEEDED/ {print $5}' | sort)
 [[ $needed == $'[libc.so]\n[libgcc.so]' ]] || { echo "Unexpected dependencies $needed" >&2; exit 1; }
 readelf --dyn-syms -W "$so" >"$work/symbols"
 awk '$7=="UND" && NF>7 {print $8}' "$work/symbols" | sort -u >"$work/imports"
-unknown=$(comm -23 "$work/imports" "$abi/imports.txt")
+cp "$abi/imports.txt" "$work/allowed"
+if ((lab)); then printf "%s\n" dlopen dlsym dlclose >>"$work/allowed"; fi
+unknown=$(comm -23 "$work/imports" <(sort "$work/allowed"))
 [[ -z $unknown ]] || { echo "Unverified firmware imports: $unknown" >&2; exit 1; }
 awk '$7!="UND" && $5=="GLOBAL" {print $8}' "$work/symbols" | grep -x oxn_skel_handle_invoke
 "$bin/llvm-objdump" -d --mcpu=hexagonv73 --mattr=+hvxv73,+hvx-length128b,+hmx "$so" |
     python3 -I "$abi/audit.py"
-mv "$so" "$out/$name"
+if ((lab)); then
+    # Never replace an installed skeleton, even if --out points at it.
+    ln -T "$so" "$out/$name"
+else
+    mv "$so" "$out/$name"
+fi
 sha256sum "$out/$name"
