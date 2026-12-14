@@ -1,4 +1,4 @@
-use audio_realtime::s2::Model;
+use audio_realtime::s2::{Depth, Model};
 use std::{path::Path, time::Instant};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -21,16 +21,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut cpus = sched::online_allowed_cpus();
     cpus.truncate(8);
     let pool = sched::Pool::new(&cpus, std::time::Duration::from_micros(200))?;
-    let start = Instant::now();
-    let mut last = start;
-    model.generate(&pool, &prompt, frames, |codes| {
-        let now = Instant::now();
-        println!(
-            "frame_ms={:.3} codes={codes:?}",
-            (now - last).as_secs_f64() * 1000.
-        );
-        last = now;
-        true
-    })?;
+    let mut reference = None;
+    for mode in [Depth::Serial, Depth::Paired, Depth::Verify] {
+        let mut output = Vec::new();
+        let start = Instant::now();
+        let mut last = start;
+        model.generate(&pool, &prompt, frames, mode, |codes| {
+            output.push(codes);
+            let now = Instant::now();
+            println!(
+                "{mode:?} frame_ms={:.3} codes={codes:?}",
+                (now - last).as_secs_f64() * 1000.
+            );
+            last = now;
+            true
+        })?;
+        if let Some(v) = &reference {
+            if v != &output {
+                return Err("Q8 parity failure".into());
+            }
+        } else if output.is_empty() {
+            return Err("no frames before end token".into());
+        } else {
+            reference = Some(output);
+        }
+    }
     Ok(())
 }

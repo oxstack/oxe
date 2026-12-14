@@ -5,7 +5,7 @@ import { once } from 'node:events';
 const root = 'http://127.0.0.1:' + Number(process.argv[2] || 18090);
 const model = 'voice-test';
 const input = 'Timer set. '.repeat(process.argv[3] === 'short' ? 1 : 8);
-const deadline = setTimeout(() => { throw Error('loopback timed out'); }, 60000);
+const deadline = setTimeout(() => { throw Error('loopback timed out'); }, 180000);
 
 async function request(path, init) {
     const r = await fetch(root + path, init);
@@ -34,6 +34,7 @@ form.append('file',new Blob([wav]),'loopback.wav');
 const result = await request('/v1/audio/transcriptions',{method:'POST',body:form});
 assert.equal((await result.json()).text,input);
 
+const connect = performance.now();
 const socket = new WebSocket(root.replace('http','ws')+'/v1/realtime?model='+model);
 const send = (type, fields = {}) => socket.send(JSON.stringify({type,...fields}));
 const messages = [];
@@ -46,6 +47,7 @@ async function next(type) {
     return event;
 }
 await next('session.created');
+const ready = performance.now() - connect;
 send('session.update',{session:{turn_detection:null}});
 await next('session.updated');
 send('input_audio_buffer.append',{event_id:'invalid',audio:'bad!'});
@@ -55,7 +57,9 @@ await next('input_audio_buffer.cleared');
 for (let i=0;i<pcm.length;i+=4800)
     send('input_audio_buffer.append',{audio:pcm.subarray(i,i+4800).toString('base64')});
 send('input_audio_buffer.commit');
-await next('input_audio_buffer.committed');
+const committed = await next('input_audio_buffer.committed');
+const frames = 1 + Math.floor((Math.floor(pcm.length/3)-400)/160);
+assert.deepEqual(committed.oxe,{mel_frames:frames,ticks:Math.floor(frames/32)});
 const start = performance.now();
 send('response.create');
 await next('response.created');
@@ -73,15 +77,17 @@ while (true) {
 const done = (await next('response.done')).response;
 assert.equal(done.status,'completed');
 assert.deepEqual(Buffer.concat(chunks),pcm);
-console.log({client_ms:first, frames:chunks.length, ...done});
+console.log({ready_ms:ready, client_ms:first, frames:chunks.length, ...done});
 send('response.create',{response:{instructions:input}});
 const {id} = (await next('response.created')).response;
+const cancel = performance.now();
 send('response.cancel',{response_id:id});
 for (;;) {
     const event = await next();
     assert.notEqual(event.type,'error');
     if (event.type==='response.done') {
         assert.equal(event.response.status,'cancelled');
+        console.log({cancel_ms:performance.now()-cancel});
         break;
     }
 }

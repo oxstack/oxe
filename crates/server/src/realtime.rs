@@ -311,8 +311,9 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
     events
         .send(json!({"type":"session.created","session":config}))
         .await?;
+    let mut listener = audio_realtime::listener::Listener::default();
     let mut pcm = Vec::new();
-    let mut committed = None;
+    let mut committed: Option<String> = None;
     let mut active: Option<Output> = None;
     loop {
         let msg = tokio::select! {
@@ -338,7 +339,14 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
                 let _ = events.socket.flush().await;
                 return Ok(());
             }
-            Message::Ping(_) | Message::Pong(_) => continue,
+            Message::Ping(_) => {
+                timeout(STALL, events.socket.flush())
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                continue;
+            }
+            Message::Pong(_) => continue,
             Message::Text(s) => serde_json::from_str(&s).unwrap_or_default(),
             _ => Value::Null,
         };
@@ -374,6 +382,7 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
                             && pcm.len() + b.len() <= 2 * samples(MAX_FRAMES)
                     })
                 {
+                    listener.append(b.as_chunks::<2>().0, |_| {});
                     pcm.extend(b);
                     continue;
                 }
@@ -381,6 +390,7 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
             }
             "input_audio_buffer.clear" => {
                 pcm.clear();
+                listener.clear();
                 events
                     .send(json!({"type":"input_audio_buffer.cleared"}))
                     .await?;
@@ -389,9 +399,11 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
             "input_audio_buffer.commit" if committed.is_none() => match transcribe(&pcm) {
                 Ok(text) if audio_realtime::validate(&text).is_ok() => {
                     pcm.clear();
+                    let frames = listener.frames();
+                    listener.clear();
                     let item = format!("in_{}", events.seq);
                     events
-                        .send(json!({"type":"input_audio_buffer.committed","item_id":item}))
+                        .send(json!({"type":"input_audio_buffer.committed","item_id":item,"oxe":{"mel_frames":frames,"ticks":frames/32}}))
                         .await?;
                     committed = Some(text);
                     continue;
@@ -406,7 +418,7 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
                 let input = if let Some(s) = v["response"].get("instructions") {
                     s.as_str().map(str::to_owned)
                 } else {
-                    committed.take()
+                    committed.clone()
                 };
                 if let Some(text) = input.filter(|s| audio_realtime::validate(s).is_ok()) {
                     let id = format!("resp_{}", events.seq);
@@ -424,6 +436,9 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
                             }
                         },
                     };
+                    if v["response"].get("instructions").is_none() {
+                        committed = None;
+                    }
                     events.send(json!({"type":"response.created","response":{"id":out.id,"status":"in_progress"}})).await?;
                     let mut transcript = out.event("response.audio_transcript.delta");
                     transcript["delta"] = text.clone().into();

@@ -69,31 +69,53 @@ impl Matrix {
             .map(|&v| v as f32 * self.scales[r])
             .collect()
     }
-    fn project(&self, x: &[f32], pool: &Pool, rows: std::ops::Range<usize>) -> Vec<f32> {
-        assert_eq!(x.len(), self.cols);
-        let mut q = vec![0; x.len()];
-        let scale = quantize(x, &mut q);
-        // One writer per output row. Pool::run joins all the workers
-        // before reading their results, preserving serial reduction order.
-        let out: Vec<_> = (0..rows.len()).map(|_| AtomicU32::new(0)).collect();
+    fn project(
+        &self,
+        inputs: &[&[f32]],
+        pool: &Pool,
+        rows: std::ops::Range<usize>,
+    ) -> Vec<Vec<f32>> {
+        let q: Vec<_> = inputs
+            .iter()
+            .map(|x| {
+                assert_eq!(x.len(), self.cols);
+                let mut q = vec![0; self.cols];
+                let scale = quantize(x, &mut q);
+                (q, scale)
+            })
+            .collect();
+        let out: Vec<Vec<_>> = inputs
+            .iter()
+            .map(|_| (0..rows.len()).map(|_| AtomicU32::new(0)).collect())
+            .collect();
+        // A worker owns the same rows across all input positions. Consume
+        // the weight row while hot, preserving the serial dot reduction.
         pool.run(|ctx| {
-            let step = out.len().div_ceil(ctx.nthreads);
+            let step = rows.len().div_ceil(ctx.nthreads);
             let start = ctx.tid * step;
-            for (i, cell) in out.iter().enumerate().skip(start).take(step) {
+            for i in start..(start + step).min(rows.len()) {
                 let row = rows.start + i;
-                let v = dot(self.row(row), &q) as f32 * scale * self.scales[row];
-                cell.store(v.to_bits(), Ordering::Relaxed);
+                let w = self.row(row);
+                for ((x, scale), dst) in q.iter().zip(&out) {
+                    let v = dot(w, x) as f32 * scale * self.scales[row];
+                    dst[i].store(v.to_bits(), Ordering::Relaxed);
+                }
             }
         });
         out.into_iter()
-            .map(|v| f32::from_bits(v.into_inner()))
+            .map(|row| {
+                row.into_iter()
+                    .map(|v| f32::from_bits(v.into_inner()))
+                    .collect()
+            })
             .collect()
     }
     fn logits(&self, x: &[f32], pool: &Pool, slow: bool) -> usize {
         let start = if slow { FIRST } else { 0 };
-        let logits = self.project(x, pool, start..start + BOOK);
+        let mut rows = self.project(&[x], pool, start..start + BOOK);
+        let logits = rows.pop().unwrap();
         let mut best = if slow {
-            (END, self.project(x, pool, END..END + 1)[0])
+            (END, self.project(&[x], pool, END..END + 1)[0][0])
         } else {
             (0, f32::NEG_INFINITY)
         };
@@ -284,6 +306,13 @@ impl Cache {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Depth {
+    Serial,
+    Paired,
+    Verify,
+}
+
 pub struct Model {
     tensors: Tensors,
 }
@@ -331,35 +360,111 @@ impl Model {
         };
         v
     }
-    fn step(&self, pool: &Pool, prefix: &str, cache: &mut [Cache], mut x: Vec<f32>) -> Vec<f32> {
+    fn batch(
+        &self,
+        pool: &Pool,
+        prefix: &str,
+        cache: &mut [Cache],
+        mut inputs: Vec<Vec<f32>>,
+    ) -> Vec<Vec<f32>> {
         for (i, kv) in cache.iter_mut().enumerate() {
             let key = |name: &str| format!("{prefix}.layers.{i}.{name}.weight");
             let gamma = |name: &str| self.gamma(&key(name));
-            let project = |name: &str, z: &[f32]| {
+            let project = |name: &str, z: &[Vec<f32>]| {
                 let m = self.matrix(&key(name));
-                m.project(z, pool, 0..m.scales.len())
+                let refs: Vec<_> = z.iter().map(Vec::as_slice).collect();
+                m.project(&refs, pool, 0..m.scales.len())
             };
-            let mut z = x.clone();
-            rms(&mut z, gamma("attention_norm"));
-            let mut qkv = project("attention.wqkv", &z);
+            let mut z = inputs.clone();
+            let att_norm = gamma("attention_norm");
+            for row in &mut z {
+                rms(row, att_norm);
+            }
             let g =
                 (prefix == SLOW).then(|| (gamma("attention.q_norm"), gamma("attention.k_norm")));
-            let att = kv.attend(&mut qkv, g);
-            for (r, v) in x.iter_mut().zip(project("attention.wo", &att)) {
+            let att: Vec<_> = project("attention.wqkv", &z)
+                .into_iter()
+                .map(|mut row| kv.attend(&mut row, g))
+                .collect();
+            for (r, v) in inputs
+                .iter_mut()
+                .flatten()
+                .zip(project("attention.wo", &att).into_iter().flatten())
+            {
                 *r += v;
             }
-            z.clone_from(&x);
-            rms(&mut z, gamma("ffn_norm"));
+            z.clone_from(&inputs);
+            let ffn_norm = gamma("ffn_norm");
+            for row in &mut z {
+                rms(row, ffn_norm);
+            }
             let mut gate = project("feed_forward.w1", &z);
-            for (v, u) in gate.iter_mut().zip(project("feed_forward.w3", &z)) {
+            for (v, u) in gate
+                .iter_mut()
+                .flatten()
+                .zip(project("feed_forward.w3", &z).into_iter().flatten())
+            {
                 *v = *v / (1. + (-*v).exp()) * u;
             }
-            for (r, v) in x.iter_mut().zip(project("feed_forward.w2", &gate)) {
+            for (r, v) in inputs
+                .iter_mut()
+                .flatten()
+                .zip(project("feed_forward.w2", &gate).into_iter().flatten())
+            {
                 *r += v;
             }
         }
-        rms(&mut x, self.gamma(&format!("{prefix}.norm.weight")));
-        x
+        let g = self.gamma(&format!("{prefix}.norm.weight"));
+        for row in &mut inputs {
+            rms(row, g);
+        }
+        inputs
+    }
+
+    // Position zero and the slow winner are both known. Additional
+    // positions can be verified together, but only a matching prefix
+    // and the target correction may influence subsequent rows.
+    fn depth(
+        &self,
+        pool: &Pool,
+        state: Vec<f32>,
+        primary: usize,
+        draft: Option<[usize; 10]>,
+        mode: Depth,
+    ) -> [usize; 10] {
+        let fast = self.matrix("audio_decoder.embeddings.weight");
+        let head = self.matrix("audio_decoder.output.weight");
+        let mut cache: [Cache; 4] = std::array::from_fn(|_| Cache::default());
+        let mut codes = [0; 10];
+        codes[0] = primary;
+        let mut pos = 1;
+        let mut prefix = vec![state];
+        if mode == Depth::Serial {
+            self.batch(pool, FAST, &mut cache, std::mem::take(&mut prefix));
+        }
+        while pos < 10 {
+            let skip = prefix.len();
+            prefix.push(fast.embed(codes[pos - 1]));
+            if let Some(d) = draft {
+                for &id in d.iter().take(9).skip(pos).take(2) {
+                    prefix.push(fast.embed(id));
+                }
+            }
+            let rows = self.batch(pool, FAST, &mut cache, std::mem::take(&mut prefix));
+            for row in rows.iter().skip(skip) {
+                let token = head.logits(row, pool, false);
+                codes[pos] = token;
+                let miss = draft.is_some_and(|d| d[pos] != token);
+                pos += 1;
+                if miss {
+                    for kv in &mut cache {
+                        kv.rows.truncate(pos);
+                    }
+                    break;
+                }
+            }
+        }
+        codes
     }
     /// Greedy generation for a pre-tokenized prompt without reference audio.
     /// No cross-call reuse. Cap KV to 1024 positions for the research runner.
@@ -368,6 +473,7 @@ impl Model {
         pool: &Pool,
         prompt: &[usize],
         limit: usize,
+        mode: Depth,
         mut emit: impl FnMut([usize; 10]) -> bool,
     ) -> io::Result<()> {
         if prompt.is_empty()
@@ -379,25 +485,35 @@ impl Model {
         }
         let text = self.matrix("text_model.model.embeddings.weight");
         let audio = self.matrix("audio_decoder.codebook_embeddings.weight");
-        let fast = self.matrix("audio_decoder.embeddings.weight");
-        let head = self.matrix("audio_decoder.output.weight");
+
         let mut slow: [Cache; 36] = std::array::from_fn(|_| Cache::default());
         let mut state = Vec::new();
-        for &token in prompt {
-            state = self.step(pool, SLOW, &mut slow, text.embed(token));
+        for chunk in prompt.chunks(if mode == Depth::Serial { 1 } else { 8 }) {
+            state = self
+                .batch(
+                    pool,
+                    SLOW,
+                    &mut slow,
+                    chunk.iter().map(|&token| text.embed(token)).collect(),
+                )
+                .pop()
+                .unwrap();
         }
+        let mut draft = None;
         for frame in 0..limit {
             let primary = text.logits(&state, pool, true);
             if primary == END {
                 break;
             }
-            let mut codes = [0; 10];
-            codes[0] = primary - FIRST;
-            let mut depth: [Cache; 4] = std::array::from_fn(|_| Cache::default());
-            self.step(pool, FAST, &mut depth, state.clone());
-            for i in 1..10 {
-                let row = self.step(pool, FAST, &mut depth, fast.embed(codes[i - 1]));
-                codes[i] = head.logits(&row, pool, false);
+            let codes = self.depth(
+                pool,
+                std::mem::take(&mut state),
+                primary - FIRST,
+                draft,
+                mode,
+            );
+            if mode == Depth::Verify {
+                draft = Some(codes);
             }
             if !emit(codes) {
                 break;
@@ -409,7 +525,7 @@ impl Model {
                         *v += r;
                     }
                 }
-                state = self.step(pool, SLOW, &mut slow, x);
+                state = self.batch(pool, SLOW, &mut slow, vec![x]).pop().unwrap();
             }
         }
         Ok(())

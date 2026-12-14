@@ -333,9 +333,10 @@ pub fn loopback_full(
     validate(text).map_err(std::io::Error::other)?;
     let mut decoder = Decoder::default();
     let mut i = 0;
-    model.generate(pool, &[151677], text.len(), |codes| {
+    model.generate(pool, &[151677], text.len(), s2::Depth::Paired, |codes| {
         let data = decoder.frame(codes, i, text.as_bytes()[i]);
         i += 1;
         emit(data)
     })
 }
+pub mod listener;

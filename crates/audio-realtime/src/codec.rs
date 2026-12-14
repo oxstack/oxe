@@ -106,12 +106,20 @@ mod tests {
     #[test]
     fn split_matches_contiguous() {
         for stride in STRIDES {
-            let mut joined = Stage::default();
             let mut split = Stage::default();
             let mut expected = vec![[0.; 8]; stride * 3];
             let inputs = [[1.; 8], [0.; 8], [-0.5; 8]];
-            for (v, out) in inputs.into_iter().zip(expected.chunks_exact_mut(stride)) {
-                joined.expand(v, out);
+            // Offline reference with direct indexing, no ring or carry.
+            let mut history = vec![0.; 9 + expected.len()];
+            for (i, row) in expected.iter_mut().enumerate() {
+                let n = i / stride;
+                let j = i % stride;
+                let w = (j + 1) as f32 / stride as f32;
+                let prev = if n == 0 { 0. } else { inputs[n - 1][0] };
+                row.fill(inputs[n][0] * w + prev * (1. - w));
+                history[9 + i] = row[0];
+                let h = row[0] + 0.1 * (history[i + 8] + history[i + 6] + history[i]);
+                row[0] = h + h.sin().powi(2);
             }
             let mut frame = vec![[0.; 8]; stride];
             for (i, v) in inputs.into_iter().enumerate() {
