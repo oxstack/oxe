@@ -1,0 +1,70 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// One invocation per weight row and four interleaved Q8_K activations.
+layout(local_size_x = 128) in;
+layout(binding = 0, std430) readonly buffer Input {
+    uint groupsX, groupsY, groupsZ;
+    uint rows, lanes, nb, q4, offset;
+    int x[];
+};
+layout(binding = 1, std430) readonly buffer Weights { uint w[]; };
+layout(binding = 2, std430) writeonly buffer Output { float y[]; };
+
+void main() {
+    uint row = gl_GlobalInvocationID.x, t = gl_GlobalInvocationID.y * 4;
+    if (row >= rows || t >= lanes)
+        return;
+    uint r = row % 8, shift = 8 * (r % 4);
+    precise vec4 total = vec4(0);
+    for (uint b = 0; b < nb; ++b) {
+        uint a = (t / 4 * nb + b) * 292;
+        uint base = offset + (row / 8 * nb + b) * (q4 != 0 ? 288 : 420);
+        vec4 dx = intBitsToFloat(ivec4(x[a], x[a + 1], x[a + 2], x[a + 3]));
+        ivec4 sum = ivec4(0);
+        if (q4 != 0) {
+            ivec4 bias = ivec4(0);
+            [[unroll]] for (uint s = 0; s < 8; ++s) {
+                uint meta = base + 8 + 3 * s;
+                uint sc = w[meta] >> shift, mn = w[meta + 1] >> shift, ext = w[meta + 2] >> shift;
+                sc = r < 4 ? sc & 63 : ((sc >> 2) & 48) | (ext & 15);
+                mn = r < 4 ? mn & 63 : ((mn >> 2) & 48) | ((ext >> 4) & 15);
+                ivec4 acc = ivec4(0);
+                [[unroll]] for (uint j = 0; j < 8; ++j) {
+                    uint packed = w[base + 32 + s / 2 * 64 + j / 2 * 16 + r * 2 + j % 2];
+                    uint codes = (packed >> (4 * (s % 2))) & 0x0f0f0f0fu;
+                    [[unroll]] for (uint i = 0; i < 4; ++i)
+                        acc[i] += dotPacked4x8EXT(codes, x[a + 4 + s * 32 + j / 2 * 8 + i * 2 + j % 2]);
+                }
+                sum += int(sc) * acc;
+                [[unroll]] for (uint i = 0; i < 4; ++i) {
+                    int bs = x[a + 260 + s / 2 * 8 + i * 2 + s % 2];
+                    bias[i] += int(mn) * (bitfieldExtract(bs, 0, 16) + (bs >> 16));
+                }
+            }
+            total -= vec4(bias) * (unpackHalf2x16(w[base + 4 + r / 2])[r % 2] * dx);
+        } else {
+            [[unroll]] for (uint s = 0; s < 16; ++s) {
+                int scale = bitfieldExtract(int(w[base + 4 + 2 * s + r / 4]), int(shift), 8);
+                ivec4 acc = ivec4(0);
+                [[unroll]] for (uint j = 0; j < 4; ++j) {
+                    uint pos = (s % 2) * 32 + (j / 2) * 16 + r * 2 + j % 2;
+                    uint lo = w[base + 36 + (s / 8) * 128 + ((s / 2) % 2) * 64 + pos];
+                    uint hi = w[base + 292 + (s / 8) * 64 + pos];
+                    uint codes = ((lo >> (4 * ((s / 4) % 2))) & 0x0f0f0f0fu) |
+                                 (((hi >> (2 * ((s / 2) % 4))) & 0x03030303u) << 4);
+                    [[unroll]] for (uint i = 0; i < 4; ++i)
+                        acc[i] += dotPacked4x8EXT(codes, x[a + 4 + s * 16 + j / 2 * 8 + i * 2 + j % 2]);
+                }
+                [[unroll]] for (uint i = 0; i < 4; ++i)
+                    acc[i] -=
+                        32 * bitfieldExtract(x[a + 260 + s / 4 * 8 + i * 2 + s / 2 % 2], int(s % 2 * 16), 16);
+                sum += scale * acc;
+            }
+        }
+        // Dense i8mm uses non-contracted vmlsq followed by vmlaq.
+        total += vec4(sum) * (unpackHalf2x16(w[base + r / 2])[r % 2] * dx);
+    }
+    for (uint i = 0; i < 4; ++i)
+        y[(t + i) * rows + row] = total[i];
+}

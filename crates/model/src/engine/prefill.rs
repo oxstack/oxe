@@ -3652,7 +3652,7 @@ impl<'a> Engine<'a> {
                 let rb = q.act().bytes(k);
                 let full = n - n % 4;
                 #[cfg(feature = "hyperdrive")]
-                let skip = if self.gpu.enabled && c0 == 0 && !op.npu {
+                let skip = if self.gpu.enabled && n < 128 && c0 == 0 && !op.npu {
                     self.gpu.dense(w, full, c1, op.act, op.out, op.os)
                 } else {
                     0
@@ -3711,21 +3711,65 @@ impl<'a> Engine<'a> {
         let ctr = step_ctr(pf, ts);
         let next = || ctr.fetch_add(1, Relaxed);
         let total: usize = ops.iter().map(|o| o.units()).sum();
-        loop {
-            let mut u = next();
-            if u >= total {
-                break;
-            }
-            for op in ops {
-                if u < op.units() {
-                    let c0 = u * op.cu;
-                    let c1 = (c0 + op.cu).min(op.w.rows);
-                    self.dense_unit(op, n, c0, c1);
-                    break;
+        #[cfg(feature = "hyperdrive")]
+        let reserved = if self.gpu.enabled
+            && (128..=2048).contains(&n)
+            && self.npu_prefill.is_none()
+            && !cfg!(feature = "f32-reference")
+            && ops.first().is_some_and(|op| {
+                op.cu == CU
+                    && !op.npu
+                    && op.w.rows >= 1024
+                    && op.w.k <= 4096
+                    && op.w.n_expert == 1
+                    && matches!(
+                        op.w.layout,
+                        crate::weights::Layout::Packed(
+                            kernels_sys::QType::Q4K | kernels_sys::QType::Q6K
+                        )
+                    )
+                    && !self.ws.streams(&op.w, self.n_slots)
+            }) {
+            (ops[0].w.rows / 8 / CU).min(4)
+        } else {
+            0
+        };
+        #[cfg(not(feature = "hyperdrive"))]
+        let reserved = 0;
+        let drain = |mut u: usize| {
+            while u < total {
+                if u >= reserved {
+                    for op in ops {
+                        if u < op.units() {
+                            let c0 = u * op.cu;
+                            self.dense_unit(op, n, c0, (c0 + op.cu).min(op.w.rows));
+                            break;
+                        }
+                        u -= op.units();
+                    }
                 }
-                u -= op.units();
+                u = next();
             }
+        };
+        let first = next();
+        #[cfg(feature = "hyperdrive")]
+        if first == 0 && reserved != 0 {
+            let op = &ops[0];
+            let rows = reserved * CU;
+            // SAFETY: only ticket zero owns the prefix. Every other worker
+            // skips it, including when submission or parity checks fail.
+            if !unsafe {
+                self.gpu
+                    .overlap(&op.w, rows, n, op.act, op.out, op.os, op.add, || {
+                        drain(next())
+                    })
+            } {
+                self.dense_unit(op, n, 0, rows);
+                drain(next());
+            }
+            return;
         }
+        drain(first);
     }
 
     fn dense(

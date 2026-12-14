@@ -243,6 +243,8 @@ kernel_decls! {
         n_regions: c_int,
         ple: *const FgPle,
     ) -> *mut FgModel;
+    #[cfg(feature = "hyperdrive")]
+    fn fg_set_prefill_target(m: *mut FgModel, target: *const c_void);
     fn fg_model_free(m: *mut FgModel);
     fn fg_ctx_new_kv(m: *mut FgModel, n_ctx: u32, kv_v_q4: c_int) -> *mut FgCtx;
     fn fg_ctx_new_kv_paged(
@@ -494,6 +496,8 @@ pub(crate) fn tensor_in_mapping(off: u64, bytes: u64, len: usize) -> Result<(), 
 }
 
 pub struct GraphModel {
+    #[cfg(feature = "hyperdrive")]
+    _prefill: Option<Box<::model::QwenTarget>>,
     #[cfg(feature = "hyperdrive")]
     _triple: Option<std::sync::Arc<::model::QwenTarget>>,
     pub(crate) m: *mut FgModel,
@@ -956,7 +960,20 @@ impl GraphModel {
         if m.is_null() {
             return Err("fg_model_new failed".into());
         }
+        #[cfg(feature = "hyperdrive")]
+        let prefill = if ple.qwen4_35b != 0 {
+            ::model::QwenTarget::for_prefill().map(Box::new)
+        } else {
+            None
+        };
+        #[cfg(feature = "hyperdrive")]
+        if let Some(target) = prefill.as_deref() {
+            // SAFETY: stable allocation, released after fg_model_free.
+            unsafe { fg_set_prefill_target(m, std::ptr::from_ref(target).cast()) };
+        }
         Ok(GraphModel {
+            #[cfg(feature = "hyperdrive")]
+            _prefill: prefill,
             #[cfg(feature = "hyperdrive")]
             _triple: if ple.qwen4_35b != 0 {
                 crate::triple::attach()
