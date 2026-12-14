@@ -198,18 +198,34 @@ entry oxe_w2_q8k
 .Lreduce:
 .macro pack_q8k extrema=0,table=0
 .if \extrema
-    // Negative and positive extrema already reduced. Scan only for
+    // Negative and positive extrema already reduced. Scan for
     // opposite-sign ties, where the first occurrence selects the sign.
     fneg s2,s1
     fcmp s0,s2
     fcsel s0,s0,s1,ge
+    b.vs .Lunordered\@
     b.ne 4f
-.else
+    b .Ltie\@
+.Lunordered\@:
+    // FABS clears the sign of a NaN. Match the reference's four
+    // independent chains as well, since NaN payload order is observable.
+    mov x4,x0
+    movi v0.4s,0
+    movi v1.4s,0
+    movi v2.4s,0
+    movi v3.4s,0
+.Labs\@:
+    ldp q4,q5,[x4],32
+    ldp q6,q7,[x4],32
+    absmax16
+    cmp x4,x3
+    b.ne .Labs\@
+.endif
     fmax v0.4s, v0.4s, v1.4s
     fmax v2.4s, v2.4s, v3.4s
     fmax v0.4s, v0.4s, v2.4s
     fmaxv s0, v0.4s
-.endif
+.Ltie\@:
     fcmp s0, #0.0
     b.eq 7f
     b.vs 4f

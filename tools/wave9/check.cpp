@@ -1,6 +1,8 @@
 #define WAVE9_CHECK
 #include "../wave8/check.cpp"
 
+extern "C" void oxe_w9_gu4(const void *, const void *, const void *, float *, int, int);
+extern "C" decltype(oxe_w9_gu4) oxe_w9_gu6;
 extern "C" void oxe_w9_v2_gu6(const void *, const void *, const void *, float *, int, int);
 extern "C" void oxe_w7_dense6(const void *, const void *, float *, size_t, size_t);
 extern "C" void oxe_vl_q4k_1lane(int, float *, const void *, const void *, int);

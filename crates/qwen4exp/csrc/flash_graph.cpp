@@ -1176,8 +1176,10 @@ static inline void fg_prfm_kv_row(const void * p, size_t bytes) {
 #ifdef FG_WAVE8
 #include "wave8.inc"
 extern "C" bool oxe_w6_split_quant();
-extern "C" void oxe_w9_gu4(const void *, const void *, const void *, float *, int, int);
-extern "C" decltype(oxe_w9_gu4) oxe_w9_gu6;
+extern "C" void oxe_w10_gu4(const void *, const void *, const void *, float *, void *, int);
+extern "C" decltype(oxe_w10_gu4) oxe_w10_gu6;
+extern "C" void oxe_w10_lanes(int, const void *, const void *, const void *const *,
+                              float *const *, float *const *, void *const *, int, int);
 extern "C" void fg_w9_qk2(const uint8_t *, const uint8_t *, const void *, const void *, void *, uint32_t);
 #endif
 static inline void qwen4_attn_block_gqa(
@@ -4958,13 +4960,50 @@ void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
     }
     if ((int64_t) act.size() < ff) act.resize((size_t) ff);
 
+#ifdef FG_WAVE8
+    // Keep the existing down batch and its output order. Equal routes
+    // inside this worker's batch can also share the gate/up unpack.
+    const void *gates[16], *ups[16], *inputs[16];
+    if (fused && n_tokens > 1 && qg.size() < n_tokens * qg_rb)
+        qg.resize(n_tokens * qg_rb);
+    auto project = [&] {
+        for (int i = 0; i < batch.count; ++i) {
+            if (!gates[i]) continue;
+            const void *a[16];
+            void *out[16];
+            int m = 0;
+            for (int j = i; j < batch.count; ++j) {
+                if (gates[i] != gates[j] || ups[i] != ups[j]) continue;
+                a[m] = inputs[j];
+                out[m++] = qd.data() + j * qd_rb;
+                if (j != i) gates[j] = nullptr;
+            }
+            if (m == 1) {
+                (wg->type == GGML_TYPE_Q4_K ? oxe_w10_gu4 : oxe_w10_gu6)(
+                    gates[i], ups[i], a[0], act.data(), out[0], 64);
+                continue;
+            }
+            // At most 16 x 256 floats per projection. Grow only on repeats.
+            const size_t need = size_t(m) * 256;
+            if (gbuf.size() < need) gbuf.resize(need);
+            if (ubuf.size() < need) ubuf.resize(need);
+            float *g[16], *u[16];
+            for (int j = 0; j < m; ++j) {
+                g[j] = gbuf.data() + j * 256;
+                u[j] = ubuf.data() + j * 256;
+            }
+            oxe_w10_lanes(wg->type == GGML_TYPE_Q4_K ? 4 : 6, gates[i], ups[i], a, g, u, out, m, 2);
+        }
+    };
+#endif
     int64_t cached_t = -1;
     for (int64_t idx = ith; idx < total; idx += nth) {
         const int64_t t = idx / n_used;
         const int64_t u = idx % n_used;
+        auto *input = qg.data() + (fused ? t * qg_rb : 0);
         if (t != cached_t) {
             const float * xt = (const float *) ((const char *) x->data + (size_t) t * x_stride);
-            repack_quant_row(wg->type, xt, qg.data(), n_embd);
+            repack_quant_row(wg->type, xt, input, n_embd);
             if (!same_gu_act) repack_quant_row(wu->type, xt, qu.data(), n_embd);
             cached_t = t;
         }
@@ -4974,7 +5013,9 @@ void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
         const void * pd = (const char *) wd->data + (size_t) e * wd->nb[2];
 #ifdef FG_WAVE8
         if (fused) {
-            (wg->type == GGML_TYPE_Q4_K ? oxe_w9_gu4 : oxe_w9_gu6)(pg, pu, qg.data(), act.data(), 64, 8);
+            gates[batch.count] = pg;
+            ups[batch.count] = pu;
+            inputs[batch.count] = input;
         } else
 #endif
         {
@@ -4985,11 +5026,13 @@ void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
         float * y = (float *) ((char *) dst->data + (size_t) t * dst->nb[2] + (size_t) u * dst->nb[1]);
 #ifdef FG_WAVE8
         if (wide) {
-            repack_quant_row(wd->type, act.data(), qd.data() + batch.count * qd_rb, ff);
+            if (!fused) repack_quant_row(wd->type, act.data(), qd.data() + batch.count * qd_rb, ff);
             batch.panels[batch.count] = pd;
             batch.outputs[batch.count++] = y;
-            if (batch.count == W8Down::capacity || total - idx <= nth)
+            if (batch.count == W8Down::capacity || total - idx <= nth) {
+                if (fused) project();
                 batch.flush(wd->type, qd.data());
+            }
             continue;
         }
 #endif
@@ -7831,6 +7874,20 @@ static inline void fg_gdn_steps_x4_linear(
         if (journal.delta) journal.decay[t * journal.heads] = vgetq_lane_f32(vgs[t], 0);
     }
 #ifdef FG_WAVE8
+    // M=1 never needs the time loop, step table or ping-pong selection.
+    // Hoist dispatch out of all 32 slabs. Keep pending/replay on the general path.
+    if (m == 1 && n == 128 && use_stnp && !pending && q_ptrs && aout_ptrs &&
+        aout_ptrs[0] && fg_wave3_enabled()) {
+        alignas(64) float mid[4 * 128];
+        float *delta = journal.row(0, n);
+        for (int j = 0; j < 128; j += 4) {
+            fg_gdn_prfm_slab4(s_in, j + 4, 128);
+            fg_w3_stream(s_out + j * 128, mid, s_in + j * 128, q_ptrs[0], k_ptrs[0],
+                         v_ptrs[0] + j, aout_ptrs[0] + j, delta ? delta + j : nullptr,
+                         vgetq_lane_f32(vgs[0], 0), b_vals[0], scale);
+        }
+        return;
+    }
     // Only the streaming two-bank verify workload beat the existing
     // L1 slab consistently. Never redirect pending seeds or local replay.
     if (bank_bytes >= 32u * 1024 * 1024 && (m == 4 || m == 8 || m == 16) &&

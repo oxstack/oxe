@@ -455,9 +455,9 @@ static __attribute__((noinline)) void oxe_vl_q6k_run(
 // [0..7] (p = 0..4) and [8..15] (p = 4..NP). Eliminates double Q6_K weight unpack at T = 9..16!
 // Split into noinline small-K (MAX_PRE_NB = 16, ~66 KiB stack), large-K (MAX_PRE_NB = 48, ~203 KiB),
 // and fallback (USE_PRE = false) so small-K calls never touch a 200 KiB stack frame.
-template <int NP, int MAX_PRE_NB, bool USE_PRE>
+template <int NP, int MAX_PRE_NB, bool USE_PRE, bool Fused = false>
 OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
-    int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc
+    int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc, const OxeGateUp *gu = nullptr
 ) {
     const int        nb      = n / QK_K;
 #ifndef KERNELS_SYS_Q6K_ASM
@@ -509,11 +509,13 @@ OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
     const int ng = nc / 8;
     const block_q6_Kx8 * w_base = (const block_q6_Kx8 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
-    if (total_blocks > 1) {
+    if (!Fused && total_blocks > 1) {
         oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + 1);
     }
-    for (int x = 0; x < ng; x++) {
-        const block_q6_Kx8 * w = w_base + (size_t) x * nb;
+    const int groups = Fused ? gu->blocks * 64 : ng;
+    for (int group = 0; group < groups; ++group) {
+        const int x = Fused ? group % 32 : group;
+        const block_q6_Kx8 * w = Fused ? oxe_gu_group(w_base, *gu, group) : w_base + (size_t) x * nb;
         alignas(64) float accf_mem[NP][4][4];
         for (int p = 0; p < NP; p++) {
             for (int q = 0; q < 4; q++) {
@@ -522,7 +524,7 @@ OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
         }
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
-            if (idx + 2 < total_blocks) {
+            if (!Fused && idx + 2 < total_blocks) {
                 oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + idx + 2);
             }
             asm volatile("" : "+m"(accf_mem));
@@ -562,7 +564,7 @@ OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
             for (int q = 0; q < 4; q++) {
                 int32x4_t I_q[NP];
 #ifdef KERNELS_SYS_Q6K_ASM
-                oxe_q6k_dots<NP>(w[b].ql + 16 * q, w[b].qh + 16 * q, w[b].scales + 2 * q,
+                oxe_q6k_dots<NP, Fused>(w[b].ql + 16 * q, w[b].qh + 16 * q, w[b].scales + 2 * q,
                                  xp_blk, I_q);
 #else
                 for (int p = 0; p < NP; p++) {
@@ -642,8 +644,15 @@ OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
         for (int p = 0; p < NP; p++) {
             float32x4_t af[4] = { vld1q_f32(accf_mem[p][0]), vld1q_f32(accf_mem[p][1]),
                                   vld1q_f32(accf_mem[p][2]), vld1q_f32(accf_mem[p][3]) };
-            oxe_vl_store8(af, oa[p] + x * 8, ob[p] ? ob[p] + x * 8 : nullptr);
+            if (Fused && (group & 32)) {
+                float *odd = 2*p+1 < nl ? gu->tmp[2*p+1] + x*8 : nullptr;
+                oxe_vl_store8(af, gu->tmp[2*p] + x*8, odd);
+            } else {
+                oxe_vl_store8(af, oa[p] + x * 8, ob[p] ? ob[p] + x * 8 : nullptr);
+            }
         }
+        if (Fused && group % 64 == 63)
+            oxe_gu_finish(*gu, group / 64, s, nl);
     }
 }
 

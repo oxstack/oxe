@@ -56,6 +56,30 @@ OXE_VL_INLINE void oxe_vl_store8(const float32x4_t * f, float * oa, float * ob) 
 }
 }  // namespace
 
+// Wave 10 reuses the caller's two 256-row scratch panels across both
+// halves of the expert. One activation interleave serves all four panels.
+struct OxeGateUp {
+    int blocks;
+    const void *up;
+    float *const *tmp;
+    void *const *dst;
+};
+extern "C" void oxe_w5_gate(const float *, const float *, void *, size_t, float *);
+
+// Process 32 groups of eight gate rows, then their matching up rows.
+// Only the activation interleave lives across Q8_K block boundaries.
+template<class W>
+OXE_VL_INLINE const W *oxe_gu_group(const W *gate, const OxeGateUp &gu, int group) {
+    const W *panel = group & 32 ? static_cast<const W *>(gu.up) : gate;
+    return panel + ((group >> 6)*32 + group%32)*8;
+}
+
+static inline void oxe_gu_finish(const OxeGateUp &gu, int half, float *const *g, int m) {
+    alignas(64) float tile[256];
+    for (int i = 0; i < m; ++i)
+        oxe_w5_gate(g[i], gu.tmp[i], (uint8_t *)gu.dst[i] + half * 292, 256, tile);
+}
+
 #define OXE_VL_HAVE 1
 #if !defined(OXE_VL_ONLY) || OXE_VL_ONLY == 4
 #include "oxe_vl_q4k.inc"
@@ -64,6 +88,24 @@ OXE_VL_INLINE void oxe_vl_store8(const float32x4_t * f, float * oa, float * ob) 
 #if (!defined(OXE_VL_ONLY) || OXE_VL_ONLY == 6) && __has_include("oxe_vl_q6k.inc")
 #include "oxe_vl_q6k.inc"
 #define OXE_VL_HAVE_Q6K 1
+#endif
+#if defined(KERNELS_SYS_WAVE2) && defined(OXE_VL_HAVE_Q4K) && defined(OXE_VL_HAVE_Q6K)
+template<int Pairs>
+static __attribute__((noinline)) void oxe_gu_panel(int type, const void *gate, const void *const *a,
+                                                   float *const *g, int m, const OxeGateUp &gu) {
+    if (type == 4)
+        oxe_vl_q4k_run_wide_body<Pairs, 8, true, true>(2048, g, gate, a, m, 256, &gu);
+    else
+        oxe_vl_q6k_run_wide_body<Pairs, 8, true, true>(2048, g, gate, a, m, 256, &gu);
+}
+extern "C" void oxe_w10_lanes(int type, const void *gate, const void *up, const void *const *a,
+                               float *const *g, float *const *u, void *const *dst, int m, int blocks) {
+    static constexpr decltype(&oxe_gu_panel<1>) panels[] = {
+        oxe_gu_panel<1>, oxe_gu_panel<2>, oxe_gu_panel<3>, oxe_gu_panel<4>,
+        oxe_gu_panel<5>, oxe_gu_panel<6>, oxe_gu_panel<7>, oxe_gu_panel<8>
+    };
+    panels[(m-1)/2](type, gate, a, g, m, {blocks, up, u, dst});
+}
 #endif
 #if (!defined(OXE_VL_ONLY) || OXE_VL_ONLY == 3) && __has_include("oxe_vl_q3k.inc")
 #include "oxe_vl_q3k.inc"

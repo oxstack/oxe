@@ -4594,6 +4594,45 @@ impl Qwen4Experts {
         unsafe { kernels_sys::wave9::expert(ty, ent, ent.add(g.gate_bytes), x, dst) }
     }
 
+    // Each lane owns a 256-float scratch tile per projection. For the wide
+    // path this reuses the two existing 8 × 512 buffers as 16 × 256.
+    #[inline]
+    unsafe fn pack_expert(
+        g: &LayerGeom,
+        ent: *const u8,
+        acts: &[*const u8],
+        gate: *mut f32,
+        up: *mut f32,
+        aq: *mut u8,
+    ) -> bool {
+        let ExpertLayout::Repack8x8(ty) = g.gate_layout else {
+            return false;
+        };
+        let m = acts.len();
+        if !(1..=16).contains(&m) {
+            return false;
+        }
+        let mut gs = [std::ptr::null_mut(); 16];
+        let mut us = gs;
+        let mut dst = [std::ptr::null_mut(); 16];
+        for i in 0..m {
+            gs[i] = gate.add(i * 256);
+            us[i] = up.add(i * 256);
+            dst[i] = aq.add(i * 584);
+        }
+        // SAFETY: complete consecutive panels, private tiles and two
+        // Q8_K output blocks per lane as in run_whole_expert_l1.
+        kernels_sys::wave10::expert::<512>(
+            ty,
+            ent,
+            ent.add(g.gate_bytes),
+            acts,
+            &gs[..m],
+            &us[..m],
+            &dst[..m],
+        )
+    }
+
     #[inline]
     unsafe fn run_whole_expert_l1(
         g: &LayerGeom,
@@ -4609,30 +4648,32 @@ impl Qwen4Experts {
         let up_ptr = up_local.as_mut_ptr() as *mut f32;
         let act_ptr = act_local.as_mut_ptr() as *mut f32;
         let aq_ptr = aq_local.as_mut_ptr() as *mut u8;
-        if !Self::try_gate_up(g, ent_ptr, xq_ptr, act_ptr) {
-            Self::matvec_r4_or_dot(
-                g.gate_w,
-                g.gate_layout,
-                N_EMBD,
-                ent_ptr,
-                0,
-                FF_EXP,
-                xq_ptr,
-                gate_ptr,
-            );
-            Self::matvec_r4_or_dot(
-                g.gate_w,
-                g.gate_layout,
-                N_EMBD,
-                ent_ptr.add(g.gate_bytes),
-                0,
-                FF_EXP,
-                xq_ptr,
-                up_ptr,
-            );
-            fg_vec_swiglu(FF_EXP as c_int, act_ptr, gate_ptr, up_ptr);
+        if !Self::pack_expert(g, ent_ptr, &[xq_ptr], gate_ptr, up_ptr, aq_ptr) {
+            if !Self::try_gate_up(g, ent_ptr, xq_ptr, act_ptr) {
+                Self::matvec_r4_or_dot(
+                    g.gate_w,
+                    g.gate_layout,
+                    N_EMBD,
+                    ent_ptr,
+                    0,
+                    FF_EXP,
+                    xq_ptr,
+                    gate_ptr,
+                );
+                Self::matvec_r4_or_dot(
+                    g.gate_w,
+                    g.gate_layout,
+                    N_EMBD,
+                    ent_ptr.add(g.gate_bytes),
+                    0,
+                    FF_EXP,
+                    xq_ptr,
+                    up_ptr,
+                );
+                fg_vec_swiglu(FF_EXP as c_int, act_ptr, gate_ptr, up_ptr);
+            }
+            kernels_sys::quantize_row_raw(kernels_sys::ActType::Q8K, act_ptr, aq_ptr, FF_EXP);
         }
-        kernels_sys::quantize_row_raw(kernels_sys::ActType::Q8K, act_ptr, aq_ptr, FF_EXP);
         Self::matvec_r4_or_dot(
             g.down_w,
             g.down_layout,
@@ -7040,7 +7081,18 @@ impl Qwen4Experts {
                                         .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
                                         as *mut f32;
                                 }
-                                if np == 1 && Self::try_gate_up(&g, ent_ptr, acts[0], act_base) {
+                                if Self::pack_expert(
+                                    &g,
+                                    ent_ptr,
+                                    &acts[..np],
+                                    g_base,
+                                    u_base,
+                                    aq_base,
+                                ) {
+                                    // The packed rows feed down directly.
+                                } else if np == 1
+                                    && Self::try_gate_up(&g, ent_ptr, acts[0], act_base)
+                                {
                                     kernels_sys::quantize_row_raw(
                                         kernels_sys::ActType::Q8K,
                                         act_base,
@@ -7161,8 +7213,16 @@ impl Qwen4Experts {
                                 }
                                 let up_ptr = ent_ptr.add(g.gate_bytes);
                                 let dn_ptr = ent_ptr.add(2 * g.gate_bytes);
+                                let packed = Self::pack_expert(
+                                    &g,
+                                    ent_ptr,
+                                    &acts[..np],
+                                    g_base,
+                                    u_base,
+                                    aq_base,
+                                );
                                 let mut r0 = 0usize;
-                                while r0 < FF_EXP {
+                                while !packed && r0 < FF_EXP {
                                     let nr = (FF_EXP - r0).min(GU_STRIP);
                                     Self::matvec_chunk_lanes(
                                         g.gate_w,
@@ -7240,13 +7300,15 @@ impl Qwen4Experts {
                                     }
                                     r0 += nr;
                                 }
-                                for i in 0..np {
-                                    kernels_sys::quantize_row_raw(
-                                        kernels_sys::ActType::Q8K,
-                                        act_base.add(i * FF_EXP),
-                                        aq_base.add(i * aq_rb),
-                                        FF_EXP,
-                                    );
+                                if !packed {
+                                    for i in 0..np {
+                                        kernels_sys::quantize_row_raw(
+                                            kernels_sys::ActType::Q8K,
+                                            act_base.add(i * FF_EXP),
+                                            aq_base.add(i * aq_rb),
+                                            FF_EXP,
+                                        );
+                                    }
                                 }
                                 if ci + 1 == n_chunks {
                                     next_e_idx =
@@ -8127,6 +8189,27 @@ impl Qwen4Experts {
                                 acts[i] = xq_base.add(tok as usize * xq_rb);
                                 g_outs[i] = g_base.add(i * GU_CHUNK);
                                 u_outs[i] = u_base.add(i * GU_CHUNK);
+                            }
+                            if let ExpertLayout::Repack8x8(ty) = g.gate_layout {
+                                let mut dst = [std::ptr::null_mut(); 8];
+                                for (i, &(tok, slot)) in grp.iter().enumerate() {
+                                    let idx = tok as usize * TOP_K + slot as usize;
+                                    dst[i] = t1_aq.add(idx * aq_rb + half_idx * Q8K_BLK_BYTES);
+                                }
+                                // SAFETY: each stolen half owns disjoint output blocks.
+                                // Each panel begins on a 256-row boundary.
+                                let gate = ent.ptr.add(half_idx * (g.gate_bytes / 2));
+                                if kernels_sys::wave10::expert::<256>(
+                                    ty,
+                                    gate,
+                                    gate.add(g.gate_bytes),
+                                    &acts[..np],
+                                    &g_outs[..np],
+                                    &u_outs[..np],
+                                    &dst[..np],
+                                ) {
+                                    continue;
+                                }
                             }
                             Self::matvec_chunk_lanes(
                                 g.gate_w,
