@@ -606,6 +606,9 @@ pub(super) struct Pf {
     /// holds: the engine's n_ctx, or the fa2 cutoff (PFA_MIN_KV, or PREFILL-POLICY's auto cutoff;
     /// at most n_ctx) when built for fa2
     cap: usize,
+    /// High-water position reached by prefill with this allocation. Zero-filled
+    /// vectors can stay demand-paged beyond it, even after a KV reset.
+    written_cap: usize,
     /// built for PREFILL-LONG fa2 (f16 KV, no trace / f32 reference): attention units whose last
     /// token's padded n_kv exceeds `cap` (the cutoff) run `pfattn::Tile`, the others the tiled kernel
     fa2: bool,
@@ -1066,9 +1069,12 @@ fn max_act(k: usize) -> usize {
 }
 
 impl Pf {
-    pub(super) fn ctx_bytes(&self, d: &ModelDesc, path: pfattn::PfPath) -> usize {
+    pub(super) fn written_ctx_bytes(&self, d: &ModelDesc, path: pfattn::PfPath) -> usize {
+        if self.written_cap == 0 {
+            return 0;
+        }
         self.nth
-            .saturating_mul(pf_ctx_bytes(d, self.cap, self.att_tt, path))
+            .saturating_mul(pf_ctx_bytes(d, self.written_cap, self.att_tt, path))
     }
 
     /// `n_ctx`: positions of the context-sized thread scratch ([`pf_scratch_cap`]); `fa2`: also
@@ -1109,6 +1115,7 @@ impl Pf {
             lub: AtomicUsize::new(UBATCH),
             dyn_split: std::sync::atomic::AtomicBool::new(false),
             cap: n_ctx,
+            written_cap: 0,
             fa2,
             fa2x: AtomicUsize::new(0),
             pfg,
@@ -2876,7 +2883,7 @@ impl<'a> Engine<'a> {
                 pfg,
             )));
         }
-        let pf: &Pf = guard.as_ref().unwrap();
+        let pf = guard.as_deref_mut().unwrap();
         pf.mask.store(mask, Relaxed);
         pf.fa2x.store(
             self.pf_fa2x().map_or(0, |xp| xp.fold << 16 | xp.ch),
@@ -2921,6 +2928,7 @@ impl<'a> Engine<'a> {
             p += chunk.len();
             self.pos.store(p, Relaxed);
         }
+        pf.written_cap = pf.written_cap.max(p.min(pf.cap));
         self.pend[2].store(0, Relaxed); // M3.1: no verify to commit after a prefill
         best
     }

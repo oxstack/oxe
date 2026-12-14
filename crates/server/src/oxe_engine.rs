@@ -1725,7 +1725,7 @@ impl OxeEngine {
     }
 
     /// Thread vectors are already allocated by Core. Only credit retained
-    /// prefill buffers and the tiled decode columns actually written so far.
+    /// prefill and tiled decode scratch up to their written extents.
     pub(crate) fn additional_scratch_bytes(&self, lanes: usize) -> usize {
         let mem = self.eng.ctx_mem();
         self.prefill_scratch_bytes()
@@ -3526,7 +3526,9 @@ pub fn format_npu_fallback_warning(mode: &str, err: &str, cma: Option<CmaMemInfo
     not(target_arch = "aarch64"),
     ignore = "requires ARM attention kernels"
 )]
-fn decode_scratch_admission_tracks_writes() {
+fn scratch_admission_tracks_writes() {
+    use model::engine::{ctx_mem_with, PfAttn};
+
     let ctx = crate::cow_pool::LONG_CTX;
     let dir = std::env::temp_dir().join(format!("oxe-scratch-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("cache")).unwrap();
@@ -3536,17 +3538,24 @@ fn decode_scratch_admission_tracks_writes() {
         OxeEngine::open_cache(&path, None, &[0], None, 64, ctx, 0, Some(dir.join("cache")))
             .unwrap();
     let core = &mut server.eng;
+    core.set_pf_attn(PfAttn::Tiled);
     core.set_attn_legacy(false);
     core.set_attn_fused(false);
     core.set_attn_tiled_min_kv(0);
     core.set_kv8_fused(true);
     let total = core.ctx_mem().decode_scratch;
     assert_eq!(core.touched_decode_scratch_bytes(), 0);
-    core.prefill(&server.pool, &[7; 32], 32).unwrap();
+    assert_eq!(core.retained_pf_scratch_bytes(), 0);
+    core.prefill(&server.pool, &[7; 256], 32).unwrap();
     assert_eq!(core.touched_decode_scratch_bytes(), 0);
+    let short = ctx_mem_with(&core.plan.desc, 256, core.kv_type(), 1, 1, 1, PfAttn::Tiled)
+        .prefill_per_thread;
+    assert_eq!(core.retained_pf_scratch_bytes(), short);
+    let outstanding = server.prefill_scratch_bytes() - short;
+    assert!(outstanding > 0);
     assert_eq!(
         server.additional_scratch_bytes(1),
-        total + server.per_lane_scratch_bytes(1)
+        outstanding + total + server.per_lane_scratch_bytes(1)
     );
 
     server.eng.reset();
@@ -3557,7 +3566,7 @@ fn decode_scratch_admission_tracks_writes() {
     assert!(touched > 0 && touched < total / 100);
     assert_eq!(
         server.additional_scratch_bytes(1),
-        total - touched + server.per_lane_scratch_bytes(1)
+        outstanding + total - touched + server.per_lane_scratch_bytes(1)
     );
 
     // Restoring a long prefix writes KV alone. Only the last step writes
@@ -3570,6 +3579,19 @@ fn decode_scratch_admission_tracks_writes() {
     server.eng.step(&server.pool, 7);
     server.eng.reset();
     assert_eq!(server.eng.touched_decode_scratch_bytes(), total);
+    assert_eq!(server.eng.retained_pf_scratch_bytes(), short);
+
+    // A short append at the context limit writes the full prefill extent.
+    server
+        .eng
+        .read_state(&mut std::io::repeat(0), ctx - 32)
+        .unwrap();
+    assert_eq!(server.eng.retained_pf_scratch_bytes(), short);
+    server.eng.prefill(&server.pool, &[7; 32], 32).unwrap();
+    assert_eq!(
+        server.eng.retained_pf_scratch_bytes(),
+        server.prefill_scratch_bytes()
+    );
     assert_eq!(
         server.additional_scratch_bytes(1),
         server.per_lane_scratch_bytes(1)

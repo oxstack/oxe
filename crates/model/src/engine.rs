@@ -3776,8 +3776,8 @@ impl<'a> Engine<'a> {
             .sum()
     }
 
-    /// Context-sized prefill thread scratch bytes currently allocated and
-    /// retained across calls in `self.pf`.
+    /// Estimated prefill scratch bytes written and retained across calls,
+    /// based on the furthest position reached in each scratch slot.
     pub fn retained_pf_scratch_bytes(&self) -> usize {
         let d = &self.plan.desc;
         let path = self.pf_path();
@@ -3787,7 +3787,7 @@ impl<'a> Engine<'a> {
                 slot.lock()
                     .unwrap()
                     .as_ref()
-                    .map_or(0, |p| p.ctx_bytes(d, path))
+                    .map_or(0, |p| p.written_ctx_bytes(d, path))
             })
             .fold(0usize, usize::saturating_add)
     }
