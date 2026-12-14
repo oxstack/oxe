@@ -5,6 +5,7 @@
 //! `emu::Emu` is a pure-Rust implementation for tests. `device::Device` (feature `device`) runs
 //! the same contract on the DSP through the C host library in `npu/oxn/host`.
 
+pub mod hex_jit;
 pub mod linear;
 pub mod mapping_probe;
 pub mod shared_memory;
