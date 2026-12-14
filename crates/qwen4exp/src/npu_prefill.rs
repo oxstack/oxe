@@ -449,6 +449,10 @@ impl Backend for BoundedBackend {
         self.usage.invocations.fetch_add(1, Ordering::Relaxed);
         self.inner.batch(s, a)
     }
+    fn supports_vtcm_ffn(&mut self) -> bool {
+        self.inner.supports_vtcm_ffn()
+    }
+
     fn supports_full_pass(&mut self) -> bool {
         self.inner.supports_full_pass()
     }
@@ -1315,6 +1319,9 @@ enum AsyncDenseJob {
 #[derive(Default)]
 struct AsyncSlot {
     full_pass: bool,
+    ready_only: bool,
+    // True only when the queued tail is the first bank of a planned pair.
+    open_pair: bool,
     // The QSA graph immediately follows KV/index wait with a Q launch.
     // Valid only for the same HC mix and until any subsequent output writer.
     pending_q: Option<(String, NpuOut)>,
@@ -1325,6 +1332,27 @@ struct AsyncSlot {
     moe_in_flight: usize,
     moe_results: VecDeque<MoeCompletion>,
     shutdown: bool,
+}
+
+impl AsyncSlot {
+    fn enqueue_moe(&mut self, job: MoeDispatch, bank: Option<usize>) {
+        // Hold the same mutex as pop_front. If the worker has claimed A,
+        // submit B separately. Never delay A or modify an in-flight job.
+        let open = std::mem::take(&mut self.open_pair);
+        if open && bank == Some(1) {
+            if let Some(a) = self
+                .moe_queue
+                .back_mut()
+                .filter(|a| a.session == job.session)
+            {
+                a.next_bank = Some(job.first);
+                return;
+            }
+        }
+        self.open_pair = bank == Some(0);
+        self.moe_in_flight += 1;
+        self.moe_queue.push_back(job);
+    }
 }
 
 #[derive(Default)]
@@ -2729,6 +2757,7 @@ impl Qwen4NpuPrefill {
     ) {
         let slot = Arc::new(Mutex::new(AsyncSlot {
             full_pass: ctx.lock().expect("new NPU context").full_pass_enabled(),
+            ready_only: std::env::var("OXN_WAVE18_READY").is_ok_and(|v| v == "1"),
             ..Default::default()
         }));
         let cv = Arc::new(Condvar::new());
@@ -3483,11 +3512,20 @@ impl Qwen4NpuPrefill {
         Ok(slices)
     }
 
+    #[cfg(test)]
     pub(crate) fn full_pass_enabled(&self) -> bool {
         self.async_slot
             .lock()
             .expect("qwen4-npu: async_slot poisoned")
             .full_pass
+    }
+
+    pub(crate) fn moe_pair_policy(&self) -> (bool, bool) {
+        let s = self
+            .async_slot
+            .lock()
+            .expect("qwen4-npu: async_slot poisoned");
+        (s.full_pass && !s.ready_only, s.full_pass && s.ready_only)
     }
 
     pub fn launch_moe_ffn_on(&self, session: usize, args: oxn::MoeFfnArgs) -> Result<(), String> {
@@ -3500,6 +3538,16 @@ impl Qwen4NpuPrefill {
         args: oxn::MoeFfnArgs,
         second: Option<oxn::MoeFfnArgs>,
     ) -> Result<(), String> {
+        self.launch_moe_banks(session, args, second, None)
+    }
+
+    pub(crate) fn launch_moe_banks(
+        &self,
+        session: usize,
+        args: oxn::MoeFfnArgs,
+        second: Option<oxn::MoeFfnArgs>,
+        bank: Option<usize>,
+    ) -> Result<(), String> {
         if self.failed.load(Ordering::Acquire) {
             return Err("qwen4-npu: fault latched".into());
         }
@@ -3507,13 +3555,15 @@ impl Qwen4NpuPrefill {
             .async_slot
             .lock()
             .expect("qwen4-npu: async_slot poisoned");
-        s.moe_in_flight += 1;
-        s.moe_queue.push_back(MoeDispatch {
-            session,
-            first: args,
-            split: None,
-            next_bank: second,
-        });
+        s.enqueue_moe(
+            MoeDispatch {
+                session,
+                first: args,
+                split: None,
+                next_bank: second,
+            },
+            bank,
+        );
         self.async_cv.notify_all();
         Ok(())
     }
@@ -9325,6 +9375,34 @@ mod tests {
         });
         let st = ctx.run_batch_cmds(0, &[cmd]).unwrap();
         assert_eq!(st.r, 1);
+    }
+
+    #[test]
+    fn wave18_ready_banks_never_hold_the_first_launch() {
+        let job = |session, d_off| MoeDispatch {
+            session,
+            first: oxn::MoeFfnArgs {
+                d_off,
+                ..Default::default()
+            },
+            split: None,
+            next_bank: None,
+        };
+        for (claimed, session) in [(false, 0), (true, 0), (false, 1)] {
+            let mut s = AsyncSlot::default();
+            s.enqueue_moe(job(0, 0), Some(0));
+            assert_eq!(s.moe_queue.len(), 1);
+            if claimed {
+                assert!(s.moe_queue.pop_front().unwrap().next_bank.is_none());
+            }
+            s.enqueue_moe(job(session, 128), Some(1));
+            let merged = !claimed && session == 0;
+            assert_eq!(s.moe_in_flight, if merged { 1 } else { 2 });
+            let tail = s.moe_queue.pop_back().unwrap();
+            assert_eq!(tail.next_bank.is_some(), merged);
+            assert_eq!(tail.next_bank.unwrap_or(tail.first).d_off, 128);
+            assert!(!s.open_pair);
+        }
     }
 
     #[test]

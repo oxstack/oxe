@@ -20,7 +20,7 @@ def function(file, name):
 def check_host(work):
     source = work / "check.c"
     source.write_text(
-        '#include <assert.h>\n#include <stdatomic.h>\n#include "oxn_check.h"\n'
+        '#include <assert.h>\n#include <stdatomic.h>\n#include "oxn_w8a8.h"\n'
         + function("oxn_hmx_w8a8.c", "w8a8_striped_tiles")
         + function("oxn_hmx_w8a8.c", "w8a8_claim_tile")
         + """
@@ -28,6 +28,25 @@ int main(void) {
     struct oxn_slot_view slots[OXN_MAX_SLOTS] = {{16384}};
     uint32_t a[OXN_BATCH_NARGS] = {0, 0, 256, OXN_BATCH_F_FULL_PASS}, detail;
     assert(!oxn_batch_check(a, slots, &detail));
+    struct oxn_cmd pair[2] = {
+        { .op = OXN_OP_GEMM_W8A8, .a = {0,0,1,0,2,128,96,128,1280,128,OXN_W8A8_F_SWIGLU} },
+        { .op = OXN_OP_GEMM_W8A8, .a = {2,128,1,0,3,0,96,640,128,128,OXN_W8A8_F_X_TILES} }
+    };
+    const uint32_t edge = 96 * 640 * 2;
+    assert(oxn_ffn_edge_bytes(pair, edge + (2u<<20)) == edge);
+    assert(!oxn_ffn_edge_bytes(pair, edge + (2u<<20) - 1));
+    pair[1].a[1] = 0;
+    assert(!oxn_ffn_edge_bytes(pair, 8u<<20));
+    pair[1].a[1] = 128;
+    pair[0].a[6] = pair[1].a[6] = UINT32_MAX;
+    assert(!oxn_ffn_edge_bytes(pair, 8u<<20));
+    a[3] = OXN_BATCH_F_VTCM_FFN;
+    assert(oxn_batch_check(a, slots, &detail));
+    a[2] = 2;
+    assert(!oxn_batch_check(a, slots, &detail));
+    a[3] |= OXN_BATCH_F_FULL_PASS;
+    assert(oxn_batch_check(a, slots, &detail));
+    a[3] = OXN_BATCH_F_FULL_PASS;
     a[2] = 257;
     assert(oxn_batch_check(a, slots, &detail));
     a[2] = 65;

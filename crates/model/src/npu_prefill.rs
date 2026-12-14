@@ -221,6 +221,8 @@ impl Default for Config {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
+    #[cfg(test)]
+    vtcm_ffn_submissions: usize,
     pub prepared: usize,
     pub skipped: usize,
     pub calls: u64,
@@ -438,6 +440,8 @@ struct PdUsage {
     invocations: AtomicUsize,
     #[cfg(test)]
     full_submissions: AtomicUsize,
+    #[cfg(test)]
+    vtcm_ffn_submissions: AtomicUsize,
     reserved: Vec<AtomicUsize>,
     slots: Vec<AtomicUsize>,
     /// Per-session `NpuCtx` output staging buffer (`slot == 2` allocated by `NpuCtx::new`),
@@ -457,6 +461,8 @@ impl PdUsage {
             invocations: AtomicUsize::new(0),
             #[cfg(test)]
             full_submissions: AtomicUsize::new(0),
+            #[cfg(test)]
+            vtcm_ffn_submissions: AtomicUsize::new(0),
             reserved: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
             slots: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
             out_bufs: Mutex::new(vec![None; n_sessions]),
@@ -589,8 +595,18 @@ impl Backend for BoundedBackend {
         if a.flags == oxn::BATCH_F_FULL_PASS {
             self.usage.full_submissions.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(test)]
+        if a.flags == oxn::BATCH_F_VTCM_FFN {
+            self.usage
+                .vtcm_ffn_submissions
+                .fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.batch(s, a)
     }
+    fn supports_vtcm_ffn(&mut self) -> bool {
+        self.inner.supports_vtcm_ffn()
+    }
+
     fn supports_full_pass(&mut self) -> bool {
         self.inner.supports_full_pass()
     }
@@ -9280,6 +9296,10 @@ impl Prefill {
     pub(crate) fn stats(&self) -> Stats {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = g.stats.clone();
+        #[cfg(test)]
+        {
+            s.vtcm_ffn_submissions = self.pd_usage.vtcm_ffn_submissions.load(Ordering::Relaxed);
+        }
         s.calls += self.calls.load(Ordering::Relaxed);
         s.rows += self.rows.load(Ordering::Relaxed);
         s.gemm_flops += self.gemm_flops.load(Ordering::Relaxed);
@@ -15805,9 +15825,24 @@ mod tests {
         let tok_d = eng_w11b_dual.prefill(&pool, &toks, 96).unwrap();
         let tok_fb = eng_w10b_dual.prefill(&pool, &toks, 96).unwrap();
 
+        // With OXN_WAVE18_FFN=1 this compares the async private edge to
+        // the same W8A8 arithmetic with a mapped FP16 intermediate.
+        let mapped = mk_eng(oxn::CAPS_ALL & !oxn::CAP_VTCM_FFN, safe_auto, true);
+        assert_eq!(mapped.prefill(&pool, &toks, 96).unwrap(), tok_d);
+        assert!(mapped
+            .logits()
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(eng_w11b_dual.logits().iter().map(|x| x.to_bits())));
+
         let st_s = eng_w11b_single.npu_prefill_stats().unwrap();
         let st_d = eng_w11b_dual.npu_prefill_stats().unwrap();
         let st_fb = eng_w10b_dual.npu_prefill_stats().unwrap();
+        assert_eq!(mapped.npu_prefill_stats().unwrap().vtcm_ffn_submissions, 0);
+        assert_eq!(
+            st_d.vtcm_ffn_submissions > 0,
+            std::env::var("OXN_WAVE18_FFN").as_deref() == Ok("1")
+        );
         assert!(st_s.first_error.is_none(), "{:?}", st_s.first_error);
         assert!(st_d.first_error.is_none(), "{:?}", st_d.first_error);
         assert!(st_fb.first_error.is_none(), "{:?}", st_fb.first_error);

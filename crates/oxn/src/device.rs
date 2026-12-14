@@ -1056,6 +1056,10 @@ impl Backend for Device {
         (self.query_info_caps() & crate::CAP_GEMM_NATIVE_QUANT) != 0
     }
 
+    fn supports_vtcm_ffn(&mut self) -> bool {
+        self.query_info_caps() & crate::CAP_VTCM_FFN != 0
+    }
+
     fn supports_full_pass(&mut self) -> bool {
         let mask = crate::CAP_BATCH | crate::CAP_FULL_PASS;
         self.query_info_caps() & mask == mask
@@ -1111,6 +1115,9 @@ impl Backend for Device {
         }
         if session >= self.sessions() {
             return Err("batch session out of range".into());
+        }
+        if b.flags & crate::BATCH_F_VTCM_FFN != 0 && !self.supports_vtcm_ffn() {
+            return Err("device lacks VTCM FFN support".into());
         }
         if b.flags & crate::BATCH_F_FULL_PASS != 0 && !self.supports_full_pass() {
             return Err("device lacks full-pass support".into());
