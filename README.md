@@ -163,7 +163,7 @@ and `tools/openai-contract` use it.
   01Q8X10 (Snapdragon X Plus X1P42100).
 - CPU by default. The release binaries also include an opt-in zero-dependency Vulkan 1.2 W8
   block-32 prefill path (`--oxe-gpu-prefill vulkan`, dynamically loading `libvulkan.so.1`) for
-  Adreno GPUs, and opt-in BYO-SDK Hexagon v73 HMX host support (`--oxe-npu-prefill device`,
+  Adreno GPUs, and opt-in Hexagon v73 HMX host support (`--oxe-npu-prefill device`,
   dynamically loading open-source `libcdsprpc.so`; no Qualcomm Hexagon SDK binaries are bundled).
 - Model weights are not part of this repository: bring your own GGUF files.
 
@@ -258,11 +258,18 @@ The NPU host transport (`crates/oxn`, `npu/oxn/host/oxn_host.{c,h}`, `crates/ima
 licensed and compiles against the open-source BSD-3
 [`qualcomm/fastrpc`](https://github.com/qualcomm/fastrpc) ABI headers (`FASTRPC_INC`, fetched via
 `tools/ci/fetch_fastrpc_inc.sh` in release builds). The release `oxe-server` binary ships with
-`flash-npu-device` host support precompiled so users who already hold a Qualcomm Hexagon SDK
-installation can enable `--oxe-npu-prefill device` without rebuilding from source. `libcdsprpc.so`
+`flash-npu-device` host support precompiled. With a compatible v73 skeleton and shell,
+enable `--oxe-npu-prefill device` without rebuilding the server. `libcdsprpc.so`
 is loaded lazily via `dlopen()` only when `--oxe-npu-prefill device` is explicitly passed. No
 Qualcomm Hexagon SDK, QAIRT headers, IDL, stubs, shells, or DSP skeletons are part of this
 repository or its release tarballs.
+
+**Native ARM64 build without the SDK.** Build [upstream LLVM with Hexagon
+support](docs/lab-notes/ZERO-SDK-OPEN-LLVM-HEXAGON.md) once, then run
+`tools/setup-hexagon-npu.sh --open-llvm --dest "$HOME/.local/lib/oxe/dsp"`
+with the matching device shell already installed. For CI or a build without
+device access, use `--open-llvm --build-only --out /tmp/oxn-open-dsp`.
+Pass `--llvm-bin DIR` for a custom LLVM installation.
 
 On 32 GiB Snapdragon X systems running Omarchy, [enable 2 GiB CMA for Hexagon](docs/SERVE.md#enabling-2-gib-cma-for-hexagon-npu-on-snapdragon-x-omarchy)
 to give zero-copy `rpcmem` buffers 4× the previous 512 MiB capacity. These commands
@@ -340,11 +347,14 @@ Linux aarch64:
 
    For live CDSP hardware offload, install your distro's open-source `fastrpc` package
    (`libcdsprpc.so`), obtain `fastrpc_shell_unsigned_3` (matching your device's booted
-   `qccdsp8380.mbn` firmware build ID) and your v73 DSP skeleton (`liboxn_skel_v73.so`) under your
-   own Qualcomm Hexagon SDK licence, and run the BYO-SDK helper script:
+   `qccdsp8380.mbn` firmware build ID) and choose a local build or install mode.
+   SDK builds require your own Qualcomm Hexagon SDK licence.
 
    ```sh
-   # Recommended: one-command download (prompts to accept Qualcomm's SDK license),
+   # Native build with the upstream toolchain described above
+   tools/setup-hexagon-npu.sh --open-llvm
+
+   # One-command download (prompts to accept Qualcomm's SDK license),
    # local build of npu/oxn/dsp/ -> liboxn_skel_v73.so, and install:
    tools/setup-hexagon-npu.sh --download
 
@@ -357,7 +367,7 @@ Linux aarch64:
      --skel  /path/to/liboxn_skel_v73.so
    ```
 
-   **Building DSP skeletons directly on ARM64 Linux (`qemu-x86_64` / `box64`):** The MIT-licensed
+   **Using the Qualcomm SDK on ARM64 Linux (`qemu-x86_64` / `box64`):** The MIT-licensed
    DSP microkernel source lives in [`npu/oxn/dsp/`](npu/oxn/dsp/) with
    [`npu/oxn/dsp/build.sh`](npu/oxn/dsp/build.sh). Qualcomm's official
    [Hexagon SDK 6.7.0.0 Linux archive](https://softwarecenter.qualcomm.com/api/download/software/sdks/Hexagon_SDK/Linux/Debian/6.7.0.0/Hexagon_SDK_Linux_6.7.0.zip)
@@ -450,8 +460,8 @@ Linux aarch64:
      the open-source BSD-3 [`qualcomm/fastrpc`](https://github.com/qualcomm/fastrpc) headers/runtime
      (`libcdsprpc.so`). Qualcomm's proprietary `fastrpc_shell_unsigned_3` and any Hexagon DSP
      skeleton compiled against the Qualcomm Hexagon SDK (`liboxn_skel_v73.so`) are **never**
-     redistributed here — install the Qualcomm Hexagon SDK under Qualcomm's own terms and supply
-     those two files locally.
+     redistributed here. Supply the matching shell locally and build the skeleton with
+     upstream LLVM or your licensed SDK.
    - Any CDSP/FastRPC error latches permanent CPU fallback for that session without failing
      requests.
 

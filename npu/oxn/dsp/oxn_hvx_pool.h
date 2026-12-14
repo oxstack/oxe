@@ -202,6 +202,8 @@ static inline void oxn_hvx_pool_submit(struct oxn_hvx_pool *p, oxn_pool_fn fn, v
     p->fn = fn;
     p->ctx = ctx;
     atomic_store_explicit(&p->done, 0, memory_order_relaxed);
+    /* Complete writes to the job and VTCM before publishing a new generation. */
+    asm volatile("syncht" ::: "memory");
     atomic_fetch_add_explicit(&p->gen, 1, memory_order_release);
 }
 
