@@ -1764,8 +1764,10 @@ impl LayerPool {
                     best
                 };
 
-                if bypass || vaulted || (verify && self.cnt[e] <= 1) {
-                    // Singletons and vault hits reuse the existing CPU window.
+                if bypass || vaulted {
+                    // Vault hits reuse the CPU window. For ordinary verify misses,
+                    // let the frequency comparison below replace cold Main entries
+                    // even on the first use, so repeated edits stay resident.
                     // Prefill bypass: stream misses through Window [main_n..n) without evicting Main hotset.
                     pick_range(self.main_n, self.n, verify)
                         .map(|(s, _)| s)
@@ -10391,6 +10393,20 @@ mod tests {
             );
         }
         assert!(pool.map[200] as usize >= pool.main_n);
+
+        // A verify miss should displace an unused prewarmed expert before
+        // recycling the window. Protect the other rows of the same wave.
+        let mut storage = vec![0u8; 232 * 64];
+        let mut warm = LayerPool::new(64, 232, storage.as_mut_ptr());
+        for e in 0..232 {
+            warm.lookup(e, 1, 1, ReqClass::Demand, false, false, -1, &geom, &io);
+        }
+        mark_all_ready(&warm);
+        warm.protect_verify(2, 0..8);
+        warm.lookup(232, 2, 2, ReqClass::Demand, false, true, -1, &geom, &io);
+        mark_all_ready(&warm);
+        assert!((warm.map[232] as usize) < warm.main_n);
+        assert!((0..8).all(|e| warm.is_resident(e)));
 
         // 3. When n_res == pool.n (all 64 slots resident) and nd > pool.n, Wave 0 must leave
         // >= miss_wave evictable slots so Wave 1 prefetch can never exhaust the pool.
