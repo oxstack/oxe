@@ -31,8 +31,12 @@ fn main() {
             path.parent().unwrap().display()
         );
         println!("cargo:rustc-link-lib=static=clang_rt.osx");
+        let asm = dir.join("../../kernels-sys/csrc/oxe_sme2_m4.S");
+        println!("cargo:rerun-if-changed={}", asm.display());
         cc::Build::new()
+            .file(asm)
             .file(dir.join("apple_sme.c"))
+            .file(dir.join("apple_quant.c"))
             .opt_level(3)
             .flag("-march=armv8.6-a+nosve+sme2")
             .flag("-ffp-contract=off")

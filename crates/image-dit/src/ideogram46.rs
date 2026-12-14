@@ -436,6 +436,12 @@ impl Graph {
             }
         }
         let mat = w.tensor(&key, &[o, k])?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if use_gpu && self.margin.is_some() {
+            if let Some(y) = oxe_gpu::image::metal::project(x, &mat, k, o) {
+                return Ok(y);
+            }
+        }
         if use_gpu {
             if let Some(y) = oxe_gpu::image::project(x, &mat, k, o) {
                 return Ok(y);

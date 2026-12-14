@@ -14,6 +14,8 @@ pub mod exact_delta;
 pub mod forest;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod metal;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod sme;
 pub mod witness;
 
 use std::os::raw::c_int;

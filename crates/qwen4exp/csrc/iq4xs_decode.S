@@ -1,3 +1,4 @@
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
 // Four raw IQ4_XS rows (x0..3), Q8_K (x4), block count (x5), codebook
 // (x6), four float outputs (x7). Keep the callee-saved low halves in
 // unused caller-saved GPRs across the entire row group.
@@ -56,10 +57,11 @@
     iqdot x3,v19.4s,\d,\i,\j
 .endm
 
-.global oxe_w4_iq4xs
+#ifndef __APPLE__
 .hidden oxe_w4_iq4xs
-.type oxe_w4_iq4xs,%function
-oxe_w4_iq4xs:
+#endif
+OXE_FUNC_BEGIN(oxe_w4_iq4xs)
+OXE_SYM(oxe_w4_iq4xs):
     fmov x9,d8
     fmov x10,d9
     fmov x11,d10
@@ -119,5 +121,5 @@ oxe_w4_iq4xs:
     fmov d14,x15
     fmov d15,x16
     ret
-.size oxe_w4_iq4xs,.-oxe_w4_iq4xs
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(oxe_w4_iq4xs)
+OXE_STACK_NOTE

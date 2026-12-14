@@ -1,3 +1,4 @@
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
 // Fused 8x4 expert tile. x0..6 = X, W, scales, chunks, dx, dw, Y.
 // Keep v0..7 across all chunks. v8..15 accumulate scaled sub-blocks.
 // Reload the first two token pairs during the last four dots.
@@ -68,9 +69,8 @@
 .endm
 .macro expert name,steps
 .p2align 5
-.global \name
-.type \name,%function
-\name:
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
     stp d8, d9, [sp,#-64]!
     stp d10, d11, [sp,#16]
     stp d12, d13, [sp,#32]
@@ -116,7 +116,7 @@
     store 4,5
     store 6,7
     ret
-.size \name, .-\name
+OXE_FUNC_END(\name)
 .endm
 expert pf_wave11_s32,4
 expert pf_wave11_s16,2
@@ -127,9 +127,8 @@ expert pf_wave11_s16,2
 .p2align 4
 .Lhigh:
 .byte 0xc8,0xc7,0xc6,0xc5,0xc4,0xc2,0xc0,0xbc,0,0x3c,0x40,0x42,0x44,0x45,0x46,0x47
-.global pf_wave11_v4
-.type pf_wave11_v4,%function
-pf_wave11_v4:
+OXE_FUNC_BEGIN(pf_wave11_v4)
+OXE_SYM(pf_wave11_v4):
     ldr q6, .Lhigh
     movi v7.16b, #15
     .rept 8
@@ -153,9 +152,14 @@ pf_wave11_v4:
         fcvtl2 v25.4s, v18.8h
         fcvtl v26.4s, v19.4h
         fcvtl2 v27.4s, v19.8h
-        .irp r,20,21,22,23,24,25,26,27
-            fmul v\r\().4s, v\r\().4s, v0.s[0]
-        .endr
+        fmul v20.4s, v20.4s, v0.s[0]
+        fmul v21.4s, v21.4s, v0.s[0]
+        fmul v22.4s, v22.4s, v0.s[0]
+        fmul v23.4s, v23.4s, v0.s[0]
+        fmul v24.4s, v24.4s, v0.s[0]
+        fmul v25.4s, v25.4s, v0.s[0]
+        fmul v26.4s, v26.4s, v0.s[0]
+        fmul v27.4s, v27.4s, v0.s[0]
         stp q20, q21, [x1]
         stp q22, q23, [x1,#32]
         stp q24, q25, [x1,#64]
@@ -163,6 +167,6 @@ pf_wave11_v4:
         add x1, x1, #128
     .endr
     ret
-.size pf_wave11_v4, .-pf_wave11_v4
+OXE_FUNC_END(pf_wave11_v4)
 #endif
-.section .note.GNU-stack,"",%progbits
+OXE_STACK_NOTE

@@ -1,16 +1,18 @@
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
 // AAPCS64. Eight Q heads per query. Each 34-byte K block feeds
 // all queries before advancing. Q layout [token][16 heads][256].
 .text
 .macro leaf name
 .p2align 5
-.global \name
+#ifndef __APPLE__
 .hidden \name
-.type \name,%function
-\name:
+#endif
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
 .endm
 .macro endleaf name
     ret
-.size \name,.-\name
+OXE_FUNC_END(\name)
 .endm
 
 .macro slice op,k,off
@@ -336,4 +338,4 @@ leaf fg_w8_gdn
     ldp d14,d15,[sp,48]
     ldp d8,d9,[sp],64
 endleaf fg_w8_gdn
-.section .note.GNU-stack,"",%progbits
+OXE_STACK_NOTE
