@@ -636,6 +636,7 @@ pub fn bridge_chat_stream(
 
         let mut tool_acc: BTreeMap<usize, StreamToolAcc> = BTreeMap::new();
         let mut finish_reason: Option<String> = None;
+        let mut upstream_error: Option<Json> = None;
         let mut last_usage: Option<Json> = None;
         let mut last_timings: Option<Json> = None;
         let mut completed_items: Vec<Json> = Vec::new();
@@ -650,11 +651,25 @@ pub fn bridge_chat_stream(
         };
 
         let mut buf = String::new();
-        while let Some(chunk) = rx.recv().await {
+        'outer: loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                item = rx.recv() => match item {
+                    Some(c) => c,
+                    None => break,
+                },
+            };
             buf.push_str(&chunk);
             while let Some(nl) = buf.find('\n') {
                 let line = buf[..nl].trim_end_matches('\r').to_owned();
                 buf.drain(..=nl);
+                if line.starts_with(':') {
+                    if tx.send(format!("{line}\n\n")).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;
                 };
@@ -665,6 +680,10 @@ pub fn bridge_chat_stream(
                 let Ok(v) = serde_json::from_str::<Json>(data) else {
                     continue;
                 };
+                if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                    upstream_error = Some(err.clone());
+                    break 'outer;
+                }
                 if !started {
                     if let Some(id) = v.get("id").and_then(Json::as_str) {
                         resp_id = to_resp_id(id);
@@ -1281,6 +1300,44 @@ pub fn bridge_chat_stream(
             acc.closed = true;
         }
 
+        if upstream_error.is_some() || finish_reason.is_none() {
+            let err_obj = match upstream_error {
+                Some(Json::Object(mut m)) => {
+                    m.entry("code")
+                        .or_insert_with(|| Json::String("server_error".into()));
+                    m.entry("message")
+                        .or_insert_with(|| Json::String("upstream generation failed".into()));
+                    Json::Object(m)
+                }
+                Some(other) => json!({"code": "server_error", "message": other.to_string()}),
+                None => json!({
+                    "code": "stream_error",
+                    "message": "upstream generation ended before completion"
+                }),
+            };
+            let mut failed_resp = build_response_object(
+                &resp_id,
+                created_at,
+                &model,
+                "failed",
+                completed_items,
+                &msg_text,
+                last_usage.as_ref().map(|u| map_usage(Some(u))),
+                last_timings.as_ref(),
+            );
+            if let Some(o) = failed_resp.as_object_mut() {
+                o.insert("error".into(), err_obj);
+            }
+            let _ = send_ev(
+                &tx,
+                "response.failed",
+                json!({"response": failed_resp}),
+                &mut seq,
+            )
+            .await;
+            return;
+        }
+
         let status = if finish_reason.as_deref() == Some("length") {
             "incomplete"
         } else {
@@ -1436,5 +1493,38 @@ mod tests {
         assert!(all.contains("event: response.output_text.done\n"));
         assert!(all.contains("event: response.completed\n"));
         assert!(all.contains("\"output_text\":\"Hi there\""));
+    }
+
+    #[tokio::test]
+    async fn forwards_keepalive_comments_and_propagates_upstream_error_as_failed() {
+        let (tx, rx) = mpsc::channel(16);
+        tx.send(": prefill\n\n".into()).await.unwrap();
+        tx.send(
+            "data: {\"error\":{\"message\":\"context exceeded\",\"type\":\"server_error\"}}\n\n"
+                .into(),
+        )
+        .await
+        .unwrap();
+        drop(tx);
+
+        let mut out_rx = bridge_chat_stream(rx, "test-model".into(), HashSet::new());
+        let mut all = String::new();
+        while let Some(b) = out_rx.recv().await {
+            all.push_str(&b);
+        }
+        assert!(all.contains(": prefill\n\n"));
+        assert!(all.contains("event: response.failed\n"));
+        assert!(all.contains("context exceeded"));
+        assert!(!all.contains("event: response.completed\n"));
+    }
+
+    #[tokio::test]
+    async fn drops_upstream_receiver_immediately_when_downstream_closes() {
+        let (tx, rx) = mpsc::channel::<String>(4);
+        let out_rx = bridge_chat_stream(rx, "test-model".into(), HashSet::new());
+        drop(out_rx);
+        tokio::time::timeout(std::time::Duration::from_secs(2), tx.closed())
+            .await
+            .expect("upstream receiver should drop on downstream close");
     }
 }
