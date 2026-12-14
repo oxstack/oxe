@@ -1066,6 +1066,11 @@ fn max_act(k: usize) -> usize {
 }
 
 impl Pf {
+    pub(super) fn ctx_bytes(&self, d: &ModelDesc, path: pfattn::PfPath) -> usize {
+        self.nth
+            .saturating_mul(pf_ctx_bytes(d, self.cap, self.att_tt, path))
+    }
+
     /// `n_ctx`: positions of the context-sized thread scratch ([`pf_scratch_cap`]); `fa2`: also
     /// the fa2 unit scratch (the caller passes the capped size then).
     #[allow(clippy::too_many_arguments)]

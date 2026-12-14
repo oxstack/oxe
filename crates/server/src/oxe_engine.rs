@@ -40,6 +40,9 @@ pub struct OxeEngine {
     prefill_pool: Option<DetachedPool>,
     ubatch: usize,
     n_vocab: usize,
+    /// High-water mark of reusable decode/logit scratch bytes already admitted
+    /// (whose resident pages already reduce `headroom()` on subsequent requests).
+    admitted_decode_scratch: usize,
     /// MTP speculation (None = off)
     mtp: Option<MtpDriver>,
     /// DFlash / DSpark block-diffusion speculation (None = off; mutually exclusive with `mtp`/`dflash2`)
@@ -591,6 +594,7 @@ impl OxeEngine {
             #[cfg(test)]
             http_states: None,
             n_vocab: plan.desc.n_vocab,
+            admitted_decode_scratch: 0,
             cow_pool: crate::cow_pool::Pool::new(),
             eng,
             pool,
@@ -1676,12 +1680,33 @@ impl OxeEngine {
         self.eng.estimate_slot_kv_bytes(seq_tokens)
     }
 
-    /// The verifier reuses one arena across lanes. Reserve the full working
-    /// set once even when its pages have not yet faulted in.
-    pub(crate) fn batch_scratch_bytes(&self, lanes: usize) -> usize {
+    /// Reusable engine-wide decode and multi-slot logit arenas retained across calls.
+    pub(crate) fn reusable_decode_scratch_bytes(&self) -> usize {
+        let mem = self.eng.ctx_mem();
+        let dec = self.pool.nthreads();
+        mem.decode_scratch
+            .saturating_add(
+                mem.decode_per_thread
+                    .saturating_mul(dec.max(self.eng.verify_nthreads())),
+            )
+            .saturating_add(
+                self.n_vocab
+                    .saturating_mul(4 * (self.multi_slot_max_lanes() + 2)),
+            )
+    }
+
+    /// Total prefill thread scratch footprint across decode and prefill pools.
+    pub(crate) fn prefill_scratch_bytes(&self) -> usize {
         let mem = self.eng.ctx_mem();
         let dec = self.pool.nthreads();
         let pf = self.prefill_pool.as_ref().map_or(0, |p| p.nthreads());
+        mem.prefill_per_thread
+            .saturating_mul(dec.saturating_add(pf))
+    }
+
+    /// Transient per-lane sampler and DSpark draft working memory.
+    pub(crate) fn per_lane_scratch_bytes(&self, lanes: usize) -> usize {
+        let mem = self.eng.ctx_mem();
         // Per sampler: adjusted logits, (token, logit) candidates and f64
         // weights. DSpark copies its own rows in addition to target KV.
         let sampler = self.n_vocab.saturating_mul(4 + 8 + 8);
@@ -1689,20 +1714,29 @@ impl OxeEngine {
             d.kv_row_bytes()
                 .saturating_mul(mem.n_ctx.min(OXE_BATCH_DSPARK_MAX_CTX))
         });
-        mem.decode_scratch
-            .saturating_add(sampler.saturating_add(draft).saturating_mul(lanes))
-            .saturating_add(
-                mem.decode_per_thread
-                    .saturating_mul(dec.max(self.eng.verify_nthreads())),
-            )
-            .saturating_add(
-                mem.prefill_per_thread
-                    .saturating_mul(dec.saturating_add(pf)),
-            )
-            .saturating_add(
-                self.n_vocab
-                    .saturating_mul(4 * (self.multi_slot_max_lanes() + 2)),
-            )
+        sampler.saturating_add(draft).saturating_mul(lanes)
+    }
+
+    /// The verifier reuses one arena across lanes. Reserve the full working
+    /// set once even when its pages have not yet faulted in.
+    pub(crate) fn batch_scratch_bytes(&self, lanes: usize) -> usize {
+        self.reusable_decode_scratch_bytes()
+            .saturating_add(self.prefill_scratch_bytes())
+            .saturating_add(self.per_lane_scratch_bytes(lanes))
+    }
+
+    /// Additional scratch commitment excluding reusable prefill (`Pf`) buffers
+    /// already allocated on `Core` and decode arenas already admitted.
+    pub(crate) fn additional_scratch_bytes(&self, lanes: usize) -> usize {
+        let pf_extra = self
+            .prefill_scratch_bytes()
+            .saturating_sub(self.eng.retained_pf_scratch_bytes());
+        let dec_extra = self
+            .reusable_decode_scratch_bytes()
+            .saturating_sub(self.admitted_decode_scratch);
+        pf_extra
+            .saturating_add(dec_extra)
+            .saturating_add(self.per_lane_scratch_bytes(lanes))
     }
 
     // The standard emu backend only advertises GEMM. Exercise real attention
@@ -2417,13 +2451,15 @@ impl Engine for OxeEngine {
             &self.eng,
             limit.saturating_sub(self.eng.private_kv_positions()),
         );
-        let scratch = self.batch_scratch_bytes(1);
+        let decode_scratch = self.reusable_decode_scratch_bytes();
+        let scratch = self.additional_scratch_bytes(1);
         let floor = crate::cow_pool::reserve(ctx);
         self.cow_pool
             .trim_for(growth.saturating_add(scratch).saturating_add(floor));
         crate::cow_pool::require(crate::cow_pool::headroom(), &[growth, scratch, floor])
-            .map(|_| ())
-            .map_err(EngineError)
+            .map_err(EngineError)?;
+        self.admitted_decode_scratch = self.admitted_decode_scratch.max(decode_scratch);
+        Ok(())
     }
     fn n_ctx(&self) -> usize {
         self.eng.n_ctx

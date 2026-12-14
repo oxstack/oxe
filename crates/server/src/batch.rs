@@ -792,7 +792,7 @@ fn fork_fits(oxe: &OxeEngine, lanes: usize, prefix: usize, longest: usize) -> bo
     crate::cow_pool::headroom().is_some_and(|available| {
         available
             >= need
-                .saturating_add(oxe.batch_scratch_bytes(lanes))
+                .saturating_add(oxe.additional_scratch_bytes(lanes))
                 .saturating_add(crate::cow_pool::reserve(oxe.n_ctx()))
     })
 }
@@ -1595,7 +1595,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 }
                 let reserved = max_seqs
                     .saturating_mul(crate::cow_pool::resident(oxe.core_engine(), forks.longest))
-                    .saturating_add(oxe.batch_scratch_bytes(max_seqs));
+                    .saturating_add(oxe.additional_scratch_bytes(max_seqs));
                 for (peer, slot) in forks.ready {
                     if let Some(s) = admit_extra_slot(
                         st,
@@ -1650,7 +1650,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     .fold(0usize, usize::saturating_add);
                 (
                     needed,
-                    reserved.saturating_add(oxe.batch_scratch_bytes(active.len() + 1)),
+                    reserved.saturating_add(oxe.additional_scratch_bytes(active.len() + 1)),
                 )
             };
             let Some(avail) = crate::cow_pool::headroom() else {

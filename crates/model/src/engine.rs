@@ -3698,6 +3698,22 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Context-sized prefill thread scratch bytes currently allocated and
+    /// retained across calls in `self.pf`.
+    pub fn retained_pf_scratch_bytes(&self) -> usize {
+        let d = &self.plan.desc;
+        let path = self.pf_path();
+        self.pf
+            .iter()
+            .map(|slot| {
+                slot.lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or(0, |p| p.ctx_bytes(d, path))
+            })
+            .fold(0usize, usize::saturating_add)
+    }
+
     /// Include alignment, lane buffers and fused attention partials omitted
     /// from CtxMem. The two mappings also contain KV and decode scratch.
     pub fn arena_bytes(&self) -> usize {
