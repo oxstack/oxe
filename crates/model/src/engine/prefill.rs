@@ -3657,8 +3657,27 @@ impl<'a> Engine<'a> {
         // SAFETY: the unit owns out columns c0..c1 of all n rows; inputs are read-only.
         unsafe {
             if w.is_f32() {
-                // ggml_compute_forward_mul_mat, vec_dot path (F32: one row per vec_dot)
-                for t in 0..n {
+                // FMOPA keeps the sixteen independent FMA chains and
+                // NEON reduction order. The tail stays on vec_dot.
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let start = if n >= 64
+                    && c1 - c0 >= 32
+                    && kernels_sys::sme_router(
+                        op.xin,
+                        w.f32().add(c0 * k),
+                        op.out.add(c0),
+                        op.os,
+                        n - n % 16,
+                        c1 - c0,
+                        k,
+                    ) {
+                    n - n % 16
+                } else {
+                    0
+                };
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                let start = 0;
+                for t in start..n {
                     for c in c0..c1 {
                         *op.out.add(t * op.os + c) =
                             ffi::oxe_vec_dot_f32(k as i32, w.f32().add(c * k), op.xin.add(t * k));
@@ -3723,10 +3742,216 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Batch the busiest expert down projections. Each projection owns one
+    /// column panel, with route positions kept in their original slot order.
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(feature = "f32-reference")
+    ))]
+    fn metal_experts(pf: &Pf, w: &WeightRef, first: usize, count: usize, stride: usize) -> bool {
+        use kernels_sys::metal::{execute, Projection};
+        let crate::weights::Layout::Packed(q) = w.layout else {
+            return false;
+        };
+        if w.k > 4096 || count == 0 || count > 8 {
+            return false;
+        }
+        // SAFETY: the normal units and route arrays are frozen at the
+        // layer barrier. The first ticket exclusively owns these units,
+        // including all CPU fallbacks. No device state survives the call.
+        unsafe {
+            let units = std::slice::from_raw_parts(pf.units.p(first), count);
+            let mut slots = Vec::with_capacity(count);
+            for &(e, c0, c1) in units {
+                let e = e as usize;
+                if e >= w.n_expert || c0 != 0 || c1 as usize != DOWN_CU || w.rows < DOWN_CU {
+                    return false;
+                }
+                let start = *pf.off.p(e) as usize;
+                let end = *pf.off.p(e + 1) as usize;
+                if start >= end || end > pf.order.len || end - start > 128 {
+                    return false;
+                }
+                slots.push(std::slice::from_raw_parts(pf.order.p(start), end - start));
+            }
+            let m = slots
+                .iter()
+                .map(|s| s.len())
+                .max()
+                .unwrap()
+                .next_multiple_of(4);
+            let rb = q.act().bytes(w.k);
+            let mut inputs = vec![0u8; count * m * rb];
+            let mut results = vec![0f32; count * m * DOWN_CU];
+            let mut group = Vec::with_capacity(count);
+            for (((&(e, _, _), list), a), y) in units
+                .iter()
+                .zip(&slots)
+                .zip(inputs.chunks_exact_mut(m * rb))
+                .zip(results.chunks_exact_mut(m * DOWN_CU))
+            {
+                for t in (0..m).step_by(4) {
+                    let src = std::array::from_fn(|j| {
+                        pf.hq
+                            .p(list[(t + j).min(list.len() - 1)] as usize * rb)
+                            .cast_const()
+                    });
+                    interleave_rows4_raw(q.act(), &src, a.as_mut_ptr().add(t * rb), w.k);
+                }
+                group.push(Projection {
+                    q,
+                    k: w.k,
+                    weights: std::slice::from_raw_parts(
+                        w.rows_ptr(e as usize, 0),
+                        q.row_bytes(w.k) * DOWN_CU,
+                    ),
+                    activations: a,
+                    output: y,
+                });
+            }
+            if !execute(m, true, &mut group) {
+                return false;
+            }
+            for (list, y) in slots.iter().zip(results.chunks_exact(m * DOWN_CU)) {
+                for (&s, row) in list.iter().zip(y.as_chunks::<DOWN_CU>().0) {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr(),
+                        pf.dn.p(s as usize * stride),
+                        DOWN_CU,
+                    );
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(all(
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(feature = "f32-reference")
+    ))]
+    fn metal_dense(ops: &[Dense], n: usize, cols: usize) -> bool {
+        use kernels_sys::metal::{execute, Projection};
+        let full = n - n % 4;
+        let mut outputs: Vec<_> = ops.iter().map(|_| vec![0f32; full * cols]).collect();
+        // SAFETY: same live packed rows and activation ranges as dense_unit.
+        // Ticket zero exclusively owns the reserved prefixes. Staging
+        // preserves strided destinations and possible residual aliases.
+        unsafe {
+            let mut group: Vec<_> = ops
+                .iter()
+                .zip(&mut outputs)
+                .map(|(op, y)| {
+                    let w = &op.w;
+                    let q = w.qtype();
+                    Projection {
+                        q,
+                        k: w.k,
+                        weights: std::slice::from_raw_parts(
+                            w.rows_ptr(0, 0),
+                            q.row_bytes(w.k) * cols,
+                        ),
+                        activations: std::slice::from_raw_parts(op.act, q.act().bytes(w.k) * full),
+                        output: y,
+                    }
+                })
+                .collect();
+            if !execute(full, false, &mut group) {
+                return false;
+            }
+            for (op, y) in ops.iter().zip(outputs) {
+                let w = &op.w;
+                let q = w.qtype();
+                for t in 0..n {
+                    let dst = op.out.add(t * op.os);
+                    if t < full {
+                        std::ptr::copy_nonoverlapping(y.as_ptr().add(t * cols), dst, cols);
+                    } else {
+                        gemv_raw(
+                            q,
+                            w.k,
+                            dst,
+                            w.rows_ptr(0, 0),
+                            op.act.add(t * q.act().bytes(w.k)),
+                            cols,
+                        );
+                    }
+                    if !op.add.is_null() {
+                        for c in 0..cols {
+                            *dst.add(c) += *op.add.add(t * op.os + c);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Run the dense projections `ops` (dynamic units of CU weight rows) over n rows. No barrier.
     fn pf_dense(&self, pf: &Pf, ts: &mut PfThread, ops: &[Dense], n: usize) {
         let ctr = step_ctr(pf, ts);
         let next = || ctr.fetch_add(1, Relaxed);
+        // Ticket zero owns a column prefix of each projection in the group.
+        // Peers compute disjoint suffixes while Metal runs. All workers
+        // advance step_ctr and meet at the caller's normal phase barrier.
+        #[cfg(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(feature = "f32-reference")
+        ))]
+        if kernels_sys::metal::forced()
+            && (64..=512).contains(&n)
+            && !ops.is_empty()
+            && ops.len() <= 8
+            && ops.iter().all(|op| {
+                #[cfg(feature = "npu-prefill")]
+                if op.npu {
+                    return false;
+                }
+                matches!(
+                    op.w.layout,
+                    crate::weights::Layout::Packed(
+                        kernels_sys::QType::Q4K
+                            | kernels_sys::QType::Q6K
+                            | kernels_sys::QType::Q8_0
+                    )
+                ) && op.w.n_expert == 1
+                    && op.w.k <= 16384
+                    && op.cu == CU
+                    && op.w.rows >= CU
+                    && op.w.rows <= 16384
+            })
+        {
+            let units = ops.iter().map(|op| op.units()).sum::<usize>();
+            let prefix = (units / (16 * ops.len()))
+                .clamp(1, 4)
+                .min(ops.iter().map(|op| op.w.rows / CU).min().unwrap());
+            let cols = prefix * CU;
+            let mut ticket = next();
+            if ticket == 0 {
+                if !Self::metal_dense(ops, n, cols) {
+                    for op in ops {
+                        self.dense_unit(op, n, 0, cols);
+                    }
+                }
+                ticket = next();
+            }
+            while ticket <= units - prefix * ops.len() {
+                let mut u = ticket - 1;
+                for op in ops {
+                    let count = op.units() - prefix;
+                    if u < count {
+                        let c0 = cols + u * CU;
+                        self.dense_unit(op, n, c0, (c0 + CU).min(op.w.rows));
+                        break;
+                    }
+                    u -= count;
+                }
+                ticket = next();
+            }
+            return;
+        }
         let total: usize = ops.iter().map(|o| o.units()).sum();
         #[cfg(feature = "hyperdrive")]
         let reserved = if self.gpu.enabled
@@ -3818,6 +4043,20 @@ impl<'a> Engine<'a> {
             8
         } else {
             CU
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let cu = if w.is_f32()
+            && (64..=512).contains(&n)
+            && (256..=4096).contains(&w.k)
+            && (32..=256).contains(&w.rows)
+            && (w.rows | w.k).is_multiple_of(16)
+            && kernels_sys::sme_enabled()
+        {
+            // Give a single worker the router while peers run shared
+            // projections. Splitting it creates contention on shared ZA.
+            w.rows
+        } else {
+            cu
         };
         #[cfg(feature = "npu-prefill")]
         let npu = self
@@ -7823,6 +8062,33 @@ impl<'a> Engine<'a> {
                 let u = next();
                 if u >= nd {
                     break;
+                }
+                #[cfg(all(
+                    target_os = "macos",
+                    target_arch = "aarch64",
+                    not(feature = "f32-reference")
+                ))]
+                if n >= 64 && nd >= 8 && u < 8 && kernels_sys::metal::forced() {
+                    if u == 0 && !Self::metal_experts(pf, &wde, nu, 8, de + DN_PAD) {
+                        for j in 0..8 {
+                            // SAFETY: ticket zero owns the eight reserved units.
+                            let (e, c0, c1) = unsafe { *pf.units.p(nu + j) };
+                            self.mmid_unit(
+                                pf,
+                                ts,
+                                &[(&wde, pf.dn.p(0))],
+                                e as usize,
+                                c0 as usize,
+                                c1 as usize,
+                                pf.hq.p(0),
+                                hrb,
+                                de + DN_PAD,
+                                1,
+                                true,
+                            );
+                        }
+                    }
+                    continue;
                 }
                 // SAFETY: units read-only after the barrier.
                 let (e, c0, c1) = unsafe { *pf.units.p(nu + u) };

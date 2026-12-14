@@ -714,6 +714,7 @@ version = "0.7.0"
 dependencies = [
  "cc",
  "gguf",
+ "int8-gemm",
 ]
 
 [[package]]
