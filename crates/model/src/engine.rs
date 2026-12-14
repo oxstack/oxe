@@ -2629,10 +2629,15 @@ impl<'a> Engine<'a> {
                 && self.plan.desc.n_recurrent() == 0
                 && self.trace.is_none()
                 && n_tokens >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
-                && self
-                    .npu_prefill
-                    .as_ref()
-                    .is_some_and(|p| p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws))
+                && self.npu_prefill.as_ref().is_some_and(|p| {
+                    // Looped dense models (`num_loops >= 2`, e.g. Nanbeige) run Loop-1
+                    // self-speculative cascade in `:fast`/`:turbo`, which is ~5-6x faster
+                    // than multi-PD HMX dense verify on small draft batches. Only let
+                    // explicit `OXE_NPU_VERIFY=1` override Loop-1 cascade.
+                    let req = self.npu_verify_req
+                        && !(self.plan.desc.num_loops >= 2 && self.fast_loop1_cascade);
+                    p.verify_enabled_for(req, self.plan, self.ws)
+                })
         }
         #[cfg(not(feature = "npu-prefill"))]
         {

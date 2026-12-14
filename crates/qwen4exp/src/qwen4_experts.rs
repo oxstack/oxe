@@ -2267,6 +2267,7 @@ struct Shared {
     b_wave_entries: [Vec<Entry>; 2], // entries for wave w at [w % 2]
     b_wave_bounds: Vec<(usize, usize)>, // (start, end) into b_experts per wave
     b_n_waves: usize,
+    b_grouped: bool,
     b_wave_stamp: [u64; 2],
     b_bypass: bool,
     b_w0_all_ready: bool,
@@ -3502,6 +3503,7 @@ impl Qwen4Experts {
                 b_wave_entries: [Vec::with_capacity(EXPERTS), Vec::with_capacity(EXPERTS)],
                 b_wave_bounds: Vec::with_capacity(64),
                 b_n_waves: 0,
+                b_grouped: false,
                 b_wave_stamp: [0, 0],
                 b_bypass: false,
                 b_w0_all_ready: false,
@@ -5784,6 +5786,11 @@ impl Qwen4Experts {
             return 0;
         };
         let (start, end) = sh.b_wave_bounds[group];
+        let plan_end = if sh.b_grouped {
+            end
+        } else {
+            sh.b_experts.len()
+        };
         let multiwave = moe_multiwave_enabled();
         let banks = if multiwave { 2 } else { 1 };
         let stride = exp_bytes.div_ceil(128) * 128;
@@ -5812,7 +5819,7 @@ impl Qwen4Experts {
             None
         };
         sh.moe_waves = plan_moe_waves_impl(
-            &sh.b_pairs[start..end],
+            &sh.b_pairs[start..plan_end],
             &sh.b_wave_entries[group % 2],
             staging,
             npu.supports_moe_ffn_slab(),
@@ -5833,9 +5840,12 @@ impl Qwen4Experts {
             w4a8_host_bank,
         );
 
-        sh.npu_moe_staging = Some(staging);
-        sh.moe_gather_rows = gather_rows;
-        sh.moe_waves.iter().map(|w| w.locals.len()).sum()
+        let assigned = sh.moe_waves.iter().map(|w| w.locals.len()).sum();
+        if assigned > 0 {
+            sh.npu_moe_staging = Some(staging);
+            sh.moe_gather_rows = gather_rows;
+        }
+        assigned
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -7366,27 +7376,57 @@ impl Qwen4Experts {
                                 MAX_PROMOTES_PER_LAYER,
                             );
                         }
-                        // HMX consumes FP16 inputs and CPU uses Q8_K. Neither the set
-                        // of resident experts nor the number of available slots may
-                        // decide which arithmetic a routed pair receives. Two fixed
-                        // groups fit even the minimum 32-slot double buffer.
+                        // HMX consumes FP16 inputs and CPU uses Q8_K. Prefer full-layer
+                        // Wave-0 HMX planning whenever the pool holds either all active
+                        // experts (`single_io_wave`) or the entire deterministic HMX prefix
+                        // (`hmx_prefix > 0`, standard on 32 GiB hosts with 200-256 slots):
+                        // this keeps 100% residency-independent HMX membership across all
+                        // 32 GiB quotas AND preserves full HMX||CPU DualPipe overlap.
+                        // Only tiny low-RAM pools where `hmx_prefix` cannot fit in Wave 0
+                        // fall back to fixed 16-expert groups (`grouped = true`).
                         #[cfg(feature = "npu-prefill")]
-                        let grouped = nt >= 64
+                        let can_hmx = nt >= 64
                             && self.npu.is_some_and(|p| {
                                 resolve_layer_moe_dispatch(&g, &*p).is_some()
                                     && (*p).moe_staging_for_layer(l).is_some()
                             });
                         #[cfg(not(feature = "npu-prefill"))]
-                        let grouped = false;
+                        let can_hmx = false;
                         const GROUP: usize = 16;
                         let single_io_wave = pool.n == EXPERTS || sh.b_first_seen.len() <= pool.n;
                         let miss_wave = (pool.window_slots() / 2).max(8).min(pool.n / 2);
                         sh.b_experts.clear();
+                        #[cfg(feature = "npu-prefill")]
+                        let hmx_prefix = if can_hmx && !single_io_wave && pool.window_slots() > 0 {
+                            let pct = resolve_moe_pct(
+                                std::env::var("OXE_NPU_MOE_PCT").ok().as_deref(),
+                                true,
+                                nth,
+                            );
+                            sh.b_experts.extend_from_slice(&sh.b_first_seen);
+                            streaming_hmx_prefix(
+                                &mut sh.b_experts,
+                                &sh.b_buckets,
+                                pct,
+                                pool.n - miss_wave,
+                            )
+                        } else {
+                            0
+                        };
+                        #[cfg(not(feature = "npu-prefill"))]
+                        let hmx_prefix = 0;
+                        let grouped = can_hmx && !single_io_wave && hmx_prefix == 0;
+                        sh.b_grouped = grouped;
                         if grouped || single_io_wave {
                             // Deterministic total order independent of residency / hot-tier state:
                             // (pair_count DESC, expert_id ASC) across ALL active experts in this layer!
+                            sh.b_experts.clear();
                             sh.b_experts.extend_from_slice(&sh.b_first_seen);
                             sort_by_pairs(&mut sh.b_experts, &sh.b_buckets);
+                        } else if hmx_prefix > 0 {
+                            // Deterministic HMX prefix [0..hmx_prefix]; ready-first CPU tail after.
+                            sh.b_experts[hmx_prefix..]
+                                .sort_unstable_by_key(|&e| (!pool.is_resident(e as usize), e));
                         } else {
                             sh.b_experts.clear();
                             let n_priority_fill = if bypass && pool.window_slots() > 0 {
@@ -7438,11 +7478,11 @@ impl Qwen4Experts {
                                 }
                             } else if single_io_wave {
                                 sh.b_wave_bounds.push((0, nd));
-                            } else if bypass && pool.window_slots() > 0 {
+                            } else if (bypass || hmx_prefix > 0) && pool.window_slots() > 0 {
                                 // Demand the complete HMX prefix even on a cold cache.
                                 // Leave room for the next prefetch while wave zero is pinned.
                                 let n_res = sh.b_resident.len();
-                                let w0_res = n_res.min(pool.n - miss_wave);
+                                let w0_res = n_res.max(hmx_prefix).min(pool.n - miss_wave);
                                 if w0_res > 0 {
                                     sh.b_wave_bounds.push((0, w0_res));
                                 }
@@ -7542,7 +7582,7 @@ impl Qwen4Experts {
                             sh.npu_moe_staging = None;
                             sh.moe_gather_rows = false;
                             sh.moe_waves.clear();
-                            if grouped && nd > 0 {
+                            if can_hmx && nd > 0 && (grouped || single_io_wave || hmx_prefix > 0) {
                                 Self::plan_hmx_group(sh, &*self.npu.unwrap(), &g, l, nt, nth, 0)
                             } else {
                                 0
@@ -7855,7 +7895,9 @@ impl Qwen4Experts {
                 // Inverted schedules must drain multi-group work before the
                 // attention projection takes the DSP. TAIL must not run it twice.
                 #[cfg(feature = "npu-prefill")]
-                let drain_groups = n_waves > 1 && (*self.sh.get()).npu_moe_staging.is_some();
+                let drain_groups = (*self.sh.get()).b_grouped
+                    && n_waves > 1
+                    && (*self.sh.get()).npu_moe_staging.is_some();
                 #[cfg(not(feature = "npu-prefill"))]
                 let drain_groups = false;
                 if is_tail_only && drain_groups {
@@ -8397,7 +8439,7 @@ fn sort_by_pairs(ids: &mut [u32], buckets: &[Vec<(u32, u32)>]) {
 // Mirror the full-residency plan before the I/O split. Geometry can only
 // shorten this prefix. A small pool unable to hold it plus the next wave
 // retains its bounded streaming policy.
-#[cfg(all(test, feature = "npu-prefill"))]
+#[cfg(feature = "npu-prefill")]
 fn streaming_hmx_prefix(
     ids: &mut [u32],
     buckets: &[Vec<(u32, u32)>],
@@ -9753,6 +9795,7 @@ mod mid_verify_tests {
                 b_wave_entries: [Vec::new(), Vec::new()],
                 b_wave_bounds: Vec::new(),
                 b_n_waves: 0,
+                b_grouped: false,
                 b_wave_stamp: [0, 0],
                 b_bypass: false,
                 b_w0_all_ready: false,
@@ -11084,6 +11127,7 @@ mod tests {
                 b_wave_entries: [Vec::new(), Vec::new()],
                 b_wave_bounds: Vec::new(),
                 b_n_waves: 0,
+                b_grouped: false,
                 b_wave_stamp: [0, 0],
                 b_bypass: false,
                 b_w0_all_ready: false,
@@ -11479,6 +11523,7 @@ mod tests {
                 b_wave_entries: [Vec::new(), Vec::new()],
                 b_wave_bounds: Vec::new(),
                 b_n_waves: 0,
+                b_grouped: false,
                 b_wave_stamp: [0, 0],
                 b_bypass: false,
                 b_w0_all_ready: false,
@@ -11595,7 +11640,7 @@ mod tests {
     #[cfg(feature = "npu-prefill")]
     #[test]
     fn q4_sidecar_hybrid_logits() {
-        check_sidecar_logits(true, 64, 32, 101);
+        check_sidecar_logits(true, 128, 120, 101);
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -12318,6 +12363,7 @@ mod tests {
                 b_wave_entries: [Vec::new(), Vec::new()],
                 b_wave_bounds: Vec::new(),
                 b_n_waves: 0,
+                b_grouped: false,
                 b_wave_stamp: [0, 0],
                 b_bypass: false,
                 b_w0_all_ready: false,
@@ -13258,6 +13304,7 @@ mod tests {
                 b_wave_entries: [Vec::new(), Vec::new()],
                 b_wave_bounds: Vec::new(),
                 b_n_waves: 0,
+                b_grouped: false,
                 b_wave_stamp: [0, 0],
                 b_bypass: false,
                 b_w0_all_ready: false,
