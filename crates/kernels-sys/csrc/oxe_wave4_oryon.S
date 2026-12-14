@@ -1,77 +1,53 @@
 // Included by oxe_wave2.S for the AAPCS leaf and ggml exponential macros.
 // x0 streams w5 four-row panels of w4 blocks. x1/x2 are the hoisted
 // FP32 scales and 64-byte-aligned duplicated activation codes, x3 output.
-// Consume pairs of 136-byte records. Independent loads for the first
-// record, paired loads at 16-byte offsets for the second. The caller
-// supplies an even, positive block count. Preserve FMLA order.
+// Consume two consecutive 136-byte records per iteration. LD2R shares
+// the scale load. x9 handles the first record's eight-byte header so both
+// records can use non-temporal weight pairs. Reused activations use LDP.
+// Keep the two independent SDOT chains and the original FMLA order.
+// The caller supplies positive panel and even positive block counts.
+.macro decode_record base, off, act, lane
+    ldnp q0,q1,[\base,#\off]
+    ldp q16,q17,[x8,#\act]
+    ldr d20,[\base,#(\off-8)]
+    movi v24.4s,#0
+    movi v25.4s,#0
+    ldnp q2,q3,[\base,#(\off+32)]
+    ldp q18,q19,[x8,#(\act+32)]
+    sdot v24.4s,v0.16b,v16.16b
+    sdot v25.4s,v1.16b,v16.16b
+    fcvtl v20.4s,v20.4h
+    ldnp q4,q5,[\base,#(\off+64)]
+    sdot v24.4s,v2.16b,v17.16b
+    sdot v25.4s,v3.16b,v17.16b
+    ldnp q6,q7,[\base,#(\off+96)]
+    fmul v20.4s,v\lane\().4s,v20.4s
+    sdot v24.4s,v4.16b,v18.16b
+    sdot v25.4s,v5.16b,v18.16b
+    sdot v24.4s,v6.16b,v19.16b
+    sdot v25.4s,v7.16b,v19.16b
+    addp v24.4s,v24.4s,v25.4s
+    scvtf v24.4s,v24.4s
+    fmla v30.4s,v24.4s,v20.4s
+.endm
 entry oxe_w4_decode8
-2:
-    movi v30.4s, #0
-    mov w7, w4
-    mov x6, x1
-    mov x8, x2
-1:
-    ld1r {v22.4s}, [x6], #4
-    ldur q0, [x0, #8]
-    ldp q16, q17, [x8]
-    ldur q1, [x0, #24]
-    ldur q2, [x0, #40]
-    prfm pldl1keep, [x0, #544]
-    movi v24.4s, #0
-    movi v25.4s, #0
-    ldur q3, [x0, #56]
-    ldr d20, [x0]
-    sdot v24.4s, v0.16b, v16.16b
-    ldur q4, [x0, #72]
-    sdot v25.4s, v1.16b, v16.16b
-    ldur q5, [x0, #88]
-    ldp q18, q19, [x8, #32]
-    fcvtl v20.4s, v20.4h
-    sdot v24.4s, v2.16b, v17.16b
-    ldur q6, [x0, #104]
-    sdot v25.4s, v3.16b, v17.16b
-    ldur q7, [x0, #120]
-    sdot v24.4s, v4.16b, v18.16b
-    sdot v25.4s, v5.16b, v18.16b
-    fmul v20.4s, v22.4s, v20.4s
-    sdot v24.4s, v6.16b, v19.16b
-    sdot v25.4s, v7.16b, v19.16b
-    addp v24.4s, v24.4s, v25.4s
-    scvtf v24.4s, v24.4s
-    fmla v30.4s, v24.4s, v20.4s
-
-    ld1r {v22.4s}, [x6], #4
-    ldp q0, q1, [x0, #144]
-    ldp q16, q17, [x8, #64]
-    ldp q2, q3, [x0, #176]
-    prfm pldl1keep, [x0, #680]
-    movi v24.4s, #0
-    movi v25.4s, #0
-    ldr d20, [x0, #136]
-    sdot v24.4s, v0.16b, v16.16b
-    ldp q4, q5, [x0, #208]
-    sdot v25.4s, v1.16b, v16.16b
-    ldp q18, q19, [x8, #96]
-    fcvtl v20.4s, v20.4h
-    sdot v24.4s, v2.16b, v17.16b
-    ldp q6, q7, [x0, #240]
-    sdot v25.4s, v3.16b, v17.16b
-    sdot v24.4s, v4.16b, v18.16b
-    sdot v25.4s, v5.16b, v18.16b
-    fmul v20.4s, v22.4s, v20.4s
-    sdot v24.4s, v6.16b, v19.16b
-    sdot v25.4s, v7.16b, v19.16b
-    add x0, x0, #272
-    add x8, x8, #128
-    subs w7, w7, #2
-    addp v24.4s, v24.4s, v25.4s
-    scvtf v24.4s, v24.4s
-    fmla v30.4s, v24.4s, v20.4s
+2:  movi v30.4s,#0
+    mov w7,w4
+    mov x6,x1
+    mov x8,x2
+1:  ld2r {v22.4s,v23.4s},[x6],#8
+    add x9,x0,#8
+    decode_record x9,0,0,22
+    decode_record x0,144,64,23
+    add x0,x0,#272
+    add x8,x8,#128
+    subs w7,w7,#2
     b.ne 1b
-    str q30, [x3], #16
-    subs w5, w5, #1
+    str q30,[x3],#16
+    subs w5,w5,#1
     b.ne 2b
 finish oxe_w4_decode8
+.purgem decode_record
 
 // exp(scale*x - max) for complete quartets only. Round through half
 // before the lane-wise sum, then use ggml's pairwise horizontal fold.
