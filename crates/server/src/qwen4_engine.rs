@@ -5680,6 +5680,11 @@ impl Engine for Qwen4Engine {
         self.release_accelerators();
         self.ctx.release_prefill_scratch();
         self._model.release_weight_pages();
+        if let Some(draft) = &self.dflash2 {
+            draft.model.release_weight_pages();
+        }
+        // SAFETY: exclusive worker, accelerators detached, no graph work until admission.
+        unsafe { self._model.discard_dense() };
         self.sleeping = true;
         true
     }
@@ -5687,6 +5692,7 @@ impl Engine for Qwen4Engine {
         if !self.sleeping {
             return Ok(());
         }
+        let wake = std::time::Instant::now();
         let path = self.expert_path.as_ref().unwrap();
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
         let mut suffix = String::new();
@@ -5714,6 +5720,9 @@ impl Engine for Qwen4Engine {
                 "Qwen4 weights changed during hibernation".into(),
             ));
         }
+        let dense_start = std::time::Instant::now();
+        self._model.restore_dense(&weights).map_err(EngineError)?;
+        let dense_ms = dense_start.elapsed().as_secs_f64() * 1000.;
         #[cfg(feature = "flash-npu")]
         let npu = if let Some((mode, mtp, qsa, moe, dense)) = &self.npu_profile {
             let n = qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
@@ -5752,6 +5761,10 @@ impl Engine for Qwen4Engine {
             Self::attach_npu(&mut self.ctx, &self._npu);
         }
         self.sleeping = false;
+        eprintln!(
+            "qwen4: wake_ms={:.2} dense_restore_ms={dense_ms:.2}",
+            wake.elapsed().as_secs_f64() * 1000.
+        );
         Ok(())
     }
     fn release_accelerators(&mut self) {

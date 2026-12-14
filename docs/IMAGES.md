@@ -53,7 +53,16 @@ For FLUX.2 klein generation, register another image section pointing to a JSON m
 }
 ```
 
-Klein runs four steps by default and supports generation only. The [Q8_0 transformer](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF), [Qwen3-4B Q8_0](https://huggingface.co/unsloth/Qwen3-4B-GGUF) and [FLUX.2 VAE](https://huggingface.co/unsloth/FLUX.2-VAE) can be used directly. The decoder accepts both native and Diffusers names. With an attended v73 device, matching DSP library and a server built with `flash-npu-device`, add `"npu_encoder":true` to the manifest to place a subset of Qwen3 projections on Hexagon for `:fast` and `:turbo`. This changes arithmetic. The strict encoder, transformer and decoder use CPU.
+Klein runs four steps by default and supports generation only. The [Q8_0 transformer](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF), [Qwen3-4B Q8_0](https://huggingface.co/unsloth/Qwen3-4B-GGUF) and [FLUX.2 VAE](https://huggingface.co/unsloth/FLUX.2-VAE) can be used directly. The decoder accepts both native and Diffusers names.
+
+On ARM64 with I8MM, Klein `:fast` and `:turbo` use parallel Q8_0 text projections, packed SMMLA transformer blocks and packed int8 VAE convolutions. Use a Q8_0 text encoder for this path. Packing runs once per image and the worker reuses transformer weights for every denoising step. Both aliases change arithmetic. Strict keeps the reference path.
+
+On an attended v73 device with a matching DSP library and a server built with `flash-npu-device`, add either or both optional fields to the Klein manifest.
+
+- `"npu_encoder":true` places up to 320 MiB of W8 text projections on Hexagon. The worker releases that session before loading the transformer.
+- `"npu_dit":true` places up to 768 MiB of transformer projections on Hexagon for at most 2,048 combined image and text rows. W8A8 defaults to three passes on supported firmware. Set `OXN_W8A8=off` to use W8 weights with FP16 compute. The remaining projections and larger grids use the CPU.
+
+For both Klein and Ideogram, accelerated VAE decoding selects packed convolutions per request up to 8,192 latent positions. Larger grids retain the streaming decoder. See the [Snapdragon handoff measurements](lab-notes/WAVE-HMX-IMAGE-10X.md).
 
 ## Generate and edit
 
@@ -147,15 +156,15 @@ print(turn(f"The tool saved {asset}. Write the README Markdown to embed it."))
 
 The image worker checks available RAM and cgroup limits, with reserves and caps of 12 GiB on 16 GiB hosts and 26 GiB on 32 GiB hosts. An HTTP 503 from the worker reports required and available GiB and bytes. A large model may also fail supervisor admission before worker startup.
 
-These are **admission estimates** for generation without references. Take the larger of the table value and the text GGUF size plus 3 GiB. Base BF16 text exceeds the 16 GiB tier. A separately prepared quantized encoder changes numerical results.
+These are **admission estimates** for generation without references or Vulkan scratch. Klein assumes a 4,300,644,928-byte Q8_0 transformer. Take the larger of the table value and the text GGUF size plus 3 GiB. Base BF16 text exceeds the 16 GiB tier. A separately prepared quantized encoder changes numerical results.
 
-| Output | Output patches | Ideogram strict | Ideogram fast / turbo | Klein 4B |
+| Output | Output patches | Ideogram strict | Ideogram fast / turbo | Klein Q8_0 strict / fast |
 |---|---:|---:|---:|---:|
-| 512² | 1,024 | 6 GiB | 6 GiB | 24 GiB |
-| 1024² | 4,096 | 6 GiB | 6 GiB | 24 GiB |
-| 2048² | 16,384 | 6 GiB | 6.80 GiB | 24 GiB |
-| 3840×2160 | 32,400 | 9.91 GiB | 10.10 GiB | 24 GiB |
-| 4096² | 65,536 | 18 GiB | 18 GiB | 24 GiB |
+| 512² | 1,024 | 6 GiB | 6 GiB | 8.71 / 10.70 GiB |
+| 1024² | 4,096 | 6 GiB | 6 GiB | 9.41 / 11.41 GiB |
+| 2048² | 16,384 | 6 GiB | 6.80 GiB | 12.22 / 14.22 GiB |
+| 3840×2160 | 32,400 | 9.91 GiB | 10.10 GiB | 15.89 / 17.88 GiB |
+| 4096² | 65,536 | 18 GiB | 18 GiB | 23.47 / 25.47 GiB |
 
 Admission takes the peak of sequential stages. Each VAE stage reserves 2 GiB plus 1024 bytes per pixel of the output or largest reference. Global GroupNorm uses row-ordered statistics. Large direct f32 convolutions use halo stripes and reuse the residual plane. Ideogram reserves 3 GiB plus eight strict or twelve relaxed 4608-wide f32 planes for all output and reference rows and up to 2048 text rows, with a 6 GiB minimum. Leave additional room for other applications.
 

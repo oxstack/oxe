@@ -748,5 +748,13 @@ fn miniature_flux2_posterior_roundtrip() {
     let result = dec.decode(&z, 128, 2, 2, 2).unwrap();
     assert_eq!(result.len(), input.data.len());
     assert!(result.iter().all(|v| v.is_finite()));
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("i8mm") {
+        let fast = dec.decode_fast(&z, 128, 2, 2, 2).unwrap();
+        assert_eq!(fast.len(), result.len());
+        assert!(fast.iter().all(|v| v.is_finite()));
+        assert_eq!(fast, dec.decode_fast(&z, 128, 2, 2, 1).unwrap());
+    }
+    // A packed request must not change the next reference decode.
     assert_eq!(result, dec.decode(&z, 128, 2, 2, 1).unwrap());
 }

@@ -1598,10 +1598,40 @@ impl VaeDecoder {
             w,
             threads,
             nhwc::DecodeOptions {
+                int8: int8_conv(),
                 vulkan: oxe_gpu::image::enabled(),
                 stream: h * w > 8192 && self.fits_flux2_budget(),
             },
         )
+    }
+
+    /// Select packed convolutions for this decode only. Keep the bounded streaming
+    /// path for large images where full intermediate planes would exceed admission.
+    pub fn decode_fast(
+        &self,
+        z: &[f32],
+        channels: usize,
+        h: usize,
+        w: usize,
+        threads: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.check_latent(z, channels, h, w)?;
+        if h * w > 8192 {
+            return self.decode(z, channels, h, w, threads);
+        }
+        self.decode_nhwc(
+            z,
+            channels,
+            h,
+            w,
+            threads,
+            nhwc::DecodeOptions {
+                int8: true,
+                vulkan: false,
+                stream: false,
+            },
+        )
+        .map(|(out, _)| out)
     }
 
     fn check_latent(&self, z: &[f32], channels: usize, h: usize, w: usize) -> Result<(), String> {
@@ -1829,6 +1859,7 @@ mod tests {
                     l,
                     8,
                     nhwc::DecodeOptions {
+                        int8: int8_conv(),
                         vulkan: false,
                         stream: false,
                     },
@@ -1843,6 +1874,7 @@ mod tests {
                     l,
                     8,
                     nhwc::DecodeOptions {
+                        int8: int8_conv(),
                         vulkan: true,
                         stream: side == 64,
                     },

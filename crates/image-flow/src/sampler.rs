@@ -108,8 +108,23 @@ pub fn run_flow_inputs(
     inp: &FlowInputs,
     on_step: &mut dyn FnMut(usize, &[f32], &[f32]),
 ) -> Vec<f32> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    run_flow_inputs_cancellable(model, inp, &never, on_step).expect("uncancelled flow loop")
+}
+
+/// Runs the Euler loop from `inp.img0`, stopping cleanly before the next step when `cancel` is set.
+#[expect(clippy::type_complexity)]
+pub fn run_flow_inputs_cancellable(
+    model: &mut dyn DitBackend,
+    inp: &FlowInputs,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_step: &mut dyn FnMut(usize, &[f32], &[f32]),
+) -> Result<Vec<f32>, String> {
     let mut x = inp.img0.clone();
     for i in 0..inp.steps() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("image job cancelled".into());
+        }
         let (sigma, sigma_next) = inp.sigma_pair(i);
         let input = ModelInput {
             n_img: inp.n_img,
@@ -120,6 +135,9 @@ pub fn run_flow_inputs(
             pe: inp.pe.clone(),
         };
         let v = model.forward(&input);
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("image job cancelled".into());
+        }
         assert_eq!(
             v.len(),
             x.len(),
@@ -131,7 +149,7 @@ pub fn run_flow_inputs(
             *xi += dt * vi;
         }
     }
-    x
+    Ok(x)
 }
 
 /// Least-squares `c` in `x_after - x_before ~ c * out` (over all elements, f64).
