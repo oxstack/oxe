@@ -428,18 +428,16 @@ pub fn parse_request(body: &Json) -> Result<PreparedResponses, Reply> {
             }
         }
     }
-    if !chat.contains_key("chat_template_kwargs") {
-        if let Some(effort) = obj
-            .get("reasoning")
-            .and_then(|r| r.get("effort"))
-            .and_then(Json::as_str)
-        {
-            if effort.eq_ignore_ascii_case("none") {
-                chat.insert(
-                    "chat_template_kwargs".into(),
-                    json!({"enable_thinking": false}),
-                );
-            }
+    if let Some(effort) = obj
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(Json::as_str)
+    {
+        if !effort.is_empty() {
+            chat.insert(
+                "reasoning_effort".into(),
+                Json::String(effort.to_ascii_lowercase()),
+            );
         }
     }
 
