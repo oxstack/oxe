@@ -2548,6 +2548,7 @@ pub struct Qwen4Engine {
     spec_cost: ModeSpecCost,
     horizon: bool,
     auto_horizon: bool,
+    spec_tree: horizon::TreeMode,
     route_repair_enabled: bool,
     repair: Option<route_repair::Repair>,
     extent: Option<Box<extent_tree::Request>>,
@@ -3242,6 +3243,7 @@ impl Qwen4Engine {
             spec_cost,
             horizon: horizon::enabled(),
             auto_horizon: false,
+            spec_tree: horizon::TreeMode::from_env(),
             route_repair_enabled: std::env::var("OXE_ROUTE_REPAIR")
                 .map_or(true, |v| matches!(v.trim(), "auto" | "1")),
             repair: None,
@@ -3713,9 +3715,23 @@ impl Qwen4Engine {
                     .min(model::dflash::DFLASH2_MAX_DRAFT),
             )
         };
+        let binary = !need_all_logits
+            && choose.is_none()
+            && triple.is_none()
+            && self.extent.is_none()
+            && !self.is_fast_mode_active()
+            && self.spec_tree.enabled(self.horizon || self.auto_horizon)
+            && self
+                .dflash2
+                .as_ref()
+                .is_some_and(|df| df.tree_enabled && df.conf_thresh == 0.);
         let verify_max_nodes = self
             .verify_cap()
-            .min(qwen4exp::mtp_graph::MAX_VERIFY)
+            .min(if binary {
+                model::dflash::SPEC_TREE_MAX_VERIFY
+            } else {
+                qwen4exp::mtp_graph::MAX_VERIFY
+            })
             .min(1 + avail);
         let verify_max_nodes = self.extent.as_ref().map_or(verify_max_nodes, |req| {
             verify_max_nodes
@@ -4344,11 +4360,16 @@ impl Qwen4Engine {
                                 }
                             }
 
-                            let vtree = if adaptive {
-                                if block2_ran {
+                            let vtree = if adaptive || binary {
+                                if adaptive && block2_ran {
                                     df.episodic.filter_tree(ep_hist_tail, &mut cand);
                                 }
-                                VerifyTree::from_selected(&horizon::select(&cand, budget))
+                                let selected = if binary {
+                                    horizon::select_binary(&cand, budget)
+                                } else {
+                                    horizon::select(&cand, budget)
+                                };
+                                VerifyTree::from_selected(&selected)
                             } else if df.conf_thresh > 0.0 {
                                 VerifyTree::from_candidate_conf_thresh(
                                     &cand,

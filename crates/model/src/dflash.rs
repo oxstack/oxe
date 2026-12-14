@@ -4527,6 +4527,62 @@ impl Default for DsparkTreeDraft {
 }
 
 impl DsparkTreeDraft {
+    /// Both drivers walk only live rows. In strict mode follow the exact
+    /// target winner, emitting one correction or bonus outside committed KV.
+    pub(crate) fn walk_verified(
+        &self,
+        eng: &Engine,
+        g: &[u32],
+        path: &mut [usize; MAX_LANES],
+        out: &mut Vec<u32>,
+    ) -> usize {
+        let active = g.len();
+        debug_assert!((1..=self.len).contains(&active));
+        let mut commit_m = 1usize;
+        path[0] = 0;
+        let mut cur = 0usize;
+        let relaxed = eng.relax_delta() > 0.0;
+        loop {
+            let (pred_id, pred_val) = if relaxed {
+                eng.gather_argmax_val(cur)
+            } else {
+                (g[cur], 0.0)
+            };
+            let mut next_lane = None;
+            let mut best_relaxed = f32::NEG_INFINITY;
+            for ln in (cur + 1)..active {
+                if self.parents[ln] == cur as i32 {
+                    let tok = self.tokens[ln];
+                    if tok == pred_id {
+                        next_lane = Some(ln);
+                        break;
+                    }
+                    if relaxed {
+                        if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
+                            if val > best_relaxed {
+                                best_relaxed = val;
+                                next_lane = Some(ln);
+                            }
+                        }
+                    }
+                }
+            }
+            match next_lane {
+                Some(ln) => {
+                    out.push(self.tokens[ln]);
+                    path[commit_m] = ln;
+                    commit_m += 1;
+                    cur = ln;
+                }
+                None => {
+                    out.push(pred_id);
+                    break;
+                }
+            }
+        }
+        commit_m
+    }
+
     #[inline]
     pub fn root_only(x_anchor: u32) -> Self {
         let mut out = Self::default();
@@ -9834,6 +9890,7 @@ pub struct DsparkDriver {
     pub sam_tree_min_match: usize,
     pub tree_enabled: bool,
     pub horizon: bool,
+    pub spec_tree: horizon::TreeMode,
     pub two_block_enabled: bool,
     two_block_explicit: bool,
     pub cost_model: SpecCostModel,
@@ -9888,6 +9945,7 @@ impl DsparkDriver {
             sam_tree_min_match: sam_tree_min_match_from_env(),
             tree_enabled: dspark_tree_enabled_from_env(),
             horizon: horizon::enabled(),
+            spec_tree: horizon::TreeMode::from_env(),
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
@@ -10668,7 +10726,11 @@ impl DsparkDriver {
 
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
         let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
-        let sam_k_max = if self.horizon && !fast_mode {
+        let binary = !fast_mode
+            && self.tree_enabled
+            && eng.plan.desc.n_recurrent() == 0
+            && self.spec_tree.enabled(self.horizon);
+        let sam_k_max = if binary || (self.horizon && !fast_mode) {
             sam_k_max.min(SPEC_TREE_MAX_VERIFY - 1)
         } else {
             sam_k_max
@@ -10894,11 +10956,15 @@ impl DsparkDriver {
         let draft_ms = (t1 - t0).as_secs_f64() * 1e3;
 
         // 2d. Exact Sequoia / OPT-Tree 2D Tree-DP over concave MoE cost model (`< 15 us`, zero alloc).
-        let sel = if adaptive {
-            if cand.block2_start < cand.len {
+        let sel = if adaptive || binary {
+            if adaptive && cand.block2_start < cand.len {
                 self.episodic.filter_tree(ep_hist_tail, &mut cand);
             }
-            horizon::select(&cand, budget)
+            if binary {
+                horizon::select_binary(&cand, budget)
+            } else {
+                horizon::select(&cand, budget)
+            }
         } else {
             self.cost_model
                 .select_optimal_subtree_2d(&cand, budget, cal, block2_ms)
@@ -10937,50 +11003,8 @@ impl DsparkDriver {
             &g[..active],
         );
 
-        // Walk accepted root-to-node path strictly within surviving lanes `0..active`.
         let mut path = [0usize; MAX_LANES];
-        let mut commit_m = 1usize;
-        path[0] = 0;
-        let mut cur = 0usize;
-        let relaxed = eng.relax_delta() > 0.0;
-        loop {
-            let (pred_id, pred_val) = if relaxed {
-                eng.gather_argmax_val(cur)
-            } else {
-                (g[cur], 0.0)
-            };
-            let mut next_lane = None;
-            let mut best_relaxed = f32::NEG_INFINITY;
-            for ln in (cur + 1)..active {
-                if tree.parents[ln] == cur as i32 {
-                    let tok = tree.tokens[ln];
-                    if tok == pred_id {
-                        next_lane = Some(ln);
-                        break;
-                    }
-                    if relaxed {
-                        if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
-                            if val > best_relaxed {
-                                best_relaxed = val;
-                                next_lane = Some(ln);
-                            }
-                        }
-                    }
-                }
-            }
-            match next_lane {
-                Some(ln) => {
-                    out.push(tree.tokens[ln]);
-                    path[commit_m] = ln;
-                    commit_m += 1;
-                    cur = ln;
-                }
-                None => {
-                    out.push(pred_id);
-                    break;
-                }
-            }
-        }
+        let commit_m = tree.walk_verified(eng, &g[..active], &mut path, out);
         let a = commit_m - 1;
         if let Some(arm) = copyro_arm {
             self.copyro_bandit.observe(arm, a);
@@ -18455,6 +18479,7 @@ pub struct DFlash2Driver {
     pub sam_tree_min_match: usize,
     pub tree_enabled: bool,
     pub horizon: bool,
+    pub spec_tree: horizon::TreeMode,
     pub two_block_enabled: bool,
     two_block_explicit: bool,
     pub cost_model: SpecCostModel,
@@ -18505,6 +18530,7 @@ impl DFlash2Driver {
             sam_tree_min_match: sam_tree_min_match_from_env(),
             tree_enabled: dflash2_tree_enabled_from_env(),
             horizon: horizon::enabled(),
+            spec_tree: horizon::TreeMode::from_env(),
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
@@ -19622,7 +19648,11 @@ impl DFlash2Driver {
 
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
         let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
-        let sam_k_max = if self.horizon && !fast_mode {
+        let binary = !fast_mode
+            && self.tree_enabled
+            && eng.plan.desc.n_recurrent() == 0
+            && self.spec_tree.enabled(self.horizon);
+        let sam_k_max = if binary || (self.horizon && !fast_mode) {
             sam_k_max.min(SPEC_TREE_MAX_VERIFY - 1)
         } else {
             sam_k_max
@@ -19905,11 +19935,15 @@ impl DFlash2Driver {
 
         // 2c. Exact Sequoia / OPT-Tree 2D Tree-DP over calibrated verify cost model (with
         // piecewise flat-tile HMX pricing when `npu_ready` so Tree-DP jumps into `T = 6..16`).
-        let sel = if adaptive {
-            if cand.block2_start < cand.len {
+        let sel = if adaptive || binary {
+            if adaptive && cand.block2_start < cand.len {
                 self.episodic.filter_tree(ep_hist_tail, &mut cand);
             }
-            horizon::select(&cand, budget)
+            if binary {
+                horizon::select_binary(&cand, budget)
+            } else {
+                horizon::select(&cand, budget)
+            }
         } else {
             self.cost_model.select_optimal_subtree_2d_with_npu(
                 &cand,
@@ -20167,47 +20201,8 @@ impl DFlash2Driver {
                 );
             }
 
-            let mut cur = 0usize;
-            let relaxed = eng.relax_delta() > 0.0;
-            loop {
-                let (pred_id, pred_val) = if relaxed {
-                    eng.gather_argmax_val(cur)
-                } else {
-                    (g[cur], 0.0)
-                };
-                let mut next_lane = None;
-                let mut best_relaxed = f32::NEG_INFINITY;
-                for ln in (cur + 1)..active {
-                    if tree.parents[ln] == cur as i32 {
-                        let tok = tree.tokens[ln];
-                        if tok == pred_id {
-                            next_lane = Some(ln);
-                            break;
-                        }
-                        if relaxed {
-                            if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
-                                if val > best_relaxed {
-                                    best_relaxed = val;
-                                    next_lane = Some(ln);
-                                }
-                            }
-                        }
-                    }
-                }
-                match next_lane {
-                    Some(ln) => {
-                        out.push(tree.tokens[ln]);
-                        path[commit_m] = ln;
-                        orig_path[commit_m] = ln;
-                        commit_m += 1;
-                        cur = ln;
-                    }
-                    None => {
-                        out.push(pred_id);
-                        break;
-                    }
-                }
-            }
+            commit_m = tree.walk_verified(eng, &g[..active], &mut path, out);
+            orig_path[..commit_m].copy_from_slice(&path[..commit_m]);
             if is_tree {
                 eng.commit_tree(&path[..commit_m]);
             } else {
@@ -22906,7 +22901,11 @@ mod tests {
         }
 
         // 2. Native DFlash2Driver on looped Nanbeige (tree mode + linear mode)
-        for tree_mode in [true, false] {
+        for (tree_mode, mode) in [
+            (false, horizon::TreeMode::Off),
+            (true, horizon::TreeMode::Off),
+            (true, horizon::TreeMode::On),
+        ] {
             let mut eng = Engine::with_options(
                 plan,
                 ws,
@@ -22933,6 +22932,7 @@ mod tests {
             assert!(dmodel.cfg.causal);
             let mut drv = DFlash2Driver::new(&mut eng, dmodel, 7).unwrap();
             drv.tree_enabled = tree_mode;
+            drv.spec_tree = mode;
             drv.sam_enabled = true;
 
             let mut got_toks = Vec::with_capacity(n_gen);
@@ -25848,6 +25848,7 @@ mod tests {
             drv.sam_enabled = false;
             drv.tree_enabled = tree;
             drv.horizon = adaptive;
+            drv.spec_tree = horizon::TreeMode::Auto;
             drv.episodic.set_enabled(ep_on);
 
             let mut toks = Vec::with_capacity(n_gen);

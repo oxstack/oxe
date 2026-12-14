@@ -5,6 +5,28 @@ pub fn enabled() -> bool {
     std::env::var("OXE_SPEC_HORIZON").is_ok_and(|v| v.trim() == "1")
 }
 
+/// Read once per driver. Auto follows the request's existing Horizon gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeMode {
+    Off,
+    Auto,
+    On,
+}
+
+impl TreeMode {
+    pub fn from_env() -> Self {
+        match std::env::var("OXE_SPEC_TREE").as_deref().map(str::trim) {
+            Ok(v) if v.eq_ignore_ascii_case("auto") => Self::Auto,
+            Ok(v) if v.eq_ignore_ascii_case("on") => Self::On,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn enabled(self, adaptive: bool) -> bool {
+        self == Self::On || (self == Self::Auto && adaptive)
+    }
+}
+
 /// A live SAM occurrence may overlap the anchor, leaving no stored
 /// continuation to copy. Project a short period only after three full
 /// repeats (at least six tokens), then verify the entire proposal normally.
@@ -54,6 +76,19 @@ pub fn chain(budget: usize, survival: f32) -> bool {
 /// A sibling shares a prefix with an existing child. Give it a lower
 /// threshold than an additional sequential step, especially on weak stems.
 pub fn select(c: &CandidateTree, budget: usize) -> SelectedTree {
+    select_frontier(c, budget, false)
+}
+
+/// Admit at most two children per parent. For neural siblings the common
+/// parent mass, confidence and softmax denominator cancel in s2/s1. A
+/// ratio >= 0.8 means a temperature-scaled logit gap <= ln(1.25).
+/// After hint merging this compares the combined proposal scores.
+/// Rank by joint survival so a close sibling can displace a weaker tail.
+pub fn select_binary(c: &CandidateTree, budget: usize) -> SelectedTree {
+    select_frontier(c, budget, true)
+}
+
+fn select_frontier(c: &CandidateTree, budget: usize, binary: bool) -> SelectedTree {
     let mut out = SelectedTree::default();
     if c.len == 0 || budget == 0 {
         return out;
@@ -62,7 +97,8 @@ pub fn select(c: &CandidateTree, budget: usize) -> SelectedTree {
     out.len = 1;
     let mut lane = [usize::MAX; TREE_DP_MAX_CAND];
     lane[0] = 0;
-    let mut has_child = [false; SPEC_TREE_MAX_VERIFY];
+    let mut children = [0u8; SPEC_TREE_MAX_VERIFY];
+    let mut first = [0.0; SPEC_TREE_MAX_VERIFY];
     while out.len < budget.min(SPEC_TREE_MAX_VERIFY) {
         let mut best = None;
         let mut high = 0.;
@@ -71,8 +107,20 @@ pub fn select(c: &CandidateTree, budget: usize) -> SelectedTree {
             if lane[i] != usize::MAX || parent >= i || lane[parent] == usize::MAX {
                 continue;
             }
-            let s = c.raw_survivals[i];
-            let floor = if has_child[lane[parent]] { 0.15 } else { 0.32 };
+            let p = lane[parent];
+            let mut s = c.raw_survivals[i];
+            let floor = if binary {
+                if children[p] == 2 || !s.is_finite() {
+                    continue;
+                }
+                s = s.min(out.raw_survivals[p]);
+                // Ignore very unlikely prefixes even if spare lanes remain.
+                (0.8_f32 * first[p]).max(0.05)
+            } else if children[p] != 0 {
+                0.15
+            } else {
+                0.32
+            };
             if (floor..=1.).contains(&s) && s > high {
                 best = Some((i, lane[parent]));
                 high = s;
@@ -87,8 +135,12 @@ pub fn select(c: &CandidateTree, budget: usize) -> SelectedTree {
         out.survivals[j] = high;
         out.raw_survivals[j] = high;
         out.expected_tokens += f64::from(high);
-        out.n_siblings += usize::from(has_child[p]);
-        has_child[p] = true;
+        if children[p] == 0 {
+            first[p] = high;
+        } else {
+            out.n_siblings += 1;
+        }
+        children[p] += 1;
         out.len += 1;
     }
     out
@@ -98,6 +150,84 @@ pub fn select(c: &CandidateTree, budget: usize) -> SelectedTree {
 mod tests {
     use super::*;
     use crate::dflash::SpecCostModel;
+
+    #[test]
+    fn binary_margin_budget_and_tail() {
+        assert!(!TreeMode::Off.enabled(true));
+        assert!(!TreeMode::Auto.enabled(false));
+        assert!(TreeMode::Auto.enabled(true));
+        assert!(TreeMode::On.enabled(false));
+        let mut c = CandidateTree::root_only(42);
+        c.push(0, 1, 0.5).unwrap();
+        c.push(1, 2, 0.25).unwrap();
+        c.push(0, 3, 0.4).unwrap();
+        c.push(0, 4, 0.4).unwrap();
+        assert_eq!(select_binary(&c, 0).len, 0);
+        assert_eq!(select_binary(&c, 1).len, 1);
+        assert_eq!(&select_binary(&c, 3).tokens[..3], &[42, 1, 3]);
+        assert_eq!(&select_binary(&c, 16).tokens[..4], &[42, 1, 3, 2]);
+        assert_eq!(select_binary(&c, 16).len, 4);
+        c.raw_survivals[3] = 0.399;
+        c.raw_survivals[4] = f32::NAN;
+        assert_eq!(select_binary(&c, 16).n_siblings, 0);
+
+        let mut full = CandidateTree::root_only(0);
+        for i in 1..32 {
+            full.push((i - 1) / 2, i as u32, 0.5f32.powi((i + 1).ilog2() as i32))
+                .unwrap();
+        }
+        for budget in 1..=32 {
+            let t = select_binary(&full, budget);
+            assert_eq!(t.len, budget.min(16));
+            for lane in 1..t.len {
+                assert_eq!(t.parents[lane] as usize, (lane - 1) / 2);
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_branch_replay() {
+        // Same seven top-1 proposals, one ambiguous position per round.
+        // The synthetic verifier prefers either child equally often.
+        for binary in [false, true] {
+            let mut rounds = 0;
+            let mut accepted = 0;
+            let mut rows = 0;
+            for fork in 1..=7 {
+                let mut c = CandidateTree::root_only(0);
+                for i in 1..=7 {
+                    c.push(i - 1, i as u32, if i < fork { 0.98 } else { 0.50 })
+                        .unwrap();
+                }
+                if binary {
+                    let mut p = fork - 1;
+                    for i in fork..=7 {
+                        p = c.push(p, 100 + i as u32, 0.48).unwrap();
+                    }
+                }
+                let t = select_binary(&c, 16);
+                let graph = crate::spec_tree::Tree::from_graph(
+                    &t.tokens[..t.len]
+                        .iter()
+                        .map(|&x| x as i32)
+                        .collect::<Vec<_>>(),
+                    &t.parents[..t.len],
+                )
+                .unwrap();
+                for alternate in [false, true] {
+                    let path = graph.walk(|lane, _| {
+                        let next = t.depth[lane] as usize + 1;
+                        next as u32 + if alternate && next >= fork { 100 } else { 0 }
+                    });
+                    accepted += path.lanes().len() - 1;
+                    rows += t.len;
+                    rounds += 1;
+                }
+            }
+            assert_eq!(accepted, if binary { 98 } else { 70 });
+            eprintln!("binary={binary} rounds={rounds} rows={rows} accepted={accepted}/{} tokens/verify={:.2}", rounds*7, 1. + accepted as f64 / rounds as f64);
+        }
+    }
 
     #[test]
     fn cooldown_ignores_clock_jitter() {
