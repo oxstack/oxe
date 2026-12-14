@@ -813,7 +813,6 @@ fn cow_request<'a>(
 ) -> Option<crate::cow_pool::Request<'a>> {
     if req.prompt.len() < crate::cow_pool::MIN_TOKENS
         || oxe.cow_pool.limit == 0
-        || oxe.has_dspark_drafter()
         || !oxe.can_fork(ubatch)
     {
         return None;
@@ -925,11 +924,6 @@ impl ForkGroup {
             return;
         }
         let oxe = downcast_oxe_mut(&mut w.engine);
-        let target_b =
-            (1 + st.batch.pending_count.load(Ordering::Acquire)).min(st.batch.max_seqs());
-        if oxe.has_dspark_drafter() && (logits.is_none() || (oxe.is_moe() && target_b > 2)) {
-            return;
-        }
         if !oxe.can_fork(w.ubatch) || !fork_fits(oxe, count + 1, at, self.longest) {
             self.serial = true;
             return;
@@ -2414,9 +2408,22 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn http_local_shared_system_prefix() {
+        check_http_shared_prefix(false).await;
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_dspark_shared_system_prefix() {
+        check_http_shared_prefix(true).await;
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    async fn check_http_shared_prefix(dspark: bool) {
         use serde_json::{json, Value};
         use std::io::{Read, Write};
-        let (eng, dir) = make_minicpm5_engine("http-local", false);
+        let (eng, dir) = make_minicpm5_engine("http-local", dspark);
+        assert!(eng.is_moe());
+        assert_eq!(eng.has_dspark_drafter(), dspark);
         let st = batch_test_state(
             eng,
             &dir.join("minicpm5.gguf"),
@@ -2439,7 +2446,7 @@ mod tests {
                     {"role":"system","content":"ab".repeat(438)},
                     {"role":"user","content":format!("{i} plus one?")}
                 ],
-                "temperature":0, "max_tokens":6, "ignore_eos":true, "cache_prompt":true
+                "temperature":0, "seed":123+i, "max_tokens":if i == 1 { 12 } else { 6 }, "ignore_eos":true, "cache_prompt":true
             })
             .to_string();
             let mut sock = std::net::TcpStream::connect(addr).unwrap();
@@ -2458,12 +2465,30 @@ mod tests {
         // Use the same off/on parser as startup without changing process-wide
         // environment variables in parallel tests.
         post(9);
-        let serial: Vec<_> = (0..8).map(post).collect();
+        let mut serial = Vec::new();
+        let mut states = Vec::new();
+        for i in 0..8 {
+            {
+                let w = &mut *st.lock_worker();
+                w.cache.reset(&mut w.engine);
+            }
+            serial.push(post(i));
+            let mut bytes = Vec::new();
+            st.lock_worker()
+                .engine
+                .core_engine()
+                .write_state(&mut bytes)
+                .unwrap();
+            states.push(bytes);
+        }
+        st.lock_worker().engine.reset_http_test();
         st.batch.set_max_seqs(http_limit("on", None));
         assert_eq!(post(9)["timings"]["cache_n"], 0);
         for (b, cold) in [(2, false), (4, false), (8, false), (4, true)] {
             // Hold admission until all HTTP requests have reached the driver.
             let mut guard = st.lock_worker();
+            guard.engine.http_states.as_mut().unwrap().clear();
+            st.batch.peak_verified.store(0, Ordering::Relaxed);
             if cold {
                 guard.engine.cow_pool.clear();
             }
@@ -2503,6 +2528,27 @@ mod tests {
                 );
             }
             assert_eq!(misses, usize::from(cold), "B={b}");
+            assert_eq!(st.batch.peak_verified.load(Ordering::Relaxed), b);
+            let guard = st.lock_worker();
+            let actual = guard.engine.http_states.as_ref().unwrap();
+            assert_eq!(actual.len(), b);
+            for (i, expected) in states.iter().take(b).enumerate() {
+                let got = &actual[&(123 + i as u64)];
+                assert!(
+                    got == expected,
+                    "B={b} lane={i} KV bytes {} vs {}",
+                    got.len(),
+                    expected.len()
+                );
+            }
+        }
+        if dspark {
+            let solo = post(1);
+            assert_eq!(solo["choices"], serial[1]["choices"]);
+            assert!(
+                solo["timings"]["draft_n"].as_u64().unwrap_or(0) > 0,
+                "{solo}"
+            );
         }
         server.abort();
         let _ = server.await;
@@ -2614,9 +2660,6 @@ mod tests {
                 (4, true, 0.0, 1),
                 (8, false, 0.0, 4),
             ] {
-                if dspark && (tail || b != 2) {
-                    continue;
-                }
                 let mut refs = vec![];
                 let mut receivers = vec![];
                 let mut serial = 0.0;
@@ -2831,7 +2874,18 @@ mod tests {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     #[test]
     fn cow_staggered_tenants_and_private_tails() {
-        let (st, dir) = make_minicpm5_state("cow", false, 4);
+        check_staggered_tenants(false);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    fn dspark_cow_staggered_tenants_and_private_tails() {
+        check_staggered_tenants(true);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn check_staggered_tenants(dspark: bool) {
+        let (st, dir) = make_minicpm5_state("cow", dspark, 4);
         let p: Vec<u32> = (0..529).map(|i| 2 + i % 57).collect();
         let mut g = st.lock_worker();
         let w = &mut *g;
@@ -3465,8 +3519,10 @@ mod tests {
         let turbo = FastMode::Turbo(FastConfig::default_turbo());
         let make_slot = |mode: FastMode| {
             let (tx, _rx) = std::sync::mpsc::sync_channel(1);
-            let mut gp = GenParams::default();
-            gp.fast_mode = mode;
+            let gp = GenParams {
+                fast_mode: mode,
+                ..Default::default()
+            };
             ActiveSlot {
                 extra: None,
                 primary_draft: OxeBatchDraft::new(),

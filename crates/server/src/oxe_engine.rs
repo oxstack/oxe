@@ -1047,12 +1047,11 @@ fn try_workspace_sam_bypass_reanchored(
 
 /// Try a cross-turn `WorkspaceSam` verbatim continuation (`SAM-15`, `min_match >= 6`,
 /// `min_avail >= 4`) ONLY when the live session's own `SuffixAutomaton` does NOT match.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn try_workspace_sam_bypass(
     live_sam: &model::dflash::SuffixAutomaton,
     live_pos: usize,
-    live_min_match: usize,
-    live_min_avail: usize,
+    (live_min_match, live_min_avail): (usize, usize),
     scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
     anchor: u32,
     max_draft: usize,
@@ -1563,7 +1562,7 @@ impl OxeEngine {
     pub fn mtp_identity(&self) -> Option<&str> {
         self.mtp_id.as_deref()
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "aarch64"))]
     pub(crate) fn dspark_kv_lens(&self) -> Option<(usize, usize)> {
         self.dspark
             .as_ref()
@@ -1691,7 +1690,7 @@ impl OxeEngine {
         growth: usize,
     ) {
         #[cfg(target_os = "linux")]
-        if self.can_fork(req.ubatch) && self.dspark.is_none() {
+        if self.can_fork(req.ubatch) {
             self.cow_pool.capture(&mut self.eng, req, logits, growth);
         }
         #[cfg(not(target_os = "linux"))]
@@ -1706,7 +1705,7 @@ impl OxeEngine {
         growth: usize,
     ) {
         #[cfg(target_os = "linux")]
-        if self.can_fork(req.ubatch) && self.dspark.is_none() {
+        if self.can_fork(req.ubatch) {
             self.eng.with_slot_kv(kv, |eng| {
                 self.cow_pool.capture(eng, req, Some(logits), growth)
             });
@@ -1739,6 +1738,12 @@ impl OxeEngine {
 
     pub(crate) fn adopt_cow(&mut self, mut kv: model::engine::SlotKv) {
         self.ws_last_step = None;
+        // Images contain only target KV. Even an equal-length draft can belong
+        // to a different tenant. The next suffix (or plain step on an exact
+        // hit) starts a fresh DSpark attention window at the target position.
+        if let Some(d) = &mut self.dspark {
+            d.reset();
+        }
         // As with live cache reuse, only newly evaluated suffix tokens
         // are appended to WorkspaceSam. Replaying a whole prompt here
         // would evict useful history and make checkout linear in context.
@@ -1748,15 +1753,9 @@ impl OxeEngine {
     pub(crate) fn fork_batch(&mut self, count: usize) -> Option<Vec<OxeBatchSlot>> {
         #[cfg(target_os = "linux")]
         {
-            // DSpark is eligible only for identical whole prompts (caller).
-            // Flush lazy target taps and require a complete materialized prefix.
-            let mut draft = OxeBatchDraft::new();
-            if self.dspark.is_some() {
-                self.capture_primary_draft(&[], &mut draft);
-                if draft.dspark_kv_pos != self.eng.pos() {
-                    return None;
-                }
-            }
+            // As with pooled followers, fork only target state. An empty
+            // draft keeps SAM available and skips neural proposals until
+            // the lane returns to solo decode.
             let (slots, bytes) = self.eng.fork_prefill(count).ok()?;
             eprintln!(
                 "oxe: strict fork lanes={} prefix={} copied_bytes={bytes}",
@@ -1766,11 +1765,9 @@ impl OxeEngine {
             Some(
                 slots
                     .into_iter()
-                    .map(|kv| {
-                        let mut private = OxeBatchDraft::new();
-                        private.dspark_kv.clone_from(&draft.dspark_kv);
-                        private.dspark_kv_pos = draft.dspark_kv_pos;
-                        OxeBatchSlot { kv, draft: private }
+                    .map(|kv| OxeBatchSlot {
+                        kv,
+                        draft: OxeBatchDraft::new(),
                     })
                     .collect(),
             )
@@ -1780,6 +1777,28 @@ impl OxeEngine {
             let _ = count;
             None
         }
+    }
+
+    // Forked suffixes and wide MoE batches have no per-lane draft KV.
+    // Evaluate their target directly without advancing the shared driver.
+    fn prefill_target_only(&self, seg: &[u32], last: bool) -> Result<()> {
+        if seg.is_empty() || seg.len() > self.eng.n_ctx.saturating_sub(self.eng.pos()) {
+            return Err(EngineError("invalid batch prefill length".into()));
+        }
+        if let Some(&t) = seg.iter().find(|&&t| t as usize >= self.n_vocab) {
+            return Err(EngineError(format!("token {t} out of vocab")));
+        }
+        if seg.len() == 1 {
+            self.eng.step(&self.pool, seg[0]);
+        } else {
+            let team = team_for(&self.prefill_pool, &self.pool, seg.len());
+            if !last && quiet_prefill() {
+                self.eng.prefill_state_only(team, seg, self.ubatch);
+            } else {
+                self.eng.prefill(team, seg, self.ubatch);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn finish_fork(
@@ -1809,10 +1828,10 @@ impl OxeEngine {
                 if gp.cancelled() {
                     return Err(crate::generate::GenError::Cancelled);
                 }
+                self.prefill_target_only(&prompt[pos..end], last)?;
                 if last {
-                    return Ok(self.prefill(&prompt[pos..end])?.to_vec());
+                    return Ok(self.eng.logits().to_vec());
                 }
-                self.prefill_quiet(&prompt[pos..end])?;
                 pos = end;
             }
             Err(crate::generate::GenError::Engine(EngineError(
@@ -1839,7 +1858,9 @@ impl OxeEngine {
         draft.sam.extend_slice(prompt_and_gen);
         let pos = self.eng.pos();
         if let Some(d) = &mut self.dspark {
-            if pos <= OXE_BATCH_DSPARK_MAX_CTX {
+            // Batch snapshots restore from row zero. A target-only checkout
+            // may have initialized just the suffix, leaving older rows stale.
+            if pos <= OXE_BATCH_DSPARK_MAX_CTX && d.model.kv_len() == pos && d.sam.len() == pos {
                 let team = team_for(
                     &self.prefill_pool,
                     &self.pool,
@@ -1848,8 +1869,8 @@ impl OxeEngine {
                         .saturating_sub(d.model.materialized_kv_len())
                         .max(1),
                 );
-                d.flush_pending(team);
-                if d.model.materialized_kv_len() == pos {
+                let snapshot = d.snapshot(team);
+                if snapshot.kv_start == 0 && snapshot.kv_len == pos {
                     draft.dspark_kv.clear();
                     if d.write_kv_rows(0, pos, &mut draft.dspark_kv).is_ok() {
                         draft.dspark_kv_pos = pos;
@@ -1954,15 +1975,7 @@ impl OxeEngine {
                 seg: &[u32],
             ) -> std::result::Result<(), crate::generate::GenError> {
                 if !capture_dspark_kv && this.dspark.is_some() {
-                    if seg.len() >= 2 && quiet_prefill() {
-                        let team = team_for(&this.prefill_pool, &this.pool, seg.len());
-                        this.eng.prefill_state_only(team, seg, this.ubatch);
-                    } else if seg.len() == 1 {
-                        this.eng.step(&this.pool, seg[0]);
-                    } else {
-                        let team = team_for(&this.prefill_pool, &this.pool, seg.len());
-                        this.eng.prefill(team, seg, this.ubatch);
-                    }
+                    this.prefill_target_only(seg, false)?;
                     Ok(())
                 } else {
                     Ok(this.prefill_quiet(seg)?)
@@ -1974,12 +1987,7 @@ impl OxeEngine {
                 seg: &[u32],
             ) -> std::result::Result<Vec<f32>, crate::generate::GenError> {
                 if !capture_dspark_kv && this.dspark.is_some() {
-                    if seg.len() == 1 {
-                        this.eng.step(&this.pool, seg[0]);
-                    } else {
-                        let team = team_for(&this.prefill_pool, &this.pool, seg.len());
-                        this.eng.prefill(team, seg, this.ubatch);
-                    }
+                    this.prefill_target_only(seg, true)?;
                     Ok(this.eng.logits().to_vec())
                 } else {
                     Ok(this.prefill(seg)?.to_vec())
@@ -2032,28 +2040,10 @@ impl OxeEngine {
             Ok(logits)
         })();
         if res.is_ok() {
-            slot.draft.sam.extend_slice(prompt);
             if capture_dspark_kv {
-                if let Some(d) = &mut self.dspark {
-                    let p = self.eng.pos();
-                    if p <= OXE_BATCH_DSPARK_MAX_CTX {
-                        let team = team_for(
-                            &self.prefill_pool,
-                            &self.pool,
-                            d.model
-                                .kv_len()
-                                .saturating_sub(d.model.materialized_kv_len())
-                                .max(1),
-                        );
-                        d.flush_pending(team);
-                        if d.model.materialized_kv_len() == p {
-                            slot.draft.dspark_kv.clear();
-                            if d.write_kv_rows(0, p, &mut slot.draft.dspark_kv).is_ok() {
-                                slot.draft.dspark_kv_pos = p;
-                            }
-                        }
-                    }
-                }
+                self.capture_primary_draft(prompt, &mut slot.draft);
+            } else {
+                slot.draft.sam.extend_slice(prompt);
             }
         }
         self.eng.swap_slot_kv(&mut slot.kv);
@@ -3499,8 +3489,7 @@ HugePages_Total:       0
             !try_workspace_sam_bypass(
                 &live,
                 live.len(),
-                5,
-                4,
+                (5, 4),
                 Some(&scope),
                 prev_turn[7],
                 15,
@@ -3517,8 +3506,7 @@ HugePages_Total:       0
             try_workspace_sam_bypass(
                 &live,
                 live.len(),
-                5,
-                4,
+                (5, 4),
                 Some(&scope),
                 prev_turn[17],
                 15,
@@ -3532,8 +3520,7 @@ HugePages_Total:       0
         assert!(!try_workspace_sam_bypass(
             &live,
             live.len(),
-            5,
-            4,
+            (5, 4),
             None,
             prev_turn[17],
             15,
@@ -3597,8 +3584,7 @@ HugePages_Total:       0
         assert!(!try_workspace_sam_bypass(
             &live,
             live.len(),
-            3,
-            4,
+            (3, 4),
             Some(&scope),
             102,
             8,
