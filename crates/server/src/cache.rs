@@ -1811,6 +1811,20 @@ impl<S> PrefixCache<S> {
         use_cache: bool,
         reuse: TaintReuse,
     ) -> Result<usize> {
+        self.prepare_aligned(eng, prompt, use_cache, reuse, std::convert::identity)
+    }
+
+    /// Round back a pure-attention rewind inside the previous prompt before
+    /// comparing it with parked candidates. Exact repeats and continuations
+    /// have their own matching state and need no replay.
+    pub(crate) fn prepare_aligned<E: Engine<Snapshot = S>>(
+        &mut self,
+        eng: &mut E,
+        prompt: &[u32],
+        use_cache: bool,
+        reuse: TaintReuse,
+        align: impl FnOnce(usize) -> usize,
+    ) -> Result<usize> {
         self.clock += 1;
         self.last_src = "none";
         let skip_park = std::mem::take(&mut self.skip_park_once);
@@ -1838,8 +1852,20 @@ impl<S> PrefixCache<S> {
         // Never KV-truncate down to a tiny `< 64`-token shared chat header (e.g. 4 tokens after a
         // 2K+ prompt), which would drop sliding-window drafter BOS KV rows (`kv.start > limit`)
         // to save <0.1 ms; re-prefilling <64 tokens fresh keeps drafters 100% clean.
-        let can_truncate = limit > live_snap && limit >= 64 && supports_exact_kv_truncate(eng);
-        let live = if can_truncate { limit } else { live_snap };
+        let live = if limit > live_snap && limit >= 64 && supports_exact_kv_truncate(eng) {
+            let pos = if limit < self.prompt_len {
+                align(limit).min(limit)
+            } else {
+                limit
+            };
+            if pos >= 64 {
+                pos.max(live_snap)
+            } else {
+                live_snap
+            }
+        } else {
+            live_snap
+        };
         let best_parked = self.radix.longest_match(prompt, lim, reuse);
         // Take the parked session (and zero-copy Arcs to its KV blocks) out first: parking the
         // live session may evict other sessions.
@@ -1863,8 +1889,8 @@ impl<S> PrefixCache<S> {
             };
             return Ok(n);
         }
-        if can_truncate {
-            if let Ok(n) = self.truncate_live(eng, limit) {
+        if live > live_snap {
+            if let Ok(n) = self.truncate_live(eng, live) {
                 self.last_src = if n > 0 { "kv-truncate" } else { "none" };
                 return Ok(n);
             }
