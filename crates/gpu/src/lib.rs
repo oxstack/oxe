@@ -73,6 +73,7 @@ struct Kernel {
     lengths: [usize; 3],
     code: &'static [u8],
     groups: [u32; 2],
+    cache_readback: bool,
 }
 
 struct Queue {
@@ -139,6 +140,7 @@ impl Suffix {
             lengths: [INDEX_BYTES, 128, size_of::<Output>()],
             code: CODE,
             groups: [HEADS as u32, 1],
+            cache_readback: false,
         };
         let mut q =
             unsafe { Queue::init(shared, kernel) }.map_err(|e| format!("Vulkan suffix: {e:?}"))?;
@@ -310,11 +312,21 @@ impl Queue {
                 ai = ai.push_next(&mut dedicated).push_next(&mut import);
             }
             let ty = (0..types.memory_type_count)
-                .find(|&t| {
+                .filter(|&t| {
                     bits & (1 << t) != 0
                         && types.memory_types[t as usize]
                             .property_flags
                             .contains(flags)
+                })
+                // Turnip exposes uncached coherent memory first. The mixed
+                // reduction reads every output word on the CPU. Prefer cached
+                // coherent readback while keeping upload and import order.
+                .min_by_key(|&t| {
+                    kernel.cache_readback
+                        && n == 2
+                        && !types.memory_types[t as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::HOST_CACHED)
                 })
                 .ok_or(vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
             b.memory = d.allocate_memory(&ai.memory_type_index(ty), None)?;

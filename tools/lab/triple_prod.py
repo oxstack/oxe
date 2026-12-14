@@ -64,7 +64,21 @@ def run(args, mode, audit, gpu=None):
         tag += "-" + gpu
     cmd = [args.server, "--ctx-size", "4096" if args.hyperdrive else "1024", "--port", "18371",
            "--no-idle-reprefill"]
-    if args.model == "mini":
+    cpu = args.hyperdrive == "yoga-cpu"
+    if cpu:
+        if args.model == "mini":
+            root = args.models / "MiniCPM5-15B-A2.5B-GGUF"
+            target, draft, spec = ("MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+                                   "MiniCPM5-15B-A2.5B-DSpark.gguf", "draft-dspark")
+        else:
+            root = args.models / "Nanbeige4.3-3B-GGUF"
+            target, draft, spec = ("Nanbeige4.3-3B-Q6_K.gguf",
+                                   "Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf", "draft-dflash2")
+        cmd += ["--model", root / target, "--draft-model", root / draft,
+                "--spec-type", spec, "--spec-draft-n-max", str(args.depth),
+                "--oxe-cpus", ",".join(map(str, range(12))),
+                "--oxe-npu-prefill", "none", "--ubatch-size", "2048"]
+    elif args.model == "mini":
         root = args.models / "MiniCPM5-15B-A2.5B-GGUF"
         cmd += ["--model", root / "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
                 "--draft-model", root / "MiniCPM5-15B-A2.5B-DSpark.gguf",
@@ -81,7 +95,9 @@ def run(args, mode, audit, gpu=None):
                 "--flash-threads", "6", "--flash-threads-batch", "6"]
     env = dict(os.environ, OXE_TRIPLE_AUDIT=str(int(audit)), OXE_BATCH_MAX_SEQS="1")
     if args.hyperdrive:
-        env.update(OXE_NPU_STRICT="1", OXE_NPU_MOE_PCT="75", OXE_VK_ATTN="0",
+        if not cpu:
+            env.update(OXE_NPU_STRICT="1", OXE_NPU_MOE_PCT="75")
+        env.update(OXE_VK_ATTN="0",
                    OXE_VK_VERIFY="0", OXE_NPU_VERIFY="0", OXE_VL="7")
     if gpu:
         env["OXE_TRIPLE_GPU"] = gpu
@@ -109,8 +125,9 @@ def run(args, mode, audit, gpu=None):
                 prompts = {f"{name}-{i}": prompts[name] for i in range(1 if audit else 5)
                            for name in ("late", "conflict", "repeat")}
             if args.hyperdrive:
-                long = "".join(f"fn add_{i}(x: i32) -> i32 {{ x + {i} }}\n" for i in range(96))
-                prompts = {f"rust-{i}": long + "fn add_96(" for i in range(1 if audit else 5)}
+                count = 32 if cpu else 96
+                long = "".join(f"fn add_{i}(x: i32) -> i32 {{ x + {i} }}\n" for i in range(count))
+                prompts = {f"rust-{i}": long + f"fn add_{count}(" for i in range(1 if audit else 5)}
             for name, prompt in prompts.items():
                 prior = child_ticks(proc)
                 start = time.perf_counter()
@@ -145,7 +162,17 @@ def run(args, mode, audit, gpu=None):
                 server.send_signal(signal.SIGTERM)
             server.wait()
     rows = re.findall(r"rows=65 vocab=(\d+) sha256=([a-f0-9]{64})", path.read_text())
-    if args.hyperdrive:
+    if cpu:
+        log = path.read_text()
+        # Nanbeige Q6_K stores output.weight as Q8_0. Only dense is eligible.
+        sites = ["Dense", "Head"] if args.model == "mini" else ["Dense"]
+        if ("oxe-triple: jobs=" in log or "hyperdrive parity failure" in log
+                or "hyperdrive dispatch failed" in log
+                or (mode == "on" and any(f"hyperdrive verified {site}" not in log for site in sites))
+                or (mode == "off" and "hyperdrive mixed" in log)):
+            raise RuntimeError(f"check GPU dispatch in {path}")
+        print(tag, [line for line in log.splitlines() if "hyperdrive verified" in line])
+    elif args.hyperdrive:
         check_target(path, mode)
     if audit:
         jobs = re.findall(r"oxe-triple: jobs=(\d+)", path.read_text())
@@ -189,18 +216,21 @@ def check_target(path, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", choices=["mini", "qwen"])
+    parser.add_argument("model", choices=["mini", "qwen", "nan"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--server", type=Path, default=Path("target/release/oxe-server"))
     parser.add_argument("--models", type=Path, default=Path("/mnt/data/models"))
     parser.add_argument("--elite-gpu", action="store_true",
                         help="MiniCPM 10+2, compare FP16 and auto DMA-BUF against helper off")
-    parser.add_argument("--hyperdrive", choices=["yoga", "mini"],
-                        help="Compare in-process MiniCPM5 target execution on X Elite or X Plus")
+    parser.add_argument("--hyperdrive", choices=["yoga", "mini", "yoga-cpu"],
+                        help="Compare in-process targets. yoga-cpu uses 12 CPUs and Vulkan without HMX")
+    parser.add_argument("--depth", type=int, default=7, help="Draft depth for yoga-cpu")
     args = parser.parse_args()
+    if args.hyperdrive != "yoga-cpu" and (args.model == "nan" or args.depth != 7):
+        parser.error("nan and custom depth require --hyperdrive yoga-cpu")
     if args.hyperdrive:
-        if args.elite_gpu or args.model != "mini":
-            parser.error("--hyperdrive requires mini without --elite-gpu")
+        if args.elite_gpu or args.model == "qwen":
+            parser.error("incompatible hyperdrive options")
         if args.server.resolve().with_name("oxe-triple").exists():
             parser.error("use an isolated server binary without an oxe-triple sibling")
     if args.elite_gpu and args.model != "mini":
@@ -211,6 +241,8 @@ def main():
         raise RuntimeError("run in a MemorySwapMax=0 scope")
     args.output.mkdir(exist_ok=True, parents=True)
     configs = [("off", None), ("auto", None), ("on", None)]
+    if args.hyperdrive == "yoga-cpu":
+        configs = [("off", None), ("on", None)]
     if args.elite_gpu:
         configs = [("off", None), ("auto", "f16"), ("auto", "auto")]
     expected = {}
