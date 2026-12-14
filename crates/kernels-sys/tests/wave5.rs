@@ -529,6 +529,29 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
             } else {
                 shifted.iter().map(|v| &v[1..]).collect()
             };
+            // Run the fused projection against a real v2 archive. Using
+            // identical gate and up panels here isolates the lane order;
+            // tools/wave9 also exercises independent randomized panels.
+            if !bench && m == 2 && k == 2048 && kernels_sys::split_quant_supported() {
+                let count = if q6 { 1 } else { 2 };
+                let mut post = vec![0.; rows * count];
+                let mut result = vec![42.; rows * count + 2];
+                let x = &expected[..rows * count];
+                ops::swiglu(x, x, &mut post);
+                for c in &chunks {
+                    let mut dst: Vec<_> = result[1..=rows * count]
+                        .chunks_exact_mut(rows)
+                        .map(|v| &mut v[c.rows.clone()])
+                        .collect();
+                    let mut short = a[..count].to_vec();
+                    short[0] = &short[0][1..];
+                    assert!(!kernels_sys::wave9::dense(c, c, &short, &mut dst));
+                    assert!(!kernels_sys::wave9::dense(c, c, &a[..count - 1], &mut dst));
+                    assert!(kernels_sys::wave9::dense(c, c, &a[..count], &mut dst));
+                }
+                assert_eq!(bits(&result[1..=rows * count]), bits(&post));
+                assert_eq!((result[0], result[rows * count + 1]), (42., 42.));
+            }
             for mm in [true, false] {
                 if (!mm && m == 1) || (bench && mm && q6 && !matches!(m, 1 | 2 | 4 | 8)) {
                     continue;

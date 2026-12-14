@@ -1175,6 +1175,10 @@ static inline void fg_prfm_kv_row(const void * p, size_t bytes) {
 
 #ifdef FG_WAVE8
 #include "wave8.inc"
+extern "C" bool oxe_w6_split_quant();
+extern "C" void oxe_w9_gu4(const void *, const void *, const void *, float *, int, int);
+extern "C" decltype(oxe_w9_gu4) oxe_w9_gu6;
+extern "C" void fg_w9_qk2(const uint8_t *, const uint8_t *, const void *, const void *, void *, uint32_t);
 #endif
 static inline void qwen4_attn_block_gqa(
     const float * const * qs, int64_t groups,
@@ -3189,6 +3193,30 @@ static void qwen4_attention_verify_union(
             }
             const uint8_t * kb = reinterpret_cast<const uint8_t *>(kbase + (size_t) u_pos[j0 + j] * knb1);
             const uint32_t m_all = u_mask[j0 + j];
+#ifdef FG_WAVE8
+            // Both positions must be in this bucket and selected by precisely
+            // the same queries. Gathered pages need not be contiguous.
+            if (wave8 && n_eff >= 2 && j + 1 < nc && m_all == u_mask[j0 + j + 1]) {
+                const auto *next = (const uint8_t *)(kbase + (size_t) u_pos[j0 + j + 1] * knb1);
+                alignas(64) float acc[16][2][8];
+                fg_w9_qk2(kb, next, sh->u_qh[0] + g * 8, qd_loc, acc, m_all);
+                for (uint32_t bits = m_all; bits; bits &= bits - 1) {
+                    const int t = __builtin_ctz(bits);
+                    GGML_ASSERT(act_cnt[t] <= Qwen4VerifyUnionTls::MAX_LANE_BLK - 2);
+                    for (int r = 0; r < 2; ++r) {
+                        const int a = act_cnt[t]++;
+                        tls.act_j[t][a] = (uint16_t) (j + r);
+                        for (int h = 0; h < 8; ++h) {
+                            const float score = acc[t][r][h] * scale;
+                            tls.sco[t][h][a] = score;
+                            if (score > M[t][h]) M[t][h] = score;
+                        }
+                    }
+                }
+                ++j;
+                continue;
+            }
+#endif
             {
                 uint32_t mm = m_all;
                 while (mm) {
@@ -4915,9 +4943,19 @@ void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
         g_repack_ops.vl_gemv && fg_wave3_enabled();
     if (wide) down_bytes *= (size_t) std::min<int64_t>(W8Down::capacity, (total - 1) / nth + 1);
 #endif
+    // The GCC reference rounds the Q4 minimum correction and Q6 product
+    // separately. Preserve the compiler's original path elsewhere.
+#if defined(FG_WAVE8) && !defined(__clang__)
+    const bool fused = wide && wg->type == wu->type && oxe_w6_split_quant() &&
+        (wg->type == GGML_TYPE_Q4_K || wg->type == GGML_TYPE_Q6_K);
+#else
+    constexpr bool fused = false;
+#endif
     if (qd.size() < down_bytes) qd.resize(down_bytes);
-    if ((int64_t) gbuf.size() < ff) gbuf.resize((size_t) ff);
-    if ((int64_t) ubuf.size() < ff) ubuf.resize((size_t) ff);
+    if (!fused) {
+        if ((int64_t) gbuf.size() < ff) gbuf.resize((size_t) ff);
+        if ((int64_t) ubuf.size() < ff) ubuf.resize((size_t) ff);
+    }
     if ((int64_t) act.size() < ff) act.resize((size_t) ff);
 
     int64_t cached_t = -1;
@@ -4934,9 +4972,16 @@ void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
         const void * pg = (const char *) wg->data + (size_t) e * wg->nb[2];
         const void * pu = (const char *) wu->data + (size_t) e * wu->nb[2];
         const void * pd = (const char *) wd->data + (size_t) e * wd->nb[2];
-        repack_gemv(wg->type, (int) n_embd, gbuf.data(), pg, qg.data(), (int) ff);
-        repack_gemv(wu->type, (int) n_embd, ubuf.data(), pu, same_gu_act ? qg.data() : qu.data(), (int) ff);
-        fg_vec_swiglu((int) ff, act.data(), gbuf.data(), ubuf.data());
+#ifdef FG_WAVE8
+        if (fused) {
+            (wg->type == GGML_TYPE_Q4_K ? oxe_w9_gu4 : oxe_w9_gu6)(pg, pu, qg.data(), act.data(), 64, 8);
+        } else
+#endif
+        {
+            repack_gemv(wg->type, (int) n_embd, gbuf.data(), pg, qg.data(), (int) ff);
+            repack_gemv(wu->type, (int) n_embd, ubuf.data(), pu, same_gu_act ? qg.data() : qu.data(), (int) ff);
+            fg_vec_swiglu((int) ff, act.data(), gbuf.data(), ubuf.data());
+        }
         float * y = (float *) ((char *) dst->data + (size_t) t * dst->nb[2] + (size_t) u * dst->nb[1]);
 #ifdef FG_WAVE8
         if (wide) {
@@ -9573,6 +9618,22 @@ static void fg_hc_post_ffn_op(ggml_tensor * dst, int ith, int nth, void *) {
 // Fast NEON weighted reduction of routed experts:
 // dst[e, t] = sum_{k=0..active-1} experts[e, k, t] * weights[0, k, t]
 // Replaces 1 MUL + active VIEWs + (active-1) ADDs (800 nodes & barriers per 40-layer prefill) with 1 node/layer!
+#ifdef FG_WAVE8
+extern "C" void fg_w9_combine(float *, const float *, const float *const *, const float *,
+                              size_t, size_t, size_t);
+static int64_t fg_combine_tiles(float *dst, const float *shared, const float *const *ep,
+                                const float *ws, int64_t start, int64_t end, int64_t active) {
+    // The router always keeps slot zero. Retain the original arithmetic
+    // for unexpected zero-first inputs and short worker tails.
+    const int64_t tiles = (end - start) / 32;
+    if (tiles && active >= 2 && ws[0] != 0.0f && fg_wave3_enabled()) {
+        fg_w9_combine(dst, shared, ep, ws, start * sizeof(float), tiles, active);
+        return start + tiles * 32;
+    }
+    return start;
+}
+#endif
+
 static void fg_moe_combine_op(ggml_tensor * dst, int ith, int nth, void *) {
     const ggml_tensor * exp = dst->src[0]; // [embd, active, nt]
     const ggml_tensor * wgt = dst->src[1]; // [1, active, nt]
@@ -9601,7 +9662,11 @@ static void fg_moe_combine_op(ggml_tensor * dst, int ith, int nth, void *) {
                 ws[k] = *(const float *) (w_tok + (size_t) k * wgt->nb[1]);
                 ep[k] = (const float *) (e_tok + (size_t) k * exp->nb[1]);
             }
-            for (int64_t v = v0; v < v1; ++v) {
+            int64_t v = v0;
+#ifdef FG_WAVE8
+            if (nt <= 16) v = fg_combine_tiles(yp, sp, ep, ws, v0 * 4, v1 * 4, active) / 4;
+#endif
+            for (; v < v1; ++v) {
                 const int64_t i = v * 4;
                 float32x4_t acc = vmulq_f32(vld1q_f32(ep[0] + i), vdupq_n_f32(ws[0]));
                 for (int64_t k = 1; k < active; ++k) {
@@ -9631,6 +9696,9 @@ static void fg_moe_combine_op(ggml_tensor * dst, int ith, int nth, void *) {
             ep[k] = (const float *) (e_tok + (size_t) k * exp->nb[1]);
         }
         int64_t i = 0;
+#ifdef FG_WAVE8
+        if (nt <= 16) i = fg_combine_tiles(yp, sp, ep, ws, 0, embd, active);
+#endif
         for (; i + 4 <= embd; i += 4) {
             float32x4_t acc = vmulq_f32(vld1q_f32(ep[0] + i), vdupq_n_f32(ws[0]));
             for (int64_t k = 1; k < active; ++k) {

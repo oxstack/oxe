@@ -6,7 +6,7 @@ using Clock8 = std::chrono::steady_clock;
 static bool timing;
 static void same8(const std::vector<float> (&outputs)[2], const char *op, int m) {
     if (memcmp(outputs[0].data(), outputs[1].data(), outputs[0].size() * sizeof(float))) {
-        fprintf(stderr, "%s M=%d differs from fc2ee02\n", op, m);
+        fprintf(stderr, "%s M=%d differs from reference\n", op, m);
         abort();
     }
 }
@@ -29,7 +29,7 @@ template <class F> void bench8(const char *name, int n, int m, F run) {
     fflush(stdout);
 }
 #include "baseline.inc"
-static void attention8(int n, int m, bool q4, bool sparse = false, int banks = 1) {
+static void attention8(int n, int m, bool q4, bool sparse = false, int banks = 1, bool paged = false) {
     int vs = q4 ? 144 : 272;
     std::vector<char> k(n * 544 * banks + 1), v(n * vs * 2 * banks + 1);
     for (auto p : {&k, &v}) {
@@ -40,6 +40,12 @@ static void attention8(int n, int m, bool q4, bool sparse = false, int banks = 1
             float16_t d = sample8() * (stride == 34 ? .125f : 2.f);
             memcpy(p->data() + i, &d, 2);
         }
+    }
+    std::vector<uint32_t> logical;
+    if (paged) {
+        logical.resize(n);
+        for (int j = 0; j < n; ++j) logical[j] = 17 + 3 * j;
+        std::shuffle(logical.begin(), logical.end(), gen8);
     }
     std::vector<int> pos((n + 1) * m);
     for (int t = 0; t < m; ++t) {
@@ -92,7 +98,7 @@ static void attention8(int n, int m, bool q4, bool sparse = false, int banks = 1
                 continue;
             }
             (mode ? qwen4_attention_verify_union : baseline_union)(&dst, &qt, &kt, &vt, &sel, m, 0, 1, .0625f,
-                                                                   q4, &sh, nullptr, 0, 0, 256);
+                                                                   q4, &sh, paged ? logical.data() : nullptr, logical.size(), 0, 256);
         }
     };
     run(0);
@@ -265,6 +271,7 @@ static void routed8(int ty) {
     }
 }
 
+#ifndef WAVE9_CHECK
 int main(int argc, char **) {
     timing = false;
     g_repack_ops.vl_gemv = oxe_vl_gemv;
@@ -302,3 +309,4 @@ int main(int argc, char **) {
                 attention8(n, m, q4, false, n == 512 ? 64 : 8);
             }
 }
+#endif
