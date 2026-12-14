@@ -1,0 +1,958 @@
+//! Direct SPIR-V 1.6 compute emitter. IDs below 40 are the fixed module ABI.
+//! All offsets inside the scratch arena count binary32 elements.
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+type Id = u32;
+pub(super) const COMPACT: u32 = 100;
+pub(super) const EIGHT: u32 = 102;
+pub(super) const VECTOR: u32 = 101;
+const U: Id = 2;
+const F: Id = 3;
+const BOOL: Id = 4;
+const W: Id = 20;
+const UP: Id = 21;
+const DATA: Id = 22;
+const KV: Id = 23;
+pub(super) const BATCH: u32 = 64;
+pub(super) const CTX: u32 = 512;
+pub(super) const IDS: u32 = 0;
+pub(super) const X: u32 = CTX;
+pub(super) const Y: u32 = X + 3072 * BATCH;
+pub(super) const Q: u32 = Y + 3072 * BATCH;
+pub(super) const K: u32 = Q + 6144 * BATCH;
+pub(super) const V: u32 = K + 1024 * BATCH;
+pub(super) const G: u32 = V + 1024 * BATCH;
+pub(super) const A: u32 = G + 4096 * BATCH;
+pub(super) const R: u32 = A + 6144 * BATCH;
+pub(super) const H: u32 = R + 3072 * BATCH;
+pub(super) const SCORES: u32 = H + 10752 * BATCH;
+pub(super) const PICKS: u32 = SCORES + 160 * BATCH;
+pub(super) const MIX: u32 = PICKS + 32 * BATCH;
+pub(super) const PANEL: u32 = MIX + 16 * 2048 * BATCH;
+pub(super) const LOGITS: u32 = PANEL + 16 * 512 * BATCH;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Op {
+    Embed(u32, u32),
+    Mat {
+        fmt: u32,
+        k: u32,
+        n: u32,
+        src: u32,
+        dst: u32,
+        pair: bool,
+        tile: u32,
+    },
+    Norm {
+        d: u32,
+        eps: u32,
+        add: bool,
+        dst: u32,
+        moe: bool,
+    },
+    Rope {
+        heads: u32,
+        kv: u32,
+        base: u32,
+        neox: bool,
+    },
+    Attend {
+        heads: u32,
+        kv: u32,
+        gated: bool,
+    },
+    Route(u32),
+}
+// Core instruction numbers from the SPIR-V binary grammar. Keep them
+// distinct from result IDs and GLSL.std.450 extended instruction numbers.
+#[repr(u32)]
+enum Spv {
+    ExtInstImport = 11,
+    ExtInst = 12,
+    MemoryModel = 14,
+    EntryPoint = 15,
+    ExecutionMode = 16,
+    Capability = 17,
+    TypeVoid = 19,
+    TypeBool = 20,
+    TypeInt = 21,
+    TypeFloat = 22,
+    TypeVector = 23,
+    TypeRuntimeArray = 29,
+    TypeStruct = 30,
+    TypePointer = 32,
+    TypeFunction = 33,
+    Constant = 43,
+    Function = 54,
+    FunctionEnd = 56,
+    Variable = 59,
+    Load = 61,
+    Store = 62,
+    AccessChain = 65,
+    Decorate = 71,
+    MemberDecorate = 72,
+    VectorExtractDynamic = 77,
+    CompositeExtract = 81,
+    CopyObject = 83,
+    ConvertFToU = 109,
+    ConvertSToF = 111,
+    ConvertUToF = 112,
+    Bitcast = 124,
+    FNegate = 127,
+    IAdd = 128,
+    FAdd = 129,
+    FSub = 131,
+    IMul = 132,
+    FMul = 133,
+    UDiv = 134,
+    FDiv = 136,
+    UMod = 137,
+    Select = 169,
+    IEqual = 170,
+    ULessThan = 176,
+    FOrdEqual = 180,
+    BitwiseXor = 198,
+    BitFieldSExtract = 202,
+    BitFieldUExtract = 203,
+    Phi = 245,
+    LoopMerge = 246,
+    SelectionMerge = 247,
+    Label = 248,
+    Branch = 249,
+    BranchConditional = 250,
+    Return = 253,
+    GroupNonUniformFAdd = 350,
+    GroupNonUniformUMin = 354,
+    GroupNonUniformFMax = 358,
+}
+
+fn inst(dst: &mut Vec<u32>, op: Spv, args: &[u32]) {
+    dst.push(((args.len() as u32 + 1) << 16) | op as u32);
+    dst.extend_from_slice(args);
+}
+struct Shader {
+    width: u32,
+    next: Cell<Id>,
+    constants: RefCell<HashMap<(Id, u32), Id>>,
+    body: RefCell<Vec<u32>>,
+    block: Cell<Id>,
+    loop_control: u32,
+}
+impl Shader {
+    fn id(&self) -> Id {
+        self.next.replace(self.next.get() + 1)
+    }
+    fn emit(&self, op: Spv, a: &[Id]) {
+        inst(&mut self.body.borrow_mut(), op, a)
+    }
+    fn val(&self, op: Spv, t: Id, a: &[Id]) -> Id {
+        let id = self.id();
+        let mut b = self.body.borrow_mut();
+        b.extend_from_slice(&[((a.len() as u32 + 3) << 16) | op as u32, t, id]);
+        b.extend_from_slice(a);
+        id
+    }
+    fn constant(&self, t: Id, x: u32) -> Id {
+        *self
+            .constants
+            .borrow_mut()
+            .entry((t, x))
+            .or_insert_with(|| self.id())
+    }
+    fn u(&self, x: u32) -> Id {
+        self.constant(U, x)
+    }
+    fn f(&self, x: f32) -> Id {
+        self.constant(F, x.to_bits())
+    }
+    fn add(&self, x: Id, y: Id) -> Id {
+        self.val(Spv::IAdd, U, &[x, y])
+    }
+    fn plus(&self, x: Id, y: u32) -> Id {
+        self.add(x, self.u(y))
+    }
+    fn times(&self, x: Id, y: u32) -> Id {
+        self.val(Spv::IMul, U, &[x, self.u(y)])
+    }
+    fn div(&self, x: Id, y: u32) -> Id {
+        self.val(Spv::UDiv, U, &[x, self.u(y)])
+    }
+    fn rem(&self, x: Id, y: u32) -> Id {
+        self.val(Spv::UMod, U, &[x, self.u(y)])
+    }
+    fn bits(&self, x: Id, start: Id, n: u32) -> Id {
+        self.val(Spv::BitFieldUExtract, U, &[x, start, self.u(n)])
+    }
+    fn float(&self, x: Id) -> Id {
+        self.val(Spv::ConvertUToF, F, &[x])
+    }
+    fn sum(&self, x: Id, y: Id) -> Id {
+        self.val(Spv::FAdd, F, &[x, y])
+    }
+    fn mul(&self, x: Id, y: Id) -> Id {
+        self.val(Spv::FMul, F, &[x, y])
+    }
+    fn sub(&self, x: Id, y: Id) -> Id {
+        self.val(Spv::FSub, F, &[x, y])
+    }
+    fn ratio(&self, x: Id, y: Id) -> Id {
+        self.val(Spv::FDiv, F, &[x, y])
+    }
+    fn ext(&self, op: u32, x: Id) -> Id {
+        self.val(Spv::ExtInst, F, &[1, op, x])
+    }
+    fn sigmoid(&self, x: Id) -> Id {
+        self.ratio(
+            self.f(1.),
+            self.sum(self.f(1.), self.ext(27, self.val(Spv::FNegate, F, &[x]))),
+        )
+    }
+    fn reduce(&self, x: Id) -> Id {
+        self.val(Spv::GroupNonUniformFAdd, F, &[self.u(3), 0, x])
+    }
+    fn ptr(&self, b: Id, i: Id) -> Id {
+        self.val(
+            Spv::AccessChain,
+            if b < DATA { 12 } else { 13 },
+            &[b, self.u(0), i],
+        )
+    }
+    fn read(&self, b: Id, i: Id) -> Id {
+        self.val(Spv::Load, if b < DATA { U } else { F }, &[self.ptr(b, i)])
+    }
+    fn get(&self, base: u32, i: Id) -> Id {
+        self.read(DATA, self.plus(i, base))
+    }
+    fn put(&self, base: u32, i: Id, v: Id) {
+        self.emit(Spv::Store, &[self.ptr(DATA, self.plus(i, base)), v])
+    }
+    fn push(&self, i: u32) -> Id {
+        self.val(
+            Spv::Load,
+            U,
+            &[self.val(Spv::AccessChain, 16, &[24, self.u(i)])],
+        )
+    }
+    fn label(&self, id: Id) {
+        self.emit(Spv::Label, &[id]);
+        self.block.set(id);
+    }
+    fn leader(&self, lane: Id, body: impl FnOnce()) {
+        let yes = self.id();
+        let end = self.id();
+        let first = self.val(Spv::IEqual, BOOL, &[lane, self.u(0)]);
+        self.emit(Spv::SelectionMerge, &[end, 0]);
+        self.emit(Spv::BranchConditional, &[first, yes, end]);
+        self.label(yes);
+        body();
+        self.emit(Spv::Branch, &[end]);
+        self.label(end);
+    }
+    // Structured counted loop with SSA induction variable and float accumulators.
+    fn fold(&self, end: Id, initial: &[Id], body: impl FnOnce(Id, &[Id]) -> Vec<Id>) -> Vec<Id> {
+        let entry = self.block.get();
+        let [head, work, cont, exit, i, next] = std::array::from_fn(|_| self.id());
+        self.emit(Spv::Branch, &[head]);
+        self.label(head);
+        self.emit(Spv::Phi, &[U, i, self.u(0), entry, next, cont]);
+        let back: Vec<_> = initial.iter().map(|_| self.id()).collect();
+        let acc: Vec<_> = initial
+            .iter()
+            .zip(&back)
+            .map(|(&a, &b)| self.val(Spv::Phi, F, &[a, entry, b, cont]))
+            .collect();
+        let test = self.val(Spv::ULessThan, BOOL, &[i, end]);
+        self.emit(Spv::LoopMerge, &[exit, cont, self.loop_control]);
+        self.emit(Spv::BranchConditional, &[test, work, exit]);
+        self.label(work);
+        let out = body(i, &acc);
+        assert_eq!(out.len(), acc.len());
+        self.emit(Spv::Branch, &[cont]);
+        self.label(cont);
+        for (v, id) in out.into_iter().zip(back) {
+            self.emit(Spv::CopyObject, &[F, id, v]);
+        }
+        self.emit(Spv::IAdd, &[U, next, i, self.u(1)]);
+        self.emit(Spv::Branch, &[head]);
+        self.label(exit);
+        acc
+    }
+    fn octet(&self, b: Id, p: Id) -> Id {
+        self.bits(
+            self.read(b, self.div(p, 4)),
+            self.times(self.rem(p, 4), 8),
+            8,
+        )
+    }
+    fn signed(&self, x: Id) -> Id {
+        self.sub(
+            self.float(self.val(Spv::BitwiseXor, U, &[x, self.u(128)])),
+            self.f(128.),
+        )
+    }
+    fn half(&self, b: Id, p: Id) -> Id {
+        let h = self.val(Spv::ExtInst, 6, &[1, 62, self.read(b, self.div(p, 4))]);
+        self.val(
+            Spv::VectorExtractDynamic,
+            F,
+            &[h, self.rem(self.div(p, 2), 2)],
+        )
+    }
+    // Each lane walks one byte position across consecutive 32-element groups.
+    fn weight(&self, b: Id, fmt: u32, i: Id) -> Id {
+        if fmt == 0 {
+            return self.val(Spv::Bitcast, F, &[self.read(b, i)]);
+        }
+        let lane = self.rem(i, 32);
+        if fmt == 8 {
+            let p = self.times(self.div(i, 32), 34);
+            return self.mul(
+                self.half(b, p),
+                self.signed(self.octet(b, self.add(self.plus(p, 2), lane))),
+            );
+        }
+        let j = self.rem(i, 256);
+        let g = self.div(j, 32);
+        if fmt == 14 {
+            let p = self.times(self.div(i, 256), 210);
+            let half = self.div(j, 128);
+            let lo = self.octet(
+                b,
+                self.add(self.add(p, self.times(half, 64)), self.rem(j, 64)),
+            );
+            let hi = self.octet(
+                b,
+                self.add(self.plus(p, 128), self.add(self.times(half, 32), lane)),
+            );
+            let q = self.add(
+                self.bits(lo, self.times(self.rem(self.div(g, 2), 2), 4), 4),
+                self.times(self.bits(hi, self.times(self.rem(g, 4), 2), 2), 16),
+            );
+            let scale = self.signed(self.octet(b, self.add(self.plus(p, 192), self.div(j, 16))));
+            return self.mul(
+                self.mul(self.half(b, self.plus(p, 208)), scale),
+                self.sub(self.float(q), self.f(32.)),
+            );
+        }
+        let p = self.times(self.div(i, 256), if fmt == COMPACT { 112 } else { 144 });
+        let header = self.add(p, self.rem(g, 4));
+        let c = self.octet(b, self.plus(header, 12));
+        let param = |offset, shift| {
+            let a = self.octet(b, self.plus(header, offset));
+            let high = self.add(
+                self.bits(c, self.u(shift), 4),
+                self.times(self.div(a, 64), 16),
+            );
+            self.float(self.val(
+                Spv::Select,
+                U,
+                &[
+                    self.val(Spv::ULessThan, BOOL, &[g, self.u(4)]),
+                    self.rem(a, 64),
+                    high,
+                ],
+            ))
+        };
+        let q = if fmt == COMPACT {
+            let word = self.add(self.div(p, 4), self.times(g, 3));
+            let mut q = self.f(0.5);
+            for j in 0..3 {
+                let bit = self.bits(self.read(b, self.plus(word, 4 + j)), lane, 1);
+                q = self.sum(q, self.mul(self.float(bit), self.f((2 << j) as f32)));
+            }
+            q
+        } else {
+            let packed = self.octet(
+                b,
+                self.add(
+                    self.plus(p, 16),
+                    self.add(self.times(self.div(g, 2), 32), lane),
+                ),
+            );
+            self.float(self.bits(packed, self.times(self.rem(g, 2), 4), 4))
+        };
+        self.sub(
+            self.mul(self.half(b, p), self.mul(param(4, 0), q)),
+            self.mul(self.half(b, self.plus(p, 2)), param(8, 4)),
+        )
+    }
+
+    fn vector_weights(&self, b: Id, i: Id, fmt: u32) -> Vec<Id> {
+        if fmt == EIGHT {
+            let base = self.times(self.div(i, 256), 272);
+            let offset = self.add(base, self.plus(self.rem(i, 256), 16));
+            let ptr = self.val(Spv::AccessChain, 36, &[b, self.u(0), self.div(offset, 16)]);
+            let vec = self.val(Spv::Load, 32, &[ptr]);
+            let scale = self.half(
+                if b == 37 { W } else { UP },
+                self.add(base, self.times(self.rem(self.div(i, 32), 8), 2)),
+            );
+            let words = [0, 1, 2, 3].map(|j| self.val(Spv::CompositeExtract, U, &[vec, j]));
+            return (0..16)
+                .map(|j| {
+                    let code = self.val(
+                        Spv::BitFieldSExtract,
+                        U,
+                        &[words[j / 4], self.u((j as u32 % 4) * 8), self.u(8)],
+                    );
+                    self.mul(scale, self.val(Spv::ConvertSToF, F, &[code]))
+                })
+                .collect();
+        }
+
+        let ptr = self.val(Spv::AccessChain, 36, &[b, self.u(0), self.div(i, 16)]);
+        let vec = self.val(Spv::Load, 32, &[ptr]);
+        let [a, b, c, d] = [0, 1, 2, 3].map(|j| self.val(Spv::CompositeExtract, U, &[vec, j]));
+        let h = self.val(Spv::ExtInst, 6, &[1, 62, d]);
+        let factor = self.mul(
+            self.val(Spv::CompositeExtract, F, &[h, 0]),
+            self.signed(self.bits(d, self.u(16), 8)),
+        );
+        (0..16)
+            .map(|j| {
+                let code = if j == 15 {
+                    self.bits(d, self.u(24), 6)
+                } else {
+                    self.bits([a, b, c][j / 5], self.u(6 * (j as u32 % 5)), 6)
+                };
+                self.mul(factor, self.sub(self.float(code), self.f(32.)))
+            })
+            .collect()
+    }
+    fn kernel(&self, op: Op) {
+        let wg = self.val(Spv::Load, 5, &[25]);
+        let [col, row, z] = [0, 1, 2].map(|i| self.val(Spv::CompositeExtract, U, &[wg, i]));
+        let lane = self.val(Spv::Load, U, &[26]);
+        let width = self.width;
+        let pos = self.add(self.push(0), row);
+        let linear = self.add(self.times(col, width), lane);
+        match op {
+            Op::Embed(d, fmt) => {
+                let token = self.val(Spv::Bitcast, U, &[self.get(IDS, pos)]);
+                let w = self.weight(W, fmt, self.add(self.times(token, d), linear));
+                self.put(X, self.add(self.times(row, d), linear), w);
+            }
+            Op::Mat {
+                fmt,
+                k,
+                n,
+                src,
+                dst,
+                pair,
+                tile,
+            } => {
+                // During prefill each lane owns a column, broadcasting the
+                // same activation addresses across the subgroup. Decode
+                // splits K among lanes and reduces each dot product.
+                let wide = tile > 1 && matches!(fmt, VECTOR | EIGHT);
+                let col = if wide { linear } else { col };
+                let routed = dst == PANEL || dst == MIX;
+                let output = if routed {
+                    let id = self.val(
+                        Spv::ConvertFToU,
+                        U,
+                        &[self.get(PICKS, self.add(self.times(row, 32), z))],
+                    );
+                    self.add(self.times(id, n), col)
+                } else if n > 65535 {
+                    self.add(self.times(z, n / 4), col)
+                } else {
+                    col
+                };
+                let first = self.times(row, tile);
+                let panel_row = self.add(self.times(row, 16), z);
+                let input = if src == PANEL {
+                    panel_row
+                } else if dst == LOGITS {
+                    self.add(first, self.push(1))
+                } else {
+                    first
+                };
+                let target = if routed { panel_row } else { first };
+                let stride = if wide {
+                    16
+                } else if matches!(fmt, VECTOR | EIGHT) {
+                    16 * width
+                } else if fmt == 0 {
+                    width
+                } else {
+                    256
+                };
+                let sums = self.fold(
+                    self.u(k / stride),
+                    &vec![self.f(0.); (tile * if pair { 2 } else { 1 }) as usize],
+                    |block, acc| {
+                        let mut a = acc.to_vec();
+                        if matches!(fmt, VECTOR | EIGHT) {
+                            let c = if wide {
+                                self.times(block, 16)
+                            } else {
+                                self.add(self.times(block, stride), self.times(lane, 16))
+                            };
+                            let wi = self.add(self.times(output, k), c);
+                            let w = self.vector_weights(37, wi, fmt);
+                            let u = pair.then(|| self.vector_weights(38, wi, fmt));
+                            for t in 0..tile {
+                                let base = self.add(self.times(self.plus(input, t), k), c);
+                                for (j, &v) in w.iter().enumerate() {
+                                    let x = self.get(src, self.plus(base, j as u32));
+                                    let slot = &mut a[t as usize];
+                                    *slot = self.sum(*slot, self.mul(x, v));
+                                    if let Some(u) = &u {
+                                        let slot = &mut a[(tile + t) as usize];
+                                        *slot = self.sum(*slot, self.mul(x, u[j]));
+                                    }
+                                }
+                            }
+                            return a;
+                        }
+                        for j in (0..stride).step_by(width as usize) {
+                            let c = self.add(self.times(block, stride), self.plus(lane, j));
+                            let wi = self.add(self.times(output, k), c);
+                            let w = self.weight(W, fmt, wi);
+                            let u = pair.then(|| self.weight(UP, fmt, wi));
+                            for t in 0..tile {
+                                let x =
+                                    self.get(src, self.add(self.times(self.plus(input, t), k), c));
+                                let slot = &mut a[t as usize];
+                                *slot = self.sum(*slot, self.mul(x, w));
+                                if let Some(v) = u {
+                                    let slot = &mut a[(tile + t) as usize];
+                                    *slot = self.sum(*slot, self.mul(x, v));
+                                }
+                            }
+                        }
+                        a
+                    },
+                );
+                let totals: Vec<_> = if wide {
+                    sums
+                } else {
+                    sums.into_iter().map(|v| self.reduce(v)).collect()
+                };
+                let write = || {
+                    for t in 0..tile {
+                        let g = totals[t as usize];
+                        let result = if pair {
+                            self.mul(self.mul(g, self.sigmoid(g)), totals[(t + tile) as usize])
+                        } else {
+                            g
+                        };
+                        let channel = if routed { col } else { output };
+                        self.put(
+                            dst,
+                            self.add(self.times(self.plus(target, t), n), channel),
+                            result,
+                        );
+                    }
+                };
+                if wide {
+                    write()
+                } else {
+                    self.leader(lane, write)
+                }
+            }
+            Op::Norm {
+                d,
+                eps,
+                add,
+                dst,
+                moe,
+            } => {
+                let idx = |j| self.add(self.times(row, d), self.add(self.times(j, width), lane));
+                let squares = self.fold(self.u(d / width), &[self.f(0.)], |j, a| {
+                    let i = idx(j);
+                    let mut x = self.get(X, i);
+                    if add {
+                        x = self.sum(x, self.get(R, i));
+                        if moe {
+                            let mix = self.fold(self.u(16), &[self.f(0.)], |slot, v| {
+                                let scale =
+                                    self.get(PICKS + 16, self.add(self.times(row, 32), slot));
+                                let y = self.get(
+                                    MIX,
+                                    self.add(
+                                        self.times(self.add(self.times(row, 16), slot), d),
+                                        self.rem(i, d),
+                                    ),
+                                );
+                                vec![self.sum(v[0], self.mul(scale, y))]
+                            });
+                            x = self.sum(x, mix[0]);
+                        }
+                        self.put(X, i, x);
+                    }
+                    vec![self.sum(a[0], self.mul(x, x))]
+                });
+                let inv = self.ext(
+                    32,
+                    self.sum(
+                        self.ratio(self.reduce(squares[0]), self.f(d as f32)),
+                        self.constant(F, eps),
+                    ),
+                );
+                self.fold(self.u(d / width), &[], |j, _| {
+                    let i = idx(j);
+                    let norm = self.val(Spv::Bitcast, F, &[self.read(W, self.rem(i, d))]);
+                    self.put(dst, i, self.mul(self.mul(self.get(X, i), inv), norm));
+                    vec![]
+                });
+            }
+            Op::Rope {
+                heads,
+                kv,
+                base,
+                neox,
+            } => {
+                let head = self.div(linear, 64);
+                let j = self.rem(linear, 64);
+                let angle = self.mul(
+                    self.float(pos),
+                    self.ext(
+                        27,
+                        self.mul(self.float(j), self.f(-f32::from_bits(base).ln() / 64.)),
+                    ),
+                );
+                let (c, s) = (self.ext(14, angle), self.ext(13, angle));
+                let pair = |h, count| {
+                    let i = self.add(
+                        self.times(self.add(self.times(row, count), h), 128),
+                        if neox { j } else { self.times(j, 2) },
+                    );
+                    [i, self.plus(i, if neox { 64 } else { 1 })]
+                };
+                let rotate = |buf, [i, l]: [Id; 2]| {
+                    let a = self.get(buf, i);
+                    let b = self.get(buf, l);
+                    [
+                        self.sub(self.mul(a, c), self.mul(b, s)),
+                        self.sum(self.mul(a, s), self.mul(b, c)),
+                    ]
+                };
+                let qi = pair(head, heads);
+                for (i, v) in qi.into_iter().zip(rotate(Q, qi)) {
+                    self.put(Q, i, v);
+                }
+                let yes = self.id();
+                let end = self.id();
+                let test = self.val(Spv::ULessThan, BOOL, &[head, self.u(kv)]);
+                self.emit(Spv::SelectionMerge, &[end, 0]);
+                self.emit(Spv::BranchConditional, &[test, yes, end]);
+                self.label(yes);
+                let ki = pair(head, kv);
+                for (i, v) in ki.into_iter().zip(rotate(K, ki)) {
+                    let offset = self.add(
+                        self.push(2),
+                        self.add(self.times(pos, kv * 128), self.rem(i, kv * 128)),
+                    );
+                    self.emit(Spv::Store, &[self.ptr(KV, offset), v]);
+                    self.emit(
+                        Spv::Store,
+                        &[
+                            self.ptr(KV, self.plus(offset, CTX * kv * 128)),
+                            self.get(V, i),
+                        ],
+                    );
+                }
+                self.emit(Spv::Branch, &[end]);
+                self.label(end);
+            }
+            Op::Attend { heads, kv, gated } => {
+                let q0 = self.add(self.times(self.add(self.times(row, heads), col), 128), lane);
+                let kv0 = self.add(
+                    self.push(2),
+                    self.add(self.times(self.div(col, heads / kv), 128), lane),
+                );
+                let indices: Vec<_> = (0..128).step_by(width as usize).collect();
+                let q: Vec<_> = indices
+                    .iter()
+                    .map(|&j| self.get(Q, self.plus(q0, j)))
+                    .collect();
+                let mut init = vec![self.f(0.); 2 + q.len()];
+                init[0] = self.f(-f32::MAX);
+                // Online softmax. Only already appended keys through this row are visible.
+                let result = self.fold(self.plus(pos, 1), &init, |p, acc| {
+                    let base = self.add(kv0, self.times(p, kv * 128));
+                    let mut dot = self.f(0.);
+                    for (&j, &x) in indices.iter().zip(&q) {
+                        dot = self.sum(dot, self.mul(x, self.read(KV, self.plus(base, j))));
+                    }
+                    let score = self.mul(self.reduce(dot), self.f(1. / 128f32.sqrt()));
+                    let m = self.val(Spv::ExtInst, F, &[1, 40, score, acc[0]]);
+                    let scale = self.ext(27, self.sub(acc[0], m));
+                    let prob = self.ext(27, self.sub(score, m));
+                    let mut a = vec![m, self.sum(self.mul(acc[1], scale), prob)];
+                    for (&j, &prev) in indices.iter().zip(&acc[2..]) {
+                        a.push(self.sum(
+                            self.mul(prev, scale),
+                            self.mul(prob, self.read(KV, self.plus(base, CTX * kv * 128 + j))),
+                        ));
+                    }
+                    a
+                });
+                for (&j, &v) in indices.iter().zip(&result[2..]) {
+                    let i = self.plus(q0, j);
+                    let mut out = self.ratio(v, result[1]);
+                    if gated {
+                        out = self.mul(out, self.sigmoid(self.get(G, i)));
+                    }
+                    self.put(A, i, out);
+                }
+            }
+            Op::Route(scale) => {
+                // Rank biased sigmoid scores, then normalize the original probabilities.
+                let count = 160u32.div_ceil(width);
+                let mut scores = Vec::new();
+                let mut probs = Vec::new();
+                let mut ids = Vec::new();
+                for j in 0..count {
+                    let id = self.plus(lane, j * width);
+                    let safe = self.rem(id, 160);
+                    let prob = self.sigmoid(self.get(SCORES, self.add(self.times(row, 160), safe)));
+                    let biased = self.sum(prob, self.val(Spv::Bitcast, F, &[self.read(W, safe)]));
+                    let valid = self.val(Spv::ULessThan, BOOL, &[id, self.u(160)]);
+                    scores.push(self.val(Spv::Select, F, &[valid, biased, self.f(-f32::MAX)]));
+                    probs.push(prob);
+                    ids.push(id);
+                }
+                let mut weights = Vec::new();
+                let mut total = self.f(0.);
+                for slot in 0..16 {
+                    let best = scores
+                        .iter()
+                        .copied()
+                        .reduce(|a, b| self.val(Spv::ExtInst, F, &[1, 40, a, b]))
+                        .unwrap();
+                    let winner = self.val(Spv::GroupNonUniformFMax, F, &[self.u(3), 0, best]);
+                    let mut pick = self.u(159);
+                    for (&score, &id) in scores.iter().zip(&ids).rev() {
+                        pick = self.val(
+                            Spv::Select,
+                            U,
+                            &[self.val(Spv::FOrdEqual, BOOL, &[score, winner]), id, pick],
+                        );
+                    }
+                    let id = self.val(Spv::GroupNonUniformUMin, U, &[self.u(3), 0, pick]);
+                    let mut local = self.f(0.);
+                    for ((s, &i), &p) in scores.iter_mut().zip(&ids).zip(&probs) {
+                        let chosen = self.val(Spv::IEqual, BOOL, &[i, id]);
+                        *s = self.val(Spv::Select, F, &[chosen, self.f(-f32::MAX), *s]);
+                        local = self.val(Spv::Select, F, &[chosen, p, local]);
+                    }
+                    let weight = self.reduce(local);
+                    total = self.sum(total, weight);
+                    weights.push(weight);
+                    self.leader(lane, || {
+                        self.put(PICKS + slot, self.times(row, 32), self.float(id))
+                    });
+                }
+                self.leader(lane, || {
+                    let multiplier = self.ratio(
+                        self.constant(F, scale),
+                        self.val(Spv::ExtInst, F, &[1, 40, total, self.f(1e-20)]),
+                    );
+                    for (j, w) in weights.into_iter().enumerate() {
+                        self.put(
+                            PICKS + 16 + j as u32,
+                            self.times(row, 32),
+                            self.mul(w, multiplier),
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
+
+pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
+    let s = Shader {
+        width,
+        next: Cell::new(40),
+        constants: RefCell::default(),
+        body: RefCell::default(),
+        block: Cell::new(31),
+        // Mesa otherwise unrolls the 64-step float router dot and spills.
+        loop_control: if matches!(op, Op::Mat { fmt: 0, .. }) {
+            2
+        } else {
+            0
+        },
+    };
+    s.kernel(op);
+    // Header, capabilities, GLSL.std.450 import and GLCompute main.
+    let mut words = vec![0x07230203, 0x00010600, 0, s.next.get(), 0];
+    let mut e = |opcode, args: &[u32]| inst(&mut words, opcode, args);
+    for capability in [1, 61, 63] {
+        e(Spv::Capability, &[capability]);
+    }
+    e(
+        Spv::ExtInstImport,
+        &[1, 0x4c534c47, 0x6474732e, 0x3035342e, 0],
+    );
+    e(Spv::MemoryModel, &[0, 1]);
+    e(
+        Spv::EntryPoint,
+        &[5, 30, 0x6e69616d, 0, 20, 21, 22, 23, 24, 25, 26, 37, 38],
+    );
+    e(Spv::ExecutionMode, &[30, 17, width, 1, 1]);
+    // Bindings 0 and 1 each expose scalar and aligned uvec4 views.
+    // Bindings 2 and 3 are scratch and KV. Push constants carry the
+    // absolute token position, skipped head rows and layer KV offset.
+    for id in [7, 8] {
+        e(Spv::Decorate, &[id, 6, 4]);
+    }
+    for id in [9, 10, 14] {
+        e(Spv::Decorate, &[id, 2]);
+        e(Spv::MemberDecorate, &[id, 0, 35, 0]);
+    }
+    for i in 1..3 {
+        e(Spv::MemberDecorate, &[14, i, 35, i * 4]);
+    }
+    for id in 20..24 {
+        e(Spv::Decorate, &[id, 34, 0]);
+        e(Spv::Decorate, &[id, 33, id - 20]);
+    }
+    e(Spv::Decorate, &[33, 6, 16]);
+    e(Spv::Decorate, &[34, 2]);
+    e(Spv::MemberDecorate, &[34, 0, 35, 0]);
+    for id in 37..=38 {
+        e(Spv::Decorate, &[id, 34, 0]);
+        e(Spv::Decorate, &[id, 33, id - 37]);
+    }
+    e(Spv::Decorate, &[25, 11, 26]);
+    e(Spv::Decorate, &[26, 11, 29]);
+    e(Spv::TypeInt, &[U, 32, 0]);
+    e(Spv::TypeFloat, &[F, 32]);
+    e(Spv::TypeBool, &[BOOL]);
+    e(Spv::TypeVector, &[5, U, 3]);
+    e(Spv::TypeVector, &[6, F, 2]);
+    e(Spv::TypeRuntimeArray, &[7, U]);
+    e(Spv::TypeRuntimeArray, &[8, F]);
+    e(Spv::TypeStruct, &[9, 7]);
+    e(Spv::TypeStruct, &[10, 8]);
+    e(Spv::TypePointer, &[11, 12, 9]);
+    e(Spv::TypePointer, &[12, 12, U]);
+    e(Spv::TypePointer, &[13, 12, F]);
+    e(Spv::TypePointer, &[19, 12, 10]);
+    e(Spv::TypeStruct, &[14, U, U, U]);
+    e(Spv::TypePointer, &[15, 9, 14]);
+    e(Spv::TypePointer, &[16, 9, U]);
+    e(Spv::TypePointer, &[17, 1, 5]);
+    e(Spv::TypePointer, &[18, 1, U]);
+    e(Spv::TypeVector, &[32, U, 4]);
+    e(Spv::TypeRuntimeArray, &[33, 32]);
+    e(Spv::TypeStruct, &[34, 33]);
+    e(Spv::TypePointer, &[35, 12, 34]);
+    e(Spv::TypePointer, &[36, 12, 32]);
+    e(Spv::Variable, &[35, 37, 12]);
+    e(Spv::Variable, &[35, 38, 12]);
+    e(Spv::Variable, &[11, W, 12]);
+    e(Spv::Variable, &[11, UP, 12]);
+    e(Spv::Variable, &[19, DATA, 12]);
+    e(Spv::Variable, &[19, KV, 12]);
+    e(Spv::Variable, &[15, 24, 9]);
+    e(Spv::Variable, &[17, 25, 1]);
+    e(Spv::Variable, &[18, 26, 1]);
+    e(Spv::TypeVoid, &[27]);
+    e(Spv::TypeFunction, &[28, 27]);
+    let mut constants: Vec<_> = s.constants.into_inner().into_iter().collect();
+    constants.sort_unstable_by_key(|v| v.1);
+    for ((ty, value), id) in constants {
+        e(Spv::Constant, &[ty, id, value]);
+    }
+    e(Spv::Function, &[27, 30, 0, 28]);
+    e(Spv::Label, &[31]);
+    words.extend(s.body.into_inner());
+    inst(&mut words, Spv::Return, &[]);
+    inst(&mut words, Spv::FunctionEnd, &[]);
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn validate() {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+        let validator = Command::new("spirv-val").arg("--version").output().is_ok();
+        for width in [32, 64] {
+            let ops = [
+                Op::Mat {
+                    fmt: VECTOR,
+                    k: 3072,
+                    n: 10752,
+                    src: Y,
+                    dst: H,
+                    pair: true,
+                    tile: 16,
+                },
+                Op::Mat {
+                    fmt: EIGHT,
+                    k: 3072,
+                    n: 166144,
+                    src: Y,
+                    dst: LOGITS,
+                    pair: false,
+                    tile: 8,
+                },
+                Op::Embed(2048, 12),
+                Op::Norm {
+                    d: 2048,
+                    eps: 1e-6f32.to_bits(),
+                    add: true,
+                    dst: Y,
+                    moe: true,
+                },
+                Op::Rope {
+                    heads: 32,
+                    kv: 2,
+                    base: 5e6f32.to_bits(),
+                    neox: true,
+                },
+                Op::Attend {
+                    heads: 32,
+                    kv: 2,
+                    gated: true,
+                },
+                Op::Route(3.66f32.to_bits()),
+            ];
+            for op in ops
+                .into_iter()
+                .chain([0, 8, 12, 14, VECTOR, COMPACT, EIGHT].map(|fmt| Op::Mat {
+                    fmt,
+                    k: 2048,
+                    n: 512,
+                    src: Y,
+                    dst: PANEL,
+                    pair: true,
+                    tile: 1,
+                }))
+            {
+                let words = emit(op, width);
+                assert_eq!(words, emit(op, width));
+                if validator {
+                    let mut child = Command::new("spirv-val")
+                        .args(["--target-env", "vulkan1.3", "-"])
+                        .stdin(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    child
+                        .stdin
+                        .take()
+                        .unwrap()
+                        .write_all(
+                            &words
+                                .into_iter()
+                                .flat_map(u32::to_le_bytes)
+                                .collect::<Vec<_>>(),
+                        )
+                        .unwrap();
+                    assert!(child.wait().unwrap().success(), "{op:?}");
+                }
+            }
+        }
+    }
+}
