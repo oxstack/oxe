@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Offline v73 code generation. This module neither maps executable memory nor
+//! Host-side v73 code generation. This module neither maps executable memory nor
 //! dispatches code on the DSP. All instruction words are in host byte order.
 mod elf;
 pub use elf::shared_object;
