@@ -5927,7 +5927,7 @@ impl<'a> Engine<'a> {
     fn dispatch_run<P: Team + ?Sized>(&self, pool: &P, run: &Run<'_>) {
         // MTP uses its own weights and must not evict the target between drafts.
         if !run.mtp {
-            self.ws.select_streaming(run.toks.len() == 1);
+            self.ws.select_streaming((1..=16).contains(&run.toks.len()));
         }
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, run));
@@ -6383,7 +6383,7 @@ impl<'a> Engine<'a> {
     // The mixer publishes its projection without the residual only when
     // every worker will consume it into private xin before the dense down.
     fn defer_dense_add(&self, l: usize, lanes: usize) -> bool {
-        lanes <= 8
+        lanes <= 16
             && kernels_sys::fused::enabled()
             && matches!(&self.layer(l).ffn,Ffn::Dense(f)
             if self.only_q8k(self.w(f.gate)) && self.only_q8k(self.w(f.up)))
@@ -6394,7 +6394,7 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let mut tile = None;
         let mut it = tss.iter_mut().enumerate();
-        let mut lanes: [kernels_sys::wave5::Lane; 8] = std::array::from_fn(|_| {
+        let mut lanes: [kernels_sys::wave5::Lane; 16] = std::array::from_fn(|_| {
             let Some((ln, ts)) = it.next() else {
                 return kernels_sys::wave5::Lane {
                     x: &mut [],
@@ -6472,7 +6472,7 @@ impl<'a> Engine<'a> {
             .into_iter()
             .chain(gate)
             .all(|id| self.only_q8k(self.w(id)));
-        if fused && tss.len() <= 8 && kernels_sys::fused::enabled() {
+        if fused && tss.len() <= 16 && kernels_sys::fused::enabled() {
             self.wave5_norm(tss, lt.attn_norm, false, [q, k, v]);
             return;
         }
@@ -6620,6 +6620,23 @@ impl<'a> Engine<'a> {
             #[cfg(test)]
             self.delta_hits.fetch_add(1, Relaxed);
             return;
+        }
+        if let Some(sidecar) = &self.ws.sidecar {
+            // On air the last two Q4 register tiles can lose to resident
+            // verify on cache-sized experts. Use the full projection size,
+            // not the worker's slice of a much larger streaming matrix.
+            let prefer_resident =
+                vl && n <= vl_max && n >= 13 && w.rows <= 512 && w.qtype() == QType::Q4K;
+            // SAFETY: active lanes own distinct outputs and complete Q8_K inputs.
+            if (2..=16).contains(&n)
+                && !rows.is_empty()
+                && !w.is_f32()
+                && matches!(w.qtype(), QType::Q4K | QType::Q6K)
+                && !prefer_resident
+                && unsafe { sidecar.gemv_lanes(w, e, rows.clone(), &acts[..n], &outs[..n]) }
+            {
+                return;
+            }
         }
         if vl && n <= vl_max {
             // Single-unpack/single-pass wide verify-lane GEMV (1..=16 for Q4_K/Q6_K/Q8_0,
@@ -11338,7 +11355,7 @@ impl<'a> Engine<'a> {
             let (b0, b1) = (rows.start / QK_K, rows.end / QK_K);
             let q = unsafe { self.hsh_q.at(ln, b0 * blk..b1 * blk) };
             if self.only_q8k(self.w(f.down))
-                && kernels_sys::fused::gate(&ts.g[..n], &ts.u[..n], q, h, false)
+                && kernels_sys::wave5::gate(&ts.g[..n], &ts.u[..n], q, h)
             {
                 continue;
             }
@@ -13056,6 +13073,7 @@ mod w4c_oryon_tests {
             let rbw = ty.row_bytes(k);
             let ncols = 256usize;
             let wref = WeightRef {
+                projection: None,
                 ptr: 0,
                 layout: crate::weights::Layout::Packed(ty),
                 k,

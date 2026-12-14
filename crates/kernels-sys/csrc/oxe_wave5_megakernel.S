@@ -66,7 +66,7 @@ entry oxe_w5_conv
 finish oxe_w5_conv
 
 // x0 descriptors {xin, add, packed}, x1 norm, x2 tile, x3 width,
-// x4 lanes (1..4), x5 projection pointers, s0 epsilon. Keep one
+// x4 lanes (1..4 or 8), x5 projection pointers, s0 epsilon. Keep one
 // independent ordered double chain per lane. Null add means QKV.
 // Load row descriptors once. Pair adjacent rows in each widening add
 // so both lanes visit every squared element in the original order.
@@ -109,6 +109,26 @@ finish oxe_w5_conv
     add x8,x8,#16
     cmp x8,x9
 .endm
+// Wave 7 overlaps four ordered double reductions. The upper four
+// rows reuse v0..7 after each low quartet, with separate accumulators.
+.macro w7_extra i,x,res,add
+    ldr q\i,[x\x,x8]
+.if \add
+    ldr q4,[x\res,x8]
+    fadd v\i\().4s,v4.4s,v\i\().4s
+    str q\i,[x\x,x8]
+.endif
+    fmul v\i\().4s,v\i\().4s,v\i\().4s
+.endm
+.macro w7_fold add
+    w7_extra 0,19,23,\add
+    w7_extra 1,20,24,\add
+    w7_extra 2,21,25,\add
+    w7_extra 3,22,26,\add
+    w5_pair 0,1,20
+    w5_pair 2,3,22
+    w5_fold 4,\add
+.endm
 entry oxe_w5_norm
     ldp x6,x7,[x5]
     ldr x8,[x5,#16]
@@ -149,6 +169,41 @@ entry oxe_w5_norm
     b .Lw5_scale
 3:
     .endr
+    // The checked caller uses eight for the only count above four.
+    stp x19,x20,[sp,#-64]!
+    stp x21,x22,[sp,#16]
+    stp x23,x24,[sp,#32]
+    stp x25,x26,[sp,#48]
+    ldp x19,x23,[x10,#96]
+    ldp x20,x24,[x10,#120]
+    ldp x21,x25,[x10,#144]
+    ldp x22,x26,[x10,#168]
+    movi v20.2d,#0
+    movi v22.2d,#0
+    cbz x4,2f
+1:
+    w7_fold 1
+    b.lo 1b
+    b 3f
+2:
+    w7_fold 0
+    b.lo 2b
+3:
+    ldp x25,x26,[sp,#48]
+    ldp x23,x24,[sp,#32]
+    ldp x21,x22,[sp,#16]
+    ldp x19,x20,[sp],#64
+    scvtf d1,x13
+    dup v1.2d,v1.d[0]
+    fdiv v20.2d,v20.2d,v1.2d
+    fdiv v22.2d,v22.2d,v1.2d
+    fcvtn v0.2s,v20.2d
+    fcvtn2 v0.4s,v22.2d
+    dup v23.4s,v23.s[0]
+    fadd v0.4s,v0.4s,v23.4s
+    fsqrt v0.4s,v0.4s
+    fmov v1.4s,#1.0
+    fdiv v20.4s,v1.4s,v0.4s
 .Lw5_scale:
     scvtf d1,x13
     dup v1.2d,v1.d[0]
@@ -213,7 +268,12 @@ entry oxe_w5_norm
     b.ne .Lw5_block
     ext v23.16b,v23.16b,v23.16b,#4
     subs x14,x14,#1
+    b.eq .Lw7_done
+    cmp x14,#4
     b.ne .Lw5_row
+    mov v23.16b,v20.16b
+    b .Lw5_row
+.Lw7_done:
 finish oxe_w5_norm
 
 // Select the low byte from all sixteen biased floats in a single TBL.

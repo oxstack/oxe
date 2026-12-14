@@ -176,6 +176,7 @@ impl MtpWeights {
                 let ti = &h.tensors[id];
                 let v = bf16_to_f32(g.tensor_data(ti));
                 let r = WeightRef {
+                    projection: None,
                     ptr: v.as_ptr() as usize,
                     layout: crate::weights::Layout::F32,
                     k: ti.shape[0] as usize,
@@ -304,6 +305,7 @@ impl MtpWeights {
         let mut buf = vec![0u8; v.len() * rb].into_boxed_slice();
         kernels_sys::repack(q, &rows, &mut buf, v.len(), k);
         let w = WeightRef {
+            projection: None,
             ptr: buf.as_ptr() as usize,
             layout: crate::weights::Layout::Packed(q),
             k,

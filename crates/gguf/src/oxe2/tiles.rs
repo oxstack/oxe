@@ -63,6 +63,12 @@ pub struct Tiles<'a> {
 }
 
 impl<'a> Tiles<'a> {
+    pub(super) fn verified_raw(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            len: data.len(),
+        }
+    }
     pub fn parse(data: &'a [u8], len: usize) -> Result<Self> {
         if len > 512 << 20 || data.len() > len {
             return Err(invalid());

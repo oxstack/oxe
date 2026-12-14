@@ -175,6 +175,7 @@ impl Layout {
 
 #[derive(Clone, Copy, Debug)]
 pub struct WeightRef {
+    pub(crate) projection: Option<std::num::NonZeroU32>,
     pub ptr: usize,
     pub layout: Layout,
     /// Row length (ggml ne0).
@@ -308,6 +309,7 @@ fn checked_geometry(t: &TensorInfo) -> Result<(usize, usize, usize, usize), Stri
 fn make_ref(t: &TensorInfo, embd: bool, ptr: usize) -> Result<WeightRef, String> {
     let (k, rows, n_expert, bytes) = checked_geometry(t)?;
     Ok(WeightRef {
+        projection: None,
         ptr,
         layout: layout_for(t, embd)?,
         k,
@@ -1042,7 +1044,7 @@ pub struct WeightStore {
 
 pub(crate) struct Sidecar {
     image: gguf::oxe2::DenseImage,
-    by_ptr: std::collections::HashMap<usize, String>,
+    count: usize,
     streaming: AtomicBool,
     // Whole pages inside the corresponding immutable native cache tensors.
     packed_pages: Vec<std::ops::Range<usize>>,
@@ -1082,6 +1084,48 @@ fn sidecar_image(
 }
 
 impl Sidecar {
+    /// # Safety
+    /// Each activation spans Q8_K(w.k) bytes and each output exclusively
+    /// owns rows.len() floats. Both arrays have the same length in 2..=16.
+    pub(crate) unsafe fn gemv_lanes(
+        &self,
+        w: &WeightRef,
+        e: usize,
+        rows: std::ops::Range<usize>,
+        acts: &[*const u8],
+        outs: &[*mut f32],
+    ) -> bool {
+        if !self.streaming.load(Relaxed) {
+            return false;
+        }
+        let Some(matrix) = w
+            .projection
+            .and_then(|id| self.image.matrix_at(id.get() as usize - 1))
+        else {
+            return false;
+        };
+        // Geometry is validated before publishing the WeightRef. A rejected
+        // chunk causes the caller to overwrite every lane from the native cache.
+        let start = e * w.rows + rows.start;
+        let mut a: [&[u8]; 16] = [&[]; 16];
+        for (dst, &src) in a.iter_mut().zip(acts) {
+            // SAFETY: caller supplies one complete activation per lane.
+            *dst = unsafe { std::slice::from_raw_parts(src, kernels_sys::ActType::Q8K.bytes(w.k)) };
+        }
+        matrix.visit(start..start + rows.len(), |chunk| {
+            let offset = chunk.rows.start - start;
+            let mut y: [&mut [f32]; 16] = std::array::from_fn(|_| &mut [][..]);
+            for (dst, &src) in y.iter_mut().zip(outs) {
+                // SAFETY: visit clips every chunk to the requested range.
+                *dst = unsafe { std::slice::from_raw_parts_mut(src.add(offset), chunk.rows.len()) };
+            }
+            // Indexed SDOT won on compact Q6 and small Q4 tiles. Wide Q4
+            // combines SDOT with i8mm minimum corrections when supported.
+            let mixed = matches!(chunk.kind, gguf::oxe2::Kind::Q4) && acts.len() >= 5;
+            kernels_sys::wave5::stream_lanes(&chunk, &a[..acts.len()], &mut y[..outs.len()], mixed)
+        })
+    }
+
     pub(crate) fn gemv(
         &self,
         w: &WeightRef,
@@ -1093,10 +1137,10 @@ impl Sidecar {
         if !self.streaming.load(Relaxed) {
             return false;
         }
-        let Some(name) = self.by_ptr.get(&w.ptr) else {
-            return false;
-        };
-        let Some(matrix) = self.image.matrix(name) else {
+        let Some(matrix) = w
+            .projection
+            .and_then(|id| self.image.matrix_at(id.get() as usize - 1))
+        else {
             return false;
         };
         // Geometry was bounded by checked_geometry when publishing the WeightRef.
@@ -1157,7 +1201,7 @@ impl WeightStore {
             .iter()
             .filter_map(|&id| {
                 let name = &g.header.tensors[id].name;
-                image.matrix(name).map(|_| (id, name.clone()))
+                image.matrix_id(name).map(|index| (id, index))
             })
             .collect();
         if names.is_empty() {
@@ -1196,13 +1240,14 @@ impl WeightStore {
                 }
             }
         }
-        let by_ptr = names
-            .into_iter()
-            .map(|(id, name)| (store.get(id).ptr, name))
-            .collect();
+        for &(id, index) in &names {
+            store.refs[id].as_mut().unwrap().projection = std::num::NonZeroU32::new(
+                u32::try_from(index + 1).map_err(|_| "too many OXE2 projections")?,
+            );
+        }
         store.sidecar = Some(Box::new(Sidecar {
             image,
-            by_ptr,
+            count: names.len(),
             streaming: AtomicBool::new(false),
             packed_pages,
         }));
@@ -1245,14 +1290,12 @@ impl WeightStore {
     }
 
     pub(crate) fn streams(&self, w: &WeightRef) -> bool {
-        self.sidecar
-            .as_ref()
-            .is_some_and(|s| s.by_ptr.contains_key(&w.ptr))
+        w.projection.is_some()
     }
 
     /// Number of loaded projections with at least one streaming panel.
     pub fn streaming_matrices(&self) -> usize {
-        self.sidecar.as_ref().map_or(0, |s| s.by_ptr.len())
+        self.sidecar.as_ref().map_or(0, |s| s.count)
     }
 
     /// Load an explicit set of tensors (sorted, unique) into their own cache file
@@ -2057,6 +2100,7 @@ mod shared_expert_tests {
         let refs = (0..2)
             .map(|i| {
                 Some(WeightRef {
+                    projection: None,
                     ptr: arena.base() as usize + i * BYTES,
                     layout: Layout::Packed(QType::Q4K),
                     k: 256,
@@ -2281,6 +2325,7 @@ mod n1_tests {
 
     fn f32_ref(ptr: usize, bytes: usize) -> WeightRef {
         WeightRef {
+            projection: None,
             ptr,
             layout: Layout::F32,
             k: bytes / 4,
@@ -2314,6 +2359,7 @@ mod n1_tests {
     #[should_panic(expected = "f32() on a")]
     fn f32_pointer_refuses_a_quantised_layout() {
         let w = WeightRef {
+            projection: None,
             ptr: 0,
             layout: Layout::Raw(QType::Q8_0),
             k: 32,
