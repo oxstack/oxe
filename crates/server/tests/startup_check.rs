@@ -201,6 +201,15 @@ fn cpu_feature_check_names_what_is_missing() {
 }
 
 #[test]
+fn qwen4_cold_vault_modes() {
+    let errors = |value: &str| check_env(&[("OXE_QWEN4_COLD_VAULT".into(), value.into())]).errors;
+    for mode in ["auto", "on", "off", " AUTO ", ""] {
+        assert!(errors(mode).is_empty());
+    }
+    assert!(!errors("unbounded").is_empty());
+}
+
+#[test]
 fn env_check_empty_values() {
     let env = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
     // empty = unset for numbers and words
