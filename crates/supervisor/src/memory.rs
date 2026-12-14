@@ -87,7 +87,7 @@ impl MemorySource {
     }
 }
 /// Best-effort resident set size (bytes) of `pid` from `/proc/<pid>/status` (`VmRSS:`).
-pub(crate) fn process_rss_bytes(pid: u32) -> Option<u64> {
+pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     parse_vm_rss_bytes(&text)
 }

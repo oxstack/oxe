@@ -186,7 +186,15 @@ impl Access {
                 return Err((403, "cross-site requests are refused"));
             }
         }
-        let _ = (method, path);
+        if method == "POST" && path == "/internal/hibernate" {
+            let token = headers
+                .get("authorization")
+                .and_then(|h| h.to_str().ok())
+                .and_then(bearer_token);
+            if !token.is_some_and(|t| self.keys.iter().any(|k| ct_eq(t, k))) {
+                return Err((401, "Invalid API Key"));
+            }
+        }
         if !self.keys.is_empty() && !self.key_ok(headers) {
             return Err((401, "Invalid API Key"));
         }
@@ -303,7 +311,7 @@ pub async fn serve_with<E: Engine>(
     access: Access,
 ) -> std::io::Result<()> {
     // Trust the bound socket, never Host, the peer address or a zero hash alone.
-    let local_loopback = access.keys.is_empty() && listener.local_addr()?.ip().is_loopback();
+    let loopback = listener.local_addr()?.ip().is_loopback();
     let access = Arc::new(access);
     loop {
         let (sock, _) = listener.accept().await?;
@@ -315,7 +323,7 @@ pub async fn serve_with<E: Engine>(
                 let st = st.clone();
                 let access = access.clone();
                 async move {
-                    let mut reply = answer(st, &access, local_loopback, req).await;
+                    let mut reply = answer(st, &access, loopback, req).await;
                     if let Ok(v) = hyper::header::HeaderValue::from_str(&request_id()) {
                         reply.headers_mut().insert("x-request-id", v);
                     }
@@ -334,14 +342,39 @@ pub async fn serve_with<E: Engine>(
 async fn answer<E: Engine>(
     st: Arc<State<E>>,
     access: &Access,
-    local_loopback: bool,
+    loopback: bool,
     req: Request<Incoming>,
 ) -> Response<RBody> {
+    let local_loopback = loopback && access.keys.is_empty();
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     if let Err((code, msg)) = access.check(&method, &path, req.headers()) {
         return json_resp(code, &crate::api::error_json(code, msg));
+    }
+    if method == "POST" && path == "/internal/hibernate" {
+        if !loopback {
+            return json_resp(403, &crate::api::error_json(403, "loopback only"));
+        }
+        st.preempt_idle();
+        let result = tokio::task::spawn_blocking(move || {
+            let mut w = st.lock_worker();
+            if st.work.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                return Err(409);
+            }
+            if !w.engine.hibernate() {
+                return Err(501);
+            }
+            Ok(w.engine.n_past())
+        })
+        .await;
+        return match result {
+            Ok(Ok(n)) => json_resp(200, &serde_json::json!({"status":"hibernated","cache_n":n})),
+            other => {
+                let code = other.ok().and_then(Result::err).unwrap_or(500);
+                json_resp(code, &crate::api::error_json(code, "hibernate unavailable"))
+            }
+        };
     }
     if method == "OPTIONS" {
         // no CORS: a browser preflight from another site fails here
@@ -983,4 +1016,24 @@ async fn try_handle_json_schema_request<E: Engine>(
         }
     });
     Some(Reply::Stream(rx))
+}
+
+#[test]
+fn hibernate_requires_configured_bearer_even_on_open_listener() {
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "127.0.0.1:8090".parse().unwrap());
+    let mut access = Access {
+        port: 8090,
+        ..Default::default()
+    };
+    let check =
+        |access: &Access, headers: &HeaderMap| access.check("POST", "/internal/hibernate", headers);
+    assert!(check(&access, &headers).is_err());
+    headers.insert("authorization", "Bearer child".parse().unwrap());
+    assert!(check(&access, &headers).is_err());
+    access.keys.push(b"child".to_vec());
+    assert!(check(&access, &headers).is_ok());
+    headers.insert("authorization", "Bearer wrong".parse().unwrap());
+    headers.insert("x-api-key", "child".parse().unwrap());
+    assert!(check(&access, &headers).is_err());
 }

@@ -1347,14 +1347,67 @@ fn load_attn(t: &mut Tensors, base: &str) -> Result<Attn, String> {
     })
 }
 
+/// FLUX.2 Diffusers stores upsampling levels in execution order and the
+/// post-quantization convolution outside the decoder namespace.
+fn flux_decoder_name(name: &str) -> String {
+    if name.starts_with("post_quant_conv.") {
+        return format!("decoder.{name}");
+    }
+    let mut key = name
+        .replace("decoder.conv_norm_out.", "decoder.norm_out.")
+        .replace("mid_block.resnets.0.", "mid.block_1.")
+        .replace("mid_block.resnets.1.", "mid.block_2.")
+        .replace("mid_block.attentions.0.", "mid.attn_1.")
+        .replace(".group_norm.", ".norm.")
+        .replace(".to_out.0.", ".proj_out.")
+        .replace(".to_q.", ".q.")
+        .replace(".to_k.", ".k.")
+        .replace(".to_v.", ".v.")
+        .replace(".conv_shortcut.", ".nin_shortcut.")
+        .replace(".upsamplers.0.", ".upsample.")
+        .replace(".resnets.", ".block.");
+    for i in 0..4 {
+        key = key.replace(
+            &format!("decoder.up_blocks.{i}."),
+            &format!("decoder.up.{}.", 3 - i),
+        );
+    }
+    key
+}
+
+#[test]
+fn flux_decoder_layouts() {
+    for (external, native) in [
+        (
+            "decoder.up_blocks.0.upsamplers.0.conv.weight",
+            "decoder.up.3.upsample.conv.weight",
+        ),
+        (
+            "decoder.up_blocks.3.resnets.1.conv_shortcut.bias",
+            "decoder.up.0.block.1.nin_shortcut.bias",
+        ),
+        (
+            "decoder.mid_block.attentions.0.to_out.0.weight",
+            "decoder.mid.attn_1.proj_out.weight",
+        ),
+        ("post_quant_conv.bias", "decoder.post_quant_conv.bias"),
+    ] {
+        assert_eq!(flux_decoder_name(external), native);
+        assert_eq!(flux_decoder_name(native), native);
+    }
+}
+
 impl VaeDecoder {
     /// Builds the decoder from `decoder.*` tensors of a safetensors file.
     /// `groups` is the GroupNorm group count (sd.cpp uses 32).
     pub fn from_safetensors(st: &SafeTensors, groups: usize) -> Result<VaeDecoder, String> {
         let mut t: Tensors = HashMap::new();
         for name in st.names() {
-            if name.starts_with("decoder.") {
-                t.insert(name.to_string(), st.tensor_f32(name)?);
+            if (name.starts_with("decoder.") || name.starts_with("post_quant_conv."))
+                && t.insert(flux_decoder_name(name), st.tensor_f32(name)?)
+                    .is_some()
+            {
+                return Err("vae: conflicting decoder names".into());
             }
         }
         VaeDecoder::from_tensors(t, groups)
