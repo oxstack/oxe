@@ -2506,6 +2506,12 @@ impl Engine for OxeEngine {
         }
     }
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
+        if let Some(d) = &mut self.dspark {
+            d.tree_budget = Default::default();
+        }
+        if let Some(d) = &mut self.dflash2 {
+            d.tree_budget = Default::default();
+        }
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
@@ -3693,6 +3699,42 @@ HugePages_Total:       0
         let no_cma = format_npu_fallback_warning("device", "no cdsp", None);
         assert!(no_cma.contains("falling back to CPU prefill"));
         assert!(no_cma.contains("no cdsp"));
+    }
+
+    #[test]
+    fn horizon_workspace_continues_after_neural_disagreement() {
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+        use model::dflash::{horizon, CandidateTree};
+
+        let store = std::sync::Arc::new(WorkspaceSamStore::with_limits(true, 8, 4096));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(42, "fusion"), store.clone());
+        let other = WorkspaceSamScope::new(WorkspaceSamKey::new(42, "other"), store);
+        let tail = [10, 11, 12, 13, 14, 15];
+        scope.observe_tokens(&[10, 11, 12, 13, 14, 15, 20, 30, 40, 50]);
+        assert!(other.query_tree_branches(&tail, 4, 2, 15).is_empty());
+        let branches = scope.query_tree_branches(&tail, 4, 2, 15);
+        assert!(!branches.is_empty());
+        let mut c = CandidateTree::root_only(15);
+        c.push(0, 20, 0.95).unwrap();
+        c.push(1, 99, 0.9).unwrap();
+        c.push(2, 98, 0.8).unwrap();
+        let mut sources = horizon::FusionSources::neural(&c);
+        for (matched, chain) in branches {
+            sources.workspace(&mut c, &[(matched, &chain)]);
+        }
+        let t = horizon::AdaptiveTreeBudget::default().select(&c, 16, &sources, |_, _| 1.);
+        let graph = model::spec_tree::Tree::from_graph(
+            &t.tokens[..t.len]
+                .iter()
+                .map(|&x| x as i32)
+                .collect::<Vec<_>>(),
+            &t.parents[..t.len],
+        )
+        .unwrap();
+        for oracle in [&[20, 99, 98, 77][..], &[20, 30, 40, 50, 77]] {
+            let path = graph.walk(|i, _| oracle[t.depth[i] as usize]);
+            assert_eq!(path.output(), oracle);
+        }
     }
 
     #[test]

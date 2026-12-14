@@ -13875,10 +13875,148 @@ mod w5c_tests {
                 }
                 eng
             };
+            let state = |e: &Engine| {
+                let mut bytes = Vec::new();
+                e.write_state(&mut bytes).unwrap();
+                bytes
+            };
             let serial = make();
+            let base = serial.pos();
             let mut greedy = vec![7];
-            for i in 0..8 {
+            let mut states = vec![state(&serial)];
+            let mut logits = Vec::new();
+            for i in 0..=16 {
                 greedy.push(serial.step(&pool, greedy[i]));
+                logits.push(serial.logits().to_vec());
+                states.push(state(&serial));
+            }
+            let eng = make();
+            let branch = make();
+            let check = |tree: crate::dflash::DsparkTreeDraft, expected: usize| {
+                let spec = fattn::TreeSpec::from_parents(&tree.parents[..tree.len]).unwrap();
+                for lane in 0..tree.len {
+                    assert_eq!(spec.depth[lane], tree.depth[lane]);
+                    let mut mask = 0u16;
+                    let mut node = lane;
+                    for depth in (0..=tree.depth[lane] as usize).rev() {
+                        assert_eq!(spec.anc[lane][depth] as usize, node);
+                        mask |= 1 << node;
+                        if depth > 0 {
+                            node = tree.parents[node] as usize;
+                        }
+                    }
+                    assert_eq!(spec.mask[lane], mask);
+                }
+                eng.read_state(&mut states[0].as_slice(), base).unwrap();
+                let g = eng.verify_tree(&pool, &tree.tokens[..tree.len], &tree.parents[..tree.len]);
+                // Reuse serial prefixes. Only divergent suffixes need extra
+                // steps, and one traversal per leaf covers all ancestor rows.
+                for leaf in 0..tree.len {
+                    if tree.parents[..tree.len].contains(&(leaf as i32)) {
+                        continue;
+                    }
+                    let mut diverged = false;
+                    for (d, &ancestor) in spec.anc[leaf][..=tree.depth[leaf] as usize]
+                        .iter()
+                        .enumerate()
+                    {
+                        let lane = ancestor as usize;
+                        if !diverged && tree.tokens[lane] != greedy[d] {
+                            branch
+                                .read_state(&mut states[d].as_slice(), base + d)
+                                .unwrap();
+                            diverged = true;
+                        }
+                        let expected = if diverged {
+                            branch.step(&pool, tree.tokens[lane]);
+                            branch.logits()
+                        } else {
+                            &logits[d]
+                        };
+                        assert!(same_bits(eng.logits_lane(lane), expected), "lane={lane}");
+                    }
+                }
+                let mut path = [0; MAX_LANES];
+                let mut out = Vec::new();
+                let m = tree.walk_verified(&eng, &g[..tree.len], &mut path, &mut out);
+                assert_eq!(m, expected);
+                assert_eq!(out, greedy[1..=m]);
+                eng.commit_tree(&path[..m]);
+                assert_eq!(eng.pos(), base + m);
+                assert!(
+                    state(&eng) == states[m],
+                    "KV width={} committed={m}",
+                    tree.len
+                );
+                assert_eq!(eng.step(&pool, greedy[m]), greedy[m + 1]);
+                assert!(same_bits(eng.logits(), &logits[m]));
+                assert!(state(&eng) == states[m + 1]);
+            };
+            // Every legal chain width, including the anchor-only fallback.
+            let controller = crate::dflash::horizon::AdaptiveTreeBudget::default();
+            let mut c = CandidateTree::root_only(greedy[0]);
+            for (i, &tok) in greedy.iter().enumerate().take(16).skip(1) {
+                c.push(i - 1, tok, 0.98).unwrap();
+            }
+            let sources = crate::dflash::horizon::FusionSources::neural(&c);
+            for width in 1..=16 {
+                let t = controller.select(&c, width, &sources, |_, _| 1.);
+                assert_eq!(t.len, width);
+                check(t.to_dspark_tree(), width);
+            }
+            // Force a non-first winner for every feasible binary and
+            // ternary width. Vary the shared prefix through depths 1–3.
+            for arity in 2..=3 {
+                for width in arity + 1..=16 {
+                    let depth = 1 + (width - arity - 1) % 3;
+                    let mut c = CandidateTree::root_only(greedy[0]);
+                    for (i, &tok) in greedy.iter().enumerate().take(depth).skip(1) {
+                        c.push(i - 1, tok, 0.99).unwrap();
+                    }
+                    for side in 1..arity {
+                        let wrong = (greedy[depth] + side as u32) % plan.desc.n_vocab as u32;
+                        c.push(depth - 1, wrong, 0.5).unwrap();
+                    }
+                    let committed = width - arity + 1;
+                    let mut parent = depth - 1;
+                    for &tok in &greedy[depth..committed] {
+                        parent = c.push(parent, tok, 0.46).unwrap();
+                    }
+                    let sources = crate::dflash::horizon::FusionSources::neural(&c);
+                    let t = controller.select(&c, width, &sources, |_, _| 1.);
+                    assert_eq!((t.len, t.n_siblings), (width, arity - 1));
+                    check(t.to_dspark_tree(), committed);
+                }
+            }
+            // Exercise all three sources as winners plus a root correction.
+            // The workspace and episodic paths have distinct first edges.
+            for winner in 0..4 {
+                let token = |source| {
+                    if winner == source {
+                        greedy[1]
+                    } else {
+                        (greedy[1] + 1 + source) % plan.desc.n_vocab as u32
+                    }
+                };
+                let mut c = CandidateTree::root_only(greedy[0]);
+                c.push(0, token(0), 0.93).unwrap();
+                c.push(1, greedy[2], 0.88).unwrap();
+                let mut sources = crate::dflash::horizon::FusionSources::neural(&c);
+                sources.workspace(&mut c, &[(9, &[token(1), greedy[2], greedy[3]])]);
+                let mut mem = crate::episodic::EpisodicDraftMemory::new_with_enabled(true);
+                mem.observe_verify_linear(&[5, 42], &[greedy[0], token(0)], 0, token(2), 5, None);
+                let ep = crate::episodic::merge_episodic_into_candidate_tree(
+                    &mem,
+                    &[5, 42],
+                    None,
+                    32,
+                    &mut c,
+                );
+                assert_eq!(ep.injected, 1);
+                sources.episodic(ep.touched_mask);
+                let t = controller.select(&c, 16, &sources, |_, _| 1.);
+                assert_eq!(t.n_siblings, 2);
+                check(t.to_dspark_tree(), [3, 4, 2, 1][winner as usize]);
             }
             for fork in 1..=7 {
                 // Make either child win or force a correction. Both paths
@@ -13902,48 +14040,7 @@ mod w5c_tests {
                     let tree = select_binary(&c, 16).to_dspark_tree();
                     assert_eq!(tree.len, c.len);
                     assert_eq!(tree.len, 16 - fork);
-                    let spec = fattn::TreeSpec::from_parents(&tree.parents[..tree.len]).unwrap();
-                    for lane in 0..tree.len {
-                        assert_eq!(spec.depth[lane], tree.depth[lane]);
-                        let mut mask = 0u16;
-                        let mut node = lane;
-                        for depth in (0..=tree.depth[lane] as usize).rev() {
-                            assert_eq!(spec.anc[lane][depth] as usize, node);
-                            mask |= 1 << node;
-                            if depth > 0 {
-                                node = tree.parents[node] as usize;
-                            }
-                        }
-                        assert_eq!(spec.mask[lane], mask);
-                    }
-                    let eng = make();
-                    let g =
-                        eng.verify_tree(&pool, &tree.tokens[..tree.len], &tree.parents[..tree.len]);
-                    let mut path = [0; MAX_LANES];
-                    let mut out = Vec::new();
-                    let m = tree.walk_verified(&eng, &g[..tree.len], &mut path, &mut out);
-                    assert_eq!(m, if winner == 2 { fork } else { 8 });
-                    assert_eq!(out, greedy[1..=m]);
-                    let linear = make();
-                    let reference = linear.verify(&pool, &greedy[..m]);
-                    for (i, &lane) in path[..m].iter().enumerate() {
-                        assert_eq!(g[lane], reference[i]);
-                        assert!(same_bits(eng.logits_lane(lane), linear.logits_lane(i)));
-                    }
-                    eng.commit_tree(&path[..m]);
-                    linear.commit(m);
-                    let state = |e: &Engine| {
-                        let mut bytes = Vec::new();
-                        e.write_state(&mut bytes).unwrap();
-                        bytes
-                    };
-                    assert_eq!(eng.pos(), linear.pos());
-                    assert!(
-                        state(&eng) == state(&linear),
-                        "KV fork={fork} winner={winner}"
-                    );
-                    assert_eq!(eng.step(&pool, greedy[m]), linear.step(&pool, greedy[m]));
-                    assert!(same_bits(eng.logits(), linear.logits()));
+                    check(tree, if winner == 2 { fork } else { 8 });
                 }
             }
         }
