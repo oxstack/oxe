@@ -7,7 +7,8 @@ publish.workspace = true
 description = "qwen35moe descriptor, load-time repack, static per-token plan and the M0 timing executor"
 
 [features]
-hyperdrive = ["dep:oxe-gpu", "npu-prefill"]
+llm-vulkan = ["dep:oxe-gpu", "oxe-gpu/image"]
+hyperdrive = ["dep:oxe-gpu", "oxe-gpu/hyperdrive", "npu-prefill"]
 npu-prefill = []
 f32-reference = []
 npu-device = ["npu-prefill", "oxn/device"]
@@ -15,7 +16,7 @@ npu-device = ["npu-prefill", "oxn/device"]
 testkit = []
 
 [dependencies]
-oxe-gpu = { path = "../gpu", features = ["hyperdrive"], optional = true }
+oxe-gpu = { path = "../gpu", optional = true }
 gguf = { path = "../gguf" }
 kernels-sys = { path = "../kernels-sys" }
 sched = { path = "../sched" }
@@ -26,3 +27,7 @@ oxn = { path = "../oxn" }
 sha2.workspace = true
 serde_json.workspace = true
 tokenizer = { path = "../tokenizer" }
+
+[[example]]
+name = "vulkan_llm"
+required-features = ["llm-vulkan"]

@@ -3264,6 +3264,10 @@ impl<'a> Engine<'a> {
     // consecutively over the same rows. Move the residual into the ordered
     // sum-of-squares pass. Final-layer cropping/replay must see finalized x1.
     fn defer_residual(&self, l: usize, n: usize) -> bool {
+        #[cfg(feature = "llm-vulkan")]
+        if self.vk_layer(l).is_some() {
+            return false;
+        }
         let d = &self.plan.desc;
         kernels_sys::fused::enabled()
             && l + 1 < d.n_layer
@@ -6552,6 +6556,41 @@ impl<'a> Engine<'a> {
         let de = d.n_embd;
         let ff = d.ff_dense;
 
+        #[cfg(feature = "llm-vulkan")]
+        if let Some(v) = self.vk_layer(l).filter(|_| n <= 512) {
+            self.pf_norm_act(
+                ctx,
+                pf,
+                ts,
+                &pf.x1,
+                rows,
+                lt.post_norm,
+                &[],
+                None,
+                l,
+                "attn_post_norm",
+                PH_MOE_NORM_QUANT,
+            );
+            if tid == 0 {
+                // SAFETY: xn and x1 are complete, only worker zero writes x.
+                unsafe {
+                    let span = rows.r0 * de..(rows.r0 + n) * de;
+                    let out = pf.x.s(span.clone());
+                    let ok = v.dense(l, pf.xn.s(0..n * de), out, n);
+                    if ok {
+                        for (y, a) in out.iter_mut().zip(pf.x1.s(span)) {
+                            *y += *a;
+                        }
+                    }
+                    v.ok.store(ok, std::sync::atomic::Ordering::Release);
+                }
+            }
+            self.bar(ctx, pf, PH_MOE_SUM_RESIDUAL);
+            if v.ok.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+        }
+
         // Native Q6_K dense FFN via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`, E slices of FF_slice):
         // fuses gate + up + HVX SwiGLU + down in CDSP VTCM with zero host SwiGLU traffic and fits
         // all 22 Nanbeige4.3-3B blocks into 1 single `OXN_RES_HOLD` CDSP session.
@@ -7622,8 +7661,49 @@ impl<'a> Engine<'a> {
             self.bar(ctx, pf, PH_TRACE); // trace snapshots must not race with the next step
         }
 
+        #[cfg(feature = "llm-vulkan")]
+        let gpu_routed = if let Some(v) = self
+            .vk_layer(l)
+            .filter(|_| !shared_overlap && n * ku <= 8192)
+        {
+            if tid == 0 {
+                // SAFETY: completed route table and normalized rows, exclusive
+                // ownership of dn until the following barrier.
+                unsafe {
+                    let routes = pf
+                        .ids
+                        .s(0..n * ku)
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(s, &e)| ((e as usize) < ne).then_some((e as usize, s)))
+                        .collect();
+                    let xn = pf.xn.s(0..n * de);
+                    let ok = v.routed(
+                        l,
+                        de,
+                        routes,
+                        |s| &xn[s / ku * de..(s / ku + 1) * de],
+                        |s, y| {
+                            let offset = s * (de + DN_PAD);
+                            pf.dn.s(offset..offset + de).copy_from_slice(y);
+                        },
+                    );
+                    v.ok.store(ok, std::sync::atomic::Ordering::Release);
+                }
+            }
+            self.bar(ctx, pf, PH_MOE_DOWN);
+            v.ok.load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            false
+        };
+        #[cfg(not(feature = "llm-vulkan"))]
+        let gpu_routed = false;
         // [4] routed gate/up (MUL_MAT_ID), shared down projection
-        let nu = pf.n_units[0].load(Relaxed);
+        let nu = if gpu_routed {
+            0
+        } else {
+            pf.n_units[0].load(Relaxed)
+        };
         let sd = self.dense(
             pf,
             n,
@@ -7697,7 +7777,7 @@ impl<'a> Engine<'a> {
         // [5] swiglu + from_float of every routed row (down activations)
         let dat = wde.qtype().act();
         let hrb = dat.bytes(ffe);
-        for s in share(pf, ts, n * ku, 16, tid) {
+        for s in share(pf, ts, if gpu_routed { 0 } else { n * ku }, 16, tid) {
             // SAFETY: routed row s is owned by this thread.
             unsafe {
                 let e0 = *pf.ids.p(s);
@@ -7731,7 +7811,11 @@ impl<'a> Engine<'a> {
         self.bar(ctx, pf, PH_MOE_SWIGLU_QUANT);
 
         // [6] routed down (MUL_MAT_ID)
-        let nd = pf.n_units[1].load(Relaxed);
+        let nd = if gpu_routed {
+            0
+        } else {
+            pf.n_units[1].load(Relaxed)
+        };
         {
             let ctr = step_ctr(pf, ts);
             let next = || ctr.fetch_add(1, Relaxed);
