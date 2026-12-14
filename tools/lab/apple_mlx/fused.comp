@@ -1,0 +1,122 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x=128) in;
+#ifdef PACKED
+layout(binding=0,std430) readonly buffer Weights { uint words[]; };
+#else
+layout(binding=0,std430) readonly buffer Weights { uint8_t w[]; };
+#endif
+layout(binding=1,std430) readonly buffer Inputs { float16_t x[]; };
+layout(binding=2,std430) writeonly buffer Outputs { float y[]; };
+#ifdef MV
+const uint K=2048;
+#else
+const uint K=4608;
+#endif
+
+#ifdef PACKED
+// One subgroup reads 32 words per superblock, using both nibble planes.
+void main() {
+    uint n=gl_WorkGroupID.x*4+gl_SubgroupID;
+    uint lane=gl_SubgroupInvocationID, pair=lane/8;
+    float sum=0.;
+    for(uint k=0;k<K;k+=256){
+        uint b=(n*K/256+k/256)*36;
+        vec2 scale=unpackHalf2x16(words[b]);
+        uint shift=16*(pair%2);
+        uint a=words[b+1]>>shift, c=words[b+2]>>shift, e=words[b+3]>>shift;
+        uint ds=pair<2 ? a&0x3f3f : (e&0xf0f)|((a>>2)&0x3030);
+        uint ms=pair<2 ? c&0x3f3f : ((e>>4)&0xf0f)|((c>>2)&0x3030);
+        uint data=words[b+4+lane];
+        for(uint h=0;h<2;h++){
+            float d=scale.x*float((ds>>(8*h))&63);
+            float bias=scale.y*float((ms>>(8*h))&63);
+            for(uint j=0;j<4;j++){
+                float q=float((data>>(8*j+4*h))&15);
+                sum+=float(float16_t(d*q-bias))*float(x[k+pair*64+h*32+4*(lane%8)+j]);
+            }
+        }
+    }
+    sum=subgroupAdd(sum);
+    if(subgroupElect()) y[n]=sum;
+}
+#else
+uint byteAt(uint i) { return uint(w[i]); }
+float halfAt(uint i) {
+    return unpackHalf2x16(byteAt(i) | (byteAt(i+1)<<8)).x;
+}
+// Eight adjacent K values. Decode GGUF block metadata once per vector.
+void dequant(uint n, uint k, out float16_t v[8]) {
+#ifdef Q4
+    uint b=(n*(K/256)+k/256)*144;
+    uint g=(k/32)%8;
+    uint s=b+4+g%4;
+    uint a=byteAt(s), c=byteAt(s+4), e=byteAt(s+8);
+    float d=halfAt(b)*float(g<4 ? a&63 : (e&15)|((a>>6)<<4));
+    float bias=halfAt(b+2)*float(g<4 ? c&63 : (e>>4)|((c>>6)<<4));
+    uint base=b+16+32*(g/2)+k%32;
+    for(uint j=0;j<8;j++)
+        v[j]=float16_t(d*float((byteAt(base+j)>>(4*(g%2)))&15)-bias);
+#else
+    uint b=(n*(K/32)+k/32)*34;
+    float d=halfAt(b);
+    for(uint j=0;j<8;j++)
+        v[j]=float16_t(d*float(int(byteAt(b+2+k%32+j)^128u)-128));
+#endif
+}
+
+#ifdef MV
+void main() {
+    uint n=gl_WorkGroupID.x*4+gl_SubgroupID;
+    float sum=0;
+    for(uint k=gl_SubgroupInvocationID*8;k<K;k+=256){
+        float16_t v[8];
+        dequant(n,k,v);
+        for(uint i=0;i<8;i++) sum+=float(v[i])*float(x[k+i]);
+    }
+    sum=subgroupAdd(sum);
+    if(subgroupElect()) y[n]=sum;
+}
+#else
+shared float16_t A[64*32];
+shared float16_t B[64*32];
+void main() {
+    uint row=gl_WorkGroupID.y*64, col=gl_WorkGroupID.x*64;
+    uint r=(gl_SubgroupID/2)*32, c=(gl_SubgroupID%2)*32;
+    coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseAccumulator> acc[16];
+    for(int i=0;i<16;i++) acc[i]=coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseAccumulator>(0.);
+    for(uint k=0;k<K;k+=32) {
+        for(uint t=gl_LocalInvocationIndex;t<256;t+=128){
+            float16_t v[8];
+            dequant(col+t/4,k+(t%4)*8,v);
+            for(uint i=0;i<8;i++){
+                A[t*8+i]=x[(row+t/4)*K+k+(t%4)*8+i];
+                B[t*8+i]=v[i];
+            }
+        }
+        barrier();
+        for(uint h=0;h<32;h+=8){
+            coopmat<float16_t,gl_ScopeSubgroup,8,8,gl_MatrixUseA> a[4];
+            coopmat<float16_t,gl_ScopeSubgroup,8,8,gl_MatrixUseB> b[4];
+            for(uint j=0;j<4;j++){
+                coopMatLoad(a[j],A,(r+j*8)*32+h,32,gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b[j],B,(c+j*8)*32+h,32,gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            for(uint i=0;i<4;i++) for(uint j=0;j<4;j++)
+                acc[i*4+j]=coopMatMulAdd(a[i],b[j],acc[i*4+j]);
+        }
+        barrier();
+    }
+    for(uint i=0;i<4;i++) for(uint j=0;j<4;j++)
+        coopMatStore(acc[i*4+j],y,(row+r+i*8)*1024+col+c+j*8,1024,gl_CooperativeMatrixLayoutRowMajor);
+}
+#endif
+#endif
