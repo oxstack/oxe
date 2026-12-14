@@ -139,6 +139,42 @@ pub struct Pool {
     caller_mask: Option<libc::cpu_set_t>,
 }
 
+fn apple_cpuinfo(info: &str) -> bool {
+    let mut ids = info
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == "CPU implementer").then(|| value.trim())
+        })
+        .peekable();
+    ids.peek().is_some() && ids.all(|id| id == "0x61")
+}
+
+/// Linux exposes the MIDR implementer without a privileged register read.
+/// Unknown and mixed-vendor hosts keep the existing placement policy.
+pub fn is_apple_silicon() -> bool {
+    static APPLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *APPLE.get_or_init(|| {
+        cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| apple_cpuinfo(&info))
+    })
+}
+
+/// Preserve sparse affinity masks (e.g. taskset -c 4-7).
+pub fn online_allowed_cpus() -> Vec<usize> {
+    match thread_affinity(0) {
+        Ok(set) => (0..libc::CPU_SETSIZE as usize)
+            .filter(|&cpu| in_mask(cpu, &set))
+            .collect(),
+        Err(_) => (0..std::thread::available_parallelism().map_or(1, usize::from)).collect(),
+    }
+}
+
+fn in_mask(cpu: usize, set: &libc::cpu_set_t) -> bool {
+    // SAFETY: the index is checked against the capacity of the CPU set.
+    cpu < libc::CPU_SETSIZE as usize && unsafe { libc::CPU_ISSET(cpu, set) }
+}
+
 /// Pin the calling thread to one CPU.
 pub fn pin_current_thread(cpu: usize) -> std::io::Result<()> {
     // SAFETY: cpu_set_t is plain data; CPU_SET writes within it; pid 0 = calling thread.
@@ -201,9 +237,7 @@ pub fn allowed_cpus() -> usize {
 /// with an empty result (nothing usable is an error).
 pub fn clamp_to_allowed(cpus: &[usize]) -> (Vec<usize>, Vec<usize>) {
     match thread_affinity(0) {
-        Ok(set) => clamp_to_set(cpus, |c| {
-            c < libc::CPU_SETSIZE as usize && unsafe { libc::CPU_ISSET(c, &set) }
-        }),
+        Ok(set) => clamp_to_set(cpus, |c| in_mask(c, &set)),
         Err(_) => (cpus.to_vec(), Vec::new()), // unknown mask: keep the list as given
     }
 }

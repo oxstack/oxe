@@ -42,7 +42,7 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 | `OXE_MTP_DRAFT_VOCAB` | server/src/oxe_engine.rs | path to a ranking file; unset: the sidecar's stored vocabulary | restricted-vocabulary draft head from this ranking | experiment |
 | `OXE_MTP_DRAFT_K` | server/src/oxe_engine.rs | integer; unset or unparsable: none | row count passed with `OXE_MTP_DRAFT_VOCAB` to the draft-vocabulary loader | experiment |
 | `OXE_IDLE_SPIN_US` | server/src/oxe_engine.rs | microseconds; unset or unparsable: 200 | how long idle decode workers spin before sleeping | tuning |
-| `OXE_SMALL_PREFILL` | server/src/oxe_engine.rs | integer N; unset or unparsable: 0 (off) | prompt segments of at most N tokens run on the decode team instead of the prefill team | tuning |
+| `OXE_SMALL_PREFILL` | server/src/oxe_engine.rs | integer N; unset or unparsable: 63 on Apple Silicon, 0 elsewhere | prompt segments of at most N tokens run on the decode team instead of the prefill team | tuning |
 | `OXE_PREFILL_QUIET` | server/src/oxe_engine.rs | `1` enables; unset or other: off | silences the prefill progress output | tuning |
 | `OXE_LOOKUP_LANES` | server/src/service.rs | integer; unset or unparsable: off | a value above 1 makes `/props.speculative` report `lookup` when no MTP depth is active | tuning |
 | `OXE_SERVER_LEGACY` | server/src/generate.rs | any value enables; unset: off | A/B diagnostic: the pre-fast-path decode loop with a full re-parse of the reply | experiment |
@@ -149,7 +149,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXN_Q4K_HMX` | oxn/src/device/probes.rs | `off` (default), `on` | Enable the ignored attended Q4_K projection benchmark only. No effect on inference. | option |
 | `OXN_DOORBELL` | npu/oxn/host/oxn_host.c, oxn/src/device/probes.rs | `auto` (default), `off`, `on` | Only `on` requests persistent GEMM, W8A8, attention, MoE, HC and batch dispatch on a capable AArch64/v73 session (16 KiB per PD, parks after 50 ms idle). Older images and auto use ordinary FastRPC. Also selects the ignored attended doorbell probes. | option |
 | `OXN_ATTENDED` | model/src/triple.rs, npu/oxn/host/oxn_host.c | `1` enables, default off | Permit attended FastRPC sessions. Required for device lookahead in both auto and on modes. | option |
-| `OXE_VK_ATTN` | model/src/vk_attn.rs | `0` disables; `1` or unset: `auto`/on | Adreno Vulkan GPU prefill attention offload (`GQA=4..16`, `D=128/256`); `:strict` verify stays on CPU unless `OXE_VK_VERIFY=1` | experiment |
+| `OXE_VK_ATTN` | model/src/vk_attn.rs | `0` disables, `1` forces on, unset defaults to off on Apple Silicon and auto elsewhere | Adreno Vulkan GPU prefill attention offload (`GQA=4..16`, `D=128/256`); `:strict` verify stays on CPU unless `OXE_VK_VERIFY=1` | experiment |
 | `OXE_VK_VERIFY` | model/src/vk_attn.rs | `1`/`true`/`on`/`yes` enables; unset/`0`: off | opt-in Adreno Vulkan multi-token speculative verify override (symmetric with `OXE_NPU_VERIFY`; verify attention stays on CPU when unset) | experiment |
 | `OXE_VK_DUAL_UA_PERMILLE` | model/src/engine/prefill.rs | integer `0..=1000` (`0` = 100% CPU, `1000` = 100% GPU); unset: calibrated per arch/cores | DualPipe `uA` (`slot 0`) causal FLOP share (permille) assigned to Adreno GPU vs Oryon CPU | tuning |
 | `OXE_VK_DUAL_UB_PERMILLE` | model/src/engine/prefill.rs | integer `0..=1000` (`0` = 100% CPU, `1000` = 100% GPU); unset: calibrated per arch/cores | DualPipe `uB` (`slot 1`) causal FLOP share (permille) assigned to Adreno GPU vs Oryon CPU | tuning |

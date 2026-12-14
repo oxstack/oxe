@@ -2,7 +2,8 @@
 
 High-throughput CPU + Hexagon NPU inference for large mixture-of-experts GGUF models on
 Snapdragon X laptops and mini-PCs under Linux (aarch64), including native `Qwen4-35B-A3B` and
-Flash SSD-streamed MoE execution.
+Flash SSD-streamed MoE execution. [Apple Silicon Linux](#apple-silicon-linux-preview)
+also supports CPU inference on the tested M2.
 
 For experimental local generation and editing on the same listener, see [Images](docs/IMAGES.md).
 
@@ -33,6 +34,26 @@ sudo omarchy-boot-cmdline set oxe-cma cma=2G@0x0-0x1000000000 && sudo omarchy-bo
 ```
 
 *(Verify after reboot with `grep -i cma /proc/meminfo` → `CmaTotal: 2097152 kB`. See [docs/SERVE.md](docs/SERVE.md#enabling-2-gib-cma-for-hexagon-npu-on-snapdragon-x-omarchy) for non-Omarchy distros and [Hexagon SDK details](#npu-crates-and-the-hexagon-sdk) below.)*
+
+## Apple Silicon Linux preview
+
+On a 16 GiB Apple M2 running Linux aarch64, build this checkout to try the
+[measured CPU paths](docs/lab-notes/V070-APPLE-M2-FIRST-CLASS.md) before release.
+The installer downloads the latest stable release. Use its hardware probe to
+check compatibility first.
+
+```sh
+sh install.sh --check
+cargo build --locked --release --bin oxe-server
+target/release/oxe-server --model /path/to/model.gguf --ctx-size 16384 --ubatch-size 1024 --host 127.0.0.1 --port 8090
+```
+
+Keep a matching DFlash2 or DSpark draft beside the model for automatic discovery.
+The server uses performance cores for decode and verification and all allowed
+cores for prompt segments of at least 64 tokens. Use
+`--oxe-cpus 4,5,6,7` on the tested M2 to pin a single team or add
+`--oxe-prefill-cpus 0,1,2,3,4,5,6,7` for a separate prompt team. CPU attention
+is the Apple default because forced Vulkan attention changed greedy output.
 
 ## Snapdragon X `v0.6.0` Performance — `llama.cpp` vs `oxe` Strict (Lossless) vs `:fast` vs `:turbo`
 

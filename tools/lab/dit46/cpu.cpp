@@ -233,10 +233,16 @@ void integer_baselines(int m, int k) {
             }
     });
     if (tile == 8) {
-#pragma omp parallel for schedule(dynamic)
-      for (int i = 0; i < m; i += 8)
-        for (int j = 0; j < k; j += 8)
-          int_tile(a.data() + i * k, w.data() + j * k, reference.data() + i * k + j, k / 8, k * 4L);
+      // Time the strided trial on the same bytes and 64x128 work units.
+      bench(k == 4608 ? "paired_smmla_dit" : "paired_smmla", m, 2. * m * k * k, [&] {
+#pragma omp parallel for collapse(2) schedule(dynamic)
+        for (int i = 0; i < m; i += 64)
+          for (int j = 0; j < k; j += 128)
+            for (int u = i; u < i + 64; u += 8)
+              for (int v = j; v < j + 128; v += 8)
+                int_tile(a.data() + u * k, w.data() + v * k, reference.data() + u * k + v,
+                         k / 8, k * 4L);
+      });
     }
     if (reference != result)
       abort();

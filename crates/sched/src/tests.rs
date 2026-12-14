@@ -425,3 +425,12 @@ fn detached_pool_lock_free_stress_10000_jobs_mixed_spin_sleep() {
         eprintln!("DetachedPool 500 mixed spin/sleep jobs (spin={spin:?}): {dt:?}");
     }
 }
+
+#[test]
+fn apple_implementer_only() {
+    let apple = "CPU implementer\t: 0x61\n";
+    assert!(apple_cpuinfo(&apple.repeat(2)));
+    assert!(!apple_cpuinfo("CPU part : 0x61"));
+    assert!(!apple_cpuinfo("CPU implementer : 0x610"));
+    assert!(!apple_cpuinfo(&format!("{apple}CPU implementer : 0x51")));
+}

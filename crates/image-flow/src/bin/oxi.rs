@@ -452,11 +452,26 @@ fn device_backend(_sessions: usize) -> Result<Box<dyn oxn::Backend>, String> {
     Err("oxi was built without the npu-device feature".into())
 }
 
+fn default_threads(fallback: usize) -> usize {
+    if sched::is_apple_silicon() {
+        sched::allowed_cpus().max(1)
+    } else {
+        fallback
+    }
+}
+
 fn make_pool(kind: &str, threads: usize) -> Result<Option<sched::Pool>, String> {
     if kind != "fast" {
         return Ok(None);
     }
-    let cpus: Vec<usize> = (0..threads).collect();
+    let cpus: Vec<usize> = if sched::is_apple_silicon() {
+        sched::online_allowed_cpus()
+            .into_iter()
+            .take(threads)
+            .collect()
+    } else {
+        (0..threads).collect()
+    };
     // Idle workers spin this long and then sleep on a futex. Between the parallel stages the main
     // thread does serial work (embedders, modulation, final layer, buffer set-up); with a long spin
     // 11 cores burn power doing nothing there, which costs sustained speed on this machine (it
@@ -579,7 +594,7 @@ fn cmd_generate(a: &Args) -> Result<(), String> {
     let dir = PathBuf::from(a.req("handoff")?);
     let out = PathBuf::from(a.req("out")?);
     let kind = a.opt("backend").unwrap_or("ref");
-    let threads = a.usize_or("threads", 12)?;
+    let threads = a.usize_or("threads", default_threads(12))?;
     let cfg = fast_config(a)?;
 
     let h = Handoff::load(&dir)?;
@@ -676,7 +691,7 @@ fn input_for(h: &Handoff, img: &[f32], sigma: f32) -> ModelInput {
 fn cmd_drift_probe(a: &Args) -> Result<(), String> {
     let gguf = PathBuf::from(a.req("gguf")?);
     let dir = PathBuf::from(a.req("handoff")?);
-    let threads = a.usize_or("threads", 8)?;
+    let threads = a.usize_or("threads", default_threads(8))?;
     let step = a.usize_or("step", 0)?;
     let scope = image_flow::drift::Scope::parse(a.opt("scope").unwrap_or("component"))?;
     let ariths = a
@@ -714,7 +729,7 @@ fn cmd_verify(a: &Args) -> Result<(), String> {
     let gguf = PathBuf::from(a.req("gguf")?);
     let dir = PathBuf::from(a.req("handoff")?);
     let kind = a.opt("backend").unwrap_or("ref");
-    let threads = a.usize_or("threads", 12)?;
+    let threads = a.usize_or("threads", default_threads(12))?;
     let cfg = fast_config(a)?;
 
     let h = Handoff::load(&dir)?;
@@ -977,8 +992,13 @@ fn cmd_cond_native(a: &Args) -> Result<(), String> {
         Err(_) => needs_reference("prompt is not UTF-8"),
     };
     eprintln!("oxi: te: encoding ({})", backend.arith());
-    let out = match qwen3_te::encode_prompt(&te, &text, backend, a.usize_or("threads", 12)?, max_n)
-    {
+    let out = match qwen3_te::encode_prompt(
+        &te,
+        &text,
+        backend,
+        a.usize_or("threads", default_threads(12))?,
+        max_n,
+    ) {
         Ok(o) => o,
         Err(qwen3_te::TeError::NeedsReference(s)) => needs_reference(&s),
         Err(qwen3_te::TeError::Other(e)) => return Err(format!("text encoder: {e}")),
@@ -1116,7 +1136,7 @@ fn native_context(
         Err(_) => needs_reference("prompt is not UTF-8"),
     };
     let backend = qwen3_te::backend_from_opts(&|k| a.opt(k).map(str::to_string))?;
-    let threads = a.usize_or("threads", 12)?;
+    let threads = a.usize_or("threads", default_threads(12))?;
     let out = match qwen3_te::encode_prompt(te, text, backend, threads, 0) {
         Ok(o) => o,
         Err(qwen3_te::TeError::NeedsReference(s)) => needs_reference(&s),
@@ -1229,7 +1249,7 @@ fn cmd_generate_cond(a: &Args) -> Result<(), String> {
         }
     };
     let kind = a.opt("backend").unwrap_or("ref");
-    let threads = a.usize_or("threads", 12)?;
+    let threads = a.usize_or("threads", default_threads(12))?;
     let cfg = fast_config(a)?;
     let vae = PathBuf::from(a.req("vae")?);
     let out = PathBuf::from(a.req("out")?);
@@ -1591,7 +1611,7 @@ fn cmd_vae_decode(a: &Args) -> Result<(), String> {
     let vae = PathBuf::from(a.req("vae")?);
     let out = PathBuf::from(a.req("out")?);
     let h = Handoff::load(Path::new(a.req("handoff")?))?;
-    let threads = a.usize_or("threads", 12)?;
+    let threads = a.usize_or("threads", default_threads(12))?;
     let z = h.vae_z.as_ref().ok_or("the hand-over has no dump.vae.z")?;
     let (gh, gw) = h.vae_grid().ok_or("the hand-over has no dump.vae.z")?;
     let vae_conv = a.opt("vae-conv").unwrap_or("f32");

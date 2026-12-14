@@ -12,22 +12,31 @@ usage() {
 
 probe() {
     [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = aarch64 ] ||
-        die 'requires Linux aarch64 on Snapdragon X'
+        die 'requires Linux aarch64'
     silicon=$(
         for f in /proc/device-tree/compatible /sys/firmware/devicetree/base/compatible /sys/devices/soc0/machine /sys/devices/soc0/family /proc/cpuinfo; do
             if [ -r "$f" ]; then tr '\000' '\n' < "$f"; fi
         done | tr '[:upper:]' '[:lower:]'
     )
     cores=$(getconf _NPROCESSORS_ONLN)
+    npu=auto
     case "$silicon" in
         *x1p*|*"snapdragon x plus"*) chip='X Plus' ;;
         *x1e*|*"snapdragon x elite"*) chip='X Elite' ;;
         *"snapdragon x"*) chip=X ;;
-        *) die 'Snapdragon X silicon not detected' ;;
+        *)
+            npu=none
+            chip='ARM64 Linux'
+            if awk '$1 == "CPU" && $2 == "implementer" && $NF == "0x61" { apple=1 } END { exit !apple }' /proc/cpuinfo; then
+                chip='Apple Silicon Linux'
+            fi
+            for feature in asimddp asimdhp asimdfhm i8mm bf16; do
+                printf '%s\n' "$silicon" | grep -qw "$feature" || die "CPU requires $feature"
+            done ;;
     esac
-    case "$cores" in
-        8) chip='X Plus'; ubatch=2048 ;;
-        12) chip='X Elite'; ubatch=4096 ;;
+    case "$npu:$cores" in
+        auto:8) chip='X Plus'; ubatch=2048 ;;
+        auto:12) chip='X Elite'; ubatch=4096 ;;
         *) ubatch=2048 ;;
     esac
     kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
@@ -37,6 +46,14 @@ probe() {
         tier=16; limit=13G; ctx=16384; ubatch=2048
     else
         die 'requires the 16 GiB or larger RAM tier'
+    fi
+    if [ "$npu" = none ]; then
+        # Two grouped prompt microbatches share the 16 GiB M2 with the
+        # resident target and draft. Keep the scratch below 4096 rows.
+        if [ "$chip" = 'Apple Silicon Linux' ] && [ "$tier" = 16 ]; then ubatch=1024; fi
+        echo "$chip | ${cores}c | $tier GiB tier | CPU inference"
+        printf 'Quick start after installation: "%s/bin/oxe-server" --model /path/to/model.gguf\n' "$(shell_escape "$prefix")"
+        return
     fi
     cdsp=unavailable
     if [ -r /dev/fastrpc-cdsp ] && [ -w /dev/fastrpc-cdsp ]; then cdsp=accessible; fi
@@ -78,7 +95,7 @@ release() {
         gh attestation verify "$asset" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml"
         # Older releases only ship the host binaries.
         tar -tzf "$asset" > members
-        if grep -Fxq "$stem/usr/lib/oxe/dsp/liboxn_skel_v73.so" members; then
+        if [ "$npu" = auto ] && grep -Fxq "$stem/usr/lib/oxe/dsp/liboxn_skel_v73.so" members; then
             tar -xzf "$asset" --no-same-owner "$stem/usr/lib/oxe/dsp/liboxn_skel_v73.so"
         fi
         tar -xzf "$asset" --no-same-owner "$stem/usr/bin/oxe" "$stem/usr/bin/oxe-server"
@@ -173,7 +190,7 @@ main() {
     alias=${model##*/}
     alias=$(printf '%s' "${alias%.gguf}" | LC_ALL=C tr -c 'a-zA-Z0-9._-' '_')
     [ -n "$alias" ] || die 'empty model name'
-    args="--alias $alias --fast-alias $alias:fast --turbo-alias $alias:turbo --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill auto"
+    args="--alias $alias --fast-alias $alias:fast --turbo-alias $alias:turbo --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill $npu"
     lib=$prefix/lib/oxe
     units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
     unit=$units/oxe.service
