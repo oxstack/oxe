@@ -1,4 +1,4 @@
-//! Direct SPIR-V 1.6 compute emitter. IDs below 40 are the fixed module ABI.
+//! Direct SPIR-V 1.6 compute emitter. IDs below 48 are the fixed module ABI.
 //! All offsets inside the scratch arena count binary32 elements.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -34,6 +34,12 @@ pub(super) const LOGITS: u32 = PANEL + 16 * 512 * BATCH;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Op {
     Embed(u32, u32),
+    Tap(u32, u32),
+    Quant {
+        src: u32,
+        d: u32,
+        block: u32,
+    },
     Mat {
         fmt: u32,
         k: u32,
@@ -42,6 +48,7 @@ pub(super) enum Op {
         dst: u32,
         pair: bool,
         tile: u32,
+        cooperative: bool,
     },
     Norm {
         d: u32,
@@ -67,6 +74,14 @@ pub(super) enum Op {
 // distinct from result IDs and GLSL.std.450 extended instruction numbers.
 #[repr(u32)]
 enum Spv {
+    Extension = 10,
+    TypeArray = 28,
+    ConstantComposite = 44,
+    ControlBarrier = 224,
+    TypeMatrix = 4456,
+    MatrixLoad = 4457,
+    MatrixStore = 4458,
+    MatrixMulAdd = 4459,
     ExtInstImport = 11,
     ExtInst = 12,
     MemoryModel = 14,
@@ -98,6 +113,7 @@ enum Spv {
     ConvertSToF = 111,
     ConvertUToF = 112,
     Bitcast = 124,
+    QuantizeToF16 = 116,
     FNegate = 127,
     IAdd = 128,
     FAdd = 129,
@@ -250,6 +266,15 @@ impl Shader {
     }
     // Structured counted loop with SSA induction variable and float accumulators.
     fn fold(&self, end: Id, initial: &[Id], body: impl FnOnce(Id, &[Id]) -> Vec<Id>) -> Vec<Id> {
+        self.fold_typed(F, end, initial, body)
+    }
+    fn fold_typed(
+        &self,
+        ty: Id,
+        end: Id,
+        initial: &[Id],
+        body: impl FnOnce(Id, &[Id]) -> Vec<Id>,
+    ) -> Vec<Id> {
         let entry = self.block.get();
         let [head, work, cont, exit, i, next] = std::array::from_fn(|_| self.id());
         self.emit(Spv::Branch, &[head]);
@@ -259,7 +284,7 @@ impl Shader {
         let acc: Vec<_> = initial
             .iter()
             .zip(&back)
-            .map(|(&a, &b)| self.val(Spv::Phi, F, &[a, entry, b, cont]))
+            .map(|(&a, &b)| self.val(Spv::Phi, ty, &[a, entry, b, cont]))
             .collect();
         let test = self.val(Spv::ULessThan, BOOL, &[i, end]);
         self.emit(Spv::LoopMerge, &[exit, cont, self.loop_control]);
@@ -270,7 +295,7 @@ impl Shader {
         self.emit(Spv::Branch, &[cont]);
         self.label(cont);
         for (v, id) in out.into_iter().zip(back) {
-            self.emit(Spv::CopyObject, &[F, id, v]);
+            self.emit(Spv::CopyObject, &[ty, id, v]);
         }
         self.emit(Spv::IAdd, &[U, next, i, self.u(1)]);
         self.emit(Spv::Branch, &[head]);
@@ -378,6 +403,10 @@ impl Shader {
     }
 
     fn vector_weights(&self, b: Id, i: Id, fmt: u32) -> Vec<Id> {
+        let (scale, w) = self.vector_codes(b, i, fmt);
+        w.into_iter().map(|v| self.mul(scale, v)).collect()
+    }
+    fn vector_codes(&self, b: Id, i: Id, fmt: u32) -> (Id, Vec<Id>) {
         if fmt == EIGHT {
             let base = self.times(self.div(i, 256), 272);
             let offset = self.add(base, self.plus(self.rem(i, 256), 16));
@@ -388,16 +417,19 @@ impl Shader {
                 self.add(base, self.times(self.rem(self.div(i, 32), 8), 2)),
             );
             let words = [0, 1, 2, 3].map(|j| self.val(Spv::CompositeExtract, U, &[vec, j]));
-            return (0..16)
-                .map(|j| {
-                    let code = self.val(
-                        Spv::BitFieldSExtract,
-                        U,
-                        &[words[j / 4], self.u((j as u32 % 4) * 8), self.u(8)],
-                    );
-                    self.mul(scale, self.val(Spv::ConvertSToF, F, &[code]))
-                })
-                .collect();
+            return (
+                scale,
+                (0..16)
+                    .map(|j| {
+                        let code = self.val(
+                            Spv::BitFieldSExtract,
+                            U,
+                            &[words[j / 4], self.u((j as u32 % 4) * 8), self.u(8)],
+                        );
+                        self.val(Spv::ConvertSToF, F, &[code])
+                    })
+                    .collect(),
+            );
         }
 
         let ptr = self.val(Spv::AccessChain, 36, &[b, self.u(0), self.div(i, 16)]);
@@ -408,16 +440,194 @@ impl Shader {
             self.val(Spv::CompositeExtract, F, &[h, 0]),
             self.signed(self.bits(d, self.u(16), 8)),
         );
-        (0..16)
-            .map(|j| {
-                let code = if j == 15 {
-                    self.bits(d, self.u(24), 6)
+        (
+            factor,
+            (0..16)
+                .map(|j| {
+                    let (word, offset) = if j == 15 {
+                        (d, 24)
+                    } else {
+                        ([a, b, c][j / 5], 6 * (j as u32 % 5))
+                    };
+                    let code =
+                        self.val(Spv::BitFieldSExtract, U, &[word, self.u(offset), self.u(6)]);
+                    self.val(Spv::ConvertSToF, F, &[code])
+                })
+                .collect(),
+        )
+    }
+    // Reuse each 16-element activation strip across output channels.
+    fn decode(&self, op: Op, col: Id, row: Id, z: Id, lane: Id) {
+        let Op::Mat {
+            fmt,
+            k,
+            n,
+            src,
+            dst,
+            pair,
+            ..
+        } = op
+        else {
+            unreachable!()
+        };
+        let channels = if pair { 2 } else { 4 };
+        let col = self.times(col, channels);
+        let col = if n > 65535 {
+            self.add(self.times(z, n / 4), col)
+        } else {
+            col
+        };
+        let input = if dst == LOGITS {
+            self.add(row, self.push(1))
+        } else {
+            row
+        };
+        let stride = self.width * 16;
+        let sums = self.fold(self.u(k / stride), &[self.f(0.); 4], |block, acc| {
+            let c = self.add(self.times(block, stride), self.times(lane, 16));
+            let base = self.add(self.times(input, k), c);
+            let x: [_; 16] = std::array::from_fn(|j| self.get(src, self.plus(base, j as u32)));
+            (0..4)
+                .map(|j| {
+                    let wi = self.add(self.times(self.plus(col, j % channels), k), c);
+                    let (scale, w) = self.vector_codes(37 + j / channels, wi, fmt);
+                    let dot = w
+                        .into_iter()
+                        .zip(x)
+                        .fold(self.f(0.), |sum, (v, a)| self.sum(sum, self.mul(v, a)));
+                    self.sum(acc[j as usize], self.mul(dot, scale))
+                })
+                .collect()
+        });
+        let sums: Vec<_> = sums.into_iter().map(|v| self.reduce(v)).collect();
+        self.leader(lane, || {
+            for j in 0..channels {
+                let x = sums[j as usize];
+                let y = if pair {
+                    self.mul(self.mul(x, self.sigmoid(x)), sums[j as usize + 2])
                 } else {
-                    self.bits([a, b, c][j / 5], self.u(6 * (j as u32 % 5)), 6)
+                    x
                 };
-                self.mul(factor, self.sub(self.float(code), self.f(32.)))
-            })
-            .collect()
+                self.put(dst, self.add(self.times(row, n), self.plus(col, j)), y);
+            }
+        });
+    }
+    // The shared row pitch is 36 floats, including four padding
+    // elements to stagger adjacent columns across memory banks.
+    // A single 32-lane subgroup expands one K strip of 16 weight
+    // columns. All token rows reuse it. A is row-major, B transposed.
+    fn cooperative(&self, op: Op, col: Id, row: Id, z: Id, lane: Id) {
+        let Op::Mat {
+            fmt,
+            k,
+            n,
+            src,
+            dst,
+            pair,
+            tile,
+            ..
+        } = op
+        else {
+            unreachable!()
+        };
+        let col = if n > 65535 {
+            self.add(self.times(z, n / 4), col)
+        } else {
+            col
+        };
+        let first = self.times(row, tile);
+        let shared = |i| self.val(Spv::AccessChain, 45, &[46, i]);
+        let barrier = || self.emit(Spv::ControlBarrier, &[self.u(2), self.u(2), self.u(264)]);
+        let groups = if pair { 2 } else { 1 };
+        let count = tile / 8 * 2;
+        let sums = self.fold_typed(
+            42,
+            self.u(k / 32),
+            &vec![47; (count * groups) as usize],
+            |block, acc| {
+                let c = self.times(block, 32);
+                let wi = self.add(
+                    self.times(self.add(col, self.div(lane, 2)), k),
+                    self.add(c, self.times(self.rem(lane, 2), 16)),
+                );
+                let mut acc = acc.to_vec();
+                for g in 0..groups {
+                    let w = self.vector_weights(37 + g, wi, fmt);
+                    barrier();
+                    for (j, v) in w.into_iter().enumerate() {
+                        self.emit(
+                            Spv::Store,
+                            &[
+                                shared(self.plus(
+                                    self.add(
+                                        self.times(lane, 16),
+                                        self.times(self.div(lane, 2), 4),
+                                    ),
+                                    j as u32,
+                                )),
+                                v,
+                            ],
+                        );
+                    }
+                    barrier();
+                    for h in [0, 8, 16, 24] {
+                        let a: Vec<_> = (0..tile / 8)
+                            .map(|m| {
+                                let base = self.add(self.times(self.plus(first, m * 8), k), c);
+                                self.val(
+                                    Spv::MatrixLoad,
+                                    40,
+                                    &[
+                                        self.ptr(DATA, self.plus(base, src + h)),
+                                        self.u(0),
+                                        self.u(k),
+                                    ],
+                                )
+                            })
+                            .collect();
+                        for j in 0..2 {
+                            let b = self.val(
+                                Spv::MatrixLoad,
+                                41,
+                                &[shared(self.u(j * 288 + h)), self.u(1), self.u(36)],
+                            );
+                            for (m, &x) in a.iter().enumerate() {
+                                let slot = &mut acc[(g * count + j) as usize + m * 2];
+                                *slot = self.val(Spv::MatrixMulAdd, 42, &[x, b, *slot]);
+                            }
+                        }
+                    }
+                }
+                acc
+            },
+        );
+        barrier();
+        for (i, &sum) in sums.iter().enumerate() {
+            let i = i as u32;
+            let offset = i % 2 * 8 + i % count / 2 * 8 * 16 + i / count * 512;
+            self.emit(
+                Spv::MatrixStore,
+                &[shared(self.u(offset)), sum, self.u(0), self.u(16)],
+            );
+        }
+        barrier();
+        for t in 0..tile / 2 {
+            let read = |base| self.val(Spv::Load, F, &[shared(self.plus(lane, base + t * 32))]);
+            let x = read(0);
+            let y = if pair {
+                self.mul(self.mul(x, self.sigmoid(x)), read(512))
+            } else {
+                x
+            };
+            self.put(
+                dst,
+                self.add(
+                    self.times(self.add(self.plus(first, t * 2), self.div(lane, 16)), n),
+                    self.add(col, self.rem(lane, 16)),
+                ),
+                y,
+            );
+        }
     }
     fn kernel(&self, op: Op) {
         let wg = self.val(Spv::Load, 5, &[25]);
@@ -427,6 +637,77 @@ impl Shader {
         let pos = self.add(self.push(0), row);
         let linear = self.add(self.times(col, width), lane);
         match op {
+            Op::Mat {
+                tile: 1,
+                fmt: VECTOR | EIGHT,
+                dst: Q | K | V | G | R | H | LOGITS,
+                ..
+            } => self.decode(op, col, row, z, lane),
+            Op::Mat {
+                cooperative: true, ..
+            } => self.cooperative(op, self.times(col, 16), row, z, lane),
+            Op::Quant { src, d, block } => {
+                // Nanbeige diagnostic. Match the CPU block boundaries. Q8_K
+                // has a signed scale, whose sign cancels on dequantization.
+                let (buffer, base) = if matches!(src, K | V) {
+                    let base = self.add(self.push(2), self.times(pos, d));
+                    (
+                        KV,
+                        if src == V {
+                            self.plus(base, CTX * d)
+                        } else {
+                            base
+                        },
+                    )
+                } else {
+                    (DATA, self.plus(self.times(row, d), src))
+                };
+                let first = self.add(self.add(base, self.times(col, block)), lane);
+                let mut maximum = self.f(0.);
+                let mut values = vec![];
+                for j in (0..block).step_by(32) {
+                    let p = self.ptr(buffer, self.plus(first, j));
+                    let v = self.val(Spv::Load, F, &[p]);
+                    maximum = self.val(Spv::ExtInst, F, &[1, 40, maximum, self.ext(4, v)]);
+                    values.push((p, v));
+                }
+                let max = self.val(Spv::GroupNonUniformFMax, F, &[self.u(3), 0, maximum]);
+                let nonzero = self.val(
+                    Spv::Select,
+                    F,
+                    &[
+                        self.val(Spv::FOrdEqual, BOOL, &[max, self.f(0.)]),
+                        self.f(1.),
+                        max,
+                    ],
+                );
+                let (inv, scale) = if block == 32 {
+                    let scale = self.ratio(nonzero, self.f(127.));
+                    (
+                        self.ratio(self.f(1.), scale),
+                        self.val(Spv::QuantizeToF16, F, &[scale]),
+                    )
+                } else {
+                    let inv = self.ratio(self.f(127.), nonzero);
+                    (inv, self.ratio(self.f(1.), inv))
+                };
+                for (p, v) in values {
+                    self.emit(
+                        Spv::Store,
+                        &[p, self.mul(scale, self.ext(2, self.mul(v, inv)))],
+                    );
+                }
+            }
+            Op::Tap(slot, stride) => {
+                // Dense Nanbeige never uses the MoE mix arena. Capture
+                // post-FFN hidden state before the inter-loop norm.
+                let i = self.add(self.times(row, 3072), linear);
+                self.put(
+                    MIX + slot * 3072,
+                    self.add(self.times(row, stride), linear),
+                    self.sum(self.get(X, i), self.get(R, i)),
+                );
+            }
             Op::Embed(d, fmt) => {
                 let token = self.val(Spv::Bitcast, U, &[self.get(IDS, pos)]);
                 let w = self.weight(W, fmt, self.add(self.times(token, d), linear));
@@ -440,6 +721,7 @@ impl Shader {
                 dst,
                 pair,
                 tile,
+                ..
             } => {
                 // During prefill each lane owns a column, broadcasting the
                 // same activation addresses across the subgroup. Decode
@@ -559,6 +841,13 @@ impl Shader {
                 dst,
                 moe,
             } => {
+                // Four M2 subgroups share one RMS denominator. Subgroup
+                // IDs and lane IDs are independent of local index ordering.
+                let groups = 128 / width;
+                let group = self.val(Spv::Load, U, &[39]);
+                let local = self.val(Spv::Load, U, &[29]);
+                let lane = self.add(self.times(group, width), local);
+                let width = 128;
                 let idx = |j| self.add(self.times(row, d), self.add(self.times(j, width), lane));
                 let squares = self.fold(self.u(d / width), &[self.f(0.)], |j, a| {
                     let i = idx(j);
@@ -584,12 +873,17 @@ impl Shader {
                     }
                     vec![self.sum(a[0], self.mul(x, x))]
                 });
+                let partial = self.reduce(squares[0]);
+                let shared = |i| self.val(Spv::AccessChain, 45, &[46, i]);
+                self.leader(local, || self.emit(Spv::Store, &[shared(group), partial]));
+                self.emit(Spv::ControlBarrier, &[self.u(2), self.u(2), self.u(264)]);
+                let sum = (0..groups)
+                    .map(|j| self.val(Spv::Load, F, &[shared(self.u(j))]))
+                    .reduce(|x, y| self.sum(x, y))
+                    .unwrap();
                 let inv = self.ext(
                     32,
-                    self.sum(
-                        self.ratio(self.reduce(squares[0]), self.f(d as f32)),
-                        self.constant(F, eps),
-                    ),
+                    self.sum(self.ratio(sum, self.f(d as f32)), self.constant(F, eps)),
                 );
                 self.fold(self.u(d / width), &[], |j, _| {
                     let i = idx(j);
@@ -767,34 +1061,69 @@ impl Shader {
 pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
     let s = Shader {
         width,
-        next: Cell::new(40),
+        next: Cell::new(48),
         constants: RefCell::default(),
         body: RefCell::default(),
         block: Cell::new(31),
         // Mesa otherwise unrolls the 64-step float router dot and spills.
-        loop_control: if matches!(op, Op::Mat { fmt: 0, .. }) {
+        loop_control: if matches!(
+            op,
+            Op::Mat {
+                fmt: 0 | VECTOR | EIGHT,
+                ..
+            }
+        ) {
             2
         } else {
             0
         },
     };
+    let coop = matches!(
+        op,
+        Op::Mat {
+            cooperative: true,
+            ..
+        }
+    );
     s.kernel(op);
+    let [zero, one, two, scope, eight, size] = [0, 1, 2, 3, 8, 1024].map(|x| s.u(x));
+    let nil = s.f(0.);
     // Header, capabilities, GLSL.std.450 import and GLCompute main.
     let mut words = vec![0x07230203, 0x00010600, 0, s.next.get(), 0];
     let mut e = |opcode, args: &[u32]| inst(&mut words, opcode, args);
     for capability in [1, 61, 63] {
         e(Spv::Capability, &[capability]);
     }
+    if coop {
+        e(Spv::Capability, &[6022]);
+        e(Spv::Capability, &[5345]);
+        let name: Vec<_> = b"SPV_KHR_cooperative_matrix\0\0"
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+        e(Spv::Extension, &name);
+    }
     e(
         Spv::ExtInstImport,
         &[1, 0x4c534c47, 0x6474732e, 0x3035342e, 0],
     );
-    e(Spv::MemoryModel, &[0, 1]);
+    e(Spv::MemoryModel, &[0, if coop { 3 } else { 1 }]);
+    let mut interface = vec![5, 30, 0x6e69616d, 0, 20, 21, 22, 23, 24, 25, 26, 37, 38];
+    let norm = matches!(op, Op::Norm { .. });
+    if norm {
+        interface.extend([29, 39]);
+    }
+    if coop || norm {
+        interface.push(46);
+    }
+    e(Spv::EntryPoint, &interface);
     e(
-        Spv::EntryPoint,
-        &[5, 30, 0x6e69616d, 0, 20, 21, 22, 23, 24, 25, 26, 37, 38],
+        Spv::ExecutionMode,
+        &[30, 17, if norm { 128 } else { width }, 1, 1],
     );
-    e(Spv::ExecutionMode, &[30, 17, width, 1, 1]);
     // Bindings 0 and 1 each expose scalar and aligned uvec4 views.
     // Bindings 2 and 3 are scratch and KV. Push constants carry the
     // absolute token position, skipped head rows and layer KV offset.
@@ -818,6 +1147,10 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
     for id in 37..=38 {
         e(Spv::Decorate, &[id, 34, 0]);
         e(Spv::Decorate, &[id, 33, id - 37]);
+    }
+    if norm {
+        e(Spv::Decorate, &[29, 11, 41]);
+        e(Spv::Decorate, &[39, 11, 40]);
     }
     e(Spv::Decorate, &[25, 11, 26]);
     e(Spv::Decorate, &[26, 11, 29]);
@@ -853,12 +1186,29 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
     e(Spv::Variable, &[15, 24, 9]);
     e(Spv::Variable, &[17, 25, 1]);
     e(Spv::Variable, &[18, 26, 1]);
+    if norm {
+        for id in [29, 39] {
+            e(Spv::Variable, &[18, id, 1]);
+        }
+    }
     e(Spv::TypeVoid, &[27]);
     e(Spv::TypeFunction, &[28, 27]);
     let mut constants: Vec<_> = s.constants.into_inner().into_iter().collect();
     constants.sort_unstable_by_key(|v| v.1);
     for ((ty, value), id) in constants {
         e(Spv::Constant, &[ty, id, value]);
+    }
+    if coop {
+        for (id, usage) in [(40, zero), (41, one), (42, two)] {
+            e(Spv::TypeMatrix, &[id, F, scope, eight, eight, usage]);
+        }
+        e(Spv::ConstantComposite, &[42, 47, nil]);
+    }
+    if coop || norm {
+        e(Spv::TypeArray, &[43, F, if coop { size } else { eight }]);
+        e(Spv::TypePointer, &[44, 4, 43]);
+        e(Spv::TypePointer, &[45, 4, F]);
+        e(Spv::Variable, &[44, 46, 4]);
     }
     e(Spv::Function, &[27, 30, 0, 28]);
     e(Spv::Label, &[31]);
@@ -888,6 +1238,7 @@ mod tests {
                     dst: H,
                     pair: true,
                     tile: 16,
+                    cooperative: true,
                 },
                 Op::Mat {
                     fmt: EIGHT,
@@ -897,7 +1248,19 @@ mod tests {
                     dst: LOGITS,
                     pair: false,
                     tile: 8,
+                    cooperative: true,
                 },
+                Op::Quant {
+                    src: K,
+                    d: 1024,
+                    block: 32,
+                },
+                Op::Quant {
+                    src: H,
+                    d: 10752,
+                    block: 256,
+                },
+                Op::Tap(2, 9216),
                 Op::Embed(2048, 12),
                 Op::Norm {
                     d: 2048,
@@ -921,6 +1284,22 @@ mod tests {
             ];
             for op in ops
                 .into_iter()
+                .chain(
+                    [(1, false), (8, false), (16, false), (32, true)]
+                        .into_iter()
+                        .flat_map(|(tile, cooperative)| {
+                            [true, false].map(|pair| Op::Mat {
+                                fmt: VECTOR,
+                                k: 3072,
+                                n: 10752,
+                                src: Y,
+                                dst: if pair { H } else { Q },
+                                pair,
+                                tile,
+                                cooperative,
+                            })
+                        }),
+                )
                 .chain([0, 8, 12, 14, VECTOR, COMPACT, EIGHT].map(|fmt| Op::Mat {
                     fmt,
                     k: 2048,
@@ -929,6 +1308,7 @@ mod tests {
                     dst: PANEL,
                     pair: true,
                     tile: 1,
+                    cooperative: false,
                 }))
             {
                 let words = emit(op, width);

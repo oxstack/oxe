@@ -75,22 +75,127 @@ fn cpu(
     );
     Ok((ids, logits))
 }
+// Benchmark only. Greedy decisions use the approximate GPU target and
+// never advance an Engine or export a prefix.
+fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> Result<()> {
+    use kernels_sys::QType;
+    use model::dflash::DFlash2Model;
+    if prompt.len() > 64 || steps == 0 {
+        return Err("expected up to 64 prompt IDs and nonzero steps".into());
+    }
+    let file = gguf::Gguf::open(path)?;
+    let t = file
+        .header
+        .tensor("token_embd.weight")
+        .ok_or("missing embedding")?;
+    if file.header.architecture() != Some("nanbeige") || t.shape != [3072, 166144] {
+        return Err("expected Nanbeige".into());
+    }
+    let ty = match t.ty.0 {
+        8 => QType::Q8_0,
+        14 => QType::Q6K,
+        12 => QType::Q4K,
+        _ => return Err("unsupported embedding".into()),
+    };
+    let data = file.tensor_data(t);
+    let embed = |id: u32, out: &mut [f32]| -> std::result::Result<(), String> {
+        if id >= 166144 || out.len() != 3072 {
+            return Err("invalid embedding".into());
+        }
+        let bytes = ty.row_bytes(3072);
+        let start = id as usize * bytes;
+        kernels_sys::dequantize_row(
+            ty,
+            data.get(start..start + bytes).ok_or("short embedding")?,
+            out,
+        );
+        Ok(())
+    };
+    let pool =
+        sched::Pool::new(&[7, 6, 5, 4], Duration::from_micros(50)).map_err(|e| e.to_string())?;
+    let mut draft = DFlash2Model::load_with_ctx(
+        draft_path,
+        path,
+        44,
+        3072,
+        166144,
+        Some(512),
+        4,
+        false,
+        embed,
+    )?;
+    if draft.cfg.tap_hc_mixed || draft.tap_dim() != draft.cfg.tap_layers.len() * 3072 {
+        return Err("unsupported draft taps".into());
+    }
+    let mut gpu = model::resident_target(path, false)?;
+    gpu.tap_layers(&draft.cfg.tap_layers)?;
+    let mut pos = prompt.len();
+    let mut anchor = best(&gpu.forward(prompt, false)?);
+    draft.push_target_features(&pool, gpu.taps(), 0, pos);
+    let mut ids = vec![anchor];
+    let mut embedding = vec![0.; 3072];
+    let mut blocks = 0;
+    let mut proposed = 0;
+    let start = Instant::now();
+    while ids.len() <= steps {
+        embed(anchor, &mut embedding)?;
+        let proposal = draft.draft_block(&pool, anchor, &embedding, pos, 7, None);
+        let mut block = vec![anchor];
+        block.extend_from_slice(&proposal.tokens[..proposal.len.min(steps - ids.len())]);
+        let logits = gpu.forward(&block, true)?;
+        proposed += block.len() - 1;
+        blocks += 1;
+        let mut committed = 0;
+        for row in logits.as_chunks::<166144>().0 {
+            anchor = best(row);
+            ids.push(anchor);
+            committed += 1;
+            if block.get(committed) != Some(&anchor) {
+                break;
+            }
+        }
+        gpu.truncate((pos + committed) as u32);
+        draft.push_target_features(
+            &pool,
+            &gpu.taps()[..committed * draft.tap_dim()],
+            pos,
+            committed,
+        );
+        pos += committed;
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "approximate DFlash2 tg={} blocks={blocks} accepted={}/{proposed} sha={}",
+        steps as f64 / elapsed.as_secs_f64(),
+        steps - blocks,
+        hash(&ids)
+    );
+    Ok(())
+}
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
-    let path = Path::new(
-        args.get(1)
-            .ok_or("expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [compact]")?,
-    );
+    let path = Path::new(args.get(1).ok_or(
+        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [compact|stream] [profile]",
+    )?);
     let n = args.get(2).map_or(Ok(64), |v| v.parse::<usize>())?;
     let steps = args.get(3).map_or(Ok(64), |v| v.parse::<usize>())?;
     if !(1..=512).contains(&n) || steps > 256 || steps + n > 512 {
         return Err("invalid workload".into());
     }
-    if args
-        .iter()
-        .skip(4)
-        .any(|s| !matches!(s.as_str(), "gpu" | "compact" | "warm-cpu"))
-    {
+    if args.len() == 6 && args[4] == "dflash2" {
+        return speculative(
+            path,
+            Path::new(&args[5]),
+            &(1024..1024 + n as u32).collect::<Vec<_>>(),
+            steps,
+        );
+    }
+    if args.iter().skip(4).any(|s| {
+        !matches!(
+            s.as_str(),
+            "q8-act" | "q8-attn" | "stream" | "profile" | "gpu" | "compact" | "warm-cpu"
+        )
+    }) {
         return Err("unknown option".into());
     }
     let compact = args.iter().skip(4).any(|s| s == "compact");
@@ -110,8 +215,33 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let mut gpu = model::resident_target(path, compact)?;
+    let stream = args.iter().skip(4).any(|s| s == "stream");
+    let mut gpu = if stream {
+        if compact {
+            return Err("stream preserves the original weights".into());
+        }
+        let budget = model::weights::mem_available_bytes()
+            .ok_or("memory budget unavailable")?
+            .saturating_sub(1536 << 20);
+        oxe_gpu::resident::Resident::streamed(gguf::Gguf::open(path)?, budget)?
+    } else {
+        model::resident_target(path, compact)?
+    };
+    let act = args.iter().skip(4).any(|s| s == "q8-act");
+    let attn = args.iter().skip(4).any(|s| s == "q8-attn");
+    if act || attn {
+        gpu.round_inputs(act, attn)?;
+    }
     println!("loaded {:?}", gpu.stats());
+    if args.iter().skip(4).any(|s| s == "profile") {
+        gpu.profile_next()?;
+        let prompt_logits = gpu.forward(&prompt, false)?;
+        if steps > 0 {
+            gpu.profile_next()?;
+            gpu.forward(&[best(&prompt_logits)], false)?;
+        }
+        gpu.truncate(0);
+    }
     let warm = gpu.forward(&prompt, false)?;
     if steps > 0 {
         gpu.forward(&[best(&warm)], false)?;
@@ -128,7 +258,10 @@ fn main() -> Result<()> {
         ids.push(best(&v));
     }
     let tg = start.elapsed();
-    assert_eq!(gpu.stats().1 - before, steps + 1);
+    assert_eq!(
+        gpu.stats().1 - before,
+        gpu.submissions_for(n) + steps * gpu.submissions_for(1)
+    );
     println!(
         "GPU pp={} tg={} first={} sha={} stats={:?}",
         n as f64 / pp.as_secs_f64(),
@@ -171,10 +304,13 @@ fn main() -> Result<()> {
             tokens.len(),
             tokens == ids
         );
-        if steps >= 8 {
+        for width in [8, 16] {
+            if steps < width {
+                continue;
+            }
             let mut check = || -> Result<Vec<f32>> {
                 gpu.truncate(n as u32);
-                gpu.forward(&tokens[..8], true)
+                gpu.forward(&tokens[..width], true)
             };
             check()?;
             let start = Instant::now();
@@ -186,8 +322,8 @@ fn main() -> Result<()> {
                 .filter(|(row, id)| best(row) == **id)
                 .count();
             println!(
-                "verify8 rows/s={} top1={matches}/8",
-                8. / elapsed.as_secs_f64()
+                "verify{width} rows/s={} top1={matches}/{width}",
+                width as f64 / elapsed.as_secs_f64()
             );
         }
     }
