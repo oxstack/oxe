@@ -2,13 +2,13 @@
 
 ## Homepage
 ### Local AI on Snapdragon X
-Run local coding and 35B MoE models on 16 GiB and 32 GiB Snapdragon X laptops and mini PCs—up to 7.0×–9.2× faster than `llama.cpp` with 100% lossless strict output. Optimized for Omarchy Linux.
+Run local coding and 35B MoE models on 16 GiB and 32 GiB Snapdragon X laptops and mini PCs—up to 6.3× faster than `llama.cpp` on cold code edits and up to 7.0×–9.2× faster on warm repeated-prompt edits, strictly lossless. Optimized for Omarchy Linux.
 
 [Explore oxe](/oxe)
 
 ## Hero
 ### Run local AI on your Snapdragon PC
-Run local models on 16 GiB and 32 GiB Snapdragon X laptops and mini PCs with one-line install and an OpenAI-compatible API. `oxe v0.6.0` hits up to 204.7 tok/s lossless code edits on MiniCPM5-15B and 137.3 tok/s lossless on Qwen4-35B-A3B—up to 7.0×–9.2× faster than `llama.cpp`—and keeps a 1M-token context cache under 1 GiB of RAM.
+Run local models on 16 GiB and 32 GiB Snapdragon X laptops and mini PCs with one-line install and an OpenAI-compatible API. On 12-core Snapdragon X Elite, `oxe v0.6.0` hits 105.3 tok/s on cold Qwen4-35B-A3B code edits (6.3× `llama.cpp`) and up to 204.7 tok/s on warm repeated-prompt MiniCPM5-15B edits (7.0× `llama.cpp`)—100% lossless—while keeping a 1M-token context cache under 1 GiB of RAM.
 
 - [Get started](#quickstart)
 - [See the benchmarks](#benchmarks)
@@ -254,10 +254,10 @@ Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and
       "context": "Qwen4-35B-A3B UD-Q4_K_S · 5,548-token uncached Rust prompt · 256/256 resident experts + 331 W8 NPU linears (cma=2G, strict lossless prefill)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 :turbo (12-core X Elite, strict prefill arithmetic, 15.7 s TTFT)", "value": 354.3, "highlight": true },
+        { "label": "oxe v0.6.0 :turbo (12-core X Elite, strict prefill arithmetic, 15.7 s prefill)", "value": 354.3, "highlight": true },
         { "label": "oxe v0.6.0 :fast (8-core X Plus, strict prefill arithmetic)", "value": 312.6 },
         { "label": "oxe v0.6.0 strict (12-core X Elite 266.8 / 8-core X Plus 200.6)", "value": 266.8 },
-        { "label": "llama.cpp (Oryon CPU baseline, 99.5 s TTFT)", "value": 55.8 }
+        { "label": "llama.cpp (Oryon CPU baseline, 99.5 s prefill)", "value": 55.8 }
       ],
       "evidence": {
         "label": "See the v0.6.0 Qwen4 showcase",
