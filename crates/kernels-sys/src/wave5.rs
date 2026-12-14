@@ -129,7 +129,7 @@ pub fn norm(
     eps: f32,
 ) -> bool {
     #[cfg(draft_asm)]
-    if crate::fused::enabled() && (1..=8).contains(&lanes.len()) {
+    if crate::fused::enabled() && (1..=16).contains(&lanes.len()) {
         let n = lanes[0].x.len();
         let add = lanes[0].add.is_some();
         assert!(n > 0 && n.is_multiple_of(256) && w.len() >= n && tile.len() >= 256);
@@ -137,7 +137,7 @@ pub fn norm(
             x: std::ptr::null_mut(),
             add: std::ptr::null(),
             packed: std::ptr::null_mut(),
-        }; 8];
+        }; 16];
         for (r, l) in rows.iter_mut().zip(lanes.iter_mut()) {
             assert!(l.x.len() == n && l.packed.len() >= crate::ActType::Q8K.bytes(n));
             assert_eq!(l.add.map(|a| a.len()), add.then_some(n));
@@ -147,7 +147,15 @@ pub fn norm(
                 packed: l.packed.as_mut_ptr(),
             };
         }
-        for group in rows[..lanes.len()].chunks(4) {
+        let mut pending = &rows[..lanes.len()];
+        while !pending.is_empty() {
+            let count = if pending.len() >= 8 {
+                8
+            } else {
+                pending.len().min(4)
+            };
+            let (group, tail) = pending.split_at(count);
+            pending = tail;
             // SAFETY: rows are disjoint and sized above, including the optional addends.
             unsafe {
                 oxe_w5_norm(
@@ -238,3 +246,26 @@ pub fn gemv(chunk: &gguf::oxe2::Chunk<'_>, act: &[u8], out: &mut [f32]) -> bool 
     }
     stream_gemv(chunk, act, out)
 }
+
+/// Direct v2 verify. All destinations must be independently writable.
+/// Set i8mm=false to exercise the dotprod-only path. False requests a full retry.
+#[allow(unused_variables)]
+pub fn stream_lanes(
+    chunk: &gguf::oxe2::Chunk<'_>,
+    acts: &[&[u8]],
+    outs: &mut [&mut [f32]],
+    i8mm: bool,
+) -> bool {
+    #[cfg(draft_asm)]
+    if crate::fused::enabled() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        return wide::run(
+            chunk,
+            acts,
+            outs,
+            i8mm && std::arch::is_aarch64_feature_detected!("i8mm"),
+        );
+    }
+    false
+}
+#[cfg(draft_asm)]
+mod wide;

@@ -293,10 +293,17 @@ fn check_fixture_projection(chunk: &gguf::oxe2::Chunk<'_>, raw: &[u8]) {
                         let hi = w[128 + 32 * (i / 128) + i % 32] >> (2 * (i / 32 % 4));
                         let q = ((lo & 15) | ((hi & 3) << 4)) as i32 - 32;
                         baseline += x * scale(&w[208..]) * w[192 + i / 16] as i8 as f32 * q as f32;
+                        let group = i / 16 % 4;
+                        let v = &p[72 + 192 * (i / 64) + word(i % 16)..];
+                        let signed = if group == 3 {
+                            (v[0] & 3) | ((v[64] & 3) << 2) | ((v[128] & 3) << 4)
+                        } else {
+                            v[64 * group] >> 2
+                        };
                         panel += x
                             * d
                             * p[4 * (i / 16) + lane] as i8 as f32
-                            * p[72 + word(i)] as i8 as f32;
+                            * ((signed << 2) as i8 >> 2) as f32;
                     }
                 }
             }
@@ -467,7 +474,7 @@ fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
             profile: false,
         },
         EngineOptions {
-            verify_lanes: 2,
+            verify_lanes: 16,
             ..Default::default()
         },
     )
@@ -515,12 +522,15 @@ fn decode(model: &Path, dir: &Path, compiled: bool) -> Vec<u32> {
     bits.push(engine.step(&pool, 6));
     bits.extend(engine.logits().iter().map(|v| v.to_bits()));
     check_residency(true);
-    bits.extend_from_slice(&engine.verify(&pool, &[7, 8])[..2]);
-    for lane in 0..2 {
-        bits.extend(engine.logits_lane(lane).iter().map(|v| v.to_bits()));
+    for n in [2, 3, 4, 8, 15, 16] {
+        let tokens: Vec<_> = (0..n).map(|i| (i % 7 + 1) as u32).collect();
+        bits.extend_from_slice(&engine.verify(&pool, &tokens)[..n]);
+        for lane in 0..n {
+            bits.extend(engine.logits_lane(lane).iter().map(|v| v.to_bits()));
+        }
+        engine.commit(n);
+        check_residency(true);
     }
-    engine.commit(2);
-    check_residency(false);
     bits.push(engine.step(&pool, 9));
     bits.extend(engine.logits().iter().map(|v| v.to_bits()));
     check_residency(true);
@@ -561,6 +571,38 @@ fn dense_paired_experts_across_chunks() {
             true
         }));
         assert_eq!(ranges, [672..680, 680..688]);
+        if kernels_sys::fused::enabled() {
+            // Sixteen tokens routed to expert 1. Compare both sides of the
+            // archive boundary against independent single-vector GEMVs.
+            let ty = if name == names[0] {
+                QType::Q4K
+            } else {
+                QType::Q6K
+            };
+            let t = g.header.tensor(name).unwrap();
+            let raw = &g.tensor_data(t)[672 * ty.row_bytes(3072)..];
+            let mut packed = vec![0; raw.len()];
+            repack(ty, raw, &mut packed, 16, 3072);
+            let mut expected = [[0f32; 16]; 16];
+            let mut acts = vec![vec![0; ty.act().bytes(3072)]; 16];
+            for (lane, act) in acts.iter_mut().enumerate() {
+                let x: Vec<_> = (0..3072).map(|i| ((i + lane) as f32).sin()).collect();
+                quantize_act(ty.act(), &x, act);
+                gemv(ty, 3072, &mut expected[lane], &packed, act);
+            }
+            let a: Vec<_> = acts.iter().map(Vec::as_slice).collect();
+            let mut actual = [[f32::NAN; 16]; 16];
+            assert!(image.matrix(name).unwrap().visit(672..688, |chunk| {
+                let range = chunk.rows.start - 672..chunk.rows.end - 672;
+                let mut outputs: Vec<_> =
+                    actual.iter_mut().map(|y| &mut y[range.clone()]).collect();
+                kernels_sys::wave5::stream_lanes(&chunk, &a, &mut outputs, ty == QType::Q4K)
+            }));
+            assert_eq!(
+                actual.map(|v| v.map(f32::to_bits)),
+                expected.map(|v| v.map(f32::to_bits))
+            );
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }
