@@ -73,7 +73,160 @@ impl Device {
 
 pub(crate) struct Target {
     pub enabled: bool,
+    prefill: OnceLock<Mutex<Option<Resident>>>,
     device: OnceLock<Mutex<Option<Device>>>,
+}
+
+struct Resident {
+    queue: oxe_gpu::Prefill,
+    panels: std::collections::HashMap<(usize, usize), usize>,
+    checked: [bool; 2],
+    audit: bool,
+}
+
+impl Resident {
+    fn open() -> Option<Self> {
+        crate::triple::headroom()?;
+        Some(Self {
+            queue: oxe_gpu::Prefill::open().ok()?,
+            panels: Default::default(),
+            checked: [false; 2],
+            audit: std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1"),
+        })
+    }
+}
+
+impl Target {
+    /// Overlap one reserved row prefix with the submitting worker's remaining
+    /// dynamic units. All other workers keep pulling units from the same counter.
+    /// SAFETY: immutable engine-owned packed weights, n complete activation
+    /// rows and exclusive output prefix until the enclosing phase barrier.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn overlap(
+        &self,
+        w: &WeightRef,
+        rows: usize,
+        n: usize,
+        act: *const u8,
+        out: *mut f32,
+        os: usize,
+        add: *const f32,
+        cpu: impl FnOnce(),
+    ) -> bool {
+        let q4 = match w.layout {
+            Layout::Packed(QType::Q4K) => true,
+            Layout::Packed(QType::Q6K) => false,
+            _ => return false,
+        };
+        let nb = w.k / 256;
+        let stride = nb * if q4 { 144 } else { 210 };
+        if !(128..=2048).contains(&n)
+            || !(1..=BLOCK_LIMIT).contains(&nb)
+            || !w.k.is_multiple_of(256)
+            || rows > w.rows
+            || rows > 2048
+            || w.n_expert != 1
+            || w.rows.checked_mul(stride) != Some(w.bytes)
+            || act.is_null()
+        {
+            return false;
+        }
+        let Ok(mut slot) = self
+            .prefill
+            .get_or_init(|| Mutex::new(Resident::open()))
+            .try_lock()
+        else {
+            return false;
+        };
+        let Some(dev) = slot.as_mut() else {
+            return false;
+        };
+        let wp = w.rows_ptr(0, 0);
+        let id = match dev.panels.entry((w.ptr, rows)) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                // SAFETY: checked packed prefix within this immutable tensor.
+                let weights = std::slice::from_raw_parts(wp, rows * stride);
+                let Some(id) = dev.queue.upload(q4, rows, nb, weights) else {
+                    return false;
+                };
+                *e.insert(id)
+            }
+        };
+        let m = n / 4 * 4;
+        // SAFETY: only complete interleaved groups are passed to Vulkan.
+        let x = std::slice::from_raw_parts(act, m * nb * 292);
+        // Turnip can flush denormals. Keep every nonzero scale product and
+        // difference normal even after cancellation (half >= 2^-24).
+        for group in x.as_chunks::<{ 4 * 292 }>().0 {
+            for d in group[..16].as_chunks::<4>().0 {
+                let a = f32::from_le_bytes(*d).abs();
+                if a != 0. && !(1e-22..=1e20).contains(&a) {
+                    return false;
+                }
+            }
+        }
+        if dev.queue.submit(id, m, x).is_err() {
+            *slot = None;
+            return false;
+        }
+        cpu();
+        let Ok(result) = dev.queue.join() else {
+            *slot = None;
+            return false;
+        };
+        if !result.iter().all(|x| x.is_finite()) {
+            return false;
+        }
+        if dev.audit || !dev.checked[q4 as usize] {
+            let mut reference = vec![0.; rows * m];
+            // SAFETY: complete groups, private contiguous destination.
+            kernels_sys::gemm_raw(
+                w.qtype(),
+                w.k,
+                reference.as_mut_ptr(),
+                rows,
+                wp,
+                act,
+                m,
+                rows,
+            );
+            if !exact(result, &reference) {
+                eprintln!("hyperdrive prefill parity failure");
+                *slot = None;
+                return false;
+            }
+            if !dev.checked[q4 as usize] {
+                eprintln!(
+                    "hyperdrive prefill verified {:?} rows={rows} m={m}",
+                    w.qtype()
+                );
+                dev.checked[q4 as usize] = true;
+            }
+        }
+        // SAFETY: the calling worker reserved these columns in every row.
+        for (t, row) in result.chunks_exact(rows).enumerate() {
+            std::ptr::copy_nonoverlapping(row.as_ptr(), out.add(t * os), rows);
+        }
+        for t in m..n {
+            kernels_sys::gemv_raw(
+                w.qtype(),
+                w.k,
+                out.add(t * os),
+                wp,
+                act.add(t * nb * 292),
+                rows,
+            );
+        }
+        if !add.is_null() {
+            for t in 0..n {
+                for r in 0..rows {
+                    *out.add(t * os + r) += *add.add(t * os + r);
+                }
+            }
+        }
+        true
+    }
 }
 
 fn tile(rows: usize, lanes: usize, k: usize) -> usize {
@@ -90,6 +243,7 @@ fn tile(rows: usize, lanes: usize, k: usize) -> usize {
 impl Target {
     pub fn new() -> Self {
         Self {
+            prefill: OnceLock::new(),
             enabled: crate::triple::target_enabled() && kernels_sys::split_quant_supported(),
             device: OnceLock::new(),
         }
@@ -222,6 +376,70 @@ impl Target {
 pub struct QwenTarget(Target);
 
 impl QwenTarget {
+    /// This target belongs to one graph only. Unlike the shared expert queue,
+    /// it retains immutable weight prefixes indexed by arena address.
+    pub fn for_prefill() -> Option<Self> {
+        let target = Target::new();
+        target.enabled.then_some(Self(target))
+    }
+
+    /// Compute the first worker's entire strip, overlapping its suffix on CPU.
+    /// # Safety
+    /// The graph owns packed K=2048 weights for the target lifetime, m complete
+    /// Q8_Kx4 rows and exclusive access to the first cols floats of each row.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn prefill_strip(
+        &self,
+        ty: QType,
+        wp: *const u8,
+        x: *const u8,
+        y: *mut f32,
+        stride: usize,
+        cols: usize,
+        m: usize,
+    ) -> bool {
+        if !(128..=2048).contains(&m)
+            || !m.is_multiple_of(4)
+            || !(128..=2048).contains(&cols)
+            || !cols.is_multiple_of(8)
+            || !(cols..=16384).contains(&stride)
+            || wp.is_null()
+            || x.is_null()
+            || y.is_null()
+        {
+            return false;
+        }
+        let block = match ty {
+            QType::Q4K => 144,
+            QType::Q6K => 210,
+            _ => return false,
+        };
+        let w = WeightRef {
+            ptr: wp as usize,
+            layout: Layout::Packed(ty),
+            projection: None,
+            k: 2048,
+            rows: stride,
+            n_expert: 1,
+            bytes: stride * 8 * block,
+        };
+        let rows = (cols / 2).next_multiple_of(64).min(256);
+        // SAFETY: worker zero owns both adjacent, eight-row aligned ranges.
+        self.0
+            .overlap(&w, rows, m, x, y, stride, std::ptr::null(), || {
+                kernels_sys::gemm_tile_raw(
+                    ty,
+                    2048,
+                    y.add(rows),
+                    stride,
+                    w.rows_ptr(0, rows),
+                    x,
+                    m,
+                    cols - rows,
+                )
+            })
+    }
+
     pub fn open() -> Option<Self> {
         let target = Target::new();
         if !target.enabled {
@@ -390,6 +608,102 @@ impl Target {
     }
 }
 
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+#[ignore = "live mixed-dot Vulkan"]
+fn live_prefill() {
+    use sha2::{Digest, Sha256};
+    use std::time::Instant;
+    const N: usize = 2048;
+    let mut seed = 123456789u32;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as u8
+    };
+    let mut gpu = oxe_gpu::Prefill::open().unwrap();
+    let mut input = vec![0; N * 8 * 292];
+    for group in input.as_chunks_mut::<{ 4 * 8 * 292 }>().0 {
+        let x: Vec<_> = (0..4 * N).map(|_| random() as i8 as f32 / 17.).collect();
+        // SAFETY: four rows and complete Q8_Kx4 destination.
+        unsafe {
+            kernels_sys::quantize_mat4_raw(QType::Q4K.act(), x.as_ptr(), group.as_mut_ptr(), N)
+        };
+    }
+    for (q, bytes) in [(QType::Q4K, 144), (QType::Q6K, 210)] {
+        let q4 = q == QType::Q4K;
+        let mut w = vec![0; N * 8 * bytes];
+        w.fill_with(&mut random);
+        for block in w.chunks_exact_mut(8 * bytes) {
+            for i in 0..if q4 { 16 } else { 8 } {
+                block[2 * i + 1] = 0x20 + random() % 20;
+            }
+        }
+        let id = gpu.upload(q4, N, 8, &w).unwrap();
+        assert!(gpu.join().is_err());
+        assert!(gpu.submit(id, 2048, &input[1..]).is_err());
+        assert!(gpu.upload(q4, N, 8, &w[1..]).is_none());
+        for m in [64, 128, 256, 512, 1024, 2048] {
+            let x = &input[..m * 8 * 292];
+            let mut cpu = vec![0.; m * N];
+            let start = Instant::now();
+            std::thread::scope(|scope| {
+                let mut remaining = cpu.as_mut_slice();
+                for i in 0..12 {
+                    let start = (i * (m / 4) / 12) * 4;
+                    let end = ((i + 1) * (m / 4) / 12) * 4;
+                    let (out, tail) = remaining.split_at_mut((end - start) * N);
+                    remaining = tail;
+                    let act = &x[start * 8 * 292..end * 8 * 292];
+                    let w = &w;
+                    // SAFETY: disjoint complete output rows, corresponding x4 groups.
+                    scope.spawn(move || unsafe {
+                        kernels_sys::gemm_raw(
+                            q,
+                            N,
+                            out.as_mut_ptr(),
+                            N,
+                            w.as_ptr(),
+                            act.as_ptr(),
+                            out.len() / N,
+                            N,
+                        )
+                    });
+                }
+            });
+            let arm = start.elapsed();
+            let mut times = vec![];
+            for _ in 0..3 {
+                let start = Instant::now();
+                gpu.submit(id, m, x).unwrap();
+                let submit = start.elapsed();
+                assert!(gpu.submit(id, m, x).is_err());
+                assert!(gpu.upload(q4, N, 8, &w).is_none());
+                let got = gpu.join().unwrap();
+                times.push((start.elapsed(), submit));
+                assert!(
+                    exact(got, &cpu),
+                    "{q:?} m={m} {:?} {:?}",
+                    &got[..5],
+                    &cpu[..5]
+                );
+            }
+            times.sort();
+            let mut hash = Sha256::new();
+            for v in cpu {
+                hash.update(v.to_le_bytes())
+            }
+            eprintln!(
+                "{q:?} m={m} arm={arm:?} gpu={:?} submit={:?} sha={:x}",
+                times[1].0,
+                times[1].1,
+                hash.finalize()
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,6 +857,7 @@ mod tests {
             fail,
         });
         Target {
+            prefill: OnceLock::new(),
             enabled: true,
             device: OnceLock::from(Mutex::new(Some(Device {
                 queue,
@@ -656,6 +971,7 @@ mod tests {
     #[ignore = "requires live mixed-dot Vulkan"]
     fn live_mixed_sites() {
         check_sites(Target {
+            prefill: OnceLock::new(),
             enabled: true,
             device: OnceLock::from(Mutex::new(Some(Device {
                 queue: Box::new(Mixed::open(None).unwrap()),

@@ -23,5 +23,6 @@ libc.workspace = true
 oxn = { path = "../oxn" }
 
 [dev-dependencies]
+sha2.workspace = true
 serde_json.workspace = true
 tokenizer = { path = "../tokenizer" }

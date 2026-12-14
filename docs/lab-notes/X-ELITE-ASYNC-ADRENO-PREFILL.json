@@ -1,0 +1,262 @@
+{
+  "binary": "dfc6df60b831eda4bf3efc4b2ab8b3a7098326655c5242b0e50392e17d2b2dd8",
+  "gemm": [
+    {
+      "format": "Q4K",
+      "m": 64,
+      "arm_ms": 1.601312,
+      "gpu_ms": 1.419072,
+      "submit_us": 13.906,
+      "sha256": "2d7d6df7d195c0cbdb6a2e1f9141a1962cda8c7ba329328f9c588b777ac539c6"
+    },
+    {
+      "format": "Q4K",
+      "m": 128,
+      "arm_ms": 1.365165,
+      "gpu_ms": 2.204701,
+      "submit_us": 63.438,
+      "sha256": "84203a87b6ceee2a9daa4c8324ffe0196c1905ec4ad29ed2c4de2f012e3dfb93"
+    },
+    {
+      "format": "Q4K",
+      "m": 256,
+      "arm_ms": 2.223295,
+      "gpu_ms": 4.236902,
+      "submit_us": 26.719,
+      "sha256": "cfe0d79bcd68a63cddbec0f671b320653acb20662f5b823bd51120fa83cbe23e"
+    },
+    {
+      "format": "Q4K",
+      "m": 512,
+      "arm_ms": 2.468922,
+      "gpu_ms": 7.777497,
+      "submit_us": 174.688,
+      "sha256": "19ab25be54c01abd80b7b3c5a9fd6a4a671660de1f6bc0564df4b4babf3f32df"
+    },
+    {
+      "format": "Q4K",
+      "m": 1024,
+      "arm_ms": 5.063782,
+      "gpu_ms": 15.553746,
+      "submit_us": 90.99,
+      "sha256": "4ede9318799d7d2f31e9330a36ebdbc45c177579d276e58e39e0039d8061cce5"
+    },
+    {
+      "format": "Q4K",
+      "m": 2048,
+      "arm_ms": 8.069062,
+      "gpu_ms": 30.353945,
+      "submit_us": 925.787,
+      "sha256": "e238cfa0c218cd66c165008c4eeeb59abe3cfe307580aa75fb604d77b13a13a2"
+    },
+    {
+      "format": "Q6K",
+      "m": 64,
+      "arm_ms": 0.75964,
+      "gpu_ms": 1.535271,
+      "submit_us": 49.167,
+      "sha256": "26b6466a5cd6463e463a7faa5aaf3f8236c00c7ba7457f9dc24677bc9ce51140"
+    },
+    {
+      "format": "Q6K",
+      "m": 128,
+      "arm_ms": 1.129173,
+      "gpu_ms": 2.377827,
+      "submit_us": 36.719,
+      "sha256": "a538c14581573df6a38ec184cc1209e4343164f9b6e6ec1b7ec3fd94a72f8a51"
+    },
+    {
+      "format": "Q6K",
+      "m": 256,
+      "arm_ms": 1.593864,
+      "gpu_ms": 4.726124,
+      "submit_us": 93.334,
+      "sha256": "78915fc4fc4fc56b378a94e4dfb9c173484a6bedc6767e0ee9b51f39f7b5bdf2"
+    },
+    {
+      "format": "Q6K",
+      "m": 512,
+      "arm_ms": 2.976269,
+      "gpu_ms": 8.710421,
+      "submit_us": 48.646,
+      "sha256": "4970801c957b889aec88af750696791baa692228df5fd39b24c8847377ccb58f"
+    },
+    {
+      "format": "Q6K",
+      "m": 1024,
+      "arm_ms": 16.920005,
+      "gpu_ms": 16.277604,
+      "submit_us": 84.063,
+      "sha256": "f80a9c94b1f3a39439bb1338388fae8cfdc0413294667f8d0475bebf4e2a95bb"
+    },
+    {
+      "format": "Q6K",
+      "m": 2048,
+      "arm_ms": 12.08664,
+      "gpu_ms": 32.770679,
+      "submit_us": 168.595,
+      "sha256": "3f38b8615ac900e4951a15c79f69b3c093590ea4addaa64780c93555a4add655"
+    }
+  ],
+  "http": {
+    "Qwen4-35B-A3B UD-IQ2_M": {
+      "prompt_tokens": 722,
+      "vocab": 248320,
+      "audit_rows": 8,
+      "full_row_sha256": "fa280f40a01dbbd59debc881da1e02d9b0b30e3859c99e305a91e0f0abdce604",
+      "token_sha256": "7868b96e598fe7043ebfb4d550a4fd4dfc96a213b60777fe087bb047ebf86bda",
+      "timings": [
+        {
+          "mode": "off",
+          "prompt_tps": [
+            122.57,
+            170.09,
+            282.48
+          ],
+          "peak_kib": 18660012,
+          "verified": []
+        },
+        {
+          "mode": "on",
+          "prompt_tps": [
+            115.37,
+            154.11,
+            242.9
+          ],
+          "peak_kib": 18654620,
+          "verified": [
+            "hyperdrive prefill verified Q4K rows=256 m=720"
+          ]
+        },
+        {
+          "mode": "off",
+          "prompt_tps": [
+            106.29,
+            117.27,
+            316.79
+          ],
+          "peak_kib": 18650844,
+          "verified": []
+        },
+        {
+          "mode": "on",
+          "prompt_tps": [
+            114.03,
+            155.58,
+            277.57
+          ],
+          "peak_kib": 18659880,
+          "verified": [
+            "hyperdrive prefill verified Q4K rows=256 m=720"
+          ]
+        }
+      ]
+    },
+    "MiniCPM5-15B-A2.5B Q4_K_M": {
+      "prompt_tokens": 582,
+      "vocab": 130560,
+      "audit_rows": 8,
+      "full_row_sha256": "18f2052fb368f3b4f5bbae2d865edf8967e8abfec97d77d80891d68c05e955a3",
+      "token_sha256": "65e32b6cd31b50a6e3c3f2d1e8a37f7a4979e2ee474c66ea590b95b61bb9161c",
+      "timings": [
+        {
+          "mode": "off",
+          "prompt_tps": [
+            472.67,
+            427.75,
+            496.37
+          ],
+          "peak_kib": 9745892,
+          "verified": []
+        },
+        {
+          "mode": "on",
+          "prompt_tps": [
+            367.19,
+            452.47,
+            444.84
+          ],
+          "peak_kib": 9759428,
+          "verified": [
+            "hyperdrive prefill verified Q4K rows=256 m=580"
+          ]
+        },
+        {
+          "mode": "off",
+          "prompt_tps": [
+            501.01,
+            480.56,
+            417.59
+          ],
+          "peak_kib": 9746592,
+          "verified": []
+        },
+        {
+          "mode": "on",
+          "prompt_tps": [
+            413.25,
+            455.17,
+            383.29
+          ],
+          "peak_kib": 9764124,
+          "verified": [
+            "hyperdrive prefill verified Q4K rows=256 m=580"
+          ]
+        }
+      ]
+    },
+    "Nanbeige4.3-3B Q6_K": {
+      "prompt_tokens": 755,
+      "vocab": 166144,
+      "audit_rows": 8,
+      "full_row_sha256": "023ff55b0fe4ac3da606c5870b9ac5da49533363e226ab1d7e391aaae7347d0d",
+      "token_sha256": "2b42eecd4a2b2dabe2011e7e0635d9a85ef71bee8f3b49b7b5be0e2e350a73d2",
+      "timings": [
+        {
+          "mode": "off",
+          "prompt_tps": [
+            179.49,
+            178.62,
+            178.8
+          ],
+          "peak_kib": 4496592,
+          "verified": []
+        },
+        {
+          "mode": "on",
+          "prompt_tps": [
+            171.74,
+            177.74,
+            171.94
+          ],
+          "peak_kib": 4508048,
+          "verified": [
+            "hyperdrive prefill verified Q6K rows=256 m=752"
+          ]
+        },
+        {
+          "mode": "off",
+          "prompt_tps": [
+            174.69,
+            173.45,
+            172.76
+          ],
+          "peak_kib": 4499792,
+          "verified": []
+        },
+        {
+          "mode": "on",
+          "prompt_tps": [
+            172.6,
+            169.54,
+            169.63
+          ],
+          "peak_kib": 4512484,
+          "verified": [
+            "hyperdrive prefill verified Q6K rows=256 m=752"
+          ]
+        }
+      ]
+    }
+  }
+}
