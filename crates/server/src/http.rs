@@ -430,6 +430,8 @@ async fn answer<E: Engine>(
                 | "/v1/completions"
                 | "/v1/chat/completions"
                 | "/chat/completions"
+                | "/v1/responses"
+                | "/responses"
         ))
     .then(|| crate::memo::request(req.headers(), &path, &query, local_loopback));
     let body = match collect(req.into_body(), capacity).await {
