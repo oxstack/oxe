@@ -2566,6 +2566,7 @@ pub struct Qwen4Engine {
     strict_tokens: Vec<u32>,
     token_lock_tiers: Vec<u8>,
     tool_call_jump: ToolCallJumpTable,
+    lexicon: crate::workspace_sam::Lexicon,
     indent_table: model::dflash::IndentReanchorTable,
     cold_mmap_tick: u64,
     sam_scope: Option<crate::workspace_sam::WorkspaceSamScope>,
@@ -3193,14 +3194,16 @@ impl Qwen4Engine {
                 "qwen4-spec: standalone prompt-lookup enabled (max_depth={PL_MAX_DEPTH}, no blk.40 MTP head)"
             );
         }
-        let (tool_call_jump, indent_table) = match tokenizer::Tokenizer::from_gguf(path) {
+        let (tool_call_jump, indent_table, lexicon) = match tokenizer::Tokenizer::from_gguf(path) {
             Ok(tok) => (
                 ToolCallJumpTable::from_tokenizer(&tok),
                 indent_table_from_tokenizer(&tok),
+                crate::workspace_sam::Lexicon::from_tokenizer(&tok),
             ),
             Err(_) => (
                 ToolCallJumpTable::default(),
                 model::dflash::IndentReanchorTable::default(),
+                Default::default(),
             ),
         };
         let mut spec_cost = ModeSpecCost::new();
@@ -3263,6 +3266,7 @@ impl Qwen4Engine {
             strict_tokens: Vec::new(),
             token_lock_tiers: Vec::new(),
             tool_call_jump,
+            lexicon,
             indent_table,
             cold_mmap_tick: 0,
             sam_scope: None,
@@ -4231,10 +4235,9 @@ impl Qwen4Engine {
                                     sources = horizon::FusionSources::neural(&c);
                                     if df.hybrid_tree_enabled && df.sam_enabled {
                                         if let Some(scope) = self.sam_scope.as_ref() {
-                                            for (matched, chain) in scope.query_tree_branches(
+                                            for (matched, chain) in scope.fusion_hints(
+                                                &self.lexicon,
                                                 tail_slice,
-                                                4,
-                                                2,
                                                 sam_max_draft,
                                             ) {
                                                 sources.workspace(&mut c, &[(matched, &chain)]);

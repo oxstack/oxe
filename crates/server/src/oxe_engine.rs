@@ -67,6 +67,7 @@ pub struct OxeEngine {
     ws_sam_draft_buf: Vec<u32>,
     /// Reusable scratch buffer for gathering committed hidden taps on `WorkspaceSam` bypass steps.
     ws_commit_taps: Vec<f32>,
+    lexicon: crate::workspace_sam::Lexicon,
     /// Lightweight tokenizer-derived indentation mapper for warm code-edit copy re-anchoring.
     indent_table: model::dflash::IndentReanchorTable,
     /// `(pos0, committed_count)` when the last speculative step ran via `OxeEngine`'s cross-turn
@@ -336,15 +337,19 @@ impl OxeEngine {
             None
         };
 
+        let mut lexicon = crate::workspace_sam::Lexicon::default();
         let indent_table = match tokenizer::Tokenizer::from_gguf(model) {
-            Ok(tok) => model::dflash::IndentReanchorTable::from_encoder(|s| {
-                let ids = tok.encode(s, false, false);
-                if ids.len() == 1 {
-                    Some(ids[0])
-                } else {
-                    None
-                }
-            }),
+            Ok(tok) => {
+                lexicon = crate::workspace_sam::Lexicon::from_tokenizer(&tok);
+                model::dflash::IndentReanchorTable::from_encoder(|s| {
+                    let ids = tok.encode(s, false, false);
+                    if ids.len() == 1 {
+                        Some(ids[0])
+                    } else {
+                        None
+                    }
+                })
+            }
             Err(_) => model::dflash::IndentReanchorTable::default(),
         };
         let verify_nthreads = prefill_pool.as_ref().map_or(0, |p| p.nthreads());
@@ -609,6 +614,7 @@ impl OxeEngine {
             sam_scope_new_turn: false,
             ws_sam_draft_buf: Vec::with_capacity(model::engine::MAX_LANES),
             ws_commit_taps: Vec::new(),
+            lexicon,
             indent_table,
             ws_last_step: None,
             #[cfg(test)]
@@ -3409,6 +3415,19 @@ impl Engine for OxeEngine {
             return Ok(Some((out, g)));
         }
         self.ws_last_step = None;
+        let workspace_hints = |sam: &model::dflash::SuffixAutomaton, enabled: bool, tree: bool| {
+            let Some(scope) = self.sam_scope.as_ref().filter(|_| enabled) else {
+                return Vec::new();
+            };
+            let mut buf = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
+            let len = build_workspace_sam_tail(sam.tokens(), token, &mut buf);
+            let depth = self.eng.verify_lanes().saturating_sub(1);
+            if tree && !self.eng.is_fast_mode() && self.eng.plan.desc.n_recurrent() == 0 {
+                scope.fusion_hints(&self.lexicon, &buf[..len], depth)
+            } else {
+                scope.query_tree_branches(&buf[..len], 4, 2, depth)
+            }
+        };
         if let Some(d) = &mut self.dspark {
             let pending = d
                 .model
@@ -3418,23 +3437,11 @@ impl Engine for OxeEngine {
                 let team = team_for(&self.prefill_pool, &self.pool, pending);
                 d.flush_pending(team);
             }
-            let ws_branches = if d.sam_enabled {
-                self.sam_scope
-                    .as_ref()
-                    .map(|scope| {
-                        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
-                        let tlen = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail_buf);
-                        scope.query_tree_branches(
-                            &tail_buf[..tlen],
-                            4,
-                            2,
-                            self.eng.verify_lanes().saturating_sub(1),
-                        )
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let ws_branches = workspace_hints(
+                &d.sam,
+                d.sam_enabled,
+                d.tree_enabled && d.spec_tree.enabled(d.horizon),
+            );
             let hint_refs: Vec<(usize, &[u32])> = ws_branches
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))
@@ -3462,23 +3469,11 @@ impl Engine for OxeEngine {
                 let team = team_for(&self.prefill_pool, &self.pool, pending);
                 d.flush_pending(team);
             }
-            let ws_branches = if d.sam_enabled {
-                self.sam_scope
-                    .as_ref()
-                    .map(|scope| {
-                        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
-                        let tlen = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail_buf);
-                        scope.query_tree_branches(
-                            &tail_buf[..tlen],
-                            4,
-                            2,
-                            self.eng.verify_lanes().saturating_sub(1),
-                        )
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let ws_branches = workspace_hints(
+                &d.sam,
+                d.sam_enabled,
+                d.tree_enabled && d.spec_tree.enabled(d.horizon),
+            );
             let hint_refs: Vec<(usize, &[u32])> = ws_branches
                 .iter()
                 .map(|(ml, v)| (*ml, v.as_slice()))

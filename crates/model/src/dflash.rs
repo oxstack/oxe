@@ -8308,6 +8308,16 @@ pub fn merge_external_hints_into_candidate_tree(
     max_nodes: usize,
     tree: &mut CandidateTree,
 ) -> usize {
+    merge_hints(hints, max_nodes, tree, |_, _| {})
+}
+
+// Report provenance while interning edges so Horizon need not walk the trie twice.
+fn merge_hints(
+    hints: &[(usize, &[u32])],
+    max_nodes: usize,
+    tree: &mut CandidateTree,
+    mut visit: impl FnMut(usize, usize),
+) -> usize {
     let cap = max_nodes.clamp(1, TREE_DP_MAX_CAND);
     if tree.len == 0 || hints.is_empty() || cap <= 1 {
         return 0;
@@ -8336,9 +8346,11 @@ pub fn merge_external_hints_into_candidate_tree(
                     added += 1;
                 }
                 cur = v;
+                visit(cur, match_len);
             } else if tree.len < cap {
                 if let Some(idx) = tree.push(cur, tok, cand_s) {
                     cur = idx;
+                    visit(cur, match_len);
                     added += 1;
                 } else {
                     break;

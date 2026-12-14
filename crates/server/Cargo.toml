@@ -26,6 +26,7 @@ bytes = "1.12.1"
 libc.workspace = true
 
 [dev-dependencies]
+sha2.workspace = true
 model = { path = "../model", features = ["testkit"] }
 
 [features]
