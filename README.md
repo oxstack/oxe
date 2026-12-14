@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
 | Apple Silicon · macOS | Native ARM64 CPU with eligible SME2 acceleration | [Static libomp](docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md) and [experimental Metal resident graphs](docs/lab-notes/MOONSHOT-MTPLX-SLAYER-P2.md) |
 | Apple Silicon · Linux | ARM64 assembly with performance cores for decode | [Pure-Rust direct SPIR-V 1.6 JIT](docs/lab-notes/MOONSHOT-SPIRV-JIT-V2.md) runs separately from strict inference |
 
-Use the OpenAI-compatible `/v1/chat/completions`, `/v1/images/generations` and `/v1/images/edits` routes. Follow [PR #160](https://github.com/oxstack/oxe/pull/160) for `/v1/responses` support for modern Codex CLI. [Fish Audio](docs/lab-notes/V071-FISH-AUDIO-REALTIME1-MINI-BLUEPRINT.md) is a v0.7.1 design proposal.
+Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Codex CLI `wire_api = "responses"`), `/v1/images/generations` and `/v1/images/edits` routes. [Fish Audio](docs/lab-notes/V071-FISH-AUDIO-REALTIME1-MINI-BLUEPRINT.md) is a v0.7.1 design proposal.
 
 ## Multi-silicon benchmarks
 
