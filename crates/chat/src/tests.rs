@@ -1317,6 +1317,10 @@ fn apply_single_pass_cache_parity_fallback_and_template_marks() {
     );
 }
 
+thread_local! {
+    pub(super) static RENDER_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[test]
 fn apply_single_pass_microbench() {
     use std::time::Instant;
@@ -1343,28 +1347,36 @@ fn apply_single_pass_microbench() {
     assert_eq!(got.prompt, want_p);
     assert_eq!(got.generation_prompt, want_gp);
 
-    let iters = 10;
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        let r = apply_reference_2pass(&tmpl, &inp);
-        std::hint::black_box(r.0.len());
+    // Gate on actual template passes. Scheduling noise on shared runners
+    // can dominate a few milliseconds of rendering even after warmup.
+    let measure = |cached: bool| {
+        RENDER_COUNT.set(0);
+        let start = Instant::now();
+        for _ in 0..10 {
+            if cached {
+                std::hint::black_box(apply(&tmpl, &inp).unwrap());
+            } else {
+                std::hint::black_box(apply_reference_2pass(&tmpl, &inp));
+            }
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(RENDER_COUNT.get(), if cached { 10 } else { 20 });
+        elapsed.as_secs_f64()
+    };
+    let mut ratios = [0.0; 5];
+    for (i, ratio) in ratios.iter_mut().enumerate() {
+        let (old, new) = if i % 2 == 0 {
+            (measure(false), measure(true))
+        } else {
+            let new = measure(true);
+            (measure(false), new)
+        };
+        *ratio = old / new.max(1e-9);
     }
-    let old_dt = t0.elapsed();
-
-    let t1 = Instant::now();
-    for _ in 0..iters {
-        let r = apply(&tmpl, &inp).unwrap();
-        std::hint::black_box(r.prompt.len());
-    }
-    let new_dt = t1.elapsed();
-
-    let speedup = old_dt.as_secs_f64() / new_dt.as_secs_f64().max(1e-9);
+    ratios.sort_by(f64::total_cmp);
     eprintln!(
-        "chat::apply 40-turn (~64KB) x{iters}: 2-pass={old_dt:?}, 1-pass-cached={new_dt:?}, speedup={speedup:.2}x"
-    );
-    assert!(
-        speedup >= 1.4,
-        "expected >=1.4x apply() speedup, got {speedup:.2}x (old={old_dt:?}, new={new_dt:?})"
+        "chat::apply 40-turn median cached speedup={:.2}x",
+        ratios[2]
     );
 }
 

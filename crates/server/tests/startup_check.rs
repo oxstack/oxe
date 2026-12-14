@@ -213,6 +213,15 @@ fn qwen4_triple_modes() {
 }
 
 #[test]
+fn batch_spec_modes() {
+    let errors = |value: &str| check_env(&[("OXE_BATCH_SPEC".into(), value.into())]).errors;
+    for mode in ["auto", "on", "off", " ON ", ""] {
+        assert!(errors(mode).is_empty());
+    }
+    assert!(!errors("always").is_empty());
+}
+
+#[test]
 fn qwen4_cold_vault_modes() {
     let errors = |value: &str| check_env(&[("OXE_QWEN4_COLD_VAULT".into(), value.into())]).errors;
     for mode in ["auto", "on", "off", " AUTO ", ""] {
