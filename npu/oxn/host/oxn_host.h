@@ -66,6 +66,7 @@ int      oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint3
  * mode = OXN_RES_HOLD (0) acquires cached VTCM+HMX and holds across ops;
  * mode = OXN_RES_PEROP (1) releases cached VTCM+HMX immediately and falls back to per-op acquire.
  * Returns 0 on success, -1 on failure. */
+void     oxn_host_prefill(struct oxn_host *h, int active);
 int      oxn_host_set_resmode(struct oxn_host * h, int session, uint32_t mode, char * err, size_t errlen);
 /* Unmap and free the most recently allocated owned buffer slot (`slot == nbuf - 1`) of `session`,
  * releasing its DSP/host IOVA window and rpcmem backing so partial staging sequences never leak. */

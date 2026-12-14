@@ -1,5 +1,5 @@
 //! The IO workers: one io_uring each, pinned to their own cores outside the compute team, spinning while there is
-//! work and parked on a condition variable when idle (woken by `push` / `stop`, 100 ms timeout).
+//! work and parked on a condition variable when idle (woken by work, buffer unregistration or shutdown).
 //! Requests arrive through small mutex-protected queues per worker and priority class (demand before
 //! N-gram before prefetch; prefetches capped so a demand read never queues behind many of
 //! them). A completion flips the request's state word to READY with a release store. A short or failed read is
@@ -1061,23 +1061,22 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
         if q.stop.load(Acquire) && idle_now {
             return;
         }
-        // park when idle: spin briefly (a demand read usually follows within microseconds while a token runs), then
-        // wait on the condition variable (woken by push / stop; 100 ms timeout bounds a missed wake); never while reads
-        // are in flight. A shared core no longer loses a whole core to the spin (ticket 011: 12 threads with IO
-        // sharing core 8 ran at 15.3 vs 22.7 tok/s), and an idle engine does not wake 50k times a second (audit).
+        // Spin briefly between reads, then park without a periodic timer. Push, promotion
+        // and buffer unregistration increment pushed before wake(). Stop sets its flag
+        // before wake(). With SeqCst either we see that change below or wake() observes
+        // sleeping and takes the queue lock before notifying, after wait releases it.
         if idle_now && !queued && n == 0 {
             idle += 1;
             if idle > t.idle_spins {
-                let mut g = q.q.lock().unwrap();
+                let g = q.q.lock().unwrap();
+                c.parks.fetch_add(1, Relaxed);
                 me.sleeping.store(true, SeqCst);
-                while me.pushed.load(SeqCst) == seen && !q.stop.load(SeqCst) {
-                    c.parks.fetch_add(1, Relaxed);
-                    g = me
-                        .cv
-                        .wait_timeout(g, std::time::Duration::from_millis(100))
-                        .unwrap()
-                        .0;
-                }
+                let g = me
+                    .cv
+                    .wait_while(g, |_| {
+                        me.pushed.load(SeqCst) == seen && !q.stop.load(SeqCst)
+                    })
+                    .unwrap();
                 me.sleeping.store(false, SeqCst);
                 drop(g);
                 idle = 0;
@@ -1254,12 +1253,9 @@ mod tests {
         );
         std::thread::sleep(std::time::Duration::from_millis(350));
         let parks = q.counters.parks.load(Relaxed);
-        assert!(
-            (1..=10).contains(&parks),
-            "parks in 350 ms idle: {parks} (100 ms timeout => ~3)"
-        );
+        assert_eq!(parks, 1, "one uninterrupted idle period");
         let arena = Arena::new(64 << 10, false).unwrap();
-        // a push must wake the parked thread at once (a missed wake would wait for the 100 ms timeout); the median of
+        // a push must wake the parked thread at once. The median of
         // three idle -> push trials keeps this robust on a loaded machine (one sample at nice 19 / load 9 took > 50 ms)
         let mut ms = Vec::new();
         for _ in 0..3 {
@@ -1592,7 +1588,7 @@ mod tests {
         (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64)
     }
 
-    /// Idle quiescence: 4 parked IO workers re-sleep on condvar timeout without re-spinning,
+    /// Idle quiescence: 4 parked IO workers stay parked without periodic wakeups,
     /// burning near-zero CPU (< 5 ms over 300 ms wall) and still waking cleanly on push.
     #[test]
     #[cfg(target_os = "linux")]
@@ -1639,10 +1635,7 @@ mod tests {
             cpu_ms < 5.0,
             "4 idle IO workers burned {cpu_ms:.2} ms CPU over 300 ms wall (parks {parks0} -> {parks1})"
         );
-        assert!(
-            parks1 > parks0,
-            "expected timeout re-parks during 300 ms idle ({parks0} -> {parks1})"
-        );
+        assert_eq!(parks1, parks0, "workers must stay parked until notified");
         // Verify a striped demand read wakes all 4 parked workers cleanly and promptly.
         let arena = Arena::new(1 << 20, false).unwrap();
         let st = AtomicU8::new(PENDING);
@@ -1846,10 +1839,7 @@ mod tests {
             cpu_ms < 5.0,
             "4 idle Rocket IO workers burned {cpu_ms:.2} ms CPU over 300 ms wall (parks {parks0} -> {parks1})"
         );
-        assert!(
-            parks1 > parks0,
-            "expected timeout re-parks during 300 ms idle ({parks0} -> {parks1})"
-        );
+        assert_eq!(parks1, parks0, "workers must stay parked until notified");
 
         // Verify a striped demand read wakes all 4 parked Rocket workers (and sleeping SQPOLL threads!).
         let st = AtomicU8::new(PENDING);
