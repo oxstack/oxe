@@ -17,3 +17,8 @@ sched = { path = "../sched" }
 
 [build-dependencies]
 cc.workspace = true
+
+[dev-dependencies]
+gguf = { path = "../gguf" }
+kernels-sys = { path = "../kernels-sys" }
+libc.workspace = true

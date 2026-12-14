@@ -655,6 +655,16 @@ pub fn probe_npu_device() -> Option<NpuDeviceInfo> {
             dsp_dirs.push(user_dsp);
         }
     }
+    // install.sh keeps the attested skeleton beside the versioned binary.
+    // Explicit and per-user overrides retain priority across upgrades.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("dsp");
+            if bundled.join("liboxn_skel_v73.so").is_file() && !dsp_dirs.contains(&bundled) {
+                dsp_dirs.push(bundled);
+            }
+        }
+    }
     let sys_dsp = PathBuf::from("/usr/share/qcom/hexagon/v73");
     if !dsp_dirs.contains(&sys_dsp) {
         dsp_dirs.push(sys_dsp);

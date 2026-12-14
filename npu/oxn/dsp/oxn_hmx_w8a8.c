@@ -2404,3 +2404,35 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     st->pcycles = w8a8_cycles() - t_start;
     return rc;
 }
+
+/* Scale-separated Q4_K probe. Four rows at a time, 32 columns per vector.
+ * Eight-lane input masks all but four K positions per row, bounding the
+ * signed dot by 4096. The unmasked path needs 24 bits (+32768 is legal). */
+void oxn_q4k_worker(void *ctx, uint32_t tid, uint32_t nw) {
+    uint8_t *v = ctx;
+    HVX_Vector *y = (HVX_Vector *)(v + 81920);
+    for (uint32_t g = tid; g < 16; g += nw) {
+        HVX_Vector sum[4], min[4];
+        for (int l = 0; l < 4; ++l) sum[l] = min[l] = Q6_V_vzero();
+        for (int s = 0; s < 8; ++s) {
+            HVX_Vector *p = (HVX_Vector *)(v + 32768 + s*6144) + g;
+            HVX_Vector *meta = (HVX_Vector *)(v + 18432 + s*1408 + 1152);
+            HVX_Vector d[4];
+            if (*(uint32_t *)(v + 99328) == 8)
+                hvx_w8a8_unpack_2pass_4rows(p[0],p[16],&d[0],&d[1],&d[2],&d[3]);
+            else
+                hvx_w8a8_unpack_3pass_4rows(p[0],p[16],p[32],&d[0],&d[1],&d[2],&d[3]);
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                int32_t a = ((int32_t *)(v + 16384))[64*s+4*g+l];
+                HVX_Vector dot = Q6_Vw_vadd_VwVw(d[l], Q6_V_vsplat_R((uint32_t)a * 8u));
+                sum[l] = Q6_Vw_vmpyieacc_VwVwVuh(sum[l], dot, meta[0]);
+                min[l] = Q6_Vw_vmpyieacc_VwVwVuh(min[l], Q6_V_vsplat_R(a), meta[1]);
+            }
+        }
+        for (int l = 0; l < 4; ++l) {
+            y[4*g+l] = sum[l];
+            y[64+4*g+l] = min[l];
+        }
+    }
+}

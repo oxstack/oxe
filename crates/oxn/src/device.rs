@@ -4941,3 +4941,6 @@ mod attn_device_tests {
         }
     }
 }
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+mod probes;

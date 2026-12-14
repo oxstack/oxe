@@ -92,7 +92,14 @@ sh install.sh --no-service >out
 [ ! -e systemctl.log ]
 contains network "attestation verify $stem.tar.gz --repo oxstack/oxe --signer-workflow oxstack/oxe/.github/workflows/release.yml"
 [ "$(readlink "$HOME/.local/bin/oxe")" = "$HOME/.local/lib/oxe/v1.2.3/oxe" ]
+mkdir -p "$stem/usr/lib/oxe/dsp" "$HOME/.local/lib/oxe/dsp"
+echo existing >"$HOME/.local/lib/oxe/dsp/liboxn_skel_v73.so"
+echo fixture >"$stem/usr/lib/oxe/dsp/liboxn_skel_v73.so"
+tar czf "dist/$stem.tar.gz" "$stem"
+(cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
 sh <install.sh >out
+contains "$HOME/.local/lib/oxe/v1.2.3/dsp/liboxn_skel_v73.so" fixture
+contains "$HOME/.local/lib/oxe/dsp/liboxn_skel_v73.so" existing
 contains out 'systemctl --user start'
 contains systemctl.log 'enable oxe.service'
 if grep -q restart systemctl.log; then exit 1; fi

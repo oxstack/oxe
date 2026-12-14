@@ -822,6 +822,9 @@ name = "oxn"
 version = "0.6.0"
 dependencies = [
  "cc",
+ "gguf",
+ "kernels-sys",
+ "libc",
  "sched",
 ]
 

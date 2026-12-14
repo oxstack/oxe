@@ -36,6 +36,7 @@
 # Options:
 #   --open-llvm              Compile with upstream LLVM, without the SDK or emulation.
 #                            Installation still requires the device shell.
+#   --build-llvm             Build or reuse pinned upstream LLVM in the default prefix.
 #   --llvm-bin DIR           Defaults to ~/.local/opt/oxe-open-llvm-hexagon/bin
 #   --download               Download official Qualcomm Hexagon SDK 6.7.0.0 to
 #                            ${XDG_CACHE_HOME:-$HOME/.cache}/oxe/hexagon-sdk/
@@ -73,6 +74,7 @@ SHELL_BIN=""
 SKEL_BIN=""
 SDK_ROOT=""
 OPEN_LLVM=0
+BUILD_LLVM=0
 LLVM_BIN=""
 SYSROOT_DIR=""
 OUT_DIR=""
@@ -82,7 +84,7 @@ BUILD_ONLY=0
 INSTALL_UDEV=0
 
 usage() {
-  sed -n '3,59p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,60p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
@@ -90,6 +92,7 @@ while [ $# -gt 0 ]; do
     --download)             DO_DOWNLOAD=1; shift ;;
     --accept-qualcomm-eula) ACCEPT_EULA=1; shift ;;
     --open-llvm)            OPEN_LLVM=1; shift ;;
+    --build-llvm)           BUILD_LLVM=1; shift ;;
     --llvm-bin)             LLVM_BIN=${2:?--llvm-bin needs a path}; shift 2 ;;
     --sdk)                  SDK_ROOT=${2:?--sdk needs a path}; shift 2 ;;
     --shell)                SHELL_BIN=${2:?--shell needs a path}; shift 2 ;;
@@ -140,8 +143,12 @@ if ((OPEN_LLVM)); then
     exit 2
   fi
   DSP_BUILD_SCRIPT="$REPO_ROOT/npu/oxn/dsp/build-open-llvm.sh"
-elif [[ -n $LLVM_BIN ]]; then
-  echo "ERROR: --llvm-bin requires --open-llvm" >&2
+  if ((BUILD_LLVM)) && [[ -n $LLVM_BIN ]]; then
+    echo "ERROR: --build-llvm uses the default prefix, omit --llvm-bin" >&2
+    exit 2
+  fi
+elif ((BUILD_LLVM)) || [[ -n $LLVM_BIN ]]; then
+  echo "ERROR: --build-llvm and --llvm-bin require --open-llvm" >&2
   exit 2
 fi
 
@@ -291,6 +298,7 @@ if [ -z "$SKEL_BIN" ]; then
 
   BUILD_ARGS=(--out "$BUILD_OUT")
   if ((OPEN_LLVM)); then
+    if ((BUILD_LLVM)); then "$SCRIPT_DIR/build-open-llvm.sh"; fi
     if [[ -n $LLVM_BIN ]]; then BUILD_ARGS+=(--llvm-bin "$LLVM_BIN"); fi
   else
     BUILD_ARGS+=(--sdk "$SDK_ROOT")
@@ -392,7 +400,10 @@ install_file() {
   local dst="$2"
   local parent
   parent="$(dirname "$dst")"
-  if [ -d "$parent" ] && [ -w "$parent" ]; then
+  if [[ $parent == "$HOME/"* ]]; then
+    mkdir -p "$parent"
+    install -m 0644 "$src" "$dst"
+  elif [ -d "$parent" ] && [ -w "$parent" ]; then
     install -m 0644 "$src" "$dst"
   elif [ ! -d "$parent" ] && [ -w "$(dirname "$parent")" ]; then
     mkdir -p "$parent"
