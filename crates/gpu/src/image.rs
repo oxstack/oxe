@@ -19,7 +19,7 @@ pub fn enabled() -> bool {
 }
 
 // SAFETY: the extension and its feature are checked before querying its shapes.
-unsafe fn supports_coop(ctx: &Context, p: vk::PhysicalDevice) -> bool {
+unsafe fn supports_coop(ctx: &Context, p: vk::PhysicalDevice, arithmetic: bool) -> bool {
     use vk::ComponentTypeKHR as T;
     let i = &ctx.instance;
     if !i.enumerate_device_extension_properties(p).is_ok_and(|ext| {
@@ -42,6 +42,10 @@ unsafe fn supports_coop(ctx: &Context, p: vk::PhysicalDevice) -> bool {
         &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f),
     );
     sub.subgroup_size == 32
+        && (!arithmetic
+            || sub
+                .supported_operations
+                .contains(vk::SubgroupFeatureFlags::ARITHMETIC))
         && stages
             .cooperative_matrix_supported_stages
             .contains(vk::ShaderStageFlags::COMPUTE)
@@ -61,6 +65,25 @@ unsafe fn supports_coop(ctx: &Context, p: vk::PhysicalDevice) -> bool {
 
 fn open(code: &'static [u8], lengths: [usize; 3], groups: [u32; 2]) -> Option<Queue> {
     if code.is_empty() || groups.iter().any(|&v| v == 0 || v > 65535) {
+        return None;
+    }
+    open_compute(
+        code,
+        lengths,
+        Some(groups),
+        code != CONV,
+        code == COOP || code == QCOOP,
+    )
+}
+
+pub(super) fn open_compute(
+    code: &'static [u8],
+    lengths: [usize; 3],
+    groups: Option<[u32; 2]>,
+    fp16: bool,
+    cooperative: bool,
+) -> Option<Queue> {
+    if code.is_empty() {
         return None;
     }
     // SAFETY: each private caller checks the exact shader layout and dispatch
@@ -113,11 +136,11 @@ fn open(code: &'static [u8], lengths: [usize; 3], groups: [u32; 2]) -> Option<Qu
         let mut memory_model =
             vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
         let exts = [khr::cooperative_matrix::NAME.as_ptr()];
-        if code != CONV {
+        if fp16 {
             info = info.push_next(&mut storage).push_next(&mut fp);
         }
-        if code == COOP || code == QCOOP {
-            if !supports_coop(&ctx, p) {
+        if cooperative {
+            if !supports_coop(&ctx, p, groups.is_none()) {
                 return None;
             }
             info = info
@@ -135,8 +158,9 @@ fn open(code: &'static [u8], lengths: [usize; 3], groups: [u32; 2]) -> Option<Qu
             Kernel {
                 lengths,
                 code,
-                groups: Some(groups),
+                groups,
                 cache_readback: true,
+                ffn: groups.is_none(),
             },
         )
         .ok()
@@ -146,7 +170,7 @@ fn open(code: &'static [u8], lengths: [usize; 3], groups: [u32; 2]) -> Option<Qu
 impl Queue {
     // SAFETY: internal callers use only plain numeric types. All mappings
     // start aligned and are exclusively borrowed between fence waits.
-    unsafe fn mapped<T>(&mut self, index: usize) -> &mut [T] {
+    pub(super) unsafe fn mapped<T>(&mut self, index: usize) -> &mut [T] {
         let b = &self.buffers[index];
         std::slice::from_raw_parts_mut(
             b.mapped.unwrap().as_ptr().cast(),
@@ -159,7 +183,7 @@ impl Queue {
             self.mapped::<u32>(0)[..4].copy_from_slice(&shape.map(|v| v as u32));
         }
     }
-    fn read(&mut self, offset: usize, out: &mut [f32]) {
+    pub(super) fn read(&mut self, offset: usize, out: &mut [f32]) {
         // SAFETY: called only after a successful fence wait.
         unsafe {
             out.copy_from_slice(&self.mapped::<f32>(2)[offset..offset + out.len()]);

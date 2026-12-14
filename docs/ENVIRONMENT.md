@@ -214,6 +214,7 @@ four-token path. This switch is independent of assembly selection.
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
 | `OXE_IMAGE_VULKAN` | gpu/src/image.rs | `auto` (default), `on`, `off` | Auto tries FP32 direct VAE convolutions and accelerated Ideogram block projections with at least 256 rows. On also opts the reference graph into FP16 inputs with FP32 accumulation. Off keeps the original CPU paths. Unsupported shapes, missing shaders or Vulkan failures fall back to CPU. | tuning |
+| `OXE_LLM_VULKAN` | model/src/engine/vulkan.rs | `off` (default), `auto`, `on` | Isolated llm-vulkan generator only. On requests approximate resident Vulkan FFNs. Auto stays on CPU pending bitwise and throughput qualification. The server never reads this switch. | tuning |
 | `OXI_IDLE_SPIN_US` | image-flow/src/bin/oxi.rs | microseconds; unset or unparsable: 200 | idle spin of the `oxi` thread pool before sleeping | tuning |
 | `OXI_NPU_STATS` | image-flow/src/bin/oxi.rs, image-dit/src/fast_model.rs | `1` enables | accelerator counts non-finite values and the largest absolute value | tuning |
 | `OXI_NPU_AUDIT` | image-flow/src/bin/oxi.rs | `1` enables (with `--npu`) | accelerator keeps the accuracy audit | tuning |
