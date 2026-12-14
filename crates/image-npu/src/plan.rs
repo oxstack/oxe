@@ -894,8 +894,8 @@ pub fn ideogram46(format: ImageFormat, vtcm: usize) -> Result<Vec<Window>, Strin
         ] {
             let bytes = match format {
                 ImageFormat::Fp16 => 2 * k * o,
-                ImageFormat::W4A8 => k * o / 128 * 66,
-                ImageFormat::W8A8 => {
+                // W4 groups are expanded to the dense W8 ABI at placement.
+                ImageFormat::W4A8 | ImageFormat::W8A8 => {
                     if oxn::w8a8_vtcm_min(k as u32, 128, oxn::W8A8_F_X_TILES | oxn::W8A8_F_YCOL)
                         > vtcm
                     {

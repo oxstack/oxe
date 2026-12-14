@@ -64,7 +64,7 @@ SIGTERM and SIGINT stop the listener, stop the engine child (TERM, grace, KILL, 
 
 pub fn image(args: &[String]) -> Result<(), String> {
     let usage =
-        "usage: oxe image [--api-key-file PATH] [--listen HOST:PORT] MODEL PROMPT OUTPUT.png [WIDTHxHEIGHT]";
+        "usage: oxe image [--api-key-file PATH] [--listen HOST:PORT] MODEL PROMPT OUTPUT.png [WIDTHxHEIGHT|2k|4k]";
     let mut api_key_file: Option<String> = None;
     let mut listen = "127.0.0.1:8090".to_string();
     let mut pos: Vec<&str> = Vec::new();
@@ -121,7 +121,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
     let bytes = response
         .body_mut()
         .with_config()
-        .limit(16 << 20)
+        .limit(80 << 20)
         .read_to_vec()
         .map_err(|e| e.to_string())?;
     let png = image_flow::images::first_png(&bytes)?;
