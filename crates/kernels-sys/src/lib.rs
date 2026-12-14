@@ -864,6 +864,42 @@ unsafe fn wave6_decode(
     fused::enabled() && unsafe { kernel(k as i32, &out, w, &a, 1, nc as i32) }
 }
 
+/// Decode one routed expert. Multi-expert tensors approximate the cold streams
+/// measured in Wave 13. Dense projections and shared experts use the usual path.
+///
+/// # Safety
+/// Same packed matrix, activation and output requirements as [`gemv_1lane_raw`].
+#[inline]
+pub unsafe fn gemv_expert_1lane_raw(
+    ty: QType,
+    k: usize,
+    out: *mut f32,
+    w: *const u8,
+    a: *const u8,
+    nc: usize,
+) {
+    #[cfg(draft_asm)]
+    if matches!(k, 2048 | 2560 | 3072 | 4096) && matches!(nc, 64 | 256 | 2048) && fused::enabled() {
+        unsafe extern "C" {
+            fn oxe_w13_q4_4(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
+            fn oxe_w13_q6_4(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
+        }
+        type Leaf = unsafe extern "C" fn(i32, *mut f32, *const u8, *const u8, i32);
+        let kernel: Option<Leaf> = match ty {
+            QType::Q4K => Some(oxe_w13_q4_4),
+            // These two shapes beat v0.6.0 but trailed the Wave 12 schedule.
+            QType::Q6K if !matches!((k, nc), (2560, 256) | (4096, 2048)) => Some(oxe_w13_q6_4),
+            _ => None,
+        };
+        if let Some(kernel) = kernel {
+            // SAFETY: the measured sizes fit i32 and consist entirely of
+            // 256-element blocks and eight-row panels. No extra padding read.
+            return unsafe { kernel(k as i32, out, w, a, nc as i32) };
+        }
+    }
+    unsafe { gemv_1lane_raw(ty, k, out, w, a, nc) }
+}
+
 /// Fast single-lane GEMV: dispatches Q4_K / Q5_K / Q6_K / Q8_0 to the dedicated streaming-prefetch
 /// 1-lane NEON kernels (`oxe_vl_q4k_1lane` / `oxe_vl_q5k_1lane` / `oxe_vl_q6k_1lane` /
 /// `oxe_vl_q80_1lane`), and falls back to [`gemv_raw`] for other types. Bitwise equal to [`gemv_raw`].
