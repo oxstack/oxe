@@ -128,6 +128,7 @@ fn default_oxe_cpu_pools_from(
     all_cpus: &[usize],
     sysfs_cpu_root: &std::path::Path,
     cluster_stride: bool,
+    apple: bool,
 ) -> (Vec<usize>, Option<Vec<usize>>) {
     const DEFAULT_DECODE_MAX: usize = 8;
     const DEFAULT_PREFILL_MAX: usize = 12;
@@ -141,6 +142,9 @@ fn default_oxe_cpu_pools_from(
                 cluster_stride,
             ) {
                 let heterogeneous = placed.cpus.len() < all_cpus.len();
+                if apple {
+                    return (placed.cpus, heterogeneous.then(|| all_cpus.to_vec()));
+                }
                 if heterogeneous {
                     // Heterogeneous host (e.g. X2 Elite): keep decode & prefill on Prime cores.
                     let prime = placed.cpus;
@@ -221,6 +225,7 @@ fn default_oxe_cpu_pools(all_cpus: &[usize]) -> (Vec<usize>, Option<Vec<usize>>)
         all_cpus,
         std::path::Path::new("/sys/devices/system/cpu"),
         sched::placement::cluster_stride_enabled(),
+        sched::is_apple_silicon(),
     )
 }
 
@@ -1328,7 +1333,11 @@ fn main() {
                         .map(|c| c.get())
                         .unwrap_or(8)
                         .clamp(1, 32);
-                    let all = clamp("--oxe-cpus", (0..n).collect());
+                    let all = if sched::is_apple_silicon() {
+                        sched::online_allowed_cpus()
+                    } else {
+                        clamp("--oxe-cpus", (0..n).collect())
+                    };
                     default_oxe_cpu_pools(&all)
                 }
             };
@@ -2318,18 +2327,18 @@ mod default_pool_tests {
             }
         }
         let all12: Vec<usize> = (0..12).collect();
-        let (dec, pf) = default_oxe_cpu_pools_from(&all12, &dir, true);
+        let (dec, pf) = default_oxe_cpu_pools_from(&all12, &dir, true, false);
         assert_eq!(dec, vec![0, 4, 8, 1, 5, 9, 2, 6]);
         assert_eq!(pf, Some(all12.clone()));
 
         // Cluster-stride disabled falls back to 0..8 decode + 0..12 prefill
-        let (dec_off, pf_off) = default_oxe_cpu_pools_from(&all12, &dir, false);
+        let (dec_off, pf_off) = default_oxe_cpu_pools_from(&all12, &dir, false, false);
         assert_eq!(dec_off, vec![0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(pf_off, Some(all12));
 
         // 8-core host keeps 0..8 decode and no separate prefill pool
         let all8: Vec<usize> = (0..8).collect();
-        let (dec8, pf8) = default_oxe_cpu_pools_from(&all8, &dir, true);
+        let (dec8, pf8) = default_oxe_cpu_pools_from(&all8, &dir, true, false);
         assert_eq!(dec8, all8);
         assert_eq!(pf8, None);
 
@@ -2390,6 +2399,34 @@ mod default_pool_tests {
     }
 
     #[test]
+    fn apple_m2_respects_allowed_cpu_ids() {
+        let dir = std::env::temp_dir().join(format!("oxe-apple-pools-{}", std::process::id()));
+        for cpu in 0..8 {
+            let path = dir.join(format!("cpu{cpu}"));
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("cpu_capacity"),
+                if cpu < 4 { "522" } else { "1024" },
+            )
+            .unwrap();
+        }
+        let all: Vec<_> = (0..8).collect();
+        assert_eq!(
+            default_oxe_cpu_pools_from(&all, &dir, false, true),
+            (vec![4, 5, 6, 7], Some(all))
+        );
+        assert_eq!(
+            default_oxe_cpu_pools_from(&[1, 4, 6], &dir, false, true),
+            (vec![4, 6], Some(vec![1, 4, 6]))
+        );
+        assert_eq!(
+            default_oxe_cpu_pools_from(&[4, 6], &dir, false, true),
+            (vec![4, 6], None)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn x2_elite_heterogeneous_prime_core_placement_filters_perf_cores() {
         use super::{default_oxe_cpu_pools_from, default_qwen4_threads_from};
 
@@ -2413,7 +2450,7 @@ mod default_pool_tests {
             }
         }
         let all18: Vec<usize> = (0..18).collect();
-        let (dec, pf) = default_oxe_cpu_pools_from(&all18, &dir, true);
+        let (dec, pf) = default_oxe_cpu_pools_from(&all18, &dir, true, false);
         // Decode gets 8 cluster-strided Prime cores; Perf cores 0..6 are completely excluded!
         assert_eq!(dec, vec![6, 10, 14, 7, 11, 15, 8, 12]);
         assert!(dec.iter().all(|&c| c >= 6));

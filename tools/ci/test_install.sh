@@ -65,6 +65,18 @@ reject --model missing.gguf
 reject --unknown
 echo 'other' >proc/device-tree/compatible
 reject --dry-run
+printf 'CPU implementer\t: 0x61\nFeatures : asimddp asimdhp asimdfhm i8mm bf16\n' >proc/cpuinfo
+echo 'MemTotal: 15500000 kB' >proc/meminfo
+cores=8 sh install.sh --dry-run >out
+echo 'MemTotal: 31900000 kB' >proc/meminfo
+contains out '--ubatch-size 1024'
+contains out 'Apple Silicon Linux | 8c'
+contains out '--oxe-npu-prefill none'
+contains out 'Quick start'
+if grep -Eq 'Snapdragon|CDSP|Adreno|FastRPC' out; then exit 1; fi
+echo 'Features : asimddp asimdhp asimdfhm i8mm bf16' >proc/cpuinfo
+sh install.sh --check >out
+contains out 'ARM64 Linux'
 echo 'qcom,x1e80100' >proc/device-tree/compatible
 [ ! -e "$HOME" ] && [ ! -e network ] && [ ! -e systemctl.log ] || exit 1
 

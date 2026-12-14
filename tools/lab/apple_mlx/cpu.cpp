@@ -22,9 +22,11 @@ int oxe_vl_gemv(int, int, float *const *, const void *, const void *const *,
 #define GEMM(S, T) Wide verify##S##_oxe_w14_q##T
 #define BOTH(S)                                                                \
   DECL(S, 4);                                                                  \
+  DECL(S, 5);                                                                  \
   DECL(S, 6);                                                                  \
   DECL(S, 80);                                                                 \
   GEMM(S, 4);                                                                  \
+  GEMM(S, 5);                                                                  \
   GEMM(S, 6);                                                                  \
   GEMM(S, 80_pairs)
 BOTH(stock);
@@ -56,13 +58,14 @@ void run(int t, int m, std::array<Decode *, 4> d, std::array<Wide *, 4> g,
   constexpr int k = 2048, n = 2048, threads = 4;
   int nb = k / (t == 80 ? 32 : 256), act = t == 80 ? 34 : 292,
       rec = t == 4   ? 1152
+            : t == 5 ? 1408
             : t == 6 ? 1680
                      : 136;
   int bytes = nb * rec * (n / (t == 80 ? 4 : 8));
   int copies = m == 1 ? 4 : 1;
   auto w = matrix(bytes * threads * copies), x = matrix(nb * act * m);
   for (int i = 0; i < bytes * threads * copies; i += rec)
-    for (int j = 1; j < (t == 4 ? 32 : t == 6 ? 16 : 8); j += 2)
+    for (int j = 1; j < (t <= 5 ? 32 : t == 6 ? 16 : 8); j += 2)
       w[i + j] = 0x28;
   for (int i = 0; i < nb * act * m; i += act) {
     auto p = x + i;
@@ -174,6 +177,7 @@ int main() {
   puts("VL W14 LDP LDP64 LDP128 [W12 W13]");
   for (int m : {1, 128}) {
     run(4, m, D(4), W(4), oxe_w12_q4, oxe_w13_q4_4);
+    run(5, m, D(5), W(5), nullptr, nullptr);
     run(6, m, D(6), W(6), oxe_w12_q6, oxe_w13_q6_4);
     run(80, m, D(80), W(80_pairs), nullptr, nullptr);
   }

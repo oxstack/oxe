@@ -74,6 +74,9 @@ impl VkAttnMode {
     pub fn from_env() -> Self {
         match std::env::var("OXE_VK_ATTN") {
             Ok(v) => Self::parse(&v),
+            // Borealis FP16 prefill changed greedy summaries on M2. Keep
+            // explicit Vulkan experiments available, default to CPU.
+            Err(_) if sched::is_apple_silicon() => Self::Off,
             // Auto-default when unset: enables Adreno FlashAttention-2 for prefill
             // (`n_kv >= 1024`) and long-context speculative verify (`T = 8..16`, `n_kv >= 4096`)
             // when a Vulkan compute device is present, with graceful CPU fallback; opt out via
@@ -11983,8 +11986,11 @@ mod imp {
             if std::env::var_os("OXE_VK_ATTN").is_none() {
                 assert_eq!(
                     super::super::VkAttnMode::from_env(),
-                    super::super::VkAttnMode::Auto,
-                    "OXE_VK_ATTN unset must default to Auto"
+                    if sched::is_apple_silicon() {
+                        super::super::VkAttnMode::Off
+                    } else {
+                        super::super::VkAttnMode::Auto
+                    }
                 );
             }
             assert_eq!(

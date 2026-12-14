@@ -8,7 +8,7 @@ assert stride in (0, 64, 128)
 src = sys.stdin.read()
 if q6_only:
     begin = src.index(".macro sixpair")
-    end = src.index("finish14 oxe_w14_q6")
+    end = src.index("sixkernel oxe_w14_q6")
     src = src[:begin] + src[begin:end].replace("ldnp ", "ldp ") + src[end:]
 else:
     src = src.replace("ldnp ", "ldp ")
