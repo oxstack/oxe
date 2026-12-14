@@ -38,13 +38,13 @@ loader accepts the same paths. Keep both files immutable while mapped.
 
 Verification reads the image and the actual source GGUF, matches SHA-256
 independently of cache overrides, and checks reconstructed bytes and row
-flags. Budget for this startup I/O. The image and native cache stay file-backed.
+flags. Budget for this startup I/O. Direct panel execution keeps the image and native cache file-backed.
 The source and archive hashes run concurrently. AArch64 builds use
 hardware SHA-256 when available. Up to four workers restore dense chunks
 while the owner hashes the results in file order. Each worker can have
 one chunk of at most 8192 blocks in flight. Linux drops completed
 validation windows from the mapping. This advice allows refaults from
-the filesystem cache. The reader keeps the final partial window mapped.
+the filesystem cache. The loader releases the final validation windows before inference.
 
 The loader resolves each projection once. A row number selects the
 chunk by division and the panel by a checked offset into the immutable
@@ -55,6 +55,14 @@ back releases resident OXE2 pages. Consecutive jobs in the same layout
 keep their pages warm. Explicitly locked native weights stay pinned.
 The native cache still needs disk space. Page release is advisory and the
 OS can keep data from both files in the filesystem cache.
+
+On Snapdragon X Elite (`qcom,x1e80100`), the engine keeps a single
+layout across adaptive verification steps. It uses panels for verify
+capacities up to four lanes on Q6_K-only projections or two lanes on
+mixed/Q4_K projections. Wider engines use native weights even on short
+steps. MiniCPM5 MoE on this SoC keeps its normal native cache backing
+and output head at every width. The loader still verifies the image
+before selecting native execution. See the [Yoga measurements](lab-notes/X-ELITE-WAVE7-OXE2-LIVE.md).
 
 Linux AArch64 CPU projections read four-row panels directly with Q8_K
 activations. Wave 7 covers 2–16 lanes sharing the same projection,

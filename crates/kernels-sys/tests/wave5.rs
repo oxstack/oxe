@@ -223,18 +223,32 @@ fn staging(n: usize, t: usize, bench: bool, record: &mut Vec<u8>) {
     let new = |x: &mut [f32], q: &mut [u8], tile: &mut [f32; 256], add: bool| {
         let mut xs = x.chunks_exact_mut(n);
         let mut qs = q.chunks_exact_mut(bytes);
-        let mut rows: [Lane; 16] = std::array::from_fn(|i| Lane {
+        let mut lane = |i: usize| Lane {
             x: xs.next().unwrap_or_default(),
             add: (i < t && add).then(|| &a[i * n..(i + 1) * n]),
             packed: qs.next().unwrap_or_default(),
-        });
-        assert!(norm(
-            &mut rows[..t],
-            &w,
-            tile,
-            [w.as_ptr() as usize; 3],
-            1e-5
-        ));
+        };
+        // Include the engine's descriptor setup at each width.
+        let (mut one, mut four, mut eight, mut wide);
+        let rows: &mut [_] = match t {
+            1 => {
+                one = [lane(0)];
+                &mut one
+            }
+            2..=4 => {
+                four = std::array::from_fn::<_, 4, _>(lane);
+                &mut four[..t]
+            }
+            5..=8 => {
+                eight = std::array::from_fn::<_, 8, _>(lane);
+                &mut eight[..t]
+            }
+            _ => {
+                wide = std::array::from_fn::<_, 16, _>(lane);
+                &mut wide[..t]
+            }
+        };
+        assert!(norm(rows, &w, tile, [w.as_ptr() as usize; 3], 1e-5));
     };
     for add in [false, true] {
         old(&mut original, &mut reference, &mut old_tile, add);

@@ -2440,7 +2440,7 @@ impl<'a> Engine<'a> {
                     && out_w.k == 2048
                     && out_w.rows == 130560
                     && out_w.n_expert == 1
-                    && !e.ws.streams(out_w)
+                    && !e.ws.streams(out_w, e.n_slots)
                 {
                     // SAFETY: validated packed output spans out_w.bytes for the lifetime of `e`.
                     let head = unsafe {
@@ -5944,7 +5944,9 @@ impl<'a> Engine<'a> {
     fn dispatch_run<P: Team + ?Sized>(&self, pool: &P, run: &Run<'_>) {
         // MTP uses its own weights and must not evict the target between drafts.
         if !run.mtp {
-            self.ws.select_streaming((1..=16).contains(&run.toks.len()));
+            self.ws.select_streaming(
+                (1..=16).contains(&run.toks.len()) && self.ws.streams_for_capacity(self.n_slots),
+            );
         }
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
         pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, run));
@@ -6411,7 +6413,7 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let mut tile = None;
         let mut it = tss.iter_mut().enumerate();
-        let mut lanes: [kernels_sys::wave5::Lane; 16] = std::array::from_fn(|_| {
+        let mut lane = |_| {
             let Some((ln, ts)) = it.next() else {
                 return kernels_sys::wave5::Lane {
                     x: &mut [],
@@ -6431,9 +6433,29 @@ impl<'a> Engine<'a> {
                 add,
                 packed: &mut ts.acts.q8k,
             }
-        });
+        };
+        // Match descriptor setup to the active width, especially single-token decode.
+        let (mut one, mut four, mut eight, mut wide);
+        let lanes: &mut [_] = match n {
+            1 => {
+                one = [lane(0)];
+                &mut one
+            }
+            2..=4 => {
+                four = std::array::from_fn::<_, 4, _>(lane);
+                &mut four[..n]
+            }
+            5..=8 => {
+                eight = std::array::from_fn::<_, 8, _>(lane);
+                &mut eight[..n]
+            }
+            _ => {
+                wide = std::array::from_fn::<_, 16, _>(lane);
+                &mut wide[..n]
+            }
+        };
         assert!(kernels_sys::wave5::norm(
-            &mut lanes[..n],
+            lanes,
             self.w(wid).f32_slice(),
             tile.unwrap(),
             weights.map(|id| self.w(id).ptr),
@@ -11749,7 +11771,7 @@ impl<'a> Engine<'a> {
             && w.layout == crate::weights::Layout::Packed(QType::Q6K)
             && w.k == 2048
             && w.rows == 130560
-            && !self.ws.streams(&w)
+            && !self.ws.streams(&w, self.n_slots)
             && w.n_expert == 1
             && rows.end <= w.rows
             && rows.len() >= 2
@@ -11903,7 +11925,7 @@ impl<'a> Engine<'a> {
                         && !alternate
                         && draft.is_none()
                         && self.trace.is_none()
-                        && !self.ws.streams(&w)
+                        && !self.ws.streams(&w, self.n_slots)
                     {
                         self.gpu.run(
                             crate::hyperdrive::Site::Head,
