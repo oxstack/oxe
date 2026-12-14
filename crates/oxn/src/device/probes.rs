@@ -76,6 +76,33 @@ fn sync_line(word: &AtomicU32) {
 }
 
 #[test]
+#[ignore = "attended stream-capable CDSP only, run separately for unset/auto/off/on"]
+fn prefill_doorbell_scope() {
+    let mode = std::env::var("OXN_DOORBELL").unwrap_or_else(|_| "auto".into());
+    let mut d = open();
+    // A single ECHO in a BATCH takes the same eligible path as prefill.
+    let mut echo = [0; 64];
+    put(&mut echo, 0, 1);
+    put(&mut echo, 4, 3);
+    put(&mut echo, 8, 1);
+    let cmd = upload(&mut d, &echo);
+    for active in [false, true, false, true, false] {
+        d.prefill_stream(active);
+        let before = d.invoke_count();
+        for _ in 0..8 {
+            assert_eq!(command(&mut d, 17, &[cmd.slot, 0, 1, 0])[7], 1);
+        }
+        let calls = d.invoke_count() - before;
+        match mode.as_str() {
+            "on" => assert!(calls <= 1),
+            "auto" if active => assert_eq!(calls, 1),
+            "off" | "auto" => assert_eq!(calls, 8),
+            _ => panic!("unknown doorbell mode"),
+        }
+    }
+}
+
+#[test]
 #[ignore = "attended live CDSP only"]
 fn doorbell() {
     assert_eq!(std::env::var("OXN_DOORBELL").as_deref(), Ok("on"));

@@ -67,6 +67,7 @@ extern "C" {
         n: u32,
         out: *mut f64,
     ) -> c_int;
+    fn oxn_host_prefill(h: *mut Opaque, active: c_int);
     fn oxn_host_open(
         out: *mut *mut Opaque,
         n_sessions: c_int,
@@ -794,6 +795,11 @@ impl Drop for Device {
 }
 
 impl Backend for Device {
+    fn prefill_stream(&mut self, active: bool) {
+        // SAFETY: exclusive access to the live host serializes entry and stream teardown.
+        unsafe { oxn_host_prefill(self.h, active.into()) }
+    }
+
     fn name(&self) -> &'static str {
         "device"
     }

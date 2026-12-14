@@ -298,6 +298,9 @@ impl Drop for PrefillHmxLeaseGuard<'_> {
     }
 }
 
+// Qwen4 splits long prompts into 2048-token graph passes. Skip short tails and edits.
+pub const PREFILL_STREAM_MIN: usize = 1024;
+
 struct PdUsage {
     #[cfg(test)]
     invocations: AtomicUsize,
@@ -308,6 +311,7 @@ struct PdUsage {
     resmode_acquires: AtomicU64,
     resmode_releases: AtomicU64,
     lease_depth: AtomicUsize,
+    stream_active: AtomicBool,
 }
 
 impl PdUsage {
@@ -322,6 +326,7 @@ impl PdUsage {
             resmode_acquires: AtomicU64::new(0),
             resmode_releases: AtomicU64::new(0),
             lease_depth: AtomicUsize::new(0),
+            stream_active: AtomicBool::new(false),
         }
     }
 
@@ -482,6 +487,9 @@ impl Backend for BoundedBackend {
     }
     fn supports_attn_v2(&mut self) -> bool {
         self.inner.supports_attn_v2()
+    }
+    fn prefill_stream(&mut self, active: bool) {
+        self.inner.prefill_stream(active);
     }
     fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
         self.inner.set_resmode(s, hold)?;
@@ -3016,13 +3024,26 @@ impl Qwen4NpuPrefill {
     /// Enter a re-entrant multi-PD Session-Window HMX Lease scope for one prefill pass.
     /// Dropping the outermost [`PrefillHmxLeaseGuard`] drains async RPCs and releases any held
     /// multi-session `OXN_RES_HOLD` lock back to `OXN_RES_PEROP` (even on early return or error).
-    pub fn begin_prefill_lease(&self) -> PrefillHmxLeaseGuard<'_> {
-        self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel);
+    pub fn begin_prefill_lease(&self, tokens: usize) -> PrefillHmxLeaseGuard<'_> {
+        let outer = self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel) == 0;
+        if outer && tokens >= PREFILL_STREAM_MIN {
+            self.pd_usage.stream_active.store(true, Ordering::Release);
+            self.ctx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prefill_stream(true);
+        }
         PrefillHmxLeaseGuard { npu: self }
     }
 
     fn end_prefill_lease(&self) {
         self.drain_async();
+        if self.pd_usage.stream_active.swap(false, Ordering::AcqRel) {
+            self.ctx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prefill_stream(false);
+        }
         let _ = self.release_hmx_lease();
     }
 
@@ -11259,6 +11280,7 @@ mod tests {
     #[test]
     fn four_pd_session_window_hmx_lease_handoff_and_error_release() {
         struct TraceFailBackend {
+            streams: Arc<Mutex<Vec<bool>>>,
             inner: oxn::emu::Emu,
             events: Arc<Mutex<Vec<(usize, bool)>>>,
             fail_on_gemm_call: Arc<AtomicUsize>,
@@ -11266,6 +11288,9 @@ mod tests {
         }
 
         impl Backend for TraceFailBackend {
+            fn prefill_stream(&mut self, active: bool) {
+                self.streams.lock().unwrap().push(active);
+            }
             fn name(&self) -> &'static str {
                 self.inner.name()
             }
@@ -11356,12 +11381,14 @@ mod tests {
         let n_layers = 40usize;
         let (k, o, t) = (64usize, 64usize, 32usize);
         let build_4pd = || {
+            let streams = Arc::new(Mutex::new(Vec::new()));
             let events = Arc::new(Mutex::new(Vec::<(usize, bool)>::new()));
             let fail_at = Arc::new(AtomicUsize::new(0));
             let gemm_calls = Arc::new(AtomicUsize::new(0));
             let pd_usage = Arc::new(PdUsage::new(ns));
             let backend: Box<dyn Backend> = Box::new(BoundedBackend {
                 inner: Box::new(TraceFailBackend {
+                    streams: Arc::clone(&streams),
                     inner: oxn::emu::Emu::with_moe_caps(8 << 20, ns, oxn::CAPS_ALL),
                     events: Arc::clone(&events),
                     fail_on_gemm_call: Arc::clone(&fail_at),
@@ -11458,7 +11485,7 @@ mod tests {
                 fmt: WFmt::W8,
                 placed_bytes: 0,
             };
-            (npu, events, fail_at)
+            (npu, events, fail_at, streams)
         };
 
         let x = vec![0.125f32; t * k];
@@ -11466,13 +11493,17 @@ mod tests {
 
         // 1. Full 40-layer pass (80 dense ops across 4 PDs, 10 layers/PD):
         //    only 4 HOLD acquires + 4 PEROP releases (zero per-op thrashing!).
-        let (npu, events, _) = build_4pd();
+        let (npu, events, _, streams) = build_4pd();
+        for tokens in [0, 1, PREFILL_STREAM_MIN - 1] {
+            drop(npu.begin_prefill_lease(tokens));
+        }
+        assert!(streams.lock().unwrap().is_empty());
         assert!(events.lock().unwrap().is_empty());
         {
-            let _outer = npu.begin_prefill_lease();
+            let _outer = npu.begin_prefill_lease(PREFILL_STREAM_MIN);
             assert_eq!(npu.hmx_lease_stats().active_lease_depth, 1);
             for l in 0..n_layers {
-                let inner = (l == 5).then(|| npu.begin_prefill_lease());
+                let inner = (l == 5).then(|| npu.begin_prefill_lease(PREFILL_STREAM_MIN));
                 npu.eval(&format!("blk.{l}.attn_q.weight"), k, o, t, &x, &mut y)
                     .unwrap();
                 npu.eval(&format!("blk.{l}.attn_out.weight"), k, o, t, &x, &mut y)
@@ -11511,6 +11542,7 @@ mod tests {
                 (3, false),
             ]
         );
+        assert_eq!(*streams.lock().unwrap(), [true, false]);
         let st = npu.hmx_lease_stats();
         assert_eq!(st.active_hold_session, None);
         assert_eq!(st.acquires, 4);
@@ -11520,7 +11552,7 @@ mod tests {
         // 2. Early exit (e.g. `?` error on layer 15 mid-PD1) MUST release PD1 via RAII guard!
         events.lock().unwrap().clear();
         let early: Result<(), &'static str> = (|| {
-            let _lease = npu.begin_prefill_lease();
+            let _lease = npu.begin_prefill_lease(PREFILL_STREAM_MIN);
             for l in 0..=15 {
                 npu.eval(&format!("blk.{l}.attn_q.weight"), k, o, t, &x, &mut y)
                     .unwrap();
@@ -11531,6 +11563,7 @@ mod tests {
             Ok(())
         })();
         assert!(early.is_err());
+        assert_eq!(*streams.lock().unwrap(), [true, false, true, false]);
         assert_eq!(
             *events.lock().unwrap(),
             vec![(0, true), (0, false), (1, true), (1, false)],
@@ -11539,10 +11572,10 @@ mod tests {
         assert_eq!(npu.hmx_lease_stats().active_hold_session, None);
 
         // 3. Mid-layer DSP error on PD1 via C callback MUST latch fail AND immediately release PD1!
-        let (npu_err, events_err, fail_at) = build_4pd();
+        let (npu_err, events_err, fail_at, streams_err) = build_4pd();
         fail_at.store(12, Ordering::Release); // 10 ops on PD0 + 2nd op on PD1
         {
-            let _lease = npu_err.begin_prefill_lease();
+            let _lease = npu_err.begin_prefill_lease(PREFILL_STREAM_MIN);
             let ud = (&npu_err as *const Qwen4NpuPrefill) as *mut c_void;
             let mut saw_err = false;
             for l in 0..20 {
@@ -11579,6 +11612,7 @@ mod tests {
             "fault release + guard drop must release PD1 exactly once without double-release"
         );
         assert_eq!(npu_err.hmx_lease_stats().active_hold_session, None);
+        assert_eq!(*streams_err.lock().unwrap(), [true, false]);
     }
 
     #[test]

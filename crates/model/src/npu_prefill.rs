@@ -435,6 +435,12 @@ impl Drop for PrefillHmxLeaseGuard<'_> {
     }
 }
 
+// Limit automatic dispatch to the mid-sized passes that benefited on v73.
+// Short edits and full 4K MiniCPM5 passes remain on ordinary FastRPC.
+fn auto_prefill_stream(arch: &str, tokens: usize) -> bool {
+    arch == "minicpm5_moe" && (2048..=3072).contains(&tokens)
+}
+
 struct PdUsage {
     #[cfg(test)]
     invocations: AtomicUsize,
@@ -451,6 +457,7 @@ struct PdUsage {
     resmode_acquires: AtomicU64,
     resmode_releases: AtomicU64,
     lease_depth: AtomicUsize,
+    stream_active: AtomicBool,
 }
 
 impl PdUsage {
@@ -468,6 +475,7 @@ impl PdUsage {
             resmode_acquires: AtomicU64::new(0),
             resmode_releases: AtomicU64::new(0),
             lease_depth: AtomicUsize::new(0),
+            stream_active: AtomicBool::new(false),
         }
     }
 
@@ -638,6 +646,9 @@ impl Backend for BoundedBackend {
     }
     fn supports_attn_v2(&mut self) -> bool {
         self.inner.supports_attn_v2()
+    }
+    fn prefill_stream(&mut self, active: bool) {
+        self.inner.prefill_stream(active);
     }
     fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
         self.inner.set_resmode(s, hold)?;
@@ -4318,13 +4329,24 @@ impl Prefill {
     /// Enter a re-entrant multi-PD Session-Window HMX Lease scope for one prefill pass.
     /// Dropping the outermost [`PrefillHmxLeaseGuard`] drains async RPCs and releases any held
     /// multi-session `OXN_RES_HOLD` lock back to `OXN_RES_PEROP` (even on early return or error).
-    pub(crate) fn begin_prefill_lease(&self) -> PrefillHmxLeaseGuard<'_> {
-        self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel);
+    pub(crate) fn begin_prefill_lease(
+        &self,
+        arch: &str,
+        tokens: usize,
+    ) -> PrefillHmxLeaseGuard<'_> {
+        let outer = self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel) == 0;
+        if outer && auto_prefill_stream(arch, tokens) {
+            self.pd_usage.stream_active.store(true, Ordering::Release);
+            self.ctx.prefill_stream(true);
+        }
         PrefillHmxLeaseGuard { npu: self }
     }
 
     fn end_prefill_lease(&self) {
         self.drain_async();
+        if self.pd_usage.stream_active.swap(false, Ordering::AcqRel) {
+            self.ctx.prefill_stream(false);
+        }
         let _ = self.ctx.release_resmode();
     }
 
@@ -16563,6 +16585,18 @@ mod tests {
             Engine::compute_dual_na_for_test("minicpm5_moe", 4096, 2048, true, Some(&dummy_pref)),
             2048
         );
+    }
+
+    #[test]
+    fn auto_stream_only_for_measured_prefill_sizes() {
+        for tokens in [1, 16, 983, 1066, 2047, 3073, 4061] {
+            assert!(!auto_prefill_stream("minicpm5_moe", tokens));
+        }
+        for tokens in [2048, 2129, 3072] {
+            assert!(auto_prefill_stream("minicpm5_moe", tokens));
+        }
+        assert!(!auto_prefill_stream("nanbeige", 2414));
+        assert!(!auto_prefill_stream("other", 2048));
     }
 
     fn make_minimal_prefill_for_dual_test(act_bytes: usize, out_bytes: usize) -> Prefill {

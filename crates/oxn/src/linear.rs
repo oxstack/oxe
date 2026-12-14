@@ -544,6 +544,15 @@ impl NpuCtx {
         self.sess.len()
     }
 
+    /// Called at the outer prefill lease boundaries, after draining work on exit.
+    pub fn prefill_stream(&self, active: bool) {
+        self.backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .be
+            .prefill_stream(active);
+    }
+
     /// Explicitly release any multi-session `OXN_RES_HOLD` lock back to `OXN_RES_PEROP`.
     /// No-op for single-session contexts (which hold VTCM+HMX for the lifetime of the session).
     pub fn release_resmode(&self) -> Result<(), String> {
