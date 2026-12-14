@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 
@@ -53,7 +54,12 @@ def main():
     if not re.fullmatch('[a-zA-Z0-9_-]+', args.variant):
         parser.error('variant must contain only letters, digits, underscore or hyphen')
     files = source_files(Path.cwd(), args.workspaces)
-    compiler = {'platform': Path('/etc/os-release').read_text()}
+    os_release = Path('/etc/os-release')
+    if os_release.is_file():
+        platform_id = os_release.read_text()
+    else:
+        platform_id = platform.platform()
+    compiler = {'platform': platform_id}
     for command in (['rustc', '--version', '--verbose'], ['cc', '--version'], ['c++', '--version']):
         compiler[command[0]] = subprocess.check_output(command, text=True).strip()
     names = ('RUSTFLAGS', 'RUSTDOCFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_TARGET',

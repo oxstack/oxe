@@ -324,3 +324,58 @@ jobs:
           cargo test --locked -p oxe-gpu --features jit
           cargo clippy --locked -p model --example resident --features resident -- -D warnings
           cargo build --locked --release -p model --example resident --features resident
+
+  macos:
+    name: macOS (darwin-aarch64)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      OXE_NUMERICS_GOLDEN_UNLISTED: print
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain (rustup is preinstalled on the hosted image)
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --no-self-update
+          { echo "target: $(uname -m)-$(uname -s)"; rustc -vV; cc --version | head -n 1; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compiler and source cache key
+        id: rust-key
+        run: python3 -I tools/ci/rust_cache_key.py --variant macos15-arm64 .
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: rust-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.rust-key.outputs.key }}
+          restore-keys: ${{ steps.rust-key.outputs.prefix }}
+      - name: Mark sources newer than any restored build output
+        run: git ls-files -z | xargs -0 touch -c --
+      - name: Rust cache result
+        run: echo "Rust cache exact hit = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Offline installer checks on macOS
+        run: sh tools/ci/test_install.sh
+      - name: Clippy (macOS arm64 workspace, excluding Flash)
+        run: cargo clippy --locked --workspace --exclude qwen4exp --all-targets -- -D warnings
+      - name: Model-free tests (macOS arm64 workspace, excluding Flash and Linux memlat)
+        run: |
+          ulimit -c 0
+          cargo test --release --locked --no-fail-fast --workspace --exclude qwen4exp --exclude oxc-memlat
+      - name: Build release binaries (macOS arm64)
+        run: |
+          cargo build --release --locked -p server --bin oxe-server
+          cargo build --release --locked -p oxe-cli --bin oxe
+          ./target/release/oxe --version
+          ./target/release/oxe-server --help > help.txt && head -n 3 help.txt
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        # Only main seeds caches: PR and merge-group refs cannot share theirs.
+        if: github.ref == 'refs/heads/main' && github.event_name != 'merge_group' && steps.rust-cache.outputs.cache-matched-key != format('{0}main', steps.rust-key.outputs.prefix)
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.rust-key.outputs.prefix }}main

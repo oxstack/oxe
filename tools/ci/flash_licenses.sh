@@ -5,6 +5,9 @@
 # Every check fails closed: a missing, symlinked, oversized or changed text, a changed manifest,
 # or an upstream NOTICE that the pins do not know about stops the run.
 set -euo pipefail
+if ! command -v sha256sum >/dev/null; then
+  sha256sum() { shasum -a 256 "$@"; }
+fi
 
 BIGMOE_SHA=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 LLAMA_SHA=94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d
