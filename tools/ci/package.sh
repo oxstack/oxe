@@ -46,6 +46,12 @@ for package in $packages; do
     elif [[ $platform == linux || -n ${OXF_GGML_PROD:-} ]]; then
       features=(--features flash)
       "$ROOT/tools/ci/flash_licenses.sh" package "${OXF_GGML_PROD:?expected the release ggml build directory}" "$STAGE"
+      if [[ $platform == darwin ]]; then
+        libomp_lic=$(find /opt/homebrew/opt/libomp -maxdepth 3 \( -iname 'LICENSE*' -o -iname 'COPYING*' \) -type f 2>/dev/null | head -n1 || true)
+        if [[ -n $libomp_lic ]]; then
+          cp "$libomp_lic" "$STAGE/licenses/libomp-LICENSE"
+        fi
+      fi
     fi
   fi
   (cd "$ROOT" && tools/ci/crate_licenses.sh "$package" "$STAGE/licenses/crates/$package" ${features[@]+"${features[@]}"})

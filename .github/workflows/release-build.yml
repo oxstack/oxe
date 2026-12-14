@@ -212,6 +212,16 @@ jobs:
         run: |
           cargo build --release --locked -p server --bin oxe-server --features flash
           cargo build --release --locked -p oxe-cli --bin oxe
+      - name: Verify self-contained Mach-O binaries (no Homebrew dylib dependencies)
+        run: |
+          set -euo pipefail
+          for bin in ./target/release/oxe ./target/release/oxe-server; do
+            otool -L "$bin"
+            if otool -L "$bin" | grep -Eq '(/opt/homebrew|/usr/local|libomp)'; then
+              echo "error: $bin links a non-system Homebrew or OpenMP dylib" >&2
+              exit 1
+            fi
+          done
       - name: Binaries report the packaged version
         env:
           STAMP: ${{ steps.v.outputs.stamp }}
