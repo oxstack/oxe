@@ -2350,6 +2350,15 @@ mod tests {
 
     #[cfg(target_arch = "aarch64")]
     fn make_minicpm5_engine(tag: &str, with_dspark: bool) -> (OxeEngine, std::path::PathBuf) {
+        minicpm5_with_ubatch(tag, with_dspark, 64)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn minicpm5_with_ubatch(
+        tag: &str,
+        with_dspark: bool,
+        ubatch: usize,
+    ) -> (OxeEngine, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "oxe-batch-test-{tag}-{}-{}",
             std::process::id(),
@@ -2373,8 +2382,8 @@ mod tests {
             draft.as_deref(),
             &[0, 1],
             None,
-            64,
-            1024,
+            ubatch,
+            1024.max(ubatch),
             if with_dspark { 4 } else { 0 },
             Some(dir.join("cache")),
         )
@@ -2649,6 +2658,62 @@ mod tests {
             prefill_plan(0, &[], 4, 4).next(),
             prefill_plan(0, &[], 5, 4).next()
         );
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn prefix_897_serial_parity() {
+        let (eng, dir) = minicpm5_with_ubatch("prefix897", false, 2048);
+        let tok = test_tokenizer(eng.n_vocab(), false);
+        let mut w = Worker::new(eng, 64);
+        w.ubatch = 2048;
+        w.msg_split = true;
+        w.cache = crate::cache::PrefixCache::new(4);
+        let mut a: Vec<u32> = (0..919).map(|i| 2 + (i * 13) % 59).collect();
+        let mut b = a.clone();
+        b[897] += 1;
+        // The last embedding hits a Q8_K rounding tie in the first layer.
+        b.push(43);
+        a[918] = 7;
+        let mut gp = GenParams {
+            cache_prompt: false,
+            msg_starts: vec![1, 892],
+            first_user: Some(892),
+            n_predict: 0,
+            ignore_eos: true,
+            spec_depth: Some(0),
+            ..Default::default()
+        };
+        let state = |e: &OxeEngine| {
+            let mut v = vec![];
+            e.core_engine().write_state(&mut v).unwrap();
+            v
+        };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let cold = w.generate(&tok, &b, &gp, &mut |_| true).unwrap();
+        assert_eq!(cold.timings.cache_n, 0);
+        let expected = state(&w.engine);
+        let logits = bits(w.cache.cached_prompt_logits(&b).unwrap());
+        w.cache.clear_last_prompt();
+        // Fork a fresh prefix. A rewound arena still has a higher KV high-water mark.
+        w.generate(&tok, &b[..892], &gp, &mut |_| true).unwrap();
+        let mut branch = w.engine.fork_batch(1).unwrap().pop().unwrap();
+        gp.cache_prompt = true;
+        let seed = w.generate(&tok, &a, &gp, &mut |_| true).unwrap();
+        assert_eq!(seed.timings.cache_n, 892);
+        let warm = w.generate(&tok, &b, &gp, &mut |_| true).unwrap();
+        assert_eq!(warm.timings.cache_n, 896);
+        assert!(state(&w.engine) == expected);
+        assert_eq!(bits(w.cache.cached_prompt_logits(&b).unwrap()), logits);
+        let splits = compute_prefill_splits(true, &gp, 0, b.len());
+        let fork = w
+            .engine
+            .finish_fork(&mut branch, &b, &splits, &[], &gp)
+            .unwrap();
+        assert_eq!(bits(&fork), logits);
+        w.engine.adopt_cow(branch.kv);
+        assert!(state(&w.engine) == expected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
