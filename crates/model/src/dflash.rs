@@ -14721,6 +14721,14 @@ pub struct DFlash2Model {
 }
 
 impl DFlash2Model {
+    /// Release clean draft mappings while preserving the ring and pending taps.
+    pub fn release_weight_pages(&self) {
+        for tensor in &self.draft_gguf.header.tensors {
+            self.draft_gguf
+                .release_range(tensor, 0, tensor.bytes() as usize);
+        }
+    }
+
     /// Load a DFlash2 GGUF drafter (`Qwen4-35B-A3B-DFlash2-BF16.gguf` or
     /// `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`).
     /// `embed_token` embeds a single target token ID into `out[0..target_n_embd]` (used once to

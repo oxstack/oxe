@@ -320,6 +320,8 @@ pub enum Manifest {
         vae: PathBuf,
         #[serde(default)]
         npu_encoder: bool,
+        #[serde(default)]
+        npu_dit: bool,
     },
     #[cfg(debug_assertions)]
     #[serde(rename = "test-fixture")]
@@ -574,7 +576,11 @@ impl Job {
                 let planes = if mode == "strict" { 8 } else { 12 };
                 (3 << 30) + rows * 4608 * 4 * planes
             }
-            Manifest::Klein { .. } => base.max(8 << 30) + rows * 3072 * 4 * 20,
+            Manifest::Klein { .. } => {
+                // Fast load overlaps mapped Q8_0, packed rows, float embedders and DMA.
+                let floor = if mode == "strict" { 8 } else { 10 };
+                base.max(floor << 30) + rows * 3072 * 4 * 20
+            }
             #[cfg(debug_assertions)]
             Manifest::Test => return Ok(base),
         };
@@ -625,6 +631,10 @@ impl Job {
             _ => 0.,
         };
         let mut data = vec![];
+        #[cfg(target_arch = "aarch64")]
+        let packed_cpu = threshold > 0. && std::arch::is_aarch64_feature_detected!("i8mm");
+        #[cfg(not(target_arch = "aarch64"))]
+        let packed_cpu = false;
         let mut skips = 0;
         let mut frozen = 0;
         let mut pruned = 0;
@@ -707,7 +717,12 @@ impl Job {
                     if !dec.fits_flux2_budget() {
                         return Err("VAE shape".into());
                     }
-                    let planes = dec.decode(&stats.unpack(&z), 128, grid.0, grid.1, threads)?;
+                    let decode = if packed_cpu {
+                        image_vae::VaeDecoder::decode_fast
+                    } else {
+                        image_vae::VaeDecoder::decode
+                    };
+                    let planes = decode(&dec, &stats.unpack(&z), 128, grid.0, grid.1, threads)?;
                     let pixels = width * height;
                     let data = (0..pixels * 3)
                         .map(|i| {
@@ -726,14 +741,16 @@ impl Job {
                     transformer,
                     vae,
                     npu_encoder,
+                    npu_dit,
                 } => {
                     if !refs.is_empty() {
                         return Err("klein supports generation only".into());
                     }
                     // Keep strict arithmetic unchanged. One bounded placement leaves
                     // CMA room for activation, output and FastRPC command buffers.
-                    let backend = if *npu_encoder && mode != "strict" {
-                        qwen3_te::TeBackend::Npu {
+                    let start = std::time::Instant::now();
+                    let backend = if *npu_encoder && packed_cpu {
+                        qwen3_te::TeBackend::NpuGgml {
                             backend: open_hmx()?,
                             opts: qwen3_te::npu::NpuOpts {
                                 weights: oxn::wfmt::WFmt::W8,
@@ -743,15 +760,22 @@ impl Job {
                                 io_threads: threads,
                             },
                         }
+                    } else if packed_cpu {
+                        qwen3_te::TeBackend::CpuAuto
                     } else {
                         qwen3_te::TeBackend::CpuF32
                     };
                     let te =
                         qwen3_te::encode_prompt(text_encoder, &self.prompt, backend, threads, 512)
                             .map_err(|e| format!("klein encoder: {e:?}"))?;
-                    if *npu_encoder && mode != "strict" {
+                    if *npu_encoder && packed_cpu {
                         eprintln!("klein encoder: {}", te.summary["linears"]);
                     }
+                    eprintln!(
+                        "klein encoder {:?} prepare_s={}",
+                        start.elapsed(),
+                        te.summary["prepare_s"]
+                    );
                     let inp = crate::FlowInputs {
                         n_img: count,
                         n_txt: te.n,
@@ -762,7 +786,71 @@ impl Job {
                             .to_vec(),
                         sigma_end: 0.,
                     };
-                    let z = {
+                    let load = std::time::Instant::now();
+                    let sample = |model: &mut dyn image_dit::model::DitBackend| {
+                        eprintln!("klein transformer load+pack {:?}", load.elapsed());
+                        let mut step = std::time::Instant::now();
+                        crate::full_ref::with_cancel(cancel, || {
+                            crate::sampler::run_flow_inputs_cancellable(
+                                model,
+                                &inp,
+                                cancel,
+                                &mut |i, _, _| {
+                                    eprintln!("klein step {i} {:?}", step.elapsed());
+                                    step = std::time::Instant::now();
+                                },
+                            )
+                        })
+                    };
+                    let z = if packed_cpu {
+                        use image_dit::fast_model::{FastModel, GgufSource};
+                        let mut cpus = sched::online_allowed_cpus();
+                        cpus.truncate(threads);
+                        if cpus.is_empty() {
+                            return Err("no available image CPUs".into());
+                        }
+                        let pool = sched::Pool::new(&cpus, std::time::Duration::from_micros(200))
+                            .map_err(|e| e.to_string())?;
+                        let g = gguf::Gguf::open(transformer).map_err(|e| e.0)?;
+                        let src = GgufSource(&g);
+                        crate::full_ref::check_klein(&src, te.ctx_dim)?;
+                        // Two 64 MiB inputs and one 128 MiB output. Keep larger grids
+                        // on SMMLA so a device buffer can never overflow at forward.
+                        let device = if *npu_dit && count + te.n <= 2048 {
+                            Some((
+                                open_hmx()?,
+                                image_dit::npu::NpuConfig {
+                                    budget_bytes: 768 << 20,
+                                    kc_max: 3072,
+                                    ycol: true,
+                                    pack_threads: threads,
+                                    cpu_rows_pct: 0,
+                                    weights: oxn::wfmt::WFmt::W8,
+                                    max_blob_bytes: 0,
+                                    audit: false,
+                                    act_bytes: 0,
+                                    out_bytes: 0,
+                                },
+                            ))
+                        } else {
+                            None
+                        };
+                        let mut model = FastModel::from_source_hmx(
+                            &src,
+                            &pool,
+                            Default::default(),
+                            device,
+                            true,
+                        )?
+                        .with_cancel(cancel.clone());
+                        drop(g);
+                        let result = sample(&mut model)?;
+                        if let Some(stats) = model.npu_stats() {
+                            eprintln!("klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.3} last_step_calls={} dsp_us={}",
+                                stats.linears,stats.w8a8_linears,stats.cpu_linears,stats.weights_bytes,stats.pack_s,stats.calls,stats.dsp_us);
+                        }
+                        result
+                    } else {
                         let mut model = crate::RefModel::open(transformer, threads)?;
                         let dims = model.dims();
                         if dims.block != image_dit::types::Dims::KLEIN_4B
@@ -770,21 +858,32 @@ impl Job {
                         {
                             return Err("klein shape mismatch".into());
                         }
-                        crate::full_ref::with_cancel(cancel, || {
-                            crate::sampler::run_flow_inputs(&mut model, &inp, &mut |_, _, _| {})
-                        })
+                        sample(&mut model)?
                     };
                     if cancel.load(Ordering::Relaxed) {
                         return Err("image job cancelled".into());
                     }
+                    if !z.iter().all(|v| v.is_finite()) {
+                        return Err("nonfinite klein latent".into());
+                    }
                     let nchw = crate::latent::tokens_to_nchw(&z, 128, grid.0, grid.1)?;
                     let latent =
                         crate::latent::diffusion_to_vae_latents(&nchw, 128, grid.0, grid.1)?;
+                    let t = std::time::Instant::now();
                     let dec = image_vae::load_decoder(vae)?.with_cancel(cancel.clone());
+                    eprintln!("vae_load {:?}", t.elapsed());
+                    let t = std::time::Instant::now();
                     if !dec.fits_flux2_budget() {
                         return Err("VAE shape".into());
                     }
-                    image_vae::decode_with(&dec, &latent, 128, grid.0, grid.1, threads)?
+                    let rgb = if packed_cpu {
+                        let planes = dec.decode_fast(&latent, 128, grid.0, grid.1, threads)?;
+                        image_vae::to_rgb(&planes, height, width)
+                    } else {
+                        image_vae::decode_with(&dec, &latent, 128, grid.0, grid.1, threads)?
+                    };
+                    eprintln!("vae {:?}", t.elapsed());
+                    rgb
                 }
                 #[cfg(debug_assertions)]
                 Manifest::Test => {

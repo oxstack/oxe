@@ -496,6 +496,101 @@ pub(crate) fn tensor_in_mapping(off: u64, bytes: u64, len: usize) -> Result<(), 
     }
 }
 
+type RepackJob = (usize, u32, usize, usize, usize);
+
+struct DenseRead {
+    shard: usize,
+    offset: u64,
+    dst: std::ops::Range<usize>,
+}
+
+impl DenseRead {
+    fn replay(&self, dst: &mut [u8], file: &std::fs::File) -> Result<(), String> {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(&mut dst[self.dst.clone()], self.offset)
+            .map_err(|e| format!("restore dense weights: {e}"))
+    }
+}
+
+// Both initial load and wake use exactly the same layout and kernels.
+fn repack_dense(arena: &crate::uring::Arena, repack_jobs: &[RepackJob]) {
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (arena, repack_jobs);
+    #[cfg(target_arch = "aarch64")]
+    if !repack_jobs.is_empty() {
+        ensure_repack_ops();
+        let base = arena.ptr as usize;
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(16))
+            .unwrap_or(4);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..n_threads {
+                sc.spawn(|| {
+                    let mut tmp = Vec::<u8>::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= repack_jobs.len() {
+                            break;
+                        }
+                        let (_, ty, off, k, r) = repack_jobs[idx];
+                        let (grp, rb) = match ty {
+                            12 => (8usize, (k / 256) * 144),
+                            13 => (8usize, (k / 256) * 176),
+                            14 => (8usize, (k / 256) * 210),
+                            8 => (4usize, (k / 32) * 34),
+                            _ => continue,
+                        };
+                        let chunk_rows = (64 / grp) * grp;
+                        let mut r0 = 0usize;
+                        while r0 < r {
+                            let nr = (r - r0).min(chunk_rows);
+                            let nbytes = nr * rb;
+                            if tmp.len() < nbytes {
+                                tmp.resize(nbytes, 0);
+                            }
+                            // SAFETY: disjoint tensor ranges inside dense_arena.
+                            let ptr = unsafe { (base as *mut u8).add(off + r0 * rb) };
+                            unsafe { std::ptr::copy_nonoverlapping(ptr, tmp.as_mut_ptr(), nbytes) };
+                            let ok = unsafe {
+                                match ty {
+                                    12 => kernels_sys::ffi::oxe_repack_q4_K_8x8(
+                                        tmp.as_ptr(),
+                                        ptr,
+                                        nr as i64,
+                                        k as i64,
+                                    ),
+                                    13 => kernels_sys::ffi::oxe_repack_q5_K_8x8(
+                                        tmp.as_ptr(),
+                                        ptr,
+                                        nr as i64,
+                                        k as i64,
+                                    ),
+                                    14 => kernels_sys::ffi::oxe_repack_q6_K_8x8(
+                                        tmp.as_ptr(),
+                                        ptr,
+                                        nr as i64,
+                                        k as i64,
+                                    ),
+                                    8 => kernels_sys::ffi::oxe_repack_q8_0_4x8(
+                                        tmp.as_ptr(),
+                                        ptr,
+                                        nr as i64,
+                                        k as i64,
+                                    ),
+                                    _ => -1,
+                                }
+                            };
+                            assert_eq!(ok, 0, "repack failed for ty={ty} k={k} nr={nr}");
+                            r0 += nr;
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
 pub struct GraphModel {
     #[cfg(feature = "hyperdrive")]
     _prefill: Option<Box<::model::QwenTarget>>,
@@ -504,6 +599,9 @@ pub struct GraphModel {
     pub(crate) m: *mut FgModel,
     pub maps: Vec<Mapped>,
     _dense_arena: Option<crate::uring::Arena>,
+    dense_reads: Vec<DenseRead>,
+    dense_repack: Vec<RepackJob>,
+    dense_discarded: bool,
     pub(crate) _mtp_arena: Option<crate::uring::Arena>,
     _ple_io: Option<Box<crate::ple_io::PleIo>>,
     _names: Vec<CString>,
@@ -672,7 +770,8 @@ impl GraphModel {
 
         let mut refs = Vec::with_capacity(weights.tensors.len());
         let mut names = Vec::with_capacity(weights.tensors.len());
-        let mut repack_jobs: Vec<(usize, u32, usize, usize, usize)> = Vec::new();
+        let mut repack_jobs = Vec::new();
+        let mut dense_reads = Vec::new();
         let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64)> = None;
         let mut cold_mmap_ranges: Vec<(usize, usize)> = Vec::new();
         let mut repacked_output: Option<(kernels_sys::QType, usize, usize, usize)> = None;
@@ -705,7 +804,16 @@ impl GraphModel {
             let (data, region) = if is_dense(&t.name) {
                 let a = dense_arena.as_ref().unwrap();
                 let n = t.bytes() as usize;
-                // SAFETY: dense_off + n <= a.len (sized above).
+                let end = dense_off
+                    .checked_add(n)
+                    .filter(|&end| end <= a.len)
+                    .ok_or("dense range overflow")?;
+                dense_reads.push(DenseRead {
+                    shard: *shard,
+                    offset: off,
+                    dst: dense_off..end,
+                });
+                // SAFETY: dense_off + n <= a.len (checked above).
                 let dst = unsafe { std::slice::from_raw_parts_mut(a.ptr.add(dense_off), n) };
                 let f = weights.files[*shard].file();
                 f.read_exact_at(dst, off)
@@ -765,80 +873,8 @@ impl GraphModel {
             names.push(name);
         }
 
-        #[cfg(target_arch = "aarch64")]
-        if !repack_jobs.is_empty() {
-            ensure_repack_ops();
-            let base = dense_arena.as_ref().unwrap().ptr as usize;
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| n.get().min(16))
-                .unwrap_or(4);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|sc| {
-                for _ in 0..n_threads {
-                    sc.spawn(|| {
-                        let mut tmp = Vec::<u8>::new();
-                        loop {
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= repack_jobs.len() {
-                                break;
-                            }
-                            let (_, ty, off, k, r) = repack_jobs[idx];
-                            let (grp, rb) = match ty {
-                                12 => (8usize, (k / 256) * 144),
-                                13 => (8usize, (k / 256) * 176),
-                                14 => (8usize, (k / 256) * 210),
-                                8 => (4usize, (k / 32) * 34),
-                                _ => continue,
-                            };
-                            let chunk_rows = (64 / grp) * grp;
-                            let mut r0 = 0usize;
-                            while r0 < r {
-                                let nr = (r - r0).min(chunk_rows);
-                                let nbytes = nr * rb;
-                                if tmp.len() < nbytes {
-                                    tmp.resize(nbytes, 0);
-                                }
-                                // SAFETY: disjoint tensor ranges inside dense_arena.
-                                let ptr = unsafe { (base as *mut u8).add(off + r0 * rb) };
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(ptr, tmp.as_mut_ptr(), nbytes)
-                                };
-                                let ok = unsafe {
-                                    match ty {
-                                        12 => kernels_sys::ffi::oxe_repack_q4_K_8x8(
-                                            tmp.as_ptr(),
-                                            ptr,
-                                            nr as i64,
-                                            k as i64,
-                                        ),
-                                        13 => kernels_sys::ffi::oxe_repack_q5_K_8x8(
-                                            tmp.as_ptr(),
-                                            ptr,
-                                            nr as i64,
-                                            k as i64,
-                                        ),
-                                        14 => kernels_sys::ffi::oxe_repack_q6_K_8x8(
-                                            tmp.as_ptr(),
-                                            ptr,
-                                            nr as i64,
-                                            k as i64,
-                                        ),
-                                        8 => kernels_sys::ffi::oxe_repack_q8_0_4x8(
-                                            tmp.as_ptr(),
-                                            ptr,
-                                            nr as i64,
-                                            k as i64,
-                                        ),
-                                        _ => -1,
-                                    }
-                                };
-                                assert_eq!(ok, 0, "repack failed for ty={ty} k={k} nr={nr}");
-                                r0 += nr;
-                            }
-                        }
-                    });
-                }
-            });
+        if let Some(arena) = &dense_arena {
+            repack_dense(arena, &repack_jobs);
         }
 
         let ple = FgPle {
@@ -857,6 +893,8 @@ impl GraphModel {
             let rc = unsafe { fg_model_mark_repacked(model.m, model._names[*name_idx].as_ptr()) };
             assert_eq!(rc, 0, "fg_model_mark_repacked failed");
         }
+        model.dense_reads = dense_reads;
+        model.dense_repack = repack_jobs;
         if let Some((path, off, file_len, row_bytes, n_rows)) = ple_backing {
             model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows);
         }
@@ -985,6 +1023,9 @@ impl GraphModel {
             m,
             maps,
             _dense_arena: dense_arena,
+            dense_reads: Vec::new(),
+            dense_repack: Vec::new(),
+            dense_discarded: false,
             _mtp_arena: None,
             _ple_io: None,
             _names: names,
@@ -992,6 +1033,44 @@ impl GraphModel {
             cold_mmap_ranges: Vec::new(),
             repacked_output: None,
         })
+    }
+
+    /// Keep the virtual addresses embedded in ggml tensors while returning anonymous
+    /// weight pages to Linux. On other platforms leave the arena intact.
+    ///
+    /// # Safety
+    /// All graph users must be quiescent until restore_dense succeeds or the graph is dropped.
+    pub unsafe fn discard_dense(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(a) = &self._dense_arena {
+            // Even a failed madvise may have discarded a subrange.
+            self.dense_discarded = true;
+            // SAFETY: the entire page-aligned private mapping belongs to this idle graph.
+            unsafe { libc::madvise(a.ptr.cast(), a.len, libc::MADV_DONTNEED) };
+        }
+    }
+
+    /// Replay the original reads after checking shard identity. A failed read leaves
+    /// the graph asleep and retryable, including after a partial restore.
+    pub fn restore_dense(&mut self, weights: &gguf::qwen4::Weights) -> Result<(), String> {
+        if !self.dense_discarded {
+            return Ok(());
+        }
+        let a = self._dense_arena.as_ref().ok_or("missing dense arena")?;
+        // SAFETY: discard_dense requires exclusive access through successful restore.
+        // Arena::new bounds len by isize::MAX and retains the mapping until drop.
+        let dst = unsafe { std::slice::from_raw_parts_mut(a.ptr, a.len) };
+        for read in &self.dense_reads {
+            let file = weights
+                .files
+                .get(read.shard)
+                .ok_or("missing dense shard")?
+                .file();
+            read.replay(dst, file)?;
+        }
+        repack_dense(a, &self.dense_repack);
+        self.dense_discarded = false;
+        Ok(())
     }
 
     /// Discard only the read-only shard mappings. Repacked arenas and GraphCtx state are separate.
@@ -2647,6 +2726,59 @@ mod s1_tests {
     #[test]
     fn qwen4_grouped_attention_matches_f64_with_a_sparse_mask() {
         assert!(super::selftest_attn(512, 5));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn dense_replay_preserves_packed_bytes_and_alignment() {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::FileExt;
+        // SAFETY: constant nul-terminated name. The returned fd is owned below.
+        let fd = unsafe { libc::memfd_create(c"dense-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: unique ownership of a valid descriptor.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let arena = crate::uring::Arena::new(1 << 20, false).unwrap();
+        let mut jobs = vec![];
+        let mut reads = vec![];
+        let mut end = 0usize;
+        for (ty, rb) in [(12, 144), (13, 176), (14, 210), (8, 272)] {
+            let start = end.next_multiple_of(64);
+            end = start + 72 * rb;
+            let offset = 17 + start as u64;
+            jobs.push((0, ty, start, 256, 72));
+            let read = super::DenseRead {
+                shard: 0,
+                offset,
+                dst: start..end,
+            };
+            let data: Vec<_> = (0..end - start).map(|i| (i * 37 + 11) as u8).collect();
+            file.write_all_at(&data, offset).unwrap();
+            // SAFETY: each validated test range fits the exclusively owned arena.
+            unsafe { std::slice::from_raw_parts_mut(arena.ptr.add(start), data.len()) }
+                .copy_from_slice(&data);
+            reads.push(read);
+        }
+        super::repack_dense(&arena, &jobs);
+        // SAFETY: take a copy before discarding. No slices survive the call.
+        let expected = unsafe { std::slice::from_raw_parts(arena.ptr, end) }.to_vec();
+        // SAFETY: private idle arena. No external graph users in this test.
+        assert_eq!(
+            unsafe { libc::madvise(arena.ptr.cast(), arena.len, libc::MADV_DONTNEED) },
+            0
+        );
+        // SAFETY: unique access until repack.
+        let dst = unsafe { std::slice::from_raw_parts_mut(arena.ptr, end) };
+        assert!(dst.iter().all(|&x| x == 0));
+        for read in reads {
+            read.replay(dst, &file).unwrap();
+        }
+        super::repack_dense(&arena, &jobs);
+        // SAFETY: all repack workers joined.
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(arena.ptr, end) },
+            expected
+        );
     }
 
     #[cfg(target_arch = "aarch64")]

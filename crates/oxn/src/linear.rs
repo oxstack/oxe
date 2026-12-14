@@ -148,6 +148,8 @@ pub struct NpuStats {
     pub weight_capacity_bytes: usize,
     /// linears placed on the accelerator
     pub linears: usize,
+    /// Subset placed in the HMX integer format after capability checks.
+    pub w8a8_linears: usize,
     /// linears offered to the accelerator that did not fit (shape or budget): they stay on the CPU
     pub cpu_linears: usize,
     /// sessions of the backend
@@ -2839,6 +2841,7 @@ impl NpuCtx {
         let mut st = self.stats.lock().expect("npu stats");
         st.weights_bytes += bytes;
         st.linears += 1;
+        st.w8a8_linears += usize::from(matches!(fmt, DenseWFmt::W8A8 { .. }));
         st.blobs += blobs.len();
         st.parts += parts.len();
         st.pack_s += t_pack.elapsed().as_secs_f64();
