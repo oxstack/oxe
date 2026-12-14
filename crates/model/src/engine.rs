@@ -10375,6 +10375,68 @@ impl<'a> Engine<'a> {
             && self.only_q8k(self.w(self.layer(l).moe().down_shexp))
     }
 
+    // The router barrier publishes these complete shared-expert blocks.
+    fn try_shared_expert(
+        &self,
+        tss: &mut [ThreadState],
+        wg: &WeightRef,
+        wu: &WeightRef,
+        rows: Range<usize>,
+    ) -> bool {
+        let row = rows.start;
+        let run = match rows.len() {
+            256 => kernels_sys::wave10::expert::<256>,
+            512 => kernels_sys::wave10::expert::<512>,
+            _ => return false,
+        };
+        let m = tss.len();
+        if !(2..=16).contains(&m)
+            || self.ws.sidecar.is_some()
+            || self.exact_delta
+            || self.dec_vl & VL_MV == 0
+            || !self.only_q8k(wg)
+            || !self.only_q8k(wu)
+            || wg.layout != crate::weights::Layout::Packed(wg.qtype())
+            || wu.layout != wg.layout
+            || wg.k != 2048
+            || wu.k != 2048
+            || self.plan.desc.n_embd != 2048
+            || !row.is_multiple_of(256)
+            || rows.end > wg.rows.min(wu.rows)
+        {
+            return false;
+        }
+        let mut acts = [std::ptr::null(); 16];
+        let mut g = [std::ptr::null_mut(); 16];
+        let mut u = g;
+        let mut dst = [std::ptr::null_mut(); 16];
+        for (i, ts) in tss.iter_mut().enumerate() {
+            acts[i] = ts.acts.get(wg.qtype(), &ts.xn);
+            g[i] = ts.g[..256].as_mut_ptr();
+            u[i] = ts.u[..256].as_mut_ptr();
+            dst[i] = self.hsh_q.ptr_at(i, ActType::Q8K.bytes(row));
+        }
+        // SAFETY: shared_packed and split_rows give this thread exclusive
+        // ownership of complete blocks per lane. Each scratch row and
+        // cached activation belongs to a distinct worker-local lane.
+        let used = unsafe {
+            run(
+                wg.qtype(),
+                wg.rows_ptr(0, row),
+                wu.rows_ptr(0, row),
+                &acts[..m],
+                &g[..m],
+                &u[..m],
+                &dst[..m],
+            )
+        };
+        if used {
+            self.prof_w(wg, rows.len());
+            self.prof_w(wu, rows.len());
+        }
+        used
+    }
+
     fn moe_router(
         &self,
         tss: &mut [ThreadState],
@@ -10408,6 +10470,10 @@ impl<'a> Engine<'a> {
         if !sh_rows.is_empty() {
             let (wg, wu) = (*self.w(lt.gate_shexp), *self.w(lt.up_shexp));
             let n = sh_rows.len();
+            if self.shared_packed(l, nt) && self.try_shared_expert(tss, &wg, &wu, sh_rows.clone()) {
+                // shared_packed excludes tracing and float consumers.
+                return;
+            }
             self.mv_xn_lanes(tss, &wg, 0, sh_rows.clone(), |_, ts| ts.g.as_mut_ptr());
             self.mv_xn_lanes(tss, &wu, 0, sh_rows.clone(), |_, ts| ts.u.as_mut_ptr());
             for (ln, ts) in tss.iter_mut().enumerate() {
@@ -10768,9 +10834,9 @@ impl<'a> Engine<'a> {
             og[i] = ts.g.as_mut_ptr();
             ou[i] = ts.u.as_mut_ptr();
         }
-        // A verify batch often routes only one token to this expert.
-        // Keep the shared-panel lane GEMV whenever there are multiple users.
-        let fused = nu == 1
+        // Only complete, native 8x8 panels can bypass mv_lanes.
+        let panels = (1..=16).contains(&nu)
+            && (nu == 1 || (self.dec_vl & VL_MV != 0 && !self.exact_delta))
             && ne == 2048
             && ff_exp == 512
             && self.ws.sidecar.is_none()
@@ -10782,8 +10848,31 @@ impl<'a> Engine<'a> {
             && wu.k == ne
             && wg.rows == ff_exp
             && wu.rows == ff_exp
-            && ag[0] == au[0]
-            && {
+            && wg.layout == crate::weights::Layout::Packed(wg.qtype())
+            && wu.layout == wg.layout
+            && ag[..nu] == au[..nu];
+        let packed = panels && self.only_q8k(&wd) && {
+            let mut dst = [std::ptr::null_mut(); 16];
+            for (i, &(ln, _)) in users.iter().enumerate() {
+                dst[i] = tss[ln].moe_hq[..hq_bytes].as_mut_ptr();
+            }
+            // SAFETY: the task enumerates each lane once. Each worker owns
+            // its g/u rows and two-block destinations. Panel dimensions and
+            // cached Q8_K inputs are checked above.
+            unsafe {
+                kernels_sys::wave10::expert::<512>(
+                    wg.qtype(),
+                    wg.rows_ptr(e, 0),
+                    wu.rows_ptr(e, 0),
+                    &ag[..nu],
+                    &og[..nu],
+                    &ou[..nu],
+                    &dst[..nu],
+                )
+            }
+        };
+        let fused = packed
+            || (panels && nu == 1 && {
                 let h = &mut tss[users[0].0].moe_h[..ff_exp];
                 // SAFETY: same packed expert and complete cached activation
                 // spans as mv_lanes below. The worker exclusively owns h.
@@ -10796,7 +10885,7 @@ impl<'a> Engine<'a> {
                         h.as_mut_ptr(),
                     )
                 }
-            };
+            });
         if fused {
             self.prof_w(&wg, ff_exp);
             self.prof_w(&wu, ff_exp);
@@ -10809,15 +10898,16 @@ impl<'a> Engine<'a> {
         let nulls = [std::ptr::null(); MAX_LANES];
         for (i, &(ln, j)) in users.iter().enumerate() {
             let ts = &mut tss[ln];
-            if fused {
+            if fused && !packed {
                 quantize_act(down_at, &ts.moe_h[..ff_exp], &mut ts.moe_hq[..hq_bytes]);
-            } else if !(self.only_q8k(&wd)
-                && kernels_sys::wave5::gate(
-                    &ts.g[..ff_exp],
-                    &ts.u[..ff_exp],
-                    &mut ts.moe_hq[..hq_bytes],
-                    &mut ts.moe_h,
-                ))
+            } else if !fused
+                && !(self.only_q8k(&wd)
+                    && kernels_sys::wave5::gate(
+                        &ts.g[..ff_exp],
+                        &ts.u[..ff_exp],
+                        &mut ts.moe_hq[..hq_bytes],
+                        &mut ts.moe_h,
+                    ))
             {
                 ops::swiglu(&ts.g[..ff_exp], &ts.u[..ff_exp], &mut ts.moe_h[..ff_exp]);
                 quantize_act(down_at, &ts.moe_h[..ff_exp], &mut ts.moe_hq[..hq_bytes]);

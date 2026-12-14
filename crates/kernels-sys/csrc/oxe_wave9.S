@@ -1,11 +1,22 @@
 // Native 8x8 panels. x0 gate, x1 up, x2 Q8_K, x3 dst,
 // w4 8-row groups, w5 256-column blocks. Reuse Wave 2's exact exp4.
+// Wave 10 passes a 256-float tile in x3, packed output in x4 and
+// 32 or 64 row groups in w5. K is always 2048 on those entry points.
 // v24..27 FP32 gate/up, v28..31 integer bias (Q4) or block sum (Q6).
-.macro gu_start
+.macro gu_start pack
     stp d8,d9,[sp,-64]!
     stp d10,d11,[sp,16]
     stp d12,d13,[sp,32]
     stp d14,d15,[sp,48]
+.if \pack
+    // x3 is a reusable 256-float tile, x4 the Q8_K destination.
+    sub sp,sp,112
+    stp x3,x4,[sp,32]
+    mov w4,w5
+    mov w5,8
+    movi v0.4s,0
+    stp q0,q0,[sp]
+.endif
     mov w15,w5
 1:
     mov x7,x2
@@ -31,7 +42,7 @@
     str q5,[x3],16
 .endm
 
-.macro gu_end bytes
+.macro gu_end bytes,pack
     add x0,x0,\bytes
     add x1,x1,\bytes
     add x7,x7,292
@@ -40,9 +51,52 @@
     poly_init
     movi v31.4s,0
     silu_pair 24,26
+.if \pack
+    mov v23.16b,v5.16b
+.endif
     silu_pair 25,27
+.if \pack
+    ldp q0,q1,[sp]
+    fmax v2.4s,v23.4s,v5.4s
+    fmin v3.4s,v23.4s,v5.4s
+    fmax v0.4s,v0.4s,v2.4s
+    fmin v1.4s,v1.4s,v3.4s
+    stp q0,q1,[sp]
+    and w5,w4,31
+    cmp w5,1
+    bne .Lnext\@
+    // Both signed extrema are ready. The Wave 2 packer resolves sign
+    // ties and unordered inputs before the fused rounding step.
+    mov x10,x0
+    mov x11,x1
+    mov w12,w4
+    ldp x0,x1,[sp,32]
+    fmaxv s0,v0.4s
+    fminv s1,v1.4s
+    mov w6,-127
+    scvtf s30,w6
+    fmov s31,1.0
+    movi v25.4s,0x7f,msl 16
+    movi v27.4s,0x40,lsl 16
+    movi v29.4s,0x4b,lsl 24
+    orr v29.4s,0x40,lsl 16
+    pack_q8k 1,1
+8:
+    add x1,x1,292
+    str x1,[sp,40]
+    ldr x3,[sp,32]
+    movi v0.4s,0
+    stp q0,q0,[sp]
+    mov x0,x10
+    mov x1,x11
+    mov w4,w12
+.Lnext\@:
+.endif
     subs w4,w4,1
     bne 1b
+.if \pack
+    add sp,sp,112
+.endif
     ldp d10,d11,[sp,16]
     ldp d12,d13,[sp,32]
     ldp d14,d15,[sp,48]
@@ -105,7 +159,7 @@
     fmla v\a\().4s,v16.4s,v18.4s
     fmla v\b\().4s,v17.4s,v19.4s
 .endm
-.macro gu4_panel w,ptr,sc,a,b,c,d
+.macro gu4_panel w,ptr,sc,a,b,c,d,pack,slot
     movi v0.4s,0
     movi v1.4s,0
     movi v2.4s,0
@@ -124,7 +178,11 @@
     addp v6.4s,v6.4s,v7.4s
     ldr d1,[x14]
     addp v1.4h,v1.4h,v1.4h
+.if \pack
+    ldp q16,q17,[sp,\slot]
+.else
     gu_scale \w,0
+.endif
     ldr q18,[\sc],16
     ldr d19,[\sc],8
     ldp q3,q5,[x17]
@@ -151,17 +209,26 @@
     .byte 8,9,10,11,8,9,10,11,20,21,22,23,20,21,22,23
     .byte 0,0,0,0,-4,-4,-4,-4,0,0,0,0,-4,-4,-4,-4
     .fill 16,1,63
-entry oxe_w9_gu4
+.macro gu4_kernel name,pack
+entry \name
     adr x17,.Lgu4_table
-    gu_start
+    gu_start \pack
     add x10,x0,128
     add x11,x1,128
     add x12,x0,32
     add x13,x1,32
     add x14,x7,260
     movi v23.16b,15
+.if \pack
+    gu_scale x0,0
+    stp q16,q17,[sp,48]
+    gu_scale x1,0
+    stp q16,q17,[sp,80]
+.else
     mov w16,4
+.endif
 3:
+    .rept 1+3*\pack
     ld1r {v8.2d},[x9],8
     ld1r {v9.2d},[x9],8
     ld1r {v10.2d},[x9],8
@@ -170,31 +237,45 @@ entry oxe_w9_gu4
     ld1r {v13.2d},[x9],8
     ld1r {v14.2d},[x9],8
     ld1r {v15.2d},[x9],8
-    gu4_panel x0,x10,x12,24,25,28,29
-    gu4_panel x1,x11,x13,26,27,30,31
+    gu4_panel x0,x10,x12,24,25,28,29,\pack,48
+    gu4_panel x1,x11,x13,26,27,30,31,\pack,80
     add x14,x14,8
+    .endr
+.if !\pack
     subs w16,w16,1
     bne 3b
+.endif
     gu_block x0,24,25,28,29,1
     gu_block x1,26,27,30,31,1
-    gu_end 1152
-finish oxe_w9_gu4
+    gu_end 1152,\pack
+finish \name
+.endm
+gu4_kernel oxe_w9_gu4,0
+gu4_kernel oxe_w10_gu4,1
 
 // Q6 high planes cover two subgroups, separated by 32 input codes.
 // Re-read the small plane from L1 to keep both activation halves live.
-.macro gu6_dot l,h,off,a,b,x,y,shift
+.macro gu6_dot l,h,off,a,b,x,y,shift,pack
     ldr q16,[\l,#\off]
     ldr q17,[\h,#\off]
 .if \shift
     ushr v17.16b,v17.16b,2
 .endif
+.if \pack && \shift
+    and v18.16b,v17.16b,v21.16b
+    sri v17.16b,v16.16b,4
+    sub v17.16b,v17.16b,v23.16b
+    sli v16.16b,v18.16b,4
+    sdot v\b\().4s,v17.16b,v\y\().16b
+.else
     and v18.16b,v17.16b,v22.16b
-    and v17.16b,v17.16b,v21.16b
     sri v18.16b,v16.16b,4
+    and v17.16b,v17.16b,v21.16b
     sli v16.16b,v17.16b,4
     sub v18.16b,v18.16b,v23.16b
-    sub v16.16b,v16.16b,v23.16b
     sdot v\b\().4s,v18.16b,v\y\().16b
+.endif
+    sub v16.16b,v16.16b,v23.16b
     sdot v\a\().4s,v16.16b,v\x\().16b
 .endm
 .macro gu6_fold s,off,a,b,c,d,i,j
@@ -207,7 +288,7 @@ finish oxe_w9_gu4
     mla v\i\().4s,v17.4s,v16.4s
     mla v\j\().4s,v18.4s,v19.4s
 .endm
-.macro gu6_panel l,h,s,i,j,shift
+.macro gu6_panel l,h,s,i,j,shift,pack
     movi v0.4s,0
     movi v1.4s,0
     movi v2.4s,0
@@ -216,31 +297,32 @@ finish oxe_w9_gu4
     movi v5.4s,0
     movi v6.4s,0
     movi v7.4s,0
-    gu6_dot \l,\h,0,0,4,8,10,\shift
-    gu6_dot \l,\h,16,1,5,8,10,\shift
-    gu6_dot \l,\h,32,2,6,8,10,\shift
-    gu6_dot \l,\h,48,3,7,8,10,\shift
-    gu6_dot \l,\h,64,0,4,9,11,\shift
-    gu6_dot \l,\h,80,1,5,9,11,\shift
-    gu6_dot \l,\h,96,2,6,9,11,\shift
-    gu6_dot \l,\h,112,3,7,9,11,\shift
+    gu6_dot \l,\h,0,0,4,8,10,\shift,\pack
+    gu6_dot \l,\h,16,1,5,8,10,\shift,\pack
+    gu6_dot \l,\h,32,2,6,8,10,\shift,\pack
+    gu6_dot \l,\h,48,3,7,8,10,\shift,\pack
+    gu6_dot \l,\h,64,0,4,9,11,\shift,\pack
+    gu6_dot \l,\h,80,1,5,9,11,\shift,\pack
+    gu6_dot \l,\h,96,2,6,9,11,\shift,\pack
+    gu6_dot \l,\h,112,3,7,9,11,\shift,\pack
     gu6_fold \s,0,0,1,2,3,\i,\j
     gu6_fold \s,32,4,5,6,7,\i,\j
     add \l,\l,128
     add \s,\s,8
 .endm
-.macro gu6_step shift
+.macro gu6_step shift,pack
     ld1r {v8.2d},[x9],8
     ld1r {v9.2d},[x9],8
     ld1r {v10.2d},[x6],8
     ld1r {v11.2d},[x6],8
-    gu6_panel x10,x12,x14,28,29,\shift
-    gu6_panel x11,x13,x16,30,31,\shift
+    gu6_panel x10,x12,x14,28,29,\shift,\pack
+    gu6_panel x11,x13,x16,30,31,\shift,\pack
     add x12,x12,128
     add x13,x13,128
 .endm
-entry oxe_w9_gu6
-    gu_start
+.macro gu6_kernel name,pack
+entry \name
+    gu_start \pack
     add x10,x0,144
     add x11,x1,144
     add x12,x0,1168
@@ -251,24 +333,33 @@ entry oxe_w9_gu6
     movi v21.16b,3
     movi v22.16b,48
     movi v23.16b,32
+.if !\pack
     mov w17,2
+.endif
 3:
-    gu6_step 0
-    gu6_step 0
+    .rept 1+1*\pack
+    gu6_step 0,\pack
+    gu6_step 0,\pack
     sub x12,x12,256
     sub x13,x13,256
-    gu6_step 1
-    gu6_step 1
+    gu6_step 1,\pack
+    gu6_step 1,\pack
     add x14,x14,32
     add x16,x16,32
     add x9,x9,64
     add x6,x6,64
+    .endr
+.if !\pack
     subs w17,w17,1
     bne 3b
+.endif
     gu_block x0,24,25,28,29,0
     gu_block x1,26,27,30,31,0
-    gu_end 1680
-finish oxe_w9_gu6
+    gu_end 1680,\pack
+finish \name
+.endm
+gu6_kernel oxe_w9_gu6,0
+gu6_kernel oxe_w10_gu6,1
 
 // .oxe2 v2 four-row panels. v24/v25 carry the two accumulators.
 // x0,x1 advance together through a gate/up panel pair.

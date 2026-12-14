@@ -15,9 +15,9 @@ for features in flash flash,flash-npu-device; do
     bin=$CARGO_TARGET_DIR/debug/oxe-server
     # These are local ELF symbols in the final executable. Check actual
     # branch targets, since nm -g omits the graph's private symbols.
-    objdump -d "$bin" | awk '$3 ~ /^(bl|b)$/ && $5 ~ /^<(fg_w[89]_|oxe_w8_)/ {print $5}' |
+    objdump -d "$bin" | awk '$3 ~ /^(bl|b)$/ && $5 ~ /^<(fg_w[89]_|oxe_w(8|10)_)/ {print $5}' |
         sort -u >"$tmp/calls"
-    for symbol in fg_w8_qk fg_w8_pv fg_w8_gdn fg_w9_qk2 fg_w9_combine; do
+    for symbol in fg_w8_qk fg_w8_pv fg_w8_gdn fg_w9_qk2 fg_w9_combine oxe_w10_lanes; do
         grep -Fx "<$symbol>" "$tmp/calls"
     done
     # The down specialization is GCC-only. Gate/up uses function pointers.
@@ -25,7 +25,7 @@ for features in flash flash,flash-npu-device; do
     if grep -E ' [Tt] oxe_w8_down2$' "$tmp/names"; then
         grep -Fx '<oxe_w8_down2>' "$tmp/calls"
     fi
-    for symbol in oxe_w9_gu4 oxe_w9_gu6; do
+    for symbol in oxe_w9_gu4 oxe_w9_gu6 oxe_w9_v2_pair4 oxe_w9_v2_gu6 oxe_w10_gu4 oxe_w10_gu6; do
         grep -E " [Tt] $symbol$" "$tmp/names"
     done
     echo "$features linked"

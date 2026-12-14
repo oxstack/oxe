@@ -12,6 +12,7 @@ if [[ ${WAVE9:-0} == 1 ]]; then
     base=c11cca21b6f09d1f6d996491ab26e585fdf1190a
     check=tools/wave9/check.cpp
 fi
+if [[ ${WAVE10:-0} == 1 ]]; then check=tools/wave10/check.cpp; fi
 git show "$base":"$src"/flash_graph.cpp |
     sed -n -e '/^struct Qwen4VerifyUnionTls/,/^\/\/ Preserve each lane/p' \
            -e '/^static inline void qwen4_attn_block_gqa(/,/^}/p' \
