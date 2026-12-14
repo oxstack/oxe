@@ -58,6 +58,8 @@ fn main() {
     let mut cpp = cc::Build::new();
     base(&mut cpp);
     if use_asm {
+        cpp.define("KERNELS_SYS_WAVE13", None)
+            .file(csrc.join("oxe_wave13_ldnp.S"));
         cpp.define("KERNELS_SYS_WAVE4_KV", None);
         cpp.define("KERNELS_SYS_WAVE2", None);
         cpp.define("KERNELS_SYS_Q4K_ASM", None);

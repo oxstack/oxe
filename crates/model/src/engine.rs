@@ -6780,14 +6780,12 @@ impl<'a> Engine<'a> {
                 if self.dec_vl & VL_Q6K_ONE != 0
                     && matches!(q, QType::Q6K | QType::Q4K | QType::Q5K | QType::Q8_0)
                 {
-                    kernels_sys::gemv_1lane_raw(
-                        q,
-                        w.k,
-                        out,
-                        w.rows_ptr(e, rows.start),
-                        act,
-                        rows.len(),
-                    );
+                    let decode = if w.n_expert > 1 {
+                        kernels_sys::gemv_expert_1lane_raw
+                    } else {
+                        kernels_sys::gemv_1lane_raw
+                    };
+                    decode(q, w.k, out, w.rows_ptr(e, rows.start), act, rows.len());
                     return;
                 }
                 gemv_raw(q, w.k, out, w.rows_ptr(e, rows.start), act, rows.len())
