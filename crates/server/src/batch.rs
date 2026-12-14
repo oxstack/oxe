@@ -1,6 +1,6 @@
-//! Continuous multi-slot agent batching (`B = 1..=8`, 100.0% strictly lossless).
+//! Continuous multi-slot agent batching (`B = 1..=32`, 100.0% strictly lossless).
 //!
-//! When `OXE_BATCH_MAX_SEQS` is `auto` (default, up to 4) or `2..=8`:
+//! When `OXE_BATCH_MAX_SEQS` is `auto` (default, up to 4) or `2..=32`:
 //! - A single active request (`B = 1`) takes the zero-overhead single-slot fast path (`PrefixCache`,
 //!   checkpoints, full-width `decode_spec_argmax` / `decode_argmax`) with only a single relaxed
 //!   atomic load per decode step to check for arriving peers.
@@ -8,7 +8,7 @@
 //!   or joining mid-generation), each extra request gets an isolated [`OxeBatchSlot`] (4 KiB
 //!   demand-paged KV + isolated per-slot Suffix Automaton + isolated per-slot DSpark KV), prefills
 //!   strictly losslessly on the exact `B=1` ubatch grid, and packs its active tokens with the
-//!   other active slots into ONE shared `model::Engine::verify_multi_slot` 16-lane SMMLA pass over
+//!   other active slots into bounded shared `model::Engine::verify_multi_slot` 16-lane SMMLA passes over
 //!   ONE target weight store and ONE Oryon thread team.
 //! - Each slot reads and writes ONLY its own KV cache (zero cross-tenant KV leakage), enforces
 //!   per-slot `fast_taint_pos`, supports mid-generation cancellation and slot recycling, and
@@ -32,13 +32,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokenizer::{StreamDecoder, Token, Tokenizer};
 
-/// Maximum concurrent sequences supported by continuous multi-slot batching (`1..=8`).
-pub const MAX_BATCH_SEQS: usize = MAX_BATCH_SLOTS;
+/// Maximum concurrent sequences supported by continuous multi-slot batching (`1..=32`).
+pub const MAX_BATCH_SEQS: usize = model::engine::MAX_FORK_SLOTS;
 
-/// Parse `OXE_BATCH_MAX_SEQS` (`auto|off|1..=8`):
+/// Parse `OXE_BATCH_MAX_SEQS` (`auto|off|1..=32`):
 /// - unset / `""` / `"auto"` -> `Ok(4)` (`4`)
 /// - `"0"` / `"1"` / `"off"` / `"false"` / `"no"` -> `Ok(1)` (disabled; pure legacy path)
-/// - `"2"`..=`"8"` -> `Ok(n)`
+/// - `"2"`..=`"32"` -> `Ok(n)`
 /// - anything else -> `Err(reason)`
 pub fn parse_batch_max_seqs(raw: &str) -> Result<usize, String> {
     let t = raw.trim().to_ascii_lowercase();
@@ -132,7 +132,7 @@ impl BatchSpec {
         if self == Self::Off {
             return (0, 0);
         }
-        let sam = (lanes.min(16) / b).saturating_sub(1);
+        let sam = (lanes.min(MAX_BATCH_SLOTS) / b).saturating_sub(1);
         let neural = if moe && self == Self::Auto {
             if b == 2 {
                 sam.min(3)
@@ -157,6 +157,8 @@ pub struct BatchCoordinator {
     #[cfg(test)]
     pub(crate) peak_verified: AtomicUsize,
     #[cfg(test)]
+    peak_active: AtomicUsize,
+    #[cfg(test)]
     peak_rows: AtomicUsize,
     #[cfg(test)]
     pub(crate) forked: AtomicUsize,
@@ -173,6 +175,8 @@ impl BatchCoordinator {
             window: Duration::ZERO,
             #[cfg(test)]
             peak_verified: AtomicUsize::new(0),
+            #[cfg(test)]
+            peak_active: AtomicUsize::new(0),
             #[cfg(test)]
             peak_rows: AtomicUsize::new(0),
             #[cfg(test)]
@@ -260,13 +264,13 @@ impl BatchCoordinator {
 
     // Only the driver removes requests. Never skip a serial waiter, even
     // under sustained load from strict clients.
-    fn next_budget(&self, ctx: usize, sampled_spec: bool) -> Option<usize> {
+    fn next_budget(&self, ctx: usize, sampled_spec: bool) -> Option<(usize, usize)> {
         let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         let req = q
             .pending
             .front()
             .filter(|r| compatible(&r.gp, sampled_spec))?;
-        Some(request_limit(req, ctx))
+        Some((request_limit(req, ctx), req.gp.n_probs))
     }
 
     fn finish_driver_if_empty(&self) -> bool {
@@ -493,8 +497,60 @@ fn resolve_conservative_batch_mode(active: &[ActiveSlot]) -> FastMode {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct Affinity {
+    prefix: u64,
+    routes: [u64; 4],
+}
+
+impl Affinity {
+    fn new(prompt: &[Token]) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        prompt[..prompt.len().min(64)].hash(&mut h);
+        Self {
+            prefix: h.finish(),
+            ..Default::default()
+        }
+    }
+
+    // Fixed-point Jaccard with a smaller bonus for the same prompt prefix.
+    // Neither hint authorizes KV reuse or affects verify/acceptance.
+    fn score(self, other: Self) -> u32 {
+        let (mut common, mut union) = (0, 0);
+        for (a, b) in self.routes.into_iter().zip(other.routes) {
+            common += (a & b).count_ones();
+            union += (a | b).count_ones();
+        }
+        1024 * common / union.max(1) + 256 * u32::from(self.prefix == other.prefix)
+    }
+}
+
+// Fix membership for a whole round. Each slot gets one turn before any
+// repeats, even with constant arrivals. Keep the primary at index zero.
+fn group_round(active: &mut [ActiveSlot], width: usize) {
+    let mut rest = active;
+    while rest.len() > width {
+        let anchor = rest[0].affinity;
+        for i in 1..width {
+            let mut best = i;
+            let mut score = anchor.score(rest[i].affinity);
+            for (j, candidate) in rest.iter().enumerate().skip(i + 1) {
+                let next = anchor.score(candidate.affinity);
+                if next > score {
+                    best = j;
+                    score = next;
+                }
+            }
+            rest.swap(i, best);
+        }
+        rest = &mut rest[width..];
+    }
+}
+
 /// Per-sequence decode state inside [`BatchCoordinator`].
 struct ActiveSlot {
+    affinity: Affinity,
     /// `None` => owns the engine's primary KV cache (Slot 0).
     /// `Some(slot)` => owns an isolated demand-paged [`OxeBatchSlot`] (Slots 1..B-1).
     extra: Option<OxeBatchSlot>,
@@ -793,7 +849,7 @@ impl ActiveSlot {
 
 /// Compute the exact prefill split boundaries matching `Worker::prefill_prompt` (including
 /// `w.msg_split` message boundaries and `pre_think`), ensuring 0-ULP bit-exact prefill KV and
-/// Token #1 logits between `B=1` legacy (`Worker::generate`) and batched `B=1..=8`.
+/// Token #1 logits between `B=1` legacy (`Worker::generate`) and batched `B=1..=32`.
 fn compute_prefill_splits(
     msg_split: bool,
     gp: &GenParams,
@@ -860,18 +916,35 @@ pub(crate) fn prefill_plan(
     })
 }
 
-/// Bound the transient RAM copy and private growth before touching any
-/// follower pages. A declined group stays in FIFO order for serial admission.
-fn fork_fits(oxe: &OxeEngine, lanes: usize, prefix: usize, longest: usize) -> bool {
+// Allow for slot-local SAM states, transitions, token history and allocator
+// growth in addition to the engine KV and fixed sampler/draft scratch.
+fn history_bytes(tokens: usize, probs: usize) -> usize {
+    // Include retained probability rows and pieces for logprob requests.
+    tokens.saturating_mul(512usize.saturating_add(probs.saturating_mul(128)))
+}
+
+fn fits(free: Option<usize>, ctx: usize, reserved: usize, needed: usize) -> bool {
+    crate::cow_pool::require(free, &[crate::cow_pool::reserve(ctx), reserved, needed]).is_ok()
+}
+
+fn fork_fits(
+    oxe: &OxeEngine,
+    free: Option<usize>,
+    lanes: usize,
+    prefix: usize,
+    longest: usize,
+    probs: usize,
+) -> bool {
     let resident = |n| crate::cow_pool::resident(oxe.core_engine(), n);
     let need = resident(prefix)
         .saturating_add(lanes.saturating_mul(resident(longest.saturating_sub(prefix))));
-    crate::cow_pool::headroom().is_some_and(|available| {
-        available
-            >= need
-                .saturating_add(oxe.additional_scratch_bytes(lanes))
-                .saturating_add(crate::cow_pool::reserve(oxe.n_ctx()))
-    })
+    fits(
+        free,
+        oxe.n_ctx(),
+        need,
+        oxe.additional_scratch_bytes(lanes)
+            .saturating_add(lanes.saturating_mul(history_bytes(longest, probs))),
+    )
 }
 
 fn request_limit(r: &PendingReq, ctx: usize) -> usize {
@@ -916,6 +989,7 @@ fn cold_splits(msg_split: bool, strict_tail: bool, req: &PendingReq) -> Vec<usiz
 struct ForkGroup {
     serial: bool,
     longest: usize,
+    max_probs: usize,
     max_seqs: usize,
     plan: Option<(usize, usize)>,
     ready: Vec<(PendingReq, OxeBatchSlot)>,
@@ -962,6 +1036,7 @@ impl ForkGroup {
             let q = st.batch.q.lock().unwrap_or_else(|p| p.into_inner());
             let mut common = n;
             self.longest = request_limit(req, ctx);
+            self.max_probs = req.gp.n_probs;
             let mut count = 0;
             for peer in q.pending.iter().take(self.max_seqs.saturating_sub(1)) {
                 if !compatible(&peer.gp, w.mtp_sampled && w.engine.spec_max_depth() > 0) {
@@ -991,6 +1066,7 @@ impl ForkGroup {
                     break;
                 }
                 self.longest = self.longest.max(request_limit(peer, ctx));
+                self.max_probs = self.max_probs.max(peer.gp.n_probs);
                 common = prefix;
                 count += 1;
             }
@@ -1001,13 +1077,17 @@ impl ForkGroup {
             return;
         }
         let oxe = downcast_oxe_mut(&mut w.engine);
-        if !oxe.can_fork(w.ubatch) || !fork_fits(oxe, count + 1, at, self.longest) {
+        // Trim the FIFO group before creating any mappings. Leave the tail queued.
+        let free = crate::cow_pool::headroom();
+        let Some(count) = (1..=count).rev().find(|&n| {
+            oxe.can_fork(w.ubatch) && fork_fits(oxe, free, n + 1, at, self.longest, self.max_probs)
+        }) else {
             self.serial = true;
             return;
-        }
+        };
         let pooled = cow
             .filter(|_| {
-                count < model::engine::MAX_BATCH_SLOTS - 1
+                count < crate::cow_pool::POOL_FOLLOWERS
                     && at >= crate::cow_pool::MIN_TOKENS
                     && !req.gp.cancelled()
             })
@@ -1302,6 +1382,7 @@ fn admit_primary_slot<E: Engine>(
         extra: None,
         primary_draft: OxeBatchDraft::new(),
         all_tokens: req.prompt.clone(),
+        affinity: Affinity::new(&req.prompt),
         prompt: req.prompt,
         gp: req.gp,
         on_partial: req.on_partial,
@@ -1516,6 +1597,7 @@ fn admit_extra_slot<E: Engine>(
         extra: Some(extra),
         primary_draft: OxeBatchDraft::new(),
         all_tokens: req.prompt.clone(),
+        affinity: Affinity::new(&req.prompt),
         prompt: req.prompt,
         gp: req.gp,
         on_partial: req.on_partial,
@@ -1589,11 +1671,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             oxe.multi_slot_max_lanes(),
         )
     };
-    let max_seqs = st
-        .batch
-        .max_seqs()
-        .clamp(1, MAX_BATCH_SEQS)
-        .min(engine_max_lanes.max(1));
+    let max_seqs = st.batch.max_seqs().clamp(1, MAX_BATCH_SEQS);
+    let lanes = engine_max_lanes.min(MAX_BATCH_SLOTS);
     let worker_persistence_active =
         w.states.is_some() || w.store.is_some() || w.sessions.is_some() || w.ledger.is_some();
     let sampled_spec = w.mtp_sampled && w.engine.spec_max_depth() > 0;
@@ -1614,8 +1693,8 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
 
     let n_ctx = w.engine.n_ctx();
     let repeat_watchdog = w.repeat_watchdog;
-    let mut slot_pool: Vec<OxeBatchSlot> = Vec::with_capacity(MAX_BATCH_SEQS - 1);
-    let mut active: Vec<ActiveSlot> = Vec::with_capacity(MAX_BATCH_SEQS);
+    let mut slot_pool: Vec<OxeBatchSlot> = Vec::with_capacity(max_seqs - 1);
+    let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_seqs);
     let mut in_multi_slot_mode = false;
     let mut serial = false;
     let spec = if downcast_oxe_mut(&mut w.engine)
@@ -1720,15 +1799,17 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         // 2. Admit newly arrived strict pending requests up to `max_seqs` (dynamic join!),
         //    gating each extra slot against physical/cgroup KV memory headroom minus aggregate
         //    remaining KV commitments of all already-active demand-paged slots so concurrent
-        //    short-prompt/no-limit requests can never OOM-kill the server under `MemorySwapMax=0`.
+        //    requests reserve future growth before their pages fault in under `MemorySwapMax=0`.
         while !serial && active.len() < max_seqs && st.batch.has_pending() {
-            let Some(next_target_toks) = st.batch.next_budget(n_ctx, sampled_spec) else {
+            let Some((next_target_toks, next_probs)) = st.batch.next_budget(n_ctx, sampled_spec)
+            else {
                 break;
             };
             let (needed_kv_bytes, already_reserved_kv_bytes) = {
                 let oxe = downcast_oxe_mut(&mut w.engine);
                 let needed = crate::cow_pool::resident(oxe.core_engine(), next_target_toks)
-                    .max(oxe.estimate_batch_slot_bytes(next_target_toks));
+                    .max(oxe.estimate_batch_slot_bytes(next_target_toks))
+                    .saturating_add(history_bytes(next_target_toks, next_probs));
                 let reserved: usize = active
                     .iter()
                     .map(|s| {
@@ -1743,6 +1824,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                             oxe.core_engine(),
                             target_pos.saturating_sub(cur_pos),
                         )
+                        .saturating_add(history_bytes(target_pos, s.gp.n_probs))
                     })
                     .fold(0usize, usize::saturating_add);
                 (
@@ -1750,11 +1832,12 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                     reserved.saturating_add(oxe.additional_scratch_bytes(active.len() + 1)),
                 )
             };
-            let Some(avail) = crate::cow_pool::headroom() else {
-                break;
-            };
-            let total_commitment = already_reserved_kv_bytes.saturating_add(needed_kv_bytes);
-            if avail.saturating_sub(crate::cow_pool::reserve(n_ctx)) < total_commitment {
+            if !fits(
+                crate::cow_pool::headroom(),
+                n_ctx,
+                already_reserved_kv_bytes,
+                needed_kv_bytes,
+            ) {
                 break;
             }
             let Some(req) = st.batch.pop_pending() else {
@@ -1875,7 +1958,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
 
         // 5. Multi-slot packed step (`B = 2..=MAX_BATCH_SEQS`)!
         debug_assert!(in_multi_slot_mode);
-        let b = active.len();
+        let total = active.len();
         let oxe = downcast_oxe_mut(&mut w.engine);
         // Conservative mode invariant: resolve the strictest FastMode across all active slots
         // (`Strict` > `Fast` > `Turbo`) so no peer receives more aggressive approximation.
@@ -1889,135 +1972,180 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             }
         }
 
-        let (sam_cap, neural_cap) = spec.budgets(engine_max_lanes, b, oxe.is_moe());
-        let strict_greedy = active.iter().all(|s| {
-            s.gp.fast_mode == FastMode::Strict
-                && s.gp.sampling.temperature == 0.0
-                && !s.needs_logits()
-        });
-        // All chains share a single bounded token buffer. No per-slot heap allocations.
-        let mut packed = [0u32; 16];
-        let mut ends = [0usize; MAX_BATCH_SEQS + 1];
-        for (i, slot) in active.iter_mut().enumerate() {
-            let anchor = slot.pending_tok.expect("active slot missing pending_tok");
-            let pos = slot.kv_pos(oxe);
-            let remaining = usize::try_from(slot.gp.n_predict)
-                .unwrap_or(usize::MAX)
-                .saturating_sub(slot.n_decoded + 1);
-            let cap = sam_cap
-                .min(slot.gp.spec_depth.unwrap_or(usize::MAX))
-                .min(n_ctx.saturating_sub(pos + 1))
-                .min(remaining);
-            let start = ends[i];
-            packed[start] = anchor;
-            ends[i + 1] = start + 1;
-            if strict_greedy && cap > 0 {
-                oxe.propose_bounded_drafts(
-                    slot.draft_mut(),
-                    anchor,
-                    pos,
-                    cap,
-                    neural_cap.min(cap),
-                    &mut draft_buf,
-                );
-                ends[i + 1] += draft_buf.len();
-                packed[start + 1..ends[i + 1]].copy_from_slice(&draft_buf);
-            }
-        }
-        let chain_at = |i: usize| &packed[ends[i]..ends[i + 1]];
-
-        // Pack all `b` active sequences into ONE `verify_multi_slot` call!
-        let verify_out = {
-            let mut seqs: Vec<MultiSlotSeq<'_>> = active
-                .iter_mut()
-                .zip((0..b).map(chain_at))
-                .map(|(slot, chain)| MultiSlotSeq {
-                    slot: slot.extra.as_mut().map(|ex| &mut ex.kv),
-                    tokens: chain,
-                })
-                .collect();
-            oxe.multi_slot_verify(&mut seqs)
-        };
-
         #[cfg(test)]
-        {
-            st.batch.peak_verified.fetch_max(b, Ordering::Relaxed);
-            st.batch.peak_rows.fetch_max(ends[b], Ordering::Relaxed);
-        }
-        // Independently verify / sample each slot and collect exact commit counts!
-        let mut keep_counts = [1usize; MAX_BATCH_SEQS];
-        let mut slot_status = [SlotStep::Continue; MAX_BATCH_SEQS];
-
-        for s in 0..b {
-            let ln0 = verify_out.lane_starts[s];
-            let chain = chain_at(s);
-            let slot = &mut active[s];
-            let pos0 = slot.kv_pos(oxe);
-            slot.draft_n += chain.len().saturating_sub(1) as u64;
-
-            if !slot.needs_logits() {
-                (keep_counts[s], slot_status[s]) = slot.verify_greedy(
-                    &st.tok,
-                    chain,
-                    &verify_out.argmax[ln0..ln0 + chain.len()],
-                    pos0,
-                    n_ctx,
-                    repeat_watchdog,
-                );
-            } else {
-                // Sampled (`T > 0`) / `n_probs` / penalties / `thinking_budget` path:
-                // reads the exact full f32 logits slice for lane `ln0` (0-ULP identical to B=1).
-                let logits = oxe.multi_slot_logits_lane(ln0);
-                let (g, probs, _, _) = slot.sample_from_logits(logits);
-                keep_counts[s] = 1;
-                let kv_after = pos0 + 1;
-                match slot.accept_token(&st.tok, g, probs, kv_after, n_ctx, repeat_watchdog, false)
-                {
-                    Ok(true) => {
-                        slot.pending_tok = Some(g);
-                        slot_status[s] = SlotStep::Continue;
-                    }
-                    Ok(false) => {
-                        slot.pending_tok = None;
-                        slot_status[s] = SlotStep::Done;
-                    }
-                    Err(_) => {
-                        slot.pending_tok = None;
-                        slot_status[s] = SlotStep::Cancelled;
-                    }
+        st.batch.peak_active.fetch_max(total, Ordering::Relaxed);
+        let sweeps = total.div_ceil(lanes);
+        let width = total.div_ceil(sweeps);
+        let collect_routes = sweeps > 1 && oxe.is_moe();
+        group_round(&mut active, width);
+        let mut status = [SlotStep::Continue; MAX_BATCH_SEQS];
+        for (active, slot_status) in active.chunks_mut(width).zip(status.chunks_mut(width)) {
+            let b = active.len();
+            let (sam_cap, neural_cap) = spec.budgets(engine_max_lanes, b, oxe.is_moe());
+            // Use remainder rows for verified SAM proposals. Always reserve
+            // the anchors and base budgets of all later slots in this sweep.
+            let mut spare = if spec == BatchSpec::Off { 0 } else { lanes % b };
+            let strict_greedy = active.iter().all(|s| {
+                s.gp.fast_mode == FastMode::Strict
+                    && s.gp.sampling.temperature == 0.0
+                    && !s.needs_logits()
+            });
+            // All chains share a single bounded token buffer. No per-slot heap allocations.
+            let mut packed = [0u32; MAX_BATCH_SLOTS];
+            let mut ends = [0usize; MAX_BATCH_SLOTS + 1];
+            for (i, slot) in active.iter_mut().enumerate() {
+                let anchor = slot.pending_tok.expect("active slot missing pending_tok");
+                let pos = slot.kv_pos(oxe);
+                let remaining = usize::try_from(slot.gp.n_predict)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(slot.n_decoded + 1);
+                let cap = (sam_cap + usize::from(spare > 0))
+                    .min(slot.gp.spec_depth.unwrap_or(usize::MAX))
+                    .min(n_ctx.saturating_sub(pos + 1))
+                    .min(remaining);
+                let start = ends[i];
+                packed[start] = anchor;
+                ends[i + 1] = start + 1;
+                if strict_greedy && cap > 0 {
+                    oxe.propose_bounded_drafts(
+                        slot.draft_mut(),
+                        anchor,
+                        pos,
+                        cap,
+                        neural_cap.min(cap),
+                        &mut draft_buf,
+                    );
+                    spare -= draft_buf.len().saturating_sub(sam_cap);
+                    ends[i + 1] += draft_buf.len();
+                    packed[start + 1..ends[i + 1]].copy_from_slice(&draft_buf);
                 }
             }
-            slot.all_tokens.extend_from_slice(&chain[..keep_counts[s]]);
-        }
+            let chain_at = |i: usize| &packed[ends[i]..ends[i + 1]];
 
-        // Commit accepted tokens into each slot's isolated KV + SAM + pending DSpark taps.
-        {
-            let mut seqs: Vec<MultiSlotSeq<'_>> = Vec::with_capacity(b);
-            let mut drafts: Vec<&mut OxeBatchDraft> = Vec::with_capacity(b);
-            for (slot, chain) in active.iter_mut().zip((0..b).map(chain_at)) {
-                match slot.extra.as_mut() {
-                    Some(ex) => {
-                        seqs.push(MultiSlotSeq {
-                            slot: Some(&mut ex.kv),
-                            tokens: chain,
-                        });
-                        drafts.push(&mut ex.draft);
-                    }
-                    None => {
-                        seqs.push(MultiSlotSeq {
-                            slot: None,
-                            tokens: chain,
-                        });
-                        drafts.push(&mut slot.primary_draft);
+            // Pack all `b` active sequences into ONE `verify_multi_slot` call!
+            let verify_out = {
+                let mut seqs: Vec<MultiSlotSeq<'_>> = active
+                    .iter_mut()
+                    .zip((0..b).map(chain_at))
+                    .map(|(slot, chain)| MultiSlotSeq {
+                        slot: slot.extra.as_mut().map(|ex| &mut ex.kv),
+                        tokens: chain,
+                    })
+                    .collect();
+                oxe.multi_slot_verify_with_routes(&mut seqs, collect_routes)
+            };
+
+            #[cfg(test)]
+            {
+                st.batch.peak_verified.fetch_max(b, Ordering::Relaxed);
+                st.batch.peak_rows.fetch_max(ends[b], Ordering::Relaxed);
+            }
+            // Independently verify / sample each slot and collect exact commit counts!
+            let mut keep_counts = [1usize; MAX_BATCH_SLOTS];
+
+            for s in 0..b {
+                let ln0 = verify_out.lane_starts[s];
+                let chain = chain_at(s);
+                let slot = &mut active[s];
+                slot.affinity.routes = verify_out.routes[s];
+                let pos0 = slot.kv_pos(oxe);
+                slot.draft_n += chain.len().saturating_sub(1) as u64;
+
+                if !slot.needs_logits() {
+                    (keep_counts[s], slot_status[s]) = slot.verify_greedy(
+                        &st.tok,
+                        chain,
+                        &verify_out.argmax[ln0..ln0 + chain.len()],
+                        pos0,
+                        n_ctx,
+                        repeat_watchdog,
+                    );
+                } else {
+                    // Sampled (`T > 0`) / `n_probs` / penalties / `thinking_budget` path:
+                    // reads the exact full f32 logits slice for lane `ln0` (0-ULP identical to B=1).
+                    let logits = oxe.multi_slot_logits_lane(ln0);
+                    let (g, probs, _, _) = slot.sample_from_logits(logits);
+                    keep_counts[s] = 1;
+                    let kv_after = pos0 + 1;
+                    match slot.accept_token(
+                        &st.tok,
+                        g,
+                        probs,
+                        kv_after,
+                        n_ctx,
+                        repeat_watchdog,
+                        false,
+                    ) {
+                        Ok(true) => {
+                            slot.pending_tok = Some(g);
+                            slot_status[s] = SlotStep::Continue;
+                        }
+                        Ok(false) => {
+                            slot.pending_tok = None;
+                            slot_status[s] = SlotStep::Done;
+                        }
+                        Err(_) => {
+                            slot.pending_tok = None;
+                            slot_status[s] = SlotStep::Cancelled;
+                        }
                     }
                 }
+                slot.all_tokens.extend_from_slice(&chain[..keep_counts[s]]);
             }
-            oxe.multi_slot_commit(&mut seqs, &mut drafts, &verify_out, &keep_counts[..b]);
-        }
 
+            // Commit accepted tokens into each slot's isolated KV + SAM + pending DSpark taps.
+            {
+                let mut seqs: Vec<MultiSlotSeq<'_>> = Vec::with_capacity(b);
+                let mut drafts: Vec<&mut OxeBatchDraft> = Vec::with_capacity(b);
+                for (slot, chain) in active.iter_mut().zip((0..b).map(chain_at)) {
+                    match slot.extra.as_mut() {
+                        Some(ex) => {
+                            seqs.push(MultiSlotSeq {
+                                slot: Some(&mut ex.kv),
+                                tokens: chain,
+                            });
+                            drafts.push(&mut ex.draft);
+                        }
+                        None => {
+                            seqs.push(MultiSlotSeq {
+                                slot: None,
+                                tokens: chain,
+                            });
+                            drafts.push(&mut slot.primary_draft);
+                        }
+                    }
+                }
+                oxe.multi_slot_commit(&mut seqs, &mut drafts, &verify_out, &keep_counts[..b]);
+            }
+        }
+        #[cfg(test)]
+        if collect_routes && total == 32 && oxe.core_engine().plan.desc.n_expert == 8 {
+            // The testkit's eight IDs have distinct hash positions. Compare
+            // current anchor touches against the same rows in seed/FIFO order.
+            let mut rows: Vec<_> = active
+                .iter()
+                .map(|s| (s.gp.sampling.seed, s.affinity.routes))
+                .collect();
+            let count = |rows: &[(u64, [u64; 4])]| {
+                rows.chunks(width)
+                    .map(|group| {
+                        (0..4)
+                            .map(|l| group.iter().fold(0, |m, r| m | r.1[l]).count_ones())
+                            .sum::<u32>()
+                    })
+                    .sum::<u32>()
+            };
+            let grouped = count(&rows);
+            rows.sort_by_key(|row| row.0);
+            eprintln!(
+                "B=32 anchor expert touches FIFO={} grouped={grouped}",
+                count(&rows)
+            );
+            assert!(grouped > 0);
+        }
         // Retire any finished or cancelled slots immediately (reverse order preserves indices).
-        for s in (0..b).rev() {
-            match slot_status[s] {
+        for s in (0..total).rev() {
+            match status[s] {
                 SlotStep::Continue => {}
                 SlotStep::Done => {
                     let mut done = active.remove(s);
@@ -3255,13 +3383,217 @@ mod tests {
             assert!(batch.next_budget(32, false).is_none());
             assert!(batch.pop_pending().unwrap().gp.fast_mode.is_fast());
         }
-        assert_eq!(batch.next_budget(32, false), Some(5));
+        assert_eq!(batch.next_budget(32, false), Some((5, 0)));
+    }
+
+    #[test]
+    fn cohort_overlap_and_fair_rounds() {
+        for b in 2usize..=32 {
+            let mut slots: Vec<_> = (0..b)
+                .map(|i| {
+                    let mut slot = make_slot(FastMode::Strict);
+                    slot.prompt = vec![i as u32];
+                    slot.affinity.routes = [0xff << (8 * (i % 2)); 4];
+                    slot
+                })
+                .collect();
+            let width = b.div_ceil(b.div_ceil(16));
+            let touches = |slots: &[ActiveSlot]| {
+                slots
+                    .chunks(width)
+                    .map(|c| {
+                        c.iter()
+                            .fold(0, |mask, s| mask | s.affinity.routes[0])
+                            .count_ones()
+                    })
+                    .sum::<u32>()
+            };
+            let before = touches(&slots);
+            group_round(&mut slots, width);
+            if b == 32 {
+                assert_eq!((before, touches(&slots)), (32, 16));
+            }
+            assert_eq!(slots[0].prompt, [0]);
+            let mut seen = vec![0; b];
+            for slot in slots.chunks(width).flatten() {
+                seen[slot.prompt[0] as usize] += 1;
+            }
+            assert_eq!(seen, vec![1; b]);
+        }
+        let a = Affinity::new(&[1; 65]);
+        assert!(a.score(Affinity::new(&[1; 70])) > a.score(Affinity::new(&[2; 70])));
+    }
+
+    #[test]
+    fn wide_admission_caps_and_overflow() {
+        let ctx = 8192;
+        let slot = (128 << 20) + history_bytes(ctx, 0);
+        for width in [16, 32] {
+            let free = crate::cow_pool::reserve(ctx) + width * slot;
+            for n in 1..=33 {
+                assert_eq!(fits(Some(free), ctx, (n - 1) * slot, slot), n <= width);
+            }
+            assert!(!fits(Some(free - 1), ctx, (width - 1) * slot, slot));
+        }
+        assert!(!fits(None, ctx, 0, 0));
+        assert!(!fits(Some(usize::MAX), ctx, usize::MAX, 1));
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    fn wide_cold_parity() {
+        let (st, dir) = make_minicpm5_state("wide", false, 32);
+        let mut worker = st.lock_worker();
+        let w = &mut *worker;
+        let mut refs = vec![];
+        for i in 0..32 {
+            let mut prompt = vec![2, 3, 4, 5, 6, 7, 8, 9];
+            prompt.extend(std::iter::repeat_n(10 + i, 1 + i as usize % 5));
+            let gp = GenParams {
+                n_predict: 4 + i as i64 % 3,
+                ignore_eos: true,
+                cache_prompt: true,
+                sampling: SamplingParams {
+                    temperature: 0.,
+                    seed: i as u64,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            w.cache.reset(&mut w.engine);
+            let mut cold = gp.clone();
+            cold.spec_depth = Some(0);
+            let result = w.generate(&st.tok, &prompt, &cold, &mut |_| true).unwrap();
+            let mut kv = vec![];
+            w.engine.core_engine().write_state(&mut kv).unwrap();
+            refs.push((prompt, gp, result, kv));
+        }
+        for b in 1..=32 {
+            w.cache.reset(&mut w.engine);
+            w.engine.reset_http_test();
+            st.batch.peak_active.store(0, Release);
+            let mut clients = vec![];
+            for (prompt, gp, ..) in refs.iter().take(b) {
+                let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
+                st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                    prompt: prompt.clone(),
+                    gp: gp.clone(),
+                    queued: Instant::now(),
+                    done_tx,
+                    on_partial: Box::new(|_| true),
+                });
+                clients.push(rx);
+            }
+            st.batch.pending_count.store(b, Release);
+            drive_oxe_batch(&st, w);
+            if b > 1 {
+                assert_eq!(st.batch.peak_active.load(Ordering::Relaxed), b);
+            }
+            for (i, rx) in clients.into_iter().enumerate() {
+                let got = rx.recv().unwrap().unwrap();
+                let (_, _, cold, kv) = &refs[i];
+                assert_eq!(got.tokens, cold.tokens, "B={b} slot={i}");
+                assert_eq!(got.text, cold.text, "B={b} slot={i}");
+                assert!(
+                    &w.engine.http_states.as_ref().unwrap()[&(i as u64)] == kv,
+                    "KV B={b} slot={i}"
+                );
+            }
+            eprintln!("cold parity B={b}");
+        }
+        drop(worker);
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    fn wide_cow_cancel_and_late_join() {
+        let (st, dir) = make_minicpm5_state("wide-cow", false, 32);
+        let prompt = spec_prompt(0, false, false);
+        let mut gp = GenParams {
+            session: Some("wide".into()),
+            sam_scope: st.sam_scope(7, Some("wide"), false),
+            n_predict: 6,
+            ignore_eos: true,
+            spec_depth: Some(0),
+            sampling: SamplingParams {
+                temperature: 0.,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let cold = run_isolated_b1(&st, &prompt, gp.clone());
+        gp.spec_depth = None;
+        let mut worker = st.lock_worker();
+        let w = &mut *worker;
+        for b in [16, 32] {
+            w.cache.reset(&mut w.engine);
+            st.batch.peak_active.store(0, Release);
+            st.batch.forked.store(0, Release);
+            let mut clients = vec![];
+            let mut late = None;
+            for i in (0..=b).rev() {
+                let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
+                clients.push((i, rx));
+                let mut join = if i == 0 { late.take() } else { None };
+                let owner = Arc::downgrade(&st);
+                let pending = PendingReq {
+                    prompt: prompt.clone(),
+                    gp: gp.clone(),
+                    queued: Instant::now(),
+                    done_tx,
+                    on_partial: Box::new(move |p| {
+                        if i == 0 && p.n_decoded == 2 {
+                            let owner = owner.upgrade().unwrap();
+                            owner
+                                .batch
+                                .q
+                                .lock()
+                                .unwrap()
+                                .pending
+                                .push_back(join.take().unwrap());
+                            owner.batch.pending_count.fetch_add(1, Release);
+                            return false;
+                        }
+                        true
+                    }),
+                };
+                if i == b {
+                    late = Some(pending);
+                } else {
+                    st.batch.q.lock().unwrap().pending.push_front(pending);
+                }
+            }
+            st.batch.pending_count.store(b, Release);
+            drive_oxe_batch(&st, w);
+            let peak = st.batch.peak_active.load(Ordering::Relaxed);
+            let forks = st.batch.forked.load(Ordering::Relaxed);
+            eprintln!("queued={b} peak={peak} forks={forks}");
+            if crate::cow_pool::headroom().is_some_and(|n| n > 1 << 30) {
+                assert_eq!(peak, b);
+                assert_eq!(forks, b - 1);
+            }
+            for (i, rx) in clients {
+                let result = rx.recv().unwrap();
+                if i == 0 {
+                    assert!(matches!(result, Err(GenError::Cancelled)));
+                    continue;
+                }
+                let got = result.unwrap();
+                assert_eq!(got.tokens, cold.tokens);
+                assert_eq!(got.text, cold.text);
+            }
+        }
+        drop(worker);
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn batch_env_parser_and_startup_check() {
         assert_eq!(http_limit("off", Some("8")), 1);
-        assert_eq!(http_limit("on", None), 8);
+        assert_eq!(http_limit("on", None), 32);
         assert_eq!(http_limit("auto", None), 4);
         assert_eq!(http_limit("on", Some("off")), 1);
         assert_eq!(http_limit("on", Some("2")), 2);
@@ -3287,12 +3619,13 @@ mod tests {
         assert_eq!(parse_batch_max_seqs("3").unwrap(), 3);
         assert_eq!(parse_batch_max_seqs("4").unwrap(), 4);
         assert_eq!(parse_batch_max_seqs("8").unwrap(), 8);
-        assert!(parse_batch_max_seqs("9").is_err());
+        assert_eq!(parse_batch_max_seqs("32").unwrap(), 32);
+        assert!(parse_batch_max_seqs("33").is_err());
         assert!(parse_batch_max_seqs("bogus").is_err());
 
         let rep = crate::startup_check::check_env(&[("OXE_BATCH_MAX_SEQS".into(), "4".into())]);
         assert!(rep.errors.is_empty(), "unexpected errors: {:?}", rep.errors);
-        let bad = crate::startup_check::check_env(&[("OXE_BATCH_MAX_SEQS".into(), "9".into())]);
+        let bad = crate::startup_check::check_env(&[("OXE_BATCH_MAX_SEQS".into(), "33".into())]);
         assert!(!bad.errors.is_empty());
     }
 
@@ -3826,6 +4159,7 @@ mod tests {
             ..Default::default()
         };
         ActiveSlot {
+            affinity: Affinity::default(),
             extra: None,
             primary_draft: OxeBatchDraft::new(),
             prompt: vec![2],
@@ -3865,7 +4199,7 @@ mod tests {
     fn batch_spec_budgets() {
         assert_eq!(BatchSpec::parse(" OFF "), BatchSpec::Off);
         assert_eq!(BatchSpec::parse(""), BatchSpec::Auto);
-        for b in 2..=8 {
+        for b in 2..=MAX_BATCH_SLOTS {
             for lanes in b..=32 {
                 let (k, neural) = BatchSpec::On.budgets(lanes, b, true);
                 assert_eq!(neural, k);

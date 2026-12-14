@@ -234,6 +234,7 @@ const KNOWN: &[(&str, Kind)] = &[
     // v0.2.0 fair time-slicing between generations (fair.rs; 0 = off)
     ("OXE_FAIR_QUANTUM_MS", Kind::Uint(0, 600_000)),
     // Continuous multi-slot HTTP admission
+    ("OXE_EXACT_MEMO", Kind::Word(&["off", "on"])),
     ("OXE_HTTP_BATCH", Kind::Word(&["auto", "on", "off"])),
     ("OXE_BATCH_SPEC", Kind::Word(&["auto", "on", "off"])),
     ("OXE_HTTP_BATCH_US", Kind::Uint(0, 250)),

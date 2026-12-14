@@ -452,6 +452,18 @@ async fn answer<E: Engine>(
             .get(hyper::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok()),
     );
+    let digest = (st.memo.is_some()
+        && !ephemeral
+        && method == "POST"
+        && matches!(
+            path.as_str(),
+            "/completion"
+                | "/completions"
+                | "/v1/completions"
+                | "/v1/chat/completions"
+                | "/chat/completions"
+        ))
+    .then(|| crate::memo::request(req.headers(), &path, &query, local_loopback));
     let body = match collect(req.into_body(), capacity).await {
         Ok(b) => b,
         Err(e) => return json_resp(400, &crate::api::error_json(400, &e)),
@@ -478,8 +490,14 @@ async fn answer<E: Engine>(
             };
         }
     }
+    let digest = digest.map(|mut h| {
+        h.update(&(body.len() as u64).to_le_bytes());
+        h.update(&body);
+        h
+    });
     match handle_for_tenant(
         st, &method, &path, &query, &body, session, turn_kind, ephemeral, hints, tenant, mode_hdr,
+        digest,
     )
     .await
     {
