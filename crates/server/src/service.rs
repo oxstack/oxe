@@ -1628,13 +1628,13 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
             match reply {
                 Reply::Json(200, v) => Reply::Json(
                     200,
-                    crate::responses::chat_json_to_response(&v, &prep.custom_tools),
+                    crate::responses::chat_json_to_response(&v, &prep.tools),
                 ),
                 Reply::Json(code, v) => Reply::Json(code, v),
                 Reply::Stream(rx) => Reply::Stream(crate::responses::bridge_chat_stream(
                     rx,
                     fallback_model,
-                    prep.custom_tools,
+                    prep.tools,
                 )),
             }
         }

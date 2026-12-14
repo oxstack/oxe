@@ -10,14 +10,70 @@
 use crate::api;
 use crate::service::Reply;
 use serde_json::{json, Map, Value as Json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
+
+#[derive(Default, Clone)]
+pub struct ToolRegistry {
+    pub custom_tools: HashSet<String>,
+    /// Internal qualified name (`ns.local`) -> `(namespace, local_name)`.
+    pub namespaced_tools: HashMap<String, (String, String)>,
+}
+
+impl ToolRegistry {
+    fn resolve_output<'a>(&'a self, internal: &'a str) -> (&'a str, Option<&'a str>) {
+        match self.namespaced_tools.get(internal) {
+            Some((ns, local)) => (local.as_str(), Some(ns.as_str())),
+            None => (internal, None),
+        }
+    }
+
+    fn tool_call_item(
+        &self,
+        item_id: &str,
+        call_id: &str,
+        internal_name: &str,
+        arguments: &str,
+        status: &str,
+    ) -> Json {
+        let (local_name, ns) = self.resolve_output(internal_name);
+        let is_custom = self.custom_tools.contains(internal_name);
+        let mut obj = Map::new();
+        obj.insert("id".into(), item_id.into());
+        obj.insert(
+            "type".into(),
+            if is_custom {
+                "custom_tool_call"
+            } else {
+                "function_call"
+            }
+            .into(),
+        );
+        obj.insert("status".into(), status.into());
+        obj.insert("call_id".into(), call_id.into());
+        obj.insert("name".into(), local_name.into());
+        if let Some(ns) = ns {
+            obj.insert("namespace".into(), ns.into());
+        }
+        if is_custom {
+            let inp = if status == "in_progress" {
+                String::new()
+            } else {
+                extract_custom_input(arguments)
+            };
+            obj.insert("input".into(), inp.into());
+        } else {
+            obj.insert("arguments".into(), arguments.into());
+        }
+        Json::Object(obj)
+    }
+}
 
 pub struct PreparedResponses {
     pub chat_body: Json,
     pub stream: bool,
-    pub custom_tools: HashSet<String>,
+    pub tools: ToolRegistry,
     pub prompt_cache_key: Option<String>,
     pub requested_model: Option<String>,
 }
@@ -95,7 +151,7 @@ fn push_assistant_tool_call(messages: &mut Vec<Json>, tc: Json) {
 fn translate_tool(
     item: &Json,
     out: &mut Vec<Json>,
-    custom_tools: &mut HashSet<String>,
+    registry: &mut ToolRegistry,
     prefix: Option<&str>,
 ) {
     let Some(obj) = item.as_object() else {
@@ -108,12 +164,21 @@ fn translate_tool(
                 let mut f = func.clone();
                 if let (Some(pfx), Some(name)) = (prefix, f.get("name").and_then(Json::as_str)) {
                     let full = format!("{pfx}.{name}");
+                    registry
+                        .namespaced_tools
+                        .insert(full.clone(), (pfx.to_owned(), name.to_owned()));
                     f.insert("name".into(), Json::String(full));
                 }
                 out.push(json!({"type": "function", "function": Json::Object(f)}));
             } else if let Some(raw_name) = obj.get("name").and_then(Json::as_str) {
                 let name = match prefix {
-                    Some(pfx) => format!("{pfx}.{raw_name}"),
+                    Some(pfx) => {
+                        let full = format!("{pfx}.{raw_name}");
+                        registry
+                            .namespaced_tools
+                            .insert(full.clone(), (pfx.to_owned(), raw_name.to_owned()));
+                        full
+                    }
                     None => raw_name.to_owned(),
                 };
                 let mut f = Map::new();
@@ -138,10 +203,16 @@ fn translate_tool(
         "custom" => {
             if let Some(raw_name) = obj.get("name").and_then(Json::as_str) {
                 let name = match prefix {
-                    Some(pfx) => format!("{pfx}.{raw_name}"),
+                    Some(pfx) => {
+                        let full = format!("{pfx}.{raw_name}");
+                        registry
+                            .namespaced_tools
+                            .insert(full.clone(), (pfx.to_owned(), raw_name.to_owned()));
+                        full
+                    }
                     None => raw_name.to_owned(),
                 };
-                custom_tools.insert(name.clone());
+                registry.custom_tools.insert(name.clone());
                 let mut f = Map::new();
                 f.insert("name".into(), Json::String(name));
                 if let Some(desc) = obj.get("description") {
@@ -164,7 +235,7 @@ fn translate_tool(
             let ns = obj.get("name").and_then(Json::as_str);
             if let Some(inner) = obj.get("tools").and_then(Json::as_array) {
                 for t in inner {
-                    translate_tool(t, out, custom_tools, ns);
+                    translate_tool(t, out, registry, ns);
                 }
             }
         }
@@ -249,7 +320,15 @@ pub fn parse_request(body: &Json) -> Result<PreparedResponses, Reply> {
                             .or_else(|| io.get("id"))
                             .and_then(Json::as_str)
                             .unwrap_or("call_0");
-                        let name = io.get("name").and_then(Json::as_str).unwrap_or("");
+                        let raw_name = io.get("name").and_then(Json::as_str).unwrap_or("");
+                        let name = match io
+                            .get("namespace")
+                            .and_then(Json::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(ns) => format!("{ns}.{raw_name}"),
+                            None => raw_name.to_owned(),
+                        };
                         let arguments = match io.get("arguments") {
                             Some(Json::String(s)) => s.clone(),
                             Some(v) => v.to_string(),
@@ -270,7 +349,15 @@ pub fn parse_request(body: &Json) -> Result<PreparedResponses, Reply> {
                             .or_else(|| io.get("id"))
                             .and_then(Json::as_str)
                             .unwrap_or("call_0");
-                        let name = io.get("name").and_then(Json::as_str).unwrap_or("");
+                        let raw_name = io.get("name").and_then(Json::as_str).unwrap_or("");
+                        let name = match io
+                            .get("namespace")
+                            .and_then(Json::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(ns) => format!("{ns}.{raw_name}"),
+                            None => raw_name.to_owned(),
+                        };
                         let raw_in = io.get("input").and_then(Json::as_str).unwrap_or("");
                         let arguments = json!({"input": raw_in}).to_string();
                         push_assistant_tool_call(
@@ -356,11 +443,11 @@ pub fn parse_request(body: &Json) -> Result<PreparedResponses, Reply> {
         }
     }
 
-    let mut custom_tools = HashSet::new();
+    let mut registry = ToolRegistry::default();
     if let Some(tools) = obj.get("tools").and_then(Json::as_array) {
         let mut out_tools = Vec::new();
         for t in tools {
-            translate_tool(t, &mut out_tools, &mut custom_tools, None);
+            translate_tool(t, &mut out_tools, &mut registry, None);
         }
         if !out_tools.is_empty() {
             chat.insert("tools".into(), Json::Array(out_tools));
@@ -391,7 +478,7 @@ pub fn parse_request(body: &Json) -> Result<PreparedResponses, Reply> {
     Ok(PreparedResponses {
         chat_body: Json::Object(chat),
         stream,
-        custom_tools,
+        tools: registry,
         prompt_cache_key,
         requested_model,
     })
@@ -455,7 +542,7 @@ fn build_output_items(
     reasoning: &str,
     content: &str,
     tool_calls: &[(String, String, String)],
-    custom_tools: &HashSet<String>,
+    tools: &ToolRegistry,
 ) -> Vec<Json> {
     let mut items = Vec::new();
     if !reasoning.is_empty() {
@@ -485,25 +572,12 @@ fn build_output_items(
         } else {
             call_id.clone()
         };
-        if custom_tools.contains(name) {
-            items.push(json!({
-                "id": format!("ctc_{resp_id}_{idx}"),
-                "type": "custom_tool_call",
-                "status": "completed",
-                "call_id": cid,
-                "name": name,
-                "input": extract_custom_input(arguments),
-            }));
+        let item_id = if tools.custom_tools.contains(name) {
+            format!("ctc_{resp_id}_{idx}")
         } else {
-            items.push(json!({
-                "id": format!("fc_{resp_id}_{idx}"),
-                "type": "function_call",
-                "status": "completed",
-                "call_id": cid,
-                "name": name,
-                "arguments": arguments,
-            }));
-        }
+            format!("fc_{resp_id}_{idx}")
+        };
+        items.push(tools.tool_call_item(&item_id, &cid, name, arguments, "completed"));
     }
     items
 }
@@ -543,7 +617,7 @@ fn build_response_object(
     Json::Object(obj)
 }
 
-pub fn chat_json_to_response(chat: &Json, custom_tools: &HashSet<String>) -> Json {
+pub fn chat_json_to_response(chat: &Json, tools: &ToolRegistry) -> Json {
     let resp_id = to_resp_id(chat.get("id").and_then(Json::as_str).unwrap_or(""));
     let created_at = chat
         .get("created")
@@ -593,7 +667,7 @@ pub fn chat_json_to_response(chat: &Json, custom_tools: &HashSet<String>) -> Jso
             calls.push((cid, name, arguments));
         }
     }
-    let output = build_output_items(&resp_id, reasoning, content, &calls, custom_tools);
+    let output = build_output_items(&resp_id, reasoning, content, &calls, tools);
     build_response_object(
         &resp_id,
         created_at,
@@ -630,7 +704,7 @@ struct StreamToolAcc {
 pub fn bridge_chat_stream(
     mut rx: mpsc::Receiver<String>,
     fallback_model: String,
-    custom_tools: HashSet<String>,
+    tools: ToolRegistry,
 ) -> mpsc::Receiver<String> {
     let (tx, out_rx) = mpsc::channel::<String>(64);
     tokio::spawn(async move {
@@ -988,31 +1062,19 @@ pub fn bridge_chat_stream(
                                     if entry.call_id.is_empty() {
                                         entry.call_id = format!("call_{resp_id}_{idx}");
                                     }
-                                    let is_custom = custom_tools.contains(&entry.name);
+                                    let is_custom = tools.custom_tools.contains(&entry.name);
                                     entry.item_id = if is_custom {
                                         format!("ctc_{resp_id}_{idx}")
                                     } else {
                                         format!("fc_{resp_id}_{idx}")
                                     };
-                                    let item = if is_custom {
-                                        json!({
-                                            "id": entry.item_id,
-                                            "type": "custom_tool_call",
-                                            "status": "in_progress",
-                                            "call_id": entry.call_id,
-                                            "name": entry.name,
-                                            "input": "",
-                                        })
-                                    } else {
-                                        json!({
-                                            "id": entry.item_id,
-                                            "type": "function_call",
-                                            "status": "in_progress",
-                                            "call_id": entry.call_id,
-                                            "name": entry.name,
-                                            "arguments": "",
-                                        })
-                                    };
+                                    let item = tools.tool_call_item(
+                                        &entry.item_id,
+                                        &entry.call_id,
+                                        &entry.name,
+                                        "",
+                                        "in_progress",
+                                    );
                                     if !send_ev(
                                         &tx,
                                         "response.output_item.added",
@@ -1028,7 +1090,7 @@ pub fn bridge_chat_stream(
                                 if !args.is_empty() {
                                     entry.arguments.push_str(args);
                                     if entry.opened
-                                        && !custom_tools.contains(&entry.name)
+                                        && !tools.custom_tools.contains(&entry.name)
                                         && !send_ev(
                                             &tx,
                                             "response.function_call_arguments.delta",
@@ -1168,7 +1230,7 @@ pub fn bridge_chat_stream(
             if acc.closed || acc.name.is_empty() {
                 continue;
             }
-            let is_custom = custom_tools.contains(&acc.name);
+            let is_custom = tools.custom_tools.contains(&acc.name);
             if !acc.opened {
                 acc.output_index = next_output_index;
                 next_output_index += 1;
@@ -1180,25 +1242,8 @@ pub fn bridge_chat_stream(
                 } else {
                     format!("fc_{resp_id}_{idx}")
                 };
-                let added = if is_custom {
-                    json!({
-                        "id": acc.item_id,
-                        "type": "custom_tool_call",
-                        "status": "in_progress",
-                        "call_id": acc.call_id,
-                        "name": acc.name,
-                        "input": "",
-                    })
-                } else {
-                    json!({
-                        "id": acc.item_id,
-                        "type": "function_call",
-                        "status": "in_progress",
-                        "call_id": acc.call_id,
-                        "name": acc.name,
-                        "arguments": "",
-                    })
-                };
+                let added =
+                    tools.tool_call_item(&acc.item_id, &acc.call_id, &acc.name, "", "in_progress");
                 if !send_ev(
                     &tx,
                     "response.output_item.added",
@@ -1211,7 +1256,15 @@ pub fn bridge_chat_stream(
                 }
                 acc.opened = true;
             }
-            let done_item = if is_custom {
+            let (local_name, _) = tools.resolve_output(&acc.name);
+            let done_item = tools.tool_call_item(
+                &acc.item_id,
+                &acc.call_id,
+                &acc.name,
+                &acc.arguments,
+                "completed",
+            );
+            if is_custom {
                 let raw_in = extract_custom_input(&acc.arguments);
                 if !send_ev(
                     &tx,
@@ -1227,39 +1280,21 @@ pub fn bridge_chat_stream(
                 {
                     return;
                 }
+            } else if !send_ev(
+                &tx,
+                "response.function_call_arguments.done",
                 json!({
-                    "id": acc.item_id,
-                    "type": "custom_tool_call",
-                    "status": "completed",
-                    "call_id": acc.call_id,
-                    "name": acc.name,
-                    "input": raw_in,
-                })
-            } else {
-                if !send_ev(
-                    &tx,
-                    "response.function_call_arguments.done",
-                    json!({
-                        "item_id": acc.item_id,
-                        "output_index": acc.output_index,
-                        "name": acc.name,
-                        "arguments": acc.arguments,
-                    }),
-                    &mut seq,
-                )
-                .await
-                {
-                    return;
-                }
-                json!({
-                    "id": acc.item_id,
-                    "type": "function_call",
-                    "status": "completed",
-                    "call_id": acc.call_id,
-                    "name": acc.name,
+                    "item_id": acc.item_id,
+                    "output_index": acc.output_index,
+                    "name": local_name,
                     "arguments": acc.arguments,
-                })
-            };
+                }),
+                &mut seq,
+            )
+            .await
+            {
+                return;
+            }
             if !send_ev(
                 &tx,
                 "response.output_item.done",
@@ -1412,7 +1447,7 @@ mod tests {
             }],
             "usage": {"prompt_tokens": 120, "completion_tokens": 15, "total_tokens": 135}
         });
-        let resp = chat_json_to_response(&chat, &HashSet::new());
+        let resp = chat_json_to_response(&chat, &ToolRegistry::default());
         assert_eq!(resp["id"], "resp_42");
         assert_eq!(resp["object"], "response");
         assert_eq!(resp["status"], "completed");
@@ -1455,7 +1490,7 @@ mod tests {
         tx.send("data: [DONE]\n\n".into()).await.unwrap();
         drop(tx);
 
-        let mut out_rx = bridge_chat_stream(rx, "fallback".into(), HashSet::new());
+        let mut out_rx = bridge_chat_stream(rx, "fallback".into(), ToolRegistry::default());
         let mut all = String::new();
         while let Some(b) = out_rx.recv().await {
             all.push_str(&b);
@@ -1481,7 +1516,7 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        let mut out_rx = bridge_chat_stream(rx, "test-model".into(), HashSet::new());
+        let mut out_rx = bridge_chat_stream(rx, "test-model".into(), ToolRegistry::default());
         let mut all = String::new();
         while let Some(b) = out_rx.recv().await {
             all.push_str(&b);
@@ -1495,10 +1530,55 @@ mod tests {
     #[tokio::test]
     async fn drops_upstream_receiver_immediately_when_downstream_closes() {
         let (tx, rx) = mpsc::channel::<String>(4);
-        let out_rx = bridge_chat_stream(rx, "test-model".into(), HashSet::new());
+        let out_rx = bridge_chat_stream(rx, "test-model".into(), ToolRegistry::default());
         drop(out_rx);
         tokio::time::timeout(std::time::Duration::from_secs(2), tx.closed())
             .await
             .expect("upstream receiver should drop on downstream close");
+    }
+
+    #[test]
+    fn roundtrips_namespaced_tool_calls() {
+        let req = json!({
+            "model": "qwen4-35b-a3b-local",
+            "tools": [{
+                "type": "namespace",
+                "name": "mcp_ns",
+                "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object"}}]
+            }],
+            "input": [
+                {"type": "message", "role": "user", "content": "ping"},
+                {"type": "function_call", "call_id": "c1", "namespace": "mcp_ns", "name": "ping", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "pong"}
+            ]
+        });
+        let prep = parse_request(&req).ok().unwrap();
+        assert_eq!(
+            prep.chat_body["messages"][1]["tool_calls"][0]["function"]["name"],
+            "mcp_ns.ping"
+        );
+        let chat = json!({
+            "id": "chatcmpl-ns",
+            "created": 1700000002u64,
+            "model": "qwen4-35b-a3b-local",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_ns",
+                        "type": "function",
+                        "function": {"name": "mcp_ns.ping", "arguments": "{}"}
+                    }]
+                }
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+        });
+        let resp = chat_json_to_response(&chat, &prep.tools);
+        assert_eq!(resp["output"][0]["type"], "function_call");
+        assert_eq!(resp["output"][0]["namespace"], "mcp_ns");
+        assert_eq!(resp["output"][0]["name"], "ping");
     }
 }
