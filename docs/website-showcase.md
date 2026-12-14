@@ -1,89 +1,76 @@
 # oxe
 
 ## Homepage
-### Local AI on Snapdragon X
-Run local coding and 35B MoE models on 16 GiB and 32 GiB Snapdragon X laptops and mini PCs—up to 6.3× faster than `llama.cpp` on cold code edits and up to 7.0×–9.2× faster on warm repeated-prompt edits, strictly lossless. Optimized for Omarchy Linux.
+### Code and create locally
+Run models on Snapdragon X Linux or Apple Silicon with macOS or Linux. On M4 Pro, oxe finished a cold Qwen4 edit in 4.97 s against 6.14 s for llama.cpp Metal. On Snapdragon, generate a local image and pick up the same chat.
 
 [Explore oxe](/oxe)
 
 ## Hero
-### Run local AI on your Snapdragon PC
-Run local models on 16 GiB and 32 GiB Snapdragon X laptops and mini PCs with one-line install and an OpenAI-compatible API. On 12-core Snapdragon X Elite, `oxe v0.6.0` hits 105.3 tok/s on cold Qwen4-35B-A3B code edits (6.3× `llama.cpp`) and up to 204.7 tok/s on warm repeated-prompt MiniCPM5-15B edits (7.0× `llama.cpp`)—100% lossless—while keeping a 1M-token context cache under 1 GiB of RAM.
+### Edit code on your own hardware
+Run local AI on Snapdragon X Linux and Apple Silicon with macOS or Linux. On M4 Pro, a cold Qwen4 edit took **4.97 s** with oxe strict versus **6.14 s** with llama.cpp Metal.
 
 - [Get started](#quickstart)
-- [See the benchmarks](#benchmarks)
+- [Compare hardware](#benchmarks)
 
 ## Benchmarks
-### Prompt and generation speed on Snapdragon X
-Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and 8-core Snapdragon X Plus (`X1P42100`) against upstream `llama.cpp` (`a4b2f3b`, `-DGGML_NATIVE=ON`) running the exact same GGUF files, prompts, and zero-swap cgroup (`MemorySwapMax=0`). Strict mode is the default and verified 106/106 (100%) exact SHA-256 identical to unspeculated output.
+### Find your chip
+Compare whole-prompt prefill and edit decode in tokens per second. Higher is faster. Strict is lossless by default. The optional fast and turbo modes can change text. [How we measured](#methodology)
 
 ```oxe-benchmarks
 {
   "hardwareTiers": {
-    "title": "Choose by RAM",
+    "title": "Choose a model for your RAM",
     "tiers": [
       {
-        "title": "16 GiB Snapdragon X laptops and mini PCs",
-        "detail": "Everyday coding, 64K–256K zero-swap context, concurrent batching, and up to 1M-token streamed context",
+        "title": "16 GiB · Apple M2 on Linux",
+        "detail": "Start with a resident coding model. Leave room for your editor and OS.",
         "capacityGiB": 16,
         "models": [
           {
             "name": "MiniCPM5-15B-A2.5B",
             "ram": {
-              "minGiB": 11.13,
-              "maxGiB": 13.19,
-              "basis": "Reported peak VmHWM · 16K–256K configured ctx (2.1K prompt populated; excludes driver allocs) · oxe v0.6.0"
+              "minGiB": 10.55,
+              "maxGiB": 10.55,
+              "basis": "v0.7.0 peak process VmHWM · 16K context · serial summaries, prose and edits across draft modes. Excludes external driver allocations."
             },
-            "detail": "Resident weights for daily coding on 12-core X Elite and 8-core X Plus (Q4_K_M + DSpark, strict default + :fast/:turbo, Hexagon NPU prefill, MemorySwapMax=0): in v0.6.0 reached 204.7 tok/s strictly lossless warm code edit on X Elite 12c (7.03x llama.cpp) and 176.9 on X Plus 8c, 140.0 :fast cold edit, 95.1 :turbo fresh Rust, 692.4 strict / 722.8 plain 2.1K prefill (5.64x–5.89x llama.cpp), and 111.0 tok/s aggregate 8-slot batched speculative decode (100% exact SHA-256). Validated 256K configured context (Q8_0 K / Q4_0 V, 2,129 input + 64 output populated, VmHWM excluding separate driver allocations) at 12.74–13.19 GiB with 0 KiB swap (full-window occupancy not tested).",
+            "detail": "Q4_K_M + DSpark · general coding",
             "evidence": {
-              "label": "See the v0.6.0 MiniCPM5 dual-silicon showcase",
-              "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
+              "label": "View memory measurements",
+              "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
             }
           },
           {
             "name": "Nanbeige4.3-3B",
             "ram": {
-              "minGiB": 7.26,
-              "maxGiB": 7.35,
-              "basis": "Reported peak VmHWM · 16K context · oxe v0.6.0"
+              "minGiB": 6.2,
+              "maxGiB": 6.2,
+              "basis": "v0.7.0 peak process VmHWM · 16K context · serial summaries, prose and edits across draft modes. Excludes external driver allocations."
             },
-            "detail": "Compact resident model (Q6_K + DFlash2, 16K configured context) that leaves over 8 GiB free on 16 GiB systems. In v0.6.0 on 12-core X Elite, 2.4K prefill reached 413.6 tok/s strict and 441.6 tok/s on :turbo (strict prefill arithmetic; 5.82x–6.21x llama.cpp; Wave 20 W8A8 hit 361.5 tok/s), cold code edit reached 50.7 tok/s strict, and warm code edit reached 94.2 tok/s strict (9.24x llama.cpp) and 97.2 tok/s :fast (9.53x llama.cpp).",
+            "detail": "Q6_K + DFlash2 · smaller working set",
             "evidence": {
-              "label": "See the v0.6.0 Nanbeige results",
-              "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
-            }
-          },
-          {
-            "name": "Qwen4-35B-A3B with SSD streaming",
-            "ram": {
-              "minGiB": 9.1,
-              "maxGiB": 9.1,
-              "basis": "Reported peak VmHWM · 1M configured context · 16 GiB cgroup · oxe v0.5.18"
-            },
-            "detail": "Qwen4-35B-A3B UD-Q4_K_S + DFlash2-BF16 (strict mode, Hexagon device prefill) streaming cold experts from NVMe (86/256 resident) with 1,048,576-token configured context paged to SSD (898.32 MiB cache RAM). Verified in v0.5.18 on 12-core X Elite inside MemoryMax=13G, MemorySwapMax=0 on a 1,306-token uncached Rust prompt -> 75 output tokens at 88.5 tok/s prefill and 16.1 tok/s decode (generated Rust passed 729/729 tests), leaving roughly 6.9 GiB free.",
-            "evidence": {
-              "label": "See the verified v0.5.18 16 GiB 1M-context measurement",
-              "url": "https://github.com/oxstack/oxe/blob/v0.5.18/README.md#L86-L97"
+              "label": "View memory measurements",
+              "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
             }
           }
         ]
       },
       {
-        "title": "32 GiB Snapdragon X laptops and mini PCs",
-        "detail": "Full 256/256 resident 35B MoE flagship with 2 GiB Hexagon CMA and 1M SSD-paged context",
+        "title": "32 GiB · Snapdragon X Elite",
+        "detail": "Keep all 256 Qwen4 experts resident with 2 GiB CMA.",
         "capacityGiB": 32,
         "models": [
           {
             "name": "Qwen4-35B-A3B",
             "ram": {
-              "minGiB": 21.49,
-              "maxGiB": 22.05,
-              "basis": "Reported peak VmHWM · 16K context · 256/256 resident · oxe v0.6.0"
+              "minGiB": 22.1,
+              "maxGiB": 22.1,
+              "basis": "v0.7.0 peak process VmHWM · 16K context · serial summaries, prose and edits across draft modes. Excludes external driver allocations."
             },
-            "detail": "Run the 35B MoE flagship with all 256/256 experts resident and 331 W8 NPU device linears enabled via 2 GiB CMA (22.05 GiB peak VmHWM on X Elite 12c, 21.49 GiB on X Plus 8c; 22–23 GiB at 1M SSD-paged context verified in v0.5.18). In v0.6.0 reached 266.8 strict / 338.0 :fast / 354.3 :turbo tok/s on 5.5K prefill (strict prefill arithmetic; 4.78x–6.35x llama.cpp), 44.3 strict / 64.1 :turbo fresh Rust, 105.3 strict / 130.8 :fast cold edit (6.34x–7.88x llama.cpp), and 137.3 strict / 145.8 :turbo warm edit (8.27x–8.78x llama.cpp).",
+            "detail": "UD-Q4_K_S + DFlash2 BF16 · device prefill",
             "evidence": {
-              "label": "See the v0.6.0 Qwen4 dual-silicon showcase",
-              "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
+              "label": "View memory measurements",
+              "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
             }
           }
         ]
@@ -91,19 +78,35 @@ Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and
     ],
     "groups": [
       {
-        "id": "everyday",
-        "title": "Everyday coding on 16 GiB"
+        "id": "elite",
+        "title": "Snapdragon X Elite 12c",
+        "detail": "Linux · Hexagon prefill. All 20 strict responses matched plain. The CPU reference comes from the earlier Snapdragon suite. This run timed plain oxe as its control.",
+        "intent": "Run a resident 35B model"
       },
       {
-        "id": "flagship",
-        "title": "35B performance on 32 GiB"
+        "id": "plus",
+        "title": "Snapdragon X Plus 8c",
+        "detail": "Linux · Preview build 329009e. Strict matched 194/194 controls including batch slots. On the Qwen4 summary follow-up, llama.cpp CPU led 16.7 to 12.4 tok/s.",
+        "intent": "Compare coding workloads on eight cores"
+      },
+      {
+        "id": "m4",
+        "title": "Apple M4 Pro · macOS",
+        "detail": "CPU with eligible SME2 · 15/15 strict matches. Metal led every summary prefill. Qwen4 cold edits finished in 4.97 s on oxe versus 6.14 s on Metal. Metal finished cold MiniCPM5 and Nanbeige edits first.",
+        "intent": "Choose between CPU and Metal"
+      },
+      {
+        "id": "m2",
+        "title": "Apple M2 · Linux",
+        "detail": "CPU · 14/14 strict matches. Archived llama.cpp Vulkan runs offloaded 16/29 MiniCPM5 layers and all 45 Nanbeige layers. Both relaxed modes changed all 14 responses.",
+        "intent": "Code within 16 GiB"
       }
     ]
   },
   "schemaVersion": 1,
-  "release": "v0.6.0",
-  "releaseLabel": "Measured with oxe v0.6.0",
-  "sourceLabel": "View this page’s source on GitHub",
+  "release": "v0.7.0",
+  "releaseLabel": "oxe v0.7.0 · hardware preview",
+  "sourceLabel": "View the data behind this page",
   "memoryComparison": {
     "title": "What fits in 32 GiB?",
     "context": "Total engine RAM at 1M-token context · Qwen4-35B-A3B UD-Q4_K_S · verified in oxe v0.5.18",
@@ -135,201 +138,703 @@ Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and
     "cache": {
       "label": "of RAM for the context cache",
       "mib": 868.7,
-      "detail": "OXE keeps the attention index and frequently used cache pages in RAM. It reads the remaining pages from an NVMe SSD as needed."
+      "detail": "The attention index and hot pages stay in RAM. Cold pages live on NVMe. The paged attention check matched the in-memory reference bit for bit. The configured context describes capacity.",
+      "fp16GiB": 19.7
     },
     "evidence": {
       "label": "See the v0.5.18 1M-context memory breakdown",
-      "url": "https://github.com/oxstack/oxe/blob/v0.5.18/README.md#L88-L96"
+      "url": "https://github.com/oxstack/oxe/blob/b019b8c8db4b0bbfcad5f2d2afaafa4f710d8d26/README.md#L88-L96"
     }
   },
   "charts": [
     {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "MiniCPM5 · prefill",
+      "context": "2,129 fresh → 64 · Q4_K_M",
       "metric": "prefill",
-      "title": "MiniCPM5-15B-A2.5B whole-prompt prefill (2.1K Rust)",
-      "buyerGroup": "everyday",
-      "ramBadge": "Fits in 16 GiB · 11.97–12.22 GiB peak VmHWM",
-      "context": "MiniCPM5-15B-A2.5B Q4_K_M · 2,129-token uncached Rust prompt · Hexagon v73 HMX strict W8 (ub=4096, cma=2G)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 strict (12-core X Elite: 692.4 strict / 722.8 plain)", "value": 692.4, "highlight": true },
-        { "label": "oxe v0.6.0 strict (8-core X Plus: 562.8 strict / 684.5 plain)", "value": 562.8 },
-        { "label": "llama.cpp (Oryon CPU baseline)", "value": 122.7 }
+        {
+          "label": "oxe strict",
+          "value": 700.9,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 785.0,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 748.6,
+          "highlight": false
+        },
+        {
+          "label": "oxe plain",
+          "value": 757.3,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU¹",
+          "value": 122.7,
+          "highlight": false
+        }
       ],
       "evidence": {
-        "label": "See the v0.6.0 dual-silicon showcase",
-        "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
       }
     },
     {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "MiniCPM5 · warm edit",
+      "context": "983 cached → 192 · Q4_K_M",
       "metric": "decode",
-      "title": "MiniCPM5-15B-A2.5B warm code-edit generation",
-      "buyerGroup": "everyday",
-      "ramBadge": "Fits in 16 GiB · 7.03x llama.cpp lossless",
-      "context": "MiniCPM5-15B-A2.5B Q4_K_M · 192-token Rust refactor · 100% exact strict SHA-256 on both 12-core X Elite and 8-core X Plus",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 strict (12-core X Elite, 100% lossless)", "value": 204.7, "highlight": true },
-        { "label": "oxe v0.6.0 strict (8-core X Plus, 100% lossless)", "value": 176.9 },
-        { "label": "llama.cpp (Oryon CPU baseline)", "value": 29.1 }
+        {
+          "label": "oxe strict",
+          "value": 216.8,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 178.3,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 174.0,
+          "highlight": false
+        },
+        {
+          "label": "oxe plain",
+          "value": 48.9,
+          "highlight": false
+        }
       ],
       "evidence": {
-        "label": "See the v0.6.0 dual-silicon showcase",
-        "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
       }
     },
     {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "Qwen4 · cold edit",
+      "context": "985 fresh → 192 · UD-Q4_K_S",
       "metric": "decode",
-      "title": "MiniCPM5-15B-A2.5B fresh Rust code generation",
-      "buyerGroup": "everyday",
-      "ramBadge": "Fits in 16 GiB · 11.97–12.22 GiB VmHWM (16K ctx)",
-      "context": "MiniCPM5-15B-A2.5B Q4_K_M · 160-token uncached Rust LRU implementation · strict default vs zero-reload :fast and :turbo",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 :turbo (8-core X Plus 95.1 / 12-core X Elite 91.6, zero-reload)", "value": 95.1, "highlight": true },
-        { "label": "oxe v0.6.0 :fast (12-core X Elite 85.7 / 8-core X Plus 83.2, zero-reload)", "value": 85.7 },
-        { "label": "oxe v0.6.0 strict (8-core X Plus 67.4 / 12-core X Elite 61.4, lossless)", "value": 67.4 },
-        { "label": "llama.cpp (Oryon CPU baseline)", "value": 47.8 }
+        {
+          "label": "oxe strict",
+          "value": 124.8,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 90.8,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 107.6,
+          "highlight": false
+        },
+        {
+          "label": "oxe plain",
+          "value": 30.8,
+          "highlight": false
+        }
       ],
       "evidence": {
-        "label": "See the v0.6.0 dual-silicon showcase",
-        "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-PLUS-SHOWCASE.md"
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
       }
     },
     {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "Qwen4 · warm edit",
+      "context": "985 cached → 192 · UD-Q4_K_S",
       "metric": "decode",
-      "title": "MiniCPM5-15B-A2.5B 8-slot concurrent batched decode",
-      "buyerGroup": "everyday",
-      "ramBadge": "Fits in 16 GiB · 10.4–11.0 GiB peak VmHWM",
-      "context": "MiniCPM5-15B-A2.5B Q4_K_M · B=8 simultaneous HTTP clients (aggregate tok/s incl. prefill & HTTP, 100% exact strict SHA-256 across all 30/30 slots per host)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 strict B=8 (12-core X Elite, 13.9 tok/s/slot, 100% exact)", "value": 111.0, "highlight": true },
-        { "label": "oxe v0.6.0 strict B=8 (8-core X Plus, 12.7 tok/s/slot, 100% exact)", "value": 101.2 },
-        { "label": "oxe v0.6.0 strict B=1 serial baseline (12-core X Elite)", "value": 55.7 }
+        {
+          "label": "oxe strict",
+          "value": 139.5,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 109.8,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 115.5,
+          "highlight": false
+        },
+        {
+          "label": "oxe plain",
+          "value": 31.5,
+          "highlight": false
+        }
       ],
       "evidence": {
-        "label": "See the v0.6.0 HTTP batching results",
-        "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
       }
     },
     {
+      "buyerGroup": "plus",
+      "ramBadge": "32 GiB · Linux · preview",
+      "title": "MiniCPM5 · prefill",
+      "context": "2,129 fresh → 64 · Q4_K_M",
       "metric": "prefill",
-      "title": "Nanbeige4.3-3B whole-prompt prefill (2.4K Rust)",
-      "buyerGroup": "everyday",
-      "ramBadge": "Fits in 16 GiB · 7.26–7.35 GiB peak VmHWM",
-      "context": "Nanbeige4.3-3B Q6_K · 2,414-token uncached Rust prompt · Hexagon v73 HMX Wave 20 (ub=4096)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 :turbo (12-core X Elite, strict prefill arithmetic)", "value": 441.6, "highlight": true },
-        { "label": "oxe v0.6.0 strict (12-core X Elite 413.6 / 8-core X Plus 354.5)", "value": 413.6 },
-        { "label": "llama.cpp (Oryon CPU baseline)", "value": 71.1 }
+        {
+          "label": "oxe strict",
+          "value": 576.1,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 643.7,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 671.0,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 118.6,
+          "highlight": false
+        }
       ],
       "evidence": {
-        "label": "See the v0.6.0 Nanbeige showcase",
-        "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/0a9b320e069641c141bd150878b8067ce9dbc2ea/docs/lab-notes/V070-X-PLUS-SHOWCASE.md"
       }
     },
     {
+      "buyerGroup": "plus",
+      "ramBadge": "32 GiB · Linux · preview",
+      "title": "MiniCPM5 · warm edit",
+      "context": "983 cached → 192 · Q4_K_M",
       "metric": "decode",
-      "title": "Nanbeige4.3-3B warm code-edit generation",
-      "buyerGroup": "everyday",
-      "ramBadge": "Fits in 16 GiB · 9.24x–9.53x llama.cpp",
-      "context": "Nanbeige4.3-3B Q6_K · 7.26–7.35 GiB VmHWM · 192-token Rust refactor · zero-reload :fast vs 100% lossless strict",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 :fast (12-core X Elite, zero-reload)", "value": 97.2, "highlight": true },
-        { "label": "oxe v0.6.0 strict (12-core X Elite 94.2 / 8-core X Plus 77.8, lossless)", "value": 94.2 },
-        { "label": "llama.cpp (Oryon CPU baseline)", "value": 10.2 }
+        {
+          "label": "oxe strict",
+          "value": 175.2,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 107.7,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 184.5,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 24.6,
+          "highlight": false
+        }
       ],
       "evidence": {
-        "label": "See the v0.6.0 Nanbeige showcase",
-        "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/0a9b320e069641c141bd150878b8067ce9dbc2ea/docs/lab-notes/V070-X-PLUS-SHOWCASE.md"
       }
     },
     {
+      "buyerGroup": "plus",
+      "ramBadge": "32 GiB · Linux · preview",
+      "title": "Qwen4 · cold edit",
+      "context": "985 fresh → 192 · UD-Q4_K_S",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 92.1,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 104.1,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 108.5,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 16.7,
+          "highlight": false
+        }
+      ],
+      "evidence": {
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/0a9b320e069641c141bd150878b8067ce9dbc2ea/docs/lab-notes/V070-X-PLUS-SHOWCASE.md"
+      }
+    },
+    {
+      "buyerGroup": "plus",
+      "ramBadge": "32 GiB · Linux · preview",
+      "title": "Qwen4 · warm edit",
+      "context": "985 cached → 192 · UD-Q4_K_S",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 105.5,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 121.6,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 122.5,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 11.1,
+          "highlight": false
+        }
+      ],
+      "evidence": {
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/0a9b320e069641c141bd150878b8067ce9dbc2ea/docs/lab-notes/V070-X-PLUS-SHOWCASE.md"
+      }
+    },
+    {
+      "buyerGroup": "m4",
+      "ramBadge": "48 GiB · macOS",
+      "title": "MiniCPM5 · prefill",
+      "context": "2,129 fresh → 64 · Q4_K_M",
       "metric": "prefill",
-      "title": "Qwen4-35B-A3B whole-prompt prefill (5.5K Rust)",
-      "buyerGroup": "flagship",
-      "ramBadge": "32 GiB benchmark · 16 GiB streaming option",
-      "context": "Qwen4-35B-A3B UD-Q4_K_S · 5,548-token uncached Rust prompt · 256/256 resident experts + 331 W8 NPU linears (cma=2G, strict lossless prefill)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 :turbo (12-core X Elite, strict prefill arithmetic, 15.7 s prefill)", "value": 354.3, "highlight": true },
-        { "label": "oxe v0.6.0 :fast (8-core X Plus, strict prefill arithmetic)", "value": 312.6 },
-        { "label": "oxe v0.6.0 strict (12-core X Elite 266.8 / 8-core X Plus 200.6)", "value": 266.8 },
-        { "label": "llama.cpp (Oryon CPU baseline, 99.5 s prefill)", "value": 55.8 }
+        {
+          "label": "oxe strict",
+          "value": 323.7,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 344.3,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 327.3,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 180.3,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp Metal",
+          "value": 820.9,
+          "highlight": false
+        }
       ],
       "evidence": {
-        "label": "See the v0.6.0 Qwen4 showcase",
-        "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md"
       }
     },
     {
+      "buyerGroup": "m4",
+      "ramBadge": "48 GiB · macOS",
+      "title": "MiniCPM5 · warm edit",
+      "context": "983 cached → 192 · Q4_K_M",
       "metric": "decode",
-      "title": "Qwen4-35B-A3B warm code-edit generation",
-      "buyerGroup": "flagship",
-      "ramBadge": "32 GiB benchmark · 8.27x–8.78x llama.cpp",
-      "context": "Qwen4-35B-A3B UD-Q4_K_S · 192-token Rust refactor · 256/256 resident + 2.83–3.02 ms warm snapshot reuse (0 major faults) + Tree-DFlash2 (strict vs :turbo)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 :turbo (12-core X Elite 145.8 / 8-core X Plus 130.7, zero-reload)", "value": 145.8, "highlight": true },
-        { "label": "oxe v0.6.0 strict (12-core X Elite 137.3 / 8-core X Plus 122.1, lossless)", "value": 137.3 },
-        { "label": "llama.cpp (Oryon CPU baseline)", "value": 16.6 }
+        {
+          "label": "oxe strict",
+          "value": 207.1,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 175.4,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 170.2,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 71.4,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp Metal",
+          "value": 93.1,
+          "highlight": false
+        }
       ],
       "evidence": {
-        "label": "See the v0.6.0 Qwen4 showcase",
-        "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md"
       }
     },
     {
+      "buyerGroup": "m4",
+      "ramBadge": "48 GiB · macOS",
+      "title": "Qwen4 · cold edit",
+      "context": "985 fresh → 192 · UD-Q4_K_S",
       "metric": "decode",
-      "title": "Qwen4-35B-A3B cold code-edit & fresh Rust generation",
-      "buyerGroup": "flagship",
-      "ramBadge": "32 GiB benchmark · 16 GiB streaming option",
-      "context": "Qwen4-35B-A3B UD-Q4_K_S · uncached 192-token Rust refactor (cold edit: 105.3 strict / 130.8 :fast vs 16.6 llama.cpp) and 160-token fresh Rust LRU (44.3 strict / 64.1 :turbo vs 22.5 llama.cpp)",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.6.0 :fast cold edit (12-core X Elite, 7.88x llama.cpp)", "value": 130.8, "highlight": true },
-        { "label": "oxe v0.6.0 strict cold edit (12-core X Elite 105.3 / 8-core X Plus 92.4, lossless)", "value": 105.3 },
-        { "label": "oxe v0.6.0 :turbo fresh Rust (12-core X Elite 64.1 / strict 44.3 vs 22.5 llama.cpp)", "value": 64.1 },
-        { "label": "llama.cpp cold edit (Oryon CPU baseline)", "value": 16.6 }
+        {
+          "label": "oxe strict",
+          "value": 147.9,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 150.7,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 163.0,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 41.6,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp Metal",
+          "value": 43.1,
+          "highlight": false
+        }
       ],
       "evidence": {
-        "label": "See the v0.6.0 Qwen4 showcase",
-        "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md"
+      }
+    },
+    {
+      "buyerGroup": "m4",
+      "ramBadge": "48 GiB · macOS",
+      "title": "Qwen4 · warm edit",
+      "context": "985 cached → 192 · UD-Q4_K_S",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 160.2,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 162.7,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 167.7,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 42.0,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp Metal",
+          "value": 42.8,
+          "highlight": false
+        }
+      ],
+      "evidence": {
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md"
+      }
+    },
+    {
+      "buyerGroup": "m2",
+      "ramBadge": "16 GiB · Linux",
+      "title": "MiniCPM5 · prefill",
+      "context": "2,129 fresh → 64 · Q4_K_M",
+      "metric": "prefill",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 156.03,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 150.07,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 151.55,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 55.6,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp Vulkan",
+          "value": 85.08,
+          "highlight": false
+        }
+      ],
+      "evidence": {
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
+      }
+    },
+    {
+      "buyerGroup": "m2",
+      "ramBadge": "16 GiB · Linux",
+      "title": "MiniCPM5 · warm edit",
+      "context": "983 cached → 192 · Q4_K_M",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 85.38,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 36.04,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 73.21,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 18.64,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp Vulkan",
+          "value": 21.37,
+          "highlight": false
+        }
+      ],
+      "evidence": {
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
+      }
+    },
+    {
+      "buyerGroup": "m2",
+      "ramBadge": "16 GiB · Linux",
+      "title": "Nanbeige · prefill",
+      "context": "2,414 fresh → 64 · Q6_K",
+      "metric": "prefill",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 65.56,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 63.07,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 61.2,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 24.22,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp Vulkan",
+          "value": 71.48,
+          "highlight": false
+        }
+      ],
+      "evidence": {
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
+      }
+    },
+    {
+      "buyerGroup": "m2",
+      "ramBadge": "16 GiB · Linux",
+      "title": "Nanbeige · warm edit",
+      "context": "1,066 cached → 192 · Q6_K",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 35.82,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 24.34,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 36.78,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 5.56,
+          "highlight": false
+        },
+        {
+          "label": "llama.cpp Vulkan",
+          "value": 8.87,
+          "highlight": false
+        }
+      ],
+      "evidence": {
+        "label": "Run details and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
       }
     }
-  ]
+  ],
+  "highlights": [
+    {
+      "value": "700.9",
+      "unit": "tok/s",
+      "label": "Strict prefill",
+      "context": "X Elite · MiniCPM5 · 2,129 uncached tokens",
+      "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
+    },
+    {
+      "value": "216.8",
+      "unit": "tok/s",
+      "label": "Warm edit",
+      "context": "X Elite · MiniCPM5 · 983 cached, 192 out",
+      "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
+    },
+    {
+      "value": "3.74",
+      "unit": "×",
+      "label": "Warm edit decode",
+      "context": "M4 Pro · Qwen4 strict vs llama.cpp Metal",
+      "url": "https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md"
+    },
+    {
+      "value": "17.91",
+      "unit": "×",
+      "label": "Faster image request",
+      "context": "X Plus · 256² vs earlier run under load",
+      "url": "https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/docs/lab-notes/WAVE-HMX-IMAGE-10X.md"
+    },
+    {
+      "value": "0.997",
+      "unit": "GiB",
+      "label": "Qwen4 asleep",
+      "context": "X Plus · 39 live positions retained",
+      "url": "https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/docs/lab-notes/WAVE-HMX-IMAGE-10X.md"
+    },
+    {
+      "value": "868.7",
+      "unit": "MiB",
+      "label": "1M-token context",
+      "context": "v0.5.18 · resident cache only",
+      "url": "https://github.com/oxstack/oxe/blob/b019b8c8db4b0bbfcad5f2d2afaafa4f710d8d26/README.md#L88-L96"
+    }
+  ],
+  "handoff": {
+    "title": "Make an image. Keep the conversation.",
+    "detail": "Snapdragon X Plus · 32 GiB · Linux. Four FLUX.2 Klein steps at 256×256 took 19.4799 s including sleep, down from 348.7998 s with compiler load and a different expert quota. A listening image server took 22.5335 s at 512×512 without switching.",
+    "steps": [
+      [
+        "Qwen4 active",
+        "17.369 GiB",
+        "Chat process RSS"
+      ],
+      [
+        "Deep sleep",
+        "0.997 GiB",
+        "1,435.01 ms to sleep"
+      ],
+      [
+        "FLUX.2",
+        "19.48 s",
+        "Image HTTP including sleep"
+      ],
+      [
+        "Qwen4 resumes",
+        "39/39",
+        "Live positions · 1,927.09 ms wake admission"
+      ]
+    ],
+    "url": "https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/docs/lab-notes/WAVE-HMX-IMAGE-10X.md"
+  },
+  "platforms": [
+    "Snapdragon X · Linux",
+    "Apple Silicon · macOS",
+    "Apple Silicon · Linux"
+  ],
+  "verification": "100% of tested strict greedy responses matched plain oxe · X Elite 20/20 · X Plus 194/194 including batch checks · M4 Pro 15/15 · M2 14/14"
 }
 ```
 
 ## Methodology
 ### How we measured
-All `v0.6.0` primary numbers were measured on clean-boot **12-core Qualcomm Snapdragon X Elite (`X1E80100`, 32 GiB LPDDR5X unified RAM, Hexagon v73 HMX Wave 20, `cma=2G`)** and **8-core Qualcomm Snapdragon X Plus (`X1P42100`, 32 GiB LPDDR5X unified RAM, Hexagon v73 HMX Wave 20, `cma=2G`)** under Linux `aarch64` with SCMI MEMLAT active.
+Each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold starts with an empty session. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
 
-- **Matched baseline:** upstream `ggml-org/llama.cpp` (`a4b2f3b`, `-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON` targeting `oryon-1+dotprod+i8mm`, `-t 8 -tb 8 -c 16384 -ub 2048 --jinja`) running the exact same GGUF files and canonical `v0.5.18` prompts (`git show v0.5.18:crates/server/src/workspace_sam.rs`) inside the exact same `systemd-run --user --scope -p MemorySwapMax=0` cgroup.
-- **Models & settings:** `MiniCPM5-15B-A2.5B` (`Q4_K_M` + `MiniCPM5-15B-A2.5B-DSpark.gguf`), `Qwen4-35B-A3B` (`UD-Q4_K_S` + `Qwen4-35B-A3B-DFlash2-BF16.gguf`, supporting up to **1,000,000-token bit-exact NVMe-paged QSA in `868.7 MiB` KV RAM** verified in `v0.5.18`), and `Nanbeige4.3-3B` (`Q6_K` + `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`), all at `--ctx-size 16384 --oxe-npu-prefill device --spec-draft-n-max 7`, `temperature=0`, `enable_thinking=false` (plus `MiniCPM5` configured `64K`/`128K`/`256K` `--oxe-kv-quant q4_0` capacity checks and `B=1,2,4,8` concurrent HTTP speculative batching).
-- **Correctness & operational gates (`v0.6.0`):** Every strict-mode greedy response matched plain autoregression byte-for-byte by exact SHA-256 across **106/106 (`100.0%`) checks** (**`53/53` on Snapdragon X Elite 12c** and **`53/53` on Snapdragon X Plus 8c**: `20/20` single-slot + `30/30` batched HTTP slots + `3/3` W8A8 each). Opt-in `:fast` and `:turbo` modes share the same resident process with zero reload, keep prompt prefill 100% lossless, and isolate relaxed KV behind `fast_taint_pos`. Measured Peak `VmHWM` (`7.26–7.35 GiB` Nanbeige, `11.97–12.22 GiB` MiniCPM5 16K / `12.74–13.19 GiB` 256K `Q8_0/Q4_0`, `21.49–22.05 GiB` Qwen4 256/256 resident), `0 KiB` swap across all 33 benchmark scopes, median HTTP/Oxe added overhead (`1.084 ms` on X Elite 12c, `1.148 ms` on X Plus 8c), and `0.000%` idle CPU over 10 seconds on unloaded `oxe.service`, loaded `MiniCPM5`, and loaded `Nanbeige` (`0.2%–0.3%` on loaded `Qwen4`) with 100% CMA recovery on both hosts.
-- **Source evidence:** Full per-workload tables, raw JSON captures, SHA-256 digests, and replication commands live in [README.md](https://github.com/oxstack/oxe/blob/v0.6.0/README.md), [V060-X-ELITE-SHOWCASE.md](https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md), and [V060-X-PLUS-SHOWCASE.md](https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-PLUS-SHOWCASE.md).
+MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. Strict is the lossless default. Greedy checks compare response text with plain oxe on the same build. They establish neither logit equality nor cross-engine parity. `:fast` and `:turbo` can change output and can be slower. Prefill always stays strict.
 
-### Long-context memory
-The 1M-token comparison uses Qwen4-35B-A3B `UD-Q4_K_S` with `OXE_QWEN4_NVME_KV=auto` (verified in `v0.5.18`). OXE’s 22–23 GiB is the reported engine RSS range. The `llama.cpp` ranges are estimates that include weights, KV cache, and runtime. Installed RAM also serves the OS and other applications. The 868.7 MiB figure covers OXE’s resident attention index and cache pages. The reported bit-exact check compares the SSD-paged attention path to its in-memory reference. [Memory figures and verification details](https://github.com/oxstack/oxe/blob/v0.5.18/README.md#L88-L96).
+¹ [Archived Snapdragon CPU reference](https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/README.md#L79-L94) from the v0.6.0 suite. No new llama.cpp run on X Elite. X Plus used a fresh local CPU baseline. Apple M2 reused archived CPU and Vulkan runs. All llama.cpp comparisons use a4b2f3b.
 
 ## Quickstart
-### Run oxe on Snapdragon X
-Install the signed `linux-aarch64` release with one line (verifies `SHA256SUMS` + Sigstore attestation, enables the `MemorySwapMax=0` loopback service on `http://127.0.0.1:8090/v1`, and publishes strict, `:fast`, and `:turbo` side by side):
+### Run oxe locally
+The installer selects the latest stable release. For the features below, check that [v0.7.0 is published](https://github.com/oxstack/oxe/releases) or build from source.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
 ```
 
-Optional 2-step boost for the 45 TOPS Hexagon v73 HMX NPU and full 256/256 Qwen4 residency on 32 GiB Omarchy Linux:
+- **Linux aarch64** · Supply a GGUF with `sh -s -- --model /path/to/model.gguf` in place of the final `sh`. The user service listens on loopback port 8090. The v0.7.0 package includes the open LLVM v73 skeleton for Snapdragon. The device still needs firmware, the matching shell and FastRPC.
+- **macOS 15+ arm64** · The native macos-15 workflow builds the Sigstore-attested `darwin-aarch64` archive with static OpenMP and no Homebrew runtime dependencies. Start it with `oxe-server --model /path/to/model.gguf --host 127.0.0.1 --port 8090`.
+- Place a matching draft beside your GGUF for automatic speculation. Check available aliases with `curl -fsS http://127.0.0.1:8090/v1/models`.
 
-```sh
-tools/setup-hexagon-npu.sh --download
-sudo omarchy-boot-cmdline set oxe-cma cma=2G@0x0-0x1000000000 && sudo omarchy-boot-rebuild
-```
-
-- [Read the setup and serving guide](SERVE.md)
-- [Download the latest release](https://github.com/oxstack/oxe/releases)
-- [Browse the environment & tuning reference](ENVIRONMENT.md)
+[Serving guide](SERVE.md) · [Image setup](IMAGES.md) · [Build from source](../README.md#build-from-source)
