@@ -29,7 +29,12 @@ sleep 1
 systemctl --user is-active --quiet "$unit"
 node tools/audio/loopback.mjs 18090 short
 node tools/audio/speech.mjs 18090 "$work/speech.wav"
+sleep 3
 pid=$(systemctl --user show "$unit" -p MainPID --value)
 grep -E 'VmHWM|VmRSS|VmSwap' "/proc/$pid/status"
+ticks() { awk '{print $14+$15}' "/proc/$pid/stat"; }
+before=$(ticks)
+sleep 3
+echo "Idle CPU ticks in 3 s: $(($(ticks) - before))"
 systemctl --user show "$unit" -p MemoryPeak -p MemorySwapCurrent
 echo "Saved codes and WAV in $work"

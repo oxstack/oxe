@@ -156,6 +156,22 @@ pub async fn parse(mut req: Request<Incoming>) -> Result<(String, Job), &'static
     ))
 }
 
+// The many medium-sized DAC and projection buffers can leave over a GiB
+// of free pages in glibc arenas. Return them after dropping the weights and
+// before releasing the operation lease, including on failed model loads.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct ReleasePages;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for ReleasePages {
+    fn drop(&mut self) {
+        // SAFETY: glibc's thread-safe allocator hint takes no pointers.
+        // It only releases unused pages and may be ignored by the allocator.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+}
+
 // One blocking producer per admitted session. Even repeated cancellation
 // cannot enqueue an unbounded number of inference tasks. The worker owns
 // the exclusive lease until all model storage has been dropped.
@@ -177,6 +193,8 @@ impl Worker {
             .name("audio-worker".into())
             .spawn(move || {
                 let _lease = lease;
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                let _pages = if full { Some(ReleasePages) } else { None };
                 let speech = match root
                     .as_deref()
                     .map(audio_realtime::fish::Speech::open)
