@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# One-command BYO-SDK helper for enabling Hexagon v73 HMX/HVX prefill offload
+# One-command setup helper for enabling Hexagon v73 HMX/HVX prefill offload
 # on Snapdragon X Linux.
 #
 # Licensing boundary:
@@ -31,7 +31,12 @@
 #   #           and /dev/cpu_dma_latency (standalone or combined with any mode):
 #   tools/setup-hexagon-npu.sh --install-udev
 #
+#   tools/setup-hexagon-npu.sh --open-llvm --llvm-bin DIR --build-only --out DIR
+#
 # Options:
+#   --open-llvm              Compile with upstream LLVM, without the SDK or emulation.
+#                            Installation still requires the device shell.
+#   --llvm-bin DIR           Defaults to ~/.local/opt/oxe-open-llvm-hexagon/bin
 #   --download               Download official Qualcomm Hexagon SDK 6.7.0.0 to
 #                            ${XDG_CACHE_HOME:-$HOME/.cache}/oxe/hexagon-sdk/
 #                            after EULA confirmation, build, and install
@@ -67,6 +72,8 @@ DEST="$SYS_DSP_DIR"
 SHELL_BIN=""
 SKEL_BIN=""
 SDK_ROOT=""
+OPEN_LLVM=0
+LLVM_BIN=""
 SYSROOT_DIR=""
 OUT_DIR=""
 DO_DOWNLOAD=0
@@ -75,13 +82,15 @@ BUILD_ONLY=0
 INSTALL_UDEV=0
 
 usage() {
-  sed -n '3,54p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '3,59p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --download)             DO_DOWNLOAD=1; shift ;;
     --accept-qualcomm-eula) ACCEPT_EULA=1; shift ;;
+    --open-llvm)            OPEN_LLVM=1; shift ;;
+    --llvm-bin)             LLVM_BIN=${2:?--llvm-bin needs a path}; shift 2 ;;
     --sdk)                  SDK_ROOT=${2:?--sdk needs a path}; shift 2 ;;
     --shell)                SHELL_BIN=${2:?--shell needs a path}; shift 2 ;;
     --skel)                 SKEL_BIN=${2:?--skel needs a path}; shift 2 ;;
@@ -125,12 +134,23 @@ RULES
   echo "    Installed: $rules_path"
 }
 
-if [ "$DO_DOWNLOAD" -eq 0 ] && [ -z "$SDK_ROOT" ] && [ -z "$SKEL_BIN" ]; then
+if ((OPEN_LLVM)); then
+  if ((DO_DOWNLOAD || ACCEPT_EULA)) || [[ -n $SDK_ROOT$SKEL_BIN$SYSROOT_DIR ]]; then
+    echo "ERROR: --open-llvm conflicts with SDK, download, sysroot and prebuilt modes" >&2
+    exit 2
+  fi
+  DSP_BUILD_SCRIPT="$REPO_ROOT/npu/oxn/dsp/build-open-llvm.sh"
+elif [[ -n $LLVM_BIN ]]; then
+  echo "ERROR: --llvm-bin requires --open-llvm" >&2
+  exit 2
+fi
+
+if [ "$OPEN_LLVM" -eq 0 ] && [ "$DO_DOWNLOAD" -eq 0 ] && [ -z "$SDK_ROOT" ] && [ -z "$SKEL_BIN" ]; then
   if [ "$INSTALL_UDEV" -eq 1 ]; then
     install_udev_rules
     exit 0
   fi
-  echo "ERROR: choose a mode: --download, --sdk PATH, --shell PATH --skel PATH, or --install-udev (try --help)." >&2
+  echo "ERROR: choose a mode: --open-llvm, --download, --sdk PATH, --shell PATH --skel PATH, or --install-udev (try --help)." >&2
   exit 2
 fi
 
@@ -253,7 +273,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [ -z "$SKEL_BIN" ]; then
-  if [ -z "$SDK_ROOT" ]; then
+  if [ "$OPEN_LLVM" -eq 0 ] && [ -z "$SDK_ROOT" ]; then
     echo "ERROR: missing liboxn_skel_v73.so (pass --skel PATH, --sdk HEXAGON_SDK_ROOT, or --download)." >&2
     exit 1
   fi
@@ -269,7 +289,12 @@ if [ -z "$SKEL_BIN" ]; then
     BUILD_OUT="$TEMP_BUILD_DIR"
   fi
 
-  BUILD_ARGS=(--sdk "$SDK_ROOT" --out "$BUILD_OUT")
+  BUILD_ARGS=(--out "$BUILD_OUT")
+  if ((OPEN_LLVM)); then
+    if [[ -n $LLVM_BIN ]]; then BUILD_ARGS+=(--llvm-bin "$LLVM_BIN"); fi
+  else
+    BUILD_ARGS+=(--sdk "$SDK_ROOT")
+  fi
   if [ -n "$SYSROOT_DIR" ]; then
     BUILD_ARGS+=(--sysroot "$SYSROOT_DIR")
   fi
@@ -284,6 +309,7 @@ if [ ! -f "$SKEL_BIN" ]; then
 fi
 
 if [ "$BUILD_ONLY" -eq 1 ]; then
+  TEMP_BUILD_DIR=""  # Keep the result even when --out was omitted.
   echo "==> Build-only complete: $SKEL_BIN"
   exit 0
 fi
