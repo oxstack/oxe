@@ -1173,6 +1173,9 @@ static inline void fg_prfm_kv_row(const void * p, size_t bytes) {
     }
 }
 
+#ifdef FG_WAVE8
+#include "wave8.inc"
+#endif
 static inline void qwen4_attn_block_gqa(
     const float * const * qs, int64_t groups,
     const char * kbase, size_t knb1,
@@ -2950,7 +2953,7 @@ struct Qwen4VerifyUnionTls {
     static constexpr int64_t MAX_LANE_BLK = 256;
     static constexpr int64_t MAX_U_BLK = 256 + FG_GRAPH_SLOTS;
     alignas(64) float sco[FG_GRAPH_SLOTS][8][MAX_LANE_BLK];
-    alignas(64) float sco_t[MAX_U_BLK][FG_GRAPH_SLOTS][8];
+    alignas(64) float sco_t[FG_GRAPH_SLOTS][MAX_U_BLK][8];
     uint16_t act_j[FG_GRAPH_SLOTS][MAX_LANE_BLK];
 };
 
@@ -2978,6 +2981,10 @@ static void qwen4_attention_verify_union(
     const int64_t n_kvh = k->ne[2];
     const int64_t n_kv  = k->ne[1];
 
+#ifdef FG_WAVE8
+    const bool wave8 = n_eff <= 16 && fg_wave3_enabled();
+    static_assert(HEAD_D == 256 && sizeof(sh->u_qh[0]) == 8192);
+#endif
     // Step 1: Parallel Q block-normalization across all threads + exact sorted union & `logical_pos >> 8` buckets on ith == 0.
     const int64_t total_qh = n_eff * heads;
     for (int64_t u = ith; u < total_qh; u += nth) {
@@ -3191,6 +3198,21 @@ static void qwen4_attention_verify_union(
                     tls.act_j[t][act_cnt[t]++] = (uint16_t) j;
                 }
             }
+#ifdef FG_WAVE8
+            if (wave8) {
+                alignas(64) float acc[16][8];
+                fg_w8_qk(kb, sh->u_qh[0] + g * 8, qd_loc, acc, m_all);
+                for (uint32_t bits = m_all; bits; bits &= bits - 1) {
+                    const int t = __builtin_ctz(bits);
+                    for (int h = 0; h < 8; ++h) {
+                        const float score = acc[t][h] * scale;
+                        tls.sco[t][h][act_cnt[t] - 1] = score;
+                        if (score > M[t][h]) M[t][h] = score;
+                    }
+                }
+                continue;
+            }
+#endif
             // Tile acc03/acc47 in 16-lane sub-tiles so T <= 16 keeps zero register spills while
             // supporting Burst-24 (`FG_GRAPH_SLOTS = 25`) with a 32-bit lane mask.
             for (int t_base = 0; t_base < (int) n_eff; t_base += 16) {
@@ -3267,7 +3289,7 @@ static void qwen4_attention_verify_union(
         }
 
         // 2b. Per-(token, head) exact exp over only active keys (in-place on dense tls.sco[t][q_i]);
-        // scatter into transposed tls.sco_t[j][t][8].
+        // scatter into transposed tls.sco_t[t][j][8].
         {
             uint32_t bm = b_mask;
             while (bm) {
@@ -3276,6 +3298,13 @@ static void qwen4_attention_verify_union(
                 const int32_t slot = sh->u_b_slot[(size_t) wb * (size_t) FG_GRAPH_SLOTS + (size_t) t];
                 const size_t sbase = (size_t) slot * (size_t) heads + (size_t) (g * 8);
                 const int cnt = act_cnt[t];
+#ifdef FG_WAVE8
+                if (wave8 && cnt == 256 && nc == cnt) {
+                    fg_soft8(tls.sco[t][0], M[t], cnt, sh->part_M.data() + sbase,
+                             sh->part_S.data() + sbase, tls.sco_t[t][0]);
+                    continue;
+                }
+#endif
                 for (int q_i = 0; q_i < 8; ++q_i) {
                     float * sq = tls.sco[t][q_i];
                     const float mq = M[t][q_i];
@@ -3294,7 +3323,7 @@ static void qwen4_attention_verify_union(
                         S += w;
                     }
                     for (int k_i = 0; k_i < cnt; ++k_i) {
-                        tls.sco_t[tls.act_j[t][k_i]][t][q_i] = sq[k_i];
+                        tls.sco_t[t][tls.act_j[t][k_i]][q_i] = sq[k_i];
                     }
                     sh->part_M[sbase + (size_t) q_i] = mq;
                     sh->part_S[sbase + (size_t) q_i] = S;
@@ -3307,8 +3336,14 @@ static void qwen4_attention_verify_union(
         for (int64_t j1 = 0; j1 < nc; j1 += 16) {
             const int64_t nj = std::min<int64_t>(16, nc - j1);
             uint32_t stripe_mask = 0u;
+#ifdef FG_WAVE8
+            uint32_t full = nj == 16 ? UINT32_MAX : 0u;
+#endif
             for (int64_t jj = 0; jj < nj; ++jj) {
                 stripe_mask |= u_mask[j0 + j1 + jj];
+#ifdef FG_WAVE8
+                full &= u_mask[j0 + j1 + jj];
+#endif
                 if (j1 + jj + 2 < nc) {
                     fg_prfm_kv_row(vbase + (size_t) u_pos[j0 + j1 + jj + 2] * vnb1, v_q40 ? 144 : 272);
                 }
@@ -3327,6 +3362,12 @@ static void qwen4_attention_verify_union(
                 constexpr size_t out_O_stride = HEAD_D;
                 const bool first_for_t = !t_written[t];
                 t_written[t] = true;
+#ifdef FG_WAVE8
+                if (wave8 && (full & bit)) {
+                    fg_w8_pv(vf, tls.sco_t[t][j1], out_O, !first_for_t);
+                    continue;
+                }
+#endif
                 for (int64_t i0 = 0; i0 < HEAD_D; i0 += 8) {
                     float32x4_t a00, a01, a10, a11, a20, a21, a30, a31;
                     float32x4_t a40, a41, a50, a51, a60, a61, a70, a71;
@@ -3347,8 +3388,8 @@ static void qwen4_attention_verify_union(
                         if ((u_mask[j0 + j1 + jj] & bit) == 0u) continue;
                         const float32x4_t v0 = vld1q_f32(vf[jj] + i0 + 0);
                         const float32x4_t v1 = vld1q_f32(vf[jj] + i0 + 4);
-                        const float32x4_t wlo = vld1q_f32(tls.sco_t[j1 + jj][t] + 0);
-                        const float32x4_t whi = vld1q_f32(tls.sco_t[j1 + jj][t] + 4);
+                        const float32x4_t wlo = vld1q_f32(tls.sco_t[t][j1 + jj] + 0);
+                        const float32x4_t whi = vld1q_f32(tls.sco_t[t][j1 + jj] + 4);
                         a00 = vfmaq_laneq_f32(a00, v0, wlo, 0); a01 = vfmaq_laneq_f32(a01, v1, wlo, 0);
                         a10 = vfmaq_laneq_f32(a10, v0, wlo, 1); a11 = vfmaq_laneq_f32(a11, v1, wlo, 1);
                         a20 = vfmaq_laneq_f32(a20, v0, wlo, 2); a21 = vfmaq_laneq_f32(a21, v1, wlo, 2);
@@ -4866,7 +4907,15 @@ void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
     thread_local std::vector<float> gbuf, ubuf, act;
     if (qg.size() < qg_rb) qg.resize(qg_rb);
     if (!same_gu_act && qu.size() < qu_rb) qu.resize(qu_rb);
-    if (qd.size() < qd_rb) qd.resize(qd_rb);
+    size_t down_bytes = qd_rb;
+#ifdef FG_WAVE8
+    W8Down batch;
+    const bool wide = ff == 512 && n_embd == 2048 && n_tokens <= 16 &&
+        (wd->type == GGML_TYPE_Q4_K || wd->type == GGML_TYPE_Q6_K) &&
+        g_repack_ops.vl_gemv && fg_wave3_enabled();
+    if (wide) down_bytes *= (size_t) std::min<int64_t>(W8Down::capacity, (total - 1) / nth + 1);
+#endif
+    if (qd.size() < down_bytes) qd.resize(down_bytes);
     if ((int64_t) gbuf.size() < ff) gbuf.resize((size_t) ff);
     if ((int64_t) ubuf.size() < ff) ubuf.resize((size_t) ff);
     if ((int64_t) act.size() < ff) act.resize((size_t) ff);
@@ -4888,8 +4937,18 @@ void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
         repack_gemv(wg->type, (int) n_embd, gbuf.data(), pg, qg.data(), (int) ff);
         repack_gemv(wu->type, (int) n_embd, ubuf.data(), pu, same_gu_act ? qg.data() : qu.data(), (int) ff);
         fg_vec_swiglu((int) ff, act.data(), gbuf.data(), ubuf.data());
-        repack_quant_row(wd->type, act.data(), qd.data(), ff);
         float * y = (float *) ((char *) dst->data + (size_t) t * dst->nb[2] + (size_t) u * dst->nb[1]);
+#ifdef FG_WAVE8
+        if (wide) {
+            repack_quant_row(wd->type, act.data(), qd.data() + batch.count * qd_rb, ff);
+            batch.panels[batch.count] = pd;
+            batch.outputs[batch.count++] = y;
+            if (batch.count == W8Down::capacity || total - idx <= nth)
+                batch.flush(wd->type, qd.data());
+            continue;
+        }
+#endif
+        repack_quant_row(wd->type, act.data(), qd.data(), ff);
         repack_gemv(wd->type, (int) ff, y, pd, qd.data(), (int) n_embd);
     }
 }
@@ -7712,7 +7771,8 @@ static inline void fg_gdn_steps_x4_linear(
     float * s_out, const float * s_in,
     const float * const * q_ptrs, const float * const * k_ptrs, const float * const * v_ptrs,
     const float * g_vals, const float * b_vals, float * const * aout_ptrs,
-    int m, int64_t S_v, GdnJournal journal = {}, const GdnPending::Path * pending = nullptr) {
+    int m, int64_t S_v, GdnJournal journal = {}, const GdnPending::Path * pending = nullptr,
+    size_t bank_bytes = 0) {
     if (!aout_ptrs && m > 0 && b_vals[0] == GDN_DELTA_TAG) {
         fg_gdn_delta_replay(s_out, s_in, k_ptrs, v_ptrs, g_vals, m, (int) S_v);
         return;
@@ -7725,6 +7785,22 @@ static inline void fg_gdn_steps_x4_linear(
         vgs[t] = vdupq_n_f32(expf(g_vals[t]));
         if (journal.delta) journal.decay[t * journal.heads] = vgetq_lane_f32(vgs[t], 0);
     }
+#ifdef FG_WAVE8
+    // Only the streaming two-bank verify workload beat the existing
+    // L1 slab consistently. Never redirect pending seeds or local replay.
+    if (bank_bytes >= 32u * 1024 * 1024 && (m == 4 || m == 8 || m == 16) &&
+        n == 128 && use_stnp && !pending && s_in != s_out && q_ptrs && aout_ptrs && fg_wave3_enabled()) {
+        W8Step steps[16];
+        for (int t = 0; t < m; ++t) {
+            steps[t] = {k_ptrs[t], q_ptrs[t], v_ptrs[t], aout_ptrs[t], journal.row(t, n),
+                        vgetq_lane_f32(vgs[t], 0), b_vals[t]};
+        }
+        alignas(64) float scratch[256];
+        for (int r = 0; r < n; r += 2)
+            fg_w8_gdn(s_out + r * n, s_in + r * n, steps, m, r * sizeof(float), scratch, scale);
+        return;
+    }
+#endif
     alignas(64) float cur[4][128];
     for (int64_t j0 = 0; j0 < S_v; j0 += 4) {
         fg_gdn_prfm_slab4(pending ? pending->base : s_in, j0 + 4, S_v);
@@ -9045,7 +9121,8 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                             fg_gdn_steps_x4_tree(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs,
                                                  c->tree.parent, c->tree.branch_slot, c->tree.primary_leaf, (int) T_eff, S_v, journal, pending);
                         } else {
-                            fg_gdn_steps_x4_linear(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs, (int) T_eff, S_v, journal, pending);
+                            fg_gdn_steps_x4_linear(st_out, st_in, q_ptrs, k_ptrs, v_ptrs, g_vals, b_vals, aout_ptrs,
+                                                   (int) T_eff, S_v, journal, pending, is_fresh ? 0 : c->s_alt_bytes);
                         }
                     };
                     if (c->deferred.pending()) {
@@ -20981,11 +21058,16 @@ int fg_selftest_gdn_verify_slab(int nth) {
             vp[t] = v_all.data() + (size_t) t * S;
             aop[t] = lin_out.data() + (size_t) t * S;
         }
-        fg_gdn_steps_x4_linear(lin_st.data(), s0.data(), qp, kp, vp, g_all, b_all, aop, T, S);
-        if (std::memcmp(lin_out.data(), ref_out.data(), ref_out.size() * sizeof(float)) != 0 ||
-            std::memcmp(lin_st.data(), ref_snaps.data() + (size_t) (T - 1) * SE, SE * sizeof(float)) != 0) {
-            std::fprintf(stderr, "fg_selftest_gdn_verify_slab FAIL linear T=%d\n", T);
-            ok = false;
+        // Exercise both sides of the streaming dispatch with the same head.
+        for (size_t bytes : {0u, 32u << 20}) {
+            std::fill(lin_out.begin(), lin_out.end(), NAN);
+            std::fill(lin_st.begin(), lin_st.end(), NAN);
+            fg_gdn_steps_x4_linear(lin_st.data(), s0.data(), qp, kp, vp, g_all, b_all, aop, T, S, {}, nullptr, bytes);
+            if (std::memcmp(lin_out.data(), ref_out.data(), ref_out.size() * sizeof(float)) != 0 ||
+                std::memcmp(lin_st.data(), ref_snaps.data() + (size_t) (T - 1) * SE, SE * sizeof(float)) != 0) {
+                std::fprintf(stderr, "fg_selftest_gdn_verify_slab FAIL linear T=%d bank=%zu\n", T, bytes);
+                ok = false;
+            }
         }
 
         std::vector<float> snp_out((size_t) T * S, 0.0f);
