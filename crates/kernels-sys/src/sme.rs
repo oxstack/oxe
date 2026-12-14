@@ -1,6 +1,44 @@
 //! Experimental GGUF SMOPA tiles. Qualification only until packing plus
 //! extraction beats the existing kernels under multiworker contention.
 use crate::{metal::Projection, QType};
+pub use int8_gemm::sme_forced as forced;
+
+/// Outputs are staging buffers. Discard the entire group on failure.
+pub fn execute(rows: usize, lanes: bool, ops: &mut [Projection<'_>]) -> bool {
+    if !(4..=512).contains(&rows) || !rows.is_multiple_of(4) || ops.is_empty() {
+        return false;
+    }
+    for op in ops {
+        if !op.output.len().is_multiple_of(rows) || !op.activations.len().is_multiple_of(rows) {
+            return false;
+        }
+        let n = op.output.len() / rows;
+        let rb = op.activations.len() / rows;
+        for start in (0..rows).step_by(128) {
+            let end = (start + 128).min(rows);
+            if !project(
+                end - start,
+                lanes,
+                &mut Projection {
+                    q: op.q,
+                    k: op.k,
+                    weights: op.weights,
+                    activations: &op.activations[start * rb..end * rb],
+                    output: &mut op.output[start * n..end * n],
+                },
+            ) {
+                return false;
+            }
+        }
+    }
+    static LOG: std::sync::Once = std::sync::Once::new();
+    LOG.call_once(|| {
+        if std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
+            eprintln!("oxe SMOPA: first quantized group, {rows} rows");
+        }
+    });
+    true
+}
 
 unsafe extern "C" {
     fn oxe_m4_quant(

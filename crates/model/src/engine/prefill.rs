@@ -3857,7 +3857,12 @@ impl<'a> Engine<'a> {
                     }
                 })
                 .collect();
-            if !execute(full, false, &mut group) {
+            let run = if kernels_sys::sme::forced() {
+                kernels_sys::sme::execute
+            } else {
+                execute
+            };
+            if !run(full, false, &mut group) {
                 return false;
             }
             for (op, y) in ops.iter().zip(outputs) {
@@ -3900,7 +3905,7 @@ impl<'a> Engine<'a> {
             target_arch = "aarch64",
             not(feature = "f32-reference")
         ))]
-        if kernels_sys::metal::forced()
+        if (kernels_sys::metal::forced() || kernels_sys::sme::forced())
             && (64..=512).contains(&n)
             && !ops.is_empty()
             && ops.len() <= 8
@@ -3924,9 +3929,13 @@ impl<'a> Engine<'a> {
             })
         {
             let units = ops.iter().map(|op| op.units()).sum::<usize>();
-            let prefix = (units / (16 * ops.len()))
-                .clamp(1, 4)
-                .min(ops.iter().map(|op| op.w.rows / CU).min().unwrap());
+            let prefix = if kernels_sys::sme::forced() {
+                1
+            } else {
+                (units / (16 * ops.len()))
+                    .clamp(1, 4)
+                    .min(ops.iter().map(|op| op.w.rows / CU).min().unwrap())
+            };
             let cols = prefix * CU;
             let mut ticket = next();
             if ticket == 0 {

@@ -12,7 +12,7 @@ struct Panel {
 struct Executor {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pipeline[7];
+    id<MTLComputePipelineState> pipeline[8];
 
     explicit Executor(const char *source) {
         device = MTLCreateSystemDefaultDevice();
@@ -26,9 +26,9 @@ struct Executor {
                                         options:options
                                           error:&error];
         NSArray *names = @[
-            @"q4_decode", @"q4_dense", @"q4_lanes", @"q6_decode", @"q6_dense", @"q8_decode", @"q8_dense"
+            @"q4_decode", @"q4_dense", @"q4_lanes", @"q6_decode", @"q6_dense", @"q8_decode", @"q8_dense", @"matrix_panel"
         ];
-        for (unsigned i = 0; i < 7; i++) {
+        for (unsigned i = 0; i < 8; i++) {
             if (lib)
                 pipeline[i] =
                     [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[i]]
@@ -75,10 +75,17 @@ extern "C" int oxe_panels(const char *source, const Panel *ops, size_t count) {
                 [enc endEncoding];
                 return 0;
             }
-            [enc setComputePipelineState:gpu.pipeline[op.shape[0]]];
+            [enc setComputePipelineState:gpu.pipeline[op.shape[0] >= 7 ? 7 : op.shape[0]]];
             [enc setBuffer:weights offset:offset atIndex:0];
             [enc setBuffer:acts offset:0 atIndex:1];
             [enc setBuffer:results[i] offset:0 atIndex:2];
+            if (op.shape[0] >= 7) {
+                uint32_t args[] = {op.shape[0]-7, op.shape[1], op.shape[2], op.shape[3]};
+                [enc setBytes:args length:sizeof(args) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(args[2]/64, args[3]/64, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                continue;
+            }
             [enc setBytes:op.shape length:sizeof(op.shape) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(op.shape[2], (op.shape[3] + 3) / 4, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];

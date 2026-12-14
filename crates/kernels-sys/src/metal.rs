@@ -3,6 +3,12 @@
 use super::QType;
 use std::sync::OnceLock;
 
+const SOURCE: &str = concat!(
+    include_str!("../csrc/apple.metal"),
+    include_str!("../csrc/apple_matrix.metal"),
+    "\0"
+);
+
 pub fn forced() -> bool {
     static FORCE: OnceLock<bool> = OnceLock::new();
     *FORCE.get_or_init(|| std::env::var("OXE_METAL").as_deref() == Ok("on"))
@@ -85,7 +91,7 @@ pub fn execute(rows: usize, lanes: bool, ops: &mut [Projection<'_>]) -> bool {
             shape: [kind, (k / q.qk()) as u32, n as u32, rows as u32],
         });
     }
-    const SOURCE: &str = concat!(include_str!("../csrc/apple.metal"), "\0");
+
     // SAFETY: each descriptor has checked lengths and disjoint, live
     // outputs. The encoder waits before copying any result or returning.
     if unsafe { oxe_panels(SOURCE.as_ptr(), panels.as_ptr(), panels.len()) } != 1 {
@@ -111,6 +117,68 @@ pub fn execute(rows: usize, lanes: bool, ops: &mut [Projection<'_>]) -> bool {
     true
 }
 
+/// Claim a single 2048 → 512 gate/up pair. Contending workers fall back
+/// immediately. Only complete pairs reach the CPU SwiGLU stage.
+///
+/// # Safety
+/// For Q4_K and Q6_K both weights must be complete packed 512x2048
+/// matrices. Each activation points to a Q8_K row of length 2048 and
+/// each output to a distinct writable row of 512 floats until return.
+pub unsafe fn expert_pair(
+    q: QType,
+    w_gate: *const u8,
+    w_up: *const u8,
+    act_ptrs: &[*const u8],
+    gate_outs: &[*mut f32],
+    up_outs: &[*mut f32],
+) -> bool {
+    use crate::sme;
+    static OWNER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let np = act_ptrs.len();
+    if !matches!(q, QType::Q4K | QType::Q6K)
+        || !(2..=128).contains(&np)
+        || np != gate_outs.len()
+        || np != up_outs.len()
+        || !(forced() || (np >= 8 && sme::forced()))
+    {
+        return false;
+    }
+    let Ok(_lease) = OWNER.try_lock() else {
+        return false;
+    };
+    let (k, rows) = (2048, 512);
+    unsafe {
+        let m = np.next_multiple_of(4);
+        let rb = q.act().bytes(k);
+        let mut packed = vec![0u8; rb * m];
+        // SAFETY: the worker holds the sidecar entry and all routed
+        // Q8_K rows through this synchronous call. Tail duplicates
+        // are discarded. Neither output is published on failure.
+        for t in (0..m).step_by(4) {
+            let src = std::array::from_fn(|j| act_ptrs[(t + j).min(np - 1)]);
+            crate::interleave_rows4_raw(q.act(), &src, packed.as_mut_ptr().add(t * rb), k);
+        }
+        let mut gate = vec![0f32; m * rows];
+        let mut up = vec![0f32; m * rows];
+        let mut pair = [(w_gate, &mut gate), (w_up, &mut up)].map(|(ptr, y)| Projection {
+            q,
+            k,
+            weights: std::slice::from_raw_parts(ptr, q.row_bytes(k) * rows),
+            activations: &packed,
+            output: y,
+        });
+        let run = if sme::forced() { sme::execute } else { execute };
+        if run(m, true, &mut pair) {
+            for t in 0..np {
+                std::ptr::copy_nonoverlapping(gate.as_ptr().add(t * rows), gate_outs[t], rows);
+                std::ptr::copy_nonoverlapping(up.as_ptr().add(t * rows), up_outs[t], rows);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 #[test]
 fn reject_incomplete_panels() {
     let mut result = [12.; 8];
@@ -125,4 +193,48 @@ fn reject_incomplete_panels() {
         assert!(!execute(rows, false, &mut group));
     }
     assert_eq!(result, [12.; 8]);
+}
+
+/// An identity input exercises every scale, bias, bit plane and row of
+/// the shared graph shader without conflating errors with dot rounding.
+#[test]
+#[ignore = "requires Metal SIMD group matrices"]
+fn matrix_unpack() {
+    use crate::{
+        dequantize_row, repack,
+        tests::{random_rows, Rng},
+    };
+    let mut rng = Rng::new(471);
+    let (k, n) = (512, 128);
+    let mut x = vec![0f32; k * k];
+    for i in 0..k {
+        x[i * k + i] = 1.;
+    }
+    let mut y = vec![0f32; k * n];
+    for (q, kind) in [(QType::Q4K, 4), (QType::Q6K, 6), (QType::Q8_0, 8)] {
+        let raw = random_rows(q, n, k, &mut rng);
+        let mut packed = vec![0; raw.len()];
+        repack(q, &raw, &mut packed, n, k);
+        let panel = Panel {
+            weight: packed.as_ptr(),
+            act: x.as_ptr().cast(),
+            out: y.as_mut_ptr(),
+            wbytes: packed.len(),
+            abytes: x.len() * 4,
+            shape: [7 + kind, k as u32, n as u32, k as u32],
+        };
+        // SAFETY: complete 64x64 tiles, synchronous call, checked fixed shapes.
+        assert_eq!(unsafe { oxe_panels(SOURCE.as_ptr(), &panel, 1) }, 1);
+        let mut row = vec![0.; k];
+        for (i, w) in raw.chunks_exact(q.row_bytes(k)).enumerate() {
+            dequantize_row(q, w, &mut row);
+            for (j, &v) in row.iter().enumerate() {
+                let actual = y[j * n + i];
+                assert!(
+                    (actual - v).abs() <= 0.0005 * v.abs() + 1e-6,
+                    "{q:?} {i} {j} {actual} vs {v}"
+                );
+            }
+        }
+    }
 }

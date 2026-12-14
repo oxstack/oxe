@@ -26,7 +26,7 @@ fn f16_bits(v: f32) -> [u8; 2] {
 }
 
 /// Random but valid row-major blocks: random quant bytes, small positive f16 scales.
-fn random_rows(ty: QType, nrows: usize, k: usize, rng: &mut Rng) -> Vec<u8> {
+pub(crate) fn random_rows(ty: QType, nrows: usize, k: usize, rng: &mut Rng) -> Vec<u8> {
     let bb = ty.block_bytes();
     let mut v: Vec<u8> = (0..nrows * ty.row_bytes(k))
         .map(|_| rng.next_u64() as u8)
@@ -3484,5 +3484,60 @@ fn router_fmopa() {
             eprintln!("{m}x{n}x{k}: NEON {neon:?}, FMOPA {:?}", start.elapsed());
         }
         assert!(cpu.iter().zip(sme).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "run separately with OXE_METAL=on and OXE_METAL=sme"]
+fn expert_pair_tail() {
+    const K: usize = 2048;
+    const N: usize = 512;
+    let mut rng = Rng::new(576);
+    for ty in [QType::Q4K, QType::Q6K] {
+        let [gate, up] = std::array::from_fn(|_| {
+            let raw = random_rows(ty, N, K, &mut rng);
+            let mut packed = vec![0; raw.len()];
+            repack(ty, &raw, &mut packed, N, K);
+            packed
+        });
+        for m in [9, 33] {
+            let acts: Vec<_> = (0..m).map(|_| random_act(ty.act(), K, &mut rng)).collect();
+            let inputs: Vec<_> = acts.iter().map(|x| x.as_ptr()).collect();
+            let mut g = vec![f32::NAN; m * N];
+            let mut u = g.clone();
+            let ptrs = |v: &mut [f32]| {
+                v.as_chunks_mut::<N>()
+                    .0
+                    .iter_mut()
+                    .map(|x| x.as_mut_ptr())
+                    .collect::<Vec<_>>()
+            };
+            // SAFETY: complete owned packed matrices, immutable input
+            // vectors, and separate output storage for every lane.
+            assert!(unsafe {
+                metal::expert_pair(
+                    ty,
+                    gate.as_ptr(),
+                    up.as_ptr(),
+                    &inputs,
+                    &ptrs(&mut g),
+                    &ptrs(&mut u),
+                )
+            });
+            for (w, y) in [(&gate, g), (&up, u)] {
+                for (a, row) in acts.iter().zip(y.as_chunks::<N>().0) {
+                    let mut expected = vec![0.; N];
+                    gemv(ty, K, &mut expected, w, a);
+                    assert!(
+                        expected
+                            .iter()
+                            .zip(row)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{ty:?}, {m} lanes"
+                    );
+                }
+            }
+        }
     }
 }

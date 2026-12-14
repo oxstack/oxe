@@ -11223,7 +11223,24 @@ impl<'a> Engine<'a> {
             && wg.layout == crate::weights::Layout::Packed(wg.qtype())
             && wu.layout == wg.layout
             && ag[..nu] == au[..nu];
-        let packed = panels && self.only_q8k(&wd) && {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let projected = panels && nu > 1 && kernels_sys::metal::forced() && {
+            // SAFETY: panel checks establish packed 512x2048 matrices.
+            // Each routed lane owns distinct gate/up scratch.
+            unsafe {
+                kernels_sys::metal::expert_pair(
+                    wg.qtype(),
+                    wg.rows_ptr(e, 0),
+                    wu.rows_ptr(e, 0),
+                    &ag[..nu],
+                    &og[..nu],
+                    &ou[..nu],
+                )
+            }
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let projected = false;
+        let packed = !projected && panels && self.only_q8k(&wd) && {
             let mut dst = [std::ptr::null_mut(); 16];
             for (i, &(ln, _)) in users.iter().enumerate() {
                 dst[i] = tss[ln].moe_hq[..hq_bytes].as_mut_ptr();
@@ -11258,7 +11275,7 @@ impl<'a> Engine<'a> {
                     )
                 }
             });
-        if fused {
+        if fused || projected {
             self.prof_w(&wg, ff_exp);
             self.prof_w(&wu, ff_exp);
         } else {

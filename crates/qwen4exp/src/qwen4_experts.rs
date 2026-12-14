@@ -5142,6 +5142,17 @@ impl Qwen4Experts {
         if np == 0 {
             return;
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let ExpertLayout::Repack8x8(q) = layout {
+            // SAFETY: this worker holds both packed matrices, Q8_K rows
+            // and disjoint gate/up destinations until the synchronous return.
+            if k == 2048
+                && rows == 512
+                && kernels_sys::metal::expert_pair(q, w_gate, w_up, act_ptrs, gate_outs, up_outs)
+            {
+                return;
+            }
+        }
         // The scheduler already removed HMX-owned experts. Only substitute
         // the gate of this claimed CPU slice. On any failed lane group the
         // normal paired path overwrites the entire gate before SwiGLU.

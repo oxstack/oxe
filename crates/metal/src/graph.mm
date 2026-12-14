@@ -28,9 +28,11 @@ enum Op {
     Tap,
     Q6Wide,
     Q8Wide,
+    Matrix,
+    MatrixVerify,
     Count
 };
-constexpr unsigned Capacity = 512, Rows = 8, Tensors = 3 + 22 * 9;
+constexpr unsigned Capacity = 512, Rows = 512, Tensors = 3 + 22 * 9;
 struct Graph {
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline[Count];
@@ -56,7 +58,7 @@ struct Graph {
         NSArray *names = @[
             @"embed", @"rms", @"pack_act", @"rotate_cache", @"attend", @"residual", @"swiglu", @"winner",
             @"paired_one", @"paired_four", @"group_one", @"group_four", @"tap_hidden", @"paired_eight",
-            @"group_eight"
+            @"group_eight", @"matrix_panel", @"matrix_verify"
         ];
         for (unsigned i = 0; i < Count; ++i) {
             auto fn = [lib newFunctionWithName:names[i]];
@@ -98,14 +100,14 @@ struct Graph {
                                    length:Capacity * 128 * 4
                                   options:MTLResourceStorageModeShared];
         kv = [device newBufferWithLength:44 * Capacity * 64 * 34 options:MTLResourceStorageModeShared];
-        return rope && kv && alloc(taps, 44 * 3072) && alloc(x, 3072) && alloc(norm, 3072) &&
+        return rope && kv && alloc(taps, 5 * 3072) && alloc(x, 3072) && alloc(norm, 3072) &&
                alloc(packed, 10752) && alloc(q, 6144) && alloc(k, 1024) && alloc(v, 1024) &&
                alloc(context, 6144) && alloc(gate, 10752) && alloc(up, 10752) && alloc(delta, 3072) &&
-               alloc(logits, 166144) && alloc(ids, 1);
+               alloc(logits, 8 * 166144 / Rows) && alloc(ids, 1);
     }
 
     bool run(const uint32_t *tokens, unsigned rows, unsigned prefix, uint32_t *next, float *audit,
-             float *features, void *ctx, void (*prepare)(void *)) {
+             float *features, void *ctx, void (*prepare)(void *), bool matrixVerify) {
         auto cmd = [queue commandBuffer];
         auto enc = [cmd computeCommandEncoder];
         if (!enc)
@@ -125,12 +127,27 @@ struct Graph {
             [enc setBufferOffset:offsets[i] atIndex:1];
             send(rows);
         };
+        unsigned finalOffset = rows > 8 ? (rows-1)*3072*4 : 0;
         auto project = [&](unsigned i, Buffer input, Buffer dest, bool reuse = false) {
             auto d = dims[i];
+            if ((rows > 8 || (matrixVerify && rows == 8)) && i != 2) {
+                bind(rows == 8 ? MatrixVerify : Matrix, {arena, input, dest});
+                [enc setBufferOffset:offsets[i] atIndex:0];
+                uint32_t panel[] = {d[0], d[1], d[2], rows};
+                [enc setBytes:panel length:sizeof(panel) atIndex:3];
+                if (rows == 8)
+                    send(d[2] / 16);
+                else
+                    [enc dispatchThreadgroups:MTLSizeMake(d[2] / 64, (rows + 63) / 64, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return;
+            }
             bool eight = d[0] == 8;
             uint32_t shape[] = {d[0], d[1] / (eight ? 32u : 256u), d[2], rows};
             if (!reuse) {
                 bind(Pack, {input, packed});
+                if (i == 2 && finalOffset)
+                    [enc setBufferOffset:finalOffset atIndex:0];
                 [enc setBytes:shape length:sizeof(shape) atIndex:2];
                 send(shape[1], rows);
             }
@@ -149,6 +166,7 @@ struct Graph {
         [enc setBufferOffset:offsets[0] atIndex:0];
         [enc setBytes:tokens length:rows * sizeof(*tokens) atIndex:2];
         send(96, rows);
+        unsigned tapIndex = 0;
         for (unsigned l = 0; l < 44; ++l) {
             unsigned i = 3 + (l % 22) * 9;
             uint32_t args[] = {prefix, l, Capacity, 0};
@@ -175,9 +193,10 @@ struct Graph {
             project(i + 8, gate, delta);
             bind(Add, {x, delta});
             send(rows * 96);
-            if (audit || (features && (l == 1 || l == 10 || l == 22 || l == 32 || l == 40))) {
+            if ((audit && rows <= 8) || (features && (l == 1 || l == 10 || l == 22 || l == 32 || l == 40))) {
                 bind(Tap, {x, taps});
-                [enc setBytes:&l length:4 atIndex:2];
+                uint32_t tap[] = {rows > 8 ? tapIndex++ : l, rows > 8 ? 5u : 44u};
+                [enc setBytes:tap length:sizeof(tap) atIndex:2];
                 send(96, rows);
             }
             if (l == 21) {
@@ -186,6 +205,10 @@ struct Graph {
             }
         }
         rms(1, norm);
+        // Only the last prompt row predicts a new token.
+        unsigned promptRows = rows;
+        if (rows > 8)
+            rows = 1;
         project(2, norm, logits);
         bind(Max, {logits, ids});
         send(rows);
@@ -199,12 +222,14 @@ struct Graph {
         memcpy(next, ids.contents, rows * 4);
         if (audit) {
             memcpy(audit, logits.contents, rows * 166144 * 4);
-            memcpy(audit + rows * 166144, taps.contents, rows * 44 * 3072 * 4);
+            if (promptRows <= 8) memcpy(audit + rows * 166144, taps.contents, rows * 44 * 3072 * 4);
         }
-        if (features) {
+        if (features && promptRows > 8) {
+            memcpy(features, taps.contents, promptRows * 5 * 3072 * 4);
+        } else if (features) {
             const unsigned layers[] = {1, 10, 22, 32, 40};
             auto base = static_cast<const float *>(taps.contents);
-            for (unsigned t = 0; t < rows; ++t)
+            for (unsigned t = 0; t < promptRows; ++t)
                 for (unsigned l : layers) {
                     memcpy(features, base + (t * 44 + l) * 3072, 3072 * 4);
                     features += 3072;
@@ -223,9 +248,9 @@ extern "C" Graph *oxe_graph_open(const char *source, const Tensor *weights, cons
 }
 extern "C" bool oxe_graph_run(Graph *g, const uint32_t *tokens, unsigned rows, unsigned prefix,
                               uint32_t *next, float *logits, float *features, void *ctx,
-                              void (*prepare)(void *)) {
+                              void (*prepare)(void *), bool matrixVerify) {
     @autoreleasepool {
-        return g->run(tokens, rows, prefix, next, logits, features, ctx, prepare);
+        return g->run(tokens, rows, prefix, next, logits, features, ctx, prepare, matrixVerify);
     }
 }
 extern "C" void oxe_graph_drop(Graph *g) { delete g; }
