@@ -17,6 +17,7 @@
 //!        tiles (`pf_expert_{iq2s,iq3,iq3s}_rows`) for gate, up, AND down.
 
 mod residency;
+mod vault;
 
 use crate::cache::{EMPTY, FAILED, PENDING, READY};
 use crate::ffi::{self, W};
@@ -994,6 +995,8 @@ struct LayerPool {
     warm_cursor: usize,
     all_warm: bool,
     predict: bool,
+    verify_stamp: Option<u64>,
+    vault: Option<Box<vault::Vault>>,
 }
 
 impl LayerPool {
@@ -1061,6 +1064,21 @@ impl LayerPool {
             warm_cursor: 0,
             all_warm: false,
             predict: true,
+            verify_stamp: None,
+            vault: None,
+        }
+    }
+
+    // Pin the whole single-wave union before the first miss. A late hit
+    // must not become a second read just because of router iteration order.
+    fn protect_verify(&mut self, stamp: u64, ids: impl Iterator<Item = usize>) {
+        self.verify_stamp = Some(stamp);
+        for e in ids {
+            if let Some(&s) = self.map.get(e) {
+                if s >= 0 {
+                    self.stamp[s as usize] = stamp;
+                }
+            }
         }
     }
 
@@ -1248,6 +1266,8 @@ impl LayerPool {
                 }
             }
         }
+        self.vault = None;
+        self.verify_stamp = None;
         self.all_warm = false;
         self.warm_cursor = 0;
         self.alloc_cursor = 0;
@@ -1377,6 +1397,9 @@ impl LayerPool {
         out_reqs: &mut Vec<Req>,
     ) -> bool {
         if e >= EXPERTS || self.map[e] >= 0 {
+            return false;
+        }
+        if self.vault.as_ref().is_some_and(|v| v.contains(e)) {
             return false;
         }
         let target = if self.n == EXPERTS {
@@ -1671,6 +1694,8 @@ impl LayerPool {
             return self.make_entry(s);
         }
 
+        let verify = self.verify_stamp == Some(cur_stamp);
+        let vaulted = self.vault.as_ref().is_some_and(|v| v.contains(e));
         // Fast direct-mapped slot when the entire layer fits in RAM (n == EXPERTS).
         // When `hot_n > 0`, allocate slots sequentially from 0 so the hottest cold-start experts
         // fill the zero-copy `rpcmem` tier `[0..hot_n)` first.
@@ -1739,9 +1764,10 @@ impl LayerPool {
                     best
                 };
 
-                if bypass {
+                if bypass || vaulted || (verify && self.cnt[e] <= 1) {
+                    // Singletons and vault hits reuse the existing CPU window.
                     // Prefill bypass: stream misses through Window [main_n..n) without evicting Main hotset.
-                    pick_range(self.main_n, self.n, false)
+                    pick_range(self.main_n, self.n, verify)
                         .map(|(s, _)| s)
                         .or_else(|| {
                             // Wait for oldest un-protected Window slot before ever touching Main.
@@ -1845,7 +1871,17 @@ impl LayerPool {
         };
 
         let old = self.owner[victim];
+        let buf = self.slot_ptr(victim);
         if old >= 0 {
+            if victim >= self.hot_n && self.state[victim].load(Acquire) == READY {
+                if let Some(v) = self.vault.as_mut().filter(|v| v.accepting(old as usize)) {
+                    // SAFETY: the victim is a complete, unpinned CPU slot. No
+                    // pending writer, and the vault owns disjoint storage.
+                    v.save(old as usize, unsafe {
+                        std::slice::from_raw_parts(buf, self.slot)
+                    });
+                }
+            }
             self.map[old as usize] = -1;
         }
         self.owner[victim] = e as i32;
@@ -1854,8 +1890,15 @@ impl LayerPool {
         if is_demand {
             self.last[victim] = self.tick;
         }
+        if let Some(v) = self.vault.as_ref().filter(|_| vaulted) {
+            // SAFETY: same exclusive victim ownership as the IO submission
+            // below. Publish only a complete slab, otherwise re-read it.
+            if v.restore(e, unsafe { std::slice::from_raw_parts_mut(buf, self.slot) }) {
+                self.state[victim].store(READY, Release);
+                return self.make_entry(victim);
+            }
+        }
         self.state[victim].store(PENDING, Release);
-        let buf = self.slot_ptr(victim);
         let req = Req {
             class,
             fd,
@@ -3285,6 +3328,23 @@ impl Qwen4Experts {
             None
         };
 
+        let mode = std::env::var("OXE_QWEN4_COLD_VAULT")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".into());
+        let vault_budget = if matches!(mode.as_str(), "auto" | "on")
+            && !any_layer_w4a8
+            && lowrank.is_none()
+            && (MAX_DECODE_TOKENS * TOP_K..EXPERTS).contains(&quota)
+            && !residency::ENABLED
+            && residency::WIDTH.is_none()
+        {
+            let ceiling = vault::cgroup_free().unwrap_or(0).saturating_sub(reserve);
+            vault::layer_budget(free_for_experts.min(ceiling) as usize, cache_bytes, LAYERS)
+        } else {
+            0
+        };
         let mut pools = Vec::with_capacity(LAYERS);
         #[cfg(feature = "npu-prefill")]
         let mut w4a8_hot = if any_layer_w4a8 {
@@ -3344,6 +3404,7 @@ impl Qwen4Experts {
                 hot_slots_vec,
             ));
             pools[l].predict = plan.predict[l];
+            pools[l].vault = vault::Vault::new(vault_budget, mode == "auto");
             aoff += cpu_slots * g.slot;
         }
         debug_assert_eq!(aoff, arena_bytes);
@@ -3470,6 +3531,10 @@ impl Qwen4Experts {
             avail as f64 / (1024.0 * 1024.0 * 1024.0),
         );
 
+        let vault_bytes = pools.iter().filter(|p| p.vault.is_some()).count() * vault_budget;
+        if vault_bytes > 0 {
+            eprintln!("qwen4-r4: cold vault {mode}, budget {vault_bytes} B from quota remainder");
+        }
         residency::start(&geom, &pools);
         Ok(Box::new(Self {
             lowrank,
@@ -3558,7 +3623,7 @@ impl Qwen4Experts {
             hot_slots_per_layer,
             hot_tier_bytes,
             total_sidecar_bytes,
-            cache_bytes,
+            cache_bytes: cache_bytes + vault_bytes,
         }))
     }
 
@@ -6233,6 +6298,17 @@ impl Qwen4Experts {
                 }
                 sh.stamp += 1;
                 let stamp = sh.stamp;
+                if (2..=MAX_DECODE_TOKENS).contains(&nt_eff)
+                    && (MAX_DECODE_TOKENS * TOP_K..EXPERTS).contains(&pool.n)
+                {
+                    pool.protect_verify(
+                        stamp,
+                        (0..nt_eff).flat_map(|t| {
+                            let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
+                            (0..TOP_K).map(move |s| *row.add(s) as usize)
+                        }),
+                    );
+                }
                 let pairs = nt_eff * TOP_K;
                 sh.dec_entries.clear();
                 sh.dec_entries.reserve(pairs);
@@ -7552,6 +7628,12 @@ impl Qwen4Experts {
                                 sh.stamp += 1;
                                 sh.stamp
                             };
+                            if (2..=MAX_DECODE_TOKENS).contains(&nt)
+                                && (MAX_DECODE_TOKENS * TOP_K..EXPERTS).contains(&pool.n)
+                                && n_waves == 1
+                            {
+                                pool.protect_verify(s0, sh.b_experts.iter().map(|&e| e as usize));
+                            }
                             sh.b_wave_stamp[0] = s0;
                             let (w0_start, w0_end) = sh.b_wave_bounds[0];
                             sh.b_wave_entries[0].clear();
@@ -11752,6 +11834,42 @@ mod tests {
 
     fn batch_outputs(exp: &Qwen4Experts, ids: &[i32], src: &[f32]) -> Vec<f32> {
         scheduled_outputs(exp, ids, src, &[FG_EXP_BATCH])
+    }
+
+    #[test]
+    fn vault_q4_verify_outputs_match_resident() {
+        let (g, mut weights, src) = q4_fixture(TOP_K, 16, 0x08);
+        // Repeat valid packed groups of eight rows in one expert, so a
+        // real Q4_K record fits the bounded fixture vault.
+        let record = &mut weights[..g.slot];
+        for (off, len, rows) in [
+            (0, g.gate_bytes, FF_EXP),
+            (g.gate_bytes, g.gate_bytes, FF_EXP),
+            (2 * g.gate_bytes, g.down_bytes, N_EMBD),
+        ] {
+            let stride = 8 * len / rows;
+            for pos in (stride..len).step_by(stride) {
+                record.copy_within(off..off + stride, off + pos);
+            }
+        }
+        let mut v = vault::Vault::new(1 << 20, false).unwrap();
+        v.save(0, record);
+        assert!(v.contains(0));
+        let ids: Vec<_> = (0..16 * TOP_K).map(|i| (i % TOP_K) as i32).collect();
+        let expected = batch_outputs(&test_engine(g, &weights), &ids, &src);
+        weights[..g.slot].fill(0);
+        let mut cold = test_engine(g, &weights);
+        let pool = &mut cold.pools.get_mut()[0];
+        pool.vault = Some(v);
+        pool.map[0] = -1;
+        pool.owner[0] = -1;
+        pool.state[0].store(EMPTY, Release);
+        let actual = batch_outputs(&cold, &ids, &src);
+        assert!(expected.iter().any(|&v| v != 0.0));
+        assert!(actual
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
     #[test]
