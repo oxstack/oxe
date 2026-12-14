@@ -739,17 +739,23 @@ fn compute_prefill_splits(
     splits
 }
 
-/// Only the authenticated workspace handle qualifies. A session header alone
-/// is client controlled, and the default scope is not consent to share.
+/// Only a keyless loopback listener can use the default workspace. Keyed
+/// listeners still require both authentication and an explicit workspace.
 fn fork_scope(req: &PendingReq, ctx: usize) -> Option<&crate::workspace_sam::WorkspaceSamScope> {
     let gp = &req.gp;
     let scope = gp.sam_scope.as_ref()?;
-    let session = gp.session.as_deref()?;
-    (scope.key.api_key_hash != 0
-        && !session.trim().is_empty()
-        && session.chars().count() < 128 // HTTP truncates longer hints
-        && session != crate::workspace_sam::DEFAULT_SCOPE_KEY
-        && session == scope.key.scope_key
+    let local = scope.local_loopback && scope.key.api_key_hash == 0;
+    let allowed = match gp.session.as_deref() {
+        None => local && scope.key.scope_key == crate::workspace_sam::DEFAULT_SCOPE_KEY,
+        Some(session) => {
+            (local || scope.key.api_key_hash != 0)
+            && !session.trim().is_empty()
+            && session.chars().count() < 128 // HTTP truncates longer hints
+            && session != crate::workspace_sam::DEFAULT_SCOPE_KEY
+            && session == scope.key.scope_key
+        }
+    };
+    (allowed
         && scope.store.is_enabled()
         && eligible(gp)
         && gp.cache_prompt
@@ -1022,7 +1028,14 @@ fn admit_primary_slot<E: Engine>(
         w.strict_t1_tail,
         &plan,
     );
-    let scoped = cow.is_some();
+    // A keyed or named workspace must stay out of the unkeyed live cache
+    // even for short prompts and when pool retention is disabled.
+    let scoped = cow.is_some()
+        || req
+            .gp
+            .sam_scope
+            .as_ref()
+            .is_some_and(|scope| !scope.local_loopback || req.gp.session.is_some());
     let logits_res: Result<Vec<f32>, GenError> = (|| {
         if let Some(key) = &cow {
             // The legacy live/parked cache has no tenant or call-plan key. Never
@@ -1042,7 +1055,7 @@ fn admit_primary_slot<E: Engine>(
             } else {
                 w.cache.reset(&mut w.engine);
             }
-        } else if req.gp.cache_prompt && !req.gp.ephemeral {
+        } else if !scoped && req.gp.cache_prompt && !req.gp.ephemeral {
             let t_res = Instant::now();
             if fold_tail {
                 if let Some(lg) =
@@ -1085,7 +1098,9 @@ fn admit_primary_slot<E: Engine>(
                 .last()
                 .map(|c| c.0)
         });
-        let cold = untainted && cache_n == 0 && w.engine.n_past() == 0;
+        // A pool checkout has already verified the call grid up to cache_n.
+        // The queued cohort may share more messages beyond that image.
+        let can_plan = untainted && (cache_n == 0 || cow.is_some()) && w.engine.n_past() == cache_n;
         let mut pos = cache_n;
         for (end, last) in prefill_plan(cache_n, splits, n, step) {
             if req.gp.cancelled() {
@@ -1099,7 +1114,7 @@ fn admit_primary_slot<E: Engine>(
                 None
             };
             w.cache.appended(seg);
-            if cold {
+            if can_plan {
                 forks.boundary(st, w, &req, end, lg.as_deref(), cow.as_ref());
             }
             // Capture complete prompts and natural divergence points. Avoid
@@ -1114,6 +1129,8 @@ fn admit_primary_slot<E: Engine>(
                     && (last
                         || Some(end) == last_quiet
                         || Some(&end) == plan.last()
+                        || Some(end) == req.gp.first_user
+                        || Some(&end) == req.gp.msg_starts.last()
                         || end.is_power_of_two()
                         || forks.plan.is_some_and(|(at, _)| at == end))
                 {
@@ -2278,7 +2295,7 @@ mod tests {
     use std::sync::Barrier;
 
     #[cfg(target_arch = "aarch64")]
-    fn test_tokenizer(n_vocab: usize) -> Tokenizer {
+    fn test_tokenizer(n_vocab: usize, chat: bool) -> Tokenizer {
         use tokenizer::gguf_meta::Meta;
         let mut toks = Vec::with_capacity(n_vocab);
         let mut types = Vec::with_capacity(n_vocab);
@@ -2286,11 +2303,21 @@ mod tests {
         types.push(Meta::Int(3));
         toks.push(Meta::Str("</s>".into()));
         types.push(Meta::Int(3));
-        for i in 2..n_vocab {
+        if chat {
+            for special in ["<|im_start|>", "<|im_end|>"] {
+                toks.push(Meta::Str(special.into()));
+                types.push(Meta::Int(3));
+            }
+            for c in "abcdefghijklmnopqrstuvwxyz0123456789ĊĠ?".chars() {
+                toks.push(Meta::Str(c.to_string()));
+                types.push(Meta::Int(1));
+            }
+        }
+        for i in toks.len()..n_vocab {
             toks.push(Meta::Str(format!("t{i}")));
             types.push(Meta::Int(1));
         }
-        let md = std::collections::HashMap::from([
+        let mut md = std::collections::HashMap::from([
             ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
             ("tokenizer.ggml.pre".into(), Meta::Str("minicpm5".into())),
             ("tokenizer.ggml.tokens".into(), Meta::Array(toks)),
@@ -2300,6 +2327,15 @@ mod tests {
             ("tokenizer.ggml.eos_token_id".into(), Meta::UInt(1)),
             ("tokenizer.ggml.add_bos_token".into(), Meta::Bool(false)),
         ]);
+        if chat {
+            let template = concat!(
+                "{%- for m in messages %}",
+                "{{- '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' }}",
+                "{%- endfor %}",
+                "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}",
+            );
+            md.insert("tokenizer.chat_template".into(), Meta::Str(template.into()));
+        }
         Tokenizer::from_metadata(&md).unwrap()
     }
 
@@ -2309,6 +2345,13 @@ mod tests {
         with_dspark: bool,
         max_seqs: usize,
     ) -> (Arc<State<OxeEngine>>, std::path::PathBuf) {
+        let (eng, dir) = make_minicpm5_engine(tag, with_dspark);
+        let st = batch_test_state(eng, &dir.join("minicpm5.gguf"), max_seqs, false);
+        (st, dir)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn make_minicpm5_engine(tag: &str, with_dspark: bool) -> (OxeEngine, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "oxe-batch-test-{tag}-{}-{}",
             std::process::id(),
@@ -2338,7 +2381,7 @@ mod tests {
             Some(dir.join("cache")),
         )
         .unwrap();
-        (batch_test_state(eng, &target, max_seqs), dir)
+        (eng, dir)
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2346,9 +2389,10 @@ mod tests {
         eng: OxeEngine,
         target: &std::path::Path,
         max_seqs: usize,
+        chat: bool,
     ) -> Arc<State<OxeEngine>> {
         let n_vocab = eng.n_vocab();
-        let tok = test_tokenizer(n_vocab);
+        let tok = test_tokenizer(n_vocab, chat);
         let cfg = Config {
             model_name: "minicpm5-test".into(),
             fast_alias: None,
@@ -2368,6 +2412,105 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_local_shared_system_prefix() {
+        use serde_json::{json, Value};
+        use std::io::{Read, Write};
+        let (eng, dir) = make_minicpm5_engine("http-local", false);
+        let st = batch_test_state(
+            eng,
+            &dir.join("minicpm5.gguf"),
+            http_limit("off", None),
+            true,
+        );
+        {
+            let mut w = st.lock_worker();
+            w.msg_split = true;
+            w.engine.cow_pool.limit = 64 << 20;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(crate::http::serve(st.clone(), listener));
+        // The byte-level template adds ten system framing tokens and a
+        // 30-token user/generation suffix, matching the 886 + 30 split.
+        let post = move |i: usize| {
+            let body = json!({
+                "messages": [
+                    {"role":"system","content":"ab".repeat(438)},
+                    {"role":"user","content":format!("{i} plus one?")}
+                ],
+                "temperature":0, "max_tokens":6, "ignore_eos":true, "cache_prompt":true
+            })
+            .to_string();
+            let mut sock = std::net::TcpStream::connect(addr).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(120)))
+                .unwrap();
+            write!(sock, "POST /v1/chat/completions HTTP/1.0\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            sock.read_to_string(&mut response).unwrap();
+            let (headers, data) = response.split_once("\r\n\r\n").unwrap();
+            assert!(headers.contains(" 200 "), "{response}");
+            let v: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(v["usage"]["prompt_tokens"], 916, "{v}");
+            assert!(v["usage"]["completion_tokens"].as_u64().unwrap() > 0, "{v}");
+            v
+        };
+        // Use the same off/on parser as startup without changing process-wide
+        // environment variables in parallel tests.
+        post(9);
+        let serial: Vec<_> = (0..8).map(post).collect();
+        st.batch.set_max_seqs(http_limit("on", None));
+        assert_eq!(post(9)["timings"]["cache_n"], 0);
+        for (b, cold) in [(2, false), (4, false), (8, false), (4, true)] {
+            // Hold admission until all HTTP requests have reached the driver.
+            let mut guard = st.lock_worker();
+            if cold {
+                guard.engine.cow_pool.clear();
+            }
+            let clients: Vec<_> = (0..b)
+                .map(|i| std::thread::spawn(move || post(i)))
+                .collect();
+            let start = Instant::now();
+            while st.batch.pending_len() < b {
+                assert!(start.elapsed() < Duration::from_secs(15), "B={b}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(guard);
+            let mut misses = 0;
+            for (i, client) in clients.into_iter().enumerate() {
+                let got = client.join().unwrap();
+                let t = &got["timings"];
+                if t["cache_n"] == 0 {
+                    misses += 1;
+                } else {
+                    assert!(
+                        matches!(t["cache_n"].as_u64(), Some(886 | 916)),
+                        "B={b} lane={i}: {t}"
+                    );
+                    if cold {
+                        assert_eq!(t["resume_src"], "fork");
+                    } else {
+                        assert!(
+                            matches!(t["resume_src"].as_str(), Some("cow" | "fork")),
+                            "{t}"
+                        );
+                    }
+                }
+                assert_eq!(got["choices"], serial[i]["choices"], "B={b} lane={i}");
+                assert_eq!(
+                    got["usage"]["completion_tokens"],
+                    serial[i]["usage"]["completion_tokens"]
+                );
+            }
+            assert_eq!(misses, usize::from(cold), "B={b}");
+        }
+        server.abort();
+        let _ = server.await;
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     #[test]
     #[ignore = "local MiniCPM5 GGUF, eight CPU workers"]
     fn batch_live_cow_decode() {
@@ -2384,7 +2527,7 @@ mod tests {
         )
         .unwrap();
         assert!(eng.multi_slot_max_lanes() >= 8);
-        let st = batch_test_state(eng, &path, 8);
+        let st = batch_test_state(eng, &path, 8, false);
         let prompt: Vec<u32> = (0..1024).map(|i| 2 + i % 57).collect();
         for b in [2, 4, 8] {
             let mut receivers = Vec::new();
@@ -2534,7 +2677,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_requires_authenticated_explicit_scope_and_clean_policy() {
+    fn fork_requires_trusted_loopback_or_authenticated_workspace_and_clean_policy() {
         use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
         let store = Arc::new(WorkspaceSamStore::with_limits(true, 2, 1024));
         let scope =
@@ -2551,6 +2694,18 @@ mod tests {
         };
         assert!(fork_scope(&r, 10).is_none());
         r.gp.sam_scope = Some(scope(0));
+        assert!(fork_scope(&r, 10).is_none());
+        r.gp.sam_scope.as_mut().unwrap().local_loopback = true;
+        assert!(fork_scope(&r, 10).is_some());
+        r.gp.session = None;
+        assert!(fork_scope(&r, 10).is_none());
+        let mut default = scope(0);
+        default.key.scope_key = crate::workspace_sam::DEFAULT_SCOPE_KEY.into();
+        r.gp.sam_scope = Some(default);
+        assert!(fork_scope(&r, 10).is_none());
+        r.gp.sam_scope.as_mut().unwrap().local_loopback = true;
+        assert!(fork_scope(&r, 10).is_some());
+        r.gp.session = Some("team".into());
         assert!(fork_scope(&r, 10).is_none());
         r.gp.sam_scope = Some(scope(1));
         assert!(fork_scope(&r, 10).is_some());
@@ -2830,8 +2985,35 @@ mod tests {
             eprintln!("NPU calls={} attn={}", stats.calls, stats.attn_calls);
         }
         let prefix = state(e);
-        let lg = bits(e.prefill(&p[512..]).unwrap());
+        let logits = e.prefill(&p[512..]).unwrap().to_vec();
+        let lg = bits(&logits);
         let full = state(e);
+        // With only a full image in the pool, a divergent question must
+        // resume at the last common quiet call and discard the old logits.
+        e.capture_cow(&key, Some(&logits), 0);
+        let mut question = p.clone();
+        question[520] += 1;
+        let divergent = Request {
+            tokens: &question,
+            ..key
+        };
+        assert!(e
+            .checkout_cow(
+                &Request {
+                    scope: &other,
+                    ..divergent
+                },
+                0
+            )
+            .is_none());
+        let (kv, saved) = e.checkout_cow(&divergent, 0).unwrap();
+        assert_eq!(kv.pos(), 512);
+        assert!(saved.is_empty());
+        e.adopt_cow(kv);
+        assert!(prefix == state(e));
+        assert_eq!(lg, bits(e.prefill(&p[512..]).unwrap()));
+        assert!(full == state(e));
+        e.cow_pool.clear();
         let next = bits(e.decode(17).unwrap());
         // The last FFN row and output head must not change KV. Exercise
         // the final-to-quiet direction with actual host state and logits.

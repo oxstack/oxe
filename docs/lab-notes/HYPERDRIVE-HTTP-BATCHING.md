@@ -13,11 +13,12 @@ recurrent-model policy. `OXE_BATCH_MAX_SEQS=2` through `8` sets an explicit
 cap. Either switch can disable batching. For isolated replay start with
 `OXE_HTTP_BATCH=off`.
 
-Send concurrent POSTs to `/v1/chat/completions` using the same configured
-API key, the same explicit `X-Oxe-Session`, strict mode, prompt caching,
-and identical system messages. Keep WorkspaceSam enabled. A caller-provided
-session alone cannot authorize a fork. Independent requests may share a
-weight pass with private KV. The attention kernel follows `OXE_COHORT_KV`
+Send concurrent POSTs to `/v1/chat/completions` with strict mode, prompt
+caching and identical system messages. Keep WorkspaceSam enabled. On a
+keyless loopback listener, omit `X-Oxe-Session` for the default workspace
+or use the same explicit session. Keyed listeners, including loopback,
+require the same configured API key and the same explicit session.
+Independent requests may share a weight pass with private KV. The attention kernel follows `OXE_COHORT_KV`
 and the platform and shape checks in `engine/cohort.rs`. Setting it to
 `1` opts into the wider supported shapes for experiments.
 
@@ -34,9 +35,9 @@ and the platform and shape checks in `engine/cohort.rs`. Setting it to
   when the follower has no suffix. The driver keeps private suffixes on
   the same image through verify and commit. Capturing a second image for
   each suffix would separate the lanes again.
-- A late join can take a pristine pool view. For a dense model with a
-  different user turn, only matching quiet call boundaries are eligible
-  for rewind. Restoring the private view clears the discarded V suffix.
+- A primary or late join can take a pristine pool view. Models without
+  recurrent layers can rewind to a matching quiet call boundary when
+  the user turn differs. Restoring the private view clears the discarded V suffix.
   Recurrent models require a saved boundary. Pool reuse starts at 512
   tokens and is bounded by `OXE_COW_PREFIX_POOL_MB`.
 - Admission checks host and ancestor cgroup headroom, transposed KV page
