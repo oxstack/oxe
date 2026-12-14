@@ -61,12 +61,14 @@ impl SharedAllocator {
         if bytes == 0 || !bytes.is_multiple_of(4096) || bytes > 512 << 20 {
             return Err("shared allocation:4KiB multiples <=512MiB required".into());
         }
+        #[allow(deprecated)] // preserve fetch_update for older-toolchain compatibility (AGENTS.md)
         let id = NEXT_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| "shared allocation identity exhausted")?;
+        #[allow(deprecated)] // preserve fetch_update for older-toolchain compatibility (AGENTS.md)
         self.ledger
             .owned
-            .try_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
                 v.checked_add(bytes).filter(|&n| n <= self.ledger.limit)
             })
             .map_err(|_| "shared allocation budget exceeded")?;

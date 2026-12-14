@@ -39,10 +39,12 @@ pub(crate) struct WeightImports {
 #[cfg(any(feature = "device", test))]
 impl WeightImports {
     pub fn new() -> Self {
+        #[allow(deprecated)] // preserve fetch_update for older-toolchain compatibility (AGENTS.md)
+        let device = NEXT_DEVICE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .expect("device identity exhausted");
         Self {
-            device: NEXT_DEVICE
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
-                .expect("device identity exhausted"),
+            device,
             next: 1,
             pending: Vec::new(),
             held: HashMap::new(),

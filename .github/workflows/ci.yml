@@ -63,8 +63,8 @@ jobs:
     steps:
       # The fedora image ships no git, so actions/checkout would fall back to the REST source
       # archive without .git and every later `git ls-files` would fail. Install it first.
-      - name: Git before checkout (prevent REST archive fallback)
-        run: dnf -y -q install --setopt=install_weak_deps=False git-core
+      - name: Git and glslang before checkout (prevent REST archive fallback and build hyperdrive shaders)
+        run: dnf -y -q install --setopt=install_weak_deps=False git-core glslang
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
