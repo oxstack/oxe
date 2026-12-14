@@ -579,8 +579,48 @@ fn row_split(pct: u32, n: usize) -> Option<(usize, usize)> {
     Some((n_npu, n - n_npu))
 }
 
+/// Requantize disjoint groups of rows in the already pinned inference pool.
+/// The 32-element mode preserves original Q8 codes, including -128.
+fn pack_rows(
+    pool: &Pool,
+    src: &[u8],
+    rows: usize,
+    k: usize,
+    chunk: usize,
+    perm: Option<&[u32]>,
+) -> Packed {
+    if chunk == 32 || pool.nthreads() == 1 {
+        return Packed::from_q8_0(src, rows, k, chunk, perm);
+    }
+    let stride = k / 32 * 34;
+    assert_eq!(src.len(), rows * stride);
+    let n = perm.map_or(rows, |p| p.len());
+    let packed = Packed::zeroed(n, k, chunk);
+    let plan = even_split(n.div_ceil(G), pool.nthreads());
+    pool.run(|ctx| {
+        let mut values = vec![0.; k];
+        for group in plan[ctx.tid].clone() {
+            for v in group * G..n.min((group + 1) * G) {
+                let r = perm.map_or(v, |p| p[v] as usize);
+                let row = &src[r * stride..(r + 1) * stride];
+                for (block, dst) in row.chunks(34).zip(values.chunks_mut(32)) {
+                    let d = int8_gemm::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                    for (x, &q) in dst.iter_mut().zip(&block[2..]) {
+                        *x = d * q as i8 as f32;
+                    }
+                }
+                // SAFETY: even_split assigns each row group to one worker. No
+                // slices of packed data or scales exist before the pool joins.
+                unsafe { packed.quantize_unsync(v, 0, &values) };
+            }
+        }
+    });
+    packed
+}
+
 /// Offer a linear to the accelerator (None when there is none, or when the budget has no room).
 fn offer_npu(
+    prefer_int8: bool,
     npu: &mut Option<NpuCtx>,
     name: &str,
     q8: &[u8],
@@ -589,6 +629,9 @@ fn offer_npu(
     perm: Option<&[u32]>,
 ) -> Result<Option<NpuLinear>, String> {
     match npu {
+        Some(ctx) if prefer_int8 => {
+            ctx.add_linear_w8a8_safe_on_session(name, q8, rows, k, perm, None)
+        }
         Some(ctx) => ctx.add_linear(name, q8, rows, k, perm),
         None => Ok(None),
     }
@@ -1165,12 +1208,24 @@ impl<'p> FastModel<'p> {
     /// accelerator in model order (per double block: img qkv, img proj, img mlp.0, img mlp.2, txt ...;
     /// then per single block: linear1, linear2). A linear that fits the budget runs on the accelerator
     /// and gets no CPU copy; every other linear is packed for the CPU as before.
-    #[expect(clippy::manual_is_multiple_of)]
     pub fn from_source_npu(
         src: &dyn WeightSource,
         pool: &'p Pool,
         cfg: FastConfig,
         npu: Option<(Box<dyn oxn::Backend>, NpuConfig)>,
+    ) -> Result<FastModel<'p>, String> {
+        Self::from_source_hmx(src, pool, cfg, npu, false)
+    }
+
+    /// Use the safe three-pass W8A8 default for an accelerated image request.
+    /// The research CLI retains explicit format selection.
+    #[expect(clippy::manual_is_multiple_of)]
+    pub fn from_source_hmx(
+        src: &dyn WeightSource,
+        pool: &'p Pool,
+        cfg: FastConfig,
+        npu: Option<(Box<dyn oxn::Backend>, NpuConfig)>,
+        prefer_int8: bool,
     ) -> Result<FastModel<'p>, String> {
         let mut npu: Option<NpuCtx> = match npu {
             Some((backend, ncfg)) => Some(NpuCtx::new(backend, ncfg)?.with_pack_cpus(pool.cpus())),
@@ -1225,13 +1280,13 @@ impl<'p> FastModel<'p> {
                 return Err(format!("{name}: in features {k}, expected {hidden}"));
             }
             let lay = unit_layout(rows, cfg.chunk2, heads, hd, &layout);
-            let npu_lin = offer_npu(npu, &name, b, rows, k, Some(&lay.perm))?;
+            let npu_lin = offer_npu(prefer_int8, npu, &name, b, rows, k, Some(&lay.perm))?;
             // the CPU copy is built for a linear that stays on the CPU, and for an accelerator linear when rows are split
             let keep_cpu = matches!(npu, Some(c) if c.cpu_rows_pct() > 0);
             let w = if npu_lin.is_some() && !keep_cpu {
                 None
             } else {
-                Some(Packed::from_q8_0(b, rows, k, cfg.chunk1, Some(&lay.perm)))
+                Some(pack_rows(pool, b, rows, k, cfg.chunk1, Some(&lay.perm)))
             };
             Ok(UnitLinear {
                 w,
@@ -1252,13 +1307,13 @@ impl<'p> FastModel<'p> {
                 ));
             }
             assert!(rows % G == 0);
-            let npu_lin = offer_npu(npu, &name, b, rows, k, None)?;
+            let npu_lin = offer_npu(prefer_int8, npu, &name, b, rows, k, None)?;
             // the CPU copy is built for a linear that stays on the CPU, and for an accelerator linear when rows are split
             let keep_cpu = matches!(npu, Some(c) if c.cpu_rows_pct() > 0);
             let w = if npu_lin.is_some() && !keep_cpu {
                 None
             } else {
-                Some(Packed::from_q8_0(b, rows, k, cfg.chunk2, None))
+                Some(pack_rows(pool, b, rows, k, cfg.chunk2, None))
             };
             Ok(PlainLinear { w, npu: npu_lin })
         };
@@ -2128,6 +2183,23 @@ impl FastModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_pack_matches_serial_with_permutation_and_tail() {
+        use crate::prod_fixture::{random_q8, Rng};
+        let cpus = sched::online_allowed_cpus();
+        let pool = Pool::new(&cpus[..cpus.len().min(4)], Duration::ZERO).unwrap();
+        let src = random_q8(71, 512, &mut Rng(12345));
+        let reverse: Vec<_> = (0..71).rev().collect();
+        for perm in [None, Some(reverse.as_slice())] {
+            for chunk in [32, 64, 256] {
+                let want = Packed::from_q8_0(&src, 71, 512, chunk, perm);
+                let got = pack_rows(&pool, &src, 71, 512, chunk, perm);
+                assert_eq!(got.data(), want.data());
+                assert_eq!(got.scales(), want.scales());
+            }
+        }
+    }
 
     fn tiny_source() -> MemSource {
         use crate::prod_fixture::{random_q8, Rng};

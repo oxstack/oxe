@@ -591,6 +591,23 @@ fn with_single<R>(
 
 /// Shapes from the tensor table. Block dims come from single block 0 when present (klein), else
 /// from double block 0, so models with only one kind of block still load.
+/// Validate the same block shapes before allocating the packed backend.
+pub(crate) fn check_klein(src: &dyn WeightSource, ctx_dim: usize) -> Result<(), String> {
+    let d = model_dims(src)?;
+    if d.block != Dims::KLEIN_4B
+        || (d.ctx_dim, d.in_ch, d.out_ch, d.n_double, d.n_single) != (ctx_dim, 128, 128, 5, 20)
+    {
+        return Err("klein shape mismatch".into());
+    }
+    for i in 0..d.n_double {
+        check_double(src, i, &d)?;
+    }
+    for i in 0..d.n_single {
+        check_single(src, i, &d)?;
+    }
+    Ok(())
+}
+
 fn model_dims(src: &dyn WeightSource) -> Result<ModelDims, String> {
     let n_double = count_blocks(src, "double_blocks", "img_attn.qkv.weight");
     let n_single = count_blocks(src, "single_blocks", "linear1.weight");

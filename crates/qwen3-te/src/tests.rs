@@ -546,6 +546,15 @@ fn npu_budget_overflow_and_fp16_range_fall_back_to_cpu_counted() {
     assert!(rel(&got, &want) < 1e-2);
     assert!(lin.summary()["cpu_calls"].as_u64().unwrap() > 0);
     drop(lin);
+    let be = Box::new(oxn::emu::Emu::new(8 << 20, 1));
+    let mut hybrid = NpuLinears::new(&w, be, npu_opts(WFmt::W8, 40 << 10), 2).unwrap();
+    hybrid.pack_cpu(&w, 2).unwrap();
+    let got = run(&w, &spec, &e, &hybrid, 2);
+    assert!(rel(&got, &want) < 0.03);
+    for key in ["cpu_calls", "npu_calls"] {
+        assert!(hybrid.summary()[key].as_u64().unwrap() > 0);
+    }
+    drop(hybrid);
     // an ffn_norm gain of 1e5 pushes gate/up inputs past the fp16 range in block 0
     w.layers[0].ffn_norm.iter_mut().for_each(|g| *g = 1e5);
     let be = Box::new(oxn::emu::Emu::new(8 << 20, 1));

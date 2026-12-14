@@ -27,10 +27,21 @@ pub struct GgmlLinears {
 impl GgmlLinears {
     /// Repack every linear of `w` (all must be Q8_0 with `o % 4 == 0`, `k % 32 == 0`).
     pub fn new(w: &TeWeights, threads: usize) -> Result<GgmlLinears, String> {
+        Self::filtered(w, threads, |_, _| true)
+    }
+
+    pub(crate) fn filtered(
+        w: &TeWeights,
+        threads: usize,
+        include: impl Fn(usize, Kind) -> bool,
+    ) -> Result<Self, String> {
         let t = Instant::now();
         let mut jobs = Vec::new();
         for (l, lw) in w.layers.iter().enumerate() {
             for kd in Kind::ALL {
+                if !include(l, kd) {
+                    continue;
+                }
                 let m = lw.mat(kd);
                 let q = m
                     .q8_0()
@@ -163,7 +174,6 @@ fn gemm_q(p: &Packed, a: &QAct, y: &mut [f32], threads: usize) {
 
 /// `y = x W^T` for one repacked Q8_0 matrix (quantizes `x` itself; the pre-v0.1.3 per-projection
 /// path, kept as the bitwise reference of the shared-activation path).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn gemm_one(
     lin: &GgmlLinears,
     layer: usize,

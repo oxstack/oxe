@@ -59,6 +59,13 @@ pub enum TeBackend {
     CpuQ8,
     /// sd.cpp's ggml Q8_0 kernels (repacked weights): the production CPU path
     CpuGgml,
+    /// Use ggml when every linear is Q8_0, otherwise retain f32 fallback.
+    CpuAuto,
+    /// W8 placement with parallel ggml Q8_0 for unplaced linears.
+    NpuGgml {
+        backend: Box<dyn oxn::Backend>,
+        opts: npu::NpuOpts,
+    },
     Npu {
         backend: Box<dyn oxn::Backend>,
         opts: npu::NpuOpts,
@@ -72,6 +79,10 @@ impl TeBackend {
             TeBackend::CpuF32 => "cpu-f32".into(),
             TeBackend::CpuQ8 => "cpu-q8".into(),
             TeBackend::CpuGgml => "cpu-ggml".into(),
+            TeBackend::CpuAuto => "cpu-auto".into(),
+            TeBackend::NpuGgml { opts, .. } => {
+                format!("npu-{:?}-ggml-{}", opts.weights, opts.budget_bytes)
+            }
             TeBackend::Npu { opts, .. } => {
                 format!(
                     "npu-{}",
@@ -97,7 +108,12 @@ pub fn encoder_identity(te: &Path, arith: &str) -> Result<String, String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or("text encoder path has no file name")?;
-    if !["cpu-f32", "cpu-q8", "cpu-ggml", "npu-fp16", "npu-w8"].contains(&arith) {
+    let hybrid = ["npu-W8-ggml-", "npu-Fp16-ggml-"].iter().any(|prefix| {
+        arith
+            .strip_prefix(prefix)
+            .is_some_and(|n| n.parse::<usize>().is_ok())
+    });
+    if !hybrid && !["cpu-f32", "cpu-q8", "cpu-ggml", "npu-fp16", "npu-w8"].contains(&arith) {
         return Err(format!("unknown encoder arithmetic '{arith}'"));
     }
     Ok(format!("{ENCODER_VERSION};{arith};{name};{}", meta.len()))
@@ -147,7 +163,6 @@ pub fn encode_prompt(
     let t_all = Instant::now();
     let rss0 = rss_kib();
     let spec = KleinSpec::klein();
-    let arith = backend.arith();
     let t = Instant::now();
     let tok = tokenizer::Tokenizer::from_gguf(gguf)
         .map_err(|e| TeError::Other(format!("tokenizer: {}", e.0)))?;
@@ -167,13 +182,27 @@ pub fn encode_prompt(
     let t = Instant::now();
     let g = gguf::Gguf::open(gguf).map_err(|e| TeError::Other(e.0))?;
     let w = weights::TeWeights::from_gguf(&g, spec.layers_needed())?;
+    let all_q8 = || {
+        w.layers.iter().all(|layer| {
+            weights::Kind::ALL
+                .into_iter()
+                .all(|kind| layer.mat(kind).q8_0().is_some())
+        })
+    };
+    let backend = match backend {
+        TeBackend::CpuAuto if all_q8() => TeBackend::CpuGgml,
+        TeBackend::CpuAuto => TeBackend::CpuF32,
+        TeBackend::NpuGgml { backend, opts } if !all_q8() => TeBackend::Npu { backend, opts },
+        selected => selected,
+    };
+    let arith = backend.arith();
     let open_s = t.elapsed().as_secs_f64();
     let encd = Encoder::new(&w, spec.clone(), threads)?;
     let dma = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (ctx, tm, name, lsum, prep_s) = {
         let t = Instant::now();
         let lin: Box<dyn Linears + '_> = match backend {
-            TeBackend::CpuF32 => Box::new(CpuLinears {
+            TeBackend::CpuF32 | TeBackend::CpuAuto => Box::new(CpuLinears {
                 w: &w,
                 threads,
                 mode: CpuMode::F32,
@@ -184,6 +213,12 @@ pub fn encode_prompt(
                 mode: CpuMode::Q8,
             }),
             TeBackend::CpuGgml => Box::new(ggml::GgmlLinears::new(&w, threads)?),
+            TeBackend::NpuGgml { backend, opts } => {
+                let counted = Box::new(npu::CountingBackend::new(backend, dma.clone()));
+                let mut lin = npu::NpuLinears::new(&w, counted, opts, threads)?;
+                lin.pack_cpu(&w, threads)?;
+                Box::new(lin)
+            }
             TeBackend::Npu { backend, opts } => {
                 let counted = Box::new(npu::CountingBackend::new(backend, dma.clone()));
                 Box::new(npu::NpuLinears::new(&w, counted, opts, threads)?)

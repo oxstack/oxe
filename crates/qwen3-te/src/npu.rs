@@ -42,6 +42,7 @@ struct Stats {
 pub struct NpuLinears<'w, 'a> {
     inner: Mutex<NpuCtx>,
     placed: HashMap<(usize, Kind), NpuLinear>,
+    packed: Option<crate::ggml::GgmlLinears>,
     cpu: CpuLinears<'w, 'a>,
     opts: NpuOpts,
     stats: Mutex<Stats>,
@@ -134,6 +135,7 @@ impl<'w, 'a> NpuLinears<'w, 'a> {
         Ok(NpuLinears {
             inner: Mutex::new(ctx),
             placed,
+            packed: None,
             cpu: CpuLinears {
                 w,
                 threads: cpu_threads,
@@ -144,6 +146,13 @@ impl<'w, 'a> NpuLinears<'w, 'a> {
             place_s: t.elapsed().as_secs_f64(),
             placed_bytes,
         })
+    }
+
+    pub(crate) fn pack_cpu(&mut self, w: &TeWeights, threads: usize) -> Result<(), String> {
+        self.packed = Some(crate::ggml::GgmlLinears::filtered(w, threads, |l, kd| {
+            !self.placed.contains_key(&(l, kd))
+        })?);
+        Ok(())
     }
 
     pub fn placed_count(&self) -> usize {
@@ -191,7 +200,12 @@ impl Linears for NpuLinears<'_, '_> {
         let mut act: Option<(usize, usize, oxn::linear::NpuAct)> = None; // (session, kc, view)
         for (i, &kd) in kinds.iter().enumerate() {
             let Some(nl) = self.placed.get(&(layer, kd)) else {
-                self.cpu_one(layer, kd, x, n, &mut outs[i])?;
+                if let Some(packed) = &self.packed {
+                    self.stats.lock().unwrap().cpu_calls += 1;
+                    crate::ggml::gemm_one(packed, layer, kd, x, n, &mut outs[i])?;
+                } else {
+                    self.cpu_one(layer, kd, x, n, &mut outs[i])?;
+                }
                 continue;
             };
             if !in_range {
