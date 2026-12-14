@@ -221,8 +221,8 @@ impl Default for Config {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
-    #[cfg(test)]
-    vtcm_ffn_submissions: usize,
+    /// Private W8A8 gate/up and down batches submitted across all sessions.
+    pub vtcm_ffn_submissions: usize,
     pub prepared: usize,
     pub skipped: usize,
     pub calls: u64,
@@ -440,7 +440,6 @@ struct PdUsage {
     invocations: AtomicUsize,
     #[cfg(test)]
     full_submissions: AtomicUsize,
-    #[cfg(test)]
     vtcm_ffn_submissions: AtomicUsize,
     reserved: Vec<AtomicUsize>,
     slots: Vec<AtomicUsize>,
@@ -461,7 +460,6 @@ impl PdUsage {
             invocations: AtomicUsize::new(0),
             #[cfg(test)]
             full_submissions: AtomicUsize::new(0),
-            #[cfg(test)]
             vtcm_ffn_submissions: AtomicUsize::new(0),
             reserved: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
             slots: (0..n_sessions).map(|_| AtomicUsize::new(0)).collect(),
@@ -595,7 +593,6 @@ impl Backend for BoundedBackend {
         if a.flags == oxn::BATCH_F_FULL_PASS {
             self.usage.full_submissions.fetch_add(1, Ordering::Relaxed);
         }
-        #[cfg(test)]
         if a.flags == oxn::BATCH_F_VTCM_FFN {
             self.usage
                 .vtcm_ffn_submissions
@@ -9296,10 +9293,7 @@ impl Prefill {
     pub(crate) fn stats(&self) -> Stats {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = g.stats.clone();
-        #[cfg(test)]
-        {
-            s.vtcm_ffn_submissions = self.pd_usage.vtcm_ffn_submissions.load(Ordering::Relaxed);
-        }
+        s.vtcm_ffn_submissions = self.pd_usage.vtcm_ffn_submissions.load(Ordering::Relaxed);
         s.calls += self.calls.load(Ordering::Relaxed);
         s.rows += self.rows.load(Ordering::Relaxed);
         s.gemm_flops += self.gemm_flops.load(Ordering::Relaxed);
