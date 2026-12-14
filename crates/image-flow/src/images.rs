@@ -69,9 +69,10 @@ pub struct Job {
     n: usize,
     steps: Option<usize>,
     refs: Vec<Vec<u8>>,
+    reference_rows: u32,
+    biggest_reference: u32,
     mask: Option<Vec<u8>>,
     snapback: bool,
-    original_size: bool,
 }
 fn multipart(ct: &str, body: &[u8]) -> Result<Fields> {
     let boundary = ct
@@ -151,9 +152,9 @@ fn reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>> {
         return Err("expected PNG or JPEG".into());
     }
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(1024);
-    limits.max_image_height = Some(1024);
-    limits.max_alloc = Some(32 << 20);
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(256 << 20);
     r.limits(limits);
     Ok(r)
 }
@@ -165,7 +166,7 @@ fn file(s: &str) -> Result<Vec<u8>> {
     STANDARD.decode(s).map_err(|_| "invalid base64".into())
 }
 fn valid(w: usize, h: usize) -> bool {
-    (256..=1024).contains(&w) && (256..=1024).contains(&h)
+    (256..=4096).contains(&w) && (256..=4096).contains(&h) && w.max(h) <= 6 * w.min(h)
 }
 pub fn parse(ct: &str, body: &[u8], edit: bool) -> Result<Job> {
     if body.len() > 32 << 20 {
@@ -209,24 +210,26 @@ pub fn parse(ct: &str, body: &[u8], edit: bool) -> Result<Job> {
     let mut first = None;
     let mut total = 0;
     let mut rows = 0;
+    let mut biggest_reference = 0;
     for s in files {
         let b = file(&s)?;
         total += b.len();
         let (w, h) = reader(&b)?.into_dimensions().map_err(|_| "invalid image")?;
-        if !valid(w as usize, h as usize) || total > 20 << 20 {
-            return Err("reference dimensions or bytes exceed limit".into());
+        if !valid(w as usize, h as usize) || w % 32 != 0 || h % 32 != 0 || total > 20 << 20 {
+            return Err("references must be 256..4096 per side, multiples of 32, at most 6:1 and 20 MiB total".into());
         }
+        biggest_reference = biggest_reference.max(w * h);
         rows += (w / 32) * (h / 32);
         first.get_or_insert((w as usize, h as usize));
         refs.push(b)
     }
-    if rows > 2048 {
+    if rows > 20480 {
         return Err("too many reference tokens".into());
     }
     let (width, height) = match f.size.as_deref().unwrap_or("auto") {
-        "auto" => first
-            .map(|(w, h)| (w / 32 * 32, h / 32 * 32))
-            .unwrap_or((512, 512)),
+        "2k" | "2K" => (2048, 2048),
+        "4k" | "4K" => (4096, 4096),
+        "auto" => first.unwrap_or((512, 512)),
         s => {
             let (w, h) = s.split_once('x').ok_or("invalid size")?;
             (
@@ -236,11 +239,12 @@ pub fn parse(ct: &str, body: &[u8], edit: bool) -> Result<Job> {
         }
     };
     if !valid(width, height) || width % 16 != 0 || height % 16 != 0 {
-        return Err("size must be 256..1024 per side and divisible by 16".into());
+        return Err(
+            "size must be 256..4096 per side, divisible by 16, aspect ratio at most 6:1".into(),
+        );
     }
     let mask = f.mask.as_deref().map(file).transpose()?;
-    let aligned = first == Some((width, height))
-        || matches!(f.size.as_deref(), None | Some("auto")) && first.is_some();
+    let aligned = first == Some((width, height));
     if (mask.is_some() || f.snapback == Some(true)) && !aligned {
         return Err("restoration requires matching dimensions".into());
     }
@@ -271,9 +275,10 @@ pub fn parse(ct: &str, body: &[u8], edit: bool) -> Result<Job> {
         n,
         steps: f.steps,
         refs,
+        reference_rows: rows,
+        biggest_reference,
         mask,
         snapback: f.snapback.unwrap_or(aligned),
-        original_size: matches!(f.size.as_deref(), None | Some("auto")),
     })
 }
 
@@ -282,6 +287,7 @@ pub fn parse(ct: &str, body: &[u8], edit: bool) -> Result<Job> {
 pub enum Hmx {
     Fp16,
     W8A8,
+    W4A8,
 }
 
 fn open_hmx() -> Result<Box<dyn oxn::Backend>> {
@@ -369,13 +375,11 @@ fn decode(b: &[u8]) -> Result<RgbaImage> {
         .map_err(|_| "invalid image")?
         .into_rgba8())
 }
-fn resized(img: &RgbaImage) -> Rgb {
-    let (w, h) = (img.width() / 32 * 32, img.height() / 32 * 32);
-    let pixels = image::imageops::resize(img, w, h, image::imageops::FilterType::CatmullRom);
+fn reference_rgb(img: &RgbaImage) -> Rgb {
     Rgb {
-        width: w as usize,
-        height: h as usize,
-        data: pixels.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect(),
+        width: img.width() as usize,
+        height: img.height() as usize,
+        data: img.pixels().flat_map(|p| [p[0], p[1], p[2]]).collect(),
     }
 }
 // sRGB / D65 CIELAB. Apply a single colour offset measured outside the changed core.
@@ -530,6 +534,31 @@ impl image_dit::ideogram46::Weights for Interruptible<'_> {
     }
 }
 impl Job {
+    /// Reserve the maximum of non-overlapping stages, including retained edit inputs.
+    pub fn required(&self, manifest: &Manifest, mode: &str) -> Result<u64> {
+        let base = manifest.required()?;
+        let pixels = self
+            .width
+            .checked_mul(self.height)
+            .ok_or("image area overflow")? as u64;
+        let rows = pixels / 256 + u64::from(self.reference_rows) + 2048;
+        // Two 128-channel planes. Consumed upsample bands are released progressively.
+        let decode = (2 << 30) + pixels * 1024;
+        let encode = (2 << 30) + u64::from(self.biggest_reference) * 1024;
+        let dit = match manifest {
+            Manifest::Ideogram { .. } => {
+                // x, norm, QKV, output/projection or two FFN planes, plus
+                // probe and three residuals in approximate modes. Allow packing.
+                let planes = if mode == "strict" { 8 } else { 12 };
+                (3 << 30) + rows * 4608 * 4 * planes
+            }
+            Manifest::Klein { .. } => (8 << 30) + rows * 3072 * 4 * 20,
+            #[cfg(debug_assertions)]
+            Manifest::Test => return Ok(base),
+        };
+        Ok(base.max(decode).max(encode).max(dit))
+    }
+
     pub fn validate(&self, manifest: &Manifest, mode: &str) -> Result<()> {
         match manifest {
             Manifest::Ideogram { .. }
@@ -564,6 +593,7 @@ impl Job {
         let mut data = vec![];
         let mut skips = 0;
         let mut frozen = 0;
+        let mut pruned = 0;
         let mut rejected = 0;
         let mut drift = 0.;
         let refs = self
@@ -595,7 +625,7 @@ impl Job {
                     let mut grids = vec![];
                     let st = SafeTensors::streamed(vae)?;
                     for src in &refs {
-                        let img = resized(src);
+                        let img = reference_rgb(src);
                         let (h, w) = (img.height / 32, img.width / 32);
                         grids.push((h, w));
                         stats.pack(
@@ -609,6 +639,7 @@ impl Job {
                         let source = Shards::open(transformer)?;
                         let accelerated = hmx.filter(|_| threshold > 0.).map(|fmt| {
                             let format = match fmt {
+                                Hmx::W4A8 => image_npu::plan::ImageFormat::W4A8,
                                 Hmx::W8A8 => image_npu::plan::ImageFormat::W8A8,
                                 Hmx::Fp16 => image_npu::plan::ImageFormat::Fp16,
                             };
@@ -630,11 +661,12 @@ impl Job {
                     };
                     skips += cache.skips;
                     frozen += cache.frozen;
+                    pruned += cache.pruned;
                     rejected += cache.rejected;
                     drift = cache.last_relative_l1;
+                    drop(cache);
                     let dec = image_vae::VaeDecoder::from_safetensors(&st, 32)?;
-                    if dec.output_size(grid.0, grid.1) != (height, width) || dec.out_channels() != 3
-                    {
+                    if !dec.fits_flux2_budget() {
                         return Err("VAE shape".into());
                     }
                     let planes = dec.decode(&stats.unpack(&z), 128, grid.0, grid.1, threads)?;
@@ -680,7 +712,9 @@ impl Job {
                     let z = {
                         let mut model = crate::RefModel::open(transformer, threads)?;
                         let dims = model.dims();
-                        if (dims.ctx_dim, dims.in_ch, dims.out_ch) != (te.ctx_dim, 128, 128) {
+                        if dims.block != image_dit::types::Dims::KLEIN_4B
+                            || (dims.ctx_dim, dims.in_ch, dims.out_ch) != (te.ctx_dim, 128, 128)
+                        {
                             return Err("klein shape mismatch".into());
                         }
                         crate::sampler::run_flow_inputs(&mut model, &inp, &mut |_, _, _| {})
@@ -688,7 +722,11 @@ impl Job {
                     let nchw = crate::latent::tokens_to_nchw(&z, 128, grid.0, grid.1)?;
                     let latent =
                         crate::latent::diffusion_to_vae_latents(&nchw, 128, grid.0, grid.1)?;
-                    image_vae::decode_file(vae, &latent, 128, grid.0, grid.1, threads)?
+                    let dec = image_vae::load_decoder(vae)?;
+                    if !dec.fits_flux2_budget() {
+                        return Err("VAE shape".into());
+                    }
+                    image_vae::decode_with(&dec, &latent, 128, grid.0, grid.1, threads)?
                 }
                 #[cfg(debug_assertions)]
                 Manifest::Test => {
@@ -718,8 +756,10 @@ impl Job {
                     .run(text, &patches, &vec![(1, 1); refs.len()], seed)?;
                     skips += cache.skips;
                     frozen += cache.frozen;
+                    pruned += cache.pruned;
                     rejected += cache.rejected;
                     drift = cache.last_relative_l1;
+                    drop(cache);
                     Rgb {
                         width,
                         height,
@@ -729,32 +769,13 @@ impl Job {
                     }
                 }
             };
-            if self.original_size && !refs.is_empty() {
-                let (ow, oh) = refs[0].dimensions();
-                if (ow as usize, oh as usize) != (width, height) {
-                    let generated =
-                        image::RgbImage::from_raw(width as u32, height as u32, rgb.data)
-                            .ok_or("output shape")?;
-                    rgb = Rgb {
-                        width: ow as usize,
-                        height: oh as usize,
-                        data: image::imageops::resize(
-                            &generated,
-                            ow,
-                            oh,
-                            image::imageops::FilterType::CatmullRom,
-                        )
-                        .into_raw(),
-                    };
-                }
-            }
             if self.snapback || mask.is_some() {
                 restore(&mut rgb, &refs[0], mask.as_ref(), self.snapback)
             }
             data.push(json!({"b64_json":STANDARD.encode(image_vae::png::encode_png(&rgb)?)}));
         }
         Ok(
-            json!({"created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),"data":data,"oxe":{"mode":mode,"seed":self.seed,"steps":steps,"skips":skips,"rejected":rejected,"frozen_patches":frozen,"last_relative_l1":drift,"snapback":self.snapback}}),
+            json!({"created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),"data":data,"oxe":{"mode":mode,"seed":self.seed,"steps":steps,"skips":skips,"rejected":rejected,"pruned_patches":pruned,"frozen_patches":frozen,"last_relative_l1":drift,"snapback":self.snapback}}),
         )
     }
 }
@@ -789,4 +810,61 @@ fn snapback_mask_is_absolute() {
             assert_eq!(p, [1, 2, 3])
         }
     }
+}
+
+#[test]
+fn geometry_4k() {
+    let parse_size = |size: &str| {
+        parse(
+            "application/json",
+            json!({"model":"art","prompt":"cat","size":size})
+                .to_string()
+                .as_bytes(),
+            false,
+        )
+    };
+    for size in [
+        "4096x4096",
+        "3840x2160",
+        "4096x688",
+        "2560x1440",
+        "1536x256",
+        "2k",
+        "4k",
+    ] {
+        let job = parse_size(size).unwrap();
+        if size == "4k" {
+            assert_eq!((job.width, job.height), (4096, 4096))
+        }
+    }
+    for size in ["4096x672", "4112x4112", "256x255", "1025x256", "0x0"] {
+        assert!(parse_size(size).is_err())
+    }
+}
+
+#[test]
+fn memory_budget_scales_with_output_and_reference() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let manifest = Manifest::Ideogram {
+        transformer: path.clone(),
+        text_encoder: path.clone(),
+        vae: path,
+        stats: Stats {
+            shift: vec![0.; 128],
+            scale: vec![1.; 128],
+        },
+        hmx: None,
+    };
+    let mut job = parse(
+        "application/json",
+        br#"{"model":"art","prompt":"sky","size":"4k"}"#,
+        false,
+    )
+    .unwrap();
+    assert_eq!(job.required(&manifest, "strict").unwrap(), 18 << 30);
+    job.width = 512;
+    job.height = 512;
+    assert_eq!(job.required(&manifest, "strict").unwrap(), 6 << 30);
+    job.biggest_reference = 4096 * 4096;
+    assert_eq!(job.required(&manifest, "strict").unwrap(), 18 << 30);
 }

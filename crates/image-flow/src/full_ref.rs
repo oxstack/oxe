@@ -910,6 +910,7 @@ pub(crate) fn double_block_a(
     let k = [kt, ki].concat();
     let v = [vt, vi].concat();
     let attn = attention(d, &q, &k, &v, n, threads);
+    drop((q, k, v));
     let (attn_t, attn_i) = attn.split_at(n_txt * h);
 
     let txt = stream_post(d, &b.txt, txt, attn_t, mt, threads, a);
@@ -1002,6 +1003,7 @@ fn stream_post(
             }
         }
     });
+    drop((xm, m0, p));
     let m2 = linear_a(&s.mlp2, mlp, h, &act, n, threads, a, WType::Q8_0);
     for t in 0..n {
         for r in 0..h {

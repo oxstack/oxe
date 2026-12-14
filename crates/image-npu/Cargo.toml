@@ -12,3 +12,6 @@ image-dit = { path = "../image-dit" }
 
 [dev-dependencies]
 image-flow = { path = "../image-flow" }
+
+[features]
+device = ["oxn/device"]
