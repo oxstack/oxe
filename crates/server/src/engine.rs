@@ -185,6 +185,25 @@ pub trait Engine: Send + 'static {
     /// Append `tokens` (positions `n_past..`) and return the logits after the last one.
     /// `tokens` is never empty.
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]>;
+    /// Append a constrained segment. Only sorted legal IDs are observable.
+    /// The caller applies the ordinary vocabulary mask before sampling.
+    fn restricted_logits(&mut self, tokens: &[u32], _ids: &[u32]) -> Result<&[f32]> {
+        if let [t] = tokens {
+            self.decode(*t)
+        } else {
+            self.prefill(tokens)
+        }
+    }
+    fn constrained_lanes(&self) -> usize {
+        0
+    }
+    /// Leave a provisional tree pending until commit_constrained.
+    fn verify_constrained(&mut self, _tree: &mut crate::json_ff::DecisionTree) -> Result<()> {
+        Err(EngineError("unsupported constrained tree".into()))
+    }
+    fn commit_constrained(&mut self, _tree: &crate::json_ff::DecisionTree) -> Result<()> {
+        Err(EngineError("unsupported constrained tree".into()))
+    }
     /// [`Engine::prefill`] for a segment whose logits the caller does not read (every prompt
     /// segment but the last token). Engines may skip the output head; the state afterwards is
     /// the same. Default: plain `prefill`.

@@ -410,6 +410,7 @@ kernel_decls! {
         out3: *mut f64,
     ) -> c_int;
     fn fg_ctx_copy_state(dst: *mut FgCtx, src: *const FgCtx) -> c_int;
+    fn fg_head_rows(c: *mut FgCtx, lane: c_int, ids: *const u32, n: usize);
     fn fg_ctx_pos(c: *const FgCtx) -> u32;
     fn fg_ctx_state_data(c: *mut FgCtx) -> *mut c_void;
     fn fg_ctx_get_tokens(c: *const FgCtx, out: *mut i32);
@@ -1762,6 +1763,24 @@ impl GraphCtx {
         match unsafe { fg_ctx_copy_state(self.c, src.c) } {
             0 => Ok(()),
             r => Err(format!("fg_ctx_copy_state: {r}")),
+        }
+    }
+    /// Restrict packed output GEMVs until cleared with an empty slice.
+    /// Native graph layouts without this dispatch keep computing full logits.
+    pub fn set_head_rows(&mut self, lanes: &[&[u32]]) {
+        assert!(lanes.len() <= 16);
+        // SAFETY: exclusive context, sentinel clears before dereferencing ids.
+        unsafe { fg_head_rows(self.c, -1, std::ptr::null(), 0) };
+        for (ln, ids) in lanes.iter().enumerate() {
+            assert!(
+                ids.len() <= 2048
+                    && ids.windows(2).all(|p| p[0] < p[1])
+                    && ids
+                        .last()
+                        .is_none_or(|&i| (i as usize) < crate::model::N_VOCAB)
+            );
+            // SAFETY: bounded slice copied synchronously. No retained borrow.
+            unsafe { fg_head_rows(self.c, ln as i32, ids.as_ptr(), ids.len()) };
         }
     }
     /// Tokens in the state.

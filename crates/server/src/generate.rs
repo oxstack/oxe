@@ -3960,6 +3960,17 @@ impl<E: Engine> Worker<E> {
             switch_ms: 0.0,
             no_yield: false,
             json_state: None,
+            json_tree: None,
+            json_limit: if has_json_schema
+                && p.json_ff
+                && !p.fast_mode.is_fast()
+                && self.trace_logits.is_none()
+                && !audit
+            {
+                crate::json_ff::constrained_limit()
+            } else {
+                0
+            },
             json_ff_tokens: 0,
             json_ff_jumps: 0,
         })
@@ -3985,11 +3996,70 @@ impl<E: Engine> Worker<E> {
             self.engine.set_auto_horizon(true);
         }
         let res = self.gen_steps_inner(tok, p, run, on_partial, want_yield);
+        let res = self.flush_json_tree(run).and(res);
         if run.auto_horizon {
             self.engine.set_auto_horizon(false);
         }
         self.engine.set_fast_mode(FastMode::Strict);
         res
+    }
+
+    // Qwen counts provisional lanes in n_past, while Core leaves pos at
+    // the root. The cache tracks only the path already consumed by the loop.
+    fn logical_past(&self, run: &GenRun) -> usize {
+        if run.json_tree.is_some() {
+            self.cache.tokens.len()
+        } else {
+            self.engine.n_past() - run.spec_q.len()
+        }
+    }
+
+    fn flush_json_tree(&mut self, run: &mut GenRun) -> Result<(), GenError> {
+        if let Some(tree) = run.json_tree.take() {
+            self.engine.commit_constrained(&tree)?;
+        }
+        Ok(())
+    }
+
+    fn json_forward(
+        &mut self,
+        tok: &Tokenizer,
+        run: &mut GenRun,
+        tokens: &[Token],
+    ) -> Result<(), GenError> {
+        if let Some(tree) = run.json_tree.as_mut() {
+            if tree.follow(tokens, &mut run.logits) {
+                return Ok(());
+            }
+            self.flush_json_tree(run)?;
+        }
+        let limit = run.json_limit;
+        let js = run.json_state.as_mut().unwrap();
+        if let Some(ids) = js.restricted_ids(limit) {
+            let cap = self
+                .engine
+                .constrained_lanes()
+                .min(self.engine.n_ctx().saturating_sub(self.engine.n_past()));
+            if let Some(mut tree) = js.compile_tree(tok, tokens, &ids, limit, cap) {
+                self.engine.verify_constrained(&mut tree)?;
+                assert!(tree.follow(tokens, &mut run.logits));
+                run.json_tree = Some(tree);
+            } else {
+                let row = self.engine.restricted_logits(tokens, &ids)?;
+                run.logits.fill(f32::NEG_INFINITY);
+                for i in ids {
+                    run.logits[i as usize] = row[i as usize];
+                }
+            }
+        } else {
+            let row = if let [t] = tokens {
+                self.engine.decode(*t)?
+            } else {
+                self.engine.prefill(tokens)?
+            };
+            run.logits.copy_from_slice(row);
+        }
+        Ok(())
     }
 
     /// Emit a queued canonical forced JSON token run (optionally fused with the just-emitted
@@ -4012,6 +4082,7 @@ impl<E: Engine> Worker<E> {
         }
         let forced = match run.json_state.as_ref() {
             Some(js) if js.pending_forced_len() > 0 => js.peek_forced_run(),
+            Some(_) if leading_tok.is_some() && run.json_limit > 0 => Vec::new(),
             _ => return Ok(None),
         };
         let n_ctx = self.engine.n_ctx();
@@ -4021,6 +4092,7 @@ impl<E: Engine> Worker<E> {
             prefill_batch.push(lt);
         }
 
+        let has_forced = !forced.is_empty();
         for ft in forced {
             if let Some(js) = run.json_state.as_mut() {
                 if !js.accept_token(tok, ft) {
@@ -4065,7 +4137,7 @@ impl<E: Engine> Worker<E> {
                     send = false;
                 }
             }
-            if has_next && self.engine.n_past() + prefill_batch.len() + 1 >= n_ctx {
+            if has_next && self.logical_past(run) + prefill_batch.len() + 1 >= n_ctx {
                 run.stop = StopType::Limit;
                 run.truncated = true;
                 has_next = false;
@@ -4108,6 +4180,7 @@ impl<E: Engine> Worker<E> {
             }
             if !has_next {
                 if !prefill_batch.is_empty() {
+                    self.flush_json_tree(run)?;
                     self.engine.prefill_quiet(&prefill_batch)?;
                     if p.fast_mode.is_fast() {
                         self.cache.mark_fast_taint(self.cache.tokens.len());
@@ -4121,16 +4194,19 @@ impl<E: Engine> Worker<E> {
         }
 
         if !prefill_batch.is_empty() {
-            let row = self.engine.prefill(&prefill_batch)?;
+            if run.json_limit > 0 {
+                self.json_forward(tok, run, &prefill_batch)?;
+            } else {
+                run.logits = self.engine.prefill(&prefill_batch)?.to_vec();
+            }
             if run.diag {
                 run.dg.engine(lap(&mut run.tk), run.n_decoded);
             }
-            run.logits = row.to_vec();
             if p.fast_mode.is_fast() {
                 self.cache.mark_fast_taint(self.cache.tokens.len());
             }
             self.cache.appended(&prefill_batch);
-            run.json_ff_jumps += 1;
+            run.json_ff_jumps += usize::from(has_forced);
         }
         Ok(Some(false))
     }
@@ -4147,6 +4223,9 @@ impl<E: Engine> Worker<E> {
         let diag = run.diag;
         if let Some(schema) = p.json_schema.as_ref() {
             if run.json_state.is_none() {
+                if tok.n_vocab() != self.engine.n_vocab() || run.logits.len() != tok.n_vocab() {
+                    run.json_limit = 0;
+                }
                 let st = crate::json_ff::JsonConstrainedState::new(schema, tok, p.ignore_eos)
                     .map_err(|e| GenError::Engine(EngineError(e)))?;
                 run.json_state = Some(st);
@@ -4305,7 +4384,7 @@ impl<E: Engine> Worker<E> {
                     send = false;
                 }
             }
-            if has_next && self.engine.n_past() - run.spec_q.len() + 1 >= n_ctx {
+            if has_next && self.logical_past(run) + 1 >= n_ctx {
                 run.stop = StopType::Limit;
                 run.truncated = true;
                 has_next = false;
@@ -4827,6 +4906,8 @@ pub struct GenRun {
     no_yield: bool,
     /// v0.5.19: active JSON Schema constrained automaton + fast-forward queue.
     json_state: Option<crate::json_ff::JsonConstrainedState>,
+    json_tree: Option<crate::json_ff::DecisionTree>,
+    json_limit: usize,
     json_ff_tokens: usize,
     json_ff_jumps: usize,
 }

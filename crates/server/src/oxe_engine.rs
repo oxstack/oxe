@@ -2634,6 +2634,71 @@ impl Engine for OxeEngine {
             d.reset();
         }
     }
+    fn restricted_logits(&mut self, tokens: &[u32], ids: &[u32]) -> Result<&[f32]> {
+        if self.mtp.is_some()
+            || self.dflash2.is_some()
+            || self.dspark.is_some()
+            || self.nanbeige_spec.is_some()
+        {
+            return self.prefill(tokens);
+        }
+        if tokens.is_empty()
+            || tokens.len() > self.n_ctx().saturating_sub(self.n_past())
+            || tokens.iter().any(|&t| t as usize >= self.n_vocab)
+        {
+            return Err(EngineError("invalid constrained segment".into()));
+        }
+        self.ws_last_step = None;
+        let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
+        self.eng.with_head_rows(&[ids.to_vec()], |eng| {
+            if let [t] = tokens {
+                eng.step(&self.pool, *t);
+            } else {
+                eng.prefill(team, tokens, self.ubatch);
+            }
+        });
+        self.observe_sam_scope(tokens);
+        Ok(self.eng.logits())
+    }
+    fn constrained_lanes(&self) -> usize {
+        if self.eng.plan.desc.n_recurrent() != 0
+            || self.mtp.is_some()
+            || self.dflash2.is_some()
+            || self.dspark.is_some()
+            || self.nanbeige_spec.is_some()
+        {
+            0
+        } else {
+            self.eng.verify_lanes().min(16)
+        }
+    }
+    fn verify_constrained(&mut self, tree: &mut crate::json_ff::DecisionTree) -> Result<()> {
+        self.ws_last_step = None;
+        self.eng.with_head_rows(&tree.legal, |eng| {
+            eng.verify_tree(&self.pool, &tree.tokens, &tree.parents)
+        });
+        tree.scores = tree
+            .legal
+            .iter()
+            .enumerate()
+            .map(|(ln, ids)| {
+                let row = self.eng.logits_lane(ln);
+                ids.iter().map(|&i| row[i as usize]).collect()
+            })
+            .collect();
+        Ok(())
+    }
+    fn commit_constrained(&mut self, tree: &crate::json_ff::DecisionTree) -> Result<()> {
+        self.eng.commit_tree(&tree.path);
+        self.observe_sam_scope(
+            &tree
+                .path
+                .iter()
+                .map(|&i| tree.tokens[i])
+                .collect::<Vec<_>>(),
+        );
+        Ok(())
+    }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         if tokens.is_empty() {
             return Err(EngineError("empty prefill".into()));

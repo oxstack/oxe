@@ -103,7 +103,7 @@ static size_t fg_mtp_release_prefill_scratch(fg_ctx * c) {
 
 namespace {
 
-void mm_cols_op(ggml_tensor * dst, int ith, int nth, void *) {
+void mm_cols_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * x = dst->src[1];
     const int64_t K = w->ne[0], M = w->ne[1], n = x->ne[1];
@@ -124,6 +124,18 @@ void mm_cols_op(ggml_tensor * dst, int ith, int nth, void *) {
         stride = rs;
     }
     const int64_t r0 = M * ith / nth, r1 = M * (ith + 1) / nth;
+    const auto * c = static_cast<const fg_ctx *>(ud);
+    if (c && (int64_t)c->head_rows.size() == n) {
+        for (int64_t i = 0; i < n; ++i) {
+            const auto & ids = c->head_rows[i];
+            auto * out = (float *) ((char *) dst->data + i * dst->nb[1]);
+            for (auto it = std::lower_bound(ids.begin(), ids.end(), r0); it != ids.end() && *it < r1; ++it) {
+                const char * wr = (const char *) w->data + *it * w->nb[1];
+                vec_dot((int) K, out + *it, 0, wr, 0, cols + i * stride, 0, 1);
+            }
+        }
+        return;
+    }
     for (int64_t r = r0; r < r1; ++r) {
         const char * wr = (const char *) w->data + r * w->nb[1];
         for (int64_t i = 0; i < n; ++i) {
@@ -251,6 +263,28 @@ int fg_verify_tree(fg_ctx * c, const int32_t * tokens, const int32_t * parents, 
     const int r = fg_decode_impl(c, tokens, n, n_threads, nullptr, nullptr, &ext);
     if (r != 0 && c->toks.size() > before && !c->pend.active) c->toks.resize(before);
     return r;
+}
+
+int fg_verify_legal(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int nth, float * scores, size_t count) {
+    if (!parents || !scores || n < 1 || n > 16 || (int)c->head_rows.size() != n) return -6;
+    size_t needed = 0;
+    for (const auto & ids : c->head_rows) {
+        if (!ids.empty() && ids.back() >= N_VOCAB) return -6;
+        needed += ids.size();
+    }
+    if (needed != count) return -6;
+    const fg_ext ext = {1, nullptr, nullptr, nullptr, parents};
+    const size_t before = c->toks.size();
+    const int rc = fg_decode_impl(c, tokens, n, nth, nullptr, nullptr, &ext);
+    if (rc != 0) {
+        if (c->toks.size() > before && !c->pend.active) c->toks.resize(before);
+        return rc;
+    }
+    if (c->last_verify_n != n || !c->last_verify_logits) return -6;
+    for (int i = 0; i < n; ++i)
+        for (uint32_t id : c->head_rows[i])
+            *scores++ = c->last_verify_logits[(size_t)i * N_VOCAB + id];
+    return 0;
 }
 
 int fg_verify_tree_argmax(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int n_threads, int32_t * argmax_out, float * h_all) {
@@ -2384,6 +2418,22 @@ int fg_selftest_compact_idx(int nth) {
             std::fprintf(stderr, "fg_selftest_compact_idx FAIL tree verify/commit/rewind\n");
             ok = false;
         }
+        // Verify the compact legal-score ABI on exactly the same causal prefix.
+        fg_ctx * restricted = fg_ctx_new(m_compact, N_CTX);
+        fg_ctx_set_options(restricted, &opts_tree);
+        const uint32_t ids[] = {0, 17, N_VOCAB - 1};
+        float scores[12] = {};
+        if (fg_ctx_copy_state(restricted, ctx_seq) != 0) ok = false;
+        for (int i = 0; i < 5; ++i) fg_head_rows(restricted, i, ids, i == 1 ? 0 : 3);
+        if (fg_verify_legal(restricted, t_toks, t_parents, 5, nth, scores, 12) != 0 ||
+            fg_commit_tree(restricted, t_path, 3) != 0) ok = false;
+        size_t at = 0;
+        for (int i = 0; i < 5; ++i) {
+            for (auto id : restricted->head_rows[i]) {
+                if (std::memcmp(scores + at++, &t_logits[(size_t)i * N_VOCAB + id], sizeof(float))) ok = false;
+            }
+        }
+        fg_ctx_free(restricted);
         const int32_t tail_toks[3] = {88, 91, 97};
         std::vector<float> lt_out(N_VOCAB), ls_out(N_VOCAB);
         // Reference sequential path: 130 -> 17, 41 (keep=2 of [0,2,4]) -> 88, 91, 97.
