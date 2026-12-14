@@ -1036,9 +1036,13 @@ struct SpinBarrier {
 
 impl SpinBarrier {
     #[inline]
-    fn finish_arrive(&self) {
+    fn finish_arrive(&self, generation: u32) {
         self.count.0.store(0, Ordering::Relaxed);
-        self.gen.0.fetch_add(1, Ordering::SeqCst);
+        // The last arrival is the only publisher. Keep SeqCst for the
+        // waiter registration handshake before deciding whether to wake.
+        self.gen
+            .0
+            .store(generation.wrapping_add(1), Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         if self.waiters.0.load(Ordering::SeqCst) > 0 {
             // SAFETY: `self.gen.0` is a valid, aligned `u32` owned by `&self`.
@@ -1063,7 +1067,7 @@ impl SpinBarrier {
         }
         let g = self.gen.0.load(Ordering::Acquire);
         if self.count.0.fetch_add(1, Ordering::AcqRel) as usize + 1 == nth {
-            self.finish_arrive();
+            self.finish_arrive(g);
         } else {
             let mut spins = 0u32;
             while self.gen.0.load(Ordering::Acquire) == g {
@@ -1089,7 +1093,7 @@ impl SpinBarrier {
         }
         let g = self.gen.0.load(Ordering::Acquire);
         if self.count.0.fetch_add(1, Ordering::AcqRel) as usize + 1 == nth {
-            self.finish_arrive();
+            self.finish_arrive(g);
         } else {
             let mut spins = 0u32;
             while self.gen.0.load(Ordering::Acquire) == g {

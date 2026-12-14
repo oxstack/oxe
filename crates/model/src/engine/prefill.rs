@@ -29,6 +29,8 @@
 use super::kv8::{self, Kv8Scratch, KvType};
 use super::pfattn;
 use super::*;
+#[cfg(feature = "npu-prefill")]
+use crate::npu_prefill::WaveLaunch;
 use crate::plan::{Ffn, Tid};
 use kernels_sys::{
     gemm_mmid_raw, gemm_raw, interleave_rows4_raw, quantize_mat4_raw, quantize_row_raw,
@@ -9202,8 +9204,8 @@ impl<'a> Engine<'a> {
         wue: WeightRef,
         wde: WeightRef,
         split_ab: bool,
-        pack_only: bool,
-    ) -> usize {
+        join_previous: bool,
+    ) -> WaveLaunch {
         let tid = ctx.tid;
         let pack_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
         if tid == 0 {
@@ -9212,7 +9214,7 @@ impl<'a> Engine<'a> {
         ctx.barrier();
         let moe_sess = npu.moe_session_for_layer(l);
         let mut n_rpc = 0usize;
-        if split_ab && wave.args_b.is_some() && !npu.moe_pass_enabled(moe_sess) {
+        if split_ab && wave.args_b.is_some() {
             self.pf_moe_pack_range(
                 pf,
                 ts,
@@ -9346,10 +9348,12 @@ impl<'a> Engine<'a> {
                     if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
                         wb.invalidate();
                     }
-                } else if pack_only {
-                    n_rpc = 1; // Packed successfully. The scheduler submits both banks together.
+                } else if join_previous {
+                    // Bank A was already submitted. Join only if the worker
+                    // has not taken it yet, otherwise queue B independently.
+                    n_rpc = npu.launch_next_bank(moe_sess, wave.args_a);
                 } else {
-                    n_rpc = npu.launch_staged_wave(moe_sess, wave);
+                    n_rpc = npu.launch_staged_wave(moe_sess, wave).pending;
                 }
             }
         }
@@ -9372,10 +9376,11 @@ impl<'a> Engine<'a> {
                 )),
             );
         }
-        n_rpc
+        let separate = split_ab || !npu.moe_pass_enabled(moe_sess);
+        WaveLaunch::new(n_rpc, 1 + usize::from(separate && wave.args_b.is_some()))
     }
 
-    /// Await `n_rpc` completions for `wave`, unpack its Y tiles directly into weighted residual
+    /// Await pending completions for `wave`, unpack its Y tiles directly into weighted residual
     /// `pf.x` (zero `pf.dn` DRAM traffic!), and fall back to CPU strictly for `wave`'s assigned
     /// experts (+ shexp if fused) on any fault.
     #[cfg(feature = "npu-prefill")]
@@ -9394,7 +9399,7 @@ impl<'a> Engine<'a> {
         n_sub: usize,
         de: usize,
         ne: usize,
-        n_rpc: usize,
+        launch: WaveLaunch,
         is_last_wave: bool,
     ) {
         let tid = ctx.tid;
@@ -9408,13 +9413,13 @@ impl<'a> Engine<'a> {
         };
         if tid == 0 {
             pf.npu_moe_unpack_err[slot_idx].store(false, Relaxed);
-            let mut ok = n_rpc > 0;
+            let mut ok = launch.complete;
             let mut sum_dsp_us = 0u64;
             let mut sum_wall_us = 0.0f64;
             let mut sum_deq = 0u64;
             let mut sum_hmx = 0u64;
             let mut sum_wait = 0u64;
-            for _ in 0..n_rpc {
+            for _ in 0..launch.pending {
                 match npu.wait_moe_ffn() {
                     Ok(st) => {
                         sum_dsp_us += st.dsp_us as u64;
@@ -10072,7 +10077,7 @@ impl<'a> Engine<'a> {
             n_cpu.div_ceil(n_waves.max(1)).max(1)
         };
         let mut cpu_done = 0usize;
-        let mut wave_rpcs = [0usize; MAX_MOE_WAVES];
+        let mut wave_rpcs = [WaveLaunch::default(); MAX_MOE_WAVES];
         for (w, wave) in plan.waves.iter().enumerate() {
             if w >= 2 {
                 // Reclaim bank `w % 2` from wave `w - 2` before writing wave `w` into it.
@@ -10094,12 +10099,13 @@ impl<'a> Engine<'a> {
                     false,
                 );
             }
-            // Both banks stay resident until their FIFO completions. Never pair
-            // across a pre-launched wave or a layer boundary.
-            let first = w - w % 2;
-            let paired = npu.moe_pass_enabled(npu.moe_session_for_layer(l))
-                && first + 1 < n_waves
-                && plan.waves[first + 1].args_b.is_none();
+            // Only the second single-table wave in a local pair can
+            // join a successful predecessor. Only T0 consumes this flag.
+            let join_previous = ctx.tid == 0
+                && w % 2 == 1
+                && wave_rpcs[w - 1].complete
+                && plan.waves[w].args_b.is_none()
+                && npu.moe_pass_enabled(npu.moe_session_for_layer(l));
             wave_rpcs[w] = self.pf_moe_pack_and_launch_wave(
                 ctx,
                 pf,
@@ -10116,11 +10122,8 @@ impl<'a> Engine<'a> {
                 wue,
                 wde,
                 w == 0,
-                paired,
+                join_previous,
             );
-            if paired && w != first && ctx.tid == 0 {
-                npu.launch_packed_banks(l, &plan.waves[first..=w], &mut wave_rpcs[first..=w]);
-            }
             // Overlap CPU tail experts immediately starting from Wave 0 & Wave 1 right after launch!
             if w + 1 < n_waves && cpu_done < n_cpu {
                 let end = (cpu_done + cpu_chunk).min(n_cpu);
@@ -11926,15 +11929,15 @@ impl<'a> Engine<'a> {
                             if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
                                 wb.invalidate();
                             }
-                            0
+                            WaveLaunch::default()
                         } else {
                             npu.launch_staged_wave(moe_sess, w0)
                         }
                     } else {
-                        0
+                        WaveLaunch::default()
                     }
                 } else {
-                    0
+                    WaveLaunch::default()
                 };
                 let last_a_rpc = if let Some(plan_a) = plan_a_use {
                     self.pf_moe_run_dual_waves(
@@ -11952,7 +11955,7 @@ impl<'a> Engine<'a> {
                     ctx.barrier();
                     self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, 0, n_a);
                     ctx.barrier();
-                    0
+                    WaveLaunch::default()
                 };
                 // CONCURRENT with HMX `uA`'s last MoE wave: `uB` post_norm + router + route!
                 let rtb_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
@@ -12064,7 +12067,21 @@ impl<'a> Engine<'a> {
                 };
                 if let Some(plan_b) = plan_b_opt.as_ref().filter(|_| shared_x_b_ok) {
                     let last_b_rpc = self.pf_moe_run_dual_waves(
-                        ctx, pf, ts, l, npu, banks, plan_b, 1, n_a, n_b, wge, wue, wde, 0, 0,
+                        ctx,
+                        pf,
+                        ts,
+                        l,
+                        npu,
+                        banks,
+                        plan_b,
+                        1,
+                        n_a,
+                        n_b,
+                        wge,
+                        wue,
+                        wde,
+                        0,
+                        WaveLaunch::default(),
                     );
                     let last_wb = plan_b.waves.len() - 1;
                     self.pf_moe_finish_wave(
@@ -14132,7 +14149,21 @@ impl<'a> Engine<'a> {
                     let plan_a_use = plan_a_opt.as_ref().filter(|_| shared_x_a_ok);
                     let last_a_rpc = if let Some(plan_a) = plan_a_use {
                         self.pf_moe_run_dual_waves(
-                            ctx, pf, ts, l, npu, banks, plan_a, 0, 0, n_a, wge, wue, wde, 0, 0,
+                            ctx,
+                            pf,
+                            ts,
+                            l,
+                            npu,
+                            banks,
+                            plan_a,
+                            0,
+                            0,
+                            n_a,
+                            wge,
+                            wue,
+                            wde,
+                            0,
+                            WaveLaunch::default(),
                         )
                     } else {
                         let fb_a: Vec<(u32, u32)> = unsafe {
@@ -14146,7 +14177,7 @@ impl<'a> Engine<'a> {
                         ctx.barrier();
                         self.pf_moe_run_cpu_shexp_range(ctx, pf, ts, l, 0, n_a);
                         ctx.barrier();
-                        0
+                        WaveLaunch::default()
                     };
 
                     // 2. CONCURRENT with HMX uA's last MoE wave:
@@ -14399,15 +14430,15 @@ impl<'a> Engine<'a> {
                                     if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
                                         wb.invalidate();
                                     }
-                                    0
+                                    WaveLaunch::default()
                                 } else {
                                     npu.launch_staged_wave(moe_sess, w0)
                                 }
                             } else {
-                                0
+                                WaveLaunch::default()
                             }
                         } else {
-                            0
+                            WaveLaunch::default()
                         };
                         // (5d) CONCURRENT with HMX uB Wave 0(l):
                         //      uA att_prep(l+1) + stage & launch Adreno uA Attn(l+1) [slot 0]!
@@ -14561,8 +14592,21 @@ impl<'a> Engine<'a> {
                         };
                         if let Some(plan_b) = plan_b_opt.as_ref().filter(|_| shared_x_b_ok) {
                             let last_b_rpc = self.pf_moe_run_dual_waves(
-                                ctx, pf, ts, l, npu, banks, plan_b, 1, n_a, n_b, wge, wue, wde, 0,
+                                ctx,
+                                pf,
+                                ts,
+                                l,
+                                npu,
+                                banks,
+                                plan_b,
+                                1,
+                                n_a,
+                                n_b,
+                                wge,
+                                wue,
+                                wde,
                                 0,
+                                WaveLaunch::default(),
                             );
                             let last_wb = plan_b.waves.len() - 1;
                             self.pf_moe_finish_wave(
@@ -15040,13 +15084,13 @@ impl<'a> Engine<'a> {
                     let w0_rpc = if tid == 0 && !pf.npu_moe_pack_err[0].load(Acquire) {
                         npu.launch_staged_wave(moe_sess, w0)
                     } else {
-                        0
+                        WaveLaunch::default()
                     };
                     self.pf_moe_run_dual_waves(
                         ctx, pf, ts, l, npu, banks, plan_a, 0, 0, n_a, wge, wue, wde, 1, w0_rpc,
                     )
                 } else {
-                    0
+                    WaveLaunch::default()
                 };
 
                 // CPU uB post_norm + router + routing + pack into the FREE bank `b0_ub = n_waves_a % 2`
@@ -15157,7 +15201,7 @@ impl<'a> Engine<'a> {
                         false,
                     )
                 } else {
-                    0
+                    WaveLaunch::default()
                 };
 
                 // ---- Overlap 6: HMX uB Wave 0 (ub_views[0]) || CPU unpack uA's last wave (ub_views[1]) + uA residual + uB Wave 1 (ub_views[1]) ----
@@ -15421,8 +15465,8 @@ impl<'a> Engine<'a> {
         wue: WeightRef,
         wde: WeightRef,
         start_w: usize,
-        wave0_rpc: usize,
-    ) -> usize {
+        wave0_rpc: WaveLaunch,
+    ) -> WaveLaunch {
         const MAX_MOE_WAVES: usize = 24;
         let d = &self.plan.desc;
         let (de, ne, ku) = (d.n_embd, d.n_expert, d.n_expert_used);
@@ -15435,7 +15479,7 @@ impl<'a> Engine<'a> {
             n_cpu.div_ceil(n_waves.max(1)).max(1)
         };
         let mut cpu_done = 0usize;
-        let mut rpcs = [0usize; MAX_MOE_WAVES];
+        let mut rpcs = [WaveLaunch::default(); MAX_MOE_WAVES];
         rpcs[0] = wave0_rpc;
         for w in start_w..n_waves {
             if w >= 2 {
@@ -15457,12 +15501,13 @@ impl<'a> Engine<'a> {
                     false,
                 );
             }
-            // Both banks stay resident until their FIFO completions. Never pair
-            // across a pre-launched wave or a layer boundary.
-            let first = w - (w - start_w) % 2;
-            let paired = npu.moe_pass_enabled(npu.moe_session_for_layer(l))
-                && first + 1 < n_waves
-                && plan.waves[first + 1].args_b.is_none();
+            // Only the second single-table wave in a local pair can
+            // join a successful predecessor. Only T0 consumes this flag.
+            let join_previous = ctx.tid == 0
+                && (w - start_w) % 2 == 1
+                && rpcs[w - 1].complete
+                && plan.waves[w].args_b.is_none()
+                && npu.moe_pass_enabled(npu.moe_session_for_layer(l));
             rpcs[w] = self.pf_moe_pack_and_launch_wave(
                 ctx,
                 pf,
@@ -15479,11 +15524,8 @@ impl<'a> Engine<'a> {
                 wue,
                 wde,
                 true,
-                paired,
+                join_previous,
             );
-            if paired && w != first && ctx.tid == 0 {
-                npu.launch_packed_banks(l, &plan.waves[first..=w], &mut rpcs[first..=w]);
-            }
             // Overlap CPU tail experts immediately during Wave 0 & Wave 1 (right after Batch A/B
             // launch!) instead of waiting until `w >= 2`!
             if cpu_done < n_cpu && (w + 1 < n_waves || w >= 1) {

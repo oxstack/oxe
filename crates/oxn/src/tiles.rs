@@ -449,10 +449,12 @@ unsafe fn read_out_tile_rows_impl<const CHECK_FINITE: bool>(
     let mut odd = [0f32; TILE];
     let mut bad = vdupq_n_u32(0);
     let out_ptr = out.as_mut_ptr();
-    for c in 0..lay.nchunks {
-        let assign = c == 0;
-        let check_now = CHECK_FINITE && (c + 1 == lay.nchunks);
-        for ot in n0 / TILE..=(n0 + len - 1) / TILE {
+    // Keep the destination tile hot for split-K adds. Each element
+    // still sees the same ascending chunk order.
+    for ot in n0 / TILE..=(n0 + len - 1) / TILE {
+        for c in 0..lay.nchunks {
+            let assign = c == 0;
+            let check_now = CHECK_FINITE && (c + 1 == lay.nchunks);
             let tile = if lay.ycol {
                 ot * rtiles + rt
             } else {
@@ -500,7 +502,7 @@ unsafe fn read_out_tile_rows_impl<const CHECK_FINITE: bool>(
     }
     if CHECK_FINITE {
         // SAFETY: pure register reduction.
-        unsafe { vmaxvq_u32(bad) == 0 }
+        unsafe { vmaxvq_u32(bad) < 0x7f80_0000 }
     } else {
         true
     }
@@ -676,7 +678,7 @@ pub unsafe fn write_act_tile_rows_checked(
         }
     }
     // SAFETY: pure register reduction.
-    unsafe { vmaxvq_u32(bad) == 0 }
+    unsafe { vmaxvq_u32(bad) <= 0x477f_e000 }
 }
 
 /// Portable version: one `write_act_row` per token row.
@@ -805,7 +807,7 @@ unsafe fn line_to_f32(line: *const u16, even: *mut f32, odd: *mut f32) {
 }
 
 /// Direct store/accumulate of one 64-half line into `even[0..32]` and `odd[0..32]` without a stack
-/// bounce buffer, optionally accumulating a branchless non-finite mask into `bad`.
+/// bounce buffer, optionally tracking peak absolute FP32 bits in `bad`.
 ///
 /// # Safety
 /// `line` must be valid for 64 u16 reads; `even` and `odd` for 32 f32 reads/writes each.
@@ -819,11 +821,11 @@ unsafe fn line_to_f32_direct(
     mut bad: Option<&mut core::arch::aarch64::uint32x4_t>,
 ) {
     use core::arch::aarch64::{
-        float32x4_t, vaddq_f32, vandq_u32, vcgeq_u32, vdupq_n_u32, vld1q_f32, vld1q_u16, vorrq_u32,
+        float32x4_t, vaddq_f32, vandq_u32, vdupq_n_u32, vld1q_f32, vld1q_u16, vmaxq_u32,
         vreinterpretq_u32_f32, vst1q_f32, vuzp1q_u16, vuzp2q_u16,
     };
     let abs_mask = vdupq_n_u32(0x7fff_ffff);
-    let inf_bits = vdupq_n_u32(0x7f80_0000);
+
     // SAFETY: 4 groups of 16 halfs cover the 64-half line; even/odd have 32 f32 slots each.
     unsafe {
         for g in 0..4 {
@@ -861,11 +863,13 @@ unsafe fn line_to_f32_direct(
             vst1q_f32(op, olo);
             vst1q_f32(op.add(4), ohi);
             if let Some(ref mut mask) = bad {
-                let b0 = vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(elo), abs_mask), inf_bits);
-                let b1 = vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(ehi), abs_mask), inf_bits);
-                let b2 = vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(olo), abs_mask), inf_bits);
-                let b3 = vcgeq_u32(vandq_u32(vreinterpretq_u32_f32(ohi), abs_mask), inf_bits);
-                **mask = vorrq_u32(**mask, vorrq_u32(vorrq_u32(b0, b1), vorrq_u32(b2, b3)));
+                // Unsigned magnitude bits order finite values below Inf and NaN.
+                let magnitude = |v| vandq_u32(vreinterpretq_u32_f32(v), abs_mask);
+                let peak = vmaxq_u32(
+                    vmaxq_u32(magnitude(elo), magnitude(ehi)),
+                    vmaxq_u32(magnitude(olo), magnitude(ohi)),
+                );
+                **mask = vmaxq_u32(**mask, peak);
             }
         }
     }
@@ -890,8 +894,8 @@ unsafe fn f32s_to_line(even: *const f32, odd: *const f32, line: *mut u16) {
     }
 }
 
-/// Like [`f32s_to_line`], also ORing into `bad` whenever any pre-conversion f32 is non-finite or
-/// has `|x| > 65504.0` (`abs_bits > 0x477fe000`, which covers all finite overflows, +/-Inf, and all NaNs).
+/// Like [`f32s_to_line`], also tracking peak absolute FP32 bits in `bad` to detect
+/// values outside the finite FP16 range (`abs_bits > 0x477fe000`, which covers all finite overflows, +/-Inf, and all NaNs).
 ///
 /// # Safety
 /// `even` and `odd` must be valid for 32 f32 reads each; `line` for 64 u16 writes.
@@ -904,23 +908,25 @@ unsafe fn f32s_to_line_checked(
     bad: &mut core::arch::aarch64::uint32x4_t,
 ) {
     use core::arch::aarch64::{
-        uint16x8_t, vandq_u32, vcgtq_u32, vdupq_n_u32, vld1q_f32, vorrq_u32, vreinterpretq_u32_f32,
-        vst1q_u16, vzip1q_u16, vzip2q_u16,
+        uint16x8_t, vandq_u32, vdupq_n_u32, vld1q_f32, vmaxq_u32, vreinterpretq_u32_f32, vst1q_u16,
+        vzip1q_u16, vzip2q_u16,
     };
     let abs_mask = vdupq_n_u32(0x7fff_ffff);
-    let max_fp16 = vdupq_n_u32(0x477f_e000); // 65504.0f
-                                             // SAFETY: 4 groups of 8 columns; each group reads 8 f32 per row and writes 16 halfs.
+
+    // SAFETY: 4 groups of 8 columns; each group reads 8 f32 per row and writes 16 halfs.
     unsafe {
         for g in 0..4 {
             let ea = vld1q_f32(even.add(8 * g));
             let eb = vld1q_f32(even.add(8 * g + 4));
             let oa = vld1q_f32(odd.add(8 * g));
             let ob = vld1q_f32(odd.add(8 * g + 4));
-            let b0 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(ea), abs_mask), max_fp16);
-            let b1 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(eb), abs_mask), max_fp16);
-            let b2 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(oa), abs_mask), max_fp16);
-            let b3 = vcgtq_u32(vandq_u32(vreinterpretq_u32_f32(ob), abs_mask), max_fp16);
-            *bad = vorrq_u32(*bad, vorrq_u32(vorrq_u32(b0, b1), vorrq_u32(b2, b3)));
+            // Unsigned magnitude bits order finite values below Inf and NaN.
+            let magnitude = |v| vandq_u32(vreinterpretq_u32_f32(v), abs_mask);
+            let peak = vmaxq_u32(
+                vmaxq_u32(magnitude(ea), magnitude(eb)),
+                vmaxq_u32(magnitude(oa), magnitude(ob)),
+            );
+            *bad = vmaxq_u32(*bad, peak);
             let e: uint16x8_t;
             let o: uint16x8_t;
             core::arch::asm!(
@@ -1312,6 +1318,62 @@ mod tests {
             1 => (rng.next_u64() as u16) & 0x83ff,
             2 | 3 => f32_to_half(rng.range(-50.0, 50.0)),
             _ => rng.next_u64() as u16,
+        }
+    }
+
+    #[test]
+    fn checked_tile_detects_extremes_in_either_row() {
+        let a = ActLayout::new(32, 32, 32);
+        let y = OutLayout {
+            t_pad: 32,
+            o: 32,
+            nchunks: 1,
+            ycol: true,
+        };
+        let mut data = vec![0u16; TILE_ELMS];
+        let mut rows = vec![-65504.; TILE_ELMS];
+        // SAFETY: one complete, exclusive 32x32 tile in both layouts.
+        unsafe {
+            assert!(write_act_tile_rows_checked(
+                data.as_mut_ptr(),
+                &a,
+                0,
+                0,
+                32,
+                &rows
+            ));
+            assert!(read_out_tile_rows_checked(
+                data.as_ptr(),
+                &y,
+                0,
+                0,
+                32,
+                &mut rows
+            ));
+            for (i, v) in [(0, f32::INFINITY), (63, -65505.), (1023, f32::NAN)] {
+                rows.fill(0.);
+                rows[i] = v;
+                assert!(!write_act_tile_rows_checked(
+                    data.as_mut_ptr(),
+                    &a,
+                    0,
+                    0,
+                    32,
+                    &rows
+                ));
+                if !v.is_finite() {
+                    data.fill(0);
+                    data[i] = 0xfc01;
+                    assert!(!read_out_tile_rows_checked(
+                        data.as_ptr(),
+                        &y,
+                        0,
+                        0,
+                        32,
+                        &mut rows
+                    ));
+                }
+            }
         }
     }
 

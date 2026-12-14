@@ -4169,6 +4169,23 @@ pub(crate) fn dense_split_n(n: usize, nth: usize, dual: bool, w8a8: bool) -> usi
     ((n * pct / 100) & !31).max(32).min(n)
 }
 
+/// A failed second pack still owes the first FIFO completion. Keep
+/// drain count separate from permission to consume the output.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WaveLaunch {
+    pub(crate) pending: usize,
+    pub(crate) complete: bool,
+}
+
+impl WaveLaunch {
+    pub(crate) fn new(pending: usize, expected: usize) -> Self {
+        Self {
+            pending,
+            complete: pending == expected,
+        }
+    }
+}
+
 impl Prefill {
     fn spawn_async_worker(
         ctx: Arc<NpuCtx>,
@@ -6930,27 +6947,24 @@ impl Prefill {
         self.ctx.full_pass_enabled() && self.cmd_bufs.get(session).is_some_and(Option::is_some)
     }
 
-    /// Replace pack status with FIFO completion counts. A failed pack in
-    /// either bank leaves both on the existing CPU recovery path.
-    pub(crate) fn launch_packed_banks(
-        &self,
-        layer: usize,
-        waves: &[MoeBatchPlan],
-        counts: &mut [usize],
-    ) {
-        let job = MoeDispatch {
-            session: self.moe_session_for_layer(layer),
-            first: waves[0].args_a,
-            split: waves[0].args_b,
-            next_bank: Some(waves[1].args_a),
-        };
-        if counts.contains(&0) || self.enqueue_moe(job).is_err() {
-            counts.fill(0);
+    /// The caller has already launched the preceding wave in this
+    /// session. Holding the queue lock excludes dequeue during the merge.
+    pub(crate) fn launch_next_bank(&self, session: usize, args: oxn::MoeFfnArgs) -> usize {
+        if self.is_failed() {
+            return 0;
         }
+        let mut s = self.async_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = s.moe_queue.back_mut() {
+            if previous.try_append_bank(session, args) {
+                return 1;
+            }
+        }
+        drop(s);
+        usize::from(self.launch_moe_ffn_on(session, args).is_ok())
     }
 
     /// Number of FIFO completions to consume for an already staged wave.
-    pub(crate) fn launch_staged_wave(&self, session: usize, wave: &MoeBatchPlan) -> usize {
+    pub(crate) fn launch_staged_wave(&self, session: usize, wave: &MoeBatchPlan) -> WaveLaunch {
         if self.moe_pass_enabled(session) {
             let job = MoeDispatch {
                 session,
@@ -6958,15 +6972,16 @@ impl Prefill {
                 split: wave.args_b,
                 next_bank: None,
             };
-            return usize::from(self.enqueue_moe(job).is_ok());
+            return WaveLaunch::new(usize::from(self.enqueue_moe(job).is_ok()), 1);
         }
         if self.launch_moe_ffn_on(session, wave.args_a).is_err() {
-            return 0;
+            return WaveLaunch::default();
         }
-        1 + usize::from(
+        let pending = 1 + usize::from(
             wave.args_b
                 .is_some_and(|b| self.launch_moe_ffn_on(session, b).is_ok()),
-        )
+        );
+        WaveLaunch::new(pending, 1 + usize::from(wave.args_b.is_some()))
     }
 
     pub(crate) fn launch_moe_ffn_on(
