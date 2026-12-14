@@ -721,8 +721,17 @@ impl NanbeigeSplitVerifyMode {
     }
 }
 
+/// Auto stays on CPU until a faster packed HMX shape is measured.
+pub fn batch_npu_enabled() -> bool {
+    cfg!(feature = "npu-prefill")
+        && std::env::var("OXE_BATCH_NPU").is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"))
+}
+
 /// Maximum number of concurrent independent sequences packed into one multi-slot verify pass.
-pub const MAX_BATCH_SLOTS: usize = 16;
+pub const MAX_BATCH_SLOTS: usize = 32;
+/// Packed rows across independent sequences. Each sequence retains the
+/// original 32-bit tree and attention limits.
+pub const MAX_BATCH_ROWS: usize = kernels_sys::VL_PANEL_MAX_LANES;
 /// A COW image can span several independent verifier sweeps.
 pub const MAX_FORK_SLOTS: usize = 32;
 
@@ -770,7 +779,7 @@ struct MultiSlotRun {
     cohorts: [cohort::Group; MAX_BATCH_SLOTS],
     n_seqs: usize,
     seqs: [MultiSlotSeqMeta; MAX_BATCH_SLOTS],
-    lane_seq: [(u8, u8); MAX_LANES],
+    lane_seq: [(u8, u8); MAX_BATCH_ROWS],
 }
 
 impl MultiSlotRun {
@@ -789,7 +798,7 @@ impl MultiSlotRun {
     }
 }
 
-/// Independent sequence KV + recurrent state for multi-slot continuous batching (`B = 2..=16`).
+/// Independent sequence KV + recurrent state for multi-slot continuous batching (`B = 2..=32`).
 /// Matches the engine's exact KV & recurrent buffer layout using demand-paged 4 KiB anonymous
 /// memory so untouched context positions consume 0 physical RAM.
 pub struct SlotKv {
@@ -967,7 +976,7 @@ pub struct MultiSlotSeq<'a> {
 /// slices into `argmax`, [`Engine::logits_lane`], and [`Engine::tapped_lane`].
 #[derive(Clone, Copy, Debug)]
 pub struct MultiSlotVerifyOut {
-    pub argmax: [u32; MAX_LANES],
+    pub argmax: [u32; MAX_BATCH_ROWS],
     /// Four recent layer buckets for committed anchors only. Scheduling hint.
     pub routes: [[u64; 4]; MAX_BATCH_SLOTS],
     pub lane_starts: [usize; MAX_BATCH_SLOTS],
@@ -1024,7 +1033,7 @@ struct HiddenTap {
     layers: Vec<usize>,
     layer_to_slot: Vec<Option<usize>>,
     n_embd: usize,
-    /// `[MAX_LANES][layers.len() * n_embd]` written disjointly per `(lane, rows)` in decode/verify.
+    /// `[lanes][layers.len() * n_embd]` written disjointly per `(lane, rows)` in decode/verify.
     lane_buf: UnsafeCell<Vec<f32>>,
     /// `[n_tok][layers.len() * n_embd]` written disjointly per `token` in prefill.
     prefill_buf: UnsafeCell<Vec<f32>>,
@@ -1045,7 +1054,7 @@ impl HiddenTap {
         }
     }
 
-    fn set(&mut self, layers: &[usize]) {
+    fn set(&mut self, layers: &[usize], lanes: usize) {
         self.layer_to_slot.fill(None);
         for (slot, &l) in layers.iter().enumerate() {
             assert!(
@@ -1061,7 +1070,7 @@ impl HiddenTap {
         }
         self.layers.clear();
         self.layers.extend_from_slice(layers);
-        let lane_cap = MAX_LANES * self.layers.len() * self.n_embd;
+        let lane_cap = lanes * self.layers.len() * self.n_embd;
         self.lane_buf.get_mut().resize(lane_cap, 0.0);
         self.prefill_buf.get_mut().clear();
     }
@@ -1408,6 +1417,8 @@ pub struct Engine<'a> {
     moe_k_floor: usize,
     /// Lever C per-request Hexagon HMX dense verify toggle (`false` = strict CPU unless `OXE_NPU_VERIFY=1`).
     npu_verify_req: bool,
+    #[cfg(feature = "npu-prefill")]
+    pub(crate) batch_npu: bool,
     /// v0.5.11 Nanbeige cascaded split-loop verify toggle (`false` = strict full 2-loop).
     fast_loop1_cascade: bool,
     /// v0.5.17 100% bit-exact Two-Wave Split-Loop strict verify mode (`OXE_NANBEIGE_SPLIT_VERIFY`).
@@ -2033,13 +2044,25 @@ impl<'a> Engine<'a> {
     /// `verify_nthreads` phase schedule (when `verify_nthreads > plan.nthreads` and
     /// `opt.verify_lanes >= VERIFY_UNCLAMP_MIN_TOKENS`) so wide speculative verify (`T >= 4`)
     /// dispatches seamlessly on `prefill_pool` with 100% bit-exact Plain<->Verify parity.
-    #[expect(clippy::manual_is_multiple_of)]
     pub fn with_options_and_verify_threads(
         plan: &'a Plan,
         ws: &'a WeightStore,
         cfg: EngineConfig,
         opt: EngineOptions<'a>,
         verify_nthreads: usize,
+    ) -> Result<Engine<'a>, String> {
+        Self::with_batch_rows(plan, ws, cfg, opt, verify_nthreads, 0)
+    }
+
+    /// Reserve independent packed rows without changing single-request draft depth.
+    #[expect(clippy::manual_is_multiple_of)]
+    pub fn with_batch_rows(
+        plan: &'a Plan,
+        ws: &'a WeightStore,
+        cfg: EngineConfig,
+        opt: EngineOptions<'a>,
+        verify_nthreads: usize,
+        batch_rows: usize,
     ) -> Result<Engine<'a>, String> {
         let d = &plan.desc;
         let dec_nt = plan.nthreads;
@@ -2063,6 +2086,12 @@ impl<'a> Engine<'a> {
         if lanes > MAX_LANES {
             return Err(format!("{lanes} lanes > MAX_LANES {MAX_LANES}"));
         }
+        if batch_rows > MAX_BATCH_ROWS
+            || (batch_rows > lanes && (opt.mtp.is_some() || d.n_recurrent() != 0))
+        {
+            return Err(format!("unsupported packed row capacity {batch_rows}"));
+        }
+        let lanes = lanes.max(batch_rows);
         // (routed down, down over a full FFN row in hsh): the MoE's experts and shared expert,
         // or the dense FFN's down (no routed experts)
         let mut downs: Vec<(Option<Tid>, Tid)> = plan
@@ -2345,18 +2374,18 @@ impl<'a> Engine<'a> {
             moe_hq: vec![0; (d.ff_exp / QK_K) * hq_blk],
             sh_hq: vec![0; (d.ff_shexp / QK_K) * hsh_blk],
             moe_tasks: if is_lane0 {
-                Vec::with_capacity(MAX_LANES * k_used)
+                Vec::with_capacity(lanes * k_used)
             } else {
                 Vec::new()
             },
             cat: vec![0.0; mtp_width],
             uni_e: if is_lane0 {
-                Vec::with_capacity(MAX_LANES * k_used)
+                Vec::with_capacity(lanes * k_used)
             } else {
                 Vec::new()
             },
             uni_u: if is_lane0 {
-                Vec::with_capacity(MAX_LANES * k_used * (d.ff_exp / QK_K))
+                Vec::with_capacity(lanes * k_used * (d.ff_exp / QK_K))
             } else {
                 Vec::new()
             },
@@ -2547,6 +2576,8 @@ impl<'a> Engine<'a> {
             moe_tau_solo: 0.0,
             moe_k_floor: 0,
             npu_verify_req: false,
+            #[cfg(feature = "npu-prefill")]
+            batch_npu: batch_npu_enabled(),
             fast_loop1_cascade: false,
             nanbeige_split_verify: NanbeigeSplitVerifyMode::from_env(),
             loop1_prune_delta: 0.0,
@@ -4595,7 +4626,7 @@ impl<'a> Engine<'a> {
     /// identically across `prefill`, `step`, `verify`, and `verify_tree` before any inter-loop
     /// `output_norm`. Pass `&[]` to disable with zero runtime overhead.
     pub fn set_hidden_tap(&mut self, layers: &[usize]) {
-        self.hidden_tap.set(layers);
+        self.hidden_tap.set(layers, self.lanes);
     }
 
     /// Map `(loop_idx, block_idx)` to the unrolled layer index `loop_idx * n_blocks + block_idx`
@@ -4621,7 +4652,7 @@ impl<'a> Engine<'a> {
     /// `step` or `verify` call.
     pub fn tapped_lane(&self, ln: usize) -> &[f32] {
         let stride = self.hidden_tap.stride();
-        assert!(ln < MAX_LANES && stride > 0);
+        assert!(ln < self.lanes && stride > 0);
         // SAFETY: last decode/verify run is complete.
         let buf = unsafe { &*self.hidden_tap.lane_buf.get() };
         &buf[ln * stride..(ln + 1) * stride]
@@ -5859,7 +5890,7 @@ impl<'a> Engine<'a> {
     /// Strictly-lossless multi-slot packed decode/verify (`B = 1..=MAX_BATCH_SLOTS`):
     /// packs active tokens from `seqs` (each with its own independent [`SlotKv`] or the primary KV
     /// when `slot == None`, and its own logical `pos0`) into ONE shared `thread_run` pass over ONE
-    /// target weight store and ONE thread team (16-lane SMMLA).
+    /// target weight store and ONE thread team (tiled SMMLA).
     ///
     /// Every sequence attends strictly to its own KV prefix (zero cross-tenant KV leakage) and
     /// produces 0-ULP bit-identical logits/argmax to isolated `B=1` execution. Positions do not
@@ -5891,10 +5922,10 @@ impl<'a> Engine<'a> {
             "verify_multi_slot expects 1..={MAX_BATCH_SLOTS} sequences, got {n_seqs}"
         );
         let phases = self.phases_for_pool(pool);
-        let mut toks_buf = [0u32; MAX_LANES];
+        let mut toks_buf = [0u32; MAX_BATCH_ROWS];
         let mut lane_starts = [0usize; MAX_BATCH_SLOTS];
         let mut lane_counts = [0usize; MAX_BATCH_SLOTS];
-        let mut lane_seq = [(0u8, 0u8); MAX_LANES];
+        let mut lane_seq = [(0u8, 0u8); MAX_BATCH_ROWS];
         let dummy_kv = self.primary_kv_backing();
         let mut metas = [MultiSlotSeqMeta {
             kv: dummy_kv,
@@ -5910,10 +5941,12 @@ impl<'a> Engine<'a> {
             let nl = seq.tokens.len();
             assert!(nl >= 1, "verify_multi_slot seq {s} has 0 tokens");
             assert!(
-                total_lanes + nl <= self.n_slots,
+                nl <= MAX_LANES
+                    && nl <= self.lanes - total_lanes
+                    && (self.plan.desc.n_recurrent() == 0 || nl <= self.n_slots),
                 "verify_multi_slot total lanes {} exceeds engine capacity {}",
                 total_lanes + nl,
-                self.n_slots
+                self.lanes
             );
             let kv = match seq.slot.as_deref_mut() {
                 None => {
@@ -6009,7 +6042,7 @@ impl<'a> Engine<'a> {
         self.dispatch_run(pool, &run);
         self.last_verify_drop_layer
             .store(run.drop_layer.load(Relaxed), Relaxed);
-        let mut argmax = [u32::MAX; MAX_LANES];
+        let mut argmax = [u32::MAX; MAX_BATCH_ROWS];
         for (ln, o) in argmax.iter_mut().enumerate().take(total_lanes) {
             *o = self.gather_argmax(ln);
         }
@@ -6213,18 +6246,22 @@ impl<'a> Engine<'a> {
         let mut skip_next_attn_out = false;
         let mut skip_next_dense_down = false;
         #[cfg(feature = "npu-prefill")]
-        let npu_dense_verify = self.plan.desc.n_expert == 0
-            && self.plan.desc.n_recurrent() == 0
+        let npu_dense_verify = self.plan.desc.n_recurrent() == 0
             && !run.mtp
             && !run.seed
-            && run.multi_slot.is_none()
             && run.lane_offset == 0
             && self.trace.is_none()
             && active >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
-            && self
-                .npu_prefill
-                .as_ref()
-                .is_some_and(|p| p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws));
+            && self.npu_prefill.as_ref().is_some_and(|p| {
+                if let Some(ms) = run.multi_slot {
+                    // Approximate HMX is never a strict target. Only dispatch
+                    // homogeneous relaxed batches with a full hardware tile.
+                    self.batch_npu && self.is_fast_mode() && ms.n_seqs >= 2 && active >= 32
+                } else {
+                    self.plan.desc.n_expert == 0
+                        && p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws)
+                }
+            });
         #[cfg(not(feature = "npu-prefill"))]
         let npu_dense_verify = false;
         for (pi, phase) in run.phases.iter().enumerate() {
@@ -6299,7 +6336,7 @@ impl<'a> Engine<'a> {
                             tss,
                             l,
                             tid,
-                            run.pos0,
+                            run,
                             qheads.clone(),
                             k_rows.clone(),
                             v_rows.clone(),
@@ -6904,8 +6941,7 @@ impl<'a> Engine<'a> {
             }
         }
         if vl && n <= vl_max {
-            // Single-unpack/single-pass wide verify-lane GEMV (1..=16 for Q4_K/Q6_K/Q8_0,
-            // 1..=8 for Q3_K/Q5_K): bitwise equal to `gemv_raw` per lane.
+            // Full-width projection. The backend tiles >16 rows within a weight panel.
             // SAFETY: as mv() for every lane; the lanes' outputs are distinct buffers.
             let ok = unsafe {
                 match w.qtype() {
@@ -6949,7 +6985,7 @@ impl<'a> Engine<'a> {
             while l0 < n {
                 // More than `vl_max` lanes (e.g. Burst-31 T=17..32): lane groups of up to `vl_max`
                 // (`16` for Q4_K/Q6_K/Q8_0, `8` for others) on the L2-resident chunk while warm.
-                let g = if vl { (n - l0).min(vl_max) } else { 1 };
+                let g = if vl { (n - l0).min(vl_max).min(16) } else { 1 };
                 let mut go = [std::ptr::null_mut(); 16];
                 for (i, o) in go.iter_mut().enumerate().take(g) {
                     // SAFETY: outs[ln] has rows.len() floats.
@@ -7004,9 +7040,9 @@ impl<'a> Engine<'a> {
         out: impl Fn(usize, &mut ThreadState) -> *mut f32,
     ) {
         let n = tss.len();
-        let mut outs = [std::ptr::null_mut(); MAX_LANES];
-        let mut xs = [std::ptr::null(); MAX_LANES];
-        let mut acts = [std::ptr::null(); MAX_LANES];
+        let mut outs = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+        let mut xs = [std::ptr::null(); MAX_BATCH_ROWS];
+        let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
         for (ln, ts) in tss.iter_mut().enumerate() {
             acts[ln] = if w.is_f32() {
                 std::ptr::null()
@@ -7392,9 +7428,9 @@ impl<'a> Engine<'a> {
         };
         let w = *self.w(wid);
         let n = tss.len();
-        let mut outs = [std::ptr::null_mut(); MAX_LANES];
-        let mut xs = [std::ptr::null(); MAX_LANES];
-        let mut acts = [std::ptr::null(); MAX_LANES];
+        let mut outs = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+        let mut xs = [std::ptr::null(); MAX_BATCH_ROWS];
+        let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: O is complete (previous barrier) and read-only in this phase.
             let o = unsafe { self.o.at(ln, 0..width) };
@@ -10824,7 +10860,7 @@ impl<'a> Engine<'a> {
         }
         let d = &self.plan.desc;
         let k = d.n_expert_used;
-        let mut orig_sums = [0.0f32; MAX_LANES];
+        let mut orig_sums = [0.0f32; MAX_BATCH_ROWS];
         for (ln, ts) in tss.iter_mut().enumerate() {
             orig_sums[ln] = self.route_base(ts, l, ln);
         }
@@ -10880,11 +10916,11 @@ impl<'a> Engine<'a> {
         let hq_bytes = down_at.bytes(ff_exp);
         let nu = users.len();
 
-        let mut og = [std::ptr::null_mut(); MAX_LANES];
-        let mut ou = [std::ptr::null_mut(); MAX_LANES];
-        let mut xs = [std::ptr::null(); MAX_LANES];
-        let mut ag = [std::ptr::null(); MAX_LANES];
-        let mut au = [std::ptr::null(); MAX_LANES];
+        let mut og = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+        let mut ou = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+        let mut xs = [std::ptr::null(); MAX_BATCH_ROWS];
+        let mut ag = [std::ptr::null(); MAX_BATCH_ROWS];
+        let mut au = [std::ptr::null(); MAX_BATCH_ROWS];
         for (i, &(ln, _)) in users.iter().enumerate() {
             let ts = &mut tss[ln];
             ag[i] = if wg.is_f32() {
@@ -10960,9 +10996,9 @@ impl<'a> Engine<'a> {
             self.mv_lanes(&wg, e, 0..ff_exp, nu, &og[..nu], &xs[..nu], &ag[..nu]);
             self.mv_lanes(&wu, e, 0..ff_exp, nu, &ou[..nu], &xs[..nu], &au[..nu]);
         }
-        let mut od = [std::ptr::null_mut(); MAX_LANES];
-        let mut ad = [std::ptr::null(); MAX_LANES];
-        let nulls = [std::ptr::null(); MAX_LANES];
+        let mut od = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+        let mut ad = [std::ptr::null(); MAX_BATCH_ROWS];
+        let nulls = [std::ptr::null(); MAX_BATCH_ROWS];
         for (i, &(ln, j)) in users.iter().enumerate() {
             let ts = &mut tss[ln];
             if fused && !packed {
@@ -11016,9 +11052,9 @@ impl<'a> Engine<'a> {
             }
             *sh_quantized = true;
         }
-        let mut outs = [std::ptr::null_mut(); MAX_LANES];
-        let mut acts = [std::ptr::null(); MAX_LANES];
-        let nulls = [std::ptr::null(); MAX_LANES];
+        let mut outs = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+        let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
+        let nulls = [std::ptr::null(); MAX_BATCH_ROWS];
         for (ln, ts) in tss.iter().enumerate() {
             outs[ln] = self.epart.ptr_at(ln, k * ne + rows.start);
             acts[ln] = if packed {
@@ -11268,19 +11304,21 @@ impl<'a> Engine<'a> {
                 } else {
                     kernels_sys::VL_MAX_LANES
                 };
-            let split_min = if t0.uni_e.len() < nt * 2 {
+            let split_min = if n > 16 {
+                MAX_BATCH_ROWS + 1
+            } else if t0.uni_e.len() < nt * 2 {
                 5
             } else {
                 exp_vl_max + 1
             };
-            let mut bcnt = [0usize; MAX_LANES + 1];
+            let mut bcnt = [0usize; MAX_BATCH_ROWS + 1];
             for &e in &t0.uni_e {
                 let c = counts[e as usize] as usize;
                 bcnt[c] += if c >= split_min && nt > 1 { 2 } else { 1 };
             }
             let mut total = 0usize;
-            let mut boff = [0usize; MAX_LANES + 1];
-            for c in (1..=MAX_LANES).rev() {
+            let mut boff = [0usize; MAX_BATCH_ROWS + 1];
+            for c in (1..=n).rev() {
                 boff[c] = total;
                 total += bcnt[c];
             }
@@ -11335,7 +11373,9 @@ impl<'a> Engine<'a> {
                 } else {
                     kernels_sys::VL_MAX_LANES
                 };
-            let split_min = if t0.moe_tasks.len() < nt * 2 {
+            let split_min = if n > 16 {
+                MAX_BATCH_ROWS + 1
+            } else if t0.moe_tasks.len() < nt * 2 {
                 5
             } else {
                 exp_vl_max + 1
@@ -11362,7 +11402,7 @@ impl<'a> Engine<'a> {
             }
             if task < n_exp {
                 let (e, half) = tss[0].moe_tasks[task];
-                let mut users = [(0usize, 0usize); MAX_LANES];
+                let mut users = [(0usize, 0usize); MAX_BATCH_ROWS];
                 let mut nu = 0;
                 for (ln, ts) in tss.iter().enumerate() {
                     if let Some(j) = Self::slot_of(ts, e) {
@@ -11537,7 +11577,7 @@ impl<'a> Engine<'a> {
             n_units * tid / nt..n_units * (tid + 1) / nt
         };
         for u in my {
-            let mut users = [(0usize, 0usize); MAX_LANES];
+            let mut users = [(0usize, 0usize); MAX_BATCH_ROWS];
             let mut nu = 0;
             let (e, b) = if n == 1 {
                 let (j, b) = (u / bpe, u % bpe);
@@ -11556,11 +11596,11 @@ impl<'a> Engine<'a> {
             };
             let users = &users[..nu];
             let rows = b * QK_K..(b + 1) * QK_K;
-            let mut og = [std::ptr::null_mut(); MAX_LANES];
-            let mut ou = [std::ptr::null_mut(); MAX_LANES];
-            let mut xs = [std::ptr::null(); MAX_LANES];
-            let mut ag = [std::ptr::null(); MAX_LANES];
-            let mut au = [std::ptr::null(); MAX_LANES];
+            let mut og = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+            let mut ou = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+            let mut xs = [std::ptr::null(); MAX_BATCH_ROWS];
+            let mut ag = [std::ptr::null(); MAX_BATCH_ROWS];
+            let mut au = [std::ptr::null(); MAX_BATCH_ROWS];
             for (i, &(ln, _)) in users.iter().enumerate() {
                 let ts = &mut tss[ln];
                 ag[i] = if wg.is_f32() {
@@ -11643,7 +11683,7 @@ impl<'a> Engine<'a> {
         let wd = *self.w(lt.down_exps);
         let bpe = d.ff_exp / QK_K;
         let hq_blk = wd.qtype().act().bytes(QK_K);
-        let nulls = [std::ptr::null(); MAX_LANES];
+        let nulls = [std::ptr::null(); MAX_BATCH_ROWS];
         if n == 1 {
             let ts = &mut tss[0];
             let k_eff = ts.k_eff;
@@ -11658,8 +11698,8 @@ impl<'a> Engine<'a> {
         } else {
             for x in 0..tss[0].uni_e.len() {
                 let e = tss[0].uni_e[x];
-                let mut outs = [std::ptr::null_mut(); MAX_LANES];
-                let mut acts = [std::ptr::null(); MAX_LANES];
+                let mut outs = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+                let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
                 let mut nu = 0;
                 for ln in 0..n {
                     if let Some(j) = Self::slot_of(&tss[ln], e) {
@@ -11680,8 +11720,8 @@ impl<'a> Engine<'a> {
             }
         }
         let wsd = *self.w(lt.down_shexp);
-        let mut outs = [std::ptr::null_mut(); MAX_LANES];
-        let mut acts = [std::ptr::null(); MAX_LANES];
+        let mut outs = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+        let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
         for (ln, ts) in tss.iter_mut().enumerate() {
             outs[ln] = ts.dtmp[k * d.n_embd..].as_mut_ptr();
             acts[ln] = self.hsh_q.ptr_at(ln, 0) as *const u8;
@@ -11875,9 +11915,9 @@ impl<'a> Engine<'a> {
             panic!("dense FFN phase on a MoE layer")
         };
         let wd = *self.w(f.down);
-        let nulls = [std::ptr::null(); MAX_LANES];
-        let mut outs = [std::ptr::null_mut(); MAX_LANES];
-        let mut acts = [std::ptr::null(); MAX_LANES];
+        let nulls = [std::ptr::null(); MAX_BATCH_ROWS];
+        let mut outs = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+        let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
         for (ln, ts) in tss.iter_mut().enumerate() {
             outs[ln] = ts.dtmp.as_mut_ptr();
             // SAFETY: the h activations are complete (DenseGateUp barrier) and read-only here.
@@ -11984,6 +12024,47 @@ impl<'a> Engine<'a> {
         active: usize,
         xin_ready: bool,
     ) {
+        if active > MAX_LANES {
+            // A packed batch evaluates every row. No tree masks, candidate
+            // relaxation or conditional head waves cross sequence boundaries.
+            assert!(run.multi_slot.is_some() && self.head_rows.is_empty());
+            let w = self.w(self.plan.output);
+            let ne = self.plan.desc.n_embd;
+            for (ln, ts) in tss.iter_mut().enumerate() {
+                if !xin_ready {
+                    // SAFETY: last layer complete, thread-local destination.
+                    ts.xin.copy_from_slice(unsafe { self.x2.at(ln, 0..ne) });
+                }
+                self.norm(ts, None, run.head_norm);
+                if tid == 0 {
+                    // SAFETY: only worker zero publishes hidden rows.
+                    unsafe { self.hout.at(ln, 0..ne).copy_from_slice(&ts.xn) };
+                }
+            }
+            let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_BATCH_ROWS];
+            let mut second = best;
+            for start in (rows.clone()).step_by(self.plan.head_chunk) {
+                let end = (start + self.plan.head_chunk).min(rows.end);
+                self.mv_xn_lanes(tss, w, 0, start..end, |_, ts| ts.tmp.as_mut_ptr());
+                for (ln, ts) in tss.iter().enumerate() {
+                    let slice = &ts.tmp[..end - start];
+                    head_top2(slice, start, &mut best[ln], &mut second[ln]);
+                    if self.cfg.logits {
+                        // SAFETY: each worker owns a disjoint vocabulary range.
+                        unsafe { self.logits.at(ln, start..end).copy_from_slice(slice) };
+                    }
+                }
+            }
+            for ln in 0..active {
+                // SAFETY: disjoint per-worker slots, gathered after dispatch.
+                unsafe {
+                    self.argmax
+                        .at(ln, tid * 16..tid * 16 + 2)
+                        .copy_from_slice(&[best[ln], second[ln]])
+                };
+            }
+            return;
+        }
         if mask == lanes_mask(active) && self.witness_enabled(run, active) {
             if tid == 0 {
                 let live = self.witness_mask(run, &mut tss[..active], xin_ready);
@@ -12275,7 +12356,7 @@ impl<'a> Engine<'a> {
                 } as usize)
             });
             if head.0 != 0 {
-                let mut acts = [std::ptr::null(); 16];
+                let mut acts = [std::ptr::null(); MAX_LANES];
                 let mut dense = [0; MAX_LANES];
                 let mut nl = 0;
                 for (ln, ts) in tss.iter_mut().enumerate() {
@@ -12393,7 +12474,7 @@ impl<'a> Engine<'a> {
             let n_mask = mask.count_ones() as usize;
             let vl_head = self.dec_vl & VL_HEAD != 0 && !w.is_f32();
             let vl_max = if vl_head {
-                kernels_sys::vl_max_lanes_for(w.qtype())
+                kernels_sys::vl_max_lanes_for(w.qtype()).min(MAX_LANES)
             } else {
                 1
             };
@@ -12459,8 +12540,8 @@ impl<'a> Engine<'a> {
                 && self.trace.is_none()
                 && !rows.is_empty()
             {
-                let mut go = [std::ptr::null_mut(); 16];
-                let mut ga = [std::ptr::null(); 16];
+                let mut go = [std::ptr::null_mut(); MAX_LANES];
+                let mut ga = [std::ptr::null(); MAX_LANES];
                 let mut g = 0usize;
                 for (ln, ts) in tss.iter_mut().enumerate() {
                     if mask & (1 << ln) == 0 {
@@ -12511,8 +12592,8 @@ impl<'a> Engine<'a> {
                     // (`16` for Q4_K/Q6_K/Q8_0, `8` for Q3_K/Q5_K).
                     let mut done = 0u32;
                     if vl_head && mask & (mask - 1) != 0 {
-                        let mut go = [std::ptr::null_mut(); 16];
-                        let mut ga = [std::ptr::null(); 16];
+                        let mut go = [std::ptr::null_mut(); MAX_LANES];
+                        let mut ga = [std::ptr::null(); MAX_LANES];
                         let (mut g, mut gm) = (0usize, 0u32);
                         let last = 31 - mask.leading_zeros() as usize;
                         for (ln, ts) in tss.iter_mut().enumerate() {
@@ -12602,7 +12683,7 @@ impl<'a> Engine<'a> {
         tss: &mut [ThreadState],
         l: usize,
         tid: usize,
-        pos0: usize,
+        run: &Run<'_>,
         qheads: Range<usize>,
         k_rows: Range<usize>,
         v_rows: Range<usize>,
@@ -12610,9 +12691,6 @@ impl<'a> Engine<'a> {
         let Some(npu) = self.npu_prefill.as_ref() else {
             return false;
         };
-        if npu.is_failed() {
-            return false;
-        }
         let d = &self.plan.desc;
         let lt = self.layer(l);
         let Mixer::Attention {
@@ -12626,11 +12704,16 @@ impl<'a> Engine<'a> {
         else {
             return false;
         };
-        if gate.is_some() {
-            return false;
-        }
         let wq = *self.w(q);
-        if !npu.has_linear(wq.ptr) {
+        let gate_key = gate.map(|id| self.w(id).ptr);
+        if let Some(g) = gate_key {
+            if run.multi_slot.is_none()
+                || !d.attn_gate_separate
+                || !npu.verify_q_gate_resident(wq.ptr, g, d.n_head * d.head_dim)
+            {
+                return false;
+            }
+        } else if !npu.verify_resident(wq.ptr) {
             return false;
         }
         for ts in tss.iter_mut() {
@@ -12641,7 +12724,9 @@ impl<'a> Engine<'a> {
         if tid == 0 {
             // SAFETY: tid == 0 writes verify_scratch before ibar; all threads read after ibar.
             unsafe {
-                npu.verify_attn_qkv(wq.ptr, wk.ptr, wv.ptr, tss.len(), |ln| tss[ln].xn.as_ptr());
+                npu.verify_attn_qkv(wq.ptr, gate_key, wk.ptr, wv.ptr, tss.len(), |ln| {
+                    tss[ln].xn.as_ptr()
+                });
             }
         }
         self.ibar(ctx);
@@ -12661,14 +12746,19 @@ impl<'a> Engine<'a> {
             let q_row = unsafe { npu.verify_q_row(ln, q_stride) };
             let cache = unsafe { self.rope.at(ln, 0..hd) };
             for h in qheads.clone() {
-                if !d.has_attn_gate {
+                if gate.is_some() || !d.has_attn_gate {
                     ts.q[h * hd..(h + 1) * hd].copy_from_slice(&q_row[h * hd..(h + 1) * hd]);
+                    if gate.is_some() {
+                        let base = d.n_head * hd;
+                        ts.qg[h * hd..(h + 1) * hd]
+                            .copy_from_slice(&q_row[base + h * hd..base + (h + 1) * hd]);
+                    }
                 } else {
                     let (a0, b0) = (h * 2 * hd, (h + 1) * 2 * hd);
                     ts.qg[a0..b0].copy_from_slice(&q_row[a0..b0]);
                 }
                 if let Some(wqn) = wqn {
-                    if !d.has_attn_gate {
+                    if gate.is_some() || !d.has_attn_gate {
                         ts.tmpn[..hd].copy_from_slice(&ts.q[h * hd..(h + 1) * hd]);
                         ops::rms_norm_mul(
                             &ts.tmpn[..hd],
@@ -12685,7 +12775,7 @@ impl<'a> Engine<'a> {
                             eps,
                         );
                     }
-                } else if d.has_attn_gate {
+                } else if gate.is_none() && d.has_attn_gate {
                     let (a0, b0) = (h * 2 * hd, h * 2 * hd + hd);
                     ts.q[h * hd..(h + 1) * hd].copy_from_slice(&ts.qg[a0..b0]);
                 }
@@ -12738,18 +12828,25 @@ impl<'a> Engine<'a> {
                                 .at(ln, v_rows.clone())
                                 .copy_from_slice(&vr[v_rows.clone()]);
                         } else {
-                            let pos = pos0 + ln;
+                            let (vcache, pos) = match run.multi_slot {
+                                Some(ms) => {
+                                    let (s, local) = ms.lane_seq[ln];
+                                    let kv = ms.seqs[s as usize].kv;
+                                    (kv.vcache, kv.pos0 + local as usize)
+                                }
+                                None => (self.vcache, run.pos0 + ln),
+                            };
                             for r in v_rows.clone() {
                                 let (kvh, dim) = (r / hd, r % hd);
                                 ops::fp32_to_fp16(&vr[r..r + 1], &mut h16);
-                                *self.vcache.ptr_at(self.vrow(ai, kvh * hd + dim) + pos) = h16[0];
+                                *vcache.ptr_at(self.vrow(ai, kvh * hd + dim) + pos) = h16[0];
                             }
                         }
                     }
                 }
             }
         } else {
-            self.attn_kv(tss, l, pos0, k_rows, v_rows, None);
+            self.attn_kv(tss, l, run.pos0, k_rows, v_rows, run.multi_slot);
         }
         true
     }
@@ -12765,14 +12862,11 @@ impl<'a> Engine<'a> {
         let Some(npu) = self.npu_prefill.as_ref() else {
             return false;
         };
-        if npu.is_failed() {
-            return false;
-        }
         let Mixer::Attention { out: wid, .. } = self.layer(l).mixer else {
             return false;
         };
         let w = *self.w(wid);
-        if !npu.has_linear(w.ptr) {
+        if !npu.verify_resident(w.ptr) {
             return false;
         }
         if tid == 0 {
@@ -12802,9 +12896,6 @@ impl<'a> Engine<'a> {
         let Some(npu) = self.npu_prefill.as_ref() else {
             return false;
         };
-        if npu.is_failed() {
-            return false;
-        }
         let Ffn::Dense(f) = &self.layer(l).ffn else {
             return false;
         };
@@ -12860,7 +12951,7 @@ impl<'a> Engine<'a> {
             return false;
         };
         let w = *self.w(self.plan.output);
-        if !npu.has_linear(w.ptr) {
+        if !npu.verify_resident(w.ptr) {
             return false;
         }
         let d = &self.plan.desc;
@@ -12886,11 +12977,12 @@ impl<'a> Engine<'a> {
         if !unsafe { npu.verify_ok() } {
             return false;
         }
-        let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
-        let mut best2 = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
+        let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_BATCH_ROWS];
+        let mut best2 = [(f32::NEG_INFINITY, u32::MAX); MAX_BATCH_ROWS];
         let (cand_hits, n_cand_hits, cand_parent_mask) = if (self.relax_delta > 0.0
             || self.fast_loop1_cascade
             || run.stop_after_layer.is_some())
+            && run.multi_slot.is_none()
             && tss.len() > 1
         {
             Self::build_cand_hits(run, tss.len(), mask, &rows)
@@ -12898,7 +12990,7 @@ impl<'a> Engine<'a> {
             ([(0, 0, 0); MAX_LANES], 0, 0)
         };
         for ln in 0..tss.len() {
-            if mask & (1 << ln) == 0 {
+            if run.multi_slot.is_none() && mask & (1 << ln) == 0 {
                 continue;
             }
             // SAFETY: verify_scratch.logits complete and read-only.
@@ -12911,7 +13003,7 @@ impl<'a> Engine<'a> {
             let b = &mut best[ln];
             let b2 = &mut best2[ln];
             head_top2(slice, rows.start, b, b2);
-            if cand_parent_mask & (1u32 << ln) != 0 {
+            if cand_parent_mask != 0 && cand_parent_mask & (1u32 << ln) != 0 {
                 for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                     if par as usize == ln {
                         self.cand_val[child_ln as usize]
@@ -17666,6 +17758,51 @@ mod w5c_tests {
                     e.set_hidden_tap(&[0, 1]);
                     e
                 };
+
+                if nth == 2 {
+                    let mut wide = Engine::with_batch_rows(
+                        &plan,
+                        &ws,
+                        cfg.clone(),
+                        EngineOptions {
+                            verify_lanes: 16,
+                            mtp: None,
+                            kv_type: Some(kv_type),
+                        },
+                        nth,
+                        MAX_BATCH_ROWS,
+                    )
+                    .unwrap();
+                    wide.set_hidden_tap(&[0, 1]);
+                    let mut slots: Vec<_> =
+                        (0..32).map(|_| wide.alloc_slot_kv().unwrap()).collect();
+                    let tokens: Vec<[u32; 4]> = (0..32).map(|i| [i + 1, 8, 32 - i, 12]).collect();
+                    let mut seqs: Vec<_> = slots
+                        .iter_mut()
+                        .zip(&tokens)
+                        .map(|(slot, t)| MultiSlotSeq {
+                            slot: Some(slot),
+                            tokens: t,
+                        })
+                        .collect();
+                    let result = wide.verify_multi_slot(&pool, &mut seqs);
+                    let reference = make_eng();
+                    for (i, t) in tokens.iter().enumerate() {
+                        reference.reset();
+                        let expected = reference.verify(&pool, t);
+                        for j in 0..4 {
+                            let row = 4 * i + j;
+                            assert_eq!(result.argmax[row], expected[j]);
+                            assert!(
+                                same_bits(wide.logits_lane(row), reference.logits_lane(j)),
+                                "{kv_type:?} row {row}"
+                            );
+                            assert!(same_bits(wide.tapped_lane(row), reference.tapped_lane(j)));
+                        }
+                    }
+                    wide.commit_multi_slot(&mut seqs, &[2; 32]);
+                    assert!(slots.iter().all(|slot| slot.pos() == 2));
+                }
 
                 // 4 prompts of mixed lengths + mixed verify widths + partial commits + follow-ups.
                 let prompts: [&[u32]; 4] = [

@@ -3082,15 +3082,13 @@ fn vl_q4k_wide_9_to_16_lanes_bitwise() {
     }
 }
 
-/// v0.5.17 Track 3: 16-lane single-unpack SMMLA parity across Q4_K, Q5_K, Q6_K, Q8_0 (and Q3_K)
-/// for T = 1, 2, 7, 8, 9, 12, 16 (0-ULP `to_bits()` vs 1-lane `gemv`) and T = 17 rejection,
-/// covering small-K (nb <= 16), large-K hoisted (nb <= 48 / 384), and fallback (nb > 48 / 384).
+/// All supported widths against single-row GEMV, including odd tails and canaries.
 #[test]
-fn v0517_vl_16lane_all_types_bitwise() {
-    let lane_counts = [1usize, 2, 7, 8, 9, 12, 16];
+fn vl_panel_all_types_bitwise() {
     let mut seed = 0x0517_1616u64;
     for ty in [QType::Q4K, QType::Q5K, QType::Q6K, QType::Q8_0, QType::Q3K] {
-        assert_eq!(vl_max_lanes_for(ty), 16, "{ty:?} vl_max_lanes_for != 16");
+        let max_n = if ty == QType::Q3K { 16 } else { 128 };
+        assert_eq!(vl_max_lanes_for(ty), max_n);
         let at = ty.act();
         let shapes: &[(usize, usize)] = match ty {
             QType::Q8_0 => &[
@@ -3130,7 +3128,7 @@ fn v0517_vl_16lane_all_types_bitwise() {
             repack(ty, &rows, &mut packed, ncols, k);
 
             let rb = at.bytes(k);
-            let max_n = 16usize;
+
             let mut x = tile_x(max_n, k, &mut rng);
             for (i, v) in x[..k].iter_mut().enumerate() {
                 *v = if i % 2 == 0 { 3.0 } else { -3.0 };
@@ -3148,7 +3146,7 @@ fn v0517_vl_16lane_all_types_bitwise() {
                 );
             }
 
-            for &nl in &lane_counts {
+            for nl in 1..=max_n {
                 let mut out = vec![f32::NAN; nl * (ncols + 1)];
                 let outs: Vec<*mut f32> = (0..nl)
                     .map(|j| out[j * (ncols + 1)..].as_mut_ptr())
@@ -3211,8 +3209,8 @@ fn v0517_vl_16lane_all_types_bitwise() {
                 }
             }
 
-            // T = 17 must return false and leave outputs untouched.
-            let oob = 17usize;
+            // Excess width must return false and leave outputs untouched.
+            let oob = max_n + 1;
             let mut o = vec![f32::NAN; oob * ncols];
             let outs: Vec<*mut f32> = (0..oob).map(|j| o[j * ncols..].as_mut_ptr()).collect();
             let act_ptrs: Vec<*const u8> = (0..oob)

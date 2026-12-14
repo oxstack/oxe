@@ -310,7 +310,7 @@ impl OxeEngine {
             n_ctx,
             logits: true,
             trace: false,
-            profile: false,
+            profile: std::env::var("OXE_BATCH_PROFILE").as_deref() == Ok("1"),
         };
         let mut mtp_id = None;
         let mut spec_fallback = None;
@@ -348,6 +348,12 @@ impl OxeEngine {
             Err(_) => model::dflash::IndentReanchorTable::default(),
         };
         let verify_nthreads = prefill_pool.as_ref().map_or(0, |p| p.nthreads());
+        let batch_max = crate::batch::batch_max_seqs_from_env();
+        let batch_rows = if batch_max > 1 && plan.desc.n_recurrent() == 0 {
+            (batch_max * 8).min(model::engine::MAX_BATCH_ROWS)
+        } else {
+            0
+        };
         let (eng, mtp, mut dspark, mut dflash2, nanbeige_spec) = if let Some(src) = dflash_src {
             if is_dflash2_gguf(&src) {
                 let has_ext_lm = matches!(
@@ -377,7 +383,7 @@ impl OxeEngine {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| src.display().to_string());
                 mtp_id = Some(format!("dflash2:{fname}:{}:kv1", dmodel.quant.name()));
-                let mut eng = Core::with_options_and_verify_threads(
+                let mut eng = Core::with_batch_rows(
                     plan,
                     ws,
                     cfg,
@@ -387,6 +393,7 @@ impl OxeEngine {
                         kv_type: None,
                     },
                     verify_nthreads,
+                    batch_rows,
                 )?;
                 let drv = DFlash2Driver::new(&mut eng, dmodel, depth)?;
                 eprintln!(
@@ -429,7 +436,7 @@ impl OxeEngine {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| src.display().to_string());
                 mtp_id = Some(format!("dspark:{fname}:{}:kv1", dmodel.quant.name()));
-                let mut eng = Core::with_options_and_verify_threads(
+                let mut eng = Core::with_batch_rows(
                     plan,
                     ws,
                     cfg,
@@ -439,6 +446,7 @@ impl OxeEngine {
                         kv_type: None,
                     },
                     verify_nthreads,
+                    batch_rows,
                 )?;
                 let drv = DsparkDriver::new(&mut eng, dmodel, depth)?;
                 eprintln!(
@@ -548,21 +556,24 @@ impl OxeEngine {
                 let d = MtpDriver::new(&eng, depth)?;
                 (eng, Some(d), None, None, None)
             } else {
-                let batch_max = crate::batch::batch_max_seqs_from_env();
                 let explicit_batch = std::env::var("OXE_HTTP_BATCH")
                     .is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"))
                     || std::env::var_os("OXE_BATCH_MAX_SEQS")
                         .is_some_and(|v| !v.to_string_lossy().eq_ignore_ascii_case("auto"));
                 let batch_lanes =
                     if batch_max > 1 && (plan.desc.n_recurrent() == 0 || explicit_batch) {
-                        // Allocate up to 16 lanes (one full SMMLA pass) so B=2..4 non-speculative
+                        // Keep solo and recurrent depth bounded separately so non-speculative
                         // servers also unlock zero-RAM per-slot SAM drafting on warm code edits.
-                        (batch_max * 4).min(16).min(model::engine::MAX_LANES)
+                        (batch_max * 4).min(if plan.desc.n_recurrent() == 0 {
+                            model::engine::MAX_LANES
+                        } else {
+                            16
+                        })
                     } else {
                         1
                     };
                 if batch_lanes > 1 {
-                    let eng = Core::with_options_and_verify_threads(
+                    let eng = Core::with_batch_rows(
                         plan,
                         ws,
                         cfg,
@@ -572,6 +583,7 @@ impl OxeEngine {
                             kv_type: None,
                         },
                         verify_nthreads,
+                        batch_rows,
                     )?;
                     (eng, None, None, None, None)
                 } else {
@@ -804,6 +816,7 @@ impl OxeEngine {
                     "fmt": s.weights_fmt,
                     "prepared": s.prepared,
                     "calls": s.calls,
+                    "verify_calls": s.verify_calls,
                     "rows": s.rows,
                     "vtcm_ffn_submissions": s.vtcm_ffn_submissions,
                     "moe_w4a8_layers": s.moe_w4a8_layers,
@@ -1661,18 +1674,18 @@ impl OxeEngine {
             .map(|d| (d.model.materialized_kv_len(), d.model.kv_len()))
     }
 
-    // ---- Wave 2 Track 2: Multi-Slot Continuous Batching (`B = 2..=4`) ----
+    // ---- Multi-slot continuous batching ----
 
     /// Maximum packed lanes supported by this engine for multi-slot verify.
     #[inline]
     pub fn multi_slot_max_lanes(&self) -> usize {
-        self.eng.verify_lanes().min(model::engine::MAX_LANES)
+        self.eng.lanes()
     }
 
     /// True when this engine can pack `B >= 2` concurrent sequences into one shared weight pass.
     #[inline]
     pub fn supports_multi_slot(&self) -> bool {
-        self.eng.verify_lanes() >= 2
+        self.eng.lanes() >= 2
     }
 
     /// True when this engine has a loaded DSpark drafter that can propose multi-token drafts per
@@ -1794,6 +1807,10 @@ impl OxeEngine {
     }
 
     pub(crate) fn can_fork(&self, ubatch: usize) -> bool {
+        self.can_batch(ubatch) && self.dflash2.is_none()
+    }
+
+    pub(crate) fn can_batch(&self, ubatch: usize) -> bool {
         // Prefill joins its workers before returning. pf_npu_attn_stage_prefix_kv
         // reads the host K/V (including Q8); staging is scratch, not a resident
         // sequence. swap_slot_kv moves GDN/conv state and invalidates KV tracking.
@@ -1811,7 +1828,6 @@ impl OxeEngine {
             && self.ubatch == ubatch
             && self.mtp.is_none()
             && self.nanbeige_spec.is_none()
-            && self.dflash2.is_none()
     }
 
     pub(crate) fn capture_cow(
@@ -2105,7 +2121,7 @@ impl OxeEngine {
                 capture_dspark_kv: bool,
                 seg: &[u32],
             ) -> std::result::Result<(), crate::generate::GenError> {
-                if !capture_dspark_kv && this.dspark.is_some() {
+                if this.dflash2.is_some() || (!capture_dspark_kv && this.dspark.is_some()) {
                     this.prefill_target_only(seg, false)?;
                     Ok(())
                 } else {
@@ -2117,7 +2133,7 @@ impl OxeEngine {
                 capture_dspark_kv: bool,
                 seg: &[u32],
             ) -> std::result::Result<Vec<f32>, crate::generate::GenError> {
-                if !capture_dspark_kv && this.dspark.is_some() {
+                if this.dflash2.is_some() || (!capture_dspark_kv && this.dspark.is_some()) {
                     this.prefill_target_only(seg, true)?;
                     Ok(this.eng.logits().to_vec())
                 } else {
@@ -2303,7 +2319,7 @@ impl OxeEngine {
         out_drafts.extend_from_slice(&toks[..toks.len().min(k_max)]);
     }
 
-    /// Run ONE packed multi-slot verify pass over `seqs` on the optimal thread team (`16`-lane SMMLA).
+    /// Run one packed multi-slot verify pass over `seqs` on the selected thread team.
     pub fn multi_slot_verify(
         &mut self,
         seqs: &mut [model::engine::MultiSlotSeq<'_>],

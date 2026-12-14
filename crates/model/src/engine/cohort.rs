@@ -45,7 +45,7 @@ pub(super) fn measured_shape(g: &Group, seqs: &[MultiSlotSeqMeta], threads: usiz
 #[derive(Clone, Copy, Default)]
 pub(super) struct Group {
     pub(super) shared: usize,
-    members: u16,
+    members: u32,
 }
 
 impl Group {
@@ -68,7 +68,7 @@ pub(super) fn group_by_image(
 ) -> [Group; MAX_BATCH_SLOTS] {
     let mut groups = [Group::default(); MAX_BATCH_SLOTS];
     let range = |i: usize| seqs[i].slot.as_deref().map_or(primary, |s| &s.fork_range);
-    let mut used = 0u16;
+    let mut used = 0u32;
     for (i, g) in groups.iter_mut().enumerate().take(seqs.len()) {
         if used & (1 << i) != 0 {
             continue;

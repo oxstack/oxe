@@ -28,7 +28,8 @@
 #if defined(__aarch64__) && defined(__ARM_NEON) && defined(__ARM_FEATURE_MATMUL_INT8)
 
 #define OXE_VL_INLINE static inline __attribute__((always_inline))
-#define OXE_VL_MAX_LANES 16
+#define OXE_VL_MAX_LANES 128
+#define OXE_VL_TILE 16
 
 namespace {
 // Non-temporal streaming prefetch (AArch64 PRFM PLDL1STRM): streams cold weights into L1 without
@@ -132,18 +133,61 @@ extern "C" void oxe_w10_lanes(int type, const void *gate, const void *up, const 
 #define OXE_VL_HAVE_Q80 1
 #endif
 
+// Outer loop bounds the live weight panel to roughly 128 KiB per core.
+// Every tile traverses complete K rows in the original reduction order.
+// Keep the larger frame out of the narrow entry points.
+template<class Block, int Group, int K, void (*Leaf)(int, float * const *, const void *, const void * const *, int, int)>
+static __attribute__((noinline)) int oxe_vl_panel(int n, float * const * s, const void * vx,
+                                                 const void * const * y, int nl, int nc) {
+    if (nl <= OXE_VL_TILE || nl > OXE_VL_MAX_LANES || n <= 0 || n % K || nc <= 0 || nc % Group)
+        return 0;
+    const size_t nb = n / K;
+    const size_t groups = (128 * 1024) / (nb * sizeof(Block));
+    const int step = int(groups ? groups : 1) * Group;
+    for (int r = 0; r < nc; ) {
+        const int rows = nc - r < step ? nc - r : step;
+        const Block *w = static_cast<const Block *>(vx) + (r / Group) * nb;
+        for (int l = 0; l < nl; l += OXE_VL_TILE) {
+            const int m = nl - l < OXE_VL_TILE ? nl - l : OXE_VL_TILE;
+            float *out[OXE_VL_TILE];
+            for (int j = 0; j < m; ++j) out[j] = s[l + j] + r;
+            Leaf(n, out, w, y + l, m, rows);
+        }
+        r += rows;
+    }
+    return 1;
+}
+
+static int oxe_vl_wide(int type, int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
+    switch (type) {
+#ifdef OXE_VL_HAVE_Q4K
+        case 4: return oxe_vl_panel<block_q4_Kx8, 8, 256, oxe_vl_gemv_q4_K>(n, s, vx, y, nl, nc);
+#endif
+#ifdef OXE_VL_HAVE_Q5K
+        case 5: return oxe_vl_panel<block_q5_Kx8, 8, 256, oxe_vl_gemv_q5_K>(n, s, vx, y, nl, nc);
+#endif
+#ifdef OXE_VL_HAVE_Q6K
+        case 6: return oxe_vl_panel<block_q6_Kx8, 8, 256, oxe_vl_gemv_q6_K>(n, s, vx, y, nl, nc);
+#endif
+#ifdef OXE_VL_HAVE_Q80
+        case 80: return oxe_vl_panel<block_q8_0x4, 4, 32, oxe_vl_gemv_q8_0>(n, s, vx, y, nl, nc);
+#endif
+        default: return 0;
+    }
+}
+
 #endif  // aarch64 + NEON + i8mm
 
 extern "C" {
-// Lane GEMV: s[l][c] = W[c] . y[l] for l < nl (1..4; one lane is paired with itself, which only pays
+// Lane GEMV: s[l][c] = W[c] . y[l] for l < nl (1..128; one lane is paired with itself, which only pays
 // for Q6_K, whose reference GEMV is slow), c < nc (multiple of the row group); vx as for
 // ggml_gemv_<type>, y[l] the lane's activation blocks (from_float q8_K, or q8_0 for type 80).
 // type: 3 = Q3_K, 4 = Q4_K, 5 = Q5_K, 6 = Q6_K, 80 = Q8_0. Returns 0 (nothing written) if this build
 // has no lane kernel for the type or nl is out of range; the caller then runs the GEMV per lane.
 int oxe_vl_gemv(int type, int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
 #ifdef OXE_VL_HAVE
-    if (nl < 1 || nl > OXE_VL_MAX_LANES || nc <= 0) {
-        return 0;
+    if (nl < 1 || nl > OXE_VL_TILE || nc <= 0) {
+        return oxe_vl_wide(type, n, s, vx, y, nl, nc);
     }
     switch (type) {
 #ifdef OXE_VL_HAVE_Q4K
@@ -202,8 +246,8 @@ void oxe_vl_q80_1lane(int n, float * s, const void * vx, const void * vy, int nc
 
 int oxe_vl_q4k_nlanes(int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
 #ifdef OXE_VL_HAVE_Q4K
-    if (nl < 1 || nl > OXE_VL_MAX_LANES || nc <= 0) {
-        return 0;
+    if (nl < 1 || nl > OXE_VL_TILE || nc <= 0) {
+        return oxe_vl_wide(4, n, s, vx, y, nl, nc);
     }
     oxe_vl_gemv_q4_K(n, s, vx, y, nl, nc);
     return 1;
@@ -215,8 +259,8 @@ int oxe_vl_q4k_nlanes(int n, float * const * s, const void * vx, const void * co
 
 int oxe_vl_q5k_nlanes(int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
 #ifdef OXE_VL_HAVE_Q5K
-    if (nl < 1 || nl > OXE_VL_MAX_LANES || nc <= 0) {
-        return 0;
+    if (nl < 1 || nl > OXE_VL_TILE || nc <= 0) {
+        return oxe_vl_wide(5, n, s, vx, y, nl, nc);
     }
     oxe_vl_gemv_q5_K(n, s, vx, y, nl, nc);
     return 1;
@@ -228,8 +272,8 @@ int oxe_vl_q5k_nlanes(int n, float * const * s, const void * vx, const void * co
 
 int oxe_vl_q80_nlanes(int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
 #ifdef OXE_VL_HAVE_Q80
-    if (nl < 1 || nl > OXE_VL_MAX_LANES || nc <= 0) {
-        return 0;
+    if (nl < 1 || nl > OXE_VL_TILE || nc <= 0) {
+        return oxe_vl_wide(80, n, s, vx, y, nl, nc);
     }
     oxe_vl_gemv_q8_0(n, s, vx, y, nl, nc);
     return 1;
@@ -241,8 +285,8 @@ int oxe_vl_q80_nlanes(int n, float * const * s, const void * vx, const void * co
 
 int oxe_vl_q6k_nlanes(int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
 #ifdef OXE_VL_HAVE_Q6K
-    if (nl < 1 || nl > OXE_VL_MAX_LANES || nc <= 0) {
-        return 0;
+    if (nl < 1 || nl > OXE_VL_TILE || nc <= 0) {
+        return oxe_vl_wide(6, n, s, vx, y, nl, nc);
     }
     oxe_vl_gemv_q6_K(n, s, vx, y, nl, nc);
     return 1;
