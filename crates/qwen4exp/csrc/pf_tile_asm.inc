@@ -1,4 +1,4 @@
-// Shared by the fused two-level tile and IQ4_NL. Each group of eight
+// Paired IQ4_NL tile. Each group of eight
 // registers is ordered by token pair, then row pair. v0..7 stay live
 // across the entire K dimension. v24..31 are recycled for the scale fold.
 #define PF_ZERO(r) "movi v" #r ".4s, #0\n"
@@ -35,8 +35,6 @@
 #define PF_LANES(op) \
     op(0,8,16,26,30) op(1,9,17,26,31) op(2,10,18,27,30) op(3,11,19,27,31) \
     op(4,12,20,28,30) op(5,13,21,28,31) op(6,14,22,29,30) op(7,15,23,29,31)
-#define PF_SCALE_B(i,a,b,x,w) "fmul v" #b ".4s, v" #x ".4s, v" #w ".4s\n"
-#define PF_FOLD(i,a,b,x,w) "fmla v" #i ".4s, v" #a ".4s, v" #b ".4s\n"
 #define PF_STORE_PAIR(i,j) \
     "zip1 v24.2d, v" #i ".2d, v" #j ".2d\n" \
     "zip2 v25.2d, v" #i ".2d, v" #j ".2d\n" \
@@ -45,33 +43,6 @@
 #define PF_REGS "cc", "memory", "v0","v1","v2","v3","v4","v5","v6","v7", \
     "v8","v9","v10","v11","v12","v13","v14","v15","v16","v17","v18","v19", \
     "v20","v21","v22","v23","v24","v25","v26","v27","v28","v29","v30","v31"
-
-#define PF_MLA(i,a,b,x,w) "mla v" #a ".4s, v" #b ".4s, v" #w ".4s\n"
-#define PF_TWO(count,extra) \
-    __asm__ volatile( \
-        PF_ACC(PF_ZERO) \
-        "cbz %[n], 3f\n" \
-        "1: mov %w[s], #" #count "\n" \
-        PF_A(PF_ZERO) \
-        "2: prfm pldl1keep, [%[w], #256]\n" \
-        PF_B(PF_ZERO) PF_DOT_B extra \
-        "ldr d24, [%[sc]], #8\n" \
-        "subs %w[s], %w[s], #1\n" \
-        "sxtl v24.4s, v24.4h\n" \
-        "dup v30.2d, v24.d[0]\n" \
-        "dup v31.2d, v24.d[1]\n" \
-        PF_LANES(PF_MLA) \
-        "b.ne 2b\n" \
-        PF_SCALES(0,0) PF_A(PF_CVT) PF_LANES(PF_SCALE_B) \
-        "add %[dx], %[dx], #32\n" \
-        "add %[dw], %[dw], #16\n" \
-        "subs %[n], %[n], #1\n" \
-        PF_LANES(PF_FOLD) \
-        "b.ne 1b\n" \
-        "3:\n" PF_STORE \
-        : [x] "+&r"(x), [w] "+&r"(w), [dx] "+&r"(dx), [dw] "+&r"(dw), \
-          [sc] "+&r"(wsc), [n] "+&r"(nchunk), [s] "=&r"(sub), [y] "+&r"(y) \
-        : : PF_REGS)
 
 // A and B dots occupy v8..15 and v16..23. Round B first, then
 // fuse A into B, then add the pair to the running sum separately.
