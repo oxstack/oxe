@@ -635,7 +635,6 @@ pub fn bridge_chat_stream(
         let mut reasoning_text = String::new();
 
         let mut msg_open = false;
-        let mut msg_closed = false;
         let mut msg_index: usize = 0;
         let mut msg_text = String::new();
 
@@ -956,51 +955,6 @@ pub fn bridge_chat_stream(
                         completed_items.push(item);
                         reasoning_closed = true;
                     }
-                    if msg_open && !msg_closed {
-                        let item = json!({
-                            "id": format!("msg_{resp_id}"),
-                            "type": "message",
-                            "status": "completed",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": msg_text, "annotations": []}],
-                        });
-                        if !send_ev(
-                            &tx,
-                            "response.output_text.done",
-                            json!({
-                                "item_id": format!("msg_{resp_id}"),
-                                "output_index": msg_index,
-                                "content_index": 0,
-                                "text": msg_text,
-                            }),
-                            &mut seq,
-                        )
-                        .await
-                            || !send_ev(
-                                &tx,
-                                "response.content_part.done",
-                                json!({
-                                    "item_id": format!("msg_{resp_id}"),
-                                    "output_index": msg_index,
-                                    "content_index": 0,
-                                    "part": {"type": "output_text", "text": msg_text, "annotations": []},
-                                }),
-                                &mut seq,
-                            )
-                            .await
-                            || !send_ev(
-                                &tx,
-                                "response.output_item.done",
-                                json!({"output_index": msg_index, "item": item}),
-                                &mut seq,
-                            )
-                            .await
-                        {
-                            return;
-                        }
-                        completed_items.push(item);
-                        msg_closed = true;
-                    }
                     for tc in tcs {
                         let idx = tc.get("index").and_then(Json::as_u64).unwrap_or(0) as usize;
                         let entry = tool_acc.entry(idx).or_default();
@@ -1154,7 +1108,7 @@ pub fn bridge_chat_stream(
             }
             completed_items.push(item);
         }
-        if msg_open && !msg_closed {
+        if msg_open {
             let item = json!({
                 "id": format!("msg_{resp_id}"),
                 "type": "message",
