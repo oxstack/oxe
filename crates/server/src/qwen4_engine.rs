@@ -5713,6 +5713,9 @@ impl Engine for Qwen4Engine {
             .collect();
         Ok(Some((extra, rows)))
     }
+    fn plain_final_argmax(&self) -> bool {
+        self.dflash2.is_some() && self.extent.is_none()
+    }
     fn triple_capable(&self) -> bool {
         self.spec_enabled && self.verify_cap() >= 16 && self.extent.is_none()
     }
