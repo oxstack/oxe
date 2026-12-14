@@ -37,7 +37,7 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
             "detail": "Resident weights for daily coding on 12-core X Elite and 8-core X Plus (Q4_K_M + DSpark, strict default + :fast/:turbo, Hexagon prefill, MemorySwapMax=0): in v0.5.19 reached 773.8 tok/s strict W8 (804.9 peak) and 787.6 tok/s opt-in W4A8 repeat prefill on X Elite 12c (636.7–676.1 strict W8 on X Plus 8c), 70.5 strict / 93.1 :turbo fresh Rust code, and 172.1 strict / 202.6 :fast warm code edit. Verified v0.5.18 16 GiB context fits: 10.99 GiB at 64K F16, 11.64 GiB at 128K KV8, and 13.26 GiB at 256K KV8.",
             "evidence": {
               "label": "See the v0.5.19 MiniCPM5 showcase and 16 GiB context fits",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
+              "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
             }
           },
           {
@@ -50,7 +50,7 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
             "detail": "A smaller resident model (Q6_K + DFlash2, 16K configured context) that leaves more room for your editor. In v0.5.19 on 12-core X Elite, 2.4K prefill reached 455.0 tok/s plain / 441.8 :fast / 418.5 strict (375.6–393.6 on X Plus 8c), strict prose reached 31.0 tok/s, and warm code edit reached 89.3 tok/s strict and 102.6 tok/s :fast (10.06x llama.cpp).",
             "evidence": {
               "label": "See the v0.5.19 Nanbeige results",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
+              "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
             }
           },
           {
@@ -83,7 +83,7 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
             "detail": "Run the 35B MoE flagship with bit-exact strict parity across both X Elite 12c and X Plus 8c (20.66 GiB VmHWM on X Elite 12c, 19.82 GiB on X Plus 8c; 22–23 GiB at 1M SSD-paged context verified in v0.5.18). In v0.5.19 reached 239.4 strict / 261.3 peak tok/s 5.5K prefill under partial R4 residency (238/256), 43.0 strict / 58.5 :fast fresh Rust code, and 107.2 strict / 122.0 :turbo warm code edit (112.1 strict on X Plus 8c).",
             "evidence": {
               "label": "See the v0.5.19 Qwen4 dual-silicon showcase",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
+              "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
             }
           }
         ]
@@ -157,7 +157,7 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
       ],
       "evidence": {
         "label": "See the v0.5.19 dual-silicon showcase",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
       }
     },
     {
@@ -174,7 +174,7 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
       ],
       "evidence": {
         "label": "See the v0.5.19 dual-silicon showcase",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
       }
     },
     {
@@ -191,7 +191,7 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
       ],
       "evidence": {
         "label": "See the v0.5.19 dual-silicon showcase",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
       }
     },
     {
@@ -208,7 +208,7 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
       ],
       "evidence": {
         "label": "See the v0.5.19 Nanbeige showcase",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
       }
     },
     {
@@ -216,16 +216,16 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
       "title": "Nanbeige4.3-3B warm code-edit generation",
       "buyerGroup": "everyday",
       "ramBadge": "Fits in 16 GiB",
-      "context": "Nanbeige4.3-3B Q6_K · 7.23–7.28 GiB VmHWM · 192-token Rust refactor · Loop-1 cascade (:fast) vs 100% bit-exact strict",
+      "context": "Nanbeige4.3-3B Q6_K · 7.23–7.28 GiB VmHWM · 192-token Rust refactor · zero-reload :fast vs 100% bit-exact strict",
       "unit": "tok/s",
       "series": [
-        { "label": "oxe v0.5.19 :fast (12-core X Elite, Loop-1 cascade)", "value": 102.6, "highlight": true },
+        { "label": "oxe v0.5.19 :fast (12-core X Elite, zero-reload)", "value": 102.6, "highlight": true },
         { "label": "oxe v0.5.19 strict (12-core X Elite, 100% bit-exact)", "value": 89.3 },
         { "label": "llama.cpp", "value": 10.2 }
       ],
       "evidence": {
         "label": "See the v0.5.19 Nanbeige showcase",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
       }
     },
     {
@@ -242,7 +242,7 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
       ],
       "evidence": {
         "label": "See the v0.5.19 Qwen4 showcase",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
       }
     },
     {
@@ -259,7 +259,7 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
       ],
       "evidence": {
         "label": "See the v0.5.19 Qwen4 showcase",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-PLUS-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-PLUS-SHOWCASE.md"
       }
     },
     {
@@ -276,7 +276,7 @@ The speed tests used Snapdragon X Elite (12-core `X1E80100`) and Snapdragon X Pl
       ],
       "evidence": {
         "label": "See the v0.5.19 Qwen4 showcase",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md"
       }
     }
   ]
@@ -289,8 +289,8 @@ All `v0.5.19` primary numbers were measured on **12-core Qualcomm Snapdragon X E
 
 - **Matched baseline:** upstream `ggml-org/llama.cpp` (`a4b2f3b`, `-DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON` targeting `oryon-1+dotprod+i8mm`, `-t 8 -tb 8 -c 16384 -ub 2048 --jinja`) running the exact same GGUF files and canonical `v0.5.18` prompts (`git show v0.5.18:crates/server/src/workspace_sam.rs`) inside the exact same `systemd-run --user --scope -p MemorySwapMax=0` cgroup.
 - **Models & settings:** `MiniCPM5-15B-A2.5B` (`Q4_K_M` + `MiniCPM5-15B-A2.5B-DSpark.gguf`), `Qwen4-35B-A3B` (`UD-Q4_K_S` + `Qwen4-35B-A3B-DFlash2-BF16.gguf`, supporting up to **1,000,000-token bit-exact NVMe-paged QSA in `868.7 MiB` KV RAM** verified in `v0.5.18`), and `Nanbeige4.3-3B` (`Q6_K` + `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf`), all at `--ctx-size 16384 --oxe-npu-prefill device --spec-draft-n-max 7`, `temperature=0`, `enable_thinking=false`.
-- **Correctness & operational gates (`v0.5.19`):** Every strict-mode generation matched plain autoregression by exact SHA-256 (**`21/21` `100.0%` on Snapdragon X Elite 12c** and **`20/20` `100.0%` on Snapdragon X Plus 8c**, including cross-ubatch `2048` vs `4096` and cross-silicon identical Qwen4 5.5K SHA-256, plus `18/18` full-logit 0-ULP request configurations audited in [X-ELITE-WAVE5-6-17-LIVE.md](https://github.com/oxstack/oxe/blob/main/docs/lab-notes/X-ELITE-WAVE5-6-17-LIVE.md)). Opt-in `:fast` and `:turbo` modes share the same resident process with **10/10 verified `:turbo` → `strict` KV taint isolation** and keep prompt prefill 100% lossless. Measured Peak `VmHWM` (`7.23–7.28 GiB` Nanbeige, `11.66–12.21 GiB` MiniCPM5, `19.82–20.66 GiB` Qwen4), median HTTP/Oxe added overhead (`1.12 ms` across 84 requests on X Elite 12c, `1.50–2.31 ms` on X Plus 8c), and settled idle CPU (`0.000%` across MiniCPM5, Nanbeige, and Qwen4 plain/ub4096).
-- **Source evidence:** Full per-workload tables, raw JSON captures, SHA-256 digests, and replication commands live in [README.md](https://github.com/oxstack/oxe/blob/main/README.md), [V0519-X-ELITE-SHOWCASE.md](https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md), and [V0519-X-PLUS-SHOWCASE.md](https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V0519-X-PLUS-SHOWCASE.md).
+- **Correctness & operational gates (`v0.5.19`):** Every strict-mode generation matched plain autoregression by exact SHA-256 (**`21/21` `100.0%` on Snapdragon X Elite 12c** and **`20/20` `100.0%` on Snapdragon X Plus 8c**, including cross-ubatch `2048` vs `4096` and cross-silicon identical Qwen4 5.5K SHA-256, plus `18/18` full-logit 0-ULP request configurations audited in [X-ELITE-WAVE5-6-17-LIVE.md](https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/X-ELITE-WAVE5-6-17-LIVE.md)). Opt-in `:fast` and `:turbo` modes share the same resident process with **10/10 verified `:turbo` → `strict` KV taint isolation** and keep prompt prefill 100% lossless. Measured Peak `VmHWM` (`7.23–7.28 GiB` Nanbeige, `11.66–12.21 GiB` MiniCPM5, `19.82–20.66 GiB` Qwen4), median HTTP/Oxe added overhead (`1.12 ms` across 84 requests on X Elite 12c, `1.50–2.31 ms` on X Plus 8c), and settled idle CPU (`0.000%` across MiniCPM5, Nanbeige, and Qwen4 plain/ub4096).
+- **Source evidence:** Full per-workload tables, raw JSON captures, SHA-256 digests, and replication commands live in [README.md](https://github.com/oxstack/oxe/blob/v0.5.19/README.md), [V0519-X-ELITE-SHOWCASE.md](https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-ELITE-SHOWCASE.md), and [V0519-X-PLUS-SHOWCASE.md](https://github.com/oxstack/oxe/blob/v0.5.19/docs/lab-notes/V0519-X-PLUS-SHOWCASE.md).
 
 ### Long-context memory
 The 1M-token comparison uses Qwen4-35B-A3B `UD-Q4_K_S` with `OXE_QWEN4_NVME_KV=auto` (verified in `v0.5.18`). OXE’s 22–23 GiB is the reported engine RSS range. The `llama.cpp` ranges are estimates that include weights, KV cache, and runtime. Installed RAM also serves the OS and other applications. The 868.7 MiB figure covers OXE’s resident attention index and cache pages. The reported bit-exact check compares the SSD-paged attention path to its in-memory reference. [Memory figures and verification details](https://github.com/oxstack/oxe/blob/v0.5.18/README.md#L88-L96).
