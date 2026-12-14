@@ -15,6 +15,8 @@ pub mod f32_reference;
 /// Long-context fused-attention numeric reference (bench / tests only: `oxe fused-ref`).
 #[cfg(any(test, feature = "f32-reference"))]
 pub mod fused_ref;
+#[cfg(feature = "hyperdrive")]
+mod hyperdrive;
 pub mod load;
 pub mod mtp;
 #[cfg(feature = "npu-prefill")]

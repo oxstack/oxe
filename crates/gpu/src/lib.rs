@@ -1,17 +1,26 @@
-//! One request-private Vulkan compute queue. The index is immutable, even
-//! while the CDSP reads it. Only query/result buffers change between fences.
-use super::R;
+//! Exclusive, fence-serialized Vulkan queues for the suffix and target kernels.
+#![cfg(any(feature = "suffix", feature = "hyperdrive"))]
+type R<T> = Result<T, String>;
+#[cfg(feature = "hyperdrive")]
+use oxn::shared_memory::MutableMemory;
+
 use ash::{ext, khr, vk, Device, Entry, Instance};
+#[cfg(feature = "suffix")]
 use oxn::shared_memory::SharedMemory;
 use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
 
 const DMA: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 const STORAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::STORAGE_BUFFER;
 const COMPUTE: vk::PipelineStageFlags = vk::PipelineStageFlags::COMPUTE_SHADER;
+#[cfg(feature = "suffix")]
 const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/suffix.spv"));
+#[cfg(feature = "suffix")]
 pub const ROWS: usize = 256;
+#[cfg(feature = "suffix")]
 pub const HEADS: usize = 8;
+#[cfg(feature = "suffix")]
 pub const INDEX_BYTES: usize = 67 * 4096;
+#[cfg(feature = "suffix")]
 #[repr(C)]
 pub struct Output {
     pub votes: [[f32; 64]; HEADS],
@@ -20,6 +29,7 @@ pub struct Output {
 
 #[derive(Default)]
 struct Buffer {
+    len: usize,
     handle: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: Option<std::ptr::NonNull<u8>>,
@@ -36,17 +46,42 @@ impl Drop for Context {
     }
 }
 
+#[cfg(feature = "suffix")]
 pub enum Upload<'a> {
     Imported(SharedMemory),
     Staged(&'a [u8]),
 }
 
-pub struct Suffix {
+enum External {
+    #[cfg(feature = "suffix")]
+    Index(SharedMemory),
+    #[cfg(feature = "hyperdrive")]
+    Activations(MutableMemory),
+}
+impl AsFd for External {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        match self {
+            #[cfg(feature = "suffix")]
+            Self::Index(m) => m.as_fd(),
+            #[cfg(feature = "hyperdrive")]
+            Self::Activations(m) => m.as_fd(),
+        }
+    }
+}
+
+struct Kernel {
+    lengths: [usize; 3],
+    code: &'static [u8],
+    groups: [u32; 2],
+}
+
+struct Queue {
+    failed: bool,
     context: Context,
     device: Device,
     queue: vk::Queue,
     buffers: [Buffer; 3],
-    shared: Option<SharedMemory>,
+    shared: Option<External>,
     sets: vk::DescriptorPool,
     bindings: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
@@ -57,9 +92,9 @@ pub struct Suffix {
 }
 // SAFETY: all mapped addresses belong to this device. One worker owns
 // the whole queue, command buffer and fence. Submission requires &mut self.
-unsafe impl Send for Suffix {}
+unsafe impl Send for Queue {}
 
-impl Drop for Suffix {
+impl Drop for Queue {
     fn drop(&mut self) {
         // SAFETY: handles start null and are registered immediately, so
         // partial construction and failed submissions use the same teardown.
@@ -88,22 +123,43 @@ fn mixed_only(feature: bool, mixed: bool, signed: bool) -> bool {
     feature && mixed && !signed
 }
 
+#[cfg(feature = "suffix")]
+pub struct Suffix(Queue);
+#[cfg(feature = "suffix")]
 impl Suffix {
     pub fn open(upload: Upload<'_>) -> R<Self> {
         let (shared, packed) = match upload {
-            Upload::Imported(m) if m.len() == INDEX_BYTES => (Some(m), None),
+            Upload::Imported(m) if m.len() == INDEX_BYTES => (Some(External::Index(m)), None),
             Upload::Staged(p) if p.len() == INDEX_BYTES => (None, Some(p)),
             _ => return Err("suffix index size".into()),
         };
         // SAFETY: Vulkan 1.3 feature/extension checks precede use, all
         // pNext chains and borrowed slices outlive the corresponding call.
-        unsafe { Self::init(shared, packed) }.map_err(|e| format!("Vulkan suffix: {e:?}"))
+        let kernel = Kernel {
+            lengths: [INDEX_BYTES, 128, size_of::<Output>()],
+            code: CODE,
+            groups: [HEADS as u32, 1],
+        };
+        let mut q =
+            unsafe { Queue::init(shared, kernel) }.map_err(|e| format!("Vulkan suffix: {e:?}"))?;
+        if let Some(bytes) = packed {
+            q.write(0, bytes);
+        }
+        Ok(Self(q))
     }
+    pub fn run(&mut self, query: &[i8; 128]) -> R<&Output> {
+        if self.0.failed {
+            return Err("queue failed".into());
+        }
+        self.0.write(1, &query.map(|v| v as u8));
+        self.0.dispatch()?;
+        // SAFETY: fence completed, binding 2 holds exactly one aligned Output.
+        Ok(unsafe { &*self.0.buffers[2].mapped.unwrap().as_ptr().cast::<Output>() })
+    }
+}
 
-    unsafe fn init(
-        shared: Option<SharedMemory>,
-        packed: Option<&[u8]>,
-    ) -> Result<Self, vk::Result> {
+impl Queue {
+    unsafe fn init(shared: Option<External>, kernel: Kernel) -> Result<Self, vk::Result> {
         let entry = Entry::load().map_err(|_| vk::Result::ERROR_INCOMPATIBLE_DRIVER)?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = entry.create_instance(
@@ -132,11 +188,16 @@ impl Suffix {
                     p,
                     &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut feat),
                 );
-                if !mixed_only(
-                    feat.shader_integer_dot_product != 0,
-                    idp.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated != 0,
-                    idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0,
-                ) {
+                // Unit-test builds can exercise the identical shader on
+                // other Vulkan 1.3 drivers with integer dot support.
+                let portable_test = cfg!(test) && feat.shader_integer_dot_product != 0;
+                if !portable_test
+                    && !mixed_only(
+                        feat.shader_integer_dot_product != 0,
+                        idp.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated != 0,
+                        idp.integer_dot_product4x8_bit_packed_signed_accelerated != 0,
+                    )
+                {
                     return None;
                 }
                 i.get_physical_device_queue_family_properties(p)
@@ -181,6 +242,7 @@ impl Suffix {
         let device = i.create_device(pd, &info, None)?;
         let queue = device.get_device_queue(family, 0);
         let mut s = Self {
+            failed: false,
             context,
             device,
             queue,
@@ -194,25 +256,24 @@ impl Suffix {
             cmd: Default::default(),
             done: Default::default(),
         };
-        s.prepare(pd, family)?;
-        if let Some(bytes) = packed {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                s.buffers[0].mapped.unwrap().as_ptr(),
-                INDEX_BYTES,
-            );
-        }
+        s.prepare(pd, family, kernel)?;
         Ok(s)
     }
 
-    unsafe fn prepare(&mut self, pd: vk::PhysicalDevice, family: u32) -> Result<(), vk::Result> {
+    unsafe fn prepare(
+        &mut self,
+        pd: vk::PhysicalDevice,
+        family: u32,
+        kernel: Kernel,
+    ) -> Result<(), vk::Result> {
         let d = &self.device;
         let i = &self.context.instance;
         let types = i.get_physical_device_memory_properties(pd);
-        let lengths = [INDEX_BYTES, 128, size_of::<Output>()];
+        let lengths = kernel.lengths;
         let mut desc = [vk::DescriptorBufferInfo::default(); 3];
         for (n, b) in self.buffers.iter_mut().enumerate() {
-            let size = lengths[n] as u64;
+            b.len = lengths[n];
+            let size = b.len as u64;
             let external = self.shared.as_ref().filter(|_| n == 0);
             let mut ext = vk::ExternalMemoryBufferCreateInfo::default().handle_types(DMA);
             let mut ci = vk::BufferCreateInfo::default().size(size).usage(STORAGE);
@@ -309,7 +370,7 @@ impl Suffix {
                 .buffer_info(std::slice::from_ref(&desc[n]))
         });
         d.update_descriptor_sets(&writes, &[]);
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(CODE))
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(kernel.code))
             .map_err(|_| vk::Result::ERROR_INVALID_SHADER_NV)?;
         let shader =
             d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
@@ -339,7 +400,7 @@ impl Suffix {
         d.begin_command_buffer(self.cmd, &vk::CommandBufferBeginInfo::default())?;
         let weight = vk::BufferMemoryBarrier::default()
             .buffer(self.buffers[0].handle)
-            .size(INDEX_BYTES as u64);
+            .size(lengths[0] as u64);
         if self.shared.is_some() {
             d.cmd_pipeline_barrier(
                 self.cmd,
@@ -357,7 +418,7 @@ impl Suffix {
         let bind = vk::PipelineBindPoint::COMPUTE;
         d.cmd_bind_pipeline(self.cmd, bind, self.pipeline);
         d.cmd_bind_descriptor_sets(self.cmd, bind, self.layout, 0, &sets, &[]);
-        d.cmd_dispatch(self.cmd, HEADS as u32, 1, 1);
+        d.cmd_dispatch(self.cmd, kernel.groups[0], kernel.groups[1], 1);
         if self.shared.is_some() {
             d.cmd_pipeline_barrier(
                 self.cmd,
@@ -386,23 +447,48 @@ impl Suffix {
         d.end_command_buffer(self.cmd)
     }
 
-    pub fn run(&mut self, query: &[i8; 128]) -> R<&Output> {
-        // SAFETY: coherent non-overlapping mappings of the exact sizes
-        // above. The previous fence and exclusive borrow exclude reuse.
+    // Only private kernel wrappers call this, with the validated binding size.
+    fn write(&mut self, n: usize, bytes: &[u8]) {
+        let b = &mut self.buffers[n];
+        assert!(bytes.len() <= b.len);
+        // SAFETY: exclusive coherent mapping, no pending dispatch.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), b.mapped.unwrap().as_ptr(), bytes.len())
+        };
+    }
+    fn dispatch(&mut self) -> R<()> {
+        // SAFETY: single owner, prerecording fixes all bindings. Poison on
+        // failure so a failed fence wait can never lead to host reuse.
+        self.failed = true;
         unsafe {
             let d = &self.device;
-            std::ptr::copy_nonoverlapping(
-                query.as_ptr().cast(),
-                self.buffers[1].mapped.unwrap().as_ptr(),
-                128,
-            );
             let cmds = [self.cmd];
             let submits = [vk::SubmitInfo::default().command_buffers(&cmds)];
             d.reset_fences(&[self.done])
                 .and_then(|_| d.queue_submit(self.queue, &submits, self.done))
                 .and_then(|_| d.wait_for_fences(&[self.done], true, u64::MAX))
-                .map_err(|e| format!("suffix dispatch: {e:?}"))?;
-            Ok(&*self.buffers[2].mapped.unwrap().as_ptr().cast::<Output>())
+                .map_err(|e| format!("mixed dispatch: {e:?}"))?;
+            self.failed = false;
+            Ok(())
+        }
+    }
+}
+#[cfg(feature = "hyperdrive")]
+mod mixed;
+#[cfg(feature = "hyperdrive")]
+pub use mixed::*;
+
+/// Bracket host writes to a FastRPC allocation.
+pub fn sync(fd: std::os::fd::BorrowedFd<'_>, flags: u64) -> R<()> {
+    loop {
+        // SAFETY: DMA_BUF_IOCTL_SYNC takes one u64. The allocation owns
+        // this fd through both calls. Reject non-DMA-BUF exporters.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), libc::_IOW::<u64>(b'b' as u32, 0), &flags) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("DMA_BUF_IOCTL_SYNC: {e}"));
         }
     }
 }

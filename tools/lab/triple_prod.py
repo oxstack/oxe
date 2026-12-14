@@ -62,14 +62,16 @@ def run(args, mode, audit, gpu=None):
     tag = f"{args.model}-{mode}-{'audit' if audit else 'time'}"
     if gpu:
         tag += "-" + gpu
-    cmd = [args.server, "--ctx-size", "1024", "--port", "18371",
+    cmd = [args.server, "--ctx-size", "4096" if args.hyperdrive else "1024", "--port", "18371",
            "--no-idle-reprefill"]
     if args.model == "mini":
         root = args.models / "MiniCPM5-15B-A2.5B-GGUF"
         cmd += ["--model", root / "MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
                 "--draft-model", root / "MiniCPM5-15B-A2.5B-DSpark.gguf",
                 "--spec-type", "draft-dspark", "--spec-draft-n-max", "7",
-                "--oxe-cpus", "0,1,2,3,4,5,6,7,8,9" if args.elite_gpu else "0,1,2,3,4,5"]
+                "--oxe-cpus", "0,1,2,3,4,5,6,7,8,9" if args.elite_gpu or args.hyperdrive == "yoga" else "0,1,2,3,4,5"]
+        if args.hyperdrive:
+            cmd += ["--oxe-npu-prefill", "device", "--ubatch-size", "2048"]
         if args.elite_gpu:
             cmd += ["--oxe-npu-prefill", "none"]
     else:
@@ -78,6 +80,9 @@ def run(args, mode, audit, gpu=None):
                 root / "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
                 "--flash-threads", "6", "--flash-threads-batch", "6"]
     env = dict(os.environ, OXE_TRIPLE_AUDIT=str(int(audit)), OXE_BATCH_MAX_SEQS="1")
+    if args.hyperdrive:
+        env.update(OXE_NPU_STRICT="1", OXE_NPU_MOE_PCT="75", OXE_VK_ATTN="0",
+                   OXE_VK_VERIFY="0", OXE_NPU_VERIFY="0", OXE_VL="7")
     if gpu:
         env["OXE_TRIPLE_GPU"] = gpu
     if mode == "auto":
@@ -103,17 +108,26 @@ def run(args, mode, audit, gpu=None):
             if args.elite_gpu:
                 prompts = {f"{name}-{i}": prompts[name] for i in range(1 if audit else 5)
                            for name in ("late", "conflict", "repeat")}
+            if args.hyperdrive:
+                long = "".join(f"fn add_{i}(x: i32) -> i32 {{ x + {i} }}\n" for i in range(96))
+                prompts = {f"rust-{i}": long + "fn add_96(" for i in range(1 if audit else 5)}
             for name, prompt in prompts.items():
                 prior = child_ticks(proc)
                 start = time.perf_counter()
                 res = api("completion", prompt=prompt, temperature=0, n_predict=65,
-                          return_tokens=True, cache_prompt=not args.elite_gpu, ignore_eos=True)
+                          return_tokens=True, cache_prompt=not (args.elite_gpu or args.hyperdrive), ignore_eos=True)
                 dt = time.perf_counter() - start
                 time.sleep(0.15)  # outside HTTP timing, allow asynchronous teardown
                 children = child_ticks(proc) - prior
                 ids = res["tokens"]
                 sha = hashlib.sha256(struct.pack("<65I", *ids)).hexdigest()
                 tm = res["timings"]
+                if args.hyperdrive:
+                    if tm["cache_n"]:
+                        raise RuntimeError("unexpected cache reuse")
+                    print(tag, name, "prefill tok/s", tm["prompt_per_second"],
+                          "HTTP wall minus server prompt and decode ms",
+                          round(dt * 1000 - tm["prompt_ms"] - tm["predicted_ms"], 3))
                 if name == "warm" and not tm["cache_n"]:
                     raise RuntimeError("warm edit did not reuse the prefix")
                 results[name] = sha
@@ -131,9 +145,11 @@ def run(args, mode, audit, gpu=None):
                 server.send_signal(signal.SIGTERM)
             server.wait()
     rows = re.findall(r"rows=65 vocab=(\d+) sha256=([a-f0-9]{64})", path.read_text())
+    if args.hyperdrive:
+        check_target(path, mode)
     if audit:
         jobs = re.findall(r"oxe-triple: jobs=(\d+)", path.read_text())
-        if mode != "off" and not any(int(j) > 1 for j in jobs):
+        if not args.hyperdrive and mode != "off" and not any(int(j) > 1 for j in jobs):
             raise RuntimeError(f"no device lookahead in {path}")
         if mode == "off" and jobs:
             raise RuntimeError(f"unexpected device activity in {path}")
@@ -151,6 +167,26 @@ def run(args, mode, audit, gpu=None):
     return results, rows
 
 
+def check_target(path, mode):
+    log = path.read_text()
+    stats = [json.loads(line.split("npu-prefill ", 1)[1]) for line in log.splitlines()
+             if line.startswith("oxe-server: npu-prefill {")]
+    if not any(s["moe_calls"] > 0 for s in stats) or any(s["first_error"] for s in stats):
+        raise RuntimeError(f"missing or failed HMX expert calls in {path}")
+    if "oxe-triple: jobs=" in log:
+        raise RuntimeError("isolate the server from the optional sibling helper")
+    if mode == "on":
+        for marker in ("hyperdrive verified Expert", "hyperdrive verified Head"):
+            if marker not in log:
+                raise RuntimeError(f"missing {marker} in {path}")
+        if "hyperdrive parity failure" in log or "hyperdrive dispatch failed" in log:
+            raise RuntimeError(f"target fallback in {path}")
+    elif "hyperdrive mixed" in log:
+        raise RuntimeError(f"unexpected GPU target dispatch in {path}")
+    print(path, "HMX calls", stats[-1]["moe_calls"],
+          "DMA-BUF", "activation_dma=true" in log, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", choices=["mini", "qwen"])
@@ -159,7 +195,14 @@ def main():
     parser.add_argument("--models", type=Path, default=Path("/mnt/data/models"))
     parser.add_argument("--elite-gpu", action="store_true",
                         help="MiniCPM 10+2, compare FP16 and auto DMA-BUF against helper off")
+    parser.add_argument("--hyperdrive", choices=["yoga", "mini"],
+                        help="Compare in-process MiniCPM5 target execution on X Elite or X Plus")
     args = parser.parse_args()
+    if args.hyperdrive:
+        if args.elite_gpu or args.model != "mini":
+            parser.error("--hyperdrive requires mini without --elite-gpu")
+        if args.server.resolve().with_name("oxe-triple").exists():
+            parser.error("use an isolated server binary without an oxe-triple sibling")
     if args.elite_gpu and args.model != "mini":
         parser.error("--elite-gpu requires mini")
     group = next(line[4:] for line in Path("/proc/self/cgroup").read_text().splitlines()
@@ -175,7 +218,7 @@ def main():
         for mode, gpu in configs:
             tokens, rows = run(args, mode, audit, gpu)
             for key, sha in tokens.items():
-                name = key.split("-")[0] if args.elite_gpu else key
+                name = key.split("-")[0] if args.elite_gpu or args.hyperdrive else key
                 if expected.setdefault(name, sha) != sha:
                     raise RuntimeError(f"{mode}: token mismatch for {key}")
             if audit:

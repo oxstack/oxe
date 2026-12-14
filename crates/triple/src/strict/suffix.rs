@@ -3,7 +3,7 @@ use super::*;
 use adreno::{Suffix, Upload, INDEX_BYTES};
 use model::triple::DraftGpu;
 use shared_memory::{SharedAllocator, SharedMemory};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::AsFd;
 
 const WEIGHTS: usize = w8a8_weight_bytes(N as u32, 1024, 256);
 const _: () = assert!(WEIGHTS == 67584 * 4 && WEIGHTS + N * 12 <= INDEX_BYTES);
@@ -52,21 +52,9 @@ fn shared_index(prompt: &[u32; N]) -> R<SharedMemory> {
     // Use the installed rpcmem system-heap allocator. No second DMA
     // allocation or mutable alias crosses a device boundary.
     let mut m = SharedAllocator::open(INDEX_BYTES)?.allocate(INDEX_BYTES)?;
-    let sync = |fd, flags: u64| loop {
-        // SAFETY: DMA_BUF_IOCTL_SYNC takes one u64. The allocation owns
-        // this fd through both calls. Reject non-DMA-BUF exporters.
-        if unsafe { libc::ioctl(fd, libc::_IOW::<u64>(b'b' as u32, 0), &flags) } == 0 {
-            return Ok(());
-        }
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::Interrupted {
-            return Err(format!("DMA_BUF_IOCTL_SYNC: {e}"));
-        }
-    };
-    let fd = m.as_fd().as_raw_fd();
-    sync(fd, 2)?; // START | WRITE
+    adreno::sync(m.as_fd(), 2)?; // START | WRITE
     let result = pack(prompt, m.as_mut_bytes());
-    sync(fd, 2 | 4)?; // END | WRITE
+    adreno::sync(m.as_fd(), 2 | 4)?; // END | WRITE
     result?;
     Ok(m.seal())
 }

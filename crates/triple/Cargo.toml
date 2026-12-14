@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+oxe-gpu = { path = "../gpu", features = ["suffix"] }
 libc = "0.2"
 gguf = { path = "../gguf" }
 model = { path = "../model", features = ["npu-device"] }

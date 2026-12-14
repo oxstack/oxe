@@ -70,7 +70,12 @@ fn find_helper() -> Option<PathBuf> {
     .then_some(path)
 }
 
-fn headroom() -> Option<()> {
+#[cfg(feature = "hyperdrive")]
+pub(crate) fn target_enabled() -> bool {
+    mode() == Mode::On && std::env::var("OXN_ATTENDED").as_deref() == Ok("1")
+}
+
+pub(crate) fn headroom() -> Option<()> {
     const RESERVE: u64 = 1 << 30;
     let info = fs::read_to_string("/proc/meminfo").ok()?;
     let cma = info

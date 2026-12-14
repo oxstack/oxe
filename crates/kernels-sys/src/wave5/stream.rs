@@ -128,7 +128,6 @@ pub(super) unsafe fn run(
 ) -> Option<()> {
     if chunk.index.raw() == Some(&[255][..]) {
         unsafe extern "C" {
-            fn oxe_w6_split_quant() -> bool;
             fn oxe_w6_dense4(w: *const u8, a: *const u8, y: *mut f32, n: usize, panels: usize);
             fn oxe_w6_dense6(w: *const u8, a: *const u8, y: *mut f32, n: usize, panels: usize);
         }
@@ -143,7 +142,7 @@ pub(super) unsafe fn run(
         {
             return None;
         }
-        if !oxe_w6_split_quant() {
+        if !crate::split_quant_supported() {
             return None;
         }
         let kernel = match chunk.kind {
