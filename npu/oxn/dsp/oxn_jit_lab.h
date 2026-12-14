@@ -15,6 +15,7 @@ static __attribute__((noinline)) int op_jit_lab(const struct oxn_cmd *cmd, struc
         SHAPE(64,32,64,4096),
         SHAPE(64,256,2048,256),
         SHAPE(128,512,2048,64),
+        SHAPE(32,256,2048,512),
 #undef SHAPE
     };
     const uint32_t i = cmd->a[0], slot = cmd->a[1];

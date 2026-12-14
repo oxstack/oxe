@@ -48,6 +48,13 @@ mod prefill;
 mod restricted;
 #[cfg(feature = "llm-vulkan")]
 pub mod vulkan;
+#[cfg(all(
+    test,
+    feature = "npu-device",
+    target_os = "linux",
+    target_arch = "aarch64"
+))]
+mod wide_device;
 use kv8::Kv8Scratch;
 pub use kv8::{KvType, PvMode};
 pub use pfattn::{AutoPolicy, GParams, PfAttn, PfKernel, PfPath, PgMk};
@@ -1717,6 +1724,8 @@ pub struct Engine<'a> {
     npu_verify_req: bool,
     #[cfg(feature = "npu-prefill")]
     pub(crate) batch_npu: bool,
+    #[cfg(all(test, feature = "npu-prefill"))]
+    batch_probe_half_tile: bool,
     /// v0.5.11 Nanbeige cascaded split-loop verify toggle (`false` = strict full 2-loop).
     fast_loop1_cascade: bool,
     /// v0.5.17 100% bit-exact Two-Wave Split-Loop strict verify mode (`OXE_NANBEIGE_SPLIT_VERIFY`).
@@ -2679,6 +2688,8 @@ impl<'a> Engine<'a> {
             npu_verify_req: false,
             #[cfg(feature = "npu-prefill")]
             batch_npu: batch_npu_enabled(),
+            #[cfg(all(test, feature = "npu-prefill"))]
+            batch_probe_half_tile: false,
             fast_loop1_cascade: false,
             nanbeige_split_verify: NanbeigeSplitVerifyMode::from_env(),
             loop1_prune_delta: 0.0,
@@ -6441,7 +6452,14 @@ impl<'a> Engine<'a> {
                 if let Some(ms) = run.multi_slot {
                     // Approximate HMX is never a strict target. Only dispatch
                     // homogeneous relaxed batches with a full hardware tile.
-                    self.batch_npu && self.is_fast_mode() && ms.n_seqs >= 2 && active >= 32
+                    let min_rows = 32;
+                    #[cfg(test)]
+                    let min_rows = if self.batch_probe_half_tile {
+                        16
+                    } else {
+                        min_rows
+                    };
+                    self.batch_npu && self.is_fast_mode() && ms.n_seqs >= 2 && active >= min_rows
                 } else {
                     self.plan.desc.n_expert == 0
                         && p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws)
