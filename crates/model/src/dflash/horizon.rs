@@ -71,6 +71,206 @@ pub fn chain(budget: usize, survival: f32) -> bool {
     budget >= 12 && (0.55..=1.).contains(&survival)
 }
 
+/// Keep space for a full workspace continuation and the episodic injector.
+pub const FUSION_NEURAL_CAP: usize = TREE_DP_MAX_CAND - 15 - 3;
+pub const FUSION_HINT_CAP: usize = TREE_DP_MAX_CAND - 3;
+
+/// Track provenance before noisy-OR boosts can reorder neural siblings.
+#[derive(Default)]
+pub struct FusionSources {
+    primary: u32,
+    history: u32,
+    long_copy: u32,
+}
+
+impl FusionSources {
+    pub fn neural(c: &CandidateTree) -> Self {
+        let mut best = [0; TREE_DP_MAX_CAND];
+        for i in 1..c.len {
+            let b = &mut best[c.parents[i] as usize];
+            if *b == 0 || c.raw_survivals[i] > c.raw_survivals[*b] {
+                *b = i;
+            }
+        }
+        Self {
+            primary: best.into_iter().fold(0, |m, i| m | (1 << i)),
+            history: 0,
+            long_copy: 0,
+        }
+    }
+
+    pub fn workspace(&mut self, c: &mut CandidateTree, hints: &[(usize, &[u32])]) {
+        super::merge_external_hints_into_candidate_tree(hints, FUSION_HINT_CAP, c);
+        for &(matched, chain) in hints {
+            if matched < 4 {
+                continue;
+            }
+            let mut p = 0;
+            for &tok in chain.iter().take(15) {
+                let Some(i) =
+                    (p + 1..c.len).find(|&i| c.parents[i] == p as i32 && c.tokens[i] == tok)
+                else {
+                    break;
+                };
+                self.history |= 1 << i;
+                if matched >= 8 {
+                    self.long_copy |= 1 << i;
+                }
+                p = i;
+            }
+        }
+    }
+
+    pub fn episodic(&mut self, touched: u32) {
+        self.history |= touched;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AdaptiveTreeBudget {
+    acceptance: f32,
+    fork_hits: f32,
+}
+
+impl Default for AdaptiveTreeBudget {
+    fn default() -> Self {
+        Self {
+            acceptance: 0.25,
+            fork_hits: 0.0,
+        }
+    }
+}
+
+impl AdaptiveTreeBudget {
+    /// Only forks reached by the committed walk are trials. A correction
+    /// at such a parent counts as a miss. Ignore unvisited subtrees.
+    pub fn observe(&mut self, t: &SelectedTree, path: &[usize]) {
+        if path.is_empty() || t.len < 2 {
+            return;
+        }
+        let rate = (path.len() - 1) as f32 / t.max_depth().max(1) as f32;
+        self.acceptance += 0.25 * (rate - self.acceptance);
+        for (k, &p) in path.iter().enumerate() {
+            let mut children = (p + 1..t.len).filter(|&i| t.parents[i] == p as i32);
+            let first = children.next();
+            if children.next().is_some() {
+                let hit = path.get(k + 1).is_some_and(|&i| Some(i) != first);
+                self.fork_hits += 0.25 * (u8::from(hit) as f32 - self.fork_hits);
+            }
+        }
+    }
+
+    fn threshold(&self) -> f32 {
+        (0.45 + 0.53 * self.acceptance.powi(2) - 0.50 * self.fork_hits).clamp(0.45, 0.98)
+    }
+
+    /// Convert overlapping proposal scores to mutually exclusive path
+    /// masses. Leave missing probability for an unproposed target token.
+    pub fn select(
+        &self,
+        c: &CandidateTree,
+        budget: usize,
+        sources: &FusionSources,
+        cost: impl Fn(usize, usize) -> f64,
+    ) -> SelectedTree {
+        let mut t = SelectedTree::default();
+        if budget == 0 || c.len == 0 {
+            return t;
+        }
+        let mut sum = [0.; TREE_DP_MAX_CAND];
+        let mut mass = [0.; TREE_DP_MAX_CAND];
+        let mut copies = [0u8; TREE_DP_MAX_CAND];
+        mass[0] = 1.;
+        for i in 1..c.len {
+            let p = c.parents[i] as usize;
+            let s = c.raw_survivals[i];
+            if p < i && s.is_finite() && s > 0. {
+                sum[p] += s;
+                copies[p] += u8::from(sources.long_copy & (1 << i) != 0);
+            }
+        }
+        for i in 1..c.len {
+            let p = c.parents[i] as usize;
+            let s = c.raw_survivals[i];
+            if p < i && s.is_finite() && s > 0. && c.raw_survivals[p] > 0. {
+                let mut conditional = s / sum[p].max(c.raw_survivals[p]);
+                // Long verbatim runs are correlated. Mix the edge model with
+                // a copy model, splitting its mass across competing continuations.
+                if copies[p] > 0 {
+                    let copy = if sources.long_copy & (1 << i) != 0 {
+                        1. / f32::from(copies[p])
+                    } else {
+                        0.
+                    };
+                    conditional += self.acceptance.min(0.95) * (copy - conditional);
+                }
+                mass[i] = mass[p] * conditional;
+            }
+        }
+        let mut lane = [usize::MAX; TREE_DP_MAX_CAND];
+        let mut count = [0; SPEC_TREE_MAX_VERIFY];
+        let mut first = [0.; SPEC_TREE_MAX_VERIFY];
+        lane[0] = 0;
+        t.tokens[0] = c.tokens[0];
+        t.len = 1;
+        t.expected_ms = cost(1, 0);
+        t.tps = 1000. / t.expected_ms;
+        let ratio = self.threshold();
+        while t.len < budget.min(SPEC_TREE_MAX_VERIFY) {
+            let mut best = None;
+            let mut rate = t.tps;
+            let costs = [
+                cost(t.len + 1, t.n_siblings),
+                cost(t.len + 1, t.n_siblings + 1),
+            ];
+            for i in 1..c.len {
+                if lane[i] != usize::MAX || mass[i] <= 0. {
+                    continue;
+                }
+                let p = lane[c.parents[i] as usize];
+                if p == usize::MAX {
+                    continue;
+                }
+                let early = t.depth[p] < 3;
+                let supported = (sources.primary | sources.history) & (1 << i) != 0;
+                let wide = early && (ratio <= 0.75 || supported);
+                if count[p] >= if wide { 3 } else { 2 } {
+                    continue;
+                }
+                let floor = if early { ratio } else { ratio.max(0.8) };
+                if !supported && mass[i] < first[p] * floor {
+                    continue;
+                }
+                let ms = costs[usize::from(count[p] != 0)];
+                let next = 1000. * (t.expected_tokens + f64::from(mass[i])) / ms;
+                if next > rate {
+                    best = Some((i, p, ms));
+                    rate = next;
+                }
+            }
+            let Some((i, p, ms)) = best else { break };
+            let j = t.len;
+            lane[i] = j;
+            t.tokens[j] = c.tokens[i];
+            t.depth[j] = t.depth[p] + 1;
+            t.parents[j] = p as i32;
+            t.survivals[j] = mass[i];
+            t.raw_survivals[j] = mass[i];
+            t.expected_tokens += f64::from(mass[i]);
+            t.expected_ms = ms;
+            t.tps = rate;
+            if count[p] == 0 {
+                first[p] = mass[i];
+            } else {
+                t.n_siblings += 1;
+            }
+            count[p] += 1;
+            t.len += 1;
+        }
+        t
+    }
+}
+
 /// Best-first traversal of the reachable frontier. Cumulative survival is
 /// monotone along a path, so low-confidence stems yield to earlier siblings.
 /// A sibling shares a prefix with an existing child. Give it a lower
@@ -150,6 +350,282 @@ fn select_frontier(c: &CandidateTree, budget: usize, binary: bool) -> SelectedTr
 mod tests {
     use super::*;
     use crate::dflash::SpecCostModel;
+
+    // Portable scalar attention oracle for hosts where kernels-sys is a stub.
+    // Compare the actual mask and walk with serial prefix evaluation, including
+    // a non-contiguous gather and the first prediction after the bonus token.
+    #[test]
+    fn adaptive_scalar_parity() {
+        use crate::engine::fattn::TreeSpec;
+        let kv = |tok: u32, depth: usize| ((1 + depth) as f32, (tok + 1) as f32);
+        let head = |rows: &[(f32, f32)]| {
+            let sum: f32 = rows.iter().map(|&(k, v)| k * v).sum();
+            let denom: f32 = rows.iter().map(|&(k, _)| k).sum();
+            let center = (sum / denom + 3.25) % 17.;
+            std::array::from_fn::<_, 17, _>(|i| -(i as f32 - center).abs())
+        };
+        let winner = |logits: &[f32; 17]| {
+            (0..17)
+                .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+                .unwrap() as u32
+        };
+        for width in 1..=16 {
+            for arity in 1..=3 {
+                for seed in 0..17 {
+                    let mut c = CandidateTree::root_only(seed);
+                    let mut serial = vec![kv(seed, 0)];
+                    let mut parent = 0;
+                    while c.len < width {
+                        let tok = winner(&head(&serial));
+                        let n = if serial.len() <= 3 {
+                            arity.min(width - c.len)
+                        } else {
+                            1
+                        };
+                        let win = (seed as usize + serial.len()) % n;
+                        let start = c.len;
+                        for j in 0..n {
+                            c.push(parent, (tok + ((j + n - win) % n) as u32) % 17, 0.95)
+                                .unwrap();
+                        }
+                        parent = start + win;
+                        serial.push(kv(tok, serial.len()));
+                    }
+                    let t = AdaptiveTreeBudget::default().select(
+                        &c,
+                        width,
+                        &FusionSources::neural(&c),
+                        |_, _| 1.,
+                    );
+                    assert_eq!(t.len, width);
+                    let spec = TreeSpec::from_parents(&t.parents[..width]).unwrap();
+                    let graph = crate::spec_tree::Tree::from_graph(
+                        &t.tokens[..width]
+                            .iter()
+                            .map(|&x| x as i32)
+                            .collect::<Vec<_>>(),
+                        &t.parents[..width],
+                    )
+                    .unwrap();
+                    let mut rows: Vec<_> = (0..width)
+                        .map(|i| kv(t.tokens[i], spec.depth[i] as usize))
+                        .collect();
+                    let path = graph.walk(|i, _| {
+                        let prefix: Vec<_> = (0..width)
+                            .filter(|j| spec.mask[i] & (1 << j) != 0)
+                            .map(|j| rows[j])
+                            .collect();
+                        let logits = head(&prefix);
+                        assert_eq!(
+                            logits.map(f32::to_bits),
+                            head(&serial[..prefix.len()]).map(f32::to_bits)
+                        );
+                        winner(&logits)
+                    });
+                    assert_eq!(path.lanes().len(), serial.len());
+                    for (j, &src) in path.lanes().iter().enumerate() {
+                        rows[j] = rows[src];
+                    }
+                    rows.truncate(serial.len());
+                    assert_eq!(rows, serial);
+                    rows.push(kv(*path.output().last().unwrap(), rows.len()));
+                    serial.push(kv(winner(&head(&serial)), serial.len()));
+                    assert_eq!(
+                        head(&rows).map(f32::to_bits),
+                        head(&serial).map(f32::to_bits)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_pricing_ignores_timing_jitter() {
+        let mut cost = SpecCostModel::new();
+        for width in 1..=16 {
+            for siblings in 0..width {
+                let fixed = cost.horizon_verify_ms(width, siblings);
+                assert!(
+                    (fixed - SpecCostModel::new().concave_verify_ms(width, siblings)).abs() < 1e-10
+                );
+                cost.observe_verify_tree(width, siblings, if width % 2 == 0 { 0.1 } else { 1000. });
+                assert_eq!(fixed, cost.horizon_verify_ms(width, siblings));
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_depth_width_and_marginal_cost() {
+        let mut c = CandidateTree::root_only(0);
+        for i in 1..16 {
+            c.push(i - 1, i as u32, 0.5).unwrap();
+        }
+        c.push(0, 20, 0.30).unwrap();
+        c.push(0, 21, 0.25).unwrap();
+        c.push(0, 22, 0.20).unwrap();
+        let sources = FusionSources::neural(&c);
+        let mut ctl = AdaptiveTreeBudget::default();
+        let chain = ctl.select(&c, 16, &sources, |_, _| 1.);
+        assert_eq!(chain.max_depth(), 15);
+        for _ in 0..10 {
+            ctl.observe(&chain, &[0]);
+        }
+        // Restrict the stem to expose the two early alternatives.
+        c.raw_survivals[2..16].fill(0.1);
+        let wide = ctl.select(&c, 16, &sources, |_, _| 1.);
+        assert_eq!(wide.n_siblings, 2);
+        assert_eq!(&wide.tokens[..4], &[0, 1, 20, 21]);
+        assert!(
+            (wide.expected_tokens - (1. + (0.50 + 0.30 + 0.25 + 12. * 0.1) / 1.25)).abs() < 1e-6
+        );
+        ctl.observe(&wide, &[0, 2]);
+        assert_eq!(ctl.fork_hits, 0.25);
+        for _ in 0..16 {
+            ctl.observe(&chain, &std::array::from_fn::<_, 16, _>(|i| i));
+        }
+        assert_eq!(ctl.select(&c, 16, &sources, |_, _| 1.).max_depth(), 15);
+        let priced = ctl.select(&c, 16, &sources, |n, _| if n <= 2 { 1. } else { 2. });
+        assert_eq!(priced.len, 2);
+        assert_eq!(
+            priced.tps,
+            1000. * priced.expected_tokens / priced.expected_ms
+        );
+        c.raw_survivals[1] = f32::NAN;
+        assert!(!ctl.select(&c, 16, &sources, |_, _| 1.).tokens.contains(&1));
+    }
+
+    #[test]
+    fn adaptive_fusion_replay() {
+        use crate::dflash::SuffixAutomaton;
+        let old = include_bytes!("../../../server/src/proposal_spans.rs");
+        let edit = String::from_utf8_lossy(old).replace("token", "target_id");
+        let forks: Vec<u8> = (0..256)
+            .flat_map(|i| [1, 2, if i % 3 == 0 { 3 } else { 4 }, 5, 6, 7, 8, 9])
+            .collect();
+        for (name, bytes) in [
+            ("prose", include_bytes!("../../../../README.md").as_slice()),
+            (
+                "rust",
+                include_bytes!("../../../server/src/workspace_sam.rs").as_slice(),
+            ),
+            ("edit", edit.as_bytes()),
+            ("fork", forks.as_slice()),
+            ("disagree", forks.as_slice()),
+        ] {
+            let output: Vec<u32> = bytes[..2048].iter().copied().map(u32::from).collect();
+            let mut results = Vec::new();
+            let cost = SpecCostModel::new();
+            for policy in ["linear", "binary", "adaptive", "priced"] {
+                let mut ctl = AdaptiveTreeBudget::default();
+                let mut history = vec![256];
+                let mut sam = SuffixAutomaton::new();
+                if name == "edit" {
+                    sam.extend_slice(
+                        &old[..2048]
+                            .iter()
+                            .copied()
+                            .map(u32::from)
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                let mut rows = 0;
+                let mut steps = 0;
+                let mut pos = 0;
+                let mut hint = Vec::new();
+                while pos < output.len() {
+                    let anchor = *history.last().unwrap();
+                    let mut c = CandidateTree::root_only(anchor);
+                    hint.clear();
+                    let mut matched = 0;
+                    let mut alt = Vec::new();
+                    if matches!(name, "fork" | "disagree") {
+                        let start = pos % 8;
+                        for (i, &tok) in [1, 2, 3, 5, 6, 7, 8][start..].iter().enumerate() {
+                            c.push(i, tok, if start + i < 2 { 0.99 } else { 0.6 })
+                                .unwrap();
+                        }
+                        if start <= 2 {
+                            if name == "fork" {
+                                let mut p = 2 - start;
+                                for tok in [4, 5, 6, 7, 8] {
+                                    p = c.push(p, tok, 0.39).unwrap();
+                                }
+                            } else {
+                                hint.extend_from_slice(&[1, 2, 4, 5, 6, 7, 8][start..]);
+                                matched = 8;
+                            }
+                        }
+                    } else {
+                        // A short-context proxy can only see previous output.
+                        let k = history.len().min(2);
+                        let key = &history[history.len() - k..];
+                        for (idx, w) in history.windows(k).enumerate().rev().skip(1) {
+                            if w != key {
+                                continue;
+                            }
+                            let rest = &history[idx + k..];
+                            if c.len == 1 {
+                                for (j, &tok) in rest.iter().take(7).enumerate() {
+                                    c.push(j, tok, 0.58 * 0.9f32.powi(j as i32)).unwrap();
+                                }
+                            } else if rest[0] != c.tokens[1] {
+                                alt.extend_from_slice(&rest[..rest.len().min(5)]);
+                                break;
+                            }
+                        }
+                        matched = sam
+                            .try_draft_with_match_len(anchor, 4, 1, 15, &mut hint)
+                            .unwrap_or(0);
+                    }
+                    if policy != "linear" {
+                        let mut p = 0;
+                        for (j, &tok) in alt.iter().enumerate() {
+                            p = c.push(p, tok, 0.39 * 0.9f32.powi(j as i32)).unwrap();
+                        }
+                    } else if name == "fork" {
+                        c.len = 1 + 7 - pos % 8;
+                    }
+                    let mut src = FusionSources::neural(&c);
+                    if policy != "linear" && matched > 0 {
+                        src.workspace(&mut c, &[(matched, &hint)]);
+                    }
+                    let budget = (output.len() - pos).min(16);
+                    let t = if policy == "adaptive" {
+                        ctl.select(&c, budget, &src, |_, _| 1.)
+                    } else if policy == "priced" {
+                        ctl.select(&c, budget, &src, |n, s| cost.horizon_verify_ms(n, s))
+                    } else {
+                        select_binary(&c, budget)
+                    };
+                    let graph = crate::spec_tree::Tree::from_graph(
+                        &t.tokens[..t.len]
+                            .iter()
+                            .map(|&i| i as i32)
+                            .collect::<Vec<_>>(),
+                        &t.parents[..t.len],
+                    )
+                    .unwrap();
+                    let path = graph.walk(|i, _| output[pos + t.depth[i] as usize]);
+                    let n = path.lanes().len();
+                    assert_eq!(path.output(), &output[pos..pos + n]);
+                    ctl.observe(&t, path.lanes());
+                    history.extend_from_slice(path.output());
+                    sam.extend_slice(&history[pos..pos + n]);
+                    pos += n;
+                    rows += t.len;
+                    steps += 1;
+                }
+                println!(
+                    "{name} {policy} steps={steps} accepted={} rows={rows}",
+                    pos - steps
+                );
+                results.push(steps);
+            }
+            if matches!(name, "fork" | "disagree") {
+                assert!(results[2] < results[1]);
+            }
+        }
+    }
 
     #[test]
     fn binary_margin_budget_and_tail() {

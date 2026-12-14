@@ -5636,6 +5636,20 @@ impl Default for SpecCostModel {
 }
 
 impl SpecCostModel {
+    const PRIOR_MOE_SIBLING_ALPHA: f64 = 0.65;
+
+    /// Fixed hardware prior for Horizon. Timing jitter and measurements
+    /// retained from earlier requests must not change the fusion schedule.
+    pub fn horizon_verify_ms(&self, width: usize, siblings: usize) -> f64 {
+        let m = width.clamp(1, SPEC_TREE_MAX_VERIFY);
+        let s = siblings.min(m.saturating_sub(2));
+        let effective = (m - s) as f64 + Self::PRIOR_MOE_SIBLING_ALPHA * s as f64;
+        (self.prior_v_fixed
+            + self.prior_c_exp * self.expected_expert_union(effective)
+            + self.prior_c_tok * (m - 1) as f64)
+            .max(0.5)
+    }
+
     /// Default MiniCPM5 `160E/top-16` concave MoE verify cost model (`V_fixed = 10.41`,
     /// `c_exp = 0.443`, `c_tok = 0.55`, `sibling_alpha = 0.65`, `draft_ms = 3.5`).
     pub fn new() -> Self {
@@ -5784,12 +5798,12 @@ impl SpecCostModel {
             if n_expert == 160 && n_expert_used == 16 {
                 // MiniCPM5-15B-A2.5B (160E/top-16) calibrated concave prior:
                 //   V(1) = 17.50 ms, dV(2) = 6.93 ms/tok, V(8) = 54.63 ms, dV(16) = 2.01 ms/tok.
-                (10.41, 0.443, 0.55, 0.65, 3.5)
+                (10.41, 0.443, 0.55, Self::PRIOR_MOE_SIBLING_ALPHA, 3.5)
             } else {
                 // General MoE prior: match V(1) ≈ 17.5 ms with ~40% active-expert weight share.
                 let k = n_expert_used as f64;
                 let c_exp = (7.09 / k).clamp(0.05, 4.0);
-                (10.41, c_exp, 0.55, 0.65, 3.5)
+                (10.41, c_exp, 0.55, Self::PRIOR_MOE_SIBLING_ALPHA, 3.5)
             };
         Self {
             draft_ms,
@@ -9891,6 +9905,7 @@ pub struct DsparkDriver {
     pub tree_enabled: bool,
     pub horizon: bool,
     pub spec_tree: horizon::TreeMode,
+    pub tree_budget: horizon::AdaptiveTreeBudget,
     pub two_block_enabled: bool,
     two_block_explicit: bool,
     pub cost_model: SpecCostModel,
@@ -9946,6 +9961,7 @@ impl DsparkDriver {
             tree_enabled: dspark_tree_enabled_from_env(),
             horizon: horizon::enabled(),
             spec_tree: horizon::TreeMode::from_env(),
+            tree_budget: Default::default(),
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
@@ -10023,6 +10039,7 @@ impl DsparkDriver {
         self.episodic.clear();
         self.copyro_bandit.reset();
         self.cost_model.reset_session(ctx_drop);
+        self.tree_budget = Default::default();
         self.guard.reset();
         self.copy_survivals.reset();
         self.last = None;
@@ -10055,6 +10072,7 @@ impl DsparkDriver {
             self.recycler.reset();
             self.ouroboros.reset();
             self.cost_model.reset_session(ctx_drop);
+            self.tree_budget = Default::default();
             self.guard.reset();
         }
         self.last = None;
@@ -10106,6 +10124,7 @@ impl DsparkDriver {
         let ctx_drop = prev_len > snap.kv_len.saturating_add(256);
         if ctx_drop || snap.kv_len < 64 {
             self.cost_model.reset_session(ctx_drop);
+            self.tree_budget = Default::default();
             self.guard.reset();
             if let Some(dh) = &mut self.model.draft_head {
                 dh.reset_dynamic();
@@ -10187,6 +10206,7 @@ impl DsparkDriver {
         let ctx_drop = prev_len > kv_len.saturating_add(256);
         if ctx_drop || kv_len < 64 {
             self.cost_model.reset_session(ctx_drop);
+            self.tree_budget = Default::default();
             self.guard.reset();
             if let Some(dh) = &mut self.model.draft_head {
                 dh.reset_dynamic();
@@ -10726,11 +10746,11 @@ impl DsparkDriver {
 
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
         let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
-        let binary = !fast_mode
+        let fusion = !fast_mode
             && self.tree_enabled
             && eng.plan.desc.n_recurrent() == 0
             && self.spec_tree.enabled(self.horizon);
-        let sam_k_max = if binary || (self.horizon && !fast_mode) {
+        let sam_k_max = if fusion || (self.horizon && !fast_mode) {
             sam_k_max.min(SPEC_TREE_MAX_VERIFY - 1)
         } else {
             sam_k_max
@@ -10753,7 +10773,9 @@ impl DsparkDriver {
             (k_max + 1).min(tree_max_verify)
         };
         let adaptive = self.horizon && !eng.is_fast_mode();
-        let cand_cap = if adaptive {
+        let cand_cap = if fusion {
+            horizon::FUSION_HINT_CAP
+        } else if adaptive {
             horizon::capacity(budget, single_cap)
         } else {
             (budget * 2).clamp(16, TREE_DP_MAX_CAND)
@@ -10829,6 +10851,12 @@ impl DsparkDriver {
         } else {
             &[]
         };
+        let mut sources = horizon::FusionSources::default();
+        let neural_cap = if fusion {
+            horizon::FUSION_NEURAL_CAP
+        } else {
+            cand_cap
+        };
         let ep_ctx = self
             .episodic
             .is_enabled()
@@ -10839,11 +10867,16 @@ impl DsparkDriver {
             eng,
             x,
             p,
-            cand_cap,
+            neural_cap,
             DEFAULT_DSPARK_TREE_TAU_STOP,
             seed_slice,
-            ep_ctx,
+            if fusion { None } else { ep_ctx },
         );
+        if fusion {
+            sources = horizon::FusionSources::neural(&cand);
+            sources.workspace(&mut cand, extra_hints);
+        }
+
         // 2b. Unified Hybrid SAM (min>=2) + WorkspaceSam + Ouroboros + TokenRecycling + Episodic merge (0.00 ms).
         if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
             merge_sam_into_candidate_tree(
@@ -10854,7 +10887,7 @@ impl DsparkDriver {
                 &mut cand,
             );
         }
-        if !extra_hints.is_empty() {
+        if !fusion && !extra_hints.is_empty() {
             merge_external_hints_into_candidate_tree(extra_hints, cand_cap, &mut cand);
         }
         merge_recycled_into_candidate_tree(
@@ -10870,12 +10903,13 @@ impl DsparkDriver {
                 &self.episodic,
                 ep_hist_tail,
                 self.model.last_draft_hidden(0),
-                cand_cap,
+                if fusion { TREE_DP_MAX_CAND } else { cand_cap },
                 &mut cand,
             )
         } else {
             crate::episodic::EpisodicMergeResult::default()
         };
+        sources.episodic(ep_merge.touched_mask);
         let (ep_edges, n_ep_edges) =
             crate::episodic::collect_episodic_edges(&cand, ep_merge.touched_mask);
         let t1_b1 = Instant::now();
@@ -10956,12 +10990,14 @@ impl DsparkDriver {
         let draft_ms = (t1 - t0).as_secs_f64() * 1e3;
 
         // 2d. Exact Sequoia / OPT-Tree 2D Tree-DP over concave MoE cost model (`< 15 us`, zero alloc).
-        let sel = if adaptive || binary {
+        let sel = if adaptive || fusion {
             if adaptive && cand.block2_start < cand.len {
                 self.episodic.filter_tree(ep_hist_tail, &mut cand);
             }
-            if binary {
-                horizon::select_binary(&cand, budget)
+            if fusion {
+                self.tree_budget.select(&cand, budget, &sources, |n, s| {
+                    self.cost_model.horizon_verify_ms(n, s)
+                })
             } else {
                 horizon::select(&cand, budget)
             }
@@ -11005,6 +11041,9 @@ impl DsparkDriver {
 
         let mut path = [0usize; MAX_LANES];
         let commit_m = tree.walk_verified(eng, &g[..active], &mut path, out);
+        if fusion {
+            self.tree_budget.observe(&sel, &path[..commit_m]);
+        }
         let a = commit_m - 1;
         if let Some(arm) = copyro_arm {
             self.copyro_bandit.observe(arm, a);
@@ -18480,6 +18519,7 @@ pub struct DFlash2Driver {
     pub tree_enabled: bool,
     pub horizon: bool,
     pub spec_tree: horizon::TreeMode,
+    pub tree_budget: horizon::AdaptiveTreeBudget,
     pub two_block_enabled: bool,
     two_block_explicit: bool,
     pub cost_model: SpecCostModel,
@@ -18531,6 +18571,7 @@ impl DFlash2Driver {
             tree_enabled: dflash2_tree_enabled_from_env(),
             horizon: horizon::enabled(),
             spec_tree: horizon::TreeMode::from_env(),
+            tree_budget: Default::default(),
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
@@ -18617,6 +18658,7 @@ impl DFlash2Driver {
         self.copyro_bandit.reset();
         self.cost_model.reset_session(ctx_drop);
         self.npu_cost_model.reset_session(ctx_drop);
+        self.tree_budget = Default::default();
         self.guard.reset();
         self.copy_survivals.reset();
         self.last = None;
@@ -18633,6 +18675,7 @@ impl DFlash2Driver {
             self.ouroboros.reset();
             self.cost_model.reset_session(ctx_drop);
             self.npu_cost_model.reset_session(ctx_drop);
+            self.tree_budget = Default::default();
             self.guard.reset();
         }
         self.last = None;
@@ -18683,6 +18726,7 @@ impl DFlash2Driver {
         if ctx_drop || snap.kv_len < 64 {
             self.cost_model.reset_session(ctx_drop);
             self.npu_cost_model.reset_session(ctx_drop);
+            self.tree_budget = Default::default();
             self.guard.reset();
             if let Some(vh) = &mut self.model.vocab_head {
                 vh.reset_dynamic();
@@ -18767,6 +18811,7 @@ impl DFlash2Driver {
         if ctx_drop || kv_len < 64 {
             self.cost_model.reset_session(ctx_drop);
             self.npu_cost_model.reset_session(ctx_drop);
+            self.tree_budget = Default::default();
             self.guard.reset();
         }
         self.model.observe_tokens(&sam_tokens);
@@ -19648,11 +19693,11 @@ impl DFlash2Driver {
 
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
         let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
-        let binary = !fast_mode
+        let fusion = !fast_mode
             && self.tree_enabled
             && eng.plan.desc.n_recurrent() == 0
             && self.spec_tree.enabled(self.horizon);
-        let sam_k_max = if binary || (self.horizon && !fast_mode) {
+        let sam_k_max = if fusion || (self.horizon && !fast_mode) {
             sam_k_max.min(SPEC_TREE_MAX_VERIFY - 1)
         } else {
             sam_k_max
@@ -19677,7 +19722,9 @@ impl DFlash2Driver {
         let prev_tok = self.sam.tokens().last().copied();
         let use_tree = self.tree_enabled && eng.plan.desc.n_recurrent() == 0;
         let adaptive = self.horizon && !eng.is_fast_mode();
-        let cand_cap = if adaptive {
+        let cand_cap = if fusion {
+            horizon::FUSION_HINT_CAP
+        } else if adaptive {
             horizon::capacity(budget, single_cap)
         } else {
             (budget * 2).clamp(16, TREE_DP_MAX_CAND)
@@ -19747,6 +19794,12 @@ impl DFlash2Driver {
         } else {
             &[]
         };
+        let mut sources = horizon::FusionSources::default();
+        let neural_cap = if fusion {
+            horizon::FUSION_NEURAL_CAP
+        } else {
+            cand_cap
+        };
         let ep_ctx = self
             .episodic
             .is_enabled()
@@ -19794,13 +19847,18 @@ impl DFlash2Driver {
                 x,
                 &self.anchor_emb_buf,
                 p,
-                cand_cap,
+                neural_cap,
                 DEFAULT_DFLASH2_TREE_TAU_STOP,
                 ext_lm,
                 seed_embs,
                 fast,
-                ep_ctx,
+                if fusion { None } else { ep_ctx },
             );
+            if fusion {
+                sources = horizon::FusionSources::neural(&c);
+                sources.workspace(&mut c, extra_hints);
+            }
+
             if self.sam_enabled && self.sam_tree_min_match >= 2 && self.sam.len() == p {
                 merge_sam_into_candidate_tree(
                     &self.sam,
@@ -19810,7 +19868,7 @@ impl DFlash2Driver {
                     &mut c,
                 );
             }
-            if !extra_hints.is_empty() {
+            if !fusion && !extra_hints.is_empty() {
                 merge_external_hints_into_candidate_tree(extra_hints, cand_cap, &mut c);
             }
             merge_recycled_into_candidate_tree(
@@ -19826,9 +19884,10 @@ impl DFlash2Driver {
                     &self.episodic,
                     ep_hist_tail,
                     self.model.last_draft_hidden(0),
-                    cand_cap,
+                    if fusion { TREE_DP_MAX_CAND } else { cand_cap },
                     &mut c,
                 );
+                sources.episodic(ep_merge.touched_mask);
                 let (e, ne) = crate::episodic::collect_episodic_edges(&c, ep_merge.touched_mask);
                 ep_edges = e;
                 n_ep_edges = ne;
@@ -19935,12 +19994,19 @@ impl DFlash2Driver {
 
         // 2c. Exact Sequoia / OPT-Tree 2D Tree-DP over calibrated verify cost model (with
         // piecewise flat-tile HMX pricing when `npu_ready` so Tree-DP jumps into `T = 6..16`).
-        let sel = if adaptive || binary {
+        let sel = if adaptive || fusion {
             if adaptive && cand.block2_start < cand.len {
                 self.episodic.filter_tree(ep_hist_tail, &mut cand);
             }
-            if binary {
-                horizon::select_binary(&cand, budget)
+            if fusion {
+                self.tree_budget.select(&cand, budget, &sources, |n, s| {
+                    let cost = if npu_ready && n >= npu_min_t {
+                        &self.npu_cost_model
+                    } else {
+                        &self.cost_model
+                    };
+                    cost.horizon_verify_ms(n, s)
+                })
             } else {
                 horizon::select(&cand, budget)
             }
@@ -20211,6 +20277,9 @@ impl DFlash2Driver {
             let sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
             (active, sibs)
         };
+        if fusion {
+            self.tree_budget.observe(&sel, &orig_path[..commit_m]);
+        }
         let a = commit_m - 1;
         if let Some(arm) = copyro_arm {
             self.copyro_bandit.observe(arm, a);

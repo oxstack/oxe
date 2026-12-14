@@ -2549,6 +2549,7 @@ pub struct Qwen4Engine {
     horizon: bool,
     auto_horizon: bool,
     spec_tree: horizon::TreeMode,
+    tree_budget: horizon::AdaptiveTreeBudget,
     route_repair_enabled: bool,
     repair: Option<route_repair::Repair>,
     extent: Option<Box<extent_tree::Request>>,
@@ -3244,6 +3245,7 @@ impl Qwen4Engine {
             horizon: horizon::enabled(),
             auto_horizon: false,
             spec_tree: horizon::TreeMode::from_env(),
+            tree_budget: Default::default(),
             route_repair_enabled: std::env::var("OXE_ROUTE_REPAIR")
                 .map_or(true, |v| matches!(v.trim(), "auto" | "1")),
             repair: None,
@@ -3715,7 +3717,7 @@ impl Qwen4Engine {
                     .min(model::dflash::DFLASH2_MAX_DRAFT),
             )
         };
-        let binary = !need_all_logits
+        let fusion = !need_all_logits
             && choose.is_none()
             && triple.is_none()
             && self.extent.is_none()
@@ -3727,7 +3729,7 @@ impl Qwen4Engine {
                 .is_some_and(|df| df.tree_enabled && df.conf_thresh == 0.);
         let verify_max_nodes = self
             .verify_cap()
-            .min(if binary {
+            .min(if fusion {
                 model::dflash::SPEC_TREE_MAX_VERIFY
             } else {
                 qwen4exp::mtp_graph::MAX_VERIFY
@@ -3790,6 +3792,7 @@ impl Qwen4Engine {
         let mut n_ep_edges = 0usize;
         let mut block2_ran = false;
         let mut neural_ran = false;
+        let mut fused_tree = None;
         let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
         let (
             mut draft_arm,
@@ -3859,7 +3862,11 @@ impl Qwen4Engine {
                 try_sam_bypass_reanchored(
                     &df.sam,
                     sam_len_matches,
-                    self.sam_scope.as_ref(),
+                    if fusion && df.hybrid_tree_enabled {
+                        None
+                    } else {
+                        self.sam_scope.as_ref()
+                    },
                     &self.indent_table,
                     tail_slice,
                     token,
@@ -4105,7 +4112,10 @@ impl Qwen4Engine {
                                         && self.spec_cost.inner().novel_ratio_obs() > 0
                                         && self.spec_cost.inner().chain_novel_ratio()
                                             < model::dflash::ECOSPEC_MAX_CHAIN_NOVEL_RATIO));
-                            let b1_cand_cap = if neural_max_draft < single_cap {
+                            let mut sources = horizon::FusionSources::default();
+                            let b1_cand_cap = if fusion {
+                                horizon::FUSION_HINT_CAP
+                            } else if neural_max_draft < single_cap {
                                 (1 + neural_max_draft).min(model::dflash::TREE_DP_MAX_CAND)
                             } else if adaptive {
                                 horizon::capacity(budget, single_cap).saturating_sub(2)
@@ -4182,12 +4192,16 @@ impl Qwen4Engine {
                                         token,
                                         &df.anchor_emb,
                                         pos,
-                                        b1_cand_cap,
+                                        if fusion {
+                                            horizon::FUSION_NEURAL_CAP
+                                        } else {
+                                            b1_cand_cap
+                                        },
                                         tau_stop,
                                         ext_lm,
                                         seed_embs,
                                         false,
-                                        ep_ctx,
+                                        if fusion { None } else { ep_ctx },
                                     )
                                 };
                                 let dt_s = td.elapsed().as_secs_f64();
@@ -4195,15 +4209,35 @@ impl Qwen4Engine {
                                 b1_draft_ms = dt_s * 1e3;
                                 self.spec_cost.observe_draft(b1_draft_ms);
 
+                                if fusion {
+                                    sources = horizon::FusionSources::neural(&c);
+                                    if df.hybrid_tree_enabled && df.sam_enabled {
+                                        if let Some(scope) = self.sam_scope.as_ref() {
+                                            for (matched, chain) in scope.query_tree_branches(
+                                                tail_slice,
+                                                4,
+                                                2,
+                                                sam_max_draft,
+                                            ) {
+                                                sources.workspace(&mut c, &[(matched, &chain)]);
+                                                grafted_hybrid = true;
+                                            }
+                                        }
+                                    }
+                                }
                                 if self.extent.is_some() {
                                     neural = Some(c);
                                 }
                                 if df.hybrid_tree_enabled && budget >= 2 {
-                                    grafted_hybrid = graft_cheap_hints_into_candidate_tree(
+                                    grafted_hybrid |= graft_cheap_hints_into_candidate_tree(
                                         &df.sam,
                                         df.sam_enabled,
                                         sam_len_matches,
-                                        self.sam_scope.as_ref(),
+                                        if fusion {
+                                            None
+                                        } else {
+                                            self.sam_scope.as_ref()
+                                        },
                                         &self.lookup,
                                         &df.ouroboros,
                                         &df.recycler,
@@ -4222,7 +4256,11 @@ impl Qwen4Engine {
                                             &df.episodic,
                                             ep_hist_tail,
                                             df.model.last_draft_hidden(0),
-                                            b1_cand_cap,
+                                            if fusion {
+                                                model::dflash::TREE_DP_MAX_CAND
+                                            } else {
+                                                b1_cand_cap
+                                            },
                                             &mut c,
                                         );
                                     if ep_merge.injected + ep_merge.replaced + ep_merge.boosted > 0
@@ -4360,12 +4398,18 @@ impl Qwen4Engine {
                                 }
                             }
 
-                            let vtree = if adaptive || binary {
+                            let vtree = if adaptive || fusion {
                                 if adaptive && block2_ran {
                                     df.episodic.filter_tree(ep_hist_tail, &mut cand);
                                 }
-                                let selected = if binary {
-                                    horizon::select_binary(&cand, budget)
+                                let selected = if fusion {
+                                    sources.episodic(episodic_mask);
+                                    let sel =
+                                        self.tree_budget.select(&cand, budget, &sources, |n, s| {
+                                            self.spec_cost.inner().horizon_verify_ms(n, s)
+                                        });
+                                    fused_tree = Some(sel);
+                                    sel
                                 } else {
                                     horizon::select(&cand, budget)
                                 };
@@ -4650,6 +4694,13 @@ impl Qwen4Engine {
             self.logits_dirty_row = Some(last_node);
             (na, cm)
         };
+        if let Some(tree) = fused_tree {
+            let mut lanes = [0; model::dflash::SPEC_TREE_MAX_VERIFY];
+            for (dst, &i) in lanes.iter_mut().zip(&path[..commit_m]) {
+                *dst = i as usize;
+            }
+            self.tree_budget.observe(&tree, &lanes[..commit_m]);
+        }
         let verify_s = tv.elapsed().as_secs_f64();
         let planned_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n]);
         let active_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n_active]);
@@ -5870,6 +5921,7 @@ impl Engine for Qwen4Engine {
         self.ctx.set_abort(flag);
     }
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
+        self.tree_budget = Default::default();
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
