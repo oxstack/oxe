@@ -305,3 +305,22 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ steps.rust-key.outputs.prefix }}main
+
+  macos-jit:
+    name: Resident JIT (macOS arm64)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test the opt-in JIT
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --no-self-update
+          cargo test --locked -p oxe-gpu --features jit
+          cargo clippy --locked -p model --example resident --features resident -- -D warnings
+          cargo build --locked --release -p model --example resident --features resident
