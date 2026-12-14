@@ -164,6 +164,11 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                        double * wall_s, char * err, size_t errlen) {
     if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
     if (na < 0 || na > OXN_NARGS || (na > 0 && !a)) return fail(h, err, errlen, "cmd: bad argument count %d", na);
+    if (op == OXN_OP_Q4K_PROBE || op == OXN_OP_DOORBELL) {
+        int out = op == OXN_OP_DOORBELL ? 0 : 2;
+        if (na <= out || a[out] >= h->s[si].nbuf || h->s[si].bufs[a[out]].borrowed_readonly)
+            return fail(h, err, errlen, "probe requires writable output");
+    }
     if (op == OXN_OP_GEMM) {
         if (na < OXN_GEMM_NARGS) return fail(h, err, errlen, "GEMM: %d args, need %d", na, OXN_GEMM_NARGS);
         uint32_t detail = 0;
@@ -247,6 +252,9 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
             int sc = 0;
             uint32_t y_slot = OXN_MAX_SLOTS;
             switch (sub->op) {
+                case OXN_OP_ECHO:
+                    if (a[OXN_BATCH_FLAGS]) sc = OXN_E_BATCH_ARGS;
+                    break;
                 case OXN_OP_GEMM:
                     sc = oxn_gemm_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
                     y_slot = sub->a[OXN_GEMM_Y_SLOT];
@@ -555,6 +563,14 @@ int oxn_host_remap(struct oxn_host * h, int session, uint32_t slot, char * err, 
     b->dsp_mapped = 1;
     s->sv[slot].bytes = (uint32_t) b->bytes;
     return 0;
+}
+
+int oxn_host_empty(struct oxn_host *h) {
+    if (!h || h->failed || h->n < 1) return -1;
+    __atomic_fetch_add(&h->invoke_count, 1, __ATOMIC_RELAXED);
+    int rc = h->invoke(h->s[0].handle, OXN_SC_EMPTY, NULL);
+    if (rc) h->failed = 1;
+    return rc;
 }
 
 int oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,

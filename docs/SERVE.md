@@ -111,8 +111,8 @@ SAM-15 + WorkspaceSam`** speculative decoding when `Qwen4-35B-A3B-DFlash2-BF16.g
 to the model (falling back to built-in `blk.40` MTP + 32K prompt-lookup when no DFlash2 file is
 present), stores compact `Q8_0`/`Q4_0` KV (`kv_bytes_per_position = 11520`, ~12.7 KiB/tok total),
 and streams the 11.5 GiB n-gram table from SSD via async `io_uring` `O_DIRECT` into a bounded
-64 MiB Clock row cache. For the best strictly-lossless Snapdragon setup, activate the BYO-SDK
-Hexagon v73 NPU kernel once via `tools/setup-hexagon-npu.sh --download` (optional Adreno/CPU
+64 MiB Clock row cache. For Snapdragon X, install the [open LLVM Hexagon v73
+skeleton](HEXAGON-NPU.md) and matching device runtime (optional Adreno/CPU
 clock tuning via `sudo tools/snapdragon-perf-tune.sh --apply`) and pass
 `--oxe-npu-prefill device --ubatch-size 2048` (`309–424 tok/s` prefill across Snapdragon X Plus /
 X Elite). For `MiniCPM5-15B-A2.5B` and `Nanbeige4.3-3B`, place `MiniCPM5-15B-A2.5B-DSpark.gguf` or
