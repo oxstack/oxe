@@ -365,6 +365,16 @@ pub struct MoeCompletion {
 }
 
 impl MoeDispatch {
+    /// Extend an unclaimed full-pass job. Completion stays one entry per
+    /// bank, while the worker counts only one physical submission.
+    pub fn try_append_bank(&mut self, session: usize, args: MoeFfnArgs) -> bool {
+        if session != self.session || self.next_bank.is_some() {
+            return false;
+        }
+        self.next_bank = Some(args);
+        true
+    }
+
     pub fn run(&self, ctx: &NpuCtx) -> Result<GemmStats, String> {
         if self.split.is_none() && self.next_bank.is_none() {
             return ctx.run_moe_ffn(self.session, &self.first);
@@ -3919,6 +3929,23 @@ impl NpuOut {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ready_bank_pair_preserves_fifo_on_failure() {
+        let mut job = super::MoeDispatch {
+            session: 0,
+            first: Default::default(),
+            split: None,
+            next_bank: None,
+        };
+        assert!(!job.try_append_bank(1, Default::default()));
+        assert!(job.try_append_bank(0, Default::default()));
+        assert!(!job.try_append_bank(0, Default::default()));
+        let mut fifo = std::collections::VecDeque::new();
+        assert_eq!(job.complete(Err("fault".into()), &mut fifo), 2);
+        assert!(fifo[0].charged && !fifo[1].charged);
+        assert!(fifo.iter().all(|c| c.result.is_err()));
+    }
+
     #[test]
     fn wave17_auto_uses_one_mapping_and_counts_physical_batches() {
         let off =
