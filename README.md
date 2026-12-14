@@ -22,8 +22,9 @@ From a checkout, use `sh install.sh --check` for hardware checks, `--dry-run` fo
 `oxe` works out of the box on CPU (with all 11 waves of hand-scheduled ARM64 assembly + lossless speculation + continuous batching). To unlock the **45 TOPS Hexagon v73 HMX NPU** and full **256/256 resident experts on Qwen4-35B-A3B** (32 GiB machines):
 
 ```sh
-# 1. Build our MIT Wave 20 Hexagon v73 DSP kernel locally against your BYO Qualcomm Hexagon SDK:
-tools/setup-hexagon-npu.sh --download
+# 1. If your release lacks the v73 skeleton, build it with upstream LLVM.
+# The matching device shell and FastRPC runtime must already be installed.
+tools/setup-hexagon-npu.sh --open-llvm --build-llvm --dest "$HOME/.local/lib/oxe/dsp"
 
 # 2. On 32 GiB Omarchy Linux (systemd-boot or Limine), raise Hexagon DMA CMA to 2 GiB, then reboot:
 sudo omarchy-boot-cmdline set oxe-cma cma=2G@0x0-0x1000000000 && sudo omarchy-boot-rebuild
@@ -260,9 +261,10 @@ licensed and compiles against the open-source BSD-3
 `tools/ci/fetch_fastrpc_inc.sh` in release builds). The release `oxe-server` binary ships with
 `flash-npu-device` host support precompiled. With a compatible v73 skeleton and shell,
 enable `--oxe-npu-prefill device` without rebuilding the server. `libcdsprpc.so`
-is loaded lazily via `dlopen()` only when `--oxe-npu-prefill device` is explicitly passed. No
-Qualcomm Hexagon SDK, QAIRT headers, IDL, stubs, shells, or DSP skeletons are part of this
-repository or its release tarballs.
+is loaded via `dlopen()` for device prefill. Release CI builds the [MIT v73
+skeleton](docs/HEXAGON-NPU.md) with upstream LLVM directly into the tarball.
+The repository contains no compiled skeleton. Qualcomm SDK material and the
+firmware-specific shell are excluded from both the tree and the release.
 
 **Native ARM64 build without the SDK.** Build [upstream LLVM with Hexagon
 support](docs/lab-notes/ZERO-SDK-OPEN-LLVM-HEXAGON.md) once, then run

@@ -11,13 +11,20 @@ shift 4
 [ $# -ge 1 ] || { echo "no binaries given" >&2; exit 2; }
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 STEM="$NAME-$VERSION-linux-aarch64"
-STAGE=$(mktemp -d)/$STEM
+stage_root=$(mktemp -d)
+trap 'rm -rf -- "$stage_root"' EXIT
+STAGE=$stage_root/$STEM
 mkdir -p "$STAGE/usr/bin" "$STAGE/licenses" "$DIST"
 
 for b in "$@"; do
   [ -f "$TARGET/release/$b" ] || { echo "missing binary: $TARGET/release/$b" >&2; exit 1; }
   install -m 0755 "$TARGET/release/$b" "$STAGE/usr/bin/$b"
 done
+# Build into fresh staging after any cache restore. Never pick up a local
+# skeleton from the checkout, the SDK build, or a previous target directory.
+if [[ ${BUNDLE_OPEN_LLVM:-0} == 1 ]]; then
+  "$ROOT/tools/setup-hexagon-npu.sh" --open-llvm --build-only --out "$STAGE/usr/lib/oxe/dsp"
+fi
 cp "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/THIRD_PARTY_NOTICES" "$STAGE/"
 cp "$ROOT/vendor/ggml-subset/LICENSE" "$STAGE/licenses/ggml-subset-LICENSE"
 packages=$("$ROOT/tools/ci/binary_packages.py" "$@")
@@ -64,7 +71,7 @@ compiled with target-cpu=oryon-1 and the vendored ggml kernels with
 to stop with "Illegal instruction"; this has not been tested.
 OS:  Linux aarch64 with glibc $glibc or newer.
 
-oxe-server includes the native Flash and Qwen4 CPU engines plus optional BYO-SDK Hexagon NPU
+oxe-server includes the native Flash and Qwen4 CPU engines plus optional Hexagon v73 NPU
 host support (dlopen of open-source libcdsprpc.so only; no Qualcomm Hexagon SDK binaries are
 bundled). The pinned build sources and licences are recorded in FLASH-SOURCE-LICENSES.json and
 licenses/.

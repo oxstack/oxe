@@ -76,6 +76,11 @@ release() {
         command -v gh >/dev/null ||
             die 'requires GitHub CLI (gh) to verify release provenance attestation'
         gh attestation verify "$asset" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml"
+        # Older releases only ship the host binaries.
+        tar -tzf "$asset" > members
+        if grep -Fxq "$stem/usr/lib/oxe/dsp/liboxn_skel_v73.so" members; then
+            tar -xzf "$asset" --no-same-owner "$stem/usr/lib/oxe/dsp/liboxn_skel_v73.so"
+        fi
         tar -xzf "$asset" --no-same-owner "$stem/usr/bin/oxe" "$stem/usr/bin/oxe-server"
     )
     dest=$lib/$tag
@@ -86,6 +91,13 @@ release() {
         version=$("$src" --version) || die "cannot run $exe, check CPU and glibc compatibility"
         [ "$version" = "$exe ${tag#v}" ] || die "version mismatch for $exe"
     done
+    dsp=$tmp/$stem/usr/lib/oxe/dsp/liboxn_skel_v73.so
+    if [ -e "$dsp" ] || [ -L "$dsp" ]; then
+        [ -f "$dsp" ] && [ -s "$dsp" ] && [ ! -L "$dsp" ] || die 'invalid v73 skeleton'
+        mkdir -p "$dest/dsp"
+        mv -fT "$dsp" "$dest/dsp/liboxn_skel_v73.so"
+        echo "Installed open LLVM v73 skeleton in $dest/dsp. Device firmware, shell and FastRPC are still required."
+    fi
     for exe in oxe oxe-server; do
         mv -fT "$tmp/$stem/usr/bin/$exe" "$dest/$exe"
         ln -s "$dest/$exe" "$tmp/$exe"

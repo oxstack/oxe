@@ -446,6 +446,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         uint32_t sub_detail = 0;
         int chk = 0;
         switch (sub->op) {
+            case OXN_OP_ECHO:         chk = c->a[OXN_BATCH_FLAGS] ? OXN_E_BATCH_ARGS : 0; break;
             case OXN_OP_GEMM:         chk = oxn_gemm_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_NATIVE_BATCH: has_native_batch = 1; chk = oxn_native_batch_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
             case OXN_OP_MOE_FFN:      chk = oxn_moe_ffn_check(sub->a, sv, g.res.vtcm_bytes, &sub_detail); break;
@@ -503,6 +504,7 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
         struct oxn_gemm_stats st;
         memset(&st, 0, sizeof(st));
         switch (sub->op) {
+            case OXN_OP_ECHO:         st.steps = 1; st.rblk = sub->a[0]; break;
             case OXN_OP_GEMM:         run_rc = exec_gemm_locked(sub, &st); break;
             case OXN_OP_NATIVE_BATCH: run_rc = exec_native_batch_locked(sub, &st); break;
             case OXN_OP_MOE_FFN:      run_rc = exec_moe_ffn_locked(sub, &st); break;
@@ -822,6 +824,8 @@ static int op_dmatest(const struct oxn_cmd * c, struct oxn_rsp * r) {
 static int op_pwrinfo(struct oxn_rsp * r) { r->v[7] = 0; return 0; }
 #endif
 
+#include "oxn_probes.h"
+
 /* Fixed-work, register/VTCM-only INT8 throughput probe. The pool owns HVX. */
 enum { ROOF_GROUPS = 32768, ROOF_VECTORS = 3 << 20 };
 
@@ -968,6 +972,9 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_RESMODE: rc = op_resmode(c, r); break;
         case OXN_OP_PWRINFO: rc = op_pwrinfo(r); break;
         case OXN_OP_HMXCLK:  rc = op_hmxclk(c, r); break;
+        case OXN_OP_DOORBELL: rc = op_doorbell(c, r); break;
+        case OXN_OP_ECHO_LOOP: rc = op_echo_loop(c, r); break;
+        case OXN_OP_Q4K_PROBE: rc = op_q4k_probe(c, r); used_dma = 1; break;
         case OXN_OP_ROOF:    rc = op_roof(c, r); break;
         case OXN_OP_INFO: {
             uint32_t n = 0;
@@ -1013,6 +1020,8 @@ EXPORT int oxn_skel_handle_invoke(uint64_t h, uint32_t sc, oxn_remote_arg * pra)
                 g.mu_init = 0;
             }
             return AEE_SUCCESS;
+        case 3:
+            return h == OXN_HANDLE && SC_NOATTR(sc) == OXN_SC_EMPTY ? AEE_SUCCESS : AEE_EBADPARM;
         case OXN_METHOD_CMD:
             if (h != OXN_HANDLE || SC_NOATTR(sc) != OXN_SC_CMD || !pra) return AEE_EBADPARM;
             return do_cmd(pra);

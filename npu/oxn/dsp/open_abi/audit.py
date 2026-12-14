@@ -5,7 +5,7 @@ import re
 import sys
 
 drivers = re.compile(
-    r"oxn_skel_handle_invoke|op_.*|exec_.*_locked|session_stop|power_(vote|release)|"
+    r"oxn_skel_handle_invoke|op_.*|probe_copy|exec_.*_locked|session_stop|power_(vote|release)|"
     r"oxn_gemm_hmx[23]?|oxn_hmx_.*dot_block.*|oxn_gemm_w8a8_hmx|"
     r"oxn_(attn|hc_chain|moe_ffn|moe_w4a8|k1)_run|oxn_dmatest|"
     r"hc_run_.*|moe_.*run_proj|moe_w4a8_dot_block.*|attn_hmx_dot_strided|"

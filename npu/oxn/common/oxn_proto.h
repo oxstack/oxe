@@ -19,6 +19,7 @@
 
 #define OXN_SKEL_NAME   "liboxn_skel_v73.so"
 #define OXN_MODULE_URI  "file:///liboxn_skel_v73.so?oxn_skel_handle_invoke&_modver=1.0"
+#define OXN_SC_EMPTY    0x03000000u /* attended latency probe, no buffers */
 #define OXN_SC_CMD      0x02010100u
 #define OXN_METHOD_CMD  2u
 #define OXN_HANDLE      0x6f786e31ull   /* 'oxn1' opaque cookie */
@@ -51,6 +52,9 @@ enum oxn_op {
     OXN_OP_BATCH  = 17, /* multi-op command list: a[0]=cmd_slot, a[1]=cmd_off, a[2]=count (1..64 or 1..256 with FULL_PASS), a[3]=flags */
     OXN_OP_GEMM_W8A8 = 18, /* 45 TOPS INT8xINT8 HMX GEMM; see common/oxn_w8a8.h */
     OXN_OP_ATTN   = 19, /* Wave 10 Hexagon v73 HMX FlashAttention-2; see common/oxn_attn_check.h */
+    OXN_OP_Q4K_PROBE = 21, /* x,w,y slots, row tiles, column tiles, K blocks, lane count */
+    OXN_OP_DOORBELL = 22, /* 16 KiB rpcmem slot */
+    OXN_OP_ECHO_LOOP = 23, /* count */
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
 };
 
