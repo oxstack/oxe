@@ -2505,7 +2505,12 @@ impl<'a> Engine<'a> {
             0.0
         };
         self.moe_k_floor = cfg.moe_k_floor;
-        self.npu_verify_req = cfg.npu_verify;
+        // Looped dense models (`num_loops >= 2`, e.g. Nanbeige) run Loop-1
+        // self-speculative cascade in `:fast`/`:turbo`, which is ~5-6x faster
+        // than multi-PD HMX dense verify on small draft batches. Only let
+        // explicit `OXE_NPU_VERIFY=1` override Loop-1 cascade.
+        self.npu_verify_req =
+            cfg.npu_verify && !(self.plan.desc.num_loops >= 2 && cfg.fast_loop1_cascade);
         self.fast_loop1_cascade = cfg.fast_loop1_cascade;
         self.loop1_prune_delta = if cfg.loop1_prune_delta.is_finite() && cfg.loop1_prune_delta > 0.0
         {
