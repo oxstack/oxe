@@ -102,6 +102,7 @@ pub struct MtpWeights {
 unsafe impl Send for MtpWeights {}
 unsafe impl Sync for MtpWeights {}
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn bf16_to_f32(b: &[u8]) -> Box<[f32]> {
     b.chunks_exact(2)
         .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
@@ -267,6 +268,7 @@ impl MtpWeights {
 
     /// Restrict the draft head to `ids` (WP-D3b): rows of the target's `output.weight`, read from
     /// the target GGUF `target` (row-major quantised rows), gathered and repacked.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn set_draft_vocab(&mut self, target: &Path, ids: &[u32]) -> Result<(), String> {
         let g = Gguf::open(target).map_err(|e| e.to_string())?;
         let ti = g
@@ -356,6 +358,7 @@ impl MtpWeights {
     }
 
     /// The draft vocabulary stored in an MTP-head sidecar (tensor `oxe.draft_vocab.ids`, I32), if any.
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     pub fn sidecar_draft_vocab(src: &Path) -> Result<Option<Vec<u32>>, String> {
         let g = Gguf::open(src).map_err(|e| e.to_string())?;
         let Some(ti) = g
@@ -783,6 +786,7 @@ impl MtpDriver {
     /// out[..len-1] were committed to the target with `x` (they equal the accepted drafts),
     /// out[len-1] is the bonus token (not yet in the target: the next call's `x`).
     /// `eng.logits_lane(i)` is the target's logit row after the i-th committed token.
+    #[expect(clippy::needless_range_loop)]
     pub fn step<P: Team + ?Sized>(&mut self, eng: &Engine, pool: &P, x: u32, out: &mut Vec<u32>) {
         out.clear();
         let p = eng.pos();

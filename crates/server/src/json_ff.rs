@@ -2733,7 +2733,7 @@ fn set_string_allowed_bytes(
             }
             if rem == 3 && acc == 0xD {
                 // Only `0..=B` allowed after `\uD` (rejects lone low surrogates `\uDC00..=\uDFFF`).
-                for b in [b'a', b'b', b'A', b'B'] {
+                for b in *b"abAB" {
                     set(bits, b);
                 }
             } else {

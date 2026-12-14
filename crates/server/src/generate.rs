@@ -1041,6 +1041,7 @@ fn lineage(
 /// Only the consumed path contributes to penalties. During the walk, temporarily
 /// count each draw so descendants see exactly the same history as serial decode.
 /// Both server loops drain the result in order or end the request on early exit.
+#[expect(clippy::type_complexity)]
 pub(crate) fn sample_tree<E: Engine>(
     engine: &mut E,
     sampler: &mut Sampler,
@@ -1956,7 +1957,7 @@ impl<E: Engine> Worker<E> {
         // points (the prompt's last token, the compaction cut, the last user turn) save the most
         // re-prefill and are the ones a retry, a warm restart or an edit of the last turn resumes
         // at. Shallowest first, the v0.1.2 gate kept a 74K turn point and lost the 82.7K one.
-        todo.sort_by(|a, b| b.0.pos.cmp(&a.0.pos));
+        todo.sort_by_key(|a| std::cmp::Reverse(a.0.pos));
         let mut snaps: Vec<SnapRef> = kept.into_iter().map(|c| c.0).collect();
         if stop() {
             rep.note = Some("stopped before the head snapshot".into());
@@ -2797,6 +2798,7 @@ impl<E: Engine> Worker<E> {
     /// checkpoints), (c) `n_cached` itself (the prefill starts there), (d) inside the reused prefix,
     /// an existing checkpoint. It must not lie before the last message's start (the deepest message
     /// start below `m`): such a point is not this message's. Err = the reason none is taken.
+    #[expect(clippy::too_many_arguments)]
     fn snap_choice(
         &self,
         p: &GenParams,

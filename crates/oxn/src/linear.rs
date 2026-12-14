@@ -739,6 +739,7 @@ impl NpuCtx {
         self.run_hc_chain_inner(down, up, x, scale, crate::HC_F_PRE_GATED)
     }
 
+    #[expect(clippy::manual_is_multiple_of, clippy::too_many_arguments)]
     fn build_hc_chain_args(
         &self,
         down: &NpuLinear,
@@ -938,6 +939,7 @@ impl NpuCtx {
         Ok((output, y))
     }
 
+    #[expect(clippy::manual_is_multiple_of)]
     fn build_shexp_chain_args(
         &self,
         gate_up: &NpuLinear,
@@ -1902,6 +1904,7 @@ impl NpuCtx {
 
     /// K chunk of a linear with reduction size `k`: the largest multiple of 32 that divides `k` and is at most
     /// `kc_max`; `k` itself when `kc_max` is 0.
+    #[expect(clippy::manual_is_multiple_of)]
     fn kc_for(&self, k: usize) -> usize {
         if self.cfg.kc_max == 0 {
             return k;
@@ -2007,6 +2010,7 @@ impl NpuCtx {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::manual_is_multiple_of)]
     fn add_linear_q8_inner(
         &mut self,
         name: &str,
@@ -2053,6 +2057,7 @@ impl NpuCtx {
                     fn shape(&self) -> (usize, usize) {
                         (self.o, self.k)
                     }
+                    #[expect(clippy::chunks_exact_to_as_chunks)]
                     fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
                         let src = self.perm.map_or(row, |p| p[row] as usize);
                         let nb = self.k / 32;
@@ -2161,6 +2166,7 @@ impl NpuCtx {
         self.add_linear_rows_inner(name, rows, preferred_session, None, part_align_nt)
     }
 
+    #[expect(clippy::manual_is_multiple_of)]
     fn add_linear_rows_inner(
         &mut self,
         name: &str,
@@ -2241,6 +2247,7 @@ impl NpuCtx {
     /// Like [`Self::add_linear_native_quant_on_session`], aligning multi-slab output splits to
     /// multiples of `part_align_nt` 32-row output tiles when possible (for `OXN_GF_SWIGLU`).
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn add_linear_native_quant_on_session_aligned(
         &mut self,
         name: &str,
@@ -2349,6 +2356,7 @@ impl NpuCtx {
     /// Like [`Self::add_linear_w8a8_rows_on_session`], aligning multi-slab output splits to
     /// `part_align_nt` 32-row tiles (used by Wave 11B `OXN_W8A8_F_SWIGLU` interleaved `gate+up`).
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn add_linear_w8a8_rows_on_session_aligned(
         &mut self,
         name: &str,
@@ -2446,6 +2454,7 @@ impl NpuCtx {
 
     /// Exact byte lengths of each weight blob that `place_linear_fmt` will reserve for `(o, k, fmt)`.
     /// Returns `None` if the shape is unsupported (stays on CPU) or overflows.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn linear_blob_lens(
         &self,
         o: usize,
@@ -2854,6 +2863,7 @@ impl NpuCtx {
 
     /// Activation view of `n` tokens x `k` channels in buffer `id` of `session`, with K chunks of `kc`.
     /// The layout's bytes are zeroed first (padding rows stay zero).
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn act(
         &self,
         session: usize,
@@ -2895,6 +2905,7 @@ impl NpuCtx {
     /// Like [`NpuCtx::act`], but only zeroes the trailing partial 32-token tile when `n` is not a
     /// multiple of 32. Callers must overwrite every real row `0..n` across all `k` columns before
     /// calling [`NpuCtx::run`].
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn act_zero_pad(
         &self,
         session: usize,
@@ -3496,7 +3507,7 @@ fn pack_blob(
             break;
         }
         let mut s = strips[i].lock().expect("npu pack strip");
-        wfmt::pack_strip(fmt, &mut **s, q8, o, k, kc, perm, chunk, ot0 + i);
+        wfmt::pack_strip(fmt, &mut s, q8, o, k, kc, perm, chunk, ot0 + i);
     };
     let n = threads.clamp(1, n_strips.max(1));
     if n == 1 && cpus.is_empty() {
@@ -3652,6 +3663,7 @@ impl NpuAct {
     /// # Safety
     /// `buf` must belong to `session`, remain live for the duration of the view, and must not be
     /// concurrently read by any in-flight backend operation.
+    #[expect(clippy::manual_is_multiple_of)]
     pub unsafe fn from_raw_zero_pad(
         buf: Buf,
         session: usize,
@@ -3711,6 +3723,7 @@ impl NpuAct {
     ///
     /// # Safety
     /// Same as [`NpuAct::from_raw_prepacked`], for `[buf_off .. buf_off + lay.bytes())`.
+    #[expect(clippy::manual_is_multiple_of)]
     pub unsafe fn from_raw_prepacked_at(
         buf: Buf,
         buf_off: u32,
@@ -4630,6 +4643,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks, clippy::needless_range_loop)]
     fn npu_ctx_w8a8_and_native_quant_linear_roundtrip() {
         let be = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
         let cfg = NpuConfig {
@@ -5560,6 +5574,7 @@ mod tests {
             fn shape(&self) -> (usize, usize) {
                 (self.o, self.k)
             }
+            #[expect(clippy::chunks_exact_to_as_chunks)]
             fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
                 let nb = self.k / 32;
                 for (i, out) in dst.chunks_exact_mut(32).enumerate() {

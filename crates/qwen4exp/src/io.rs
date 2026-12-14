@@ -22,8 +22,8 @@
 //!   now the regression test `stream::tests::warm_then_batched_op_single_read`). Workers pop from the shared queues
 //!   only what fits their ring, so queued parts stay promotable. (`promote=` is still accepted in the text form.)
 //! * `sqpoll=cpu,..`, `defer=1`, `ffile=1`, fixed buffer: ring variants for the bench.
-//! This file depends only on `crate::cache::{FAILED, READY}`, `crate::uring` and the `sched` crate (the former
-//! flash-iobench crate, removed in v0.2.0, included it by path to bench it without the model).
+//!   This file depends only on `crate::cache::{FAILED, READY}`, `crate::uring` and the `sched` crate (the former
+//!   flash-iobench crate, removed in v0.2.0, included it by path to bench it without the model).
 
 use crate::cache::{FAILED, READY};
 use crate::uring::{Ring, RingOpts};
@@ -596,6 +596,7 @@ pub fn spawn(q: Arc<IoQueue>, cfg: IoConfig) -> std::thread::JoinHandle<()> {
 }
 
 /// Spawn the IO workers; the returned handle is worker 0, which starts and joins the others.
+#[expect(clippy::needless_range_loop)]
 pub fn spawn_tuned(q: Arc<IoQueue>, cfg: IoConfig, t: IoTuning) -> std::thread::JoinHandle<()> {
     q.configure(&t);
     for wi in 0..t.workers() {
@@ -641,6 +642,7 @@ struct Flight {
     part: Part,
 }
 
+#[expect(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
 fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     struct AliveGuard<'a>(&'a WorkerQ);
     impl Drop for AliveGuard<'_> {
@@ -1454,6 +1456,7 @@ mod tests {
 
     /// F-IO: a queued prefetch is promoted to demand and overtakes the prefetch backlog (default tuning too)
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn queued_prefetch_is_promoted() {
         let p = scratch("promote", 4 << 20);
         let Ok(fd) = open_direct(&p) else { return };
@@ -1523,6 +1526,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn push_batch_multi_worker_reads_exact() {
         let p = scratch("batch", 2 << 20);
         let Ok(fd) = open_direct(&p) else { return };

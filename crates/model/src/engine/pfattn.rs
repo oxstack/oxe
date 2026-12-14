@@ -372,6 +372,7 @@ impl Default for XParams {
 
 impl XParams {
     /// Valid: fold 8 / 16 / 32, ch a multiple of 32 in [32, FA2X_MAX_CH].
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn new(fold: usize, ch: usize) -> Option<XParams> {
         (matches!(fold, 8 | 16 | 32) && ch >= 32 && ch % 32 == 0 && ch <= FA2X_MAX_CH)
             .then_some(XParams { fold, ch })
@@ -448,6 +449,7 @@ impl Default for GParams {
 
 impl GParams {
     /// Valid: folds 16 / 32, ch a multiple of 32 in [32, PFG_MAX_CH], tb 8 / 16 / 32.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn new(fold_qk: usize, fold_pv: usize, ch: usize, tb: usize, mk: PgMk) -> Option<GParams> {
         let fold = |f: usize| matches!(f, 16 | 32);
         (fold(fold_qk)
@@ -745,6 +747,7 @@ impl Tile {
     ///
     /// # Safety
     /// As [`Self::run`].
+    #[expect(clippy::manual_is_multiple_of, clippy::neg_cmp_op_on_partial_ord)]
     pub unsafe fn run_kq_f32(&self, scr: &mut Scratch, kq_f32: bool) {
         let (hd, ncol, group) = (self.hd, self.ncol, self.group);
         assert!(
@@ -846,6 +849,7 @@ impl Tile {
     ///
     /// # Safety
     /// As [`Tile::run`]; additionally `hd % 32 == 0` and ncol <= 256.
+    #[expect(clippy::manual_is_multiple_of)]
     pub unsafe fn run_x(&self, scr: &mut Scratch, xp: XParams) {
         let (hd, ncol) = (self.hd, self.ncol);
         assert!(ncol >= 1 && ncol <= scr.ncol && hd == scr.hd && self.group >= 1);
@@ -886,6 +890,7 @@ impl Tile {
     ///
     /// # Safety
     /// As [`Self::run_g`].
+    #[expect(clippy::manual_is_multiple_of)]
     pub unsafe fn run_g_kq_f32(
         &self,
         scr: &mut Scratch,

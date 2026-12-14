@@ -19,6 +19,7 @@
 //! the difference to the dumped sigmas; use `--sigmas stored` until that check has passed.
 
 /// `Flux2Scheduler::compute_empirical_mu`.
+#[expect(clippy::excessive_precision)]
 pub fn flux2_empirical_mu(image_seq_len: usize, num_steps: u32) -> f32 {
     let a1 = 8.73809524e-05f32;
     let b1 = 1.89833333f32;
@@ -95,6 +96,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::excessive_precision)]
     fn empirical_mu_branches() {
         // above 4300 the step count does not enter
         assert_eq!(flux2_empirical_mu(5000, 1), flux2_empirical_mu(5000, 50));

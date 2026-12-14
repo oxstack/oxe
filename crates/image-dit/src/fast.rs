@@ -163,6 +163,7 @@ pub struct FastBlock<'p> {
 
 impl<'p> FastBlock<'p> {
     /// `w1_q8`: Q8_0 bytes of linear1 (`lin1_out` rows of `hidden`), `w2_q8`: linear2 (`hidden` rows of `lin2_in`).
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn new(
         dims: Dims,
         w1_q8: &[u8],
@@ -277,6 +278,7 @@ impl SingleBlockBackend for FastBlock<'_> {
         "cpu-int8-smmla"
     }
 
+    #[expect(clippy::needless_range_loop)]
     fn forward(
         &mut self,
         input: &BlockInput,

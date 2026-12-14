@@ -50,6 +50,7 @@ impl QsaKvPager {
     /// suffixes. Their selected IDs remain in scan.selected(lane) and their
     /// KV (and any incomplete tail) stays with the caller. Reserve four
     /// output rows per requested pool. No lossy or fast acceptance path.
+    #[expect(clippy::too_many_arguments)]
     pub fn gather_certified(
         &mut self,
         layer: usize,
@@ -337,6 +338,7 @@ mod tests {
 
     // Fill every sector, including distractors, with a valid Q8_0/Q4_0
     // payload. Bulk writes keep fixture construction out of the timings.
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn fill(p: &mut QsaKvPager) {
         let mut buf = AlignedBuf::new(256 * PAGE_ALIGN).unwrap();
         let mut x = 123456789u32;
@@ -364,6 +366,7 @@ mod tests {
     }
 
     // Scalar grouped-query attention oracle, 16 heads over two KV heads.
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn attention(k: &[u8], v: &[u8]) -> Vec<u32> {
         let scale = |b: &[u8]| crate::ffi::f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
         let mut bits = Vec::new();
@@ -401,6 +404,7 @@ mod tests {
     // Two distinct winner sets repeated across lanes, with a private
     // winner displacing the last prefix pool. Check cold union traffic even
     // when the union is larger than both the DMA and Clock capacities.
+    #[expect(clippy::needless_range_loop)]
     fn fork_union(p: &mut QsaKvPager) {
         let mut keys = vec![[0; 128]; p.cfg.n_ctx / 4];
         for (i, row) in keys.iter_mut().take(1024).enumerate() {

@@ -47,6 +47,7 @@ fn expand_q8(src: &Q8Query, dst: &mut Heads) {
     expand_q8_scalar(src, dst);
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn expand_q8_scalar(src: &Q8Query, dst: &mut Heads) {
     for (blocks, head) in src.iter().zip(dst) {
         for (block, row) in blocks.iter().zip(head.chunks_exact_mut(32)) {
@@ -243,6 +244,7 @@ impl QsaSharedIndexScan {
         self.lanes.get(branch).map(|lane| lane.best.as_slice())
     }
 
+    #[cfg_attr(qsa_asm, expect(clippy::chunks_exact_to_as_chunks))]
     fn stream(
         &mut self,
         keys: &[PoolKey],
@@ -293,6 +295,7 @@ fn stream_tiles(keys: &[PoolKey], tile: &mut [Row], mut visit: impl FnMut(&[Pool
     }
 }
 
+#[cfg_attr(qsa_asm, expect(clippy::chunks_exact_to_as_chunks))]
 fn score_rows(rows: &[Row], query: &Heads, out: &mut [f32]) {
     assert_eq!(rows.len(), out.len());
     #[cfg(qsa_asm)]
@@ -420,6 +423,7 @@ fn score_heads(keys: [&Row; HEADS], query: &Heads) -> f32 {
 use std::arch::aarch64::*;
 
 #[cfg(target_arch = "aarch64")]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn widen(src: &[PoolKey], dst: &mut [Row]) {
     for (key, row) in src.iter().zip(dst) {
         for (h, x) in key.chunks_exact(4).zip(row.chunks_exact_mut(4)) {
@@ -560,6 +564,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn graph_stripes_match_independent_scores() {
         let data = keys(4 * GRAPH_SLOTS + 37);
         let prefix = &data[4 * GRAPH_SLOTS..];
@@ -731,6 +736,7 @@ mod tests {
 
     #[test]
     #[ignore = "microbenchmark: run with --ignored --nocapture"]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn prefix_microbench() {
         let prefix = keys(262144);
         let queries: Vec<_> = prefix

@@ -196,6 +196,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn expanded_q6_remains_readable() {
         let mut old = vec![0; 4 * 274];
         let mut restored = vec![0; 4 * 210];

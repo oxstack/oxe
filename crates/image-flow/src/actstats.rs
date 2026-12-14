@@ -15,10 +15,10 @@
 //!   size (a static column permutation of the weights; free at run time, no weight rescaling);
 //! - `equalized`: every channel divided by its typical magnitude before quantisation (the weights'
 //!   columns would be multiplied by it; changes the weight side too, not measured here).
-//! Two error measures: `plain` = ||xq - x|| / ||x|| (dominated by the large channels), and
-//! `balanced` = the same after dividing each channel by its magnitude (every channel counts equally:
-//! the better proxy for the error of W x when small channels matter as much as large ones).
-//! The weight side and the true output error need the weights: that is a hardware-slot sweep.
+//!   Two error measures: `plain` = ||xq - x|| / ||x|| (dominated by the large channels), and
+//!   `balanced` = the same after dividing each channel by its magnitude (every channel counts equally:
+//!   the better proxy for the error of W x when small channels matter as much as large ones).
+//!   The weight side and the true output error need the weights: that is a hardware-slot sweep.
 
 /// LayerNorm (no affine, eps 1e-6) + modulation of `n` rows of width `h`, as the block does.
 pub fn modulated(x: &[f32], n: usize, h: usize, shift: &[f32], scale: &[f32]) -> Vec<f32> {
@@ -61,6 +61,7 @@ pub enum Arrange {
 /// (plain, balanced) relative error of int8 quantisation with one max-based scale per token per `chunk`
 /// channels, under the given arrangement. `mag` is the per-channel magnitude used for sorting,
 /// equalising and for the balanced measure.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn quant_error(
     xm: &[f32],
     n: usize,

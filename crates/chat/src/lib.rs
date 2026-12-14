@@ -116,7 +116,7 @@ impl Session {
             return Ok(Vec::new());
         }
         let g = &mut self.gen_id;
-        new.set_tool_call_ids(&mut self.ids, || g());
+        new.set_tool_call_ids(&mut self.ids, g);
         match compute_diffs(&self.msg, &new) {
             Ok(d) => {
                 self.msg = new;

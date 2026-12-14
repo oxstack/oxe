@@ -110,6 +110,7 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 /// Held-out test for a file: true iff fnv1a64(path string) % k == 0. `k == 0` never holds out.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn is_holdout(path: &Path, k: usize) -> bool {
     k > 0 && fnv1a64(path.to_string_lossy().as_bytes()) % (k as u64) == 0
 }
@@ -156,9 +157,10 @@ pub fn write_ids(path: &Path, ids: &[i32]) -> Result<(), String> {
     fs::write(path, buf).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn read_ids(path: &Path) -> Result<Vec<i32>, String> {
     let buf = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    if buf.len() < 16 || &buf[..8] != &MAGIC[..] {
+    if buf.len() < 16 || buf[..8] != MAGIC[..] {
         return Err(format!("{}: not an MTPV1 id file", path.display()));
     }
     let mut cnt = [0u8; 8];
@@ -230,7 +232,7 @@ fn has_ext(p: &Path, exts: &[String]) -> bool {
     match p.extension().and_then(|s| s.to_str()) {
         Some(e) => {
             let e = e.to_ascii_lowercase();
-            exts.iter().any(|x| *x == e)
+            exts.contains(&e)
         }
         None => false,
     }

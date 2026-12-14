@@ -17,6 +17,7 @@ fn write_new(path: &Path, bytes: &[u8]) {
 fn bytes(rows: &[f32]) -> Vec<u8> {
     rows.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn read_rows(dir: &Path, name: &str, count: usize, expected: &str) -> Vec<f32> {
     let mut f = File::open(dir.join(name)).unwrap_or_else(|e| die(&e.to_string()));
     if f.metadata().unwrap().len() != count.checked_mul(4).unwrap() as u64 {
@@ -647,7 +648,7 @@ pub(super) fn fixture_tokens(a: &Args) {
     let tk = tokenizer::Tokenizer::from_gguf(a.model()).unwrap_or_else(|e| die(&e.to_string()));
     let prefix = a.num("prompt-len", 256);
     let n = a.num("n", 256);
-    if prefix < 33 || prefix > 512 || n == 0 || n > 256 {
+    if !(33..=512).contains(&prefix) || n == 0 || n > 256 {
         die("bounded fixture sizes required");
     }
     let mut result = Vec::new();

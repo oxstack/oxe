@@ -620,6 +620,7 @@ impl Conv {
     }
 
     /// Shapes the int8 path takes: the heavy 3x3 convolutions (the 1x1 and small ones stay f32).
+    #[expect(clippy::manual_is_multiple_of)]
     fn int8_ok(&self, x: &Feat) -> bool {
         self.k == 3
             && self.cin >= I8_CHUNK
@@ -651,6 +652,7 @@ impl Conv {
     /// chunk scales are simply those pixels' scales: no per-patch quantisation is needed.
     /// Per conv the error is of the order of 1% of the output RMS; it must be judged on the final
     /// image against the f32 decode (see VAE-SPEED.md).
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn forward_int8(&self, x: &Feat, threads: usize) -> Feat {
         use int8_gemm::{gemm, Order, Packed, G};
         assert_eq!(x.c, self.cin, "conv input channels");
@@ -890,6 +892,7 @@ impl Conv {
 /// GroupNorm with `groups` groups, f64 statistics, eps 1e-6, per-channel affine, optionally
 /// followed by SiLU in the same pass. Parallel over groups; one task writes one group's
 /// channels, so the result does not depend on the thread count.
+#[expect(clippy::manual_is_multiple_of)]
 fn group_norm_act(x: &Feat, norm: &Norm, groups: usize, silu: bool, threads: usize) -> Feat {
     let c = x.c;
     assert!(
@@ -929,6 +932,7 @@ fn group_norm_act(x: &Feat, norm: &Norm, groups: usize, silu: bool, threads: usi
 }
 
 /// `sum(v - shift)` in f64 with four independent lanes.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn sum4(v: &[f32], shift: f64) -> f64 {
     let mut acc = [0f64; 4];
     let chunks = v.chunks_exact(4);
@@ -946,6 +950,7 @@ fn sum4(v: &[f32], shift: f64) -> f64 {
 }
 
 /// `sum((v - shift)^2)` in f64 with four independent lanes.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn sumsq4(v: &[f32], shift: f64) -> f64 {
     let mut acc = [0f64; 4];
     let chunks = v.chunks_exact(4);
@@ -1067,6 +1072,7 @@ fn transpose(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 }
 
 #[inline]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
     let ca = a.chunks_exact(8);
@@ -1237,9 +1243,9 @@ fn take(t: &mut Tensors, name: &str) -> Result<(Vec<usize>, Vec<f32>), String> {
 /// accepted for `k == 1` (linear layout, identical memory).
 fn load_conv(t: &mut Tensors, base: &str, k: usize) -> Result<Conv, String> {
     let (shape, w) = take(t, &format!("{base}.weight"))?;
-    let (cout, cin) = match shape.as_slice() {
-        &[co, ci, kh, kw] if kh == k && kw == k => (co, ci),
-        &[co, ci] if k == 1 => (co, ci),
+    let (cout, cin) = match *shape.as_slice() {
+        [co, ci, kh, kw] if kh == k && kw == k => (co, ci),
+        [co, ci] if k == 1 => (co, ci),
         _ => {
             return Err(format!(
                 "vae: {base}.weight shape {shape:?}, expected [co, ci, {k}, {k}]"

@@ -120,9 +120,9 @@ X Elite). For `MiniCPM5-15B-A2.5B` and `Nanbeige4.3-3B`, place `MiniCPM5-15B-A2.
 `--oxe-npu-prefill device --ubatch-size 2048` (`OXE_NPU_ATTN=auto` and `OXE_VK_ATTN=auto` are
 enabled automatically out of the box while keeping `:strict` speculative verify 100% on CPU).
 
-Verified across both the Lenovo IdeaCentre Mini 01Q8X10 (8-core Snapdragon X Plus X1P42100,
-32 GiB) and Lenovo Yoga Slim 7x (12-core Snapdragon X Elite X1E80100, 32 GiB) on Omarchy Linux
-with SCMI MEMLAT active (see the benchmark table in [README.md](../README.md)).
+Verified on Snapdragon X Plus 8c (X1P42100) and Snapdragon X Elite 12c (X1E80100),
+both running Omarchy Linux with 32 GiB RAM and SCMI MEMLAT active
+(see the benchmark table in [README.md](../README.md)).
 
 Qwen4 uses in-memory prompt checkpoints and assistant-token replay while the
 engine is loaded. On the Mini, a repeated 37-token prompt reused 32 cached tokens.
@@ -162,6 +162,30 @@ tokens. Check `timings.resume_src` for `disk` and
 In a 261-token smoke test on the IdeaCentre Mini, a fresh engine reused 240
 tokens from SSD and produced identical token log probabilities. An entry
 aged eight days was pruned at startup and the same request recomputed it.
+
+## Enabling 2 GiB CMA for Hexagon NPU on Snapdragon X (Omarchy)
+
+Stock Omarchy Linux on Snapdragon X defaults to `cma=0`, leaving no contiguous memory
+allocator (CMA) pool for Hexagon CDSP zero-copy `rpcmem` buffers. The previous
+`cma=512M@0x0-0x1000000000` setting limited how many experts could stay resident on the NPU.
+
+On Snapdragon X Elite 12c and X Plus 8c systems with 32 GiB RAM, a 2 GiB pool gives
+Hexagon v73 **4× the zero-copy buffer capacity** of the 512 MiB pool. Linux can reuse
+idle CMA pages for normal movable allocations.
+
+Omarchy manages both systemd-boot and Limine. Replace any earlier custom `cma=` override
+with the following setting.
+
+```sh
+sudo omarchy-boot-cmdline set oxe-cma cma=2G@0x0-0x1000000000
+sudo omarchy-boot-rebuild
+# reboot, then verify:
+grep -i cma /proc/meminfo   # expect CmaTotal: 2097152 kB
+```
+
+On other Linux distributions, add `cma=2G@0x0-0x1000000000` to the bootloader kernel
+command line or to `/etc/cmdline.d/oxe-cma.conf` if supported. Rebuild the UKI or
+initramfs as appropriate for your distribution, reboot and verify `CmaTotal` as above.
 
 ## Importing an oxa settings file
 

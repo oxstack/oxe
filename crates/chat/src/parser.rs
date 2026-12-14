@@ -146,6 +146,7 @@ fn string_diff(last: &str, cur: &str) -> Result<String, DiffError> {
 }
 
 /// `common_chat_msg_diff::compute_diffs`
+#[expect(clippy::needless_range_loop)]
 pub fn compute_diffs(prv: &ChatMsg, new: &ChatMsg) -> Result<Vec<MsgDiff>, DiffError> {
     let mut out = Vec::new();
     if prv.reasoning_content != new.reasoning_content {
@@ -966,8 +967,8 @@ fn normalize_int(v: &str, types: u8) -> Result<Option<String>, ()> {
 /// - Python literals `True` / `False` (any case) for a boolean, `None` for a null;
 /// - for an integer-only parameter a number must be exactly integral (`1.0` -> `1`; `1.5` is
 ///   ambiguous and fails).
-/// Not accepted: empty values, leading zeros, hex, NaN/Infinity, `yes`/`1` for a boolean,
-/// Python containers (`['a']`), text after the value.
+///   Not accepted: empty values, leading zeros, hex, NaN/Infinity, `yes`/`1` for a boolean,
+///   Python containers (`['a']`), text after the value.
 fn coerce_value(raw: &str, types: u8) -> Option<String> {
     let t = raw.trim_matches(is_space_char);
     let (t, quoted) = if t.starts_with('"') {

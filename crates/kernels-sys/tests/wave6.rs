@@ -35,6 +35,7 @@ fn single(mut run: impl FnMut(), reps: usize) {
     eprintln!("{:.1} ns", times[5]);
 }
 
+#[expect(clippy::needless_range_loop)]
 fn measure(mut run: impl FnMut(bool), reps: usize) {
     if !cfg!(draft_asm) {
         eprint!("reference ");
@@ -58,6 +59,7 @@ fn measure(mut run: impl FnMut(bool), reps: usize) {
     eprintln!("{a:.1} -> {b:.1} ns {:.3}x", a / b);
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
 fn check(
     ty: QType,
     k: usize,

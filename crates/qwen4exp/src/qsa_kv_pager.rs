@@ -197,9 +197,9 @@ pub fn parse_nvme_kv_mode(val: Option<&str>) -> NvmeKvMode {
 /// - `OXE_QWEN4_NVME_KV=1` or explicit `page_dir_override`: activates with `OXE_QWEN4_NVME_KV_CACHE_MB`
 ///   (default `256 MiB`) and `OXE_QWEN4_KV_PAGE_DIR` (or `page_dir_override`).
 /// - `OXE_QWEN4_NVME_KV=auto`: activates automatically when `n_ctx > 65_536`.
-/// Returns `true` when `path` (or its nearest existing ancestor) resides on a RAM-backed Linux
-/// filesystem (`tmpfs` or `ramfs`), where storing a multi-GiB KV paging file would consume RAM
-/// instead of NVMe and risk OOM-killing a `MemorySwapMax=0` server.
+///   Returns `true` when `path` (or its nearest existing ancestor) resides on a RAM-backed Linux
+///   filesystem (`tmpfs` or `ramfs`), where storing a multi-GiB KV paging file would consume RAM
+///   instead of NVMe and risk OOM-killing a `MemorySwapMax=0` server.
 pub(crate) fn is_ram_backed_fs(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -860,7 +860,7 @@ impl DiskBitset {
         self.words
             .get(layer)
             .and_then(|v| v.get(w))
-            .map_or(false, |word| (word & (1u64 << b)) != 0)
+            .is_some_and(|word| (word & (1u64 << b)) != 0)
     }
 
     #[inline]

@@ -551,6 +551,7 @@ fn sub(a: &[f32], b: &[f32]) -> Vec<f32> {
 }
 
 /// pe with every rotation angle negated: `[c, -s, s, c]` becomes `[c, s, -s, c]`.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn negate_pe(input: &ModelInput) -> ModelInput {
     let pe: Vec<f32> = input
         .pe
@@ -861,6 +862,7 @@ fn all_taps_are_consistent_and_do_not_change_the_result() {
 }
 
 #[test]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn parity_mode_rounds_activations_and_stays_close() {
     let c = Tiny::standard(1, 2);
     let mut m = RefModel::from_source(&tiny_source(c, 12), 2).unwrap();

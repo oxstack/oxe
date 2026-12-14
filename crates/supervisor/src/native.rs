@@ -366,7 +366,6 @@ impl Engine for LocalEngine {
                 cancel: true,
                 hint_clear: true,
                 context_window: Some(model.context_window),
-                ..EngineCaps::default()
             },
             thinking: model.thinking,
             images: model.images,

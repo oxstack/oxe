@@ -171,6 +171,7 @@ pub enum AttnOut {
 
 impl AttnOut {
     /// `legacy`, `pb` (= pb256) or `pb<N>` with N a multiple of 32 in [32, 4096].
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn parse(s: &str) -> Option<AttnOut> {
         let s = s.trim().to_ascii_lowercase();
         match s.as_str() {
@@ -178,7 +179,7 @@ impl AttnOut {
             "pb" => Some(AttnOut::Pb(ATTN_OUT_PB_DEFAULT)),
             _ => {
                 let n: usize = s.strip_prefix("pb")?.parse().ok()?;
-                (n >= 32 && n <= 4096 && n % 32 == 0).then_some(AttnOut::Pb(n))
+                ((32..=4096).contains(&n) && n % 32 == 0).then_some(AttnOut::Pb(n))
             }
         }
     }
@@ -1166,6 +1167,7 @@ fn decode_scratch_tracks_independent_lane_extents() {
     }
 }
 
+#[expect(clippy::vec_box)]
 pub struct Engine<'a> {
     #[cfg(feature = "hyperdrive")]
     gpu: crate::hyperdrive::Target,
@@ -2003,6 +2005,7 @@ impl<'a> Engine<'a> {
     /// `verify_nthreads` phase schedule (when `verify_nthreads > plan.nthreads` and
     /// `opt.verify_lanes >= VERIFY_UNCLAMP_MIN_TOKENS`) so wide speculative verify (`T >= 4`)
     /// dispatches seamlessly on `prefill_pool` with 100% bit-exact Plain<->Verify parity.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn with_options_and_verify_threads(
         plan: &'a Plan,
         ws: &'a WeightStore,
@@ -3309,6 +3312,7 @@ impl<'a> Engine<'a> {
 
     /// Barriers per one-token step at the current position: the plan's, plus two inside each
     /// attention phase when the tiled path runs (n_kv >= the cutoff).
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn barriers_per_token(&self) -> usize {
         let n_att = self.plan.desc.n_attention();
         let last = self.pos();
@@ -4152,7 +4156,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Go back to a saved position (see [`Engine::save_recurrent`]). V^T entries at positions
-    /// >= the snapshot's are zeroed: they get probability 0 in attention anyway, but zero
+    /// `>=` the snapshot's are zeroed: they get probability 0 in attention anyway, but zero
     /// keeps them finite, as a fresh cache is.
     pub fn restore_recurrent(&self, s: &RecurrentSnapshot) {
         #[cfg(feature = "f32-reference")]
@@ -5487,6 +5491,7 @@ impl<'a> Engine<'a> {
     /// Run `tokens` at positions pos..pos+n as one batch-invariant run (every lane computes
     /// exactly what a one-token `step` at its position would). Returns the argmax per lane.
     /// The position does not move until [`Engine::commit`].
+    #[expect(clippy::needless_range_loop)]
     pub fn verify<P: Team + ?Sized>(&self, pool: &P, tokens: &[u32]) -> [u32; MAX_LANES] {
         #[cfg(feature = "f32-reference")]
         assert!(
@@ -5689,6 +5694,7 @@ impl<'a> Engine<'a> {
     /// pure-attention model: compacts accepted KV rows `pos0 + path[r] -> pos0 + r` across all
     /// attention layers (`r = 1..path.len()`), zeroes rejected tail V slots, and advances `pos`
     /// by `path.len()`.
+    #[expect(clippy::needless_range_loop)]
     pub fn commit_tree(&self, path: &[usize]) {
         assert_eq!(
             self.plan.desc.n_recurrent(),
@@ -5821,6 +5827,7 @@ impl<'a> Engine<'a> {
     /// Every sequence attends strictly to its own KV prefix (zero cross-tenant KV leakage) and
     /// produces 0-ULP bit-identical logits/argmax to isolated `B=1` execution. Positions do not
     /// advance until [`Engine::commit_multi_slot`].
+    #[expect(clippy::needless_range_loop)]
     pub fn verify_multi_slot<P: Team + ?Sized>(
         &self,
         pool: &P,
@@ -6632,6 +6639,7 @@ impl<'a> Engine<'a> {
 
     // The verify GEMVs consume independent rows. Process groups of four
     // together, retaining the original single-row path for any remainder.
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn norm_lanes(&self, tss: &mut [ThreadState], wid: Tid, post: bool) -> usize {
         if !kernels_sys::fused::enabled() {
             return 0;
@@ -6775,6 +6783,7 @@ impl<'a> Engine<'a> {
     /// chunks (whole row groups) and every lane runs on a chunk while it is in cache. Each
     /// output row is one independent dot product, so the chunking never changes a value.
     #[inline]
+    #[expect(clippy::too_many_arguments)]
     fn mv_lanes(
         &self,
         w: &WeightRef,
@@ -7361,14 +7370,8 @@ impl<'a> Engine<'a> {
                 x1[i] = ts.tmp[i] + ts.xin[r];
             }
             if self.trace.is_some() {
-                self.tr(
-                    name,
-                    Some(l),
-                    d.n_embd,
-                    rows.start,
-                    &ts.tmp[..rows.len()].to_vec(),
-                );
-                self.tr("attn_residual", Some(l), d.n_embd, rows.start, &x1.to_vec());
+                self.tr(name, Some(l), d.n_embd, rows.start, &ts.tmp[..rows.len()]);
+                self.tr("attn_residual", Some(l), d.n_embd, rows.start, x1);
                 if tid == 0 {
                     // SAFETY: as above.
                     self.tr("attn_out_input", Some(l), width, 0, unsafe {
@@ -7499,7 +7502,7 @@ impl<'a> Engine<'a> {
                             Some(l),
                             d.n_head * hd,
                             h * hd,
-                            &ts.q[h * hd..(h + 1) * hd].to_vec(),
+                            &ts.q[h * hd..(h + 1) * hd],
                         );
                     }
                 } else if gate.is_none() && d.has_attn_gate {
@@ -7544,7 +7547,7 @@ impl<'a> Engine<'a> {
                         Some(l),
                         2 * d.n_head * hd,
                         qr.start,
-                        &ts.qg[qr].to_vec(),
+                        &ts.qg[qr],
                     );
                 }
                 self.tr(
@@ -7552,7 +7555,7 @@ impl<'a> Engine<'a> {
                     Some(l),
                     d.n_head * hd,
                     qheads.start * hd,
-                    &ts.q[qheads.start * hd..qheads.end * hd].to_vec(),
+                    &ts.q[qheads.start * hd..qheads.end * hd],
                 );
             }
         }
@@ -7625,7 +7628,7 @@ impl<'a> Engine<'a> {
                             Some(l),
                             d.n_head * hd,
                             h * hd,
-                            &ts.q[h * hd..(h + 1) * hd].to_vec(),
+                            &ts.q[h * hd..(h + 1) * hd],
                         );
                     }
                 } else {
@@ -7652,7 +7655,7 @@ impl<'a> Engine<'a> {
                     Some(l),
                     d.n_head * hd,
                     qheads.start * hd,
-                    &ts.q[qheads.start * hd..qheads.end * hd].to_vec(),
+                    &ts.q[qheads.start * hd..qheads.end * hd],
                 );
             }
         }
@@ -7721,7 +7724,7 @@ impl<'a> Engine<'a> {
                         Some(l),
                         d.n_head_kv * hd,
                         v_rows.start,
-                        &ts.tmp[..v_rows.len()].to_vec(),
+                        &ts.tmp[..v_rows.len()],
                     );
                 }
             }
@@ -8016,6 +8019,7 @@ impl<'a> Engine<'a> {
 
     /// Multi-slot attention (`verify_multi_slot`): each active sequence `s` reads/writes ONLY its
     /// own [`KvBacking`] at its own `pos0` (zero cross-tenant KV leakage, 0-ULP bit-exact to `B=1`).
+    #[expect(clippy::needless_range_loop)]
     fn attn_core_multi_slot(
         &self,
         ctx: &mut Ctx,
@@ -8696,6 +8700,7 @@ impl<'a> Engine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::needless_range_loop)]
     fn attn_core(
         &self,
         ctx: &mut Ctx,
@@ -9133,6 +9138,7 @@ impl<'a> Engine<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::chunks_exact_to_as_chunks, clippy::needless_range_loop)]
     fn attn_core_tiled(
         &self,
         ctx: &mut Ctx,
@@ -10142,7 +10148,7 @@ impl<'a> Engine<'a> {
             let pos = pos0 + ln;
             let mut kv: Option<(usize, Vec<f32>, Vec<f32>)> = None;
             for h in qheads.clone() {
-                if kv.as_ref().map_or(true, |c| c.0 != h / group) {
+                if kv.as_ref().is_none_or(|c| c.0 != h / group) {
                     let (k, v) = self.kv_head_f32(ai, h / group, pos + 1);
                     kv = Some((h / group, k, v));
                 }
@@ -10204,7 +10210,7 @@ impl<'a> Engine<'a> {
             // the heads of one KV group share K / V: convert them once per (lane, KV head)
             let mut kv: Option<(usize, Vec<f32>, Vec<f32>)> = None;
             for h in qheads.clone() {
-                if kv.as_ref().map_or(true, |c| c.0 != h / group) {
+                if kv.as_ref().is_none_or(|c| c.0 != h / group) {
                     let (k, v) = self.kv_head_f32(ai, h / group, pos + 1);
                     kv = Some((h / group, k, v));
                 }
@@ -10309,7 +10315,7 @@ impl<'a> Engine<'a> {
                 Some(l),
                 n_kv * d.n_head,
                 h * n_kv,
-                &ts.kq[..n_kv].to_vec(),
+                &ts.kq[..n_kv],
             );
             self.tr(
                 "attn_pregate",
@@ -10325,7 +10331,7 @@ impl<'a> Engine<'a> {
                 h * hd,
                 &ts.gsig.clone(),
             );
-            self.tr("attn_gated", Some(l), d.n_head * hd, h * hd, &o.to_vec());
+            self.tr("attn_gated", Some(l), d.n_head * hd, h * hd, o);
         }
     }
 
@@ -10516,6 +10522,11 @@ impl<'a> Engine<'a> {
 
     /// Base top-k routing for one lane before dynamic pruning and `expert_weights_scale`.
     /// Returns the pre-pruning weight sum (`1.0` when `expert_weights_norm`).
+    #[expect(
+        clippy::excessive_precision,
+        clippy::manual_clamp,
+        reason = "preserve min/max NaN handling and the exact rounding constants"
+    )]
     fn route_base(&self, ts: &mut ThreadState, l: usize, ln: usize) -> f32 {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
@@ -10571,6 +10582,11 @@ impl<'a> Engine<'a> {
 
     /// Renormalize surviving weights after pruning and apply `expert_weights_scale`.
     #[inline]
+    #[expect(
+        clippy::excessive_precision,
+        clippy::manual_clamp,
+        reason = "preserve min/max NaN handling and the exact rounding constants"
+    )]
     fn route_finalize(&self, ts: &mut ThreadState, orig_sum: f32, k: usize, k_eff: usize) {
         let d = &self.plan.desc;
         if k_eff < k {
@@ -10611,10 +10627,11 @@ impl<'a> Engine<'a> {
     /// extra DRAM!) are kept unless `w < moe_prune_tau`, while singleton tail experts
     /// (`freq[e] == 1`) with `w < moe_tau_solo` or outside top-`k_mid` are pruned down to
     /// `k_floor`.
+    #[expect(clippy::needless_range_loop)]
     fn route_prune_lane(&self, ts: &mut ThreadState, l: usize, freq: Option<&[u8]>) -> usize {
         let d = &self.plan.desc;
         let k = d.n_expert_used;
-        if k < 4 || k > 64 {
+        if !(4..=64).contains(&k) {
             return k;
         }
         let v2_active = self.moe_k_mid > 0 || self.moe_tau_solo > 0.0;
@@ -11011,8 +11028,9 @@ impl<'a> Engine<'a> {
     ///   across 12-core Yoga).
     /// - 1-lane with `k < nt` or multi-lane verify: O(U) bucket-by-`nu` work-stealing with hot
     ///   `nu >= 5` token-half splitting and fine-grained `down_shexp` chunks.
-    /// Writes slot-indexed partials into `self.epart`; reduced deterministically in slot order
-    /// after ONE barrier in the next phase entry (`moe_reduce_into_xin`).
+    ///   Writes slot-indexed partials into `self.epart`; reduced deterministically in slot order
+    ///   after ONE barrier in the next phase entry (`moe_reduce_into_xin`).
+    #[expect(clippy::manual_is_multiple_of)]
     fn moe_fused_run(
         &self,
         ctx: &mut Ctx,
@@ -11237,7 +11255,7 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            t0.moe_tasks.sort_by(|a, b| b.1.cmp(&a.1));
+            t0.moe_tasks.sort_by_key(|a| std::cmp::Reverse(a.1));
             let lt_m = self.layer(l).moe();
             let (wg_m, wu_m, wd_m) = (
                 self.w(lt_m.gate_exps),
@@ -11376,6 +11394,7 @@ impl<'a> Engine<'a> {
         }
     }
 
+    #[expect(clippy::needless_range_loop)]
     fn moe_gate_up(
         &self,
         tss: &mut [ThreadState],
@@ -11541,6 +11560,7 @@ impl<'a> Engine<'a> {
         n
     }
 
+    #[expect(clippy::needless_range_loop)]
     fn moe_down(&self, tss: &mut [ThreadState], l: usize, rows: Range<usize>, lane_offset: usize) {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
@@ -11649,7 +11669,7 @@ impl<'a> Engine<'a> {
                 self.tr("ffn_moe_out", Some(l), d.n_embd, rows.start, &moe);
                 self.tr("ffn_shexp", Some(l), d.n_embd, rows.start, &sh);
                 self.tr("ffn_out", Some(l), d.n_embd, rows.start, &fo);
-                self.tr("l_out", Some(l), d.n_embd, rows.start, &x2.to_vec());
+                self.tr("l_out", Some(l), d.n_embd, rows.start, x2);
             }
         }
     }
@@ -11693,6 +11713,7 @@ impl<'a> Engine<'a> {
     /// silu(gate) * up into `hsh`, then this thread's h blocks quantised for the down projection
     /// (llama.cpp: ggml_swiglu_split, then the down mul_mat's from_float). The same kernels as
     /// the MoE shared expert, without the router and the sigmoid gate.
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn dense_gate_up(&self, tss: &mut [ThreadState], l: usize, tid: usize, rows: Range<usize>) {
         self.post_norm(tss, l, tid);
         if rows.is_empty() {
@@ -11760,7 +11781,7 @@ impl<'a> Engine<'a> {
                     Some(l),
                     self.plan.desc.ff_dense,
                     rows.start,
-                    &h.to_vec(),
+                    h,
                 );
             }
         }
@@ -11812,14 +11833,8 @@ impl<'a> Engine<'a> {
                 };
             }
             if self.trace.is_some() {
-                self.tr(
-                    "ffn_out",
-                    Some(l),
-                    d.n_embd,
-                    rows.start,
-                    &ts.dtmp[..nr].to_vec(),
-                );
-                self.tr("l_out", Some(l), d.n_embd, rows.start, &x2.to_vec());
+                self.tr("ffn_out", Some(l), d.n_embd, rows.start, &ts.dtmp[..nr]);
+                self.tr("l_out", Some(l), d.n_embd, rows.start, x2);
             }
         }
     }
@@ -11886,7 +11901,7 @@ impl<'a> Engine<'a> {
     /// - Wide fallback `wave_a = VL_MAX_LANES` (8) for `T = 9..16` when `surv[0..=6]` stay high
     ///   and `entry_prob(8) <= 0.35`.
     /// - Single-wave `Head` when survival stays high (copy edits), reading `output.weight` once.
-    /// 100% bit-exact: Wave B always runs whenever the verified path crosses into `wave_a..active`.
+    ///   100% bit-exact: Wave B always runs whenever the verified path crosses into `wave_a..active`.
     #[allow(clippy::too_many_arguments)]
     fn head_dispatch(
         &self,
@@ -12247,7 +12262,7 @@ impl<'a> Engine<'a> {
                         };
                     }
                     if self.trace.is_some() && draft.is_none() {
-                        self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c].to_vec());
+                        self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c]);
                     }
                     r += c;
                 }
@@ -12425,7 +12440,7 @@ impl<'a> Engine<'a> {
                             };
                         }
                         if self.trace.is_some() && draft.is_none() {
-                            self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c].to_vec());
+                            self.tr("result_output", None, d.n_vocab, r, &ts.tmp[..c]);
                         }
                     }
                     r += c;
@@ -13187,6 +13202,7 @@ mod w4c_oryon_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn moe_fused_hybrid_wave2_and_hot_split_12t_vs_1t_8t_bitwise() {
         let (dir, path) = test_dir("moefused12");
         let toks: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % 64).collect();
@@ -13258,6 +13274,7 @@ mod w4c_oryon_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn attn_qkv_row_split_32heads_12t_vs_1t_8t_bitwise() {
         let (dir, path) = test_dir("attnqkv12");
         let toks: Vec<u32> = (0..10).map(|i| (i * 11 + 1) % 64).collect();
@@ -14138,6 +14155,7 @@ mod w5c_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn minicpm5_verify_tree_commit_tree_bit_identical_f16_and_kv8() {
         let dir = std::env::temp_dir().join(format!("oxe-w5c-tree-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -14266,6 +14284,7 @@ mod w5c_tests {
     /// - `pos0 = 200` and `pos0 = 221` (crosses 32-pos boundary, `<4K` per-head & forced tiled)
     /// - `pos0 = 4200` (`>= ATTN_TILED_MIN_KV = 4096` tiled path, Legacy, Pb(512), and KV8)
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn minicpm5_gqa16_verify_tree_zero_copy_pos200_and_pos4200_bitwise() {
         let dir = std::env::temp_dir().join(format!("oxe-v051-tree-gqa16-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -14527,6 +14546,7 @@ mod w5c_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn nanbeige_looped_transformer_prefill_verify_tree_and_loop1_self_spec_parity() {
         let dir = std::env::temp_dir().join(format!("oxe-w5c-nb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -15148,6 +15168,7 @@ mod w5c_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn verify_and_verify_tree_t12_t16_bitwise_minicpm5_and_nanbeige() {
         let dir = std::env::temp_dir().join(format!("oxe-v054-t16-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -15308,6 +15329,7 @@ mod w5c_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn nanbeige_unrolled_loop_hidden_taps_prefill_step_verify_tree_parity() {
         let dir = std::env::temp_dir().join(format!("oxe-v054-nb-taps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -16070,6 +16092,7 @@ mod w5c_tests {
     }
 
     #[test]
+    #[expect(clippy::identity_op, clippy::needless_range_loop)]
     fn v0511_gap12_token_lock_tiers_and_layer_adaptive_batch_moe_pruning() {
         let dir = std::env::temp_dir().join(format!("oxe-v0511-gap12-moe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -16242,6 +16265,7 @@ mod w5c_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn v0511_nanbeige_cascaded_split_loop_verify_zero_kv_holes_and_exact_kv() {
         let dir =
             std::env::temp_dir().join(format!("oxe-v0511-nanbeige-cascade-{}", std::process::id()));
@@ -16944,6 +16968,7 @@ mod w5c_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn v0517_split_loop_strict_wave_a_wave_b_kv_and_0ulp_parity() {
         let dir =
             std::env::temp_dir().join(format!("oxe-v0517-split-loop-eng-{}", std::process::id()));
@@ -17317,6 +17342,7 @@ mod w5c_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn multi_slot_b2_and_b4_bit_exact_minicpm5_f16_and_kv8() {
         let dir = std::env::temp_dir().join(format!("oxe-multislot-mc5-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -17539,6 +17565,7 @@ mod w5c_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn multi_slot_hybrid_deltanet_b2_bit_exact() {
         let dir = std::env::temp_dir().join(format!("oxe-multislot-hyb-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

@@ -137,6 +137,7 @@ impl ModelDesc {
     /// True iff logical layer `il` ends a non-final loop pass and must apply `output_norm`
     /// before entering the next loop (`num_loops > 1 && !skip_loop_final_norm`).
     #[inline]
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn inter_loop_norm_after(&self, il: usize) -> bool {
         self.num_loops > 1
             && !self.skip_loop_final_norm
@@ -514,6 +515,7 @@ impl ModelDesc {
     }
 
     /// Shape cross-checks between metadata and tensors (what the plan relies on).
+    #[expect(clippy::manual_is_multiple_of)]
     fn check(&self, h: &Header) -> Result<(), String> {
         let shape = |n: &str| {
             h.tensor(n)

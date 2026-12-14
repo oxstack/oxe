@@ -14,7 +14,10 @@ use crate::engine::{Engine, StubEngine};
 use crate::generate::{legacy_session_writes, GenParams, PersistMode, Worker};
 use crate::sampling::SamplingParams;
 use crate::service::{handle_request, Reply, State};
-use crate::state_store::{now_s, StateStore, BLOCK};
+#[cfg(target_arch = "aarch64")]
+use crate::state_store::StateStore;
+use crate::state_store::{now_s, BLOCK};
+#[cfg(target_arch = "aarch64")]
 use crate::tests_echo::synth_tokenizer;
 use crate::tests_state::{ident, open, tmp};
 use crate::tests_state_p2b::{gen, toks, worker};
@@ -279,6 +282,7 @@ async fn every_turn_after_a_restart_resumes_at_the_previous_full_context() {
 
 // ---- the tiny synthetic hybrid model -------------------------------------------------------------
 
+#[cfg(target_arch = "aarch64")]
 fn mini_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("oxe-depth-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -292,6 +296,7 @@ fn mini_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+#[cfg(target_arch = "aarch64")]
 fn mini_worker(
     dir: &Path,
     depth: usize,
@@ -332,6 +337,7 @@ fn mini_worker(
     w
 }
 
+#[cfg(target_arch = "aarch64")]
 fn state_bytes<E: Engine>(e: &mut E) -> Vec<u8> {
     let mut b = Vec::new();
     e.save_state(&mut b).unwrap();

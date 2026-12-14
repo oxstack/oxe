@@ -99,6 +99,7 @@ pub struct HybridModel<'a, D: LinearDevice> {
 impl<'a, D: LinearDevice> HybridModel<'a, D> {
     /// `plan` must cover the block linears of `src` (see `plan::block_linear_order` or
     /// `plan::klein_linear_order`). Errors on shape mismatches.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn new(
         src: &'a dyn WeightSource,
         dims: HybridDims,
@@ -581,6 +582,7 @@ fn linear_rows(w: &[f32], in_dim: usize, out_dim: usize, x: &[f32], rows: usize)
 }
 
 /// `full_ref::dot`: 8 independent lanes.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn dot8(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
@@ -638,6 +640,7 @@ fn rms_norm_scale(x: &mut [f32], scale: &[f32]) {
 }
 
 /// `full_ref::rope`: interleaved RoPE, `pe` = `[cos, -sin, sin, cos]` per pair.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn rope(x: &mut [f32], pe: &[f32]) {
     for (pair, p) in x.chunks_exact_mut(2).zip(pe.chunks_exact(4)) {
         let (a, b) = (pair[0], pair[1]);

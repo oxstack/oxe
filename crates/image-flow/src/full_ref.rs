@@ -870,6 +870,7 @@ impl Mods3 {
 
 /// One double block: both streams, joint attention over `[txt | img]` tokens.
 #[allow(dead_code)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn double_block(
     d: Dims,
     b: &DoubleBlockF32,
@@ -1154,6 +1155,7 @@ pub(crate) fn rms_norm_scale(x: &mut [f32], scale: &[f32]) {
 }
 
 /// Interleaved RoPE on one head; `pe` holds `[cos, -sin, sin, cos]` per pair.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub(crate) fn rope(x: &mut [f32], pe: &[f32]) {
     for (pair, p) in x.chunks_exact_mut(2).zip(pe.chunks_exact(4)) {
         let (a, b) = (pair[0], pair[1]);
@@ -1169,6 +1171,7 @@ pub(crate) fn silu(a: f32) -> f32 {
 
 /// Dot product with 8 independent lanes.
 #[inline]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);

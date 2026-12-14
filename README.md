@@ -266,6 +266,17 @@ is loaded lazily via `dlopen()` only when `--oxe-npu-prefill device` is explicit
 Qualcomm Hexagon SDK, QAIRT headers, IDL, stubs, shells, or DSP skeletons are part of this
 repository or its release tarballs.
 
+On 32 GiB Snapdragon X systems running Omarchy, [enable 2 GiB CMA for Hexagon](docs/SERVE.md#enabling-2-gib-cma-for-hexagon-npu-on-snapdragon-x-omarchy)
+to give zero-copy `rpcmem` buffers 4× the previous 512 MiB capacity. These commands
+work with both systemd-boot and Limine.
+
+```sh
+sudo omarchy-boot-cmdline set oxe-cma cma=2G@0x0-0x1000000000
+sudo omarchy-boot-rebuild
+# reboot, then verify:
+grep -i cma /proc/meminfo   # expect CmaTotal: 2097152 kB
+```
+
 ### Replicating Qwen4-35B-A3B + MEMLAT + Hexagon NPU prefill on Snapdragon X
 
 On a 32 GiB Snapdragon X machine (e.g. Lenovo IdeaCentre Mini 01Q8X10, X1P42100 Purwa) running
@@ -484,7 +495,7 @@ hardware. Report security problems as described in [SECURITY.md](SECURITY.md).
 
 ## Licence
 
-MIT; see [LICENSE](LICENSE). Copyright (c) 2026 Oscar Nordström (n0rpan).
+MIT; see [LICENSE](LICENSE). Copyright (c) 2026 Oscar Nordström.
 
 Vendored code keeps the licence of its source: `vendor/ggml-subset/` and `vendor/ggml-flash/` are
 MIT, and the image crates port code from stable-diffusion.cpp (MIT). Code ported from llama.cpp is

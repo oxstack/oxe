@@ -689,6 +689,7 @@ impl W4a8HostBank {
 /// Pack one `block_lut4_r4` (`560 B / 4 rows × 256 K`) matrix `[o, k]` directly into Wave 12
 /// `OXN_MOE_W_W4A8` layout (strip-by-strip, 32 KiB stack/scratch, zero full-matrix f32 buffer).
 #[cfg(feature = "npu-prefill")]
+#[expect(clippy::needless_range_loop)]
 fn pack_moe_w4a8_from_lut4(kind: c_int, dst: &mut [u8], src: &[u8], o: usize, k: usize) {
     const T0: [i8; 16] = [
         -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
@@ -751,6 +752,7 @@ fn pack_moe_w4a8_from_lut4(kind: c_int, dst: &mut [u8], src: &[u8], o: usize, k:
 /// Pack one raw row-major matrix `[o, k]` (`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`F32`) into Wave 12
 /// `OXN_MOE_W_W4A8` layout via row-wise FP32 dequantization.
 #[cfg(feature = "npu-prefill")]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn pack_moe_w4a8_from_raw(w: W, dst: &mut [u8], src: &[u8], o: usize, k: usize) {
     let rb = w.row_bytes(k);
     let dst_strip_b = oxn::moe_strip32_bytes(oxn::MOE_KIND_W4A8, k as u32) as usize;
@@ -913,9 +915,9 @@ struct Entry {
     state: *const AtomicU8,
     /// FastRPC `(slab_slot, byte_off)` when this slot lives in the zero-copy `rpcmem` hot tier;
     /// `NO_NPU_SLOT` (`u32::MAX`) means CPU `Arena` (copied to `staging.w` when offloaded to NPU).
-    #[cfg_attr(not(any(feature = "npu-prefill", test)), allow(dead_code))]
+    #[cfg_attr(not(feature = "npu-prefill"), allow(dead_code))]
     npu_slot: u32,
-    #[cfg_attr(not(any(feature = "npu-prefill", test)), allow(dead_code))]
+    #[cfg_attr(not(feature = "npu-prefill"), allow(dead_code))]
     npu_off: u32,
 }
 unsafe impl Send for Entry {}
@@ -942,7 +944,7 @@ impl Entry {
         // SAFETY: points into LayerPool::state which outlives every Entry.
         unsafe { (*self.state).load(Acquire) == FAILED }
     }
-    #[cfg(any(feature = "npu-prefill", test))]
+    #[cfg(any(feature = "npu-prefill", all(test, target_arch = "aarch64")))]
     #[inline]
     fn is_npu_zero_copy(&self) -> bool {
         self.npu_slot != NO_NPU_SLOT
@@ -1470,6 +1472,7 @@ impl LayerPool {
     /// Bounded warm-state promotion of super-hot prefill experts from CPU `Arena` slots
     /// `[hot_n..n)` into zero-copy `rpcmem` slots `[0..hot_n)`. Must be called only on `ith == 0`
     /// before thread barriers when no worker thread is reading this pool.
+    #[expect(clippy::manual_is_multiple_of)]
     fn promote_hot_candidates(
         &mut self,
         resident_by_hotness: &[u32],
@@ -1623,6 +1626,7 @@ impl LayerPool {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
     fn lookup_into(
         &mut self,
         e: usize,
@@ -2313,6 +2317,7 @@ struct Shared {
     b_wave_bounds: Vec<(usize, usize)>, // (start, end) into b_experts per wave
     b_n_waves: usize,
     b_grouped: bool,
+    #[cfg_attr(not(feature = "npu-prefill"), allow(dead_code))]
     b_global_hmx: usize,
     b_wave_stamp: [u64; 2],
     b_bypass: bool,
@@ -2999,6 +3004,7 @@ impl Qwen4Experts {
         Self::open_inner(weights, model_path, kv_budget_bytes, npu)
     }
 
+    #[cfg_attr(feature = "npu-prefill", expect(clippy::manual_checked_ops))]
     fn open_inner(
         weights: &gguf::qwen4::Weights,
         model_path: &Path,
@@ -4333,6 +4339,7 @@ impl Qwen4Experts {
 
     /// Pack all `r_tiles` of `pairs` into `dst_x` (used by unit tests).
     #[cfg(all(test, feature = "npu-prefill"))]
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     unsafe fn pack_expert_x_tiles(
         src_base: *const f32,
         src_nb2: usize,
@@ -4490,6 +4497,7 @@ impl Qwen4Experts {
 
     /// Unpack all `r_tiles` of `pairs` (used by unit tests).
     #[cfg(all(test, feature = "npu-prefill"))]
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     unsafe fn unpack_expert_y_tiles(
         src_y: *const u16,
         pairs: &[(u32, u32)],
@@ -4815,6 +4823,7 @@ impl Qwen4Experts {
     }
 
     #[inline]
+    #[expect(clippy::too_many_arguments)]
     unsafe fn matvec_r4_or_dot(
         w: W,
         layout: ExpertLayout,
@@ -4886,6 +4895,7 @@ impl Qwen4Experts {
     }
 
     #[inline]
+    #[expect(clippy::too_many_arguments)]
     unsafe fn matvec_chunk_lanes(
         w: W,
         layout: ExpertLayout,
@@ -5077,6 +5087,7 @@ impl Qwen4Experts {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
     unsafe fn matmul_expert_gate_up(
         w: W,
         layout: ExpertLayout,
@@ -5363,6 +5374,11 @@ impl Qwen4Experts {
     }
 
     #[inline]
+    #[expect(
+        clippy::manual_is_multiple_of,
+        clippy::needless_range_loop,
+        clippy::too_many_arguments
+    )]
     unsafe fn matmul_expert(
         w: W,
         layout: ExpertLayout,
@@ -5457,7 +5473,6 @@ impl Qwen4Experts {
                     );
                     i += n;
                 }
-                return;
             }
             ExpertLayout::Repack8x8(qt) => {
                 if np == 1 {
@@ -6324,6 +6339,7 @@ impl Qwen4Experts {
         }
     }
 
+    #[expect(clippy::needless_range_loop)]
     unsafe fn run(&self, c: &FgExpertCall) {
         if c.kind == FG_EXP_CAP {
             *c.dst = self.per_token_cap() as f32;
@@ -6839,7 +6855,7 @@ impl Qwen4Experts {
                     let mut deferred = [0u16; GU_MAX];
                     let mut n_def = 0usize;
                     loop {
-                        let u = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                        let u = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                         if u >= gu_total {
                             break;
                         }
@@ -6955,7 +6971,7 @@ impl Qwen4Experts {
                     && !is_launch_only
                     && !is_wait_only
                     && (2..=MAX_DECODE_TOKENS).contains(&nt)
-                    && (&(&*self.pools.get())[l]).all_warm
+                    && (&*self.pools.get())[l].all_warm
                 {
                     debug_assert_eq!(xq_rb, 8 * 292);
                     // Parallel input Q8_K quantization overlapped with Thread 0's expert bucket
@@ -7078,7 +7094,7 @@ impl Qwen4Experts {
                     let act_base = act_buf.as_mut_ptr() as *mut f32;
                     let aq_base = aq_buf.as_mut_ptr() as *mut u8;
                     debug_assert_eq!(aq_rb, 2 * 292);
-                    let mut e_idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                    let mut e_idx = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                     while e_idx < nd {
                         let e = (&(*self.sh.get()).b_experts)[e_idx] as usize;
                         let s = pool.map[e] as usize;
@@ -7184,8 +7200,7 @@ impl Qwen4Experts {
                                 // next expert's first 2 KiB of gate weights streams into L1/L2 while
                                 // this expert's down projection runs.
                                 if ci + 1 == n_chunks {
-                                    next_e_idx =
-                                        (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                                    next_e_idx = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                                     if next_e_idx < nd {
                                         let ne = (&(*self.sh.get()).b_experts)[next_e_idx] as usize;
                                         let ns = pool.map[ne] as usize;
@@ -7333,8 +7348,7 @@ impl Qwen4Experts {
                                     }
                                 }
                                 if ci + 1 == n_chunks {
-                                    next_e_idx =
-                                        (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                                    next_e_idx = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                                     if next_e_idx < nd {
                                         let ne = (&(*self.sh.get()).b_experts)[next_e_idx] as usize;
                                         let ns = pool.map[ne] as usize;
@@ -7388,7 +7402,7 @@ impl Qwen4Experts {
                         e_idx = if next_e_idx != usize::MAX {
                             next_e_idx
                         } else {
-                            (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed)
+                            (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed)
                         };
                     }
                     return;
@@ -8266,7 +8280,7 @@ impl Qwen4Experts {
                         }
                     };
                     loop {
-                        let u = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                        let u = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                         if u >= gu_total {
                             break;
                         }
@@ -8295,7 +8309,7 @@ impl Qwen4Experts {
                     const DN_PER_EXP: usize = N_EMBD / DN_CHUNK; // 4
                     let dn_total = nd * DN_PER_EXP;
                     loop {
-                        let u = (&(*self.sh.get()).b_next_dn).fetch_add(1, Relaxed);
+                        let u = (*self.sh.get()).b_next_dn.fetch_add(1, Relaxed);
                         if u >= dn_total {
                             break;
                         }
@@ -8362,14 +8376,14 @@ impl Qwen4Experts {
                     let mut scan_hint = 0usize;
                     loop {
                         let (local, p_start, p_end) = if use_work_slices {
-                            let idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                            let idx = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                             if idx >= work_slices.len() {
                                 break;
                             }
                             let (loc, p0, p1) = work_slices[idx];
                             (loc as usize, p0 as usize, p1 as usize)
                         } else if lock_free_lpt {
-                            let idx = (&(*self.sh.get()).b_next_idx).fetch_add(1, Relaxed);
+                            let idx = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                             if idx >= w_len {
                                 break;
                             }
@@ -8605,10 +8619,12 @@ struct MoeWBankCache {
 #[cfg(feature = "npu-prefill")]
 impl MoeWBankCache {
     #[cfg(test)]
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     fn prepare(&mut self, st: crate::npu_prefill::MoeStaging, stride: usize, banks: usize) {
         self.prepare_with_kind(st, stride, banks, false);
     }
 
+    #[expect(clippy::manual_checked_ops)]
     fn prepare_with_kind(
         &mut self,
         st: crate::npu_prefill::MoeStaging,
@@ -8747,6 +8763,7 @@ struct W4a8PackTask {
 }
 
 #[cfg(feature = "npu-prefill")]
+#[expect(clippy::type_complexity)]
 struct MoeWave {
     /// Wave-0 `local` index for each expert packed into this wave (`locals.len() == y_offs.len()`).
     locals: Vec<usize>,
@@ -8781,6 +8798,7 @@ struct MoeWave {
 }
 
 #[cfg(feature = "npu-prefill")]
+#[expect(clippy::needless_range_loop)]
 fn finalize_gather_wave(w: &mut MoeWave, pairs: &[Vec<(u32, u32)>]) -> usize {
     let desc_sz = std::mem::size_of::<oxn::MoeDesc>();
     let idx_base = (w.descs.len() * desc_sz + 63) & !63;
@@ -8824,6 +8842,7 @@ fn finalize_gather_wave(w: &mut MoeWave, pairs: &[Vec<(u32, u32)>]) -> usize {
 ///    layer-shared `MoeStaging.w` cache hits ONLY skip redundant weight `memcpy`s into `staging.w`.
 #[cfg(all(test, feature = "npu-prefill"))]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn plan_moe_waves(
     pairs: &[Vec<(u32, u32)>],
     ready: &[Entry],
@@ -8856,6 +8875,7 @@ fn plan_moe_waves(
 
 #[cfg(all(test, feature = "npu-prefill"))]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn plan_moe_waves_cached(
     pairs: &[Vec<(u32, u32)>],
     ready: &[Entry],
@@ -8895,6 +8915,7 @@ fn plan_moe_waves_cached(
 
 #[cfg(feature = "npu-prefill")]
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::manual_checked_ops)]
 fn select_hmx_limit(
     pairs: &[Vec<(u32, u32)>],
     limit: usize,
@@ -8974,6 +8995,7 @@ fn select_hmx_limit(
 
 #[cfg(all(test, feature = "npu-prefill"))]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 fn plan_moe_waves_impl(
     pairs: &[Vec<(u32, u32)>],
     ready: &[Entry],
@@ -9017,6 +9039,7 @@ fn plan_moe_waves_impl(
 
 #[cfg(feature = "npu-prefill")]
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::manual_checked_ops)]
 fn plan_moe_waves_with_limit(
     pairs: &[Vec<(u32, u32)>],
     ready: &[Entry],
@@ -9157,7 +9180,7 @@ fn plan_moe_waves_with_limit(
                         let old_f = if old_u < EXPERTS { hot.freq[old_u] } else { 0 };
                         let old_lu = hot.last_used[s];
                         if old_f < cand_freq
-                            && victim.map_or(true, |(_, _, bf, blu)| (old_f, old_lu) < (bf, blu))
+                            && victim.is_none_or(|(_, _, bf, blu)| (old_f, old_lu) < (bf, blu))
                         {
                             victim = Some((s, old_u, old_f, old_lu));
                         }
@@ -9596,6 +9619,7 @@ pub(crate) fn spec_expert_is_ephemeral(
 ///   NVMe misses with cumulative survival probability `surv[k] < 0.55`.
 /// - Full residency (`all_warm`): drop at first lane `k >= 3` adding `delta_exp >= 6` new unique
 ///   experts with cumulative survival probability `surv[k] < 0.25`.
+#[expect(clippy::needless_range_loop)]
 pub(crate) fn decide_mid_verify_active_lanes(
     nt: usize,
     all_warm: bool,
@@ -9882,6 +9906,7 @@ mod mid_verify_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn spec_ephemeral_bypass_protects_partial_residency_lfu() {
         // Pure predicate checks across partial vs full residency and survival threshold 0.70.
         assert!(spec_expert_is_ephemeral(false, 64, 0.69));
@@ -10049,6 +10074,7 @@ mod mid_verify_tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn qwen4_experts_warm_step_preempts_on_busy_and_completes() {
         let slot_sz = 4096usize;
         let n_layers = 2usize;
@@ -10545,6 +10571,7 @@ mod tests {
 
             // Check exact tile interleaving against oxn::tiles::f32s_to_halfs and zero-padding tail.
             let mut ref_h = vec![0u16; N_EMBD];
+            #[expect(clippy::needless_range_loop)]
             for m in 0..(r_tiles * 32) {
                 let rt = m / 32;
                 let rm = m % 32;
@@ -11163,9 +11190,9 @@ mod tests {
                     backend.wait_moe_ffn().unwrap();
                     for (i, &off) in w.x_offs.iter().enumerate() {
                         let src = entries[w.locals[i]].ptr;
-                        let tag = ((*src as u32) * 3
-                            ^ (*src.add(gate_bytes) as u32) * 5
-                            ^ (*src.add(2 * gate_bytes) as u32) * 7)
+                        let tag = (((*src as u32) * 3)
+                            ^ ((*src.add(gate_bytes) as u32) * 5)
+                            ^ ((*src.add(2 * gate_bytes) as u32) * 7))
                             & 0xff;
                         assert_eq!(
                             *st.y.ptr.add(off).cast::<u16>(),
@@ -11289,8 +11316,12 @@ mod tests {
             npu.launch_moe_ffn(w.args).unwrap();
             npu.wait_moe_ffn().unwrap();
             let r_tile_bytes = (N_EMBD / 32) * 2048;
+            #[expect(
+                clippy::identity_op,
+                reason = "mirror the three weighted tags in the emulator"
+            )]
             let want0 = oxn::tiles::f32_to_half(
-                ((1u32 * 3 ^ 21u32 * 5 ^ 41u32 * 7) & 0xff) as f32 * 0.0625,
+                (((1u32 * 3) ^ (21u32 * 5) ^ (41u32 * 7)) & 0xff) as f32 * 0.0625,
             );
             // Tile 0 (chunk 0) and tile 16 (chunk 1) of expert 0 must both carry expert 0's tag!
             let got_c0 = *(staging.y.ptr.add(w.x_offs[0]) as *const u16);
@@ -11439,7 +11470,7 @@ mod tests {
         let mut pool = LayerPool::new(slot_sz, TOP_K, backing.as_mut_ptr());
         for (slot, &e) in active_ids.iter().enumerate() {
             pool.map[e as usize] = slot as i32;
-            pool.owner[slot] = e as i32;
+            pool.owner[slot] = e;
             pool.state[slot].store(READY, Release);
         }
 
@@ -11737,9 +11768,9 @@ mod tests {
                             "expert x/y range must stay strictly inside its 7.5 MiB region"
                         );
                         let src = entries[w.locals[i]].ptr;
-                        let tag = ((*src as u32) * 3
-                            ^ (*src.add(gate_bytes) as u32) * 5
-                            ^ (*src.add(2 * gate_bytes) as u32) * 7)
+                        let tag = (((*src as u32) * 3)
+                            ^ ((*src.add(gate_bytes) as u32) * 5)
+                            ^ ((*src.add(2 * gate_bytes) as u32) * 7))
                             & 0xff;
                         assert_eq!(
                             *st.y.ptr.add(off).cast::<u16>(),
@@ -11814,7 +11845,7 @@ mod tests {
             *v = next_f32(&mut seed) * 2.0;
         }
 
-        let geom = vec![LayerGeom {
+        let geom = [LayerGeom {
             gate_w,
             down_w,
             gate_layout,
@@ -12112,6 +12143,7 @@ mod tests {
             let mut scores = [0.0; 8];
             let head = &weights[..8 * kernels_sys::QType::Q4K.row_bytes(N_EMBD)];
             let mut bits = Vec::new();
+            #[expect(clippy::chunks_exact_to_as_chunks)]
             for row in rows.chunks_exact(TOP_K * N_EMBD) {
                 x.fill(0.0);
                 for (slot, y) in row.chunks_exact(N_EMBD).enumerate() {
@@ -12213,6 +12245,7 @@ mod tests {
             for t in 0..nt {
                 let row = &mut ids[t * TOP_K..(t + 1) * TOP_K];
                 if t < drop_at {
+                    #[expect(clippy::needless_range_loop)]
                     for s in 0..TOP_K {
                         row[s] = ((s + t) % 8) as i32;
                     }
@@ -12718,7 +12751,7 @@ mod tests {
         let mut pool = LayerPool::new(slot_sz, 6, backing.as_mut_ptr());
         for (slot, &e) in active_ids.iter().enumerate() {
             pool.map[e as usize] = slot as i32;
-            pool.owner[slot] = e as i32;
+            pool.owner[slot] = e;
             pool.state[slot].store(READY, Release);
         }
         pool.all_warm = true;
@@ -13012,9 +13045,9 @@ mod tests {
                     npu.wait_moe_ffn().unwrap();
                     for (i, &off) in w.x_offs.iter().enumerate() {
                         let src = ents[w.locals[i]].ptr;
-                        let tag = ((*src as u32) * 3
-                            ^ (*src.add(gate_bytes) as u32) * 5
-                            ^ (*src.add(2 * gate_bytes) as u32) * 7)
+                        let tag = (((*src as u32) * 3)
+                            ^ ((*src.add(gate_bytes) as u32) * 5)
+                            ^ ((*src.add(2 * gate_bytes) as u32) * 7))
                             & 0xff;
                         assert_eq!(
                             *st.y.ptr.add(off).cast::<u16>(),
@@ -14124,6 +14157,7 @@ mod tests {
                     "layer {l}: speculative prefetch mutated Main LFU count for expert {e}"
                 );
             }
+            #[expect(clippy::needless_range_loop)]
             for e in 60..EXPERTS {
                 assert_eq!(
                     p.cnt[e], 0,
@@ -14549,6 +14583,7 @@ mod tests {
         for e in 0..N_EXP {
             for (m, &(tok, _)) in pairs[e].iter().enumerate() {
                 let x = &src_x[tok as usize * N_EMBD..(tok as usize + 1) * N_EMBD];
+                #[expect(clippy::needless_range_loop)]
                 for j in 0..FF_EXP {
                     let mut gv = 0.0f32;
                     let mut uv = 0.0f32;
@@ -14733,6 +14768,7 @@ mod tests {
             &mut bank_cache,
             Some(&mut hot_cache),
         );
+        #[expect(clippy::needless_range_loop)]
         for e in 0..hot_n {
             assert!(
                 hot_cache.exp_to_slot[e] >= 0,
@@ -15303,12 +15339,15 @@ mod tests {
         //    sinks 0..64 ALWAYS kept; of 960 middle tokens (64..1024), lowest 480 skipped, highest 480 kept!
         let n_skip = select_turbo_skip_mask(1024, 0, 5500, 50, &scores, &mut mask, &mut ranked);
         assert_eq!(n_skip, 480);
+        #[expect(clippy::needless_range_loop)]
         for t in 0..64 {
             assert_eq!(mask[t], 0, "sink token {t} must never be skipped");
         }
+        #[expect(clippy::needless_range_loop)]
         for t in 64..544 {
             assert_eq!(mask[t], 1, "low-score middle token {t} should be skipped");
         }
+        #[expect(clippy::needless_range_loop)]
         for t in 544..1024 {
             assert_eq!(mask[t], 0, "high-score middle token {t} should be kept");
         }
@@ -15321,6 +15360,7 @@ mod tests {
             select_turbo_skip_mask(1024, 4476, 5500, 50, &tail_scores, &mut mask, &mut ranked);
         assert_eq!(n_skip_tail, 384);
         assert_eq!(mask[10], 0, "non-finite score token must never be skipped");
+        #[expect(clippy::needless_range_loop)]
         for t in 768..1024 {
             assert_eq!(
                 mask[t], 0,

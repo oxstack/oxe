@@ -149,6 +149,7 @@ mod tests {
     /// The bits sd-cli itself fed the DiT at step 0, when the seed hand-overs are on this machine
     /// (data files only, no model). Skips quietly elsewhere. Override the root with OXI_NOISE_DUMPS.
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn sdcpp_noise_matches_sdcli_dumps_bitwise() {
         let root = std::env::var("OXI_NOISE_DUMPS")
             .map(std::path::PathBuf::from)

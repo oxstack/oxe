@@ -211,6 +211,7 @@ pub struct ActLayout {
 }
 
 impl ActLayout {
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn new(t: usize, k: usize, kc: usize) -> ActLayout {
         assert!(k % TILE == 0, "ActLayout: k={k} not a multiple of 32");
         assert!(
@@ -248,6 +249,7 @@ const ROW_PIECE: usize = 256;
 /// # Safety
 /// `dst` must point to `lay.bytes()` writable bytes, 2-byte aligned. Concurrent calls
 /// for different `m` are fine: they write disjoint u16 elements.
+#[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn write_act_row(dst: *mut u16, lay: &ActLayout, m: usize, k0: usize, row: &[f32]) {
     assert!(
         m < lay.t_pad,
@@ -412,6 +414,7 @@ fn check_read_tile(lay: &OutLayout, rt: usize, n0: usize, len: usize, out_len: u
     assert_eq!(out_len, TILE * len, "read_out_tile_rows: out length");
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 fn check_write_tile(lay: &ActLayout, rt: usize, k0: usize, len: usize, rows_len: usize) {
     assert!(
         rt < lay.t_pad / TILE,
@@ -544,6 +547,9 @@ pub unsafe fn read_out_tile_rows_checked(
 
 /// Portable version: one `read_out_row` per token row.
 #[cfg(not(target_arch = "aarch64"))]
+///
+/// # Safety
+/// `src` must point to `lay.bytes()` readable bytes, 2-byte aligned. `rt < lay.t_pad / 32`, `n0 + len <= lay.o`.
 pub unsafe fn read_out_tile_rows(
     src: *const u16,
     lay: &OutLayout,
@@ -675,6 +681,10 @@ pub unsafe fn write_act_tile_rows_checked(
 
 /// Portable version: one `write_act_row` per token row.
 #[cfg(not(target_arch = "aarch64"))]
+///
+/// # Safety
+/// `dst` must be 2-byte aligned and writable for `lay.bytes()` bytes. Concurrent
+/// writers must use disjoint row tiles.
 pub unsafe fn write_act_tile_rows(
     dst: *mut u16,
     lay: &ActLayout,
@@ -937,6 +947,7 @@ unsafe fn f32s_to_line_checked(
 // ---------------------------------------------------------------------------
 
 /// Bytes of a W8 buffer for an O x K weight (independent of kc).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn w8_bytes(o: usize, k: usize) -> usize {
     assert!(
         o % TILE == 0 && k % TILE == 0,
@@ -957,6 +968,7 @@ pub fn w8_strip_bytes(kc: usize) -> usize {
 /// Record `ktl` of the strip occupies `dst[ktl * 1152 ..]`. Packed row n takes source row perm[n]
 /// (identity if None). Every byte of `dst` is written (padding zeroed).
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::manual_is_multiple_of)]
 pub fn pack_w8_strip(
     dst: &mut [u8],
     q8: &[u8],
@@ -1012,6 +1024,7 @@ pub fn pack_w8_strip(
 
 /// Pack GGUF Q8_0 rows into chunked W8 records. Packed row n takes source row perm[n]
 /// (identity if None). Every byte of `dst` is written (padding zeroed).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn pack_w8_from_q8_0(
     dst: &mut [u8],
     q8: &[u8],
@@ -1203,6 +1216,7 @@ mod tests {
         check_write_act(70, 12288, 3072, 4);
     }
 
+    #[expect(clippy::needless_range_loop)]
     fn check_write_act(t: usize, k: usize, kc: usize, seed: u64) {
         let lay = ActLayout::new(t, k, kc);
         assert_eq!(lay.nchunks(), k / kc);

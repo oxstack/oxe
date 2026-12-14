@@ -662,6 +662,7 @@ impl EchoStore {
     /// without one (`add_generation_prompt: false`), or one whose last opener text sits inside a
     /// user message, has a turn end after its last opener; such a record would hold other
     /// messages and is never made.
+    #[expect(clippy::too_many_arguments)]
     pub fn record(
         &mut self,
         prompt: &[Token],
@@ -690,6 +691,7 @@ impl EchoStore {
     /// sequence) and no generated id is an EOG token; here a cut body holding the turn delimiter
     /// ids is refused too. The message must still parse equal at splice time, as for EOG turns.
     /// `TurnEnd::Other` (stop word, cancel, error): never kept.
+    #[expect(clippy::too_many_arguments)]
     pub fn record_turn(
         &mut self,
         prompt: &[Token],

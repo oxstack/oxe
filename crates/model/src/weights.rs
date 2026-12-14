@@ -202,6 +202,7 @@ impl WeightRef {
     }
     /// Pointer to the interleaved block of row `row` (multiple of the type's row group) of expert `e`.
     #[inline]
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn rows_ptr(&self, e: usize, row: usize) -> *const u8 {
         let q = self.qtype();
         // Stays a debug_assert (N1 audit, deliberately): this runs per GEMM tile in prefill;
@@ -220,6 +221,7 @@ impl WeightRef {
         self.ptr as *const f32
     }
     /// F32 tensor as a slice (all experts).
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn f32_slice(&self) -> &[f32] {
         assert!(
             self.layout == Layout::F32,
@@ -242,6 +244,7 @@ impl WeightRef {
     }
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 fn layout_for(t: &TensorInfo, embd: bool) -> Result<Layout, String> {
     if t.ty == GgmlType::F32 {
         return Ok(Layout::F32);
@@ -2080,6 +2083,7 @@ mod s1_tests {
     /// REVIEW-v0.1.1 S1: the refs the kernels address by shape must have exactly that many bytes,
     /// and the arena layout must not wrap.
     #[test]
+    #[expect(clippy::identity_op)]
     fn thp_backing_policy_respects_headroom_and_overrides() {
         let gib = 1u64 << 30;
         // 8.5 GiB model with 24 GiB available -> auto-promotes to Backing::Anon (2 MiB THP).

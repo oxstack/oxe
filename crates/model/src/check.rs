@@ -30,6 +30,7 @@ impl Check64 {
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             .rotate_left(29);
     }
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     pub fn update(&mut self, mut d: &[u8]) {
         self.len += d.len() as u64;
         if self.nt > 0 {

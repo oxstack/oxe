@@ -628,6 +628,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn binary_margin_budget_and_tail() {
         assert!(!TreeMode::Off.enabled(true));
         assert!(!TreeMode::Auto.enabled(false));

@@ -827,6 +827,7 @@ const WINO_TT: usize = 32;
 
 /// Shapes the Winograd form takes: 3x3, even height and width, channel counts that are multiples
 /// of 4 and large enough for the transforms to be noise next to the products.
+#[expect(clippy::manual_is_multiple_of)]
 fn wino_ok(conv: &Conv, h: usize, w: usize) -> bool {
     conv.k == 3
         && h % 2 == 0
@@ -1173,6 +1174,10 @@ fn conv_wino(conv: &Conv, x: &F, residual: Option<&F>, cx: &Ctx) -> F {
             // (step 1), plane `pos` of its block of M (step 2), their output pixels (step 3).
             // V is complete before step 2 reads it, M before step 3 reads it.
             cx.par.run(ntt, &|ti: usize| {
+                #[expect(
+                    clippy::redundant_locals,
+                    reason = "capture the Send wrapper, not its raw pointer field"
+                )]
                 let vptr = vptr;
                 let (tl0, nn) = (ti * WINO_TT, WINO_TT.min(n - ti * WINO_TT));
                 debug_assert!(tb % WINO_TT == 0);
@@ -1198,6 +1203,10 @@ fn conv_wino(conv: &Conv, x: &F, residual: Option<&F>, cx: &Ctx) -> F {
                 };
             });
             cx.par.run(ntt, &|ti: usize| {
+                #[expect(
+                    clippy::redundant_locals,
+                    reason = "capture the Send wrapper, not its raw pointer field"
+                )]
                 let mptr = mptr;
                 let (tl0, nn) = (ti * WINO_TT, WINO_TT.min(n - ti * WINO_TT));
                 unsafe {
@@ -1263,6 +1272,10 @@ fn attention_gemm(q: &[f32], k: &[f32], v: &[f32], l: usize, c: usize, cx: &Ctx)
     let mut out = vec![0f32; l * c];
     let op = SendPtr(out.as_mut_ptr());
     cx.par.run(l.div_ceil(nq), &|bi: usize| {
+        #[expect(
+            clippy::redundant_locals,
+            reason = "capture the Send wrapper, not its raw pointer field"
+        )]
         let op = op;
         let q0 = bi * nq;
         let n = nq.min(l - q0);
@@ -1371,6 +1384,10 @@ fn gn_coef(x: &F, norm: &Norm, cx: &Ctx) -> GnCoef {
     let mut part = vec![0f64; h * 2 * c];
     let pp = SendPtr(part.as_mut_ptr());
     cx.par.run(h, &|y: usize| {
+        #[expect(
+            clippy::redundant_locals,
+            reason = "capture the Send wrapper, not its raw pointer field"
+        )]
         let pp = pp;
         // SAFETY: row y's 2*c partial sums belong to this task.
         let (s, q) =
@@ -1486,6 +1503,10 @@ fn group_norm(x: &F, norm: &Norm, silu: bool, cx: &Ctx) -> F {
     let op = SendPtr(out.as_mut_ptr());
     let xd = x.data();
     cx.par.run(h, &|y: usize| {
+        #[expect(
+            clippy::redundant_locals,
+            reason = "capture the Send wrapper, not its raw pointer field"
+        )]
         let op = op;
         // SAFETY: row y of the output belongs to this task; src and dst are different buffers.
         unsafe {
@@ -1510,6 +1531,10 @@ fn group_norm_inplace(x: &mut F, norm: &Norm, silu: bool, cx: &Ctx) {
     let (c, h, w) = (x.c, x.h, x.w);
     let op = SendPtr(x.d.as_mut_ptr());
     cx.par.run(h, &|y: usize| {
+        #[expect(
+            clippy::redundant_locals,
+            reason = "capture the Send wrapper, not its raw pointer field"
+        )]
         let op = op;
         // SAFETY: row y belongs to this task; in place (src == dst).
         unsafe {
@@ -1547,6 +1572,7 @@ struct QF {
 impl QF {
     /// Buffers come from the pools with stale contents: `quantize` writes every slot, the
     /// out-of-row edge slots included.
+    #[expect(clippy::manual_is_multiple_of)]
     fn new(c: usize, h: usize, w: usize, cx: &Ctx) -> QF {
         assert!(c % I8_CHUNK == 0 && w % 8 == 0);
         QF {
@@ -1576,6 +1602,7 @@ impl QF {
 ///
 /// # Safety
 /// `src` valid for `npx*c` floats; `codes`/`scales` point at the row's region, owned by the caller.
+#[cfg_attr(not(target_arch = "aarch64"), expect(clippy::needless_range_loop))]
 unsafe fn quantize_px(
     src: *const f32,
     x0: usize,
@@ -1711,6 +1738,7 @@ fn quantize(x: &F, norm: Option<&Norm>, cx: &Ctx) -> QF {
 
 /// Shapes the int8 path takes: 3x3, input channels a multiple of 64, output channels a multiple
 /// of 8, width a multiple of 8.
+#[expect(clippy::manual_is_multiple_of)]
 fn i8_ok(conv: &Conv, w: usize) -> bool {
     conv.k == 3
         && conv.cin >= I8_CHUNK
@@ -1753,6 +1781,10 @@ fn conv_i8(conv: &Conv, q: &QF, up: bool, residual: Option<&F>, cx: &Ctx) -> F {
     let optr = SendPtr(out.as_mut_ptr());
     let (ph_ref, bias) = (&ph, &conv.b);
     cx.par.run(h, &|i: usize| {
+        #[expect(
+            clippy::redundant_locals,
+            reason = "capture the Send wrapper, not its raw pointer field"
+        )]
         let optr = optr;
         for (pi, p) in ph_ref.iter().enumerate() {
             let wm = &wq[pi];

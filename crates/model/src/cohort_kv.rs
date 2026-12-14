@@ -181,6 +181,7 @@ pub fn scan(d: usize, scale: f32, prefix: Kv<'_>, tails: &[Kv<'_>], q: &[u16]) -
 }
 
 #[cfg(test)]
+#[expect(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 

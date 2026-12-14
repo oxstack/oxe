@@ -1169,6 +1169,10 @@ fn thinking_follow_up_after_a_restart_resumes_the_exact_ram_checkpoint() {
 /// #213: GET /state-cache must not wait for a running generation (it holds the worker): it
 /// answers 409 "busy" at once instead of blocking until the generation ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "simulate contention while the request checks for a busy worker"
+)]
 async fn state_cache_status_reports_busy_instead_of_blocking() {
     let dir = tmp("p213-status-busy");
     let a = server_echo(&dir, vec![], 1 << 40);
@@ -1188,6 +1192,10 @@ async fn state_cache_status_reports_busy_instead_of_blocking() {
 /// #213 review: a poisoned worker mutex must not deadlock GET /state-cache (the guard inside the
 /// PoisonError is used for the recovery), and a held persist gate answers 409 at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "simulate contention while the request checks for a busy worker"
+)]
 async fn state_cache_status_survives_poisoned_worker_and_busy_gate() {
     let dir = tmp("p213-status-poison");
     let a = server_echo(&dir, vec![], 1 << 40);

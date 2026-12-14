@@ -9,6 +9,7 @@ use gguf::{Gguf, Header, TensorInfo};
 use int8_gemm::f16_to_f32;
 
 /// Block shapes from the first single block's tensor shapes.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn dims_from_header(h: &Header) -> Result<Dims, String> {
     let l1 = req(h, "single_blocks.0.linear1.weight")?;
     let l2 = req(h, "single_blocks.0.linear2.weight")?;
@@ -126,6 +127,7 @@ pub fn block_weights_f32(raw: &SingleBlockRaw) -> BlockWeightsF32 {
 
 /// Q8_0 dequantisation. Block = 2-byte little-endian half `d`, then 32 int8 codes (34 bytes);
 /// a row of `k` values is `k/32` blocks; value = `d * code`.
+#[expect(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
 pub fn dequant_q8_0(src: &[u8], rows: usize, k: usize) -> Vec<f32> {
     assert!(k % 32 == 0, "Q8_0 row length {k} is not a multiple of 32");
     let blocks = rows * (k / 32);
@@ -141,6 +143,7 @@ pub fn dequant_q8_0(src: &[u8], rows: usize, k: usize) -> Vec<f32> {
 /// Q8_0 quantisation (inverse of [`dequant_q8_0`]). Per 32-block: `d = amax/127` stored as a
 /// half; codes are `round(x / d_decoded)` clamped to [-127, 127]. An all-zero block gets `d = 0`
 /// and zero codes.
+#[expect(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
 pub fn quant_q8_0(rows_f32: &[f32], rows: usize, k: usize) -> Vec<u8> {
     assert!(k % 32 == 0, "Q8_0 row length {k} is not a multiple of 32");
     assert_eq!(rows_f32.len(), rows * k, "quant_q8_0 input length");
@@ -222,6 +225,7 @@ fn check_ty(t: &TensorInfo, want: &str) -> Result<(), String> {
 }
 
 /// Read a small norm tensor as f32; F32, F16 and BF16 are accepted.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn read_f32_vec(g: &Gguf, t: &TensorInfo, len: usize) -> Result<Vec<f32>, String> {
     let bytes = g.tensor_data(t);
     let out: Vec<f32> = match t.ty.name() {

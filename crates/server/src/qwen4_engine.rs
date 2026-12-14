@@ -941,6 +941,7 @@ impl Qwen4Mtp {
         cost.best_mtp(&self.cum_accept, cap).0
     }
 
+    #[expect(clippy::needless_range_loop)]
     fn observe(&mut self, drafted: usize, accepted: usize) {
         let d = drafted.min(self.cum_accept.len());
         for i in 0..d {
@@ -1286,7 +1287,7 @@ fn merge_history_into_candidate_tree(
             0.92f32,
             (if wide { 8usize } else { 4usize }).min(cap - 1),
         ),
-        HybridHintSource::Sam { min_match_tier } if min_match_tier == 3 => (
+        HybridHintSource::Sam { min_match_tier: 3 } => (
             0.80f32,
             0.86f32,
             (if wide { 6usize } else { 4usize }).min(cap - 1),
@@ -1301,7 +1302,7 @@ fn merge_history_into_candidate_tree(
             0.88f32,
             (if wide { 6usize } else { 4usize }).min(cap - 1),
         ),
-        HybridHintSource::Ngram { gram } if gram == 4 => (0.74f32, 0.84f32, 3usize.min(cap - 1)),
+        HybridHintSource::Ngram { gram: 4 } => (0.74f32, 0.84f32, 3usize.min(cap - 1)),
         HybridHintSource::Ngram { .. } => (0.62f32, 0.78f32, 2usize.min(cap - 1)),
         HybridHintSource::Ouroboros { match_tier } if match_tier >= 2 => (
             0.74f32,
@@ -1386,7 +1387,7 @@ fn merge_history_into_verify_tree(
             0.92f32,
             (if wide { 8usize } else { 4usize }).min(cap - 1),
         ),
-        HybridHintSource::Sam { min_match_tier } if min_match_tier == 3 => (
+        HybridHintSource::Sam { min_match_tier: 3 } => (
             0.80f32,
             0.86f32,
             (if wide { 6usize } else { 4usize }).min(cap - 1),
@@ -1401,7 +1402,7 @@ fn merge_history_into_verify_tree(
             0.88f32,
             (if wide { 6usize } else { 4usize }).min(cap - 1),
         ),
-        HybridHintSource::Ngram { gram } if gram == 4 => (0.74f32, 0.84f32, 3usize.min(cap - 1)),
+        HybridHintSource::Ngram { gram: 4 } => (0.74f32, 0.84f32, 3usize.min(cap - 1)),
         HybridHintSource::Ngram { .. } => (0.62f32, 0.78f32, 2usize.min(cap - 1)),
         HybridHintSource::Ouroboros { match_tier } if match_tier >= 2 => (
             0.74f32,
@@ -1426,12 +1427,10 @@ fn merge_history_into_verify_tree(
     let mut dep = [0u8; MAX_N];
     let mut surv = [0.0f32; MAX_N];
     let mut pinned = [false; MAX_N];
-    for i in 0..n {
-        toks[i] = tree.tokens[i];
-        par[i] = tree.parents[i];
-        dep[i] = tree.depth[i];
-        surv[i] = tree.survivals[i];
-    }
+    toks[..n].copy_from_slice(&tree.tokens[..n]);
+    par[..n].copy_from_slice(&tree.parents[..n]);
+    dep[..n].copy_from_slice(&tree.depth[..n]);
+    surv[..n].copy_from_slice(&tree.survivals[..n]);
     pinned[0] = true;
 
     let mut cur = 0usize;
@@ -1488,10 +1487,10 @@ fn merge_history_into_verify_tree(
                 if pinned[v] || has_child[v] {
                     continue;
                 }
-                if surv[v] + 1e-4 < s_new {
-                    if evict.is_none_or(|e| surv[v] < surv[e] || (surv[v] == surv[e] && v > e)) {
-                        evict = Some(v);
-                    }
+                if surv[v] + 1e-4 < s_new
+                    && evict.is_none_or(|e| surv[v] < surv[e] || (surv[v] == surv[e] && v > e))
+                {
+                    evict = Some(v);
                 }
             }
             if let Some(ev) = evict {
@@ -1861,7 +1860,7 @@ impl ToolCallJumpTable {
         add_rule("</function>", "</function>\n</tool_call>");
         add_rule("</parameter>", "</parameter>\n</function>\n</tool_call>");
         // Sort longest trigger first so `<tool_call>\n` matches before `<tool_call>`.
-        t.rules.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        t.rules.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         let fn_full = tok.encode("<tool_call>\n<function=", false, true);
         let tc_nl = tok.encode("<tool_call>\n", false, true);
@@ -2091,6 +2090,7 @@ fn should_chain_second_block_for_mode(
 /// Merge a SAM (`min>=2`) or PromptLookup N-gram continuation chain into a DFlash2 verify tree
 /// (`<= max_nodes <= DFLASH2_MAX_BLOCK`), keeping the result strictly topological and monotonic.
 #[cfg(test)]
+#[expect(clippy::field_reassign_with_default)]
 fn merge_history_into_dflash2_tree(
     tree: &mut model::dflash::DFlash2TreeDraft,
     hint_toks: &[u32],
@@ -3710,6 +3710,11 @@ impl Qwen4Engine {
     /// 5. Arm `ctx.set_verify_survival` for lossless Mid-Verify Lane Dropping, run tree/chain verify,
     ///    calibrate `spec_cost` on ALL verify steps (`s == 0` and `s > 0`), commit along `path`,
     ///    gather `dflash_taps` along `path[0..commit_m]`, and update live SAM + `WorkspaceSam`.
+    #[expect(
+        clippy::field_reassign_with_default,
+        clippy::manual_is_multiple_of,
+        clippy::type_complexity
+    )]
     fn run_dflash2_cycle(
         &mut self,
         triple: Option<&[u32; 16]>,
@@ -4934,6 +4939,7 @@ impl Qwen4Engine {
     /// Run one speculative cycle: arbitrates between O(1) prompt-lookup N-gram drafting,
     /// hybrid PromptLookup + MTP trees, and EAGLE-2 dynamic best-first `blk.40` MTP trees
     /// (with batched sibling `blk.40` calls and exact GDN+QSA tree verification).
+    #[expect(clippy::type_complexity)]
     fn run_spec_cycle(
         &mut self,
         triple: Option<&[u32; 16]>,
@@ -6170,6 +6176,7 @@ impl Engine for Qwen4Engine {
         }
         Ok(())
     }
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn load_state(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
         let expected = self
             .ctx
@@ -6335,6 +6342,7 @@ fn write_qwen4_snap(
 
 type Qwen4SnapRead = (Vec<u8>, Vec<u32>, Option<(Vec<u8>, Vec<f32>)>);
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn read_qwen4_snap(
     r: &mut dyn Read,
     expected_pos: usize,
@@ -6428,6 +6436,7 @@ fn warm_hint_bytes(pairs: &[(u16, u16)]) -> Vec<u8> {
     out
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn read_warm_hint_bytes(bytes: &[u8]) -> Result<Vec<(u16, u16)>> {
     if bytes.len() < 8 || &bytes[..4] != QWEN4_WARM_MAGIC {
         return Err(EngineError("Qwen4 warm hint: bad magic or header".into()));
@@ -6458,6 +6467,16 @@ fn read_warm_hint_bytes(bytes: &[u8]) -> Result<Vec<(u16, u16)>> {
 
 fn state_io_error(error: std::io::Error) -> EngineError {
     EngineError(format!("Qwen4 cache state: {error}"))
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+impl Qwen4Engine {
+    pub(crate) fn set_test_horizon(&mut self, enabled: bool) {
+        self.horizon = enabled;
+        let df = self.dflash2.as_mut().expect("requires DFlash2");
+        assert!(df.tree_enabled);
+        df.episodic.set_enabled(enabled);
+    }
 }
 
 #[cfg(all(test, feature = "flash-npu"))]
@@ -6841,6 +6860,7 @@ mod tests {
             fn spec_max_depth(&self) -> usize {
                 3
             }
+            #[expect(clippy::manual_is_multiple_of)]
             fn decode_spec(&mut self, t: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
                 self.win.invalidate();
                 self.spec_calls += 1;
@@ -7607,6 +7627,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::field_reassign_with_default)]
     fn hybrid_sam_ngram_dflash2_tree_merge_invariants() {
         let assert_tree_valid = |t: &model::dflash::DFlash2TreeDraft, anchor: u32, max_n: usize| {
             assert!(t.len >= 1 && t.len <= max_n);
@@ -7837,6 +7858,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::field_reassign_with_default)]
     fn hybrid_verify_tree_expands_to_16_nodes_with_workspace_sam() {
         let ws_store = std::sync::Arc::new(crate::workspace_sam::WorkspaceSamStore::new());
         let ws_key = crate::workspace_sam::WorkspaceSamKey::new(7, "workspace-16");
@@ -7992,6 +8014,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn qwen4_2d_tree_dp_hybrid_dflash2_ouroboros_sam_invariants() {
         let mut cost = Qwen4SpecCost::new();
         // Realistic post-L2-fix Qwen4 concave timings (ms).
@@ -8973,15 +8996,5 @@ mod tests {
             s_both.ends_with(" w4a8_moe=1 w8a8=w8a8-3p-swiglu"),
             "{s_both}"
         );
-    }
-}
-
-#[cfg(all(test, target_arch = "aarch64"))]
-impl Qwen4Engine {
-    pub(crate) fn set_test_horizon(&mut self, enabled: bool) {
-        self.horizon = enabled;
-        let df = self.dflash2.as_mut().expect("requires DFlash2");
-        assert!(df.tree_enabled);
-        df.episodic.set_enabled(enabled);
     }
 }

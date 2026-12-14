@@ -289,6 +289,7 @@ pub fn write_f32(path: &Path, v: &[f32]) -> Result<(), String> {
     std::fs::write(path, b).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn read_f32(path: &Path) -> Result<Vec<f32>, String> {
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if b.len() % 4 != 0 {

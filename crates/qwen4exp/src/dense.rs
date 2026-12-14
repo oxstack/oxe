@@ -84,6 +84,7 @@ fn is_dense(t: &Tensor) -> bool {
 }
 
 impl Dense {
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn load(s: &Shards, mode: DenseMode) -> Result<Dense, String> {
         let t0 = Instant::now();
         let ts: Vec<&Tensor> = s.tensors.iter().filter(|t| is_dense(t)).collect();

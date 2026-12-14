@@ -3,9 +3,9 @@
 //! [`HybridStub`] has the shape of the Flash state the store persists: a recurrent state (GDN-like,
 //! updated by every token, cannot be rewound) + one KV row per position (attention cells = positions)
 //! + the logits after the last token + an expert hot list, written in the same layout as
-//! `FlashEngine::save_state` (u64 compact length, i32 token history, compact bytes, logits, hot list).
-//! Its numerics are a deterministic function of the token sequence, so a load that restores anything
-//! but the exact state shows up as different logit bits.
+//!   `FlashEngine::save_state` (u64 compact length, i32 token history, compact bytes, logits, hot list).
+//!   Its numerics are a deterministic function of the token sequence, so a load that restores anything
+//!   but the exact state shows up as different logit bits.
 //!
 //! Checked: save -> load -> identical logits (bitwise) vs a cold engine; key mismatch -> miss (model,
 //! state layout / vocabulary, schedule, prefix); corrupt entries (bit flip, truncation, trailing bytes,
@@ -244,7 +244,7 @@ fn entries(dir: &std::path::Path, ext: &str) -> Vec<std::path::PathBuf> {
         .unwrap()
         .flatten()
         .map(|d| d.path())
-        .filter(|p| p.extension().map_or(false, |e| e == ext))
+        .filter(|p| p.extension().is_some_and(|e| e == ext))
         .collect()
 }
 

@@ -170,7 +170,7 @@ impl DFlashNpuShape {
 /// automatically when:
 /// - CPU would otherwise run uncompressed BF16 dot-products (`cpu_is_bf16 == true`), OR
 /// - `block_size >= 16` (`>= 50%` HMX tile utilization) on large backbones (`>= 200M` dense params),
-/// AND the target engine is not already holding a CDSP session (`!target_holds_npu`).
+///   AND the target engine is not already holding a CDSP session (`!target_holds_npu`).
 ///
 /// Callers can always override with `OXE_DFLASH_NPU=1` (or `w8`/`q4k`) for explicit testing.
 #[inline]
@@ -704,6 +704,7 @@ impl DFlashNpuEngine {
 
     /// Build a [`DFlashNpuEngine`] on any [`oxn::Backend`] (`oxn::emu::Emu` or `oxn::device::Device`).
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::needless_range_loop)]
     pub fn from_backend_gguf(
         backend: Box<dyn Backend>,
         g: &Gguf,
@@ -2887,8 +2888,7 @@ mod tests {
                 (p.extension().and_then(|s| s.to_str()) == Some("gguf")).then_some(p)
             })
         });
-        if q4_draft.exists() && q4_target.is_some() {
-            let tgt_p = q4_target.as_ref().unwrap();
+        if let (true, Some(tgt_p)) = (q4_draft.exists(), q4_target.as_ref()) {
             eprintln!("\n--- [1] Qwen4-35B-A3B-DFlash2-BF16 (T=8, 5L, d=2048, ff=6144) ---");
             let fc_k = 5 * 2048usize;
             let fake_taps: Vec<f32> = (0..64 * fc_k)

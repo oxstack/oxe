@@ -246,6 +246,7 @@ impl Cache {
     /// # Safety
     /// Control thread only.
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::manual_is_multiple_of)]
     pub unsafe fn lookup_protect_keep(
         &self,
         io: &IoQueue,
@@ -300,7 +301,7 @@ impl Cache {
                 io.push(Req {
                     class,
                     fd: self.sidecar_fd,
-                    buf: p.base.add(s * p.slot) as *mut u8,
+                    buf: p.base.add(s * p.slot),
                     len: p.slot as u32,
                     off: self.layout.offset(l, e),
                     state: &p.state[s],
@@ -438,7 +439,7 @@ impl Cache {
             io.push(Req {
                 class,
                 fd: self.sidecar_fd,
-                buf: ptr as *mut u8,
+                buf: ptr,
                 len: p.slot as u32,
                 off: self.layout.offset(l, e),
                 state: &p.state[v],
@@ -503,7 +504,7 @@ impl Cache {
                 io.push(Req {
                     class: ReqClass::Prefetch,
                     fd: self.sidecar_fd,
-                    buf: p.base.add(s * p.slot) as *mut u8,
+                    buf: p.base.add(s * p.slot),
                     len: p.slot as u32,
                     off: self.layout.offset(l, e),
                     state: &p.state[s],
@@ -563,7 +564,7 @@ impl Cache {
             io.push(Req {
                 class: ReqClass::Prefetch,
                 fd: self.sidecar_fd,
-                buf: ptr as *mut u8,
+                buf: ptr,
                 len: p.slot as u32,
                 off: self.layout.offset(l, e),
                 state: &p.state[v],

@@ -51,7 +51,8 @@ macro_rules! ffi_decls {
         }
         $(
             #[cfg(not(target_arch = "aarch64"))]
-            #[allow(unused_variables, clippy::missing_safety_doc, clippy::too_many_arguments)]
+            // Stubs mirror the C symbol names, including quantization suffixes.
+            #[allow(non_snake_case, unused_variables, clippy::missing_safety_doc, clippy::too_many_arguments)]
             $(#[$m])*
             pub unsafe fn $name($($arg: $ty),*) $(-> $ret)? {
                 panic!("kernels-sys: {} is an aarch64 kernel; this build has none (stub engine only)", stringify!($name))
@@ -652,6 +653,7 @@ impl ActType {
 }
 
 /// Quantise `x` into activation blocks of type `at` (`out` must hold `at.bytes(x.len())`).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn quantize_act(at: ActType, x: &[f32], out: &mut [u8]) {
     let k = x.len();
     assert!(out.len() >= at.bytes(k));
@@ -747,6 +749,7 @@ impl QType {
 
 /// Repack `nrows` row-major rows of length `k` into the interleaved layout the GEMV kernels
 /// expect (exactly ggml's `repack_<t>_to_<t>_<n>_bl` loop).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn repack(ty: QType, src: &[u8], dst: &mut [u8], nrows: usize, k: usize) {
     let bytes = nrows * ty.row_bytes(k);
     assert!(
@@ -776,6 +779,7 @@ pub fn repack_8x8(ty: QType, src: &[u8], dst: &mut [u8], nrows: usize, k: usize)
 }
 
 /// Quantise `x` (length multiple of 256) into q8_K blocks.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn quantize_q8k(x: &[f32], y: &mut [BlockQ8K]) {
     assert!(x.len() % QK_K == 0 && y.len() >= x.len() / QK_K);
     // SAFETY: y has x.len()/256 blocks; the C code writes exactly that many.
@@ -789,6 +793,7 @@ pub fn quantize_q8k(x: &[f32], y: &mut [BlockQ8K]) {
 /// `w` must point at `nc/nr * k/qk` readable interleaved blocks, `a` at `ty.act().bytes(k)`
 /// readable bytes and `out` at `nc` writable floats; `nc % nr == 0`, `k % qk == 0`.
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_raw(ty: QType, k: usize, out: *mut f32, w: *const u8, a: *const u8, nc: usize) {
     debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
     let (k, nc) = (k as c_int, nc as c_int);
@@ -864,6 +869,7 @@ unsafe fn wave6_decode(
 /// # Safety
 /// Same requirements as [`gemv_raw`].
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_1lane_raw(
     ty: QType,
     k: usize,
@@ -932,6 +938,7 @@ pub unsafe fn interleave_rows4_raw(at: ActType, rows: &[*const u8; 4], out: *mut
 /// # Safety
 /// As [`gemv_raw`], with `a` holding `nr/4` 4-row interleaved groups and `s` `nr` rows of stride `bs`.
 #[inline]
+#[expect(clippy::manual_is_multiple_of, clippy::too_many_arguments)]
 pub unsafe fn gemm_raw(
     ty: QType,
     k: usize,
@@ -969,6 +976,7 @@ pub fn gemm_tile_has(ty: QType) -> bool {
 /// # Safety
 /// As [`gemm_raw`].
 #[inline]
+#[expect(clippy::manual_is_multiple_of, clippy::too_many_arguments)]
 pub unsafe fn gemm_tile_raw(
     ty: QType,
     k: usize,
@@ -1018,6 +1026,7 @@ pub unsafe fn mmid_tile_pack_raw(rows: &[*const u8], k: usize, out: *mut u8) {
 /// `w` as [`gemv_raw`] for `nc` rows; `xq` from [`mmid_tile_pack_raw`] with `orow.len()` rows;
 /// each `orow[t]` must hold `nc` writable floats; `nc % 8 == 0`.
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn mmid_tile_raw(
     ty: QType,
     k: usize,
@@ -1051,6 +1060,7 @@ pub unsafe fn mmid_tile_raw(
 /// # Safety
 /// As [`gemm_raw`].
 #[inline]
+#[expect(clippy::manual_is_multiple_of, clippy::too_many_arguments)]
 pub unsafe fn gemm_mmid_raw(
     ty: QType,
     k: usize,
@@ -1089,6 +1099,7 @@ pub unsafe fn gemm_mmid_raw(
 ///
 /// # Safety
 /// As [`gemm_raw`].
+#[expect(clippy::too_many_arguments)]
 pub unsafe fn gemm_generic_raw(
     ty: QType,
     k: usize,
@@ -1148,6 +1159,7 @@ pub const fn vl_max_lanes_for(ty: QType) -> usize {
 /// # Safety
 /// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_q4k_lanes_raw(
     k: usize,
     outs: &[*mut f32],
@@ -1181,6 +1193,7 @@ pub unsafe fn gemv_q4k_lanes_raw(
 /// # Safety
 /// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_q5k_lanes_raw(
     k: usize,
     outs: &[*mut f32],
@@ -1210,6 +1223,7 @@ pub unsafe fn gemv_q5k_lanes_raw(
 /// # Safety
 /// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_q6k_lanes_raw(
     k: usize,
     outs: &[*mut f32],
@@ -1239,6 +1253,7 @@ pub unsafe fn gemv_q6k_lanes_raw(
 /// # Safety
 /// Same contract as [`gemv_lanes_raw`], with `outs.len() == acts.len()` in `1..=16`.
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_q80_lanes_raw(
     k: usize,
     outs: &[*mut f32],
@@ -1276,6 +1291,7 @@ pub unsafe fn gemv_q80_lanes_raw(
 /// `ty.act().bytes(k)` readable bytes, every `outs[l]` at `nc` writable floats (lanes must not
 /// overlap); `outs.len() == acts.len()`.
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_lanes_raw(
     ty: QType,
     k: usize,
@@ -1334,6 +1350,7 @@ pub fn gemv_lanes_has(ty: QType) -> bool {
 /// Greedy packed head, retaining only the first maximum per lane in row order.
 /// The caller provides 256 floats per lane, reused across vocabulary tiles.
 /// Returns false for unsupported lane counts or layouts.
+#[expect(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
 pub fn gemv_lanes_top1(
     ty: QType,
     k: usize,
@@ -1386,6 +1403,7 @@ pub fn gemv_lanes_top1(
 }
 
 /// Safe wrapper of [`gemv_raw`] over a repacked weight slice and activation bytes.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn gemv(ty: QType, k: usize, out: &mut [f32], w: &[u8], a: &[u8]) {
     let nc = out.len();
     assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
@@ -1395,6 +1413,7 @@ pub fn gemv(ty: QType, k: usize, out: &mut [f32], w: &[u8], a: &[u8]) {
 }
 
 /// The scalar `_generic` GEMV on the same interleaved layout (reference for tests).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn gemv_generic(ty: QType, k: usize, out: &mut [f32], w: &[u8], a: &[u8]) {
     let nc = out.len();
     assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
@@ -1414,6 +1433,7 @@ pub fn gemv_generic(ty: QType, k: usize, out: &mut [f32], w: &[u8], a: &[u8]) {
 }
 
 /// Row-major reference: dot of one un-repacked weight row with an activation row.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn vec_dot_generic(ty: QType, k: usize, row: &[u8], a: &[u8]) -> f32 {
     assert!(k % ty.qk() == 0 && row.len() >= ty.row_bytes(k) && a.len() >= ty.act().bytes(k));
     let mut s = 0f32;
@@ -1433,6 +1453,7 @@ pub fn vec_dot_generic(ty: QType, k: usize, row: &[u8], a: &[u8]) -> f32 {
 }
 
 /// Dequantise one row (`ggml_get_rows` -> `to_float`) of a supported embedding type.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn dequantize_row(ty: QType, src: &[u8], out: &mut [f32]) {
     let k = out.len();
     assert!(k % ty.qk() == 0 && src.len() >= ty.row_bytes(k));
@@ -1478,6 +1499,7 @@ pub mod ops {
         }
     }
     /// Quantize weighted RMSNorm directly, staging one block in caller scratch.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn rms_norm_mul_q8k(
         x: &[f32],
         w: &[f32],
@@ -1595,6 +1617,7 @@ mod tests;
 
 /// Scalar correctness oracle: native packed expert -> one temporary HMX tile.
 /// No allocation or resident format change. Not a performance implementation.
+#[expect(clippy::too_many_arguments)]
 pub fn native_expert_tile(
     ty: QType,
     src: &[u8],
@@ -1757,6 +1780,7 @@ mod native_expert_tests {
     }
 
     #[test]
+    #[expect(clippy::identity_op, clippy::needless_range_loop)]
     fn neon_quantize_mat_q8k_4x8_matches_generic_bitwise() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next_f32 = || -> f32 {

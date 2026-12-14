@@ -483,6 +483,7 @@ impl Schedule {
 impl Table {
     /// DP mask uses trie indices, bit zero is the committed root. Exact
     /// enumeration is diagnostic only and never runs on a decode hot path.
+    #[expect(clippy::too_many_arguments)]
     pub fn plan(
         &self,
         fast: bool,
@@ -1004,6 +1005,10 @@ mod tests {
             }
             fork.commit_tree(path.lanes());
             assert_eq!(kv(&fork), states[n - 1]);
+            #[expect(
+                clippy::manual_div_ceil,
+                reason = "retain the exact reference path length calculation"
+            )]
             let keep = (n + 1) / 2;
             if keep < n {
                 fork.commit(keep);
@@ -1208,6 +1213,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::field_reassign_with_default)]
     fn offline_profile_one_shot_and_request_commit() {
         let t = branch();
         let mut req = Request::new(binding(), 12);

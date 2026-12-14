@@ -81,6 +81,7 @@ pub struct FloatScratch {
 
 impl FloatStore {
     /// `prec` must be F16 or F32.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn new(heads: usize, hd: usize, n: usize, prec: AttnPrec) -> FloatStore {
         assert!(prec.is_float(), "FloatStore is for f16/f32 attention");
         assert!(hd % G == 0 && hd > 0 && n > 0);
@@ -111,6 +112,7 @@ impl FloatStore {
         self.heads.len()
     }
 
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn scratch(&self, key_chunk: usize) -> FloatScratch {
         assert!(key_chunk % G == 0 && key_chunk > 0);
         let kc_max = key_chunk.min(self.n_pad);
@@ -136,6 +138,7 @@ impl FloatStore {
     ///
     /// # Safety
     /// Element (t, 0..hd) of this buffer must be written by one thread only, with no concurrent reader.
+    #[expect(clippy::needless_range_loop)]
     unsafe fn put_tr(&self, buf: &AlignedBytes, t: usize, vals: &[f32]) {
         let hd = self.hd;
         assert!(t < self.n && vals.len() >= hd);

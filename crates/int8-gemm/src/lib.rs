@@ -249,6 +249,7 @@ pub struct Packed {
 
 impl Packed {
     /// All-zero codes and scales. `k % 8 == 0`, `chunk % 8 == 0`, `k % chunk == 0`.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn zeroed(n: usize, k: usize, chunk: usize) -> Packed {
         assert!(k > 0 && k % KS == 0, "k must be a positive multiple of 8");
         assert!(
@@ -323,6 +324,7 @@ impl Packed {
 
     /// Store ready-made codes for elements `[k0, k0 + codes.len())` of vector `v`, with one scale
     /// per chunk. `k0` and `codes.len()` are multiples of `chunk`.
+    #[expect(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
     pub fn set_codes(&mut self, v: usize, k0: usize, codes: &[i8], scales: &[f32]) {
         assert!(
             v < self.n
@@ -361,6 +363,7 @@ impl Packed {
     /// # Safety
     /// No other thread may read or write the same (vector, chunk) cells while this runs, and no
     /// `&[u8]`/`&[f32]` borrow of `data()`/`scales()` may be alive across the call.
+    #[expect(clippy::manual_is_multiple_of)]
     pub unsafe fn quantize_unsync(&self, v: usize, k0: usize, x: &[f32]) {
         assert!(
             v < self.n
@@ -414,6 +417,7 @@ impl Packed {
     /// Packed row `i` is source row `perm[i]` (`perm = None`: identity); `perm` may select a subset.
     /// `chunk == 32` keeps codes and scales verbatim (exact Q8_0). A larger chunk (multiple of 32)
     /// re-quantises each chunk of the decoded row to one scale: lossy, error <= scale/2 per weight.
+    #[expect(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
     pub fn from_q8_0(
         src: &[u8],
         n_src: usize,
@@ -498,6 +502,7 @@ fn check_pair(
 /// groups `tg` and the rows of the row groups `rg` (padded vectors included: they give 0).
 /// Loop order: token group outer (its `8*k` bytes are the L1 operand), row groups inner.
 /// Works for single-level and two-level (`w.sub`) weights; both follow the crate float contract.
+#[expect(clippy::too_many_arguments)]
 pub fn gemm(
     x: &Packed,
     w: &Packed,
@@ -575,6 +580,7 @@ pub fn gemm_rows1(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::manual_is_multiple_of)]
 fn gemm_two_level(
     x: &Packed,
     w: &Packed,
@@ -651,6 +657,7 @@ fn gemm_two_level(
 
 /// Scalar definition of the float contract (and the fallback for machines without i8mm).
 /// Same arguments and results as [`gemm`], bit for bit.
+#[expect(clippy::too_many_arguments)]
 pub fn gemm_ref(
     x: &Packed,
     w: &Packed,
@@ -709,6 +716,7 @@ fn padded_code(p: &Packed, v: usize, i: usize) -> i8 {
 /// `batch_groups`, computes the f32 block `[batch tokens][rows of rg]` (row-major, stride
 /// `rg.len()*8`) into `scratch`, and calls `sink(first_token, n_tokens_in_batch, block)`.
 /// `first_token` and the token count include padding tokens of the last group.
+#[expect(clippy::too_many_arguments)]
 pub fn gemm_blocked<S: FnMut(usize, usize, &[f32])>(
     x: &Packed,
     w: &Packed,

@@ -13,6 +13,7 @@ impl Rng {
         ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
     }
     /// Roughly normal (sum of 4 uniforms), occasionally a large outlier.
+    #[expect(clippy::manual_is_multiple_of)]
     fn act(&mut self) -> f32 {
         let g = self.unit() + self.unit() + self.unit() + self.unit();
         if self.next() % 97 == 0 {
@@ -46,6 +47,7 @@ fn abi() {
 }
 
 #[test]
+#[expect(clippy::excessive_precision)]
 fn f16_decode() {
     assert_eq!(f16_to_f32(0x3c00), 1.0);
     assert_eq!(f16_to_f32(0xc000), -2.0);
@@ -401,6 +403,7 @@ fn unsigned_kernel_matches_scalar() {
 }
 
 #[test]
+#[expect(clippy::useless_vec)]
 fn softmax_pack_matches_scalar() {
     let mut rng = Rng(71);
     for &kc in &[8usize, 64, 256] {

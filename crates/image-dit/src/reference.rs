@@ -372,6 +372,7 @@ pub(crate) fn rms_norm_scale(x: &mut [f32], scale: &[f32]) {
 
 /// Interleaved RoPE in place on one head. `pe` holds `[cos, -sin, sin, cos]` per pair
 /// (`pe.len() == x.len() / 2 * 4`).
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub(crate) fn rope(x: &mut [f32], pe: &[f32]) {
     for (pair, p) in x.chunks_exact_mut(2).zip(pe.chunks_exact(4)) {
         let (a, b) = (pair[0], pair[1]);
@@ -387,6 +388,7 @@ pub(crate) fn silu(a: f32) -> f32 {
 
 /// Dot product: 8 independent f32 lanes over the element index, lanes summed in f64 at the end.
 #[inline]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);

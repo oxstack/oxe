@@ -95,6 +95,7 @@ impl WeightSource for GgufSource<'_> {
             t.shape[0] as usize,
         ))
     }
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn f32(&self, name: &str) -> Result<(Vec<f32>, usize, usize), String> {
         let t = self
             .0
@@ -292,6 +293,7 @@ struct UnitLayout {
     perm: Vec<u32>,
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 fn unit_layout(
     rows: usize,
     chunk_out: usize,
@@ -528,6 +530,7 @@ impl ActAudit {
 }
 
 /// The audited f32 row of token `t`, when the activation kept one.
+#[expect(clippy::manual_is_multiple_of)]
 fn audit_row(audit: Option<&ActAudit>, t: usize) -> Option<Vec<f32>> {
     audit
         .filter(|_| t % AUDIT_TOKEN_STRIDE == 0)
@@ -545,6 +548,7 @@ impl ActBuf {
     ///
     /// # Safety
     /// One writer per (token, column range) at a time, and no reader while this runs (as `Packed::quantize_unsync`).
+    #[expect(clippy::manual_is_multiple_of)]
     unsafe fn put(&self, t: usize, k0: usize, row: &[f32]) {
         if let (Some(a), true) = (&self.npu, t < self.n_npu) {
             a.put(t, k0, row);
@@ -607,6 +611,7 @@ fn scan_values(vals: &[f32], nonfinite: &mut u64, max_abs: &mut f32) {
 }
 
 /// LayerNorm (no affine, eps 1e-6) + modulation of the `n` rows of `x` (`[n][h]`), into `dst`.
+#[expect(clippy::too_many_arguments)]
 fn norm_mod_quant(
     pool: &Pool,
     clk: &StageClock,
@@ -650,6 +655,7 @@ fn layer_norm_modulate(x: &[f32], shift: &[f32], scale: &[f32], out: &mut [f32])
 }
 
 /// Quantise rows `src[(off + t) * width ..][..width]`, t in 0..n, into columns `k0..k0+width` of `dst`.
+#[expect(clippy::too_many_arguments)]
 fn quant_rows(
     pool: &Pool,
     clk: &StageClock,
@@ -728,6 +734,7 @@ impl AttnStore {
     ///
     /// # Safety
     /// (head, q|k, token) must be written by one thread only, with no concurrent reader.
+    #[expect(clippy::too_many_arguments)]
     unsafe fn put_qk(
         &self,
         head: usize,
@@ -769,6 +776,7 @@ impl AttnStore {
     ///
     /// # Safety
     /// (head, token) must be written by one thread only, with no concurrent reader.
+    #[expect(clippy::needless_range_loop)]
     unsafe fn put_v(&self, head: usize, t: usize, row: &[f32]) {
         if let Some(fs) = &self.float {
             fs.put_v(head, t, row);
@@ -807,6 +815,7 @@ impl AttnStore {
 }
 
 /// int8 flash attention; writes `out[t * h + head * hd + d]` for all tokens (`h = heads * hd`).
+#[expect(clippy::needless_range_loop)]
 fn attention(pool: &Pool, store: &AttnStore, key_chunk: usize, out: &mut [f32]) {
     if let Some(fs) = &store.float {
         return attention_float(pool, fs, store.hd, key_chunk, out);
@@ -951,6 +960,7 @@ fn attention_float(pool: &Pool, fs: &FloatStore, hd: usize, key_chunk: usize, ou
 // ------------------------------------------------------------------------------------------
 
 #[inline]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let main = n - n % 8;
@@ -1155,6 +1165,7 @@ impl<'p> FastModel<'p> {
     /// accelerator in model order (per double block: img qkv, img proj, img mlp.0, img mlp.2, txt ...;
     /// then per single block: linear1, linear2). A linear that fits the budget runs on the accelerator
     /// and gets no CPU copy; every other linear is packed for the CPU as before.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn from_source_npu(
         src: &dyn WeightSource,
         pool: &'p Pool,
@@ -1413,9 +1424,7 @@ impl<'p> FastModel<'p> {
     /// The token-row split of a call over `n` tokens of the linear `lin_npu` (None: unsplit, or a CPU linear).
     /// Used by both the activation allocation and the run, so that they cannot disagree.
     fn split_of(&self, lin_npu: Option<&NpuLinear>, n: usize) -> Option<(usize, usize)> {
-        if lin_npu.is_none() {
-            return None;
-        }
+        lin_npu?;
         row_split(self.npu.as_ref()?.cpu_rows_pct(), n)
     }
 
@@ -1706,6 +1715,7 @@ impl<'p> FastModel<'p> {
 
     // Frozen 37da7f0 row-wise oracle; compiled only for delivery regression tests.
     #[cfg(test)]
+    #[expect(clippy::too_many_arguments)]
     fn deliver_units_legacy<F>(
         &self,
         ul: &UnitLinear,

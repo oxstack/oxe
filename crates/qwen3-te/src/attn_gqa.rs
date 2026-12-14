@@ -10,9 +10,9 @@
 //! key-ordered `acc[d] += w * v[d]` (Rust never contracts a multiply-add, so no FMA appears in either).
 //! The result is therefore independent of the group size and thread count, and tests compare bits.
 
-use crate::cpu::{dot, par_ranges, SendPtr};
+use crate::cpu::{par_ranges, SendPtr};
 
-/// [`dot`] of `G` query rows against one key row: per query exactly `dot(q[g], k)`.
+/// [`crate::cpu::dot`] of `G` query rows against one key row: per query exactly `dot(q[g], k)`.
 #[inline(always)]
 fn dots<const G: usize>(q: [&[f32]; G], k: &[f32]) -> [f32; G] {
     let len = k.len();
@@ -94,6 +94,10 @@ fn run<const G: usize>(
     // items are kv-head major like the reference's head-major order; long (late) queries are spread
     // over the threads the same way
     par_ranges(kv_heads * n, threads, |items| {
+        #[expect(
+            clippy::redundant_locals,
+            reason = "capture the Send wrapper, not its raw pointer field"
+        )]
         let op = op;
         let mut p = vec![0f32; G * n];
         let mut acc = vec![0f32; G * hd];

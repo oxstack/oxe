@@ -461,6 +461,7 @@ impl QuestSubPageIndex {
     /// indices for `kvh` using Quest `4×64` sub-page bounding-box upper-bound recall.
     ///
     /// Always pins chunk `0` (`pos < 4` attention sinks) and the last 3 recency chunks!
+    #[expect(clippy::too_many_arguments)]
     pub fn select_top_mid_chunks(
         &self,
         kvh: usize,
@@ -1268,6 +1269,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn quest_outward_i8_bounding_box_upper_bounds_all_tokens_and_oxeblk02_roundtrip() {
         let nkv = 2usize;
         let hd = 128usize;

@@ -79,6 +79,7 @@ pub fn round_activation(arith: Arith, wt: WType, x: &mut [f32]) {
 
 /// `quantize_row_q8_0` (ARM NEON) then dequantise: per 32 values, `d = amax / 127` (f32),
 /// `q = round_half_even(x * (1/d))`, stored scale `f16(d)`; each value becomes `q * f16(d)`.
+#[expect(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
 pub fn round_q8_0(x: &mut [f32]) {
     assert!(
         x.len() % 32 == 0,
@@ -172,6 +173,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::excessive_precision)]
     fn bf16_rounds_to_nearest_even() {
         assert_eq!(f32_to_bf16_bits(1.0), 0x3f80);
         // 1 + 2^-8 is halfway between bf16 1.0 and 1 + 2^-7: even -> 1.0

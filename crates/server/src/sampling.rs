@@ -43,6 +43,7 @@ impl SamplingParams {
     }
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn argmax(logits: &[f32]) -> u32 {
     let mut best = 0usize;
     let mut bv = f32::NEG_INFINITY;
@@ -203,6 +204,10 @@ fn select_top_k_logits(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
 ///   prunes only dead tail tokens (`(l - max) / T < -60`) that contribute `0.0` in `f64`.
 /// - `top_k <= 0 && top_p < 1.0`: skips `exp()` on dead logits (`l < max - 45`) and collects only
 ///   the nucleus tail (`l >= max - 16`) unless the distribution is unusually flat.
+#[expect(
+    clippy::neg_cmp_op_on_partial_ord,
+    reason = "negated comparisons preserve the sampler’s behavior for unordered logits"
+)]
 fn build_filtered_candidates(logits: &[f32], p: &SamplingParams, cand: &mut Vec<(u32, f32)>) {
     cand.clear();
     if logits.is_empty() {

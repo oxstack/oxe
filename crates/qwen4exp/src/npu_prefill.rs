@@ -98,6 +98,7 @@ pub(crate) fn w8a8_prepare_config() -> oxn::wfmt::W8a8Config {
 /// Pick a valid Wave 11B W8A8 `k_blk` dividing both `k` and `kc` whose VTCM footprint fits
 /// `vtcm_bytes`. Keeps `k_blk = cfg.k_blk` (512) so 3-pass signed 24-bit HMX readouts
 /// (`512 * 127 * 127 = 8,258,048 < 2^23`) are mathematically wrap-proof on correlated rows.
+#[expect(clippy::manual_is_multiple_of)]
 fn pick_w8a8_k_blk(
     k: usize,
     kc: usize,
@@ -625,7 +626,7 @@ pub fn pack_hot_slabs_into_bufs(
             for (bi, &cap) in buf_lens.iter().enumerate() {
                 if used[bi] + need <= cap {
                     let slack = cap - (used[bi] + need);
-                    if best_bin.map_or(true, |(_, bs)| slack < bs) {
+                    if best_bin.is_none_or(|(_, bs)| slack < bs) {
                         best_bin = Some((bi, slack));
                     }
                 }
@@ -656,6 +657,7 @@ pub fn pack_hot_slabs_into_bufs(
 ///
 /// Returns `(hot_n, per_layer_chunks)` where `per_layer_chunks[rel_l]` is a list of
 /// `(buf_idx, byte_offset, slot_count)` runs summing to `hot_n`.
+#[expect(clippy::type_complexity)]
 pub fn pack_hot_slots_across_bufs(
     layer_slot_bytes: &[usize],
     max_slots_per_layer: usize,
@@ -816,6 +818,7 @@ impl WeightRows for GgufWeightRows<'_> {
     fn shape(&self) -> (usize, usize) {
         (self.o, self.k)
     }
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
         if row >= self.o || dst.len() != self.k {
             return Err("qwen4-npu: row index or output size mismatch".into());
@@ -918,6 +921,7 @@ impl WeightRows for InterleavedSwigluWeightRows<'_> {
 /// shared-expert projections (`ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`), and HyperConnection
 /// projections (`hc_attn_down/up`, `hc_ffn_down/up`) — all Q8_0 multiples of 32 (~1.88 GiB W8 total,
 /// fitting inside the 2.56 GiB single-PD budget).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn is_candidate_tensor(t: &TensorInfo) -> bool {
     if t.shape.len() != 2 || !t.name.starts_with("blk.") {
         return false;
@@ -970,6 +974,7 @@ pub fn is_candidate_tensor(t: &TensorInfo) -> bool {
 /// Selects only the 5 dense projections executed in `blk.40` catch-up (`eh_proj`, `hc_attn_down`,
 /// `hc_attn_up`, `attn_k`, `attn_v` — ~14.9 MiB W8 total), leaving draft-only `n=1` projections
 /// on CPU to avoid wasting DMA-heap or startup packing time.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn is_mtp_catchup_candidate(t: &TensorInfo) -> bool {
     if t.shape.len() != 2 || !t.name.starts_with("blk.40.") {
         return false;
@@ -2757,6 +2762,7 @@ impl Qwen4NpuPrefill {
             .collect()
     }
 
+    #[expect(clippy::type_complexity)]
     fn spawn_async_worker(
         ctx: Arc<Mutex<NpuCtx>>,
     ) -> (
@@ -3709,8 +3715,7 @@ impl Qwen4NpuPrefill {
         kv_q8: bool,
     ) -> bool {
         if !self.has_qsa_attn()
-            || n_rows < 32
-            || n_rows > 0xffff
+            || !(32..=0xffff).contains(&n_rows)
             || n_kv == 0
             || n_kv > 0xffff
             || heads == 0
@@ -4098,6 +4103,7 @@ impl Qwen4NpuPrefill {
     /// Construct an emulated `Qwen4NpuPrefill` with multi-session fused `16 MiB` `x+y+d` MoE
     /// staging for crate-internal unit tests.
     #[cfg(test)]
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     pub(crate) fn open_for_fused_moe_test(caps: u32, staging_w_bytes: usize) -> Box<Self> {
         let pd_usage = Arc::new(PdUsage::new(1));
         let backend: Box<dyn Backend> = Box::new(BoundedBackend {
@@ -4396,6 +4402,7 @@ impl Qwen4NpuPrefill {
     /// fused producers (`fg_hc_post_norm_inject_op` / `fg_hc_post_ffn_norm_inject_op`).
     /// Zeroes any trailing partial 32-token tile on `ith == 0` when `t % 32 != 0`, then releases
     /// `(act_ptr, overflow_ptr)` to all `nth` threads via `self.mt_bar`.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn acquire_direct_act_mt(
         &self,
         xn_key: usize,
@@ -4503,6 +4510,9 @@ impl Qwen4NpuPrefill {
 
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
+    // Keep the exact reciprocal and split ln(2) literals used by the NEON range reduction.
+    #[allow(clippy::approx_constant)]
+    #[allow(clippy::excessive_precision)]
     unsafe fn neon_sigmoid_f32x4(
         x: core::arch::aarch64::float32x4_t,
     ) -> core::arch::aarch64::float32x4_t {
@@ -4513,6 +4523,7 @@ impl Qwen4NpuPrefill {
             vdupq_n_f32(80.0),
         );
         let n = vrndnq_f32(vmulq_f32(z, vdupq_n_f32(1.4426950408889634)));
+        // Cody-Waite LN2_HI (0x3f317200) must stay truncated to pair with LN2_LO below.
         let r = vfmsq_f32(
             vfmsq_f32(z, n, vdupq_n_f32(0.693145751953125)),
             n,
@@ -4534,6 +4545,7 @@ impl Qwen4NpuPrefill {
     }
 
     #[inline(always)]
+    #[expect(clippy::too_many_arguments)]
     unsafe fn fuse_hc4_strip(
         x0: *const f32,
         x1: *const f32,
@@ -4601,6 +4613,7 @@ impl Qwen4NpuPrefill {
     /// `mixed[d, tok] = 0.25 * sum_{s=0..4} xn[d, s, tok] * sigmoid(gate[s * embd + d, tok])`.
     /// Unpacks 4 × 32×32 tiles (16 KiB total) inside L1 cache so the 16 MiB `gate` tensor
     /// is never materialized in DRAM. Uses dynamic atomic tile work-stealing when `next` is `Some`.
+    #[expect(clippy::manual_is_multiple_of)]
     fn unpack_hc_mix_slice(
         out: &NpuOut,
         embd: usize,
@@ -4999,6 +5012,7 @@ impl Qwen4NpuPrefill {
     /// Cooperative zero-spawn multi-thread NPU eval driven by ggml's `nth` worker threads
     /// synchronized with a lock-free cache-line-padded `SpinBarrier` (eliminating 4x Mutex/Condvar
     /// futex cycles per NPU call). Workers yield during thread 0's `ctx.run` to avoid DRAM contention.
+    #[expect(clippy::too_many_arguments)]
     fn eval_mt(
         &self,
         name: &str,
@@ -5197,6 +5211,7 @@ impl Qwen4NpuPrefill {
     /// Cooperative async launch: all `nth` ggml threads pack `x -> NpuAct` in parallel, then thread 0
     /// hands `(lin, act)` to the persistent `qwen4-npu-rpc` worker thread and returns immediately so
     /// all `nth` CPU cores can run independent CPU graph ops in true hardware parallel with Hexagon HMX.
+    #[expect(clippy::too_many_arguments)]
     fn launch_mt(
         &self,
         name: &str,
@@ -5880,6 +5895,7 @@ impl Qwen4NpuPrefill {
 
     /// Synchronous fused in-VTCM `hc_down -> scale*SiLU -> hc_up` + L1-hot `hc_pre_gated` unpack.
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::manual_is_multiple_of)]
     fn eval_hc_chain_mix_mt(
         &self,
         down_name: &str,
@@ -6180,6 +6196,7 @@ impl Qwen4NpuPrefill {
     /// otherwise packs `xn` across `nth` threads into the free ping-pong buffer BEFORE draining
     /// any in-flight HMX op. Caller completes via `wait_hc_mix_mt`.
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::manual_is_multiple_of)]
     fn launch_hc_chain_mt(
         &self,
         down_name: &str,
@@ -7420,6 +7437,7 @@ unsafe extern "C" fn npu_direct_act_cb(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 unsafe extern "C" fn npu_qsa_ready_cb(
     layer_il: c_int,
     n_rows: i64,
@@ -7448,6 +7466,7 @@ unsafe extern "C" fn npu_qsa_ready_cb(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 unsafe extern "C" fn npu_qsa_cb(
     layer_il: c_int,
     n_rows: i64,
@@ -10706,6 +10725,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::int_plus_one, clippy::needless_range_loop)]
     fn qwen4_3sess_hot_tier_850mib_cap_zero_leak_po2_slabs() {
         // Real Qwen4-35B-A3B 40-layer LUT4_IQ4_XS geometry (1,720,320 B = 1.64 MiB/expert).
         let iq4_slot = oxn::moe_matrix_bytes(oxn::MOE_KIND_LUT4_IQ4_XS, 512, 2048) * 2
@@ -10824,6 +10844,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::int_plus_one)]
     fn qwen4_4sess_hot_tier_850mib_cap_achieves_15_to_19_slots_per_layer() {
         // Real Qwen4-35B-A3B 40-layer LUT4_IQ4_XS geometry (1,720,320 B = 1.64 MiB/expert).
         let iq4_slot = oxn::moe_matrix_bytes(oxn::MOE_KIND_LUT4_IQ4_XS, 512, 2048) * 2
@@ -11557,6 +11578,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn v0515_wave10b_qwen4_qsa_d256_kv_q8_and_f16_parity() {
         // Construct a 2-session emulated Qwen4NpuPrefill with Wave 10B `CAP_ATTN | CAP_ATTN_V2`
         // and verify `D=256, H=16, H_kv=2, GQA=8` multi-threaded (`nth=4`) causal QSA for both:
@@ -12834,6 +12856,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::assertions_on_constants)]
     fn v0518_device_session_slab_plan_2pd_128m_64m_and_full_staging() {
         let plan = default_device_session_slab_plan(None);
         let pos_1_128 = plan

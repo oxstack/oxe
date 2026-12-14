@@ -18,6 +18,7 @@ impl Trace {
         Trace::parse(&text)
     }
 
+    #[expect(clippy::type_complexity)]
     pub fn parse(text: &str) -> Result<Trace, String> {
         let mut lines = text.lines();
         let head = lines.next().ok_or("empty trace")?;

@@ -1863,8 +1863,7 @@ fn prepare_model(
     let engine = model
         .arguments
         .windows(2)
-        .filter(|pair| pair[0] == "--engine")
-        .next_back()
+        .rfind(|pair| pair[0] == "--engine")
         .map_or("oxe", |pair| pair[1].as_str());
     // Match oxe-server's automatic native dispatch as well as explicit
     // catalogs. A shard's file size alone can omit most of the backbone.
@@ -2049,8 +2048,7 @@ fn inject_npu_env_if_needed(
 ) {
     let npu_mode = arguments
         .windows(2)
-        .filter(|pair| pair[0] == "--oxe-npu-prefill")
-        .next_back()
+        .rfind(|pair| pair[0] == "--oxe-npu-prefill")
         .map(|pair| pair[1].trim().to_ascii_lowercase());
     let wants_device = matches!(
         npu_mode.as_deref(),

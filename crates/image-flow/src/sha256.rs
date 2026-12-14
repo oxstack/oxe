@@ -16,6 +16,7 @@ const H0: [u32; 8] = [
 ];
 
 /// SHA-256 digest of `data`.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = H0;
     let bit_len = (data.len() as u64).wrapping_mul(8);

@@ -189,6 +189,7 @@ fn type_table_round_trips_names() {
 
 /// A GGUF image with one kv (`general.alignment` if given) and one tensor `t` of `shape`,
 /// type `ty`, data offset `offset`, followed by `data` bytes of tensor data.
+#[expect(clippy::manual_is_multiple_of)]
 fn crafted(
     n_tensors: u64,
     align: Option<u64>,
@@ -216,7 +217,7 @@ fn crafted(
     while b.len() % 32 != 0 {
         b.push(0);
     }
-    b.extend(std::iter::repeat(0u8).take(data));
+    b.extend(std::iter::repeat_n(0u8, data));
     b
 }
 

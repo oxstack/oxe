@@ -338,6 +338,7 @@ pub struct Engine<'a> {
 }
 unsafe impl Sync for Engine<'_> {}
 
+#[expect(clippy::manual_is_multiple_of)]
 fn part(n: usize, nt: usize, t: usize, align: usize) -> (usize, usize) {
     assert!(n % align == 0, "{n} rows not a multiple of {align}");
     let b = n / align;
@@ -550,6 +551,7 @@ impl<'a> Engine<'a> {
         unsafe { self.head(c, ts, t0) };
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn end_phase(
         &self,
         c: &mut Ctx,
@@ -672,6 +674,10 @@ impl<'a> Engine<'a> {
         }
     }
 
+    #[expect(
+        clippy::manual_clamp,
+        reason = "preserve min/max NaN handling and the exact rounding constants"
+    )]
     unsafe fn gdn_core(&self, c: &Ctx, ts: &mut Ts, lw: &LayerW, gi: usize) {
         let (tid, nt) = (c.tid, c.nthreads);
         let qkv = self.qkv.r();
@@ -934,6 +940,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Thread 0: cache lookups for layer l (demand) and the lookahead prefetch.
+    #[expect(clippy::needless_range_loop)]
     unsafe fn control_lookups(&self, l: usize, tok: usize) {
         let stamp = tok as u64 + 1;
         let truth = &self.trace.decode[tok];
