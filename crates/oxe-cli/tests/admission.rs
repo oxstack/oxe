@@ -186,6 +186,13 @@ fn admission_report_scales_kv_with_ctx() {
     );
     assert!(kv(&q) < kv(&a));
     assert_eq!(q["launch"]["kv_type"], "kv8");
+    let mixed = report(&path, &["--ctx", "1024", "--oxe-kv-quant", "q4_0"]);
+    assert_eq!(mixed["launch"]["kv_type"], "k8v4");
+    assert_eq!(kv(&mixed) * 68, kv(&q) * 52);
+    assert_eq!(
+        value_of(&words(&mixed), "--oxe-kv-quant").as_deref(),
+        Some("q4_0")
+    );
     std::fs::remove_dir_all(dir).ok();
 }
 

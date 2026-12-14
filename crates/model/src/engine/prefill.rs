@@ -606,6 +606,9 @@ pub(super) struct Pf {
     /// holds: the engine's n_ctx, or the fa2 cutoff (PFA_MIN_KV, or PREFILL-POLICY's auto cutoff;
     /// at most n_ctx) when built for fa2
     cap: usize,
+    /// High-water position reached by prefill with this allocation. Zero-filled
+    /// vectors can stay demand-paged beyond it, even after a KV reset.
+    written_cap: usize,
     /// built for PREFILL-LONG fa2 (f16 KV, no trace / f32 reference): attention units whose last
     /// token's padded n_kv exceeds `cap` (the cutoff) run `pfattn::Tile`, the others the tiled kernel
     fa2: bool,
@@ -1066,6 +1069,14 @@ fn max_act(k: usize) -> usize {
 }
 
 impl Pf {
+    pub(super) fn written_ctx_bytes(&self, d: &ModelDesc, path: pfattn::PfPath) -> usize {
+        if self.written_cap == 0 {
+            return 0;
+        }
+        self.nth
+            .saturating_mul(pf_ctx_bytes(d, self.written_cap, self.att_tt, path))
+    }
+
     /// `n_ctx`: positions of the context-sized thread scratch ([`pf_scratch_cap`]); `fa2`: also
     /// the fa2 unit scratch (the caller passes the capped size then).
     #[allow(clippy::too_many_arguments)]
@@ -1104,6 +1115,7 @@ impl Pf {
             lub: AtomicUsize::new(UBATCH),
             dyn_split: std::sync::atomic::AtomicBool::new(false),
             cap: n_ctx,
+            written_cap: 0,
             fa2,
             fa2x: AtomicUsize::new(0),
             pfg,
@@ -1234,7 +1246,7 @@ impl Pf {
                         zs: vec![0.0; hv],
                         iscr: vec![0; d.n_expert],
                         kv8s: if kv.any8() {
-                            Kv8Scratch::new(d.head_dim, att_tt * (d.n_head / d.n_head_kv))
+                            Kv8Scratch::new(kv, d.head_dim, att_tt * (d.n_head / d.n_head_kv))
                         } else {
                             Kv8Scratch::empty()
                         },
@@ -2871,7 +2883,7 @@ impl<'a> Engine<'a> {
                 pfg,
             )));
         }
-        let pf: &Pf = guard.as_ref().unwrap();
+        let pf = guard.as_deref_mut().unwrap();
         pf.mask.store(mask, Relaxed);
         pf.fa2x.store(
             self.pf_fa2x().map_or(0, |xp| xp.fold << 16 | xp.ch),
@@ -2916,6 +2928,7 @@ impl<'a> Engine<'a> {
             p += chunk.len();
             self.pos.store(p, Relaxed);
         }
+        pf.written_cap = pf.written_cap.max(p.min(pf.cap));
         self.pend[2].store(0, Relaxed); // M3.1: no verify to commit after a prefill
         best
     }
@@ -5172,20 +5185,20 @@ impl<'a> Engine<'a> {
                         ops::fp32_to_fp16(kn, self.kcache.at(at..at + hd));
                     }
                 }
-                if self.kv.v8() {
-                    // int8 V: one Q8_0 row per (KV head, position), from the f32 projection
+                if self.kv.packed_v() {
+                    // Packed V: one quantized row per (KV head, position), from the f32 projection
                     for kvh in 0..nkv {
                         let at = self.v8row(ai, kvh, pos);
-                        kv8::quant_row(
+                        self.kv.pack_v(
                             pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd),
-                            self.vcache8.at(at..at + kv8::row_bytes(hd)),
+                            self.vcache8.at(at..at + self.kv.packed_v_bytes(hd)),
                         );
                     }
                 }
             }
         }
         // V^T cache write in 32-position cache-line blocks (NEON 8×8 FP32->FP16 transpose on aarch64).
-        if !self.kv.v8() {
+        if !self.kv.packed_v() {
             #[cfg(feature = "f32-reference")]
             let has_ref = self.f32_reference.is_some();
             #[cfg(not(feature = "f32-reference"))]
@@ -6310,11 +6323,12 @@ impl<'a> Engine<'a> {
                         }
                         q0 = q1;
                     }
-                } else if self.kv.v8() {
-                    // int8 V rows of positions [0, n32): all head dims, one Q8_0 block at a time
+                } else if self.kv.packed_v() {
+                    // Packed V rows of positions [0, n32): all head dims, one 32-value block at a time
                     for bi in 0..hd / kv8::QK {
                         let (r0, r1) = (bi * kv8::QK, (bi + 1) * kv8::QK);
-                        kv8::outputs_q8(
+                        kv8::outputs_packed(
+                            self.kv,
                             self.vcache8.ptr_at(self.v8row(ai, kvh, 0)),
                             hd,
                             r0,
@@ -7822,7 +7836,7 @@ impl<'a> Engine<'a> {
     #[cfg(feature = "npu-prefill")]
     #[inline]
     fn npu_attn_kv_q8(&self, npu: &crate::npu_prefill::Prefill) -> bool {
-        self.kv.k8() && self.kv.v8() && npu.supports_attn_v2()
+        self.kv == KvType::KV8 && npu.supports_attn_v2()
     }
 
     /// Cooperatively populate prefix KV positions `[0..p0)` into Wave 10 `attn_kv` staging:
@@ -7849,7 +7863,8 @@ impl<'a> Engine<'a> {
         let ai = self.att_index[l];
         let kv_len = nkv * self.n_ctx * hd;
         let k8 = self.kv.k8();
-        let v8 = self.kv.v8();
+        assert_ne!(self.kv, KvType::K8V4, "mixed KV uses CPU attention");
+        let v8 = self.kv.packed_v();
         let rb = kv8::row_bytes(hd);
         const PBLK: usize = 32;
         let n_pblk = p0.div_ceil(PBLK);
@@ -7970,7 +7985,9 @@ impl<'a> Engine<'a> {
         let ai = self.att_index[l];
         let kv_len = nkv * self.n_ctx * hd;
         let k8 = self.kv.k8();
-        let v8 = self.kv.v8();
+        #[cfg(feature = "npu-prefill")]
+        assert!(npu_stage.is_none() || self.kv != KvType::K8V4);
+        let v8 = self.kv.packed_v();
         let rb = kv8::row_bytes(hd);
         let wqn = q_norm.map(|id| self.ws.get(id).f32_slice());
         let wkn = k_norm.map(|id| self.ws.get(id).f32_slice());
@@ -8219,7 +8236,10 @@ impl<'a> Engine<'a> {
                             for kvh in 0..nkv {
                                 let v_src = pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
                                 let at = self.v8row(ai, kvh, pos);
-                                kv8::quant_row(v_src, self.vcache8.at(at..at + rb));
+                                self.kv.pack_v(
+                                    v_src,
+                                    self.vcache8.at(at..at + self.kv.packed_v_bytes(hd)),
+                                );
                                 #[cfg(feature = "npu-prefill")]
                                 if let Some(ns) = npu_stage {
                                     if ns.staging.kv_q8 {
@@ -8373,7 +8393,10 @@ impl<'a> Engine<'a> {
                         for kvh in 0..nkv {
                             let v_src = pf.vr.s(t * kvw + kvh * hd..t * kvw + (kvh + 1) * hd);
                             let at = self.v8row(ai, kvh, pos);
-                            kv8::quant_row(v_src, self.vcache8.at(at..at + rb));
+                            self.kv.pack_v(
+                                v_src,
+                                self.vcache8.at(at..at + self.kv.packed_v_bytes(hd)),
+                            );
                             #[cfg(feature = "npu-prefill")]
                             if let Some(ns) = npu_stage {
                                 if ns.staging.kv_q8 {

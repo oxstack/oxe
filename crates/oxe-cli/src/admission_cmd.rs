@@ -31,8 +31,9 @@ Print JSON allocation bounds from the model header without loading model weights
   --draft, --draft-max, --draft-n N  Enable speculation and set its draft depth
   --draft-model, -md PATH|none     Select a companion DFlash/DSpark draft GGUF (or none to disable auto-discovery)
   --oxe-npu-prefill MODE           NPU prefill offload (auto, device, emu, none)
+  --oxe-kv-quant TYPE              Select f16 (oxe only), q8_0 or mixed q4_0
   --cache-type-k, -ctk TYPE         Set the key cache format (f16 or q8_0)
-  --cache-type-v, -ctv TYPE         Set the value cache format (f16 or q8_0)
+  --cache-type-v, -ctv TYPE         Set the value cache format (f16, q8_0 or q4_0 with q8_0 keys)
   --mtp-head PATH                  Select a separate MTP head
   --mtp-tune PATH                  Accept a server MTP tuning file
   --margin-bytes B                 Set the extra allocation margin in bytes
@@ -106,6 +107,7 @@ struct Parsed {
     draft_model: Option<String>,
     npu_prefill: Option<String>,
     ubatch: Option<usize>,
+    kv_quant: Option<String>,
     cache_k: Option<String>,
     cache_v: Option<String>,
     mtp_head: Option<String>,
@@ -204,6 +206,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 p.npu_prefill = Some(v);
             }
             "--ubatch-size" | "-ub" => p.ubatch = Some(number(flag, &v)?),
+            "--oxe-kv-quant" => {
+                if !matches!(v.as_str(), "f16" | "q8_0" | "q4_0") {
+                    return Err(format!("invalid --oxe-kv-quant {v}"));
+                }
+                p.kv_quant = Some(v);
+            }
             "--cache-type-k" | "-ctk" => p.cache_k = Some(v),
             "--cache-type-v" | "-ctv" => p.cache_v = Some(v),
             "--mtp-head" => p.mtp_head = Some(v),
@@ -231,9 +239,10 @@ fn kv_type(k: &str, v: &str) -> Result<KvType, String> {
         ("q8_0", "f16") => KvType::K8,
         ("f16", "q8_0") => KvType::V8,
         ("q8_0", "q8_0") => KvType::KV8,
+        ("q8_0", "q4_0") => KvType::K8V4,
         (k, v) => {
             return Err(format!(
-                "--cache-type-k {k} / --cache-type-v {v}: oxe supports f16 and q8_0"
+                "--cache-type-k {k} / --cache-type-v {v}: oxe supports f16, q8_0 and Q8_0 K with Q4_0 V"
             ))
         }
     })
@@ -258,6 +267,7 @@ fn qwen4_report(
     ctx: Option<usize>,
     margin: Option<u64>,
 ) -> Result<Value, String> {
+    let mut kv_quant = None;
     let mut ubatch_opt: Option<usize> = None;
     let mut draft_model: Option<String> = None;
     let mut spec_disabled = false;
@@ -266,6 +276,10 @@ fn qwen4_report(
     while let Some(flag) = options.next() {
         match flag.as_str() {
             "--json" => (),
+            "--oxe-kv-quant" => match options.next().map(String::as_str) {
+                Some(v @ ("q8_0" | "q4_0")) => kv_quant = Some(v),
+                _ => return Err("Qwen4 KV requires q8_0 or q4_0".into()),
+            },
             "--model" | "-m" | "--ctx" | "--ctx-size" | "-c" | "--engine" | "--margin-bytes"
             | "--oxe-npu-go-file" => {
                 options.next();
@@ -353,12 +367,13 @@ fn qwen4_report(
     };
     let ubatch = ubatch_opt.unwrap_or(if resolved_npu.is_some() { 2048 } else { 256 });
 
-    // Ten attention layers: Q8_0 K and V (2 x 256 each, 34 B per 32-element block)
+    // Ten attention layers: Q8_0 K and Q8_0 or Q4_0 V (2 x 256 each)
     // and compact pooled F16 indexer keys (128 * 2 / 4 = 64 B/pos; raw tail ring is 8 KiB/layer).
     // Reserve scratch for the bounded ubatch, attention mask and indexer, graph arenas,
     // recurrent state and snapshots. When DFlash2 is active, Qwen4 skips loading `blk.40` MTP
     // (-593 MiB) and loads DFlash2 (+160 MiB) = net -433 MiB RSS savings.
-    let kv = 10 * (2 * (2 * 256 / 32 * 34) + 128 * 2 / 4);
+    let v_block = if kv_quant == Some("q4_0") { 18 } else { 34 };
+    let kv = 10 * (2 * 256 / 32 * (34 + v_block) + 128 * 2 / 4);
     let workspace = qwen4_workspace_bytes(ctx, has_dflash2);
     let admission_weights = weights.admission_resident_bytes();
     let weights_note = if has_dflash2 {
@@ -380,6 +395,9 @@ fn qwen4_report(
         "--session-ram-bytes".to_string(),
         "0".to_string(),
     ];
+    if let Some(v) = kv_quant {
+        arguments.extend(["--oxe-kv-quant".into(), v.into()]);
+    }
     if spec_disabled {
         arguments.extend(["--spec-type".into(), "none".into()]);
     } else if let Some(ref draft) = companion_draft {
@@ -447,7 +465,13 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     };
     let cache_k = p.cache_k.unwrap_or_else(|| "f16".into());
     let cache_v = p.cache_v.unwrap_or_else(|| "f16".into());
-    let kv = kv_type(&cache_k, &cache_v)?;
+    let kv = match p.kv_quant.as_deref() {
+        Some(v) => KvType::parse(v).ok_or("invalid --oxe-kv-quant")?,
+        None if cache_k == "f16" && cache_v == "f16" => {
+            KvType::for_model(&model::desc::ModelDesc::from_header(&g.header)?)?
+        }
+        None => kv_type(&cache_k, &cache_v)?,
+    };
 
     // no --ctx: the model's own context_length (stated in the report), never a made-up size
     let (ctx, ctx_source) = match p.ctx {
@@ -561,7 +585,9 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     } else if resolved_npu.is_some() {
         arguments.extend(["--ubatch-size".into(), "2048".into()]);
     }
-    if kv != KvType::F16 {
+    if let Some(v) = p.kv_quant {
+        arguments.extend(["--oxe-kv-quant".into(), v]);
+    } else if cache_k != "f16" || cache_v != "f16" {
         arguments.extend([
             "--cache-type-k".into(),
             cache_k,

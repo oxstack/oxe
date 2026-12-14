@@ -3397,6 +3397,7 @@ impl<E: Engine> Worker<E> {
         if prompt.len() >= n_ctx {
             return Err(GenError::ExceedContext(prompt.len(), n_ctx));
         }
+        self.engine.admit_request(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
@@ -3462,6 +3463,7 @@ impl<E: Engine> Worker<E> {
                 "an ephemeral request is not sliced".into(),
             )));
         }
+        self.engine.admit_request(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
         self.engine.set_fast_mode(FastMode::Strict);

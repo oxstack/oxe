@@ -235,6 +235,14 @@ impl Engine<'_> {
             }
         }
         self.ibar(ctx);
+        if tid == 0 {
+            for s in seqs {
+                for ln in s.lane_start..s.lane_end {
+                    let pos = s.kv.pos0 + (ln - s.lane_start);
+                    self.decode_hwm_pos[ln].record_rows(pos + 1, padded_n_kv(pos, self.n_ctx));
+                }
+            }
+        }
         if ts.tmp.len() < nl * group {
             ts.tmp.resize(nl * group, 0.);
         }

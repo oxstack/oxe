@@ -13,7 +13,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--fast-alias
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
-  [--oxe-kv-quant q8_0|q4_0 (Qwen4 KV cache quant: default q8_0; q4_0 keeps K in Q8_0 and quantizes V to Q4_0 to halve V-cache RAM)]
+  [--oxe-kv-quant f16|q8_0|q4_0 (f16 only on oxe, q4_0 uses Q8_0 K + Q4_0 V, lossy)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
   [--spec-type draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, 1-7 dspark/dflash2)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
@@ -305,7 +305,7 @@ fn main() {
     let mut oxe_npu_prefill: Option<String> = None;
     let mut oxe_npu_go_file: Option<String> = None;
     let mut oxe_gpu_prefill: Option<String> = None;
-    let mut oxe_kv_v_q4 = false;
+    let mut kv_quant = None;
     let mut oxe_idle_release_secs: u64 = 0;
     let mut ubatch = model::engine::UBATCH;
     let mut ubatch_set = false;
@@ -731,14 +731,11 @@ fn main() {
             "--oxe-gpu-prefill" => oxe_gpu_prefill = Some(need(i)),
             "--oxe-kv-quant" => {
                 let v = need(i);
-                match v.as_str() {
-                    "q8_0" => oxe_kv_v_q4 = false,
-                    "q4_0" => oxe_kv_v_q4 = true,
-                    _ => {
-                        eprintln!("oxe-server: --oxe-kv-quant {v:?}: expected q8_0 or q4_0");
-                        std::process::exit(2);
-                    }
+                if !matches!(v.as_str(), "f16" | "q8_0" | "q4_0") {
+                    eprintln!("oxe-server: --oxe-kv-quant {v:?}: expected f16, q8_0 or q4_0");
+                    std::process::exit(2);
                 }
+                kv_quant = Some(v);
             }
             "--oxe-idle-release-secs" => {
                 let v = need(i);
@@ -971,9 +968,14 @@ fn main() {
         eprintln!("oxe-server: --oxe-gpu-prefill needs engine=qwen4 (feature flash)");
         std::process::exit(2);
     }
-    if oxe_kv_v_q4 && !(engine == "qwen4" && cfg!(feature = "flash")) {
-        eprintln!("oxe-server: --oxe-kv-quant q4_0 needs engine=qwen4 (feature flash)");
-        std::process::exit(2);
+    if let Some(v) = kv_quant.as_deref() {
+        if engine == "oxe" {
+            cache_k = if v == "f16" { "f16" } else { "q8_0" }.into();
+            cache_v = v.into();
+        } else if engine != "qwen4" || v == "f16" || !cfg!(feature = "flash") {
+            eprintln!("oxe-server: unsupported --oxe-kv-quant {v} for engine={engine}");
+            std::process::exit(2);
+        }
     }
     // B1: API key (fails closed: a named but unusable key file stops the server)
     let api_key_file = api_key_file.or_else(|| {
@@ -1426,12 +1428,13 @@ fn main() {
                 ("q8_0", "f16") => "k8",
                 ("f16", "q8_0") => "v8",
                 ("q8_0", "q8_0") => "kv8",
+                ("q8_0", "q4_0") => "k8v4",
                 (k, v) => {
-                    eprintln!("--cache-type-k {k} / --cache-type-v {v}: oxe supports f16 and q8_0");
+                    eprintln!("--cache-type-k {k} / --cache-type-v {v}: oxe supports f16, q8_0 and Q8_0 K with Q4_0 V");
                     std::process::exit(2)
                 }
             };
-            if kv != "f16" {
+            if kv != "f16" || kv_quant.is_some() {
                 std::env::set_var("OXE_KV_TYPE", kv);
                 eprintln!("oxe-server: KV cache {kv} (K {cache_k}, V {cache_v})");
             }
@@ -1439,7 +1442,18 @@ fn main() {
                 "oxe-server: engine switches: {}",
                 model::engine::effective_switches()
             );
-            #[allow(unused_mut)] // mutated only under feature "npu-prefill"
+            let free = server::oxe_engine::OxeEngine::launch_headroom(
+                std::path::Path::new(&requested_model),
+                n_ctx,
+                sess.session_ram,
+                cpus.len(),
+                pcpus.as_ref().map_or(cpus.len(), Vec::len),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("oxe engine: {e}");
+                std::process::exit(1)
+            });
+            #[allow(unused_mut)]
             let mut eng = server::oxe_engine::OxeEngine::open_head(
                 std::path::Path::new(&requested_model),
                 head.as_deref(),
@@ -1453,6 +1467,11 @@ fn main() {
                 eprintln!("oxe engine: {e}");
                 std::process::exit(1)
             });
+            eng.admit_launch(free, sess.session_ram, head.as_deref())
+                .unwrap_or_else(|e| {
+                    eprintln!("oxe engine: {e}");
+                    std::process::exit(1)
+                });
             // CI-TRUTH: draft-mtp asked for on a model without a usable MTP block runs without
             // speculation (the engine warned); no tune table either, /props reports the fallback
             let (depth, table) = if eng.spec_fallback().is_some() {
@@ -1657,7 +1676,7 @@ fn main() {
                 &extra_vocab_ids,
                 qwen4_npu_mode,
                 oxe_gpu_prefill.as_deref(),
-                oxe_kv_v_q4,
+                kv_quant.as_deref() == Some("q4_0"),
                 qwen4_draft_path,
             ) {
                 Ok(eng) => eng,
