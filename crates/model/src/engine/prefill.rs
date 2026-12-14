@@ -1741,6 +1741,7 @@ enum DualAttnPlan {
 #[cfg(feature = "npu-prefill")]
 #[allow(clippy::too_many_arguments)]
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 fn dual_npu_hybrid_splits(
     n_a: usize,
     n_b: usize,
@@ -1852,6 +1853,7 @@ fn dual_npu_hybrid_splits(
 #[cfg(any(test, feature = "npu-prefill"))]
 #[allow(clippy::too_many_arguments)]
 #[inline]
+#[expect(clippy::manual_is_multiple_of)]
 pub(crate) fn dual_ua_gpu_token_split_with_override(
     n_a: usize,
     p0: usize,
@@ -2090,6 +2092,7 @@ fn is_test_force_vk_dual(addr: usize) -> bool {
 fn d_qkv_units_ok(op: &Dense) -> bool {
     d_qkv_units_ok_w(&op.w)
 }
+#[expect(clippy::manual_is_multiple_of)]
 fn d_qkv_units_ok_w(w: &WeightRef) -> bool {
     !w.is_f32() && CU % 16 == 0
 }
@@ -2436,7 +2439,6 @@ unsafe fn vt_fp32_to_fp16_block(
                 }
             }
         }
-        return;
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -2770,6 +2772,7 @@ impl<'a> Engine<'a> {
         self.prefill_impl(pool, tokens, ubatch, None, false, true);
     }
 
+    #[expect(clippy::manual_is_multiple_of)]
     fn prefill_impl<P: Team + ?Sized>(
         &self,
         pool: &P,
@@ -3728,6 +3731,7 @@ impl<'a> Engine<'a> {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn dense(
         &self,
         pf: &Pf,
@@ -4678,6 +4682,7 @@ impl<'a> Engine<'a> {
         }
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn pf_attention(
         &self,
         ctx: &mut Ctx,
@@ -6106,6 +6111,7 @@ impl<'a> Engine<'a> {
     /// attention, or `gpu_kvh..nkv` when executing concurrently with Adreno GPU on `0..gpu_kvh`).
     /// Writes strictly to `pf.o` query-head columns `[kvh_range.start * group .. kvh_range.end * group)`.
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::needless_range_loop)]
     fn pf_attention_tiled_head_range(
         &self,
         pf: &Pf,
@@ -7287,6 +7293,12 @@ impl<'a> Engine<'a> {
         skipped.len()
     }
 
+    #[expect(
+        clippy::excessive_precision,
+        clippy::manual_clamp,
+        clippy::manual_is_multiple_of,
+        reason = "keep routing arithmetic and NaN handling identical to decode"
+    )]
     fn pf_moe(&self, ctx: &mut Ctx, pf: &Pf, ts: &mut PfThread, l: usize, rows: Rows) {
         let d = &self.plan.desc;
         let layer = &self.plan.layers[l];
@@ -8464,6 +8476,11 @@ impl<'a> Engine<'a> {
     }
 
     #[cfg(feature = "npu-prefill")]
+    #[expect(
+        clippy::excessive_precision,
+        clippy::manual_clamp,
+        reason = "preserve min/max NaN handling and the exact rounding constants"
+    )]
     fn pf_moe_route_range(
         &self,
         pf: &Pf,
@@ -10503,8 +10520,8 @@ impl<'a> Engine<'a> {
     /// Wave 9 (W9-2) + v0.5.13 Track 1B + Wave 10: Run `uA att_prep` for `l_target` (skipping
     /// `q16`/`q8` for GPU/NPU-owned rows, and in Wave 10 `NpuHybrid` staging `attn_kv[0..p0+n_a)`
     /// + optional `Q/(Gate)[q_gpu_a..n_a)` in the SAME NEON RoPE pass!) and async-launch Adreno
-    /// `slot 0` (`0..nkv`, `[0..q_gpu_a)`).
-    /// Returns `(q_gpu_a, ua_prepared, ua_npu_staged, ua_use_cpu_tail)` — identical across all worker threads.
+    ///   `slot 0` (`0..nkv`, `[0..q_gpu_a)`).
+    ///   Returns `(q_gpu_a, ua_prepared, ua_npu_staged, ua_use_cpu_tail)` — identical across all worker threads.
     #[cfg(feature = "npu-prefill")]
     #[allow(clippy::too_many_arguments)]
     fn pf_dual_launch_ua_vk_slot0(
@@ -12046,6 +12063,7 @@ impl<'a> Engine<'a> {
     /// AND `uB FFN(L) || uA Attn(L+1)` while preserving 100% bit-exact causal KV ordering.
     #[cfg(feature = "npu-prefill")]
     #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::manual_is_multiple_of)]
     fn pf_layer_dual(
         &self,
         ctx: &mut Ctx,
@@ -15737,6 +15755,7 @@ impl<'a> Engine<'a> {
     // ------------------------------------------------------------ head
 
     /// Output norm and head of x row `r` (one row: the decode computation).
+    #[allow(clippy::needless_range_loop)]
     fn pf_head(&self, ctx: &mut Ctx, pf: &Pf, ts: &mut PfThread, r: usize) {
         let d = &self.plan.desc;
         let de = d.n_embd;
@@ -16051,6 +16070,7 @@ impl<'a> Engine<'a> {
     /// softmax and V accumulation in position order, output rounded to f32. Bit for bit
     /// [`crate::fused_ref::ref_attn_f64`] over the widened rows ([`Engine::kv_head_f32`]), read in
     /// place (no O(n_ctx) f32 copy per unit). `s`: scratch of at least `npos`.
+    #[expect(clippy::needless_range_loop)]
     pub(crate) fn pf_ref_head(
         &self,
         ai: usize,
@@ -17322,6 +17342,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::manual_is_multiple_of)]
     fn v0513_t1b_dualpipe_ua_ub_token_split_bit_exact_parity() {
         // Verify full DualPipe `uA` (`slot 0` [0..q_gpu_a) || CPU [q_gpu_a..n_a)) +
         // `uB` (`slot 1` [0..q_gpu_b) || CPU [q_gpu_b..n_b)) parity on MiniCPM5 (F16 gated GQA16)

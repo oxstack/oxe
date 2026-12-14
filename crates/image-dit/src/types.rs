@@ -31,6 +31,7 @@ impl Dims {
         mlp: 9216,
     };
 
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn check(&self) {
         assert_eq!(self.heads * self.head_dim, self.hidden);
         assert!(self.head_dim % 2 == 0);

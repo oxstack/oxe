@@ -87,6 +87,7 @@ enum Kind {
 }
 
 impl Case {
+    #[expect(clippy::manual_is_multiple_of, clippy::needless_late_init)]
     fn new(n_ctx: usize, pos0: usize, kind: Kind, seed: u64) -> Case {
         let last = pos0 + TT - 1;
         assert!(n_ctx % 256 == 0 && last < n_ctx);

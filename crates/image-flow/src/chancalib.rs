@@ -128,6 +128,7 @@ pub fn eq_scale(mag: &[f32], alpha: f32) -> Vec<f32> {
 /// `chunk` positions, channels taken in `order` and divided by `div` before quantisation (and
 /// multiplied back after). `bal` is the per-channel magnitude of the balanced measure.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::manual_is_multiple_of)]
 pub fn quant_error_with(
     x: &[f32],
     n: usize,
@@ -207,6 +208,7 @@ impl OperandPlan {
 }
 
 /// Plan one operand: magnitudes from `calib`, decision on the held-out rows `hold` (`n_hold` rows).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn plan_operand(
     name: &str,
     calib: &ChanAccum,
@@ -322,6 +324,7 @@ pub fn record(chunk: usize, slack: f64, plans: &[OperandPlan], sources: &[String
 
 /// Read back a permutation / scale from a record operand (validated: a real permutation of `0..h`,
 /// finite positive scales), for the pack-time application and for tests.
+#[expect(clippy::type_complexity)]
 pub fn operand_transform(
     op: &Value,
 ) -> Result<(usize, Option<Vec<u32>>, Option<Vec<f32>>), String> {

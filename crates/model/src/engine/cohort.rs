@@ -91,6 +91,7 @@ pub(super) fn group_by_image(
 }
 
 impl Engine<'_> {
+    #[expect(clippy::needless_range_loop)]
     pub(super) fn cohort_attention(
         &self,
         ctx: &mut Ctx,

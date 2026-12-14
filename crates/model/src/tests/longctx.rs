@@ -347,6 +347,7 @@ fn long_ctx_memory_table_of_ornith_and_qwen36() {
 /// Exact attention of one query in f64 over stored K / V rows (`k(p)`, `v(p)` give the f32 values
 /// a read of position p sees); `p16`: round the normalised probabilities to f16 first, as the
 /// engine's tiled decode (and ggml's non-flash attention) does. Returns (output, prob of `needle`).
+#[expect(clippy::needless_range_loop, clippy::too_many_arguments)]
 fn attn64(
     q: &[f32],
     n: usize,
@@ -425,6 +426,7 @@ fn rel_l2(a: &[f64], b: &[f64]) -> f64 {
 /// table (LONG-CTX-DESIGN.md); the asserts are loose bounds that catch a broken quantiser or a
 /// context-dependent blow-up, not a quality verdict (O-62 KLD decides that on the real model).
 #[test]
+#[expect(clippy::type_complexity)]
 fn long_ctx_int8_vs_f16_attention_error_vs_f64() {
     let hd = 256;
     let scale = 1.0 / (hd as f64).sqrt();

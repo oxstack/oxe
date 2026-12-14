@@ -212,6 +212,7 @@ unsafe fn compress_blocks_arm_sha2(state: &mut [u32; 8], blocks: &[u8]) {
         }};
     }
 
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     for chunk in blocks.chunks_exact(64) {
         let p = chunk.as_ptr();
         let orig_s0 = s0;
@@ -300,6 +301,7 @@ fn compress_block_scalar(state: &mut [u32; 8], b: &[u8]) {
     }
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn compress_blocks(state: &mut [u32; 8], blocks: &[u8]) {
     #[cfg(target_arch = "aarch64")]
     {
@@ -889,6 +891,7 @@ fn model_of(identity: &str) -> Option<&str> {
 /// Header of an entry: Some(tokens) if it belongs to `identity`, plus the state's (length, checksum) of an `OXEPFX02` entry (None:
 /// an `OXEPFX01` entry, which has neither).
 /// `file_len` bounds every count before it sizes an allocation (a corrupt or crafted header is a miss).
+#[expect(clippy::type_complexity)]
 fn read_header_v(
     r: &mut dyn Read,
     identity: &str,
@@ -1121,9 +1124,8 @@ mod v055_prefix_sam_tests {
         let mut eng_warm = StubEngine::new(1024, 256, 255, vec![]);
         st.load_and_seed(&mut eng_warm, &prompt, 64, Some(&scope))
             .unwrap();
-        assert_eq!(
+        assert!(
             scope.try_draft_min_avail(&prompt[20..28], 6, 4, 15, &mut draft),
-            true,
             "cold restart PrefixStore::load must immediately seed WorkspaceSam for SAM-15 hits"
         );
         assert_eq!(&draft[..15], &prompt[28..43]);
@@ -1132,6 +1134,7 @@ mod v055_prefix_sam_tests {
     }
 
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn hw_sha256_matches_fips_vectors_and_scalar_across_all_boundaries() {
         // FIPS 180-4 standard vectors
         assert_eq!(

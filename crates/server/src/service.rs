@@ -843,6 +843,7 @@ impl<E: Engine> State<E> {
 
     /// HISTORY-REWRITE: keep the history turns this request fed as rendered (see `EchoStore::adopt`);
     /// the file appends run after the store's mutex is released, with NVMe fsync in the background.
+    #[expect(clippy::type_complexity)]
     fn echo_adopt(
         &self,
         prompt: &[Token],
@@ -1940,6 +1941,7 @@ pub fn valid_hint(h: &str) -> bool {
 /// other session names, the live and parked RAM state that is its own, the legacy stores' entries.
 /// Returns (freed bytes, RAM states, legacy entries, its hint hash); the echo records are the
 /// caller's. 400 "unknown session" for an id with no manifest.
+#[expect(clippy::type_complexity)]
 fn purge_session<E: Engine>(
     w: &mut crate::generate::Worker<E>,
     sid: &str,

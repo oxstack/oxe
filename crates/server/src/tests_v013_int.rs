@@ -9,13 +9,18 @@
 //!   (deep <-> max, tiled <-> fa2, other arith knobs) are kept for budget / TTL eviction.
 
 use crate::cache::PRIO_CUT;
+#[cfg(target_arch = "aarch64")]
 use crate::engine::Engine;
+#[cfg(target_arch = "aarch64")]
 use crate::oxe_engine::OxeEngine;
-use crate::state_store::{chain, snap_key, Identity, Manifest, SnapRef, StateStore, BLOCK};
+use crate::state_store::Identity;
+#[cfg(target_arch = "aarch64")]
+use crate::state_store::{chain, snap_key, Manifest, SnapRef, StateStore, BLOCK};
 use crate::tests_state::tmp;
 use crate::tests_state_v013::{body, srv};
 use serde_json::json;
 use std::io::{Read, Write};
+#[cfg(target_arch = "aarch64")]
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -122,6 +127,7 @@ fn http_forwards_the_turn_kind_to_the_ledger_only() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn engine(model: &Path, cache: &Path, fa2: bool) -> OxeEngine {
     let n = std::thread::available_parallelism()
         .map(|v| v.get())

@@ -163,10 +163,12 @@ impl<'a> Partials<'a> {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn mixed_groups_match_independent_full_dots() {
         for format in [ActType::Q8K, ActType::Q8_0] {
             let weights: Vec<_> = (0..512 * 7).map(|i| (i * 113 + 1) as i8).collect();
@@ -285,6 +287,7 @@ mod packed_tests {
     use super::*;
     use crate::{gemv_q4k_lanes_raw, quantize_act};
 
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn check(nl: usize, rows: usize, reps: usize) {
         let k = 2048;
         let mut seed = 101u32;

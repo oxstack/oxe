@@ -780,7 +780,7 @@ fn thread_json(k: &KDef, r: &ThreadResult) -> (Value, f64, Option<f64>, Option<f
         "ops_per_cycle_at_os_freq": opt(osf),
         "inst_per_cycle_at_os_freq": opt(ipc(osf)),
         "os_khz_median": opt(khz),
-        "pmu_cycles": if r.cycles_err.is_none() { json!("perf_event cycles (user)") } else { json!(format!("unavailable (errno {})", r.cycles_err.unwrap())) },
+        "pmu_cycles": if let Some(errno) = r.cycles_err { json!(format!("unavailable (errno {errno})")) } else { json!("perf_event cycles (user)") },
         "samples": r.samples.iter().map(|s| json!({
             "secs": r3(s.secs * 1e3) / 1e3, "gops": r3(s.rate() / 1e9), "cycles": s.cycles, "os_khz": s.khz,
         })).collect::<Vec<_>>(),

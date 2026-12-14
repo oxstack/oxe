@@ -34,6 +34,7 @@ pub fn par_ranges(n: usize, threads: usize, f: impl Fn(Range<usize>) + Sync) {
 
 /// Fixed-order dot product: 8 lane partial sums, then the lanes left to right, then the tail.
 #[inline]
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     let mut acc = [0f32; 8];
@@ -67,6 +68,10 @@ pub fn gemm_f32(m: &Mat, x: &[f32], n: usize, y: &mut [f32], threads: usize) -> 
     let yp = SendPtr(y.as_mut_ptr());
     let err = std::sync::Mutex::new(None::<String>);
     par_ranges(o.div_ceil(RB), threads, |blocks| {
+        #[expect(
+            clippy::redundant_locals,
+            reason = "capture the Send wrapper, not its raw pointer field"
+        )]
         let yp = yp;
         let mut w = vec![0f32; RB * k];
         for b in blocks {
@@ -96,6 +101,7 @@ pub fn gemm_f32(m: &Mat, x: &[f32], n: usize, y: &mut [f32], threads: usize) -> 
 
 /// ggml `quantize_row_q8_0` (Arm NEON flavour): `d = amax / 127` stored as fp16, codes
 /// `round_ties_even(x / d)` computed with the f32 `1/d` (not the rounded fp16 d).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn quantize_q8_0(x: &[f32], d: &mut [f32], q: &mut [i8]) {
     let nb = x.len() / 32;
     debug_assert!(x.len() % 32 == 0 && d.len() == nb && q.len() == x.len());
@@ -142,6 +148,10 @@ pub fn gemm_q8(m: &Mat, x: &[f32], n: usize, y: &mut [f32], threads: usize) -> R
     let rb = QType::Q8_0.row_bytes(k);
     let yp = SendPtr(y.as_mut_ptr());
     par_ranges(o, threads, |rows| {
+        #[expect(
+            clippy::redundant_locals,
+            reason = "capture the Send wrapper, not its raw pointer field"
+        )]
         let yp = yp;
         let mut wd = vec![0f32; nb];
         let mut wqv = vec![0i8; k];
@@ -241,6 +251,10 @@ pub fn attention(
     let (qd, kd) = (heads * hd, kv_heads * hd);
     let op = SendPtr(out.as_mut_ptr());
     par_ranges(heads * n, threads, |items| {
+        #[expect(
+            clippy::redundant_locals,
+            reason = "capture the Send wrapper, not its raw pointer field"
+        )]
         let op = op;
         let mut p = vec![0f32; n];
         let mut acc = vec![0f32; hd];

@@ -86,6 +86,7 @@ impl From<WFmt> for DenseWFmt {
 impl DenseWFmt {
     /// Bytes for one 32-row output strip across `kc` reduction columns.
     /// For `W8A8`, `kc` must be a multiple of `k_blk`; for native quant formats, `kc % 256 == 0`.
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn strip_bytes(self, kc: usize) -> usize {
         match self {
             DenseWFmt::W8 => WFmt::W8.strip_bytes(kc),
@@ -293,6 +294,7 @@ pub fn w4a8_moe_env_mode() -> W4a8MoeMode {
 /// Quantize one row `src` (`len == k`) to MSE-optimal symmetric 4-bit `q in [-7, +7]` with one
 /// coarse FP32 scale across all `k` elements, writing into one 32-row `OXN_MOE_W_W4A8` strip
 /// (`strip.len() == (k/32)*512 + 256`) at row lane `nl in 0..32`.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn pack_moe_w4a8_strip_row(strip: &mut [u8], nl: usize, src: &[f32], k: usize) {
     debug_assert!(nl < TILE);
     debug_assert!(k > 0 && k % 64 == 0);
@@ -361,6 +363,7 @@ pub fn pack_moe_w4a8_strip_row(strip: &mut [u8], nl: usize, src: &[f32], k: usiz
 
 /// Pack row-major FP32 matrix `w[o, k]` into Wave 12 `OXN_MOE_W_W4A8` layout
 /// (`(o / 32)` strips of `(k / 32) * 512 + 256` bytes each).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn pack_moe_w4a8_from_f32(dst: &mut [u8], w: &[f32], o: usize, k: usize) {
     assert!(o > 0 && o % TILE == 0, "w4a8_moe: o={o} not % 32");
     assert!(k > 0 && k % 64 == 0, "w4a8_moe: k={k} not % 64");
@@ -379,6 +382,7 @@ pub fn pack_moe_w4a8_from_f32(dst: &mut [u8], w: &[f32], o: usize, k: usize) {
 /// Pack one native `block_q4_Kx8` (`is_q5 = false`) or `block_q5_Kx8` (`is_q5 = true`) matrix
 /// `[o, k]` (`o % 32 == 0, k % 256 == 0`) directly into Wave 12 `OXN_MOE_W_W4A8` layout,
 /// dequantizing 1 row at a time with `O(k)` stack scratch.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn pack_moe_w4a8_from_q45k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: usize, is_q5: bool) {
     assert!(o > 0 && o % TILE == 0);
     assert!(k > 0 && k % 256 == 0);
@@ -439,6 +443,7 @@ pub fn pack_moe_w4a8_from_q45k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: usiz
 }
 
 /// Pack one native `block_q6_Kx8` matrix `[o, k]` directly into Wave 12 `OXN_MOE_W_W4A8` layout.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn pack_moe_w4a8_from_q6k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: usize) {
     const BLK_BYTES: usize = 1680;
     assert!(o > 0 && o % TILE == 0);
@@ -486,6 +491,7 @@ pub fn pack_moe_w4a8_from_q6k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: usize
 }
 
 /// Dequantize Wave 12 `OXN_MOE_W_W4A8` packed matrix `[o, k]` back into row-major `f32` (for Emu & tests).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn deq_moe_w4a8_matrix_f32(src: &[u8], o: usize, k: usize) -> Vec<f32> {
     assert!(o > 0 && o % TILE == 0);
     assert!(k > 0 && k % 64 == 0);
@@ -554,6 +560,7 @@ pub fn fwht64_inplace(v: &mut [f32; 64]) {
 /// Pack one logical output row (`nl in 0..32`) across one `k_blk` slice (`src.len() == k_blk`)
 /// into a single W8A8 record (`rec.len() == w8a8_kblk_col_bytes(k_blk as u32)`), using caller-owned
 /// scratch `blk_buf` (`blk_buf.len() == k_blk`). Matches `oxn_w8a8_pack_wt_from_f32` bit-for-bit.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn pack_w8a8_record_row(
     rec: &mut [u8],
     nl: usize,
@@ -602,6 +609,7 @@ pub fn pack_w8a8_record_row(
 
 /// Pack row-major FP32 weights `w[o][k]` into W8A8 HMX records (`[K/k_blk][O/32]` order,
 /// matching `oxn_w8a8_pack_wt_from_f32` in `npu/oxn/common/oxn_w8a8.h` bit-for-bit).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn pack_w8a8_from_f32(
     dst: &mut [u8],
     w: &[f32],
@@ -643,6 +651,7 @@ pub fn pack_w8a8_from_f32(
 
 /// Dequantize logical row `nl_abs` (`0..o`) of a W8A8 packed blob (`[K/k_blk][O/32]`) back to FP32
 /// (in the original unrotated domain when `apply_fwht64` is true, since `FWHT64` is involutory!).
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn w8a8_dequant_row(
     blob: &[u8],
     o: usize,
@@ -681,6 +690,7 @@ pub fn w8a8_dequant_row(
     }
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 fn check_pack(
     q8: &[u8],
     o: usize,
@@ -837,6 +847,7 @@ pub fn pack_strip(
 ///
 /// # Safety
 /// `strips` must be valid for `((n / 32 - ot0) + 1) * fmt.strip_bytes(kc)` bytes.
+#[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn weight_row(
     fmt: WFmt,
     strips: *const u8,

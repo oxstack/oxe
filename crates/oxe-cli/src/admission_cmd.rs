@@ -489,10 +489,10 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
         .mtp_tune
         .map(PathBuf::from)
         .or_else(|| Some(model.with_extension("mtp-tune.json")).filter(|t| t.exists()));
-    if tune.is_some() && p.spec_mtp != Some(false) && p.draft_n_max.is_none() {
+    if let Some(path) = tune.filter(|_| p.spec_mtp != Some(false) && p.draft_n_max.is_none()) {
         return Err(format!(
             "an MTP tune table ({}) decides the MTP depth inside oxe-server; pass --spec-draft-n-max N or --spec-type none so the budget is for a stated depth",
-            tune.unwrap().display()
+            path.display()
         ));
     }
     let depth = match p.spec_mtp {

@@ -457,6 +457,7 @@ pub(crate) fn age(w: &mut Worker<StubEngine>, secs: u64) {
 }
 
 #[test]
+#[expect(clippy::int_plus_one)]
 fn eviction_by_value_keeps_shared_blocks_and_pinned_sessions_and_a_lowered_budget_applies_at_once()
 {
     let dir = tmp("evict");

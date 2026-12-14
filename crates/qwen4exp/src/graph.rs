@@ -719,7 +719,7 @@ impl GraphModel {
                     let k = ne[0] as usize;
                     let r = ne[1] as usize;
                     let eligible = match t.ty.0 {
-                        12 | 13 | 14 => k.is_multiple_of(256) && r.is_multiple_of(8),
+                        12..=14 => k.is_multiple_of(256) && r.is_multiple_of(8),
                         8 => k.is_multiple_of(32) && r.is_multiple_of(4),
                         _ => false,
                     };
@@ -1156,6 +1156,7 @@ impl KvLayout {
     }
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 pub(crate) fn kv_slab_save(
     slab: &[u8],
     n_ctx: usize,
@@ -1217,6 +1218,7 @@ pub(crate) fn kv_slab_save(
     Ok(())
 }
 
+#[expect(clippy::manual_is_multiple_of)]
 pub(crate) fn kv_slab_load(
     slab: &mut [u8],
     n_ctx: usize,
@@ -1865,7 +1867,7 @@ impl GraphCtx {
         extern "C" fn put(user: *mut c_void, d: *const c_char, n: usize) -> c_int {
             // SAFETY: `user` is the St below, alive for the call; `d` points at `n` readable bytes of the context.
             let st = unsafe { &mut *(user as *mut St) };
-            let b = unsafe { std::slice::from_raw_parts(d as *const u8, n) };
+            let b = unsafe { std::slice::from_raw_parts(d.cast::<u8>(), n) };
             match st.w.write_all(b) {
                 Ok(()) => {
                     st.n += n;
@@ -2366,7 +2368,7 @@ pub fn pf_phase_ms(reset: bool) -> ([f64; 3], [i64; 3]) {
     let mut calls = [0 as std::ffi::c_long; 3];
     // SAFETY: three doubles and three longs.
     unsafe { fg_pf_phase_ms(ms.as_mut_ptr(), calls.as_mut_ptr(), reset as c_int) };
-    (ms, [calls[0] as i64, calls[1] as i64, calls[2] as i64])
+    (ms, calls)
 }
 
 /// PREFILL: process-wide switch of the multi-column dense matmul (read when a graph is built). Eligible Q6_K / Q8_0
@@ -2381,7 +2383,7 @@ pub fn dense_gemm_stats(reset: bool) -> [i64; 2] {
     let mut o = [0 as std::ffi::c_long; 2];
     // SAFETY: two longs.
     unsafe { fg_pf_stats(o.as_mut_ptr(), reset as c_int) };
-    [o[0] as i64, o[1] as i64]
+    o
 }
 
 #[cfg(target_arch = "aarch64")]

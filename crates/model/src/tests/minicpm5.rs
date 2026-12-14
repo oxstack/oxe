@@ -73,6 +73,7 @@ fn rows_2d_f32(g: &gguf::Gguf, name: &str) -> Vec<Vec<f32>> {
     }
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn vec_f32(g: &gguf::Gguf, name: &str) -> Vec<f32> {
     let t = g.header.tensor(name).unwrap();
     let data = g.tensor_data(t);
@@ -205,6 +206,7 @@ fn minicpm5_descriptor_plan_and_admission() {
 /// - Layer 1: MoE router with sigmoid + exp_probs_b.bias selection, unbiased prob weights,
 ///   normalized and scaled by 3.66, plus un-gated shared expert!
 #[test]
+#[expect(clippy::excessive_precision)]
 fn minicpm5_matches_standalone_f32_equations() {
     let (dir, path) = mcpm_paths("ref");
     let g = gguf::Gguf::open(&path).unwrap();
@@ -548,6 +550,7 @@ fn minicpm5_f16_kq_f32_avoids_fp16_product_overflow() {
 /// `OXE_VL=0` + `set_moe_fused(false)` across 1/2/3/4 threads, and `MoeFused` eliminates
 /// 1 barrier per MoE layer.
 #[test]
+#[expect(clippy::needless_range_loop)]
 fn minicpm5_moe_fused_and_vl_default_bitwise() {
     let (dir, path) = mcpm_paths("moefused");
     let opt = mini_opts(&dir);

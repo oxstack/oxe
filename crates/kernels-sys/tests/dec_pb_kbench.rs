@@ -103,6 +103,7 @@ fn env_num(k: &str, d: usize) -> usize {
 }
 
 /// One full sweep; returns (positions, lanes, pb, legacy us, pb us) rows of step [3].
+#[expect(clippy::type_complexity)]
 fn sweep(
     n_ctx: usize,
     layers: usize,

@@ -103,7 +103,7 @@ impl Case {
         seed: u64,
         spikes: &[usize],
     ) -> Case {
-        assert!(nl >= 1 && nl <= MAX_LANES && pos0 + nl <= n_ctx);
+        assert!((1..=MAX_LANES).contains(&nl) && pos0 + nl <= n_ctx);
         let last = pos0 + nl - 1;
         let cpk = (nl + 1) * GROUP;
         let v_stride = n_ctx + VPAD;

@@ -93,7 +93,10 @@ jobs:
       - name: Rust cache result
         run: echo "Rust cache exact hit = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
       - name: Clippy (whole workspace except the Flash crate; compiled C included)
-        run: cargo clippy --locked --workspace --exclude qwen4exp --all-targets
+        run: cargo clippy --locked --workspace --exclude qwen4exp --all-targets -- -D warnings
+      - name: Clippy (Hyperdrive)
+        # Both passes include oxn. Hyperdrive uses host-side NPU support without oxn/device.
+        run: cargo clippy --locked --workspace --exclude qwen4exp --all-targets --features hyperdrive -- -D warnings
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         # Only main seeds caches: PR and merge-group refs cannot share theirs.
         if: github.ref == 'refs/heads/main' && github.event_name != 'merge_group' && steps.rust-cache.outputs.cache-matched-key != format('{0}main', steps.rust-key.outputs.prefix)

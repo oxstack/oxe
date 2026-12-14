@@ -186,6 +186,7 @@ mod tests {
         (g / (1. + (-g).exp())) * dot(&b[16..32]) * dot(&b[32..64])
     }
 
+    #[expect(clippy::assertions_on_constants, clippy::chunks_exact_to_as_chunks)]
     fn replay(pin: bool, compress: bool) -> (usize, usize, Vec<u32>) {
         let n = 232;
         assert!(40 * BUDGET + HUGE < 40 * SLOT);

@@ -24,6 +24,7 @@ pub mod raw {
 }
 
 /// Scalar reference of [`quant_chunk`]: one scale for all of `x`, codes at `dst[s * stride + i]`.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn quant_chunk_ref(x: &[f32], dst: &mut [i8], stride: usize) -> f32 {
     let mut amax = 0.0f32;
     for &a in x {
@@ -81,6 +82,7 @@ pub fn rope_scale_ref(row: &[f32], r: f32, scale: &[f32], pe: &[f32], vals: &mut
 /// Quantise `x` (one chunk, one scale) to int8 codes; codes of `x[8s..8s+8)` go to
 /// `dst[s * stride ..]`. Returns the scale. Requires `x.len() % 8 == 0`, `x.len() >= 8`,
 /// `stride >= 8`, `dst.len() >= (x.len()/8 - 1) * stride + 8`.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn quant_chunk(x: &[f32], dst: &mut [i8], stride: usize) -> f32 {
     let n = x.len();
     assert!(
@@ -98,6 +100,7 @@ pub fn quant_chunk(x: &[f32], dst: &mut [i8], stride: usize) -> f32 {
 
 /// `out[j] = silu(row[j]) * row[out.len() + j]`. Requires `out.len() % 8 == 0` and
 /// `row.len() == 2 * out.len()`.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn silu_gate(row: &[f32], out: &mut [f32]) {
     let u = out.len();
     assert!(u % 8 == 0, "silu_gate: u must be a multiple of 8");
@@ -107,6 +110,7 @@ pub fn silu_gate(row: &[f32], out: &mut [f32]) {
 }
 
 /// RMS-scale + RoPE of `row` (hd = row.len(), hd % 8 == 0). `scale` has hd floats, `pe` has 2*hd.
+#[expect(clippy::manual_is_multiple_of)]
 pub fn rope_scale(row: &[f32], r: f32, scale: &[f32], pe: &[f32], vals: &mut [f32]) {
     let hd = row.len();
     assert!(hd % 8 == 0, "rope_scale: hd must be a multiple of 8");

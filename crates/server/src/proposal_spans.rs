@@ -211,6 +211,7 @@ impl Trie {
 
 /// Bounded target-token continuation index for editable files. Discard text
 /// after projection and require the recorded suffix at lookup (including root).
+#[expect(clippy::type_complexity)]
 pub struct EditIndex {
     binding: Binding,
     spans: std::collections::VecDeque<(Box<[u32]>, Box<[u32]>)>,
@@ -320,6 +321,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::field_reassign_with_default)]
     fn bounded_history_provenance_and_checkpoint_isolation() {
         let b = binding();
         let mut t = Trie::new(b, &[], 0).unwrap();

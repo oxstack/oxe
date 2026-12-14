@@ -67,7 +67,7 @@ pub fn probe_memlock_limit() -> u64 {
     if rl.rlim_cur == libc::RLIM_INFINITY {
         u64::MAX
     } else {
-        rl.rlim_cur as u64
+        rl.rlim_cur
     }
 }
 

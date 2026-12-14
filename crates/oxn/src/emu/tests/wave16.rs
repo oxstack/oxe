@@ -60,6 +60,7 @@ fn wave16_all_256_dependent_projections_match_each_intermediate() {
     dependent_pass(&mut Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL));
 }
 
+#[expect(clippy::chunks_exact_to_as_chunks)]
 fn dependent_pass(be: &mut impl PassProbe) {
     use crate::{BATCH_F_FULL_PASS, FULL_PASS_MAX};
     let store = be.alloc(0, FULL_PASS_MAX * 64).unwrap();

@@ -45,6 +45,7 @@ fn ggml_permute(data: &[usize], ne: [usize; 4], axes: [usize; 4]) -> (Vec<usize>
 
 /// sd.cpp `ggml_ext_torch_permute`: torch-style axes -> ggml axes
 /// (`ggml_axes[i] = j` such that `torch_axes[j] == i`).
+#[expect(clippy::needless_range_loop)]
 fn torch_to_ggml_axes(torch: [usize; 4]) -> [usize; 4] {
     let mut g = [0usize; 4];
     for i in 0..4 {

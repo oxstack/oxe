@@ -284,6 +284,7 @@ pub fn list_calls(dir: &Path, tag: &str) -> Result<Vec<usize>, String> {
 }
 
 /// The dump of `tag` at `call`, or `None` when no file exists. More than one file is an error.
+#[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn read_tag_call(dir: &Path, tag: &str, call: usize) -> Result<Option<DumpTensor>, String> {
     let prefix = format!("{tag}.call{call}.");
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -528,7 +529,7 @@ mod tests {
         // file whose byte count does not match its name
         let dir = tmpdir("badsize");
         write_valid(&dir);
-        let name = format!("dump.flux.txt.call0.f32.24x5x1x1.bin");
+        let name = "dump.flux.txt.call0.f32.24x5x1x1.bin".to_string();
         std::fs::write(dir.join(name), vec![0u8; 10]).unwrap();
         let e = Handoff::load_with(&dir, 8, 24, 8).err().expect("must fail");
         assert!(e.contains("bytes"), "{e}");

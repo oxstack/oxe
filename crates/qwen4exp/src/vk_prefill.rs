@@ -437,6 +437,7 @@ mod imp {
     }
 
     impl VkFns {
+        #[expect(clippy::missing_transmute_annotations)]
         unsafe fn load() -> Result<Self, String> {
             let soname = CString::new("libvulkan.so.1").unwrap();
             let lib = libc::dlopen(soname.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
@@ -1183,8 +1184,8 @@ mod imp {
                 .collect();
             // Prioritize the largest trunk linears first (`attn_qkv`, `attn_q`, `ssm_out`, `attn_output`).
             candidates.sort_by(|(_, a), (_, b)| {
-                let fa = (a.shape[0] as u64) * (a.shape[1] as u64);
-                let fb = (b.shape[0] as u64) * (b.shape[1] as u64);
+                let fa = a.shape[0] * a.shape[1];
+                let fb = b.shape[0] * b.shape[1];
                 fb.cmp(&fa).then_with(|| a.name.cmp(&b.name))
             });
             if candidates.is_empty() {
@@ -1450,6 +1451,7 @@ mod imp {
             Ok(())
         }
 
+        #[expect(clippy::too_many_arguments)]
         fn launch_mt(
             &self,
             name: &str,

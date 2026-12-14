@@ -21,6 +21,7 @@ pub(crate) fn enabled() -> bool {
 
 /// Returns false with x untouched when the caller should use separate operations.
 #[inline]
+#[cfg_attr(draft_asm, expect(clippy::manual_is_multiple_of))]
 pub fn try_norm_rope(x: &mut [f32], w: &[f32], cache: &[f32], eps: f32, neox: bool) -> bool {
     #[cfg(draft_asm)]
     if !x.is_empty() && x.len() % 8 == 0 && enabled() {
@@ -40,6 +41,7 @@ pub fn try_norm_rope(x: &mut [f32], w: &[f32], cache: &[f32], eps: f32, neox: bo
 }
 
 #[inline]
+#[cfg_attr(draft_asm, expect(clippy::manual_is_multiple_of))]
 pub fn swiglu(gate: &[f32], up: &[f32], y: &mut [f32]) {
     #[cfg(draft_asm)]
     if !gate.is_empty() && gate.len() % 8 == 0 && enabled() {
@@ -177,6 +179,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn draft_gate_and_rotations() {
         for n in [
             2, 6, 8, 16, 24, 32, 64, 80, 96, 128, 192, 256, 512, 2048, 6144,
@@ -231,6 +234,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn draft_q8k_interleave() {
         for k in [256, 512, 768, 1024, 2048, 4096, 6144, 11008] {
             let mut x = data(4 * k);
@@ -267,6 +271,7 @@ mod tests {
 
     #[test]
     #[ignore = "native Wave 3 timing, run with --ignored --nocapture"]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn wave3_bench() {
         use std::hint::black_box;
         fn time(name: &str, count: u32, mut run: impl FnMut()) {

@@ -213,6 +213,7 @@ mod tests {
 
     /// q.k, softmax and p.v kernels against plain f64 sums on the same (rounded) operands.
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn kernels_match_f64() {
         let (hd, kc, steps) = (32usize, 24usize, 3usize);
         let mut rng = Rng(77);

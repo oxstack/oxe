@@ -121,6 +121,7 @@ pub fn report(
 
 /// The hidden-state gate of the design doc on a [`report`]: every segment's `real` and `all` rows
 /// need `cos >= min_cos` and `rel_rmse <= max_rel`.
+#[expect(clippy::neg_cmp_op_on_partial_ord)]
 pub fn gate(rep: &Value, min_cos: f64, max_rel: f64) -> (bool, Vec<String>) {
     let mut why = Vec::new();
     for s in rep["segments"].as_array().into_iter().flatten() {
@@ -147,6 +148,7 @@ pub fn gate(rep: &Value, min_cos: f64, max_rel: f64) -> (bool, Vec<String>) {
 /// close to the exact reference as the installed path (`inst`, sd.cpp's context vs the same reference),
 /// per segment and row class: `rel_rmse(cand) <= slack * rel_rmse(inst)` and `cos(cand) >= cos(inst)`
 /// up to the same slack on `1 - cos`.
+#[expect(clippy::neg_cmp_op_on_partial_ord)]
 pub fn gate_vs_installed(cand: &Value, inst: &Value, slack: f64) -> (bool, Vec<String>) {
     let mut why = Vec::new();
     let (cs, is) = (cand["segments"].as_array(), inst["segments"].as_array());

@@ -110,7 +110,8 @@ fn known_l1_knobs_refuse_what_their_readers_refuse_and_name_the_variable() {
 
 #[test]
 fn known_l1_knobs_read_an_empty_value_as_unset() {
-    for k in ["OXE_MTP_GUARD"] {
+    {
+        let k = "OXE_MTP_GUARD";
         assert!(
             env1(k, "").errors.is_empty(),
             "{k}= (empty) is read as the default"

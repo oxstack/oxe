@@ -373,6 +373,7 @@ impl Backend for Emu {
         self.vtcm
     }
 
+    #[expect(clippy::manual_is_multiple_of)]
     fn alloc(&mut self, session: usize, bytes: usize) -> Result<Buf, String> {
         if session >= self.sessions.len() {
             return Err(format!(
@@ -406,6 +407,7 @@ impl Backend for Emu {
         })
     }
 
+    #[expect(clippy::manual_is_multiple_of)]
     fn gemm(&mut self, session: usize, a: &GemmArgs) -> Result<GemmStats, String> {
         let t0 = Instant::now();
         if session >= self.sessions.len() {
@@ -755,6 +757,7 @@ impl Backend for Emu {
         Ok(())
     }
 
+    #[expect(clippy::manual_is_multiple_of)]
     fn hc_chain(&mut self, session: usize, a: &HcChainArgs) -> Result<GemmStats, String> {
         let t0 = Instant::now();
         if (self.moe_caps & HC_CAP_CHAIN) == 0 {
@@ -1042,6 +1045,11 @@ impl Backend for Emu {
         })
     }
 
+    #[expect(
+        clippy::chunks_exact_to_as_chunks,
+        clippy::manual_checked_ops,
+        clippy::manual_is_multiple_of
+    )]
     fn moe_ffn(&mut self, session: usize, m: &MoeFfnArgs) -> Result<GemmStats, String> {
         let t0 = Instant::now();
         if (self.moe_caps & MOE_CAP_FFN) == 0 {
@@ -1556,6 +1564,7 @@ impl Backend for Emu {
         })
     }
 
+    #[expect(clippy::manual_is_multiple_of)]
     fn batch(&mut self, session: usize, b: &BatchArgs) -> Result<GemmStats, String> {
         let t0 = Instant::now();
         if (self.moe_caps & CAP_BATCH) == 0 {
@@ -1757,6 +1766,11 @@ impl Backend for Emu {
         Ok(tot)
     }
 
+    #[expect(
+        clippy::chunks_exact_to_as_chunks,
+        clippy::manual_is_multiple_of,
+        clippy::needless_range_loop
+    )]
     fn gemm_w8a8(&mut self, session: usize, a: &GemmW8a8Args) -> Result<GemmStats, String> {
         let t0 = Instant::now();
         if (self.moe_caps & CAP_GEMM_W8A8) == 0 {
@@ -2841,7 +2855,7 @@ mod tests {
             ..Default::default()
         };
         legacy.moe_ffn(0, &args).unwrap();
-        let want_sig = ((11u32 * 3 ^ 22u32 * 5 ^ 33u32 * 7) & 0xff) as f32 * 0.0625;
+        let want_sig = (((11u32 * 3) ^ (22u32 * 5) ^ (33u32 * 7)) & 0xff) as f32 * 0.0625;
         assert_eq!(read_u16(&y, 0, 1)[0], f32_to_half(want_sig));
         // Reject per-expert wslot on legacy skeleton
         args.flags = MOE_F_PER_EXPERT_WSLOT;
@@ -2914,7 +2928,7 @@ mod tests {
             (2 * tile_bytes as usize, (70u32, 80u32, 90u32)),
         ];
         for (y_off, (g, u, dn)) in expected {
-            let sig = ((g * 3 ^ u * 5 ^ dn * 7) & 0xff) as f32 * 0.0625;
+            let sig = (((g * 3) ^ (u * 5) ^ (dn * 7)) & 0xff) as f32 * 0.0625;
             assert_eq!(read_u16(&y, y_off, 1)[0], f32_to_half(sig));
         }
 
@@ -3194,6 +3208,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn moe_ffn_q4k_q6k_matches_scalar_ref_and_gates_legacy_skel() {
         assert_eq!(crate::moe_strip32_bytes(MOE_KIND_Q6K_8X8, 512), 13440);
         assert_eq!(crate::moe_strip32_bytes(MOE_KIND_Q6K_8X8, 512) % 128, 0);
@@ -3672,6 +3687,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn native_quant_dense_gemm_all_six_formats_and_validation() {
         let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
         assert!(emu.supports_gemm_native_quant());
@@ -4234,6 +4250,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::chunks_exact_to_as_chunks)]
     fn batch_multi_op_and_hc_out_act_chaining_bit_exact() {
         let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
         assert!(emu.supports_batch());
@@ -4414,6 +4431,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::identity_op)]
     fn moe_gather_rows_bit_exact_and_vtcm_budget() {
         use crate::{
             moe_ffn_vtcm_need, moe_matrix_bytes, MOE_CAP_FFN, MOE_CAP_GATHER_ROWS, MOE_F_FULL,
@@ -5686,6 +5704,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::needless_range_loop)]
     fn v0516_wave12_w4a8_moe_parity_and_caps() {
         use crate::wfmt::{deq_moe_w4a8_matrix_f32, pack_moe_w4a8_from_f32};
         use crate::{moe_matrix_bytes, moe_strip32_bytes, CAPS_ALL};

@@ -180,6 +180,7 @@ fn count_suffix(rows: &[TensorRow], prefix: &str, suffix: &str) -> usize {
 /// Builds klein's 80 block linears (Q8_0) in execution order, with segment and stage ids, checking
 /// every row against the table. Embedders, modulation linears (BF16) and the final layer are not
 /// included (CPU).
+#[expect(clippy::manual_is_multiple_of)]
 pub fn klein_linear_order(rows: &[TensorRow]) -> Result<Vec<Linear>, String> {
     let n_double = count_suffix(rows, "double_blocks.", ".img_attn.qkv.weight");
     let n_single = count_suffix(rows, "single_blocks.", ".linear1.weight");
@@ -947,7 +948,7 @@ mod tests {
                         "window {} over budget",
                         w.index
                     );
-                    assert!(w.members.len() >= 1);
+                    assert!(!w.members.is_empty());
                 }
             }
         }

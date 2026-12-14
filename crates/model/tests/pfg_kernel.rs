@@ -96,6 +96,7 @@ enum Kind {
 }
 
 impl Case {
+    #[expect(clippy::needless_late_init)]
     fn new(pos0: usize, kind: Kind, seed: u64) -> Case {
         let last = pos0 + TT - 1;
         let n_ctx = (last + 1).div_ceil(256) * 256 + 256;

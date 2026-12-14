@@ -291,6 +291,7 @@ thread_local! {
 // Safety: see fg_qsa_shared_scores. Each worker returns its local k winners.
 // A nonwinner cannot enter the global k even after adding masked/private
 // candidates. Local ties use the same ID order as the global merge.
+#[expect(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
 pub(super) unsafe fn graph(
     keys: &[PoolKey],
     queries: &[*const std::ffi::c_void],
@@ -682,6 +683,7 @@ mod tests {
 
     #[test]
     #[ignore = "10,240 exhaustive long-context queries, run optimized"]
+    #[expect(clippy::manual_is_multiple_of)]
     fn certification() {
         std::thread::scope(|scope| {
             for worker in 0..16 {

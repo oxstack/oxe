@@ -81,6 +81,7 @@ impl Rows {
     }
     /// Caller owns n rows at stride os, columns c0..c1. Both output and optional
     /// residual pointers start at c0; inputs are contiguous n*K f32 elements.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) unsafe fn project(
         &self,
         key: usize,

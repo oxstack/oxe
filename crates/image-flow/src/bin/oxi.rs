@@ -154,6 +154,7 @@ impl Args {
 // ---------------------------------------------------------------------------------------------
 
 /// The chosen DiT, with per-forward timings kept for the report.
+#[expect(clippy::large_enum_variant)]
 enum Backend<'p> {
     Ref(RefModel),
     Fast(FastModel<'p>),
@@ -390,6 +391,7 @@ fn build_backend<'p>(
 /// `--npu off|emu|device` (default off), `--npu-budget-mib N` (default 2048), `--npu-kc N` (default 3072, 0 = no
 /// K chunking), `--npu-sessions N` (1..4, default 1), `--npu-cpu-rows PCT` (0..90, default 0: token-row split),
 /// `--npu-weights w8|fp16` (default w8). OXI_NPU_AUDIT=1 turns the accuracy audit on.
+#[expect(clippy::type_complexity)]
 fn npu_setup(a: &Args) -> Result<Option<(Box<dyn oxn::Backend>, NpuConfig)>, String> {
     let mode = a.opt("npu").unwrap_or("off");
     let cpu_rows_pct = a.usize_or("npu-cpu-rows", 0)?;

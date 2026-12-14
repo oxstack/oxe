@@ -1192,6 +1192,7 @@ fn pf_dot_f16_tile_pb_bitwise() {
 /// several block sizes. Data: random scores through the real softmax row, outlier data (score
 /// spikes that underflow most probabilities to +0, outlier V channels up to +-2000), and tiny
 /// probability columns over negative V (accumulators at -0: the tail rule's slow path).
+#[expect(clippy::manual_is_multiple_of)]
 fn dec_pb_case(n_ctx: usize, lens: &[usize], lanes: &[usize], pbs: &[usize], seed: u64) {
     let (hd, nkv, group) = (256usize, 2usize, 8usize);
     let vs = n_ctx + 32;
