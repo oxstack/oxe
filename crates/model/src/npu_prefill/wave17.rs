@@ -186,11 +186,18 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
                 banks[0].args_b = Some(b);
                 let mut counts = [1, 1];
                 if prefill.moe_pass_enabled(0) {
-                    prefill.launch_packed_banks(0, &banks, &mut counts);
+                    let mut job = MoeDispatch {
+                        session: 0,
+                        first: a,
+                        split: Some(b),
+                        next_bank: None,
+                    };
+                    assert!(job.try_append_bank(0, c));
+                    prefill.enqueue_moe(job).unwrap();
                 } else {
                     counts = banks
                         .each_ref()
-                        .map(|wave| prefill.launch_staged_wave(0, wave));
+                        .map(|wave| prefill.launch_staged_wave(0, wave).pending);
                 }
                 assert_eq!(
                     counts,
@@ -285,4 +292,13 @@ fn wave17_live_layers() {
         assert!(device.supports_full_pass());
         layer(Box::new(device), routed);
     }
+}
+
+#[test]
+fn partial_launch_requires_drain_and_cpu_recovery() {
+    let partial = WaveLaunch::new(1, 2);
+    assert_eq!(partial.pending, 1);
+    assert!(!partial.complete);
+    assert!(WaveLaunch::new(2, 2).complete);
+    assert!(WaveLaunch::new(1, 1).complete);
 }
