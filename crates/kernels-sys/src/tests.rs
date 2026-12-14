@@ -2050,6 +2050,10 @@ fn q4k_1lane_bitwise_matches_ggml() {
     for &(ncols, k) in &[
         (8usize, 512usize),
         (64, 2048),
+        (2048, 2048),
+        (512, 2560),
+        (256, 3072),
+        (512, 4096),
         (32, 4096),
         (16, 8192),
         (16, 33 * 256),
@@ -2132,6 +2136,10 @@ fn q5k_1lane_bitwise_matches_ggml() {
     for &(ncols, k) in &[
         (8usize, 512usize),
         (64, 2048),
+        (2048, 2048),
+        (512, 2560),
+        (256, 3072),
+        (512, 4096),
         (32, 4096),
         (16, 8192),
         (16, 10240), // exercises !use_pre fallback (nb = 40 > 32)
@@ -2206,7 +2214,15 @@ fn q5k_1lane_bitwise_matches_ggml() {
 /// `ggml_gemv_q6_K_8x8_q8_K`.
 #[test]
 fn q6k_1lane_bitwise_matches_ggml() {
-    for &(ncols, k) in &[(8usize, 512usize), (64, 2048), (32, 4096)] {
+    for &(ncols, k) in &[
+        (8usize, 512usize),
+        (64, 2048),
+        (2048, 2048),
+        (512, 2560),
+        (256, 3072),
+        (512, 4096),
+        (32, 4096),
+    ] {
         let mut rng = Rng::new(0x61a0_0000 ^ (k as u64) ^ ((ncols as u64) << 20));
         let rows = random_rows(QType::Q6K, ncols, k, &mut rng);
         let mut packed = vec![0u8; rows.len()];
@@ -2247,7 +2263,15 @@ fn q6k_1lane_bitwise_matches_ggml() {
 #[test]
 fn v052_oryon_microkernels_q80_1lane_nlanes_and_short_k_bitwise() {
     // 1. Q8_0 1-lane & n-lanes (covering nb <= 128 hoisted and nb > 128 unhoisted)
-    for &(ncols, k) in &[(4usize, 64usize), (16, 256), (32, 2048), (12, 4608)] {
+    for &(ncols, k) in &[
+        (4usize, 64usize),
+        (16, 256),
+        (32, 2048),
+        (2048, 2560),
+        (2048, 3072),
+        (2048, 4096),
+        (12, 4608),
+    ] {
         let mut rng = Rng::new(0x801a_0000 ^ (k as u64) ^ ((ncols as u64) << 20));
         let rows = random_rows(QType::Q8_0, ncols, k, &mut rng);
         let mut packed = vec![0u8; rows.len()];

@@ -297,11 +297,20 @@ static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, con
     }
 }
 } // namespace
+#ifdef KERNELS_SYS_WAVE14
+extern "C" void oxe_w14_q80_pairs(int, float *const *, const void *, const void *const *, int, int);
+#endif
 static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     if (n < QK8_0) return oxe_vl_zero(s, nl, nc/4*4);
     if (nl == 1) {
         oxe_vl_q80_1lane_impl(n, s[0], vx, vy[0], nc);
     } else if (nl <= 2) {
+#ifdef KERNELS_SYS_WAVE14
+        // A second 64-block tile would revisit every panel. Keep both
+        // accumulators live across the entire K dimension instead.
+        if (nl == 2 && nc == 2048 && (n == 2560 || n == 3072 || n == 4096))
+            return oxe_w14_q80_pairs(n, s, vx, vy, nc, nl);
+#endif
         oxe_vl_q80_run<1>(n, s, vx, vy, nl, nc);
     } else if (nl <= 4) {
         oxe_vl_q80_run<2>(n, s, vx, vy, nl, nc);
