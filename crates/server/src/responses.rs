@@ -453,18 +453,37 @@ pub fn parse_request(body: &Json) -> Result<PreparedResponses, Reply> {
             chat.insert("tools".into(), Json::Array(out_tools));
         }
     }
-    if let Some(tc) = obj.get("tool_choice") {
+    if let Some(tc) = obj.get("tool_choice").filter(|v| !v.is_null()) {
         if tc.is_string() {
             chat.insert("tool_choice".into(), tc.clone());
         } else if let Some(tco) = tc.as_object() {
-            if tco.get("type").and_then(Json::as_str) == Some("function") {
-                if let Some(name) = tco.get("name").and_then(Json::as_str) {
+            let ty = tco.get("type").and_then(Json::as_str).unwrap_or("");
+            match ty {
+                "function" | "custom" => {
+                    let Some(raw_name) = tco.get("name").and_then(Json::as_str) else {
+                        return Err(bad("tool_choice object missing \"name\""));
+                    };
+                    let name = match tco
+                        .get("namespace")
+                        .and_then(Json::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(ns) => format!("{ns}.{raw_name}"),
+                        None => raw_name.to_owned(),
+                    };
                     chat.insert(
                         "tool_choice".into(),
                         json!({"type": "function", "function": {"name": name}}),
                     );
                 }
+                other => {
+                    return Err(bad(format!(
+                        "unsupported tool_choice type {other:?} on /v1/responses"
+                    )));
+                }
             }
+        } else {
+            return Err(bad("tool_choice must be a string or object"));
         }
     }
 
