@@ -879,7 +879,11 @@ pub unsafe fn gemv_expert_1lane_raw(
     nc: usize,
 ) {
     #[cfg(draft_asm)]
-    if matches!(k, 2048 | 2560 | 3072 | 4096) && matches!(nc, 64 | 256 | 2048) && fused::enabled() {
+    if matches!(k, 2048 | 2560 | 3072 | 4096)
+        && matches!(nc, 64 | 256 | 2048)
+        && fused::enabled()
+        && split_quant_supported()
+    {
         unsafe extern "C" {
             fn oxe_w13_q4_4(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
             fn oxe_w13_q6_4(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
