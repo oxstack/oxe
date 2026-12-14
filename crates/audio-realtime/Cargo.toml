@@ -9,6 +9,10 @@ publish.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sched = {path="../sched"}
+matrixmultiply = "0.3.10"
+libm = "0.2"
+fancy-regex = "0.16"
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 oxe-supervisor = { path = "../supervisor" }

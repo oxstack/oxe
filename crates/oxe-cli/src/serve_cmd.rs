@@ -55,8 +55,9 @@ usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--a
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
-Audio fixtures expose GET /props, WS /v1/realtime, POST /v1/audio/speech and
-POST /v1/audio/transcriptions. They generate test signals only.
+GET /props and /_local/status expose the catalog and resident state.
+Audio models serve POST /v1/audio/speech and realtime models also serve WS /v1/realtime.
+POST /v1/audio/transcriptions supports fixture signals only.
 Children start on private loopback ports. Image and audio jobs can retain a sleeping chat child.
 Non-loopback listeners require both --allow-remote and --api-key-file PATH
 (or OXE_API_KEY_FILE). With a key file, every route requires Authorization: Bearer KEY.
@@ -308,15 +309,8 @@ async fn handle(
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())
         }
-        (&Method::GET, "/props") => {
-            let models = host.models_body();
-            let audio: Vec<_> = models["data"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|v| v.get("oxe_hints").is_some())
-                .collect();
-            json_response(StatusCode::OK, json!({"oxe_hints":{"audio_models":audio}}))
+        (&Method::GET, "/props" | "/_local/status") => {
+            json_response(StatusCode::OK, host.discovery())
         }
         (&Method::GET, "/v1/realtime")
         | (&Method::POST, "/v1/audio/speech" | "/v1/audio/transcriptions") => {
@@ -388,9 +382,29 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
         return busy_response();
     };
     let full = host.cfg.models[&model].model == Path::new("s2-q8-fixture-v1");
-    let needs_model = full && !matches!(job, server::realtime::Job::Transcript(..));
+    let path = &host.cfg.models[&model].model;
+    let real = path.is_absolute().then(|| path.clone());
+    if matches!(&job,server::realtime::Job::Speech(_,_,fish) if *fish!=real.is_some())
+        || (real.is_some() && matches!(job, server::realtime::Job::Transcript(..)))
+    {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported voice or transcription".into(),
+            "invalid_request_error",
+            "wrong_modality",
+        );
+    }
+    let needs_model =
+        (full || real.is_some()) && !matches!(job, server::realtime::Job::Transcript(..));
+    let audio_id = model.clone();
     let admitted = tokio::task::spawn_blocking(move || -> io::Result<_> {
-        let required = if needs_model { 6u64 << 30 } else { 256 << 20 };
+        let required = if real.is_some() {
+            8u64 << 30
+        } else if needs_model {
+            6u64 << 30
+        } else {
+            256 << 20
+        };
         let mut resident = host.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         if resident.status().pid.is_some() {
             host.pool.clear();
@@ -412,11 +426,19 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
             return Err(io::Error::other("insufficient audio headroom"));
         }
         drop(resident);
-        server::realtime::Worker::start(needs_model, lease)
+        *host.audio_active.lock().unwrap_or_else(|e| e.into_inner()) = Some(audio_id);
+        server::realtime::Worker::start(
+            needs_model,
+            real,
+            AudioLease {
+                host,
+                _lease: lease,
+            },
+        )
     })
     .await;
     match admitted {
-        Ok(Ok(worker)) => server::realtime::respond(model, job, worker),
+        Ok(Ok(worker)) => server::realtime::respond(model, job, worker).await,
         _ => busy_response(),
     }
 }
@@ -600,6 +622,9 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
         }
     };
     host.record_healthy(active.pid, Instant::now());
+    if !image && (200..300).contains(&opened.status) {
+        *host.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     let status = opened.status;
     let content_type = opened.content_type;
     let state = UpstreamStream {
@@ -1721,7 +1746,22 @@ fn sample() -> MemorySample {
     }
 }
 
+struct AudioLease {
+    host: Arc<Host>,
+    _lease: RequestLease,
+}
+impl Drop for AudioLease {
+    fn drop(&mut self) {
+        *self
+            .host
+            .audio_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 struct Host {
+    audio_active: Mutex<Option<String>>,
     cfg: Config,
     binary: PathBuf,
     models: BTreeMap<String, Model>,
@@ -1736,6 +1776,7 @@ struct Host {
     probe: Box<dyn Probe>,
     agent: ureq::Agent,
     pool: Arc<UpstreamPool>,
+    sleeping: Mutex<Option<(u32, u64, u64)>>,
     last_healthy: Mutex<Option<(u32, Instant)>>,
     active_requests: AtomicUsize,
     ticker: AtomicBool,
@@ -1860,6 +1901,8 @@ impl Host {
             probe,
             agent,
             pool: Arc::new(UpstreamPool::default()),
+            sleeping: Mutex::new(None),
+            audio_active: Mutex::new(None),
             last_healthy: Mutex::new(None),
             active_requests: AtomicUsize::new(0),
             ticker: AtomicBool::new(false),
@@ -1907,11 +1950,70 @@ impl Host {
         })
     }
 
+    // Oxa reads per-model capabilities even before the first chat request.
+    fn discovery(&self) -> Value {
+        let catalog = self.models_body();
+        let mut limits = serde_json::Map::new();
+        let mut audio = Vec::new();
+        let mut images = Vec::new();
+        let mut text = Vec::new();
+        for row in catalog["data"].as_array().unwrap() {
+            let id = row["id"].as_str().unwrap();
+            let caps = if let Some(h) = row.get("oxe_hints") {
+                audio.push(row);
+                h.clone()
+            } else if row["kind"] == "image" {
+                images.push(id);
+                json!({"image_generation":true})
+            } else {
+                text.push(id);
+                json!({"text":true,"prefill_only":true,"snapshot_hint":server::cache::MAX_SNAP,"hint_clear":true})
+            };
+            limits.insert(id.to_owned(),json!({"context_window":row["context_window"],"max_output":row["max_output"],"capabilities":caps}));
+        }
+        // Never block a Tokio worker behind synchronous spawn or sleep.
+        let guard = self.lifecycle.try_lock().ok();
+        let status = guard.as_ref().map(|l| l.status());
+        let resident = status.as_ref().and_then(|s| s.model);
+        let sleeping = self
+            .sleeping
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|(pid, _, _)| Some(*pid) == status.as_ref().and_then(|s| s.pid));
+        let mut hibernated = Vec::new();
+        let state = if let Some((_, tokens, rss)) = sleeping {
+            hibernated.push(
+                json!({"model":resident,"cache_n":tokens,"warm_kv_tokens":tokens,"rss_bytes":rss}),
+            );
+            "hibernated".into()
+        } else {
+            status.map_or_else(
+                || "loading".into(),
+                |s| format!("{:?}", s.state).to_lowercase(),
+            )
+        };
+        let audio_active = self
+            .audio_active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let model = resident.or_else(|| text.first().copied());
+        let context = model
+            .and_then(|id| limits.get(id))
+            .map(|r| &r["context_window"]);
+        json!({"state":state,"model":model,"model_alias":model,"n_ctx":context,
+            "active_model":audio_active.as_deref().or_else(||resident.filter(|_|sleeping.is_none())),"audio_active":audio_active,"hibernated_models":hibernated,
+            "model_limits":limits,"queued_requests":self.gate.waiting(),
+            "oxe_hints":{"protocol_version":1,"prefill_only":!text.is_empty(),"hint_clear":!text.is_empty(),
+            "snapshot_keep":if text.is_empty(){0}else{server::cache::MAX_SNAP},
+            "text_models":text,"image_models":images,"audio_models":audio}})
+    }
+
     fn models_body(&self) -> Value {
         let mut data = Vec::with_capacity(self.cfg.models.len() + self.route_base.len());
         let row = |id: &str, model: &ModelConfig| {
             if let Some(kind) = model.audio_kind() {
-                return json!({"id":id,"object":"model","kind":kind,"created":0,"owned_by":"local","oxe_hints":server::realtime::hints(kind=="realtime",model.model==Path::new("s2-q8-fixture-v1"))});
+                return json!({"id":id,"object":"model","kind":kind,"created":0,"owned_by":"local","oxe_hints":server::realtime::hints(kind=="realtime",model.model==Path::new("s2-q8-fixture-v1"),model.model.is_absolute())});
             }
             if model.image() {
                 return json!({"id":id,"object":"model","kind":"image","created":0,"owned_by":"local"});
@@ -1971,6 +2073,8 @@ impl Host {
             return None;
         }
         let after = process_rss_bytes(pid)?;
+        *self.sleeping.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((pid, v["cache_n"].as_u64()?, after));
         let mut sample = self.probe.child(pid).ok()?;
         sample.available_bytes = sample
             .available_bytes
@@ -2705,6 +2809,17 @@ mod tests {
         );
 
         let host = Host::new(cfg).unwrap();
+        let discovery = host.discovery();
+        assert_eq!(
+            discovery["model_limits"]["demo:turbo"]["context_window"],
+            4096
+        );
+        assert_eq!(
+            discovery["model_limits"]["demo"]["capabilities"]["snapshot_hint"],
+            server::cache::MAX_SNAP
+        );
+        assert_eq!(discovery["oxe_hints"]["prefill_only"], true);
+        assert!(discovery["active_model"].is_null());
         assert_eq!(host.resolve_base("demo"), Some("demo"));
         assert_eq!(host.resolve_base("demo:fast"), Some("demo"));
         assert_eq!(host.resolve_base("demo:turbo"), Some("demo"));
@@ -3010,6 +3125,18 @@ mod tests {
             assert_eq!(lc.status().state, oxe_supervisor::State::Ready);
             host.record_healthy(pid, Instant::now());
         }
+
+        let pid = host.lifecycle.lock().unwrap().status().pid.unwrap();
+        assert_eq!(host.discovery()["active_model"], "demo");
+        *host.sleeping.lock().unwrap() = Some((pid, 35, 2048));
+        let sleeping = host.discovery();
+        assert_eq!(sleeping["state"], "hibernated");
+        assert!(sleeping["active_model"].is_null());
+        assert_eq!(sleeping["hibernated_models"][0]["warm_kv_tokens"], 35);
+        assert_eq!(sleeping["hibernated_models"][0]["rss_bytes"], 2048);
+        *host.sleeping.lock().unwrap() = Some((pid.wrapping_add(1), 35, 2048));
+        assert_eq!(host.discovery()["active_model"], "demo");
+        *host.sleeping.lock().unwrap() = None;
 
         let host = Arc::new(host);
         let rt = tokio::runtime::Builder::new_current_thread()
