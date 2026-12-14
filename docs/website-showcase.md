@@ -32,9 +32,9 @@ Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and
             "ram": {
               "minGiB": 11.13,
               "maxGiB": 13.19,
-              "basis": "Reported peak VmHWM · 16K–256K configured context · oxe v0.6.0"
+              "basis": "Reported peak VmHWM · 16K–256K configured ctx (2.1K prompt populated; excludes driver allocs) · oxe v0.6.0"
             },
-            "detail": "Resident weights for daily coding on 12-core X Elite and 8-core X Plus (Q4_K_M + DSpark, strict default + :fast/:turbo, Hexagon NPU prefill, MemorySwapMax=0): in v0.6.0 reached 204.7 tok/s strictly lossless warm code edit on X Elite 12c (7.03x llama.cpp) and 176.9 on X Plus 8c, 140.0 :fast cold edit, 95.1 :turbo fresh Rust, 692.4 strict / 722.8 plain 2.1K prefill (5.64x–5.89x llama.cpp), and 111.0 tok/s aggregate 8-slot batched speculative decode (100% exact SHA-256). Fits 256K configured context (Q8_0 K / Q4_0 V) in 12.74–13.19 GiB with 0 KiB swap.",
+            "detail": "Resident weights for daily coding on 12-core X Elite and 8-core X Plus (Q4_K_M + DSpark, strict default + :fast/:turbo, Hexagon NPU prefill, MemorySwapMax=0): in v0.6.0 reached 204.7 tok/s strictly lossless warm code edit on X Elite 12c (7.03x llama.cpp) and 176.9 on X Plus 8c, 140.0 :fast cold edit, 95.1 :turbo fresh Rust, 692.4 strict / 722.8 plain 2.1K prefill (5.64x–5.89x llama.cpp), and 111.0 tok/s aggregate 8-slot batched speculative decode (100% exact SHA-256). Validated 256K configured context (Q8_0 K / Q4_0 V, 2,129 input + 64 output populated, VmHWM excluding separate driver allocations) at 12.74–13.19 GiB with 0 KiB swap (full-window occupancy not tested).",
             "evidence": {
               "label": "See the v0.6.0 MiniCPM5 dual-silicon showcase",
               "url": "https://github.com/oxstack/oxe/blob/v0.6.0/docs/lab-notes/V060-X-ELITE-SHOWCASE.md"
@@ -181,7 +181,7 @@ Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and
       "metric": "decode",
       "title": "MiniCPM5-15B-A2.5B fresh Rust code generation",
       "buyerGroup": "everyday",
-      "ramBadge": "Fits in 16 GiB · 256K ctx in 12.7–13.2 GiB",
+      "ramBadge": "Fits in 16 GiB · 11.97–12.22 GiB VmHWM (16K ctx)",
       "context": "MiniCPM5-15B-A2.5B Q4_K_M · 160-token uncached Rust LRU implementation · strict default vs zero-reload :fast and :turbo",
       "unit": "tok/s",
       "series": [
@@ -268,7 +268,7 @@ Every chart compares `oxe v0.6.0` on 12-core Snapdragon X Elite (`X1E80100`) and
       "title": "Qwen4-35B-A3B warm code-edit generation",
       "buyerGroup": "flagship",
       "ramBadge": "32 GiB benchmark · 8.27x–8.78x llama.cpp",
-      "context": "Qwen4-35B-A3B UD-Q4_K_S · 192-token Rust refactor · 256/256 resident + zero-fault 3.0 ms checkpoint + Tree-DFlash2 (strict vs :turbo)",
+      "context": "Qwen4-35B-A3B UD-Q4_K_S · 192-token Rust refactor · 256/256 resident + 2.83–3.02 ms warm snapshot reuse (0 major faults) + Tree-DFlash2 (strict vs :turbo)",
       "unit": "tok/s",
       "series": [
         { "label": "oxe v0.6.0 :turbo (12-core X Elite 145.8 / 8-core X Plus 130.7, zero-reload)", "value": 145.8, "highlight": true },
