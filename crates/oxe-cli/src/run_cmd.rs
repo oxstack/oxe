@@ -37,7 +37,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(" ")
     });
-    let explicit = endpoint.is_some();
     let endpoint = endpoint.unwrap_or("127.0.0.1:8090").trim_end_matches('/');
     let endpoint = endpoint.strip_suffix("/v1").unwrap_or(endpoint);
     let base = if endpoint.contains("://") {
@@ -45,7 +44,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         format!("http://{endpoint}")
     };
-    let mut cfg = models_cmd::load_or_empty(&config)?;
     // Binding is also the availability check. Never launch a second engine
     // on a failed chat request or expose a temporary listener off loopback.
     let local = base
@@ -57,8 +55,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => None,
         Err(e) => return Err(e.to_string()),
     };
-    // An explicitly selected running endpoint has its own model catalog.
-    if !explicit || listener.is_some() {
+    // Only a temporary server uses the local catalog.
+    if let Some(listener) = listener {
+        let mut cfg = models_cmd::load_or_empty(&config)?;
         let registered = cfg
             .models
             .iter()
@@ -67,13 +66,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
             eprintln!("{model} is not installed. Pulling model and companion...");
             pull_cmd::install(&model, &config)?;
             cfg = models_cmd::Config::load(&config)?;
-        } else if !registered && listener.is_some() {
+        } else if !registered {
             return Err(format!(
                 "unknown model {model}. See oxe models list or oxe pull --list"
             ));
         }
-    }
-    if let Some(listener) = listener {
         let url = format!(
             "http://{}",
             listener.local_addr().map_err(|e| e.to_string())?

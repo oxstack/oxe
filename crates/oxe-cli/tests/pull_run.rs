@@ -37,7 +37,14 @@ fn mock(
     count: usize,
     handler: impl Fn(usize, String, Vec<u8>, TcpStream) + Send + 'static,
 ) -> (String, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    mock_on(TcpListener::bind("127.0.0.1:0").unwrap(), count, handler)
+}
+
+fn mock_on(
+    listener: TcpListener,
+    count: usize,
+    handler: impl Fn(usize, String, Vec<u8>, TcpStream) + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let task = thread::spawn(move || {
         for i in 0..count {
@@ -160,6 +167,35 @@ fn paired_download_recovers_truncation_and_keeps_draft_separate() {
     assert_eq!(fs::read(target).unwrap(), b"abcdef");
     assert_eq!(fs::read(draft.unwrap()).unwrap(), b"draft");
     assert_eq!(fs::read(home.0.join("second.gguf")).unwrap(), b"second");
+}
+
+#[test]
+fn run_reuses_default_server_with_empty_local_catalog() {
+    let home = Home::new();
+    // Make installation fail before any network access if run tries to pull.
+    fs::write(home.0.join("models"), b"").unwrap();
+    let listener = match TcpListener::bind("127.0.0.1:8090") {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            eprintln!("Skipping default endpoint test because port 8090 is already occupied");
+            return;
+        }
+        Err(e) => panic!("cannot bind default endpoint: {e}"),
+    };
+    let (_, task) = mock_on(listener, 1, |_, head, body, socket| {
+        assert!(head.starts_with("POST /v1/chat/completions "));
+        let req: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(req["model"], "qwen4");
+        reply(socket, b"data: [DONE]\n\n");
+    });
+    let out = home.cli().args(["run", "qwen4", "hello"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    task.join().unwrap();
+    assert!(!home.0.join(".config/oxe/models.toml").exists());
 }
 
 #[test]
