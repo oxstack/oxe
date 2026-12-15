@@ -171,7 +171,7 @@ struct Graph {
             // can read padding only within the 64-row-aligned workspace.
             // Its unused outputs never enter attention or the final head.
             unsigned width = rows > 8 ? 4 : rows;
-            uint32_t shape[] = {d[0], d[1] / (eight ? 32u : 256u), d[2], width};
+            uint32_t shape[] = {d[0], d[1] / (eight ? 32u : 256u), d[2], rows};
             if (!reuse) {
                 bind(Pack, {input, packed});
                 if (i == 2 && finalOffset)

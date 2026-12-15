@@ -134,6 +134,43 @@ static bool check_gdn(id<MTLDevice> dev, id<MTLCommandQueue> queue, MTLCompileOp
     return worst < 1e-5f;
 }
 
+// The product rounds to -1.5f before FCVTNS on the full four-row path.
+// A single biased FMA on the same input rounds to -1 on the scalar tail.
+static bool check_rounding(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
+    constexpr unsigned rows = 11;
+    auto fn = [lib newFunctionWithName:@"pack_act"];
+    auto pipeline = fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+    if (!pipeline || pipeline.threadExecutionWidth != 32) return false;
+    auto input = [dev newBufferWithLength:rows*256*4 options:MTLResourceStorageModeShared];
+    auto output = [dev newBufferWithLength:12*292 options:MTLResourceStorageModeShared];
+    if (!input || !output) return false;
+    auto x = static_cast<float *>(input.contents);
+    std::fill_n(x,rows*256,0.f);
+    for (unsigned i=0; i<rows; ++i) {
+        x[i*256] = 2.f;
+        x[i*256+1] = 0x1.83060cp-6f;
+    }
+    auto cmd = [queue commandBuffer];
+    auto enc = [cmd computeCommandEncoder];
+    if (!enc) return false;
+    [enc setComputePipelineState:pipeline];
+    [enc setBuffer:input offset:0 atIndex:0];
+    [enc setBuffer:output offset:0 atIndex:1];
+    unsigned shape[] = {6,1,0,rows};
+    [enc setBytes:shape length:sizeof(shape) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1,rows,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+    auto codes = static_cast<const int8_t *>(output.contents);
+    for (unsigned i=0; i<rows; ++i) {
+        unsigned j = i/4*1168 + 16 + i%4*8;
+        if (codes[j]!=-127 || codes[j+1]!=(i<8 ? -2 : -1)) return false;
+    }
+    return true;
+}
+
 int main() {
     @autoreleasepool {
         auto dev = MTLCreateSystemDefaultDevice();
@@ -152,6 +189,8 @@ int main() {
             return 1;
         }
         auto queue = [dev newCommandQueue];
+        if (!check_rounding(dev, queue, lib)) return 1;
+        puts("Q8_K panel and scalar tail rounding match CPU");
         if (!check_gdn<37>(dev, queue, options)) return 1;
         puts("Sequential GDN state and output match CPU bitwise at 37 rows");
         if (!check_gdn<5548>(dev, queue, options)) return 1;

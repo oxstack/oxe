@@ -62,7 +62,8 @@ kernel void rms(device const float *x, device const float *w, device float *y,
 kernel void pack_act(device const float *x, device char *a, constant uint4 &shape,
                      uint2 pos [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     bool q8 = shape.x == 8;
-    uint width = shape.w;
+    uint width = shape.w > 8 ? 4 : shape.w;
+    bool panel = shape.w > 8 && pos.y < (shape.w & ~3u);
     uint t = pos.y % width, len = q8 ? 32 : 256;
     x += (pos.y * shape.y + pos.x) * len;
     a += (pos.y / width * shape.y + pos.x) * (q8 ? 34 : 292) * width;
@@ -80,8 +81,9 @@ kernel void pack_act(device const float *x, device char *a, constant uint4 &shap
         else ((device float *)a)[t] = inv == 0 ? 0 : quotient(1.f,inv);
     }
     for (uint j = lane; j < len; j += 32) {
-        // Wave 2 Q8_K rounds the exact product once via a biased FMA.
-        float v = q8 ? rint(x[j] * inv) : fma(x[j],inv,12582912.f) - 12582912.f;
+        // CPU quantize_mat4_raw rounds the product before converting.
+        // quantize_row_raw uses a biased FMA for Q8_K tail and decode rows.
+        float v = q8 || panel ? rint(x[j] * inv) : fma(x[j],inv,12582912.f) - 12582912.f;
         a[(q8 ? 2 : 4) * width + (j / 8 * width + t) * 8 + j % 8] =
             char(clamp(v, -127.f, 127.f));
     }
