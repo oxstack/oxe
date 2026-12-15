@@ -525,7 +525,7 @@ impl oxn::linear::WeightRows for Rows {
 }
 pub(crate) struct HmxWindow {
     order: Vec<crate::plan::Linear>,
-    window: oxn::linear::stream::Window,
+    pub(crate) window: oxn::linear::stream::Window,
 }
 impl HmxWindow {
     pub fn new(

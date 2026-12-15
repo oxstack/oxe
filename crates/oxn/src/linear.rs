@@ -1286,22 +1286,15 @@ impl NpuCtx {
             if let Some(args) = hc {
                 cmds.push(BatchCmd::hc_chain(&args));
             }
-            if let DenseWFmt::W8A8 {
-                k_blk,
-                fwht64,
-                two_pass,
-            } = gate_up.fmt
-            {
-                if !st.be.supports_w8a8_swiglu() || !st.be.supports_batch() {
-                    return Err("npu: backend lacks CAP_W8A8_SWIGLU or CAP_BATCH".into());
+            if let Some((k_blk, flags, shift_plus_1)) = dense_readout(gate_up.fmt) {
+                if !st.be.supports_w8a8_swiglu()
+                    || !st.be.supports_batch()
+                    || (flags & crate::W8A8_F_W4 != 0 && !st.be.supports_gemm_w4a8())
+                {
+                    return Err("npu: unsupported dense SwiGLU batch".into());
                 }
-                let mut gu_flags = W8A8_F_X_TILES | W8A8_F_SWIGLU;
-                if fwht64 {
-                    gu_flags |= W8A8_F_FWHT64;
-                }
-                if two_pass {
-                    gu_flags |= W8A8_F_2PASS;
-                }
+                // The private intermediate must match down's activation layout.
+                let gu_flags = (flags & !W8A8_F_YCOL) | W8A8_F_SWIGLU;
                 for c in 0..nchunks {
                     let ot_start = (c as u32) * chunk_nt;
                     // W8A8 records are K-block-outer ([K/k_blk][b.nt]), so each down K-chunk
@@ -1328,7 +1321,7 @@ impl NpuCtx {
                         o: chunk_o as u32,
                         k_blk,
                         flags: gu_flags,
-                        shift_plus_1: 0,
+                        shift_plus_1,
                         vtcm_cap: 0,
                     }));
                 }

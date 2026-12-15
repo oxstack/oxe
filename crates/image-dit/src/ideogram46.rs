@@ -20,6 +20,9 @@ pub trait Weights {
     fn cancellation(&self) -> Option<&std::sync::atomic::AtomicBool> {
         None
     }
+    fn fused_ffn(&self, _layer: usize, _x: &[f32]) -> Result<Option<Vec<f32>>> {
+        Ok(None)
+    }
     /// Optional native GGML block rows, also readable through tensor on fallback.
     fn project_packed(&self, _key: &str, _x: &[f32], _k: usize, _o: usize) -> Option<Vec<f32>> {
         None
@@ -84,6 +87,53 @@ fn add_value(out: &mut [f32], v: &[f32], p: f32, fast: bool) {
     } else {
         for (y, &x) in out.iter_mut().zip(v) {
             *y += p * x
+        }
+    }
+}
+
+// Four queries share each key and each 16-channel value panel. Fixed-size
+// arrays let LLVM SLP lower mul_add to NEON FMLA without pointer casts.
+// Keep score's 16 independent chains and the original value update order.
+#[cfg(target_arch = "aarch64")]
+fn shared_scores(q: [&[f32; 256]; 4], keys: &[f32], scores: &mut [ScoreRow; 4]) {
+    for (j, k) in keys.as_chunks::<256>().0.iter().enumerate() {
+        let mut acc = [[0f32; 16]; 4];
+        for t in (0..256).step_by(16) {
+            for r in 0..4 {
+                for c in 0..16 {
+                    acc[r][c] = q[r][t + c].mul_add(k[t + c], acc[r][c]);
+                }
+            }
+        }
+        for (s, mut a) in scores.iter_mut().zip(acc) {
+            for i in 0..8 {
+                a[i] += a[i + 8];
+            }
+            for i in 0..4 {
+                a[i] += a[i + 4];
+            }
+            s[j] = ((a[0] + a[1]) + (a[2] + a[3])) * (1. / 16.);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn shared_values(rows: &mut [f32], d: usize, off: usize, values: &[f32], p: &[ScoreRow; 4]) {
+    for t in (off..off + 256).step_by(16) {
+        let mut acc = [[0f32; 16]; 4];
+        for (a, row) in acc.iter_mut().zip(rows.chunks_exact(d)) {
+            a.copy_from_slice(&row[t..t + 16]);
+        }
+        for (j, v) in values.as_chunks::<256>().0.iter().enumerate() {
+            let x = &v[t - off..][..16];
+            for r in 0..4 {
+                for c in 0..16 {
+                    acc[r][c] = p[r][j].mul_add(x[c], acc[r][c]);
+                }
+            }
+        }
+        for (a, row) in acc.iter().zip(rows.chunks_exact_mut(d)) {
+            row[t..t + 16].copy_from_slice(a);
         }
     }
 }
@@ -219,7 +269,53 @@ fn online_rows(
                     (&keys[..], &values[..], hd, 0, 0)
                 };
 
-                for (i, row) in dst.chunks_exact_mut(d).enumerate() {
+                #[cfg(target_arch = "aarch64")]
+                let mut shared = 0;
+                #[cfg(not(target_arch = "aarch64"))]
+                let shared = 0;
+                #[cfg(target_arch = "aarch64")]
+                if let (Some(bounds), Some(gap)) = (&bounds, margin) {
+                    // On any asymmetric skip let the ordinary loop handle
+                    // the remainder, including partial groups and long grids.
+                    while stride == hd && hd == 256 && n <= 8192 && shared + 4 <= dst.len() / d {
+                        let q: [&[f32; 256]; 4] = std::array::from_fn(|r| {
+                            let start = (panel * query_tile + shared + r) * 3 * d + off;
+                            qkv[start..start + 256].try_into().unwrap()
+                        });
+                        if (0..4).any(|r| {
+                            let i = shared + r;
+                            if b == 0 {
+                                norms[i] = dot(q[r], q[r]).sqrt() * scale;
+                            }
+                            norms[i] * bounds[b * heads + a] < maxima[i] - gap
+                        }) {
+                            break;
+                        }
+                        let mut p = [[0.; TILE]; 4];
+                        shared_scores(q, &keys[..len * hd], &mut p);
+                        let rows = &mut dst[shared * d..(shared + 4) * d];
+                        for (r, row) in rows.chunks_exact_mut(d).enumerate() {
+                            let i = shared + r;
+                            let old = maxima[i];
+                            let top = p[r][..len].iter().copied().fold(old, f32::max);
+                            if top != old {
+                                let factor = (old - top).exp();
+                                sums[i] *= factor as f64;
+                                for v in &mut row[off..off + hd] {
+                                    *v *= factor;
+                                }
+                                maxima[i] = top;
+                            }
+                            for s in &mut p[r][..len] {
+                                *s = (*s - top).exp();
+                                sums[i] += *s as f64;
+                            }
+                        }
+                        shared_values(rows, d, off, &values[..len * hd], &p);
+                        shared += 4;
+                    }
+                }
+                for (i, row) in dst.chunks_exact_mut(d).enumerate().skip(shared) {
                     let q = &qkv[(panel * query_tile + i) * 3 * d + off..][..hd];
                     let old = maxima[i];
                     if let (Some(bounds), Some(gap)) = (&bounds, margin) {
@@ -457,6 +553,12 @@ impl Cache {
             short_schedule: true,
             ..Self::default()
         }
+    }
+
+    /// Rank only this evaluation when the schedule requires a hard cap.
+    pub fn select_top_regions(&mut self, velocity: &[f32], keep: usize) {
+        self.energy.clear();
+        self.select_regions(velocity, keep);
     }
 
     /// RAS mask applies only to output rows. The prefix is always active.
@@ -851,16 +953,29 @@ impl Graph {
             let mut y = if a == 0 {
                 self.attention(w, &format!("{key}.attention"), &h, ctx)?
             } else {
-                let mut g =
-                    self.linear(w, &format!("{key}.feed_forward.w1"), &h, d, self.ff, false)?;
-                let u = self.linear(w, &format!("{key}.feed_forward.w3"), &h, d, self.ff, false)?;
-                parallel(&mut g, self.ff, self.threads, |i, row| {
-                    for (v, &b) in row.iter_mut().zip(&u[i * self.ff..]) {
-                        *v = silu(*v) * b
+                let fused = if self.margin.is_some() && (d, self.ff) == (4608, 12288) {
+                    w.fused_ffn(l, &h)?
+                } else {
+                    None
+                };
+                if let Some(y) = fused {
+                    if y.len() != h.len() {
+                        return Err("SwiGLU shape mismatch".into());
                     }
-                });
-                drop(u);
-                self.linear(w, &format!("{key}.feed_forward.w2"), &g, self.ff, d, false)?
+                    y
+                } else {
+                    let mut g =
+                        self.linear(w, &format!("{key}.feed_forward.w1"), &h, d, self.ff, false)?;
+                    let u =
+                        self.linear(w, &format!("{key}.feed_forward.w3"), &h, d, self.ff, false)?;
+                    parallel(&mut g, self.ff, self.threads, |i, row| {
+                        for (v, &b) in row.iter_mut().zip(&u[i * self.ff..]) {
+                            *v = silu(*v) * b
+                        }
+                    });
+                    drop(u);
+                    self.linear(w, &format!("{key}.feed_forward.w2"), &g, self.ff, d, false)?
+                }
             };
             let gain = w.tensor(&format!("{key}.{branch}_norm2.weight"), &[d])?;
             parallel(&mut y, d, self.threads, |_, row| norm(row, &gain, 1e-5));
@@ -1355,4 +1470,53 @@ fn production_head_width_fused_attention_tracks_strict() {
     let fast = online_rows(&qkv, 67, 256, 256, 2, Some(10.), None);
     assert_eq!(fast, online_rows(&qkv, 67, 256, 256, 3, Some(10.), None));
     assert!(strict.iter().zip(fast).all(|(&a, b)| (a - b).abs() < 1e-5));
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn shared_query_panels_match_single_rows() {
+    // One worker with seven queries forces the original strided loop.
+    // Compare against a longer panel, including an unpaired tail.
+    for n in [65, 1044, 8191, 8192, 8193] {
+        let mut qkv: Vec<_> = (0..3 * 256 * n)
+            .map(|i| {
+                let h = (i as u32).wrapping_mul(2654435761);
+                ((h ^ (h >> 13)) as i32 as f32) / 2147483648.
+            })
+            .collect();
+        // One high score causes only this query to skip the tail.
+        qkv[5 * 768..][..256].fill(1.);
+        qkv[256..512].fill(8.);
+        let run = |m| online_rows(&qkv, m, 256, 256, 1, Some(10.), None);
+        let got = run(11);
+        assert!(got
+            .iter()
+            .zip(run(7))
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let reference = online_rows(&qkv, 11, 256, 256, 1, None, None);
+        let mut max = 0f32;
+        let mut err = 0f64;
+        let mut norm = 0f64;
+        for (a, b) in reference.iter().zip(got) {
+            assert!(b.is_finite());
+            max = max.max((a - b).abs());
+            err += f64::from(a - b).powi(2);
+            norm += f64::from(*a).powi(2);
+        }
+        let rel = (err / norm).sqrt();
+        eprintln!("N={n} max_abs_err={max:e} rel_rmse={rel:e}");
+        assert!(max < 1e-5 && rel < 1e-5);
+    }
+}
+
+#[test]
+fn capped_regions_do_not_reactivate_changed_patches() {
+    let mut state = Cache::default();
+    state.select_regions(&[1.; 4 * 128], 2);
+    let mut v = [2.; 4 * 128];
+    v[2 * 128..].fill(3.);
+    state.select_top_regions(&v, 2);
+    assert_eq!(state.active, [false, false, true, true]);
+    state.select_regions(&[1.; 4 * 128], 2);
+    assert!(state.active.iter().all(|x| *x));
 }
