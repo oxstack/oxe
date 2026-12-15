@@ -177,6 +177,7 @@ next_step() {
         echo "Next step: download your recommended model + drafter ($recommended)"
         echo '  curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto'
         echo '  Local copy: sh install.sh --with-model auto'
+        echo '  Rolling build: sh install.sh --channel dev --with-model auto'
         echo 'Or download these files into one directory and run oxe models add on the first file:'
         weights links
     fi
@@ -301,10 +302,8 @@ foreground() {
 }
 
 examples() {
-    echo 'One resident LLM | strict (default), :fast (near-lossless), :turbo (max speed)'
-    for id in "$alias" "$alias:fast" "$alias:turbo"; do
-        printf "curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"%s\",\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":64}'\n" "$id"
-    done
+    echo 'One resident LLM | strict, 0-ULP lossless decoding'
+    printf "curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"%s\",\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":64}'\n" "$alias"
 }
 
 check_managed() {
@@ -476,7 +475,7 @@ main() {
             *minicpm5*) ctx=131072 ;;
         esac
     fi
-    args="--alias $alias --fast-alias $alias:fast --turbo-alias $alias:turbo --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill $npu"
+    args="--alias $alias --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill $npu"
     lib=$prefix/lib/oxe
     units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
     unit=$units/oxe.service

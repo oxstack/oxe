@@ -50,8 +50,7 @@ The managed systemd user service or LaunchAgent runs `oxe-server` directly
 with that pair. The installer checks its running state and loopback `/health`.
 Pass `--no-service` to register only and print a foreground command.
 To use the catalog instead, run `oxe serve` with the port free.
-Strict is the default. The catalog defaults `fast_mode` and `turbo_mode` to
-true even when omitted. The [1M-token context](#optional-1m-token-context)
+New LLM entries expose one strict base ID. The [1M-token context](#optional-1m-token-context)
 remains opt-in even on 32 GiB hosts. Use `[models.qwen4]` for the installer preset.
 
 ## Updates
@@ -139,40 +138,21 @@ only read one of the two (`ox`, Claude Code) otherwise assume a 1M context.
 The installer starts `oxe-server` directly on Linux. To use the catalog and audio routes,
 run `oxe serve` on a free port. Its discovery response differs from the single engine’s `/props`.
 
-### Choosing a decode tier
+### Choosing a model ID
 
-The base LLM (omitted kind, `kind = "chat"` or `kind = "llm"`) defaults to strict, 0-ULP lossless decoding.
-Choose an advertised model ID from `/v1/models`. If the base ID is `lab`, use
-`"model": "lab"` for strict, `"model": "lab:fast"` for everyday chat or
-`"model": "lab:turbo"` for planning and brainstorming. Omit relaxed mode
-headers and body options when you need strict output.
+For text, use the base ID from `GET /v1/models`, for example `"model": "lab"`.
+The default is **strict, 0-ULP lossless decoding**. Greedy speculation keeps
+the target model’s choice at each step. Prompt prefill always runs in strict mode.
+Omit `kind` or use `"text"`, `"chat"` or `"llm"`.
 
-By default all three use strict prompt prefill. On eligible greedy edits they
-can verify up to 15 copied tokens plus the anchor together. A copy stops at
-the first disagreement with that tier’s target. The relaxed tiers can change
-the target through pruning, and can accept close neural proposals after an
-exact match fails. On resident Apple Silicon Nanbeige, both tiers limit
-draft vocabulary work and keep exact target decisions. Strict requests
-cannot reuse approximate decode KV beyond the first affected position.
+Existing catalogs can opt into legacy aliases with `fast_mode = true` or
+`turbo_mode = true`, or name them with `fast_alias` and `turbo_alias`.
+The standalone server still accepts `--fast-alias` and `--turbo-alias`.
+These options can change output. Omit mode overrides in headers and request
+bodies for strict decoding.
 
-For greedy DSpark requests with SAM enabled, at least 16 routed experts
-and at least 256 prompt tokens, a prompt echo or verified copy during
-the opening probe keeps full verification through at least 256 generated
-tokens. This helps replay edits with long
-explanations. An unrelated reply that echoes the question may also lose
-some pruning speed. The [Yoga replay study](https://github.com/oxstack/oxe/blob/715c77909135a5e7ebf94c560b290c29a58f0bb0/docs/lab-notes/V072-CROSS-SILICON-ASM.md)
-compares cold and warm requests.
-
-For code, arithmetic or tool calls where exact target behavior matters,
-use strict. Token locks limit substitutions but cannot guarantee valid JSON
-or correct arguments. Validate tool arguments before use. Compare rates on
-your workload with the [M4 Pro tier measurements](lab-notes/V071-MONOTONIC-FAST-TURBO.md).
-
-On the M4 Pro, warm edit medians in strict / fast / turbo order were
-212.5 / 215.3 / 217.7 tok/s for MiniCPM5, 178.3 / 176.5 / 174.1 for Qwen4
-and 89.5 / 90.7 / 91.1 for Nanbeige. All edit responses matched across
-tiers and passes. The full matrix had 5/16 ordered rows, or 11/16 allowing
-adjacent drops up to 3% with overlapping observed ranges.
+Register an image manifest with `oxe models add /path/to/manifest.json --kind image --id ideogram-46`.
+Use the same command with the Klein manifest and `--id flux2-klein`.
 
 For [image generation and edits](IMAGES.md), `kind = "image"` defaults to fast when
 `fast_mode` is omitted or true. The base ID and `:fast` use the same path.
@@ -305,7 +285,7 @@ clock tuning via `sudo tools/snapdragon-perf-tune.sh --apply`) and pass
 X Elite). For `MiniCPM5-15B-A2.5B` and `Nanbeige4.3-3B`, place `MiniCPM5-15B-A2.5B-DSpark.gguf` or
 `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` alongside the base GGUF and pass
 `--oxe-npu-prefill device --ubatch-size 2048` (`OXE_NPU_ATTN=auto` and `OXE_VK_ATTN=auto` are
-enabled automatically out of the box while keeping `:strict` speculative verify 100% on CPU).
+enabled automatically out of the box while keeping strict speculative verify 100% on CPU).
 
 Verified on Snapdragon X Plus 8c (X1P42100) and Snapdragon X Elite 12c (X1E80100),
 both running Omarchy Linux with 32 GiB RAM and SCMI MEMLAT active

@@ -463,6 +463,32 @@ mod tests {
         assert_eq!(j["health"], false);
     }
     #[test]
+    fn only_images_get_the_fast_default_tip() {
+        let cfg = Config::parse(
+            Path::new("models.toml"),
+            r#"
+[models.art]
+kind = "image"
+model = "/art.json"
+[models.lab]
+model = "/model.gguf"
+fast_mode = true
+context_window = 4096
+max_output = 64
+[models.lab.allocation_budget]
+kv_bytes_per_position = 1
+scratch_bytes = 0
+mtp_state_bytes = 0
+margin_bytes = 1
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config_tips(&cfg),
+            ["art defaults to fast image generation. Use art:strict for the FP32 reference."]
+        );
+    }
+    #[test]
     fn config_warnings() {
         let mut c = Config::parse(
             Path::new("models.toml"),

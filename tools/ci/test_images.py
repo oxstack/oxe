@@ -109,7 +109,8 @@ model="{root}/image.json"
                 break
             except ConnectionRefusedError:
                 time.sleep(0.05)
-        assert {"art", "art:strict", "art:fast", "art:turbo", "chat", "chat:fast", "chat:turbo"} <= ids
+        assert {"art", "art:strict", "art:fast", "art:turbo", "chat"} <= ids
+        assert not {"chat:fast", "chat:turbo"} & ids
         assert "chat:strict" not in ids and "reference:fast" not in ids
         assert {"reference", "reference:strict", "reference:turbo"} <= ids
         # The supervisor must never forward internal child controls.

@@ -217,7 +217,7 @@ impl Config {
                     .collect::<Result<Vec<_>, _>>()?,
             };
             let kind = match table.get("kind").map(|v| v.as_str()) {
-                None | Some(Some("chat" | "llm")) => "chat",
+                None | Some(Some("chat" | "llm" | "text")) => "chat",
                 Some(Some(k @ ("image" | "audio" | "realtime"))) => k,
                 _ => return Err(format!("models.{id}: invalid kind")),
             };
@@ -272,7 +272,7 @@ impl Config {
                 }
             };
             let fast_mode = match table.get("fast_mode") {
-                None => true,
+                None => kind == "image",
                 Some(value) => value.as_bool().ok_or_else(|| {
                     format!(
                         "{}: models.{id}.fast_mode must be a boolean",
@@ -299,7 +299,7 @@ impl Config {
                 }
             };
             let turbo_mode = match table.get("turbo_mode") {
-                None => true,
+                None => kind == "image",
                 Some(value) => value.as_bool().ok_or_else(|| {
                     format!(
                         "{}: models.{id}.turbo_mode must be a boolean",
@@ -429,8 +429,8 @@ impl Config {
             if let Some(fast_alias) = &model.fast_alias {
                 table["fast_alias"] = toml_edit::value(fast_alias.as_str());
             }
-            if !model.fast_mode {
-                table["fast_mode"] = toml_edit::value(false);
+            if model.image() || model.fast_mode {
+                table["fast_mode"] = toml_edit::value(model.fast_mode);
             }
             if let Some(turbo_alias) = &model.turbo_alias {
                 table["turbo_alias"] = toml_edit::value(turbo_alias.as_str());
@@ -438,8 +438,8 @@ impl Config {
             if model.long_ctx_1m {
                 table["long_ctx_1m"] = toml_edit::value(true);
             }
-            if !model.turbo_mode {
-                table["turbo_mode"] = toml_edit::value(false);
+            if model.image() || model.turbo_mode {
+                table["turbo_mode"] = toml_edit::value(model.turbo_mode);
             }
             models[id] = toml_edit::Item::Table(table);
         }
@@ -560,7 +560,9 @@ pub fn run_models(args: &[String]) -> ! {
         }
         Some((verb, rest)) if verb == "add" => add(rest),
         Some((verb, rest)) if verb == "rm" => rm(rest),
-        _ => usage("usage: oxe models list | add <gguf> [--id ID] [--ctx N] | rm ID"),
+        _ => usage(
+            "usage: oxe models list | add <path> [--kind text|image] [--id ID] [--ctx N] | rm ID",
+        ),
     }
 }
 
@@ -591,16 +593,25 @@ fn list(path: PathBuf) -> ! {
 }
 
 fn add(args: &[String]) -> ! {
-    let mut gguf = None;
+    let mut model_path = None;
     let mut id = None;
     let mut ctx = None;
     let mut config = None;
-    let mut npu_prefill = Some("auto".to_string());
+    let mut image = false;
+    let mut npu_prefill = None;
     let mut draft_model = None;
     let mut spec_type = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--kind" => {
+                i += 1;
+                image = match value(args, i, "--kind") {
+                    "image" => true,
+                    "text" | "chat" | "llm" => false,
+                    _ => usage("--kind takes text or image"),
+                };
+            }
             "--id" => {
                 i += 1;
                 id = Some(value(args, i, "--id").to_string());
@@ -630,32 +641,62 @@ fn add(args: &[String]) -> ! {
                 spec_type = Some(value(args, i, "--spec-type").to_string());
             }
             flag if flag.starts_with('-') => usage(&format!("unknown flag {flag}")),
-            path if gguf.is_none() => gguf = Some(PathBuf::from(path)),
+            path if model_path.is_none() => model_path = Some(PathBuf::from(path)),
             extra => usage(&format!("unexpected argument {extra}")),
         }
         i += 1;
     }
-    let Some(gguf) = gguf else {
-        usage("models add needs a GGUF path");
+    let Some(model_path) = model_path else {
+        usage("models add needs a GGUF or image manifest path");
     };
-    let gguf = absolute(&gguf).unwrap_or_else(|e| fail(&e));
+    let model_path = absolute(&model_path).unwrap_or_else(|e| fail(&e));
     let id = id.unwrap_or_else(|| {
-        gguf.file_stem()
+        model_path
+            .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "model".into())
     });
     let path = rest_config(config.as_deref());
     let mut cfg = load_or_empty(&path).unwrap_or_else(|e| fail(&e));
-    let report = admission_report_with_opts(
-        &gguf,
-        ctx,
-        npu_prefill.as_deref(),
-        draft_model.as_deref(),
-        spec_type.as_deref(),
-    )
-    .unwrap_or_else(|e| fail(&e));
-    let model = model_from_admission(&gguf, &report).unwrap_or_else(|e| fail(&e));
-    if cfg.models.contains_key(&id) {
+    let mut model = if image {
+        if ctx.is_some() || npu_prefill.is_some() || draft_model.is_some() || spec_type.is_some() {
+            usage("image models use manifest options");
+        }
+        image_flow::images::Manifest::open(&model_path).unwrap_or_else(|e| fail(&e));
+        ModelConfig {
+            model: model_path,
+            arguments: vec!["--engine".into(), "image".into()],
+            context_window: 1,
+            max_output: 1,
+            allocation_budget: Budget {
+                margin_bytes: 256 << 20,
+                ..Default::default()
+            },
+            fast_alias: None,
+            fast_mode: true,
+            turbo_alias: None,
+            turbo_mode: true,
+            long_ctx_1m: false,
+        }
+    } else {
+        let report = admission_report_with_opts(
+            &model_path,
+            ctx,
+            Some(npu_prefill.as_deref().unwrap_or("auto")),
+            draft_model.as_deref(),
+            spec_type.as_deref(),
+        )
+        .unwrap_or_else(|e| fail(&e));
+        model_from_admission(&model_path, &report).unwrap_or_else(|e| fail(&e))
+    };
+    if let Some(previous) = cfg.models.get(&id) {
+        // Reinstalling a preset should keep the user's explicit alias choices.
+        if previous.image() == image && previous.audio_kind().is_none() {
+            model.fast_mode = previous.fast_mode;
+            model.turbo_mode = previous.turbo_mode;
+            model.fast_alias.clone_from(&previous.fast_alias);
+            model.turbo_alias.clone_from(&previous.turbo_alias);
+        }
         eprintln!("oxe models: replacing existing model {id}");
     }
     println!(
@@ -781,10 +822,10 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
             margin_bytes: bytes("margin_bytes")?,
         },
         fast_alias: None,
-        fast_mode: true,
+        fast_mode: false,
         long_ctx_1m: false,
         turbo_alias: None,
-        turbo_mode: true,
+        turbo_mode: false,
     })
 }
 
@@ -976,8 +1017,9 @@ fn import_value(value: &Value) -> Result<Config, String> {
                 ))
             }
         };
+        let image = arguments.windows(2).any(|a| a == ["--engine", "image"]);
         let fast_mode = match entry.get("fast_mode") {
-            None | Some(Value::Null) => true,
+            None | Some(Value::Null) => image,
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(format!("oxa.local.models.{id}.fast_mode must be a boolean")),
         };
@@ -995,7 +1037,7 @@ fn import_value(value: &Value) -> Result<Config, String> {
             }
         };
         let turbo_mode = match entry.get("turbo_mode") {
-            None | Some(Value::Null) => true,
+            None | Some(Value::Null) => image,
             Some(Value::Bool(b)) => *b,
             Some(_) => {
                 return Err(format!(
@@ -1034,7 +1076,7 @@ fn value<'a>(args: &'a [String], i: usize, flag: &str) -> &'a str {
 }
 
 fn usage(message: &str) -> ! {
-    eprintln!("{message}\n  oxe models list | add <gguf> [--id ID] [--ctx N] | rm ID\n  oxe import-oxa [--from PATH] [--dry-run] [--force] [--keep-binary]");
+    eprintln!("{message}\n  oxe models list | add <path> [--kind text|image] [--id ID] [--ctx N] | rm ID\n  oxe import-oxa [--from PATH] [--dry-run] [--force] [--keep-binary]");
     std::process::exit(2)
 }
 

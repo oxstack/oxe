@@ -36,20 +36,23 @@ fn add_asks_the_engine_for_arguments_and_limits_then_lists_and_removes() {
     let gguf = dir.join("synthetic.gguf");
     model::testkit::mini_model(&gguf);
     let config = dir.join("models.toml");
-    let added = oxe(
-        &dir,
-        &[
-            "models",
-            "add",
-            gguf.to_str().unwrap(),
-            "--id",
-            "demo",
-            "--ctx",
-            "1024",
-            "--config",
-            config.to_str().unwrap(),
-        ],
-    );
+    let add = || {
+        oxe(
+            &dir,
+            &[
+                "models",
+                "add",
+                gguf.to_str().unwrap(),
+                "--id",
+                "demo",
+                "--ctx",
+                "1024",
+                "--config",
+                config.to_str().unwrap(),
+            ],
+        )
+    };
+    let added = add();
     assert!(
         added.status.success(),
         "{}",
@@ -57,10 +60,29 @@ fn add_asks_the_engine_for_arguments_and_limits_then_lists_and_removes() {
     );
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(text.contains("[models.demo]"), "{text}");
+    for key in ["fast_mode", "turbo_mode", "fast_alias", "turbo_alias"] {
+        assert!(!text.contains(key), "{text}");
+    }
     assert!(text.contains("--engine"), "{text}");
     assert!(text.contains("context_window = 1024"), "{text}");
     assert!(text.contains("kv_bytes_per_position"), "{text}");
     assert!(text.contains("margin_bytes"), "{text}");
+
+    let opted_in = text.replace(
+        "[models.demo]",
+        "[models.demo]\nfast_mode = true\nturbo_alias = 'custom'",
+    );
+    std::fs::write(&config, opted_in).unwrap();
+    assert!(add().status.success());
+    let saved = std::fs::read_to_string(&config)
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(saved["models"]["demo"]["fast_mode"].as_bool(), Some(true));
+    assert_eq!(
+        saved["models"]["demo"]["turbo_alias"].as_str(),
+        Some("custom")
+    );
 
     let listed = oxe(
         &dir,
@@ -277,4 +299,57 @@ fn import_oxa_keeps_the_binary_only_with_keep_binary() {
         "{text}"
     );
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn image_add_keeps_image_modes_and_existing_text_opt_ins() {
+    let dir = scratch("image");
+    let manifest = dir.join("art.json");
+    std::fs::write(&manifest, r#"{"architecture":"flux2-klein","transformer":"dit.gguf","text_encoder":"text.gguf","vae":"vae.safetensors"}"#).unwrap();
+    let config = dir.join("models.toml");
+    std::fs::write(
+        &config,
+        r#"[models.lab]
+kind = "text"
+model = "/models/lab.gguf"
+fast_mode = true
+turbo_mode = true
+context_window = 4096
+max_output = 64
+[models.lab.allocation_budget]
+kv_bytes_per_position = 1
+scratch_bytes = 0
+mtp_state_bytes = 0
+margin_bytes = 1048576
+"#,
+    )
+    .unwrap();
+    let added = oxe(
+        &dir,
+        &[
+            "models",
+            "add",
+            manifest.to_str().unwrap(),
+            "--kind",
+            "image",
+            "--config",
+            config.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let doc = std::fs::read_to_string(&config)
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    assert_eq!(doc["models"]["art"]["kind"].as_str(), Some("image"));
+    for id in ["lab", "art"] {
+        for mode in ["fast_mode", "turbo_mode"] {
+            assert_eq!(doc["models"][id][mode].as_bool(), Some(true));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

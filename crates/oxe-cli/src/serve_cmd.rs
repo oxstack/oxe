@@ -2534,15 +2534,17 @@ fn prepare_model(
             arguments.extend(["--fast-alias".into(), fa.into()]);
         }
     }
-    if model.image() {
-        if !model.fast_mode {
-            arguments.push("--image-strict-default".into());
-        }
-        if let Some(alias) = model.resolved_turbo_alias(id) {
+    if model.image() && !model.fast_mode {
+        arguments.push("--image-strict-default".into());
+    }
+    if let Some(alias) = model.resolved_turbo_alias(id) {
+        if !arguments.iter().any(|word| {
+            word == "--turbo-alias" || word.to_string_lossy().starts_with("--turbo-alias=")
+        }) {
             arguments.extend(["--turbo-alias".into(), alias.into()]);
-        } else {
-            arguments.push("--no-image-turbo".into());
         }
+    } else if model.image() {
+        arguments.push("--no-image-turbo".into());
     }
     let mut child_environment: BTreeMap<OsString, OsString> = environment
         .iter()
@@ -3003,6 +3005,11 @@ margin_bytes = 1
         assert_eq!(host.resolve_base("demo:fast"), Some("demo"));
         assert_eq!(host.resolve_base("demo:turbo"), Some("demo"));
         assert!(host.is_turbo_alias("demo:turbo"));
+        assert!(host.models["demo"]
+            .config
+            .arguments
+            .windows(2)
+            .any(|w| w[0] == "--turbo-alias" && w[1] == "demo:turbo"));
         assert!(!host.is_turbo_alias("demo:fast"));
         assert!(!host.is_turbo_alias("demo"));
 
