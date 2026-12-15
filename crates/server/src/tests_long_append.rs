@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A stub server whose prefill takes `per_token` per token, with keepalive `every`.
-fn slow_state(per_token: Duration, every: Duration) -> Arc<State<StubEngine>> {
+pub(crate) fn slow_state(per_token: Duration, every: Duration) -> Arc<State<StubEngine>> {
     let tok = synthetic_tokenizer();
     let mut eng = StubEngine::new(
         4096,
@@ -41,6 +41,26 @@ fn slow_state(per_token: Duration, every: Duration) -> Arc<State<StubEngine>> {
 
 fn long_chat(stream: bool) -> Json {
     json!({"messages": [{"role": "user", "content": "x".repeat(300)}], "stream": stream, "max_tokens": 8})
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stream_registers_work_before_first_poll() {
+    for (path, body) in [
+        ("/completion", json!({"prompt":"hi","stream":true})),
+        ("/v1/completions", json!({"prompt":"hi","stream":true})),
+        ("/v1/chat/completions", long_chat(true)),
+        ("/v1/responses", json!({"input":"hi","stream":true})),
+    ] {
+        let st = slow_state(Duration::ZERO, Duration::ZERO);
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let Reply::Stream(mut rx) = handle(st.clone(), "POST", path, "", &bytes).await else {
+            panic!("expected a stream for {path}")
+        };
+        // No yield on this single-thread runtime since the generation was spawned.
+        assert_eq!(st.work.load(Ordering::SeqCst), 1, "{path}");
+        while rx.recv().await.is_some() {}
+        assert_eq!(st.work.load(Ordering::SeqCst), 0, "{path}");
+    }
 }
 
 /// Every frame of a streamed reply (in order).

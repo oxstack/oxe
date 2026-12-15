@@ -13,8 +13,10 @@ curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
 ```
 
 - **Linux aarch64** · Supply a GGUF with `sh -s -- --model /path/to/model.gguf` in place of the final `sh`. The user service listens on loopback port 8090. The v0.7.0 package includes the open LLVM v73 skeleton for Snapdragon. The device still needs firmware, the matching shell and FastRPC.
-- **macOS 15+ arm64** · The native macos-15 workflow builds the Sigstore-attested `darwin-aarch64` archive with static OpenMP and no Homebrew runtime dependencies. Use the foreground command printed by the installer. It includes the model path, port 8090 and both speed aliases.
+- **macOS 15+ arm64** · The native macos-15 workflow builds the Sigstore-attested `darwin-aarch64` archive with static OpenMP and no Homebrew runtime dependencies. Supply `--model /path/to/model.gguf` for a user LaunchAgent or use the printed foreground command.
 - Place a matching draft beside your GGUF for automatic speculation. Check available aliases with `curl -fsS http://127.0.0.1:8090/v1/models`.
+
+Starting with v0.7.1, run `oxe update --check` to check for releases or `oxe update` to install one. Service installs schedule [idle updates](docs/SERVE.md#updates) every six hours. Both manual and scheduled updates require `gh attestation verify` and the release provenance bundle before extraction. Pass `--no-auto-update` to skip scheduling or `--no-service` to skip both services.
 
 ## Serving paths
 

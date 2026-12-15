@@ -622,6 +622,21 @@ pub fn probe_npu_device_in(
     })
 }
 
+// install.sh uses a versioned binary with a sibling dsp directory.
+// Updated binaries live in <prefix>/bin with the skeleton in <prefix>/lib/oxe/dsp.
+fn add_bundled_dsp_dirs(exe: &Path, dirs: &mut Vec<PathBuf>) {
+    let Some(dir) = exe.parent() else { return };
+    let mut add = |path: PathBuf| {
+        if path.join("liboxn_skel_v73.so").is_file() && !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+    add(dir.join("dsp"));
+    if let Some(prefix) = dir.parent() {
+        add(prefix.join("lib/oxe/dsp"));
+    }
+}
+
 /// Probe the host for Hexagon CDSP NPU prefill support across standard locations
 /// (`~/.local/lib/oxe/dsp` and `/usr/share/qcom/hexagon/v73`, honoring `FASTRPC_LIB` /
 /// `DSP_LIBRARY_PATH` overrides if set).
@@ -655,15 +670,9 @@ pub fn probe_npu_device() -> Option<NpuDeviceInfo> {
             dsp_dirs.push(user_dsp);
         }
     }
-    // install.sh keeps the attested skeleton beside the versioned binary.
     // Explicit and per-user overrides retain priority across upgrades.
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let bundled = dir.join("dsp");
-            if bundled.join("liboxn_skel_v73.so").is_file() && !dsp_dirs.contains(&bundled) {
-                dsp_dirs.push(bundled);
-            }
-        }
+        add_bundled_dsp_dirs(&exe, &mut dsp_dirs);
     }
     let sys_dsp = PathBuf::from("/usr/share/qcom/hexagon/v73");
     if !dsp_dirs.contains(&sys_dsp) {
@@ -21997,6 +22006,31 @@ mod tests {
         assert_eq!(find_companion_draft(&q4_model), Some(q4_draft));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_npu_device_custom_prefix() {
+        let root = std::env::temp_dir().join(format!("oxe-npu-prefix-{}", std::process::id()));
+        let dsp = root.join("lib/oxe/dsp");
+        let exe = root.join("bin/oxe-server");
+        let dev = root.join("fastrpc-cdsp");
+        let lib = root.join("libcdsprpc.so");
+        std::fs::create_dir_all(&dsp).unwrap();
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        for path in [
+            &dev,
+            &lib,
+            &exe,
+            &dsp.join("liboxn_skel_v73.so"),
+            &dsp.join("fastrpc_shell_unsigned_3"),
+        ] {
+            std::fs::write(path, b"").unwrap();
+        }
+        let mut dirs = Vec::new();
+        add_bundled_dsp_dirs(&exe, &mut dirs);
+        let info = probe_npu_device_in(&dev, &[lib], &dirs).unwrap();
+        assert_eq!(info.dsp_library_path, dsp.display().to_string());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

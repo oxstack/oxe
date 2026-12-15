@@ -70,6 +70,8 @@ mod fused_ref_cmd;
 mod models_cmd;
 #[path = "../serve_cmd.rs"]
 mod serve_cmd;
+#[path = "../update_cmd.rs"]
+mod update_cmd;
 use model::engine::{tick_hz, Engine, EngineConfig, EngineOptions, StateDump};
 use model::load::{memory_report, open};
 use model::mtp::{MtpDriver, MtpStats, MtpWeights};
@@ -422,7 +424,7 @@ fn cmd_npu_f32_check(_a: &Args) {
 fn usage_line() -> String {
     let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe compile --help",
+        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe compile --help\n       oxe update --help",
         names.join("|")
     )
 }
@@ -3544,6 +3546,9 @@ fn main() {
             Some("compile") => return compile_cmd::run(&raw[1..]),
             Some("admission") => admission_cmd::run(&raw[1..]),
             Some("image") => return serve_cmd::image(&raw[1..]).unwrap_or_else(|e| die(&e)),
+            Some("update") => {
+                return update_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&format!("update: {e}")))
+            }
             Some("serve") => serve_cmd::run(&raw[1..]),
             Some("models") => models_cmd::run_models(&raw[1..]),
             Some("import-oxa") => models_cmd::run_import_oxa(&raw[1..]),

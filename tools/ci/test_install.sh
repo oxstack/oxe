@@ -45,6 +45,11 @@ cat >bin/systemctl <<'MOCK'
 #!/bin/sh
 echo "$*" >> "$root/systemctl.log"
 MOCK
+cat >bin/launchctl <<'MOCK'
+#!/bin/sh
+echo "$*" >> "$root/launchctl.log"
+[ "$1" != print ]
+MOCK
 chmod +x bin/*
 contains() { grep -Fq -- "$2" "$1" || { cat "$1"; echo "missing $2" >&2; exit 1; }; }
 reject() { if sh install.sh "$@" >out 2>&1; then echo "unexpected success $*"; exit 1; fi; }
@@ -109,7 +114,7 @@ tar czf "dist/$stem.tar.gz" "$stem"
 [ ! -e "$HOME/.local/bin/oxe" ]
 # Keep the real gh and GNU checksum tools out of these offline fixtures.
 mkdir minimal
-for tool in sh awk tr grep sed mkdir mktemp rm cp tar gzip mv ln; do
+for tool in id cat sh awk tr grep sed mkdir mktemp rm cp tar gzip mv ln; do
     ln -s "$(command -v "$tool")" "minimal/$tool"
 done
 : >network
@@ -128,7 +133,17 @@ echo existing >"$HOME/.local/lib/oxe/dsp/liboxn_skel_v73.so"
 echo fixture >"$stem/usr/lib/oxe/dsp/liboxn_skel_v73.so"
 tar czf "dist/$stem.tar.gz" "$stem"
 (cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
+sh install.sh --no-auto-update >out
+units=$XDG_CONFIG_HOME/systemd/user
+[ ! -e "$units/oxe-update.timer" ] && [ ! -e "$units/oxe-update.service" ] || exit 1
+if grep -q oxe-update systemctl.log; then exit 1; fi
 sh <install.sh >out
+contains systemctl.log 'enable --now oxe-update.timer'
+contains "$units/oxe-update.service" 'Type=oneshot'
+contains "$units/oxe-update.service" '/bin/oxe" update --if-idle'
+for item in OnBootSec=10m OnUnitActiveSec=6h RandomizedDelaySec=15m Persistent=true; do
+    contains "$units/oxe-update.timer" "$item"
+done
 contains "$HOME/.local/lib/oxe/v1.2.3/dsp/liboxn_skel_v73.so" fixture
 contains "$HOME/.local/lib/oxe/dsp/liboxn_skel_v73.so" existing
 contains out 'systemctl --user start'
@@ -140,7 +155,7 @@ unit=$XDG_CONFIG_HOME/systemd/user/oxe.service
 contains "$unit" 'my %% model.gguf'
 contains "$unit" 'SendSIGKILL=no'
 contains systemctl.log 'restart oxe.service'
-if command -v systemd-analyze >/dev/null; then XDG_RUNTIME_DIR="$root" systemd-analyze --user verify "$unit"; fi
+if command -v systemd-analyze >/dev/null; then XDG_RUNTIME_DIR="$root" systemd-analyze --user verify "$unit" "$units/oxe-update.timer" "$units/oxe-update.service"; fi
 echo 'user unit' >"$unit"
 reject
 contains "$unit" 'user unit'
@@ -151,6 +166,10 @@ tar czf "dist/$stem.tar.gz" "$stem"
 (cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
 rm -f systemctl.log
 (os=Darwin arch=arm64 mock_version=14.6 reject --check)
+agents=$HOME/Library/LaunchAgents
+os=Darwin arch=arm64 sh install.sh --prefix "$root/optout" --model 'my % model.gguf' --no-auto-update >out
+[ ! -e "$agents/eu.oxstack.oxe.update.plist" ]
+contains "$agents/eu.oxstack.oxe.plist" 'my % model.gguf'
 if command -v shasum >/dev/null; then
     ln -s "$(command -v shasum)" minimal/shasum
     os=Darwin arch=arm64 PATH="$root/bin:$root/minimal" sh install.sh --prefix "$root/darwin" >out
@@ -165,4 +184,9 @@ contains out '48 GiB unified RAM'
 [ -x "$root/darwin/bin/oxe" ]
 [ ! -e systemctl.log ]
 contains network "$stem.tar.gz"
+agent=$agents/eu.oxstack.oxe.update.plist
+for item in 21600 "$root/darwin/bin/oxe" '<string>update</string>' '--if-idle' StandardErrorPath; do
+    contains "$agent" "$item"
+done
+contains launchctl.log "bootstrap gui/$(id -u) $agent"
 echo 'installer tests passed'

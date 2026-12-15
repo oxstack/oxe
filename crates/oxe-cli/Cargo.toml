@@ -22,6 +22,8 @@ model = { path = "../model" }
 tokenizer = { path = "../tokenizer" }
 serde_json.workspace = true
 sha2.workspace = true
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 oxn = { path = "../oxn", optional = true }
 oxe-supervisor = { path = "../supervisor" }
