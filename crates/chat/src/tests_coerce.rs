@@ -593,3 +593,16 @@ fn fuzz_g0prime_corpus_typed_spellings() {
     eprintln!("g0prime corpus: {} turns, {n_cases} typed spellings ({n_ok} coerced, {n_fail} failures kept), {n_cuts} truncations", outs.len());
     assert!(n_ok > 50 && n_fail > 20);
 }
+
+#[test]
+fn minicpm_xml_types_and_verbatim_strings() {
+    let mut cfg = cfg_with(vec![typed_tool()], true);
+    cfg.format = Format::MiniCpmXml;
+    let output = r#"<function name="t"><param name="s">  "123"  </param><param name="i">"42.0"</param><param name="b">True</param><param name="n">-1.25</param><param name="a"><![CDATA[["<", "&"]]]></param><param name="o">{"k":2}</param></function>"#;
+    let parsed = parser::parse(&cfg, GP, output, false).unwrap();
+    assert_eq!(stream_all(&cfg, GP, output).0, msg_view(&parsed));
+    assert_eq!(
+        serde_json::from_str::<Json>(&parsed.tool_calls[0].arguments).unwrap(),
+        json!({"s":"  \"123\"  ","i":42,"b":true,"n":-1.25,"a":["<","&"],"o":{"k":2}})
+    );
+}

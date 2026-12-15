@@ -39,7 +39,11 @@ pub(crate) fn synth_tokenizer_with(pad: usize, template: &str) -> Tokenizer {
     tokenizer_with_specials(pad, template, SPECIALS)
 }
 
-fn tokenizer_with_specials(pad: usize, template: &str, specials: &[(&str, i64)]) -> Tokenizer {
+pub(crate) fn tokenizer_with_specials(
+    pad: usize,
+    template: &str,
+    specials: &[(&str, i64)],
+) -> Tokenizer {
     let table = tokenizer::unicode::byte_to_cpt_table();
     let mut toks: Vec<Meta> = table.iter().map(|c| Meta::Str(c.to_string())).collect();
     let mut types: Vec<Meta> = vec![Meta::Int(1); 256];
@@ -82,7 +86,7 @@ fn st(scripts: Vec<Vec<u32>>, thinking: bool) -> Arc<State<StubEngine>> {
     state_with_tokenizer(synth_tokenizer(), scripts, thinking)
 }
 
-fn state_with_tokenizer(
+pub(crate) fn state_with_tokenizer(
     tok: Tokenizer,
     scripts: Vec<Vec<u32>>,
     thinking: bool,
