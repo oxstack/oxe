@@ -4856,6 +4856,12 @@ impl<'a> Engine<'a> {
         if mapped.len() != self._kv_arena.len() {
             return Err("incompatible KV size".into());
         }
+        self.replace_prompt_arena(mapped, plane);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    fn replace_prompt_arena(&mut self, mapped: Mapping, plane: usize) {
         evict_mapping(&self._kv_arena);
         self.kcache = Raw::new(&mapped, 0, self.kcache.len);
         self.vcache = Raw::new(&mapped, plane, self.vcache.len);
@@ -4864,12 +4870,11 @@ impl<'a> Engine<'a> {
         self.conv_state = Raw::new(&mapped, 0, 0);
         self.ssm_state = Raw::new(&mapped, 0, 0);
         self._kv_arena = mapped;
-        Ok(())
     }
 
     #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
     pub fn has_spirv(&self) -> bool {
-        self._kv_arena.prompt.is_some()
+        self._kv_arena.prompt.is_some() || self._kv_arena.dma.is_some()
     }
 
     /// Synchronous experimental prompt. Callers must taint the entire prefix.
@@ -4881,26 +4886,28 @@ impl<'a> Engine<'a> {
         {
             return Err("invalid Vulkan prompt".into());
         }
-        if let Some(path) = self
-            ._kv_arena
-            .prompt
-            .as_ref()
-            .and_then(|p| p.reload_path())
-            .map(std::path::Path::to_owned)
-        {
-            self.attach_spirv(&path)?;
+        if let Some((_, path)) = &self._kv_arena.dma {
+            self.attach_spirv(&path.clone())?;
         }
         let len = tokens.len() * self.hidden_tap.stride();
         let taps = self.hidden_tap.prefill_buf.get_mut();
         taps.resize(len, 0.);
-        let result = self
-            ._kv_arena
-            .prompt
-            .as_mut()
-            .ok_or("missing graph")?
-            .forward(tokens, taps);
+        let bytes = self._kv_arena.len();
+        let graph = self._kv_arena.prompt.as_mut().ok_or("missing graph")?;
+        let result = graph.forward(tokens, taps).and_then(|values| {
+            let mapped = graph
+                .export_kv()?
+                .map(|(fd, path)| Mapping::imported(fd, path, bytes))
+                .transpose()?;
+            Ok((values, mapped))
+        });
         let values = match result {
-            Ok(v) => v,
+            Ok((v, mapped)) => {
+                if let Some(mapped) = mapped {
+                    self.replace_prompt_arena(mapped, self.kcache.len * 2);
+                }
+                v
+            }
             Err(e) => {
                 // SAFETY: exclusive engine, synchronous graph. Clear padded V
                 // as well as K before another request can use this mapping.

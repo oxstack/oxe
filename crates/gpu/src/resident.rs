@@ -43,6 +43,7 @@ struct Gpu {
     limit: u64,
     budget: u64,
     width: u32,
+    exportable: bool,
     cooperative: bool,
     buffers: Vec<Buffer>,
     pipelines: HashMap<Op, vk::Pipeline>,
@@ -135,51 +136,75 @@ impl Gpu {
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
                 .queue_priorities(&[1.])];
-            let extensions = [ash::khr::cooperative_matrix::NAME.as_ptr()];
+            let available = i.enumerate_device_extension_properties(p)?;
+            let supports = |name| {
+                available
+                    .iter()
+                    .any(|x| x.extension_name_as_c_str().ok() == Some(name))
+            };
+            let mut extensions = Vec::new();
+            let dma = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+            let exportable = cfg!(target_os = "linux")
+                && supports(ash::khr::external_memory_fd::NAME)
+                && supports(ash::ext::external_memory_dma_buf::NAME)
+                && {
+                    let mut props = vk::ExternalBufferProperties::default();
+                    i.get_physical_device_external_buffer_properties(
+                        p,
+                        &vk::PhysicalDeviceExternalBufferInfo::default()
+                            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                            .handle_type(dma),
+                        &mut props,
+                    );
+                    props
+                        .external_memory_properties
+                        .external_memory_features
+                        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+                };
+            if exportable {
+                extensions.extend([
+                    ash::khr::external_memory_fd::NAME.as_ptr(),
+                    ash::ext::external_memory_dma_buf::NAME.as_ptr(),
+                ]);
+            }
             let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             let mut memory = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
-            let cooperative = width == 32
-                && i.enumerate_device_extension_properties(p)?.iter().any(|x| {
-                    x.extension_name_as_c_str().ok() == Some(ash::khr::cooperative_matrix::NAME)
-                })
-                && {
-                    i.get_physical_device_features2(
-                        p,
-                        &mut vk::PhysicalDeviceFeatures2::default()
-                            .push_next(&mut matrix)
-                            .push_next(&mut memory),
-                    );
-                    let mut props = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
-                    i.get_physical_device_properties2(
-                        p,
-                        &mut vk::PhysicalDeviceProperties2::default().push_next(&mut props),
-                    );
-                    matrix.cooperative_matrix != 0
-                        && memory.vulkan_memory_model != 0
-                        && props.cooperative_matrix_supported_stages.contains(STAGE)
-                        && ash::khr::cooperative_matrix::Instance::new(&ctx._loader, i)
-                            .get_physical_device_cooperative_matrix_properties(p)?
-                            .iter()
-                            .any(|m| {
-                                m.scope == vk::ScopeKHR::SUBGROUP
-                                    && [m.m_size, m.n_size, m.k_size] == [8; 3]
-                                    && [m.a_type, m.b_type, m.c_type, m.result_type]
-                                        == [vk::ComponentTypeKHR::FLOAT32; 4]
-                                    && m.saturating_accumulation == 0
-                            })
-                };
+            let cooperative = width == 32 && supports(ash::khr::cooperative_matrix::NAME) && {
+                i.get_physical_device_features2(
+                    p,
+                    &mut vk::PhysicalDeviceFeatures2::default()
+                        .push_next(&mut matrix)
+                        .push_next(&mut memory),
+                );
+                let mut props = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
+                i.get_physical_device_properties2(
+                    p,
+                    &mut vk::PhysicalDeviceProperties2::default().push_next(&mut props),
+                );
+                matrix.cooperative_matrix != 0
+                    && memory.vulkan_memory_model != 0
+                    && props.cooperative_matrix_supported_stages.contains(STAGE)
+                    && ash::khr::cooperative_matrix::Instance::new(&ctx._loader, i)
+                        .get_physical_device_cooperative_matrix_properties(p)?
+                        .iter()
+                        .any(|m| {
+                            m.scope == vk::ScopeKHR::SUBGROUP
+                                && [m.m_size, m.n_size, m.k_size] == [8; 3]
+                                && [m.a_type, m.b_type, m.c_type, m.result_type]
+                                    == [vk::ComponentTypeKHR::FLOAT32; 4]
+                                && m.saturating_accumulation == 0
+                        })
+            };
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
             let mut matrix =
                 vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
             let mut memory =
                 vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
             if cooperative {
-                info = info
-                    .enabled_extension_names(&extensions)
-                    .push_next(&mut matrix)
-                    .push_next(&mut memory);
+                extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+                info = info.push_next(&mut matrix).push_next(&mut memory);
             }
-            let device = i.create_device(p, &info, None)?;
+            let device = i.create_device(p, &info.enabled_extension_names(&extensions), None)?;
             let queue = device.get_device_queue(family, 0);
             let mut g = Self {
                 queries: Default::default(),
@@ -191,6 +216,7 @@ impl Gpu {
                 queue,
                 mem,
                 width,
+                exportable,
                 cooperative,
                 limit,
                 budget,
@@ -251,6 +277,12 @@ impl Gpu {
         }
     }
     fn alloc(&mut self, size: u64, init: Option<&[u8]>) -> Result<usize> {
+        self.alloc_buffer(size, init, false)
+    }
+    fn alloc_buffer(&mut self, size: u64, init: Option<&[u8]>, export: bool) -> Result<usize> {
+        if export && !self.exportable {
+            return Err("streamed handoff requires DMA-BUF export".into());
+        }
         if size > self.limit || size == 0 || !size.is_multiple_of(4) || self.buffers.len() >= 512 {
             return Err(format!("unsupported storage size {size}, limit {}", self.limit).into());
         }
@@ -263,12 +295,15 @@ impl Gpu {
                 size,
                 ..Default::default()
             });
-            b.handle = d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(size)
-                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER),
-                None,
-            )?;
+            let dma = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(dma);
+            let mut info = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER);
+            if export {
+                info = info.push_next(&mut external);
+            }
+            b.handle = d.create_buffer(&info, None)?;
             let req = d.get_buffer_memory_requirements(b.handle);
             self.budget = self
                 .budget
@@ -285,12 +320,15 @@ impl Gpu {
                             .contains(flags)
                 })
                 .ok_or("no coherent unified memory")?;
-            b.mem = d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(ty),
-                None,
-            )?;
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(b.handle);
+            let mut output = vk::ExportMemoryAllocateInfo::default().handle_types(dma);
+            let mut alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(ty);
+            if export {
+                alloc = alloc.push_next(&mut dedicated).push_next(&mut output);
+            }
+            b.mem = d.allocate_memory(&alloc, None)?;
             d.bind_buffer_memory(b.handle, b.mem, 0)?;
             if let Some(data) = init {
                 assert_eq!(data.len() as u64, size);
@@ -1414,7 +1452,7 @@ impl Prompt {
             return Err("requires SIMT32".into());
         }
         let g = &mut target.gpu;
-        let arena = g.alloc(bytes as u64, None)?;
+        let arena = g.alloc_buffer(bytes as u64, None, mini)?;
         let set = g.descriptor(arena, arena)?;
         let stride = layers.len() * d as usize;
         let capture = if stride != 0 {
@@ -1493,14 +1531,27 @@ impl Prompt {
             Ok((p, b.size as usize))
         }
     }
-    /// A streamed graph retires after handoff. Keeping both MiniCPM5
-    /// weight sets would evict CPU experts on every generated token.
-    pub fn reload_path(&self) -> Option<&std::path::Path> {
-        self.target
-            .stream
-            .as_ref()
-            .filter(|_| self.target.failed)
-            .map(|(file, _)| file.path.as_path())
+    /// Transfer a reference to the completed MiniCPM5 arena to the
+    /// CPU before retiring the entire Vulkan device and its BO cache.
+    #[cfg(target_os = "linux")]
+    pub fn export_kv(&mut self) -> Result<Option<(std::fs::File, std::path::PathBuf)>> {
+        use std::os::fd::FromRawFd;
+        let Some((file, _)) = &self.target.stream else {
+            return Ok(None);
+        };
+        if self.target.failed || self.target.len == 0 {
+            return Err("no completed prompt".into());
+        }
+        let g = &self.target.gpu;
+        let ext = ash::khr::external_memory_fd::Device::new(&g._ctx.instance, &g.device);
+        let info = vk::MemoryGetFdInfoKHR::default()
+            .memory(g.buffers[self.arena].mem)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        // SAFETY: this dedicated allocation was created for DMA-BUF export.
+        // The host fence has completed and Vulkan transfers fd ownership.
+        let fd = unsafe { std::fs::File::from_raw_fd(ext.get_memory_fd(&info)?) };
+        self.target.failed = true;
+        Ok(Some((fd, file.path.clone())))
     }
     pub fn forward(&mut self, tokens: &[u32], taps: &mut [f32]) -> Result<Vec<f32>> {
         if !self.mapped
@@ -1525,21 +1576,6 @@ impl Prompt {
             }
             if !taps.iter().all(|x| x.is_finite()) {
                 return Err("invalid hidden taps".into());
-            }
-        }
-        if self.target.stream.is_some() {
-            self.target.failed = true;
-            let g = &mut self.target.gpu;
-            // SAFETY: the fence retired every descriptor user. This graph
-            // can never submit again. Only the mapped KV buffer escapes.
-            for (i, b) in g.buffers.iter_mut().enumerate() {
-                if i != self.arena {
-                    let old = std::mem::take(b);
-                    unsafe {
-                        g.device.destroy_buffer(old.handle, None);
-                        g.device.free_memory(old.mem, None);
-                    }
-                }
             }
         }
         Ok(logits)
