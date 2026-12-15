@@ -2640,24 +2640,50 @@ fn self_rss_and_anon_bytes() -> (u64, u64) {
     (rss, anon)
 }
 
-fn sidecar_path_for(model_path: &Path) -> PathBuf {
+fn sidecar_path_for(
+    model_path: &Path,
+    total: u64,
+    valid: impl Fn(&Path) -> bool,
+) -> Result<(PathBuf, bool), String> {
     let stem = model_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("qwen4");
     let fname = format!("{stem}.experts-r4.bin");
-    if let Some(parent) = model_path.parent() {
-        // Prefer storing right beside the GGUF (typically fast unencrypted /mnt/data)
-        let probe = parent.join(".oxe-r4-write-probe");
-        if File::create(&probe).is_ok() {
-            let _ = std::fs::remove_file(&probe);
-            return parent.join(fname);
-        }
-    }
+    let local = model_path.with_file_name(&fname);
     let cache_root = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache"));
-    cache_root.join("oxe/qwen4-r4").join(fname)
+    let cached = cache_root.join("oxe/qwen4-r4").join(fname);
+    // Reuse a validated sidecar even on a full or read-only volume.
+    for path in [&local, &cached] {
+        if valid(path) {
+            return Ok((path.clone(), true));
+        }
+    }
+    for path in [local, cached] {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if std::fs::create_dir_all(dir).is_err()
+            || rustix::fs::access(dir, rustix::fs::Access::WRITE_OK).is_err()
+        {
+            continue;
+        }
+        // Leave room for filesystem metadata and the manifest.
+        if rustix::fs::statvfs(dir).is_ok_and(|fs| {
+            fs.f_bavail
+                .saturating_mul(fs.f_frsize)
+                .saturating_sub(64 << 20)
+                >= total
+        }) {
+            return Ok((path, false));
+        }
+    }
+    Err(format!(
+        "no writable volume with space for {total} expert sidecar bytes"
+    ))
 }
 
 fn manifest_path(sidecar: &Path) -> PathBuf {
@@ -3090,8 +3116,10 @@ impl Qwen4Experts {
             off += (slot * EXPERTS) as u64;
         }
         let total_sidecar_bytes = off;
-        let path = sidecar_path_for(model_path);
-        if !check_sidecar(weights, &geom, total_sidecar_bytes, &path) {
+        let (path, reuse) = sidecar_path_for(model_path, total_sidecar_bytes, |path| {
+            check_sidecar(weights, &geom, total_sidecar_bytes, path)
+        })?;
+        if !reuse {
             build_sidecar(weights, &geom, total_sidecar_bytes, &path)?;
         }
 
@@ -10467,6 +10495,19 @@ mod mid_verify_tests {
 
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
+    #[test]
+    fn existing_sidecars_need_no_free_disk_space() {
+        let model = std::path::Path::new("model.gguf");
+        let local = model.with_file_name("model.experts-r4.bin");
+        assert_eq!(
+            super::sidecar_path_for(model, u64::MAX, |p| p == local).unwrap(),
+            (local.clone(), true)
+        );
+        let (cached, reuse) = super::sidecar_path_for(model, u64::MAX, |p| p != local).unwrap();
+        assert!(reuse);
+        assert!(cached.ends_with("oxe/qwen4-r4/model.experts-r4.bin"));
+    }
+
     use super::*;
 
     /// Model-free verification that `Repack8x8` (`Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) expert paths in

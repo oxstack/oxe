@@ -3030,9 +3030,17 @@ impl Qwen4Engine {
         let dflash2 = if use_dflash2 {
             let draft_path = draft_model.unwrap();
             let t_ld = std::time::Instant::now();
+            // DFlash2 reopens a single GGUF to build its draft vocabulary.
+            // The first shard may contain only metadata.
+            let output_file = weights
+                .tensors
+                .iter()
+                .find(|(_, t)| t.name == "output.weight")
+                .and_then(|(shard, _)| weights.files.get(*shard))
+                .ok_or_else(|| EngineError("missing Qwen4 output shard".into()))?;
             let df_model = model::dflash::DFlash2Model::load(
                 draft_path,
-                path,
+                &output_file.path,
                 qwen4exp::qwen4_experts::LAYERS,
                 qwen4exp::qwen4_experts::N_EMBD,
                 qwen4exp::model::N_VOCAB,
