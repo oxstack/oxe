@@ -1,0 +1,211 @@
+use crate::{models_cmd, pull_cmd, serve_cmd};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+
+const HELP: &str = "usage: oxe run <model> [prompt] [--endpoint URL] [--config PATH]
+Use a registered model or auto, qwen4, minicpm5, nanbeige. Missing local presets download automatically.
+With no prompt, chat using /clear, /model, /stats, /exit or Ctrl-D.
+Default: http://127.0.0.1:8090 (starts a temporary local server if needed).";
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut endpoint = None;
+    let mut config = models_cmd::default_config_path();
+    let mut pos = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--endpoint" => endpoint = Some(args.next().ok_or("--endpoint needs a URL")?.as_str()),
+            "--config" => config = args.next().ok_or("--config needs a path")?.into(),
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            "--" => {
+                pos.extend(args);
+                break;
+            }
+            s if s.starts_with('-') => return Err(format!("unknown option {arg}\n{HELP}")),
+            _ => pos.push(arg),
+        }
+    }
+    let model = pull_cmd::alias(pos.first().ok_or(HELP)?)?.to_owned();
+    let prompt = (pos.len() > 1).then(|| {
+        pos[1..]
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let endpoint = endpoint.unwrap_or("127.0.0.1:8090").trim_end_matches('/');
+    let endpoint = endpoint.strip_suffix("/v1").unwrap_or(endpoint);
+    let base = if endpoint.contains("://") {
+        endpoint.to_owned()
+    } else {
+        format!("http://{endpoint}")
+    };
+    // Binding is also the availability check. Never launch a second engine
+    // on a failed chat request or expose a temporary listener off loopback.
+    let local = base
+        .strip_prefix("http://")
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .filter(|a| a.ip().is_loopback());
+    let listener = match local.map(TcpListener::bind).transpose() {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    // Only a temporary server uses the local catalog.
+    if let Some(listener) = listener {
+        let mut cfg = models_cmd::load_or_empty(&config)?;
+        let registered = cfg
+            .models
+            .iter()
+            .any(|(id, m)| m.routes(id).iter().any(|(route, _)| route == &model));
+        if !registered && pull_cmd::curated(&model) {
+            eprintln!("{model} is not installed. Pulling model and companion...");
+            pull_cmd::install(&model, &config)?;
+            cfg = models_cmd::Config::load(&config)?;
+        } else if !registered {
+            return Err(format!(
+                "unknown model {model}. See oxe models list or oxe pull --list"
+            ));
+        }
+        let url = format!(
+            "http://{}",
+            listener.local_addr().map_err(|e| e.to_string())?
+        );
+        return serve_cmd::temporary(cfg, listener, move || chat(&url, &model, prompt));
+    }
+    chat(&base, &model, prompt)
+}
+
+const LIMIT: u64 = 8 << 20;
+fn line(reader: &mut impl BufRead) -> Result<Option<String>, String> {
+    let mut buf = String::new();
+    let n = reader
+        .take(LIMIT + 1)
+        .read_line(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if n as u64 > LIMIT {
+        return Err("line too long".into());
+    }
+    Ok((n != 0).then_some(buf))
+}
+
+fn chat(base: &str, model: &str, prompt: Option<String>) -> Result<(), String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut history: Vec<Value> = Vec::new();
+    let mut stats = None;
+    let mut input = io::stdin().lock();
+    if prompt.is_none() {
+        eprintln!("{model}  /clear  /model  /stats  /exit")
+    }
+    loop {
+        let text = if let Some(s) = &prompt {
+            s.clone()
+        } else {
+            eprint!(">>> ");
+            let Some(s) = line(&mut input)? else {
+                return Ok(());
+            };
+            match s.trim() {
+                "/exit" => return Ok(()),
+                "/clear" => {
+                    history.clear();
+                    stats = None;
+                    continue;
+                }
+                "/model" => {
+                    eprintln!("{model}");
+                    continue;
+                }
+                "/stats" => {
+                    if let Some((prefill, decode)) = stats {
+                        eprintln!("prefill {prefill:.1} tok/s  decode {decode:.1} tok/s")
+                    } else {
+                        eprintln!("No timing data yet")
+                    }
+                    continue;
+                }
+                "" => continue,
+                text => text.to_owned(),
+            }
+        };
+        history.push(json!({"role":"user","content":text}));
+        let body = json!({
+            "model": model, "messages": history, "stream": true,
+            "stream_options": {"include_usage": true}
+        })
+        .to_string();
+        if body.len() as u64 > LIMIT {
+            return Err("chat history too large, start a new chat".into());
+        }
+        let mut response = agent
+            .post(format!("{base}/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .send(body.as_bytes())
+            .map_err(|e| format!("{base}: {e}"))?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let error = response
+                .body_mut()
+                .with_config()
+                .limit(8192)
+                .read_to_string()
+                .unwrap_or_default();
+            if status.as_u16() == 404 {
+                return Err(format!("{status}: {error}. If {model} was just added, restart oxe serve to reload models.toml"));
+            }
+            return Err(format!("{status}: {error}"));
+        }
+        let mut events = BufReader::new(response.body_mut().as_reader());
+        let mut reply = String::new();
+        let mut out = io::stdout().lock();
+        stats = None;
+        loop {
+            let frame = line(&mut events)?.ok_or("stream ended before [DONE]")?;
+            let Some(data) = frame.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data == "[DONE]" {
+                break;
+            }
+            let chunk: Value =
+                serde_json::from_str(data).map_err(|e| format!("invalid SSE data: {e}"))?;
+            if let Some(error) = chunk.get("error") {
+                return Err(error.to_string());
+            }
+            if let Some(t) = chunk.get("timings") {
+                stats = t["prompt_per_second"]
+                    .as_f64()
+                    .zip(t["predicted_per_second"].as_f64());
+            }
+            let delta = &chunk["choices"][0]["delta"];
+            for key in ["reasoning_content", "content"] {
+                if let Some(s) = delta[key].as_str() {
+                    out.write_all(s.as_bytes())
+                        .and_then(|_| out.flush())
+                        .map_err(|e| e.to_string())?;
+                    if key == "content" {
+                        if reply.len() + s.len() > LIMIT as usize {
+                            return Err("reply too long".into());
+                        }
+                        reply.push_str(s);
+                    }
+                }
+            }
+        }
+        writeln!(out).map_err(|e| e.to_string())?;
+        if prompt.is_some() {
+            return Ok(());
+        }
+        history.push(json!({"role":"assistant","content":reply}));
+    }
+}
