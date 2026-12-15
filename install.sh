@@ -7,6 +7,7 @@ die() { printf 'oxe: %s\n' "$*" >&2; exit 1; }
 usage() {
     echo 'Usage: sh install.sh [--check | --dry-run] [--prefix DIR] [--model FILE.gguf] [--no-service] [--no-auto-update]'
     echo '  --check probes hardware only. --dry-run prints the plan without network or writes.'
+    echo '  Installation and scheduled updates require GitHub CLI (gh attestation verify).'
     echo '  Defaults to ~/.local and ~/.local/share/oxe/model.gguf. No weights are downloaded.'
 }
 

@@ -23,9 +23,15 @@ for remote traffic because the listener speaks plain HTTP.
 
 From v0.7.1, `oxe update --check` reports the latest release without writing files.
 Run `oxe update` to install it, or pin a tag with `--version vX.Y.Z`. Reinstallation
-and downgrades require `--force`. The updater uses curl, checks SHA-256, verifies
-available provenance with GitHub CLI and tests both executables. Pass
-`--require-attestation` to require both gh and the bundle. Only point `--base-url`
+and downgrades require `--force`. The updater downloads with curl and checks SHA-256.
+Manual and scheduled updates require GitHub CLI (`gh`) on the updater's PATH.
+Before extraction, `gh attestation verify` must verify the release bundle against
+the oxstack/oxe release workflow. `--require-attestation` states this default explicitly.
+
+For a trusted offline mirror, `--allow-unverified-provenance` permits checksum-only
+installation if the bundle or `gh` is missing. A checksum from the same mirror
+cannot establish authenticity. Failed verification still stops the update.
+Only point `--base-url`
 at a trusted mirror serving `/latest` JSON and `/download/<tag>/` assets.
 
 Service installs schedule `oxe update --if-idle` every six hours via the user

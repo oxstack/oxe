@@ -15,8 +15,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const GITHUB: &str = "https://github.com/oxstack/oxe/releases";
 const DSP: &str = "lib/oxe/dsp/liboxn_skel_v73.so";
 const USAGE: &str = "oxe update [--check] [--if-idle] [--version vX.Y.Z] [--force] [--no-restart]
-           [--prefix DIR] [--base-url URL] [--require-attestation]
+           [--prefix DIR] [--base-url URL]
+           [--require-attestation | --allow-unverified-provenance]
 Check or install the latest stable release. --force allows reinstalls and downgrades.
+Provenance requires a release bundle and gh attestation verify by default.
 Only use a trusted mirror. SHA256SUMS is always required.";
 
 fn version(s: &str) -> Result<[u64; 3]> {
@@ -92,7 +94,7 @@ fn download(root: &str, name: &str, stage: &Path, optional: bool) -> Result<bool
     .into())
 }
 
-fn verify(stage: &Path, asset: &str, bundle: Option<&str>, required: bool) -> Result<()> {
+fn verify(stage: &Path, asset: &str, bundle: Option<&str>, allow_unverified: bool) -> Result<()> {
     let manifest = fs::read_to_string(stage.join("SHA256SUMS"))?;
     let mut matches = manifest.lines().filter_map(|line| {
         let mut f = line.split_whitespace();
@@ -123,12 +125,12 @@ fn verify(stage: &Path, asset: &str, bundle: Option<&str>, required: bool) -> Re
             .status()
         {
             Ok(s) if s.success() => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !required => {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && allow_unverified => {
                 eprintln!("gh unavailable, verified SHA-256 only")
             }
             _ => return Err("gh attestation verification failed or gh unavailable".into()),
         }
-    } else if required {
+    } else if !allow_unverified {
         return Err("release provenance missing".into());
     } else {
         eprintln!("release provenance unavailable, verified SHA-256 only")
@@ -463,6 +465,7 @@ fn default_prefix() -> Result<PathBuf> {
 pub fn run(args: &[String]) -> Result<()> {
     let (mut check, mut force, mut if_idle, mut no_restart, mut require) =
         (false, false, false, false, false);
+    let mut allow_unverified = false;
     let mut prefix = None;
     let mut tag = None;
     let mut base = env::var("OXE_UPDATE_BASE_URL").ok();
@@ -483,11 +486,15 @@ pub fn run(args: &[String]) -> Result<()> {
             "--no-restart" => no_restart = true,
             "--if-idle" => if_idle = true,
             "--require-attestation" => require = true,
+            "--allow-unverified-provenance" => allow_unverified = true,
             "--prefix" => prefix = Some(PathBuf::from(value()?)),
             "--version" => tag = Some(value()?),
             "--base-url" => base = Some(value()?),
             _ => return Err(format!("unknown option {flag}\n{USAGE}").into()),
         }
+    }
+    if require && allow_unverified {
+        return Err("--require-attestation conflicts with --allow-unverified-provenance".into());
     }
     if let Some(url) = &base {
         let uri: hyper::Uri = url.parse()?;
@@ -581,7 +588,7 @@ pub fn run(args: &[String]) -> Result<()> {
         &stage.0,
         &asset,
         present.then_some(bundle.as_str()),
-        require,
+        allow_unverified,
     )?;
     let files = extract(&stage.0, &stem, expected)?;
     let restart = !no_restart && service::active()?;
