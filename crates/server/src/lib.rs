@@ -16,6 +16,7 @@ pub mod flash_switches;
 pub mod generate;
 pub mod http;
 mod memo;
+pub mod mlx;
 pub mod mtp_guard;
 pub mod oxe_engine;
 pub mod prefix_store;

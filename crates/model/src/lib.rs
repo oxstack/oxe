@@ -22,6 +22,7 @@ mod hyperdrive;
 #[cfg(feature = "hyperdrive")]
 pub use hyperdrive::QwenTarget;
 pub mod load;
+pub mod mlx;
 pub mod mtp;
 #[cfg(feature = "npu-prefill")]
 pub mod npu_prefill;

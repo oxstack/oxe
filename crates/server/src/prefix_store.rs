@@ -1031,6 +1031,15 @@ pub fn identity(model: &Path, state_id: &str, ubatch: usize) -> String {
 /// The model component of an identity: `sha256:<OXE_MODEL_SHA256>` (the controller sets it), else
 /// the file's canonical path, size and mtime.
 pub fn model_id(model: &Path) -> String {
+    if model.is_dir() {
+        // Never share GGUF identities, including controller-supplied hashes.
+        return format!(
+            "safetensors:{}",
+            fs::canonicalize(model)
+                .unwrap_or_else(|_| model.to_owned())
+                .display()
+        );
+    }
     match std::env::var("OXE_MODEL_SHA256") {
         Ok(s) if s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()) => {
             format!("sha256:{}", s.to_ascii_lowercase())
