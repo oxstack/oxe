@@ -17,6 +17,8 @@ use std::{
 };
 
 pub mod moe;
+mod wide;
+pub use wide::wide_verify;
 
 const VOCAB: usize = 166144;
 const FEATURES: usize = 5 * 3072;
@@ -66,7 +68,7 @@ unsafe extern "C" {
         features: *mut f32,
         ctx: *mut c_void,
         prepare: Option<unsafe extern "C" fn(*mut c_void)>,
-        matrix_verify: bool,
+        verify_tile: u32,
         integer_prefill: bool,
     ) -> bool;
 }
@@ -92,6 +94,13 @@ unsafe extern "C" fn prepare(ctx: *mut c_void) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum WideTile {
+    Integer = 1,
+    Split = 8,
+    Shared = 16,
+}
+
 struct Graph<'a> {
     _owner: &'a model::weights::WeightStore,
     _kv: Option<&'a mut [u8]>,
@@ -99,6 +108,7 @@ struct Graph<'a> {
     valid: usize,
     capacity: usize,
     matrix_verify: bool,
+    wide_tile: Option<WideTile>,
     integer_prefill: bool,
     bytes: usize,
 }
@@ -259,6 +269,7 @@ impl<'a> Graph<'a> {
             valid: 0,
             capacity,
             matrix_verify: false,
+            wide_tile: None,
             integer_prefill: false,
             bytes,
         })
@@ -335,7 +346,7 @@ impl<'a> Graph<'a> {
         tokens: &[u32],
         audit: Option<&mut [f32]>,
     ) -> Result<(u32, &[f32]), String> {
-        if tokens.len() <= 8 {
+        if tokens.len() <= 8 || self.wide_tile.is_some() {
             return Err("expected a prompt submission".into());
         }
         let anchor = self.run(0, tokens, audit, None)?[0];
@@ -370,28 +381,29 @@ impl<'a> Graph<'a> {
         lookahead: Option<&mut Lookahead>,
     ) -> Result<Vec<u32>, String> {
         let rows = tokens.len();
+        let tile = match (rows, self.wide_tile) {
+            (16, Some(tile)) => tile as u32,
+            (8, _) if self.matrix_verify => 8,
+            _ => 0,
+        };
+        let prompt = rows > 8 && tile == 0;
         let ctx = lookahead.map_or(std::ptr::null_mut(), |v| {
             std::ptr::from_mut(v).cast::<c_void>()
         });
         if !matches!(rows, 1 | 4 | 8..=4096)
             || features
                 .as_ref()
-                .is_some_and(|v| rows > 8 || v.len() != rows * FEATURES)
+                .is_some_and(|v| prompt || v.len() != rows * FEATURES)
             || prefix > self.valid
             || prefix + rows > self.capacity
             || tokens.iter().any(|&t| t as usize >= VOCAB)
-            || audit.as_ref().is_some_and(|a| {
-                a.len()
-                    != if rows > 8 {
-                        VOCAB
-                    } else {
-                        rows * (VOCAB + TAPS)
-                    }
-            })
+            || audit
+                .as_ref()
+                .is_some_and(|a| a.len() != if prompt { VOCAB } else { rows * (VOCAB + TAPS) })
         {
             return Err("invalid graph request".into());
         }
-        let mut ids = vec![0; if rows > 8 { 1 } else { rows }];
+        let mut ids = vec![0; if prompt { 1 } else { rows }];
         // Rewind before encoding. A failed command can have partially written
         // an arbitrary subset of KV slabs beyond the accepted prefix.
         self.valid = prefix;
@@ -407,7 +419,7 @@ impl<'a> Graph<'a> {
                 features.map_or(std::ptr::null_mut(), |a| a.as_mut_ptr()),
                 ctx,
                 (!ctx.is_null()).then_some(prepare),
-                self.matrix_verify,
+                tile,
                 self.integer_prefill,
             )
         };

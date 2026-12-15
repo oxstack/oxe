@@ -159,7 +159,7 @@ struct Graph {
         // A failed allocation keeps the direct packed path available.
         if (external && rows >= 1024)
             expanded = [device newBufferWithLength:3072*10752*2 options:MTLResourceStorageModeShared];
-        logits = [device newBufferWithLength:8 * 166144 * 4 options:MTLResourceStorageModeShared];
+        logits = [device newBufferWithLength:(external ? 8 : 16) * 166144 * 4 options:MTLResourceStorageModeShared];
         // Packed rows hold at most 42 Q8_K blocks (12,264 bytes),
         // or 336 Q8_0 blocks. Packed queries need only 192 Q8_0 blocks.
         return rope && kv && logits && alloc(tokenIds, 1) && alloc(taps, 5 * 3072) && alloc(x, 3072) && alloc(norm, 3072) &&
@@ -169,9 +169,17 @@ struct Graph {
     }
 
     bool run(const uint32_t *tokens, unsigned rows, unsigned prefix, uint32_t *next, float *audit,
-             float *features, void *ctx, void (*prepare)(void *), bool matrixVerify, bool integerPrefill) {
+             float *features, void *ctx, void (*prepare)(void *), unsigned verifyMode, bool integerPrefill) {
         if (!rows || prefix > capacity || rows > capacity - prefix || prefix + rows > kvCapacity)
             return false;
+        // Tile 8 or 16 requests all verifier outputs. A 16-token
+        // prompt still produces one prediction and five taps per row.
+        const bool wide = rows == 16 && verifyMode;
+        const unsigned verifyTile = verifyMode == 1 ? 0 : verifyMode;
+        if (verifyMode && ((!wide && rows != 8) ||
+            (verifyTile && verifyTile != 8 && verifyTile != rows))) return false;
+        if (wide && logits.length < 16 * 166144 * sizeof(float)) return false;
+        const bool prompt = rows > 8 && !wide;
         auto cmd = [queue commandBuffer];
         auto enc = [cmd computeCommandEncoder];
         if (!enc)
@@ -197,11 +205,11 @@ struct Graph {
             [enc setBufferOffset:offsets[i] atIndex:1];
             send(rows);
         };
-        unsigned finalOffset = rows > 8 ? (rows-1)*3072*4 : 0;
+        unsigned finalOffset = prompt ? (rows-1)*3072*4 : 0;
         auto project = [&](unsigned i, Buffer input, Buffer dest, bool reuse = false) {
             auto d = dims[i];
-            if (((rows > 8 && !integerPrefill) || (matrixVerify && rows == 8)) && i != 2) {
-                uint32_t panel[] = {d[0], d[1], d[2], rows};
+            if (((prompt && !integerPrefill) || verifyTile) && i != 2) {
+                uint32_t panel[] = {d[0], d[1], d[2], verifyTile ? verifyTile : rows};
                 if (expanded && rows >= 1024 && d[0] == 6 &&
                     size_t(d[1])*d[2] <= expanded.length/2) {
                     bind(Expand6, {arena, expanded});
@@ -211,12 +219,12 @@ struct Graph {
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     bind(Panel16, {expanded, input, dest});
                 } else {
-                    bind(rows == 8 ? MatrixVerify : (d[0] == 8 ? Panel8 : Panel6), {arena, input, dest});
+                    bind(verifyTile ? MatrixVerify : (d[0] == 8 ? Panel8 : Panel6), {arena, input, dest});
                     [enc setBufferOffset:offsets[i] atIndex:0];
                 }
                 [enc setBytes:panel length:sizeof(panel) atIndex:3];
-                if (rows == 8)
-                    send(d[2] / 16);
+                if (verifyTile)
+                    send(d[2] / 16, rows / verifyTile);
                 else
                     [enc dispatchThreadgroups:MTLSizeMake(d[2] / 64, (rows + 63) / 64, 1)
                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -226,8 +234,8 @@ struct Graph {
             // pack_act interleaves four prompt rows per block. The final group
             // can read padding only within the 64-row-aligned workspace.
             // Its unused outputs never enter attention or the final head.
-            unsigned width = rows > 8 ? 4 : rows;
-            uint32_t shape[] = {d[0], d[1] / (eight ? 32u : 256u), d[2], rows};
+            unsigned width = prompt ? 4 : std::min(rows, 8u);
+            uint32_t shape[] = {d[0], d[1] / (eight ? 32u : 256u), d[2], wide ? width : rows};
             if (!reuse) {
                 bind(Pack, {input, packed});
                 if (i == 2 && finalOffset)
@@ -235,7 +243,7 @@ struct Graph {
                 [enc setBytes:shape length:sizeof(shape) atIndex:2];
                 send(shape[1], rows);
             }
-            if (rows > 8) {
+            if (prompt && rows > 8) {
                 // The exact kernels own 32x32 tiles. Advertise the final
                 // complete interleave group, never an incomplete pair.
                 shape[3] = (rows + 3) & ~3u;
@@ -280,7 +288,7 @@ struct Graph {
             [enc setBuffer:packed offset:0 atIndex:5];
             [enc setBuffer:rope offset:0 atIndex:6];
             send(192, rows);
-            if (rows > 8 && !integerPrefill) {
+            if (prompt && !integerPrefill) {
                 // A float K projection row has room for both half K/V
                 // planes. Capacity is rounded to 64 and includes prefix.
                 args[3] = rows;
@@ -317,9 +325,9 @@ struct Graph {
             bind(Add, {x, delta});
             if (residualOffset) [enc setBufferOffset:residualOffset atIndex:0];
             send(rows * 96);
-            if ((audit && rows <= 8) || ((features || rows > 8) && (l == 1 || l == 10 || l == 22 || l == 32 || l == 40))) {
+            if ((audit && !prompt) || ((features || prompt) && (l == 1 || l == 10 || l == 22 || l == 32 || l == 40))) {
                 bind(Tap, {x, taps});
-                uint32_t tap[] = {rows > 8 ? tapIndex++ : l, rows > 8 ? 5u : 44u};
+                uint32_t tap[] = {prompt ? tapIndex++ : l, prompt ? 5u : 44u};
                 [enc setBytes:tap length:sizeof(tap) atIndex:2];
                 send(96, rows);
             }
@@ -330,7 +338,7 @@ struct Graph {
         }
         rms(1, norm);
         // Only the last prompt row predicts a new token.
-        if (rows > 8)
+        if (prompt)
             rows = 1;
         project(2, norm, logits);
         bind(Max, {logits, ids});
@@ -346,9 +354,9 @@ struct Graph {
         memcpy(next, ids.contents, rows * 4);
         if (audit) {
             memcpy(audit, logits.contents, rows * 166144 * 4);
-            if (promptRows <= 8) memcpy(audit + rows * 166144, taps.contents, rows * 44 * 3072 * 4);
+            if (!prompt) memcpy(audit + rows * 166144, taps.contents, rows * 44 * 3072 * 4);
         }
-        if (features && promptRows <= 8) {
+        if (features && !prompt) {
             const unsigned layers[] = {1, 10, 22, 32, 40};
             auto base = static_cast<const float *>(taps.contents);
             for (unsigned t = 0; t < promptRows; ++t)
@@ -370,9 +378,9 @@ extern "C" Graph *oxe_graph_open(const char *source, const Tensor *weights, cons
 }
 extern "C" bool oxe_graph_run(Graph *g, const uint32_t *tokens, unsigned rows, unsigned prefix,
                               uint32_t *next, float *logits, float *features, void *ctx,
-                              void (*prepare)(void *), bool matrixVerify, bool integerPrefill) {
+                              void (*prepare)(void *), unsigned verifyMode, bool integerPrefill) {
     @autoreleasepool {
-        return g->run(tokens, rows, prefix, next, logits, features, ctx, prepare, matrixVerify, integerPrefill);
+        return g->run(tokens, rows, prefix, next, logits, features, ctx, prepare, verifyMode, integerPrefill);
     }
 }
 extern "C" const float *oxe_graph_taps(Graph *g) {
