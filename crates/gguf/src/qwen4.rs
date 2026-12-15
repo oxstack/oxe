@@ -4,6 +4,44 @@ use super::{Gguf, Header, TensorInfo, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Default bounded RAM hot-page Clock cache budget when NVMe QSA paging is enabled (`256 MiB`).
+pub const DEFAULT_CACHE_BYTES: usize = 256 << 20;
+/// Default auto-activation context threshold (`64K` tokens: normal `<= 64K` contexts stay in RAM).
+pub const AUTO_ACTIVATE_MIN_CTX: usize = 65_536;
+/// Activation policy parsed from `OXE_QWEN4_NVME_KV`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvmeKvMode {
+    Off,
+    On,
+    Auto,
+}
+
+/// Parse `OXE_QWEN4_NVME_KV` (`0`/`off` = Off, `1`/`on`/`true` = On, `auto` = Auto above 64K).
+pub fn parse_nvme_kv_mode(val: Option<&str>) -> NvmeKvMode {
+    match val {
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => NvmeKvMode::On,
+            "auto" => NvmeKvMode::Auto,
+            _ => NvmeKvMode::Off,
+        },
+        None if cfg!(target_os = "linux") => NvmeKvMode::Auto,
+        None => NvmeKvMode::Off,
+    }
+}
+
+impl NvmeKvMode {
+    pub fn active(self, context: usize) -> bool {
+        self == Self::On || (self == Self::Auto && context > AUTO_ACTIVATE_MIN_CTX)
+    }
+}
+
+pub fn nvme_cache_bytes(value: Option<&str>) -> usize {
+    value
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .and_then(|mb| mb.max(1).checked_mul(1 << 20))
+        .unwrap_or(DEFAULT_CACHE_BYTES)
+}
+
 pub fn is_35b(h: &Header) -> bool {
     h.architecture() == Some("qwen4exp")
         && h.get("qwen4exp.embedding_length").and_then(Value::as_u64) == Some(2048)

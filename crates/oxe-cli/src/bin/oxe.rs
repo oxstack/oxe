@@ -54,6 +54,8 @@
 mod admission_cmd;
 #[path = "../compile_cmd.rs"]
 mod compile_cmd;
+#[path = "../doctor_cmd.rs"]
+mod doctor_cmd;
 #[cfg(feature = "npu-device")]
 #[path = "../expert_dma.rs"]
 mod expert_dma;
@@ -424,7 +426,7 @@ fn cmd_npu_f32_check(_a: &Args) {
 fn usage_line() -> String {
     let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe compile --help\n       oxe update --help",
+        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe compile --help\n       oxe update --help\n       oxe doctor [--json]",
         names.join("|")
     )
 }
@@ -3549,6 +3551,7 @@ fn main() {
             Some("update") => {
                 return update_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&format!("update: {e}")))
             }
+            Some("doctor") => return doctor_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&e)),
             Some("serve") => serve_cmd::run(&raw[1..]),
             Some("models") => models_cmd::run_models(&raw[1..]),
             Some("import-oxa") => models_cmd::run_import_oxa(&raw[1..]),

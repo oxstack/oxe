@@ -45,6 +45,20 @@ files and restarts the service again. For authenticated or custom listeners,
 use `--no-restart` and restart manually when idle. Use `--prefix DIR` to override
 the inferred installation directory. Models and configuration stay in place.
 
+## Check the installation
+
+Run `oxe doctor` for a read-only check or `oxe doctor --json` for machine-readable
+results (memory in bytes). It checks CPU features, accelerators, available RAM,
+the user service or LaunchAgent and the catalog's `listen` address. Linux reports
+swap accounting and the update timer. Review tips before changing a model's
+checkpoint count. The compact Qwen4 profile deliberately uses two checkpoints.
+Probes send no credentials, so protected listeners can report unavailable.
+
+When `--session-ram-bytes` is omitted, the server budgets 512 MiB for parked
+sessions at 24 GiB of detected RAM or more, 256 MiB at 16 to under 24 GiB,
+and zero below that or if RAM is unknown. Explicit byte counts win, including
+`0` to disable parking in RAM. Generated Qwen4 arguments explicitly select zero.
+
 ## Endpoints
 
 | Route | Meaning |
@@ -69,6 +83,17 @@ run `oxe serve` on a free port. Its discovery response differs from the single e
 The base text model uses strict decoding by default. Select the advertised `:fast` or
 `:turbo` alias to allow changes to generated tokens. For strict output, use the base
 ID without relaxed mode headers or body options.
+
+### Warm the first turn
+
+For text models, `GET /props` advertises `oxe_hints.prefill_only` and
+`oxe_hints.cache_warming`. oxa v0.2.3 checks the first flag for boot preload
+when `cacheWarming` is enabled and `oxa.bootPreload` is true. Send the system
+message and tools to `POST /v1/chat/completions` with `max_tokens: 0`,
+`X-Oxe-Priority: background` and `X-Oxe-Snapshot: keep`. A successful response
+reports zero completion tokens. Reuse the same model, session, tools and messages
+and append the first user message. Compare `usage.prompt_tokens_details.cached_tokens`
+with the warm response's `usage.prompt_tokens`.
 
 ### Audio preview in v0.7.1
 
@@ -199,6 +224,25 @@ On Snapdragon, the UD-IQ2_M profile matched all eight greedy tokens from the CPU
 from the reference was 0.0225. Changing the reference prefill batch from 16 to 1 gave 0.0255.
 
 Restart a running `oxe.service` after registering a model so it reads the updated catalog.
+
+#### Optional 1M-token context
+
+Add `long_ctx_1m = true` directly under `[models.qwen4-35b-a3b-local]` before
+its allocation budget table and restart `oxe serve`. Select
+`qwen4-35b-a3b-local:1m` to launch a separate strict worker with
+`--ctx-size 1048576` and `OXE_QWEN4_NVME_KV=on`. Switching contexts can reload
+the model. The base and its mode aliases keep their original window.
+
+On Linux, Qwen4-35B-A3B defaults to `OXE_QWEN4_NVME_KV=auto`. Through 65,536
+tokens the pager does no disk I/O. Larger windows use a disk-backed cache under
+`~/.cache/oxe/qsa-kv` (honoring XDG). Set `OXE_QWEN4_KV_PAGE_DIR` to choose
+another SSD directory. Ensure enough free space for the cold KV pages.
+Set these options in the catalog's top-level `[environment]` table for supervised
+workers. Use `"off"` or `"0"` to disable paging on the base model.
+The Clock cache defaults to 256 MiB (`OXE_QWEN4_NVME_KV_CACHE_MB`).
+Admission also reserves 64 MiB for overhead and counts the pooled indexer
+across all ten layers (640 MiB at 1,048,576 tokens). Weights, workspace and
+margin are separate. A RAM-backed page directory fails startup.
 
 #### SSD prefix cache for Qwen4
 

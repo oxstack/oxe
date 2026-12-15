@@ -37,7 +37,7 @@ Print JSON allocation bounds from the model header without loading model weights
   --mtp-head PATH                  Select a separate MTP head
   --mtp-tune PATH                  Accept a server MTP tuning file
   --margin-bytes B                 Set the extra allocation margin in bytes
-  --session-ram-bytes N            RAM for parked sessions (default: MemTotal / 32; 0 turns it off)
+  --session-ram-bytes N            RAM for parked sessions (default: 0/256/512 MiB by host RAM; 0 turns it off)
   --state-cache DIR|default        Disk state store (default: on, `default` directory)
   --prefix-cache DIR|default       Disk prefix cache (default: on, `default` directory)
   --ctx-checkpoints N              Context checkpoints kept per session (default 8)
@@ -119,32 +119,7 @@ struct Parsed {
     ctx_checkpoints: Option<usize>,
 }
 
-/// Parked-session RAM the native launch asks for when the owner states none: 1 GiB on a 32 GiB
-/// machine, 2 GiB on 64 GiB (MemTotal / 32; MemTotal, not MemAvailable, because the weights are
-/// not resident yet when the report is made). Unknown memory: 1 GiB. This is a default, never a cap:
-/// `--session-ram-bytes N` replaces it.
-pub fn default_session_ram_bytes(mem_total: Option<u64>) -> u64 {
-    const GIB: u64 = 1 << 30;
-    mem_total.map_or(GIB, |t| (t / 32).max(256 << 20))
-}
-
-/// `(MemTotal, MemAvailable)` in bytes from /proc/meminfo; `None` where it cannot be read.
-#[cfg(target_os = "macos")]
-fn meminfo() -> (Option<u64>, Option<u64>) {
-    (sched::physical_memory(), sched::available_memory().ok())
-}
-#[cfg(target_os = "linux")]
-fn meminfo() -> (Option<u64>, Option<u64>) {
-    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let field = |name: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(name))
-            .and_then(|r| r.trim().strip_suffix("kB"))
-            .and_then(|n| n.trim().parse::<u64>().ok())
-            .map(|k| k * 1024)
-    };
-    (field("MemTotal:"), field("MemAvailable:"))
-}
+use server::cache::{default_session_ram_bytes, meminfo};
 
 fn number<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, String> {
     v.parse().map_err(|_| format!("{flag} {v}: not a number"))
@@ -720,13 +695,13 @@ mod tests {
     };
 
     #[test]
-    fn session_ram_scales_with_memory_and_has_no_upper_cap() {
-        let gib = 1u64 << 30;
-        assert_eq!(ram(Some(32 * gib)), gib);
-        assert_eq!(ram(Some(64 * gib)), 2 * gib);
-        assert_eq!(ram(Some(256 * gib)), 8 * gib);
-        assert_eq!(ram(None), gib);
-        assert!(ram(Some(4 * gib)) >= 128 << 20);
+    fn session_ram_tiers() {
+        assert_eq!(ram(None), 0);
+        assert_eq!(ram(Some((16 << 30) - 1)), 0);
+        assert_eq!(ram(Some(16 << 30)), 256 << 20);
+        assert_eq!(ram(Some((24 << 30) - 1)), 256 << 20);
+        assert_eq!(ram(Some(24 << 30)), 512 << 20);
+        assert_eq!(ram(Some(64 << 30)), 512 << 20);
     }
 
     #[test]

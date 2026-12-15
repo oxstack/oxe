@@ -1591,7 +1591,7 @@ impl GraphCtx {
                 k_row_bytes,
                 v_row_bytes,
                 None,
-            )
+            )?
         } else {
             None
         };

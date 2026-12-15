@@ -20,7 +20,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--fast-alias
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
   [--prefix-cache-max-bytes N (4 GiB)] [--prefix-cache-min-tokens N (1024)] [--prefix-cache-save-floor-mib N (flash 1024, else 0: save an entry only while MemAvailable >= N MiB + 2 x the entry)] [--prefix-cache-ttl-h N (0 = off; at start, delete this store's entries and the same model's older-build orphans unused for N hours)]
   [--turn-checkpoints N (8; only checkpoint slots beyond 4 are used for them)]
-  [--session-ram-bytes N (0 = off: RAM for parked sessions)] [--park-min-tokens N (512)]
+  [--session-ram-bytes N (0 = off, default 0/256/512 MiB by host RAM)] [--park-min-tokens N (512)]
   [--park-disk-min-bytes N (0 = off; LONG-CTX: a session whose state is >= N bytes parks to the --session-cache,
    streamed, instead of a RAM copy; e.g. 536870912 for 128K contexts)]
   [--session-cache DIR (off; whole conversations on disk, written on RAM eviction and on SIGTERM unless --state-cache)]
@@ -274,6 +274,12 @@ fn parse_idle_reprefill_flag(flag: &str, next: Option<&str>) -> Option<(bool, us
     }
 }
 
+fn session_ram_bytes(explicit: Option<usize>) -> usize {
+    explicit.unwrap_or_else(|| {
+        server::cache::default_session_ram_bytes(server::cache::meminfo().0) as usize
+    })
+}
+
 fn main() {
     if std::env::args().skip(1).collect::<Vec<_>>() == ["--version"] {
         // Before any CPU, model or port work: a release check must work on any machine.
@@ -384,7 +390,7 @@ fn main() {
     let mut prefix_ttl_h: u64 = 0;
     let mut prefix_save_floor_mib: Option<u64> = None;
     let mut turn_checkpoints: usize = DEFAULT_TURN_CHECKPOINTS;
-    let mut session_ram: usize = 0;
+    let mut session_ram: Option<usize> = None;
     let mut park_min: usize = 512;
     let mut park_disk_min: usize = 0;
     let mut session_dir: Option<String> = None;
@@ -484,7 +490,9 @@ fn main() {
                     Some(need(i).parse().expect("--prefix-cache-save-floor-mib"))
             }
             "--turn-checkpoints" => turn_checkpoints = need(i).parse().expect("--turn-checkpoints"),
-            "--session-ram-bytes" => session_ram = need(i).parse().expect("--session-ram-bytes"),
+            "--session-ram-bytes" => {
+                session_ram = Some(need(i).parse().expect("--session-ram-bytes"))
+            }
             "--park-min-tokens" => park_min = need(i).parse().expect("--park-min-tokens"),
             "--park-disk-min-bytes" => {
                 park_disk_min = need(i).parse().expect("--park-disk-min-bytes")
@@ -1249,7 +1257,7 @@ fn main() {
     let sess = SessionOpts {
         checkpoints,
         turn_checkpoints,
-        session_ram,
+        session_ram: session_ram_bytes(session_ram),
         park_min,
         park_disk_min,
         dir: session_dir.map(std::path::PathBuf::from),
@@ -2313,6 +2321,16 @@ fn serve<E: Engine>(
 #[cfg(test)]
 mod default_pool_tests {
     use super::default_oxe_cpu_pools_from;
+
+    #[test]
+    fn explicit_parking_budget_wins() {
+        assert_eq!(super::session_ram_bytes(Some(0)), 0);
+        assert_eq!(super::session_ram_bytes(Some(12345)), 12345);
+        assert_eq!(
+            super::session_ram_bytes(None) as u64,
+            server::cache::default_session_ram_bytes(server::cache::meminfo().0)
+        );
+    }
 
     #[test]
     fn splits_12core_3x4_into_8_cluster_strided_decode_and_12_prefill() {
