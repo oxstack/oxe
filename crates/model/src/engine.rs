@@ -4932,7 +4932,6 @@ impl<'a> Engine<'a> {
         self.pos.store(tokens.len(), Relaxed);
         self.pend[2].store(0, Relaxed);
         Ok(winner as u32)
->>>>>>> 46a3281 (feat(gpu): group SPIR-V expert tiles and share packed prompt KV with CPU decode)
     }
 
     /// Full logits of the last step (lane 0; empty unless `cfg.logits`).
