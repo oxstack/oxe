@@ -889,8 +889,10 @@ fn target_prompt(
     state_only: bool,
 ) -> Option<u32> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if let Some(anchor) = oxe_metal::resident_prompt(eng, tokens) {
-        return (!state_only).then_some(anchor);
+    if eng.is_fast_mode() {
+        if let Some(anchor) = oxe_metal::resident_prompt(eng, tokens) {
+            return (!state_only).then_some(anchor);
+        }
     }
     if state_only {
         eng.prefill_state_only(team, tokens, ubatch);

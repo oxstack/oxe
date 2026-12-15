@@ -2425,9 +2425,13 @@ impl<E: Engine> Worker<E> {
             } else {
                 None
             };
+            let resident_approx =
+                cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
             if let Some(keep_pct) = keep_pct_opt {
                 self.engine
                     .set_fast_mode(turbo_prefill_fast_mode(prompt_len, keep_pct));
+            } else if resident_approx {
+                self.engine.set_fast_mode(p.fast_mode);
             }
             #[cfg(feature = "flash")]
             let _q4_skip_guard = keep_pct_opt
@@ -2436,7 +2440,7 @@ impl<E: Engine> Worker<E> {
             let res = self.engine.prefill_quiet(chunk);
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
-            if keep_pct_opt.is_some() {
+            if keep_pct_opt.is_some() || resident_approx {
                 self.engine.set_fast_mode(FastMode::Strict);
             }
             match res {
@@ -2448,7 +2452,7 @@ impl<E: Engine> Worker<E> {
                 }
                 Err(e) => return Err(e.into()),
             }
-            if keep_pct_opt.is_some() {
+            if keep_pct_opt.is_some() || resident_approx {
                 self.cache.mark_prefill_taint(cur);
                 self.cache.clean = false;
             }
@@ -2495,9 +2499,13 @@ impl<E: Engine> Worker<E> {
             } else {
                 None
             };
+            let resident_approx =
+                cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
             if let Some(keep_pct) = keep_pct_opt {
                 self.engine
                     .set_fast_mode(turbo_prefill_fast_mode(prompt_len, keep_pct));
+            } else if resident_approx {
+                self.engine.set_fast_mode(p.fast_mode);
             }
             #[cfg(feature = "flash")]
             let _q4_skip_guard = keep_pct_opt
@@ -2511,7 +2519,7 @@ impl<E: Engine> Worker<E> {
             };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
-            if keep_pct_opt.is_some() {
+            if keep_pct_opt.is_some() || resident_approx {
                 self.engine.set_fast_mode(FastMode::Strict);
             }
             match res {
@@ -2525,7 +2533,7 @@ impl<E: Engine> Worker<E> {
                 }
                 Err(e) => return Err(e.into()),
             }
-            if keep_pct_opt.is_some() {
+            if keep_pct_opt.is_some() || resident_approx {
                 self.cache.mark_prefill_taint(cur);
                 self.cache.clean = false;
             }
@@ -3088,7 +3096,9 @@ impl<E: Engine> Worker<E> {
         // A cold resident graph owns all prompt rows. A checkpoint after
         // the chat header would force the entire body back to CPU. Keep
         // the normal final checkpoint, cancel checks and tail folding.
-        if n_cached == 0 && fold_tail && self.engine.resident_prompt(n) {
+        // Only `:turbo` requests may enter approximate floating-point resident prefill;
+        // `:strict` and `:fast` keep bit-exact prompt prefill.
+        if n_cached == 0 && fold_tail && p.fast_mode.is_turbo() && self.engine.resident_prompt(n) {
             splits.clear();
         }
         // v0.2.0 H4: the client's snapshot point. A hint never changes the arithmetic, so no split is
