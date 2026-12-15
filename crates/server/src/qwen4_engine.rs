@@ -2211,15 +2211,15 @@ fn token_lock_tier(tok: u32, strict_tokens: &[u32], tok_tiers: &[u8]) -> u8 {
     (tok_tiers[bi] >> (((tok as usize) & 3) * 2)) & 3
 }
 
-// Both the Two-Wave head and Rust walk shrink the margin linearly with
-// gap12. Aim for a runner-up crossover just above fast (0.63 logits).
-// With stock turbo the crossover is 1.9*1.2/(1.9+1.2) ≈ 0.74 logits.
-fn qwen4_gap_lock(cfg: crate::engine::FastConfig) -> f32 {
-    if cfg.turbo && cfg.gap_lock == crate::engine::FastConfig::default_turbo().gap_lock {
-        1.2
-    } else {
-        cfg.gap_lock
+// A smaller lock steepens the existing top-two taper in both the
+// Two-Wave head and Rust verify walk. Never widen a user's margin.
+fn qwen4_gap_lock(cfg: crate::engine::FastConfig, cap: Option<&str>) -> f32 {
+    if !cfg.turbo || cfg.gap_lock != crate::engine::FastConfig::default_turbo().gap_lock {
+        return cfg.gap_lock;
     }
+    cap.and_then(|s| s.parse::<f32>().ok())
+        .filter(|&x| x > 0.0 && x < cfg.gap_lock)
+        .unwrap_or(cfg.gap_lock)
 }
 
 /// Compute Gap12-adaptive + 2-bit tier-scaled effective relaxation margin `delta_eff`,
@@ -5831,7 +5831,10 @@ impl Engine for Qwen4Engine {
                 let tau_solo = cfg.moe_prune_tau_solo;
                 self.configure_fast_mode_v2(
                     cfg.relax_delta,
-                    qwen4_gap_lock(cfg),
+                    qwen4_gap_lock(
+                        cfg,
+                        std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
+                    ),
                     cfg.moe_prune_tau,
                     tau_solo,
                     min_k,
@@ -8876,15 +8879,25 @@ mod tests {
     fn qwen4_turbo_keeps_close_calls_and_respects_gap_overrides() {
         use crate::engine::FastConfig;
         let mut cfg = FastConfig::default_turbo();
-        let lock = qwen4_gap_lock(cfg);
+        for cap in [
+            None,
+            Some("0"),
+            Some("-1"),
+            Some("NaN"),
+            Some("inf"),
+            Some("6"),
+        ] {
+            assert_eq!(qwen4_gap_lock(cfg, cap), cfg.gap_lock);
+        }
+        let lock = qwen4_gap_lock(cfg, Some("1.2"));
         let margin = |gap| effective_relax_delta(cfg.relax_delta, lock, gap, 0.0, 1, 2, &[], &[]);
         assert!(margin(0.7) > 0.7);
         assert!(margin(0.8) < 0.8);
         assert_eq!(margin(1.2), 0.0);
         cfg.gap_lock = 0.0;
-        assert_eq!(qwen4_gap_lock(cfg), 0.0);
+        assert_eq!(qwen4_gap_lock(cfg, Some("1.2")), 0.0);
         let fast = FastConfig::default_near_lossless();
-        assert_eq!(qwen4_gap_lock(fast), fast.gap_lock);
+        assert_eq!(qwen4_gap_lock(fast, Some("1.2")), fast.gap_lock);
     }
 
     #[test]
