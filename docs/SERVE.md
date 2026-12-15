@@ -104,9 +104,25 @@ only read one of the two (`ox`, Claude Code) otherwise assume a 1M context.
 The installer starts `oxe-server` directly on Linux. To use the catalog and audio routes,
 run `oxe serve` on a free port. Its discovery response differs from the single engine’s `/props`.
 
-The base LLM (omitted kind, `kind = "chat"` or `kind = "llm"`) defaults to strict, 0-ULP lossless decoding. Select the advertised `:fast` or
-`:turbo` alias to allow changes to generated tokens. For strict output, use the base
-ID without relaxed mode headers or body options.
+### Choosing a decode tier
+
+The base LLM (omitted kind, `kind = "chat"` or `kind = "llm"`) defaults to strict, 0-ULP lossless decoding.
+Choose an advertised model ID from `/v1/models`. If the base ID is `lab`, use
+`"model": "lab"` for strict, `"model": "lab:fast"` for everyday chat or
+`"model": "lab:turbo"` for planning and brainstorming. Omit relaxed mode
+headers and body options when you need strict output.
+
+By default all three use strict prompt prefill. On eligible greedy edits they
+can verify up to 15 copied tokens plus the anchor together. A copy stops at
+the first disagreement with that tier’s target. The relaxed tiers can change
+the target through pruning, and can accept close neural proposals after an
+exact match fails. Turbo also limits draft vocabulary work. Strict requests
+cannot reuse approximate decode KV beyond the first affected position.
+
+For code, arithmetic or tool calls where exact target behavior matters,
+use strict. Token locks limit substitutions but cannot guarantee valid JSON
+or correct arguments. Validate tool arguments before use. Compare rates on
+your workload with the [M4 Pro tier measurements](lab-notes/V071-MONOTONIC-FAST-TURBO.md).
 
 For [image generation and edits](IMAGES.md), `kind = "image"` defaults to fast when
 `fast_mode` is omitted or true. The base ID and `:fast` use the same path.

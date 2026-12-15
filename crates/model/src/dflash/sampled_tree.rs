@@ -4,7 +4,7 @@ use super::*;
 use crate::spec_tree::{Tree, LANES};
 
 impl DsparkDriver {
-    /// One strict tree forward. On false nothing was consumed, including RNG.
+    /// One full-logit tree forward. On false nothing was consumed, including RNG.
     /// On true, `out` contains committed continuations and the final bonus.
     /// The callback gets (original lane, verified logits, deterministic proposal).
     /// Use the request's target distribution and a point proposal with
@@ -24,7 +24,6 @@ impl DsparkDriver {
             .min(self.model.kv.n_ctx.saturating_sub(p));
         let depth = self.depth.min(self.model.cfg.max_draft_tokens());
         if !self.tree_enabled
-            || eng.is_fast_mode()
             || eng.plan.desc.n_recurrent() != 0
             || self.model.markov_mode != MarkovMode::Top64
             || self.model.kv_len() != p
@@ -35,7 +34,7 @@ impl DsparkDriver {
             return false;
         }
 
-        self.model.set_fast_vocab_cap(0);
+        self.model.set_fast_vocab_cap(eng.fast_vocab_cap());
         self.model.observe_tokens(&[x]);
         let start = Instant::now();
         // Separate the number of alternatives from the number of mask

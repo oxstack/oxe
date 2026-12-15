@@ -3882,7 +3882,6 @@ impl<E: Engine> Worker<E> {
             ..Default::default()
         };
         let triple = if fast
-            && !p.fast_mode.is_fast()
             && max_d > 0
             && (p.n_predict < 0 || p.n_predict >= 32)
             && self.engine.triple_capable()
@@ -3899,7 +3898,6 @@ impl<E: Engine> Worker<E> {
             audit: audit.then(Default::default),
             auto_horizon: !prefill_only
                 && (fast || audit)
-                && !p.fast_mode.is_fast()
                 && max_d >= 7
                 && self
                     .engine
@@ -4526,7 +4524,6 @@ impl<E: Engine> Worker<E> {
                     // The anchor supplies the last winner. Avoid verifying a
                     // block that would immediately have to be rewound.
                     if run.fast
-                        && !p.fast_mode.is_fast()
                         && p.n_predict > 0
                         && p.n_predict - 1 == run.n_decoded as i64
                         && self.engine.plain_final_argmax()
@@ -4555,8 +4552,7 @@ impl<E: Engine> Worker<E> {
                     let sampled = !run.greedy && run.spec_ok && popped.is_none() && depth > 0;
                     // A forced thinking delimiter can override a future draw. Leave
                     // those requests on the ordinary token-at-a-time sampler.
-                    let tree = if sampled && !p.fast_mode.is_fast() && run.thinking_budget.is_none()
-                    {
+                    let tree = if sampled && run.thinking_budget.is_none() {
                         sample_tree(
                             &mut self.engine,
                             &mut run.sampler,
@@ -5265,6 +5261,9 @@ mod v055_ttft_tests {
             false,
         );
         let mut st = StateStore::open(&dir, ident, 1 << 26, 3600, true).unwrap();
+        // Exercise the taint boundary even on small test volumes. The
+        // production free-space guard would otherwise skip this tiny write.
+        st.min_free_bytes = 0;
         st.min_tokens = 64;
         w.states = Some(st);
 
@@ -5826,23 +5825,26 @@ mod v055_ttft_tests {
         assert_eq!(fc.fattn_mid_chunks, 2);
         assert_eq!(fc.fast_vocab_cap, 0);
         assert!(fc.loop1_cascade);
-        assert!(!fc.loop1_deferred);
+        assert!(fc.loop1_deferred);
         assert!(fc.npu_verify);
         assert!(!fc.turbo);
 
         let tc = FastConfig::default_turbo();
-        assert_eq!(tc.relax_delta, 1.40);
+        assert_eq!(tc.relax_delta, 1.9);
         assert_eq!(tc.gap_lock, 4.5);
-        assert_eq!(tc.moe_prune_tau, 0.05);
-        assert_eq!(tc.moe_prune_tau_solo, 0.075);
-        assert_eq!(tc.moe_min_k, 0);
+        assert_eq!(tc.moe_prune_tau, 0.10);
+        assert_eq!(tc.moe_prune_tau_solo, 0.12);
+        assert_eq!(tc.moe_min_k, 4);
         assert_eq!(tc.moe_edge_first, 2);
         assert_eq!(tc.moe_edge_last, 1);
         assert_eq!(tc.qsa_top_k, 256);
         assert_eq!(tc.fattn_mid_chunks, 1);
-        assert_eq!(tc.fast_vocab_cap, 0);
+        assert_eq!(tc.fast_vocab_cap, 24_576);
         assert!(tc.loop1_cascade);
-        assert!(!tc.loop1_deferred);
+        assert!(tc.loop1_deferred);
+        assert_eq!(tc.for_router(8).moe_min_k, 4);
+        assert_eq!(tc.for_router(16).moe_min_k, 10);
+        assert_eq!(fc.for_router(16).moe_min_k, 12);
         assert!(tc.npu_verify);
         assert!(tc.turbo);
 
