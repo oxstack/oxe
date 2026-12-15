@@ -1,5 +1,5 @@
 name: release
-# Tagged release: builds the linux-aarch64 tarball (release-build.yml), writes SHA256SUMS,
+# Tagged release: builds Linux and macOS tarballs (release-build.yml), writes SHA256SUMS,
 # generates build provenance (actions/attest-build-provenance) and creates the GitHub Release.
 # No secrets: the job token only. Only the release job holds write permissions and the "release"
 # environment, which must be protected in the repository settings (required reviewer, deployment
@@ -79,7 +79,12 @@ jobs:
         run: |
           set -euo pipefail
           rm -f SHA256SUMS ./*.tar.gz.sha256
-          sha256sum -- *.tar.gz > SHA256SUMS
+          archives=(*.tar.gz)
+          test "${#archives[@]}" -eq 2
+          for platform in linux darwin; do
+            test -s "oxe-$FILE_VERSION-$platform-aarch64.tar.gz"
+          done
+          sha256sum -- "${archives[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
       - name: Build provenance
@@ -112,7 +117,7 @@ jobs:
             echo
             echo "Includes native Qwen4-35B-A3B text inference on Snapdragon. See [model registration](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/SERVE.md#qwen4-35b-a3b-on-snapdragon)."
             echo
-            echo "Verify:"
+            echo "Verify after downloading both archives and SHA256SUMS (on macOS substitute shasum -a 256 for sha256sum and darwin for linux):"
             echo
             echo '```sh'
             echo "sha256sum -c SHA256SUMS"

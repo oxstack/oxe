@@ -1,5 +1,5 @@
 name: dev-build
-# Every push to main builds the dev tarball (release-build.yml) and advances the rolling `dev`
+# Every push to main builds the dev tarballs (release-build.yml) and advances the rolling `dev`
 # prerelease, which has no stable assets and is never the "latest" release. A dev version is a
 # pre-release of the next stable tag: vX.Y.(Z+1)-dev.<commits since tag>+<sha7>
 # (tools/ci/dev_version.py). The tag `dev` always points at the commit of the newest published
@@ -76,7 +76,12 @@ jobs:
         run: |
           set -euo pipefail
           rm -f SHA256SUMS ./*.tar.gz.sha256
-          sha256sum -- *.tar.gz > SHA256SUMS
+          archives=(*.tar.gz)
+          test "${#archives[@]}" -eq 2
+          for platform in linux darwin; do
+            test -s "oxe-$FILE_VERSION-$platform-aarch64.tar.gz"
+          done
+          sha256sum -- "${archives[@]}" > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
       - name: Build provenance

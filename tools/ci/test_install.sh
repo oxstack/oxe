@@ -83,7 +83,7 @@ echo 'MemTotal: 31900000 kB' >proc/meminfo
 contains out '--ubatch-size 1024'
 contains out 'Apple Silicon Linux | 8c'
 contains out '--oxe-npu-prefill none'
-contains out 'Quick start'
+contains out '--alias model --fast-alias model:fast --turbo-alias model:turbo'
 if grep -Eq 'Snapdragon|CDSP|Adreno|FastRPC' out; then exit 1; fi
 echo 'Features : asimddp asimdhp asimdfhm i8mm bf16' >proc/cpuinfo
 sh install.sh --check >out
@@ -107,9 +107,17 @@ tar czf "dist/$stem.tar.gz" "$stem"
 (cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
 (attest=1 reject --no-service)
 [ ! -e "$HOME/.local/bin/oxe" ]
-mv bin/gh bin/gh.disabled
-reject --no-service
-mv bin/gh.disabled bin/gh
+# Keep the real gh and GNU checksum tools out of these offline fixtures.
+mkdir minimal
+for tool in sh awk tr grep sed mkdir mktemp rm cp tar gzip mv ln; do
+    ln -s "$(command -v "$tool")" "minimal/$tool"
+done
+: >network
+ln -s "$root/bin/uname" minimal/uname
+ln -s "$root/bin/getconf" minimal/getconf
+(PATH="$root/minimal" reject --no-service)
+contains out 'requires GitHub CLI'
+[ ! -s network ]
 [ ! -e "$HOME/.local/bin/oxe" ]
 sh install.sh --no-service >out
 [ ! -e systemctl.log ]
@@ -143,7 +151,15 @@ tar czf "dist/$stem.tar.gz" "$stem"
 (cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
 rm -f systemctl.log
 (os=Darwin arch=arm64 mock_version=14.6 reject --check)
-os=Darwin arch=arm64 sh install.sh --prefix "$root/darwin" >out
+if command -v shasum >/dev/null; then
+    ln -s "$(command -v shasum)" minimal/shasum
+    os=Darwin arch=arm64 PATH="$root/bin:$root/minimal" sh install.sh --prefix "$root/darwin" >out
+else
+    os=Darwin arch=arm64 sh install.sh --prefix "$root/darwin" >out
+fi
+contains out '--host 127.0.0.1 --port 8090'
+contains out '--oxe-npu-prefill none'
+contains out '--alias model --fast-alias model:fast --turbo-alias model:turbo'
 contains out '48 GiB unified RAM'
 [ -x "$root/darwin/bin/oxe-server" ]
 [ -x "$root/darwin/bin/oxe" ]

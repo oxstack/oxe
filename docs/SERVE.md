@@ -1,7 +1,7 @@
 # Running oxe standalone
 
-`oxe serve` is one OpenAI-compatible HTTP listener in front of one supervised `oxe-server`
-child. Any client that speaks the OpenAI chat-completions wire can use it: the `ox` relay
+`oxe serve` is one OpenAI-compatible HTTP listener in front of a supervised `oxe-server`
+child and optional in-process audio workers. Any client that speaks the OpenAI chat-completions wire can use it: the `ox` relay
 (`--wire chat_completions`), Codex, Claude Code through `ox`, or plain `curl`.
 
 ```
@@ -24,14 +24,45 @@ for remote traffic because the listener speaks plain HTTP.
 | Route | Meaning |
 | --- | --- |
 | `GET /health` | `{"status":"ok","models":N,"loaded":"<id>","state":"..."}` |
-| `GET /v1/models` | every configured model, OpenAI list shape: `{"id","object":"model","created":0,"owned_by":"local","context_window":N,"context_length":N,"max_output":N}` |
+| `GET /v1/models` | configured models and aliases. Text rows include `{"id","object":"model","created":0,"owned_by":"local","context_window":N,"context_length":N,"max_output":N}` |
 | `POST /v1/chat/completions` | routed by the request's `model` field |
 | `POST /v1/completions` | same routing, legacy completions path |
+| `POST /v1/responses` or `/responses` | Stateless JSON or SSE. Send `model` and full `input` history on each turn. Omit `previous_response_id`. |
+| `POST /v1/images/generations`, `POST /v1/images/edits` | Select a configured image model. |
+| `GET /props`, `GET /_local/status` | Same discovery JSON with `active_model`, `hibernated_models`, `model_limits`, `queued_requests` and `oxe_hints`. |
+| `GET /v1/realtime?model=ID` | Native WebSocket v13 upgrade without Origin. Requires `kind = "realtime"`. |
+| `POST /v1/audio/speech` | JSON with `model`, `input`, `voice` (`fish` or `fixture`) and `response_format` (`pcm` or `wav`). |
+| `POST /v1/audio/transcriptions` | Synthetic fixture signals only. Multipart `model` and `file` (canonical 24 kHz mono PCM16 WAV), optional `response_format` (`json` or `text`). |
 
 `context_length` is the OpenRouter spelling of the same window as `context_window`; clients that
 only read one of the two (`ox`, Claude Code) otherwise assume a 1M context.
 
-One model is resident at a time. A request for another model waits for in-flight requests,
+The installer starts `oxe-server` directly on Linux. To use the catalog and audio routes,
+run `oxe serve` on a free port. Its discovery response differs from the single engine’s `/props`.
+
+The base text model uses strict decoding by default. Select the advertised `:fast` or
+`:turbo` alias to allow changes to generated tokens. For strict output, use the base
+ID without relaxed mode headers or body options.
+
+### Audio preview in v0.7.1
+
+Add this synthetic model to the catalog to test the transport without downloading weights.
+
+```toml
+[models.voice-test]
+kind = "realtime"
+model = "dual-ar-fixture-v1"
+```
+
+For real speech, use an absolute path to a local S2-Pro directory as `model` and
+`fish` as the voice. See [the audio test catalog](../tools/audio/wave2.sh).
+Speech input accepts 1–128 UTF-8 bytes without control characters. Audio uploads
+have a 320 KiB limit including multipart framing and a five-second upload deadline.
+
+### Scheduling
+
+Image and audio jobs can retain a hibernated text child. One operation runs at a time.
+Switching text models waits for in-flight requests,
 stops the old child (TERM, then KILL after the grace period) and admits the new one only after
 memory admission passes. SSE bytes are passed through unchanged: `:` comment lines (prefill
 and queue progress) and in-stream `event: error` bodies reach the client verbatim. A client
