@@ -720,12 +720,12 @@ void oxe_rope_neox_inplace(float * x, int n_dims, const float * cache) {
 void oxe_attn_head_f16(const float * q, const ggml_fp16_t * k, int64_t k_stride, const ggml_fp16_t * k_last,
                        const ggml_fp16_t * vt, int64_t v_stride,
                        int n_kv, int pos_last, int head_dim, float scale, ggml_fp16_t * q16, float * kq, float * mask,
-                       float * wp, ggml_fp16_t * p16, float * out) {
+                       float * wp, ggml_fp16_t * p16, float * out, int window, float cap) {
     for (int i = 0; i < head_dim; i++) {
         q16[i] = GGML_CPU_FP32_TO_FP16(q[i]);
     }
     for (int p = 0; p < n_kv; p++) {
-        if (p <= pos_last) {
+        if (p <= pos_last && (!window || pos_last - p < window)) {
             float s = 0.0f;
             const ggml_fp16_t * kr = p == pos_last ? k_last : k + p * k_stride;
             ggml_vec_dot_f16(head_dim, &s, 0, (ggml_fp16_t *) kr, 0, q16, 0, 1);
@@ -735,6 +735,12 @@ void oxe_attn_head_f16(const float * q, const ggml_fp16_t * k, int64_t k_stride,
             kq[p] = 0.0f;
             mask[p] = -INFINITY;
         }
+    }
+    if (cap > 0.0f) {
+        for (int p = 0; p <= pos_last; ++p) {
+            kq[p] = cap * tanhf(kq[p] * scale / cap);
+        }
+        scale = 1.0f;
     }
     oxe_soft_max_f32(n_kv, kq, kq, scale, mask, wp);
     for (int p = 0; p < n_kv; p++) {
@@ -928,12 +934,12 @@ extern "C" {
 void oxe_attn_head_f16_f32(const float * q, const ggml_fp16_t * k, int64_t k_stride, const ggml_fp16_t * k_last,
                            const ggml_fp16_t * vt, int64_t v_stride,
                            int n_kv, int pos_last, int head_dim, float scale, ggml_fp16_t * q16, float * kq, float * mask,
-                           float * wp, ggml_fp16_t * p16, float * out) {
+                           float * wp, ggml_fp16_t * p16, float * out, int window, float cap) {
     for (int i = 0; i < head_dim; i++) {
         q16[i] = GGML_CPU_FP32_TO_FP16(q[i]);
     }
     for (int p = 0; p < n_kv; p++) {
-        if (p <= pos_last) {
+        if (p <= pos_last && (!window || pos_last - p < window)) {
             const ggml_fp16_t * kr = p == pos_last ? k_last : k + p * k_stride;
             kq[p] = oxe_vec_dot_f16_f32(head_dim, kr, q16);
             mask[p] = 0.0f;
@@ -941,6 +947,12 @@ void oxe_attn_head_f16_f32(const float * q, const ggml_fp16_t * k, int64_t k_str
             kq[p] = 0.0f;
             mask[p] = -INFINITY;
         }
+    }
+    if (cap > 0.0f) {
+        for (int p = 0; p <= pos_last; ++p) {
+            kq[p] = cap * tanhf(kq[p] * scale / cap);
+        }
+        scale = 1.0f;
     }
     oxe_soft_max_f32(n_kv, kq, kq, scale, mask, wp);
     for (int p = 0; p < n_kv; p++) {

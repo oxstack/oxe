@@ -371,6 +371,8 @@ impl ChatTemplate {
         let render_source = source
             .replace("{%- generation -%}", "{%- if true -%}")
             .replace("{%- endgeneration -%}", "{%- endif -%}")
+            .replace("{% generation %}", "{% if true %}")
+            .replace("{% endgeneration %}", "{% endif %}")
             .replace("[::-1]", "|reverse");
 
         let format = if source.contains("<tool_call>")

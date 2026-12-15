@@ -226,7 +226,7 @@ impl<'a> Graph<'a> {
                     120000000.,
                     1.,
                     0.,
-                    1.,
+                    d.rope_attn_factor,
                     32.,
                     1.,
                     524288,
@@ -989,4 +989,10 @@ pub fn audit_resident(path: &Path, tokens: &[u32], integer: bool) -> Result<(), 
         return Err("integer prefill and CPU decode failed parity".into());
     }
     Ok(())
+}
+
+/// Projection-only policy for nonresident transformer prefill. Cache keys
+/// distinguish this schedule even if an individual panel falls back to CPU.
+pub fn projection_prefill_enabled() -> bool {
+    kernels_sys::metal::prefill() || kernels_sys::metal::forced()
 }

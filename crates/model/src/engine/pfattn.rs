@@ -325,6 +325,7 @@ impl PfPath {
 
 /// Resolve the effective prefill attention path for model descriptor `d` at capacity `n_ctx`
 /// (assuming f16 KV and no trace/f32-reference; callers force [`PfPath::TILED`] otherwise).
+/// - Windowed and softcapped attention need full score rows, including for memory admission.
 /// - On `minicpm5_moe` and `nanbeige`, when `pf_attn` is [`PfAttn::Auto`] and `auto.min_kv` is
 ///   unset, enables [`PfKernel::Pfg`] (`oxe_pfg_unit_kq_f32`) beyond [`PFA_MINICPM5_AUTO_MIN_KV`]
 ///   (1024).
@@ -336,6 +337,9 @@ pub fn resolve_for_desc(
     pf_attn: PfAttn,
     auto: AutoPolicy,
 ) -> PfPath {
+    if d.custom_attention() {
+        return PfPath::TILED;
+    }
     let eff_auto = if pf_attn == PfAttn::Auto
         && auto.min_kv.is_none()
         && matches!(d.arch.as_str(), "minicpm5_moe" | "nanbeige")

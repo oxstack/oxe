@@ -446,6 +446,14 @@ jobs:
           ./target/release/oxe-server --check-args
           ./target/release/oxe --version
           ./target/release/oxe-server --help > help.txt && head -n 3 help.txt
+      - name: Two-layer GGUF families with Metal panels and Hexagon emulation
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          export GGUF_FIXTURE_EXPORT="$(mktemp -d)"
+          cargo test --release --locked -p model --features npu-prefill --lib universal_transformer_families -- --nocapture
+          python3 -I tools/ci/gguf_families.py target/release/oxe "$GGUF_FIXTURE_EXPORT"
       - name: Apple Silicon PR tests (native M1 kernels, Metal, CLI, startup)
         if: needs.changes.outputs.full_macos != 'true'
         env:

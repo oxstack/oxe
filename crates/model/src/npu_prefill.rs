@@ -3460,6 +3460,9 @@ fn pick_dense_kc_max(plan: &Plan, ws: &WeightStore, w8a8_active: bool) -> usize 
         }
         match &l.ffn {
             Ffn::Moe(m) => {
+                if plan.desc.ff_shexp == 0 {
+                    continue;
+                }
                 push_tid(m.gate_shexp);
                 push_tid(m.up_shexp);
                 push_tid(m.down_shexp);
@@ -4547,7 +4550,15 @@ impl Prefill {
         cfg: Config,
         pack_cpus: &[usize],
     ) -> Result<Self, String> {
+        if plan.desc.is_gemma() {
+            return Err(
+                "NPU fused FFN requires SwiGLU without post-projection normalization".into(),
+            );
+        }
         let mut cfg = cfg;
+        if plan.desc.transformer.is_some() {
+            cfg.dense_verify = false;
+        }
         // Bump default 3 GiB weight budget to 3,400 MiB for looped `Arch::Nanbeige` so all 22
         // unique blocks fit in W8 within `MAX_PD_BYTES = 3,584 MiB`.
         if plan.desc.arch == "nanbeige" && cfg.weight_budget == (3 << 30) {
@@ -4680,7 +4691,7 @@ impl Prefill {
             } else {
                 ctx.supports_gemm_swiglu()
             };
-        let attn_supported = ctx.supports_attn();
+        let attn_supported = !plan.desc.custom_attention() && ctx.supports_attn();
         let attn_v2_supported = attn_supported && ctx.supports_attn_v2();
         let attn_mode = NpuAttnMode::from_env();
         let attn_hybrid_gpu_permille = npu_attn_hybrid_gpu_permille_env();
@@ -4878,7 +4889,7 @@ impl Prefill {
                 Ffn::Moe(m) => {
                     // Skip dense placement of shexp when fused into MoE slot 0 (saves ~86 MiB + 81 RPCs).
                     let fused_sh = moe_layers[index].is_some_and(|ml| ml.shexp_in_slot0);
-                    if !fused_sh {
+                    if plan.desc.ff_shexp > 0 && !fused_sh {
                         for id in [m.gate_shexp, m.up_shexp, m.down_shexp] {
                             single_ids.entry(id).or_insert(blk);
                         }

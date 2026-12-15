@@ -20,7 +20,7 @@ fn unsupported_gguf(path: &Path) {
         n_kv: 0,
         tensors: vec![],
     };
-    w.str("general.architecture", "llama");
+    w.str("general.architecture", "unknown_fixture");
     w.write(path);
 }
 
@@ -64,7 +64,7 @@ fn command(home: &Path, args: &[&str]) -> Command {
 #[test]
 fn the_default_refuses_an_unsupported_architecture_by_name() {
     let dir = scratch("arch");
-    let model = dir.join("llama.gguf");
+    let model = dir.join("unknown_fixture.gguf");
     unsupported_gguf(&model);
     let output = command(&dir, &["--model", model.to_str().unwrap()])
         .output()
@@ -72,7 +72,7 @@ fn the_default_refuses_an_unsupported_architecture_by_name() {
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("architecture llama is not supported"),
+        stderr.contains("architecture unknown_fixture is not supported"),
         "{stderr}"
     );
     assert!(stderr.contains("pass --engine stub"), "{stderr}");

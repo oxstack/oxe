@@ -1314,7 +1314,7 @@ impl ScratchShape {
         );
         let logits = c.lanes::<f32>(if logits { d.n_vocab } else { 0 }, lanes);
         let argmax = c.lanes::<(f32, u32)>(n * 16, lanes);
-        let rope = c.lanes::<f32>(hd, lanes);
+        let rope = c.lanes::<f32>(hd * (1 + usize::from(d.is_gemma())), lanes);
         let hout = c.lanes::<f32>(d.n_embd, lanes);
         let hin = c.lanes::<f32>(d.n_embd, lanes);
         let aq16 = c.take::<u16>(lanes * att_width);
@@ -1551,6 +1551,13 @@ impl ScratchShape {
 pub struct Engine<'a> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ordered_routers: Vec<Option<kernels_sys::ordered::Router>>,
+    #[cfg(all(
+        test,
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(feature = "f32-reference")
+    ))]
+    pub(crate) test_metal: Option<AtomicUsize>,
     #[cfg(feature = "llm-vulkan")]
     vulkan: Option<Box<vulkan::Backend>>,
     #[cfg(all(feature = "llm-vulkan", target_os = "linux"))]
@@ -2481,6 +2488,9 @@ impl<'a> Engine<'a> {
             Some(t) => t,
             None => KvType::for_model(d)?,
         };
+        if d.custom_attention() && kv.any8() {
+            return Err("windowed and softcapped attention require F16 KV".into());
+        }
         if kv.any8() && hd % kv8::QK != 0 {
             return Err(format!("int8 KV needs head_dim % 32 == 0 (head_dim {hd})"));
         }
@@ -2595,6 +2605,13 @@ impl<'a> Engine<'a> {
                     })
                     .collect()
             },
+            #[cfg(all(
+                test,
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(feature = "f32-reference")
+            ))]
+            test_metal: None,
             #[cfg(feature = "f32-reference")]
             f32_reference: None,
             #[cfg(feature = "npu-prefill")]
@@ -3258,6 +3275,9 @@ impl<'a> Engine<'a> {
     /// 100% bit-exact with the unfused path).
     #[inline]
     fn can_fuse_attn_out(&self, last: usize) -> bool {
+        if self.plan.desc.custom_attention() {
+            return false;
+        }
         if !self.attn_out_fused || self.trace.is_some() {
             return false;
         }
@@ -3329,6 +3349,9 @@ impl<'a> Engine<'a> {
     /// attention (the same decision on every thread of the run).
     #[inline]
     fn fused_at(&self, last: usize, nl: usize) -> bool {
+        if self.plan.desc.custom_attention() {
+            return false;
+        }
         if !self.attn_tiled || self.trace.is_some() {
             return false;
         }
@@ -3526,6 +3549,9 @@ impl<'a> Engine<'a> {
     /// lanes share K/V reads across the group (100% bit-exact, +11-14% at 1K-2K context).
     #[inline]
     fn tiled_at_lanes(&self, last: usize, n_lanes: usize) -> bool {
+        if self.plan.desc.custom_attention() {
+            return false;
+        }
         if self.kv.any8() {
             return true;
         }
@@ -4447,7 +4473,19 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         // f16: the string of every earlier build (existing prefix stores and session files stay
         // valid); int8 types name themselves (kv=k8|v8|kv8), so no file is read across types
-        let kv = self.kv.state_tag();
+        let mut kv = self.kv.state_tag();
+        if d.rope_attn_factor != 1. {
+            kv.push_str(&format!(" rope_attn={}", d.rope_attn_factor));
+        }
+        if let Some(t) = &d.transformer {
+            if self.plan.rope_factors[1..].iter().any(Option::is_some) {
+                kv.push_str(if self.n_ctx > t.original_ctx {
+                    " rope=long"
+                } else {
+                    " rope=short"
+                });
+            }
+        }
         format!(
             "att={} kv_heads={} head_dim={} conv={} ssm={} {kv}",
             self.n_att, d.n_head_kv, d.head_dim, self.conv_len_all, self.ssm_len_all
@@ -5084,8 +5122,82 @@ impl<'a> Engine<'a> {
         unsafe { &*self.hidden_tap.prefill_buf.get() }
     }
 
+    fn add_bias(&self, l: usize, projection: usize, start: usize, row: &mut [f32]) {
+        if let Some(id) = self.plan.biases.get(l).and_then(|ids| ids[projection]) {
+            let bias = self.ws.get(id).f32_slice();
+            for (x, b) in row.iter_mut().zip(&bias[start..]) {
+                *x += b;
+            }
+        }
+    }
+
+    fn transformer_rope(&self, pos: usize, local: bool, out: &mut [f32]) {
+        let d = &self.plan.desc;
+        let Some(t) = &d.transformer else { return };
+        let [freq, short, long] = self.plan.rope_factors;
+        let factors = freq
+            .or(if self.n_ctx > t.original_ctx {
+                long
+            } else {
+                short
+            })
+            .map(|id| self.ws.get(id).f32_slice());
+        let base = if local {
+            t.local_base
+        } else {
+            d.rope_freq_base
+        };
+        let mut theta = pos as f32;
+        let step = base.powf(-2. / d.n_rot as f32);
+        let corr = |beta: f32| {
+            d.n_rot as f32 * (t.original_ctx as f32 / (beta * std::f32::consts::TAU)).ln()
+                / (2. * base.ln())
+        };
+        let lo = corr(32.).floor().max(0.);
+        let hi = corr(1.).ceil().min((d.n_rot - 1) as f32);
+        for (i, pair) in out[..d.n_rot].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let mut angle = theta / factors.map_or(1., |f| f[i]);
+            let mut magnitude = 1.;
+            if !local || d.arch != "gemma3" {
+                match t.scaling.as_str() {
+                    "linear" => angle /= t.factor,
+                    "llama3" if freq.is_none() => {
+                        let cycles =
+                            t.original_ctx as f32 * step.powi(i as i32) / std::f32::consts::TAU;
+                        let mix = ((cycles - 1.) / 3.).clamp(0., 1.);
+                        angle *= mix + (1. - mix) / t.factor;
+                    }
+                    "yarn" => {
+                        let mix = ((i as f32 - lo) / (hi - lo).max(0.001)).clamp(0., 1.);
+                        angle *= 1. - mix + mix / t.factor;
+                        magnitude += 0.1 * t.factor.ln();
+                    }
+                    _ => {}
+                }
+            }
+            magnitude *= d.rope_attn_factor;
+            pair[0] = angle.cos() * magnitude;
+            pair[1] = angle.sin() * magnitude;
+            theta *= step;
+        }
+    }
+
     fn rope_init(&self, ln: usize, pos: usize) {
         let d = &self.plan.desc;
+        if d.transformer.is_some() {
+            // SAFETY: before dispatch, each Gemma lane reserves two head-sized caches.
+            unsafe {
+                self.transformer_rope(pos, false, self.scratch.rope.at(ln, 0..d.head_dim));
+                if d.is_gemma() {
+                    self.transformer_rope(
+                        pos,
+                        true,
+                        self.scratch.rope.at(ln, d.head_dim..2 * d.head_dim),
+                    );
+                }
+            }
+            return;
+        }
         // SAFETY: no run in flight; lane ln's rope cache of head_dim floats.
         unsafe {
             ffi::oxe_mrope_cache_init(
@@ -5097,7 +5209,7 @@ impl<'a> Engine<'a> {
                 d.rope_freq_base,
                 1.0,
                 0.0,
-                1.0,
+                d.rope_attn_factor,
                 32.0,
                 1.0,
                 d.n_ctx_train as i32,
@@ -6765,7 +6877,7 @@ impl<'a> Engine<'a> {
             self.write_k(tss, l, run.pos0, qheads.clone());
             return;
         }
-        let use_moe_fused = self.moe_fused && self.trace.is_none();
+        let use_moe_fused = self.plan.desc.ff_shexp > 0 && self.moe_fused && self.trace.is_none();
         let mut pending_moe_reduce: Option<usize> = None;
         let mut qkv_row_split = false;
         let mut skip_next_attn_out = false;
@@ -6982,6 +7094,9 @@ impl<'a> Engine<'a> {
                     }
                     #[cfg(not(feature = "npu-prefill"))]
                     self.mixer_out(tss, l, tid, rows.clone());
+                    if self.plan.desc.is_gemma() {
+                        self.finish_residual(ctx, tss, l, 0);
+                    }
                 }
                 (PhaseKind::MoeRouter, Work::MoeRouter { rows, sh_rows }) => {
                     if use_moe_fused && tid == 0 {
@@ -7017,7 +7132,10 @@ impl<'a> Engine<'a> {
                     self.dense_gate_up(tss, l, tid, rows.clone());
                 }
                 (PhaseKind::DenseDown, Work::DenseDown { rows }) => {
-                    self.dense_down(tss, l, rows.clone(), run.lane_offset)
+                    self.dense_down(tss, l, rows.clone(), run.lane_offset);
+                    if self.plan.desc.is_gemma() {
+                        self.finish_residual(ctx, tss, l, 1);
+                    }
                 }
                 (PhaseKind::Head, Work::Head { rows }) => {
                     let xin_ready = if let Some(prev_l) = pending_moe_reduce.take() {
@@ -7160,6 +7278,7 @@ impl<'a> Engine<'a> {
         let r = self.ws.get(self.plan.embd);
         let row = self.ws.embedding_row(self.plan, token as usize);
         kernels_sys::dequantize_row(r.qtype(), row, &mut ts.xin);
+        self.plan.desc.scale_embedding(&mut ts.xin);
     }
 
     /// xn = rms_norm(src) * w; invalidates the activation cache.
@@ -7207,7 +7326,8 @@ impl<'a> Engine<'a> {
         if self.vk_layer(l).is_some() {
             return false;
         }
-        lanes <= 16
+        !self.plan.desc.is_gemma()
+            && lanes <= 16
             && kernels_sys::fused::enabled()
             && matches!(&self.layer(l).ffn,Ffn::Dense(f)
             if self.only_q8k(self.w(f.gate)) && self.only_q8k(self.w(f.up)))
@@ -7963,6 +8083,33 @@ impl<'a> Engine<'a> {
     }
 
     /// ssm_out / attn_output rows of this thread, plus the residual: x1 = out + x.
+    // A post-projection norm needs the entire row before adding the residual.
+    fn finish_residual(&self, ctx: &mut Ctx, tss: &mut [ThreadState], l: usize, stage: usize) {
+        let Some(id) = self.plan.residual_norms[l][stage] else {
+            return;
+        };
+        self.ibar(ctx);
+        let d = &self.plan.desc;
+        for (ln, ts) in tss.iter_mut().enumerate() {
+            if ln % ctx.nthreads != ctx.tid {
+                continue;
+            }
+            // SAFETY: completed projections, one owner per lane until the phase barrier.
+            unsafe {
+                let x1 = self.scratch.x1.at(ln, 0..d.n_embd);
+                let (out, skip) = if stage == 0 {
+                    (x1, ts.xin.as_slice())
+                } else {
+                    (self.scratch.x2.at(ln, 0..d.n_embd), &*x1)
+                };
+                ops::rms_norm_mul(out, self.w(id).f32_slice(), &mut ts.xn, d.rms_eps);
+                for ((y, x), r) in out.iter_mut().zip(&ts.xn).zip(skip) {
+                    *y = *x + *r;
+                }
+            }
+        }
+    }
+
     fn mixer_out(&self, tss: &mut [ThreadState], l: usize, tid: usize, rows: Range<usize>) {
         let d = &self.plan.desc;
         let (wid, width, name) = match self.layer(l).mixer {
@@ -7991,7 +8138,13 @@ impl<'a> Engine<'a> {
             ts.acts.invalidate();
             // SAFETY: this thread owns rows of x1.
             let x1 = unsafe { self.scratch.x1.at(ln, rows.clone()) };
-            if self.defer_dense_add(l, n) {
+            if self.defer_dense_add(l, n)
+                || self
+                    .plan
+                    .residual_norms
+                    .get(l)
+                    .is_some_and(|r| r[0].is_some())
+            {
                 x1.copy_from_slice(&ts.tmp[..rows.len()]);
                 continue;
             }
@@ -8105,8 +8258,10 @@ impl<'a> Engine<'a> {
         let wqn = q_norm.map(|id| self.w(id).f32_slice());
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: rope cache written before the run, read-only.
-            let cache = unsafe { self.scratch.rope.at(ln, 0..hd) };
+            let offset = usize::from(d.is_gemma() && d.window(l) > 0) * hd;
+            let cache = unsafe { self.scratch.rope.at(ln, offset..offset + hd) };
             for h in qheads.clone() {
+                self.add_bias(l, 0, h * hd, &mut ts.q[h * hd..(h + 1) * hd]);
                 if let Some(wqn) = wqn {
                     if gate.is_some() || !d.has_attn_gate {
                         ts.tmpn[..hd].copy_from_slice(&ts.q[h * hd..(h + 1) * hd]);
@@ -8311,6 +8466,14 @@ impl<'a> Engine<'a> {
         self.mv_xn_lanes(tss, &wk, 0, k_rows.clone(), |ln, _| {
             self.scratch.kraw.ptr_at(ln, k_rows.start)
         });
+        if self.plan.biases.get(l).is_some_and(|b| b[1].is_some()) {
+            for ln in 0..tss.len() {
+                // SAFETY: same disjoint output rows as the K projection.
+                self.add_bias(l, 1, k_rows.start, unsafe {
+                    self.scratch.kraw.at(ln, k_rows.clone())
+                });
+            }
+        }
         // V rows straight into the (transposed) V cache at `pos`
         if !v_rows.is_empty() {
             let wv = *self.w(v);
@@ -8319,6 +8482,14 @@ impl<'a> Engine<'a> {
                 self.mv_xn_lanes(tss, &wv, 0, v_rows.clone(), |ln, _| {
                     self.scratch.vraw.ptr_at(ln, v_rows.start)
                 });
+                if self.plan.biases.get(l).is_some_and(|b| b[2].is_some()) {
+                    for ln in 0..tss.len() {
+                        // SAFETY: same disjoint output rows as the V projection.
+                        self.add_bias(l, 2, v_rows.start, unsafe {
+                            self.scratch.vraw.at(ln, v_rows.clone())
+                        });
+                    }
+                }
                 if self.trace.is_some() {
                     for ln in 0..tss.len() {
                         // SAFETY: this thread's rows of vraw.
@@ -8333,6 +8504,7 @@ impl<'a> Engine<'a> {
             let ai = self.att_index[l];
             let mut h16 = [0u16; 1];
             for (ln, ts) in tss.iter_mut().enumerate() {
+                self.add_bias(l, 2, v_rows.start, &mut ts.tmp[..v_rows.len()]);
                 let (vcache, pos) = match multi_slot {
                     Some(ms) => {
                         let (s, lln) = ms.lane_seq[ln];
@@ -8388,7 +8560,8 @@ impl<'a> Engine<'a> {
                 let gln = ln0 + local_ln;
                 // SAFETY: kraw complete (AttnQkv barrier); rope cache read-only.
                 let kr = unsafe { self.scratch.kraw.at(gln, kvh * hd..(kvh + 1) * hd) };
-                let cache = unsafe { self.scratch.rope.at(gln, 0..hd) };
+                let offset = usize::from(d.is_gemma() && d.window(l) > 0) * hd;
+                let cache = unsafe { self.scratch.rope.at(gln, offset..offset + hd) };
                 if let Some(wkn) = wkn {
                     ops::rms_norm_mul(kr, wkn, &mut ts.kn, d.rms_eps);
                 } else {
@@ -8664,13 +8837,17 @@ impl<'a> Engine<'a> {
         let group = d.n_head / nkv;
         let ai = self.att_index[l];
         let kv_len = nkv * self.n_ctx * hd;
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = d
+            .transformer
+            .as_ref()
+            .map_or_else(|| 1.0 / (hd as f32).sqrt(), |t| t.attention_scale);
         let Mixer::Attention { k_norm, .. } = self.layer(l).mixer else {
             unreachable!()
         };
         let wkn = k_norm.map(|id| self.w(id).f32_slice());
 
-        if ms.cohorts.iter().any(|g| g.shared > 0)
+        if !d.custom_attention()
+            && ms.cohorts.iter().any(|g| g.shared > 0)
             && self.attn_tiled
             && !self.kv.any8()
             && self.trace.is_none()
@@ -8756,7 +8933,8 @@ impl<'a> Engine<'a> {
                 let pos = pos0_s;
                 let n_kv = padded_n_kv(pos, self.n_ctx);
                 // SAFETY: rope cache read-only during the run.
-                let cache = unsafe { self.scratch.rope.at(ln0, 0..hd) };
+                let offset = usize::from(d.is_gemma() && d.window(l) > 0) * hd;
+                let cache = unsafe { self.scratch.rope.at(ln0, offset..offset + hd) };
                 let mut cur_kvh = usize::MAX;
                 for h in qheads.clone() {
                     let kvh = h / group;
@@ -9352,6 +9530,7 @@ impl<'a> Engine<'a> {
     ) {
         let nl = tss.len();
         if nl >= 2
+            && !self.plan.desc.custom_attention()
             && fused_out_rows.is_none()
             && self.try_vk_attn_verify(ctx, tss, l, pos0, qheads.clone(), qkv_row_split, tree)
         {
@@ -9398,14 +9577,18 @@ impl<'a> Engine<'a> {
         let group = d.n_head / d.n_head_kv;
         let ai = self.att_index[l];
         let kv_len = d.n_head_kv * self.n_ctx * hd;
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = d
+            .transformer
+            .as_ref()
+            .map_or_else(|| 1.0 / (hd as f32).sqrt(), |t| t.attention_scale);
         let wkn = k_norm.map(|id| self.w(id).f32_slice());
         if tss.len() == 1 {
             let ts = &mut tss[0];
             let pos = pos0;
             let n_kv = padded_n_kv(pos, self.n_ctx);
             // SAFETY: rope cache read-only during the run.
-            let cache = unsafe { self.scratch.rope.at(0, 0..hd) };
+            let offset = usize::from(d.is_gemma() && d.window(l) > 0) * hd;
+            let cache = unsafe { self.scratch.rope.at(0, offset..offset + hd) };
             let mut cur_kvh = usize::MAX;
             for h in qheads.clone() {
                 let kvh = h / group;
@@ -9559,12 +9742,26 @@ impl<'a> Engine<'a> {
                     let n_kv = padded_n_kv(pos_ln, self.n_ctx);
                     for hi in 0..nh {
                         let col = ln * nh + hi;
+                        let mut row_scale = scale;
+                        if let Some(t) = &d.transformer {
+                            let row = &mut ts0.tree_kq[col * n32..col * n32 + pos_ln + 1];
+                            if t.attention_cap > 0. {
+                                for v in row.iter_mut() {
+                                    *v = t.attention_cap * (*v * scale / t.attention_cap).tanh();
+                                }
+                                row_scale = 1.;
+                            }
+                            let window = d.window(l);
+                            if window > 0 {
+                                row[..(pos_ln + 1).saturating_sub(window)].fill(f32::NEG_INFINITY);
+                            }
+                        }
                         unsafe {
                             ffi::oxe_attn_softmax_row_f16(
                                 ts0.tree_kq.as_ptr().add(col * n32),
                                 pos_ln as i32,
                                 n_kv as i32,
-                                scale,
+                                row_scale,
                                 ts0.wp.as_mut_ptr(),
                                 ts0.mask.as_mut_ptr(),
                                 ts0.tree_p16.as_mut_ptr().add(col * n32),
@@ -10965,6 +11162,8 @@ impl<'a> Engine<'a> {
                 ts.wp.as_mut_ptr(),
                 ts.p16.as_mut_ptr(),
                 ts.aout.as_mut_ptr(),
+                d.window(l).min(i32::MAX as usize) as i32,
+                d.transformer.as_ref().map_or(0., |t| t.attention_cap),
             );
         }
         // SAFETY: O rows of our query heads.
@@ -12425,22 +12624,24 @@ impl<'a> Engine<'a> {
                 );
             }
         }
-        let wsd = *self.w(lt.down_shexp);
-        let mut outs = [std::ptr::null_mut(); MAX_BATCH_ROWS];
-        let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
-        for (ln, ts) in tss.iter_mut().enumerate() {
-            outs[ln] = ts.dtmp[k * d.n_embd..].as_mut_ptr();
-            acts[ln] = self.scratch.hsh_q.ptr_at(ln, 0) as *const u8;
+        if d.ff_shexp != 0 {
+            let wsd = *self.w(lt.down_shexp);
+            let mut outs = [std::ptr::null_mut(); MAX_BATCH_ROWS];
+            let mut acts = [std::ptr::null(); MAX_BATCH_ROWS];
+            for (ln, ts) in tss.iter_mut().enumerate() {
+                outs[ln] = ts.dtmp[k * d.n_embd..].as_mut_ptr();
+                acts[ln] = self.scratch.hsh_q.ptr_at(ln, 0) as *const u8;
+            }
+            self.mv_lanes(
+                &wsd,
+                0,
+                rows.clone(),
+                n,
+                &outs[..n],
+                &nulls[..n],
+                &acts[..n],
+            );
         }
-        self.mv_lanes(
-            &wsd,
-            0,
-            rows.clone(),
-            n,
-            &outs[..n],
-            &nulls[..n],
-            &acts[..n],
-        );
         for (ln, ts) in tss.iter_mut().enumerate() {
             // SAFETY: x1 read-only in this phase; this thread owns rows of x2.
             let x1 = unsafe { self.scratch.x1.at(ln, rows.clone()) };
@@ -12454,7 +12655,9 @@ impl<'a> Engine<'a> {
                     let p = ts.dtmp[j * d.n_embd + i] * ts.w[j];
                     m += p;
                 }
-                let s = if lt.shexp_gate.is_some() {
+                let s = if d.ff_shexp == 0 {
+                    0.
+                } else if lt.shexp_gate.is_some() {
                     ts.dtmp[k * d.n_embd + i] * sg
                 } else {
                     ts.dtmp[k * d.n_embd + i]
@@ -12585,12 +12788,13 @@ impl<'a> Engine<'a> {
             let h = unsafe { self.scratch.hsh.at(ln, rows.clone()) };
             let (b0, b1) = (rows.start / QK_K, rows.end / QK_K);
             let q = unsafe { self.scratch.hsh_q.at(ln, b0 * blk..b1 * blk) };
-            if self.only_q8k(self.w(f.down))
+            if !self.plan.desc.is_gemma()
+                && self.only_q8k(self.w(f.down))
                 && kernels_sys::wave5::gate(&ts.g[..n], &ts.u[..n], q, h)
             {
                 continue;
             }
-            ops::swiglu(&ts.g[..n], &ts.u[..n], h);
+            self.plan.desc.activate(&ts.g[..n], &ts.u[..n], h);
             for (hb, qb) in h.chunks_exact(QK_K).zip(q.chunks_exact_mut(blk)) {
                 quantize_act(at, hb, qb);
             }
@@ -12642,7 +12846,11 @@ impl<'a> Engine<'a> {
             };
             let x2 = unsafe { self.scratch.x2.at(ln, rows.clone()) };
             for i in 0..nr {
-                x2[i] = ts.dtmp[i] + x1[i]; // ffn_out + residual (l_out)
+                x2[i] = if self.plan.residual_norms[l][1].is_some() {
+                    ts.dtmp[i]
+                } else {
+                    ts.dtmp[i] + x1[i]
+                }; // ffn_out + residual (l_out)
             }
             if let Some(slot) = self.hidden_tap.slot(l) {
                 // SAFETY: this thread owns `rows` of lane `ln + lane_offset` in this phase.
@@ -13157,6 +13365,7 @@ impl<'a> Engine<'a> {
                         act,
                     );
                 }
+                d.cap_logits(out_slice);
                 head_top2(out_slice, rows.start, b, b2);
                 if cand_parent_mask & (1u32 << ln) != 0 {
                     for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
@@ -13174,6 +13383,7 @@ impl<'a> Engine<'a> {
                     let c = step.min(rows.end - r);
                     self.prof_w(&w, c);
                     self.mv(&w, 0, r..r + c, ts.tmp.as_mut_ptr(), ts.xn.as_ptr(), act);
+                    d.cap_logits(&mut ts.tmp[..c]);
                     head_top2(&ts.tmp[..c], r, b, b2);
                     if cand_parent_mask & (1u32 << ln) != 0 {
                         for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
@@ -13309,6 +13519,7 @@ impl<'a> Engine<'a> {
                             unsafe { self.scratch.logits.at(ln + lane_off, rows.clone()) };
                         let b = &mut best[ln];
                         let b2 = &mut best2[ln];
+                        d.cap_logits(out_slice);
                         head_top2(out_slice, rows.start, b, b2);
                         if cand_parent_mask & (1u32 << ln) != 0 {
                             for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
@@ -13371,6 +13582,7 @@ impl<'a> Engine<'a> {
                         let b2 = &mut best2[ln];
                         // first strict maximum above -inf in row order (NaN never wins): with the
                         // thread-ordered gather this is exactly the server's sampling::argmax
+                        d.cap_logits(&mut ts.tmp[..c]);
                         head_top2(&ts.tmp[..c], r, b, b2);
                         if cand_parent_mask & (1u32 << ln) != 0 {
                             for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
