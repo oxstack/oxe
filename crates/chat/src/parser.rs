@@ -1,9 +1,6 @@
-//! Model output -> OpenAI message, a hand port of llama.cpp's Qwen3-Coder PEG parser
-//! (`common/parsers/qwen3-coder.cpp` + the `common_chat_peg_mapper`), including the
-//! partial (streaming) behaviour, and `common_chat_msg_diff::compute_diffs`.
-//!
-//! The parser runs on `generation_prompt + output` and is re-run on the whole text at every
-//! step, exactly like `common_chat_session::feed`.
+//! Model output -> OpenAI message. Supports MiniCPM5 XML and a hand port of
+//! llama.cpp's Qwen3-Coder PEG parser. Both run on generation_prompt + output
+//! and share incremental scanning and message diffs.
 
 use crate::request::{ReasoningFormat, Tool, ToolChoice};
 use crate::template::Format;
@@ -648,9 +645,9 @@ pub(crate) enum Tail {
     /// open content, no tool call; `tools`: content ends at a tool-call start (else
     /// content runs to the end of the text)
     Content { end: usize, tools: bool },
-    /// the last tool call's last argument is an open string-only value:
-    /// `end` = where the scan for `PARAM_CLOSE` stopped
-    StrArg { end: usize },
+    /// A withheld tool call. Resume scanning for the next possible closing
+    /// tag of a Qwen string argument or MiniCPM function at `end`.
+    AwaitClose { end: usize, close: &'static str },
 }
 
 /// Parameter value close tag (Qwen3-Coder format).
@@ -668,6 +665,13 @@ pub(crate) fn reasoning_ends(cfg: &ParserConfig) -> &'static [&'static str] {
 }
 
 pub(crate) fn content_ends(cfg: &ParserConfig) -> Vec<String> {
+    if cfg.format == Format::MiniCpmXml {
+        let mut ends = vec![XML_OPEN.to_string()];
+        if cfg.supports_thinking && cfg.reasoning_format != ReasoningFormat::None {
+            ends.push("<think>".into());
+        }
+        return ends;
+    }
     let mut starts = vec!["<tool_call>".to_string()];
     if !cfg.supports_thinking {
         for t in &cfg.tools {
@@ -705,7 +709,7 @@ pub(crate) enum StepDelta<'a> {
 /// at i. Resuming the scan at `end` therefore gives the full scan's result. If it hits a
 /// delimiter, None (the full parse handles the transition). If not, the string grows by
 /// `&s[old_end..new_end]` and nothing after it is produced (the rest of the text is entirely
-/// a prefix of a delimiter, which cannot contain a complete tool-call opener). For `StrArg`,
+/// a prefix of a delimiter, which cannot contain a complete tool-call opener). For `AwaitClose`,
 /// the incomplete tool call is truncated before diffing in `Session::feed`, so no visible
 /// delta is emitted until the closing tag triggers a full parse.
 pub(crate) fn parse_step_in_place<'a>(
@@ -750,8 +754,8 @@ pub(crate) fn parse_step_in_place<'a>(
                 StepDelta::Content(delta)
             })
         }
-        Tail::StrArg { end } => {
-            let (e, hit) = until_one_of(s, *end, PARAM_CLOSE_SLICE, true);
+        Tail::AwaitClose { end, close } => {
+            let (e, hit) = until_one_of(s, *end, &[*close], true);
             if hit.is_some() {
                 return None;
             }
@@ -761,7 +765,7 @@ pub(crate) fn parse_step_in_place<'a>(
     }
 }
 
-/// Parse the output of a Qwen3-Coder-format template. `text` is the model output only;
+/// Parse the output of a supported template. `text` is the model output only;
 /// `generation_prompt` is prepended like llama.cpp does.
 pub fn parse(
     cfg: &ParserConfig,
@@ -805,7 +809,6 @@ pub(crate) fn parse_full_with_delims(
         }
     }
 
-    let qwen3_coder = cfg.format == Format::Qwen3Coder;
     let extract = cfg.reasoning_format != ReasoningFormat::None;
     // reasoning: optional("<think>" space reasoning(until) close)
     if cfg.supports_thinking && extract {
@@ -845,7 +848,9 @@ pub(crate) fn parse_full_with_delims(
     }
 
     p = skip_space(s, p);
-    let tools_active = qwen3_coder && !cfg.tools.is_empty() && cfg.tool_choice != ToolChoice::None;
+    let tools_active = cfg.format != Format::ContentOnly
+        && !cfg.tools.is_empty()
+        && cfg.tool_choice != ToolChoice::None;
     if !tools_active {
         msg.content = s[p..].to_string();
         let tail = (partial && p < s.len()).then_some(Tail::Content {
@@ -864,6 +869,9 @@ pub(crate) fn parse_full_with_delims(
             &owned_ends
         }
     };
+    if cfg.format == Format::MiniCpmXml {
+        return Ok(parse_xml(cfg, s, p, partial, ce, msg));
+    }
     let (end, hit) = until_one_of(s, p, ce, partial);
     msg.content = s[p..end].to_string();
     let content_tail =
@@ -897,7 +905,10 @@ pub(crate) fn parse_full_with_delims(
             St::More => {
                 if let Some(c) = call {
                     msg.tool_calls.push(c);
-                    tail = str_tail.map(|(_, end)| Tail::StrArg { end });
+                    tail = str_tail.map(|(_, end)| Tail::AwaitClose {
+                        end,
+                        close: PARAM_CLOSE,
+                    });
                 }
                 break;
             }
@@ -1004,10 +1015,134 @@ fn coerce_value(raw: &str, types: u8) -> Option<String> {
     None
 }
 
+const XML_OPEN: &str = "<function name=\"";
+const XML_CLOSE: &str = "</function>";
+
+/// A literal </function> inside CDATA cannot finish a call. Keep the
+/// scan position for streaming, including any partially received delimiter.
+fn xml_end(s: &str, mut pos: usize) -> Result<usize, Tail> {
+    loop {
+        let (end, hit) = until_one_of(s, pos, &[XML_CLOSE, "<![CDATA["], true);
+        match hit {
+            Some(0) => return Ok(end),
+            Some(_) => {
+                let (end, hit) = until_one_of(s, end + "<![CDATA[".len(), &["]]>"], true);
+                if hit.is_none() {
+                    return Err(Tail::AwaitClose { end, close: "]]>" });
+                }
+                pos = end + "]]>".len();
+            }
+            None => {
+                return Err(Tail::AwaitClose {
+                    end,
+                    close: XML_CLOSE,
+                })
+            }
+        }
+    }
+}
+
+/// Only the named elements emitted by the template. CDATA is opaque, including
+/// literal closing tags. Never interpret entities or trim string arguments.
+fn xml_call(cfg: &ParserConfig, input: &str) -> Option<ToolCall> {
+    let (name, mut rest) = input.strip_prefix(XML_OPEN)?.split_once("\">")?;
+    let tool = cfg.tools.iter().find(|t| t.name == name)?;
+    let params = tool_params(tool);
+    let mut args = Map::new();
+    loop {
+        rest = rest.trim_start_matches(is_space_char);
+        if rest.is_empty() {
+            if params
+                .iter()
+                .any(|p| p.required && !args.contains_key(&p.name))
+            {
+                return None;
+            }
+            return Some(ToolCall {
+                name: name.into(),
+                arguments: Json::Object(args).to_string(),
+                id: String::new(),
+            });
+        }
+        let (key, body) = rest.strip_prefix("<param name=\"")?.split_once("\">")?;
+        if args.contains_key(key) {
+            return None;
+        }
+        let (raw, after) = if let Some(data) = body.strip_prefix("<![CDATA[") {
+            let (value, end) = data.split_once("]]>")?;
+            (value, end.strip_prefix("</param>")?)
+        } else {
+            body.split_once("</param>")?
+        };
+        rest = after;
+        let types = params.iter().find(|p| p.name == key)?.types;
+        let value = if types == T_STR {
+            Json::String(raw.into())
+        } else if types & T_STR != 0 {
+            serde_json::from_str(raw)
+                .ok()
+                .filter(|v: &Json| !v.is_string() && json_type(v) & types != 0)
+                .unwrap_or_else(|| Json::String(raw.into()))
+        } else {
+            let typed = coerce_value(raw, types)?;
+            serde_json::from_str(&typed).ok()?
+        };
+        args.insert(key.into(), value);
+    }
+}
+
+fn parse_xml(
+    cfg: &ParserConfig,
+    s: &str,
+    mut p: usize,
+    partial: bool,
+    ends: &[String],
+    mut msg: ChatMsg,
+) -> (ChatMsg, Option<Tail>, usize) {
+    let mut tail = None;
+    while p < s.len() {
+        let (end, hit) = until_one_of(s, p, ends, partial);
+        msg.content.push_str(&s[p..end]);
+        let Some(index) = hit else {
+            tail = partial.then_some(Tail::Content { end, tools: true });
+            break;
+        };
+        if ends[index] == "<think>" {
+            let start = skip_space(s, end + "<think>".len());
+            let (stop, close) = until_one_of(s, start, reasoning_ends(cfg), partial);
+            msg.reasoning_content.push_str(&s[start..stop]);
+            if close.is_none() {
+                tail = (partial && start < s.len()).then_some(Tail::Reasoning { end: stop });
+                break;
+            }
+            p = skip_space(s, stop + "</think>".len());
+            continue;
+        }
+        let close = match xml_end(s, end + XML_OPEN.len()) {
+            Ok(close) => close,
+            Err(wait) => {
+                // Never expose a truncated XML call as a content delta at EOF.
+                tail = partial.then_some(wait);
+                break;
+            }
+        };
+        p = close + XML_CLOSE.len();
+        if let Some(call) = xml_call(cfg, &s[end..close])
+            .filter(|_| cfg.parallel_tool_calls || msg.tool_calls.is_empty())
+        {
+            msg.tool_calls.push(call);
+        } else if cfg.lenient {
+            msg.content.push_str(&s[end..p]);
+        }
+    }
+    let complete = msg.tool_calls.len();
+    (msg, tail, complete)
+}
+
 /// One `<tool_call>\n<function=NAME>\n(args)</function>\n</tool_call>`. Returns the state,
 /// the end position, and the (possibly partial) call.
 /// `str_tail` is set to (q, end) when the call stops inside an open string-only argument
-/// value (`arguments` ends with `escape_inner(s[q..end])`), see [`Tail::StrArg`].
+/// value (`arguments` ends with `escape_inner(s[q..end])`), see [`Tail::AwaitClose`].
 fn parse_call(
     cfg: &ParserConfig,
     s: &str,

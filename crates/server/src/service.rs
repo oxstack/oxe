@@ -2726,13 +2726,13 @@ async fn chat_completion<E: Engine>(
     };
     gp.render_ms = crate::generate::ms_since(t_render);
     gp.special = false;
-    if pc.applied.format == chat::Format::Qwen3Coder {
-        gp.preserved_tokens.extend(
-            ["<tool_call>", "</tool_call>"]
-                .into_iter()
-                .filter_map(|s| st.tok.token_id(s)),
-        );
-    }
+    gp.preserved_tokens.extend(
+        pc.applied
+            .format
+            .preserved_tokens()
+            .iter()
+            .filter_map(|s| st.tok.token_id(s)),
+    );
     if pc.applied.thinking_start.is_some() {
         gp.preserved_tokens.extend(
             ["<think>", "</think>"]

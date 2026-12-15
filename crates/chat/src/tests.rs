@@ -1508,3 +1508,113 @@ fn o1_session_feed_4k_thinking_tool_call_utf8_and_microbench() {
         "expected >=5x Session::feed speedup, got {speedup:.1}x"
     );
 }
+
+const MINI_TEMPLATE: &str = include_str!("fixtures/minicpm5.jinja");
+
+#[test]
+fn minicpm_xml_streaming() {
+    let mut cfg = cfg_with(
+        [
+            ("generate_image", "prompt"),
+            ("bash", "command"),
+            ("ping", "unused"),
+        ]
+        .map(|(name, key)| Tool {
+            name: name.into(),
+            description: String::new(),
+            parameters: json!({"type":"object","properties":{(key):{"type":"string"}}}),
+        })
+        .into(),
+        true,
+    );
+    cfg.format = Format::MiniCpmXml;
+    let gp = "<|im_start|>assistant\n";
+    let image = r#"<function name="generate_image"><param name="prompt">Northern lights over Oslo</param></function>"#;
+    let command = "echo \"<val> & more\"\ncat </param> </function> 🦀\n";
+    let bash = format!(
+        r#"<function name="bash"><param name="command"><![CDATA[{command}]]></param></function>"#
+    );
+    let ping = r#"<function name="ping"></function>"#;
+    let text = format!("a < b <functional> {image}{ping}then<think>check</think>{bash}done<fun");
+    for output in [image, &format!("<think>plan</think>{image}"), &text] {
+        let parsed = parser::parse(&cfg, gp, output, false).unwrap();
+        let (stream, final_msg) = stream_all(&cfg, gp, output);
+        assert_eq!(stream, msg_view(&parsed));
+        assert_eq!(msg_view(&final_msg), stream);
+        assert_eq!(parsed.tool_calls[0].name, "generate_image");
+        assert_eq!(
+            parsed.tool_calls[0].arguments,
+            r#"{"prompt":"Northern lights over Oslo"}"#
+        );
+        if output == text {
+            assert_eq!(parsed.content, "a < b <functional> thendone<fun");
+            assert_eq!(parsed.reasoning_content, "check");
+            assert_eq!(parsed.tool_calls[1].arguments, "{}");
+            assert_eq!(parsed.tool_calls[2].name, "bash");
+            assert_eq!(
+                parsed.tool_calls[2].arguments,
+                json!({"command":command}).to_string()
+            );
+        } else {
+            assert!(parsed.content.is_empty());
+            assert_eq!(
+                parsed.reasoning_content,
+                if output == image { "" } else { "plan" }
+            );
+        }
+    }
+    let truncated = image.strip_suffix("</function>").unwrap();
+    assert_eq!(
+        stream_all(&cfg, gp, truncated).0,
+        msg_view(&ChatMsg::default())
+    );
+    let mut disabled = cfg.clone();
+    disabled.tool_choice = ToolChoice::None;
+    assert_eq!(stream_all(&disabled, gp, image).1.content, image);
+    let mut single = cfg.clone();
+    single.parallel_tool_calls = false;
+    let single_msg = stream_all(&single, gp, &format!("{image}{ping}")).1;
+    assert_eq!(single_msg.tool_calls.len(), 1);
+    assert_eq!(single_msg.content, ping);
+    let mut session = Session::new(cfg, gp.into(), Box::new(|| "id".into()));
+    for c in image.strip_suffix('>').unwrap().chars() {
+        assert!(session.feed(&c.to_string(), false).unwrap().is_empty());
+    }
+    assert_eq!(
+        session.feed(">", false).unwrap()[0].tool_call_index,
+        Some(0)
+    );
+}
+
+#[test]
+fn minicpm_xml_history() {
+    let tmpl = ChatTemplate::new(MINI_TEMPLATE, "<bos>", "<|im_end|>").unwrap();
+    assert_eq!(tmpl.format, Format::MiniCpmXml);
+    let xml =
+        r#"<function name="bash"><param name="command"><![CDATA[cat <foo &]]></param></function>"#;
+    for (content, expected, thinking) in [
+        ("before<tool_sep>after", format!("before{xml}after"), true),
+        ("before", format!("before\n{xml}"), false),
+    ] {
+        let body = json!({
+            "messages":[{"role":"user","content":"run"},
+                {"role":"assistant","content":content,"reasoning_content":"plan","tool_calls":[
+                    {"id":"a","type":"function","function":{"name":"bash","arguments":r#"{"command":"cat <foo &"}"#}},
+                    {"id":"b","type":"function","function":{"name":"ping","arguments":{}}}]},
+                {"role":"tool","tool_call_id":"a","content":"ok"},
+                {"role":"tool","tool_call_id":"b","content":"pong"}],
+            "tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}],
+            "chat_template_kwargs":{"enable_thinking":thinking}
+        });
+        let inp = chat_inputs(&body, &Default::default(), &tmpl).unwrap();
+        let applied = apply(&tmpl, &inp).unwrap();
+        let gp = if thinking {
+            "<|im_start|>assistant\n<think>\n"
+        } else {
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        };
+        assert_eq!(applied.generation_prompt, gp);
+        let separator = if thinking { "" } else { "\n" };
+        assert!(applied.prompt.ends_with(&format!("<|im_start|>assistant\n<think>\nplan\n</think>\n\n{expected}{separator}<function name=\"ping\"></function><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response>\n<tool_response>\npong\n</tool_response><|im_end|>\n{gp}")), "{}", applied.prompt);
+    }
+}
