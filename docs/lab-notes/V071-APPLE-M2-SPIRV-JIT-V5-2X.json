@@ -1,0 +1,576 @@
+{
+  "platform": "Apple M2 G14G B0, Linux aarch64, Mesa Borealis, 16 GiB",
+  "scope": {
+    "MemoryMax": 13958643712,
+    "MemorySwapMax": 0
+  },
+  "build": "ccb2e68a1e4a0aa7fa5254ea20d70270c709b198",
+  "scratchReuseBuild": "73b98987bba80c5ae90058550cf9a46929f2d9f7",
+  "keys": "M = MiniCPM5, N = Nanbeige. Plain and draft use 576 rows for M and 512 for N. edit/control = attached/CPU at 1536 context. full/cpu = attached/CPU at 2048 context. full and r-prefixed runs include scratch reuse.",
+  "hashes": "SHA-256 of little-endian u32 IDs (one token for speed, 65 for parity), or UTF-8 assistant text for HTTP.",
+  "runs": {
+    "N512": {
+      "shaderReports": 17,
+      "maxGPR": 199,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 7074432,
+      "peakBytes": 7296925696,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 107.3735832901881,
+          "tg": 0.0,
+          "first": 825,
+          "sha256": "eda75bdf9fbe51d63820e550edb8e06f9ad31dc85da9ca346bc772b4f649e0fa",
+          "totalSubmits": 3,
+          "bufferBytes": 5427769220
+        }
+      ],
+      "submitsPerTimedPrompt": 1
+    },
+    "N2400": {
+      "shaderReports": 26,
+      "maxGPR": 199,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 7769184,
+      "peakBytes": 7997210624,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 82.93039766806923,
+          "tg": 0.0,
+          "first": 13,
+          "sha256": "43c66c260828c9839f26474151db105481ff92f5e01377f75389d4ce3d2dd574",
+          "totalSubmits": 2,
+          "bufferBytes": 5427769220
+        }
+      ],
+      "submitsPerTimedPrompt": 1
+    },
+    "M512": {
+      "shaderReports": 26,
+      "maxGPR": 231,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 9097824,
+      "peakBytes": 9566666752,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 143.80959383725244,
+          "tg": 0.0,
+          "first": 112,
+          "sha256": "d3fe97979d0fbe3bf464e5001637443d72b890242a801cc221b1c8a169a69761",
+          "totalSubmits": 14,
+          "bufferBytes": 7926285060
+        }
+      ],
+      "submitsPerTimedPrompt": 7
+    },
+    "M2048": {
+      "shaderReports": 28,
+      "maxGPR": 231,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 9439408,
+      "peakBytes": 9172189184,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 146.23826252869333,
+          "tg": 0.0,
+          "first": 294,
+          "sha256": "c995d0510603db4f50d78ce98d46b6c55b1f60e40d430be3a083a5b6f3eea64b",
+          "totalSubmits": 40,
+          "bufferBytes": 7926285060
+        }
+      ],
+      "submitsPerTimedPrompt": 6
+    },
+    "M513": {
+      "shaderReports": 46,
+      "maxGPR": 231,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 9691744,
+      "peakBytes": 8646721536,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 142.92183192099088,
+          "tg": 0.0,
+          "first": 242,
+          "sha256": "e41e2c065f55f9a21003e627b91cda581fb9c86404fc33c89c420626a8f4ed26",
+          "totalSubmits": 26,
+          "bufferBytes": 7926285060
+        }
+      ],
+      "submitsPerTimedPrompt": 6
+    },
+    "Nproof": {
+      "shaderReports": 17,
+      "maxGPR": 179,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 7797216,
+      "peakBytes": 6304333824,
+      "swapPeakBytes": 0,
+      "top1": "16/16",
+      "maxKL": 4.9704158477082166e-08
+    },
+    "Mproof": {
+      "shaderReports": 26,
+      "maxGPR": 179,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 9764000,
+      "peakBytes": 10336190464,
+      "swapPeakBytes": 0,
+      "top1": "16/16",
+      "maxKL": 2.2448514365009656e-10
+    },
+    "Nplain": {
+      "shaderReports": 18,
+      "maxGPR": 199,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 8561120,
+      "peakBytes": 8865398784,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 105.41989369589693,
+          "tg": 5.974108744211574,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        },
+        {
+          "pp": 106.99653260767104,
+          "tg": 7.279095672468459,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        }
+      ]
+    },
+    "Ndraft": {
+      "shaderReports": 23,
+      "maxGPR": 199,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 9271232,
+      "peakBytes": 9579659264,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 105.03471820139754,
+          "tg": 8.649834190805533,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        },
+        {
+          "pp": 106.34395474771449,
+          "tg": 12.894404077242287,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        }
+      ]
+    },
+    "Mplain": {
+      "shaderReports": 66,
+      "maxGPR": 231,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 9532912,
+      "peakBytes": 9257943040,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 88.4812114748917,
+          "tg": 7.771173857439314,
+          "first": 105,
+          "sha256": "5f6559a9db57bd367f200d74c7eb843d7f19653f9139aeb93ad0967ea37d6a2e"
+        },
+        {
+          "pp": 29.55836034032865,
+          "tg": 7.833485204986945,
+          "first": 105,
+          "sha256": "5f6559a9db57bd367f200d74c7eb843d7f19653f9139aeb93ad0967ea37d6a2e"
+        }
+      ]
+    },
+    "Mdraft": {
+      "shaderReports": 76,
+      "maxGPR": 231,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 10050960,
+      "peakBytes": 10245554176,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 86.55797587546772,
+          "tg": 9.455921944000885,
+          "first": 105,
+          "sha256": "5f6559a9db57bd367f200d74c7eb843d7f19653f9139aeb93ad0967ea37d6a2e"
+        },
+        {
+          "pp": 30.058006924911005,
+          "tg": 9.727398366106518,
+          "first": 105,
+          "sha256": "5f6559a9db57bd367f200d74c7eb843d7f19653f9139aeb93ad0967ea37d6a2e"
+        }
+      ]
+    },
+    "edit": {
+      "shaderReports": 47,
+      "maxGPR": 231,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 10132512,
+      "peakBytes": 10339467264,
+      "swapPeakBytes": 0,
+      "requests": [
+        {
+          "model": "lab:turbo",
+          "cachePrompt": false,
+          "wallMs": 25147.5,
+          "textSHA256": "396a59793fa4b29cc3f08dc08319b58831418e5995a2720574f624d4f4906c2a",
+          "cache_n": 0,
+          "prompt_n": 983,
+          "prompt_ms": 15758.877306,
+          "prompt_per_second": 62.377540031086774,
+          "predicted_n": 192,
+          "predicted_ms": 9386.970112,
+          "predicted_per_second": 20.453884236251415
+        },
+        {
+          "model": "lab:turbo",
+          "cachePrompt": true,
+          "wallMs": 5197.14,
+          "textSHA256": "2fbfca979e141cc462fb90696fb2adab0d6dcbf1fbb1817ed5a8a03990b28334",
+          "cache_n": 983,
+          "prompt_n": 0,
+          "prompt_ms": 0.837815,
+          "prompt_per_second": 0.0,
+          "predicted_n": 192,
+          "predicted_ms": 5195.212602,
+          "predicted_per_second": 36.95710160659947
+        },
+        {
+          "model": "lab",
+          "cachePrompt": true,
+          "wallMs": 9127.28,
+          "textSHA256": "8138085d8a4c822e992f896e0f504c7ea8550d3cab896daae47bb0ebf20eff5c",
+          "cache_n": 0,
+          "prompt_n": 983,
+          "prompt_ms": 5765.920838,
+          "prompt_per_second": 170.48447726191276,
+          "predicted_n": 192,
+          "predicted_ms": 3360.29343,
+          "predicted_per_second": 57.13786727250185
+        },
+        {
+          "model": "lab",
+          "cachePrompt": true,
+          "wallMs": 2228.91,
+          "textSHA256": "8138085d8a4c822e992f896e0f504c7ea8550d3cab896daae47bb0ebf20eff5c",
+          "cache_n": 983,
+          "prompt_n": 0,
+          "prompt_ms": 0.831105,
+          "prompt_per_second": 0.0,
+          "predicted_n": 192,
+          "predicted_ms": 2227.0141360000002,
+          "predicted_per_second": 86.2140912786734
+        }
+      ],
+      "idleTicks5s": 0
+    },
+    "control": {
+      "shaderReports": 0,
+      "rssKiB": 9880992,
+      "peakBytes": 2178285568,
+      "swapPeakBytes": 0,
+      "requests": [
+        {
+          "model": "lab",
+          "cachePrompt": false,
+          "wallMs": 9070.06,
+          "textSHA256": "8138085d8a4c822e992f896e0f504c7ea8550d3cab896daae47bb0ebf20eff5c",
+          "cache_n": 0,
+          "prompt_n": 983,
+          "prompt_ms": 5801.86639,
+          "prompt_per_second": 169.4282380742656,
+          "predicted_n": 192,
+          "predicted_ms": 3266.931161,
+          "predicted_per_second": 58.77075167424992
+        },
+        {
+          "model": "lab",
+          "cachePrompt": true,
+          "wallMs": 2207.07,
+          "textSHA256": "8138085d8a4c822e992f896e0f504c7ea8550d3cab896daae47bb0ebf20eff5c",
+          "cache_n": 983,
+          "prompt_n": 0,
+          "prompt_ms": 0.828064,
+          "prompt_per_second": 0.0,
+          "predicted_n": 192,
+          "predicted_ms": 2205.213935,
+          "predicted_per_second": 87.06638251857409
+        }
+      ],
+      "idleTicks5s": 0
+    },
+    "cpu": {
+      "shaderReports": 0,
+      "rssKiB": 9559072,
+      "peakBytes": 9989734400,
+      "swapPeakBytes": 0,
+      "requests": [
+        {
+          "model": "lab",
+          "cachePrompt": false,
+          "wallMs": 17028.01,
+          "textSHA256": "8138085d8a4c822e992f896e0f504c7ea8550d3cab896daae47bb0ebf20eff5c",
+          "cache_n": 0,
+          "prompt_n": 983,
+          "prompt_ms": 11556.347833,
+          "prompt_per_second": 85.06147566733596,
+          "predicted_n": 192,
+          "predicted_ms": 5465.352344,
+          "predicted_per_second": 35.130397441032756
+        },
+        {
+          "model": "lab",
+          "cachePrompt": true,
+          "wallMs": 2185.73,
+          "textSHA256": "8138085d8a4c822e992f896e0f504c7ea8550d3cab896daae47bb0ebf20eff5c",
+          "cache_n": 983,
+          "prompt_n": 0,
+          "prompt_ms": 0.8363999999999999,
+          "prompt_per_second": 0.0,
+          "predicted_n": 192,
+          "predicted_ms": 2183.976501,
+          "predicted_per_second": 87.91303382251913
+        }
+      ],
+      "idleTicks5s": 0
+    },
+    "full": {
+      "shaderReports": 47,
+      "maxGPR": 231,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 10194416,
+      "peakBytes": 10867277824,
+      "swapPeakBytes": 0,
+      "requests": [
+        {
+          "model": "lab:turbo",
+          "cachePrompt": false,
+          "wallMs": 26338.78,
+          "textSHA256": "513d284a14348c39b4284ce130bd033d7a069a360716e0018869a0797e598642",
+          "cache_n": 0,
+          "prompt_n": 983,
+          "prompt_ms": 15594.991441,
+          "prompt_per_second": 63.033057999355144,
+          "predicted_n": 192,
+          "predicted_ms": 10741.50584,
+          "predicted_per_second": 17.874588801601398
+        },
+        {
+          "model": "lab:turbo",
+          "cachePrompt": true,
+          "wallMs": 4155.61,
+          "textSHA256": "4d13ee9f1a4c3513838f6a8d92487fff8fdcfe0461a5c5f49f0145d46eeec57b",
+          "cache_n": 983,
+          "prompt_n": 0,
+          "prompt_ms": 0.8459770000000001,
+          "prompt_per_second": 0.0,
+          "predicted_n": 192,
+          "predicted_ms": 4153.791464,
+          "predicted_per_second": 46.22283079543639
+        },
+        {
+          "model": "lab",
+          "cachePrompt": true,
+          "wallMs": 9102.36,
+          "textSHA256": "8138085d8a4c822e992f896e0f504c7ea8550d3cab896daae47bb0ebf20eff5c",
+          "cache_n": 0,
+          "prompt_n": 983,
+          "prompt_ms": 5678.04043,
+          "prompt_per_second": 173.12310683916704,
+          "predicted_n": 192,
+          "predicted_ms": 3423.527124,
+          "predicted_per_second": 56.08251170379802
+        },
+        {
+          "model": "lab",
+          "cachePrompt": true,
+          "wallMs": 2428.93,
+          "textSHA256": "8138085d8a4c822e992f896e0f504c7ea8550d3cab896daae47bb0ebf20eff5c",
+          "cache_n": 983,
+          "prompt_n": 0,
+          "prompt_ms": 0.40854999999999997,
+          "prompt_per_second": 0.0,
+          "predicted_n": 192,
+          "predicted_ms": 2427.629366,
+          "predicted_per_second": 79.08950298964211
+        }
+      ],
+      "idleTicks5s": 0
+    },
+    "rM2048": {
+      "shaderReports": 28,
+      "maxGPR": 231,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 9168928,
+      "peakBytes": 9863954432,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 146.4866270040386,
+          "tg": 0.0,
+          "first": 294,
+          "sha256": "c995d0510603db4f50d78ce98d46b6c55b1f60e40d430be3a083a5b6f3eea64b",
+          "totalSubmits": 40,
+          "bufferBytes": 7904264964
+        }
+      ],
+      "submitsPerTimedPrompt": 6
+    },
+    "rN512": {
+      "shaderReports": 17,
+      "maxGPR": 199,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 7758608,
+      "peakBytes": 8301789184,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 107.37276045298832,
+          "tg": 0.0,
+          "first": 825,
+          "sha256": "eda75bdf9fbe51d63820e550edb8e06f9ad31dc85da9ca346bc772b4f649e0fa",
+          "totalSubmits": 2,
+          "bufferBytes": 5405749124
+        }
+      ],
+      "submitsPerTimedPrompt": 1
+    },
+    "rNplain": {
+      "shaderReports": 18,
+      "maxGPR": 199,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 8529104,
+      "peakBytes": 8894676992,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 105.41462329933138,
+          "tg": 5.0813287140825505,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        },
+        {
+          "pp": 107.04762257190716,
+          "tg": 7.295680462576017,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        }
+      ]
+    },
+    "rNdraft": {
+      "shaderReports": 23,
+      "maxGPR": 199,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 9244320,
+      "peakBytes": 9336242176,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 104.9660158285689,
+          "tg": 6.429627915829903,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        },
+        {
+          "pp": 106.39466898356241,
+          "tg": 13.915664566192298,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        }
+      ]
+    },
+    "rMplain": {
+      "shaderReports": 66,
+      "maxGPR": 231,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 9349840,
+      "peakBytes": 9782919168,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 87.44826275354087,
+          "tg": 7.553823659245677,
+          "first": 105,
+          "sha256": "5f6559a9db57bd367f200d74c7eb843d7f19653f9139aeb93ad0967ea37d6a2e"
+        },
+        {
+          "pp": 30.019771776877135,
+          "tg": 7.890428711504006,
+          "first": 105,
+          "sha256": "5f6559a9db57bd367f200d74c7eb843d7f19653f9139aeb93ad0967ea37d6a2e"
+        }
+      ]
+    },
+    "rMdraft": {
+      "shaderReports": 76,
+      "maxGPR": 231,
+      "maxScratch": 0,
+      "maxSpills": 0,
+      "maxFills": 0,
+      "rssKiB": 9888576,
+      "peakBytes": 10209083392,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 86.03116242571895,
+          "tg": 9.62975602269501,
+          "first": 105,
+          "sha256": "5f6559a9db57bd367f200d74c7eb843d7f19653f9139aeb93ad0967ea37d6a2e"
+        },
+        {
+          "pp": 29.043493610285786,
+          "tg": 9.899929523779102,
+          "first": 105,
+          "sha256": "5f6559a9db57bd367f200d74c7eb843d7f19653f9139aeb93ad0967ea37d6a2e"
+        }
+      ]
+    }
+  }
+}
