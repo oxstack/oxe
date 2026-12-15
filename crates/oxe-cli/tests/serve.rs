@@ -27,6 +27,8 @@ for i, a in enumerate(args):
         port = int(args[i + 1])
     if a == "--alias" and i + 1 < len(args):
         alias = args[i + 1]
+if alias == "broken":
+    sys.exit("Qwen4 needs --features flash")
 run = os.environ.get("FAKE_RUN_DIR", ".")
 open(os.path.join(run, alias + ".pid"), "w").write(str(os.getpid()))
 mode = "endless" if "endless" in alias else ("slow" if "slow" in alias else "stream")
@@ -531,6 +533,20 @@ fn idle_unload_after_the_configured_seconds() {
         .read_to_string()
         .unwrap()
         .contains("\"status\":\"ok\""));
+}
+
+#[test]
+fn startup_stderr_reaches_503_and_log() {
+    let fixture = Fixture::new(&[("broken", "")]);
+    let mut serve = fixture.start();
+    let (code, body) = chat(fixture.listen, "broken");
+    assert_eq!(code, 503);
+    assert!(body.contains("Qwen4 needs --features flash"), "{body}");
+    let mut stderr = serve.child.stderr.take().unwrap();
+    drop(serve);
+    let mut log = String::new();
+    stderr.read_to_string(&mut log).unwrap();
+    assert!(log.contains("Qwen4 needs --features flash"), "{log}");
 }
 
 #[test]
