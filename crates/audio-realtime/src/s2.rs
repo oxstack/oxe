@@ -1,4 +1,4 @@
-//! Research-only S2-Pro Q8 code generator. Input is an already templated
+//! Research-only S2-Pro Q8 or mixed Q4 code generator. Input is an already templated
 //! sequence of token IDs. The speech backend adds Fish embedding scaling.
 use sched::Pool;
 use sha2::{Digest, Sha256};
@@ -35,8 +35,18 @@ const SHARDS: [(usize, u64, &str, &str); 2] = [
     ),
 ];
 
-fn quantize(x: &[f32], q: &mut [i8]) -> f32 {
-    let peak = x.iter().fold(0f32, |a, &b| a.max(b.abs()));
+pub(crate) fn quantize(x: &[f32], q: &mut [i8]) -> f32 {
+    let (chunks, tail) = x.as_chunks::<8>();
+    let mut maxima = [0f32; 8];
+    for chunk in chunks {
+        for (a, v) in maxima.iter_mut().zip(chunk) {
+            *a = a.max(v.abs());
+        }
+    }
+    let peak = maxima
+        .into_iter()
+        .chain(tail.iter().map(|v| v.abs()))
+        .fold(0f32, f32::max);
     if peak == 0. {
         q.fill(0);
         return 0.;
@@ -72,7 +82,7 @@ unsafe fn sdot(a: &[i8], b: &[i8]) -> i32 {
 }
 
 #[allow(unsafe_code)]
-fn dot(a: &[i8], b: &[i8]) -> i32 {
+pub(crate) fn dot(a: &[i8], b: &[i8]) -> i32 {
     #[cfg(target_arch = "aarch64")]
     if a.len().is_multiple_of(64)
         && a.len() == b.len()
@@ -91,12 +101,109 @@ fn scalar_dot(a: &[i8], b: &[i8]) -> i32 {
         .map(|(&x, &y)| i32::from(x) * i32::from(y))
         .sum()
 }
+// Signed nibbles in two 16-lane halves per 32 weights. Each group
+// has a floating scale. Embeddings and vocabulary heads remain Q8.
+const GROUP: usize = 128;
+pub(crate) const Q4_BOOKS: usize = 8;
+fn pack4(x: &[f32], packed: &mut [i8], scales: &mut [f32]) {
+    for ((block, out), scale) in x
+        .as_chunks::<GROUP>()
+        .0
+        .iter()
+        .zip(packed.as_chunks_mut::<{ GROUP / 2 }>().0)
+        .zip(scales)
+    {
+        let peak = block.iter().fold(0f32, |a, b| a.max(b.abs()));
+        *scale = peak / 7.;
+        let inv = if peak == 0. { 0. } else { 7. / peak };
+        let quant = |v: f32| (v * inv).round().clamp(-7., 7.) as i8;
+        for (a, b) in block
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<16>().0)
+        {
+            for j in 0..16 {
+                b[j] = (quant(a[j]) & 15) | (quant(a[j + 16]) << 4);
+            }
+        }
+    }
+}
+
+fn scalar4(w: &[i8], q: &[i8], scales: &[f32]) -> f32 {
+    w.as_chunks::<{ GROUP / 2 }>()
+        .0
+        .iter()
+        .zip(q.as_chunks::<GROUP>().0.iter())
+        .zip(scales)
+        .map(|((a, b), d)| {
+            let mut sum = 0;
+            for (p, x) in a
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<32>().0.iter())
+            {
+                for j in 0..16 {
+                    sum += ((p[j] << 4) >> 4) as i32 * x[j] as i32
+                        + (p[j] >> 4) as i32 * x[j + 16] as i32;
+                }
+            }
+            sum as f32 * d
+        })
+        .sum()
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "dotprod")]
+unsafe fn neon4(w: &[i8], q: &[i8], scales: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let mut total = vdupq_n_f32(0.);
+    for ((a, b), &d) in w
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(q.as_chunks::<128>().0)
+        .zip(scales)
+    {
+        let mut lo = vdupq_n_s32(0);
+        let mut hi = lo;
+        for j in 0..4 {
+            // SAFETY: 4 x 16 packed bytes and 4 x 32 activations in fixed arrays.
+            unsafe {
+                let v = vld1q_s8(a.as_ptr().add(16 * j));
+                let x = b.as_ptr().add(32 * j);
+                lo = vdotq_s32(lo, vshlq_n_s8::<4>(v), vld1q_s8(x));
+                hi = vdotq_s32(hi, vandq_s8(v, vdupq_n_s8(-16)), vld1q_s8(x.add(16)));
+            }
+        }
+        total = vfmaq_n_f32(total, vcvtq_f32_s32(vaddq_s32(lo, hi)), d);
+    }
+    vaddvq_f32(total) / 16.
+}
+
 struct Matrix {
+    q4: bool,
     cols: usize,
     values: Vec<i8>,
     scales: Vec<f32>,
 }
 impl Matrix {
+    #[allow(unsafe_code)]
+    fn product(&self, r: usize, q: &[i8], scale: f32) -> f32 {
+        if !self.q4 {
+            return dot(self.row(r), q) as f32 * scale * self.scales[r];
+        }
+        let w = &self.values[r * self.cols / 2..(r + 1) * self.cols / 2];
+        let scales = &self.scales[r * (self.cols / GROUP)..(r + 1) * (self.cols / GROUP)];
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: checked CPU feature, kernel uses fixed chunks.
+            return unsafe { neon4(w, q, scales) } * scale;
+        }
+        scalar4(w, q, scales) * scale
+    }
     fn row(&self, r: usize) -> &[i8] {
         &self.values[r * self.cols..(r + 1) * self.cols]
     }
@@ -139,15 +246,15 @@ impl Projection {
             let start = ctx.tid * step;
             for i in start..(start + step).min(rows.len()) {
                 let r = rows.start + i;
-                let w = m.row(r);
+
                 for (j, (&scale, q)) in scales[..n]
                     .iter()
                     .zip(self.q.chunks_exact(m.cols))
                     .enumerate()
                 {
-                    let mut v = dot(w, q) as f32 * scale * m.scales[r];
+                    let mut v = m.product(r, q, scale);
                     if let Some(up) = gate {
-                        let u = dot(up.row(r), q) as f32 * scale * up.scales[r];
+                        let u = up.product(r, q, scale);
                         v = v / (1. + (-v).exp()) * u;
                     }
                     self.out[j * rows.len() + i].store(v.to_bits(), Ordering::Relaxed);
@@ -160,7 +267,14 @@ impl Projection {
             .iter()
             .map(|v| f32::from_bits(v.load(Ordering::Relaxed)))
     }
-    fn logits(&mut self, pool: &Pool, m: &Matrix, x: &[f32], slow: bool) -> usize {
+    fn logits(
+        &mut self,
+        pool: &Pool,
+        m: &Matrix,
+        x: &[f32],
+        slow: bool,
+        exclude: Option<usize>,
+    ) -> usize {
         let start = if slow { FIRST } else { 0 };
         self.project(pool, m, x, None, start..start + BOOK);
         let mut best = if slow {
@@ -173,7 +287,7 @@ impl Projection {
             (0, f32::NEG_INFINITY)
         };
         for (i, v) in self.values().take(BOOK).enumerate() {
-            if v > best.1 {
+            if Some(start + i) != exclude && v > best.1 {
                 best = (start + i, v);
             }
         }
@@ -211,7 +325,7 @@ impl Scratch {
             },
             z: vec![0.; BATCH * FF],
             qkv: vec![0.; QUERY + 2 * KV],
-            scores: vec![0.; 1024],
+            scores: vec![0.; 8 * 1024],
         }
     }
     fn batch(&mut self, pool: &Pool, stack: &mut Stack<'_>, x: &mut [f32]) {
@@ -233,7 +347,7 @@ impl Scratch {
                     }
                     layer
                         .cache
-                        .attend(&mut self.qkv, layer.qk, row, &mut self.scores);
+                        .attend(Some(pool), &mut self.qkv, layer.qk, row, &mut self.scores);
                 }
             }
             self.proj.project(pool, layer.wo, att, None, 0..D);
@@ -296,9 +410,19 @@ fn geometry() -> BTreeMap<String, (usize, usize)> {
     shapes
 }
 
+fn unpack(bytes: &[u8], x: &mut [f32]) -> io::Result<()> {
+    for (v, pair) in x.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *v = f32::from_le_bytes([0, 0, pair[0], pair[1]]);
+        if !v.is_finite() {
+            return Err(io::Error::other("nonfinite BF16"));
+        }
+    }
+    Ok(())
+}
+
 // Pin the header itself before parsing. No alternate names, duplicate JSON
 // keys, offsets or allocation sizes can be introduced by a supplied file.
-fn read_shards(root: &Path) -> io::Result<Tensors> {
+fn read_shards(root: &Path, q4: bool) -> io::Result<Tensors> {
     let mut shapes = geometry();
     let mut tensors = Tensors::new();
     for (i, (hlen, size, header_hash, file_hash)) in SHARDS.into_iter().enumerate() {
@@ -306,7 +430,7 @@ fn read_shards(root: &Path) -> io::Result<Tensors> {
         if file.metadata()?.len() != size {
             return Err(io::Error::other("wrong S2 shard length"));
         }
-        let mut file = BufReader::new(file);
+        let mut file = BufReader::with_capacity(64 * 1024, file);
         let mut header = vec![0; 8 + hlen];
         file.read_exact(&mut header)?;
         if header[..8] != (hlen as u64).to_le_bytes()
@@ -340,28 +464,73 @@ fn read_shards(root: &Path) -> io::Result<Tensors> {
                 return Err(io::Error::other(format!("invalid tensor {name}")));
             }
             offset = end;
+            let q4 = q4 && rows > 1 && name.contains(".layers.");
+            let stride = if q4 { cols / 2 } else { cols };
+            let groups = if q4 { cols / GROUP } else { 1 };
             let mut m = Matrix {
+                q4,
                 cols,
-                values: vec![0; rows * cols],
-                scales: vec![0.; rows],
+                values: vec![0; rows * stride],
+                scales: vec![0.; rows * groups],
             };
-            let mut bytes = vec![0; 2 * cols];
-            let mut x = vec![0.; cols];
-            for (q, s) in m.values.chunks_exact_mut(cols).zip(&mut m.scales) {
-                file.read_exact(&mut bytes)?;
-                digest.update(&bytes);
-                for (v, pair) in x.iter_mut().zip(bytes.as_chunks::<2>().0) {
-                    *v = f32::from_le_bytes([0, 0, pair[0], pair[1]]);
-                    if !v.is_finite() {
-                        return Err(io::Error::other("nonfinite BF16"));
-                    }
+            // Keep the SHA pass in file order. Only the validated row geometry
+            // controls these disjoint conversion jobs (at most 16 MiB input).
+            let batch = (16 << 20) / (2 * cols);
+            let mut bytes = vec![0; 2 * cols * rows.min(batch)];
+            let mut gamma = Vec::new();
+            for (weights, scales) in m
+                .values
+                .chunks_mut(batch * stride)
+                .zip(m.scales.chunks_mut(batch * groups))
+            {
+                let count = weights.len() / stride;
+                let input = &mut bytes[..count * cols * 2];
+                file.read_exact(input)?;
+                digest.update(&*input);
+                if rows == 1 {
+                    gamma = vec![0.; cols];
+                    unpack(input, &mut gamma)?;
+                    continue;
                 }
-                *s = quantize(&x, q);
+                std::thread::scope(|scope| -> io::Result<()> {
+                    let step = count.div_ceil(6);
+                    let mut jobs = Vec::with_capacity(6);
+                    for ((raw, out), params) in input
+                        .chunks(step * cols * 2)
+                        .zip(weights.chunks_mut(step * stride))
+                        .zip(scales.chunks_mut(step * groups))
+                    {
+                        jobs.push(std::thread::Builder::new().spawn_scoped(
+                            scope,
+                            move || -> io::Result<()> {
+                                let mut x = vec![0.; cols];
+                                for ((row, q), s) in raw
+                                    .chunks_exact(2 * cols)
+                                    .zip(out.chunks_exact_mut(stride))
+                                    .zip(params.chunks_exact_mut(groups))
+                                {
+                                    unpack(row, &mut x)?;
+                                    if q4 {
+                                        pack4(&x, q, s)
+                                    } else {
+                                        s[0] = quantize(&x, q);
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )?);
+                    }
+                    for job in jobs {
+                        job.join()
+                            .map_err(|_| io::Error::other("S2 conversion worker panic"))??;
+                    }
+                    Ok(())
+                })?;
             }
             tensors.insert(
                 name,
                 if rows == 1 {
-                    Tensor::Gamma(x)
+                    Tensor::Gamma(gamma)
                 } else {
                     Tensor::Weight(m)
                 },
@@ -409,6 +578,7 @@ struct Cache {
 impl Cache {
     fn attend(
         &mut self,
+        pool: Option<&Pool>,
         qkv: &mut [f32],
         gamma: Option<(&[f32], &[f32])>,
         out: &mut [f32],
@@ -424,33 +594,56 @@ impl Cache {
         }
         self.rows.extend_from_slice(kv);
         out.fill(0.);
-        let scores = &mut scores[..pos + 1];
-        for (h, query) in q.as_chunks_mut::<HEAD>().0.iter_mut().enumerate() {
-            if let Some((g, _)) = gamma {
-                rms(query, g);
-            }
-            rope(query, pos);
-            let k = h / 4 * HEAD;
-            for (score, row) in scores.iter_mut().zip(self.rows.as_chunks::<{ 2 * KV }>().0) {
-                *score = query
-                    .iter()
-                    .zip(&row[k..k + HEAD])
-                    .map(|(a, b)| a * b)
-                    .sum::<f32>()
-                    / (HEAD as f32).sqrt();
-            }
-            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.;
-            for score in scores.iter_mut() {
-                *score = (*score - max).exp();
-                sum += *score;
-            }
-            for (score, row) in scores.iter().zip(self.rows.as_chunks::<{ 2 * KV }>().0) {
-                let weight = score / sum;
-                for (o, v) in out[h * HEAD..(h + 1) * HEAD].iter_mut().zip(&row[KV + k..]) {
-                    *o += weight * v;
+        // Four query heads share a KV head. Partition by KV head while
+        // preserving the serial order of every floating point reduction.
+        let run = |base: usize, q: &mut [f32], out: &mut [f32], scores: &mut [f32]| {
+            let scores = &mut scores[..pos + 1];
+            for (h, query) in q.as_chunks_mut::<HEAD>().0.iter_mut().enumerate() {
+                if let Some((g, _)) = gamma {
+                    rms(query, g);
+                }
+                rope(query, pos);
+                let k = (base + h / 4) * HEAD;
+                for (score, row) in scores.iter_mut().zip(self.rows.as_chunks::<{ 2 * KV }>().0) {
+                    *score = query
+                        .iter()
+                        .zip(&row[k..k + HEAD])
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>()
+                        / (HEAD as f32).sqrt();
+                }
+                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.;
+                for score in scores.iter_mut() {
+                    *score = (*score - max).exp();
+                    sum += *score;
+                }
+                for (score, row) in scores.iter().zip(self.rows.as_chunks::<{ 2 * KV }>().0) {
+                    let weight = score / sum;
+                    for (o, v) in out[h * HEAD..(h + 1) * HEAD].iter_mut().zip(&row[KV + k..]) {
+                        *o += weight * v;
+                    }
                 }
             }
+        };
+        if let Some(pool) = pool.filter(|p| pos >= 16 && p.nthreads() > 1) {
+            let groups: Vec<_> = q
+                .as_chunks_mut::<{ 4 * HEAD }>()
+                .0
+                .iter_mut()
+                .zip(out.as_chunks_mut::<{ 4 * HEAD }>().0)
+                .zip(scores.as_chunks_mut::<1024>().0)
+                .map(std::sync::Mutex::new)
+                .collect();
+            pool.run(|ctx| {
+                for i in (ctx.tid..groups.len()).step_by(ctx.nthreads) {
+                    let mut group = groups[i].lock().unwrap();
+                    let ((q, out), scores) = &mut *group;
+                    run(i, *q, *out, *scores);
+                }
+            });
+        } else {
+            run(0, q, out, scores);
         }
     }
 }
@@ -465,18 +658,21 @@ pub enum Depth {
 pub struct Model {
     tensors: Tensors,
     scale_audio: bool,
+    prefix: Vec<Cache>,
 }
 impl Model {
     /// About 4.6 GB of resident Q8 weights. Call only after memory admission.
     pub fn open(root: &Path) -> io::Result<Self> {
         Ok(Self {
-            tensors: read_shards(root)?,
+            tensors: read_shards(root, false)?,
+            prefix: vec![],
             scale_audio: false,
         })
     }
-    pub(crate) fn for_speech(root: &Path) -> io::Result<Self> {
+    pub(crate) fn for_speech(root: &Path, q4: bool) -> io::Result<Self> {
         Ok(Self {
-            tensors: read_shards(root)?,
+            tensors: read_shards(root, q4)?,
+            prefix: vec![],
             scale_audio: true,
         })
     }
@@ -495,6 +691,7 @@ impl Model {
                         *v = (seed >> 24) as i8;
                     }
                     Tensor::Weight(Matrix {
+                        q4: false,
                         cols,
                         values,
                         scales: vec![0.01 / (cols as f32).sqrt(); rows],
@@ -505,6 +702,7 @@ impl Model {
             .collect();
         Self {
             tensors,
+            prefix: vec![],
             scale_audio: false,
         }
     }
@@ -547,8 +745,21 @@ impl Model {
             norm: self.gamma(&format!("{prefix}.norm.weight")),
         }
     }
+    pub(crate) fn prepare(&mut self, pool: &Pool) {
+        let text = self.matrix("text_model.model.embeddings.weight");
+        let mut slow = self.stack(SLOW, 36, crate::fish::PREFIX.len());
+        let mut scratch = Scratch::new();
+        let mut batch = vec![0.; D * BATCH];
+        for chunk in crate::fish::PREFIX.chunks(BATCH) {
+            for (&id, row) in chunk.iter().zip(batch.as_chunks_mut::<D>().0) {
+                text.embed(id, row);
+            }
+            scratch.batch(pool, &mut slow, &mut batch[..chunk.len() * D]);
+        }
+        self.prefix = slow.layers.into_iter().map(|layer| layer.cache).collect();
+    }
     /// Greedy generation for a pre-tokenized prompt without reference audio.
-    /// No cross-call reuse. Cap KV to 1024 positions for the research runner.
+    /// No reuse of user tokens. Cap KV to 1024 positions for the research runner.
     pub fn generate(
         &self,
         pool: &Pool,
@@ -573,6 +784,17 @@ impl Model {
         let mut depth = self.stack(FAST, 4, 10);
         let mut scratch = Scratch::new();
         let mut batch = vec![0.; D * BATCH];
+        let prompt = if !self.prefix.is_empty()
+            && prompt.len() > crate::fish::PREFIX.len()
+            && prompt.starts_with(crate::fish::PREFIX)
+        {
+            for (layer, cache) in slow.layers.iter_mut().zip(&self.prefix) {
+                layer.cache.rows.extend_from_slice(&cache.rows);
+            }
+            &prompt[crate::fish::PREFIX.len()..]
+        } else {
+            prompt
+        };
         for chunk in prompt.chunks(if mode == Depth::Serial { 1 } else { BATCH }) {
             for (&id, row) in chunk.iter().zip(batch.as_chunks_mut::<D>().0) {
                 text.embed(id, row);
@@ -582,8 +804,17 @@ impl Model {
             batch.copy_within(end - D..end, 0);
         }
         let mut draft: Option<[usize; 10]> = None;
+        let q4 = depth.layers[0].w1.q4;
+        let books = if q4 { Q4_BOOKS } else { 10 };
+        let mut recent = [0; 3];
         for frame in 0..limit {
-            let primary = scratch.proj.logits(pool, text, &batch[..D], true);
+            // Greedy Q4 sometimes holds a vowel until the frame cap.
+            // Suppress a fourth identical semantic ID. EOS is scored separately.
+            let exclude = (q4 && frame >= 3 && recent[0] == recent[1] && recent[1] == recent[2])
+                .then_some(recent[0]);
+            let primary = scratch.proj.logits(pool, text, &batch[..D], true, exclude);
+            recent.rotate_left(1);
+            recent[2] = primary;
             if primary == END {
                 break;
             }
@@ -600,18 +831,18 @@ impl Model {
             }
             // Position zero and the primary are known. Draft at most two
             // additional rows and rewind to the verified prefix on mismatch.
-            while pos < 10 {
+            while pos < books {
                 fast.embed(codes[pos - 1], &mut batch[skip * D..][..D]);
                 let mut n = skip + 1;
                 if let Some(d) = draft {
-                    for &id in d.iter().take(9).skip(pos).take(2) {
+                    for &id in d.iter().take(books - 1).skip(pos).take(2) {
                         fast.embed(id, &mut batch[n * D..][..D]);
                         n += 1;
                     }
                 }
                 scratch.batch(pool, &mut depth, &mut batch[..n * D]);
                 for row in batch[skip * D..n * D].as_chunks::<D>().0 {
-                    let token = scratch.proj.logits(pool, head, row, false);
+                    let token = scratch.proj.logits(pool, head, row, false, None);
                     codes[pos] = token;
                     let miss = draft.is_some_and(|d| d[pos] != token);
                     pos += 1;
@@ -633,7 +864,7 @@ impl Model {
             if frame + 1 < limit {
                 let x = &mut batch[..D];
                 text.embed(primary, x);
-                for (i, id) in codes.into_iter().enumerate() {
+                for (i, id) in codes.into_iter().take(books).enumerate() {
                     let r = i * BOOK + id;
                     for (v, &a) in x.iter_mut().zip(audio.row(r)) {
                         *v += a as f32 * audio.scales[r];
@@ -641,7 +872,7 @@ impl Model {
                 }
                 if self.scale_audio {
                     for v in x.iter_mut() {
-                        *v /= 11_f32.sqrt();
+                        *v /= ((books + 1) as f32).sqrt();
                     }
                 }
                 scratch.batch(pool, &mut slow, x);
@@ -663,12 +894,57 @@ mod tests {
         }
     }
     #[test]
+    fn signed_nibbles() {
+        let x: Vec<_> = (0..3 * GROUP)
+            .map(|j| match j / GROUP {
+                0 => 0.,
+                1 => (j % 15) as f32 - 7.,
+                _ => 2. * ((j % 15) as f32 - 7.),
+            })
+            .collect();
+        let q: Vec<_> = (0..x.len()).map(|i| i as i8).collect();
+        let mut w = vec![0; x.len() / 2];
+        let mut scales = vec![0.; 3];
+        pack4(&x, &mut w, &mut scales);
+        let expected = x.iter().zip(&q).map(|(a, b)| a * (*b as f32)).sum::<f32>();
+        assert_eq!(scalar4(&w, &q, &scales), expected);
+        let m = Matrix {
+            cols: x.len(),
+            values: w,
+            scales,
+            q4: true,
+        };
+        assert_eq!(m.product(0, &q, 1.), expected);
+    }
+    #[test]
     fn layout() {
         assert_eq!(
             geometry().values().map(|(r, c)| r * c).sum::<usize>(),
             4561852416
         );
     }
+    #[test]
+    fn parallel_attention_matches_serial() {
+        let cpus = sched::online_allowed_cpus();
+        let pool = Pool::new(&cpus[..cpus.len().min(3)], std::time::Duration::ZERO).unwrap();
+        let make = |n: usize| (0..n).map(|i| (i % 31) as f32 / 31.).collect::<Vec<_>>();
+        let check = |p: Option<&Pool>| {
+            let mut cache = Cache {
+                rows: make(20 * 2 * KV),
+            };
+            let mut out = vec![0.; QUERY];
+            cache.attend(
+                p,
+                &mut make(QUERY + 2 * KV),
+                None,
+                &mut out,
+                &mut vec![0.; 8 * 1024],
+            );
+            out
+        };
+        assert_eq!(check(None), check(Some(&pool)));
+    }
+
     #[test]
     fn grouped_attention() {
         let mut cache = Cache::default();
@@ -678,7 +954,7 @@ mod tests {
                 *v = (i / HEAD + t) as f32;
             }
             let mut output = vec![0.; QUERY];
-            cache.attend(&mut row, None, &mut output, &mut [0.; 2]);
+            cache.attend(None, &mut row, None, &mut output, &mut [0.; 2]);
             for (i, v) in output.iter().enumerate() {
                 assert_eq!(*v, (i / HEAD / 4) as f32 + t as f32 * 0.5);
             }

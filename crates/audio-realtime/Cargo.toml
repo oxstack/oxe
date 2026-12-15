@@ -9,6 +9,7 @@ publish.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sched = {path="../sched"}
+int8-gemm = { path = "../int8-gemm" }
 matrixmultiply = "0.3.10"
 libm = "0.2"
 fancy-regex = "0.16"

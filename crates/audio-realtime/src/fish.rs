@@ -30,6 +30,9 @@ struct Tokenizer {
     bytes: [usize; 256],
     merges: HashMap<(usize, usize), (usize, usize)>,
 }
+pub(crate) const PREFIX: &[usize] = &[
+    151644, 8948, 198, 14166, 279, 3897, 1467, 311, 8806, 151645, 198, 151644, 872, 198,
+];
 impl Tokenizer {
     fn open(root: &Path) -> io::Result<Self> {
         let data = pinned(
@@ -74,9 +77,7 @@ impl Tokenizer {
     }
     fn prompt(&self, text: &str) -> io::Result<Vec<usize>> {
         crate::validate(text).map_err(io::Error::other)?;
-        let mut ids = vec![
-            151644, 8948, 198, 14166, 279, 3897, 1467, 311, 8806, 151645, 198, 151644, 872, 198,
-        ];
+        let mut ids = PREFIX.to_vec();
         for piece in self.split.find_iter(&text.nfc().collect::<String>()) {
             let mut v: Vec<_> = piece
                 .map_err(io::Error::other)?
@@ -102,6 +103,7 @@ impl Tokenizer {
 
 pub struct Speech {
     model: Model,
+    q4: bool,
     dac: Dac,
     tokenizer: Tokenizer,
 }
@@ -109,17 +111,40 @@ impl Speech {
     /// Call only after memory admission. Load the codec first so archive
     /// validation scratch is released before allocating the language model.
     pub fn open(root: &Path) -> io::Result<Self> {
+        let q4 = std::env::var("OXE_FISH_Q4").as_deref() == Ok("1");
+        let mut dac = Dac::open(root)?;
+        if q4 {
+            #[cfg(target_arch = "aarch64")]
+            let supported = std::arch::is_aarch64_feature_detected!("i8mm")
+                && std::arch::is_aarch64_feature_detected!("dotprod");
+            #[cfg(not(target_arch = "aarch64"))]
+            let supported = false;
+            if !supported {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Fish Q4 requires ARM64 dotprod and I8MM",
+                ));
+            }
+            dac.accelerate();
+        }
         Ok(Self {
+            q4,
             tokenizer: Tokenizer::open(root)?,
-            dac: Dac::open(root)?,
-            model: Model::for_speech(root)?,
+            dac,
+            model: Model::for_speech(root, q4)?,
         })
+    }
+    /// Cache only the immutable Fish instruction before the session is ready.
+    pub fn prepare(&mut self, pool: &Pool) {
+        if self.q4 {
+            self.model.prepare(pool);
+        }
     }
     pub fn generate(
         &self,
         pool: &Pool,
         text: &str,
-        mut emit: impl FnMut(Vec<u8>) -> bool,
+        mut emit: impl FnMut(Vec<u8>) -> bool + Send,
     ) -> io::Result<()> {
         let ids = self.tokenizer.prompt(text)?;
         let mut state = Default::default();
@@ -131,30 +156,68 @@ impl Speech {
         let mut history = [0.; 49];
         let mut phase = 0;
         let mut finite = true;
-        self.model
-            .generate(pool, &ids, crate::MAX_FRAMES, Depth::Paired, |codes| {
-                let pcm = self.dac.frame(pool, &mut state, codes);
-                let mut chunk = Vec::with_capacity(2230);
-                for sample in pcm {
-                    if !sample.is_finite() {
-                        finite = false;
-                        return false;
-                    }
-                    history.rotate_left(1);
-                    history[48] = sample;
-                    phase += 80;
-                    if phase >= 147 {
-                        phase -= 147;
-                        let sample = history
-                            .iter()
-                            .zip(taps[phase])
-                            .map(|(a, b)| a * b)
-                            .sum::<f32>();
-                        chunk.extend(((sample * 32767.).round() as i16).to_le_bytes());
-                    }
+        let mut decode = |pool: &Pool, codes| {
+            let pcm = self.dac.frame(pool, &mut state, codes);
+            let mut chunk = Vec::with_capacity(2230);
+            for sample in pcm {
+                if !sample.is_finite() {
+                    finite = false;
+                    return false;
                 }
-                emit(chunk)
+                history.rotate_left(1);
+                history[48] = sample;
+                phase += 80;
+                if phase >= 147 {
+                    phase -= 147;
+                    let sample = history
+                        .iter()
+                        .zip(taps[phase])
+                        .map(|(a, b)| a * b)
+                        .sum::<f32>();
+                    chunk.extend(((sample * 32767.).round() as i16).to_le_bytes());
+                }
+            }
+            emit(chunk)
+        };
+        let mut spare = if self.q4 {
+            pool.unpinned(sched::online_allowed_cpus)
+        } else {
+            vec![]
+        };
+        spare.retain(|cpu| !pool.cpus().contains(cpu));
+        spare.truncate(4);
+        if spare.is_empty() {
+            self.model
+                .generate(pool, &ids, crate::MAX_FRAMES, Depth::Paired, |codes| {
+                    decode(pool, codes)
+                })?;
+        } else {
+            std::thread::scope(|scope| -> io::Result<()> {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let decode = &mut decode;
+                let worker = std::thread::Builder::new()
+                    .name("fish-dac".into())
+                    .spawn_scoped(scope, move || -> io::Result<()> {
+                        let dac_pool = Pool::new(&spare, std::time::Duration::from_micros(200))?;
+                        for codes in rx {
+                            if !decode(&dac_pool, codes) {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                let result =
+                    self.model
+                        .generate(pool, &ids, crate::MAX_FRAMES, Depth::Paired, |codes| {
+                            tx.send(codes).is_ok()
+                        });
+                drop(tx);
+                worker
+                    .join()
+                    .map_err(|_| io::Error::other("DAC worker panic"))??;
+                result
             })?;
+        }
         if !finite {
             return Err(io::Error::other("nonfinite DAC output"));
         }

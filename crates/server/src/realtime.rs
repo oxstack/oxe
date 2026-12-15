@@ -195,7 +195,7 @@ impl Worker {
                 let _lease = lease;
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 let _pages = if full { Some(ReleasePages) } else { None };
-                let speech = match root
+                let mut speech = match root
                     .as_deref()
                     .map(audio_realtime::fish::Speech::open)
                     .transpose()
@@ -220,6 +220,9 @@ impl Worker {
                 } else {
                     None
                 };
+                if let (Some(speech), Some(pool)) = (&mut speech, &pool) {
+                    speech.prepare(pool);
+                }
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
