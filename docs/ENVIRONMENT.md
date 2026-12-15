@@ -12,6 +12,7 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_UPDATE_BASE_URL` | oxe-cli/src/update_cmd.rs | Trusted HTTPS release root or loopback HTTP, default GitHub Releases | Override the update source. `--base-url` takes priority. | option |
 | `OXE_FISH_Q4` | audio-realtime/src/fish.rs | `1` enables, default off | Set on [`oxe serve`](SERVE.md#audio-preview-in-v071) before opening an S2-Pro model. Experimental mixed Q4 Fish speech requires ARM64 dotprod and I8MM. Uses reduced residual depth, INT8 DAC and overlap on spare cores. Changes speech. | experiment |
 | `OXE_NPU_CAL_DYN` | qwen4exp/csrc/flash_graph.cpp | `1` enables, default off | Adjust the projection split toward HMX when CPU work consistently outlasts accelerator execution. | experiment |
 | `OXE_PREFILL_EX_RUN` | qwen4exp/csrc/flash_graph.cpp | `0` disables, default on | Use the graph executor for eligible long prefill passes. | tuning |

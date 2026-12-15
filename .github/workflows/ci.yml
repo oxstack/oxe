@@ -369,6 +369,8 @@ jobs:
           else
             echo "Skipping i8mm execution tests on M1 runner (FEAT_I8MM=0); Mach-O assembly & Clippy verified above."
           fi
+      - name: Offline self-update and rollback (macOS arm64)
+        run: cargo test --release --locked -p oxe-cli --test update
       - name: Build release binaries (macOS arm64)
         run: |
           cargo build --release --locked -p server --bin oxe-server

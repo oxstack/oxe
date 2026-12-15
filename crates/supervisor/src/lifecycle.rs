@@ -151,6 +151,10 @@ pub struct RequestGate {
     clock: Arc<Mutex<Clock>>,
 }
 impl RequestGate {
+    pub fn active(&self) -> usize {
+        self.queue.active()
+    }
+
     pub fn waiting(&self) -> usize {
         self.queue.waiting()
     }

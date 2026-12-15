@@ -19,6 +19,32 @@ With a key file, send `Authorization: Bearer KEY` on every route, including heal
 even on loopback. The child uses a separate supervisor-generated key. Use a TLS proxy
 for remote traffic because the listener speaks plain HTTP.
 
+## Updates
+
+From v0.7.1, `oxe update --check` reports the latest release without writing files.
+Run `oxe update` to install it, or pin a tag with `--version vX.Y.Z`. Reinstallation
+and downgrades require `--force`. The updater downloads with curl and checks SHA-256.
+Manual and scheduled updates require GitHub CLI (`gh`) on the updater's PATH.
+Before extraction, `gh attestation verify` must verify the release bundle against
+the oxstack/oxe release workflow. `--require-attestation` states this default explicitly.
+
+For a trusted offline mirror, `--allow-unverified-provenance` permits checksum-only
+installation if the bundle or `gh` is missing. A checksum from the same mirror
+cannot establish authenticity. Failed verification still stops the update.
+Only point `--base-url`
+at a trusted mirror serving `/latest` JSON and `/download/<tag>/` assets.
+
+Service installs schedule `oxe update --if-idle` every six hours via the user
+`oxe-update.timer` on Linux or `eu.oxstack.oxe.update` on macOS. Pass
+`--no-auto-update` or `--no-service` to the installer to skip scheduling.
+The updater reads the loopback `listen` in `models.toml` (default port 8090).
+Busy servers and older servers without an activity counter skip that run.
+An active service restarts after the swap. If restart fails or `/v1/models`
+doesn't return HTTP 200 within 20 seconds, the updater restores the previous
+files and restarts the service again. For authenticated or custom listeners,
+use `--no-restart` and restart manually when idle. Use `--prefix DIR` to override
+the inferred installation directory. Models and configuration stay in place.
+
 ## Endpoints
 
 | Route | Meaning |
@@ -29,7 +55,7 @@ for remote traffic because the listener speaks plain HTTP.
 | `POST /v1/completions` | same routing, legacy completions path |
 | `POST /v1/responses` or `/responses` | Stateless JSON or SSE. Send `model` and full `input` history on each turn. Omit `previous_response_id`. |
 | `POST /v1/images/generations`, `POST /v1/images/edits` | Select a configured image model. |
-| `GET /props`, `GET /_local/status` | Same discovery JSON with `active_model`, `hibernated_models`, `model_limits`, `queued_requests` and `oxe_hints`. |
+| `GET /props`, `GET /_local/status` | Same discovery JSON with `active_model`, `hibernated_models`, `model_limits`, `active_requests`, `queued_requests` and `oxe_hints`. |
 | `GET /v1/realtime?model=ID` | Native WebSocket v13 upgrade without Origin. Requires `kind = "realtime"`. |
 | `POST /v1/audio/speech` | JSON with `model`, `input`, `voice` (`fish` or `fixture`) and `response_format` (`pcm` or `wav`). |
 | `POST /v1/audio/transcriptions` | Synthetic fixture signals only. Multipart `model` and `file` (canonical 24 kHz mono PCM16 WAV), optional `response_format` (`json` or `text`). |
