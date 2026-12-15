@@ -1301,7 +1301,7 @@ impl Shader {
                     self.add(self.times(self.div(col, heads / kv), 128), lane),
                 );
                 let mut init = [self.f(0.); 24];
-                for r in init.chunks_exact_mut(6) {
+                for r in init.as_chunks_mut::<6>().0 {
                     r[0] = self.f(-f32::MAX);
                 }
                 let result = self.fold(self.div(self.plus(last, 4), 4), &init, |tile, acc| {
@@ -1349,7 +1349,7 @@ impl Shader {
                     }
                     next
                 });
-                for ((base, _), r) in queries.into_iter().zip(result.chunks_exact(6)) {
+                for ((base, _), r) in queries.into_iter().zip(result.as_chunks::<6>().0) {
                     for (j, &v) in r[2..].iter().enumerate() {
                         let i = self.plus(base, j as u32 * 32);
                         let mut out = self.ratio(v, r[1]);
