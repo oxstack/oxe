@@ -354,6 +354,128 @@ impl Window {
         }
         .ok_or_else(|| format!("HMX placement failed for {key}"))?;
         self.prefetch();
+        self.execute(&lin, x, o, None, check)
+    }
+
+    /// Pair validated gate/up strips in one weight mapping. Only the
+    /// 4608 x 12288 warm image case has been sized for this window.
+    pub fn cached_ffn(
+        &mut self,
+        layer: usize,
+        x: &[f32],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<Vec<f32>>, String> {
+        self.cached_ffn_inner(layer, x, cancel, 4608, 12288)
+    }
+
+    fn cached_ffn_inner(
+        &mut self,
+        layer: usize,
+        x: &[f32],
+        cancel: Option<&AtomicBool>,
+        k: usize,
+        o: usize,
+    ) -> Result<Option<Vec<f32>>, String> {
+        if self.w4 != Some(128)
+            || layer >= 34
+            || !self.ctx.supports_w8a8_swiglu()
+            || !self.ctx.supports_batch()
+            || x.is_empty()
+            || !x.len().is_multiple_of(k)
+            || x.len() / k > 1152
+        {
+            return Ok(None);
+        }
+        let Some(cache) = &self.cache else {
+            return Ok(None);
+        };
+        let check = || {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                Err("image job cancelled".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let fmt = DenseWFmt::W4A8 { k_blk: 128 };
+        let len = fmt.strip_bytes(k) * (o / 32);
+        // Records are K-block major. Interleave adjacent columns within each block.
+        let strip = crate::w4a8_kblk_col_bytes(128);
+        let mut load = |w, k, o| {
+            let key = format!("layers.{layer}.feed_forward.w{w}.weight");
+            let file = cache.record(&key, (o, k), (k, 0, 0), len);
+            if let Some(job) = self.pending.take() {
+                let data = job.worker.join().ok().flatten();
+                if job.file == file {
+                    return data.filter(|v| v.len() == len);
+                }
+            }
+            let mut data = vec![0; len];
+            Cache::load(&file, &mut data).ok()?.then_some(data)
+        };
+        let Some(gate) = load(1, k, o) else {
+            return Ok(None);
+        };
+        let Some(up) = load(3, k, o) else {
+            return Ok(None);
+        };
+        let Some(down) = load(2, o, k) else {
+            return Ok(None);
+        };
+        let s = &mut self.ctx.sess[0];
+        for b in &mut s.weights {
+            b.used = 0;
+        }
+        s.weight_bytes = 0;
+        let lin = self
+            .ctx
+            .place_linear_fmt("paired", 2 * o, k, fmt, None, 2, |dst, kc, c, ot, _, _| {
+                if kc != k || c != 0 || ot != 0 || dst.len() != 2 * len {
+                    return Err("split SwiGLU weights".into());
+                }
+                for ((pair, g), u) in dst
+                    .chunks_exact_mut(2 * strip)
+                    .zip(gate.chunks_exact(strip))
+                    .zip(up.chunks_exact(strip))
+                {
+                    pair[..strip].copy_from_slice(g);
+                    pair[strip..].copy_from_slice(u);
+                }
+                Ok(0)
+            })?
+            .ok_or("paired projection placement failed")?;
+        drop((gate, up));
+        let output = self
+            .ctx
+            .place_linear_fmt("down", k, o, fmt, None, 1, |dst, kc, c, ot, _, _| {
+                if kc != o || c != 0 || ot != 0 || dst.len() != down.len() {
+                    return Err("split down weights".into());
+                }
+                dst.copy_from_slice(&down);
+                Ok(0)
+            })?
+            .ok_or("down projection placement failed")?;
+        drop(down);
+        if layer < 33 {
+            self.hint_next(
+                &format!("layers.{}.attention.qkv.weight", layer + 1),
+                k,
+                3 * k,
+            );
+        }
+        self.prefetch();
+        self.execute(&lin, x, k, Some(&output), check).map(Some)
+    }
+
+    fn execute(
+        &self,
+        lin: &super::NpuLinear,
+        x: &[f32],
+        o: usize,
+        down: Option<&super::NpuLinear>,
+        check: impl Fn() -> Result<(), String>,
+    ) -> Result<Vec<f32>, String> {
+        let k = lin.k;
         let mut y = vec![0.; x.len() / k * o];
         // Balance the final panel to avoid re-streaming a matrix for a few rows.
         let n = x.len() / k;
@@ -397,7 +519,12 @@ impl Window {
             if !valid {
                 return Err("invalid activation".into());
             }
-            let out = self.ctx.run(&lin, &act)?;
+            let out = if let Some(down) = down {
+                let mid = self.ctx.act(0, 1, count, down.k, down.kc)?;
+                self.ctx.run_swiglu_and_down(lin, down, &act, &mid)?
+            } else {
+                self.ctx.run(lin, &act)?
+            };
             let valid = std::thread::scope(|scope| {
                 let mut handles = vec![];
                 for (j, block) in b.chunks_mut(group * o).enumerate() {
@@ -498,6 +625,61 @@ mod tests {
             };
             assert_eq!(w.ctx.sess[0].weight_bytes, bytes as usize * 2);
         }
+    }
+    #[test]
+    fn paired_w4_batch_matches_staged_emu() {
+        struct Rows(usize, usize, usize);
+        impl WeightRows for Rows {
+            fn shape(&self) -> (usize, usize) {
+                (self.0, self.1)
+            }
+            fn read_row(&self, i: usize, row: &mut [f32]) -> Result<(), String> {
+                for (j, x) in row.iter_mut().enumerate() {
+                    *x = (((i * 19 + j * 23 + i * j + self.2) % 29) as f32 - 14.) / 128.;
+                }
+                Ok(())
+            }
+        }
+        let caps =
+            crate::CAP_GEMM_W8A8 | crate::CAP_GEMM_W4A8 | crate::CAP_BATCH | crate::CAP_W8A8_SWIGLU;
+        let dev = Box::new(crate::emu::Emu::with_moe_caps(8 << 20, 1, caps));
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Window::new_w4(dev, 128, Some(Cache(dir.path().to_owned()))).unwrap();
+        let (k, o) = (256, 128);
+        let x: Vec<_> = (0..33 * k).map(|i| ((i % 17) as f32 - 8.) / 16.).collect();
+        assert!(w.cached_ffn_inner(0, &x, None, k, o).unwrap().is_none());
+        let mut project = |i, x: &[f32], k, o| {
+            w.project(
+                &format!("layers.0.feed_forward.w{i}.weight"),
+                x,
+                k,
+                o,
+                || Ok(Rows(o, k, i)),
+                None,
+            )
+            .unwrap()
+        };
+        let mut g = project(1, &x, k, o);
+        let u = project(3, &x, k, o);
+        for (a, b) in g.iter_mut().zip(u) {
+            *a = *a * (1. / (1. + (-*a).exp())) * b;
+        }
+        let staged = project(2, &g, o, k);
+        let batch = w.cached_ffn_inner(0, &x, None, k, o).unwrap().unwrap();
+        assert_eq!(batch, staged);
+        assert!(batch.iter().any(|v| v.abs() > 0.001));
+        let cancel = AtomicBool::new(true);
+        assert!(w.cached_ffn_inner(0, &x, Some(&cancel), k, o).is_err());
+        // A stale up record must fall back before either command is submitted.
+        let len = DenseWFmt::W4A8 { k_blk: 128 }.strip_bytes(k) * (o / 32);
+        let path = w.cache.as_ref().unwrap().record(
+            "layers.0.feed_forward.w3.weight",
+            (o, k),
+            (k, 0, 0),
+            len,
+        );
+        std::fs::write(path, vec![0; len + 32]).unwrap();
+        assert!(w.cached_ffn_inner(0, &x, None, k, o).unwrap().is_none());
     }
     #[test]
     fn reuse_validates_cache_and_replaces_stale_cma() {

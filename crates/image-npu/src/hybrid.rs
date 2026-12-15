@@ -843,6 +843,15 @@ impl<'a> IdeogramHmx<'a> {
     }
 }
 impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
+    fn fused_ffn(&self, layer: usize, x: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        if std::env::var("OXE_IDEOGRAM_SWIGLU").as_deref() != Ok("1") {
+            return Ok(None);
+        }
+        match self.current.borrow_mut().as_mut() {
+            Some(w) => w.window.cached_ffn(layer, x, self.cancel),
+            None => Ok(None),
+        }
+    }
     fn tensor(&self, key: &str, shape: &[usize]) -> Result<Vec<f32>, String> {
         self.source.tensor(key, shape)
     }

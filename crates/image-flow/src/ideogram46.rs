@@ -198,6 +198,11 @@ impl Sampling<'_> {
             .graph
             .prepare(self.weights, text, refs, grids, self.grid)?;
         let mut z = crate::noise::gaussian(seed, h * w * 128);
+        let early_ras = self.threshold > 0.05
+            && (3..=5).contains(&self.steps)
+            && self.grid == (32, 32)
+            && refs.is_empty()
+            && std::env::var("OXE_IDEOGRAM_EARLY_RAS").as_deref() == Ok("1");
         let short_schedule =
             self.threshold > 0.05 && self.steps == 6 && self.grid == (32, 32) && refs.is_empty();
         let mut state = if short_schedule {
@@ -214,7 +219,13 @@ impl Sampling<'_> {
             };
             let cache = (self.threshold > 0.).then_some((&mut state, limit));
             let v = graph.velocity(self.weights, &ctx, &z, t[0], cache)?;
-            if self.threshold >= 0.03 && i + 1 >= self.steps / 2 {
+            if early_ras {
+                if self.steps == 3 {
+                    state.select_top_regions(&v, 416);
+                } else {
+                    state.select_regions(&v, 256);
+                }
+            } else if self.threshold >= 0.03 && i + 1 >= self.steps / 2 {
                 state.select_regions(
                     &v,
                     if self.threshold > 0.05 {

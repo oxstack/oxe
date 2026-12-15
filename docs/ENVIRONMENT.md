@@ -243,6 +243,8 @@ Select image precision by [model ID](IMAGES.md#register-and-serve). The base ID 
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_IDEOGRAM_EARLY_RAS` | image-flow/src/ideogram46.rs | off | Set to 1 for experimental 512×512 turbo text-to-image requests with 3–5 explicit steps. Select patches after step one. Three steps cap active output patches at 416 and can blur lettering. Four or five steps keep 256 plus changing patches. | option |
+| `OXE_IDEOGRAM_SWIGLU` | image-npu/src/hybrid.rs | off | Set to 1 to experiment with fused HVX SwiGLU on warm W4A8 Ideogram fast/turbo runs up to 1152 rows. Requires validated gate, up and down cache records. Alters rounding and images. | option |
 | `OXE_IDEOGRAM_CACHE` | oxn/src/linear/stream.rs | Private writable directory, disabled when unset or empty | Cache accelerated Ideogram dense HMX records across steps and prompts. Allow about 17 GiB per model including the BF16 encoder. Keep source files immutable while in use. Old versions can be removed when idle. | option |
 | `OXE_IMAGE_VULKAN` | gpu/src/image.rs | `auto` (default), `on`, `off` | Auto tries FP32 direct VAE convolutions and accelerated Ideogram block projections with at least 256 rows. On also opts the reference graph into FP16 inputs with FP32 accumulation. Off keeps the original CPU paths. Unsupported shapes, missing shaders or Vulkan failures fall back to CPU. | tuning |
 | `OXE_LLM_VULKAN` | model/src/engine/vulkan.rs | `off` (default), `auto`, `on` | Isolated llm-vulkan generator only. On requests approximate resident Vulkan FFNs. Auto stays on CPU pending bitwise and throughput qualification. The server never reads this switch. | tuning |

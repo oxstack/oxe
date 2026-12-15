@@ -550,6 +550,12 @@ impl image_dit::ideogram46::Weights for Interruptible<'_> {
     fn cancellation(&self) -> Option<&AtomicBool> {
         Some(self.cancel)
     }
+    fn fused_ffn(&self, layer: usize, x: &[f32]) -> Result<Option<Vec<f32>>> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("image job cancelled".into());
+        }
+        self.backend.fused_ffn(layer, x)
+    }
     fn project_packed(&self, key: &str, x: &[f32], k: usize, o: usize) -> Option<Vec<f32>> {
         if self.cancel.load(Ordering::Relaxed) {
             return None;
