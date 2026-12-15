@@ -2431,8 +2431,6 @@ impl<E: Engine> Worker<E> {
             if let Some(keep_pct) = keep_pct_opt {
                 self.engine
                     .set_fast_mode(turbo_prefill_fast_mode(prompt_len, keep_pct));
-            } else if resident {
-                self.engine.set_fast_mode(p.fast_mode);
             }
             #[cfg(feature = "flash")]
             let _q4_skip_guard = keep_pct_opt
@@ -2445,7 +2443,7 @@ impl<E: Engine> Worker<E> {
             };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
-            if keep_pct_opt.is_some() || resident {
+            if keep_pct_opt.is_some() {
                 self.engine.set_fast_mode(FastMode::Strict);
             }
             match res {
@@ -2510,8 +2508,6 @@ impl<E: Engine> Worker<E> {
             if let Some(keep_pct) = keep_pct_opt {
                 self.engine
                     .set_fast_mode(turbo_prefill_fast_mode(prompt_len, keep_pct));
-            } else if resident {
-                self.engine.set_fast_mode(p.fast_mode);
             }
             #[cfg(feature = "flash")]
             let _q4_skip_guard = keep_pct_opt
@@ -2529,7 +2525,7 @@ impl<E: Engine> Worker<E> {
             };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
-            if keep_pct_opt.is_some() || resident {
+            if keep_pct_opt.is_some() {
                 self.engine.set_fast_mode(FastMode::Strict);
             }
             match res {

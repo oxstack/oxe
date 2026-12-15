@@ -907,12 +907,6 @@ fn target_prompt(
     ubatch: usize,
     state_only: bool,
 ) -> Option<u32> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if eng.is_fast_mode() {
-        if let Some(anchor) = oxe_metal::resident_prompt(eng, tokens) {
-            return (!state_only).then_some(anchor);
-        }
-    }
     if state_only {
         eng.prefill_state_only(team, tokens, ubatch);
         None
@@ -2781,7 +2775,36 @@ impl Engine for OxeEngine {
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn prefill_resident(&mut self, tokens: &[u32]) -> Result<&[f32]> {
-        self.prefill(tokens)
+        let Some(anchor) = oxe_metal::resident_prompt(&mut self.eng, tokens) else {
+            return self.prefill(tokens);
+        };
+        let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
+        self.ws_last_step = None;
+        if let Some(d) = &mut self.dspark {
+            dspark_prefill_batched(
+                &mut self.eng,
+                d,
+                team,
+                tokens,
+                self.ubatch,
+                false,
+                Some(anchor),
+            );
+        } else if let Some(d) = &mut self.dflash2 {
+            dflash2_prefill_batched(
+                &mut self.eng,
+                d,
+                team,
+                tokens,
+                self.ubatch,
+                false,
+                Some(anchor),
+            );
+        } else if let Some(d) = &mut self.nanbeige_spec {
+            d.observe_prefill(0, tokens);
+        }
+        self.observe_sam_scope(tokens);
+        Ok(self.eng.logits())
     }
     #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
     fn resident_prompt(&self, rows: usize) -> bool {
