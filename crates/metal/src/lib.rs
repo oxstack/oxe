@@ -847,7 +847,14 @@ pub fn resident_enabled() -> bool {
 /// A single Metal command writes the target's actual K and V mappings.
 /// The temporary graph is dropped before the CPU decode pool can run.
 pub fn resident_prompt(engine: &mut Engine, tokens: &[u32]) -> Option<u32> {
-    if !resident_enabled() || !(128..=4096).contains(&tokens.len()) {
+    run_resident(engine, tokens, false)
+}
+
+fn run_resident(engine: &mut Engine, tokens: &[u32], integer: bool) -> Option<u32> {
+    if !resident_enabled()
+        || !(128..=4096).contains(&tokens.len())
+        || (integer && engine.plan.desc.arch != "nanbeige")
+    {
         return None;
     }
     let capacity = tokens.len().next_multiple_of(64).max(512);
@@ -858,6 +865,7 @@ pub fn resident_prompt(engine: &mut Engine, tokens: &[u32]) -> Option<u32> {
         let mut graph = Graph::open_parts(plan, ws, false, capacity, Some(kv))
             .inspect_err(|e| eprintln!("Metal prefill: {e}"))
             .ok()?;
+        graph.integer_prefill = integer;
         let (anchor, features) = graph
             .prefill(tokens, Some(logits))
             .inspect_err(|e| eprintln!("Metal prefill: {e}"))
@@ -875,7 +883,7 @@ pub fn resident_prompt(engine: &mut Engine, tokens: &[u32]) -> Option<u32> {
 
 /// Evaluate both target distributions on the same 64 greedy GPU-prefix
 /// continuations. Decode is CPU on both sides, as in the HTTP engine.
-pub fn audit_resident(path: &Path, tokens: &[u32]) -> Result<(), String> {
+pub fn audit_resident(path: &Path, tokens: &[u32], integer: bool) -> Result<(), String> {
     if !(128..=4096).contains(&tokens.len()) {
         return Err("expected 128..4096 rendered tokens".into());
     }
@@ -903,10 +911,17 @@ pub fn audit_resident(path: &Path, tokens: &[u32]) -> Result<(), String> {
     };
     let mut gpu = new_engine()?;
     let cpu = new_engine()?;
-    let mut actual = resident_prompt(&mut gpu, tokens).ok_or("resident graph unavailable")?;
+    let mut actual = run_resident(&mut gpu, tokens, integer).ok_or("resident graph unavailable")?;
     let mut expected = cpu
         .prefill(&pool, tokens, 4096)
         .ok_or("CPU prefill failed")?;
+    if integer {
+        for layer in 0..44 {
+            if cpu.kv_layer_bytes(layer) != gpu.kv_layer_bytes(layer) {
+                return Err(format!("integer prompt KV mismatch at layer {layer}"));
+            }
+        }
+    }
     let mut quality = Quality::default();
     let mut hits = 0;
     let mut hashes = [Sha256::new(), Sha256::new()];
@@ -923,7 +938,10 @@ pub fn audit_resident(path: &Path, tokens: &[u32]) -> Result<(), String> {
             actual = gpu.step(&pool, actual);
         }
     }
-    let [reference, metal] = hashes;
-    println!("rows=64 top1={hits} mean_kl={} mean_cosine={} max_abs={} cpu_sha256={:x} metal_sha256={:x}",quality.kl/64.,quality.cosine/64.,quality.max_abs,reference.finalize(),metal.finalize());
+    let [reference, metal] = hashes.map(Digest::finalize);
+    println!("rows=64 top1={hits} mean_kl={} mean_cosine={} max_abs={} cpu_sha256={:x} metal_sha256={:x}",quality.kl/64.,quality.cosine/64.,quality.max_abs,reference,metal);
+    if integer && (hits != 64 || reference != metal) {
+        return Err("integer prefill and CPU decode failed parity".into());
+    }
     Ok(())
 }
