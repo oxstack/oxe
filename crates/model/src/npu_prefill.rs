@@ -3575,6 +3575,44 @@ unsafe impl Send for BatchOut {}
 unsafe impl Sync for BatchOut {}
 
 impl BatchOut {
+    // SAFETY: caller retains exclusive use of the completed session's output
+    // until all live rows have been read. Never expose padded rows.
+    unsafe fn read_verify(&self, idx: usize, width: usize, dst: &mut [f32], tiles: bool) -> bool {
+        if matches!(self, Self::AttnF16 { .. }) || width == 0 || !dst.len().is_multiple_of(width) {
+            return false;
+        }
+        let mut start = 0;
+        if tiles {
+            let mut full = dst.chunks_exact_mut(32 * width);
+            for (rt, block) in full.by_ref().enumerate() {
+                let ok = match self {
+                    Self::Single(no) => no.tile_rows_checked(rt, 0, width, block),
+                    _ => {
+                        let (ptr, lay) = self.entry_ptr_lay(idx).unwrap();
+                        oxn::tiles::read_out_tile_rows_checked(ptr, &lay, rt, 0, width, block)
+                    }
+                };
+                if !ok {
+                    return false;
+                }
+                start += 32;
+            }
+        }
+        for (i, row) in dst[start * width..].chunks_exact_mut(width).enumerate() {
+            let ok = match self {
+                Self::Single(no) => no.row_checked(start + i, 0, row),
+                _ => {
+                    let (ptr, lay) = self.entry_ptr_lay(idx).unwrap();
+                    oxn::tiles::read_out_row_checked(ptr, &lay, start + i, 0, row)
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
     #[inline]
     fn entry_ptr_lay(&self, idx: usize) -> Option<(*const u16, oxn::tiles::OutLayout)> {
         match self {
@@ -3978,6 +4016,8 @@ pub(crate) struct Prefill {
     /// Reusable host scratch for synchronous pure-dense speculative verify (`tid == 0` writes
     /// before barrier; all threads read after barrier).
     verify_scratch: UnsafeCell<VerifyScratch>,
+    verify_tiles: bool,
+    pub(crate) batch_cpu_qkv: bool,
     /// Cooperative dense pack slots for `act[0]` and `act[1]` (written only by `tid == 0` before barrier).
     pack_slots: [UnsafeCell<PackSlot>; 2],
     pack_errs: [AtomicBool; 2],
@@ -6503,6 +6543,8 @@ impl Prefill {
             dense_q6k_err: AtomicBool::new(false),
             w8a8_active,
             verify_scratch: UnsafeCell::new(VerifyScratch::default()),
+            batch_cpu_qkv: std::env::var("OXE_BATCH_CPU_QKV").as_deref() == Ok("1"),
+            verify_tiles: std::env::var("OXE_NPU_VERIFY_TILES").as_deref() == Ok("1"),
             pack_slots: [
                 UnsafeCell::new(PackSlot::default()),
                 UnsafeCell::new(PackSlot::default()),
@@ -8680,6 +8722,36 @@ impl Prefill {
         &sc.logits[ln * vocab..(ln + 1) * vocab]
     }
 
+    // SAFETY: worker zero owns the activation buffer before submission.
+    // Every lane pointer spans k floats until the pack finishes.
+    unsafe fn pack_verify(
+        &self,
+        act: &NpuAct,
+        n: usize,
+        k: usize,
+        row: impl Fn(usize) -> *const f32,
+    ) -> bool {
+        let start = 0;
+        #[cfg(target_arch = "aarch64")]
+        let start = if self.verify_tiles {
+            for rt in 0..n / 32 {
+                let rows = std::array::from_fn(|i| std::slice::from_raw_parts(row(rt * 32 + i), k));
+                if !act.put_scattered_checked(rt, &rows) {
+                    return false;
+                }
+            }
+            n / 32 * 32
+        } else {
+            start
+        };
+        for ln in start..n {
+            if !act.put_checked(ln, 0, std::slice::from_raw_parts(row(ln), k)) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Run a single dense linear synchronously for up to the configured row limit (using `OXN_OP_BATCH`
     /// automatically when the linear has multiple blobs and `cmd_buf` is available).
     unsafe fn run_verify_single(
@@ -8693,11 +8765,8 @@ impl Prefill {
             return Err("npu verify: linear exceeds staging buffer".into());
         }
         let act = self.ctx.act_zero_pad(lin.session, 0, n, lin.k, lin.kc)?;
-        for ln in 0..n {
-            let row = std::slice::from_raw_parts(x_row(ln), lin.k);
-            if !act.put_checked(ln, 0, row) {
-                return Err("npu verify: nonfinite/fp16-range input".into());
-            }
+        if !self.pack_verify(&act, n, lin.k, x_row) {
+            return Err("npu verify: nonfinite/fp16-range input".into());
         }
         let use_batch = lin.blobs.len() > 1
             && self.cmd_bufs.get(lin.session).copied().flatten().is_some()
@@ -8716,19 +8785,8 @@ impl Prefill {
         } else {
             BatchOut::Single(self.ctx.run(lin, &act)?)
         };
-        for ln in 0..n {
-            let out_row = &mut dst[ln * lin.o..(ln + 1) * lin.o];
-            let ok = match &bout {
-                BatchOut::Single(no) => no.row_checked(ln, 0, out_row),
-                BatchOut::Batched { .. } => {
-                    let (ptr, lay) = bout.entry_ptr_lay(0).unwrap();
-                    oxn::tiles::read_out_row_checked(ptr, &lay, ln, 0, out_row)
-                }
-                BatchOut::AttnF16 { .. } => false,
-            };
-            if !ok {
-                return Err("npu verify: nonfinite output".into());
-            }
+        if !bout.read_verify(0, lin.o, dst, self.verify_tiles) {
+            return Err("npu verify: nonfinite output".into());
         }
         Ok(use_batch)
     }
@@ -8785,11 +8843,8 @@ impl Prefill {
         let res: Result<(usize, bool), String> = if let Some((lk, lv)) = batch_kv {
             (|| {
                 let act = self.ctx.act_zero_pad(lq.session, 0, n, lq.k, lq.kc)?;
-                for ln in 0..n {
-                    let row = std::slice::from_raw_parts(x_row(ln), lq.k);
-                    if !act.put_checked(ln, 0, row) {
-                        return Err("npu verify qkv: nonfinite/fp16-range input".into());
-                    }
+                if !self.pack_verify(&act, n, lq.k, x_row) {
+                    return Err("npu verify qkv: nonfinite/fp16-range input".into());
                 }
                 let out_buf = self.pd_usage.out_buf(lq.session).unwrap();
                 let cmd_buf = self.cmd_bufs[lq.session].unwrap();
@@ -8799,30 +8854,16 @@ impl Prefill {
                 sc.q.resize(n * lq.o, 0.0);
                 sc.k.resize(n * lk.o, 0.0);
                 sc.v.resize(n * lv.o, 0.0);
-                let (pq, lay_q) = bout.entry_ptr_lay(0).unwrap();
-                let (pk, lay_k) = bout.entry_ptr_lay(1).unwrap();
-                let (pv, lay_v) = bout.entry_ptr_lay(2).unwrap();
-                for ln in 0..n {
-                    if !oxn::tiles::read_out_row_checked(
-                        pq,
-                        &lay_q,
-                        ln,
-                        0,
-                        &mut sc.q[ln * lq.o..(ln + 1) * lq.o],
-                    ) || !oxn::tiles::read_out_row_checked(
-                        pk,
-                        &lay_k,
-                        ln,
-                        0,
-                        &mut sc.k[ln * lk.o..(ln + 1) * lk.o],
-                    ) || !oxn::tiles::read_out_row_checked(
-                        pv,
-                        &lay_v,
-                        ln,
-                        0,
-                        &mut sc.v[ln * lv.o..(ln + 1) * lv.o],
-                    ) {
-                        return Err("npu verify qkv: nonfinite output".into());
+                for (idx, width, dst) in [
+                    (0, lq.o, &mut sc.q),
+                    (1, lk.o, &mut sc.k),
+                    (2, lv.o, &mut sc.v),
+                ] {
+                    if !bout.read_verify(idx, width, dst, self.verify_tiles) {
+                        return Err(format!(
+                            "npu verify qkv: nonfinite output in {} at {n} rows",
+                            lins[idx].name
+                        ));
                     }
                 }
                 sc.kv_done = true;
@@ -9078,20 +9119,15 @@ impl Prefill {
                         fl_gu.lin.k,
                         fl_gu.lin.kc,
                     )?;
-                    for ln in 0..n {
-                        let row = std::slice::from_raw_parts(xn_row(ln), fl_gu.lin.k);
-                        if !act.put_checked(ln, 0, row) {
-                            return Err("npu verify swiglu ffn: nonfinite/fp16-range input".into());
-                        }
+                    if !self.pack_verify(&act, n, fl_gu.lin.k, xn_row) {
+                        return Err("npu verify swiglu ffn: nonfinite/fp16-range input".into());
                     }
                     let no = self
                         .ctx
                         .run_swiglu_and_down(&fl_gu.lin, lin_d, &act, &mid_act)?;
                     sc.x.resize(n * k, 0.0);
-                    for ln in 0..n {
-                        if !no.row_checked(ln, 0, &mut sc.x[ln * k..(ln + 1) * k]) {
-                            return Err("npu verify swiglu ffn: nonfinite output".into());
-                        }
+                    if !BatchOut::Single(no).read_verify(0, k, &mut sc.x, self.verify_tiles) {
+                        return Err("npu verify swiglu ffn: nonfinite output".into());
                     }
                     for ln in 0..n {
                         add_f32_slice(sc.x.as_ptr().add(ln * k), x1_row(ln), x2_row(ln), k);
@@ -9422,6 +9458,47 @@ mod tests {
         Arc,
     };
 
+    #[test]
+    fn verify_tiles_match_rows_with_split_k_and_partial_tail() {
+        let lay = oxn::tiles::OutLayout {
+            t_pad: 96,
+            o: 64,
+            nchunks: 2,
+            ycol: true,
+        };
+        let mut data: Vec<u16> = (0..lay.bytes() / 2).map(|i| (i % 0x4000) as u16).collect();
+        let output = BatchOut::Batched {
+            base: data.as_ptr().cast(),
+            entries: vec![(0, lay)],
+        };
+        for n in [31, 32, 33, 63, 64, 65] {
+            let mut rows = vec![0.; n * lay.o];
+            let mut tiles = rows.clone();
+            // SAFETY: the backing vector spans the complete layout and stays live.
+            unsafe {
+                assert!(output.read_verify(0, lay.o, &mut rows, false));
+                assert!(output.read_verify(0, lay.o, &mut tiles, true));
+            }
+            assert!(rows
+                .iter()
+                .zip(tiles)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        // First value of the third row tile in the final K chunk.
+        data[lay.chunk_bytes() / 2 + 2 * 1024] = 0x7c00;
+        let output = BatchOut::Batched {
+            base: data.as_ptr().cast(),
+            entries: vec![(0, lay)],
+        };
+        let mut dst = vec![0.; 96 * lay.o];
+        // SAFETY: same complete layout. Padding must never poison a live row.
+        unsafe {
+            assert!(output.read_verify(0, lay.o, &mut dst[..64 * lay.o], true));
+            assert!(!output.read_verify(0, lay.o, &mut dst[..65 * lay.o], true));
+            assert!(!output.read_verify(0, lay.o, &mut dst, true));
+        }
+    }
+
     struct Rows;
     impl WeightRows for Rows {
         fn shape(&self) -> (usize, usize) {
@@ -9640,6 +9717,8 @@ mod tests {
             dense_q6k_err: AtomicBool::new(false),
             w8a8_active: false,
             verify_scratch: UnsafeCell::new(VerifyScratch::default()),
+            batch_cpu_qkv: std::env::var("OXE_BATCH_CPU_QKV").as_deref() == Ok("1"),
+            verify_tiles: std::env::var("OXE_NPU_VERIFY_TILES").as_deref() == Ok("1"),
             pack_slots: [
                 UnsafeCell::new(PackSlot::default()),
                 UnsafeCell::new(PackSlot::default()),
@@ -16701,6 +16780,8 @@ mod tests {
             dense_q6k_err: AtomicBool::new(false),
             w8a8_active: false,
             verify_scratch: UnsafeCell::new(VerifyScratch::default()),
+            batch_cpu_qkv: std::env::var("OXE_BATCH_CPU_QKV").as_deref() == Ok("1"),
+            verify_tiles: std::env::var("OXE_NPU_VERIFY_TILES").as_deref() == Ok("1"),
             pack_slots: [
                 UnsafeCell::new(PackSlot::default()),
                 UnsafeCell::new(PackSlot::default()),

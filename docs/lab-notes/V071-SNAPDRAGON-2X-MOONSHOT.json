@@ -1,0 +1,238 @@
+{
+  "hardware": "X1E80100, 12 cores, 32 GiB, Linux aarch64, Hexagon v73",
+  "code": "e5055fe91a5ef8d887f2d603fa65c6bd31c78f81",
+  "binary_sha256": "9d74b1ffd488526abd3c22b0503b9b7ee5fa37818757a4ba24fde7354a5ea1e8",
+  "dsp_sha256": "615e71fdc87febc924eccc0b1401637386df42d9f0d08f815225f094ab61ce1c",
+  "MemoryMax_GiB": 24,
+  "MemorySwapMax": 0,
+  "models": {
+    "n": "Nanbeige4.3-3B Q6_K",
+    "m": "MiniCPM5-15B-A2.5B Q4_K_M"
+  },
+  "trials": {
+    "n1": {
+      "tiles": true,
+      "cpu_qkv": false,
+      "peak_KiB": 6498892,
+      "swap_peak_B": 0,
+      "strict_rewind_sha256": "77bc25c5609c36e1127ae8836c796295104e29bf9532698b55f7d09cc2fb2c0d",
+      "first_row_kl_from_fp32": {
+        "cpu": {
+          "mean": 0.09397672969743201,
+          "maximum": 2.961300635648415
+        },
+        "hmx": {
+          "mean": 0.0009735943480964016,
+          "maximum": 0.004249425912351499
+        }
+      },
+      "rates": [
+        [8, 1, false, 0, 95.64, 8, 64],
+        [8, 1, true, 1408, 19.38, 6, 0],
+        [16, 1, false, 0, 133.75, 16, 128],
+        [16, 1, true, 1408, 42.21, 13, 0],
+        [32, 1, false, 0, 116.24, 32, 256],
+        [32, 1, true, 1408, 76.59, 22, 0],
+        [8, 4, false, 0, 142.95, 8, 64],
+        [8, 4, true, 352, 86.27, 6, 0],
+        [16, 4, false, 0, 128.85, 16, 128],
+        [16, 4, true, 352, 103.7, 13, 0],
+        [32, 4, false, 0, 123.89, 32, 256],
+        [32, 4, true, 352, 204.55, 22, 0]
+      ],
+      "sha256_b32": {
+        "cpu": {
+          "ids": "77bc25c5609c36e1127ae8836c796295104e29bf9532698b55f7d09cc2fb2c0d",
+          "logits": "c7934e1ef8f21bd43b6d04b44126f4e1639b1892b7b5daf3e0fd6272490303ad"
+        },
+        "hmx": {
+          "ids": "ce8f0abfb6e84704d3882710f46759e810f9cb5d19839e1867428db313496d92",
+          "logits": "2c0b473b1ade558275d6e726ad6f0fae8628ffeddc91e62312449f48047f248a"
+        }
+      }
+    },
+    "n0": {
+      "tiles": false,
+      "cpu_qkv": false,
+      "peak_KiB": 6516296,
+      "swap_peak_B": 0,
+      "strict_rewind_sha256": "77bc25c5609c36e1127ae8836c796295104e29bf9532698b55f7d09cc2fb2c0d",
+      "first_row_kl_from_fp32": {
+        "cpu": {
+          "mean": 0.09397672969743201,
+          "maximum": 2.961300635648415
+        },
+        "hmx": {
+          "mean": 0.0009735943480964016,
+          "maximum": 0.004249425912351499
+        }
+      },
+      "rates": [
+        [8, 1, false, 0, 93.64, 8, 64],
+        [8, 1, true, 1408, 20.62, 6, 0],
+        [16, 1, false, 0, 139.42, 16, 128],
+        [16, 1, true, 1408, 39.9, 13, 0],
+        [32, 1, false, 0, 126.61, 32, 256],
+        [32, 1, true, 1408, 60.34, 22, 0],
+        [8, 4, false, 0, 139.08, 8, 64],
+        [8, 4, true, 352, 62.31, 6, 0],
+        [16, 4, false, 0, 127.1, 16, 128],
+        [16, 4, true, 352, 121.35, 13, 0],
+        [32, 4, false, 0, 113.78, 32, 256],
+        [32, 4, true, 352, 171.23, 22, 0]
+      ],
+      "sha256_b32": {
+        "cpu": {
+          "ids": "77bc25c5609c36e1127ae8836c796295104e29bf9532698b55f7d09cc2fb2c0d",
+          "logits": "c7934e1ef8f21bd43b6d04b44126f4e1639b1892b7b5daf3e0fd6272490303ad"
+        },
+        "hmx": {
+          "ids": "ce8f0abfb6e84704d3882710f46759e810f9cb5d19839e1867428db313496d92",
+          "logits": "2c0b473b1ade558275d6e726ad6f0fae8628ffeddc91e62312449f48047f248a"
+        }
+      }
+    },
+    "m0": {
+      "tiles": false,
+      "cpu_qkv": false,
+      "peak_KiB": 11103244,
+      "swap_peak_B": 0,
+      "strict_rewind_sha256": "9742504a73a78b8e8833176d08186d0e9ee7587047f9caec0de5c822aba46124",
+      "first_row_kl_from_fp32": {
+        "cpu": {
+          "mean": 0.017849803723032395,
+          "maximum": 0.05549914346860779
+        },
+        "hmx": {
+          "mean": 0.01545290094010248,
+          "maximum": 0.0474180372461486
+        }
+      },
+      "rates": [
+        [8, 1, false, 0, 158.22, 8, 64],
+        [8, 1, true, 240, 119.85, 3, 0],
+        [16, 1, false, 0, 206.89, 16, 128],
+        [16, 1, true, 240, 114.75, 6, 0],
+        [32, 1, false, 0, 230.26, 32, 256],
+        [32, 1, true, 240, 231.54, 11, 0],
+        [8, 4, false, 0, 196.52, 8, 64],
+        [8, 4, true, 60, 239.97, 3, 0],
+        [16, 4, false, 0, 185.01, 16, 128],
+        [16, 4, true, 60, 291.23, 6, 0],
+        [32, 4, false, 0, 277.0, 32, 256],
+        [32, 4, true, 60, 317.37, 11, 0]
+      ],
+      "sha256_b32": {
+        "cpu": {
+          "ids": "9742504a73a78b8e8833176d08186d0e9ee7587047f9caec0de5c822aba46124",
+          "logits": "25b50f04fe6f1ed2c4e87a19f3fe23c9d83477fe03e803511ce549bd25145f91"
+        },
+        "hmx": {
+          "ids": "6044e0c9bcb60e3fc0a1da47611af75506b6ccfcb4830fa3a5128b07c5d86a78",
+          "logits": "8121d577f252c4c432d13d0b6bea0ac55971cbb2c019df06477bf4e0479f3f4c"
+        }
+      }
+    },
+    "m1": {
+      "tiles": true,
+      "cpu_qkv": false,
+      "peak_KiB": 11099028,
+      "swap_peak_B": 0,
+      "strict_rewind_sha256": "9742504a73a78b8e8833176d08186d0e9ee7587047f9caec0de5c822aba46124",
+      "first_row_kl_from_fp32": {
+        "cpu": {
+          "mean": 0.017849803723032395,
+          "maximum": 0.05549914346860779
+        },
+        "hmx": {
+          "mean": 0.01545290094010248,
+          "maximum": 0.0474180372461486
+        }
+      },
+      "rates": [
+        [8, 1, false, 0, 140.71, 8, 64],
+        [8, 1, true, 240, 121.0, 3, 0],
+        [16, 1, false, 0, 137.34, 16, 128],
+        [16, 1, true, 240, 147.79, 6, 0],
+        [32, 1, false, 0, 245.45, 32, 256],
+        [32, 1, true, 240, 108.57, 11, 0],
+        [8, 4, false, 0, 233.96, 8, 64],
+        [8, 4, true, 60, 241.62, 3, 0],
+        [16, 4, false, 0, 279.28, 16, 128],
+        [16, 4, true, 60, 263.91, 6, 0],
+        [32, 4, false, 0, 283.16, 32, 256],
+        [32, 4, true, 60, 297.77, 11, 0]
+      ],
+      "sha256_b32": {
+        "cpu": {
+          "ids": "9742504a73a78b8e8833176d08186d0e9ee7587047f9caec0de5c822aba46124",
+          "logits": "25b50f04fe6f1ed2c4e87a19f3fe23c9d83477fe03e803511ce549bd25145f91"
+        },
+        "hmx": {
+          "ids": "6044e0c9bcb60e3fc0a1da47611af75506b6ccfcb4830fa3a5128b07c5d86a78",
+          "logits": "8121d577f252c4c432d13d0b6bea0ac55971cbb2c019df06477bf4e0479f3f4c"
+        }
+      }
+    },
+    "nh": {
+      "tiles": true,
+      "cpu_qkv": true,
+      "peak_KiB": 6514124,
+      "swap_peak_B": 0,
+      "strict_rewind_sha256": "77bc25c5609c36e1127ae8836c796295104e29bf9532698b55f7d09cc2fb2c0d",
+      "first_row_kl_from_fp32": {
+        "cpu": {
+          "mean": 0.09397672969743201,
+          "maximum": 2.961300635648415
+        },
+        "hmx": {
+          "mean": 0.005898496727240744,
+          "maximum": 0.1309115794651505
+        }
+      },
+      "rates": [
+        [8, 1, false, 0, 85.75, 8, 64],
+        [8, 1, true, 1056, 26.09, 6, 0],
+        [16, 1, false, 0, 76.7, 16, 128],
+        [16, 1, true, 1056, 49.13, 11, 0],
+        [32, 1, false, 0, 109.39, 32, 256],
+        [32, 1, true, 1056, 91.77, 22, 0],
+        [8, 4, false, 0, 133.7, 8, 64],
+        [8, 4, true, 264, 95.38, 6, 0],
+        [16, 4, false, 0, 102.95, 16, 128],
+        [16, 4, true, 264, 91.54, 11, 0],
+        [32, 4, false, 0, 111.28, 32, 256],
+        [32, 4, true, 264, 193.48, 22, 0]
+      ],
+      "sha256_b32": {
+        "cpu": {
+          "ids": "77bc25c5609c36e1127ae8836c796295104e29bf9532698b55f7d09cc2fb2c0d",
+          "logits": "c7934e1ef8f21bd43b6d04b44126f4e1639b1892b7b5daf3e0fd6272490303ad"
+        },
+        "hmx": {
+          "ids": "651a8f9d02d7f975a761895244f27322184ac3deb19f0c5e96a65407e8a8c5a6",
+          "logits": "fd36c7c702db78f9891e8951db5543e4a91d396a7cd6ad11da40ed6981b7dadb"
+        }
+      },
+      "rss_source": "Separate repeat, wait4 for the test process. Same HMX logit and strict rewind hashes, zero scope swap."
+    }
+  },
+  "rate_columns": [
+    "B",
+    "width",
+    "hmx_requested",
+    "verify_calls",
+    "evaluated_rows_per_s",
+    "streams_matching_cpu_ids",
+    "rows_matching_cpu_logits"
+  ],
+  "microbenchmark": {
+    "shape": [
+      128,
+      2048
+    ],
+    "iterations": 40,
+    "rows_ns": 326408,
+    "tiles_ns": 80991
+  }
+}
