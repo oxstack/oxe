@@ -15,7 +15,7 @@ Run local AI on Snapdragon X Linux and Apple Silicon with macOS or Linux. In the
 
 ## Benchmarks
 ### Find your chip
-Compare whole-prompt prefill and edit decode in tokens per second. Higher is faster. Strict is lossless by default. The optional fast and turbo modes can change text. [How we measured](#methodology)
+Compare whole-prompt prefill and decode in tokens per second. Higher is faster. Strict is lossless by default. The optional fast and turbo modes can change text. [How we measured](#methodology)
 
 ```oxe-benchmarks
 {
@@ -665,6 +665,35 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       }
     },
     {
+      "buyerGroup": "m4",
+      "ramBadge": "48 GiB · macOS · preview",
+      "title": "MiniCPM5 · code decode",
+      "context": "44 fresh → 160 · Q4_K_M · 3-pass medians",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 116.0,
+          "highlight": true
+        },
+        {
+          "label": ":fast",
+          "value": 118.0,
+          "highlight": false
+        },
+        {
+          "label": ":turbo",
+          "value": 121.6,
+          "highlight": false
+        }
+      ],
+      "evidence": {
+        "label": "Tier preview · 5 of 16 workloads sped up at each step",
+        "url": "https://github.com/oxstack/oxe/blob/97f9007e66dd27358a43c212756953456b1f22e2/docs/lab-notes/V071-MONOTONIC-FAST-TURBO.md"
+      }
+    },
+    {
       "buyerGroup": "m2",
       "ramBadge": "16 GiB · Linux",
       "title": "MiniCPM5 · prefill",
@@ -905,7 +934,7 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
 ### How we measured
 **[Wave 5A preview · 4d0b7a4](https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md) · [HTTP measurements and hashes](https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.json)**
 
-Apple M4 Pro (8P + 4E, 48 GiB), macOS 27.2.1 arm64. Each oxe result is the median for that metric across five strict HTTP passes (`731e998`) against the single Wave 4A llama.cpp Metal run at `a4b2f3b` with identical weights and request hashes. The release build used Flash, a 16,384-token context, temperature zero and `OXE_METAL=auto`. We left `OXE_METAL_RESIDENT`, `OXE_METAL_QWEN_PREFILL` and `OXE_METAL_PREFILL` unset.
+Apple M4 Pro (8P + 4E, 48 GiB), macOS 27.2.1 arm64. Each Wave 5A result for oxe is the median for that metric across five strict HTTP passes (`731e998`) against the single Wave 4A llama.cpp Metal run at `a4b2f3b` with identical weights and request hashes. The release build used Flash, a 16,384-token context, temperature zero and `OXE_METAL=auto`. We left `OXE_METAL_RESIDENT`, `OXE_METAL_QWEN_PREFILL` and `OXE_METAL_PREFILL` unset.
 
 **MiniCPM5 and Nanbeige** use strict resident Metal V3 prefill by default for eligible cold prompts on macOS Apple Silicon. Unsupported prompts fall back to CPU. Set `OXE_METAL_RESIDENT=0` to disable resident prefill.
 
@@ -916,6 +945,33 @@ For the four uncached summaries (64 output tokens each), oxe led llama.cpp Metal
 **Qwen4 strict.** The 5,548-token summary took 9,593 / 11,383 ms (oxe / llama.cpp Metal). The warm edit completed **4.05× faster** with oxe (1,099 / 4,454 ms for 192 output tokens). The [lab notes](https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md) compare CPU and Metal prefill and explain how the different continuations affected draft acceptance.
 
 **Strict checks.** All 16 greedy speculative responses matched plain oxe on the same backend and repeated exactly. Checks covered request and response hashes, finish reason and token usage. Sampled speculation was untested. The full-vocabulary logit hashes for 64 predictions per summary matched Wave 4A. On those trajectories resident Metal had lower mean KL divergence than oxe CPU against both independent FP32 and llama.cpp Metal references.
+
+**M4 Pro decode tiers · v0.7.1 preview** · [Tier rules and checks](https://github.com/oxstack/oxe/blob/97f9007e66dd27358a43c212756953456b1f22e2/docs/lab-notes/V071-MONOTONIC-FAST-TURBO.md) · [144 HTTP observations](https://github.com/oxstack/oxe/blob/97f9007e66dd27358a43c212756953456b1f22e2/docs/lab-notes/V071-MONOTONIC-FAST-TURBO.json)
+
+Use the base model (strict) for exact decoding. Try `:fast` for daily chat or `:turbo` for brainstorming. Both keep prefill strict but can change generated text, including code and tool arguments. Only **5 of 16 workloads** got faster at each step from strict to `:fast` to `:turbo`. Strict was fastest on the MiniCPM5 cold edit.
+
+These are median decode rates in tok/s across three passes on Apple M4 Pro (48 GiB, macOS arm64). We measured build `08a792be4441` before the rebase with Metal on auto, a 16,384-token context and nonstreaming local HTTP at temperature zero. Each model started with a fresh server per pass. Tier order rotated across passes and may affect results. Only warm edits reused the preceding cold edit’s full prompt.
+
+| Model and request | Input → output tokens | Strict | `:fast` | `:turbo` |
+|---|---:|---:|---:|---:|
+| MiniCPM5 summary | 2,129 → 64 | 74.9 | 100.5 | 101.8 |
+| MiniCPM5 prose | 32 → 128 | 117.0 | 128.0 | 126.6 |
+| MiniCPM5 code | 44 → 160 | 116.0 | 118.0 | 121.6 |
+| MiniCPM5 cold edit | 983 → 192 | 142.4 | 119.8 | 118.9 |
+| MiniCPM5 warm edit | 983 → 192 | 212.5 | 215.3 | 217.7 |
+| MiniCPM5 long summary | 3,942 → 64 | 84.1 | 90.4 | 90.1 |
+| Qwen4 summary | 5,548 → 64 | 68.3 | 81.1 | 84.0 |
+| Qwen4 prose | 44 → 128 | 58.1 | 101.9 | 82.6 |
+| Qwen4 code | 53 → 160 | 69.1 | 105.3 | 76.6 |
+| Qwen4 cold edit | 985 → 192 | 156.5 | 155.5 | 158.0 |
+| Qwen4 warm edit | 985 → 192 | 178.3 | 176.5 | 174.1 |
+| Nanbeige summary | 2,414 → 64 | 35.7 | 36.1 | 35.9 |
+| Nanbeige prose | 54 → 128 | 42.9 | 42.2 | 41.2 |
+| Nanbeige code | 65 → 160 | 39.2 | 41.0 | 39.6 |
+| Nanbeige cold edit | 1,066 → 192 | 57.4 | 58.7 | 55.5 |
+| Nanbeige warm edit | 1,066 → 192 | 89.5 | 90.7 | 91.1 |
+
+All 48 strict greedy requests matched the Wave 5 plain oxe reference on the same backend across request and response hashes, finish reason and token usage. These checks cover greedy decoding only.
 
 On Snapdragon X and M2 Linux, each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold starts with an empty session. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
 
