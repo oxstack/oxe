@@ -42,7 +42,7 @@ Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Co
 
 On Snapdragon X and M2 Linux, each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold starts with an empty session. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
 
-MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. Strict is the lossless default. Greedy checks compare response text with plain oxe on the same build. They establish neither logit equality nor cross-engine parity. `:fast` and `:turbo` can change output and can be slower. Prefill always stays strict.
+MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. LLMs default to strict, 0-ULP lossless decoding. Greedy checks compare response text with plain oxe on the same build. They establish neither logit equality nor cross-engine parity. `:fast` and `:turbo` can change output and can be slower. Prefill always stays strict.
 
 ¹ [Archived Snapdragon CPU reference](https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/README.md#L79-L94) from the v0.6.0 suite. No new llama.cpp run on X Elite. X Plus used a fresh local CPU baseline. Apple M2 reused archived CPU and Vulkan runs. All llama.cpp comparisons use a4b2f3b.
 
@@ -125,6 +125,8 @@ CPU · 14/14 strict matches. Archived llama.cpp Vulkan runs offloaded 16/29 Mini
 | Nanbeige · warm edit | **35.82** | 24.34 | 36.78 | 5.56 | 8.87 |
 
 ## Local images and deep hibernation
+
+Image models default to **fast**. Use `flux2-klein` or `flux2-klein:fast` for the same accelerated path, `flux2-klein:strict` for the unpacked FP32 reference, or `flux2-klein:turbo` for more aggressive approximation. In [models.toml](docs/IMAGES.md#register-and-serve), set `fast_mode = false` to make the base image ID strict. LLMs still default to strict.
 
 On a 32 GiB Snapdragon X Plus, one chat process put Qwen4 to sleep, made a FLUX.2 Klein image and reused **39/39** live positions without recomputing a previous token.
 

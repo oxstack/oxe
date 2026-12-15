@@ -14,6 +14,27 @@ use std::{
 };
 type Result<T> = std::result::Result<T, String>;
 
+/// Base ID first, followed by the aliases advertised by both image listeners.
+/// An explicit fast alias can coexist with a strict base.
+pub fn routes(
+    id: &str,
+    fast_default: bool,
+    fast: Option<String>,
+    turbo: Option<String>,
+) -> Vec<(String, &'static str)> {
+    let mut routes = vec![
+        (id.to_owned(), if fast_default { "fast" } else { "strict" }),
+        (format!("{id}:strict"), "strict"),
+    ];
+    if let Some(alias) = fast {
+        routes.push((alias, "fast"));
+    }
+    if let Some(alias) = turbo {
+        routes.push((alias, "turbo"));
+    }
+    routes
+}
+
 struct Files(Vec<String>);
 impl<'de> Deserialize<'de> for Files {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -1099,6 +1120,22 @@ fn memory_budget_scales_with_output_and_reference() {
         false,
     )
     .unwrap();
+    job.steps = Some(4);
+    for (id, mode) in routes(
+        "art",
+        true,
+        Some("art:fast".into()),
+        Some("art:turbo".into()),
+    ) {
+        assert_eq!(job.validate(&manifest, mode).is_ok(), id != "art:strict");
+        let expected = if id == "art:strict" { "strict" } else { "fast" };
+        assert_eq!(
+            job.required(&manifest, mode),
+            job.required(&manifest, expected)
+        );
+    }
+    job.steps = Some(12);
+    job.validate(&manifest, "strict").unwrap();
     let (_, scratch) = image_dit::ideogram46::vulkan_scratch(true);
     assert_eq!(
         job.required(&manifest, "strict").unwrap(),

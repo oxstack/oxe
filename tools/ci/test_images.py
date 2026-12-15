@@ -54,6 +54,11 @@ with tempfile.TemporaryDirectory() as home:
     root = Path(home).resolve()
     stub(root / "stub.gguf")
     (root / "image.json").write_text('{"architecture":"test-fixture"}')
+    (root / "ideogram.json").write_text(json.dumps({
+        "architecture": "ideogram-4.6", "transformer": str(root / "stub.gguf"),
+        "text_encoder": str(root / "stub.gguf"), "vae": str(root / "stub.gguf"),
+        "stats": {"shift": [0] * 128, "scale": [1] * 128},
+    }))
     # Sparse file exercises refusal before any attempt to map or parse the model.
     with (root / "oversize").open("wb") as file:
         file.truncate(40 << 30)
@@ -67,6 +72,7 @@ with tempfile.TemporaryDirectory() as home:
     config.write_text(f"""
 listen="127.0.0.1:{port}"
 [models.chat]
+kind="llm"
 model="{root}/stub.gguf"
 arguments=["--engine","stub"]
 context_window=4096
@@ -79,6 +85,17 @@ margin_bytes=1048576
 [models.oom]
 kind="image"
 model="{root}/oom.json"
+[models.ideogram]
+kind="image"
+model="{root}/ideogram.json"
+[models.reference]
+kind="image"
+model="{root}/image.json"
+fast_mode=false
+[models.enabled]
+kind="image"
+model="{root}/image.json"
+fast_mode=true
 [models.art]
 kind="image"
 model="{root}/image.json"
@@ -92,14 +109,16 @@ model="{root}/image.json"
                 break
             except ConnectionRefusedError:
                 time.sleep(0.05)
-        assert {"art", "art:fast", "art:turbo", "chat"} <= ids
+        assert {"art", "art:strict", "art:fast", "art:turbo", "chat", "chat:fast", "chat:turbo"} <= ids
+        assert "chat:strict" not in ids and "reference:fast" not in ids
+        assert {"reference", "reference:strict", "reference:turbo"} <= ids
         # The supervisor must never forward internal child controls.
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         conn.request("POST", "/internal/hibernate", b"")
         assert conn.getresponse().status == 404
         conn.close()
         chat = {"model": "chat", "prompt": "a", "max_tokens": 1}
-        request("completions", chat)
+        assert request("completions", chat)["timings"]["mode"] == "strict"
         gen = "images/generations"
         edit = "images/edits"
         job = dict(model="art", size="256x256", prompt="blue", steps=1, seed=17)
@@ -109,15 +128,20 @@ model="{root}/image.json"
         request(gen, dict(job, model="chat"), status=400)
         request(edit, dict(job, image="malformed"), status=400)
         request(gen, dict(job, model="oom"), status=503)
-        raw = png(request(gen, job), "strict")
-        assert png(request(gen, job), "strict") == raw
+        invalid = request(gen, dict(job, model="ideogram:strict"), status=400)
+        assert "requires 12 steps" in invalid["error"]["message"]
+        raw = png(request(gen, job), "fast")
+        assert png(request(gen, dict(job, model="art:fast")), "fast") == raw
+        png(request(gen, dict(job, model="enabled")), "fast")
+        strict = png(request(gen, dict(job, model="art:strict")), "strict")
+        assert png(request(gen, dict(job, model="reference")), "strict") == strict
         ref = base64.b64encode(raw).decode()
         png(request(edit, dict(job, model="art:fast", image=[ref], snapback=False)), "fast")
         body = b""
         for name, value in [("image[]", raw), ("prompt", b"red"), ("steps", b"1"), ("model", b"art:turbo")]:
             body += b'--abc\r\nContent-Disposition: form-data; name="' + name.encode() + b'"\r\n\r\n' + value + b"\r\n"
         png(request(edit, body + b"--abc--\r\n", "multipart/form-data; boundary=abc"), "turbo")
-        request("completions", chat)
+        assert request("completions", chat)["timings"]["mode"] == "strict"
         print("Image routes and chat → image → chat passed")
     finally:
         process.terminate()
