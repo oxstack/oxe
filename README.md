@@ -12,11 +12,17 @@ The installer selects the [latest stable release](https://github.com/oxstack/oxe
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
 ```
 
-- **Linux aarch64** · Supply a GGUF with `sh -s -- --model /path/to/model.gguf` in place of the final `sh`. The user service listens on loopback port 8090. The v0.7.0 package includes the open LLVM v73 skeleton for Snapdragon. The device still needs firmware, the matching shell and FastRPC.
+**Install signed [rolling `dev` builds](https://github.com/oxstack/oxe/releases/tag/dev)**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --channel dev
+```
+
+**Switch channels** on an existing channel-aware install with `oxe update --channel dev`. Return with `oxe update --channel stable`, even if stable is older. Manual and scheduled updates remember your choice.
+
+- **Linux aarch64** · To supply a GGUF, replace the final `sh` in the stable command with `sh -s -- --model /path/to/model.gguf` or append `--model /path/to/model.gguf` to the dev command. The user service listens on loopback port 8090. The v0.7.0 package includes the open LLVM v73 skeleton for Snapdragon. The device still needs firmware, the matching shell and FastRPC.
 - **macOS 15+ arm64** · The native macos-15 workflow builds the Sigstore-attested `darwin-aarch64` archive with static OpenMP and no Homebrew runtime dependencies. Supply `--model /path/to/model.gguf` for a user LaunchAgent or use the printed foreground command.
 - Place a matching draft beside your GGUF for automatic speculation. Check available aliases with `curl -fsS http://127.0.0.1:8090/v1/models`.
-
-To try the signed [rolling dev build](https://github.com/oxstack/oxe/releases/tag/dev), use `sh -s -- --channel dev` in place of the final `sh` above. On a channel-aware build, run `oxe update --channel dev` to switch or `oxe update --channel stable` to return to stable, even when stable is older. Manual and scheduled updates remember the choice for that installation.
 
 Starting with v0.7.1, run `oxe update --check` to check for releases or `oxe update` to install one. Service installs schedule [idle updates](docs/SERVE.md#updates) every six hours. Both manual and scheduled updates require `gh attestation verify` and the release provenance bundle before extraction. Pass `--no-auto-update` to skip scheduling or `--no-service` to skip both services.
 

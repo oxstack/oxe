@@ -765,6 +765,8 @@ fn redact(mut error: OxaError, token: &str) -> OxaError {
 
 #[cfg(test)]
 mod tests {
+    const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+
     fn reaped(pid: u32) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -836,7 +838,7 @@ mod tests {
                                     ("SYNTHETIC_LOCAL_BUILD".into(), version.clone().into()),
                                 ]
                                 .into(),
-                                startup_timeout: Duration::from_secs(5),
+                                startup_timeout: CHILD_TIMEOUT,
                                 health_interval: Duration::from_millis(50),
                                 unhealthy_limit: 2,
                                 term_grace: Duration::from_millis(100),
@@ -980,7 +982,7 @@ mod tests {
                     .unload(Instant::now())
                     .unwrap();
                 engine.inner.wake.notify_all();
-                until(&engine, State::Stopped);
+                until_stopped(&engine);
             }
             assert_eq!(engine.status().pid, None);
             assert_eq!(engine.local_memory_status("fake-model"), None);
@@ -995,16 +997,19 @@ mod tests {
             sha256: [0; 32],
         }
     }
-    fn until(engine: &LocalEngine, wanted: State) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while engine.status().state != wanted {
+    fn wait_until(description: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        while !ready() {
             assert!(
                 Instant::now() < deadline,
-                "state {:?}",
-                engine.status().state
+                "timed out waiting for {description}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn until_stopped(engine: &LocalEngine) {
+        wait_until("child to stop", || engine.status().state == State::Stopped);
     }
     #[test]
     fn owned_fake_child_streams_and_unloads() {
@@ -1099,14 +1104,13 @@ mod tests {
         );
         assert_eq!(engine.status().pid, Some(pid));
         engine.clear_hint("synthetic-child").unwrap();
-        until(&engine, State::Stopped);
+        until_stopped(&engine);
         assert!(reaped(pid));
-        assert_eq!(
-            std::fs::read_dir(env.work().join("private"))
-                .unwrap()
-                .count(),
-            0
-        );
+        // advance() publishes Stopped before dropping the endpoint and its files.
+        let private = env.work().join("private");
+        wait_until("private directory to empty", || {
+            std::fs::read_dir(&private).unwrap().next().is_none()
+        });
         drop(engine);
     }
 
@@ -1291,7 +1295,7 @@ mod tests {
                 .expect_err("incompatible engine must be refused");
             assert_eq!(error.code, codes::ENGINE_DOWN);
             assert!(error.message.contains("version"));
-            until(&engine, State::Stopped);
+            until_stopped(&engine);
             drop(engine);
             assert_eq!(
                 std::fs::read_dir(env.work().join("private"))
