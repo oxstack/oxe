@@ -926,7 +926,10 @@ async fn cache_endpoints_refuse_while_a_generation_is_suspended() {
 
 #[test]
 fn post_reply_jobs_skip_when_another_generation_waits_and_run_after_a_slice_with_nobody_queued() {
-    let st = fair_state(20, 2000, 1 << 30);
+    // Darwin may coalesce the stub's 2 ms sleeps on a hosted VM. Keep
+    // B's five sleeps inside one slice and A's 150 across multiple slices.
+    let quantum = if cfg!(target_os = "macos") { 120 } else { 20 };
+    let st = fair_state(quantum, 2000, 1 << 30);
     let req_a = st.preempt_idle();
     let a = job(GenParams {
         req_no: Some(req_a),

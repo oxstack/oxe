@@ -86,13 +86,16 @@ fn main() {
         .file(csrc.join("oxe_native_quant.cpp"));
     let mut cpp_m1 = cpp.clone();
     if darwin {
-        cpp_m1
-            .define("M1_PACKED_TILES", None)
-            .define("NO_ASM_KERNELS", None);
+        cpp_m1.define("M1_PACKED_TILES", None);
         if use_asm {
+            // Wave 4 quantization uses baseline NEON and resolves signed
+            // ties in memory order, including the first negative maximum.
             cpp_m1
+                .define("KERNELS_SYS_WAVE4_KV", None)
                 .define("M1_WAVE10", None)
                 .file(csrc.join("oxe_wave13_ldnp.S"));
+        } else {
+            cpp_m1.define("NO_ASM_KERNELS", None);
         }
     }
     if use_asm {

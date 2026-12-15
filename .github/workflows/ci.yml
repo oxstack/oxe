@@ -365,20 +365,6 @@ jobs:
         run: |
           brew install ninja libomp
           tools/ci/build_ggml_prod.sh "$RUNNER_TEMP/ggml-source"
-      - name: Model-free tests on native Apple Silicon
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          ulimit -c 0
-          for key in machdep.cpu.brand_string hw.optional.arm.FEAT_DotProd hw.optional.arm.FEAT_I8MM hw.optional.arm.FEAT_BF16; do
-            echo "$key = $(sysctl -n "$key" 2>/dev/null || echo unavailable)" | tee -a "$GITHUB_STEP_SUMMARY"
-          done
-          cargo test --release --locked --no-fail-fast --lib -p kernels-sys -p int8-gemm -p qwen4exp -p model -p server
-          cargo test --release --locked -p oxe-cli --bin oxe
-          cargo test --release --locked -p server --test startup_check
-      - name: Offline self-update and rollback (macOS arm64)
-        run: cargo test --release --locked -p oxe-cli --test update
       - name: Build release binaries (macOS arm64)
         run: |
           cargo build --release --locked -p server --bin oxe-server --features flash
@@ -390,6 +376,19 @@ jobs:
           ./target/release/oxe-server --check-args
           ./target/release/oxe --version
           ./target/release/oxe-server --help > help.txt && head -n 3 help.txt
+      - name: Model-free tests on native Apple Silicon
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          ulimit -c 0
+          for key in machdep.cpu.brand_string hw.optional.arm.FEAT_DotProd hw.optional.arm.FEAT_I8MM hw.optional.arm.FEAT_BF16; do
+            echo "$key = $(sysctl -n "$key" 2>/dev/null || echo unavailable)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          cargo test --release --locked -p oxe-cli --bin oxe
+          cargo test --release --locked -p oxe-cli --test update
+          cargo test --release --locked -p server --test startup_check
+          cargo test --release --locked --no-fail-fast --lib -p kernels-sys -p int8-gemm -p qwen4exp -p model -p server
       - name: Remaining macOS suites
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"

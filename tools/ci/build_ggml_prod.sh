@@ -93,6 +93,9 @@ build_cpu "$WORK/build" "$FLASH_FLAGS"
 BIGMOE_BUILD="$WORK/build" "$ROOT/tools/sync_ggml_prod.sh" "$WORK/parent"
 DST=${OXF_GGML_PROD:-$HOME/.cache/local-ai/snapdragon-engine/ggml-prod}
 if [[ $(uname -s) == Darwin ]]; then
+  # Fused and selected rows use vec_dot. The alternate multi-column
+  # llamafile reduction changes the last bits of F16 and Q8_0 projections.
+  platform_flags+=(-DGGML_LLAMAFILE=OFF)
   build_cpu "$WORK/build-m1" '-mcpu=apple-m1 -fPIE'
   mkdir -p "$DST/lib/m1"
   cp "$WORK/build-m1/third_party/llama.cpp/ggml/src/"libggml-{base,cpu}.a "$DST/lib/m1/"
