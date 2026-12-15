@@ -93,21 +93,45 @@ fn main() -> Result<(), String> {
     oxe_ane::drm::profile::take();
     let mut ids = vec![x];
     let mut block = Vec::new();
-    let now = Instant::now();
+    // Hash the same 65 predictions even when the last block overshoots.
+    // Read committed target lanes before the next run reuses the scratch.
+    // Keep vocabulary scans and hashing outside the engine timers.
+    let mut logits = Sha256::new();
+    let mut record = |row: &[f32]| {
+        assert!(!row.is_empty() && row.iter().all(|v| v.is_finite()));
+        for v in row {
+            logits.update(v.to_le_bytes());
+        }
+    };
+    record(eng.logits());
+    let mut measured = Duration::ZERO;
     while ids.len() < 65 {
+        let now = Instant::now();
         if let Some(d) = &mut driver {
             match d {
                 Driver::Spark(d) => d.step(&eng, &pool, x, &mut block),
                 Driver::Flash(d) => d.step(&eng, &pool, x, &mut block),
             }
             x = *block.last().ok_or("empty block")?;
+            measured += now.elapsed();
+            let path = match d {
+                Driver::Spark(d) => d.last_path(),
+                Driver::Flash(d) => d.last_path(),
+            };
+            assert_eq!(path.len(), block.len());
+            for &lane in path.iter().take(65 - ids.len()) {
+                record(eng.logits_lane(lane));
+            }
             ids.extend_from_slice(&block);
         } else {
             x = eng.step(&pool, x);
+            measured += now.elapsed();
+            record(eng.logits());
             ids.push(x);
         }
     }
-    let elapsed = now.elapsed().as_secs_f64();
+    let elapsed = measured.as_secs_f64();
+    println!("logits65_sha256={:x}", logits.finalize());
     #[cfg(all(target_os = "linux", feature = "ane-profile"))]
     println!(
         "exec_count_pack_ns_exec_ns_unpack_ns={:?}",
