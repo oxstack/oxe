@@ -1,6 +1,6 @@
 # Wave 18/19 on Snapdragon X Plus 8c
 
-14 December 2026 · snapdragon-x-plus · X1P42100, 32 GiB, Linux AArch64, Hexagon v73, Adreno X1-45. Base `c11cca2`, host profiling changes in `f7afc8d`. The governor was schedutil.
+14 December 2026 · the X Plus mini PC · X1P42100, 32 GiB, Linux AArch64, Hexagon v73, Adreno X1-45. Base `c11cca2`, host profiling changes in `f7afc8d`. The governor was schedutil.
 
 **No promotion.** The six strict comparisons matched token and logit hashes within each format. Nanbeige missed 375.6 tok/s and Qwen4 missed 224.1 tok/s. MiniCPM5 showed mixed gains. The in-process GPU target passed the device and end-to-end audits but added wall time.
 

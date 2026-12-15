@@ -13,7 +13,7 @@ case $helper in
     */*) ;;
     *) helper=$(command -v "$helper") ;;
 esac
-checkout=$(CDPATH= cd -P -- "${helper%/*}/../.." && pwd -P)
+checkout=$(CDPATH='' cd -P -- "${helper%/*}/../.." && pwd -P)
 dir=$(pwd -P)
 workspace=
 package=
@@ -126,7 +126,7 @@ fi
 # Remember cargo itself before adding companions: another installation must not shadow it.
 case $cargo_path in
     /*) ;;
-    */*) cargo_path="$(CDPATH= cd -P -- "${cargo_path%/*}" && pwd -P)/${cargo_path##*/}" ;;
+    */*) cargo_path="$(CDPATH='' cd -P -- "${cargo_path%/*}" && pwd -P)/${cargo_path##*/}" ;;
     *) cargo_path="$(pwd -P)/$cargo_path" ;;
 esac
 for name in cargo-fmt rustfmt; do

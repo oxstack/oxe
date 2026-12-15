@@ -89,7 +89,7 @@ per row, input channel and hidden channel for the three matrix products.
 The five-sample medians use DSP elapsed time and host invoke time separately.
 Kernel counters can overlap and do not directly measure unit utilization.
 
-## Pending on snapdragon-x-plus and Yoga
+## Pending on the X Plus mini PC and Yoga
 
 Local Clang rejects `-mhmx` and the BYO SDK required by
 `npu/oxn/dsp/build.sh` was unavailable. No Wave 16 skeleton was produced.

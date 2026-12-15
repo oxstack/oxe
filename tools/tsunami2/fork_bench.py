@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Paired strict CPU or NPU-prefill fork benchmark for Yoga and snapdragon-x-plus (stdlib only).
+"""Paired strict CPU or NPU-prefill fork benchmark for Yoga and the X Plus mini PC (stdlib only).
 
 Start a fresh server per device with the same model, quantization and thread pinning.
   OXE_BATCH_MAX_SEQS=4 OXE_VK_ATTN=0 oxe-server -m "$MODEL" --spec-type none \

@@ -1,6 +1,6 @@
 # Wave 5 and strict speculative decoding on Snapdragon X Plus 8c
 
-Silicon only, preview measurements on snapdragon-x-plus, Lenovo IdeaCentre Mini
+Silicon only, preview measurements on Lenovo IdeaCentre Mini
 01Q8X10, device tree `qcom,x1p42100`, eight Oryon cores, Linux aarch64.
 Base `8c3be3f394c305cda62397e31cccff061e668379` plus the changes here.
 All runs used user scopes with `MemorySwapMax=0`. No emulator or replay
@@ -254,7 +254,7 @@ local production ggml archive and FastRPC headers.
 set -euo pipefail
 out=$(mktemp -d /mnt/data/wave5.XXXXXX)
 export CARGO_TARGET_DIR="$out/target"
-export OXF_GGML_PROD=/home/user/src/oxe/target/ggml-prod
+export OXF_GGML_PROD="$PWD/target/ggml-prod"
 export FASTRPC_INC=/tmp/oxe-fastrpc-inc/inc
 for asm in off on; do
     export OXE_ASM_KERNELS=$asm

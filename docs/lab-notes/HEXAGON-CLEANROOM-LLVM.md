@@ -1,6 +1,6 @@
 # Hexagon v73 with upstream LLVM
 
-On snapdragon-x-plus (AArch64 Linux, 2026-12-13), the user-local Clang 23.1.5
+On the X Plus mini PC (AArch64 Linux, 2026-12-13), the user-local Clang 23.1.5
 installation listed Hexagon in `clang --print-targets`. The following probe
 built the MoE sigmoid, the dense two-pass output unpack and the W4A8
 weight unpack, including FP16 scale conversion and bias stores,

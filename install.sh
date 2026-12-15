@@ -73,7 +73,6 @@ probe() {
         else
             echo "$chip | ${cores}c | $tier GiB tier | CPU inference"
         fi
-        printf 'Quick start after installation: "%s/bin/oxe-server" --model /path/to/model.gguf\n' "$(shell_escape "$prefix")"
         return
     fi
     cdsp=unavailable
@@ -120,8 +119,6 @@ release() {
         digest=$(awk -v name="$asset" '$2 == name && NF == 2 {print $1}' SHA256SUMS)
         [ "${#digest}" = 64 ] || die 'missing or duplicate SHA256SUMS entry'
         printf '%s  %s\n' "$digest" "$asset" | sha256sum -c -
-        command -v gh >/dev/null ||
-            die 'requires GitHub CLI (gh) to verify release provenance attestation'
         gh attestation verify "$asset" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml"
         # Older releases only ship the host binaries.
         tar -tzf "$asset" > members
@@ -182,6 +179,10 @@ shell_escape() {
     printf '%s' "$1" | sed 's/[\\`"$]/\\&/g'
 }
 
+foreground() {
+    printf 'Run "%s/bin/oxe-server" --model "%s" %s\n' "$(shell_escape "$prefix")" "$(shell_escape "$model")" "$args"
+}
+
 examples() {
     echo 'One resident model | strict (default), :fast (near-lossless), :turbo (max speed)'
     for id in "$alias" "$alias:fast" "$alias:turbo"; do
@@ -225,11 +226,13 @@ main() {
     units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
     unit=$units/oxe.service
     if [ "$mode" = --dry-run ]; then
-        echo "Would verify and install latest release into $lib and $prefix/bin"
-        if [ "$service" = yes ]; then write_unit; fi
+        printf 'Would verify and install latest release into %s and %s/bin\n' "$lib" "$prefix"
+        if [ "$service" = yes ]; then write_unit; else foreground; fi
         examples
         return
     fi
+    command -v gh >/dev/null ||
+        die 'requires GitHub CLI (gh) to verify release provenance attestation'
     if ! command -v sha256sum >/dev/null && command -v shasum >/dev/null; then
         sha256sum() { shasum -a 256 "$@"; }
     fi
@@ -264,7 +267,7 @@ main() {
             echo "Place your GGUF at $model then run systemctl --user start oxe.service"
         fi
     else
-        printf 'Run "%s/bin/oxe-server" --model "%s" %s\n' "$(shell_escape "$prefix")" "$(shell_escape "$model")" "$args"
+        foreground
     fi
     examples
 }

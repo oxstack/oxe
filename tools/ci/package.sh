@@ -40,7 +40,7 @@ for package in $packages; do
   features=()
   if [[ $package == server ]]; then
     if [[ $platform == linux && -n ${FASTRPC_LICENSE:-} ]]; then
-      features=(--features flash,flash-npu-device)
+      features=(--features "flash,flash-npu-device")
       cp "$FASTRPC_LICENSE" "$STAGE/licenses/fastrpc-LICENSE"
       "$ROOT/tools/ci/flash_licenses.sh" package "${OXF_GGML_PROD:?expected the release ggml build directory}" "$STAGE"
     elif [[ $platform == linux || -n ${OXF_GGML_PROD:-} ]]; then
@@ -106,7 +106,7 @@ licenses/.
 
 Usage: README.md of https://github.com/$repo. No model weights are included.
 
-Verify this download (from the same release):
+Verify after downloading both platform archives and SHA256SUMS from the same release:
   sha256sum -c SHA256SUMS
   gh attestation verify $STEM.tar.gz --repo $repo \\
     --signer-workflow $repo/.github/workflows/release.yml   (tag release)

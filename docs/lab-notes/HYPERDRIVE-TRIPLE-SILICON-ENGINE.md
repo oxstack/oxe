@@ -77,7 +77,7 @@ continues sharing its sealed index between both devices.
 Use an attended Linux Snapdragon X session with glslang, Turnip, the
 open-source FastRPC headers and a compatible separately installed skeleton.
 Run from the repository root. Select `host=yoga` on X Elite X1-85 and
-`host=mini` on snapdragon-x-plus X Plus X1-45. Set the models directory to the
+`host=mini` on X Plus X1-45. Set the models directory to the
 parent of `MiniCPM5-15B-A2.5B-GGUF` containing the Q4_K_M and DSpark files.
 
 ```bash
