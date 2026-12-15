@@ -402,5 +402,28 @@ fn admission_discovers_companion_draft_and_handles_auto_npu() {
         Some("none")
     );
 
+    // The installer keeps both GGUFs together and registers only the target.
+    let local = model_dir.join("companion.gguf");
+    std::fs::rename(draft_path, &local).unwrap();
+    let added = Command::new(env!("CARGO_BIN_EXE_oxe"))
+        .env("XDG_CONFIG_HOME", &dir)
+        .args(["models", "add"])
+        .arg(&model_path)
+        .args(["--id", "minicpm5", "--ctx", "512"])
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let catalog = std::fs::read_to_string(dir.join("oxe/models.toml")).unwrap();
+    let doc = catalog.parse::<toml_edit::DocumentMut>().unwrap();
+    let args = doc["models"]["minicpm5"]["arguments"].as_array().unwrap();
+    let args: Vec<_> = args.iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(args
+        .windows(2)
+        .any(|a| a == ["--draft-model", local.to_str().unwrap()]));
+
     std::fs::remove_dir_all(dir).ok();
 }
