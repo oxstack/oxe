@@ -130,12 +130,18 @@ pub(crate) fn translate(b: &Json, count: bool) -> Result<Json, String> {
     if let Some(s) = b.get("system") {
         messages.push(json!({"role":"system","content":text(s)?}));
     }
-    for m in b["messages"]
+    let raw_messages = b["messages"]
         .as_array()
         .filter(|a| !a.is_empty())
-        .ok_or("messages must be a non-empty array")?
-    {
+        .ok_or("messages must be a non-empty array")?;
+    for m in raw_messages {
         message(m, &mut messages)?;
+    }
+    if raw_messages.last().and_then(|m| m["role"].as_str()) == Some("assistant") {
+        return Err(
+            "assistant message prefill is not supported; the last message must have role \"user\""
+                .into(),
+        );
     }
     chat["messages"] = messages.into();
     let enabled = match b.get("thinking") {
@@ -192,8 +198,14 @@ pub(crate) fn translate(b: &Json, count: bool) -> Result<Json, String> {
     Ok(chat)
 }
 
+fn usage_counts(n_prompt: usize, n_decoded: usize, cache_n: usize) -> Json {
+    let cached = cache_n.min(n_prompt);
+    let uncached = n_prompt - cached;
+    json!({"input_tokens":uncached,"output_tokens":n_decoded,"cache_read_input_tokens":cached})
+}
+
 fn usage(r: &GenResult) -> Json {
-    json!({"input_tokens":r.n_prompt,"output_tokens":r.n_decoded,"cache_read_input_tokens":r.timings.cache_n})
+    usage_counts(r.n_prompt, r.n_decoded, r.timings.cache_n)
 }
 
 fn finish(v: &mut Json, r: &GenResult, reason: &str) {
@@ -544,6 +556,29 @@ mod tests {
         assert_eq!(
             post(port, "", &plain, 200).await["stop_reason"],
             "max_tokens"
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_assistant_prefill_and_excludes_cached_input_tokens() {
+        let prefill = json!({
+            "model": "synth",
+            "max_tokens": 32,
+            "messages": [
+                {"role": "user", "content": "Return JSON"},
+                {"role": "assistant", "content": "{"}
+            ]
+        });
+        let err = translate(&prefill, false).unwrap_err();
+        assert!(err.contains("prefill"), "{err}");
+
+        assert_eq!(
+            usage_counts(1000, 42, 900),
+            json!({"input_tokens": 100, "output_tokens": 42, "cache_read_input_tokens": 900})
+        );
+        assert_eq!(
+            usage_counts(100, 10, 250),
+            json!({"input_tokens": 0, "output_tokens": 10, "cache_read_input_tokens": 100})
         );
     }
 }
