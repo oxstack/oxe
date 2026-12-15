@@ -6,6 +6,111 @@ The firmware matched its pin, the device tree and driver were bound,
 and both the H14 DRM and Vulkan probes passed. No ABI change was needed.
 The hardware example opens the device explicitly and propagates failures.
 
+## Phase 5 · Unified backend, 2026-12-15
+
+**Leave automatic routing disabled.** On this M2, fused H14 prefill beat
+Honeykrisp in median wall time and trailed CPU. Strict speculative decoding
+matched plain greedy decoding, but accelerated drafts still cost more than
+CPU drafts. The [raw trials](V072-M2-LINUX-ANE-PHASE5.json) include IDs,
+hashes, timings, driver counters and peak process memory.
+
+### 256-token Nanbeige4.3-3B Q6_K prompt
+
+A private engine evaluated IDs 1024 through 1279 in four 64-token chunks.
+Only the first dense FFN used the selected accelerator. The rest of the
+model, including 16 subsequent decode steps, ran on CPU. Each process ran
+CPU, H14 and Vulkan in order, each with its own warm-up, engine reset and
+empty logical KV. The table shows medians of three processes. The last
+timing column sums prefill and decode within each trial before taking
+the median. Model preparation, warm-up, logits inspection and the separate
+eight-lane verification probe are excluded.
+
+| Route | Prefill ms | Prompt tok/s | Prefill + decode ms | KL from CPU, nats | Matching IDs |
+|---|---:|---:|---:|---:|---:|
+| CPU | 4936.381 | 51.860 | 7121.476 | 0 | 17/17 |
+| H14 | 4951.488 | 51.702 | 7228.510 | 0.0054128440 | 17/17 |
+| Honeykrisp Vulkan | 5267.409 | 48.601 | 7462.996 | 0.0070773036 | 17/17 |
+
+The H14 median was 3.1% quicker than Vulkan and 1.5% slower than CPU for
+prefill plus decode. Individual results overlapped. A cross-build on the
+efficiency cores overlapped part of the second Vulkan trial. Background
+load and clock changes were uncontrolled. The small CPU difference does
+not establish a speed advantage. The first generated ID and 16 subsequent
+IDs matched across routes. Full-vocabulary logits were finite and differed
+from CPU, so this path cannot populate strict KV or serve requests.
+
+Seven pairs of 1536 gate and 1536 up channels use one activation stage
+per input tile. Each pair spans two K tiles, followed by six down tiles
+per chunk. All three runs used 80 synchronous EXECs for the prompt. The
+host performs SwiGLU between projections. The median cumulative EXEC
+time was 32.54 ms, packing 1.79 ms and readback with reduction 16.80 ms.
+On ENOMEM a 64-row input can reuse a larger draft BO with at most 4 MiB
+of slack. This avoided the eight-row retry seen in Phase 4. Firmware sees
+only the bound input span.
+
+### Strict greedy draft profiling
+
+The Phase 4 harness ran a 25-token prompt and collected 65 IDs per route.
+For each model both speculative runs matched the plain target on all 65 IDs
+and decoded-byte SHA-256. This checks greedy decoding on this prompt only.
+CPU draft used `auto` for MiniCPM5 and `off` for Nanbeige. All 36 and 47
+projections loaded with `on`, respectively. No fallback was logged.
+
+| Model and route | Draft ms/block | Decode tok/s | VmHWM KiB |
+|---|---:|---:|---:|
+| MiniCPM5 Q4_K_M plain | — | 1.931 | 5780448 |
+| CPU DSpark | 21.419 | 3.815 | 6863376 |
+| H14 DSpark | 47.603 | 3.679 | 7607344 |
+| Nanbeige Q6_K plain | — | 7.377 | 3183376 |
+| CPU DFlash2 Q4_K_M | 47.197 | 16.302 | 4324736 |
+| H14 DFlash2 Q4_K_M | 117.662 | 12.494 | 4823696 |
+
+The earlier 52.808 ms was an aggregate. These fresh runs time every tile
+between the end of prompt prefill and completion of decode, divided by
+the draft step count. File-backed residency, CPU work and verification
+vary between processes. These are single observations per configuration.
+
+| H14 route | Steps | Total EXEC | Pack ms/step | Synchronous EXEC ms/step | Readback and reduction ms/step |
+|---|---:|---:|---:|---:|---:|
+| DSpark | 13 | 1105 | 0.252 | 34.133 | 1.378 |
+| DFlash2 | 16 | 4186 | 0.574 | 81.480 | 4.908 |
+
+DSpark required 85 submissions per block. The five layers each have a
+4096-wide Q and two 256-wide K/V projections, with additional K/V work
+for target features. QKV totals 4608 outputs and gate plus up totals
+16384, both above the current 4096-output scratch limit. The single-tile
+QKV test below uses different shapes. The draft keeps separate programs
+and persistent weights. No weight conversion or weight copy occurs in
+the measured projection loop. EXEC includes driver synchronization. Packing
+accounts for less than 1% of draft time. Other draft work includes CPU
+operators, barriers and token selection. The profile does not isolate each
+of these costs.
+
+### Buffer lifetime and reproduction
+
+The driver showed three and seven resident programs during the two draft
+runs. Both the three-run prefill series and the subsequent draft series
+finished with zero live, held or cached programs and no firmware restart.
+The system-wide BO counter stayed at 2,666,840,064 bytes across all three
+prefill trials and MiniCPM5, then reached 2,667,626,496 after DFlash2.
+Aurora retains published mappings in a kernel pool even after userspace
+drops every mapping and closes its files. This is about 2.48 GiB of real
+system cost outside process VmHWM. The userspace code reuses eligible
+sizes and cannot reclaim that pool through the current ABI.
+
+Use Rust 1.100.1 with release LTO disabled, eight codegen units and four
+performance cores. Set TARGET and DRAFT to the matching local GGUF files.
+For plain decoding omit DRAFT. The profiling feature adds timing counters
+to the lab build only.
+
+```sh
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
+cargo build --release --locked -p model --features llm-vulkan,ane-profile \
+  --example ane_decode --example vulkan_llm
+OXE_ANE=on target/release/examples/ane_decode "$TARGET" "$DRAFT"
+OXE_ANE=on OXE_ANE_PREFILL=1 target/release/examples/vulkan_llm "$TARGET" 256
+```
+
 ## Phase 4 · Firmware residency, 2026-12-15
 
 The running Aurora driver reported **eight firmware slots** in debugfs
