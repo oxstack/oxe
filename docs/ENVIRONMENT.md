@@ -235,6 +235,8 @@ four-token path. This switch is independent of assembly selection.
 
 ## Image engine (`image-dit`, `image-flow`)
 
+Select image precision by [model ID](IMAGES.md#register-and-serve). The base ID defaults to `:fast`. Use `:strict` for the unpacked FP32 reference or `:turbo` for more approximation. Set `fast_mode = false` in the image entry in `models.toml` for a strict base. LLMs default to strict, 0-ULP lossless decoding.
+
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
 | `OXE_IDEOGRAM_CACHE` | oxn/src/linear/stream.rs | Private writable directory, disabled when unset or empty | Cache accelerated Ideogram dense HMX records across steps and prompts. Allow about 17 GiB per model including the BF16 encoder. Keep source files immutable while in use. Old versions can be removed when idle. | option |

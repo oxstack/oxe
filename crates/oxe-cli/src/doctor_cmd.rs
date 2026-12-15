@@ -208,6 +208,11 @@ fn hardware(r: &mut Report) {
 fn config_tips(cfg: &Config) -> Vec<String> {
     let mut tips = Vec::new();
     for (id, m) in &cfg.models {
+        if m.image() && m.fast_mode {
+            tips.push(format!(
+                "{id} defaults to fast image generation. Use {id}:strict for the FP32 reference."
+            ));
+        }
         if m.image() || m.audio_kind().is_some() {
             continue;
         }

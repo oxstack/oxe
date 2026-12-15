@@ -55,6 +55,7 @@ usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--a
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
+LLMs default to strict. Images default to fast. Use MODEL:strict for reference images.
 GET /props and /_local/status expose the catalog and resident state.
 Audio models serve POST /v1/audio/speech and realtime models also serve WS /v1/realtime.
 POST /v1/audio/transcriptions supports fixture signals only.
@@ -571,7 +572,9 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     };
     let active = match acquired {
         Ok(active) => active,
-        Err(ServeError::Busy) => return busy_response(),
+        Err(error @ (ServeError::Busy | ServeError::InvalidImage(_))) => {
+            return error_response(error)
+        }
         Err(ServeError::Unknown) => {
             return openai_error(
                 StatusCode::NOT_FOUND,
@@ -1648,6 +1651,7 @@ async fn read_body(mut body: Incoming) -> Result<Vec<u8>, ServeError> {
 enum ServeError {
     Busy,
     Unknown,
+    InvalidImage(String),
     Engine(String),
 }
 
@@ -1771,10 +1775,8 @@ struct Host {
     cfg: Config,
     binary: PathBuf,
     models: BTreeMap<String, Model>,
-    /// Maps each configured `:fast` or `:turbo` alias to its base model id (zero-reload routing).
-    route_base: BTreeMap<String, String>,
-    /// Configured `:turbo` aliases that auto-inject `X-Oxe-Mode: turbo` when not set by client.
-    turbo_aliases: BTreeSet<String>,
+    /// Each public ID selects one child configuration and request mode.
+    routes: BTreeMap<String, (String, &'static str)>,
     endpoints: BTreeMap<String, Endpoint>,
     _auths: Vec<ChildAuth>,
     lifecycle: Mutex<Lifecycle>,
@@ -1870,8 +1872,7 @@ impl Host {
             .build()
             .new_agent();
         let mut models = BTreeMap::new();
-        let mut route_base = BTreeMap::new();
-        let mut turbo_aliases = BTreeSet::new();
+        let mut routes = BTreeMap::new();
         let mut endpoints = BTreeMap::new();
         let mut auths = Vec::new();
         // The child runs with a cleared environment. Forward only the harmless base it needs
@@ -1903,23 +1904,14 @@ impl Host {
                 continue;
             }
             let fast_alias = model.resolved_fast_alias(id);
-            if let Some(ref fa) = fast_alias {
-                if cfg.models.contains_key(fa) || route_base.contains_key(fa) {
+            for (alias, mode) in model.routes(id) {
+                if (&alias != id && cfg.models.contains_key(&alias)) || routes.contains_key(&alias)
+                {
                     return Err(format!(
-                        "models.{id}: fast alias {fa:?} collides with another model id"
+                        "models.{id}: {mode} alias {alias:?} collides with another model id"
                     ));
                 }
-                route_base.insert(fa.clone(), id.clone());
-            }
-            let turbo_alias = model.resolved_turbo_alias(id);
-            if let Some(ref ta) = turbo_alias {
-                if cfg.models.contains_key(ta) || route_base.contains_key(ta) {
-                    return Err(format!(
-                        "models.{id}: turbo alias {ta:?} collides with another model id"
-                    ));
-                }
-                route_base.insert(ta.clone(), id.clone());
-                turbo_aliases.insert(ta.clone());
+                routes.insert(alias, (id.clone(), mode));
             }
             let mut environment = base_environment.clone();
             if sisters.contains(id) {
@@ -1942,8 +1934,7 @@ impl Host {
             cfg,
             binary,
             models,
-            route_base,
-            turbo_aliases,
+            routes,
             endpoints,
             _auths: auths,
             lifecycle: Mutex::new(lifecycle),
@@ -1959,16 +1950,12 @@ impl Host {
         })
     }
 
-    fn resolve_base<'a>(&'a self, requested: &'a str) -> Option<&'a str> {
-        if self.models.contains_key(requested) {
-            Some(requested)
-        } else {
-            self.route_base.get(requested).map(String::as_str)
-        }
+    fn resolve_base(&self, requested: &str) -> Option<&str> {
+        self.routes.get(requested).map(|(base, _)| base.as_str())
     }
 
     fn is_turbo_alias(&self, requested: &str) -> bool {
-        self.turbo_aliases.contains(requested)
+        matches!(self.routes.get(requested), Some((_, "turbo")))
     }
 
     fn record_healthy(&self, pid: u32, now: Instant) {
@@ -2061,7 +2048,7 @@ impl Host {
     }
 
     fn models_body(&self) -> Value {
-        let mut data = Vec::with_capacity(self.cfg.models.len() + self.route_base.len());
+        let mut data = Vec::with_capacity(self.routes.len());
         let row = |id: &str, model: &ModelConfig| {
             if let Some(kind) = model.audio_kind() {
                 return json!({"id":id,"object":"model","kind":kind,"created":0,"owned_by":"local","oxe_hints":server::realtime::hints(kind=="realtime",model.model==Path::new("s2-q8-fixture-v1"),model.model.is_absolute())});
@@ -2082,12 +2069,8 @@ impl Host {
             })
         };
         for (id, model) in &self.cfg.models {
-            data.push(row(id, model));
-            if let Some(fa) = model.resolved_fast_alias(id) {
-                data.push(row(&fa, model));
-            }
-            if let Some(ta) = model.resolved_turbo_alias(id) {
-                data.push(row(&ta, model));
+            for (alias, _) in model.routes(id) {
+                data.push(row(&alias, model));
             }
         }
         json!({"object": "list", "data": data})
@@ -2150,7 +2133,9 @@ impl Host {
             let mut model = host.models[&id].clone();
             let manifest = image_flow::images::Manifest::open(&host.cfg.models[&id].model)
                 .map_err(ServeError::Engine)?;
-            let mode = if job.model == id { "strict" } else { "fast" };
+            let (_, mode) = host.routes.get(&job.model).ok_or(ServeError::Unknown)?;
+            job.validate(&manifest, mode)
+                .map_err(ServeError::InvalidImage)?;
             let needed = job.required(&manifest, mode).map_err(ServeError::Engine)?;
             model.required_available_bytes = model.required_available_bytes.max(needed);
             let mut resident = host.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -2550,8 +2535,13 @@ fn prepare_model(
         }
     }
     if model.image() {
+        if !model.fast_mode {
+            arguments.push("--image-strict-default".into());
+        }
         if let Some(alias) = model.resolved_turbo_alias(id) {
             arguments.extend(["--turbo-alias".into(), alias.into()]);
+        } else {
+            arguments.push("--no-image-turbo".into());
         }
     }
     let mut child_environment: BTreeMap<OsString, OsString> = environment
@@ -2626,6 +2616,12 @@ fn openai_error(
 fn error_response(error: ServeError) -> Response<ServeBody> {
     match error {
         ServeError::Busy => busy_response(),
+        ServeError::InvalidImage(message) => openai_error(
+            StatusCode::BAD_REQUEST,
+            message,
+            "invalid_request_error",
+            "invalid_image_request",
+        ),
         ServeError::Unknown => openai_error(
             StatusCode::NOT_FOUND,
             "unknown model".into(),

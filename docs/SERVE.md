@@ -104,9 +104,17 @@ only read one of the two (`ox`, Claude Code) otherwise assume a 1M context.
 The installer starts `oxe-server` directly on Linux. To use the catalog and audio routes,
 run `oxe serve` on a free port. Its discovery response differs from the single engine’s `/props`.
 
-The base text model uses strict decoding by default. Select the advertised `:fast` or
+The base LLM (omitted kind, `kind = "chat"` or `kind = "llm"`) defaults to strict, 0-ULP lossless decoding. Select the advertised `:fast` or
 `:turbo` alias to allow changes to generated tokens. For strict output, use the base
 ID without relaxed mode headers or body options.
+
+For [image generation and edits](IMAGES.md), `kind = "image"` defaults to fast when
+`fast_mode` is omitted or true. The base ID and `:fast` use the same path.
+Choose `:strict` for the unpacked FP32 reference (12 steps for Ideogram)
+or `:turbo` for more approximation. Setting `fast_mode = false` makes the
+base ID strict and disables the automatic `:fast` alias. An explicit
+`fast_alias` still selects fast. Check `GET /v1/models` for configured IDs
+and `oxe.mode` in the image response for the mode used.
 
 ### Warm the first turn
 
