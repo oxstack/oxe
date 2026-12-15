@@ -395,7 +395,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           ulimit -c 0
-          RUST_TEST_THREADS=4 cargo test --release --locked --no-fail-fast -p sched -p oxe-supervisor -p oxe-gpu -p audio-realtime
+          RUST_TEST_THREADS=4 cargo test --release --locked --no-fail-fast -p sched -p oxe-supervisor -p oxe-gpu -p audio-realtime -p oxe-ane
           cargo test --release --locked --no-fail-fast -p kernels-sys -p image-vae
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         # Only main seeds caches: PR and merge-group refs cannot share theirs.

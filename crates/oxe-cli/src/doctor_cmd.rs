@@ -170,6 +170,8 @@ fn hardware(r: &mut Report) {
         "liboxn_skel_v73.so".into(),
         dirs.iter().any(|p| p.join("liboxn_skel_v73.so").is_file()),
     );
+    let (ane, accessible) = oxe_ane::drm::probe();
+    r.accelerators.insert(ane, accessible);
     if let Some(info) = command("vulkaninfo", &["--summary"]) {
         r.accelerators
             .insert("Vulkan".into(), info.contains("deviceName"));

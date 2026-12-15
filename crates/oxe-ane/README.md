@@ -1,0 +1,65 @@
+# oxe-ane
+
+Experimental MIT Rust projection backend for Linux on Apple Silicon. No model
+routes to it by default. The library needs no SDK, Python, Core ML or MLX.
+
+## Run
+
+```sh
+cargo test --locked -p oxe-ane
+cargo run --release -p oxe-ane --example projection -- emu
+oxe doctor
+```
+
+On an already configured Linux machine with a working ANE accelerator node,
+select the matching generation explicitly. Hardware mode fails if the device
+is unavailable. It never prints an emulator measurement as a hardware result.
+
+```sh
+cargo run --release -p oxe-ane --example projection -- h14
+# For M1 use h13
+```
+
+The example compares all eight output rows against an independent dot product
+before timing 100 warm GEMMs. Small integer values keep all partial sums exactly
+representable. This checks layout and dispatch. Qualifying arbitrary FP16
+requires measuring device rounding, reduction order, subnormals and overflow.
+
+## Contract
+
+- `Program::new(chip, k, n, weights)` takes row-major K × N FP16. Reuse
+  the same program or a clone across calls. `AneBackend::gemm` infers M
+  from the input and checks lengths before execution. M rows run serially.
+  K and N each fit one tile. Smaller matrices are zero padded.
+- H13 uses a 512 × 512 tile, 64-byte channel spacing, command and bootstrap
+  BOs and ABI 1 SUBMIT. H14 uses a 256 × 256 tile, dense halfwords in 16 KiB
+  surfaces and six firmware records for ABI 2 LOAD, CREATE and EXEC.
+  `Program::anec` emits the Linux ANEC container around HWX task records and
+  packed constants. The emitter handles these fixed kernels only.
+- `drm::Device` retains one program with its mappings and file description.
+  Replacement and failed submission evict it. Discard all results on error.
+  `with_surfaces` gives direct CPU access to mapped BOs around synchronous
+  dispatch. The M2 driver has private BO handles. No DMA-BUF export or
+  Vulkan synchronization is implemented.
+- On out-of-tree ABI 2 drivers supporting the repeated-call extension,
+  `repeat` accepts 1–16 calls with identical bindings per row. Older drivers
+  may reject or ignore this extension. Aurora reserves this field and the
+  runner rejects repeats there. Callers must verify driver support before
+  measuring repeated-call throughput.
+- `open_or_emu` falls back at device selection. `emu::Emu` defines ordered
+  FP32 accumulation with one ties-even FP16 rounding and canonical NaN.
+  `Emu::int8` provides signed INT8 × INT8 with exact i32 sums for K up to
+  131071. Native INT8 and hardware numerical parity remain unverified.
+- `oxe doctor` checks the device tree, driver and DRM identity without
+  running a workload. An accessible node alone cannot establish correctness.
+
+## Format references
+
+Original Rust implementation. No upstream code, program files or firmware
+are vendored. The tests pin SHA-256 digests of both ANEC prefixes, H14 load
+records and a patterned weight permutation against the
+[H13 and H14 fixtures](https://github.com/joshuaswarren/omarchy-ane/tree/15ccaf35944a01727900356a06be29d94946258b/fixtures).
+The [DRM interface](https://github.com/joshuaswarren/omarchy-ane/blob/15ccaf35944a01727900356a06be29d94946258b/ane/src/uapi/drm/ane_accel.h)
+and [task and weight descriptions](https://github.com/joshuaswarren/mil-hwx-compiler/blob/145478ff6d5fd3e41dbc87e8595fcd496cbf045d/docs/ane/task-descriptors.md)
+describe the two generations. Aurora's in-tree UAPI adds GET_CAPS and reserves
+EXEC padding. Tests pin request values and record sizes on Linux.

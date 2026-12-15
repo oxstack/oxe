@@ -1,0 +1,511 @@
+//! Linux DRM. Each resident owns a file description, including all of its
+//! BO handles. Closing the description reclaims handles even on partial loads.
+use super::*;
+use memmap2::{MmapMut, MmapOptions};
+use std::{
+    fs::{self, File},
+    os::fd::AsRawFd,
+    path::Path,
+};
+
+macro_rules! record {
+    ($name:ident $nr:literal { $($field:ident:$ty:ty),* })=>{
+        #[repr(C)]
+        #[derive(Default)]
+        struct $name { $($field:$ty),* }
+        impl $name {
+            const REQUEST:u32=0xc000_6400 | (size_of::<Self>() as u32)<<16 | $nr;
+            fn call(&mut self,file:&File)->io::Result<()>{
+                // SAFETY: _IOWR size comes from the same repr(C) record. Only
+                // private constructors supply pointers, live through this call.
+                let result=unsafe{libc::ioctl(file.as_raw_fd(),Self::REQUEST as _,self as *mut Self)};
+                if result<0 {Err(io::Error::last_os_error())}else{Ok(())}
+            }
+        }
+    }
+}
+record!(Version 0 {major:i32,minor:i32,patch:i32,name_len:usize,name:usize,date_len:usize,date:usize,desc_len:usize,desc:usize});
+record!(Caps 0x40 {flags:u32,size:u32,abi:u32,family:u32,section:u32,bind:u32,io:u32,pad:u32});
+record!(Alloc 0x41 {handle:u32,pad:u32,size:u64,offset:u64});
+record!(Submit 0x43 {bytes:u64,count:u32,first:u32,handles:[u32;32],bootstrap:u32,pad:u32});
+record!(Load 0x44 {sections:u64,binds:u64,nsections:u32,nbinds:u32,program:u32,pad:u32});
+record!(Create 0x45 {program:u32,procedure:u32});
+record!(Exec 0x46 {program:u32,procedure:u32,priority:u32,timeout:u32,count:u32,batch:u32,bindings:u64});
+record!(Release 0x49 {program:u32,pad:u32,held:u32});
+
+#[repr(C)]
+struct Section {
+    id: u32,
+    handle: u32,
+    size: u64,
+    offset: u64,
+}
+#[repr(C)]
+struct Bind {
+    id: u32,
+    handle: u32,
+    dir: u32,
+    pad: u32,
+    size: u64,
+}
+#[repr(C)]
+struct Port {
+    id: u32,
+    handle: u32,
+    dir: u32,
+    flags: u32,
+    reserved: u64,
+    size: u64,
+}
+
+fn identify(file: &File) -> io::Result<(Chip, bool)> {
+    let mut name = [0u8; 16];
+    let mut v = Version {
+        name_len: name.len(),
+        name: name.as_mut_ptr() as usize,
+        ..Default::default()
+    };
+    v.call(file)?;
+    if !matches!(name.get(..v.name_len), Some(b"ane" | b"ane_t6021")) {
+        return Err(invalid());
+    }
+    let chip = match v.major {
+        1 => Chip::H13,
+        2 => Chip::H14,
+        _ => return Err(invalid()),
+    };
+    let mut caps = Caps::default();
+    match caps.call(file) {
+        Ok(())
+            if caps.size >= 32
+                && caps.abi == v.major as u32
+                && match chip {
+                    Chip::H13 => caps.family == 13,
+                    Chip::H14 => {
+                        caps.family == 14 && (caps.section, caps.bind, caps.io) == (24, 24, 32)
+                    }
+                } =>
+        {
+            Ok((chip, true))
+        }
+        Ok(()) => Err(invalid()),
+        // The out-of-tree ABI predates GET_CAPS.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTTY | libc::EINVAL)) => {
+            Ok((chip, false))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn nodes() -> impl Iterator<Item = std::path::PathBuf> {
+    fs::read_dir("/dev/accel")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()?
+                .strip_prefix("accel")?
+                .parse::<u32>()
+                .ok()?;
+            Some(entry.path())
+        })
+}
+
+fn compatible(data: &[u8]) -> Option<&str> {
+    data.split(|&b| b == 0)
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .find(|s| {
+            matches!(
+                *s,
+                "apple,t8103-ane"
+                    | "apple,t6000-ane"
+                    | "apple,t6001-ane"
+                    | "apple,t6002-ane"
+                    | "apple,t8112-ane"
+                    | "apple,t6020-ane"
+                    | "apple,t6021-ane"
+                    | "apple,t6022-ane"
+            )
+        })
+}
+
+/// Read-only diagnostics. Never allocate a BO, load firmware or submit.
+pub fn probe() -> (String, bool) {
+    let mut status = String::from("Apple ANE");
+    for node in fs::read_dir("/proc/device-tree/soc")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if !node.file_name().to_string_lossy().starts_with("ane@") {
+            continue;
+        }
+        let path = node.path();
+        let data = fs::read(path.join("compatible")).unwrap_or_default();
+        if let Some(s) = compatible(&data) {
+            status.push_str(&format!(" {s}"));
+            if fs::read(path.join("status")).is_ok_and(|s| s.starts_with(b"disabled")) {
+                status.push_str(" disabled")
+            }
+        }
+    }
+    for driver in ["ane", "ane_t6021"] {
+        let dir = Path::new("/sys/bus/platform/drivers").join(driver);
+        if fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".ane"))
+        {
+            status.push_str(&format!(" {driver} bound"));
+        } else if Path::new("/sys/module").join(driver).exists() {
+            status.push_str(&format!(" {driver} loaded"))
+        }
+    }
+    if status.contains("apple,t8112-ane")
+        && !Path::new("/lib/firmware/apple/ane/h14_ane_fw_bia_j4xx.macho").exists()
+    {
+        status.push_str(" (H14 firmware file absent)");
+    }
+    let mut reason = "no accel node".to_string();
+    for path in nodes() {
+        match File::open(&path).and_then(|f| identify(&f)) {
+            Ok((chip, _)) => {
+                return (
+                    format!("{status} {chip:?} {} DRM accessible", path.display()),
+                    true,
+                )
+            }
+            Err(e) => reason = format!("no accessible ANE DRM ({e})"),
+        }
+    }
+    (format!("{status} ({reason})"), false)
+}
+
+struct Bo {
+    handle: u32,
+    map: MmapMut,
+}
+impl Bo {
+    fn new(file: &File, size: usize) -> io::Result<Self> {
+        let mut a = Alloc {
+            size: size as u64,
+            ..Default::default()
+        };
+        a.call(file)?;
+        // SAFETY: fresh private BO mapped only once at the driver's offset.
+        // No slices escape the synchronous CPU access windows between submits.
+        let map = unsafe {
+            MmapOptions::new()
+                .offset(a.offset)
+                .len(size)
+                .map_mut(file)?
+        };
+        Ok(Self {
+            handle: a.handle,
+            map,
+        })
+    }
+}
+
+enum Command {
+    Direct(Box<Submit>),
+    Firmware(Create, [Port; 2]),
+}
+struct Resident {
+    weights: Arc<[f16]>,
+    input: Bo,
+    output: Bo,
+    _resources: Vec<Bo>,
+    command: Command,
+    aurora: bool,
+    file: File,
+}
+impl Drop for Resident {
+    fn drop(&mut self) {
+        if let Command::Firmware(c, _) = &self.command {
+            if !self.aurora {
+                let _ = Release {
+                    program: c.program,
+                    ..Default::default()
+                }
+                .call(&self.file);
+            }
+        }
+    }
+}
+
+impl Resident {
+    fn load(file: File, aurora: bool, p: &Program) -> io::Result<Self> {
+        let size = p.chip.surface_size();
+        let guard = if p.chip == Chip::H14 { 16384 } else { 0 };
+        let input = Bo::new(&file, size + guard)?;
+        let output = Bo::new(&file, size + guard)?;
+        let mut resources = Vec::new();
+        let command = if let Some(records) = hwx::sections(p) {
+            let mut sections = Vec::with_capacity(6);
+            for (id, data) in records {
+                let mut bo = Bo::new(&file, data.len() + guard)?;
+                bo.map[..data.len()].copy_from_slice(&data);
+                sections.push(Section {
+                    id,
+                    handle: bo.handle,
+                    size: data.len() as u64,
+                    offset: 0,
+                });
+                resources.push(bo);
+            }
+            let binds =
+                [(5, input.handle, 0), (4, output.handle, 1)].map(|(id, handle, dir)| Bind {
+                    id,
+                    handle,
+                    dir,
+                    pad: 0,
+                    size: size as u64,
+                });
+            let mut load = Load {
+                sections: sections.as_ptr() as u64,
+                binds: binds.as_ptr() as u64,
+                nsections: 6,
+                nbinds: 2,
+                ..Default::default()
+            };
+            load.call(&file)?;
+            let mut c = Create {
+                program: load.program,
+                procedure: 0,
+            };
+            c.call(&file)?;
+            Command::Firmware(
+                c,
+                binds.map(|b| Port {
+                    id: b.id,
+                    handle: b.handle,
+                    dir: b.dir,
+                    flags: 0,
+                    reserved: 0,
+                    size: b.size,
+                }),
+            )
+        } else {
+            let image = p.anec();
+            let payload = &image[4096..];
+            let mut program = Bo::new(&file, payload.len().next_multiple_of(16384))?;
+            program.map[..payload.len()].copy_from_slice(payload);
+            let mut boot = Bo::new(&file, 16384)?;
+            let first = 628;
+            boot.map[..first].copy_from_slice(&payload[..first]);
+            boot.map[2] = 64;
+            let mut submit = Submit {
+                bytes: first as u64,
+                count: 1,
+                first: first as u32,
+                bootstrap: boot.handle,
+                ..Default::default()
+            };
+            submit.handles[0] = program.handle;
+            submit.handles[4] = output.handle;
+            submit.handles[5] = input.handle;
+            resources.extend([program, boot]);
+            Command::Direct(Box::new(submit))
+        };
+        Ok(Self {
+            file,
+            weights: p.weights.clone(),
+            input,
+            output,
+            _resources: resources,
+            command,
+            aurora,
+        })
+    }
+    fn submit(&mut self, batch: u32) -> io::Result<()> {
+        match &mut self.command {
+            Command::Direct(s) => s.call(&self.file)?,
+            Command::Firmware(c, ports) => {
+                Exec {
+                    program: c.program,
+                    procedure: c.procedure,
+                    priority: 2,
+                    timeout: 5000,
+                    count: 2,
+                    batch: if batch == 1 { 0 } else { batch },
+                    bindings: ports.as_ptr() as u64,
+                }
+                .call(&self.file)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One-entry resident cache. A cloned Program shares identity with its source.
+pub struct Device {
+    chip: Chip,
+    path: std::path::PathBuf,
+    resident: Option<Resident>,
+}
+impl Device {
+    pub fn open(chip: Chip) -> io::Result<Self> {
+        for path in nodes() {
+            if File::options()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .and_then(|f| identify(&f))
+                .is_ok_and(|(c, _)| chip == c)
+            {
+                return Ok(Self {
+                    chip,
+                    path,
+                    resident: None,
+                });
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no accessible matching ANE DRM device",
+        ))
+    }
+    /// Dispatch one projection with direct mapped BO access. Produce the
+    /// input in the chip's native layout. Both mappings start zeroed.
+    /// A batch repeats the same surfaces, never distinct rows.
+    pub fn with_surfaces<T>(
+        &mut self,
+        p: &Program,
+        batch: u32,
+        produce: impl FnOnce(&mut [u8]) -> io::Result<()>,
+        consume: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.chip != p.chip || !(1..=16).contains(&batch) {
+            return Err(invalid());
+        }
+        if !self
+            .resident
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(&r.weights, &p.weights))
+        {
+            self.resident = None;
+            let file = File::options().read(true).write(true).open(&self.path)?;
+            let (chip, aurora) = identify(&file)?;
+            if chip != p.chip {
+                return Err(invalid());
+            }
+            self.resident = Some(Resident::load(file, aurora, p)?);
+        }
+        let r = self.resident.as_mut().unwrap();
+        if batch > 1 && (r.aurora || self.chip != Chip::H14) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let size = p.chip.surface_size();
+        let input = &mut r.input.map[..size];
+        input.fill(0);
+        produce(input)?;
+        r.output.map[..size].fill(0);
+        if let Err(e) = r.submit(batch) {
+            self.resident = None;
+            return Err(e);
+        }
+        consume(&r.output.map[..size])
+    }
+    fn dispatch(&mut self, p: &Program, x: &[f16], y: &mut [f16], batch: u32) -> io::Result<()> {
+        p.check(x, y)?;
+        for (a, b) in x.chunks_exact(p.k).zip(y.chunks_exact_mut(p.n)) {
+            self.with_surfaces(
+                p,
+                batch,
+                |input| {
+                    p.write_row(a, input);
+                    Ok(())
+                },
+                |output| p.unpack_output(output, b),
+            )?;
+        }
+        Ok(())
+    }
+    /// Only for omarchy-ane drivers with the ABI-2 repeated-call extension.
+    /// Each repetition uses identical input/output bindings.
+    pub fn repeat(&mut self, p: &Program, x: &[f16], y: &mut [f16], calls: u32) -> io::Result<()> {
+        self.dispatch(p, x, y, calls)
+    }
+}
+impl AneBackend for Device {
+    fn gemm(&mut self, p: &Program, x: &[f16], y: &mut [f16]) -> io::Result<()> {
+        self.dispatch(p, x, y, 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn contract() {
+        assert_eq!(
+            [
+                Caps::REQUEST,
+                Alloc::REQUEST,
+                Submit::REQUEST,
+                Load::REQUEST,
+                Create::REQUEST,
+                Exec::REQUEST,
+                Release::REQUEST
+            ],
+            [0xc0206440, 0xc0186441, 0xc0986443, 0xc0206444, 0xc0086445, 0xc0206446, 0xc00c6449]
+        );
+        assert_eq!(
+            [size_of::<Section>(), size_of::<Bind>(), size_of::<Port>()],
+            [24, 24, 32]
+        );
+        assert_eq!(std::mem::offset_of!(Exec, bindings), 24);
+        assert_eq!(
+            compatible(b"other\0apple,t8112-ane\0"),
+            Some("apple,t8112-ane")
+        );
+        assert_eq!(compatible(b"apple,t8112-ane-extra\0"), None);
+    }
+
+    #[test]
+    fn cache_identity_batch_guard_and_failed_submit() {
+        let chip = Chip::H14;
+        let p = Program::new(chip, 1, 1, &[f16::ONE]).unwrap();
+        let bo = |handle| Bo {
+            handle,
+            map: MmapMut::map_anon(chip.surface_size()).unwrap(),
+        };
+        let ports = [5, 4].map(|id| Port {
+            id,
+            handle: id,
+            dir: u32::from(id == 4),
+            flags: 0,
+            reserved: 0,
+            size: 16384,
+        });
+        // Anonymous surfaces and a file that cannot accept an EXEC. Reopening
+        // the empty path on an unexpected cache miss also fails distinctly.
+        let mut device = Device {
+            chip,
+            path: Default::default(),
+            resident: Some(Resident {
+                weights: p.weights.clone(),
+                input: bo(5),
+                output: bo(4),
+                _resources: vec![],
+                command: Command::Firmware(Create::default(), ports),
+                aurora: true,
+                file: File::open("/dev/null").unwrap(),
+            }),
+        };
+        let mut out = [f16::ONE];
+        let err = device
+            .repeat(&p.clone(), &[f16::ONE], &mut out, 2)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(device.resident.is_some());
+        let err = device.gemm(&p, &[f16::ZERO], &mut out).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOTTY));
+        assert_eq!(out, [f16::ONE]);
+        assert!(device.resident.is_none());
+    }
+}
