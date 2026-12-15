@@ -5799,6 +5799,16 @@ impl Engine for Qwen4Engine {
                 } else {
                     6
                 };
+                // Qwen4 already adapts a 32K hot prefix. Cutting it a second
+                // time lost useful code proposals and increased verification.
+                let draft_cap = if cfg.fast_vocab_cap
+                    == crate::engine::FastConfig::default_turbo().fast_vocab_cap
+                    && cfg.turbo
+                {
+                    32_768
+                } else {
+                    cfg.fast_vocab_cap
+                };
                 let tau_solo = cfg.moe_prune_tau_solo;
                 self.configure_fast_mode_v2(
                     cfg.relax_delta,
@@ -5809,7 +5819,7 @@ impl Engine for Qwen4Engine {
                     cfg.moe_edge_first,
                     cfg.moe_edge_last,
                     cfg.qsa_top_k,
-                    cfg.fast_vocab_cap,
+                    draft_cap,
                 );
             }
         }

@@ -3940,7 +3940,8 @@ impl<E: Engine> Worker<E> {
                 && p.fast_mode.is_fast()
                 && n >= 256
                 && max_d > 0
-                && self.engine.probe_prompt_copy()
+                && (self.engine.probe_prompt_copy()
+                    || (n_cached == n && self.engine.neural_copy_rounds().is_some()))
             {
                 COPY_PROBE
             } else {

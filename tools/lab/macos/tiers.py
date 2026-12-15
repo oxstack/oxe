@@ -59,6 +59,8 @@ def measure(body, mode, case):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", choices=("mini", "qwen", "nano"))
+    parser.add_argument("--first", choices=MODES, default="strict",
+                        help="rotate tier order to balance repeated runs")
     parser.add_argument("--medians", nargs=3, type=Path, help="report three saved passes offline")
     parser.add_argument("source", nargs="?", type=Path, help="workspace_sam.rs from v0.5.18")
     parser.add_argument("output", nargs="?", type=Path, help="new JSON file for measurements and responses")
@@ -77,13 +79,18 @@ def main():
     prompts = json.loads((NOTES / base["manifest"]).read_text())["prompts"]
     rows = []
     with args.output.open("x") as out:
-        for mode in MODES:
+        start = MODES.index(args.first)
+        for mode in MODES[start:] + MODES[:start]:
             for ref in refs:
                 case = ref["case"]
                 body = request_body(prompts, source.decode(), case, mode)
                 if mode == "strict" and sha(body) != ref["request_sha256"]:
                     raise ValueError(f"Request hash mismatch for {case}")
                 rows.append(measure(body, mode, case))
+        # Store in canonical order while retaining actual run order.
+        for index, row in enumerate(rows):
+            row["sequence"] = index
+        rows.sort(key=lambda row: MODES.index(row["mode"]))
         json.dump(rows, out, indent=2)
         out.write("\n")
 

@@ -2687,20 +2687,16 @@ impl Engine for OxeEngine {
         self.sam_scope = scope;
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
-        // Loop 1 is already deferred. On long histories the dense target
-        // gains nothing from router pruning and a relaxed neural correction
-        // can invalidate a whole workspace continuation. Limit draft work only.
+        // This dense model gains nothing from router pruning. Substitutions
+        // broke both short imports and long workspace copies. Bound only the
+        // static draft head and retain exact split-loop target decisions.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(cfg) = mode.config() {
-            if cfg.loop1_deferred
-                && self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify)
-                && (self.eng.pos() >= 512 || !cfg.turbo)
-            {
+            if cfg.loop1_deferred && self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify) {
                 self.configure_fast_mode_v2(model::engine::FastModeV2Config {
-                    fast_vocab_cap: if cfg.turbo {
-                        cfg.fast_vocab_cap
-                    } else {
-                        32_768
+                    fast_vocab_cap: match cfg.fast_vocab_cap {
+                        0 if !cfg.turbo => 32_768,
+                        cap => cap,
                     },
                     ..model::engine::FastModeV2Config::strict()
                 });
