@@ -132,16 +132,19 @@ kernel void attend(device const Block *q, device const Block *kv, device float *
     threadgroup float peaks[4];
     float peak = -INFINITY;
     uint n = b.x + p.y + 1;
-    for (uint j = group; j < n; j += b.w) {
-        float score = 0;
-        for (uint i = 0; i < 4; ++i) {
-            device const Block &key = kv[j * 4 + i];
-            int sum = simd_sum(int(q[i].code[lane]) * int(key.code[lane]));
-            score = fma(float(sum),float(q[i].scale)*float(key.scale),score);
+    // Assign whole score tiles without changing softmax or PV reduction order.
+    for (uint start = group * 256; start < n; start += 256 * b.w) {
+        for (uint j = start; j < min(start + 256, n); ++j) {
+            float score = 0;
+            for (uint i = 0; i < 4; ++i) {
+                device const Block &key = kv[j * 4 + i];
+                int sum = simd_sum(int(q[i].code[lane]) * int(key.code[lane]));
+                score = fma(float(sum),float(q[i].scale)*float(key.scale),score);
+            }
+            score *= rsqrt(128.f);
+            if (lane == 0) scores[j] = score;
+            peak = max(peak,score);
         }
-        score *= rsqrt(128.f);
-        if (lane == 0) scores[j] = score;
-        peak = max(peak,score);
     }
     if (lane == 0) peaks[group] = peak;
     threadgroup_barrier(mem_flags::mem_threadgroup);

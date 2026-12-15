@@ -16,8 +16,7 @@
 // activation quantised once per distinct vec_dot_type (fuse_quant_rows / fuse_matvec_rows of flash_fuse_ffn.inc);
 // elementwise ops use the op's own formula (libm expf / log1pf; ggml_vec_silu_f32 with chunk bounds on multiples of 4);
 // the rms / l2 reductions run one thread per row, a sequential double sum in element order. ssm_conv is the
-// ggml_compute_forward_ssm_conv_f32 loop with fmaf (sumf = fma(s, c, sumf) from 0.0f, tap order). No add of two
-// products is written, so no FMA contraction question arises outside ssm_conv.
+// ggml_compute_forward_ssm_conv_f32 loop in tap order (see gdn_conv_step).
 //
 // Routing predicate (fuse_matvec_ok, flash_fuse_ffn.inc): nrows == 1 types, or nt odd for nrows == 2 types. Additionally
 // nt <= GDN_MAX_NT (= 7): the tiled kernel of production starts at nt >= 8 for K-quant weights (flash_fuse_hc.inc notes).
@@ -47,7 +46,7 @@
 //     S2  (a) conv input per channel: cin[ch][0..2] = conv state (old values), cin[ch][3+t] = qkv[t][ch]
 //         (b) per (token, head): beta = sigmoid(braw), gate = softplus(araw + dt[h]) * a[h]                | barrier 3
 //         The old conv state is read only in S2.
-//     S3  ssm_conv per channel (fmaf chain) -> g_gdn_craw; conv state write: state[ch][j] = cin[ch][nt + j]  | barrier 4
+//     S3  ssm_conv per channel -> g_gdn_craw; conv state write: state[ch][j] = cin[ch][nt + j]  | barrier 4
 //         (the write is after barrier 3, i.e. after every thread's read of the old state)
 //     S4  silu over the flat nt*CONV_CH array, chunk bounds multiples of 4 -> conv region                    | barrier 5
 //     S5  q / k rows (2 * SSM_KH * nt): rms_norm with eps EPS/128, then * (1/sqrt(128)), one thread per row
@@ -129,6 +128,17 @@ inline float gdn_rms_scale(const float * x, int64_t n, float eps) {
 }
 
 // Matvec output rows are computed with fuse_matvec_rows (flash_fuse_ffn.inc): out[t * ldo + r] for r in [r0, r1).
+
+// Both Darwin ggml archives vectorize the four products (fmul.4s), then
+// accumulate lanes with ordered scalar fadds. Linux ggml contracts each tap.
+inline float gdn_conv_step(float x, float weight, float sum) {
+#if defined(__APPLE__)
+#pragma clang fp contract(off)
+    return sum + x * weight;
+#else
+    return fmaf(x, weight, sum);
+#endif
+}
 
 // The P3 custom op. src: see the header comment.
 void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
@@ -407,7 +417,7 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
     bar->wait(ith, nth); // barrier 3
 
-    // S3: ssm_conv (ggml_compute_forward_ssm_conv_f32: sumf = fma(s, c, sumf) from 0.0f, taps in order), and the
+    // S3: ssm_conv in tap order, and the
     // conv state write (GDN.20) when !save_cin: state[ch][j] = cin[ch][nt + j].
     const bool is_tree_sc = (bar && bar->tree_active && *bar->tree_active && bar->tree_conv_tap);
     fuse_split(conv_ch, ith, nth, 1, lo, hi);
@@ -419,11 +429,11 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             if (is_tree_sc) {
                 const int32_t * tp = bar->tree_conv_tap[t];
                 for (int64_t i0 = 0; i0 < SSM_CONV; ++i0) {
-                    sumf = fmaf(c[tp[i0]], wt[i0], sumf);
+                    sumf = gdn_conv_step(c[tp[i0]], wt[i0], sumf);
                 }
             } else {
                 for (int64_t i0 = 0; i0 < SSM_CONV; ++i0) {
-                    sumf = fmaf(c[t + i0], wt[i0], sumf);
+                    sumf = gdn_conv_step(c[t + i0], wt[i0], sumf);
                 }
             }
             g_gdn_craw[t * conv_ch + ch] = sumf;
@@ -869,7 +879,8 @@ int fg_selftest_fuse_gdn(int nth) {
             ggml_build_forward_expand(gr, ggml_cpy(ctx, ctail, cdst));
         }
         // conv output and the q / k / v views
-        ggml_tensor * silu_r = ggml_silu(ctx, ggml_ssm_conv(ctx, cin, conv1d));
+        ggml_tensor * raw_r = ggml_ssm_conv(ctx, cin, conv1d);
+        ggml_tensor * silu_r = ggml_silu(ctx, raw_r);
         const size_t rowC = ggml_row_size(GGML_TYPE_F32, C);
         ggml_tensor * q_r = gdn_ref_l2(ctx, ggml_view_4d(ctx, silu_r, D, SSM_KH, nt, 1, ggml_row_size(GGML_TYPE_F32, D),
                                                          rowC, rowC * nt, 0));
@@ -935,6 +946,11 @@ int fg_selftest_fuse_gdn(int nth) {
             return 1;
         }
 
+        // Compare both contiguous intermediates before checking normalized Q/K.
+        const size_t conv_bytes = (size_t) (C * nt) * sizeof(float);
+        const float * silu_f = (const float *) f->data + gdn_pre_layout(nt, NV).conv;
+        const bool ok_raw = std::memcmp(raw_r->data, g_gdn_craw, conv_bytes) == 0;
+        const bool ok_silu = std::memcmp(silu_r->data, silu_f, conv_bytes) == 0;
         const bool ok_q = gdn_same_bits(q_r, q_f);
         const bool ok_k = gdn_same_bits(k_r, k_f);
         const bool ok_v = gdn_same_bits(v_r, v_f);
@@ -947,11 +963,12 @@ int fg_selftest_fuse_gdn(int nth) {
         const bool ok_n = gdn_same_bits(ns_r, ns_f);
         const bool ok_l = gdn_same_bits(lin_r, lin_f);
         const bool ok_cin = !cs.verify || gdn_same_bits(ggml_view_2d(ctx, cin, GDN_NS + nt, C, cin->nb[1], 0), cin_f);
-        const bool ok = ok_q && ok_k && ok_v && ok_g && ok_b && ok_z && ok_c && ok_s && ok_o && ok_n && ok_l && ok_cin;
+        const bool ok = ok_raw && ok_silu && ok_q && ok_k && ok_v && ok_g && ok_b && ok_z && ok_c && ok_s && ok_o && ok_n && ok_l && ok_cin;
         std::fprintf(stderr,
                      "fg_selftest_fuse_gdn nth %d tokens %d (embd %d vh %d ver %d): bitwise %d "
-                     "(q %d k %d v %d gate %d beta %d z %d conv %d ssm %d gdn %d ns %d lin %d cin %d)\n",
-                     nth, (int) nt, (int) embd, (int) NV, (int) cs.verify, (int) ok, (int) ok_q, (int) ok_k, (int) ok_v,
+                     "(raw %d silu %d q %d k %d v %d gate %d beta %d z %d conv %d ssm %d gdn %d ns %d lin %d cin %d)\n",
+                     nth, (int) nt, (int) embd, (int) NV, (int) cs.verify, (int) ok,
+                     (int) ok_raw, (int) ok_silu, (int) ok_q, (int) ok_k, (int) ok_v,
                      (int) ok_g, (int) ok_b, (int) ok_z, (int) ok_c, (int) ok_s, (int) ok_o, (int) ok_n, (int) ok_l, (int) ok_cin);
         if (!ok) ++fails;
 
