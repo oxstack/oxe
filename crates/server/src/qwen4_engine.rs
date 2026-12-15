@@ -2523,6 +2523,7 @@ fn graph_passes(tokens: &[u32], npu: bool) -> std::slice::Chunks<'_, u32> {
 pub struct Qwen4Engine {
     // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
+    profile_graph: bool,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     #[cfg(feature = "flash-npu")]
     _npu: Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
@@ -3144,7 +3145,9 @@ impl Qwen4Engine {
         // Only overlap shexp ahead of routed experts when residency < 90% (frequent NVMe misses);
         // at >= 90% residency, zero-barrier FG_FUSE_COMB is faster.
         let overlap_shexp = experts.as_ref().is_some_and(|e| e.quota_per_layer < 230);
+        let profile_graph = std::env::var("OXE_QWEN4_PROFILE").as_deref() == Ok("1");
         ctx.set_options(&FgOptions {
+            profile: i32::from(profile_graph),
             shexp_first: i32::from(overlap_shexp),
             batch_min_tokens: if experts.is_some() { 1 } else { 0 },
             rs_view: 1,
@@ -3259,7 +3262,9 @@ impl Qwen4Engine {
             threads_batch,
             logits: vec![0.; qwen4exp::model::N_VOCAB],
             logits_dirty_row: None,
-            state_id,
+            profile_graph,
+            // Per-node dispatch bypasses the normal executor. Keep diagnostic KV private.
+            state_id: if profile_graph { None } else { state_id },
             arith_id,
             spec_enabled: spec_depth > 0,
             mtp,
@@ -3545,6 +3550,10 @@ impl Qwen4Engine {
             return Err(EngineError("invalid Qwen4 token or context extent".into()));
         }
         let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
+        let profile = self.profile_graph && tokens.len() >= 16;
+        if profile {
+            self.ctx.profile_reset();
+        }
         let mut passes = graph_passes(tokens, self.npu_active()).peekable();
         while let Some(pass) = passes.next() {
             let last = passes.peek().is_none();
@@ -3553,6 +3562,14 @@ impl Qwen4Engine {
                 quiet || !last,
                 if last { winner.take() } else { None },
             )?;
+        }
+        if profile {
+            eprintln!(
+                "qwen4-profile tokens={} {:?}",
+                tokens.len(),
+                self.ctx.profile()
+            );
+            self.ctx.profile_reset();
         }
         Ok(())
     }

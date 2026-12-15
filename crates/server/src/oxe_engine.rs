@@ -798,6 +798,15 @@ impl OxeEngine {
         if let Some(s) = self.eng.npu_prefill_stats() {
             // Cumulative backend intervals can overlap across sessions.
             if std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
+                if let Some(p) = self.eng.prefill_profile() {
+                    eprintln!(
+                        "oxe-server: prefill-profile {}",
+                        serde_json::json!({
+                            "threads": p.threads, "phases": p.names, "work_s": p.work_s,
+                            "wait_s": p.wait_s, "sub_phases": p.sub_names, "sub_s": p.sub_s
+                        })
+                    );
+                }
                 if let Some(a) = &s.accelerator {
                     eprintln!(
                         "oxe-server: npu-profile {}",

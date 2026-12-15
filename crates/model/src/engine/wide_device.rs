@@ -15,6 +15,27 @@ fn row(logits: &[f32]) -> [u8; 32] {
     digest(logits.iter().map(|x| x.to_bits()))
 }
 
+// Softmax KL in nats. Only retain the first CPU row per stream so the
+// diagnostic stays bounded even with a large vocabulary.
+fn kl(reference: &[f32], trial: &[f32]) -> f64 {
+    assert_eq!(reference.len(), trial.len());
+    let log_z = |xs: &[f32]| {
+        let max = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        max + xs.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln()
+    };
+    let (a, b) = (log_z(reference), log_z(trial));
+    let result = reference
+        .iter()
+        .zip(trial)
+        .map(|(&x, &y)| {
+            let log_p = x as f64 - a;
+            log_p.exp() * (log_p - (y as f64 - b))
+        })
+        .sum::<f64>();
+    assert!(result.is_finite());
+    result
+}
+
 #[test]
 #[ignore = "requires MOON_MODEL, attended v73 and 12 Oryon cores"]
 fn wide_device_parity() {
@@ -56,6 +77,7 @@ fn wide_device_parity() {
     let starts: Vec<u32> = (1000..1032).collect();
     let mut ids = vec![vec![]; 32];
     let mut rows = vec![vec![]; 32];
+    let mut first_rows = Vec::new();
     let mut serial = Duration::ZERO;
     for (s, &start) in starts.iter().enumerate() {
         eng.reset();
@@ -64,6 +86,10 @@ fn wide_device_parity() {
             let now = Instant::now();
             token = eng.step(&pool, token);
             serial += now.elapsed();
+            if ids[s].is_empty() {
+                assert!(eng.logits().len() <= 262_144);
+                first_rows.push(eng.logits().to_vec());
+            }
             ids[s].push(token);
             rows[s].push(row(eng.logits()));
         }
@@ -83,7 +109,8 @@ fn wide_device_parity() {
     eng.enable_npu_prefill(&g, &sha, Box::new(device), cfg, &cpus)
         .unwrap();
     eng.batch_npu = true;
-    eng.batch_probe_half_tile = true;
+    eng.batch_probe_quarter_tile = true;
+    let mut singles = std::collections::HashMap::new();
     for (b, width) in [
         (1, 1),
         (8, 1),
@@ -99,19 +126,14 @@ fn wide_device_parity() {
             let mut slots: Vec<_> = (0..b).map(|_| eng.alloc_slot_kv().unwrap()).collect();
             let mut got = vec![vec![]; b];
             let mut hashes = vec![vec![]; b];
+            let mut max_kl = 0_f64;
             let mut elapsed = Duration::ZERO;
             let before = eng.npu_prefill_stats().unwrap().verify_calls;
             for i in (0..8).step_by(width) {
-                // Width one is free-running. Wider calls replay identical serial inputs.
+                // Teacher-force both widths so a changed winner cannot alter later inputs.
                 let inputs: Vec<_> = (0..b)
                     .map(|s| {
-                        let first = if i == 0 {
-                            starts[s]
-                        } else if width == 1 {
-                            got[s][i - 1]
-                        } else {
-                            ids[s][i - 1]
-                        };
+                        let first = if i == 0 { starts[s] } else { ids[s][i - 1] };
                         std::iter::once(first)
                             .chain(ids[s][i..i + width - 1].iter().copied())
                             .collect::<Vec<_>>()
@@ -131,6 +153,9 @@ fn wide_device_parity() {
                 elapsed += now.elapsed();
                 for s in 0..b {
                     let lanes = s * width..(s + 1) * width;
+                    if i == 0 {
+                        max_kl = max_kl.max(kl(&first_rows[s], eng.logits_lane(lanes.start)));
+                    }
                     got[s].extend_from_slice(&out.argmax[lanes.clone()]);
                     for j in lanes {
                         hashes[s].push(row(eng.logits_lane(j)));
@@ -168,7 +193,27 @@ fn wide_device_parity() {
                 "B={b} w={width} hmx={hmx} calls={calls} rate={rate:.2} streams={matched} \
                  rows={equal} ids={id_hash:x} logits={logit_hash:x}"
             );
-            assert_eq!(calls > 0, hmx && b * width >= 16);
+            assert_eq!(calls > 0, hmx && b * width >= 8);
+            if calls > 0 && b >= 8 {
+                if width == 1 {
+                    singles.insert(b, (got, hashes));
+                } else {
+                    let (one, bits) = &singles[&b];
+                    let winners = got
+                        .iter()
+                        .flatten()
+                        .zip(one.iter().flatten())
+                        .filter(|(x, y)| x == y)
+                        .count();
+                    let exact = hashes
+                        .iter()
+                        .flatten()
+                        .zip(bits.iter().flatten())
+                        .filter(|(x, y)| x == y)
+                        .count();
+                    eprintln!("resident B={b} matched_ids={winners} matched_rows={exact} total={} max_first_kl={max_kl:.8}", 8*b);
+                }
+            }
             if calls == 0 {
                 assert_eq!(matched, b);
                 assert_eq!(equal, 8 * b);

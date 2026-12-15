@@ -3913,6 +3913,8 @@ struct Inner {
 }
 
 pub(crate) struct Prefill {
+    /// Stage both descriptor tables before ringing the doorbell on full-pass sessions.
+    pub(crate) resident_moe: bool,
     cfg: Config,
     ctx: Arc<NpuCtx>,
     pd_usage: Arc<PdUsage>,
@@ -6473,6 +6475,7 @@ impl Prefill {
             pd_usage,
             vtcm_bytes,
             cmd_bufs,
+            resident_moe: std::env::var("OXE_NPU_RESIDENT_MOE").as_deref() == Ok("1"),
             attn_supported,
             attn_v2_supported,
             attn_mode,
@@ -6988,6 +6991,24 @@ impl Prefill {
         }
         drop(s);
         usize::from(self.launch_moe_ffn_on(session, args).is_ok())
+    }
+
+    /// Submit two fully staged banks as one physical job. MoeDispatch::complete
+    /// posts one result per bank even on a DSP error. No job means no drains.
+    pub(crate) fn launch_bank_pair(
+        &self,
+        session: usize,
+        first: oxn::MoeFfnArgs,
+        second: oxn::MoeFfnArgs,
+    ) -> WaveLaunch {
+        debug_assert!(self.moe_pass_enabled(session));
+        let job = MoeDispatch {
+            session,
+            first,
+            split: None,
+            next_bank: Some(second),
+        };
+        WaveLaunch::new(usize::from(self.enqueue_moe(job).is_ok()), 1)
     }
 
     /// Number of FIFO completions to consume for an already staged wave.
@@ -9591,6 +9612,7 @@ mod tests {
             pd_usage,
             vtcm_bytes: 8 << 20,
             cmd_bufs,
+            resident_moe: false,
             attn_supported: false,
             attn_v2_supported: false,
             attn_mode: NpuAttnMode::Off,
@@ -16651,6 +16673,7 @@ mod tests {
             pd_usage,
             vtcm_bytes: 8 << 20,
             cmd_bufs,
+            resident_moe: false,
             attn_supported: false,
             attn_v2_supported: false,
             attn_mode: NpuAttnMode::Off,
