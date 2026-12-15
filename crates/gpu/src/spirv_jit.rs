@@ -27,8 +27,12 @@ pub(super) const V: u32 = K + 1024 * BATCH;
 pub(super) const G: u32 = V + 1024 * BATCH;
 pub(super) const A: u32 = G + 4096 * BATCH;
 pub(super) const R: u32 = A + 6144 * BATCH;
-pub(super) const H: u32 = R + 3072 * BATCH;
-pub(super) const SCORES: u32 = H + 10752 * BATCH;
+// The attention output projection consumes A before the FFN gate/up
+// dispatch. Its barrier retires all attention readers before H reuses
+// their scratch. Keep X, Y, R and the router live across the FFN.
+pub(super) const H: u32 = R - 10752 * BATCH;
+const _: () = assert!(H >= Q && H != K && H != V && H != G && H != A);
+pub(super) const SCORES: u32 = R + 3072 * BATCH;
 pub(super) const PICKS: u32 = SCORES + 160 * BATCH;
 // At most one partially occupied tile per expert.
 const COUNTS: u32 = PICKS + 32 * BATCH;
