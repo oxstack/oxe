@@ -1077,6 +1077,9 @@ impl Backend for Device {
         (self.query_info_caps() & crate::CAP_BATCH) != 0
     }
 
+    fn supports_gemm_w4a8(&mut self) -> bool {
+        self.query_info_caps() & crate::CAP_GEMM_W4A8 != 0
+    }
     fn supports_w8a8(&mut self) -> bool {
         (self.query_info_caps() & crate::CAP_GEMM_W8A8) != 0
     }

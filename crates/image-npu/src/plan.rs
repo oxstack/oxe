@@ -894,14 +894,18 @@ pub fn ideogram46(format: ImageFormat, vtcm: usize) -> Result<Vec<Window>, Strin
         ] {
             let bytes = match format {
                 ImageFormat::Fp16 => 2 * k * o,
-                // W4 groups are expanded to the dense W8 ABI at placement.
+                // Expanded records still need the full W8 VTCM budget.
                 ImageFormat::W4A8 | ImageFormat::W8A8 => {
                     if oxn::w8a8_vtcm_min(k as u32, 128, oxn::W8A8_F_X_TILES | oxn::W8A8_F_YCOL)
                         > vtcm
                     {
                         return Err("W8A8 VTCM limit".into());
                     }
-                    oxn::w8a8_weight_bytes(o as u32, k as u32, 128)
+                    if format == ImageFormat::W4A8 {
+                        o / 32 * (k / 128) * oxn::w4a8_kblk_col_bytes(128)
+                    } else {
+                        oxn::w8a8_weight_bytes(o as u32, k as u32, 128)
+                    }
                 }
             };
             block.push(Linear {

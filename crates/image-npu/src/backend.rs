@@ -513,32 +513,19 @@ impl<'a, D: LinearDevice> WindowedRunner<'a, D> {
     }
 }
 
-struct Rows(Vec<f32>, usize, bool);
+struct Rows(Vec<f32>, usize);
 impl oxn::linear::WeightRows for Rows {
     fn shape(&self) -> (usize, usize) {
         (self.0.len() / self.1, self.1)
     }
     fn read_row(&self, i: usize, out: &mut [f32]) -> Result<(), String> {
         out.copy_from_slice(&self.0[i * self.1..][..self.1]);
-        if self.2 {
-            // The dense v73 ABI has W8 records. Round to symmetric W4
-            // groups before expansion into those records, one row at a time.
-            for group in out.chunks_mut(128) {
-                let scale = group.iter().map(|x| x.abs()).fold(0f32, f32::max) / 7.;
-                if scale > 0. {
-                    for v in group {
-                        *v = (*v / scale).round_ties_even() * scale
-                    }
-                }
-            }
-        }
         Ok(())
     }
 }
 pub(crate) struct HmxWindow {
     order: Vec<crate::plan::Linear>,
     window: oxn::linear::stream::Window,
-    w4: bool,
 }
 impl HmxWindow {
     pub fn new(
@@ -552,12 +539,15 @@ impl HmxWindow {
             .collect();
         Ok(Self {
             order,
-            window: oxn::linear::stream::Window::new(
-                dev,
-                format == crate::plan::ImageFormat::Fp16,
-                cache,
-            )?,
-            w4: format == crate::plan::ImageFormat::W4A8,
+            window: if format == crate::plan::ImageFormat::W4A8 {
+                oxn::linear::stream::Window::new_w4(dev, 128, cache)?
+            } else {
+                oxn::linear::stream::Window::new(
+                    dev,
+                    format == crate::plan::ImageFormat::Fp16,
+                    cache,
+                )?
+            },
         })
     }
     pub fn project(
@@ -587,7 +577,7 @@ impl HmxWindow {
                 if w.len() != k * o {
                     return Err("invalid image weights".into());
                 }
-                Ok(Rows(w, k, self.w4))
+                Ok(Rows(w, k))
             },
             cancel,
         )

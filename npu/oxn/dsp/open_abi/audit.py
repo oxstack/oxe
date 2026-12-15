@@ -21,7 +21,7 @@ drivers = re.compile(
 workers = re.compile(
     r"execute|roof_worker|native_dequant_worker|oxn_q4k_worker|"
     r"gemm_(deq_worker|swiglu_worker)|(?:gemm|moe)_deq_(lut4|q[456]k)_loop|"
-    r"oxn_hvx_w8a8_.*|w8a8_(prep|combine)_worker|"
+    r"oxn_hvx_w8a8_.*|w8a8_(prep|combine)_worker|dense_unpack_worker|"
     r"moe_(repack|swiglu_rect|deq)_work(?:er)?|moe_swiglu_tile_hvx|"
     r"moe_w4a8_.*(?:_work|_worker|_hvx|_quad|_ub)|"
     r"hc_(silu|w8_deq|pregated_step)_worker|oxn_hc_pre_gated_tile|"

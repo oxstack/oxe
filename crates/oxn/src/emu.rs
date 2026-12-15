@@ -691,6 +691,9 @@ impl Backend for Emu {
         (self.moe_caps & CAP_BATCH) != 0
     }
 
+    fn supports_gemm_w4a8(&mut self) -> bool {
+        self.moe_caps & crate::CAP_GEMM_W4A8 != 0
+    }
     fn supports_w8a8(&mut self) -> bool {
         (self.moe_caps & CAP_GEMM_W8A8) != 0
     }
@@ -1816,7 +1819,17 @@ impl Backend for Emu {
 
         let tab = &self.sessions[session];
         let (t, k, o, k_blk) = (a.t as usize, a.k as usize, a.o as usize, a.k_blk as usize);
-        let wlen = w8a8_weight_bytes(a.o, a.k, a.k_blk) as u64;
+        let w4 = a.flags & crate::W8A8_F_W4 != 0;
+        if w4 && (self.moe_caps & crate::CAP_GEMM_W4A8 == 0 || !matches!(a.k_blk, 64 | 128)) {
+            return Err("unsupported dense W4A8 group or capability".into());
+        }
+        let wlen = if w4 {
+            u64::from(a.k / a.k_blk)
+                * u64::from(a.o / 32)
+                * crate::w4a8_kblk_col_bytes(a.k_blk) as u64
+        } else {
+            w8a8_weight_bytes(a.o, a.k, a.k_blk) as u64
+        };
         let xlen = 2u64
             .checked_mul(t as u64)
             .and_then(|v| v.checked_mul(k as u64))
@@ -1877,11 +1890,14 @@ impl Backend for Emu {
 
         let nkt = k / 32;
         let nkb = k / k_blk;
-        let nkt_blk = k_blk / 32;
         let not = o / 32;
         let nrt = t / 32;
-        let rec_bytes = w8a8_kblk_col_bytes(a.k_blk);
-        let wt_bytes = nkt_blk * W8A8_WT_TILE_BYTES;
+        let rec_bytes = if w4 {
+            crate::w4a8_kblk_col_bytes(a.k_blk)
+        } else {
+            w8a8_kblk_col_bytes(a.k_blk)
+        };
+        let wt_bytes = rec_bytes - crate::W8A8_META_BYTES;
 
         let cap = if a.vtcm_cap == 0 {
             self.vtcm
@@ -2008,7 +2024,12 @@ impl Backend for Emu {
                     );
                     for kk in 0..k_blk {
                         let idx = (kk / 32) * W8A8_WT_TILE_BYTES + w8a8_wt_byte_idx(kk % 32, nl);
-                        qw[n * k_blk + kk] = (rec[idx] as i8) as i32;
+                        qw[n * k_blk + kk] = if w4 {
+                            let byte = rec[(idx / 256) * 128 + idx % 128];
+                            i32::from((byte >> ((idx / 128 % 2) * 4)) & 15) - 8
+                        } else {
+                            (rec[idx] as i8) as i32
+                        };
                     }
                 }
             }
@@ -2439,6 +2460,88 @@ mod tests {
     fn read_u16(buf: &Buf, byte_off: usize, count: usize) -> Vec<u16> {
         let s = unsafe { std::slice::from_raw_parts(buf.ptr.add(byte_off), 2 * count) };
         (0..count).map(|i| u16_at(s, 2 * i)).collect()
+    }
+
+    // Isolate the packed transport from the existing Vhf vs scalar
+    // activation and epilogue rounding. Compare all output bits on each backend.
+    fn check_dense_w4_records(dev: &mut dyn Backend) {
+        assert!(dev.supports_gemm_w4a8());
+        let (t, k, o) = (96, 512, 544);
+        let x = dev.alloc(0, round_up(t * k * 2)).unwrap();
+        let y = dev.alloc(0, round_up(t * o * 2)).unwrap();
+        let w = dev.alloc(0, round_up(o * k * 2)).unwrap();
+        let mut seed = 817;
+        let input: Vec<_> = (0..t * k)
+            .map(|_| f32_to_half(rand_f(&mut seed, 1.)))
+            .collect();
+        write_u16(&x, 0, &input);
+        for g in [64, 128] {
+            let bytes = crate::w4a8_kblk_col_bytes(g);
+            let mut packed = vec![0; bytes * (k / g as usize) * (o / 32)];
+            let mut expanded = vec![];
+            for rec in packed.chunks_exact_mut(bytes) {
+                for n in 0..32 {
+                    let data: Vec<_> = (0..g).map(|_| rand_f(&mut seed, 0.25)).collect();
+                    crate::wfmt::pack_w4a8_record_row(rec, n, &data);
+                }
+                for block in rec[..bytes - 256].as_chunks::<128>().0 {
+                    for shift in [0, 4] {
+                        expanded
+                            .extend(block.iter().map(|b| ((b >> shift) & 15u8).wrapping_sub(8)));
+                    }
+                }
+                expanded.extend_from_slice(&rec[bytes - 256..]);
+            }
+            let mut run = |data: &[u8], flag| {
+                let words: Vec<_> = data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .collect();
+                write_u16(&w, 0, &words);
+                dev.gemm_w8a8(
+                    0,
+                    &GemmW8a8Args {
+                        x_slot: x.slot,
+                        w_slot: w.slot,
+                        y_slot: y.slot,
+                        t: t as u32,
+                        k: k as u32,
+                        o: o as u32,
+                        k_blk: g,
+                        flags: W8A8_F_X_TILES | W8A8_F_YCOL | W8A8_F_2PASS | flag,
+                        shift_plus_1: if g == 64 { 2 } else { 3 },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                read_u16(&y, 0, t * o)
+            };
+            let expected = run(&expanded, 0);
+            assert!(expected.iter().any(|&v| v != 0));
+            let actual = run(&packed, crate::W8A8_F_W4);
+            assert_eq!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .filter(|(a, b)| **a != *b)
+                    .count(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn dense_w4_matches_expanded_records() {
+        check_dense_w4_records(&mut Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL));
+    }
+
+    #[cfg(feature = "device")]
+    #[test]
+    #[ignore = "requires v73 with dense W4A8"]
+    fn dense_w4_matches_expanded_records_live() {
+        check_dense_w4_records(&mut crate::device::Device::open(1).unwrap());
     }
 
     mod wave16;
