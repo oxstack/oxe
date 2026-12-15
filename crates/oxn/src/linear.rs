@@ -3347,19 +3347,7 @@ fn pick_c_dense(vtcm: usize, t_pad: usize, kc: usize, o: usize, fmt: DenseWFmt) 
     pick_c_dense_with_r(vtcm, t_pad, kc, o, fmt, false).0
 }
 
-#[allow(dead_code)]
-fn pick_c_with_r(
-    vtcm: usize,
-    t_pad: usize,
-    kc: usize,
-    o: usize,
-    fmt: crate::wfmt::WFmt,
-    w8_pipe: bool,
-) -> (u32, usize) {
-    pick_c_dense_with_r(vtcm, t_pad, kc, o, DenseWFmt::from(fmt), w8_pipe)
-}
-
-#[allow(dead_code)]
+#[cfg(test)]
 fn pick_c(vtcm: usize, t_pad: usize, kc: usize, o: usize, fmt: crate::wfmt::WFmt) -> u32 {
     pick_c_dense(vtcm, t_pad, kc, o, DenseWFmt::from(fmt))
 }

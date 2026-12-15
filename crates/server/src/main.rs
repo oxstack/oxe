@@ -119,7 +119,7 @@ fn build_version() -> &'static str {
 /// - Queries `sched::placement::select_with_stride` over `sysfs_cpu_root` so heterogeneous hosts
 ///   (e.g. Snapdragon X2 Elite with Prime + Performance cores) filter automatically to the highest
 ///   `cpu_capacity` Prime class (exact no-op on homogeneous X1 Elite / X Plus).
-/// - On `> 8`-core homogeneous hosts (e.g. 12-core Yoga X Elite): decode defaults to 8
+/// - On `> 8`-core homogeneous hosts (e.g. 12-core X Elite): decode defaults to 8
 ///   L2-cluster-strided cores (`[0, 4, 8, 1, 5, 9, 2, 6]` on 3x4 Oryon clusters) and prefill
 ///   defaults to all available cores (`0-11`).
 /// - On `<= 8`-core homogeneous hosts (e.g. 8-core IdeaCentre Mini): decode uses `0..n` (`0-7`)
@@ -180,13 +180,13 @@ fn default_oxe_cpu_pools_from(
 
 /// Default `(dec_t1, verify_threads, prefill_threads)` for `--engine qwen4`:
 /// - Keeps barrier-sensitive single-token `T=1` decode at `dec_t1` (`6` on 8c, `8` on 12c / 12-Prime X2 Elite).
-/// - Empirically verified across 8c Purwa (`snapdragon-x-plus`) and 12c Snapdragon X Elite (`Yoga`):
+/// - Empirically verified across 8c Purwa and 12c Snapdragon X Elite:
 ///   - On 8c Purwa, unclamping `verify_threads` from `6` -> `8` boosts edit/code verify by `+33%..+38%`.
 ///   - On 12c X Elite, keeping `verify_threads` clamped at `8` (matching Qwen4's top-8 routed experts
 ///     across 2 L2 clusters instead of spilling barriers across 3 clusters) beats 12c by `+7%..+72%`
 ///     on every single workload (`74.9 vs 52.4 tok/s` prewarmed code, `113.7 vs 106.2 tok/s` warm edit),
 ///     while `prefill_threads` stays unclamped at `12` (`16` cap) for max prefill throughput.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "flash"))]
 fn default_qwen4_thread_tiers_from(
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
@@ -211,7 +211,7 @@ fn default_qwen4_thread_tiers_from(
 
 /// Default `(decode_threads, batch_threads)` for `--engine qwen4` using Prime-core capacity data
 /// when heterogeneous, preserving exact X1 Elite (`8` / `12`) and X Plus (`6` / `8`) defaults.
-#[allow(dead_code)]
+#[cfg(any(test, feature = "flash"))]
 fn default_qwen4_threads_from(
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
@@ -2476,9 +2476,9 @@ mod default_pool_tests {
         let empty =
             std::env::temp_dir().join(format!("oxe-v0515-qwen4-tiers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
-        // 8-core homogeneous host (snapdragon-x-plus / X Plus): dec=6, verify=8 (T>=4), prefill=8.
+        // 8-core homogeneous host (X Plus): dec=6, verify=8 (T>=4), prefill=8.
         assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 8, 8));
-        // 12-core homogeneous host (Yoga / X1 Elite): dec=8 (T<12), verify=12 (T>=12), prefill=12.
+        // 12-core homogeneous host (X1 Elite): dec=8 (T<12), verify=12 (T>=12), prefill=12.
         assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 12, 12));
     }
 }

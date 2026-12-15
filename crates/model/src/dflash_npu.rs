@@ -2199,7 +2199,7 @@ mod tests {
     /// - Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf
     ///
     /// Run with:
-    /// `FASTRPC_INC=/usr/include/fastrpc DSP_LIBRARY_PATH="/home/user/.local/lib/oxe/dsp;/usr/share/qcom/hexagon/v73" OXN_ATTENDED=1 FASTRPC_LIB=/usr/lib/libcdsprpc.so cargo test --release --locked -p model --features npu-device --lib v0516_dflash_npu_live_silicon_ab -- --ignored --nocapture`
+    /// `FASTRPC_INC=/usr/include/fastrpc DSP_LIBRARY_PATH="$HOME/.local/lib/oxe/dsp;/usr/share/qcom/hexagon/v73" OXN_ATTENDED=1 FASTRPC_LIB=/usr/lib/libcdsprpc.so cargo test --release --locked -p model --features npu-device --lib v0516_dflash_npu_live_silicon_ab -- --ignored --nocapture`
     #[cfg(feature = "npu-device")]
     #[test]
     #[ignore]

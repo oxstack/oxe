@@ -2050,11 +2050,13 @@ impl LayerWindowCache {
     }
 
     #[inline]
+    #[cfg(test)]
     pub(crate) fn num_banks(&self) -> usize {
         self.banks.len()
     }
 
     #[inline]
+    #[cfg(test)]
     pub(crate) fn slots_per_bank(&self) -> usize {
         self.banks.first().map_or(0, |b| b.capacity())
     }
@@ -3629,15 +3631,15 @@ impl BatchOut {
 
 /// Execute 1..=N same-session dense linears sharing activation `x` in a SINGLE `OXN_OP_BATCH`
 /// FastRPC ioctl + DSP resource lock, writing their `GF_YCOL` outputs contiguously into `out_buf`.
-fn execute_batch_gemms(
+fn execute_batch_gemms<'a>(
     ctx: &NpuCtx,
     vtcm_bytes: usize,
     out_buf: oxn::Buf,
     cmd_buf: oxn::Buf,
-    lins: &[NpuLinear],
+    lins: impl ExactSizeIterator<Item = &'a NpuLinear>,
     x: &NpuAct,
 ) -> Result<BatchOut, String> {
-    if lins.is_empty() {
+    if lins.len() == 0 {
         return Err("npu batch: empty linear list".into());
     }
     let session = x.session;
@@ -4292,7 +4294,12 @@ impl Prefill {
                                     let out_buf = pd_usage.out_buf(act.session).unwrap();
                                     let cmd_buf = cmd_bufs[act.session].unwrap();
                                     execute_batch_gemms(
-                                        &ctx, vtcm_bytes, out_buf, cmd_buf, &lins, &act,
+                                        &ctx,
+                                        vtcm_bytes,
+                                        out_buf,
+                                        cmd_buf,
+                                        lins.iter(),
+                                        &act,
                                     )
                                 } else if let Some(lin) = lins.first() {
                                     ctx.run(lin, &act).map(BatchOut::Single)
@@ -6797,16 +6804,6 @@ impl Prefill {
                 .is_some_and(|l| self.max_fit_n(l) >= self.cfg.min_rows)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn fused_selected(&self, key_a: usize, key_b: usize, n: usize) -> bool {
-        n >= self.cfg.min_rows
-            && n <= self.cfg.max_rows
-            && self
-                .fused_linears
-                .get(&(key_a, key_b))
-                .is_some_and(|l| self.max_fit_n(&l.lin) >= self.cfg.min_rows)
-    }
-
     #[inline]
     pub(crate) fn dense_q6k_layer(
         &self,
@@ -6993,20 +6990,6 @@ impl Prefill {
             .get(s)
             .and_then(|o| o.as_ref())
             .map(|c| (*c.get()).bank_for_layer(l))
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn layer_window_info(&self) -> (usize, usize) {
-        let mut banks = 0usize;
-        let mut slots = 0usize;
-        for c in self.layer_windows.iter().flatten() {
-            // SAFETY: read-only metadata query.
-            let w = unsafe { &*c.get() };
-            banks += w.num_banks();
-            slots = slots.max(w.slots_per_bank());
-        }
-        (banks, slots)
     }
 
     /// Cumulative DSP execution microseconds reported by the backend (used by `OXE_PF_TRACE`).
@@ -8595,77 +8578,6 @@ impl Prefill {
         }
     }
 
-    /// Synchronous convenience wrapper for standalone `OXN_OP_ATTN` (tests / direct callers).
-    ///
-    /// # Safety
-    /// No other dense/attn job may be in flight on `oxe-npu-rpc`.
-    #[cfg(test)]
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) unsafe fn run_attn(
-        &self,
-        staging: NpuAttnStaging,
-        nkv: usize,
-        q_pos0: usize,
-        scale: f32,
-        causal: bool,
-        gated: bool,
-        dst_f32: &mut [f32],
-    ) -> Result<(), String> {
-        let att_w = staging.hq * staging.hd;
-        if dst_f32.len() < staging.nq * att_w {
-            return Err("npu attn: output slice too small".into());
-        }
-        if !self.submit_attn(staging, nkv, q_pos0, scale, causal, gated) {
-            return Err("npu attn: submit_attn rejected".into());
-        }
-        if !self.wait_dense_begin_unpack() {
-            return Err("npu attn: DSP execution failed".into());
-        }
-        self.unpack_active_attn_f16(dst_f32.as_mut_ptr(), 0, 1);
-        if !self.finish_unpack_dense(0) {
-            return Err("npu attn: nonfinite output".into());
-        }
-        Ok(())
-    }
-
-    /// Synchronous convenience wrapper for chained `Attn(OUT_HMX_TILES) -> out_proj` (tests / direct callers).
-    ///
-    /// # Safety
-    /// No other dense/attn job may be in flight on `oxe-npu-rpc`.
-    #[cfg(test)]
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) unsafe fn run_attn_and_out_proj(
-        &self,
-        out_key: usize,
-        staging: NpuAttnStaging,
-        nkv: usize,
-        q_pos0: usize,
-        scale: f32,
-        causal: bool,
-        gated: bool,
-        dst_f32: &mut [f32],
-        add_f32: Option<&[f32]>,
-    ) -> Result<(), String> {
-        let Some(lin) = self.linears.get(&out_key) else {
-            return Err("npu attn+out_proj: out_proj linear not on NPU".into());
-        };
-        if dst_f32.len() < staging.nq * lin.o {
-            return Err("npu attn+out_proj: output slice too small".into());
-        }
-        if !self.submit_attn_and_out_proj(out_key, staging, nkv, q_pos0, scale, causal, gated) {
-            return Err("npu attn+out_proj: submit_attn_and_out_proj rejected".into());
-        }
-        if !self.wait_dense_begin_unpack() {
-            return Err("npu attn+out_proj: DSP execution failed".into());
-        }
-        let add_ptr = add_f32.map_or(std::ptr::null(), |s| s.as_ptr());
-        self.unpack_active_single(dst_f32.as_mut_ptr(), lin.o, add_ptr, 0, 1);
-        if !self.finish_unpack_dense(0) {
-            return Err("npu attn+out_proj: nonfinite output".into());
-        }
-        Ok(())
-    }
-
     // ------------------------------------------------------------ T=6..16 pure-dense speculative verify API
 
     /// All workers must reach the same barrier even if worker zero
@@ -8779,7 +8691,7 @@ impl Prefill {
                 self.vtcm_bytes,
                 out_buf,
                 cmd_buf,
-                std::slice::from_ref(lin),
+                std::iter::once(lin),
                 &act,
             )?
         } else {
@@ -8848,9 +8760,15 @@ impl Prefill {
                 }
                 let out_buf = self.pd_usage.out_buf(lq.session).unwrap();
                 let cmd_buf = self.cmd_bufs[lq.session].unwrap();
-                let lins = [lq.clone(), lk.clone(), lv.clone()];
-                let bout =
-                    execute_batch_gemms(&self.ctx, self.vtcm_bytes, out_buf, cmd_buf, &lins, &act)?;
+                let lins = [lq, lk, lv];
+                let bout = execute_batch_gemms(
+                    &self.ctx,
+                    self.vtcm_bytes,
+                    out_buf,
+                    cmd_buf,
+                    lins.into_iter(),
+                    &act,
+                )?;
                 sc.q.resize(n * lq.o, 0.0);
                 sc.k.resize(n * lk.o, 0.0);
                 sc.v.resize(n * lv.o, 0.0);

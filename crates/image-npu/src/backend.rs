@@ -329,10 +329,9 @@ pub struct Handle {
     parts: Vec<u64>,
 }
 
-struct Inflight {
-    slot: usize,
-    ticket: Option<Ticket>,
-    result: Option<Vec<Vec<f32>>>,
+enum Inflight {
+    Pending { slot: usize, ticket: Ticket },
+    Finished(Result<Vec<Vec<f32>>, String>),
 }
 
 /// Maps windows to slots and drives a [`LinearDevice`].
@@ -404,28 +403,30 @@ impl<'a, D: LinearDevice> WindowedRunner<'a, D> {
 
     /// Waits for every in-flight publish on `slot` and stores its result.
     fn drain_slot(&mut self, slot: usize) -> Result<(), String> {
-        let ids: Vec<u64> = self
-            .inflight
-            .iter()
-            .filter(|(_, f)| f.slot == slot && f.result.is_none())
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            self.complete(id)?;
+        for publish in self.inflight.values_mut() {
+            if let Inflight::Pending {
+                slot: owner,
+                ticket,
+            } = *publish
+            {
+                if owner == slot {
+                    // Waiting consumes the ticket. Preserve even an error for its handle.
+                    let result = self.dev.wait(ticket);
+                    let status = result.as_ref().map(|_| ()).map_err(Clone::clone);
+                    *publish = Inflight::Finished(result);
+                    status?;
+                }
+            }
         }
         Ok(())
     }
 
-    fn complete(&mut self, id: u64) -> Result<(), String> {
-        let t = match self.inflight.get(&id) {
-            Some(f) if f.result.is_none() => f.ticket.expect("pending publish has a ticket"),
-            _ => return Ok(()),
-        };
-        let res = self.dev.wait(t)?;
-        let f = self.inflight.get_mut(&id).expect("checked above");
-        f.result = Some(res);
-        f.ticket = None;
-        Ok(())
+    fn discard(&mut self, parts: impl IntoIterator<Item = u64>) {
+        for id in parts {
+            if let Some(Inflight::Pending { ticket, .. }) = self.inflight.remove(&id) {
+                let _ = self.dev.wait(ticket);
+            }
+        }
     }
 
     /// Makes window `w` resident in its slot and returns the slot.
@@ -456,6 +457,14 @@ impl<'a, D: LinearDevice> WindowedRunner<'a, D> {
             return Err("submit: empty call group".into());
         }
         let mut parts = Vec::new();
+        if let Err(e) = self.submit_parts(calls, &mut parts) {
+            self.discard(parts);
+            return Err(e);
+        }
+        Ok(Handle { parts })
+    }
+
+    fn submit_parts(&mut self, calls: &[LinearCall], parts: &mut Vec<u64>) -> Result<(), String> {
         let mut start = 0;
         while start < calls.len() {
             let w = self.owner_of(&calls[start].tensor)?;
@@ -467,28 +476,32 @@ impl<'a, D: LinearDevice> WindowedRunner<'a, D> {
             let t = self.dev.submit(&calls[start..end])?;
             let id = self.next_id;
             self.next_id += 1;
-            self.inflight.insert(
-                id,
-                Inflight {
-                    slot,
-                    ticket: Some(t),
-                    result: None,
-                },
-            );
+            self.inflight
+                .insert(id, Inflight::Pending { slot, ticket: t });
             self.stats.publishes += 1;
             parts.push(id);
             start = end;
         }
-        Ok(Handle { parts })
+        Ok(())
     }
 
     /// Results of a handle, in call order.
     pub fn wait(&mut self, h: Handle) -> Result<Vec<Vec<f32>>, String> {
         let mut out = Vec::new();
-        for id in h.parts {
-            self.complete(id)?;
-            let f = self.inflight.remove(&id).expect("submitted publish");
-            out.extend(f.result.expect("completed publish"));
+        let mut parts = h.parts.into_iter();
+        while let Some(id) = parts.next() {
+            let result = match self.inflight.remove(&id) {
+                Some(Inflight::Finished(result)) => result,
+                Some(Inflight::Pending { ticket, .. }) => self.dev.wait(ticket),
+                None => Err("unknown publish handle".into()),
+            };
+            match result {
+                Ok(rows) => out.extend(rows),
+                Err(e) => {
+                    self.discard(parts);
+                    return Err(e);
+                }
+            }
         }
         Ok(out)
     }
@@ -771,6 +784,38 @@ mod tests {
         assert_eq!(r.stats().reloads, 0);
         assert_eq!(r.stats().publishes, 3 * N);
         assert_eq!(r.device().total_publishes(), 3 * N);
+    }
+
+    #[test]
+    fn failed_group_releases_only_its_own_publishes() {
+        for slots in [1, 3] {
+            let (p, _) = plan();
+            let src = source();
+            let mut r = WindowedRunner::new(p, &src, MockDevice::new(slots, 600)).unwrap();
+            let prior = r.submit(&[call(0)]).unwrap();
+            let mut bad = call(4);
+            bad.input.clear();
+            assert!(r.submit(&[call(1), call(2), bad]).is_err());
+            assert_eq!(r.inflight.len(), 1);
+            assert_eq!(r.wait(prior).unwrap(), vec![direct(0)]);
+            assert!(r.device().tickets.is_empty());
+            assert_eq!(r.run_publish(&[call(4)]).unwrap(), vec![direct(4)]);
+        }
+    }
+
+    #[test]
+    fn failed_wait_drains_remaining_parts() {
+        let (p, _) = plan();
+        let src = source();
+        let mut r = WindowedRunner::new(p, &src, MockDevice::new(3, 600)).unwrap();
+        let h = r.submit(&[call(0), call(2), call(4)]).unwrap();
+        let Inflight::Pending { ticket, .. } = r.inflight[&h.parts[0]] else {
+            panic!("expected pending ticket");
+        };
+        r.dev.wait(ticket).unwrap();
+        assert!(r.wait(h).is_err());
+        assert!(r.inflight.is_empty());
+        assert!(r.device().tickets.is_empty());
     }
 
     #[test]

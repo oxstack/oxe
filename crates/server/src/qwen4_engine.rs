@@ -1968,11 +1968,11 @@ fn select_dflash2_pool_cpus(sysfs_root: &Path, base_cpus: &[usize], threads: usi
     cpus
 }
 
-/// Minimum speculative verify width (`T >= 4`) on `<= 8`-core hosts (e.g. 8c Purwa `snapdragon-x-plus`)
+/// Minimum speculative verify width (`T >= 4`) on `<= 8`-core hosts (e.g. 8c Purwa)
 /// at which unclamping `dec_t1` (`6`) -> `verify_threads` (`8`) boosts edit/code verify `+33%..+38%`.
 const QWEN4_VERIFY_UNCLAMP_MIN_TOKENS: usize = 4;
 
-/// Minimum speculative verify width (`T >= 12`) when unclamping beyond 8 cores (e.g. 12c Yoga):
+/// Minimum speculative verify width (`T >= 12`) when unclamping beyond 8 cores (e.g. 12c X Elite):
 /// empirically verified on 12c Snapdragon X Elite where narrow DFlash2 trees (`T = 4..11`) run
 /// `+37%..+72%` faster on 8 cores (matching Qwen4's top-8 routed experts across 2 L2 clusters),
 /// while wide `SAM-15` / `Burst-24` warm edits (`T >= 12`) jump `+15%` (`113.7 -> 130.73 tok/s`) on 12 cores!
@@ -9037,14 +9037,14 @@ mod tests {
 
     #[test]
     fn v0515_split_dec_t1_vs_verify_threads_8c_and_12c() {
-        // 8c snapdragon-x-plus: dec_t1 = 6 for T < 4, verify_threads = 8 for T >= 4 (verify / verify_tree / Burst-24).
+        // 8c X Plus: dec_t1 = 6 for T < 4, verify_threads = 8 for T >= 4 (verify / verify_tree / Burst-24).
         for n in 1..4 {
             assert_eq!(select_qwen4_verify_threads(n, 6, 8), 6, "8c n={n}");
         }
         for n in [4usize, 8, 12, 16, 25] {
             assert_eq!(select_qwen4_verify_threads(n, 6, 8), 8, "8c n={n}");
         }
-        // 12c Yoga / X1 Elite: dec_t1 = 8 for T < 12 (top-8 MoE 2-cluster sweet spot),
+        // 12c X1 Elite: dec_t1 = 8 for T < 12 (top-8 MoE 2-cluster sweet spot),
         // verify_threads = 12 for wide T >= 12 (SAM-15 / Burst-24 warm edits = 130.7 tok/s!).
         for n in [1usize, 4, 8, 11] {
             assert_eq!(select_qwen4_verify_threads(n, 8, 12), 8, "12c n={n}");
