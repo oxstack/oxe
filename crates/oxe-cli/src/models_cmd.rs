@@ -531,7 +531,7 @@ pub fn config_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".config"))
 }
 
-fn load_or_empty(path: &Path) -> Result<Config, String> {
+pub fn load_or_empty(path: &Path) -> Result<Config, String> {
     if path.exists() {
         Config::load(path)
     } else {
@@ -645,8 +645,9 @@ fn add(args: &[String]) -> ! {
             .unwrap_or_else(|| "model".into())
     });
     let path = rest_config(config.as_deref());
-    let mut cfg = load_or_empty(&path).unwrap_or_else(|e| fail(&e));
-    let report = admission_report_with_opts(
+    let model = register(
+        &path,
+        &id,
         &gguf,
         ctx,
         npu_prefill.as_deref(),
@@ -654,20 +655,35 @@ fn add(args: &[String]) -> ! {
         spec_type.as_deref(),
     )
     .unwrap_or_else(|e| fail(&e));
-    let model = model_from_admission(&gguf, &report).unwrap_or_else(|e| fail(&e));
-    if cfg.models.contains_key(&id) {
-        eprintln!("oxe models: replacing existing model {id}");
-    }
     println!(
         "oxe models: {id}: ctx={} arguments={} budget={}",
         model.context_window,
         model.arguments.len(),
         serde_json::to_string(&model.allocation_budget.to_json()).unwrap_or_default()
     );
-    cfg.models.insert(id, model);
-    cfg.save().unwrap_or_else(|e| fail(&e));
     println!("oxe models: wrote {}", path.display());
     std::process::exit(0)
+}
+
+pub fn register(
+    path: &Path,
+    id: &str,
+    gguf: &Path,
+    ctx: Option<u32>,
+    npu: Option<&str>,
+    draft: Option<&str>,
+    spec: Option<&str>,
+) -> Result<ModelConfig, String> {
+    let report = admission_report_with_opts(gguf, ctx, npu, draft, spec)?;
+    let model = model_from_admission(gguf, &report)?;
+    let mut cfg = load_or_empty(path)?;
+    if cfg.models.contains_key(id) {
+        eprintln!("oxe models: replacing existing model {id}");
+    }
+    cfg.models.insert(id.to_owned(), model.clone());
+    Config::parse(path, &cfg.to_toml())?;
+    cfg.save()?;
+    Ok(model)
 }
 
 fn rm(args: &[String]) -> ! {

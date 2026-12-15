@@ -1,0 +1,270 @@
+//! Local HTTP only. Never override the production preset digests, even on a mirror.
+#[path = "../src/download.rs"]
+mod download;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::{fs, path::PathBuf, thread};
+
+struct Home(PathBuf);
+impl Home {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "oxe-pull-{}-{:?}",
+            std::process::id(),
+            thread::current().id()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn cli(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_oxe"));
+        c.env_clear()
+            .env("HOME", &self.0)
+            .env("OXE_MODELS_DIR", self.0.join("models"));
+        c
+    }
+}
+impl Drop for Home {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn mock(
+    count: usize,
+    handler: impl Fn(usize, String, Vec<u8>, TcpStream) + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = thread::spawn(move || {
+        for i in 0..count {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut input = BufReader::new(&mut socket);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(input.read_line(&mut head).unwrap() > 0)
+            }
+            let len = head
+                .to_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: ")?.parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            input.read_exact(&mut body).unwrap();
+            handler(i, head, body, socket);
+        }
+    });
+    (base, task)
+}
+fn reply(mut s: TcpStream, body: &[u8]) {
+    write!(
+        s,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .unwrap();
+    s.write_all(body).unwrap();
+}
+fn sha(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+#[test]
+fn dry_run_lists_pinned_urls_without_writes() {
+    let home = Home::new();
+    for args in [vec!["pull", "--list"], vec!["pull", "qwen4", "--dry-run"]] {
+        let out = home.cli().args(args).output().unwrap();
+        assert!(out.status.success());
+        let plan = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            plan.contains("00002-of-00002.gguf")
+                && plan.contains("DFlash2-BF16.gguf")
+                && plan.contains("30 GiB")
+        );
+        assert_eq!(fs::read_dir(&home.0).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn hf_resumes_all_shards_retries_corruption_then_registers_first() {
+    let home = Home::new();
+    let dir = home.0.join("models/acme--test");
+    fs::create_dir_all(&dir).unwrap();
+    model::testkit::mini_model(&home.0.join("mini"));
+    let data = fs::read(home.0.join("mini")).unwrap();
+    let first = "m-Q4_K_M-00001-of-00002.gguf";
+    let second = "m-Q4_K_M-00002-of-00002.gguf";
+    fs::write(dir.join(format!("{first}.part")), &data[..17]).unwrap();
+    let (base, task) = mock(4, move |i, h, _, mut s| match i {
+        0 => {
+            assert!(h.starts_with("GET /api/models/acme/test/tree/main"));
+            reply(s,json!([{"path":"other-Q6_K.gguf"},{"path":second,"size":4,"lfs":{"oid":sha(b"good")}},{"path":first,"size":data.len(),"lfs":{"oid":sha(&data)}}]).to_string().as_bytes());
+        }
+        1 => {
+            assert!(h.contains(first) && h.to_lowercase().contains("range: bytes=17-"));
+            write!(s,"HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes 17-{}/{}\r\nConnection: close\r\n\r\n",data.len()-17,data.len()-1,data.len()).unwrap();
+            s.write_all(&data[17..]).unwrap();
+        }
+        _ => {
+            assert!(h.contains(second));
+            reply(s, if i == 2 { b"bad!" } else { b"good" })
+        }
+    });
+    let out = home
+        .cli()
+        .args(["pull", "hf:acme/test", "--base-url", &base])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    task.join().unwrap();
+    let cfg = fs::read_to_string(home.0.join(".config/oxe/models.toml")).unwrap();
+    assert!(cfg.contains("[models.acme--test]") && cfg.contains(first));
+    assert_eq!(fs::read(dir.join(second)).unwrap(), b"good");
+    assert!(!dir.join(format!("{first}.part")).exists());
+}
+
+#[test]
+fn paired_download_recovers_truncation_and_keeps_draft_separate() {
+    let home = Home::new();
+    let (base, task) = mock(4, |i, h, _, mut s| match i {
+        0 => write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc"
+        )
+        .unwrap(),
+        1 => {
+            assert!(h.to_lowercase().contains("range: bytes=3-"));
+            reply(s, b"abcdef"); // mirror ignored Range
+        }
+        2 => reply(s, b"second"),
+        _ => reply(s, b"draft"),
+    });
+    let files = ["abcdef", "second", "draft"]
+        .iter()
+        .map(|name| download::Weight {
+            url: format!("{base}/{name}.gguf"),
+            size: None,
+            sha: Some(sha(name.as_bytes())),
+        })
+        .collect::<Vec<_>>();
+    let agent = ureq::Agent::config_builder().proxy(None).build().into();
+    let (target, draft) = download::fetch_set(&agent, &home.0, &files, true).unwrap();
+    task.join().unwrap();
+    assert_eq!(fs::read(target).unwrap(), b"abcdef");
+    assert_eq!(fs::read(draft.unwrap()).unwrap(), b"draft");
+    assert_eq!(fs::read(home.0.join("second.gguf")).unwrap(), b"second");
+}
+
+#[test]
+fn run_streams_and_repl_clears_history() {
+    let home = Home::new();
+    let (base, task) = mock(4, |i, h, b, s| {
+        assert!(h.starts_with("POST /v1/chat/completions "));
+        let req: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(req["model"], "demo");
+        assert_eq!(req["stream"], true);
+        assert_eq!(
+            req["messages"].as_array().unwrap().len(),
+            if i == 2 { 3 } else { 1 }
+        );
+        reply(s,b": queued\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"!\"}}],\"timings\":{\"prompt_per_second\":120,\"predicted_per_second\":17}}\n\ndata: [DONE]\n\n");
+    });
+    let out = home
+        .cli()
+        .args(["run", "demo", "hello", "--endpoint", &base])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"Hi!\n");
+    let mut child = home
+        .cli()
+        .args(["run", "demo", "--endpoint", &base])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/model\none\n/stats\ntwo\n/clear\nthree\n/exit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("120.0 tok/s  decode 17.0 tok/s"));
+    assert_eq!(out.stdout, b"Hi!\nHi!\nHi!\n");
+    task.join().unwrap();
+}
+
+#[test]
+fn incomplete_shards_and_wrong_mirror_data_never_register() {
+    let home = Home::new();
+    let (base, task) = mock(1, |_, _, _, s| {
+        reply(s, br#"[{"path":"nested/demo-Q4_K_S-00002-of-00002.gguf"}]"#)
+    });
+    let out = home
+        .cli()
+        .args(["pull", "hf:a/b:Q4_K_S", "--base-url", &base])
+        .output()
+        .unwrap();
+    task.join().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("incomplete shard set"));
+    let (base, task) = mock(3, |_, _, _, s| reply(s, b"wrong"));
+    let out = home
+        .cli()
+        .args(["pull", "nanbeige", "--base-url", &base, "--dir"])
+        .arg(&home.0)
+        .output()
+        .unwrap();
+    task.join().unwrap();
+    assert!(!out.status.success());
+    assert!(!home.0.join(".config/oxe/models.toml").exists());
+    assert!(!home.0.join("models").exists());
+    assert!(home
+        .0
+        .join("nanbeige/Nanbeige4.3-3B-Q6_K.gguf.part")
+        .exists());
+    assert!(!home.0.join("nanbeige/Nanbeige4.3-3B-Q6_K.gguf").exists());
+}
+
+#[test]
+fn stream_errors_and_early_eof_fail_the_command() {
+    let home = Home::new();
+    let (base, task) = mock(2, |i, _, _, s| {
+        if i == 0 {
+            reply(
+                s,
+                b"event: error\ndata: {\"error\":{\"message\":\"failed\"}}\n\n",
+            )
+        } else {
+            reply(s, b": prefill\n\n")
+        }
+    });
+    for expected in ["failed", "before [DONE]"] {
+        let out = home
+            .cli()
+            .args(["run", "demo", "hello", "--endpoint", &base])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(expected));
+    }
+    task.join().unwrap();
+}

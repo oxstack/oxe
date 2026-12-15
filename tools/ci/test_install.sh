@@ -64,7 +64,7 @@ chmod +x bin/*
 contains() { grep -Fq -- "$2" "$1" || { cat "$1"; echo "missing $2" >&2; exit 1; }; }
 reject() { if sh install.sh "$@" >out 2>&1; then echo "unexpected success $*"; exit 1; fi; }
 
-unset OXE_CHANNEL OXE_WITH_MODEL OXE_MODEL_DIR XDG_DATA_HOME
+unset OXE_CHANNEL OXE_WITH_MODEL OXE_MODEL_DIR OXE_MODELS_DIR XDG_DATA_HOME
 export cores=8
 echo 'MemTotal: 15500000 kB' >proc/meminfo
 printf 'qcom,x1p42100\000' >proc/device-tree/compatible

@@ -457,7 +457,7 @@ jobs:
             echo "$key = $(sysctl -n "$key" 2>/dev/null || echo unavailable)" | tee -a "$GITHUB_STEP_SUMMARY"
           done
           cargo test --release --locked -p oxe-cli --bin oxe
-          cargo test --release --locked -p oxe-cli --test update
+          cargo test --release --locked -p oxe-cli --test update --test pull_run
           cargo test --release --locked -p server --test startup_check
           cargo test --release --locked --no-fail-fast --lib -p kernels-sys -p int8-gemm -p oxe-metal -p oxe-gpu
       - name: Flash Qwen4 macOS PR tests (only when qwen4exp/Flash inputs change)
@@ -479,7 +479,7 @@ jobs:
             echo "$key = $(sysctl -n "$key" 2>/dev/null || echo unavailable)" | tee -a "$GITHUB_STEP_SUMMARY"
           done
           cargo test --release --locked -p oxe-cli --bin oxe
-          cargo test --release --locked -p oxe-cli --test update
+          cargo test --release --locked -p oxe-cli --test update --test pull_run
           cargo test --release --locked -p server --test startup_check
           cargo test --release --locked --no-fail-fast --lib -p kernels-sys -p int8-gemm -p qwen4exp -p model -p server
       - name: Remaining macOS suites (full main suite)

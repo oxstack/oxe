@@ -4,6 +4,7 @@ mod build_support;
 use std::process::Command;
 
 fn main() {
+    catalog();
     let rev = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .output()
@@ -35,4 +36,41 @@ fn main() {
     for watched in build_support::git_metadata_paths(&manifest) {
         println!("cargo:rerun-if-changed={}", watched.display());
     }
+}
+
+// The standalone installer must remain usable via curl | sh. Read its pinned
+// weight calls at build time so the CLI never ships a second set of URLs/hashes.
+fn catalog() {
+    let script = include_str!("../../install.sh");
+    let weights = script
+        .split_once("weights() {")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    let mut entries = String::from("&[\n");
+    for (id, count) in [("qwen4", 3), ("minicpm5", 2), ("nanbeige", 2)] {
+        let block = weights
+            .split_once(&format!("{id})"))
+            .unwrap()
+            .1
+            .split_once(";;")
+            .unwrap()
+            .0;
+        let words: Vec<_> = block.split_whitespace().collect();
+        assert_eq!(words.len(), count * 5);
+        for call in words.as_chunks::<5>().0 {
+            assert_eq!(call[0], "weight");
+            let sha = call[1];
+            assert!(sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()));
+            let path = call[3].strip_prefix("https://huggingface.co/").unwrap();
+            let size = call[4].parse::<u64>().unwrap();
+            entries.push_str(&format!("({id:?},{sha:?},{path:?},{size}),\n"));
+        }
+    }
+    entries.push(']');
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("weights.rs"), entries).unwrap();
+    println!("cargo:rerun-if-changed=../../install.sh");
 }
