@@ -76,7 +76,7 @@ pub enum Failure {
 /// One child, including its process group. Mutable access serializes control.
 ///
 /// Call `stop` and continue polling until Stopped for bounded graceful teardown.
-/// Drop sends `SIGTERM` with a brief grace period (400 ms) so FastRPC/DMA resources can release
+/// Drop sends `SIGTERM` with the configured grace period so FastRPC/DMA resources can release
 /// cleanly before escalating to `SIGKILL` and reaping.
 ///
 /// The child is created by a process-lifetime spawner thread with `PR_SET_PDEATHSIG` armed
@@ -360,37 +360,32 @@ fn gate_command() -> io::Result<Command> {
     }
 }
 
-/// Clean shutdown grace on `Drop` before escalating from `SIGTERM` to `SIGKILL`, giving
-/// Hexagon CDSP FastRPC PDs time to release `dma_buf`/CMA allocations cleanly.
-const DROP_TERM_GRACE: Duration = Duration::from_millis(400);
-
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        if self.child.is_some() {
-            let _ = self.signal(Signal::SIGTERM);
-            let deadline = Instant::now() + DROP_TERM_GRACE;
-            let mut reaped = false;
-            if let Some(child) = self.child.as_mut() {
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => {
-                            reaped = true;
-                            break;
-                        }
-                        Ok(None) if Instant::now() < deadline => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        _ => break,
-                    }
-                }
+        if self.child.is_none() {
+            return;
+        }
+        // Reuse an in-progress stop so a second TERM cannot interrupt cleanup
+        // and Drop does not restart the configured grace period.
+        let now = Instant::now();
+        if self.stop(now).is_err() {
+            self.deadline = now + self.config.term_grace;
+        }
+        loop {
+            let now = Instant::now();
+            let _ = self.reap(now);
+            if self.child.is_none() {
+                return;
             }
-            // Escalate to SIGKILL for any uncooperative child or lingering process-group member.
-            let _ = self.signal(Signal::SIGKILL);
-            if !reaped {
-                if let Some(child) = self.child.as_mut() {
-                    let _ = child.wait();
-                }
+            let remaining = self.deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                break;
             }
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+        let _ = self.signal(Signal::SIGKILL);
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.wait();
         }
     }
 }

@@ -121,32 +121,64 @@ pub fn put(root: &Path, k: &KeyInputs, c: &Conditioning) -> Result<PathBuf, Stri
             k.steps
         ));
     }
+    publish(root, k, |dir, key| {
+        write_f32(&dir.join("txt.f32"), &c.txt)?;
+        write_f32(&dir.join("pe.f32"), &c.pe)?;
+        write_f32(&dir.join("sigmas.f32"), &c.sigmas)?;
+        let meta = json!({
+            "format": FORMAT,
+            "key": key,
+            "prompt_sha256": prompt_sha(k.prompt),
+            "model_name": k.model_name,
+            "model_size": k.model_size,
+            "width": k.width,
+            "height": k.height,
+            "steps": k.steps,
+            "n_txt": nt,
+            "n_img": ni,
+            "grid": [c.grid.0, c.grid.1],
+            "ctx_dim": n,
+            "pe_half": c.pe_half,
+            "encoder": k.encoder.unwrap_or(LEGACY_ENCODER),
+        });
+        // meta.json is written last: an entry without it is incomplete, not valid
+        let text = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("meta.json"), text).map_err(|e| format!("meta.json: {e}"))?;
+        Ok(())
+    })
+}
+
+fn publish(
+    root: &Path,
+    k: &KeyInputs,
+    write: impl FnOnce(&Path, &str) -> Result<(), String>,
+) -> Result<PathBuf, String> {
     let key = cache_key(k);
-    let dir = root.join(&key);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    write_f32(&dir.join("txt.f32"), &c.txt)?;
-    write_f32(&dir.join("pe.f32"), &c.pe)?;
-    write_f32(&dir.join("sigmas.f32"), &c.sigmas)?;
-    let meta = json!({
-        "format": FORMAT,
-        "key": key,
-        "prompt_sha256": prompt_sha(k.prompt),
-        "model_name": k.model_name,
-        "model_size": k.model_size,
-        "width": k.width,
-        "height": k.height,
-        "steps": k.steps,
-        "n_txt": nt,
-        "n_img": ni,
-        "grid": [c.grid.0, c.grid.1],
-        "ctx_dim": n,
-        "pe_half": c.pe_half,
-        "encoder": k.encoder.unwrap_or(LEGACY_ENCODER),
-    });
-    // meta.json is written last: an entry without it is incomplete, not valid
-    let text = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join("meta.json"), text).map_err(|e| format!("meta.json: {e}"))?;
-    Ok(dir)
+    let dest = root.join(&key);
+    std::fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".cond-")
+        .tempdir_in(root)
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    write(staging.path(), &key)?;
+    match std::fs::rename(staging.path(), &dest) {
+        Ok(()) => {
+            let _ = staging.keep();
+        }
+        // Entries are immutable. A competing publisher may already have won.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            if get(root, k)?.is_none() {
+                return Err(format!("{}: {e}", dest.display()));
+            }
+        }
+        Err(e) => return Err(format!("{}: {e}", dest.display())),
+    }
+    Ok(dest)
 }
 
 /// Store the conditioning of a sd.cpp hand-over for these inputs. The grid comes from width and height.
@@ -224,7 +256,10 @@ pub fn put_from_partial_handoff(
 pub fn get(root: &Path, k: &KeyInputs) -> Result<Option<Conditioning>, String> {
     let key = cache_key(k);
     let dir = root.join(&key);
-    if !dir.exists() {
+    if !dir
+        .try_exists()
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+    {
         return Ok(None);
     }
     let meta_path = dir.join("meta.json");
@@ -464,6 +499,28 @@ mod tests {
         );
         assert!(meta.contains(&prompt_sha(b"a red fox")));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn interrupted_staging_is_invisible_and_publishers_do_not_mix_files() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let k = inputs(b"p", "m.gguf", 9, 32, 48, 4);
+        let result = publish(root, &k, |dir, _| {
+            std::fs::write(dir.join("txt.f32"), [0]).unwrap();
+            assert_eq!(get(root, &k).unwrap(), None);
+            Err("interrupted".into())
+        });
+        assert_eq!(result.unwrap_err(), "interrupted");
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+        assert_eq!(get(root, &k).unwrap(), None);
+        let c = sample();
+        put(root, &k, &c).unwrap();
+        let mut other = c.clone();
+        other.txt[0] += 1.0;
+        put(root, &k, &other).unwrap();
+        assert_eq!(get(root, &k).unwrap(), Some(c));
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
     }
 
     #[test]

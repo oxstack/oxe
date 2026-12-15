@@ -763,7 +763,7 @@ bool gdn_same_bits(const ggml_tensor * a, const ggml_tensor * b) {
         uint32_t xa = 0, xb = 0;
         std::memcpy(&xa, pa, sizeof(float));
         std::memcpy(&xb, pb, sizeof(float));
-        if (xa != xb) return false;
+        if (xa != xb || (xa & 0x7f800000u) == 0x7f800000u) return false; // reject matching NaNs and infinities
     }
     return true;
 }
@@ -924,8 +924,16 @@ int fg_selftest_fuse_gdn(int nth) {
         }
         ggml_build_forward_expand(gf, lin_f);
 
-        ggml_graph_compute_with_ctx(ctx, gr, nth);
-        ggml_graph_compute_with_ctx(ctx, gf, nth);
+        if (ggml_graph_compute_with_ctx(ctx, gr, nth) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "fg_selftest_fuse_gdn: gr compute failed\n");
+            ggml_free(ctx);
+            return 1;
+        }
+        if (ggml_graph_compute_with_ctx(ctx, gf, nth) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "fg_selftest_fuse_gdn: gf compute failed\n");
+            ggml_free(ctx);
+            return 1;
+        }
 
         const bool ok_q = gdn_same_bits(q_r, q_f);
         const bool ok_k = gdn_same_bits(k_r, k_f);
@@ -969,10 +977,20 @@ int fg_selftest_fuse_gdn(int nth) {
             ggml_tensor * lin2 = fuse_build_gdn_post(ctx, &b4_fast, out2, nullptr, z2, wnorm, wout, nullptr);
             ggml_cgraph * gf2 = ggml_new_graph(ctx);
             ggml_build_forward_expand(gf2, lin2);
-            ggml_graph_compute_with_ctx(ctx, gf2, nth);
+            if (ggml_graph_compute_with_ctx(ctx, gf2, nth) != GGML_STATUS_SUCCESS) {
+                std::fprintf(stderr, "fg_selftest_fuse_gdn: gf2 compute failed\n");
+                ggml_free(ctx);
+                return 1;
+            }
             double max_d = 0.0;
             for (int64_t i = 0; i < ggml_nelements(lin_r); ++i) {
-                max_d = std::max(max_d, (double) std::fabs(((const float *) lin2->data)[i] - ((const float *) lin_r->data)[i]));
+                const float ref = ((const float *) lin_r->data)[i];
+                const float candidate = ((const float *) lin2->data)[i];
+                if (!std::isfinite(ref) || !std::isfinite(candidate)) {
+                    max_d = INFINITY;
+                    break;
+                }
+                max_d = std::max(max_d, std::fabs((double) candidate - ref));
             }
             const bool ok_fast = max_d < 1e-4 && (cs.verify ? gdn_same_bits(ggml_view_2d(ctx, cin, GDN_NS + nt, C, cin->nb[1], 0), fuse_gdn_pre_cin(ctx, f2, nt, NV))
                                                             : gdn_same_bits(conv_ref, conv_fus));

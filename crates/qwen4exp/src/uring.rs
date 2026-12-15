@@ -5,6 +5,7 @@
 //! (fixed file, fixed buffer). This file has no crate-internal dependency (the former flash-iobench crate,
 //! removed in v0.2.0, included it by path).
 
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, Ordering::*};
 
 const IORING_OFF_SQ_RING: i64 = 0;
@@ -99,14 +100,26 @@ struct Cqe {
     flags: u32,
 }
 
+struct Mapping {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: each successful mmap has exactly one owner, including shared SQ/CQ.
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
+}
+
 pub struct Ring {
-    fd: i32,
-    sq_ptr: *mut u8,
-    sq_len: usize,
-    cq_ptr: *mut u8,
-    cq_len: usize,
-    sqes: *mut Sqe,
-    sqes_len: usize,
+    // Drop mappings before closing the descriptor.
+    sqes: Mapping,
+    _cq: Option<Mapping>,
+    _sq: Mapping,
+    fd: OwnedFd,
     sq_head: *const AtomicU32,
     sq_tail: *const AtomicU32,
     sq_mask: u32,
@@ -336,10 +349,16 @@ impl Ring {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: successful setup returned a new descriptor owned by this call.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        Self::map_ring(fd, p, o)
+    }
+
+    fn map_ring(fd: OwnedFd, p: Params, o: RingOpts) -> io::Result<Ring> {
         let sq_len = p.sq_off.array as usize + p.sq_entries as usize * 4;
         let cq_len = p.cq_off.cqes as usize + p.cq_entries as usize * std::mem::size_of::<Cqe>();
         let single = p.features & IORING_FEAT_SINGLE_MMAP != 0;
-        let map = |len: usize, off: i64| -> io::Result<*mut u8> {
+        let map = |len: usize, off: i64| -> io::Result<Mapping> {
             // SAFETY: mapping the ring regions the kernel documented for this fd.
             let r = unsafe {
                 libc::mmap(
@@ -347,39 +366,38 @@ impl Ring {
                     len,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED | libc::MAP_POPULATE,
-                    fd,
+                    fd.as_raw_fd(),
                     off,
                 )
             };
             if r == libc::MAP_FAILED {
                 Err(io::Error::last_os_error())
             } else {
-                Ok(r as *mut u8)
+                Ok(Mapping { ptr: r.cast(), len })
             }
         };
-        let (sq_len, cq_len) = if single {
-            (sq_len.max(cq_len), sq_len.max(cq_len))
+        let sq = map(
+            if single { sq_len.max(cq_len) } else { sq_len },
+            IORING_OFF_SQ_RING,
+        )?;
+        let cq = if single {
+            None
         } else {
-            (sq_len, cq_len)
+            Some(map(cq_len, IORING_OFF_CQ_RING)?)
         };
-        let sq_ptr = map(sq_len, IORING_OFF_SQ_RING)?;
-        let cq_ptr = if single {
-            sq_ptr
-        } else {
-            map(cq_len, IORING_OFF_CQ_RING)?
-        };
-        let sqes_len = p.sq_entries as usize * 64;
-        let sqes = map(sqes_len, IORING_OFF_SQES)? as *mut Sqe;
+        let sq_ptr = sq.ptr;
+        let cq_ptr = cq.as_ref().map_or(sq_ptr, |m| m.ptr);
+        let sqes = map(
+            p.sq_entries as usize * std::mem::size_of::<Sqe>(),
+            IORING_OFF_SQES,
+        )?;
         // SAFETY: offsets come from the kernel for these mappings.
         unsafe {
             Ok(Ring {
                 fd,
-                sq_ptr,
-                sq_len,
-                cq_ptr,
-                cq_len: if single { 0 } else { cq_len },
+                _sq: sq,
+                _cq: cq,
                 sqes,
-                sqes_len,
                 sq_head: sq_ptr.add(p.sq_off.head as usize) as *const AtomicU32,
                 sq_tail: sq_ptr.add(p.sq_off.tail as usize) as *const AtomicU32,
                 sq_mask: *(sq_ptr.add(p.sq_off.ring_mask as usize) as *const u32),
@@ -428,7 +446,7 @@ impl Ring {
         let r = unsafe {
             libc::syscall(
                 libc::SYS_io_uring_register,
-                self.fd,
+                self.fd.as_raw_fd(),
                 IORING_REGISTER_FILES,
                 unique.as_ptr(),
                 unique.len() as u32,
@@ -465,7 +483,7 @@ impl Ring {
         }
         let r = libc::syscall(
             libc::SYS_io_uring_register,
-            self.fd,
+            self.fd.as_raw_fd(),
             IORING_REGISTER_BUFFERS,
             iovs.as_ptr(),
             iovs.len() as u32,
@@ -487,7 +505,7 @@ impl Ring {
         let r = unsafe {
             libc::syscall(
                 libc::SYS_io_uring_register,
-                self.fd,
+                self.fd.as_raw_fd(),
                 IORING_UNREGISTER_BUFFERS,
                 ptr::null::<u8>(),
                 0u32,
@@ -517,7 +535,7 @@ impl Ring {
         }
         let tail = (*self.sq_tail).load(Relaxed);
         let idx = tail & self.sq_mask;
-        let sqe = self.sqes.add(idx as usize);
+        let sqe = self.sqes.ptr.cast::<Sqe>().add(idx as usize);
         let fixed_buf_idx = self.fixed_buf_index(buf as usize, len as usize);
         let fixed_file_idx = if self.fixed_files.len() == 1 {
             (self.fixed_files[0] == fd).then_some(0i32)
@@ -589,7 +607,7 @@ impl Ring {
                 let r = unsafe {
                     libc::syscall(
                         libc::SYS_io_uring_enter,
-                        self.fd,
+                        self.fd.as_raw_fd(),
                         0u32,
                         if wait { 1u32 } else { 0 },
                         flags,
@@ -621,7 +639,7 @@ impl Ring {
         let r = unsafe {
             libc::syscall(
                 libc::SYS_io_uring_enter,
-                self.fd,
+                self.fd.as_raw_fd(),
                 self.unsubmitted,
                 min,
                 flags,
@@ -663,24 +681,41 @@ impl Ring {
     }
 }
 
-impl Drop for Ring {
-    fn drop(&mut self) {
-        // SAFETY: unmapping our own mappings, closing our own fd.
-        unsafe {
-            libc::munmap(self.sqes as *mut libc::c_void, self.sqes_len);
-            if self.cq_len > 0 {
-                libc::munmap(self.cq_ptr as *mut libc::c_void, self.cq_len);
-            }
-            libc::munmap(self.sq_ptr as *mut libc::c_void, self.sq_len);
-            libc::close(self.fd);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn partial_mapping_failure_releases_file_and_maps() {
+        // A regular file stands in for setup, even on hosts that disable io_uring.
+        // Map the rings, then force EINVAL with a zero-length SQE mapping.
+        for features in [0, IORING_FEAT_SINGLE_MMAP] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            file.as_file()
+                .set_len(IORING_OFF_CQ_RING as u64 + 4096)
+                .unwrap();
+            let (file, path) = file.into_parts();
+            let mut p = Params {
+                features,
+                ..Default::default()
+            };
+            p.sq_off.array = 4096;
+            p.cq_off.cqes = 4096;
+            let err = Ring::map_ring(file.into(), p, RingOpts::default())
+                .err()
+                .unwrap();
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+            assert!(!std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .contains(path.to_str().unwrap()));
+            assert!(!std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .any(|target| target == *path));
+        }
+    }
 
     #[test]
     fn ring_reads_a_scratch_file_with_o_direct() {

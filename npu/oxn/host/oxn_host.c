@@ -124,7 +124,7 @@ static int fail(struct oxn_host * h, char * err, size_t errlen, const char * fmt
 static int load_lib(struct oxn_host * h, char * err, size_t errlen) {
     const char * p = getenv("FASTRPC_LIB");
     if (!p || !realpath(p, h->path)) { set_err(err, errlen, "FASTRPC_LIB unset or missing"); return -3; }
-    h->lib = dlopen(h->path, RTLD_NOW | RTLD_LOCAL);
+    h->lib = dlopen(h->path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
     if (!h->lib) { set_err(err, errlen, "dlopen %s: %s", h->path, dlerror()); return -3; }
     SYM(h->open_, "remote_handle64_open");
     SYM(h->invoke, "remote_handle64_invoke");
@@ -832,6 +832,8 @@ void oxn_host_close(struct oxn_host * h) {
 #endif
     }
     for (int i = 0; i < h->n; i++) if (h->s[i].handle_open) return;
+    /* Balance load_lib even after partial symbol lookup. Unconfirmed sessions retain their reference above. */
+    if (h->lib) dlclose(h->lib);
     free(h);
 }
 

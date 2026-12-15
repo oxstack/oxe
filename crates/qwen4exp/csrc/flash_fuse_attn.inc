@@ -526,7 +526,7 @@ bool attn_same_bits(const ggml_tensor * a, const ggml_tensor * b) {
         uint32_t xa = 0, xb = 0;
         std::memcpy(&xa, pa, sizeof(float));
         std::memcpy(&xb, pb, sizeof(float));
-        if (xa != xb) return false;
+        if (xa != xb || (xa & 0x7f800000u) == 0x7f800000u) return false; // reject matching NaNs and infinities
     }
     return true;
 }
@@ -654,8 +654,16 @@ int fg_selftest_fuse_attn(int nth) {
         ggml_build_forward_expand(gf, vc_f);
         ggml_build_forward_expand(gf, out_f);
 
-        ggml_graph_compute_with_ctx(ctx, gr, nth);
-        ggml_graph_compute_with_ctx(ctx, gf, nth);
+        if (ggml_graph_compute_with_ctx(ctx, gr, nth) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "fg_selftest_fuse_attn: gr compute failed\n");
+            ggml_free(ctx);
+            return 1;
+        }
+        if (ggml_graph_compute_with_ctx(ctx, gf, nth) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "fg_selftest_fuse_attn: gf compute failed\n");
+            ggml_free(ctx);
+            return 1;
+        }
 
         const bool ok_q  = attn_same_bits(qn_r, qn_f);
         const bool ok_k  = attn_same_bits(kn_r, kn_f);
@@ -685,10 +693,20 @@ int fg_selftest_fuse_attn(int nth) {
             ggml_tensor * o2 = fuse_build_attn_post(ctx, &bo_fast, att, g2, wo);
             ggml_cgraph * gf2 = ggml_new_graph(ctx);
             ggml_build_forward_expand(gf2, o2);
-            ggml_graph_compute_with_ctx(ctx, gf2, nth);
+            if (ggml_graph_compute_with_ctx(ctx, gf2, nth) != GGML_STATUS_SUCCESS) {
+                std::fprintf(stderr, "fg_selftest_fuse_attn: gf2 compute failed\n");
+                ggml_free(ctx);
+                return 1;
+            }
             double max_o = 0.0;
             for (int64_t i = 0; i < ggml_nelements(out_r); ++i) {
-                max_o = std::max(max_o, (double) std::fabs(((const float *) o2->data)[i] - ((const float *) out_r->data)[i]));
+                const float ref = ((const float *) out_r->data)[i];
+                const float candidate = ((const float *) o2->data)[i];
+                if (!std::isfinite(ref) || !std::isfinite(candidate)) {
+                    max_o = INFINITY;
+                    break;
+                }
+                max_o = std::max(max_o, std::fabs((double) candidate - ref));
             }
             const bool ok_fast = max_o < 1e-4;
             std::fprintf(stderr, "fg_selftest_fuse_attn fast NEON nth %d tokens %d: ok %d (max_o %.3e)\n",

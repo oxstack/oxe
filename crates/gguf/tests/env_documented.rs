@@ -1,13 +1,13 @@
-//! Every `OXE_*` / `OXF_*` / `OXI_*` name the engine reads is a row of `docs/ENVIRONMENT.md`, and
+//! Every `OXE_*` / `OXF_*` / `OXI_*` / `OXN_*` name the engine reads is a row of `docs/ENVIRONMENT.md`, and
 //! every row has a reader. The test only reads files (gguf is the smallest crate; no new dependency).
 //!
-//! Reader = a string literal matching `^OX[EFI]_[A-Z0-9_]+$` in non-test source of
+//! Reader = a string literal matching `^OX[EFIN]_[A-Z0-9_]+$` in non-test source of
 //! `crates/*/src/**/*.rs` or `crates/*/build.rs`. Not scanned: files named `tests*.rs`, files under
 //! a `tests/` directory, line comments, and everything from an inline `#[cfg(test)] mod x {`.
 //! Two registries are not readers and are skipped: `server/src/startup_check.rs` (the list of
 //! known names it validates) and the `ARITH_KNOBS` array of `server/src/state_store.rs` (names
 //! that go into the state identity). Names built at run time would need a prefix entry here; the
-//! engine has none today. Also include literal getenv calls in the Qwen4 C++ graph.
+//! engine has none today. Also include literal getenv calls in the Qwen4 graph and FastRPC host.
 //!
 //! Rows of class `test` are read by tests, fixtures or benches only, so they are exempt from the
 //! "has a non-test reader" direction; they must still appear in some `.rs` file of the workspace.
@@ -25,7 +25,7 @@ fn is_env_name(s: &str) -> bool {
     b.len() > 4
         && b[0] == b'O'
         && b[1] == b'X'
-        && matches!(b[2], b'E' | b'F' | b'I')
+        && matches!(b[2], b'E' | b'F' | b'I' | b'N')
         && b[3] == b'_'
         && b[4..]
             .iter()
@@ -144,15 +144,19 @@ fn names_read() -> BTreeMap<String, Vec<String>> {
                 .push("install.sh".into());
         }
     }
-    // The graph also reads switches directly, without a Rust wrapper.
-    let graph = "qwen4exp/csrc/flash_graph.cpp";
-    let source = fs::read_to_string(crates.join(graph)).unwrap();
-    for call in non_test_text(&source).split("getenv(\"").skip(1) {
-        if let Some((key, _)) = call.split_once('"') {
-            if is_env_name(key) {
-                map.entry(key.to_owned())
-                    .or_default()
-                    .push(graph.to_owned());
+    // Native readers without a Rust wrapper.
+    for graph in [
+        "qwen4exp/csrc/flash_graph.cpp",
+        "../npu/oxn/host/oxn_host.c",
+    ] {
+        let source = fs::read_to_string(crates.join(graph)).unwrap();
+        for call in non_test_text(&source).split("getenv(\"").skip(1) {
+            if let Some((key, _)) = call.split_once('"') {
+                if is_env_name(key) {
+                    map.entry(key.to_owned())
+                        .or_default()
+                        .push(graph.to_owned());
+                }
             }
         }
     }

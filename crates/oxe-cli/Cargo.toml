@@ -13,6 +13,7 @@ npu-prefill = ["model/npu-prefill", "dep:oxn"]
 npu-device = ["npu-prefill", "model/npu-device", "oxn/device"]
 
 [dependencies]
+tempfile = "3"
 oxe-ane = { path = "../oxe-ane" }
 server = {path="../server"}
 image-flow = {path="../image-flow"}
