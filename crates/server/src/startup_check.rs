@@ -223,6 +223,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_OXE2_SIDECAR", Kind::Word(&["auto", "on", "off"])),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_PREFILL", Kind::Bool01),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ("OXE_METAL_RESIDENT", Kind::Bool01),
     ("OXE_METAL", Kind::Word(&["auto", "off", "on", "sme"])),
     ("OXE_WEIGHTS", Kind::Word(&["file", "anon"])),
     ("OXE_WEIGHTS_BACKING", Kind::Word(&["file", "anon"])),

@@ -33,6 +33,9 @@ hyper-util = { version = "0.1.21", features = ["tokio"] }
 bytes = "1.12.1"
 libc.workspace = true
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+oxe-metal = { path = "../metal" }
+
 [dev-dependencies]
 sha2.workspace = true
 model = { path = "../model", features = ["testkit"] }
