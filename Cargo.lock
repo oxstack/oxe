@@ -950,6 +950,7 @@ dependencies = [
  "gguf",
  "kernels-sys",
  "libc",
+ "oxe-ane",
  "oxe-gpu",
  "oxn",
  "sched",
@@ -1039,6 +1040,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxe-ane"
+version = "0.7.0"
+dependencies = [
+ "cc",
+ "half",
+ "libc",
+ "memmap2",
+ "sha2",
+]
+
+[[package]]
 name = "oxe-cli"
 version = "0.7.0"
 dependencies = [
@@ -1053,6 +1065,7 @@ dependencies = [
  "kernels-sys",
  "model",
  "nix",
+ "oxe-ane",
  "oxe-supervisor",
  "oxn",
  "sched",

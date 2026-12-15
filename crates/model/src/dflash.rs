@@ -14560,7 +14560,44 @@ impl DFlash2KvRing {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn apple_draft_ffn(
+    g: &Gguf,
+    tensors: [&TensorInfo; 3],
+    precision: oxe_ane::macos::Precision,
+) -> Option<std::sync::Mutex<Option<oxe_ane::macos::Resident>>> {
+    use oxe_ane::{f16, macos::Resident};
+    let read = |ti: &TensorInfo, shape: [u64; 2]| -> Option<Vec<f16>> {
+        if ti.ty != GgmlType(30) || ti.shape != shape {
+            return None;
+        }
+        let data = g.tensor_data(ti);
+        if data.len() != 2048 * 6144 * 2 {
+            return None;
+        }
+        Some(
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| f16::from_f32(bf16_to_f32_scalar(u16::from_le_bytes([v[0], v[1]]))))
+                .collect(),
+        )
+    };
+    let gate = read(tensors[0], [2048, 6144])?;
+    let up = read(tensors[1], [2048, 6144])?;
+    let down = read(tensors[2], [6144, 2048])?;
+    match Resident::draft_ffn([&gate, &up, &down], precision) {
+        Ok(model) => Some(std::sync::Mutex::new(Some(model))),
+        Err(e) => {
+            eprintln!("DFlash2: {e}, keeping CPU draft FFN");
+            None
+        }
+    }
+}
+
 struct DFlash2Layer {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    apple_ffn: Option<std::sync::Mutex<Option<oxe_ane::macos::Resident>>>,
     attn_norm: Box<[f32]>,
     attn_conv_base: Box<[f32]>, // [4 * de]: (side=0,tap=0), (0,1), (1,0), (1,1)
     attn_conv_proj: DsparkWeight,
@@ -15021,6 +15058,24 @@ impl DFlash2Model {
                 QType::Q4K
             };
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let precision = if quant == DFlash2Quant::Bf16 {
+            oxe_ane::macos::Precision::Fp16
+        } else {
+            oxe_ane::macos::Precision::W8
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mut use_ane = (n_layer, n_embd, n_ff, block_size) == (5, 2048, 6144, 8)
+            && std::env::var("OXE_ANE").is_ok_and(|v| {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "1" => true,
+                    "auto" => quant == DFlash2Quant::Bf16,
+                    _ => false,
+                }
+            })
+            // Leave room for the CPU fallback, five programs and transient compiler copies.
+            && sched::available_memory().is_ok_and(|bytes| bytes >= 2 << 30)
+            && oxe_ane::macos::available();
         let mut layers = Vec::with_capacity(n_layer);
         for l in 0..n_layer {
             let p = |s: &str| format!("blk.{l}.{s}");
@@ -15033,6 +15088,22 @@ impl DFlash2Model {
                 ));
             }
             layers.push(DFlash2Layer {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                apple_ffn: if use_ane {
+                    let model = apple_draft_ffn(
+                        &g,
+                        [
+                            tensor(&p("ffn_gate.weight"))?,
+                            tensor(&p("ffn_up.weight"))?,
+                            tensor(&p("ffn_down.weight"))?,
+                        ],
+                        precision,
+                    );
+                    use_ane = model.is_some();
+                    model
+                } else {
+                    None
+                },
                 attn_norm: load_f32_vec(&g, tensor(&p("attn_norm.weight"))?)?,
                 attn_conv_base,
                 attn_conv_proj: load_dense_weight_par(
@@ -15067,6 +15138,15 @@ impl DFlash2Model {
             });
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if use_ane {
+            eprintln!("DFlash2: five resident {precision:?} FFNs, Core ML plan prefers Apple Neural Engine");
+        } else {
+            // Avoid mixed placement when any layer failed to load.
+            for layer in &mut layers {
+                layer.apple_ffn = None;
+            }
+        }
         let mut mask_emb = vec![0.0f32; n_embd].into_boxed_slice();
         embed_token(mask_token_id, &mut mask_emb)?;
 
@@ -15489,6 +15569,17 @@ impl DFlash2Model {
                         * 4
             })
             .sum();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let layer_b = layer_b
+            + self.layers.iter().filter(|l| l.apple_ffn.is_some()).count()
+                * 3
+                * 2048
+                * 6144
+                * if self.quant == DFlash2Quant::Bf16 {
+                    2
+                } else {
+                    1
+                };
         self.fc.bytes()
             + self.selector_hidden.bytes()
             + layer_b
@@ -16176,6 +16267,8 @@ impl DFlash2Model {
             let npu_step_ok = std::sync::atomic::AtomicBool::new(false);
             #[cfg(feature = "npu-prefill")]
             let npu_live = std::sync::atomic::AtomicBool::new(npu.is_some());
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let apple_ok = std::sync::atomic::AtomicBool::new(false);
             let pred_raw = self.draft_gguf.tensor_data(&self.pred_ti);
             let succ_raw = self.draft_gguf.tensor_data(&self.succ_ti);
             let pred_ty = self.pred_ti.ty;
@@ -16965,6 +17058,44 @@ impl DFlash2Model {
                     };
                     #[cfg(not(feature = "npu-prefill"))]
                     let ffn_npu_done = false;
+
+                    // All workers take the same barrier even if prediction fails.
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    let ffn_npu_done = if let Some(slot) = layer
+                        .apple_ffn
+                        .as_ref()
+                        .filter(|_| !ffn_npu_done && n_blk == 8)
+                    {
+                        use std::sync::atomic::Ordering;
+                        if tid == 0 {
+                            let mut model = slot.lock().unwrap();
+                            let ok = model.as_mut().is_some_and(|r| {
+                                // SAFETY: the preceding barrier completed x_tilde. Only
+                                // worker zero writes proj_out until the barrier below.
+                                let (x, y) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(
+                                            x_tilde_ptr as *const f32,
+                                            n_blk * de,
+                                        ),
+                                        std::slice::from_raw_parts_mut(
+                                            proj_out_ptr as *mut f32,
+                                            n_blk * de,
+                                        ),
+                                    )
+                                };
+                                r.run(x, y).is_ok()
+                            });
+                            if !ok && model.take().is_some() {
+                                eprintln!("DFlash2: ANE prediction failed, disabling layer {l}");
+                            }
+                            apple_ok.store(ok, Ordering::Release);
+                        }
+                        ctx.barrier();
+                        apple_ok.load(Ordering::Acquire)
+                    } else {
+                        ffn_npu_done
+                    };
 
                     if !ffn_npu_done {
                         let (g_range, u_range) = if gu_same {

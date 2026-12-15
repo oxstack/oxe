@@ -298,6 +298,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_DFLASH2_HYBRID_TREE", Kind::Any),
     ("OXE_DFLASH2_MAX_CTX", Kind::Any),
     ("OXE_DFLASH2_MODEL", Kind::Any),
+    ("OXE_ANE", Kind::Word(&["0", "off", "1", "auto"])),
     ("OXE_DFLASH2_QUANT", Kind::Any),
     ("OXE_DFLASH2_ROPE", Kind::Any),
     ("OXE_DFLASH2_TAP_FEATURE", Kind::Any),
