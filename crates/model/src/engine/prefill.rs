@@ -9604,6 +9604,7 @@ impl<'a> Engine<'a> {
         ctx.barrier();
         let moe_sess = npu.moe_session_for_layer(l);
         let mut n_rpc = 0usize;
+        let mut staged = false;
         // Every worker must select the same barrier schedule. For a resident
         // pass, stage both tables in this bank and let launch_staged_wave
         // enqueue one job. Keep the split pipeline for legacy mappings.
@@ -9746,7 +9747,7 @@ impl<'a> Engine<'a> {
                     // No completion owed yet. The caller submits both banks
                     // after the second pack, or falls back for both on fault.
                     debug_assert!(wave.args_b.is_none() && !join_previous);
-                    return WaveLaunch::new(0, 0);
+                    staged = true;
                 } else if join_previous {
                     // Bank A was already submitted. Join only if the worker
                     // has not taken it yet, otherwise queue B independently.
@@ -9774,6 +9775,9 @@ impl<'a> Engine<'a> {
                     wave.gather_rows
                 )),
             );
+        }
+        if staged {
+            return WaveLaunch::new(0, 0);
         }
         let separate = split_ab || !npu.moe_pass_enabled(moe_sess);
         WaveLaunch::new(n_rpc, 1 + usize::from(separate && wave.args_b.is_some()))

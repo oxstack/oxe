@@ -2523,7 +2523,7 @@ fn graph_passes(tokens: &[u32], npu: bool) -> std::slice::Chunks<'_, u32> {
 pub struct Qwen4Engine {
     // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
-    profile_graph: bool,
+    profile_graph: Option<FgOptions>,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     #[cfg(feature = "flash-npu")]
     _npu: Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
@@ -3146,8 +3146,7 @@ impl Qwen4Engine {
         // at >= 90% residency, zero-barrier FG_FUSE_COMB is faster.
         let overlap_shexp = experts.as_ref().is_some_and(|e| e.quota_per_layer < 230);
         let profile_graph = std::env::var("OXE_QWEN4_PROFILE").as_deref() == Ok("1");
-        ctx.set_options(&FgOptions {
-            profile: i32::from(profile_graph),
+        let graph_options = FgOptions {
             shexp_first: i32::from(overlap_shexp),
             batch_min_tokens: if experts.is_some() { 1 } else { 0 },
             rs_view: 1,
@@ -3157,7 +3156,8 @@ impl Qwen4Engine {
             // P3+P4 GDN pre/post (16), and P7 attn pre/post (32).
             fuse: 1 | 2 | 4 | 8 | 16 | 32,
             ..FgOptions::default()
-        });
+        };
+        ctx.set_options(&graph_options);
         qwen4exp::graph::set_dense_gemm(true);
         #[cfg(feature = "flash-npu")]
         let (qsa_attn_tag, w4a8_moe_active, w8a8_dense_tag) =
@@ -3262,7 +3262,7 @@ impl Qwen4Engine {
             threads_batch,
             logits: vec![0.; qwen4exp::model::N_VOCAB],
             logits_dirty_row: None,
-            profile_graph,
+            profile_graph: profile_graph.then_some(graph_options),
             // Per-node dispatch bypasses the normal executor. Keep diagnostic KV private.
             state_id: if profile_graph { None } else { state_id },
             arith_id,
@@ -3550,20 +3550,29 @@ impl Qwen4Engine {
             return Err(EngineError("invalid Qwen4 token or context extent".into()));
         }
         let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
-        let profile = self.profile_graph && tokens.len() >= 16;
-        if profile {
+        // Profiling disables graph caching, including the rewind state
+        // required by speculative verification. Restore the executor on
+        // every exit from a profiled prompt, including failed passes.
+        let profile = self.profile_graph.filter(|_| tokens.len() > 1);
+        if let Some(options) = profile {
             self.ctx.profile_reset();
+            self.ctx.set_options(&FgOptions {
+                profile: 1,
+                ..options
+            });
         }
-        let mut passes = graph_passes(tokens, self.npu_active()).peekable();
-        while let Some(pass) = passes.next() {
-            let last = passes.peek().is_none();
+        let passes = graph_passes(tokens, self.npu_active());
+        let count = passes.len();
+        let result = passes.enumerate().try_for_each(|(index, pass)| {
+            let last = index + 1 == count;
             self.prefill_pass(
                 pass,
                 quiet || !last,
                 if last { winner.take() } else { None },
-            )?;
-        }
-        if profile {
+            )
+        });
+        if let Some(options) = profile {
+            self.ctx.set_options(&options);
             eprintln!(
                 "qwen4-profile tokens={} {:?}",
                 tokens.len(),
@@ -3571,7 +3580,7 @@ impl Qwen4Engine {
             );
             self.ctx.profile_reset();
         }
-        Ok(())
+        result
     }
 
     fn prefill_pass(
