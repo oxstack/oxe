@@ -18,6 +18,8 @@ npu-device = ["npu-prefill", "oxn/device"]
 testkit = []
 
 [dependencies]
+oxe-safetensors = {path="../oxe-safetensors"}
+serde_json.workspace = true
 oxe-ane = { path = "../oxe-ane" }
 oxe-gpu = { path = "../gpu", optional = true }
 gguf = { path = "../gguf" }
@@ -28,7 +30,6 @@ oxn = { path = "../oxn" }
 
 [dev-dependencies]
 sha2.workspace = true
-serde_json.workspace = true
 tokenizer = { path = "../tokenizer" }
 
 [[example]]

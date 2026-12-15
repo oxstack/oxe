@@ -8,6 +8,7 @@
 //! fallback and the token attribute rules.
 
 pub mod gguf_meta;
+mod hf;
 pub mod unicode;
 #[allow(clippy::all)]
 mod unicode_data;
@@ -144,6 +145,9 @@ fn fnv(h: &mut u64, b: &[u8]) {
 impl Tokenizer {
     /// Load from a GGUF file (reads only the metadata section).
     pub fn from_gguf(path: impl AsRef<Path>) -> Result<Tokenizer, Error> {
+        if path.as_ref().is_dir() {
+            return Self::from_hf(path.as_ref());
+        }
         let md = gguf_meta::read_metadata(path).map_err(|x| e(x.to_string()))?;
         Self::from_metadata(&md)
     }

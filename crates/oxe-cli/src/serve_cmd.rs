@@ -2702,7 +2702,7 @@ fn prepare_model(
     }
     let weights = std::fs::metadata(&model.model)
         .map_err(|e| format!("models.{id}: {}: {e}", model.model.display()))?;
-    if !weights.is_file() {
+    if !weights.is_file() && !weights.is_dir() {
         return Err(format!(
             "models.{id}: {} is not a file",
             model.model.display()
@@ -2717,6 +2717,7 @@ fn prepare_model(
     // catalogs. A shard's file size alone can omit most of the backbone.
     let qwen4 = engine == "qwen4"
         || (engine == "oxe"
+            && weights.is_file()
             && gguf::Gguf::open(&model.model).is_ok_and(|g| gguf::qwen4::is_35b(&g.header)));
     let resident_bytes = if model.image() {
         image_flow::images::Manifest::open(&model.model)?.required()?
@@ -2724,6 +2725,8 @@ fn prepare_model(
         gguf::qwen4::Weights::open(&model.model)
             .map_err(|e| format!("models.{id}: {e}"))?
             .admission_resident_bytes()
+    } else if weights.is_dir() {
+        model::mlx::Model::open(&model.model)?.bytes()
     } else {
         weights.len()
     };

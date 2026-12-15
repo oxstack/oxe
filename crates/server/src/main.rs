@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
-  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|image (default oxe: Llama/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
+  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
@@ -300,6 +300,7 @@ fn main() {
     let mut allow_hosts: Vec<String> = Vec::new();
     let mut port: u16 = 8080;
     let mut n_ctx: usize = 16384;
+    let mut context_explicit = false;
     let mut checkpoints: usize = DEFAULT_CTX_CHECKPOINTS;
     let mut kwargs = Map::new();
     let mut reasoning_format = chat::ReasoningFormat::Deepseek;
@@ -454,7 +455,10 @@ fn main() {
             }
             "--host" => host = need(i),
             "--port" => port = need(i).parse().expect("--port"),
-            "--ctx-size" | "-c" => n_ctx = need(i).parse().expect("--ctx-size"),
+            "--ctx-size" | "-c" => {
+                context_explicit = true;
+                n_ctx = need(i).parse().expect("--ctx-size")
+            }
             "--ctx-checkpoints" => checkpoints = need(i).parse().expect("--ctx-checkpoints"),
             "--chat-template-kwargs" => match serde_json::from_str::<Json>(&need(i)) {
                 Ok(Json::Object(m)) => kwargs = m,
@@ -1125,6 +1129,9 @@ fn main() {
     // #23: refuse an absent/unsupported architecture here, from the GGUF header alone, before
     // the tokenizer, the engine or any weight mapping. The stub stays available only when the
     // caller asks for it with --engine stub.
+    if engine == "oxe" && std::path::Path::new(&model).is_dir() {
+        engine = "mlx".into();
+    }
     let mut is_nanbeige_looped = false;
     let mut transformer_sam = false;
     if engine == "oxe" {
@@ -1301,6 +1308,39 @@ fn main() {
         turbo_alias,
     };
     match engine.as_str() {
+        "mlx" => {
+            let weights =
+                model::mlx::Model::open(std::path::Path::new(&model)).unwrap_or_else(|e| {
+                    eprintln!("checkpoint: {e}");
+                    std::process::exit(1)
+                });
+            let n_ctx = if context_explicit {
+                n_ctx
+            } else {
+                weights.default_context()
+            };
+            let eng = server::mlx::MlxEngine::new(weights, n_ctx).unwrap_or_else(|e| {
+                eprintln!("checkpoint: {e}");
+                std::process::exit(1)
+            });
+            serve(
+                cfg,
+                tok,
+                eng,
+                sess,
+                ubatch,
+                prefix,
+                host,
+                port,
+                engine,
+                n_ctx,
+                repeat_watchdog,
+                None,
+                None,
+                false,
+                access,
+            )
+        }
         "stub" => {
             let script = tok.encode(&stub_reply, false, true);
             let mut eng = StubEngine::new(n_ctx, tok.n_vocab(), tok.eos.unwrap_or(0), script);

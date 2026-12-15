@@ -43,6 +43,7 @@ pub struct Config {
 
 pub struct State<E: Engine> {
     pub cfg: Config,
+    safetensors: bool,
     pub tok: Arc<Tokenizer>,
     pub tmpl: Option<ChatTemplate>,
     pub worker: Mutex<Worker<E>>,
@@ -184,6 +185,7 @@ impl<E: Engine> State<E> {
         );
         let diag = worker.diag;
         Ok(State {
+            safetensors: std::path::Path::new(&cfg.model_path).is_dir(),
             diag,
             cfg,
             tok: Arc::new(tok),
@@ -304,7 +306,7 @@ impl<E: Engine> State<E> {
         json!({
             "name": id, "model": id, "modified_at": "", "size": "", "digest": "",
             "type": "model", "description": "", "tags": [""], "capabilities": ["completion"], "parameters": "",
-            "details": {"parent_model": "", "format": "gguf", "family": "", "families": [""], "parameter_size": "", "quantization_level": ""}
+            "details": {"parent_model": "", "format": if self.safetensors {"safetensors"} else {"gguf"}, "family": "", "families": [""], "parameter_size": "", "quantization_level": ""}
         })
     }
 
@@ -2865,7 +2867,14 @@ async fn chat_completion<E: Engine>(
         .and_then(Json::as_bool)
         .unwrap_or(false);
     let want_probs = gp.n_probs > 0;
-    let gen_prompt = pc.applied.generation_prompt.clone();
+    // The response parser expects a ChatML opener. Other HF templates already
+    // rendered their own opener into the input. Only adapt the parser prefix.
+    let opener = "<|im_start|>assistant\n";
+    let gen_prompt = if st.safetensors && !pc.applied.generation_prompt.starts_with(opener) {
+        opener.to_owned()
+    } else {
+        pc.applied.generation_prompt.clone()
+    };
     let prompt_kept = prompt.clone();
     if !stream {
         let mut r = match run_final(&st, prompt, gp, digest).await {
