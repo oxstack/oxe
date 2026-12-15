@@ -200,5 +200,29 @@ mod mil;
 
 /// No model route has passed both performance and quality gates for auto.
 pub fn enabled() -> bool {
-    matches!(std::env::var("OXE_ANE").as_deref(), Ok("1" | "on"))
+    explicit_opt_in(std::env::var("OXE_ANE").ok().as_deref())
+}
+
+fn explicit_opt_in(value: Option<&str>) -> bool {
+    matches!(value, Some("1" | "on"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn model_routing_requires_explicit_opt_in() {
+        for value in [
+            None,
+            Some("auto"),
+            Some("off"),
+            Some("0"),
+            Some(""),
+            Some("typo"),
+        ] {
+            assert!(!super::explicit_opt_in(value));
+        }
+        for value in ["1", "on"] {
+            assert!(super::explicit_opt_in(Some(value)));
+        }
+    }
 }

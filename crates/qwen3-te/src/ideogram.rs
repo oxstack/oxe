@@ -7,6 +7,9 @@ use crate::{
 use oxn::linear::{stream::Window, WeightRows};
 use std::sync::Mutex;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple;
+
 pub(super) struct Stream<'w, 'a> {
     pub w: &'w TeWeights<'a>,
     pub device: Option<Mutex<Window>>,
@@ -138,6 +141,3 @@ fn encoder_bf16_projection_handles_partial_token_tiles() {
     assert_eq!(out.len(), 11 * 24);
     assert!(out.iter().all(|v| (v - 16.).abs() < 0.001));
 }
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod apple;
