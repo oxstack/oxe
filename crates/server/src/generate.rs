@@ -3114,10 +3114,16 @@ impl<E: Engine> Worker<E> {
             }
         }
         // Skip short chat header splits before the first resident submission.
-        // After a system anchor keep the normal message and pre-think splits.
-        // Restarting at that anchor uses those same CPU batch boundaries.
-        if n_cached == 0 && fold_tail && self.engine.strict_resident_prompt(n) {
-            retain_resident_splits(&mut splits, |pos| self.engine.strict_resident_prompt(pos));
+        // Strict resident graphs (macOS Metal) keep post-anchor message and
+        // pre-think splits so anchor restores match the same CPU batch boundaries.
+        // Separate turbo-only resident graphs (Linux SPIR-V) own the full cold
+        // prompt in one submission and keep only the normal final checkpoint.
+        if n_cached == 0 && fold_tail {
+            if self.engine.strict_resident_prompt(n) {
+                retain_resident_splits(&mut splits, |pos| self.engine.strict_resident_prompt(pos));
+            } else if p.fast_mode.is_turbo() && self.engine.resident_prompt(n) {
+                splits.clear();
+            }
         }
         // v0.2.0 H4: the client's snapshot point. A hint never changes the arithmetic, so no split is
         // added off the request's own schedule: the point is the deepest boundary this request
@@ -5914,6 +5920,28 @@ mod v055_ttft_tests {
             assert_eq!(w.engine.resident_calls, Some(1));
             assert_eq!(w.cache.prefill_taint_pos, None);
         }
+    }
+
+    #[test]
+    fn turbo_resident_prefill_coalesces_short_header_splits() {
+        use crate::engine::{FastConfig, FastMode, StubEngine};
+        let tok = synth_tokenizer();
+        let prompt = vec![30; 512];
+        let mut engine = StubEngine::new(2048, tok.n_vocab(), tok.eos.unwrap(), vec![20, 21, 22]);
+        engine.resident_calls = Some(0);
+        let mut w = Worker::new(engine, 8);
+        w.ubatch = 512;
+        w.msg_split = true;
+        let mut gp = greedy();
+        gp.n_predict = 2;
+        gp.msg_starts = vec![0, 24];
+        gp.fast_mode = FastMode::Turbo(FastConfig::default_turbo());
+        w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+        assert_eq!(
+            w.engine.resident_calls,
+            Some(1),
+            "short initial message split must coalesce so turbo resident prefill runs from pos 0"
+        );
     }
 
     #[test]
