@@ -531,6 +531,8 @@ fn minicpm5_f16_kq_f32_avoids_fp16_product_overflow() {
             wp.as_mut_ptr(),
             p16.as_mut_ptr(),
             aout.as_mut_ptr(),
+            0,
+            0.,
         );
     }
     assert!(

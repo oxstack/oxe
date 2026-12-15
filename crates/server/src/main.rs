@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
-  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|image (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
+  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|image (default oxe: Llama/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
@@ -1126,6 +1126,7 @@ fn main() {
     // the tokenizer, the engine or any weight mapping. The stub stays available only when the
     // caller asks for it with --engine stub.
     let mut is_nanbeige_looped = false;
+    let mut transformer_sam = false;
     if engine == "oxe" {
         match gguf::Gguf::open(&model) {
             Ok(gguf) => {
@@ -1134,15 +1135,15 @@ fn main() {
                 } else {
                     match model::desc::ModelDesc::from_header(&gguf.header) {
                         Ok(desc) => {
+                            transformer_sam = desc.transformer.is_some();
                             is_nanbeige_looped = desc.arch_kind() == model::desc::Arch::Nanbeige
                                 && desc.num_loops >= 2;
                         }
                         Err(error) => {
-                            let supported = if cfg!(feature = "flash") {
-                                "qwen35moe, qwen35, minicpm5_moe, nanbeige and Qwen4-35B-A3B"
-                            } else {
-                                "qwen35moe, qwen35, minicpm5_moe and nanbeige"
-                            };
+                            let mut supported = model::desc::ARCHES.join(", ");
+                            if cfg!(feature = "flash") {
+                                supported.push_str(", Qwen4-35B-A3B");
+                            }
                             eprintln!(
                                 "oxe-server: {error}\n\
                                  oxe-server: this build runs {supported} weights only; {model} cannot be served.\n\
@@ -1403,11 +1404,12 @@ fn main() {
                 .as_deref()
                 .map(model::dflash::is_dflash_gguf)
                 .unwrap_or(false);
-            let is_nanbeige_self_spec =
-                is_nanbeige_looped && !is_dspark && model::engine::nanbeige_spec_env_enabled();
+            let is_self_spec = !is_dspark
+                && ((is_nanbeige_looped && model::engine::nanbeige_spec_env_enabled())
+                    || (transformer_sam && model::dflash::sam_enabled_from_env()));
             let model_default = if is_dspark {
                 7
-            } else if is_nanbeige_self_spec {
+            } else if is_self_spec {
                 3
             } else {
                 server::oxe_engine::default_mtp_depth(std::path::Path::new(&model), head.as_deref())
@@ -1444,7 +1446,7 @@ fn main() {
                     t.buckets
                 );
             }
-            let max_allowed_depth = if is_dspark || is_nanbeige_self_spec {
+            let max_allowed_depth = if is_dspark || is_self_spec {
                 model::engine::MAX_LANES - 1
             } else {
                 3
@@ -1454,17 +1456,17 @@ fn main() {
                     "--spec-draft-n-max must be 1..{max_allowed_depth} for {}",
                     if is_dspark {
                         "draft-dspark"
-                    } else if is_nanbeige_self_spec {
-                        "nanbeige self-spec"
+                    } else if is_self_spec {
+                        "SAM self-spec"
                     } else {
                         "draft-mtp"
                     }
                 );
                 std::process::exit(2)
             }
-            if is_nanbeige_self_spec {
+            if is_self_spec {
                 if depth == 0 {
-                    eprintln!("oxe-server: Nanbeige self-speculation off");
+                    eprintln!("oxe-server: self-speculation off");
                 }
             } else if !is_dspark {
                 eprintln!(

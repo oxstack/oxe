@@ -38,7 +38,7 @@ impl Session {
         generation_prompt: String,
         gen_id: Box<dyn FnMut() -> String + Send>,
     ) -> Session {
-        let full = generation_prompt.clone();
+        let full = parser::parser_prefix(&cfg, &generation_prompt).to_owned();
         let content_ends = parser::content_ends(&cfg);
         Session {
             cfg,
@@ -159,3 +159,29 @@ pub fn random_string() -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn content_only_template_boundaries() {
+    let cfg = ParserConfig {
+        format: Format::ContentOnly,
+        tools: vec![],
+        tool_choice: ToolChoice::None,
+        parallel_tool_calls: false,
+        reasoning_format: ReasoningFormat::None,
+        supports_thinking: false,
+        lenient: true,
+    };
+    for prefix in [
+        "",
+        "<|start_header_id|>assistant<|end_header_id|>\n\n",
+        "<start_of_turn>model\n",
+        "<|assistant|>\n",
+    ] {
+        let msg = parser::parse(&cfg, prefix, "hello", false).unwrap();
+        assert_eq!(msg.content, "hello");
+        let mut session = Session::new(cfg.clone(), prefix.to_owned(), Box::new(String::new));
+        session.feed("hel", false).unwrap();
+        session.feed("lo", true).unwrap();
+        assert_eq!(session.msg().content, "hello");
+    }
+}

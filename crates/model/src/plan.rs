@@ -50,15 +50,10 @@ pub struct MoeTensors {
 
 impl MoeTensors {
     pub fn all(&self) -> Vec<Tid> {
-        let mut v = vec![
-            self.router,
-            self.gate_exps,
-            self.up_exps,
-            self.down_exps,
-            self.gate_shexp,
-            self.up_shexp,
-            self.down_shexp,
-        ];
+        let mut v = vec![self.router, self.gate_exps, self.up_exps, self.down_exps];
+        if self.gate_shexp != self.gate_exps {
+            v.extend([self.gate_shexp, self.up_shexp, self.down_shexp]);
+        }
         if let Some(b) = self.exp_probs_b {
             v.push(b);
         }
@@ -264,6 +259,9 @@ pub struct Phase {
 
 #[derive(Clone, Debug)]
 pub struct Plan {
+    pub biases: Vec<[Option<Tid>; 3]>,
+    pub residual_norms: Vec<[Option<Tid>; 2]>,
+    pub rope_factors: [Option<Tid>; 3],
     pub desc: ModelDesc,
     pub nthreads: usize,
     /// Cached positions attended to per token (the new token is written at n_kv - 1).
@@ -334,9 +332,21 @@ impl Plan {
     ) -> Result<Plan, String> {
         assert!(nthreads >= 1 && n_kv >= 1);
         let mut layers = Vec::new();
+        let mut biases = Vec::new();
+        let mut residual_norms = Vec::new();
         for (il, kind) in desc.layers.iter().enumerate() {
             let blk = desc.phys_block(il);
             let t = |s: &str| find(h, &format!("blk.{blk}.{s}"));
+            biases.push(if desc.transformer.is_some() {
+                ["attn_q.bias", "attn_k.bias", "attn_v.bias"].map(|name| t(name).ok())
+            } else {
+                [None; 3]
+            });
+            residual_norms.push(if desc.is_gemma() {
+                ["post_attention_norm.weight", "post_ffw_norm.weight"].map(|name| t(name).ok())
+            } else {
+                [None; 2]
+            });
             let mixer = match kind {
                 LayerKind::Recurrent => Mixer::Recurrent {
                     qkv: t("attn_qkv.weight")?,
@@ -393,12 +403,27 @@ impl Plan {
                     gate_exps: t("ffn_gate_exps.weight")?,
                     up_exps: t("ffn_up_exps.weight")?,
                     down_exps: t("ffn_down_exps.weight")?,
-                    gate_shexp: t("ffn_gate_shexp.weight")?,
-                    up_shexp: t("ffn_up_shexp.weight")?,
-                    down_shexp: t("ffn_down_shexp.weight")?,
+                    gate_shexp: if desc.ff_shexp == 0 {
+                        t("ffn_gate_exps.weight")?
+                    } else {
+                        t("ffn_gate_shexp.weight")?
+                    },
+                    up_shexp: if desc.ff_shexp == 0 {
+                        t("ffn_up_exps.weight")?
+                    } else {
+                        t("ffn_up_shexp.weight")?
+                    },
+                    down_shexp: if desc.ff_shexp == 0 {
+                        t("ffn_down_exps.weight")?
+                    } else {
+                        t("ffn_down_shexp.weight")?
+                    },
                 })
             };
-            let post_norm = if desc.arch == "minicpm5_moe" || desc.arch == "nanbeige" {
+            let post_norm = if desc.transformer.is_some()
+                || desc.arch == "minicpm5_moe"
+                || desc.arch == "nanbeige"
+            {
                 t("ffn_norm.weight")?
             } else {
                 t("post_attention_norm.weight")?
@@ -412,6 +437,18 @@ impl Plan {
         }
         let phases = Self::build_phases(desc, nthreads);
         Ok(Plan {
+            biases,
+            residual_norms,
+            rope_factors: if desc.transformer.is_some() {
+                [
+                    "rope_freqs.weight",
+                    "rope_factors_short.weight",
+                    "rope_factors_long.weight",
+                ]
+                .map(|name| find(h, name).ok())
+            } else {
+                [None; 3]
+            },
             desc: desc.clone(),
             nthreads,
             n_kv,
@@ -600,6 +637,9 @@ impl Plan {
     /// Every tensor the plan reads during decode.
     pub fn tensors(&self) -> Vec<Tid> {
         let mut v: Vec<Tid> = self.layers.iter().flat_map(|l| l.all()).collect();
+        v.extend(self.biases.iter().flatten().flatten().copied());
+        v.extend(self.residual_norms.iter().flatten().flatten().copied());
+        v.extend(self.rope_factors.into_iter().flatten());
         v.extend([self.embd, self.out_norm, self.output]);
         v
     }

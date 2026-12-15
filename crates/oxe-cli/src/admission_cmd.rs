@@ -545,14 +545,25 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
         if let Some(h) = &head_path {
             arguments.extend(["--mtp-head".into(), h.display().to_string()]);
         }
-    } else {
+    } else if p.spec_mtp == Some(false)
+        || model::desc::ModelDesc::from_header(&g.header)?
+            .transformer
+            .is_none()
+    {
         arguments.extend(["--spec-type".into(), "none".into()]);
+    } else {
+        // Preserve the server's suffix-only default without probing for an MTP head.
+        arguments.extend([
+            "--spec-draft-n-max".into(),
+            p.draft_n_max.unwrap_or(3).to_string(),
+        ]);
     }
     let resolved_npu: Option<String> = match p.npu_prefill.as_deref().map(str::trim) {
         None => None,
         Some(m) if m.eq_ignore_ascii_case("none") || m.eq_ignore_ascii_case("off") => None,
         Some(m) if m.eq_ignore_ascii_case("auto") => {
-            let npu_compatible = r.mtp_depth == 0 || companion_draft.is_some();
+            let npu_compatible = !matches!(r.architecture.as_str(), "gemma2" | "gemma3")
+                && (r.mtp_depth == 0 || companion_draft.is_some());
             if npu_compatible && model::dflash::probe_npu_device().is_some() {
                 Some("auto".to_string())
             } else {

@@ -990,3 +990,9 @@ pub fn audit_resident(path: &Path, tokens: &[u32], integer: bool) -> Result<(), 
     }
     Ok(())
 }
+
+/// Projection-only policy for nonresident transformer prefill. Cache keys
+/// distinguish this schedule even if an individual panel falls back to CPU.
+pub fn projection_prefill_enabled() -> bool {
+    kernels_sys::metal::prefill() || kernels_sys::metal::forced()
+}
