@@ -15,6 +15,8 @@
 pub mod attn_gqa;
 pub mod config;
 pub mod cpu;
+#[cfg(unix)]
+mod embedding_cache;
 pub mod encoder;
 pub mod ggml;
 mod ideogram;
@@ -374,6 +376,25 @@ pub fn ideogram46_with_precision(
     let tok = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.0)?;
     let tokens = ideogram_tokens(&tok, user, edit)?;
     drop(tok);
+    #[cfg(unix)]
+    let mut backend = backend;
+    #[cfg(unix)]
+    let cache = match &mut backend {
+        TeBackend::NpuGgml { backend, opts }
+            if packed_w4
+                && backend.name() == "device"
+                && opts.weights == oxn::wfmt::WFmt::W8
+                && opts.kc_max == 0
+                && opts.budget_bytes >= 128 << 20 =>
+        {
+            embedding_cache::Request::new(path, &tokens, threads, || backend.supports_gemm_w4a8())
+        }
+        _ => None,
+    };
+    #[cfg(unix)]
+    if let Some(taps) = cache.as_ref().and_then(|c| c.get()) {
+        return Ok(taps);
+    }
     let n_real = tokens.len();
     let input = prompt::Encoded {
         tokens,
@@ -442,6 +463,10 @@ pub fn ideogram46_with_precision(
         _ => return Err("unsupported Ideogram encoder backend".into()),
     };
     tap_fastest(&mut taps);
+    #[cfg(unix)]
+    if let Some(c) = cache {
+        c.store(path, &taps);
+    }
     Ok(taps)
 }
 fn ideogram_tokens(tok: &dyn prompt::Tokenize, user: &str, edit: bool) -> Result<Vec<u32>, String> {

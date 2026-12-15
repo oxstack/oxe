@@ -243,6 +243,7 @@ Select image precision by [model ID](IMAGES.md#register-and-serve). The base ID 
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_IDEOGRAM_EMBEDDINGS` | qwen3-te/src/embedding_cache.rs | off | Set to 1 on Unix to retain one native W4 encoder result in process RAM (128 framed tokens maximum, 26 MiB). First use hashes the immutable encoder file. | option |
 | `OXE_IDEOGRAM_CACHE` | oxn/src/linear/stream.rs | Private writable directory, disabled when unset or empty | Cache accelerated Ideogram dense HMX records across steps and prompts. Allow about 17 GiB per model including the BF16 encoder. Keep source files immutable while in use. Old versions can be removed when idle. | option |
 | `OXE_IMAGE_VULKAN` | gpu/src/image.rs | `auto` (default), `on`, `off` | Auto tries FP32 direct VAE convolutions and accelerated Ideogram block projections with at least 256 rows. On also opts the reference graph into FP16 inputs with FP32 accumulation. Off keeps the original CPU paths. Unsupported shapes, missing shaders or Vulkan failures fall back to CPU. | tuning |
 | `OXE_LLM_VULKAN` | model/src/engine/vulkan.rs | `off` (default), `auto`, `on` | Isolated llm-vulkan generator only. On requests approximate resident Vulkan FFNs. Auto stays on CPU pending bitwise and throughput qualification. The server never reads this switch. | tuning |
