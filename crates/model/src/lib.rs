@@ -2,6 +2,8 @@
 //! weights, static plan, and the decode engine with llama.cpp-exact math.
 
 pub mod admission;
+#[cfg(target_os = "linux")]
+mod ane;
 pub mod check;
 pub mod cohort_kv;
 pub mod desc;

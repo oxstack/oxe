@@ -41,6 +41,16 @@ impl Linears for Stream<'_, '_> {
     ) -> Result<(), String> {
         for (&kind, out) in kinds.iter().zip(outs) {
             let m = self.w.layers[layer].mat(kind);
+            // Only the approximate CpuAuto stream reaches this branch.
+            // CpuF32 and the explicit device backend keep their arithmetic.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if self.device.is_none()
+                && matches!(kind, Kind::Gate | Kind::Up)
+                && oxe_ane::enabled()
+                && apple::project(m, x, n, out)
+            {
+                continue;
+            }
             if let Some(dev) = &self.device {
                 let name = format!("blk.{layer}.{}", kind.gguf());
                 let mut dev = dev.lock().map_err(|_| "encoder device unavailable")?;
@@ -128,3 +138,6 @@ fn encoder_bf16_projection_handles_partial_token_tiles() {
     assert_eq!(out.len(), 11 * 24);
     assert!(out.iter().all(|v| (v - 16.).abs() < 0.001));
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple;
