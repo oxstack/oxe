@@ -1045,6 +1045,8 @@ dependencies = [
  "half",
  "libc",
  "memmap2",
+ "oxe-gpu",
+ "serde_json",
  "sha2",
 ]
 

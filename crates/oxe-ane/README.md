@@ -25,6 +25,14 @@ before timing 100 warm GEMMs. Small integer values keep all partial sums exactly
 representable. This checks layout and dispatch. Qualifying arbitrary FP16
 requires measuring device rounding, reduction order, subnormals and overflow.
 
+For the [M2 Linux measurements](../../docs/lab-notes/V072-M2-LINUX-ANE.md),
+run the H14 sweep with optional Vulkan comparisons. Omit the feature for
+ANE and CPU only. The tiled example reduces FP16 partials in FP32 on the CPU.
+
+```sh
+cargo run --release -p oxe-ane --features bench-vulkan --example h14_bench
+```
+
 ## Contract
 
 - `Program::new(chip, k, n, weights)` takes row-major K × N FP16. Reuse

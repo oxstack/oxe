@@ -1,0 +1,754 @@
+{
+  "date": "2026-12-15",
+  "hardware": "Apple M2 t8112 H14, 16 GiB",
+  "kernel": "7.3.0-11-1-ARCH",
+  "driver": "ane_t6021 in-tree, H14 DRM accessible",
+  "firmware_pin_match": true,
+  "vulkan": "Asahi",
+  "rustc": "1.99.1",
+  "profile": "release",
+  "seed": 739,
+  "smoke": {
+    "calls": 100,
+    "m": 8,
+    "d": 256,
+    "bit_exact": true,
+    "mean_ms": 1.134,
+    "gflops": 0.924
+  },
+  "rows": [
+    {
+      "ane": {
+        "calls": 100,
+        "gflops": 0.9255672106488965,
+        "mean_us": 1132.9009799999988,
+        "median_us": 1133.3739999999998,
+        "p95_us": 1147.041
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 1.0,
+        "exact": 2048,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 2048,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 26.296576802507836,
+        "mean_us": 39.875,
+        "median_us": 39.75,
+        "p95_us": 40.292
+      },
+      "d": 256,
+      "dispatch_us": [
+        163.875,
+        131.499,
+        113.958,
+        113.83300000000001,
+        117.917,
+        117.375,
+        117.791,
+        159.125,
+        239.375,
+        116.625,
+        116.708,
+        114.041,
+        116.542,
+        116.75,
+        118.125,
+        153.333,
+        244.95799999999997,
+        122.416,
+        118.83300000000001,
+        116.833,
+        120.208,
+        113.25,
+        120.5,
+        157.25,
+        235.666,
+        117.666,
+        117.959,
+        117.791,
+        117.375,
+        120.958,
+        120.5,
+        153.5,
+        239.74900000000002,
+        120.083,
+        120.666,
+        116.833,
+        117.083,
+        121.25,
+        118.125,
+        155.5,
+        239.625,
+        120.791,
+        120.375,
+        120.5,
+        120.375,
+        116.708,
+        116.791,
+        151.75,
+        238.916,
+        120.0,
+        116.792,
+        117.666,
+        117.584,
+        117.375,
+        119.416,
+        149.708,
+        239.25,
+        124.04199999999999,
+        120.208,
+        116.75,
+        116.75,
+        114.833,
+        117.083,
+        157.125,
+        239.999,
+        117.417,
+        120.625,
+        117.625,
+        117.417,
+        117.0,
+        120.208,
+        156.875,
+        242.625,
+        120.25,
+        117.083,
+        115.666,
+        116.708,
+        115.959,
+        121.417,
+        154.25,
+        237.75,
+        117.417,
+        118.124,
+        117.833,
+        117.833,
+        117.75,
+        117.917,
+        156.833,
+        238.45800000000003,
+        117.54100000000001,
+        117.958,
+        117.333,
+        117.25,
+        120.25,
+        116.875,
+        153.249,
+        241.208,
+        120.416,
+        120.25,
+        116.999
+      ],
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 0.2673094612991996,
+        "mean_us": 3922.7044,
+        "median_us": 3881.955,
+        "p95_us": 4237.912
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 2048,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": true,
+      "m": 8,
+      "repeat_16": "unsupported"
+    },
+    {
+      "ane": {
+        "calls": 100,
+        "gflops": 0.9225407275729524,
+        "mean_us": 1136.6175699999988,
+        "median_us": 1136.4575,
+        "p95_us": 1148.0819999999999
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.94482421875,
+        "exact": 1935,
+        "max_abs_err": 0.00390625,
+        "rel_rmse": 5.8682059834377455e-05
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.94482421875,
+        "exact": 1935,
+        "max_abs_err": 0.00390625,
+        "rel_rmse": 5.8682059834377455e-05
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 25.648090169067,
+        "mean_us": 40.8832,
+        "median_us": 40.25,
+        "p95_us": 42.708
+      },
+      "d": 256,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 0.2710195795580083,
+        "mean_us": 3869.0045999999993,
+        "median_us": 3902.705,
+        "p95_us": 4012.3709999999996
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 2048,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 8
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.9264378193897024,
+        "mean_us": 4527.3454,
+        "median_us": 4526.954,
+        "p95_us": 4538.245
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.9410400390625,
+        "exact": 7709,
+        "max_abs_err": 0.0078125,
+        "rel_rmse": 7.109520021569073e-05
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.9410400390625,
+        "exact": 7709,
+        "max_abs_err": 0.0078125,
+        "rel_rmse": 7.109520021569073e-05
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 24.768273397353756,
+        "mean_us": 169.3418,
+        "median_us": 161.167,
+        "p95_us": 203.625
+      },
+      "d": 256,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 0.9680047982232468,
+        "mean_us": 4332.9372,
+        "median_us": 4099.162,
+        "p95_us": 5323.912
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 8192,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 32
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.9188657418006159,
+        "mean_us": 9129.3076,
+        "median_us": 9135.7,
+        "p95_us": 9157.657
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.9368896484375,
+        "exact": 15350,
+        "max_abs_err": 0.015625,
+        "rel_rmse": 7.858362772726424e-05
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.9368896484375,
+        "exact": 15350,
+        "max_abs_err": 0.015625,
+        "rel_rmse": 7.858362772726424e-05
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 25.26882478358284,
+        "mean_us": 331.9746,
+        "median_us": 324.083,
+        "p95_us": 364.166
+      },
+      "d": 256,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 2.205914968404425,
+        "mean_us": 3802.7794000000004,
+        "median_us": 3790.996,
+        "p95_us": 3863.121
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 16384,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 64
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.9223460486988483,
+        "mean_us": 36379.43920000001,
+        "median_us": 36416.839,
+        "p95_us": 36484.297999999995
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.9382171630859375,
+        "exact": 61487,
+        "max_abs_err": 0.0078125,
+        "rel_rmse": 7.956811999318113e-05
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.9382171630859375,
+        "exact": 61487,
+        "max_abs_err": 0.0078125,
+        "rel_rmse": 7.956811999318113e-05
+      },
+      "concurrent_ane1_gpu8": {
+        "calls": 10,
+        "gflops": 6.224590091606877,
+        "mean_us": 48515.6265,
+        "median_us": 47458.4315,
+        "p95_us": 68284.265
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 26.177448894794445,
+        "mean_us": 1281.8067999999998,
+        "median_us": 1281.8319999999999,
+        "p95_us": 1282.499
+      },
+      "d": 256,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 8.84904318480016,
+        "mean_us": 3791.8712,
+        "median_us": 3757.871,
+        "p95_us": 3916.246
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 65536,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 256,
+      "serial_ane1_gpu8": {
+        "calls": 10,
+        "gflops": 4.473267942167128,
+        "mean_us": 67509.9037,
+        "median_us": 67553.8915,
+        "p95_us": 68403.307
+      }
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.04554746526333363,
+        "mean_us": 92086.44159999999,
+        "median_us": 91129.367,
+        "p95_us": 98644.985
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.9599609375,
+        "exact": 3932,
+        "max_abs_err": 0.0078125,
+        "rel_rmse": 9.659440813477557e-05
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.624267578125,
+        "exact": 2557,
+        "max_abs_err": 0.015625,
+        "rel_rmse": 0.0003664105073698813
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 10.687273892887339,
+        "mean_us": 392.45779999999996,
+        "median_us": 387.916,
+        "p95_us": 410.291
+      },
+      "d": 512,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 0.5479377322393906,
+        "mean_us": 7654.7092,
+        "median_us": 7682.326,
+        "p95_us": 8396.074999999999
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 4096,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 8
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.15489882704292593,
+        "mean_us": 108310.8008,
+        "median_us": 104448.14600000001,
+        "p95_us": 126123.5
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.964111328125,
+        "exact": 15796,
+        "max_abs_err": 0.015625,
+        "rel_rmse": 9.592584954094722e-05
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.62274169921875,
+        "exact": 10203,
+        "max_abs_err": 0.015625,
+        "rel_rmse": 0.0003619739498816705
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 10.11900794106021,
+        "mean_us": 1657.9901999999997,
+        "median_us": 1656.623,
+        "p95_us": 1728.5819999999999
+      },
+      "d": 512,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 2.2295893866054235,
+        "mean_us": 7524.8008,
+        "median_us": 7301.951,
+        "p95_us": 8273.408
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 16384,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 32
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.24560389402105168,
+        "mean_us": 136620.114,
+        "median_us": 127453.24799999999,
+        "p95_us": 175207.201
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.96002197265625,
+        "exact": 31458,
+        "max_abs_err": 0.015625,
+        "rel_rmse": 0.00010337385953954374
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.6163330078125,
+        "exact": 20196,
+        "max_abs_err": 0.015625,
+        "rel_rmse": 0.0003632265400393975
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 10.837363352600512,
+        "mean_us": 3096.1804,
+        "median_us": 3080.33,
+        "p95_us": 3141.164
+      },
+      "d": 512,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 4.663359764442908,
+        "mean_us": 7195.3342,
+        "median_us": 7238.576,
+        "p95_us": 7310.991999999999
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 32768,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 64
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.5845247500473982,
+        "mean_us": 229618.55420000004,
+        "median_us": 229876.062,
+        "p95_us": 230562.354
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.96124267578125,
+        "exact": 125992,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.00010019633054468185
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.6226654052734375,
+        "exact": 81614,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.00036107925185180313
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 25.64296848425443,
+        "mean_us": 5234.094800000001,
+        "median_us": 5211.495,
+        "p95_us": 5345.453
+      },
+      "d": 512,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 29.4466558940952,
+        "mean_us": 4557.9956,
+        "median_us": 4479.037,
+        "p95_us": 4895.537
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 131072,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 256
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.0355051485730415,
+        "mean_us": 472529.1028,
+        "median_us": 434937.107,
+        "p95_us": 615011.0109999999
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.9395751953125,
+        "exact": 7697,
+        "max_abs_err": 0.015625,
+        "rel_rmse": 0.00010961275988306693
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.602783203125,
+        "exact": 4938,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.00033158755810008806
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 10.143686979898625,
+        "mean_us": 1653.9563999999998,
+        "median_us": 1652.4560000000001,
+        "p95_us": 1690.998
+      },
+      "d": 1024,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 1.7462959527694906,
+        "mean_us": 9607.3154,
+        "median_us": 9722.949,
+        "p95_us": 9927.323999999999
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 8192,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 8
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.11237687552694946,
+        "mean_us": 597176.8096,
+        "median_us": 436184.48,
+        "p95_us": 1097150.1909999999
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.941131591796875,
+        "exact": 30839,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.00011591593245808105
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.595123291015625,
+        "exact": 19501,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.0003359156542083869
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 26.800870038620104,
+        "mean_us": 2503.9808,
+        "median_us": 2496.83,
+        "p95_us": 2540.831
+      },
+      "d": 1024,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 11.154040387251701,
+        "mean_us": 6016.552,
+        "median_us": 5926.952,
+        "p95_us": 6317.66
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 32768,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 32
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.20667865300982502,
+        "mean_us": 649402.955,
+        "median_us": 480035.767,
+        "p95_us": 1327232.332
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.940643310546875,
+        "exact": 61646,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.00011258332512844502
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.594757080078125,
+        "exact": 38978,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.0003353754371053174
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 26.498998205611144,
+        "mean_us": 5065.0114,
+        "median_us": 5056.286,
+        "p95_us": 5094.078
+      },
+      "d": 1024,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 22.402064750240122,
+        "mean_us": 5991.3106,
+        "median_us": 5936.910999999999,
+        "p95_us": 6262.619
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 65536,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 64
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.4573304017440426,
+        "mean_us": 1173923.5134,
+        "median_us": 920929.8200000001,
+        "p95_us": 2189886.495
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.9419364929199219,
+        "exact": 246923,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.00011441611940709734
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.5967903137207031,
+        "exact": 156445,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.0003329259584411107
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 26.52753081834499,
+        "mean_us": 20238.254200000003,
+        "median_us": 20220.563000000002,
+        "p95_us": 20282.437
+      },
+      "d": 1024,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 88.29771821005484,
+        "mean_us": 6080.2354,
+        "median_us": 6040.702,
+        "p95_us": 6304.785
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 262144,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 256
+    },
+    {
+      "ane": {
+        "calls": 5,
+        "gflops": 0.027903858572754528,
+        "mean_us": 2104377.6382,
+        "median_us": 1760030.585,
+        "p95_us": 3120734.0280000004
+      },
+      "ane_vs_emu": {
+        "bit_match_rate": 0.9089006696428571,
+        "exact": 13030,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.00012767271557176453
+      },
+      "ane_vs_full": {
+        "bit_match_rate": 0.5863560267857143,
+        "exact": 8406,
+        "max_abs_err": 0.03125,
+        "rel_rmse": 0.00032584028418135947
+      },
+      "cpu": {
+        "calls": 5,
+        "gflops": 10.258196922211937,
+        "mean_us": 5724.2278,
+        "median_us": 5743.911,
+        "p95_us": 5812.910999999999
+      },
+      "d": 2048,
+      "gpu_padded_m256": {
+        "calls": 5,
+        "gflops": 6.139622007538068,
+        "mean_us": 9564.1484,
+        "median_us": 9411.365,
+        "p95_us": 10373.698
+      },
+      "gpu_vs_full": {
+        "bit_match_rate": 1.0,
+        "exact": 14336,
+        "max_abs_err": 0.0,
+        "rel_rmse": 0.0
+      },
+      "integer": false,
+      "m": 7
+    }
+  ]
+}
