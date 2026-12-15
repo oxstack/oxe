@@ -55,7 +55,7 @@ usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--a
 
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
-POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
+POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
 LLMs default to strict. Images default to fast. Use MODEL:strict for reference images.
 GET /props and /_local/status expose the catalog and resident state.
 Audio models serve POST /v1/audio/speech and realtime models also serve WS /v1/realtime.
@@ -348,11 +348,12 @@ struct ClientAccess {
 }
 
 impl ClientAccess {
-    fn rejection(&self, headers: &hyper::HeaderMap) -> Option<Response<ServeBody>> {
+    fn rejection(&self, headers: &hyper::HeaderMap, messages: bool) -> Option<Response<ServeBody>> {
         if let Some(port) = self.loopback_port {
             let hosts = headers.get_all("host").iter().map(|v| v.as_bytes());
             if let Err(message) = client_auth::check_host(hosts, port, &[]) {
-                return Some(openai_error(
+                return Some(request_error(
+                    messages,
                     StatusCode::FORBIDDEN,
                     message.into(),
                     "invalid_request_error",
@@ -370,6 +371,13 @@ impl ClientAccess {
             .iter()
             .filter_map(|v| v.to_str().ok())
             .filter_map(client_auth::bearer_token)
+            .chain(
+                headers
+                    .get_all("x-api-key")
+                    .iter()
+                    .filter(move |_| messages)
+                    .map(|v| v.as_bytes()),
+            )
         {
             for key in &self.keys {
                 matched |= client_auth::ct_eq(token, key);
@@ -378,7 +386,8 @@ impl ClientAccess {
         if matched {
             return None;
         }
-        let mut reply = openai_error(
+        let mut reply = request_error(
+            messages,
             StatusCode::UNAUTHORIZED,
             "Invalid API Key".into(),
             "authentication_error",
@@ -397,7 +406,8 @@ async fn handle(
     host: Arc<Host>,
     access: &ClientAccess,
 ) -> Response<ServeBody> {
-    if let Some(reply) = access.rejection(request.headers()) {
+    let messages = server::anthropic::is_messages(request.uri().path());
+    if let Some(reply) = access.rejection(request.headers(), messages) {
         return reply;
     }
     match (request.method(), request.uri().path()) {
@@ -410,7 +420,7 @@ async fn handle(
         (&Method::GET, "/v1/realtime")
         | (&Method::POST, "/v1/audio/speech" | "/v1/audio/transcriptions") => {
             let Some(_admission) = server::http::Admission::enter() else {
-                return busy_response();
+                return busy_response(messages);
             };
             audio(request, host).await
         }
@@ -418,11 +428,11 @@ async fn handle(
             json_response(StatusCode::OK, host.models_body())
         }
         (&Method::POST, "/v1/images/generations" | "/v1/images/edits")
-        | (&Method::POST, "/v1/chat/completions")
+        | (&Method::POST, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens")
         | (&Method::POST, "/v1/completions")
         | (&Method::POST, "/v1/responses" | "/responses") => {
             let Some(_admission) = server::http::Admission::enter() else {
-                return busy_response();
+                return busy_response(messages);
             };
             let path = request.uri().path().to_string();
             chat(request, host, path).await
@@ -431,7 +441,8 @@ async fn handle(
             StatusCode::OK,
             json!({"service": "oxe", "models": host.cfg.models.len()}),
         ),
-        (method, path) => openai_error(
+        (method, path) => request_error(
+            messages,
             StatusCode::NOT_FOUND,
             format!("Unknown route {method} {path}"),
             "invalid_request_error",
@@ -443,7 +454,7 @@ async fn handle(
 async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBody> {
     static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let Ok(_slot) = UPLOADS.try_acquire() else {
-        return busy_response();
+        return busy_response(false);
     };
     let (model, job) = match server::realtime::parse(request).await {
         Ok(v) => v,
@@ -478,7 +489,7 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
         );
     }
     let Ok(Ok(lease)) = tokio::time::timeout(Duration::from_secs(2), host.exclusive()).await else {
-        return busy_response();
+        return busy_response(false);
     };
     let activity = Activity::new(&host, 1);
     let full = host.cfg.models[&model].model == Path::new("s2-q8-fixture-v1");
@@ -539,11 +550,12 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
     .await;
     match admitted {
         Ok(Ok(worker)) => server::realtime::respond(model, job, worker).await,
-        _ => busy_response(),
+        _ => busy_response(false),
     }
 }
 
 async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Response<ServeBody> {
+    let messages = server::anthropic::is_messages(&path);
     let mut forwarded_headers: Vec<(&'static str, String)> = Vec::new();
     let mut has_oxe_mode = false;
     for &(lower, canonical) in FORWARD_HEADERS {
@@ -564,7 +576,7 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     let _permit = if image {
         match IMAGE_QUEUE.try_acquire() {
             Ok(p) => Some(p),
-            Err(_) => return busy_response(),
+            Err(_) => return busy_response(messages),
         }
     } else {
         None
@@ -595,7 +607,7 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     };
     let body = match result {
         Ok(body) => body,
-        Err(error) => return error_response(error),
+        Err(error) => return error_response(messages, error),
     };
     let mut image_job = None;
     let model = if image {
@@ -608,7 +620,8 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
                 id
             }
             Err(e) => {
-                return openai_error(
+                return request_error(
+                    messages,
                     StatusCode::BAD_REQUEST,
                     e,
                     "invalid_request_error",
@@ -620,7 +633,8 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
         match extract_model(&body) {
             Ok(Some(model)) => model,
             Ok(None) => {
-                return openai_error(
+                return request_error(
+                    messages,
                     StatusCode::BAD_REQUEST,
                     "the request has no model field".into(),
                     "invalid_request_error",
@@ -628,7 +642,8 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
                 )
             }
             Err(error) => {
-                return openai_error(
+                return request_error(
+                    messages,
                     StatusCode::BAD_REQUEST,
                     format!("the request body is not JSON: {error}"),
                     "invalid_request_error",
@@ -638,7 +653,8 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
         }
     };
     let Some(base_id) = host.resolve_base(&model).map(str::to_owned) else {
-        return openai_error(
+        return request_error(
+            messages,
             StatusCode::NOT_FOUND,
             format!("model {model:?} is not configured; GET /v1/models lists the available ids"),
             "invalid_request_error",
@@ -648,7 +664,8 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     if host.cfg.models[&base_id].audio_kind().is_some()
         || host.cfg.models[&base_id].image() != image
     {
-        return openai_error(
+        return request_error(
+            messages,
             StatusCode::BAD_REQUEST,
             "wrong endpoint for model".into(),
             "invalid_request_error",
@@ -666,10 +683,11 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     let active = match acquired {
         Ok(active) => active,
         Err(error @ (ServeError::Busy | ServeError::InvalidImage(_))) => {
-            return error_response(error)
+            return error_response(messages, error)
         }
         Err(ServeError::Unknown) => {
-            return openai_error(
+            return request_error(
+                messages,
                 StatusCode::NOT_FOUND,
                 format!("model {model:?} is not configured"),
                 "invalid_request_error",
@@ -677,7 +695,8 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
             )
         }
         Err(ServeError::Engine(message)) => {
-            return openai_error(
+            return request_error(
+                messages,
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("model {model:?} could not start: {message}"),
                 "unavailable_error",
@@ -695,7 +714,8 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     ) {
         Ok(head) => head,
         Err(message) => {
-            return openai_error(
+            return request_error(
+                messages,
                 StatusCode::BAD_REQUEST,
                 message,
                 "invalid_request_error",
@@ -715,7 +735,8 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
         Ok(opened) => opened,
         Err(message) => {
             host.clear_healthy();
-            return openai_error(
+            return request_error(
+                messages,
                 StatusCode::BAD_GATEWAY,
                 message,
                 "server_error",
@@ -2833,6 +2854,20 @@ fn json_response(status: StatusCode, value: Value) -> Response<ServeBody> {
         .unwrap_or_else(|_| error_body(StatusCode::INTERNAL_SERVER_ERROR, "invalid response"))
 }
 
+fn request_error(
+    messages: bool,
+    status: StatusCode,
+    message: String,
+    kind: &str,
+    code: &str,
+) -> Response<ServeBody> {
+    if messages {
+        json_response(status, server::anthropic::error(status.as_u16(), &message))
+    } else {
+        openai_error(status, message, kind, code)
+    }
+}
+
 fn openai_error(
     status: StatusCode,
     message: String,
@@ -2845,22 +2880,25 @@ fn openai_error(
     )
 }
 
-fn error_response(error: ServeError) -> Response<ServeBody> {
+fn error_response(messages: bool, error: ServeError) -> Response<ServeBody> {
     match error {
-        ServeError::Busy => busy_response(),
-        ServeError::InvalidImage(message) => openai_error(
+        ServeError::Busy => busy_response(messages),
+        ServeError::InvalidImage(message) => request_error(
+            messages,
             StatusCode::BAD_REQUEST,
             message,
             "invalid_request_error",
             "invalid_image_request",
         ),
-        ServeError::Unknown => openai_error(
+        ServeError::Unknown => request_error(
+            messages,
             StatusCode::NOT_FOUND,
             "unknown model".into(),
             "invalid_request_error",
             "model_not_found",
         ),
-        ServeError::Engine(message) => openai_error(
+        ServeError::Engine(message) => request_error(
+            messages,
             StatusCode::BAD_GATEWAY,
             message,
             "server_error",
@@ -2869,8 +2907,9 @@ fn error_response(error: ServeError) -> Response<ServeBody> {
     }
 }
 
-fn busy_response() -> Response<ServeBody> {
-    let mut response = openai_error(
+fn busy_response(messages: bool) -> Response<ServeBody> {
+    let mut response = request_error(
+        messages,
         StatusCode::SERVICE_UNAVAILABLE,
         "the local model queue is full; retry shortly".into(),
         "unavailable_error",
@@ -2944,6 +2983,24 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[test]
+    fn anthropic_api_key_is_scoped_to_messages_routes() {
+        let access = super::ClientAccess {
+            loopback_port: None,
+            keys: vec![b"test".to_vec()],
+        };
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-api-key", "test".parse().unwrap());
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            assert!(access
+                .rejection(&headers, server::anthropic::is_messages(path))
+                .is_none());
+        }
+        assert_eq!(access.rejection(&headers, false).unwrap().status(), 401);
+        headers.insert("x-api-key", "wrong".parse().unwrap());
+        assert_eq!(access.rejection(&headers, true).unwrap().status(), 401);
+    }
 
     #[test]
     fn inject_npu_env_respects_overrides_and_falls_back_cleanly() {

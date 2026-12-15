@@ -115,6 +115,12 @@ hf download fishaudio/s2-pro --revision 1de9996b6be38b745688de084d87a5633f714e4e
 
 Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Codex CLI `wire_api = "responses"`), `/v1/images/generations` and `/v1/images/edits` routes. In the v0.7.1 preview, [`oxe serve`](docs/SERVE.md#endpoints) adds experimental Fish speech at `/v1/audio/speech`, WebSocket sessions at `/v1/realtime` and fixture-only `/v1/audio/transcriptions`. Inspect the catalog and resident state at `/props` or `/_local/status`.
 
+Both `oxe-server` and `oxe serve` accept [Anthropic Messages](docs/SERVE.md#anthropic-messages) directly. To try Claude Code on a keyless loopback listener, replace `lab` with a text model ID from `/v1/models`.
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=local-only claude --model lab
+```
+
 ## Multi-silicon benchmarks
 
 On Snapdragon X Elite, strict MiniCPM5 reached **757.7 tok/s** on a whole prompt and **197.0 tok/s** decoding a repeated edit. On M4 Pro, strict oxe led llama.cpp Metal on all 16 median HTTP wall times and decode rates in the v0.7.2 preview.

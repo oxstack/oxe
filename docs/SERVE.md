@@ -25,7 +25,7 @@ A non-loopback listener requires both `--allow-remote` (or `allow_remote = true`
 `--api-key-file PATH` (defaults to `OXE_API_KEY_FILE`). Store one key per line and use
 `chmod 600` on the file. Blank lines are ignored. An empty or unreadable file stops startup.
 With a key file, send `Authorization: Bearer KEY` on every route, including health checks,
-even on loopback. The child uses a separate supervisor-generated key. Use a TLS proxy
+even on loopback. The Anthropic routes also accept `x-api-key: KEY`. The child uses a separate supervisor-generated key. Use a TLS proxy
 for remote traffic because the listener speaks plain HTTP.
 
 ## Install a model
@@ -133,6 +133,8 @@ and zero below that or if RAM is unknown. Explicit byte counts win, including
 | `GET /health` | `{"status":"ok","models":N,"loaded":"<id>","state":"..."}` |
 | `GET /v1/models` | configured models and aliases. Text rows include `{"id","object":"model","created":0,"owned_by":"local","context_window":N,"context_length":N,"max_output":N}` |
 | `POST /v1/chat/completions` | routed by the request's `model` field |
+| `POST /v1/messages` | Anthropic Messages JSON or SSE with `stream: true`. |
+| `POST /v1/messages/count_tokens` | Count the rendered chat prompt with the selected model’s tokenizer. |
 | `POST /v1/completions` | same routing, legacy completions path |
 | `POST /v1/responses` or `/responses` | Stateless JSON or SSE. Send `model` and full `input` history on each turn. Omit `previous_response_id`. |
 | `POST /v1/images/generations`, `POST /v1/images/edits` | Select a configured image model. |
@@ -146,6 +148,24 @@ only read one of the two (`ox`, Claude Code) otherwise assume a 1M context.
 
 The installer starts `oxe-server` directly on Linux. To use the catalog and audio routes,
 run `oxe serve` on a free port. Its discovery response differs from the single engine’s `/props`.
+
+### Anthropic Messages
+
+Point Claude Code, OX or an Anthropic SDK at either listener. Use the base URL without
+`/v1` and replace `lab` with a text model ID from `GET /v1/models`. Replace the
+loopback placeholder with your configured key if authentication is enabled.
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8090
+export ANTHROPIC_API_KEY=local-only
+claude --model lab
+```
+
+Send the full conversation each turn, including assistant `tool_use` blocks and
+matching user `tool_result` blocks. Generation requires a positive integer
+`max_tokens`. For a count without generation, send the same history, system
+prompt, tools and thinking settings to `/v1/messages/count_tokens`. You can omit
+`max_tokens` there. Cache hints are ignored. The engine manages prefix reuse.
 
 ### Choosing a model ID
 
