@@ -6,8 +6,21 @@ use std::sync::OnceLock;
 const SOURCE: &str = concat!(
     include_str!("../csrc/apple.metal"),
     include_str!("../csrc/apple_matrix.metal"),
+    include_str!("../csrc/apple_exact.metal"),
     "\0"
 );
+
+/// Permit bulk prompt projections without changing decode or verification.
+pub fn prefill() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OXE_METAL_PREFILL").as_deref() == Ok("1")
+            && matches!(
+                std::env::var("OXE_METAL").as_deref(),
+                Err(std::env::VarError::NotPresent) | Ok("auto")
+            )
+    })
+}
 
 pub fn forced() -> bool {
     static FORCE: OnceLock<bool> = OnceLock::new();
@@ -110,7 +123,7 @@ pub fn execute(rows: usize, lanes: bool, ops: &mut [Projection<'_>]) -> bool {
         _ => 3,
     };
     AUDIT[kind].call_once(|| {
-        if std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
+        if prefill() || std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
             eprintln!(
                 "oxe Metal: first {} submission, {} panels, {rows} rows",
                 ["dense", "decode", "verify", "expert"][kind],

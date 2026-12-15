@@ -3905,8 +3905,12 @@ impl<'a> Engine<'a> {
             target_arch = "aarch64",
             not(feature = "f32-reference")
         ))]
-        if (kernels_sys::metal::forced() || kernels_sys::sme::forced())
-            && (64..=512).contains(&n)
+        if (((kernels_sys::metal::forced() || kernels_sys::sme::forced())
+            && (64..=512).contains(&n))
+            || (kernels_sys::metal::prefill()
+                && (128..=4096).contains(&n)
+                && ops.iter().any(|op| op.w.rows >= 2048)
+                && ops.len() <= 3))
             && !ops.is_empty()
             && ops.len() <= 8
             && ops.iter().all(|op| {
@@ -3931,6 +3935,24 @@ impl<'a> Engine<'a> {
             let units = ops.iter().map(|op| op.units()).sum::<usize>();
             let prefix = if kernels_sys::sme::forced() {
                 1
+            } else if kernels_sys::metal::prefill() {
+                // Q4_K needs a second accumulator for the minimum correction.
+                // Limit the whole group, including packed activations, to
+                // the encoder budget before allocating output staging.
+                let divisor = if ops.iter().any(|op| op.w.qtype() == kernels_sys::QType::Q4K) {
+                    6
+                } else {
+                    3
+                };
+                let inputs = ops
+                    .iter()
+                    .map(|op| op.w.qtype().act().bytes(op.w.k))
+                    .sum::<usize>();
+                let available = ((64 << 20) / n).saturating_sub(inputs);
+                (units / (divisor * ops.len()))
+                    .max(1)
+                    .min(available / (4 * CU * ops.len()))
+                    .min(ops.iter().map(|op| op.w.rows / CU).min().unwrap())
             } else {
                 (units / (16 * ops.len()))
                     .clamp(1, 4)
@@ -3939,7 +3961,7 @@ impl<'a> Engine<'a> {
             let cols = prefix * CU;
             let mut ticket = next();
             if ticket == 0 {
-                if !Self::metal_dense(ops, n, cols) {
+                if cols != 0 && !Self::metal_dense(ops, n, cols) {
                     for op in ops {
                         self.dense_unit(op, n, 0, cols);
                     }

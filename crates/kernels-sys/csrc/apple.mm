@@ -14,7 +14,7 @@ struct Panel {
 struct Executor {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pipeline[9];
+    id<MTLComputePipelineState> pipeline[12];
 
     explicit Executor(const char *source) {
         device = MTLCreateSystemDefaultDevice();
@@ -28,9 +28,9 @@ struct Executor {
                                         options:options
                                           error:&error];
         NSArray *names = @[
-            @"q4_decode", @"q4_dense", @"q4_lanes", @"q6_decode", @"q6_dense", @"q8_decode", @"q8_dense", @"matrix_panel", @"routed_panel"
+            @"q4_decode", @"q4_dense", @"q4_lanes", @"q6_decode", @"q6_dense", @"q8_decode", @"q8_dense", @"matrix_panel", @"routed_panel", @"exact4", @"exact6", @"exact8"
         ];
-        for (unsigned i = 0; i < 9; i++) {
+        for (unsigned i = 0; i < 12; i++) {
             if (lib)
                 pipeline[i] =
                     [device newComputePipelineStateWithFunction:[lib newFunctionWithName:names[i]]
@@ -68,18 +68,37 @@ extern "C" int oxe_panels(const char *source, const Panel *ops, size_t count) {
                                                          length:bytes
                                                         options:MTLResourceStorageModeShared
                                                     deallocator:nil];
-            auto acts = [gpu.device newBufferWithBytes:op.act
-                                                length:op.abytes
+            // Page-align the mapping, preserving the packed row offset.
+            // The caller holds inputs read-only until command completion.
+            uintptr_t input = reinterpret_cast<uintptr_t>(op.act);
+            size_t delta = input & mask;
+            id<MTLBuffer> acts = nil;
+            if (op.abytes >= (1u << 20) && delta % 8 == 0) {
+                acts = [gpu.device newBufferWithBytesNoCopy:reinterpret_cast<void *>(input - delta)
+                                                     length:(op.abytes + delta + mask) & ~mask
+                                                    options:MTLResourceStorageModeShared
+                                                deallocator:nil];
+            }
+            if (!acts) {
+                delta = 0;
+                acts = [gpu.device newBufferWithBytes:op.act length:op.abytes
                                                options:MTLResourceStorageModeShared];
+            }
             size_t len = sizeof(float) * op.shape[2] * op.shape[3];
             results[i] = [gpu.device newBufferWithLength:len options:MTLResourceStorageModeShared];
             if (!weights || !acts || !results[i]) {
                 [enc endEncoding];
                 return 0;
             }
-            [enc setComputePipelineState:gpu.pipeline[op.routes ? 8 : op.shape[0] >= 7 ? 7 : op.shape[0]]];
+            unsigned kind = op.shape[0];
+            bool tiled = (kind == 1 || kind == 4 || kind == 6) &&
+                         op.shape[2] % 32 == 0 && op.shape[3] >= 32 && op.shape[3] % 4 == 0 &&
+                         (uintptr_t(op.act) % 8 == 0);
+            unsigned index = tiled ? (kind == 1 ? 9 : kind == 4 ? 10 : 11)
+                                   : op.routes ? 8 : kind >= 7 ? 7 : kind;
+            [enc setComputePipelineState:gpu.pipeline[index]];
             [enc setBuffer:weights offset:offset atIndex:0];
-            [enc setBuffer:acts offset:0 atIndex:1];
+            [enc setBuffer:acts offset:delta atIndex:1];
             [enc setBuffer:results[i] offset:0 atIndex:2];
             if (op.shape[0] >= 7) {
                 uint32_t args[] = {op.shape[0]-7, op.shape[1], op.shape[2], op.shape[3]};
@@ -99,7 +118,9 @@ extern "C" int oxe_panels(const char *source, const Panel *ops, size_t count) {
                 continue;
             }
             [enc setBytes:op.shape length:sizeof(op.shape) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(op.shape[2], (op.shape[3] + 3) / 4, 1)
+            MTLSize grid = tiled ? MTLSizeMake(op.shape[2]/32, (op.shape[3]+31)/32, 1)
+                                 : MTLSizeMake(op.shape[2], (op.shape[3] + 3)/4, 1);
+            [enc dispatchThreadgroups:grid
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
         [enc endEncoding];

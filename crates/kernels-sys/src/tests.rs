@@ -3331,7 +3331,7 @@ fn metal_projections() {
         let src = random_rows(q, n, k, &mut rng);
         let mut w = vec![0; src.len()];
         repack(q, &src, &mut w, n, k);
-        for m in [1, 4, 16, 128] {
+        for m in [1, 4, 16, 36, 128] {
             let x: Vec<_> = (0..m * k).map(|_| rng.f32() * 2. - 1.).collect();
             let mut a = vec![0; m * q.act().bytes(k)];
             let mut cpu = vec![0.; m * n];
