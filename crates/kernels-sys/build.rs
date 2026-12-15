@@ -128,9 +128,20 @@ fn main() {
         .include(upstream.join("src"))
         .include(upstream.join("src/ggml-cpu"))
         .include(upstream.join("include"))
-        .flag("-std=gnu++17")
-        .file(upstream.join("src/ggml-cpu/vec.cpp"))
-        .file(csrc.join("oxe_ops.cpp"))
+        .flag("-std=gnu++17");
+    let vec = upstream.join("src/ggml-cpu/vec.cpp");
+    if darwin {
+        // One shared copy owns the GELU tables. The ISA benchmark checks
+        // individual features before selecting an instruction loop.
+        ops.clone().flag(apple_cpu::M1).file(vec).compile("oxe_vec");
+        ops.clone()
+            .flag(CPU_ARCH)
+            .file(csrc.join("oxe_isa_roof.cpp"))
+            .compile("oxe_isa_roof");
+    } else {
+        ops.file(vec);
+    }
+    ops.file(csrc.join("oxe_ops.cpp"))
         .file(csrc.join("oxe_pfa2x.cpp"))
         .file(csrc.join("oxe_pfg.cpp"));
     let mut ops_m1 = ops.clone();
@@ -144,18 +155,6 @@ fn main() {
         ops.define("NO_ASM_KERNELS", None);
     }
     if darwin {
-        // isa-roof benchmarks explicitly probe each instruction before calling.
-        let mut roof = cc::Build::new();
-        base(&mut roof);
-        roof.cpp(true)
-            .flag("-std=gnu++17")
-            .flag(CPU_ARCH)
-            .flag("-ffp-contract=fast")
-            .include(upstream.join("src"))
-            .include(upstream.join("src/ggml-cpu"))
-            .include(upstream.join("include"))
-            .file(csrc.join("oxe_isa_roof.cpp"))
-            .compile("oxe_isa_roof");
         apple_cpu::variants("oxe_ggml_ops", &mut ops_m1, &mut ops, CPU_ARCH);
     } else {
         ops.file(csrc.join("oxe_isa_roof.cpp"))

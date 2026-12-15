@@ -42,7 +42,15 @@ fn main() {
     if v.join("compat.c").exists() {
         b.file(v.join("compat.c"));
     }
-    apple_cpu::compile("oxf_flash", &mut b, CPU_ARCH);
+    if apple_cpu::darwin() {
+        // Upstream otherwise aborts gemm4 without MATMUL_INT8. Keep R4's
+        // four-token fold using the SDOT implementation in dotprod.h.
+        let mut m1 = b.clone();
+        m1.define("R4_HAVE_GEMM", "1");
+        apple_cpu::variants("oxf_flash", &mut m1, &mut b, CPU_ARCH);
+    } else {
+        b.flag(CPU_ARCH).compile("oxf_flash");
+    }
 
     // PREFILL expert tiles (csrc/pf_expert.c + the tiles of pf_kernels.c), FMA contraction OFF: the fold is explicit
     let mut pf = cc::Build::new();

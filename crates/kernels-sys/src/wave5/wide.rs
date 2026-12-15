@@ -134,8 +134,6 @@ pub(super) fn run(c: &Chunk<'_>, acts: &[&[u8]], outs: &mut [&mut [f32]], mm: bo
     if !unsafe { oxe_w6_split_quant() } {
         return false;
     }
-    #[cfg(target_os = "macos")]
-    let mm = mm && std::arch::is_aarch64_feature_detected!("i8mm");
     let q4 = matches!(c.kind, Kind::Q4);
     let width = m.next_multiple_of(2);
     let mut ap = [std::ptr::null(); 16];

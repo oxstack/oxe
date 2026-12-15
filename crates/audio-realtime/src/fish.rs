@@ -120,14 +120,19 @@ impl Speech {
         let mut dac = Dac::open(root)?;
         if q4 {
             #[cfg(target_arch = "aarch64")]
-            let supported = std::arch::is_aarch64_feature_detected!("i8mm")
+            let supported = (cfg!(target_os = "macos")
+                || std::arch::is_aarch64_feature_detected!("i8mm"))
                 && std::arch::is_aarch64_feature_detected!("dotprod");
             #[cfg(not(target_arch = "aarch64"))]
             let supported = false;
             if !supported {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "Fish Q4 requires ARM64 dotprod and I8MM",
+                    if cfg!(target_os = "macos") {
+                        "Fish Q4 requires ARM64 dotprod"
+                    } else {
+                        "Fish Q4 requires ARM64 dotprod and I8MM"
+                    },
                 ));
             }
             dac.accelerate();
