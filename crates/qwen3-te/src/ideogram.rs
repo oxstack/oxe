@@ -7,6 +7,9 @@ use crate::{
 use oxn::linear::{stream::Window, WeightRows};
 use std::sync::Mutex;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple;
+
 pub(super) struct Stream<'w, 'a> {
     pub w: &'w TeWeights<'a>,
     pub device: Option<Mutex<Window>>,
@@ -251,6 +254,3 @@ fn shared_input_panels_match_static_shards() {
         }
     }
 }
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod apple;

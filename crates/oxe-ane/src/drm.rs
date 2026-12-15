@@ -97,6 +97,12 @@ fn identify(file: &File) -> io::Result<(Chip, bool)> {
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+fn nodes() -> impl Iterator<Item = std::path::PathBuf> {
+    std::iter::empty()
+}
+
+#[cfg(target_arch = "aarch64")]
 fn nodes() -> impl Iterator<Item = std::path::PathBuf> {
     fs::read_dir("/dev/accel")
         .into_iter()
