@@ -3964,6 +3964,121 @@ impl NpuOut {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn verify_scattered_pack() {
+        use super::NpuAct;
+        use crate::tiles::ActLayout;
+        let lay = ActLayout::new(64, 128, 64);
+        let mut data = vec![0u16; lay.bytes() / 2 + 64];
+        let mut expected = data.clone();
+        let mut rows: Vec<_> = (0..32)
+            .map(|i| {
+                (0..128)
+                    .map(|j| (i * 128 + j) as f32 / 256.)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let act = NpuAct {
+            ptr: data.as_mut_ptr(),
+            lay,
+            buf_off: 128,
+            slot: 0,
+            session: 0,
+        };
+        let control = NpuAct {
+            ptr: expected.as_mut_ptr(),
+            ..act
+        };
+        // SAFETY: both vectors cover the view including the offset and stay
+        // exclusively owned until all writes complete.
+        unsafe {
+            for (i, row) in rows.iter().enumerate() {
+                assert!(control.put_checked(32 + i, 0, row));
+            }
+            assert!(act.put_scattered_checked(1, &std::array::from_fn(|i| rows[i].as_slice())));
+            assert_eq!(data, expected);
+            for v in [f32::NAN, f32::INFINITY, 65505.] {
+                rows[31][127] = v;
+                assert!(!act.put_scattered_checked(1, &std::array::from_fn(|i| rows[i].as_slice())));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "host transfer benchmark, run in release mode"]
+    fn verify_transfer_cost() {
+        use super::{NpuAct, NpuOut};
+        use crate::tiles::{ActLayout, OutLayout};
+        use std::{hint::black_box, time::Instant};
+        let (n, k) = (128, 2048);
+        let rows: Vec<_> = (0..n)
+            .map(|i| {
+                (0..k)
+                    .map(|j| ((i + j) % 4096) as f32 / 512.)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut data = vec![0u16; n * k];
+        let mut floats = vec![0.; n * k];
+        let act = NpuAct {
+            ptr: data.as_mut_ptr(),
+            lay: ActLayout::new(n, k, k),
+            buf_off: 0,
+            slot: 0,
+            session: 0,
+        };
+        // Treat the packed bytes as a synthetic column-major device response.
+        let out = NpuOut {
+            ptr: act.ptr,
+            lay: OutLayout {
+                t_pad: n,
+                o: k,
+                nchunks: 1,
+                ycol: true,
+            },
+        };
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..41 {
+            for tiled in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                // SAFETY: one thread owns the full buffers, no device accesses.
+                unsafe {
+                    if tiled == 1 {
+                        for (rt, group) in rows.as_chunks::<32>().0.iter().enumerate() {
+                            assert!(act.put_scattered_checked(
+                                rt,
+                                &std::array::from_fn(|i| group[i].as_slice())
+                            ));
+                        }
+                        for (rt, chunk) in floats.chunks_exact_mut(32 * k).enumerate() {
+                            assert!(out.tile_rows_checked(rt, 0, k, chunk));
+                        }
+                    } else {
+                        for (i, row) in rows.iter().enumerate() {
+                            assert!(act.put_checked(i, 0, row));
+                        }
+                        for (i, row) in floats.chunks_exact_mut(k).enumerate() {
+                            assert!(out.row_checked(i, 0, row));
+                        }
+                    }
+                }
+                black_box(&floats);
+                if round > 0 {
+                    samples[tiled].push(start.elapsed().as_nanos());
+                }
+            }
+        }
+        for sample in &mut samples {
+            sample.sort_unstable();
+        }
+        eprintln!(
+            "128x2048 checked pack + unpack ns rows={} tiles={}",
+            samples[0][20], samples[1][20]
+        );
+    }
+
     #[test]
     fn ready_bank_pair_preserves_fifo_on_failure() {
         let mut job = super::MoeDispatch {
