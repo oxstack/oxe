@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Opt-in, 100% reversible performance tuner for Snapdragon X Linux hosts
-# (e.g., Lenovo IdeaCentre Mini / oscar-mini, Yoga Slim 7x, Arch Linux / Omarchy).
+# (e.g., Lenovo IdeaCentre Mini, Yoga Slim 7x, Arch Linux / Omarchy).
 #
 # Usage:
 #   tools/snapdragon-perf-tune.sh --status    Inspect GPU/DDR/LLCC/CPU/CMA/THP state (read-only, no root)

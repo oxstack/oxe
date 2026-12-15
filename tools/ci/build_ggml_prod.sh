@@ -65,7 +65,8 @@ platform_flags=()
 if [[ $(uname -s) == Darwin ]]; then
   # The fused router requires ggml's sequential double sum, including on small rows.
   platform_flags=(-DGGML_ACCELERATE=OFF)
-  if ! printf 'int main(void){return 0;}\n' | cc -x c - $FLASH_FLAGS -o /dev/null 2>/dev/null; then
+  read -r -a probe_flags <<<"$FLASH_FLAGS"
+  if ! printf 'int main(void){return 0;}\n' | cc -x c - "${probe_flags[@]}" -o /dev/null 2>/dev/null; then
     FLASH_FLAGS='-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme -U__ARM_FEATURE_SVE -U__ARM_FEATURE_SME'
   fi
 fi

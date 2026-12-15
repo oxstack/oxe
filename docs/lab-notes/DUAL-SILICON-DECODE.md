@@ -5,7 +5,7 @@
 A full target verify also slowed down on Hexagon. No new inference hook, KV
 policy or relaxed acceptance rule ships with this experiment.
 
-Measured on oscar-mini, X1P42100, eight Oryon cores, Linux aarch64, v73 CDSP,
+Measured on the X Plus mini PC, X1P42100, eight Oryon cores, Linux aarch64, v73 CDSP,
 8 MiB VTCM, 2026-12-13. Engine base `b1bcf565ef6f9ddfe8c5490a26bdd2073ce783f7`.
 The BYO-SDK 6.7.0.0 build of this tree produced skeleton SHA-256
 `6ca8b23d92ad60147daeb5f7e0a57494544fcecc8623f1fcdb1a2e97cd5e2d04`.

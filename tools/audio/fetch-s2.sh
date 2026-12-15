@@ -6,7 +6,10 @@ base=https://huggingface.co/fishaudio/s2-pro/resolve/1de9996b6be38b745688de084d8
 dest=${1:?provide a private directory outside the checkout}
 mkdir -p "$dest"
 cd "$dest"
-if [ "$(df -Pk . | awk 'END {print $4}')" -lt 12000000 ]; then
+space=$(df -Pk .)
+available=$(printf '%s\n' "$space" | awk 'END {print $4}')
+case $available in ''|*[!0-9]*) echo 'Cannot determine available disk space' >&2; exit 1 ;; esac
+if [ "$available" -lt 12000000 ]; then
     echo 'Need 12 GB free for S2-Pro' >&2
     exit 1
 fi
@@ -21,13 +24,15 @@ for n in 1 2 tokenizer codec; do
         1) hash=c4218e8ac93be83b35eee30b4f94cb2e9b5ecff40f3e21611438d2f4f8804aad ;;
         2) hash=76738d23465deaac431433232c0762908cc99a6eddc3d49f67307d92680827be ;;
     esac
+    file=$name
     if [ ! -f "$name" ]; then
         curl --retry 3 -fLsS -C - "$base/$name?download=true" -o "$name.part"
-        mv "$name.part" "$name"
+        file=$name.part
     fi
     if command -v sha256sum >/dev/null; then
-        echo "$hash  $name" | sha256sum -c -
+        echo "$hash  $file" | sha256sum -c -
     else
-        echo "$hash  $name" | shasum -a 256 -c -
+        echo "$hash  $file" | shasum -a 256 -c -
     fi
+    if [ "$file" != "$name" ]; then mv "$file" "$name"; fi
 done

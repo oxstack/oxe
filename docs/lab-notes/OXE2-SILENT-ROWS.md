@@ -139,7 +139,7 @@ cargo test --locked -p oxe2 --target aarch64-unknown-linux-musl
 
 # Optional offline research inputs, excluded from git
 survey=/tmp/astra-singularity/survey
-embeddings=/home/oscar/t5a-lab/model.gguf
+embeddings=/home/user/t5a-lab/model.gguf
 python3 -I tools/oxe2/test_oxe2.py --survey "$survey"
 cargo run --release --locked -p oxe2 --example survey_replay -- "$survey" "$embeddings"
 cargo run --release --locked -p oxe2 --target aarch64-unknown-linux-musl --example survey_replay -- "$survey" "$embeddings"

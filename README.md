@@ -6,14 +6,14 @@ Run a coding assistant on Snapdragon X Linux or Apple Silicon with macOS or Linu
 
 ## Quick start
 
-The installer selects the latest stable release. For the features below, check that [v0.7.0 is published](https://github.com/oxstack/oxe/releases) or build from source.
+The installer selects the [latest stable release](https://github.com/oxstack/oxe/releases). Install GitHub CLI (`gh` with `attestation verify`) first. The installer checks the archive with `sha256sum` or `shasum -a 256` and verifies its build provenance before extraction. Features marked v0.7.1 require a build that includes them.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
 ```
 
 - **Linux aarch64** · Supply a GGUF with `sh -s -- --model /path/to/model.gguf` in place of the final `sh`. The user service listens on loopback port 8090. The v0.7.0 package includes the open LLVM v73 skeleton for Snapdragon. The device still needs firmware, the matching shell and FastRPC.
-- **macOS 15+ arm64** · The native macos-15 workflow builds the Sigstore-attested `darwin-aarch64` archive with static OpenMP and no Homebrew runtime dependencies. Start it with `oxe-server --model /path/to/model.gguf --host 127.0.0.1 --port 8090`.
+- **macOS 15+ arm64** · The native macos-15 workflow builds the Sigstore-attested `darwin-aarch64` archive with static OpenMP and no Homebrew runtime dependencies. Use the foreground command printed by the installer. It includes the model path, port 8090 and both speed aliases.
 - Place a matching draft beside your GGUF for automatic speculation. Check available aliases with `curl -fsS http://127.0.0.1:8090/v1/models`.
 
 ## What's new in oxe v0.7.0
@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
 | Apple Silicon · macOS | Native ARM64 CPU with eligible SME2 acceleration | [Static libomp](docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md) and [experimental Metal resident graphs](docs/lab-notes/MOONSHOT-MTPLX-SLAYER-P2.md) |
 | Apple Silicon · Linux | ARM64 assembly with performance cores for decode | [Pure-Rust direct SPIR-V 1.6 JIT](docs/lab-notes/MOONSHOT-SPIRV-JIT-V2.md) runs separately from strict inference |
 
-Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Codex CLI `wire_api = "responses"`), `/v1/images/generations` and `/v1/images/edits` routes. [Fish Audio](docs/lab-notes/V071-FISH-AUDIO-REALTIME1-MINI-BLUEPRINT.md) is a v0.7.1 design proposal.
+Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Codex CLI `wire_api = "responses"`), `/v1/images/generations` and `/v1/images/edits` routes. In the v0.7.1 preview, [`oxe serve`](docs/SERVE.md#endpoints) adds experimental Fish speech at `/v1/audio/speech`, WebSocket sessions at `/v1/realtime` and fixture-only `/v1/audio/transcriptions`. Inspect the catalog and resident state at `/props` or `/_local/status`.
 
 ## Multi-silicon benchmarks
 
@@ -226,14 +226,16 @@ and `tools/openai-contract` use it.
 
 ## Install from a release tarball
 
-Each [release](https://github.com/oxstack/oxe/releases) has one Linux aarch64 tarball, built by
-GitHub Actions from the tagged source (`.github/workflows/release.yml`). It unpacks to a directory
-named after the tarball, holding `usr/bin/oxe`, `usr/bin/oxe-server` and
-`usr/bin/local-ai-memlat-boot`, the licences and a `README.txt` that records the source commit,
-the workflow run, the toolchain and the minimum glibc.
+The [release workflow](.github/workflows/release.yml) packages Linux aarch64 and macOS 15+ arm64 separately.
+Both archives contain `usr/bin/oxe`, `usr/bin/oxe-server`, licences and a README.
+Linux also includes `usr/bin/local-ai-memlat-boot` and documents the minimum glibc version.
+
+Download `SHA256SUMS` and your platform archive from the same release. Replace
+`vX.Y.Z` with the tag and use `darwin` in place of `linux` on macOS.
+With only one archive downloaded, check its entry in the combined manifest.
 
 ```sh
-sha256sum -c SHA256SUMS
+awk '$2 == "oxe-vX.Y.Z-linux-aarch64.tar.gz"' SHA256SUMS | sha256sum -c -
 gh attestation verify oxe-vX.Y.Z-linux-aarch64.tar.gz --repo oxstack/oxe \
   --signer-workflow oxstack/oxe/.github/workflows/release.yml
 tar xzf oxe-vX.Y.Z-linux-aarch64.tar.gz
@@ -241,9 +243,9 @@ cd oxe-vX.Y.Z-linux-aarch64
 ./usr/bin/oxe --version
 ```
 
-The attestation states that this repository's release workflow built the tarball and from which
-commit and tag; it needs GitHub CLI 2.49 or newer. `SHA256SUMS` lists the tarball's SHA-256, and
-`README.txt` inside it lists the SHA-256 of each binary.
+On macOS use `shasum -a 256 -c -` for the checksum step. Continue only if both checks succeed.
+The attestation identifies the release workflow, commit and tag. The Linux archive also
+lists per-binary checksums in `README.txt`.
 
 **Rolling dev builds.** Every push to main publishes a `dev` prerelease
 (`.github/workflows/dev-build.yml`), signed and sum-checked the same way.
