@@ -13,6 +13,8 @@ default = []
 device = []
 
 [dependencies]
+sha2.workspace = true
+tempfile = "3"
 sched = { path = "../sched" }
 
 [build-dependencies]

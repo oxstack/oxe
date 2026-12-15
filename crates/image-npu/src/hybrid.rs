@@ -809,16 +809,24 @@ fn attention_f64_rows(
     out
 }
 
-/// One single-stream block at a time. A new window can only open after
-/// the previous synchronous publishes and all owned mappings are gone.
+/// One lazily opened PD for all synchronous projections in a generation.
 pub struct IdeogramHmx<'a> {
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
     source: &'a dyn image_dit::ideogram46::Weights,
     open: &'a dyn Fn() -> Result<Box<dyn oxn::Backend>, String>,
     format: crate::plan::ImageFormat,
-    current: std::cell::RefCell<Option<(usize, crate::backend::HmxWindow)>>,
+    current: std::cell::RefCell<Option<crate::backend::HmxWindow>>,
+    cache: std::cell::Cell<Option<oxn::linear::stream::Cache>>,
 }
 impl<'a> IdeogramHmx<'a> {
+    pub fn with_cache(self, model: &std::path::Path) -> Self {
+        self.cache.set(oxn::linear::stream::Cache::open(
+            model,
+            &format!("dit-{:?}", self.format),
+        ));
+        self
+    }
+
     pub fn new(
         source: &'a dyn image_dit::ideogram46::Weights,
         open: &'a dyn Fn() -> Result<Box<dyn oxn::Backend>, String>,
@@ -829,6 +837,7 @@ impl<'a> IdeogramHmx<'a> {
             open,
             format,
             current: Default::default(),
+            cache: Default::default(),
             cancel: None,
         }
     }
@@ -844,29 +853,26 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
         k: usize,
         o: usize,
     ) -> Result<Option<Vec<f32>>, String> {
-        let layer = key
-            .strip_prefix("layers.")
+        key.strip_prefix("layers.")
             .and_then(|s| s.split('.').next()?.parse::<usize>().ok())
             .filter(|&i| i < 34)
             .ok_or("expected block linear")?;
-        let mut current = self.current.borrow_mut();
-        if current.as_ref().is_none_or(|(l, _)| *l != layer) {
-            *current = None;
-            *current = Some((
-                layer,
-                crate::backend::HmxWindow::new((self.open)()?, self.format)?,
-            ));
-        }
         // Reject unexpected layouts before reading a potentially large matrix.
         if !matches!((k, o), (4608, 13824 | 4608 | 12288) | (12288, 4608)) {
             return Err("unexpected Ideogram block dimensions".into());
         }
-        let weights = self.tensor(key, &[o, k])?;
+        let mut current = self.current.borrow_mut();
+        if current.is_none() {
+            *current = Some(crate::backend::HmxWindow::new(
+                (self.open)()?,
+                self.format,
+                self.cache.take(),
+            )?);
+        }
         current
             .as_mut()
             .unwrap()
-            .1
-            .project(key, x, k, o, &weights, self.cancel)
+            .project(key, x, k, o, || self.tensor(key, &[o, k]), self.cancel)
             .map(Some)
     }
 }

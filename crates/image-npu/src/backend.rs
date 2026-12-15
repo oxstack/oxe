@@ -513,13 +513,8 @@ impl<'a, D: LinearDevice> WindowedRunner<'a, D> {
     }
 }
 
-/// Exclusive ownership prevents activation/output reuse during a publish.
-pub(crate) struct HmxWindow {
-    ctx: oxn::linear::NpuCtx,
-    format: crate::plan::ImageFormat,
-}
-struct Rows<'a>(&'a [f32], usize, bool);
-impl oxn::linear::WeightRows for Rows<'_> {
+struct Rows(Vec<f32>, usize, bool);
+impl oxn::linear::WeightRows for Rows {
     fn shape(&self) -> (usize, usize) {
         (self.0.len() / self.1, self.1)
     }
@@ -540,32 +535,29 @@ impl oxn::linear::WeightRows for Rows<'_> {
         Ok(())
     }
 }
+pub(crate) struct HmxWindow {
+    order: Vec<crate::plan::Linear>,
+    window: oxn::linear::stream::Window,
+    w4: bool,
+}
 impl HmxWindow {
     pub fn new(
         dev: Box<dyn oxn::Backend>,
         format: crate::plan::ImageFormat,
+        cache: Option<oxn::linear::stream::Cache>,
     ) -> Result<Self, String> {
-        use oxn::linear::{NpuConfig, NpuCtx};
-        if dev.sessions() != 1 {
-            return Err("one image session required".into());
-        }
-        crate::plan::ideogram46(format, dev.vtcm_bytes() as usize)?;
-
-        let cfg = NpuConfig {
-            budget_bytes: 640 << 20,
-            kc_max: 0,
-            ycol: true,
-            pack_threads: 4,
-            cpu_rows_pct: 0,
-            weights: oxn::wfmt::WFmt::Fp16,
-            max_blob_bytes: 128 << 20,
-            audit: false,
-            act_bytes: 16 << 20,
-            out_bytes: 16 << 20,
-        };
+        let order = crate::plan::ideogram46(format, dev.vtcm_bytes() as usize)?
+            .into_iter()
+            .flat_map(|w| w.members)
+            .collect();
         Ok(Self {
-            ctx: NpuCtx::new(dev, cfg)?,
-            format,
+            order,
+            window: oxn::linear::stream::Window::new(
+                dev,
+                format == crate::plan::ImageFormat::Fp16,
+                cache,
+            )?,
+            w4: format == crate::plan::ImageFormat::W4A8,
         })
     }
     pub fn project(
@@ -574,51 +566,31 @@ impl HmxWindow {
         x: &[f32],
         k: usize,
         o: usize,
-        w: &[f32],
+        load: impl FnOnce() -> Result<Vec<f32>, String>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<f32>, String> {
-        if !(32..=13824).contains(&k)
-            || !(32..=13824).contains(&o)
-            || !k.is_multiple_of(32)
-            || !o.is_multiple_of(32)
-            || w.len() != k * o
-            || !x.len().is_multiple_of(k)
-            || x.len() / k > 2048 + 20480 + 65536
+        if let Some(next) = self
+            .order
+            .windows(2)
+            .find(|pair| pair[0].name == key)
+            .map(|pair| &pair[1])
         {
-            return Err("invalid image linear".into());
+            self.window.hint_next(&next.name, next.in_dim, next.out_dim);
         }
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err("image job cancelled".into());
-        }
-        let rows = Rows(w, k, self.format == crate::plan::ImageFormat::W4A8);
-        let lin = if self.format != crate::plan::ImageFormat::Fp16 {
-            self.ctx
-                .add_linear_w8a8_rows(key, &rows, 128, false, false)?
-        } else {
-            self.ctx.add_linear_rows_w8_on_session(key, &rows, None)?
-        }
-        .ok_or_else(|| format!("HMX placement failed for {key}"))?;
-        let mut y = vec![0.; x.len() / k * o];
-        for (a, b) in x.chunks(512 * k).zip(y.chunks_mut(512 * o)) {
-            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err("image job cancelled".into());
-            }
-            let act = self.ctx.act(lin.session, 0, a.len() / k, k, lin.kc)?;
-            for (i, r) in a.chunks(k).enumerate() {
-                // SAFETY: exclusive context, no outstanding command, checked whole 32-column tiles.
-                if !unsafe { act.put_checked(i, 0, r) } {
-                    return Err("invalid activation".into());
+        self.window.project(
+            key,
+            x,
+            k,
+            o,
+            || {
+                let w = load()?;
+                if w.len() != k * o {
+                    return Err("invalid image weights".into());
                 }
-            }
-            let out = self.ctx.run(&lin, &act)?;
-            for (i, r) in b.chunks_mut(o).enumerate() {
-                // SAFETY: synchronous run completed, exact output bounds, no other user of ctx.
-                if !unsafe { out.row_checked(i, 0, r) } {
-                    return Err("invalid HMX output".into());
-                }
-            }
-        }
-        Ok(y)
+                Ok(Rows(w, k, self.w4))
+            },
+            cancel,
+        )
     }
 }
 #[test]
@@ -631,6 +603,7 @@ fn ideogram_hmx_tail() {
         let mut dev = HmxWindow::new(
             Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAP_GEMM_W8A8)),
             format,
+            None,
         )
         .unwrap();
         let flag = std::sync::atomic::AtomicBool::new(true);
@@ -639,7 +612,7 @@ fn ideogram_hmx_tail() {
             &[1.; 128],
             128,
             32,
-            &vec![0.125; 32 * 128],
+            || Ok(vec![0.125; 32 * 128]),
             Some(&flag),
         );
         assert_eq!(cancelled.unwrap_err(), "image job cancelled");
@@ -649,7 +622,7 @@ fn ideogram_hmx_tail() {
                 &vec![1.; 513 * 128],
                 128,
                 32,
-                &vec![0.125; 32 * 128],
+                || Ok(vec![0.125; 32 * 128]),
                 None,
             )
             .unwrap();

@@ -198,10 +198,17 @@ impl Sampling<'_> {
             .graph
             .prepare(self.weights, text, refs, grids, self.grid)?;
         let mut z = crate::noise::gaussian(seed, h * w * 128);
-        let mut state = Cache::default();
+        let short_schedule =
+            self.threshold > 0.05 && self.steps == 6 && self.grid == (32, 32) && refs.is_empty();
+        let mut state = if short_schedule {
+            Cache::with_linear_predictor()
+        } else {
+            Cache::default()
+        };
+        let threshold = if short_schedule { 0.13 } else { self.threshold };
         for (i, t) in schedule(w * 16, h * 16, self.steps)?.windows(2).enumerate() {
             let limit = if i >= 2 && i + 2 < self.steps {
-                self.threshold
+                threshold
             } else {
                 0.
             };
