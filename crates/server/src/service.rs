@@ -1,6 +1,7 @@
 //! Endpoint logic, independent of the HTTP library: a request (method, path, JSON body) gives
 //! either a complete JSON response or a stream of SSE strings.
 
+use crate::anthropic;
 use crate::api::{self, ChatMeta};
 use crate::engine::{Engine, FastConfig, FastMode};
 use crate::generate::{GenError, GenParams, GenResult, Partial, Progress, Worker};
@@ -1565,26 +1566,64 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
             )
             .await
         }
-        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => {
-            let b = match parse() {
-                Ok(b) => b,
-                Err(r) => return r,
+        (
+            "POST",
+            "/v1/chat/completions"
+            | "/chat/completions"
+            | "/v1/messages"
+            | "/v1/messages/count_tokens",
+        ) => {
+            let wire = match path {
+                "/v1/messages" => ChatWire::Messages,
+                "/v1/messages/count_tokens" => ChatWire::Count,
+                _ => ChatWire::OpenAi,
             };
-            if ephemeral {
-                chat_completion(st, b, None, None, true, false, tenant, header_mode, None).await
-            } else {
-                chat_completion(
-                    st,
-                    b,
-                    session,
-                    turn_kind,
-                    false,
-                    hints.snapshot_keep,
-                    tenant,
-                    header_mode,
-                    digest,
-                )
-                .await
+            let body = parse().and_then(|b| match wire {
+                ChatWire::OpenAi => Ok(b),
+                _ => anthropic::translate(&b, wire == ChatWire::Count).map_err(bad),
+            });
+            let reply = match body {
+                Err(r) => r,
+                Ok(b) if ephemeral => {
+                    chat_completion(
+                        st,
+                        b,
+                        None,
+                        None,
+                        true,
+                        false,
+                        tenant,
+                        header_mode,
+                        None,
+                        wire,
+                    )
+                    .await
+                }
+                Ok(b) => {
+                    chat_completion(
+                        st,
+                        b,
+                        session,
+                        turn_kind,
+                        false,
+                        hints.snapshot_keep,
+                        tenant,
+                        header_mode,
+                        digest,
+                        wire,
+                    )
+                    .await
+                }
+            };
+            match reply {
+                Reply::Json(code, v) if code >= 400 && wire != ChatWire::OpenAi => Reply::Json(
+                    code,
+                    anthropic::error(
+                        code,
+                        v["error"]["message"].as_str().unwrap_or("request failed"),
+                    ),
+                ),
+                other => other,
             }
         }
         ("POST", "/v1/responses") | ("POST", "/responses") => {
@@ -1616,6 +1655,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     tenant,
                     header_mode,
                     None,
+                    ChatWire::OpenAi,
                 )
                 .await
             } else {
@@ -1629,6 +1669,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     tenant,
                     header_mode,
                     digest,
+                    ChatWire::OpenAi,
                 )
                 .await
             };
@@ -2690,6 +2731,13 @@ async fn v1_completion<E: Engine>(
     Reply::Stream(rx)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ChatWire {
+    OpenAi,
+    Messages,
+    Count,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn chat_completion<E: Engine>(
     st: Arc<State<E>>,
@@ -2701,6 +2749,7 @@ async fn chat_completion<E: Engine>(
     tenant: Tenant,
     header_mode: Option<&str>,
     digest: Option<crate::prefix_store::Sha256>,
+    wire: ChatWire,
 ) -> Reply {
     if let Err(j) = api::check_n(&b) {
         return Reply::Json(400, j);
@@ -2759,6 +2808,10 @@ async fn chat_completion<E: Engine>(
     } else {
         st.splice(&rendered, &pc.inputs)
     };
+    if wire == ChatWire::Count {
+        return Reply::Json(200, json!({"input_tokens":prompt.len()}));
+    }
+    let messages = wire == ChatWire::Messages;
     gp.tokenize_ms = crate::generate::ms_since(t_tok);
     gp.ephemeral = ephemeral;
     gp.sam_scope = tenant.scope(&st, session.as_deref(), ephemeral);
@@ -2909,11 +2962,22 @@ async fn chat_completion<E: Engine>(
                 fin_reason == "tool_calls",
             );
         }
+        if messages {
+            return Reply::Json(
+                200,
+                anthropic::response(&meta.model, sess.msg(), &r, fin_reason),
+            );
+        }
         let mut resp = api::chat_response(&meta, sess.msg(), &r, want_probs, false);
         add_echo_timings(&mut resp, &echo_json);
         return Reply::Json(200, resp);
     }
     let (tx, rx) = mpsc::channel::<String>(256);
+    let blocks = messages.then(|| Arc::new(Mutex::new(anthropic::Stream::default())));
+    if messages {
+        tx.try_send(anthropic::start(&meta.model, prompt.len()))
+            .expect("new channel");
+    }
     let cancel_guard = cancel_on_close(&mut gp, &tx);
     let pr = Arc::new(Progress::default());
     gp.progress = Some(pr.clone());
@@ -2948,10 +3012,23 @@ async fn chat_completion<E: Engine>(
         let pend2 = pend.clone();
         let rows_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rows_seen2 = rows_seen.clone();
+        let partial_blocks = blocks.clone();
+        let error_frame = move |v: Json| {
+            if messages {
+                anthropic::stream_error(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap_or("generation failed"),
+                )
+            } else {
+                api::sse(&v)
+            }
+        };
         let res = run_blocking(st2, work.clone(), prompt, gp, move |p: Partial| {
             pr.decoding.store(true, Ordering::Relaxed);
             fed2.fetch_add(p.text.len(), Ordering::Relaxed);
-            if !sent_role2.swap(true, Ordering::Relaxed)
+            if !messages
+                && !sent_role2.swap(true, Ordering::Relaxed)
                 && !send_frame(&tx2, fast_sse2.sse_role_chunk(), partial_stall)
             {
                 return false;
@@ -2964,9 +3041,9 @@ async fn chat_completion<E: Engine>(
             match diffs {
                 Ok(ds) => {
                     for d in ds {
-                        let frame = if d.tool_call_index.is_none()
-                            && pend2.lock().unwrap().is_empty()
-                        {
+                        let frame = if let Some(blocks) = &partial_blocks {
+                            blocks.lock().unwrap().delta(&d)
+                        } else if d.tool_call_index.is_none() && pend2.lock().unwrap().is_empty() {
                             // Zero-Value fast-path SSE formatter for text/reasoning deltas.
                             fast_sse2.sse_text_delta(&d.reasoning_content_delta, &d.content_delta)
                         } else {
@@ -2980,7 +3057,7 @@ async fn chat_completion<E: Engine>(
                     }
                 }
                 Err(e) => {
-                    let _ = send_frame(&tx2, api::sse(&api::error_json(500, &e)), partial_stall);
+                    let _ = send_frame(&tx2, error_frame(api::error_json(500, &e)), partial_stall);
                     return false;
                 }
             }
@@ -2991,7 +3068,7 @@ async fn chat_completion<E: Engine>(
             Ok(r) => r,
             Err(GenError::Cancelled) => return,
             Err(e) => {
-                let _ = send_final(&tx, api::sse(&gen_error_json(e)), stall).await;
+                let _ = send_final(&tx, error_frame(gen_error_json(e)), stall).await;
                 return;
             }
         };
@@ -3017,52 +3094,64 @@ async fn chat_completion<E: Engine>(
             let has = !s.msg().tool_calls.is_empty();
             (d, has)
         };
-        let mut frames = Vec::new();
-        if r.n_decoded == 0 || !sent_role.load(Ordering::Relaxed) {
-            // H6: no token (or no partial emitted), so the stream still opens with the role chunk
-            frames.push(api::chat_chunk(
-                &meta,
-                json!({"role": "assistant", "content": null}),
-                None,
-            ));
-        }
-        match diffs {
-            Ok(ds) => {
-                for d in ds {
-                    let mut c = api::chat_chunk(&meta, d.to_delta_json(), None);
-                    attach_logprobs(&mut c, &mut pend.lock().unwrap());
-                    frames.push(c);
-                }
-            }
+        let diffs = match diffs {
+            Ok(ds) => ds,
             Err(e) => {
-                let _ = send_final(&tx, api::sse(&api::error_json(500, &e)), stall).await;
+                let _ = send_final(&tx, error_frame(api::error_json(500, &e)), stall).await;
                 return;
             }
-        }
+        };
         let fin_reason = api::finish_reason(r.stop, has_calls);
-        let mut fin = api::chat_chunk(&meta, json!({}), Some(fin_reason));
-        attach_logprobs(&mut fin, &mut pend.lock().unwrap());
-        frames.push(fin);
-        if include_usage {
-            frames.push(api::chat_usage_chunk(&meta, &r));
-        }
-        if let Some(Json::Object(last)) = frames.last_mut() {
-            last.insert("timings".into(), api::timings_json(&r.timings));
-        }
-        if let Some(last) = frames.last_mut() {
-            add_echo_timings(last, &echo_json);
-        }
-        // Zero-Block `[DONE]`: deliver finish_reason, usage/timings, and `data: [DONE]\n\n`
-        // BEFORE running post-reply echo disk sync, state persistence, or idle re-prefill.
-        let mut sent_ok = true;
-        for f in frames {
-            if !send_final(&tx, api::sse(&f), stall).await {
-                sent_ok = false;
-                break;
+        if let Some(blocks) = blocks {
+            let tail = {
+                let mut blocks = blocks.lock().unwrap();
+                let mut tail = String::new();
+                for d in diffs {
+                    tail.push_str(&blocks.delta(&d));
+                }
+                tail.push_str(&blocks.end(&r, fin_reason));
+                tail
+            };
+            let _ = send_final(&tx, tail, stall).await;
+        } else {
+            let mut frames = Vec::new();
+            if r.n_decoded == 0 || !sent_role.load(Ordering::Relaxed) {
+                // H6: no token (or no partial emitted), so the stream still opens with the role chunk
+                frames.push(api::chat_chunk(
+                    &meta,
+                    json!({"role": "assistant", "content": null}),
+                    None,
+                ));
             }
-        }
-        if sent_ok {
-            let _ = send_final(&tx, "data: [DONE]\n\n".to_string(), stall).await;
+            for d in diffs {
+                let mut c = api::chat_chunk(&meta, d.to_delta_json(), None);
+                attach_logprobs(&mut c, &mut pend.lock().unwrap());
+                frames.push(c);
+            }
+            let mut fin = api::chat_chunk(&meta, json!({}), Some(fin_reason));
+            attach_logprobs(&mut fin, &mut pend.lock().unwrap());
+            frames.push(fin);
+            if include_usage {
+                frames.push(api::chat_usage_chunk(&meta, &r));
+            }
+            if let Some(Json::Object(last)) = frames.last_mut() {
+                last.insert("timings".into(), api::timings_json(&r.timings));
+            }
+            if let Some(last) = frames.last_mut() {
+                add_echo_timings(last, &echo_json);
+            }
+            // Zero-Block `[DONE]`: deliver finish_reason, usage/timings, and `data: [DONE]\n\n`
+            // BEFORE running post-reply echo disk sync, state persistence, or idle re-prefill.
+            let mut sent_ok = true;
+            for f in frames {
+                if !send_final(&tx, api::sse(&f), stall).await {
+                    sent_ok = false;
+                    break;
+                }
+            }
+            if sent_ok {
+                let _ = send_final(&tx, "data: [DONE]\n\n".to_string(), stall).await;
+            }
         }
         if !ephemeral {
             st.echo_adopt(&prompt_kept, adopt.as_ref(), session.as_deref());
