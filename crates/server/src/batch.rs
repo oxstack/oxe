@@ -471,7 +471,12 @@ fn resolve_conservative_batch_mode(active: &[ActiveSlot]) -> FastMode {
                         },
                         moe_prune_tau: prev.moe_prune_tau.min(cfg.moe_prune_tau),
                         moe_prune_tau_solo: prev.moe_prune_tau_solo.min(cfg.moe_prune_tau_solo),
-                        moe_min_k: prev.moe_min_k.max(cfg.moe_min_k),
+                        // Zero selects the engine's tier default. A turbo
+                        // override must not replace the fast default in a mixed batch.
+                        moe_min_k: match (prev.moe_min_k, cfg.moe_min_k) {
+                            (0, _) | (_, 0) => 0,
+                            (a, b) => a.max(b),
+                        },
                         moe_edge_first: prev.moe_edge_first.max(cfg.moe_edge_first),
                         moe_edge_last: prev.moe_edge_last.max(cfg.moe_edge_last),
                         qsa_top_k: match (prev.qsa_top_k, cfg.qsa_top_k) {
@@ -4301,6 +4306,8 @@ mod tests {
         assert!(!got.is_turbo(), "turbo+fast must not run in turbo mode");
         assert!(got.is_fast());
         let cfg = got.config().unwrap();
+        assert_eq!(cfg.moe_min_k, 0);
+        assert_eq!(cfg.fast_vocab_cap, 0);
         assert_eq!(
             cfg.relax_delta,
             FastConfig::default_near_lossless().relax_delta

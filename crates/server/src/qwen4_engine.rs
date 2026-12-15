@@ -2002,8 +2002,7 @@ pub(crate) fn select_qwen4_verify_threads(
 
 /// Decide whether to chain Block 2 for DFlash2 and return the maximum verify width (`Some(cap)`):
 /// - Explicit `OXE_SPEC_2BLOCK=1`: full budget (`T <= 15`) via `SpecCostModel::should_chain_second_block_cost`.
-/// - `:fast` / `:turbo` (unless `OXE_SPEC_2BLOCK=0`): unlocks `T <= 15` at `S_7 >= 0.35`, `draft_ms <= 8.0`.
-/// - EcoSpec default `:strict` (when `OXE_SPEC_2BLOCK` is unset): unlocks conditional 2-block chaining
+/// - EcoSpec default in every tier (when `OXE_SPEC_2BLOCK` is unset): unlocks conditional 2-block chaining
 ///   (`T = 9..12`) ONLY when `S_7 >= 0.65`, observed MoE expert overlap is strong
 ///   (`chain_novel_ratio < 0.90`), and calibrated expert-byte `tok/ms` strictly improves.
 #[allow(clippy::too_many_arguments)]
@@ -2021,13 +2020,12 @@ fn ecospec_two_block_verify_cap(
     if two_block_disabled_by_env {
         return None;
     }
-    let effective_two_block = two_block_explicit || fast_mode;
-    if effective_two_block
+    if two_block_explicit
         && should_chain_second_block_for_mode(
             spec_cost,
             fast_mode,
-            effective_two_block,
-            two_block_explicit || fast_mode,
+            true,
+            true,
             budget,
             s7,
             b1_exp_toks,
@@ -2037,8 +2035,7 @@ fn ecospec_two_block_verify_cap(
     {
         return Some(budget);
     }
-    if !fast_mode
-        && !two_block_explicit
+    if !two_block_explicit
         && spec_cost.should_chain_second_block_ecospec(
             budget,
             s7,
@@ -3436,6 +3433,9 @@ impl Qwen4Engine {
         self.fast_moe_edge_last = moe_edge_last;
         self.fast_qsa_top_k = qsa_top_k;
         self.fast_vocab_cap = fast_vocab_cap;
+        if let Some(df) = &mut self.dflash2 {
+            df.model.set_fast_vocab_cap(fast_vocab_cap);
+        }
         if self.is_fast_mode_active() {
             self.repair = None;
             self.extent = None;
@@ -3876,11 +3876,7 @@ impl Qwen4Engine {
         let pos = self.ctx.pos();
         // The first output is supplied by prefill. Avoid building a wide
         // tree just to discard and rewind its suffix at the output limit.
-        let end = if !need_all_logits
-            && triple.is_none()
-            && self.extent.is_none()
-            && !self.is_fast_mode_active()
-        {
+        let end = if !need_all_logits && triple.is_none() && self.extent.is_none() {
             self.verify_end
         } else {
             self.context
@@ -3901,7 +3897,6 @@ impl Qwen4Engine {
             && choose.is_none()
             && triple.is_none()
             && self.extent.is_none()
-            && !self.is_fast_mode_active()
             && self.spec_tree.enabled(self.horizon || self.auto_horizon)
             && self
                 .dflash2
@@ -3955,12 +3950,15 @@ impl Qwen4Engine {
         if let Some(req) = self.extent.as_mut() {
             req.start();
         }
-        let adaptive =
-            (self.horizon || self.auto_horizon) && choose.is_none() && !self.is_fast_mode_active();
+        let adaptive = (self.horizon || self.auto_horizon) && choose.is_none();
         if !adaptive {
             self.repair = None;
         }
-        if adaptive && self.route_repair_enabled && self.repair.is_none() && self._experts.is_some()
+        if adaptive
+            && !self.is_fast_mode_active()
+            && self.route_repair_enabled
+            && self.repair.is_none()
+            && self._experts.is_some()
         {
             if let Some(binding) = self.extent_binding(0) {
                 self.repair =
@@ -4031,8 +4029,8 @@ impl Qwen4Engine {
                     }
                 });
 
-            let sam_min_match = if fast_active { 3 } else { 5 };
-            let ws_min_match = if fast_active { 4 } else { 6 };
+            let sam_min_match = 5;
+            let ws_min_match = 6;
             let sam_len_matches = df.sam.len() == pos;
             let linear_copy_hit = if let Some(block) = triple {
                 df.sam_draft_buf.clear();
@@ -4287,7 +4285,6 @@ impl Qwen4Engine {
                             let b1_draft_ms;
                             let may_chain_two_block = !df.two_block_disabled_by_env
                                 && (df.two_block_enabled
-                                    || fast_active
                                     || (budget >= 9
                                         && self.spec_cost.inner().novel_ratio_obs() > 0
                                         && self.spec_cost.inner().chain_novel_ratio()
@@ -4603,8 +4600,7 @@ impl Qwen4Engine {
                                 // Keep single-block neural verification within one
                                 // block on Apple. Copy bursts keep their own budget.
                                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                                let budget = if !fast_active
-                                    && !block2_ran
+                                let budget = if !block2_ran
                                     && qwen4exp::qwen4_experts::metal_qwen_enabled()
                                 {
                                     budget.min(single_cap + 1)
@@ -4773,8 +4769,18 @@ impl Qwen4Engine {
         let h_dim = self.ctx.h_dim();
         self.spec_hbuf.resize(n * h_dim, 0.0);
 
+        // Use the same rule for the C++ wave decision and the Rust commit.
+        // Copy verification needs neither candidate logits nor a relaxed wave B.
+        let exact_copy = used_sam || used_hybrid || used_cheap_tree;
+        let protect_copy = !need_all_logits && exact_copy && self.is_fast_mode_active();
+        if protect_copy {
+            self.ctx.set_moe_prune_v2(0.0, 0.0, 0, 0, 0);
+            self.ctx.set_qsa_topk(0);
+            self.ctx.set_verify_relax_v2(0.0, 0.0, &self.strict_tokens);
+        }
         if surv_len > 0 {
-            let greedy = !need_all_logits && choose.is_none() && !self.is_fast_mode_active();
+            let greedy =
+                !need_all_logits && choose.is_none() && (exact_copy || !self.is_fast_mode_active());
             self.ctx.arm_verify(&surv_arr[..surv_len], greedy);
         } else {
             self.ctx.set_verify_survival(&[]);
@@ -4847,21 +4853,34 @@ impl Qwen4Engine {
             (na, cm)
         } else {
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
-            if is_tree {
-                self.ctx
-                    .verify_tree_argmax(
-                        vslice,
-                        pslice,
-                        v_threads,
-                        &mut am[..n],
-                        &mut self.spec_hbuf,
-                    )
-                    .map_err(EngineError)?;
+            let verified = if is_tree {
+                self.ctx.verify_tree_argmax(
+                    vslice,
+                    pslice,
+                    v_threads,
+                    &mut am[..n],
+                    &mut self.spec_hbuf,
+                )
             } else {
                 self.ctx
                     .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
-                    .map_err(EngineError)?;
+            };
+            if protect_copy {
+                self.ctx.set_verify_relax_v2(
+                    self.fast_relax_delta,
+                    self.fast_gap_lock,
+                    &self.strict_tokens,
+                );
+                self.ctx.set_moe_prune_v2(
+                    self.fast_moe_prune_tau,
+                    self.fast_moe_prune_tau_solo,
+                    self.fast_moe_min_k,
+                    self.fast_moe_edge_first,
+                    self.fast_moe_edge_last,
+                );
+                self.ctx.set_qsa_topk(self.fast_qsa_top_k);
             }
+            verified.map_err(EngineError)?;
             let na = self.ctx.active_lanes().clamp(1, n);
             for i in 0..na {
                 all_am[i] = am[i] as u32;
@@ -4871,7 +4890,11 @@ impl Qwen4Engine {
                 pslice,
                 na,
                 |cur| all_am[cur],
-                self.fast_relax_delta,
+                if exact_copy {
+                    0.0
+                } else {
+                    self.fast_relax_delta
+                },
                 self.fast_gap_lock,
                 &self.strict_tokens,
                 &self.token_lock_tiers,
@@ -5615,7 +5638,11 @@ impl Qwen4Engine {
                 &parents[..n],
                 n,
                 |cur| am[cur] as u32,
-                self.fast_relax_delta,
+                if triple.is_some() || used_pl {
+                    0.0
+                } else {
+                    self.fast_relax_delta
+                },
                 self.fast_gap_lock,
                 &self.strict_tokens,
                 &self.token_lock_tiers,
@@ -5780,6 +5807,16 @@ impl Engine for Qwen4Engine {
                 } else {
                     6
                 };
+                // Qwen4 already adapts a 32K hot prefix. Cutting it a second
+                // time lost useful code proposals and increased verification.
+                let draft_cap = if cfg.fast_vocab_cap
+                    == crate::engine::FastConfig::default_turbo().fast_vocab_cap
+                    && cfg.turbo
+                {
+                    32_768
+                } else {
+                    cfg.fast_vocab_cap
+                };
                 let tau_solo = cfg.moe_prune_tau_solo;
                 self.configure_fast_mode_v2(
                     cfg.relax_delta,
@@ -5790,7 +5827,7 @@ impl Engine for Qwen4Engine {
                     cfg.moe_edge_first,
                     cfg.moe_edge_last,
                     cfg.qsa_top_k,
-                    cfg.fast_vocab_cap,
+                    draft_cap,
                 );
             }
         }
@@ -6100,8 +6137,7 @@ impl Engine for Qwen4Engine {
         retain_logits: bool,
         choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        if self.extent.is_none()
-            || self.is_fast_mode_active()
+        if (self.extent.is_none() && !self.is_fast_mode_active())
             || !self.spec_enabled
             || self.dflash2.is_none()
         {
@@ -6150,7 +6186,6 @@ impl Engine for Qwen4Engine {
         retain: bool,
     ) -> Result<Option<crate::engine::VerifiedBlock>> {
         if !self.triple_capable()
-            || self.is_fast_mode_active()
             || self.context.saturating_sub(self.ctx.pos()) < 16
             || block.iter().any(|&t| t as usize >= self.logits.len())
         {
@@ -8634,6 +8669,31 @@ mod tests {
     }
 
     #[test]
+    fn relaxed_tiers_follow_exact_sibling_before_considering_margin() {
+        for cfg in [
+            crate::engine::FastConfig::default_near_lossless(),
+            crate::engine::FastConfig::default_turbo(),
+        ] {
+            let mut path = [0; 4];
+            let mut out = Vec::new();
+            let n = walk_verified_tree_path_relaxed(
+                &[10, 11, 12, 13],
+                &[-1, 0, 0, 2],
+                4,
+                |lane| [12, 99, 13, 14][lane],
+                cfg.relax_delta,
+                &[],
+                |_| 10.0,
+                |_| 9.99,
+                &mut path,
+                &mut out,
+            );
+            assert_eq!(&path[..n], &[0, 2, 3]);
+            assert_eq!(out, [12, 13, 14]);
+        }
+    }
+
+    #[test]
     fn qwen4_lever_a_verify_relax_cpp_and_rust_walk() {
         // 1. C++ Lever A selftest: L1 cand_val capture, strict_toks lock, relax_delta == 0.0
         //    bit-exactness, and Two-Wave Conditional Head Wave-A/Wave-B synchronization!
@@ -9185,6 +9245,11 @@ mod tests {
             None
         );
 
+        assert_eq!(
+            ecospec_two_block_verify_cap(cost.inner(), true, false, false, 16, 0.80, 6.8, 8, 2.5),
+            None,
+            "relaxed mode alone must not bypass EcoSpec"
+        );
         // Observe high-overlap copy/syntax chain (~31 unique experts/layer at T=8).
         for _ in 0..10 {
             cost.observe_unique_experts_with_drop(8, 8, 0, 0, 40, 40, 31.0);
@@ -9194,6 +9259,10 @@ mod tests {
             ecospec_two_block_verify_cap(cost.inner(), false, false, false, 16, 0.78, 6.8, 8, 2.5),
             Some(12),
             "high-overlap Qwen4 strict mode with S_7=0.78 must unlock EcoSpec T=9..12 (cap=12)"
+        );
+        assert_eq!(
+            ecospec_two_block_verify_cap(cost.inner(), true, false, false, 16, 0.78, 6.8, 8, 2.5),
+            Some(12)
         );
         // S_7 < 0.65 stays blocked even with high expert overlap!
         assert_eq!(

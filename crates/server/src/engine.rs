@@ -55,11 +55,11 @@ pub struct FastConfig {
     pub qsa_top_k: usize,
     /// Flash-attention middle chunk cap (0 = off).
     pub fattn_mid_chunks: usize,
-    /// Fast LM-head vocabulary shortlist cap (0 = full vocab).
+    /// Draft head static row cap (0 = use the configured draft vocabulary).
     pub fast_vocab_cap: usize,
     /// Enable loop-1 cascade fast path for looped/self-speculative models.
     pub loop1_cascade: bool,
-    /// Enable loop-1 deferred verification (`:turbo` aggressive mode).
+    /// Defer the vocabulary head until Loop 2 on looped dense models.
     pub loop1_deferred: bool,
     /// Enable per-request Hexagon HMX dense speculative verify (e.g. Nanbeige).
     pub npu_verify: bool,
@@ -68,6 +68,16 @@ pub struct FastConfig {
 }
 
 impl FastConfig {
+    /// MiniCPM5 routes sixteen experts. Applying an eight-way router's
+    /// absolute floor here caused incoherent output in live HTTP trials.
+    pub(crate) fn for_router(mut self, used: usize) -> Self {
+        if used >= 16 {
+            self.moe_min_k = self.moe_min_k.max(if self.turbo { 11 } else { 12 });
+            self.relax_delta = self.relax_delta.min(if self.turbo { 1.1 } else { 0.5 });
+        }
+        self
+    }
+
     /// Default near-lossless `:fast` configuration.
     pub const fn default_near_lossless() -> Self {
         Self {
@@ -82,7 +92,7 @@ impl FastConfig {
             fattn_mid_chunks: 2,
             fast_vocab_cap: 0,
             loop1_cascade: true,
-            loop1_deferred: false,
+            loop1_deferred: true,
             npu_verify: true,
             turbo: false,
         }
@@ -91,18 +101,18 @@ impl FastConfig {
     /// Default aggressive `:turbo` configuration.
     pub const fn default_turbo() -> Self {
         Self {
-            relax_delta: 1.40,
+            relax_delta: 1.9,
             gap_lock: 4.5,
-            moe_prune_tau: 0.05,
-            moe_prune_tau_solo: 0.075,
-            moe_min_k: 0,
+            moe_prune_tau: 0.10,
+            moe_prune_tau_solo: 0.12,
+            moe_min_k: 4,
             moe_edge_first: 2,
             moe_edge_last: 1,
             qsa_top_k: 256,
             fattn_mid_chunks: 1,
-            fast_vocab_cap: 0,
+            fast_vocab_cap: 24_576,
             loop1_cascade: true,
-            loop1_deferred: false,
+            loop1_deferred: true,
             npu_verify: true,
             turbo: true,
         }
@@ -242,7 +252,11 @@ pub trait Engine: Send + 'static {
     fn auto_horizon_eligible(&self, _short_edit: bool) -> bool {
         false
     }
-    /// Scope automatic proposals to one strict greedy decode slice.
+    /// Wide routers can change the opening KV before a copy is detectable.
+    fn probe_prompt_copy(&self) -> bool {
+        false
+    }
+    /// Scope automatic proposals to one greedy decode slice.
     /// Explicit horizon settings bypass this hook.
     fn set_auto_horizon(&mut self, _enabled: bool) {}
     /// Generation only. Even an explicitly relaxed prompt stays outside this scope.
