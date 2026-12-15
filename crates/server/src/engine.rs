@@ -67,6 +67,12 @@ pub struct FastConfig {
     pub turbo: bool,
 }
 
+/// Default discovery policy for new catalogs and standalone servers.
+/// Explicit aliases remain available for experiments and existing clients.
+pub fn advertise_tiers_by_default(architecture: &str) -> bool {
+    !(cfg!(all(target_os = "linux", target_arch = "aarch64")) && architecture == "nanbeige")
+}
+
 impl FastConfig {
     /// MiniCPM5 routes sixteen experts. Applying an eight-way router's
     /// absolute floor here caused incoherent output in live HTTP trials.
@@ -180,6 +186,11 @@ impl FastMode {
 pub trait Engine: Send + 'static {
     /// Opaque saved state at one position (recurrent state + position; KV is kept in place).
     type Snapshot: Send + 'static;
+
+    /// Whether to generate :fast and :turbo aliases without an explicit request.
+    fn advertise_tiers(&self) -> bool {
+        true
+    }
 
     /// Maximum sequence length (KV slots).
     fn n_ctx(&self) -> usize;

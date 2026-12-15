@@ -2614,6 +2614,10 @@ impl OxeBatchSlot {
 impl Engine for OxeEngine {
     type Snapshot = OxeSnapshot;
 
+    fn advertise_tiers(&self) -> bool {
+        crate::engine::advertise_tiers_by_default(&self.eng.plan.desc.arch)
+    }
+
     fn admit_request(&mut self, prompt: usize, predict: i64) -> Result<()> {
         let ctx = self.eng.n_ctx;
         if ctx < crate::cow_pool::LONG_CTX {

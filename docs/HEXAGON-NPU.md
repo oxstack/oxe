@@ -10,8 +10,13 @@ curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s
 ```
 
 The service selects prefill automatically. The model name defaults to the
-GGUF basename without its extension. The same process offers the strict
-default, `:fast` and `:turbo` aliases. Check the model list with
+GGUF basename without its extension. The base model runs in strict mode.
+On Linux ARM64, standalone servers and new `oxe models add` entries for
+Nanbeige omit automatic `:fast` and `:turbo` aliases. The
+[tier measurements](lab-notes/V072-REAL-FAST-TURBO-TIERS.md) did not show
+consistent gains. Existing catalog entries keep their settings. Set
+`fast_mode = false` and `turbo_mode = false` and remove explicit mode aliases
+to hide them in an existing entry. Check the model list with
 `curl -fsS http://127.0.0.1:8090/v1/models`. Check the startup log with
 `journalctl --user -u oxe.service -b` to see which backend loaded.
 

@@ -17398,6 +17398,27 @@ mod w5c_tests {
         assert_eq!(all[0].k_eff, 8);
         assert_eq!(all[0].ids[..8], ids);
         assert_eq!(all[0].w[..8], weights);
+
+        // Check both sides of the ten-expert shared prefix. A floor equal to
+        // the budget must retain the same weights in solo and batched routing.
+        eng.route_all(&mut all[..2], l0, true);
+        let full_mass = [ops::sum(&all[0].w[..16]), ops::sum(&all[1].w[..16])];
+        for cap in [3, 4, 5, 6, 8, 10, 11, 12, 16] {
+            moe_cfg.moe_k_mid = cap;
+            moe_cfg.moe_k_floor = cap;
+            eng.set_fast_config_v2(moe_cfg);
+            eng.route_all(&mut all[..1], l0, false);
+            let solo_ids = all[0].ids[..cap].to_vec();
+            let solo_weights = all[0].w[..cap].to_vec();
+            eng.route_all(&mut all[..2], l0, false);
+            assert_eq!(all[0].ids[..cap], solo_ids);
+            assert_eq!(all[0].w[..cap], solo_weights);
+            for (lane, mass) in all.iter().zip(full_mass) {
+                assert_eq!(lane.k_eff, cap);
+                assert!(lane.w[..cap].iter().all(|&w| w.is_finite() && w > 0.0));
+                assert!((ops::sum(&lane.w[..cap]) - mass).abs() < 1e-5);
+            }
+        }
         *eng.threads[0].get_mut() = all;
         std::fs::remove_dir_all(&dir).ok();
     }

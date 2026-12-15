@@ -69,7 +69,7 @@ export cores=8
 echo 'MemTotal: 15500000 kB' >proc/meminfo
 printf 'qcom,x1p42100\000' >proc/device-tree/compatible
 sh install.sh --dry-run --model 'test one.gguf' --prefix "$root/my prefix" >out
-for item in 'X Plus | 8c | 16 GiB' 'CDSP unavailable' 'MEMLAT not detected' 'MemoryMax=13G' 'MemorySwapMax=0' '--ctx-size 16384' '--ubatch-size 2048' 'my prefix/bin/oxe-server' '"model":"test_one"' '"model":"test_one:fast"' '"model":"test_one:turbo"'; do
+for item in 'X Plus | 8c | 16 GiB' 'CDSP unavailable' 'MEMLAT not detected' 'MemoryMax=13G' 'MemorySwapMax=0' '--ctx-size 16384' '--ubatch-size 2048' 'my prefix/bin/oxe-server' '"model":"test_one"' 'http://127.0.0.1:8090/v1/models'; do
     contains out "$item"
 done
 [ ! -e "$root/my prefix" ]
@@ -108,7 +108,7 @@ echo 'MemTotal: 31900000 kB' >proc/meminfo
 contains out '--ubatch-size 1024'
 contains out 'Apple Silicon Linux | 8c'
 contains out '--oxe-npu-prefill none'
-contains out '--alias model --fast-alias model:fast --turbo-alias model:turbo'
+contains out '--alias model --host 127.0.0.1'
 if grep -Eq 'Snapdragon|CDSP|Adreno|FastRPC' out; then exit 1; fi
 echo 'Features : asimddp asimdhp asimdfhm i8mm bf16' >proc/cpuinfo
 sh install.sh --check >out
@@ -129,6 +129,11 @@ contains out 'sh install.sh --with-model auto'
 contains out 'Qwen4-35B-A3B-DFlash2-BF16.gguf'
 OXE_WITH_MODEL=nanbeige XDG_DATA_HOME="$root/data" sh install.sh --dry-run >out
 contains out "$root/data/oxe/models/nanbeige/"
+contains out '"model":"nanbeige"'
+if grep -Eq 'nanbeige:(fast|turbo)|--(fast|turbo)-alias' out; then exit 1; fi
+sh install.sh --dry-run --with-model minicpm5 >out
+contains out '"model":"minicpm5:fast"'
+contains out '"model":"minicpm5:turbo"'
 OXE_MODEL_DIR="$root/models" sh install.sh --with-model minicpm5 --dry-run >out
 contains out "$root/models/minicpm5/"
 OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model qwen4 --model-dir "my models" >out
@@ -295,7 +300,7 @@ else
 fi
 contains out '--host 127.0.0.1 --port 8090'
 contains out '--oxe-npu-prefill none'
-contains out '--alias model --fast-alias model:fast --turbo-alias model:turbo'
+contains out '--alias model --host 127.0.0.1'
 contains out '48 GiB unified RAM'
 [ -x "$root/darwin/bin/oxe-server" ]
 [ -x "$root/darwin/bin/oxe" ]

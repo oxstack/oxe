@@ -769,6 +769,10 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
             .and_then(Value::as_u64)
             .ok_or_else(|| format!("the admission report has no allocation_budget.{key}"))
     };
+    let tiers = report
+        .pointer("/model/architecture")
+        .and_then(Value::as_str)
+        .is_none_or(server::engine::advertise_tiers_by_default);
     Ok(ModelConfig {
         model: absolute(gguf)?,
         arguments,
@@ -781,10 +785,10 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
             margin_bytes: bytes("margin_bytes")?,
         },
         fast_alias: None,
-        fast_mode: true,
+        fast_mode: tiers,
         long_ctx_1m: false,
         turbo_alias: None,
-        turbo_mode: true,
+        turbo_mode: tiers,
     })
 }
 
@@ -1046,6 +1050,31 @@ fn fail(message: &str) -> ! {
 #[cfg(test)]
 mod fast_alias_tests {
     use super::*;
+
+    #[test]
+    fn admission_tier_defaults_follow_architecture_and_allow_explicit_aliases() {
+        let mut report = json!({
+            "model": {"architecture": "nanbeige"},
+            "arguments": [],
+            "limits": {"context_window": 8192, "max_output": 512,
+                "allocation_budget": {"kv_bytes_per_position": 1, "scratch_bytes": 2,
+                    "mtp_state_bytes": 0, "margin_bytes": 3}}
+        });
+        let path = Path::new("renamed.gguf");
+        let mut dense = model_from_admission(path, &report).unwrap();
+        let hidden = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+        assert_eq!(dense.routes("test").len(), if hidden { 1 } else { 3 });
+        dense.fast_alias = Some("custom".into());
+        assert_eq!(dense.resolved_fast_alias("test").as_deref(), Some("custom"));
+        report["model"]["architecture"] = json!("minicpm5_moe");
+        assert_eq!(
+            model_from_admission(path, &report)
+                .unwrap()
+                .routes("test")
+                .len(),
+            3
+        );
+    }
 
     #[test]
     fn voice_catalog_roundtrip() {

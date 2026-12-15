@@ -301,8 +301,13 @@ foreground() {
 }
 
 examples() {
-    echo 'One resident LLM | strict (default), :fast (near-lossless), :turbo (max speed)'
-    for id in "$alias" "$alias:fast" "$alias:turbo"; do
+    echo 'List available model IDs with curl -fsS http://127.0.0.1:8090/v1/models'
+    set -- "$alias"
+    case "$platform:$with_model:$preset" in
+        linux:*:nanbeige|*::*) ;;
+        *) set -- "$@" "$alias:fast" "$alias:turbo" ;;
+    esac
+    for id do
         printf "curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"%s\",\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":64}'\n" "$id"
     done
 }
@@ -476,7 +481,7 @@ main() {
             *minicpm5*) ctx=131072 ;;
         esac
     fi
-    args="--alias $alias --fast-alias $alias:fast --turbo-alias $alias:turbo --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill $npu"
+    args="--alias $alias --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill $npu"
     lib=$prefix/lib/oxe
     units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
     unit=$units/oxe.service

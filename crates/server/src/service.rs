@@ -184,8 +184,10 @@ impl<E: Engine> State<E> {
         );
         let diag = worker.diag;
         let base = &cfg.model_name;
-        cfg.fast_alias.get_or_insert_with(|| format!("{base}:fast"));
-        let turbo_alias = Some(format!("{base}:turbo"));
+        let turbo_alias = worker.engine.advertise_tiers().then(|| {
+            cfg.fast_alias.get_or_insert_with(|| format!("{base}:fast"));
+            format!("{base}:turbo")
+        });
         Ok(State {
             diag,
             cfg,
