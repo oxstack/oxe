@@ -531,7 +531,7 @@ pub fn config_home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".config"))
 }
 
-fn load_or_empty(path: &Path) -> Result<Config, String> {
+pub fn load_or_empty(path: &Path) -> Result<Config, String> {
     if path.exists() {
         Config::load(path)
     } else {
@@ -657,13 +657,12 @@ fn add(args: &[String]) -> ! {
             .unwrap_or_else(|| "model".into())
     });
     let path = rest_config(config.as_deref());
-    let mut cfg = load_or_empty(&path).unwrap_or_else(|e| fail(&e));
-    let mut model = if image {
+    let model = if image {
         if ctx.is_some() || npu_prefill.is_some() || draft_model.is_some() || spec_type.is_some() {
             usage("image models use manifest options");
         }
         image_flow::images::Manifest::open(&model_path).unwrap_or_else(|e| fail(&e));
-        ModelConfig {
+        let model = ModelConfig {
             model: model_path,
             arguments: vec!["--engine".into(), "image".into()],
             context_window: 1,
@@ -677,21 +676,49 @@ fn add(args: &[String]) -> ! {
             turbo_alias: None,
             turbo_mode: true,
             long_ctx_1m: false,
-        }
+        };
+        save_model(&path, &id, model)
     } else {
-        let report = admission_report_with_opts(
+        register(
+            &path,
+            &id,
             &model_path,
             ctx,
             Some(npu_prefill.as_deref().unwrap_or("auto")),
             draft_model.as_deref(),
             spec_type.as_deref(),
         )
-        .unwrap_or_else(|e| fail(&e));
-        model_from_admission(&model_path, &report).unwrap_or_else(|e| fail(&e))
-    };
-    if let Some(previous) = cfg.models.get(&id) {
+    }
+    .unwrap_or_else(|e| fail(&e));
+    println!(
+        "oxe models: {id}: ctx={} arguments={} budget={}",
+        model.context_window,
+        model.arguments.len(),
+        serde_json::to_string(&model.allocation_budget.to_json()).unwrap_or_default()
+    );
+    println!("oxe models: wrote {}", path.display());
+    std::process::exit(0)
+}
+
+pub fn register(
+    path: &Path,
+    id: &str,
+    gguf: &Path,
+    ctx: Option<u32>,
+    npu: Option<&str>,
+    draft: Option<&str>,
+    spec: Option<&str>,
+) -> Result<ModelConfig, String> {
+    let report = admission_report_with_opts(gguf, ctx, npu, draft, spec)?;
+    let model = model_from_admission(gguf, &report)?;
+    save_model(path, id, model)
+}
+
+fn save_model(path: &Path, id: &str, mut model: ModelConfig) -> Result<ModelConfig, String> {
+    let mut cfg = load_or_empty(path)?;
+    if let Some(previous) = cfg.models.get(id) {
         // Reinstalling a preset should keep the user's explicit alias choices.
-        if previous.image() == image && previous.audio_kind().is_none() {
+        if previous.image() == model.image() && previous.audio_kind().is_none() {
             model.fast_mode = previous.fast_mode;
             model.turbo_mode = previous.turbo_mode;
             model.fast_alias.clone_from(&previous.fast_alias);
@@ -699,16 +726,10 @@ fn add(args: &[String]) -> ! {
         }
         eprintln!("oxe models: replacing existing model {id}");
     }
-    println!(
-        "oxe models: {id}: ctx={} arguments={} budget={}",
-        model.context_window,
-        model.arguments.len(),
-        serde_json::to_string(&model.allocation_budget.to_json()).unwrap_or_default()
-    );
-    cfg.models.insert(id, model);
-    cfg.save().unwrap_or_else(|e| fail(&e));
-    println!("oxe models: wrote {}", path.display());
-    std::process::exit(0)
+    cfg.models.insert(id.to_owned(), model.clone());
+    Config::parse(path, &cfg.to_toml())?;
+    cfg.save()?;
+    Ok(model)
 }
 
 fn rm(args: &[String]) -> ! {

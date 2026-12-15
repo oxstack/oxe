@@ -196,14 +196,59 @@ pub fn run(args: &[String]) -> ! {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(&format!("tokio runtime: {e}")));
-    if let Err(error) = runtime.block_on(serve(host, address, keys)) {
+    if let Err(error) = runtime.block_on(async {
+        serve(
+            host,
+            tokio::net::TcpListener::bind(address).await?,
+            keys,
+            std::future::pending(),
+        )
+        .await
+    }) {
         fail(&format!("serve: {error}"));
     }
     std::process::exit(0)
 }
 
-async fn serve(host: Arc<Host>, address: SocketAddr, keys: Vec<Vec<u8>>) -> io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(address).await?;
+/// Share the normal engine lifecycle, including signal handling and graceful
+/// shutdown. A blocking terminal read must never hold up signal-driven exit.
+pub fn temporary(
+    cfg: Config,
+    listener: TcpListener,
+    chat: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let host = Arc::new(Host::new(cfg)?);
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(chat());
+        });
+        let mut result = Ok(());
+        let finished = async {
+            result = rx
+                .await
+                .unwrap_or_else(|_| Err("chat thread stopped".into()));
+        };
+        serve(host, listener, Vec::new(), finished)
+            .await
+            .map_err(|e| e.to_string())?;
+        result
+    })
+}
+
+async fn serve(
+    host: Arc<Host>,
+    listener: tokio::net::TcpListener,
+    keys: Vec<Vec<u8>>,
+    finished: impl std::future::Future<Output = ()>,
+) -> io::Result<()> {
+    tokio::pin!(finished);
     let address = listener.local_addr()?;
     let access = Arc::new(ClientAccess {
         loopback_port: address.ip().is_loopback().then_some(address.port()),
@@ -221,6 +266,7 @@ async fn serve(host: Arc<Host>, address: SocketAddr, keys: Vec<Vec<u8>>) -> io::
     loop {
         let (stream, _) = tokio::select! {
             accepted = listener.accept() => accepted?,
+            _ = &mut finished => break,
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
         };

@@ -56,6 +56,8 @@ mod admission_cmd;
 mod compile_cmd;
 #[path = "../doctor_cmd.rs"]
 mod doctor_cmd;
+#[path = "../download.rs"]
+mod download;
 #[cfg(feature = "npu-device")]
 #[path = "../expert_dma.rs"]
 mod expert_dma;
@@ -68,8 +70,14 @@ mod f32_proof;
 #[cfg(feature = "f32-reference")]
 #[path = "../fused_ref_cmd.rs"]
 mod fused_ref_cmd;
+#[path = "../hf.rs"]
+mod hf;
 #[path = "../models_cmd.rs"]
 mod models_cmd;
+#[path = "../pull_cmd.rs"]
+mod pull_cmd;
+#[path = "../run_cmd.rs"]
+mod run_cmd;
 #[path = "../serve_cmd.rs"]
 mod serve_cmd;
 #[path = "../update_cmd.rs"]
@@ -426,7 +434,7 @@ fn cmd_npu_f32_check(_a: &Args) {
 fn usage_line() -> String {
     let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe compile --help\n       oxe update --help\n       oxe doctor [--json]",
+        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe compile --help\n       oxe update --help\n       oxe doctor [--json]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
         names.join("|")
     )
 }
@@ -3552,6 +3560,13 @@ fn main() {
                 return update_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&format!("update: {e}")))
             }
             Some("doctor") => return doctor_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&e)),
+            Some("--help" | "-h") => return println!("{}", usage_line()),
+            Some("pull") => {
+                return pull_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&format!("pull: {e}")))
+            }
+            Some("run") => {
+                return run_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&format!("run: {e}")))
+            }
             Some("serve") => serve_cmd::run(&raw[1..]),
             Some("models") => models_cmd::run_models(&raw[1..]),
             Some("import-oxa") => models_cmd::run_import_oxa(&raw[1..]),
