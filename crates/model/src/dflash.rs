@@ -870,6 +870,12 @@ impl Drop for ThpBytes {
 
 /// Dense matrix weight stored either as repacked `Q8_0_4x8` / `Q4_K_8x8` (2 MiB THP-backed) or BF16.
 enum DsparkWeight {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Paired {
+        panel: kernels_sys::ordered::Bfloat,
+        k: usize,
+        rows: usize,
+    },
     Packed {
         ty: QType,
         data: ThpBytes,
@@ -887,6 +893,8 @@ impl DsparkWeight {
     #[inline]
     fn k(&self) -> usize {
         match self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Paired { k, .. } => *k,
             DsparkWeight::Packed { k, .. } | DsparkWeight::Bf16 { k, .. } => *k,
         }
     }
@@ -895,6 +903,8 @@ impl DsparkWeight {
     fn act_type(&self) -> Option<ActType> {
         match self {
             DsparkWeight::Packed { ty, .. } => Some(ty.act()),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Paired { .. } => None,
             DsparkWeight::Bf16 { .. } => None,
         }
     }
@@ -902,6 +912,8 @@ impl DsparkWeight {
     fn bytes(&self) -> usize {
         match self {
             DsparkWeight::Packed { data, .. } => data.len(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Paired { k, rows, .. } => k * rows * 2,
             DsparkWeight::Bf16 { data, .. } => data.len() * 2,
         }
     }
@@ -11899,6 +11911,29 @@ unsafe fn matmul_dspark_in_job(
             m4,
             rem,
         ),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        DsparkWeight::Paired { panel, k, rows } => {
+            // Preserve the caller's exact worker partition, including odd teams.
+            let r0 = tid * rows / nth;
+            let r1 = (tid + 1) * rows / nth;
+            if r0 == r1 {
+                return (r0, r1);
+            }
+            for start in (0..m).step_by(16) {
+                let count = (m - start).min(16);
+                // SAFETY: same contiguous input and exclusive destination range
+                // as the row-major draft job below. No other worker writes it.
+                let x = std::slice::from_raw_parts(x_ptr.add(start * k), count * k);
+                panel.apply(r0..r1, x, |t, row| {
+                    std::slice::from_raw_parts_mut(
+                        out_ptr.add((start + t) * out_stride + col_off + r0),
+                        r1 - r0,
+                    )
+                    .copy_from_slice(row);
+                });
+            }
+            (r0, r1)
+        }
         DsparkWeight::Bf16 { data, k, rows } => {
             let r0 = tid * (*rows) / nth;
             let r1 = (tid + 1) * (*rows) / nth;
@@ -13453,6 +13488,14 @@ fn load_dense_weight(
 
     if quant == DsparkQuant::Bf16 {
         let bf16 = load_bf16_matrix(g, ti)?;
+        // BFMOPA rounds activations. Only explicitly requested draft matrices
+        // qualify. Drop the original row-major buffer after transposition.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if kernels_sys::sme::forced() && rows <= 16384 && k.checked_mul(rows) == Some(bf16.len()) {
+            if let Some(panel) = kernels_sys::ordered::Bfloat::pack(&bf16, k) {
+                return Ok(DsparkWeight::Paired { panel, k, rows });
+            }
+        }
         return Ok(DsparkWeight::Bf16 {
             data: bf16,
             k,

@@ -34,21 +34,24 @@ extern "C" {
         fused: i32,
     ) -> i32;
 }
-fn feature(name: &CStr) -> bool {
+fn query(name: &CStr) -> Option<bool> {
     let mut value = 0i32;
     let mut len = 4;
     // SAFETY: read-only query into a four-byte integer.
     unsafe {
-        sysctlbyname(
+        (sysctlbyname(
             name.as_ptr(),
             (&raw mut value).cast(),
             &mut len,
             std::ptr::null_mut(),
             0,
         ) == 0
-            && len == 4
-            && value == 1
+            && len == 4)
+            .then_some(value == 1)
     }
+}
+fn feature(name: &CStr) -> bool {
+    query(name) == Some(true)
 }
 pub fn enabled() -> bool {
     static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -58,6 +61,10 @@ pub fn enabled() -> bool {
             Err(std::env::VarError::NotPresent) | Ok("on" | "auto" | "sme")
         ) && feature(c"hw.optional.arm.FEAT_SME")
             && feature(c"hw.optional.arm.FEAT_SME2")
+            // Darwin exposes the arithmetic subfeatures without FEAT_.
+            && query(c"hw.optional.arm.FEAT_SME_F32F32").unwrap_or_else(|| feature(c"hw.optional.arm.SME_F32F32"))
+            && query(c"hw.optional.arm.FEAT_SME_I8I32").unwrap_or_else(|| feature(c"hw.optional.arm.SME_I8I32"))
+            && query(c"hw.optional.arm.FEAT_SME_B16F32").unwrap_or_else(|| feature(c"hw.optional.arm.SME_B16F32"))
     })
 }
 /// Explicit CPU-only qualification of the quantized SME paths.
