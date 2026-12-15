@@ -256,6 +256,8 @@ jobs:
         # tools/ci/scan_tree.py: credential shapes, SDK headers/IDL/stubs/skeletons/shared
         # objects/ELF objects, Hexagon directories. Explicit reviewed allow-lists only.
         run: python3 -I tools/ci/scan_tree.py
+      - name: Verify Snapdragon benchmark model selection
+        run: python3 -IB -m unittest discover -s tools/lab/snapdragon
 
   memlat:
     name: memlat differential (aarch64)
