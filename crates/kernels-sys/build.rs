@@ -88,7 +88,9 @@ fn main() {
     if darwin {
         cpp_m1.define("M1_PACKED_TILES", None);
         if use_asm {
-            cpp_m1.file(csrc.join("oxe_wave13_ldnp.S"));
+            cpp_m1
+                .define("M1_WAVE10", None)
+                .file(csrc.join("oxe_wave13_ldnp.S"));
         }
     }
     if use_asm {

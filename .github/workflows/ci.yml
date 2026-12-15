@@ -330,6 +330,7 @@ jobs:
     timeout-minutes: 120
     env:
       RUSTUP_TOOLCHAIN: "1.100.1"
+      CARGO_BUILD_JOBS: "2"
       OXF_GGML_PROD: ${{ github.workspace }}/target/ggml-prod
       OXE_NUMERICS_GOLDEN_UNLISTED: print
     steps:
@@ -367,12 +368,10 @@ jobs:
       - name: Model-free tests on native Apple Silicon
         run: |
           ulimit -c 0
-          RUST_TEST_THREADS=4 cargo test --release --locked --no-fail-fast -p sched -p oxe-supervisor -p oxe-gpu -p audio-realtime
           for key in machdep.cpu.brand_string hw.optional.arm.FEAT_DotProd hw.optional.arm.FEAT_I8MM hw.optional.arm.FEAT_BF16; do
             echo "$key = $(sysctl -n "$key" 2>/dev/null || echo unavailable)" | tee -a "$GITHUB_STEP_SUMMARY"
           done
-          cargo test --release --locked --no-fail-fast --lib -p int8-gemm -p qwen4exp -p model -p server
-          cargo test --release --locked --no-fail-fast -p kernels-sys -p image-vae
+          cargo test --release --locked --no-fail-fast --lib -p kernels-sys -p int8-gemm -p qwen4exp -p model -p server
           cargo test --release --locked -p oxe-cli --bin oxe
           cargo test --release --locked -p server --test startup_check
       - name: Offline self-update and rollback (macOS arm64)
@@ -388,6 +387,11 @@ jobs:
           ./target/release/oxe-server --check-args
           ./target/release/oxe --version
           ./target/release/oxe-server --help > help.txt && head -n 3 help.txt
+      - name: Remaining macOS suites
+        run: |
+          ulimit -c 0
+          RUST_TEST_THREADS=4 cargo test --release --locked --no-fail-fast -p sched -p oxe-supervisor -p oxe-gpu -p audio-realtime
+          cargo test --release --locked --no-fail-fast -p kernels-sys -p image-vae
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         # Only main seeds caches: PR and merge-group refs cannot share theirs.
         if: github.ref == 'refs/heads/main' && github.event_name != 'merge_group' && steps.rust-cache.outputs.cache-matched-key != format('{0}main', steps.rust-key.outputs.prefix)
