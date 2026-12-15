@@ -6,6 +6,98 @@ The firmware matched its pin, the device tree and driver were bound,
 and both the H14 DRM and Vulkan probes passed. No ABI change was needed.
 The hardware example opens the device explicitly and propagates failures.
 
+## Live LLM trials on M2 Linux, 2026-12-15
+
+**Keep CPU drafting as the default.** Both ANE draft trials reproduced the
+plain engine's first 65 greedy token IDs and the corresponding output bytes.
+Neither improved decode speed. Approximate ANE prefill changed the generated
+continuation on a 512-token prompt and remains isolated from the server.
+
+### Strict greedy decode
+
+| Target and drafter | Projection backend | Decode tok/s | Draft ms/block | Accepted | Peak RSS KiB |
+|---|---|---:|---:|---:|---:|
+| Nanbeige4.3-3B Q6_K | Plain CPU | 6.788 | — | — | 3,181,072 |
+| + DFlash2 Q4_K_M | CPU | 12.424 | 54.236 | 48/106 (45.28%) | 4,322,208 |
+| + DFlash2 Q4_K_M | H14 + CPU | 1.458 | 2,536.848 | 30/76 (39.47%) | 5,694,352 |
+| MiniCPM5-15B-A2.5B Q4_K_M | Plain CPU | 12.592 | — | — | 7,180,016 |
+| + DSpark BF16 source | CPU | 3.456 | 31.918 | 51/68 (75.00%) | 7,556,336 |
+| + DSpark BF16 source | H14 | 1.198 | 1,820.718 | 51/65 (78.46%) | 6,595,792 |
+
+The harness used the engine directly, four performance cores, context 512,
+eight verify lanes and one 25-token Fibonacci prompt per fresh process.
+SAM, tree drafting and two-block chaining were disabled. Prefill produced
+the first token. Timing covers 64 further tokens including draft, target
+verification, feature injection, any plain steps and work past the cutoff
+in the last block. Draft latency divides driver draft time by speculative
+steps. The [raw results](V072-M2-LINUX-ANE.json) include step counts,
+fallback matrices and process VmHWM. These are single observations with
+file-backed target weights, variable page residency and other host activity.
+Parts of the run overlapped compilation or tests. RSS includes mapped
+pages and does not measure total device memory.
+
+SHA-256 over the first 65 decoded tokens including special-token bytes
+matched across all three configurations for each target.
+
+- Nanbeige `e25e94eb5f7f429d62d9bc246d3c980a06bdaacc0d121909a9c4b0ab26c5877e`
+- MiniCPM5 `1ec2aa4c73178fde9d7e13afc0ef524956eb1ea7a40e91be7c0069523f91bfbe`
+
+The FP16 route changes proposals only. CPU verification and target KV
+handling are unchanged. These observations cover greedy decoding on this
+prompt. They do not qualify sampled decoding or establish universal parity.
+
+All 35 DSpark layer projections plus the feature projection loaded, with
+no application-side reload or reported fallback. DFlash2 loaded 43 of 47
+matrices in the tabulated trial. Earlier runs loaded 39, 44 and 42.
+Allocation failures fell back to the existing CPU weights. The process
+held program handles across calls, yet the kernel
+wait channel showed `ane_t6021_unload_cmd` during inference. Holding
+handles does not establish continuous firmware residency. The isolated
+GEMM speed did not carry over to cycling a full draft network.
+
+### Isolated prefill comparison
+
+Each backend processed Nanbeige4.3-3B Q6_K IDs starting at 1024 in 64-row chunks after a warm
+run and reset. Only the first dense FFN used the accelerator. The rest
+of the target and all 16 subsequent decode steps ran on CPU. KL uses
+the complete next-token logits in nats, in the direction CPU to candidate,
+with stable FP64 normalization. Match counts include the prefill winner.
+All three first-token winners agreed at both lengths.
+
+| Nanbeige Q6_K prompt | CPU tok/s | ANE tok/s | Vulkan tok/s | ANE KL | Vulkan KL | ANE IDs | Vulkan IDs |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 53.001 | 27.769 | 49.448 | 0.0059215 | 0.0062524 | 17/17 | 17/17 |
+| 512 | 49.805 | 26.823 | 46.748 | 0.0035170 | 0.0026795 | 4/17 | 8/17 |
+
+### Rectangular projection sweep
+
+The H14 runner splits input channels into tiles up to 2048, accumulates
+FP16 partials in FP32 and reuses the programs for consecutive row blocks.
+For 512 rows, two 256-row blocks initially reached **2.300 TFLOP/s** at 2048×2048,
+1.855 at 4096×8192 and 1.721 at 12288×4096. Each rate counts 2MKN over
+ten warm calls including surface conversion and reduction. A one-hot
+weight per output channel checks indexing against exact input values.
+The final sweep measured 2.038, 1.639 and 1.670 TFLOP/s respectively.
+These synthetic rates exclude program creation and weight preparation.
+
+### Reproduce the LLM trials
+
+Use Rust 1.100.1 and set `TARGET` and `DRAFT` to a matched GGUF pair.
+The final comparison uses the Nanbeige target. Inspect load and fallback
+messages alongside timings. No emulator participates in these paths.
+
+```sh
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
+cargo run --release -p oxe-ane --example rect
+cargo run --release -p model --example ane_decode -- "$TARGET"
+cargo run --release -p model --example ane_decode -- "$TARGET" "$DRAFT"
+OXE_ANE=1 cargo run --release -p model --example ane_decode -- "$TARGET" "$DRAFT"
+for n in 64 512; do
+  OXE_ANE_PREFILL=1 cargo run --release -p model --features llm-vulkan \
+    --example vulkan_llm -- "$TARGET" "$n"
+done
+```
+
 ## Native spatial GEMM, 2026-12-15
 
 **256×2048×2048 reached 2.235 TFLOP/s** with dense FP16 weights in

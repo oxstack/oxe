@@ -114,7 +114,8 @@ fn h14(p: &Program) -> Vec<u32> {
     // Approximate scheduling hints in 16 KiB transfer units. The legacy
     // 1x256 task retains its minimum hint of three.
     let stage_cost = (m * d / 16384).saturating_sub(1);
-    let n = super::panel_width(p.rows, p.width) as u32;
+    let n = p.panel() as u32;
+    let outputs = p.output_width() as u32;
     let dot_cost = (n * (d + m) / 17_000).max(3);
     let pitch = 2 * d;
     let span = 256 * m;
@@ -153,8 +154,8 @@ fn h14(p: &Program) -> Vec<u32> {
     stage.append(&mut stream, 0, stage_cost, 8, 0x68, pages);
     // One stage feeds all output panels. Each panel has its own
     // KDMA base and writes a disjoint slice of every output row.
-    for i in 0..d / n {
-        let last = i + 1 == d / n;
+    for i in 0..outputs / n {
+        let last = i + 1 == outputs / n;
         let mut dot = Task::default();
         let mut dma = [0x10021; 12];
         dma[0] = ((2 + i) << 16) | if last { 0x2c0 } else { 0x240 };
@@ -173,7 +174,11 @@ fn h14(p: &Program) -> Vec<u32> {
         if m == 1 {
             dot.scatter(0x540, 128, &[0x1010e31, 0x1302031]);
         } else {
-            dot.scatter(0x540, 0x90, &[0x1010e31 + (i << 16), pitch, 0x1302031]);
+            dot.scatter(
+                0x540,
+                0x90,
+                &[0x1010e31 + (i << 16), 2 * outputs, 0x1302031],
+            );
         }
         dot.dense(0x642 | 0x20800000, &[2 * i * n * d, 0]);
         dot.dense(0x542 | 0x22000000, &[2 * i * n, 0]);
@@ -189,7 +194,7 @@ fn h14(p: &Program) -> Vec<u32> {
 
 impl Program {
     fn task_count(&self) -> u32 {
-        1 + (self.width / super::panel_width(self.rows, self.width)) as u32
+        1 + (self.output_width() / self.panel()) as u32
     }
     pub fn anec(&self) -> Vec<u8> {
         let (tasks, first, count, align, shape) = match self.chip {

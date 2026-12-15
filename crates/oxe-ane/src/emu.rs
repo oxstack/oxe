@@ -13,7 +13,7 @@ impl AneBackend for Emu {
             for (r, a) in row.iter().enumerate() {
                 let a = a.to_f32();
                 for (group, acc) in sums.chunks_mut(16).enumerate() {
-                    let at = index(p.rows, d, r, group * 16);
+                    let at = index(p.panel(), d, r, group * 16);
                     for (sum, w) in acc.iter_mut().zip(&p.weights[at..]) {
                         *sum += a * w.to_f32();
                     }

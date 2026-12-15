@@ -870,6 +870,12 @@ impl Drop for ThpBytes {
 
 /// Dense matrix weight stored either as repacked `Q8_0_4x8` / `Q4_K_8x8` (2 MiB THP-backed) or BF16.
 enum DsparkWeight {
+    #[cfg(target_os = "linux")]
+    Ane {
+        cpu: Box<DsparkWeight>,
+        projection: std::sync::Mutex<Option<oxe_ane::drm::Projection>>,
+        rows: usize,
+    },
     Packed {
         ty: QType,
         data: ThpBytes,
@@ -884,9 +890,22 @@ enum DsparkWeight {
 }
 
 impl DsparkWeight {
+    fn is_ane(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self, Self::Ane { .. })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     #[inline]
     fn k(&self) -> usize {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Ane { cpu, .. } => cpu.k(),
             DsparkWeight::Packed { k, .. } | DsparkWeight::Bf16 { k, .. } => *k,
         }
     }
@@ -894,6 +913,8 @@ impl DsparkWeight {
     #[inline]
     fn act_type(&self) -> Option<ActType> {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Ane { cpu, .. } => cpu.act_type(),
             DsparkWeight::Packed { ty, .. } => Some(ty.act()),
             DsparkWeight::Bf16 { .. } => None,
         }
@@ -901,6 +922,17 @@ impl DsparkWeight {
 
     fn bytes(&self) -> usize {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Ane {
+                cpu, projection, ..
+            } => {
+                cpu.bytes()
+                    + projection
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map_or(0, |p| p.mapped_bytes())
+            }
             DsparkWeight::Packed { data, .. } => data.len(),
             DsparkWeight::Bf16 { data, .. } => data.len() * 2,
         }
@@ -910,6 +942,8 @@ impl DsparkWeight {
     #[inline]
     fn packed_q4k_slice(&self) -> Option<&[u8]> {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Ane { cpu, .. } => cpu.packed_q4k_slice(),
             DsparkWeight::Packed {
                 ty: QType::Q4K,
                 data,
@@ -918,6 +952,14 @@ impl DsparkWeight {
             _ => None,
         }
     }
+}
+
+fn kv_projection_suffix(flags: impl Iterator<Item = bool> + Clone) -> String {
+    if !flags.clone().any(|v| v) {
+        return String::new();
+    }
+    let bits: String = flags.map(|v| if v { '1' } else { '0' }).collect();
+    format!(":h14-v1-{bits}")
 }
 
 struct DsparkLayer {
@@ -2703,6 +2745,16 @@ impl DsparkModel {
             .map(|dh| (dh.static_rows(), dh.dyn_rows()))
     }
 
+    /// Distinguish persisted draft KV by the actual feature and K/V projections.
+    pub fn draft_kv_suffix(&self) -> String {
+        let flags = std::iter::once(self.fc.is_ane()).chain(
+            self.layers
+                .iter()
+                .flat_map(|l| [l.attn_k.is_ane(), l.attn_v.is_ane()]),
+        );
+        kv_projection_suffix(flags)
+    }
+
     pub fn weight_bytes(&self) -> usize {
         let layer_b: usize = self
             .layers
@@ -4007,7 +4059,8 @@ impl DsparkModel {
                             (gr, ur)
                         };
 
-                        if g_range == u_range {
+                        if g_range == u_range && !layer.ffn_gate.is_ane() && !layer.ffn_up.is_ane()
+                        {
                             // FUSED L1-hot SwiGLU on this thread's exact `[r0..r1)` columns!
                             let (r0, r1) = g_range;
                             if r1 > r0 {
@@ -11884,6 +11937,38 @@ unsafe fn matmul_dspark_in_job(
     rem: usize,
 ) -> (usize, usize) {
     match w {
+        #[cfg(target_os = "linux")]
+        DsparkWeight::Ane {
+            cpu,
+            projection,
+            rows,
+        } => {
+            // All callers publish the input before this phase. Only worker zero
+            // writes the projection, including on CPU replay. The caller
+            // synchronizes before sharing these columns for SwiGLU.
+            if tid != 0 {
+                return (0, 0);
+            }
+            if (1..=512).contains(&m) && out_stride == *rows && col_off == 0 {
+                let mut slot = projection.lock().unwrap();
+                if let Some(p) = slot.as_mut() {
+                    // SAFETY: same dense spans as the BF16 loop below. The
+                    // loader bounds K,N and the job owns m contiguous rows.
+                    let x = std::slice::from_raw_parts(x_ptr, m * cpu.k());
+                    let y = std::slice::from_raw_parts_mut(out_ptr, m * rows);
+                    match p.run(x, y) {
+                        Ok(()) => return (0, *rows),
+                        Err(e) => {
+                            eprintln!("ANE draft projection disabled: {e}");
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+            matmul_dspark_in_job(
+                0, 1, cpu, x_ptr, act4_ptr, act1_ptr, out_ptr, out_stride, col_off, m, m4, rem,
+            )
+        }
         DsparkWeight::Packed { ty, data, k, rows } => matmul_packed_in_job(
             tid,
             nth,
@@ -13422,12 +13507,35 @@ fn compute_bf16_row_norms(w: &[u16], rows: usize, rank: usize, nth: usize) -> Bo
     norms
 }
 
-#[expect(clippy::manual_is_multiple_of)]
 fn load_dense_weight(
     g: &Gguf,
     ti: &TensorInfo,
     quant: DsparkQuant,
 ) -> Result<DsparkWeight, String> {
+    let cpu = load_cpu_weight(g, ti, quant)?;
+    #[cfg(target_os = "linux")]
+    if (ti.name.starts_with("blk.")
+        || ti.name == "fc.weight"
+        || ti.name == "selector_hidden.weight")
+        && matches!(std::env::var("OXE_ANE").as_deref(), Ok("1" | "auto"))
+    {
+        match crate::ane::load(g, ti, 8) {
+            Ok(p) => {
+                eprintln!("ANE draft loaded {}", ti.name);
+                return Ok(DsparkWeight::Ane {
+                    rows: ti.shape[1] as usize,
+                    cpu: Box::new(cpu),
+                    projection: std::sync::Mutex::new(Some(p)),
+                });
+            }
+            Err(e) => eprintln!("ANE draft CPU fallback {}: {e}", ti.name),
+        }
+    }
+    Ok(cpu)
+}
+
+#[expect(clippy::manual_is_multiple_of)]
+fn load_cpu_weight(g: &Gguf, ti: &TensorInfo, quant: DsparkQuant) -> Result<DsparkWeight, String> {
     if ti.shape.len() != 2 {
         return Err(format!(
             "{}: expected 2D tensor, got {:?}",
@@ -13546,6 +13654,10 @@ fn load_dense_weight_par(
     quant: DsparkQuant,
     nth: usize,
 ) -> Result<DsparkWeight, String> {
+    #[cfg(target_os = "linux")]
+    if matches!(std::env::var("OXE_ANE").as_deref(), Ok("1" | "auto")) {
+        return load_dense_weight(g, ti, quant);
+    }
     if nth <= 1 || ti.shape.len() != 2 {
         return load_dense_weight(g, ti, quant);
     }
@@ -15468,6 +15580,16 @@ impl DFlash2Model {
         self.fc.k()
     }
 
+    /// Distinguish persisted draft KV by the actual feature and K/V projections.
+    pub fn draft_kv_suffix(&self) -> String {
+        let flags = std::iter::once(self.fc.is_ane()).chain(
+            self.layers
+                .iter()
+                .flat_map(|l| [l.attn_k.is_ane(), l.attn_v.is_ane()]),
+        );
+        kv_projection_suffix(flags)
+    }
+
     pub fn weight_bytes(&self) -> usize {
         let layer_b: usize = self
             .layers
@@ -17079,7 +17201,8 @@ impl DFlash2Model {
                             };
                             (gr, ur)
                         };
-                        if g_range == u_range {
+                        if g_range == u_range && !layer.ffn_gate.is_ane() && !layer.ffn_up.is_ane()
+                        {
                             let (r0, r1) = g_range;
                             if r1 > r0 {
                                 for b in 0..n_blk {
@@ -20452,6 +20575,15 @@ impl DFlash2Driver {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn draft_kv_backend_identity_tracks_partial_offload() {
+        assert_eq!(kv_projection_suffix([false; 3].into_iter()), "");
+        let k = kv_projection_suffix([false, true, false].into_iter());
+        assert!(!k.is_empty());
+        assert_ne!(k, kv_projection_suffix([false, false, true].into_iter()));
+        assert_ne!(k, kv_projection_suffix([true, true, false].into_iter()));
+    }
+
     #[test]
     fn copy_streak_stops_at_rejection_or_dropped_lane() {
         let block = [10, 20, 30, 40];

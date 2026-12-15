@@ -454,6 +454,182 @@ impl AneBackend for Device {
     }
 }
 
+/// Rectangular H14 program set retained by the caller. Each tile owns its firmware bindings.
+/// Firmware may still evict programs. Splits K in FP32, pads edge channels
+/// and reuses the same spatial program for consecutive row blocks.
+pub struct Projection {
+    k: usize,
+    n: usize,
+    rows: usize,
+    tiles: Vec<Tile>,
+    half_row: Vec<f16>,
+    partial: Vec<f32>,
+}
+struct Tile {
+    k0: usize,
+    n0: usize,
+    width: usize,
+    outputs: usize,
+    resident: Resident,
+}
+impl Projection {
+    /// Bound a single projection before dequantizing untrusted GGUF shapes.
+    pub fn supports(k: usize, n: usize) -> bool {
+        [k, n]
+            .iter()
+            .all(|&d| (64..=16384).contains(&d) && d.is_multiple_of(64))
+            && k * n <= 12288 * 12288
+    }
+    /// Weights are output-major, as in GGUF. Limit each program to the
+    /// validated 2048 input channels and eight output panels.
+    pub fn load(device: &Device, rows: usize, k: usize, n: usize, w: &[f16]) -> io::Result<Self> {
+        if device.chip != Chip::H14
+            || !matches!(rows, 8 | 32 | 64 | 256)
+            || !Self::supports(k, n)
+            || w.len() != k * n
+        {
+            return Err(invalid());
+        }
+        let mut tiles = Vec::new();
+        for k0 in (0..k).step_by(2048) {
+            let count = (k - k0).min(2048);
+            let width = count.max(256).next_power_of_two();
+            let mut n0 = 0;
+            while n0 < n {
+                // Reuse staged inputs across output panels on draft blocks.
+                let left = n - n0;
+                let cols = if rows == 8 && width >= 1024 && left >= 3072 {
+                    // Prefer 3072 for 1536-aligned projections. This avoids
+                    // 16 MiB weight BOs and extra narrow tail programs.
+                    if left.is_multiple_of(1536) || left < 4096 {
+                        3072
+                    } else {
+                        4096
+                    }
+                } else {
+                    left.min(width)
+                };
+                let p = pack_tile(rows, width, count, cols, k, &w[n0 * k + k0..]);
+                let outputs = p.n;
+                let file = File::options().read(true).write(true).open(&device.path)?;
+                let (chip, aurora) = identify(&file)?;
+                if chip != Chip::H14 {
+                    return Err(invalid());
+                }
+                let mut resident = Resident::load(file, aurora, &p)?;
+                // Only Device's replaceable slot needs the host identity.
+                resident.weights = Arc::from([]);
+                tiles.push(Tile {
+                    k0,
+                    n0,
+                    width,
+                    outputs,
+                    resident,
+                });
+                n0 += cols;
+            }
+        }
+        Ok(Self {
+            k,
+            n,
+            rows,
+            tiles,
+            half_row: vec![f16::ZERO; 4096],
+            partial: vec![0.; 4096],
+        })
+    }
+    /// Mapped buffers including the guard pages and firmware sections.
+    pub fn mapped_bytes(&self) -> usize {
+        self.tiles
+            .iter()
+            .map(|tile| {
+                let r = &tile.resident;
+                r.input.map.len()
+                    + r.output.map.len()
+                    + r._resources.iter().map(|bo| bo.map.len()).sum::<usize>()
+            })
+            .sum()
+    }
+    /// Discard the result on error. Inputs and outputs are token-major.
+    pub fn run(&mut self, x: &[f32], y: &mut [f32]) -> io::Result<()> {
+        use half::slice::HalfFloatSliceExt;
+        let m = x.len() / self.k;
+        if !(1..=512).contains(&m) || x.len() != m * self.k || y.len() != m * self.n {
+            return Err(invalid());
+        }
+        let half_row = &mut self.half_row;
+        let partial = &mut self.partial;
+        for (input, output) in x
+            .chunks(self.rows * self.k)
+            .zip(y.chunks_mut(self.rows * self.n))
+        {
+            for t in &mut self.tiles {
+                let r = &mut t.resident;
+                let count = t.width.min(self.k - t.k0);
+                let cols = t.outputs.min(self.n - t.n0);
+                let src = &mut r.input.map[..self.rows * t.width * 2];
+                src.fill(0);
+                for (row, dst) in input
+                    .chunks_exact(self.k)
+                    .zip(src.chunks_exact_mut(t.width * 2))
+                {
+                    half_row[..count].convert_from_f32_slice(&row[t.k0..t.k0 + count]);
+                    for (&v, lane) in half_row[..count].iter().zip(dst.as_chunks_mut::<2>().0) {
+                        *lane = v.to_le_bytes();
+                    }
+                }
+                r.submit(1)?;
+                for (row, src) in output
+                    .chunks_exact_mut(self.n)
+                    .zip(r.output.map.chunks_exact(t.outputs * 2))
+                {
+                    for (v, &lane) in half_row[..cols].iter_mut().zip(src.as_chunks::<2>().0) {
+                        *v = f16::from_le_bytes(lane);
+                    }
+                    let dst = &mut row[t.n0..t.n0 + cols];
+                    if t.k0 == 0 {
+                        half_row[..cols].convert_to_f32_slice(dst);
+                    } else {
+                        half_row[..cols].convert_to_f32_slice(&mut partial[..cols]);
+                        for (a, b) in dst.iter_mut().zip(partial.iter()) {
+                            *a += b;
+                        }
+                    }
+                }
+            }
+        }
+        if !y.iter().all(|v| v.is_finite()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+}
+
+// Each source row starts k values after the previous one, including
+// channels owned by adjacent K tiles. The edge padding is always zero.
+fn pack_tile(rows: usize, width: usize, count: usize, cols: usize, k: usize, w: &[f16]) -> Program {
+    let outputs = cols.next_multiple_of(256);
+    let mut p = Program {
+        chip: Chip::H14,
+        rows,
+        width,
+        k: width,
+        n: outputs,
+        weights: Arc::from([]),
+    };
+    let panel = p.panel();
+    let mut packed = vec![f16::ZERO; width * outputs];
+    for c in 0..cols {
+        let start = c * k;
+        for (r, &v) in w[start..start + count].iter().enumerate() {
+            packed[index(panel, width, r, c)] = v;
+        }
+    }
+    p.weights = packed.into();
+
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +700,51 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(libc::ENOTTY));
         assert_eq!(out, [f16::ONE]);
         assert!(device.resident.is_none());
+    }
+
+    #[test]
+    fn rectangular_pack_preserves_stride_and_panel_order() {
+        let mut w = vec![f16::ZERO; 320 * 576];
+        for (i, row) in w.chunks_mut(320).enumerate() {
+            row[270] = f16::from_f32(i as f32);
+        }
+        let p = pack_tile(8, 256, 64, 576, 320, &w[256..]);
+        assert_eq!((p.n, p.panel()), (768, 256));
+        let mut x = vec![f16::ZERO; 8 * 256];
+        x[14] = f16::ONE;
+        x[65] = f16::ONE;
+        let mut out = vec![f16::ONE; 8 * 768];
+        emu::Emu.gemm(&p, &x, &mut out).unwrap();
+        for (i, v) in out.iter().enumerate() {
+            assert_eq!(v.to_f32(), if i < 576 { i as f32 } else { 0. });
+        }
+    }
+
+    #[test]
+    fn reject_invalid_dimensions_before_open() {
+        assert!(Projection::supports(12288, 12288));
+        assert!(Projection::supports(15360, 3072));
+        assert!(!Projection::supports(usize::MAX, usize::MAX));
+        assert!(!Projection::supports(16384, 16384));
+        let device = Device {
+            chip: Chip::H14,
+            path: Default::default(),
+            resident: None,
+        };
+        for (rows, k, n) in [
+            (0, 64, 64),
+            (8, usize::MAX, 64),
+            (8, 64, 63),
+            (8, 16384, 16384),
+            (64, 64, 64),
+        ] {
+            assert_eq!(
+                Projection::load(&device, rows, k, n, &[])
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 }

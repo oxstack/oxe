@@ -17,6 +17,7 @@ npu-device = ["npu-prefill", "oxn/device"]
 testkit = []
 
 [dependencies]
+oxe-ane = { path = "../oxe-ane" }
 oxe-gpu = { path = "../gpu", optional = true }
 gguf = { path = "../gguf" }
 kernels-sys = { path = "../kernels-sys" }

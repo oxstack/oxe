@@ -950,6 +950,7 @@ dependencies = [
  "gguf",
  "kernels-sys",
  "libc",
+ "oxe-ane",
  "oxe-gpu",
  "oxn",
  "sched",

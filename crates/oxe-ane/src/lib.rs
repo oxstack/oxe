@@ -66,15 +66,34 @@ impl Program {
         Ok(Self::pack(Chip::H14, rows, d, d, d, b))
     }
 
+    fn output_width(&self) -> usize {
+        if self.rows == 1 {
+            self.width
+        } else {
+            self.n
+        }
+    }
+
+    fn panel(&self) -> usize {
+        let n = self.output_width();
+        let limit = panel_width(self.rows, self.width);
+        (1..=limit / 256)
+            .rev()
+            .map(|i| i * 256)
+            .find(|&v| n.is_multiple_of(v))
+            .unwrap_or(256)
+    }
+
     pub fn surface_size(&self) -> usize {
-        (self.rows * self.width * self.chip.stride()).next_multiple_of(16384)
+        (self.rows * self.width.max(self.output_width()) * self.chip.stride())
+            .next_multiple_of(16384)
     }
 
     fn pack(chip: Chip, rows: usize, d: usize, k: usize, n: usize, b: &[f16]) -> Self {
         let mut weights = vec![f16::ZERO; d * d];
         for (r, row) in b.chunks_exact(n).enumerate() {
             for (c, &w) in row.iter().enumerate() {
-                weights[index(rows, d, r, c)] = w;
+                weights[index(panel_width(rows, d), d, r, c)] = w;
             }
         }
         Self {
@@ -145,8 +164,7 @@ fn panel_width(rows: usize, d: usize) -> usize {
     }
 }
 // Each panel contains sixteen DMA groups of interleaved 16-output blocks.
-fn index(rows: usize, d: usize, r: usize, c: usize) -> usize {
-    let n = panel_width(rows, d);
+fn index(n: usize, d: usize, r: usize, c: usize) -> usize {
     let base = (c / n) * n * d;
     let c = c % n;
     base + ((c / 16 % 16) * (n / 256) + c / 256) * d * 16 + r * 16 + c % 16

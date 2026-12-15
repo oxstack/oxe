@@ -50,7 +50,14 @@ cargo run --release -p oxe-ane --features bench-vulkan --example h14_bench
   surface. At M=256, D=1024 and 2048 use two and eight output panels
   respectively, each reducing the entire K dimension on the ANE.
   `Program::anec` emits the Linux ANEC container around HWX task records and
-  packed constants. The emitter handles these fixed kernels only.
+  packed constants.
+- Linux `drm::Projection::load` takes output-major N × K FP16. It retains
+  a set of rectangular H14 programs. K and N are multiples of 64 through
+  16384 with at most 12288² elements. Select a spatial block of 8, 32,
+  64 or 256 rows. `run` accepts 1–512 token-major FP32 rows, pads tails,
+  rounds inputs to FP16 and sums FP16 partials in FP32. Discard output
+  on error. The driver can still evict programs. Run the `rect` example
+  to check the device before the [live LLM trials](../../docs/lab-notes/V072-M2-LINUX-ANE.md).
 - `drm::Device` retains one program with its mappings and file description.
   Replacement and failed submission evict it. Discard all results on error.
   `with_surfaces` gives direct CPU access to mapped BOs around synchronous
