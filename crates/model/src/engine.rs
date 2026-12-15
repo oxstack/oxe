@@ -13166,6 +13166,11 @@ impl<'a> Engine<'a> {
             return false;
         };
         let d = &self.plan.desc;
+        // Keep Nanbeige's QKV projections on the target CPU for every width.
+        // The other resident linears still run on HMX in relaxed batches.
+        if run.multi_slot.is_some() && d.arch == "nanbeige" && npu.batch_cpu_qkv {
+            return false;
+        }
         let lt = self.layer(l);
         let Mixer::Attention {
             q,
