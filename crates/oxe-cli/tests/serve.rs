@@ -951,3 +951,62 @@ fn start_check_explains_empty_catalog() {
         "{text}"
     );
 }
+
+#[test]
+fn run_starts_streams_and_reaps_a_temporary_engine() {
+    let f = Fixture::new(&[("demo", "")]);
+    let out = Command::new(OXE)
+        .env_clear()
+        .env("HOME", &f.root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("OXE_SERVE_FAKE_MEMORY", "1")
+        .args([
+            "run",
+            "demo",
+            "Hello",
+            "--endpoint",
+            "127.0.0.1:0",
+            "--config",
+        ])
+        .arg(&f.config)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"hello from demo\n");
+    assert!(reaped(f.pid("demo").unwrap()));
+}
+
+#[test]
+fn run_interrupt_during_stream_reaps_the_temporary_engine() {
+    let f = Fixture::new(&[("endless", "")]);
+    let mut run = Serve {
+        child: Command::new(OXE)
+            .env_clear()
+            .env("HOME", &f.root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("OXE_SERVE_FAKE_MEMORY", "1")
+            .args([
+                "run",
+                "endless",
+                "Hello",
+                "--endpoint",
+                "127.0.0.1:0",
+                "--config",
+            ])
+            .arg(&f.config)
+            .spawn()
+            .unwrap(),
+    };
+    assert!(wait_for(
+        &f.marker("endless", ".log"),
+        Duration::from_secs(15)
+    ));
+    let pid = f.pid("endless").unwrap();
+    kill(Pid::from_raw(run.child.id() as i32), Signal::SIGINT).unwrap();
+    assert!(run.wait_exit(Duration::from_secs(15)).unwrap().success());
+    assert!(reaped(pid));
+}

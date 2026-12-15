@@ -156,7 +156,10 @@ fn project_panels(
 }
 
 fn cpu(m: &Mat, x: &[f32], n: usize, out: &mut Vec<f32>, threads: usize) -> Result<(), String> {
-    let (o, k) = m.shape();
+    let shape = m.shape();
+    let o = shape.0;
+    #[cfg(target_arch = "aarch64")]
+    let k = shape.1;
     out.resize(n * o, 0.);
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("i8mm")

@@ -36,7 +36,7 @@ http-body-util = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 bytes = "1.12.1"
 toml_edit = "0.25"
-ureq.workspace = true
+ureq = { workspace = true, features = ["rustls"] }
 
 [[bin]]
 name = "oxe"

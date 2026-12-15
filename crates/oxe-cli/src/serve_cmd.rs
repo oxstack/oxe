@@ -224,6 +224,38 @@ enum RunMode {
     Check(Option<String>),
 }
 
+/// Share the normal engine lifecycle, including signal handling and graceful
+/// shutdown. A blocking terminal read must never hold up signal-driven exit.
+pub fn temporary(
+    cfg: Config,
+    listener: TcpListener,
+    chat: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let host = Arc::new(Host::new(cfg)?);
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).map_err(|e| e.to_string())?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(chat());
+        });
+        let mut result = Ok(());
+        let finished = async {
+            result = rx
+                .await
+                .unwrap_or_else(|_| Err("chat thread stopped".into()));
+        };
+        serve_listener(host, listener, Vec::new(), RunMode::Foreground, finished)
+            .await
+            .map_err(|e| e.to_string())?;
+        result
+    })
+}
+
 async fn serve(
     host: Arc<Host>,
     address: SocketAddr,
@@ -231,6 +263,17 @@ async fn serve(
     mode: RunMode,
 ) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
+    serve_listener(host, listener, keys, mode, std::future::pending()).await
+}
+
+async fn serve_listener(
+    host: Arc<Host>,
+    listener: tokio::net::TcpListener,
+    keys: Vec<Vec<u8>>,
+    mode: RunMode,
+    finished: impl std::future::Future<Output = ()>,
+) -> io::Result<()> {
+    tokio::pin!(finished);
     let address = listener.local_addr()?;
     let access = Arc::new(ClientAccess {
         loopback_port: address.ip().is_loopback().then_some(address.port()),
@@ -272,6 +315,7 @@ async fn serve(
             accepted = listener.accept() => match accepted { Ok(v)=>v, Err(e)=>break Err(e) },
             _ = terminate.recv() => break interrupted(),
             _ = interrupt.recv() => break interrupted(),
+            _ = &mut finished => break Ok(()),
         };
         let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
