@@ -189,6 +189,9 @@ pub trait Engine: Send + 'static {
     /// Append `tokens` (positions `n_past..`) and return the logits after the last one.
     /// `tokens` is never empty.
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]>;
+    fn prefill_resident(&mut self, _tokens: &[u32]) -> Result<&[f32]> {
+        Err(EngineError("resident prefill unavailable".into()))
+    }
     /// Append a constrained segment. Only sorted legal IDs are observable.
     /// The caller applies the ordinary vocabulary mask before sampling.
     fn restricted_logits(&mut self, tokens: &[u32], _ids: &[u32]) -> Result<&[f32]> {

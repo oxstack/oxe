@@ -602,6 +602,16 @@ impl OxeEngine {
         if let Some(d) = &mut dflash2 {
             d.set_indent_table(indent_table.clone());
         }
+        #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+        let eng = {
+            let mut core = eng;
+            if std::env::var_os("OXE_SPIRV_RESIDENT").as_deref() == Some(std::ffi::OsStr::new("1"))
+            {
+                core.attach_spirv(model)?;
+                eprintln!("oxe: SPIR-V v4 experimental turbo prefill armed");
+            }
+            core
+        };
         Ok(OxeEngine {
             #[cfg(test)]
             http_states: None,
@@ -921,12 +931,13 @@ fn dspark_prefill_batched(
     tokens: &[u32],
     ubatch: usize,
     state_only: bool,
+    resident: Option<u32>,
 ) {
-    let p0 = eng.pos();
+    let p0 = if resident.is_some() { 0 } else { eng.pos() };
     // No-op when kv_len == p0 && sam.len() == p0; clears any stale speculative rewind state.
     d.sync(p0);
     let t0 = std::time::Instant::now();
-    let g = target_prompt(eng, team, tokens, ubatch, state_only);
+    let g = resident.or_else(|| target_prompt(eng, team, tokens, ubatch, state_only));
     let t1 = std::time::Instant::now();
     let tapped = eng.tapped_prefill();
     let max_ctx = model::dflash::dspark_max_ctx_from_env();
@@ -974,11 +985,12 @@ fn dflash2_prefill_batched(
     tokens: &[u32],
     ubatch: usize,
     state_only: bool,
+    resident: Option<u32>,
 ) {
-    let p0 = eng.pos();
+    let p0 = if resident.is_some() { 0 } else { eng.pos() };
     d.sync(p0);
     let t0 = std::time::Instant::now();
-    let g = target_prompt(eng, team, tokens, ubatch, state_only);
+    let g = resident.or_else(|| target_prompt(eng, team, tokens, ubatch, state_only));
     let t1 = std::time::Instant::now();
     let tapped = eng.tapped_prefill();
     let max_ctx = d.model.cfg.sliding_window;
@@ -2767,6 +2779,49 @@ impl Engine for OxeEngine {
                 "minicpm5_moe" | "nanbeige"
             )
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn prefill_resident(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        self.prefill(tokens)
+    }
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    fn resident_prompt(&self, rows: usize) -> bool {
+        self.eng.has_spirv()
+            && self.eng.pos() == 0
+            && self.mtp.is_none()
+            && (128..=2560).contains(&rows)
+    }
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    fn prefill_resident(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
+        self.ws_last_step = None;
+        let anchor = self.eng.spirv_prompt(tokens).map_err(EngineError)?;
+        eprintln!("oxe: SPIR-V v4 prefilled {} rows", tokens.len());
+        if let Some(d) = &mut self.dspark {
+            dspark_prefill_batched(
+                &mut self.eng,
+                d,
+                team,
+                tokens,
+                self.ubatch,
+                false,
+                Some(anchor),
+            );
+        } else if let Some(d) = &mut self.dflash2 {
+            dflash2_prefill_batched(
+                &mut self.eng,
+                d,
+                team,
+                tokens,
+                self.ubatch,
+                false,
+                Some(anchor),
+            );
+        } else if let Some(d) = &mut self.nanbeige_spec {
+            d.observe_prefill(0, tokens);
+        }
+        self.observe_sam_scope(tokens);
+        Ok(self.eng.logits())
+    }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         if tokens.is_empty() {
             return Err(EngineError("empty prefill".into()));
@@ -2784,14 +2839,14 @@ impl Engine for OxeEngine {
                 let mut out = Vec::new();
                 d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
             } else {
-                dspark_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, false);
+                dspark_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, false, None);
             }
         } else if let Some(d) = &mut self.dflash2 {
             if tokens.len() == 1 {
                 let mut out = Vec::new();
                 d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
             } else {
-                dflash2_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, false);
+                dflash2_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, false, None);
             }
         } else if let Some(d) = &mut self.nanbeige_spec {
             let p0 = self.eng.pos();
@@ -2840,9 +2895,9 @@ impl Engine for OxeEngine {
         self.ws_last_step = None;
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
         if let Some(d) = &mut self.dspark {
-            dspark_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, true);
+            dspark_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, true, None);
         } else if let Some(d) = &mut self.dflash2 {
-            dflash2_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, true);
+            dflash2_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, true, None);
         } else {
             let p0 = self.eng.pos();
             target_prompt(&mut self.eng, team, tokens, self.ubatch, true);
@@ -2949,6 +3004,14 @@ impl Engine for OxeEngine {
             )
         {
             return None;
+        }
+        #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+        if self.eng.has_spirv() {
+            return Some(format!(
+                "oxe-state-v1 {} mtp={} spirv-v4",
+                self.eng.state_layout(),
+                self.mtp_id.as_deref().unwrap_or("false")
+            ));
         }
         #[cfg(feature = "npu-prefill")]
         if let Some(id) = &self.npu_prefill_identity {

@@ -50,6 +50,8 @@ pub fn engine_id() -> String {
 
 /// An owned memory mapping (anonymous or file), unmapped on drop.
 pub struct Mapping {
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) prompt: Option<Box<oxe_gpu::resident::Prompt>>,
     ptr: *mut u8,
     len: usize,
 }
@@ -60,6 +62,15 @@ unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn prompt(mut prompt: oxe_gpu::resident::Prompt) -> Result<Self, String> {
+        let (ptr, len) = prompt.map().map_err(|e| e.to_string())?;
+        Ok(Self {
+            ptr,
+            len,
+            prompt: Some(Box::new(prompt)),
+        })
+    }
     pub fn anon(len: usize, hugepages: bool) -> std::io::Result<Mapping> {
         let len = len.max(1);
         // SAFETY: anonymous private mapping; checked for MAP_FAILED.
@@ -84,6 +95,8 @@ impl Mapping {
             unsafe { libc::madvise(ptr, len, libc::MADV_HUGEPAGE) };
         }
         Ok(Mapping {
+            #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+            prompt: None,
             ptr: ptr as *mut u8,
             len,
         })
@@ -110,6 +123,8 @@ impl Mapping {
             return Err(std::io::Error::last_os_error());
         }
         Ok(Mapping {
+            #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+            prompt: None,
             ptr: ptr as *mut u8,
             len,
         })
@@ -136,6 +151,10 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
+        #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+        if self.prompt.is_some() {
+            return;
+        }
         // SAFETY: unmapping exactly what we mapped.
         unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
     }

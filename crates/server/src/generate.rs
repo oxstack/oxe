@@ -2417,7 +2417,10 @@ impl<E: Engine> Worker<E> {
             let next = base + ((cur.saturating_sub(base)) / step + 1) * step;
             let take = (next - cur).min(seg.len() - i);
             let chunk = &seg[i..i + take];
-            let keep_pct_opt = if p.fast_mode.is_turbo()
+            let resident =
+                cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
+            let keep_pct_opt = if !resident
+                && p.fast_mode.is_turbo()
                 && prompt_len >= TURBO_SKIP_MOE_MIN_PROMPT
                 && chunk.len() >= TURBO_SKIP_MOE_MIN_CHUNK
             {
@@ -2425,22 +2428,24 @@ impl<E: Engine> Worker<E> {
             } else {
                 None
             };
-            let resident_approx =
-                cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
             if let Some(keep_pct) = keep_pct_opt {
                 self.engine
                     .set_fast_mode(turbo_prefill_fast_mode(prompt_len, keep_pct));
-            } else if resident_approx {
+            } else if resident {
                 self.engine.set_fast_mode(p.fast_mode);
             }
             #[cfg(feature = "flash")]
             let _q4_skip_guard = keep_pct_opt
                 .map(|kp| qwen4exp::qwen4_experts::TurboSkipMoeGuard::enter(prompt_len, cur, kp));
             // nobody reads these logits: the last prompt token is evaluated on its own below
-            let res = self.engine.prefill_quiet(chunk);
+            let res = if resident {
+                self.engine.prefill_resident(chunk).map(|_| ())
+            } else {
+                self.engine.prefill_quiet(chunk)
+            };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
-            if keep_pct_opt.is_some() || resident_approx {
+            if keep_pct_opt.is_some() || resident {
                 self.engine.set_fast_mode(FastMode::Strict);
             }
             match res {
@@ -2452,7 +2457,7 @@ impl<E: Engine> Worker<E> {
                 }
                 Err(e) => return Err(e.into()),
             }
-            if keep_pct_opt.is_some() || resident_approx {
+            if keep_pct_opt.is_some() || resident {
                 self.cache.mark_prefill_taint(cur);
                 self.cache.clean = false;
             }
@@ -2491,7 +2496,10 @@ impl<E: Engine> Worker<E> {
             let take = (next - cur).min(seg.len() - i);
             let chunk = &seg[i..i + take];
             let is_last = i + take == seg.len();
-            let keep_pct_opt = if p.fast_mode.is_turbo()
+            let resident =
+                cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
+            let keep_pct_opt = if !resident
+                && p.fast_mode.is_turbo()
                 && prompt_len >= TURBO_SKIP_MOE_MIN_PROMPT
                 && chunk.len() >= TURBO_SKIP_MOE_MIN_CHUNK
             {
@@ -2499,18 +2507,20 @@ impl<E: Engine> Worker<E> {
             } else {
                 None
             };
-            let resident_approx =
-                cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
             if let Some(keep_pct) = keep_pct_opt {
                 self.engine
                     .set_fast_mode(turbo_prefill_fast_mode(prompt_len, keep_pct));
-            } else if resident_approx {
+            } else if resident {
                 self.engine.set_fast_mode(p.fast_mode);
             }
             #[cfg(feature = "flash")]
             let _q4_skip_guard = keep_pct_opt
                 .map(|kp| qwen4exp::qwen4_experts::TurboSkipMoeGuard::enter(prompt_len, cur, kp));
-            let res: Result<Option<(Vec<f32>, usize)>, crate::engine::EngineError> = if is_last {
+            let res: Result<Option<(Vec<f32>, usize)>, crate::engine::EngineError> = if resident {
+                self.engine
+                    .prefill_resident(chunk)
+                    .map(|l| is_last.then(|| (l.to_vec(), chunk.len())))
+            } else if is_last {
                 self.engine
                     .prefill(chunk)
                     .map(|l| Some((l.to_vec(), chunk.len())))
@@ -2519,7 +2529,7 @@ impl<E: Engine> Worker<E> {
             };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
-            if keep_pct_opt.is_some() || resident_approx {
+            if keep_pct_opt.is_some() || resident {
                 self.engine.set_fast_mode(FastMode::Strict);
             }
             match res {
@@ -2533,7 +2543,7 @@ impl<E: Engine> Worker<E> {
                 }
                 Err(e) => return Err(e.into()),
             }
-            if keep_pct_opt.is_some() || resident_approx {
+            if keep_pct_opt.is_some() || resident {
                 self.cache.mark_prefill_taint(cur);
                 self.cache.clean = false;
             }

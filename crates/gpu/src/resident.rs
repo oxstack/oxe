@@ -1,4 +1,4 @@
-//! Private full-forward experiment. Only two fixed GGUF geometries are admitted.
+//! Experimental full-forward graph and coherent CPU prompt handoff. Only two fixed GGUF geometries are admitted.
 //! The streamed MiniCPM5 experiment also reads route IDs to stage selected experts.
 use crate::spirv_jit::*;
 use ash::{vk, Device, Entry, Instance};
@@ -668,6 +668,7 @@ impl Builder<'_> {
                 add,
                 dst,
                 moe,
+                grouped: false,
             },
             a,
             a,
@@ -721,7 +722,14 @@ impl Builder<'_> {
                 if fmt != 0 {
                     return Err("expected float bias".into());
                 }
-                self.pass(Op::Route(3.66f32.to_bits()), bias, bias)?;
+                if self.g.width == 32 {
+                    self.pass(Op::Clear, bias, bias)?;
+                }
+                self.pass(Op::Route(3.66f32.to_bits(), false), bias, bias)?;
+                if self.g.cooperative && !self.compact {
+                    self.pass(Op::Bucket(8), bias, bias)?;
+                    self.pass(Op::Gather, bias, bias)?;
+                }
                 self.mat(&name("ffn_gate_exps"), d, 512, Y, PANEL)?;
                 self.mat(&name("ffn_down_exps"), 512, d, PANEL, MIX)?;
                 self.mat(&name("ffn_gate_shexp"), d, 512, Y, H)?;
@@ -866,7 +874,7 @@ impl Resident {
         // Preflight before touching gigabytes of mapped pages. Actual Vulkan
         // allocation requirements (including alignment) are charged again
         // against the original budget as each buffer is created.
-        let scratch = u64::from(LOGITS + vocab * BATCH) * 4;
+        let scratch = u64::from(LOGITS + vocab * VERIFY) * 4;
         let cache = u64::from(layers * kv * 256 * CTX) * 4;
         let mut staged = HashMap::new();
         let needed = file
@@ -1055,7 +1063,8 @@ impl Resident {
         if self.failed
             || tokens.is_empty()
             || tokens.len() > (CTX - self.len) as usize
-            || (all || self.profile || self.tap_stride != 0) && tokens.len() > BATCH as usize
+            || all && tokens.len() > VERIFY as usize
+            || (self.profile || self.tap_stride != 0) && tokens.len() > BATCH as usize
             || tokens.iter().any(|&t| t >= self.vocab)
         {
             return Err("invalid batch or poisoned GPU context".into());
@@ -1108,10 +1117,20 @@ impl Resident {
                     fence,
                 )?;
                 *submits += 1;
-                d.wait_for_fences(&[fence], true, u64::MAX)?;
+                if let Err(e) = d.wait_for_fences(&[fence], true, u64::MAX) {
+                    // No CPU access to shared KV until submitted work retires.
+                    let _ = d.device_wait_idle();
+                    return Err(e.into());
+                }
                 Ok(())
             };
             begin()?;
+            let can_group = g.cooperative
+                && self.passes.iter().any(|p| matches!(p.op, Op::Bucket(_)))
+                && !self
+                    .passes
+                    .iter()
+                    .any(|p| matches!(p.op, Op::Mat { dst: PANEL | MIX, fmt, .. } if !matches!(fmt, 12 | 14)));
             let mut stages = Vec::new();
             if self.profile {
                 d.cmd_reset_query_pool(cmd, g.queries, 0, self.passes.len() as u32 + 1);
@@ -1119,6 +1138,12 @@ impl Resident {
             }
             for start in (0..rows).step_by(BATCH as usize) {
                 let count = (rows - start).min(BATCH);
+                let grouped = can_group && count >= 16;
+                let height = match count {
+                    0..=127 => 8,
+                    128..=255 => 16,
+                    _ => 32,
+                };
                 for pass in &self.passes {
                     if let Some((file, stream)) = self.stream.as_ref().filter(|(_, stream)| {
                         matches!(pass.op, Op::Mat { dst: PANEL, .. })
@@ -1131,6 +1156,34 @@ impl Resident {
                     let mut op = pass.op;
                     let mut skip = 0;
                     let (nx, ny, nz) = match &mut op {
+                        Op::Pack8(_) => (16, count, 1),
+                        Op::Pack16(..) => {
+                            skip = count;
+                            (4, count.div_ceil(2), 1)
+                        }
+                        Op::Capture(d, ..) => (*d / 32, count, 1),
+                        Op::Clear if grouped => (5, 1, 1),
+                        Op::Bucket(tile) if grouped => {
+                            *tile = height;
+                            (1, 1, 1)
+                        }
+                        Op::Gather if grouped => (64, count, 16),
+                        Op::Clear | Op::Gather | Op::Bucket(_) => continue,
+                        Op::Mat {
+                            n,
+                            src,
+                            dst,
+                            tile,
+                            cooperative,
+                            ..
+                        } if grouped && matches!(*dst, PANEL | MIX) => {
+                            *cooperative = true;
+                            *tile = height;
+                            if *dst == PANEL {
+                                *src = GATHER;
+                            }
+                            (*n / 16, (count * 16).div_ceil(height) + 160, 1)
+                        }
                         Op::Quant { d, block, .. } => (*d / *block, count, 1),
                         Op::Tap(..) => (3072 / g.width, count, 1),
                         Op::Embed(d, _) => (*d / g.width, count, 1),
@@ -1159,7 +1212,7 @@ impl Resident {
                                 && (packed || matches!(*fmt, 12 | 14));
                             // Paired gate/up has twice the live accumulators. A 64-row
                             // pair spills on G14G and exceeds the shared epilogue.
-                            *tile = if *cooperative && batch == 64 && !*pair {
+                            *tile = if *cooperative && batch.is_multiple_of(64) && !*pair {
                                 64
                             } else if *cooperative && batch.is_multiple_of(32) {
                                 32
@@ -1191,8 +1244,27 @@ impl Resident {
                                 if routed { 16 } else { split },
                             )
                         }
-                        Op::Norm { .. } | Op::Route(_) => (1, count, 1),
+                        Op::Norm { grouped: g, .. } => {
+                            *g = grouped;
+                            (1, count, 1)
+                        }
+                        Op::Route(_, bucket) => {
+                            *bucket = grouped;
+                            (1, count, 1)
+                        }
                         Op::Rope { heads, .. } => (*heads * 64 / g.width, count, 1),
+                        Op::Attend { heads, kv, gated }
+                            if g.width == 32 && count.is_multiple_of(4) =>
+                        {
+                            let grid = (*heads, count / 4, 1);
+                            op = Op::Flash {
+                                heads: *heads,
+                                kv: *kv,
+                                gated: *gated,
+                            };
+                            grid
+                        }
+                        Op::Flash { .. } => unreachable!(),
                         Op::Attend { heads, .. } => (*heads, count, 1),
                     };
                     let pipe = g.pipeline(op)?;
@@ -1237,13 +1309,14 @@ impl Resident {
                                 LOGITS => "head",
                                 _ => "experts",
                             },
-                            Op::Tap(..) => "tap",
+                            Op::Pack8(_) | Op::Pack16(..) => "kv",
+                            Op::Tap(..) | Op::Capture(..) => "tap",
                             Op::Quant { .. } => "quant",
                             Op::Norm { .. } => "norm",
                             Op::Rope { .. } => "rope",
-                            Op::Attend { .. } => "attention",
+                            Op::Flash { .. } | Op::Attend { .. } => "attention",
                             Op::Embed(..) => "embed",
-                            Op::Route(_) => "router",
+                            Op::Clear | Op::Gather | Op::Bucket(_) | Op::Route(..) => "router",
                         });
                         d.cmd_write_timestamp(
                             cmd,
@@ -1299,9 +1372,258 @@ impl Resident {
     }
 }
 
+/// Owns a persistently mapped coherent KV arena. The mapping stays valid
+/// until drop. Only synchronous, fresh-context prompt runs may write it.
+pub struct Prompt {
+    target: Resident,
+    arena: Option<usize>,
+    capture: Option<usize>,
+    stride: usize,
+    ctx: usize,
+}
+impl Prompt {
+    pub fn new(
+        file: gguf::Gguf,
+        budget: u64,
+        ctx: usize,
+        v_stride: usize,
+        layers: &[usize],
+    ) -> Result<Self> {
+        let mini = file.header.architecture() == Some("minicpm5_moe");
+        let (d, _, _, depth, _) = profile(mini);
+        if !(128..=8192).contains(&ctx)
+            || !ctx.is_multiple_of(64)
+            || mini && (!(ctx..=16384).contains(&v_stride) || !v_stride.is_multiple_of(2))
+            || layers.len() > 5
+            || layers.iter().any(|&l| l >= depth as usize)
+        {
+            return Err("unsupported prompt layout".into());
+        }
+        let bytes = if mini {
+            28 * 256 * (ctx + v_stride) * 2
+        } else {
+            44 * 8 * 136 * ctx * 2
+        };
+        let mut target = if mini {
+            Resident::streamed(file, budget)?
+        } else {
+            Resident::open(&file, budget, false)?
+        };
+        if target.gpu.width != 32 {
+            return Err("requires SIMT32".into());
+        }
+        let g = &mut target.gpu;
+        let arena = g.alloc(bytes as u64, None)?;
+        let set = g.descriptor(arena, arena)?;
+        let stride = layers.len() * d as usize;
+        let capture = if stride != 0 {
+            Some(g.alloc(ctx.min(CTX as usize) as u64 * stride as u64 * 4, None)?)
+        } else {
+            None
+        };
+        let mut layer = usize::from(mini);
+        for pass in std::mem::take(&mut target.passes) {
+            let Pass { op, kv, .. } = pass;
+            target.passes.push(pass);
+            if matches!(op, Op::Rope { .. }) {
+                let pack = if mini {
+                    Op::Pack16(ctx as u32, v_stride as u32)
+                } else {
+                    Op::Pack8(ctx as u32)
+                };
+                target.passes.push(Pass { op: pack, set, kv });
+            }
+            // Mini folds the weighted expert mix into X at the *next*
+            // norm. Nanbeige exposes X + R before the inter-loop norm.
+            let capture_point = if mini {
+                matches!(
+                    op,
+                    Op::Norm {
+                        add: true,
+                        moe: true,
+                        ..
+                    }
+                )
+            } else {
+                matches!(op, Op::Mat { src: H, dst: R, .. })
+            };
+            if capture_point {
+                for (slot, &l) in layers.iter().enumerate() {
+                    if l == layer {
+                        let buf = capture.unwrap();
+                        target.passes.push(Pass {
+                            op: Op::Capture(d, slot as u32, stride as u32),
+                            set: g.descriptor(buf, buf)?,
+                            kv,
+                        });
+                    }
+                }
+                layer += 1;
+            }
+        }
+        if mini && layers.contains(&0) {
+            return Err("unsupported first-layer tap".into());
+        }
+        Ok(Self {
+            target,
+            arena: Some(arena),
+            capture,
+            stride,
+            ctx,
+        })
+    }
+    /// Map once before exposing the arena to CPU decode.
+    pub fn map(&mut self) -> Result<(*mut u8, usize)> {
+        let g = &self.target.gpu;
+        let b = &g.buffers[self.arena.take().ok_or("already mapped")?];
+        // SAFETY: dedicated, host-visible, coherent allocation, owned by g.
+        // The first mapping precedes any submissions or external references.
+        unsafe {
+            let p = g
+                .device
+                .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                .cast::<u8>();
+            p.write_bytes(0, b.size as usize);
+            Ok((p, b.size as usize))
+        }
+    }
+    pub fn forward(&mut self, tokens: &[u32], taps: &mut [f32]) -> Result<Vec<f32>> {
+        if tokens.len() > self.ctx.min(CTX as usize) || taps.len() != tokens.len() * self.stride {
+            return Err("unsupported prompt size".into());
+        }
+        self.target.truncate(0);
+        let logits = self.target.forward(tokens, false)?;
+        if let Some(slot) = self.capture {
+            let g = &self.target.gpu;
+            let b = &g.buffers[slot];
+            // SAFETY: forward waited for the host barrier and fence. The
+            // checked row count fits the dedicated min(ctx, CTX) * stride allocation.
+            unsafe {
+                let ptr = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?;
+                std::ptr::copy_nonoverlapping(ptr.cast::<f32>(), taps.as_mut_ptr(), taps.len());
+                g.device.unmap_memory(b.mem);
+            }
+            if !taps.iter().all(|x| x.is_finite()) {
+                return Err("invalid hidden taps".into());
+            }
+        }
+        Ok(logits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    const BATCH: u32 = VERIFY;
+
+    #[test]
+    #[ignore = "requires SIMT32 Vulkan"]
+    fn packed_kv_and_causal_tiles() -> Result<()> {
+        // Two heads with opposite signs catch head/plane swaps. Zero
+        // queries give a uniform causal distribution over the V ramp.
+        for mini in [false, true] {
+            let mut g = Gpu::new(512 << 20)?;
+            assert_eq!(g.width, 32);
+            let kv = if mini { 2 } else { 8 };
+            let ctx = 128;
+            let stride = 160;
+            g.alloc(u64::from(LOGITS + 1) * 4, None)?;
+            let mut data = vec![0f32; (2 * CTX * kv * 128) as usize];
+            for t in 0..4 {
+                for h in 0..kv {
+                    let i = ((t * kv + h) * 128) as usize;
+                    let sign = if h % 2 == 0 { 1. } else { -1. };
+                    data[i..i + 128].fill(sign * 127.);
+                    let v = i + (CTX * kv * 128) as usize;
+                    data[v..v + 128].fill(sign * (t + 1) as f32);
+                }
+            }
+            let bytes: Vec<_> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+            g.alloc(bytes.len() as u64, Some(&bytes))?;
+            let packed = g.alloc(16 << 20, None)?;
+            let mut model = projection(g, packed, packed, 0, 32, 1)?;
+            let set = model.gpu.descriptor(packed, packed)?;
+            model.passes = vec![
+                Pass {
+                    op: if mini {
+                        Op::Pack16(ctx, stride)
+                    } else {
+                        Op::Pack8(ctx)
+                    },
+                    set,
+                    kv: 0,
+                },
+                Pass {
+                    op: Op::Attend {
+                        heads: kv,
+                        kv,
+                        gated: false,
+                    },
+                    set,
+                    kv: 0,
+                },
+            ];
+            // SAFETY: these dedicated coherent mappings live only between
+            // submissions. Q, A and the sentinel fit the scratch allocation.
+            unsafe {
+                let g = &model.gpu;
+                let b = &g.buffers[0];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<f32>();
+                p.add(Q as usize).write_bytes(0, (4 * kv * 128) as usize);
+                p.add(LOGITS as usize).write(1.);
+                g.device.unmap_memory(b.mem);
+            }
+            model.forward(&[0; 4], false)?;
+            // SAFETY: forward completed its host fence. All tested indices
+            // fit the 16 MiB output and scratch sizes allocated above.
+            unsafe {
+                let g = &model.gpu;
+                let b = &g.buffers[0];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<f32>();
+                for t in 0..4 {
+                    for h in 0..kv {
+                        let sign = if h % 2 == 0 { 1. } else { -1. };
+                        let v = *p.add((A + (t * kv + h) * 128 + 127) as usize);
+                        assert!((v - sign * (t + 2) as f32 * 0.5).abs() < 1e-5);
+                    }
+                }
+                g.device.unmap_memory(b.mem);
+                let b = &g.buffers[packed];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<u8>();
+                if mini {
+                    let v = p.cast::<u16>().add((28 * 256 * ctx) as usize);
+                    assert_eq!(*p.cast::<u16>(), 0x57f0);
+                    assert_eq!(*v.add((255 * stride + 3) as usize), 0xc400);
+                } else {
+                    for h in 0..kv {
+                        for j in 0..4 {
+                            let k = p.add(((h * ctx + 3) * 136 + j * 34) as usize);
+                            assert_eq!(*k.cast::<u16>(), 0x3c00);
+                            let v = k.add((44 * 8 * ctx * 136) as usize);
+                            for c in 2..34 {
+                                let expected = if h % 2 == 0 { 127 } else { 129 };
+                                assert_eq!(*k.add(c), expected);
+                                assert_eq!(*v.add(c), expected);
+                            }
+                        }
+                    }
+                }
+                g.device.unmap_memory(b.mem);
+            }
+        }
+        Ok(())
+    }
 
     fn projection(
         mut gpu: Gpu,
@@ -1355,7 +1677,7 @@ mod tests {
         // FLUX.2 Klein 4B single-stream W1 and W2. Exercise real strides
         // and output sizes with exactly representable synthetic products.
         for (k, n) in [(3072, 27648), (12288, 3072)] {
-            let mut gpu = Gpu::new(256 << 20)?;
+            let mut gpu = Gpu::new(512 << 20)?;
             assert!(gpu.cooperative);
             gpu.alloc(u64::from(LOGITS + n * BATCH) * 4, None)?;
             gpu.alloc(4, None)?;
@@ -1402,7 +1724,7 @@ mod tests {
         // Every output column carries a different code pattern.
         const D: usize = 512;
         for fmt in [12, 14] {
-            let mut gpu = Gpu::new(64 << 20)?;
+            let mut gpu = Gpu::new(512 << 20)?;
             assert!(gpu.cooperative);
             gpu.alloc(4 * (LOGITS as u64 + D as u64 * BATCH as u64), None)?;
             gpu.alloc(4, None)?;

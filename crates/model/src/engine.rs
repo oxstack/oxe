@@ -4797,6 +4797,128 @@ impl<'a> Engine<'a> {
         winner
     }
 
+    /// Replace the empty, primary KV mapping with a coherent Vulkan allocation.
+    /// The mapping owns the graph, so slot swaps also move its lifetime.
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    pub fn attach_spirv(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let d = &self.plan.desc;
+        if self.pos() != 0
+            || self.shared_prefix
+            || self.mtp.is_some()
+            || self.trace.is_some()
+            || !self.cfg.logits
+            || self.conv_state.len != 0
+            || self.ssm_state.len != 0
+            || !(128..=8192).contains(&self.n_ctx)
+        {
+            return Err("unsupported resident engine".into());
+        }
+        let base = self._kv_arena.base();
+        let plane = match (d.arch.as_str(), self.kv, self.n_att, d.n_embd, d.n_vocab) {
+            ("nanbeige", KvType::KV8, 44, 3072, 166144)
+                if self.kcache8.ptr == base
+                    && self.kcache8.len == 44 * 8 * 136 * self.n_ctx
+                    && self.vcache8.len == self.kcache8.len
+                    && self.vcache8.ptr == base.wrapping_add(self.kcache8.len) =>
+            {
+                self.kcache8.len
+            }
+            ("minicpm5_moe", KvType::F16, 28, 2048, 130560)
+                if self.kcache.ptr.cast::<u8>() == base
+                    && self.kcache.len == 28 * 256 * self.n_ctx
+                    && self.vcache.len == 28 * 256 * self.v_stride
+                    && self.vcache.ptr.cast::<u8>() == base.wrapping_add(self.kcache.len * 2) =>
+            {
+                self.kcache.len * 2
+            }
+            _ => return Err("requires Nanbeige KV8 or MiniCPM5 F16".into()),
+        };
+        let budget = crate::weights::mem_available_bytes()
+            .ok_or("memory budget unavailable")?
+            .saturating_sub(1536 << 20);
+        let cache = crate::weights::cache_dir(None)?;
+        if crate::weights::model_sha256_opt(path, &cache, false)? != self.ws.info.model_sha256 {
+            return Err("Vulkan weights differ from CPU model".into());
+        }
+        let file = gguf::Gguf::open(path).map_err(|e| e.to_string())?;
+        if file.header.architecture() != Some(d.arch.as_str()) {
+            return Err("model mismatch".into());
+        }
+        let prompt = oxe_gpu::resident::Prompt::new(
+            file,
+            budget,
+            self.n_ctx,
+            self.v_stride,
+            self.hidden_tap_layers(),
+        )
+        .map_err(|e| e.to_string())?;
+        let mapped = Mapping::prompt(prompt)?;
+        if mapped.len() != self._kv_arena.len() {
+            return Err("incompatible KV size".into());
+        }
+        evict_mapping(&self._kv_arena);
+        self.kcache = Raw::new(&mapped, 0, self.kcache.len);
+        self.vcache = Raw::new(&mapped, plane, self.vcache.len);
+        self.kcache8 = Raw::new(&mapped, 0, self.kcache8.len);
+        self.vcache8 = Raw::new(&mapped, plane, self.vcache8.len);
+        self.conv_state = Raw::new(&mapped, 0, 0);
+        self.ssm_state = Raw::new(&mapped, 0, 0);
+        self._kv_arena = mapped;
+        Ok(())
+    }
+
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    pub fn has_spirv(&self) -> bool {
+        self._kv_arena.prompt.is_some()
+    }
+
+    /// Synchronous experimental prompt. Callers must taint the entire prefix.
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    pub fn spirv_prompt(&mut self, tokens: &[u32]) -> Result<u32, String> {
+        if self.pos() != 0
+            || self.shared_prefix
+            || !(128..=self.n_ctx.min(2560)).contains(&tokens.len())
+        {
+            return Err("invalid Vulkan prompt".into());
+        }
+        let len = tokens.len() * self.hidden_tap.stride();
+        let taps = self.hidden_tap.prefill_buf.get_mut();
+        taps.resize(len, 0.);
+        let result = self
+            ._kv_arena
+            .prompt
+            .as_mut()
+            .ok_or("missing graph")?
+            .forward(tokens, taps);
+        let values = match result {
+            Ok(v) => v,
+            Err(e) => {
+                // SAFETY: exclusive engine, synchronous graph. Clear padded V
+                // as well as K before another request can use this mapping.
+                unsafe { self._kv_arena.base().write_bytes(0, self._kv_arena.len()) };
+                return Err(e.to_string());
+            }
+        };
+        let winner = values
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+            .unwrap()
+            .0;
+        // SAFETY: exclusive engine and validated logit shape.
+        unsafe {
+            self.scratch
+                .logits
+                .at(0, 0..self.plan.desc.n_vocab)
+                .copy_from_slice(&values);
+        }
+        self.note_kv(tokens.len());
+        self.pos.store(tokens.len(), Relaxed);
+        self.pend[2].store(0, Relaxed);
+        Ok(winner as u32)
+>>>>>>> 46a3281 (feat(gpu): group SPIR-V expert tiles and share packed prompt KV with CPU decode)
+    }
+
     /// Full logits of the last step (lane 0; empty unless `cfg.logits`).
     pub fn logits(&self) -> &[f32] {
         self.logits_lane(0)
