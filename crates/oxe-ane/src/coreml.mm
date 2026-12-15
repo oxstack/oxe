@@ -1,5 +1,16 @@
 #import <CoreML/CoreML.h>
+#include <algorithm>
 #include <cmath>
+
+// Rust serializes predictions per resident. Keep the provider and its
+// fixed-shape input alive across all synchronous calls on that graph.
+@interface OXEProgram : NSObject
+@property(nonatomic, strong) MLModel *model;
+@property(nonatomic, strong) MLMultiArray *input;
+@property(nonatomic, strong) MLDictionaryFeatureProvider *provider;
+@end
+@implementation OXEProgram
+@end
 
 extern "C" bool oxe_ane_available() {
   @autoreleasepool {
@@ -57,7 +68,9 @@ extern "C" void *oxe_ane_load(const void *bytes, size_t len, size_t expectedConv
           }
           if (found != expectedConvs) return nullptr;
         }
-        return (__bridge_retained void *)model;
+        auto program = [OXEProgram new];
+        program.model = model;
+        return (__bridge_retained void *)program;
       }
     } @catch (NSException *e) {
       fprintf(stderr, "oxe-ane: %s\n", e.reason.UTF8String);
@@ -72,31 +85,51 @@ extern "C" void oxe_ane_release(void *model) {
   }
 }
 
+// Predictions are synchronous. Divide large conversions into disjoint
+// channel ranges, keeping the eight-row draft on its calling thread.
+template<class Convert>
+static bool convertChannels(size_t rows, size_t channels, Convert convert) {
+  if (rows < 256 || channels < 256) return convert(0, channels);
+  bool results[8] = {};
+  bool *ok = results;
+  dispatch_apply(8, DISPATCH_APPLY_AUTO, ^(size_t part) {
+    ok[part] = convert(channels * part / 8, channels * (part + 1) / 8);
+  });
+  return std::all_of(results, results + 8, [](bool v) { return v; });
+}
+
 // One synchronous caller per model. Check the physical layout before copying.
 extern "C" bool oxe_ane_run(void *ptr, size_t m, size_t k, size_t n,
                             const float *src, float *dst) {
   @autoreleasepool {
     @try {
       if (@available(macOS 15, *)) {
-        MLModel *model = (__bridge MLModel *)ptr;
-        auto x = [[MLMultiArray alloc] initWithShape:@[@1, @(k), @1, @(m)]
-                                           dataType:MLMultiArrayDataTypeFloat16
-                                              error:nullptr];
+        OXEProgram *program = (__bridge OXEProgram *)ptr;
+        if (!program.provider) {
+          program.input = [[MLMultiArray alloc] initWithShape:@[@1, @(k), @1, @(m)]
+                                                     dataType:MLMultiArrayDataTypeFloat16
+                                                        error:nullptr];
+          if (!program.input) return false;
+          program.provider = [[MLDictionaryFeatureProvider alloc]
+              initWithDictionary:@{@"x": [MLFeatureValue featureValueWithMultiArray:program.input]}
+                           error:nullptr];
+          if (!program.provider) return false;
+        }
+        auto x = program.input;
         __block bool ok = false;
         [x getMutableBytesWithHandler:^(void *bytes, NSInteger size, NSArray<NSNumber *> *s) {
           if (size < NSInteger(m*k*2) || s[1].unsignedLongValue != m || s[3].intValue != 1)
             return;
-          for (size_t i = 0; i < m; ++i)
-            for (size_t j = 0; j < k; ++j)
-              ((_Float16 *)bytes)[j*m+i] = src[i*k+j];
-          ok = true;
+          ok = convertChannels(m, k, [=](size_t first, size_t end) {
+            for (size_t base = 0; base < m; base += 16)
+              for (size_t j = first; j < end; ++j)
+                for (size_t i = base; i < std::min(base + 16, m); ++i)
+                  ((_Float16 *)bytes)[j*m+i] = src[i*k+j];
+            return true;
+          });
         }];
         if (!ok) return false;
-        auto input = [[MLDictionaryFeatureProvider alloc]
-            initWithDictionary:@{@"x": [MLFeatureValue featureValueWithMultiArray:x]}
-                         error:nullptr];
-        if (!input) return false;
-        auto result = [model predictionFromFeatures:input error:nullptr];
+        auto result = [program.model predictionFromFeatures:program.provider error:nullptr];
         auto y = [result featureValueForName:@"y"].multiArrayValue;
         if (y.dataType != MLMultiArrayDataTypeFloat16 ||
             ![y.shape isEqual:@[@1, @(n), @1, @(m)]])
@@ -106,13 +139,16 @@ extern "C" bool oxe_ane_run(void *ptr, size_t m, size_t k, size_t n,
           size_t stride = y.strides[1].unsignedLongValue;
           if (size <= 0 || stride < m || stride > size_t(size)/2/n ||
               y.strides[3].intValue != 1) return;
-          for (size_t i = 0; i < m; ++i)
-            for (size_t j = 0; j < n; ++j) {
-              float v = ((const _Float16 *)bytes)[j*stride+i];
-              if (!std::isfinite(v)) return;
-              dst[i*n+j] = v;
-            }
-          ok = true;
+          ok = convertChannels(m, n, [=](size_t first, size_t end) {
+            for (size_t base = 0; base < m; base += 16)
+              for (size_t j = first; j < end; ++j)
+                for (size_t i = base; i < std::min(base + 16, m); ++i) {
+                  float v = ((const _Float16 *)bytes)[j*stride+i];
+                  if (!std::isfinite(v)) return false;
+                  dst[i*n+j] = v;
+                }
+            return true;
+          });
         }];
         return ok;
       }

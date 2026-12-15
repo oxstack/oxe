@@ -179,6 +179,26 @@ impl AneBackend for Device {
 mod tests {
     use super::*;
     #[test]
+    fn reused_provider_overwrites_tiles_and_partial_batches() {
+        if !available() {
+            return;
+        }
+        let mut w = vec![f16::ZERO; 256 * 256];
+        for i in 0..256 {
+            w[i * 256 + 255 - i] = f16::ONE;
+        }
+        let mut model = Resident::load(256, 256, 256, &[&w], Precision::W8, false).unwrap();
+        for (rows, sign) in [(256, 1.), (33, -1.), (1, 0.), (256, -1.)] {
+            let x: Vec<_> = (0..rows * 256).map(|i| sign * (i % 251) as f32).collect();
+            let mut y = vec![f32::NAN; x.len()];
+            model.run(&x, &mut y).unwrap();
+            for (src, dst) in x.as_chunks::<256>().0.iter().zip(y.as_chunks::<256>().0) {
+                assert!(src.iter().rev().zip(dst).all(|(a, b)| (a - b).abs() < 0.25));
+            }
+        }
+    }
+
+    #[test]
     fn live() {
         if !available() {
             return;

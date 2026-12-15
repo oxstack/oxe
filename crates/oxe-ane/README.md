@@ -28,7 +28,10 @@ weight elements, with M ≤ 1024. The draft owns five models and retains CPU
 weights for fallback. No on-disk weight cache or background polling thread
 is created by oxe-ane. System framework caching is managed by macOS.
 
-The opt-in only changes draft proposals. See [environment controls](../../docs/ENVIRONMENT.md)
+Each resident reuses a fixed-shape Core ML input and feature provider.
+The text generation opt-in changes only draft proposals. Explicit `OXE_ANE=1`
+also enables an experimental W8 route for 1024-token gate/up projections in
+the approximate Ideogram Qwen3-VL encoder. The strict encoder stays on CPU. See [environment controls](../../docs/ENVIRONMENT.md)
 and [live measurements](../../docs/lab-notes/V072-APPLE-ANE-SCOUT.md).
 ## Format references
 

@@ -58,6 +58,15 @@ impl Linears for Stream<'_, '_> {
                 }
                 *out = dev.project(&name, x, m.k(), m.o(), || Ok(Borrowed(m)), None)?;
             } else {
+                // Only the approximate CpuAuto stream reaches this branch.
+                // CpuF32 and the explicit device backend keep their arithmetic.
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if matches!(kind, Kind::Gate | Kind::Up)
+                    && std::env::var("OXE_ANE").is_ok_and(|v| v.trim() == "1")
+                    && apple::project(m, x, n, out)
+                {
+                    continue;
+                }
                 cpu(m, x, n, out, self.threads)?;
             }
         }
@@ -128,3 +137,6 @@ fn encoder_bf16_projection_handles_partial_token_tiles() {
     assert_eq!(out.len(), 11 * 24);
     assert!(out.iter().all(|v| (v - 16.).abs() < 0.001));
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple;

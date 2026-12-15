@@ -2,7 +2,42 @@
 
 15 December 2026 · v0.7.2 preview based on [8bee144](https://github.com/oxstack/oxe/commit/8bee144b97447c8af0900da1c1bc2a1198dcc8f1) · Apple M4 Pro, macOS 27.2.1 (26B131) · [raw samples and compute plans](V072-APPLE-ANE-SCOUT.json)
 
-## Live Qwen4 DFlash2 on the M4 Pro
+## Phase 3 on M4 Pro
+
+[Raw measurements and response hashes](V072-APPLE-ANE-PHASE3.json) · preview based on [1913bb5](https://github.com/oxstack/oxe/commit/1913bb5e1277fb2af7ab1b8105a351b90ab57464) · 48 GiB · macOS 27.2.1 · Rust 1.100.1
+
+**Keep CPU Q4_K as the default.** The previous 60.67 tok/s was already fused. Each of five MIL programs contains three convolutions with SiLU and multiplication between them. The plan checks 15 convolution placements. An eight-row draft step makes five synchronous predictions. The new bridge retains each input array and feature provider across predictions.
+
+| Draft | FFN predictions per full step | Accepted | Decode tok/s | Five requests | Ready | Peak RSS | Idle CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Plain | 0 | — | 31.37 | 21.482 s | 4.335 s | 20.42 GiB | 0.0% |
+| CPU Q4_K | 0 | 437 | 74.55 | 9.739 s | 4.009 s | 21.36 GiB | 0.0% |
+| Per-op ANE W8 | 15 | 369 | 62.97 | 11.403 s | 14.479 s | 21.89 GiB | 0.0% |
+| Fused ANE W8 | 5 | 395 | 67.30 | 10.665 s | 9.604 s | 21.98 GiB | 0.0% |
+| Fused ANE FP16 with BF16 draft | 5 | 382 | 55.51 | 12.806 s | 7.701 s | 22.08 GiB | 0.0% |
+| Fused ANE W8 plus five QKV predictions | 5 | 367 | 65.30 | 11.084 s | 11.115 s | 22.07 GiB | 0.0% |
+
+The four speculative configurations through FP16 matched **28/28** plain message hashes. The separate QKV trial and the final W8 rerun each matched another 7/7. The same five requests, warm-up, replay, CPU target, build settings and SHA-256 procedure as below were used. All measured sets generated 640 tokens, strict with zero prompt cache hits. Median loopback wall time less prompt and decode ranged from 1.22 to 1.29 ms. This covers nonstreaming chat, without a proxy.
+
+The per-op lab build used the original bridge, three independent W8 programs per layer, separate gate and up buffers and CPU FP32 SiLU and multiplication. The QKV lab build concatenated BF16 source matrices into a single W8 2048→2560 projection per layer and split each output into 2048/256/256 channels. Neither control ships. The W8 fusion comparison includes buffer reuse, rounding and acceptance changes. It cannot isolate dispatch cost. After the large-buffer conversion changes, the final W8 rerun reached 65.01 tok/s with 428 accepted, 11.141 s wall, 7.729 s ready, 21.86 GiB peak RSS, 1.25 ms median HTTP residual and 0.0% idle. Run variation limits conclusions about small differences. Attention still reads changing context and draft KV between layers, so combining all five FFNs alone would skip required dependencies.
+
+### Ideogram text encoder
+
+The approximate `CpuAuto` stream tries ANE with `OXE_ANE=1` for gate and up only at exactly 1024×4096×12288. Keep it off for single encodes. Strict CPU, other shapes, Klein and Metal routing are unchanged. The stream prepares and releases one program at a time with a 2 GiB admission check. This avoids retaining 72 large models.
+
+We tested the first language block of [Qwen3-VL-8B-Instruct](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct/tree/0c351dd01ed87e9c1b53cbc748cba10e6187ff3b), BF16 weights, token IDs 0 through 1023 in order, all unmasked, eight CPU threads. The encoder ran embedding, attention, MLP and residuals through tap 1. Both ANE predictions succeeded on all three passes. Against the CPU FP32 block reference, CpuAuto scored 0.999872 cosine and 1.602% relative L2. ANE gate/up scored 0.999791 cosine, 2.045% relative L2 and 0.999351 worst row cosine.
+
+**Warm projection speedup did not survive preparation.** Seven alternating gate projections on the FP32 block output took a median 20.74 ms with a prepared ANE model versus 36.85 ms with CpuAuto including CPU packing (1.78×). The ANE timing includes activation conversion and retrieval. Dividing large conversions into eight channel ranges reduced the serial bridge median from 70.77 ms. Preparing the gate alone took 665 ms. Median complete block time over three runs was 1.560 s with ANE versus 0.243 s with CpuAuto. The scout's Metal numbers excluded conversion. This experiment measures one real block and provides no full-encoder, image quality or image generation speed claim.
+
+### SME2 and W4 decode opportunities
+
+Apple Clang targeting `-mcpu=apple-m4` assembled FMOPA, SMOPA and BFMOPA. It rejected `bftmopa za0.s, {z0.h-z1.h}, z2.h, z20[0]` with “instruction requires: sme-tmop”. The host reported SME2, 64-byte maximum streaming vectors, F32F32, I8I32 and B16F32. Keep BFTMOPA out of the M4 dispatch table.
+
+The [earlier live tests](MOONSHOT-MACOS-METAL-SME.md) already exercised custom FMOPA routers and SMOPA kernels. MiniCPM5 gained 7.2% in prefill. A single decode row fills only one of 16 FP32 rows, and even eight draft rows fill half. Test SMOPA on grouped verifier rows only when they share weights. Include packing, per-group scales and worker synchronization. Expanding streamed W4 to BF16 would quadruple the raw weight traffic before metadata.
+
+For Metal, prioritize a resident W4 expert path that groups routed rows, unpacks in registers and combines outputs in one submission. The prior synchronous Q4_K test took 3.914 ms against 2.052 ms on one CPU worker, and forced Metal reduced MiniCPM5 decode from 127.84 to 106.42 tok/s. Qwen4 uses a separate CPU engine, so it needs its own integration and timing. Require same-backend strict replay, full-logit checks and sustained decode gains before changing defaults.
+
+## Original live Qwen4 DFlash2 on the M4 Pro
 
 [Preview build 44bb78f](https://github.com/oxstack/oxe/commit/44bb78f6fa85504a052c4bcc5307ba16a59e22f8) · 48 GiB · Qwen4-35B-A3B UD-Q4_K_S · DFlash2 BF16 GGUF · [requests, timings and SHA-256 values](V072-APPLE-ANE-SCOUT.json)
 
@@ -22,7 +57,7 @@ The five timed chat requests had 44, 37, 38, 60 and 39 prompt tokens. Each gener
 
 All 28 speculative assistant messages matched their plain counterparts, including warm-up and replay. SHA-256 covers compact, key-sorted UTF-8 JSON of the complete message including reasoning. All 35 responses reported strict mode and zero cached prompt tokens. This checks greedy response parity on the same CPU target. It does not measure logit error, sampled distributions or cross-mode KV isolation.
 
-The in-memory MIL graph covers gate, up, SiLU, multiplication and down in each of five eight-row feed-forward blocks. The server checked ANE preference for all 15 convolutions and logged successful predictions on all five layers in both ANE runs. Core ML controls execution. We did not collect hardware counters. Smaller blocks, attention, draft head and target verification stayed on the existing paths. The standalone shape allowlist has no effect on image inference.
+The in-memory MIL graph covers gate, up, SiLU, multiplication and down in each of five eight-row feed-forward blocks. The server checked ANE preference for all 15 convolutions and logged successful predictions on all five layers in both ANE runs. Core ML controls execution. We did not collect hardware counters. Smaller blocks, attention, draft head and target verification stayed on the existing paths. This original build did not route image inference.
 
 We used Rust 1.100.1, release optimization with LTO and debug info disabled and eight codegen units, the Flash server and the pinned macOS ggml libraries. Each server used a 4096-token context, 1024-token microbatch, one active sequence, CPU target prefill and at most seven draft tokens. Peak RSS is Darwin `wait4` maximum resident size for the whole process through shutdown. Idle CPU comes from the change in `ps -o time=` over five seconds after three seconds settling, at 0.01 s resolution. The JSON records the run order and raw observations. This is a single pass per configuration, so small differences can reflect system load.
 

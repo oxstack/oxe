@@ -1247,6 +1247,7 @@ dependencies = [
  "gguf",
  "int8-gemm",
  "kernels-sys",
+ "oxe-ane",
  "oxn",
  "sched",
  "serde_json",
