@@ -128,6 +128,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DFLASH2_CONF_THRESH` | server/src/qwen4_engine.rs | float in `0..1`; unset: built-in adaptive default | confidence threshold for early-stopping Qwen4 DFlash2 speculative drafts | tuning |
 | `OXE_DFLASH2_CAUSAL` | model/src/dflash.rs | `1` / `0`; unset: GGUF `dflash.attention.causal` else `1` | optional causal attention mask override for DFlash2 drafters | experiment |
 | `OXE_DFLASH2_HOT_PREFIX` | server/src/qwen4_engine.rs | `0`/`full`/`off` disables; integer N (default `32768`) | adaptive zero-copy hot-vocab prefix size on `ExternalLmHead` (`32K -> 64K -> 128K -> full` auto-widen) | tuning |
+| `OXE_QWEN4_TURBO_GAP_LOCK` | server/src/qwen4_engine.rs | optional top-two logit gap in (0, 4.5), default 4.5 | Tightens the default Qwen4 turbo relaxation taper and lock for both verify walks. Other tiers and explicit nondefault locks are unchanged. Smaller gaps can reduce draft acceptance. | experiment |
 | `OXE_DFLASH2_HYBRID_TREE` | server/src/qwen4_engine.rs | `0` disables; `1` or unset: on | merges SAM (`min>=2`) + N-gram history branches into unified best-first DFlash2 verify trees | experiment |
 | `OXE_DFLASH2_MAX_CTX` | model/src/dflash.rs | integer or `0`/`unlimited`; default `8192` | caps KV ring buffer capacity for full-attention DFlash2 models omitting `sliding_window` | tuning |
 | `OXE_DFLASH2_MODEL` | server/src/oxe_engine.rs, server/src/qwen4_engine.rs | path to a DFlash2 GGUF | default DFlash2 draft model path when `--draft-model` is omitted | option |
