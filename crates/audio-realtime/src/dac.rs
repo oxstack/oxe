@@ -480,6 +480,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn packed_convolution() {
+        #[cfg(not(target_os = "macos"))]
         if !std::arch::is_aarch64_feature_detected!("i8mm") {
             return;
         }

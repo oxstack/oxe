@@ -21,7 +21,7 @@ echo "${mock_version:-15.0}"
 MOCK
 cat >bin/sysctl <<'MOCK'
 #!/bin/sh
-case $2 in hw.physicalcpu) echo 12 ;; hw.memsize) echo 51539607552 ;; hw.optional.arm.FEAT_*) echo 1 ;; *) exit 1 ;; esac
+case $2 in hw.physicalcpu) echo 12 ;; hw.memsize) echo "${mock_ram:-51539607552}" ;; hw.optional.arm.FEAT_DotProd) echo "${mock_dot:-1}" ;; *) exit 1 ;; esac
 MOCK
 cat >bin/getconf <<'MOCK'
 #!/bin/sh
@@ -176,6 +176,12 @@ tar czf "dist/$stem.tar.gz" "$stem"
 (cd dist && sha256sum "$stem.tar.gz" > SHA256SUMS)
 rm -f systemctl.log
 (os=Darwin arch=arm64 mock_version=14.6 reject --check)
+(os=Darwin arch=arm64 mock_dot=0 reject --check)
+(os=Darwin arch=arm64 mock_ram=4294967296 reject --check)
+os=Darwin arch=arm64 mock_ram=8589934592 sh install.sh --check >out 2>err
+contains out '8 GiB unified RAM'
+contains err 'Nanbeige4.3-3B'
+contains err '16 GiB+ for 15B and 32 GiB+ for 35B'
 agents=$HOME/Library/LaunchAgents
 os=Darwin arch=arm64 sh install.sh --prefix "$root/optout" --model 'my % model.gguf' --no-auto-update >out
 [ ! -e "$agents/eu.oxstack.oxe.update.plist" ]

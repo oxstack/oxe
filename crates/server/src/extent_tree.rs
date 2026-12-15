@@ -1534,6 +1534,7 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn native_gdn_and_branch_banks() {
+        #[cfg(not(target_os = "macos"))]
         assert!(std::arch::is_aarch64_feature_detected!("i8mm"));
         assert!(std::arch::is_aarch64_feature_detected!("dotprod"));
         for threads in [1, 4] {

@@ -20,9 +20,7 @@ probe() {
             [ "${version%%.*}" -ge 15 ] || die 'requires macOS 15 or later'
             npu=none
             cores=$(sysctl -n hw.physicalcpu)
-            for feature in I8MM BF16 DotProd; do
-                [ "$(sysctl -n "hw.optional.arm.FEAT_$feature")" = 1 ] || die "CPU requires $feature"
-            done
+            [ "$(sysctl -n hw.optional.arm.FEAT_DotProd)" = 1 ] || die 'CPU requires DotProd'
             kb=$(($(sysctl -n hw.memsize) / 1024))
             chip='macOS arm64'
             ubatch=2048 ;;
@@ -58,7 +56,11 @@ probe() {
             ;;
         *) die 'requires Linux aarch64 or Darwin arm64' ;;
     esac
-    if [ "$kb" -ge 29360128 ]; then
+    if [ "$platform" = darwin ] && [ "$kb" -lt 16777216 ]; then
+        [ "$kb" -ge 8388608 ] || die 'requires at least 8 GiB unified RAM'
+        echo 'oxe: under 16 GiB, choose Nanbeige4.3-3B. Allow 16 GiB+ for 15B and 32 GiB+ for 35B.' >&2
+        tier=8; limit=6G; ctx=4096; ubatch=512
+    elif [ "$kb" -ge 29360128 ]; then
         tier=32; limit=28G; ctx=65536
     elif [ "$kb" -ge 12582912 ]; then
         tier=16; limit=13G; ctx=16384; ubatch=2048

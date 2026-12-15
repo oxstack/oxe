@@ -241,6 +241,7 @@ fn target_weights_rows_kv_and_continuation() {
         engine::{Engine, EngineConfig, EngineOptions},
         weights::LoadOptions,
     };
+    #[cfg(not(target_os = "macos"))]
     assert!(std::arch::is_aarch64_feature_detected!("i8mm"));
     assert!(std::arch::is_aarch64_feature_detected!("dotprod"));
     let dir = std::env::temp_dir().join(format!("oxe-repair-{}", std::process::id()));

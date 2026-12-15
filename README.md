@@ -155,8 +155,13 @@ sudo omarchy-boot-cmdline set oxe-cma cma=2G@0x0-0x1000000000 && sudo omarchy-bo
 
 ## macOS arm64
 
-Use a native arm64 Rust toolchain and the command line developer tools. The CPU
-build needs DotProd, I8MM and BF16. Run the hardware probe before building.
+Apple Silicon M1–M4 requires macOS 15+ arm64. M1, M1 Pro, M1 Max and M1 Ultra use
+NEON DotProd and Metal V3 for eligible prompts. M2–M4 use I8MM, BF16 and SME2
+when detected at runtime. On 8 GiB Macs start with Nanbeige4.3-3B. Allow at
+least 16 GiB for 15B and 32 GiB for 35B.
+
+Use a native arm64 Rust toolchain and the command line developer tools.
+Run the hardware probe before building.
 
 ```sh
 sh install.sh --check
