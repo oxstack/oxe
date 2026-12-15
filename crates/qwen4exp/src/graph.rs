@@ -2684,6 +2684,53 @@ pub fn argmax(l: &[f32]) -> usize {
     best
 }
 
+/// The packed graph supplies complete Q8_0 rows for worker zero and
+/// exclusively owns the first `cols` floats of each output row.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[no_mangle]
+unsafe extern "C" fn fg_metal_q80(
+    weights: *const u8,
+    acts: *const u8,
+    dst: *mut f32,
+    k: usize,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+) -> c_int {
+    use kernels_sys::{metal, QType};
+    if !metal::prefill()
+        || !(2048..=8192).contains(&k)
+        || !(128..=4096).contains(&rows)
+        || !(256..=2048).contains(&cols)
+        || !(cols..=16384).contains(&stride)
+        || !rows.is_multiple_of(4)
+        || !(k | cols).is_multiple_of(32)
+    {
+        return 0;
+    }
+    let q = QType::Q8_0;
+    let rb = q.row_bytes(k);
+    let mut output = vec![0.; rows * cols];
+    // SAFETY: repack_mm_op supplies the same live packed ranges as CPU
+    // GEMM. The synchronous encoder never retains the graph's mappings.
+    let mut ops = [metal::Projection {
+        q,
+        k,
+        weights: unsafe { std::slice::from_raw_parts(weights, cols * rb) },
+        activations: unsafe { std::slice::from_raw_parts(acts, rows * rb) },
+        output: &mut output,
+    }];
+    if !metal::execute(rows, false, &mut ops) {
+        return 0;
+    }
+    for (t, row) in output.chunks_exact(cols).enumerate() {
+        // SAFETY: only copy the prefix owned by this worker, never
+        // construct a mutable slice spanning concurrent CPU writes.
+        unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), dst.add(t * stride), cols) };
+    }
+    1
+}
+
 #[cfg(test)]
 mod s1_tests {
     use super::tensor_in_mapping;
