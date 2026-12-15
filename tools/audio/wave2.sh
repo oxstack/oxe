@@ -35,9 +35,11 @@ trap 'systemctl --user stop "$unit"' EXIT
 sleep 1
 systemctl --user is-active --quiet "$unit"
 node tools/audio/loopback.mjs 18090 short
-node tools/audio/speech.mjs 18090 "$work/speech.wav"
-if [ "$OXE_FISH_Q4" = 1 ]; then
-    node tools/audio/speech.mjs 18090 "$work/long.wav" "The sun is shining. Let's go for a walk."
+if [ "$OXE_FISH_Q4" = 0 ]; then
+    node tools/audio/speech.mjs 18090 "$work/speech.wav"
+else
+    node tools/audio/speech.mjs 18090 "$work/speech.wav" "Hello world!" 5
+    node tools/audio/speech.mjs 18090 "$work/long.wav" "The sun is shining. Let's go for a walk." 5
 fi
 sleep 3
 pid=$(systemctl --user show "$unit" -p MainPID --value)
