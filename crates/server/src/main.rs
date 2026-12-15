@@ -7,7 +7,7 @@ use server::generate::Worker;
 use server::service::{Config, State};
 use std::sync::Arc;
 
-const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
+const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|image (default oxe: qwen35moe/qwen35/minicpm5_moe/nanbeige and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
@@ -290,6 +290,8 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut model = None;
     let mut alias = None;
+    let mut image_fast = true;
+    let mut image_turbo = true;
     let mut fast_alias: Option<String> = None;
     let mut turbo_alias: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
@@ -426,6 +428,14 @@ fn main() {
         match a {
             "--model" | "-m" => model = Some(need(i)),
             "--alias" | "-a" => alias = Some(need(i)),
+            "--image-strict-default" => {
+                image_fast = false;
+                used = 1;
+            }
+            "--no-image-turbo" => {
+                image_turbo = false;
+                used = 1;
+            }
             "--fast-alias" => {
                 let v = need(i);
                 if v.trim().is_empty() {
@@ -1096,15 +1106,14 @@ fn main() {
         std::process::exit(2)
     };
     if engine == "image" {
-        if let Err(e) = server::images::serve(
-            host,
-            port,
-            access,
-            model,
-            alias.unwrap_or_else(|| "image".into()),
-            fast_alias,
-            turbo_alias,
-        ) {
+        let id = alias.unwrap_or_else(|| "image".into());
+        let routes = image_flow::images::routes(
+            &id,
+            image_fast,
+            fast_alias.or_else(|| image_fast.then(|| format!("{id}:fast"))),
+            turbo_alias.or_else(|| image_turbo.then(|| format!("{id}:turbo"))),
+        );
+        if let Err(e) = server::images::serve(host, port, access, model, routes) {
             eprintln!("image engine: {e}");
             std::process::exit(1)
         }

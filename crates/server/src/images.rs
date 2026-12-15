@@ -119,17 +119,13 @@ pub fn serve(
     port: u16,
     mut access: Access,
     path: String,
-    id: String,
-    fast: Option<String>,
-    turbo: Option<String>,
+    models: Vec<(String, &'static str)>,
 ) -> Result<(), String> {
     let manifest = Manifest::open(path.as_ref())?;
-    let mut models = vec![(id, "strict")];
-    if let Some(alias) = fast {
-        models.push((alias, "fast"))
-    }
-    if let Some(alias) = turbo {
-        models.push((alias, "turbo"))
+    for (i, (id, _)) in models.iter().enumerate() {
+        if id.is_empty() || id.len() > 128 || models[..i].iter().any(|(other, _)| other == id) {
+            return Err(format!("invalid or duplicate image model id {id:?}"));
+        }
     }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

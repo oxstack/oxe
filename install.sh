@@ -208,7 +208,7 @@ foreground() {
 }
 
 examples() {
-    echo 'One resident model | strict (default), :fast (near-lossless), :turbo (max speed)'
+    echo 'One resident LLM | strict (default), :fast (near-lossless), :turbo (max speed)'
     for id in "$alias" "$alias:fast" "$alias:turbo"; do
         printf "curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"%s\",\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":64}'\n" "$id"
     done

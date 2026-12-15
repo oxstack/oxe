@@ -63,6 +63,19 @@ impl ModelConfig {
             .any(|a| a == ["--engine", "image"])
     }
 
+    /// Public IDs and modes, with the configured base first.
+    pub fn routes(&self, id: &str) -> Vec<(String, &'static str)> {
+        let fast = self.resolved_fast_alias(id);
+        let turbo = self.resolved_turbo_alias(id);
+        if self.image() {
+            return image_flow::images::routes(id, self.fast_mode, fast, turbo);
+        }
+        let mut routes = vec![(id.to_owned(), "strict")];
+        routes.extend(fast.map(|alias| (alias, "fast")));
+        routes.extend(turbo.map(|alias| (alias, "turbo")));
+        routes
+    }
+
     /// Resolve the effective `:fast` alias for model `id`, if enabled.
     pub fn resolved_fast_alias(&self, id: &str) -> Option<String> {
         if let Some(alias) = self.fast_alias.as_deref().filter(|s| !s.is_empty()) {
@@ -204,7 +217,7 @@ impl Config {
                     .collect::<Result<Vec<_>, _>>()?,
             };
             let kind = match table.get("kind").map(|v| v.as_str()) {
-                None | Some(Some("chat")) => "chat",
+                None | Some(Some("chat" | "llm")) => "chat",
                 Some(Some(k @ ("image" | "audio" | "realtime"))) => k,
                 _ => return Err(format!("models.{id}: invalid kind")),
             };
@@ -352,18 +365,13 @@ impl Config {
                     ));
                 }
             }
-            if let Some(fa) = model.resolved_fast_alias(id) {
-                if cfg.models.contains_key(&fa) || !seen_aliases.insert(fa.clone()) {
+            for (alias, mode) in model.routes(id).into_iter().skip(1) {
+                if (model.image() && alias.len() > 128)
+                    || cfg.models.contains_key(&alias)
+                    || !seen_aliases.insert(alias.clone())
+                {
                     return Err(format!(
-                        "{}: models.{id} fast alias {fa:?} collides with another model id",
-                        path.display()
-                    ));
-                }
-            }
-            if let Some(ta) = model.resolved_turbo_alias(id) {
-                if cfg.models.contains_key(&ta) || !seen_aliases.insert(ta.clone()) {
-                    return Err(format!(
-                        "{}: models.{id} turbo alias {ta:?} collides with another model id",
+                        "{}: models.{id} {mode} alias {alias:?} is too long or collides with another model id",
                         path.display()
                     ));
                 }
@@ -1053,6 +1061,36 @@ mod fast_alias_tests {
             );
         }
     }
+    #[test]
+    fn image_modes_and_reserved_strict_alias() {
+        let path = Path::new("models.toml");
+        let base = "[models.art]\nkind='image'\nmodel='/srv/art.json'\n";
+        let parse = |extra: &str| Config::parse(path, &format!("{base}{extra}"));
+        for extra in ["", "fast_mode=true"] {
+            assert_eq!(
+                parse(extra).unwrap().models["art"].routes("art"),
+                [
+                    ("art".into(), "fast"),
+                    ("art:strict".into(), "strict"),
+                    ("art:fast".into(), "fast"),
+                    ("art:turbo".into(), "turbo"),
+                ]
+            );
+        }
+        let cfg = parse("fast_mode=false\nfast_alias='quick'\nturbo_mode=false").unwrap();
+        assert_eq!(
+            cfg.models["art"].routes("art"),
+            [
+                ("art".into(), "strict"),
+                ("art:strict".into(), "strict"),
+                ("quick".into(), "fast"),
+            ]
+        );
+        assert_eq!(Config::parse(path, &cfg.to_toml()).unwrap(), cfg);
+        assert!(parse("fast_alias='art:strict'").is_err());
+        assert!(parse("[models.'art:strict']\nkind='image'\nmodel='/srv/b.json'").is_err());
+    }
+
     #[test]
     fn image_catalog_roundtrip() {
         let path = Path::new("models.toml");
