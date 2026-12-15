@@ -2450,13 +2450,11 @@ fn required_memory(
             .checked_add(64 << 20)
             .and_then(|n| n.checked_add(capacity * 640))
             .ok_or("paged KV budget overflow")?;
-        let kv = capacity
-            .checked_mul(budget.kv_bytes_per_position)
-            .ok_or("KV budget overflow")?;
+        // The pager allocates the full Clock arena even when it exceeds unpaged KV.
         budget.kv_bytes_per_position = 0;
         budget.scratch_bytes = budget
             .scratch_bytes
-            .checked_add(kv.min(resident))
+            .checked_add(resident)
             .ok_or("paged scratch overflow")?;
     }
     if !model.image() && !model.arguments.iter().any(|a| a == "--session-ram-bytes") {
@@ -2794,11 +2792,10 @@ mod tests {
         assert!(env_cpu.is_empty());
     }
 
-    #[test]
-    fn long_context_sister_has_its_own_launch_and_paged_budget() {
+    fn long_context_config() -> crate::models_cmd::Config {
         use crate::models_cmd::Config;
         let file = std::env::current_exe().unwrap();
-        let cfg = Config::parse(
+        Config::parse(
             std::path::Path::new("models.toml"),
             &format!(
                 r#"
@@ -2817,9 +2814,14 @@ margin_bytes = 1
 "#
             ),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn long_context_sister_has_its_own_launch_and_paged_budget() {
+        use crate::models_cmd::Config;
         let path = std::path::Path::new("models.toml");
-        let cfg = Config::parse(path, &cfg.to_toml()).unwrap();
+        let cfg = Config::parse(path, &long_context_config().to_toml()).unwrap();
         let collision = cfg.to_toml().replace(
             "long_ctx_1m = true",
             "long_ctx_1m = true\nfast_alias = \"demo:1m\"",
@@ -2867,6 +2869,23 @@ margin_bytes = 1
         assert_eq!(cost(&m, "off", ""), 11520u64 << 20);
         m.context_window = 65536;
         assert_eq!(cost(&m, "auto", ""), 65536 * 11520);
+    }
+
+    #[test]
+    fn qwen4_paged_budget_charges_the_full_cache_even_when_larger_than_unpaged_kv() {
+        let mut model = long_context_config().models["demo"].clone();
+        model.context_window = 131_072;
+        let cost = |mode: &str| {
+            let env = std::collections::BTreeMap::from([
+                ("OXE_QWEN4_NVME_KV".into(), mode.into()),
+                ("OXE_QWEN4_NVME_KV_CACHE_MB".into(), "2048".into()),
+            ]);
+            super::required_memory(&model, 0, true, &env).unwrap()
+                - model.allocation_budget.margin_bytes
+        };
+        // Q8 K/V versus the Clock arena, pooled indexer and pager overhead.
+        assert_eq!(cost("off"), 1440 << 20);
+        assert_eq!(cost("on"), (2048u64 + 80 + 64) << 20);
     }
 
     #[test]
