@@ -330,6 +330,17 @@ fn main() -> Result<()> {
         gpu.forward(&[best(&warm)], false)?;
     }
     gpu.truncate(0);
+    if stream && n > 512 {
+        // Single-batch calls use router readback instead of the multi-batch
+        // checkpoint schedule. Compare every logit before timing either path.
+        for (i, chunk) in prompt.chunks(512).enumerate() {
+            let row = gpu.forward(chunk, false)?;
+            if (i + 1) * 512 >= n {
+                assert_eq!(warm, row, "streaming schedule changed final logits");
+            }
+        }
+        gpu.truncate(0);
+    }
     let before = gpu.stats().1;
     let start = Instant::now();
     let first = gpu.forward(&prompt, false)?;

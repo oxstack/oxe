@@ -46,6 +46,9 @@ pub(super) const LOGITS: u32 = PANEL + 512 * GROUP_ROWS;
 pub(super) enum Op {
     Embed(u32, u32),
     Tap(u32, u32),
+    Checkpoint {
+        restore: bool,
+    },
     Quant {
         src: u32,
         d: u32,
@@ -842,6 +845,19 @@ impl Shader {
                     );
                 }
             }
+            Op::Checkpoint { restore } => {
+                // Only X and its FFN normalization Y cross a router cut.
+                // Logits are dead until the last chunk of the last stage.
+                let local = self.add(self.times(row, 2048), linear);
+                let saved = self.add(self.times(pos, 2048), linear);
+                for (src, dst) in [(X, LOGITS), (Y, LOGITS + CTX * 2048)] {
+                    if restore {
+                        self.put(src, local, self.get(dst, saved));
+                    } else {
+                        self.put(dst, saved, self.get(src, local));
+                    }
+                }
+            }
             Op::Tap(slot, stride) => {
                 // Dense Nanbeige never uses the MoE mix arena. Capture
                 // post-FFN hidden state before the inter-loop norm.
@@ -1265,91 +1281,83 @@ impl Shader {
                 }
             }
             Op::Flash { heads, kv, gated } => {
-                // Four queries share a 4x128 K/V tile. All subgroups traverse
-                // the same number of tiles, even on the causal diagonal.
-                let group = self.val(Spv::Load, U, &[39]);
-                let local = self.val(Spv::Load, U, &[29]);
+                // A single SIMT32 subgroup owns four queries. Keep the
+                // entire 4x4 causal tile in registers, including the running
+                // maxima, softmax masses and unnormalized output vectors.
                 let first = self.times(row, 4);
-                let query = self.add(first, group);
-                let pos = self.add(self.push(0), query);
-                let q0 = self.add(
-                    self.times(self.add(self.times(query, heads), col), 128),
-                    local,
-                );
+                let last = self.plus(self.add(self.push(0), first), 3);
+                let queries = [0, 1, 2, 3].map(|t| {
+                    let index = self.add(
+                        self.times(self.add(self.times(self.plus(first, t), heads), col), 128),
+                        lane,
+                    );
+                    (
+                        index,
+                        [0, 32, 64, 96].map(|j| self.get(Q, self.plus(index, j))),
+                    )
+                });
                 let kv0 = self.add(
                     self.push(2),
-                    self.add(self.times(self.div(col, heads / kv), 128), local),
+                    self.add(self.times(self.div(col, heads / kv), 128), lane),
                 );
-                let q = [0, 32, 64, 96].map(|j| self.get(Q, self.plus(q0, j)));
-                let shared = |i| self.val(Spv::AccessChain, 45, &[46, i]);
-                let barrier =
-                    || self.emit(Spv::ControlBarrier, &[self.u(2), self.u(2), self.u(264)]);
-                let end = self.plus(self.add(self.push(0), first), 4);
-                let mut init = [self.f(0.); 6];
-                init[0] = self.f(-f32::MAX);
-                let result = self.fold(self.div(self.plus(end, 3), 4), &init, |tile, acc| {
+                let mut init = [self.f(0.); 24];
+                for r in init.chunks_exact_mut(6) {
+                    r[0] = self.f(-f32::MAX);
+                }
+                let result = self.fold(self.div(self.plus(last, 4), 4), &init, |tile, acc| {
                     let key = self.times(tile, 4);
-                    let p = self.val(
-                        Spv::ExtInst,
-                        U,
-                        &[
-                            1,
-                            38,
-                            self.add(key, group),
-                            self.plus(self.add(self.push(0), first), 3),
-                        ],
-                    );
-                    let base = self.add(kv0, self.times(p, kv * 128));
-                    let slot = self.add(self.times(group, 128), local);
-                    barrier();
-                    for j in [0, 32, 64, 96] {
-                        for (plane, offset) in [(0, 0), (512, CTX * kv * 128)] {
-                            self.emit(
-                                Spv::Store,
-                                &[
-                                    shared(self.plus(slot, plane + j)),
-                                    self.read(KV, self.plus(base, offset + j)),
-                                ],
-                            );
-                        }
-                    }
-                    barrier();
-                    let load =
-                        |t, j| self.val(Spv::Load, F, &[shared(self.plus(local, t * 128 + j))]);
-                    let mut peak = acc[0];
-                    let scores = [0, 1, 2, 3].map(|t| {
-                        let mut dot = self.f(0.);
-                        for (i, x) in q.into_iter().enumerate() {
-                            dot = self.sum(dot, self.mul(x, load(t, i as u32 * 32)));
-                        }
-                        let score = self.mul(self.reduce(dot), self.f(1. / 128f32.sqrt()));
-                        let masked = self.val(Spv::ULessThan, BOOL, &[pos, self.plus(key, t)]);
-                        let score = self.val(Spv::Select, F, &[masked, self.f(-f32::MAX), score]);
-                        peak = self.val(Spv::ExtInst, F, &[1, 40, peak, score]);
-                        score
+                    let bases = [0, 1, 2, 3].map(|t| {
+                        let p = self.val(Spv::ExtInst, U, &[1, 38, self.plus(key, t), last]);
+                        self.add(kv0, self.times(p, kv * 128))
                     });
-                    let scale = self.ext(27, self.sub(acc[0], peak));
-                    let mut next = vec![peak];
-                    next.extend(acc[1..].iter().map(|&x| self.mul(x, scale)));
-                    for (t, score) in scores.into_iter().enumerate() {
-                        let prob = self.ext(27, self.sub(score, peak));
-                        next[1] = self.sum(next[1], prob);
-                        for j in 0..4 {
-                            next[2 + j] = self.sum(
-                                next[2 + j],
-                                self.mul(prob, load(t as u32, 512 + j as u32 * 32)),
-                            );
+                    let load = |offset| {
+                        bases.map(|base| {
+                            [0, 32, 64, 96].map(|j| self.read(KV, self.plus(base, offset + j)))
+                        })
+                    };
+                    let keys = load(0);
+                    let values = load(CTX * kv * 128);
+                    let mut next = Vec::with_capacity(24);
+                    for (r, (_, q)) in queries.iter().enumerate() {
+                        let pos = self.plus(self.add(self.push(0), first), r as u32);
+                        let old = &acc[r * 6..r * 6 + 6];
+                        let mut peak = old[0];
+                        let scores = [0, 1, 2, 3].map(|t| {
+                            let mut dot = self.f(0.);
+                            for (&x, k) in q.iter().zip(keys[t]) {
+                                dot = self.sum(dot, self.mul(x, k));
+                            }
+                            let score = self.mul(self.reduce(dot), self.f(1. / 128f32.sqrt()));
+                            let masked =
+                                self.val(Spv::ULessThan, BOOL, &[pos, self.plus(key, t as u32)]);
+                            let score =
+                                self.val(Spv::Select, F, &[masked, self.f(-f32::MAX), score]);
+                            peak = self.val(Spv::ExtInst, F, &[1, 40, peak, score]);
+                            score
+                        });
+                        let scale = self.ext(27, self.sub(old[0], peak));
+                        let mut vector = [1, 2, 3, 4, 5].map(|i| self.mul(old[i], scale));
+                        for (score, v) in scores.into_iter().zip(values) {
+                            let prob = self.ext(27, self.sub(score, peak));
+                            vector[0] = self.sum(vector[0], prob);
+                            for (out, x) in vector[1..].iter_mut().zip(v) {
+                                *out = self.sum(*out, self.mul(prob, x));
+                            }
                         }
+                        next.push(peak);
+                        next.extend(vector);
                     }
                     next
                 });
-                for (j, &value) in result[2..].iter().enumerate() {
-                    let i = self.plus(q0, j as u32 * 32);
-                    let mut out = self.ratio(value, result[1]);
-                    if gated {
-                        out = self.mul(out, self.sigmoid(self.get(G, i)));
+                for ((base, _), r) in queries.into_iter().zip(result.chunks_exact(6)) {
+                    for (j, &v) in r[2..].iter().enumerate() {
+                        let i = self.plus(base, j as u32 * 32);
+                        let mut out = self.ratio(v, r[1]);
+                        if gated {
+                            out = self.mul(out, self.sigmoid(self.get(G, i)));
+                        }
+                        self.put(A, i, out);
                     }
-                    self.put(A, i, out);
                 }
             }
             Op::Attend { heads, kv, gated } => {
@@ -1563,7 +1571,7 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
     );
     e(Spv::MemoryModel, &[0, if coop { 3 } else { 1 }]);
     let mut interface = vec![5, 30, 0x6e69616d, 0, 20, 21, 22, 23, 24, 25, 26, 37, 38];
-    let multi = matches!(op, Op::Norm { .. } | Op::Flash { .. });
+    let multi = matches!(op, Op::Norm { .. });
     let counters = matches!(op, Op::Clear | Op::Bucket(_) | Op::Route(_, true));
     if counters {
         interface.push(COUNTER_VIEW);
@@ -1672,7 +1680,7 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
             &[
                 43,
                 F,
-                if coop || matches!(op, Op::Flash { .. } | Op::Pack8(_)) {
+                if coop || matches!(op, Op::Pack8(_)) {
                     size
                 } else {
                     eight
@@ -1703,6 +1711,8 @@ mod tests {
         let validator = Command::new("spirv-val").arg("--version").output().is_ok();
         for width in [32, 64] {
             let ops = [
+                Op::Checkpoint { restore: true },
+                Op::Checkpoint { restore: false },
                 Op::Pack8(4096),
                 Op::Pack16(4096, 4096),
                 Op::Capture(2048, 0, 10240),

@@ -608,7 +608,7 @@ impl OxeEngine {
             if std::env::var_os("OXE_SPIRV_RESIDENT").as_deref() == Some(std::ffi::OsStr::new("1"))
             {
                 core.attach_spirv(model)?;
-                eprintln!("oxe: SPIR-V v4 experimental turbo prefill armed");
+                eprintln!("oxe: SPIR-V v5 experimental turbo prefill armed");
             }
             core
         };
@@ -2818,7 +2818,7 @@ impl Engine for OxeEngine {
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
         self.ws_last_step = None;
         let anchor = self.eng.spirv_prompt(tokens).map_err(EngineError)?;
-        eprintln!("oxe: SPIR-V v4 prefilled {} rows", tokens.len());
+        eprintln!("oxe: SPIR-V v5 prefilled {} rows", tokens.len());
         if let Some(d) = &mut self.dspark {
             dspark_prefill_batched(
                 &mut self.eng,
@@ -3041,7 +3041,7 @@ impl Engine for OxeEngine {
         };
         #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
         if self.eng.has_spirv() {
-            return Some(format!("{base} spirv-v4"));
+            return Some(format!("{base} spirv-v5"));
         }
         Some(base)
     }
