@@ -1,5 +1,5 @@
 //! Experimental full-forward graph and coherent CPU prompt handoff. Only two fixed GGUF geometries are admitted.
-//! The streamed MiniCPM5 experiment also reads route IDs to stage selected experts.
+//! MiniCPM5 stages selected experts for short prompts and whole layers across long prompts.
 use crate::spirv_jit::*;
 use ash::{vk, Device, Entry, Instance};
 use std::{
@@ -423,6 +423,7 @@ impl Gpu {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Pass {
     op: Op,
     set: vk::DescriptorSet,
@@ -516,29 +517,81 @@ struct Streaming {
     slots: HashMap<String, usize>,
     layers: HashMap<u32, Vec<(usize, String)>>,
 }
+struct Chunk<'a> {
+    start: u32,
+    passes: &'a [Pass],
+    upload: Option<u32>,
+    restore: bool,
+    save: bool,
+}
+
+// A prompt has at most five chunks and six staged layers. At a cut
+// immediately before router projection only X and Y are live. Every
+// chunk finishes the same layer before the staging slot is overwritten.
+// Preserve causal order within each stage, including ragged final rows.
+fn schedule<'a>(
+    passes: &'a [Pass],
+    rows: u32,
+    stream: Option<&Streaming>,
+) -> Result<Vec<Chunk<'a>>> {
+    let mut cuts = Vec::new();
+    if let Some(stream) = stream.filter(|_| rows > BATCH) {
+        for (i, pass) in passes.iter().enumerate() {
+            if matches!(pass.op, Op::Mat { dst: SCORES, .. })
+                && stream.layers.contains_key(&pass.kv)
+            {
+                // Fill the first slot before submitting the resident prefix.
+                cuts.push((if cuts.is_empty() { 0 } else { i }, Some(pass.kv)));
+            }
+        }
+        if cuts.len() != stream.layers.len() || cuts.is_empty() {
+            return Err("missing streamed router".into());
+        }
+    } else {
+        cuts.push((0, None));
+    }
+    let mut chunks = Vec::new();
+    for (index, &(lo, layer)) in cuts.iter().enumerate() {
+        let hi = cuts.get(index + 1).map_or(passes.len(), |cut| cut.0);
+        for start in (0..rows).step_by(BATCH as usize) {
+            chunks.push(Chunk {
+                start,
+                passes: &passes[lo..hi],
+                upload: layer.filter(|_| start == 0),
+                restore: lo != 0,
+                save: hi != passes.len(),
+            });
+        }
+    }
+    Ok(chunks)
+}
+
 impl Streaming {
     fn stage(&self, g: &Gpu, file: &gguf::Gguf, kv: u32, count: u32) -> Result<()> {
-        let mut used = [false; 160];
+        let mut used = [count > BATCH; 160];
         let scratch = &g.buffers[0];
         let d = &g.device;
-        // SAFETY: the preceding router submission has completed with a host
-        // read barrier. PICKS has 32 floats per row for at most BATCH rows.
-        unsafe {
-            let ptr = d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?;
-            let picks = std::slice::from_raw_parts(
-                ptr.cast::<f32>().add(PICKS as usize),
-                count as usize * 32,
-            );
-            for row in picks.as_chunks::<32>().0 {
-                for &id in &row[..16] {
-                    if !(0.0..160.0).contains(&id) || id.fract() != 0. {
-                        d.unmap_memory(scratch.mem);
-                        return Err("invalid expert index".into());
+        if count <= BATCH {
+            // SAFETY: the preceding router submission has completed with a host
+            // read barrier. PICKS has 32 floats per row for at most BATCH rows.
+            unsafe {
+                let ptr =
+                    d.map_memory(scratch.mem, 0, scratch.size, vk::MemoryMapFlags::empty())?;
+                let picks = std::slice::from_raw_parts(
+                    ptr.cast::<f32>().add(PICKS as usize),
+                    count as usize * 32,
+                );
+                for row in picks.as_chunks::<32>().0 {
+                    for &id in &row[..16] {
+                        if !(0.0..160.0).contains(&id) || id.fract() != 0. {
+                            d.unmap_memory(scratch.mem);
+                            return Err("invalid expert index".into());
+                        }
+                        used[id as usize] = true;
                     }
-                    used[id as usize] = true;
                 }
+                d.unmap_memory(scratch.mem);
             }
-            d.unmap_memory(scratch.mem);
         }
         for (slot, name) in &self.layers[&kv] {
             let t = file.header.tensor(name).ok_or("missing expert")?;
@@ -912,7 +965,12 @@ impl Resident {
         // Preflight before touching gigabytes of mapped pages. Actual Vulkan
         // allocation requirements (including alignment) are charged again
         // against the original budget as each buffer is created.
-        let scratch = u64::from(LOGITS + vocab * VERIFY) * 4;
+        let tail = if stream.is_some() {
+            (vocab * VERIFY).max(2 * CTX * 2048)
+        } else {
+            vocab * VERIFY
+        };
+        let scratch = u64::from(LOGITS + tail) * 4;
         let cache = u64::from(layers * kv * 256 * CTX) * 4;
         let mut staged = HashMap::new();
         let needed = file
@@ -990,11 +1048,9 @@ impl Resident {
         )
     }
     pub fn submissions_for(&self, rows: usize) -> usize {
-        1 + self
-            .stream
-            .as_ref()
-            .map_or(0, |(_, stream)| stream.layers.len())
-            * rows.min(CTX as usize).div_ceil(BATCH as usize)
+        self.stream.as_ref().map_or(1, |(_, stream)| {
+            stream.layers.len() + usize::from(rows <= BATCH as usize)
+        })
     }
     pub fn truncate(&mut self, len: u32) {
         self.len = self.len.min(len);
@@ -1174,7 +1230,22 @@ impl Resident {
                 d.cmd_reset_query_pool(cmd, g.queries, 0, self.passes.len() as u32 + 1);
                 d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, g.queries, 0);
             }
-            for start in (0..rows).step_by(BATCH as usize) {
+            let stream = self.stream.as_ref().map(|(_, stream)| stream);
+            for chunk in schedule(&self.passes, rows, stream)? {
+                let start = chunk.start;
+                if let (Some(kv), Some((file, stream))) = (chunk.upload, &self.stream) {
+                    if chunk.restore {
+                        submit(&mut self.submits)?;
+                        begin()?;
+                    }
+                    stream.stage(g, file, kv, rows)?;
+                }
+                let checkpoint = |restore| Pass {
+                    op: Op::Checkpoint { restore },
+                    ..chunk.passes[0]
+                };
+                let restore = chunk.restore.then(|| checkpoint(true));
+                let save = chunk.save.then(|| checkpoint(false));
                 let count = (rows - start).min(BATCH);
                 let grouped = can_group && count >= 16;
                 let height = match count {
@@ -1182,9 +1253,10 @@ impl Resident {
                     128..=255 => 16,
                     _ => 32,
                 };
-                for pass in &self.passes {
+                for pass in restore.iter().chain(chunk.passes).chain(save.iter()) {
                     if let Some((file, stream)) = self.stream.as_ref().filter(|(_, stream)| {
-                        matches!(pass.op, Op::Mat { dst: PANEL, .. })
+                        rows <= BATCH
+                            && matches!(pass.op, Op::Mat { dst: PANEL, .. })
                             && stream.layers.contains_key(&pass.kv)
                     }) {
                         submit(&mut self.submits)?;
@@ -1194,6 +1266,7 @@ impl Resident {
                     let mut op = pass.op;
                     let mut skip = 0;
                     let (nx, ny, nz) = match &mut op {
+                        Op::Checkpoint { .. } => (2048 / g.width, count, 1),
                         Op::Pack8(_) => (16, count, 1),
                         Op::Pack16(..) => {
                             skip = count;
@@ -1348,7 +1421,7 @@ impl Resident {
                                 _ => "experts",
                             },
                             Op::Pack8(_) | Op::Pack16(..) => "kv",
-                            Op::Tap(..) | Op::Capture(..) => "tap",
+                            Op::Checkpoint { .. } | Op::Tap(..) | Op::Capture(..) => "tap",
                             Op::Quant { .. } => "quant",
                             Op::Norm { .. } => "norm",
                             Op::Rope { .. } => "rope",
@@ -1862,6 +1935,53 @@ mod tests {
             }
         }
         Ok(())
+    }
+    #[test]
+    fn streamed_schedule_keeps_causal_order() {
+        let mut stream = Streaming::default();
+        let prefix = Pass {
+            op: Op::Embed(2048, 12),
+            set: vk::DescriptorSet::null(),
+            kv: 0,
+        };
+        let mut passes = vec![prefix];
+        for kv in 22..28 {
+            stream.layers.insert(kv, vec![]);
+            passes.push(Pass {
+                op: Op::Mat {
+                    fmt: 0,
+                    k: 2048,
+                    n: 160,
+                    src: Y,
+                    dst: SCORES,
+                    pair: false,
+                    tile: 1,
+                    cooperative: false,
+                },
+                kv,
+                ..prefix
+            });
+        }
+        for rows in [1, 512, 513, 2048, 2559, 2560] {
+            let chunks = schedule(&passes, rows, Some(&stream)).unwrap();
+            let uploads: Vec<_> = chunks.iter().filter_map(|c| c.upload).collect();
+            if rows <= super::BATCH {
+                assert!(uploads.is_empty());
+            } else {
+                assert_eq!(uploads, (22..28).collect::<Vec<_>>());
+            }
+            for start in (0..rows).step_by(super::BATCH as usize) {
+                let mut cursor = 0;
+                for chunk in chunks.iter().filter(|c| c.start == start) {
+                    assert_eq!(chunk.restore, cursor != 0);
+                    assert!(std::ptr::eq(&chunk.passes[0], &passes[cursor]));
+                    cursor += chunk.passes.len();
+                    assert_eq!(chunk.save, cursor != passes.len());
+                }
+                assert_eq!(cursor, passes.len());
+            }
+        }
+        assert_eq!(schedule(&passes, CTX, None).unwrap().len(), 5);
     }
     #[test]
     fn only_tail_experts_reuse_staging() {
