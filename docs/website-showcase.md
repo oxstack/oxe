@@ -80,7 +80,7 @@ Compare whole-prompt prefill and decode in tokens per second. Higher is faster. 
       {
         "id": "elite",
         "title": "Snapdragon X Elite 12c",
-        "detail": "Linux · Hexagon prefill. All 20 strict responses matched plain. The CPU reference comes from the earlier Snapdragon suite. This run timed plain oxe as its control.",
+        "detail": "Linux · Hexagon prefill · v0.7.1 preview 8bee144. Three-pass medians. All 30 strict responses matched plain. Measured on a live desktop; The llama.cpp CPU reference is archived.",
         "intent": "Run a resident 35B model"
       },
       {
@@ -105,7 +105,7 @@ Compare whole-prompt prefill and decode in tokens per second. Higher is faster. 
   },
   "schemaVersion": 1,
   "release": "v0.7.0",
-  "releaseLabel": "oxe v0.7.0 Linux · v0.7.1 macOS preview",
+  "releaseLabel": "oxe v0.7.0 · v0.7.1 X Elite and macOS previews",
   "sourceLabel": "View the data behind this page",
   "memoryComparison": {
     "title": "What fits in 32 GiB?",
@@ -157,22 +157,22 @@ Compare whole-prompt prefill and decode in tokens per second. Higher is faster. 
       "series": [
         {
           "label": "oxe strict",
-          "value": 700.9,
+          "value": 757.7,
           "highlight": true
         },
         {
           "label": ":fast",
-          "value": 785.0,
+          "value": 761.3,
           "highlight": false
         },
         {
           "label": ":turbo",
-          "value": 748.6,
+          "value": 626.1,
           "highlight": false
         },
         {
           "label": "oxe plain",
-          "value": 757.3,
+          "value": 668.3,
           "highlight": false
         },
         {
@@ -183,7 +183,7 @@ Compare whole-prompt prefill and decode in tokens per second. Higher is faster. 
       ],
       "evidence": {
         "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
       }
     },
     {
@@ -196,28 +196,28 @@ Compare whole-prompt prefill and decode in tokens per second. Higher is faster. 
       "series": [
         {
           "label": "oxe strict",
-          "value": 216.8,
+          "value": 197.0,
           "highlight": true
         },
         {
           "label": ":fast",
-          "value": 178.3,
+          "value": 113.9,
           "highlight": false
         },
         {
           "label": ":turbo",
-          "value": 174.0,
+          "value": 111.0,
           "highlight": false
         },
         {
           "label": "oxe plain",
-          "value": 48.9,
+          "value": 50.2,
           "highlight": false
         }
       ],
       "evidence": {
         "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
       }
     },
     {
@@ -230,28 +230,28 @@ Compare whole-prompt prefill and decode in tokens per second. Higher is faster. 
       "series": [
         {
           "label": "oxe strict",
-          "value": 124.8,
+          "value": 102.6,
           "highlight": true
         },
         {
           "label": ":fast",
-          "value": 90.8,
+          "value": 107.8,
           "highlight": false
         },
         {
           "label": ":turbo",
-          "value": 107.6,
+          "value": 120.8,
           "highlight": false
         },
         {
           "label": "oxe plain",
-          "value": 30.8,
+          "value": 30.4,
           "highlight": false
         }
       ],
       "evidence": {
         "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
       }
     },
     {
@@ -264,28 +264,28 @@ Compare whole-prompt prefill and decode in tokens per second. Higher is faster. 
       "series": [
         {
           "label": "oxe strict",
-          "value": 139.5,
+          "value": 87.5,
           "highlight": true
         },
         {
           "label": ":fast",
-          "value": 109.8,
+          "value": 111.0,
           "highlight": false
         },
         {
           "label": ":turbo",
-          "value": 115.5,
+          "value": 111.9,
           "highlight": false
         },
         {
           "label": "oxe plain",
-          "value": 31.5,
+          "value": 29.8,
           "highlight": false
         }
       ],
       "evidence": {
         "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
+        "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
       }
     },
     {
@@ -852,18 +852,18 @@ Compare whole-prompt prefill and decode in tokens per second. Higher is faster. 
   ],
   "highlights": [
     {
-      "value": "700.9",
+      "value": "757.7",
       "unit": "tok/s",
       "label": "Strict prefill",
-      "context": "X Elite · MiniCPM5 · 2,129 uncached tokens",
-      "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
+      "context": "X Elite preview · MiniCPM5 · 2,129 uncached tokens",
+      "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
     },
     {
-      "value": "216.8",
+      "value": "197.0",
       "unit": "tok/s",
       "label": "Warm edit",
-      "context": "X Elite · MiniCPM5 · 983 cached, 192 out",
-      "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
+      "context": "X Elite preview · MiniCPM5 · 983 cached, 192 out",
+      "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
     },
     {
       "value": "4.05",
@@ -926,7 +926,7 @@ Compare whole-prompt prefill and decode in tokens per second. Higher is faster. 
     "Apple Silicon · macOS",
     "Apple Silicon · Linux"
   ],
-  "verification": "100% of tested strict greedy responses matched plain oxe · X Elite 20/20 · X Plus 194/194 including batch checks · M4 Pro preview 16/16 · M2 14/14"
+  "verification": "100% of tested strict greedy responses matched plain oxe · X Elite preview 30/30 · X Plus 194/194 including batch checks · M4 Pro preview 16/16 · M2 14/14"
 }
 ```
 
@@ -973,7 +973,7 @@ These are median decode rates in tok/s across three passes on Apple M4 Pro (48 G
 
 All 48 strict greedy requests matched the Wave 5 plain oxe reference on the same backend across request and response hashes, finish reason and token usage. These checks cover greedy decoding only.
 
-On Snapdragon X and M2 Linux, each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold starts with an empty session. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
+The X Elite preview reports three-pass medians in tok/s. X Plus and M2 Linux report one observation per cell. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold reuses zero prompt tokens. The X Elite server stays resident between passes. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
 
 MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. Strict is the lossless default. Greedy checks compare response text with plain oxe on the same build. They establish neither logit equality nor cross-engine parity. `:fast` and `:turbo` can change output and can be slower. Prefill always stays strict.
 
