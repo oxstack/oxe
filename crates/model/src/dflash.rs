@@ -9696,6 +9696,7 @@ pub struct DsparkGuard {
     cooldown_remaining: u32,
     cooldown_tier: usize,
     cooldown_tiers: [u32; 3],
+    plain_cooldown: bool,
     low_streak_trigger: u32,
     probing: bool,
     cal_plain_pending: bool,
@@ -9734,6 +9735,7 @@ impl DsparkGuard {
             low_streak: 0,
             cooldown_remaining: 0,
             cooldown_tier: 0,
+            plain_cooldown: false,
             cooldown_tiers: if is_moe {
                 Self::COOLDOWN_TIERS
             } else {
@@ -9749,6 +9751,15 @@ impl DsparkGuard {
             cal_plain_steps: 0,
             bypass_steps: 0,
         }
+    }
+
+    /// Favor single-token target steps when measured neural throughput
+    /// falls below plain decode. The exact SAM arm still runs first.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn prefer_plain_cooldown(&mut self) {
+        self.low_streak_trigger = 2;
+        self.cooldown_tiers = [32, 64, 96];
+        self.plain_cooldown = true;
     }
 
     pub fn reset(&mut self) {
@@ -10831,6 +10842,10 @@ impl DsparkDriver {
             self.guard.decide()
         } {
             GuardDecision::CalibratePlain => {
+                self.step_plain(eng, pool, x, out);
+                return;
+            }
+            GuardDecision::Cooldown if self.guard.plain_cooldown && !adaptive && !fast_mode => {
                 self.step_plain(eng, pool, x, out);
                 return;
             }
@@ -24069,6 +24084,26 @@ mod tests {
         assert!(
             fast_moe.should_chain_second_block_cost(true, false, false, 15, 0.70, 6.5, 8, false)
         );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn resident_dspark_restores_neural_drafting_after_a_cooldown() {
+        let mut guard = DsparkGuard::new();
+        guard.prefer_plain_cooldown();
+        for _ in 0..2 {
+            assert!(!guard.should_bypass_neural());
+            guard.observe_neural_step(1, 30.0, 80.0);
+        }
+        for _ in 0..32 {
+            assert!(guard.should_bypass_neural());
+        }
+        assert!(!guard.should_bypass_neural());
+        guard.observe_neural_step(4, 25.0, 80.0);
+        assert!(!guard.should_bypass_neural());
+        guard.reset();
+        assert_eq!(guard.cooldown_remaining(), 0);
+        assert!(!guard.should_bypass_neural());
     }
 
     #[test]

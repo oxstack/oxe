@@ -1072,6 +1072,7 @@ name = "oxe-metal"
 version = "0.7.0"
 dependencies = [
  "cc",
+ "gguf",
  "kernels-sys",
  "model",
  "sched",

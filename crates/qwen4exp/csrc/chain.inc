@@ -1,0 +1,114 @@
+// The host gathers the two embedding inputs. The GPU publishes one
+// residual for the final CPU head, plus live decoder state and taps.
+#include "chain.h"
+static bool chain_layer(fg_ctx *c,int il,RecurrentLayer &r) {
+    auto &a=c->m->layers[il];
+    auto check=[](ggml_tensor *t,ggml_type ty,int k,int n=1) {
+        return t && t->data && t->type==ty && t->ne[0]==k && t->ne[1]==n &&
+               t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t) &&
+               (ty!=GGML_TYPE_Q8_0 || fg_is_repacked(t));
+    };
+    if(!check(a.hc_attn_norm,GGML_TYPE_F32,2048,4) || !check(a.hc_ffn_norm,GGML_TYPE_F32,2048,4) ||
+       !check(a.hc_attn_down,GGML_TYPE_Q8_0,8192,256) || !check(a.hc_ffn_down,GGML_TYPE_Q8_0,8192,256) ||
+       !check(a.hc_attn_up,GGML_TYPE_Q8_0,256,8192) || !check(a.hc_ffn_up,GGML_TYPE_Q8_0,256,8192) ||
+       !check(a.hc_attn_inject,GGML_TYPE_Q8_0,8192,4) || !check(a.hc_ffn_inject,GGML_TYPE_Q8_0,8192,4) ||
+       !check(a.ffn_gate_inp,GGML_TYPE_F32,2048,256) ||
+       !check(a.ffn_gate_inp_shexp,GGML_TYPE_F32,2048) || !check(a.ffn_gate_shexp,GGML_TYPE_Q8_0,2048,512) ||
+       !check(a.ffn_up_shexp,GGML_TYPE_Q8_0,2048,512) || !check(a.ffn_down_shexp,GGML_TYPE_Q8_0,512,2048) ||
+       !check(is_recr(il) ? a.ssm_out : a.wo,GGML_TYPE_Q8_0,4096,2048)) return false;
+    if (is_recr(il)) {
+        if (!check(a.wqkv,GGML_TYPE_Q8_0,2048,8192) || !check(a.wqkv_gate,GGML_TYPE_Q8_0,2048,4096) ||
+       !check(a.ssm_conv1d,GGML_TYPE_F32,4,8192) || !check(a.ssm_dt,GGML_TYPE_F32,32) ||
+       !check(a.ssm_a,GGML_TYPE_F32,32) || !check(a.ssm_beta,GGML_TYPE_Q8_0,2048,32) ||
+       !check(a.ssm_alpha,GGML_TYPE_Q8_0,2048,32) || !check(a.ssm_norm,GGML_TYPE_F32,128) ||
+            !check(c->r_l[il],GGML_TYPE_F32,24576) || !check(c->s_l[il],GGML_TYPE_F32,524288)) return false;
+    } else if(!check(a.wq,GGML_TYPE_Q8_0,2048,8192) || !check(a.wk,GGML_TYPE_Q8_0,2048,512) ||
+              !check(a.wv,GGML_TYPE_Q8_0,2048,512) || !check(a.attn_q_norm,GGML_TYPE_F32,256) ||
+              !check(a.attn_k_norm,GGML_TYPE_F32,256) || !check(a.index_k_proj,GGML_TYPE_BF16,2048,128) ||
+              !check(a.index_q_proj,GGML_TYPE_BF16,2048,512) || !check(a.index_q_norm,GGML_TYPE_F32,128) ||
+              !check(a.index_k_norm,GGML_TYPE_F32,128) || !check(c->pk_l[il],GGML_TYPE_F16,128,c->n_ctx/4+1) ||
+              !check(c->ik_tail[il],GGML_TYPE_F16,128,32) ||
+              c->kv_paged || !c->k_l[il] || !c->v_l[il] ||
+              !c->k_l[il]->data || !c->v_l[il]->data ||
+              c->k_l[il]->type!=GGML_TYPE_Q8_0 || c->v_l[il]->type!=GGML_TYPE_Q8_0 ||
+              c->k_l[il]->ne[0]!=512 || c->v_l[il]->ne[0]!=512 ||
+              c->k_l[il]->nb[1]!=544 || c->v_l[il]->nb[1]!=544 ||
+              c->k_l[il]->ne[1]!=c->n_ctx || c->v_l[il]->ne[1]!=c->n_ctx) return false;
+    r={{a.hc_attn_norm,a.hc_ffn_norm},{a.hc_attn_down,a.hc_ffn_down},
+       {a.hc_attn_up,a.hc_ffn_up},{a.hc_attn_inject,a.hc_ffn_inject},
+       a.wqkv,a.wqkv_gate,a.ssm_conv1d,a.ssm_dt,a.ssm_a,a.ssm_beta,a.ssm_alpha,a.ssm_norm,is_recr(il)?a.ssm_out:a.wo,
+       a.ffn_gate_inp,a.ffn_gate_inp_shexp,a.ffn_gate_shexp,a.ffn_up_shexp,a.ffn_down_shexp,
+       c->r_l[il],is_recr(il)?c->gdn_bank_ptr(il,c->gdn_bank):nullptr,{},c->dflash_taps.slot_for_layer(il),
+       a.wq,a.wk,a.wv,a.attn_q_norm,a.attn_k_norm,a.index_q_proj,a.index_k_proj,a.index_q_norm,a.index_k_norm,
+       c->k_l[il],c->v_l[il],c->pk_l[il],c->ik_tail[il]};
+    fg_expert_call req{};
+    req.kind=0x4d54;
+    req.il=il;
+    req.dst=reinterpret_cast<float *>(&r.experts);
+    req.dst_nb1=sizeof(r.experts);
+    c->expert_fn(&req,c->expert_ud);
+    return r.experts.base!=nullptr;
+}
+
+static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows) {
+    auto &t=c->dflash_taps;
+    if (t.active && (t.embd!=2048 || t.n_taps<1 || t.n_taps>8 ||
+        t.last_skip<0 || t.last_skip>=rows || t.last_n_tokens!=rows-t.last_skip ||
+        t.buf.size()<size_t(t.last_n_tokens)*2048*t.n_taps))
+        return ggml_backend_graph_compute(c->backend,gf);
+    std::vector<RecurrentLayer> layers(40);
+    int gather=-1, limit=-1;
+    int nn=ggml_graph_n_nodes(gf);
+    for(int i=0;i<nn;++i) {
+        auto *t=ggml_graph_node(gf,i);
+        if(!strcmp(t->name,"ple_gather")) gather=i;
+        if(!strcmp(t->name,"l_last-39")) limit=i+1;
+    }
+    auto full=[&]() { return ggml_backend_graph_compute(c->backend,gf); };
+    if(gather<=1 || limit<=gather || limit>=nn || strcmp(ggml_graph_node(gf,0)->name,"ple_launch")) return full();
+    auto embedding=ggml_graph_node(gf,1);
+    auto features=ggml_graph_node(gf,gather);
+    auto result=ggml_graph_node(gf,limit-1);
+    auto check=[](ggml_tensor *t,ggml_type ty,int k,int n=1) {
+        return t && t->data && t->type==ty && t->ne[0]==k && t->ne[1]==n &&
+               t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t);
+    };
+    auto &a=c->m->layers[1];
+    if(strcmp(embedding->name,"model.input_embed") || !check(embedding,GGML_TYPE_F32,2048,rows) ||
+       !check(features,GGML_TYPE_F32,128,rows*16) || !check(result,GGML_TYPE_F32,2048,4) ||
+       !check(a.ple_key,GGML_TYPE_BF16,2048,8192) || !check(a.ple_value,GGML_TYPE_BF16,2048,2048) ||
+       !check(a.ple_norm_key,GGML_TYPE_F32,2048,4) || !check(a.ple_norm_query,GGML_TYPE_F32,2048,4) ||
+       !check(a.ple_norm_conv,GGML_TYPE_F32,2048,4) || !check(a.ple_conv1d,GGML_TYPE_F16,4,8192) ||
+       !check(c->p_l,GGML_TYPE_F32,73728)) return full();
+    for(int il=0;il<40;++il) if(!chain_layer(c,il,layers[il])) return full();
+    std::vector<uint8_t> storage(ggml_graph_overhead_custom(nn,false)+1024);
+    auto run=[&](int first,int limit) {
+        auto ctx=ggml_init({storage.size(),storage.data(),true});
+        if(!ctx) return GGML_STATUS_ALLOC_FAILED;
+        auto g=ggml_new_graph_custom(ctx,nn,false);
+        for(int i=first;i<limit;++i) ggml_graph_add_node(g,ggml_graph_node(gf,i));
+        auto status=ggml_backend_graph_compute(c->backend,g);
+        ggml_free(ctx);
+        return status;
+    };
+    auto status=run(0,2);
+    if(status!=GGML_STATUS_SUCCESS) return status;
+    auto input=static_cast<const float *>(embedding->data);
+    // The two embedding nodes can alias. The chain copies the input to
+    // its own buffer before running gather on this same caller thread.
+    auto gather_to=[&](float *dst) {
+        status=run(gather,gather+1);
+        if(status!=GGML_STATUS_SUCCESS) return false;
+        memcpy(dst,features->data,size_t(rows)*2048*sizeof(float));
+        return true;
+    };
+    PleView ple={a.ple_key,a.ple_value,a.ple_norm_key,a.ple_norm_query,a.ple_norm_conv,
+                 a.ple_conv1d,c->p_l,&gather_to,[](void *ctx,float *dst) {
+                     return (*static_cast<decltype(gather_to) *>(ctx))(dst);
+                 }};
+    // Fresh retries reset recurrent state and overwrite every live KV row.
+    if(!fg_metal_chain(layers.data(),40,rows,&ple,input,static_cast<float *>(result->data),
+                       t.buf.data(),t.active ? t.n_taps : 0,t.active ? t.last_skip : 0,t.tap_mode))
+        return status==GGML_STATUS_SUCCESS ? full() : status;
+    return run(limit,nn);
+}

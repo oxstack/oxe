@@ -2292,6 +2292,8 @@ impl SpinBarrier {
 }
 
 struct Shared {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal_done: bool,
     stamp: u64,
     // Per-token decode / verify (T <= 16)
     dec_entries: Vec<Entry>, // [T * TOP_K]
@@ -3576,6 +3578,8 @@ impl Qwen4Experts {
             prewarm: Arc::new(PrewarmCtl::new()),
             prewarm_thread: None,
             sh: UnsafeCell::new(Shared {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                metal_done: false,
                 stamp: 1,
                 dec_entries: Vec::new(),
                 substitutes: Vec::new(),
@@ -9737,9 +9741,164 @@ unsafe fn prefetch_expert_head(ptr: *const u8, bytes: usize) {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn metal_qwen_enabled() -> bool {
+    unsafe extern "C" {
+        fn fg_metal_qwen_enabled() -> bool;
+    }
+    // SAFETY: returns an immutable process flag, no inputs or retained pointers.
+    unsafe { fg_metal_qwen_enabled() }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe fn metal_grouped(engine: &Qwen4Experts, c: &FgExpertCall, publish: bool) -> bool {
+    unsafe extern "C" {
+        fn fg_metal_grouped(
+            base: *mut u8,
+            slot: u32,
+            map: *const i32,
+            x: *const f32,
+            ids: *const i32,
+            id_stride: usize,
+            output: *mut f32,
+            rows: u32,
+            layer: u32,
+            iq4: bool,
+            publish: bool,
+        ) -> bool;
+    }
+    let l = c.il as usize;
+    let g = engine.geom[l];
+    let pool = &(&*engine.pools.get())[l];
+    let iq4 = match g.gate_layout {
+        ExpertLayout::Lut4(0) => true,
+        ExpertLayout::Repack8x8(kernels_sys::QType::Q4K) => false,
+        _ => return false,
+    };
+    if !pool.all_warm
+        || pool.n != 256
+        || pool.hot_n != 0
+        || pool.map.len() != 256
+        || pool.slot != g.slot
+        || g.gate_bytes != 4096 * if iq4 { 140 } else { 144 }
+        || g.down_layout != ExpertLayout::Repack8x8(kernels_sys::QType::Q5K)
+        || g.down_bytes != 4096 * 176
+        || g.slot != g.gate_bytes * 2 + g.down_bytes
+        || c.src_nb2 != 2048 * 4
+        || c.dst_nb1 != 2048 * 4
+        || c.dst_nb2 != 8 * 2048 * 4
+        || c.src.is_null()
+        || c.dst.is_null()
+        || c.ids.is_null()
+    {
+        return false;
+    }
+    // SAFETY: the enclosing batch callback owns the checked contiguous
+    // activation and output rows. The pool is fully resident and frozen
+    // between the two worker barriers, and the native call is synchronous.
+    unsafe {
+        fg_metal_grouped(
+            pool.cpu_base,
+            g.slot as u32,
+            pool.map.as_ptr(),
+            c.src,
+            c.ids,
+            c.ids_nb1,
+            c.dst,
+            c.n_tokens as u32,
+            l as u32,
+            iq4,
+            publish,
+        )
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[repr(C)]
+struct ExpertView {
+    base: *mut u8,
+    slot: u32,
+    gate: u32,
+    offsets: [u32; 256],
+}
+
 unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
     let this = &*(ud as *const Qwen4Experts);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let c = &*call;
+        // Private prefill query from the graph before its worker team
+        // starts. The prewarm pause covers the full synchronous dispatch.
+        if c.kind == 0x4d54 {
+            let l = c.il as usize;
+            if l >= this.geom.len()
+                || c.dst.is_null()
+                || c.dst_nb1 != std::mem::size_of::<ExpertView>()
+            {
+                return;
+            }
+            let g = this.geom[l];
+            let pool = &(&*this.pools.get())[l];
+            if !pool.all_warm
+                || pool.n != 256
+                || pool.hot_n != 0
+                || pool.map.len() != 256
+                || pool.slot != g.slot
+                || g.down_layout != ExpertLayout::Repack8x8(kernels_sys::QType::Q5K)
+                || g.down_bytes != 4096 * 176
+                || g.slot != g.gate_bytes * 2 + g.down_bytes
+            {
+                return;
+            }
+            let gate = match g.gate_layout {
+                ExpertLayout::Lut4(0) => 4096 * 140,
+                ExpertLayout::Repack8x8(kernels_sys::QType::Q4K) => 4096 * 144,
+                _ => return,
+            };
+            if g.gate_bytes != gate || pool.map.iter().any(|&v| !(0..256).contains(&v)) {
+                return;
+            }
+            // SAFETY: the matching graph call supplies one aligned C++
+            // ExpertView. Slot and offset products are below 512 MiB.
+            c.dst.cast::<ExpertView>().write(ExpertView {
+                base: pool.cpu_base,
+                slot: g.slot as u32,
+                gate: gate as u32,
+                offsets: std::array::from_fn(|i| pool.map[i] as u32 * g.slot as u32),
+            });
+            return;
+        }
+        if c.kind == FG_EXP_BATCH && (128..=6144).contains(&c.n_tokens) && metal_qwen_enabled() {
+            // Worker zero owns the frozen pool during dispatch. All workers
+            // must agree on fallback before entering CPU batch barriers.
+            if c.ith == 0 {
+                (*this.sh.get()).metal_done = metal_grouped(this, c, true);
+            }
+            this.barrier.wait(c.nth as usize);
+            let done = (*this.sh.get()).metal_done;
+            this.barrier.wait(c.nth as usize);
+            if done {
+                return;
+            }
+        }
+    }
     this.run(&*call);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let c = &*call;
+        if c.kind == FG_EXP_BATCH
+            && (128..=6144).contains(&c.n_tokens)
+            && std::env::var("OXE_METAL_GROUPED_AUDIT").as_deref() == Ok("1")
+        {
+            // Take a read-only snapshot after all CPU columns are complete.
+            // No worker may reuse the pool or output until GPU completion.
+            this.barrier.wait(c.nth as usize);
+            if c.ith == 0 && !metal_grouped(this, c, false) {
+                eprintln!("Grouped audit unavailable layer={}", c.il);
+            }
+            this.barrier.wait(c.nth as usize);
+        }
+    }
 }
 
 kernel_decls! {
@@ -10179,6 +10338,8 @@ mod mid_verify_tests {
             prewarm: Arc::new(PrewarmCtl::new()),
             prewarm_thread: None,
             sh: UnsafeCell::new(Shared {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                metal_done: false,
                 stamp: 1,
                 dec_entries: Vec::new(),
                 substitutes: Vec::new(),
@@ -11532,6 +11693,8 @@ mod tests {
             prewarm: Arc::new(PrewarmCtl::new()),
             prewarm_thread: None,
             sh: UnsafeCell::new(Shared {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                metal_done: false,
                 stamp: 1,
                 dec_entries: Vec::new(),
                 substitutes: Vec::new(),
@@ -11948,6 +12111,8 @@ mod tests {
             prewarm: Arc::new(PrewarmCtl::new()),
             prewarm_thread: None,
             sh: UnsafeCell::new(Shared {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                metal_done: false,
                 stamp: 1,
                 dec_entries: Vec::new(),
                 substitutes: Vec::new(),
@@ -12839,6 +13004,8 @@ mod tests {
             prewarm: Arc::new(PrewarmCtl::new()),
             prewarm_thread: None,
             sh: UnsafeCell::new(Shared {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                metal_done: false,
                 stamp: 1,
                 dec_entries: Vec::new(),
                 substitutes: Vec::new(),
@@ -13782,6 +13949,8 @@ mod tests {
             prewarm: Arc::new(PrewarmCtl::new()),
             prewarm_thread: None,
             sh: UnsafeCell::new(Shared {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                metal_done: false,
                 stamp: 1,
                 dec_entries: Vec::new(),
                 substitutes: Vec::new(),

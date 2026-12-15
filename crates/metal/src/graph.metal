@@ -326,9 +326,27 @@ inline half2 kv_pair(device const Block &block, uint index) {
     return half2(block.code[index], block.code[index+1]) * block.scale;
 }
 
-#ifdef MINI_GRAPH
+#ifdef EXPAND_KV
+// Reuse the completed projection scratch. One expansion per KV head
+// replaces repeated Q8 unpacking across every query tile and GQA lane.
+kernel void expand_kv(device const Block *cache, device half *scratch, constant uint4 &b,
+                      uint2 p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint stride = (b.x+b.w+31)&~31u;
+    uint src = ((b.y*8+p.x/4)*b.z+min(p.y,b.x+b.w-1))*4+p.x%4;
+    uint pos = p.y%8, dim = lane%8;
+    uint dst = (p.x/4*stride+p.y/8*8)*128+(p.x%4*4+lane/8)*64;
+    // Invert flash_prefill's SIMD lane-to-fragment mapping. Store K
+    // transposed and V in row order, two adjacent halves per lane.
+    uint ki = (dim/4*16+pos/4*8+dim%4*2+pos/2%2)*2+pos%2;
+    uint vi = (pos/4*16+dim/4*8+pos%4*2+dim/2%2)*2+dim%2;
+    scratch[dst+ki] = half(cache[src].code[lane])*cache[src].scale;
+    src += 44*32*b.z;
+    scratch[dst+stride*1024+vi] = half(cache[src].code[lane])*cache[src].scale;
+}
+kernel void flash_prefill(device const Block *q, device const half *kv, device float *out,
+#elif defined(MINI_GRAPH)
 kernel void flash_prefill(device const half *q, device const half *kv, device float *out,
-                          device const float *gate,
+                          device float *masses,
 #else
 kernel void flash_prefill(device const Block *q, device const Block *kv, device float *out,
 #endif
@@ -340,15 +358,21 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
     // b = {padded V stride, layer, context, rows}
     constexpr uint heads = 32;
     uint end = min(start+8,b.w), visible = min(row+1,b.w);
-    uint h = b.y*2+tile.x/16;
-    device const half *values = kv+28*256*b.z+h*128*b.x;
-    kv += h*b.z*128;
+    uint stride = (b.w+31)&~31u;
+    uint valueOffset = stride*256;
+    kv += tile.x/16*stride*128;
     q += (min(row,b.w-1)*32+tile.x)*128;
 #else
     constexpr uint heads = 48;
     uint end = b.x + min(start+8, b.w);
     uint visible = b.x + min(row+1, b.w);
+#ifdef EXPAND_KV
+    uint stride = (b.x+b.w+31)&~31u;
+    uint valueOffset = stride*1024;
+    kv += tile.x/6*stride*128;
+#else
     kv += (b.y*8 + tile.x/6)*b.z*4;
+#endif
     q += (min(row,b.w-1)*48 + tile.x)*4;
 #endif
     simdgroup_half8x8 query[16];
@@ -369,15 +393,16 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
         for (uint j=0; j<4; ++j) {
             auto dot = make_filled_simdgroup_matrix<float,8,8>(0.f);
             uint key = base+j*8+c;
-#ifndef MINI_GRAPH
+#if !defined(MINI_GRAPH) && !defined(EXPAND_KV)
             device const Block *a = kv + min(key,end-1)*4;
             device const Block *bkey = kv + min(key+1,end-1)*4;
 #endif
             for (uint k=0; k<16; ++k) {
                 simdgroup_half8x8 transposed;
-#ifdef MINI_GRAPH
-                transposed.thread_elements()[0] = kv[min(key,end-1)*128+k*8+r];
-                transposed.thread_elements()[1] = kv[min(key+1,end-1)*128+k*8+r];
+#if defined(EXPAND_KV) || defined(MINI_GRAPH)
+                half2 frag = *(device const half2 *)(kv+(base+j*8)*128+k*64+lane*2);
+                transposed.thread_elements()[0] = frag.x;
+                transposed.thread_elements()[1] = frag.y;
 #else
                 uint i = k%4*8+r;
                 transposed.thread_elements()[0] = half(a[k/4].code[i])*a[k/4].scale;
@@ -407,15 +432,17 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
         for (uint k=0; k<16; ++k) {
             auto sum = make_filled_simdgroup_matrix<float,8,8>(0.f);
             for (uint j=0; j<4; ++j) {
-                uint t = min(base+j*8+r,end-1);
-#ifdef MINI_GRAPH
-                half2 pair = half2(values[(k*8+c)*b.x+t],values[(k*8+c+1)*b.x+t]);
-#else
-                half2 pair = kv_pair(kv[44*32*b.z+t*4+k/4],k%4*8+c);
-#endif
                 simdgroup_half8x8 value;
+#if defined(EXPAND_KV) || defined(MINI_GRAPH)
+                half2 frag = *(device const half2 *)(kv+valueOffset+(base+j*8)*128+k*64+lane*2);
+                value.thread_elements()[0] = frag.x;
+                value.thread_elements()[1] = frag.y;
+#else
+                uint t = min(base+j*8+r,end-1);
+                half2 pair = kv_pair(kv[44*32*b.z+t*4+k/4],k%4*8+c);
                 value.thread_elements()[0] = pair.x;
                 value.thread_elements()[1] = pair.y;
+#endif
                 simdgroup_multiply_accumulate(sum,prob[j],value,sum);
             }
             result[k] = fma(result[k],float2(factor),float2(sum.thread_elements()[0],sum.thread_elements()[1]));
@@ -425,10 +452,15 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
         for (uint k=0; k<16; ++k) {
             uint pos = (row*heads+tile.x)*128+k*8+c;
 #ifdef MINI_GRAPH
-            result[k] *= 1.f/(1.f+exp(-float2(gate[pos],gate[pos+1])));
-#endif
+            // Leave the numerator and mass separate so gate application
+            // retains its original FP32 multiply-then-divide order.
+            if (k==0 && c==0) masses[row*heads+tile.x]=mass;
+            out[pos] = result[k].x;
+            out[pos+1] = result[k].y;
+#else
             out[pos] = result[k].x/mass;
             out[pos+1] = result[k].y/mass;
+#endif
         }
     }
 }

@@ -292,8 +292,15 @@ struct Qwen4LaneBucket {
     int32_t len;
 };
 
+#if defined(__APPLE__)
+extern "C" bool fg_metal_qwen_enabled();
+extern "C" bool fg_metal_qsa(ggml_tensor *);
+#endif
 struct Qwen4AttnShared {
     FuseBarrier bar;
+#if defined(__APPLE__)
+    bool metal_done = false;
+#endif
     int64_t n_active[FG_GRAPH_SLOTS];
     std::vector<int32_t> act_pos[FG_GRAPH_SLOTS];
     std::vector<float> act_bias[FG_GRAPH_SLOTS];
@@ -3650,6 +3657,16 @@ static void qwen4_attention_impl(
         return;
     }
 
+#if defined(__APPLE__)
+    if (n_rows>=128 && n_rows<=6144 && groups==8 && heads==16 && is_q80 &&
+        !v_q40 && is_compact_sel && sh && sh->ctx && !sh->ctx->kv_paged &&
+        sh->ctx->m && sh->ctx->m->shape.layers == qwen4_35b_shape.layers &&
+        g_qsa_union_override.load(std::memory_order_relaxed)<0 && fg_metal_qwen_enabled()) {
+        if (ith==0) sh->metal_done = fg_metal_qsa(dst);
+        sh->bar.wait(ith,nth);
+        if (sh->metal_done) return;
+    }
+#endif
     // Standard per-(token, kv_head) path (prefill & selftest): zero barriers, GQA-shared NEON.
     // For prefill (n_rows >= 4, GQA=8, Q8_0, compact QSA selector), tile 4 consecutive query tokens
     // per KV head so shared `logical_pos >> 8` 256-key buckets load & dequantize K and V ONCE across 32 query heads.
@@ -5076,6 +5093,26 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
     }
 }
+
+#if defined(__APPLE__)
+// The ggml symbols remain private to the graph archive.
+extern "C" bool fg_metal_extent(const ggml_tensor *t, size_t bytes, uintptr_t *base, size_t *capacity) {
+    const auto *owner=t->view_src ? t->view_src : t;
+    if (!owner->buffer || bytes>ggml_nbytes(t)) return false;
+    *base=uintptr_t(ggml_backend_buffer_get_base(owner->buffer));
+    *capacity=ggml_backend_buffer_get_size(owner->buffer);
+    return true;
+}
+extern "C" bool fg_metal_dense(const ggml_tensor *, unsigned, unsigned, unsigned, unsigned);
+static void metal_dense_op(ggml_tensor *dst, int ith, int, void *) {
+    if (ith!=0) return;
+    auto w=dst->src[0], x=dst->src[1];
+    unsigned fmt=w->type==GGML_TYPE_Q4_K ? 4 : w->type==GGML_TYPE_Q6_K ? 6 : 8;
+    if (!fg_metal_dense(dst,
+            fmt,w->ne[0],w->ne[1],ggml_nelements(x)/w->ne[0]))
+        repack_mm_op(dst,0,1,nullptr);
+}
+#endif
 
 // Output-head wrapper for `repack_mm_op`: intentionally NOT in `ex_pure` so `ex_build` always
 // isolates `m.output` behind a graph barrier when Two-Wave Conditional `Head` uses `FuseBarrier`.
@@ -9351,7 +9388,21 @@ static void fg_gdn_chunked_head_128(
 // ud: either small integer <= 64 (legacy K_snaps = 1 or T, writes attn_out + snapshots to dst),
 //     or pointer to fg_ctx::GdnOpUd (2-bank zero-copy mode: dst holds attn_out ONLY; updates bank in-place
 //     for normal decode/prefill, or writes final state to alt bank + saves (q,k,v,g,b) for verify).
-static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+#if defined(__APPLE__)
+extern "C" bool fg_metal_wy(const ggml_tensor *, const float *, float *, int, bool);
+extern "C" bool fg_metal_qwen_enabled() {
+    static const bool enabled = [] {
+        const char *s = std::getenv(QWEN_METAL_ENV);
+        const char *backend = std::getenv("OXE_METAL");
+        const char *resident = std::getenv("OXE_METAL_RESIDENT");
+        return s && !std::strcmp(s,"1") &&
+            (!backend || !std::strcmp(backend,"auto")) &&
+            (!resident || !std::strcmp(resident,"1"));
+    }();
+    return enabled;
+}
+#endif
+static void fg_gdn_x4_cpu(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * q  = dst->src[0];
     const ggml_tensor * k  = dst->src[1];
     const ggml_tensor * v  = dst->src[2];
@@ -9632,6 +9683,44 @@ static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         }
     }
+}
+
+static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+#if defined(__APPLE__)
+    const auto *v = dst->src[2];
+    if (v->ne[2] >= 128 && v->ne[2] <= 6144 && v->ne[0] == 128 && v->ne[1] == 32 &&
+        v->ne[3] == 1 && dst->src[0]->ne[1] == 16 && (uintptr_t)ud > 64u) {
+        const auto *gu = static_cast<const fg_ctx::GdnOpUd *>(ud);
+        const char *audit = std::getenv(WY_AUDIT_ENV);
+        const bool publish = fg_metal_qwen_enabled() && gu->c && gu->c->m &&
+                             gu->c->m->shape.layers == qwen4_35b_shape.layers;
+        if (!gu->is_verify && (publish || (audit && !std::strcmp(audit, "1")))) {
+            // Only worker zero submits. The ggml node barrier keeps
+            // consumers from reading the result until the comparison ends.
+            if (ith != 0) return;
+            auto *c = gu->c;
+            auto *bank = c->gdn_bank_ptr(gu->il, c->gdn_bank);
+            constexpr size_t bytes = 32*128*128*sizeof(float);
+            auto *initial = static_cast<float *>(std::malloc(bytes));
+            if (initial) {
+                if (c->fresh && !gu->ignore_fresh) std::memset(initial, 0, bytes);
+                else std::memcpy(initial, bank, bytes);
+            }
+            if (publish) {
+                if (!initial || !fg_metal_wy(dst, initial, bank, gu->il, true))
+                    fg_gdn_x4_cpu(dst, 0, 1, ud);
+                std::free(initial);
+                return;
+            }
+            fg_gdn_x4_cpu(dst, 0, 1, ud);
+            if (!initial || !fg_metal_wy(dst, initial, bank, gu->il, false))
+                std::fprintf(stderr, "WY audit unavailable layer=%d\n", gu->il);
+            std::free(initial);
+            return;
+        }
+    }
+#endif
+    fg_gdn_x4_cpu(dst, ith, nth, ud);
 }
 
 // Fast NEON replacement for ggml_dsv4_hc_pre_gated(xn, gate, 1/HC):
@@ -10864,6 +10953,16 @@ struct G {
             const int64_t T = ggml_nelements(x) / K;
             if (!cols_exact && T >= 9) {
                 const bool is_q80 = w->type == GGML_TYPE_Q8_0;
+#if defined(__APPLE__)
+                if (T>=128 && T<=6144 && K>=256 && K<=8192 && K%256==0 &&
+                    R>=256 && R<=16384 && R%64==0 && w->nb[1]==ggml_row_size(w->type,K) &&
+                    (is_q80 || w->type==GGML_TYPE_Q4_K || w->type==GGML_TYPE_Q6_K) &&
+                    m.shape.layers == qwen4_35b_shape.layers && fg_metal_qwen_enabled()) {
+                    ggml_tensor *a[2]={w,x};
+                    return ggml_custom_4d(ctx0,GGML_TYPE_F32,R,x->ne[1],x->ne[2],x->ne[3],
+                                          a,2,metal_dense_op,1,nullptr);
+                }
+#endif
                 const int key_ty = is_q80 ? 101 : 100;
                 ggml_tensor * pack = nullptr;
                 const std::pair<ggml_tensor *, int> key{x, key_ty};
@@ -10900,6 +10999,18 @@ struct G {
             const int64_t K = w->ne[0], R = w->ne[1];
             const int64_t T = ggml_nelements(x) / K;
             if (!cols_exact && T >= 9) {
+#if defined(__APPLE__)
+                if (T>=128 && T<=6144 && K==2048 && x->ne[0]==K && R>=512 && R<=8192 &&
+                    R%64==0 && m.shape.layers==qwen4_35b_shape.layers && fg_metal_qwen_enabled()) {
+                    ggml_tensor *a[2]={w,x};
+                    auto op=[](ggml_tensor *dst, int ith, int, void *) {
+                        auto w=dst->src[0];
+                        if (!ith && !fg_metal_dense(dst,17,w->ne[0],w->ne[1],ggml_nelements(dst)/w->ne[1]))
+                            bf16_mm_op(dst,0,1,nullptr);
+                    };
+                    return ggml_custom_4d(ctx0,GGML_TYPE_F32,R,x->ne[1],x->ne[2],x->ne[3],a,2,op,1,nullptr);
+                }
+#endif
                 ggml_tensor * pack = nullptr;
                 const std::pair<ggml_tensor *, int> key{x, 102};
                 auto it = pf_packs.find(key);
@@ -16748,6 +16859,9 @@ void fg_bench_dense(int nth, int copies, int reps) {
 // tree_parent: optional [n] parent indices (parent[0] = -1, 0 <= parent[i] < i) for speculative tree verification.
 struct fg_ext { int vmode; float * logits_all; float * h_all; int32_t * argmax_out; const int32_t * tree_parent; };
 
+#if defined(__APPLE__)
+#include "chain.inc"
+#endif
 static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump, const fg_ext * ext) {
     fg_model & m = *c->m;
     const uint32_t p0 = (uint32_t) c->toks.size();
@@ -17313,6 +17427,11 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         }
     }
     ggml_backend_cpu_set_n_threads(c->backend, n_threads);
+    bool metal_chain=false;
+#if defined(__APPLE__)
+    metal_chain=p0==0 && c->fresh && !vmode && !dump && n_tokens>=128 && n_tokens<=6144 &&
+                c->expert_fn && m.shape.layers==40 && fg_metal_qwen_enabled();
+#endif
     if (c->opts.profile) {
         // node by node: each node in a one-node graph (its sources are already computed)
         const int nn = ggml_graph_n_nodes(gf);
@@ -17372,7 +17491,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
             dslot->reset();
             return -6;
         }
-    } else if (!dslot && n_tokens > FG_GRAPH_SLOTS && fg_prefill_ex_run_enabled() && !c->force_ggml_compute) {
+    } else if (!metal_chain && !dslot && n_tokens > FG_GRAPH_SLOTS && fg_prefill_ex_run_enabled() && !c->force_ggml_compute) {
         // Wave 3A: Prefill ex_run — single OpenMP region with data-dependency barriers only (~40-50% fewer barriers).
         fg_ctx::DecCache * prev_dc = c->cur_dc;
         c->cur_dc = &c->prefill_ex;
@@ -17399,7 +17518,12 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
             }
         }
     } else {
-        const ggml_status st = ggml_backend_graph_compute(c->backend, gf);
+        const ggml_status st =
+#if defined(__APPLE__)
+            metal_chain ?
+            chain_compute(c,gf,n_tokens) :
+#endif
+            ggml_backend_graph_compute(c->backend,gf);
         if (st != GGML_STATUS_SUCCESS) {
             c->fused_am.active = false;
             // positions back to before the call; attention cells past p0 are dead (overwritten later); the recurrent

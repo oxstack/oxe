@@ -107,18 +107,24 @@ kernel void gdn_wy(device const float *q, device const float *k, device const fl
         auto ks=make_filled_simdgroup_matrix<float,8,8>(0.f);
         auto qs=ks;
         for (uint i=0; i<16; ++i) {
-            for (uint j=lane; j<64; j+=32) {
-                uint src=((base+min(j/8,count-1))*16+h%16)*128+i*8+j%8;
-                a[j]=k[src];
-                b[j]=q[src];
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_float8x8 key,query;
-            simdgroup_load(key,a,8);
-            simdgroup_load(query,b,8);
+            uint src=(base*16+h%16)*128+i*8;
+            if (count==8) {
+                simdgroup_load(key,k+src,2048);
+                simdgroup_load(query,q+src,2048);
+            } else {
+                for (uint j=lane; j<64; j+=32) {
+                    uint r=src+min(j/8,count-1)*2048+j%8;
+                    a[j]=k[r];
+                    b[j]=q[r];
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_load(key,a,8);
+                simdgroup_load(query,b,8);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
             simdgroup_multiply_accumulate(ks,key,s[i],ks);
             simdgroup_multiply_accumulate(qs,query,s[i],qs);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         simdgroup_store(ks,a,8);
         simdgroup_store(qs,b,8);

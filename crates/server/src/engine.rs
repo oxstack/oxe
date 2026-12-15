@@ -182,7 +182,11 @@ pub trait Engine: Send + 'static {
     fn n_past(&self) -> usize;
     /// Drop all state (empty sequence).
     fn reset(&mut self);
-    /// A cold resident prompt should skip optional intermediate checkpoints.
+    /// Strict cold graphs can coalesce header splits in ordinary prefill.
+    fn strict_resident_prompt(&self, _rows: usize) -> bool {
+        false
+    }
+    /// Separate, tainted prefill path available only for turbo requests.
     fn resident_prompt(&self, _rows: usize) -> bool {
         false
     }

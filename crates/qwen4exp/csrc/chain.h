@@ -1,0 +1,30 @@
+#pragma once
+#include <cstdint>
+struct ggml_tensor;
+
+// Populated synchronously by the owner of each fully resident expert pool.
+// No mapping is retained after the graph call returns.
+struct ExpertView {
+    void *base;
+    uint32_t slot, gate;
+    uint32_t offsets[256];
+};
+struct RecurrentLayer {
+    ggml_tensor *norm[2], *down[2], *up[2], *inject[2];
+    ggml_tensor *qkv, *z, *conv, *dt, *a, *beta, *alpha, *g_norm, *proj;
+    ggml_tensor *router, *shared_scale, *shared_gate, *shared_up, *shared_down;
+    ggml_tensor *history;
+    float *state;
+    ExpertView experts;
+    int tap;
+    ggml_tensor *query,*key,*value,*q_norm,*k_norm,*iq,*ik,*iq_norm,*ik_norm;
+    ggml_tensor *kc,*vc,*pk,*tail;
+};
+struct PleView {
+    ggml_tensor *key,*value,*kn,*qn,*cn,*conv,*hist;
+    // Synchronous callback drains PLE I/O after the graph starts layer 0.
+    void *context;
+    bool (*gather)(void *,float *);
+};
+extern "C" bool fg_metal_chain(RecurrentLayer *, unsigned, unsigned, const PleView *,
+                                const float *, float *, float *, unsigned, unsigned, unsigned);

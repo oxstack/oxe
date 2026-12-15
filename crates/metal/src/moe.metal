@@ -2,12 +2,27 @@
 // scores. Selection includes the bias, normalization uses raw probabilities.
 struct Route { uint expert, rank; float weight; };
 kernel void router(device const float *x, device const float *w, device float *logits,
-                   uint2 p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    float sum = 0;
-    for (uint k=lane; k<2048; k+=32)
-        sum = fma(x[p.y*2048+k],w[p.x*2048+k],sum);
-    sum = simd_sum(sum);
-    if (lane==0) logits[p.y*160+p.x] = 1.f/(1.f+exp(-sum));
+                   constant uint &rows, uint2 p [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    // Each lane retains its original reduction order. Share four weights
+    // across eight tokens, keeping the 32 partial sums in registers.
+    uint first = p.y * 8;
+    float sum[8][4] = {};
+    for (uint k=lane; k<2048; k+=32) {
+        float weights[4];
+        for (uint j=0; j<4; ++j) weights[j]=w[(p.x*4+j)*2048+k];
+        for (uint i=0; i<8; ++i) {
+            float a=x[min(first+i,rows-1)*2048+k];
+            for (uint j=0; j<4; ++j) sum[i][j]=fma(a,weights[j],sum[i][j]);
+        }
+    }
+    for (uint i=0; i<8; ++i) {
+        for (uint j=0; j<4; ++j) {
+            float s = simd_sum(sum[i][j]);
+            if (lane==0 && first+i<rows)
+                logits[(first+i)*160+p.x*4+j]=1.f/(1.f+exp(-s));
+        }
+    }
 }
 
 kernel void choose(device const float *prob, device const float *bias, device Route *routes,
@@ -44,10 +59,16 @@ kernel void buckets(device atomic_uint *counts, device uint *starts, device uint
                     uint lane [[thread_index_in_simdgroup]]) {
     uint base = 0;
     for (uint e=lane; e<160; e+=32) {
-        uint n = (atomic_load_explicit(counts+e,memory_order_relaxed)+63)/64;
+        uint count = atomic_load_explicit(counts+e,memory_order_relaxed);
+        uint n = (count+63)/64;
         uint start = base+simd_prefix_exclusive_sum(n);
         starts[e] = start*64;
-        for (uint j=0; j<n; ++j) tiles[start+j] = e;
+        for (uint j=0; j<n; ++j) {
+            // The upper bits encode the number of 16-row groups. A
+            // partially filled expert still owns its entire 64-row slot.
+            uint live = min(64u,count-j*64);
+            tiles[start+j] = e | (((live+15)/16)<<8);
+        }
         base += simd_sum(n);
     }
     if (lane==0) starts[160] = base;
@@ -65,23 +86,44 @@ kernel void grouped_pair(device const uchar *gate, device const uchar *up, devic
                            device const uint *tokens, constant uint &rows, device float *other,
                            uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (tile.y>=starts[160]) return;
-    uint offset = tiles[tile.y]*512*8*144;
-    // Both panels share one dispatch. The down projection reuses
-    // the up workspace once the elementwise activation is complete.
+    uint offset = (tiles[tile.y]&255)*512*8*144;
+    // Pair gate and up projections in one dispatch.
     threadgroup PanelScalar a[2048], b[2048];
     bool second = tile.x>=8;
-    matrix_tile((second ? up : gate)+offset,x,second ? other : y,uint4(4,2048,512,rows),
-                uint2(tile.x%8,tile.y),tid,tokens[tile.y*64+tid/2],a,b);
+    device const uchar *w = (second ? up : gate)+offset;
+    device float *dest = second ? other : y;
+    uint input = tokens[tile.y*64+tid/2];
+    uint4 shape(4,2048,512,rows);
+    uint2 pos(tile.x%8,tile.y);
+    switch (tiles[tile.y]>>8) {
+        case 1: matrix_tile<1>(w,x,dest,shape,pos,tid,input,a,b); break;
+        case 2: matrix_tile<2>(w,x,dest,shape,pos,tid,input,a,b); break;
+        case 3: matrix_tile<3>(w,x,dest,shape,pos,tid,input,a,b); break;
+        default: matrix_tile(w,x,dest,shape,pos,tid,input,a,b);
+    }
 }
 
+template<uint Q>
 kernel void grouped_down(device const uchar *w, device const float *x, device float *y,
-                         device const uint *starts, device const uint *tiles, constant uint &q,
+                         device const uint *starts, device const uint *tiles,
                          uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (tile.y>=starts[160]) return;
-    uint offset = tiles[tile.y]*2048*2*(q==4 ? 144 : 210);
+    uint offset = (tiles[tile.y]&255)*2048*2*(Q==4 ? 144 : 210);
     threadgroup PanelScalar a[2048], b[2048];
-    matrix_tile(w+offset,x,y,uint4(q,512,2048,starts[160]*64),tile,tid,tile.y*64+tid/2,a,b);
+    uint4 shape(Q,512,2048,starts[160]*64);
+    uint input = tile.y*64+tid/2;
+    switch (tiles[tile.y]>>8) {
+        case 1: matrix_tile<1>(w+offset,x,y,shape,tile,tid,input,a,b); break;
+        case 2: matrix_tile<2>(w+offset,x,y,shape,tile,tid,input,a,b); break;
+        case 3: matrix_tile<3>(w+offset,x,y,shape,tile,tid,input,a,b); break;
+        default: matrix_tile(w+offset,x,y,shape,tile,tid,input,a,b);
+    }
 }
+
+template [[host_name("grouped_down4")]] kernel void grouped_down<4>(
+    device const uchar *, device const float *, device float *, device const uint *, device const uint *, uint2, uint);
+template [[host_name("grouped_down6")]] kernel void grouped_down<6>(
+    device const uchar *, device const float *, device float *, device const uint *, device const uint *, uint2, uint);
 
 kernel void combine(device const Route *routes, device const float *x, device float *y,
                     uint2 p [[thread_position_in_grid]]) {
@@ -105,20 +147,37 @@ kernel void mini_norm(device const float *x, device const float *w, device float
 // the exact CPU stride including padding.
 kernel void mini_rotate(device const float *q, device const float *k, device const float *v,
                         device half *query, device half *kv, device const float2 *rope,
-                        constant uint4 &b, uint2 p [[thread_position_in_grid]]) {
+                        constant uint4 &b, device half *scratch, uint2 p [[thread_position_in_grid]]) {
     uint i = p.x%64, h = p.x/64;
-    float2 cs = rope[p.y*64+i];
-    uint j = p.y*4096+h*128+i;
-    query[j] = half(q[j]*cs.x-q[j+64]*cs.y);
-    query[j+64] = half(q[j+64]*cs.x+q[j]*cs.y);
+    uint t = min(p.y,b.w-1);
+    float2 cs = rope[t*64+i];
+    uint j = t*4096+h*128+i;
+    if (p.y<b.w) {
+        query[j] = half(q[j]*cs.x-q[j+64]*cs.y);
+        query[j+64] = half(q[j+64]*cs.x+q[j]*cs.y);
+    }
     if (h>=2) return;
-    j = p.y*256+h*128+i;
-    uint dst = ((b.y*2+h)*b.z+p.y)*128+i;
-    kv[dst] = half(k[j]*cs.x-k[j+64]*cs.y);
-    kv[dst+64] = half(k[j+64]*cs.x+k[j]*cs.y);
-    uint vt = 28*256*b.z+((b.y*2+h)*128+i)*b.x+p.y;
-    kv[vt] = half(v[j]);
-    kv[vt+64*b.x] = half(v[j+64]);
+    j = t*256+h*128+i;
+    half2 key = half2(k[j]*cs.x-k[j+64]*cs.y,k[j+64]*cs.x+k[j]*cs.y);
+    half2 value = half2(v[j],v[j+64]);
+    if (p.y<b.w) {
+        uint dst = ((b.y*2+h)*b.z+t)*128+i;
+        kv[dst] = key.x;
+        kv[dst+64] = key.y;
+        uint vt = 28*256*b.z+((b.y*2+h)*128+i)*b.x+t;
+        kv[vt] = value.x;
+        kv[vt+64*b.x] = value.y;
+    }
+    // Pack an ephemeral copy in SIMD fragment order in the idle expert scratch.
+    // The partial final tile replicates a valid row behind the causal mask.
+    uint stride = (b.w+31)&~31u, pos = p.y%8, dim = i%8;
+    uint dst = (h*stride+p.y/8*8)*128+i/8*64;
+    uint ki = (dim/4*16+pos/4*8+dim%4*2+pos/2%2)*2+pos%2;
+    uint vi = (pos/4*16+dim/4*8+pos%4*2+dim/2%2)*2+dim%2;
+    scratch[dst+ki] = key.x;
+    scratch[dst+ki+512] = key.y;
+    scratch[dst+stride*256+vi] = value.x;
+    scratch[dst+stride*256+vi+512] = value.y;
 }
 
 kernel void mini_finish(device float *x, device const float *shared, device const float *routed,
@@ -126,4 +185,17 @@ kernel void mini_finish(device float *x, device const float *shared, device cons
     uint i = p.y*2048+p.x;
     x[i] += cfg.x ? shared[i]+routed[i] : shared[i];
     if (cfg.y<5) taps[(p.y*5+cfg.y)*2048+p.x] = x[i];
+}
+
+// Prepare an FP32 row-major view for the parallel CPU projection. Keep
+// the same operand rounding as the Metal matrix tiles.
+kernel void mini_gate_rows(device const uchar *w,device float4 *out,
+                           uint i [[thread_position_in_grid]]) {
+    out[i]=float4(unpack4(w,4,i/512,i%512*4,2048));
+}
+
+kernel void mini_attention_gate(device float2 *context,device const float2 *gate,
+                                device const float *masses,uint i [[thread_position_in_grid]]) {
+    float2 result=context[i]*(1.f/(1.f+exp(-gate[i])));
+    context[i]=result/masses[i/64];
 }

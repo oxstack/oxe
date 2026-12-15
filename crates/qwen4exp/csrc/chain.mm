@@ -1,0 +1,358 @@
+#define ACCELERATE_NEW_LAPACK
+#import <Accelerate/Accelerate.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include "chain.h"
+#include "metal_scratch.h"
+#include <algorithm>
+#include <array>
+#include <initializer_list>
+#include <map>
+#include <string>
+
+namespace {
+using Buffer=id<MTLBuffer>;
+struct Arg {
+    Buffer b;
+    size_t offset;
+    Arg(Buffer buf=nil,size_t off=0):b(buf),offset(off){}
+};
+struct Chain {
+    std::mutex lock;
+    id<MTLDevice> dev=MTLCreateSystemDefaultDevice();
+    id<MTLCommandQueue> queue=[dev newCommandQueue];
+    id<MTLLibrary> lib;
+    std::map<std::string,id<MTLComputePipelineState>> pipes;
+    Buffer scratch[25]={};
+    Chain() {
+        const char *source =
+#include "chain_source.h"
+        ;
+        auto opt=[MTLCompileOptions new];
+        opt.mathMode=MTLMathModeSafe;
+        opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+        NSError *err=nil;
+        lib=[dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opt error:&err];
+        if (!lib) fprintf(stderr,"Qwen4 Metal chain: %s\n",err.localizedDescription.UTF8String);
+    }
+    id<MTLComputePipelineState> pipeline(const char *name) {
+        auto &pipe=pipes[name];
+        if(!pipe) {
+            auto fn=[lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+            if(fn) pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+        }
+        return pipe;
+    }
+};
+Chain &native_chain() {
+    static Chain chain;
+    return chain;
+}
+}
+
+extern "C" void fg_metal_chain_prepare() {
+    @autoreleasepool {
+        auto &chain=native_chain();
+        std::lock_guard guard(chain.lock);
+        if(!chain.lib) return;
+        for (NSString *name in chain.lib.functionNames)
+            chain.pipeline(name.UTF8String);
+    }
+}
+
+// Drop reusable storage on hibernation or engine teardown. Other engines
+// can share these pools, so wait for any synchronous submission to finish.
+extern "C" void fg_metal_chain_release() {
+    @autoreleasepool {
+        auto &chain=native_chain();
+        auto &hybrid=qwen_scratch();
+        std::scoped_lock guard(chain.lock,hybrid.lock);
+        for(auto &b:chain.scratch) b=nil;
+        for(auto &b:hybrid.buffers) b=nil;
+    }
+}
+
+// Encode an entire sequence of recurrent blocks. Only the final residual,
+// draft taps and recurrent banks are published. Failure leaves the caller
+// responsible for retrying from a fresh context.
+extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned rows,const PleView *ple,
+                               const float *input,float *output,float *tapData,unsigned ntaps,
+                               unsigned skip,unsigned tapMode) {
+    @autoreleasepool {
+        auto &chain=native_chain();
+        std::lock_guard guard(chain.lock);
+        auto dev=chain.dev;
+        if (!chain.lib || rows<128 || rows>6144 || count!=40 || !ple ||
+            !dev.hasUnifiedMemory || dev.recommendedMaxWorkingSetSize<(28ull<<30) ||
+            skip>=rows || ntaps>8 || (ntaps && !tapData)) return false;
+        unsigned capacity=(rows+63)&~63u, groups=(rows*8+63)/64+256;
+        unsigned next=0;
+        bool ok=true;
+        auto alloc=[&](size_t words) -> Buffer {
+            if(next>=25 || words>(128ull<<20)) { ok=false; return nil; }
+            auto &b=chain.scratch[next++];
+            if(!b || b.length<words*4) b=[dev newBufferWithLength:words*4 options:MTLResourceStorageModeShared];
+            if(!b) ok=false;
+            return b;
+        };
+        // The hyper-connection norm dies at hc_mix. During attention its
+        // storage holds the result, then the routed SwiGLU tile after mix(1).
+        auto res=alloc(capacity*8192), wide=alloc(capacity*8192);
+        auto norm=alloc(std::max(capacity*8192,groups*64*512));
+        auto mixed=alloc(capacity*2048), inj=alloc(capacity*4), out=alloc(capacity*2048);
+        auto q=alloc(capacity*2048), k=alloc(capacity*2048), v=alloc(capacity*4096);
+        // The recurrent convolution and history read wide before the WY
+        // Gram matrix is needed. A later Z projection may reuse it again.
+        auto gate=alloc(capacity*64), wy=wide, y=norm;
+        auto low=alloc(capacity*512), up=alloc(capacity*512), scale=alloc(capacity);
+        auto proj=alloc(groups*64*2048), act=norm, tiles=alloc(groups*65);
+        auto picks=alloc(capacity*24), counts=alloc(256), starts=alloc(256);
+        unsigned tapMask=0;
+        for(unsigned l=0;l<count;++l) {
+            if(layers[l].tap>=0 && unsigned(layers[l].tap)<ntaps)
+                tapMask|=1u<<layers[l].tap;
+        }
+        if(tapMask!=(1u<<ntaps)-1) return false;
+        const size_t tapWords=size_t(rows-skip)*2048*ntaps;
+        auto taps=qwen_scratch().borrow(dev,tapData,tapWords*sizeof(float));
+        if(!taps) taps=alloc(tapWords ? tapWords : 1);
+        auto packed=alloc(8192*2048/2);
+        auto pstate=alloc(9*8192);
+        id<MTLSharedEvent> ready=nil, done=nil;
+        Buffer weights=nil;
+        if (@available(macOS 12.0, *)) {
+            if(rows>=768) {
+                ready=[dev newSharedEvent];
+                done=[dev newSharedEvent];
+                weights=alloc(2048*4096);
+                if(!ready || !done) return false;
+            }
+        } else return false;
+        if(!ok) return false;
+        memcpy(mixed.contents,input,size_t(rows)*2048*4);
+        auto cmd=[chain.queue commandBuffer];
+        auto enc=[cmd computeCommandEncoder];
+        if(!enc) return false;
+        auto start=[&](const char *name,std::initializer_list<Arg> args) {
+            if (!ok) return;
+            auto pipe=chain.pipeline(name);
+            if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<256) {ok=false;return;}
+            [enc setComputePipelineState:pipe];
+            unsigned i=0;
+            for(auto arg:args) {
+                if(!arg.b) {ok=false;return;}
+                [enc setBuffer:arg.b offset:arg.offset atIndex:i++];
+            }
+        };
+        auto send=[&](unsigned width,unsigned height=1,unsigned threads=32) {
+            if(ok) [enc dispatchThreadgroups:MTLSizeMake(width,height,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+        };
+        auto flat=[&](unsigned n){send(n/128,1,128);};
+        auto weight=[&](ggml_tensor *t) -> Arg {
+            size_t offset=0;
+            size_t bytes=t->nb[1]*t->ne[1];
+            auto b=qwen_scratch().view(dev,t,bytes,offset);
+            if(!b) b=[dev newBufferWithBytes:t->data length:bytes options:MTLResourceStorageModeShared];
+            return Arg(b,offset);
+        };
+        auto dense=[&](ggml_tensor *t,Buffer x,Buffer dest) {
+            unsigned width=t->ne[0], n=t->ne[1], shape[]={8,width,n,rows};
+            auto w=weight(t);
+            if(t->type==GGML_TYPE_BF16) {
+                start("panel17",{w,x,dest});
+            } else if(rows>=1024) {
+                start("expand8",{w,packed});
+                [enc setBytes:shape length:16 atIndex:2];
+                send(n/64,width/32,128);
+                start("panel16",{packed,x,dest});
+            } else start("panel8",{w,x,dest});
+            [enc setBytes:shape length:16 atIndex:3];
+            send(n/64,capacity/64,128);
+        };
+        start("hc_init",{mixed,res}); flat(rows*2048);
+        auto emb=[dev newBufferWithLength:size_t(rows)*2048*4 options:MTLResourceStorageModeShared];
+        auto gathered=[dev newSharedEvent];
+        if(!emb || !gathered || !ple->gather) return false;
+        Buffer pending[40][4]={};
+        Buffer history[40]={},state[40]={};
+        for(unsigned l=0;l<count && ok;++l) {
+            auto &a=layers[l];
+            auto tap=[&](Buffer source) {
+                if(a.tap<0 || unsigned(a.tap)>=ntaps) return;
+                unsigned dims[]={skip,ntaps,unsigned(a.tap),tapMode};
+                start("tap_rows",{source,taps});
+                [enc setBytes:dims length:16 atIndex:2];
+                flat((rows-skip)*512);
+            };
+            auto mix=[&](unsigned i) {
+                start("hc_norm",{res,weight(a.norm[i]),norm}); send(rows*4);
+                start("hc_inject",{weight(a.inject[i]),norm,inj}); send(4,rows);
+                dense(a.down[i],norm,low);
+                start("hc_silu",{low}); flat(rows*256);
+                dense(a.up[i],low,wide);
+                start("hc_mix",{norm,wide,mixed}); flat(rows*2048);
+            };
+            if(l==1) {
+                [enc endEncoding];
+                [cmd encodeWaitForEvent:gathered value:1];
+                enc=[cmd computeCommandEncoder];
+                if(!enc) return false;
+                dense(ple->key,emb,wide);
+                dense(ple->value,emb,out);
+                start("hc_norm",{wide,weight(ple->kn),norm}); send(rows*4);
+                start("hc_norm",{res,weight(ple->qn),wide}); send(rows*4);
+                start("ple_mix",{norm,wide,out,proj}); send(rows*4);
+                start("hc_norm",{proj,weight(ple->cn),norm}); send(rows*4);
+                start("ple_conv",{norm,weight(ple->conv),proj,res}); flat(rows*8192);
+                start("ple_history",{Arg(norm,size_t(rows-9)*8192*4),pstate}); flat(9*8192);
+            }
+            mix(0);
+            if(tapMode) tap(mixed);
+            if(a.query) {
+                // The decoder consumes interleaved K and V heads directly.
+                auto cache=[&](ggml_tensor *t,size_t bytes,unsigned index) {
+                    size_t offset=0;
+                    auto buf=qwen_scratch().view(dev,t,bytes,offset);
+                    if(!buf) {
+                        buf=[dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+                        pending[l][index]=buf;
+                    }
+                    return Arg(buf,offset);
+                };
+                unsigned pools=rows/4;
+                auto kc=cache(a.kc,rows*544,0),vc=cache(a.vc,rows*544,1);
+                auto pk=cache(a.pk,pools*256,2),tail=cache(a.tail,32*256,3);
+                auto rope=[&](Buffer x,ggml_tensor *gamma,Buffer dest,unsigned d,unsigned heads,unsigned stride,unsigned step) {
+                    unsigned dims[]={d,heads,stride,step};
+                    start("qsa_rope",{x,weight(gamma),dest});
+                    [enc setBytes:dims length:16 atIndex:3];
+                    send(heads,rows/step);
+                };
+                dense(a.ik,mixed,low);
+                start("qsa_pool",{low,up,tail});
+                [enc setBytes:&rows length:4 atIndex:3];send(pools,1,128);
+                rope(up,a.ik_norm,low,128,1,128,4);
+                start("qsa_pool_store",{low,pk});flat(pools*128);
+                dense(a.iq,mixed,low);
+                rope(low,a.iq_norm,up,128,4,128,1);
+                start("qsa_indices",{up,pk,proj});send(rows,1,256);
+                dense(a.key,mixed,low);
+                rope(low,a.k_norm,up,256,2,256,1);
+                start("qsa_cache",{up,kc,k});send(rows*16);
+                dense(a.value,mixed,low);
+                start("qsa_cache",{low,vc,q});send(rows*16);
+                dense(a.query,mixed,wide);
+                rope(wide,a.q_norm,v,256,16,512,1);
+                unsigned dims[]={2052,16,8,0};
+                start("qsa",{v,k,q,proj,y});
+                [enc setBytes:dims length:16 atIndex:5];send(2,rows);
+                start("qsa_gate",{y,wide});flat(rows*4096);
+            } else {
+                if(weights) {
+                    start("gate_rows",{weight(a.z),weights}); flat(4096*512);
+                    [enc endEncoding];
+                    [cmd encodeSignalEvent:ready value:l+1];
+                    enc=[cmd computeCommandEncoder];
+                    if(!enc) return false;
+                }
+                dense(a.qkv,mixed,wide);
+                history[l]=[dev newBufferWithLength:24576*4 options:MTLResourceStorageModeShared];
+                state[l]=qwen_scratch().borrow(dev,a.state,524288*4);
+                if(!state[l]) state[l]=[dev newBufferWithLength:524288*4 options:MTLResourceStorageModeShared];
+                if(!history[l] || !state[l]) return false;
+                memset(state[l].contents,0,524288*4);
+                unsigned one=1;
+                start("recurrent_conv",{wide,weight(a.conv),history[l],q,k,v});
+                [enc setBytes:&one length:4 atIndex:6]; send(64,rows);
+                start("recurrent_history",{Arg(wide,size_t(rows-3)*8192*4),history[l]}); flat(24576);
+                start("recurrent_gates",{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),gate});
+                send(32,rows);
+                start("gdn_gram",{q,k,gate,wy});
+                [enc setBytes:&rows length:4 atIndex:4]; send((rows+7)/8,32);
+                start("gdn_wy",{q,k,v,gate,state[l],y});
+                [enc setBytes:&rows length:4 atIndex:6]; [enc setBuffer:wy offset:0 atIndex:7]; send(16,32);
+                if(weights) {
+                    [enc endEncoding];
+                    [cmd encodeWaitForEvent:done value:l+1];
+                    enc=[cmd computeCommandEncoder];
+                    if(!enc) return false;
+                } else dense(a.z,mixed,wide);
+                start("recurrent_norm",{y,weight(a.g_norm),weights ? proj : wide}); send(rows*32);
+            }
+            dense(a.proj,y,out);
+            start("hc_post",{res,out,inj}); flat(rows*2048);
+            mix(1);
+            auto &e=a.experts;
+            auto arena=qwen_scratch().borrow(dev,e.base,size_t(e.slot)*256);
+            start("expert_reset",{counts,tiles}); [enc setBytes:&groups length:4 atIndex:2];
+            send((groups+127)/128,1,128);
+            start("expert_scores",{mixed,weight(a.router),low}); send(32,rows);
+            start("expert_choose",{low,picks,counts}); send(rows);
+            start("expert_tiles",{counts,starts,tiles});
+            [enc setBytes:e.offsets length:sizeof(e.offsets) atIndex:3]; flat(256);
+            unsigned routes=rows*8;
+            start("expert_assign",{picks,starts,tiles});
+            [enc setBytes:&routes length:4 atIndex:3]; send((routes+127)/128,1,128);
+            start(e.gate==140*4096 ? "qwen_pair_iq4" : "qwen_pair4",{arena,mixed,act,proj,tiles});
+            [enc setBytes:&rows length:4 atIndex:5]; send(16,groups,128);
+            start("qwen_swish",{act,proj}); send(256,groups,128);
+            start("qwen_down",{arena,act,proj,tiles});
+            [enc setBytes:&e.gate length:4 atIndex:4]; send(32,groups,128);
+            dense(a.shared_gate,mixed,low);
+            dense(a.shared_up,mixed,up);
+            start("shared_act",{low,up}); flat(rows*512);
+            dense(a.shared_down,low,out);
+            start("shared_scale",{mixed,weight(a.shared_scale),scale}); send(rows);
+            start("expert_post",{res,proj,picks,out,scale,inj}); flat(rows*512);
+            if(!tapMode) tap(res);
+        }
+        [enc endEncoding];
+        if(!ok) return false;
+        [cmd commit];
+        if (@available(macOS 12.0, *)) {
+            for(unsigned l=0;l<count;++l) {
+                if(l==1) {
+                    // The PLE data is only needed at the second layer.
+                    // Release the GPU even on failure and drain before
+                    // returning, so no KV writer can race the fallback.
+                    ok=ple->gather(ple->context,(float *)emb.contents);
+                    gathered.signaledValue=1;
+                    if(!ok) {
+                        if(done) done.signaledValue=count;
+                        [cmd waitUntilCompleted];
+                        return false;
+                    }
+                }
+                if(!weights || layers[l].query) continue;
+                while(![ready waitUntilSignaledValue:l+1 timeoutMS:100])
+                    if(cmd.status>=MTLCommandBufferStatusCompleted) return false;
+                // proj is unused from the start of this recurrent layer
+                // until the output gate has consumed all rows.
+                cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasTrans,rows,4096,2048,1.f,
+                            (const float *)mixed.contents,2048,(const float *)weights.contents,2048,
+                            0.f,(float *)proj.contents,4096);
+                done.signaledValue=l+1;
+            }
+        }
+        [cmd waitUntilCompleted];
+        if(cmd.status!=MTLCommandBufferStatusCompleted) return false;
+        memcpy(output,static_cast<float *>(res.contents)+size_t(rows-1)*8192,8192*4);
+        memcpy(ple->hist->data,pstate.contents,9*8192*4);
+        for(unsigned l=0;l<count;++l) {
+            auto &a=layers[l];
+            if(a.query) {
+                ggml_tensor *cache[]={a.kc,a.vc,a.pk,a.tail};
+                for(unsigned i=0;i<4;++i)
+                    if(pending[l][i]) memcpy(cache[i]->data,pending[l][i].contents,pending[l][i].length);
+            } else {
+                memcpy(a.history->data,history[l].contents,24576*4);
+                if(a.state!=state[l].contents) memcpy(a.state,state[l].contents,524288*4);
+            }
+        }
+        if(ntaps && tapData!=taps.contents)
+            memcpy(tapData,taps.contents,tapWords*sizeof(float));
+        fprintf(stderr,"Qwen4 Metal chain layers=%u rows=%u gpu_ms=%.3f\n",
+                count,rows,(cmd.GPUEndTime-cmd.GPUStartTime)*1000);
+        return true;
+    }
+}
