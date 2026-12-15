@@ -13,6 +13,11 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
 | `OXE_FISH_Q4` | audio-realtime/src/fish.rs | `1` enables, default off | Experimental mixed Q4 Fish speech with reduced residual depth, INT8 DAC and overlap on spare cores. Changes speech. | experiment |
+| `OXE_NPU_CAL_DYN` | qwen4exp/csrc/flash_graph.cpp | `1` enables, default off | Adjust the projection split toward HMX when CPU work consistently outlasts accelerator execution. | experiment |
+| `OXE_PREFILL_EX_RUN` | qwen4exp/csrc/flash_graph.cpp | `0` disables, default on | Use the graph executor for eligible long prefill passes. | tuning |
+| `OXE_PREFILL_SCHED_INV` | qwen4exp/csrc/flash_graph.cpp | `0` disables, default on | Overlap expert preparation with attention projections in asynchronous MoE prefill. | tuning |
+| `OXE_QSA_VERIFY_UNION` | qwen4exp/csrc/flash_graph.cpp | `0`, `false`, `off`, `no` disable, default on | Share the selected attention blocks across eligible QSA verification lanes. | tuning |
+| `OXE_VK_QSA_ASYNC` | qwen4exp/csrc/flash_graph.cpp | `0` disables, default on | Allow asynchronous Vulkan QSA when the backend provides submit and wait callbacks. | tuning |
 | `OXE_GDN_PAIRED_GRAM` | qwen4exp/csrc/flash_graph.cpp | `1` enables, default off | Share key loads between both NEON WY Gram products on complete four-row groups. Preserves FP32 FMA order. | experiment |
 | `OXE_NPU_RESIDENT_MOE` | model/src/npu_prefill.rs | `1` enables, default off | Stage pairs of DualPipe MoE banks or both parts of split MoE waves together for a single full-pass submission when supported. Trades CPU packing overlap for fewer submissions. | experiment |
 | `OXE_QWEN4_PROFILE` | server/src/qwen4_engine.rs | `1` enables, default off | Diagnostic per-node graph timings in milliseconds. Disables cached graph execution and adds dispatch overhead. | tuning |
