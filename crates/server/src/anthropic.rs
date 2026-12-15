@@ -39,25 +39,28 @@ fn text(v: &Json) -> Result<String, String> {
     Ok(parts.join("\n"))
 }
 
-fn message(m: &Json, out: &mut Vec<Json>) -> Result<(), String> {
+fn collect_blocks(m: &Json) -> Result<(&str, Vec<Json>), String> {
     let role = field(m, "role")?;
     if !matches!(role, "user" | "assistant") {
         return Err("expected user or assistant role".into());
     }
     let content = &m["content"];
-    if content.is_string() {
-        out.push(json!({"role":role,"content":content}));
-        return Ok(());
+    if let Some(s) = content.as_str() {
+        return Ok((role, vec![json!({"type": "text", "text": s})]));
     }
+    let blocks = content
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or("expected content string or non-empty blocks")?;
+    Ok((role, blocks.clone()))
+}
+
+fn turn(role: &str, blocks: &[Json], out: &mut Vec<Json>) -> Result<(), String> {
     let mut body = String::new();
     let mut reasoning = String::new();
     let mut calls = Vec::new();
     let before = out.len();
-    for b in content
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .ok_or("expected content string or non-empty blocks")?
-    {
+    for b in blocks {
         match field(b, "type")? {
             "text" => body.push_str(b["text"].as_str().ok_or("expected text string")?),
             "thinking" if role == "assistant" => {
@@ -134,14 +137,25 @@ pub(crate) fn translate(b: &Json, count: bool) -> Result<Json, String> {
         .as_array()
         .filter(|a| !a.is_empty())
         .ok_or("messages must be a non-empty array")?;
+    let mut merged: Vec<(&str, Vec<Json>)> = Vec::new();
     for m in raw_messages {
-        message(m, &mut messages)?;
+        let (role, mut blocks) = collect_blocks(m)?;
+        if let Some((prev_role, prev_blocks)) = merged.last_mut() {
+            if *prev_role == role {
+                prev_blocks.append(&mut blocks);
+                continue;
+            }
+        }
+        merged.push((role, blocks));
     }
-    if raw_messages.last().and_then(|m| m["role"].as_str()) == Some("assistant") {
+    if merged.last().map(|(role, _)| *role) == Some("assistant") {
         return Err(
             "assistant message prefill is not supported; the last message must have role \"user\""
                 .into(),
         );
+    }
+    for (role, blocks) in &merged {
+        turn(role, blocks, &mut messages)?;
     }
     chat["messages"] = messages.into();
     let enabled = match b.get("thinking") {
@@ -580,5 +594,35 @@ mod tests {
             usage_counts(100, 10, 250),
             json!({"input_tokens": 0, "output_tokens": 10, "cache_read_input_tokens": 100})
         );
+    }
+
+    #[test]
+    fn merges_consecutive_same_role_messages() {
+        let req = json!({
+            "model": "synth",
+            "max_tokens": 32,
+            "messages": [
+                {"role": "user", "content": "Hello "},
+                {"role": "user", "content": [{"type": "text", "text": "world"}]},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": "plan"}]},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "Checking."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {"city": "Oslo"}}
+                ]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "sunny"}]},
+                {"role": "user", "content": "Thanks!"}
+            ]
+        });
+        let translated = translate(&req, false).unwrap();
+        let msgs = translated["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4, "{msgs:?}");
+        assert_eq!(msgs[0], json!({"role": "user", "content": "Hello world"}));
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["reasoning_content"], "plan");
+        assert_eq!(msgs[1]["content"], "Checking.");
+        assert_eq!(msgs[1]["tool_calls"][0]["id"], "toolu_1");
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["tool_call_id"], "toolu_1");
+        assert_eq!(msgs[3], json!({"role": "user", "content": "Thanks!"}));
     }
 }
