@@ -21,7 +21,7 @@ const HELP: &str = "\
 Usage: oxe admission --model M [--ctx N] [oxe-server launch options] [--margin-bytes B] --json
 
 Print JSON allocation bounds from the model header without loading model weights.
-  --model, -m M                   Read the GGUF header from M
+  --model, -m M                   Read a GGUF or HF/MLX checkpoint directory
   --ctx, --ctx-size, -c N         Size allocations for N context positions
   --oxe-cpus LIST                  Set the decode CPU list
   --oxe-prefill-cpus LIST          Set the prefill CPU list
@@ -430,6 +430,45 @@ fn qwen4_workspace_bytes(ctx: usize, has_dflash2: bool, has_mtp: bool) -> u64 {
 pub fn report_json(args: &[String]) -> Result<Value, String> {
     let p = parse(args)?;
     let model = PathBuf::from(p.model.ok_or("--model is required")?);
+    if model.is_dir() {
+        if p.draft_model.is_some()
+            || p.spec_mtp == Some(true)
+            || p.npu_prefill
+                .as_deref()
+                .is_some_and(|x| !matches!(x, "auto" | "none"))
+            || p.engine.as_deref() == Some("qwen4")
+        {
+            return Err("checkpoint directories use CPU with automatic SAM".into());
+        }
+        let weights = model::mlx::Model::open(&model)?;
+        tokenizer::Tokenizer::from_hf(&model).map_err(|e| e.to_string())?;
+        let ctx = p.ctx.unwrap_or_else(|| weights.default_context());
+        weights.cache(ctx)?;
+        return Ok(json!({
+            "schema": SCHEMA,
+            "engine": "oxe",
+            "engine_version": env!("CARGO_PKG_VERSION"),
+            "model": {
+                "path": model,
+                "file_bytes": weights.bytes(),
+                "architecture": weights.desc.arch,
+                "n_ctx_train": weights.desc.n_ctx_train,
+            },
+            "launch": {"context":ctx, "kv_type":"f32", "decode_threads":1, "prefill_threads":1},
+            "arguments": ["--engine", "oxe", "--ctx-size", ctx.to_string()],
+            "warnings": [],
+            "limits": {
+                "context_window": ctx,
+                "max_output": ctx.min(4096),
+                "allocation_budget": {
+                    "kv_bytes_per_position": weights.kv_bytes(),
+                    "scratch_bytes": 256u64 << 20,
+                    "mtp_state_bytes": 0,
+                    "margin_bytes": p.margin.unwrap_or(512 << 20),
+                }
+            }
+        }));
+    }
     let file_bytes = std::fs::metadata(&model)
         .map_err(|e| format!("{}: {e}", model.display()))?
         .len();

@@ -877,6 +877,29 @@ fn stats_json(s: &MtpStats) -> serde_json::Value {
 fn cmd_gen(a: &Args) {
     let p = prompt(a);
     let n = a.num("n", 64);
+    if a.model().is_dir() {
+        let model = model::mlx::Model::open(&a.model()).unwrap_or_else(|e| die(&e));
+        let mut cache = model
+            .cache(a.num("ctx", model.default_context()))
+            .unwrap_or_else(|e| die(&e));
+        if n > cache.capacity().saturating_sub(p.len()) {
+            die("generation exceeds context")
+        }
+        let mut row = model.forward(&mut cache, &p).unwrap_or_else(|e| die(&e));
+        let mut out = Vec::new();
+        for i in 0..n {
+            let t = server::sampling::argmax(&row);
+            out.push(t);
+            if i + 1 < n {
+                row = model.forward(&mut cache, &[t]).unwrap_or_else(|e| die(&e));
+            }
+        }
+        println!(
+            "{}",
+            json!({"prompt":p,"generated":out,"generated_hash":sha_ids(&out),"memory_kb":memory_report()})
+        );
+        return;
+    }
     let s = setup(a, a.num("ctx", 4096).max(p.len() + n + 1));
     let eng = Engine::new(
         &s.loaded.plan,

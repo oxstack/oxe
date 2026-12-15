@@ -353,3 +353,20 @@ margin_bytes = 1048576
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn add_mlx_directory() {
+    let dir = scratch("mlx");
+    let path = dir.join("checkpoint");
+    model::testkit::mlx_fixture(&path, "qwen2", 4, true);
+    let result = oxe(&dir, &["models", "add", path.to_str().unwrap()]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let list = oxe(&dir, &["models", "list"]);
+    assert!(list.status.success());
+    assert!(String::from_utf8_lossy(&list.stdout).contains("checkpoint"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

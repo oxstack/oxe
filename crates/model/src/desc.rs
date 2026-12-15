@@ -10,6 +10,7 @@ pub enum Arch {
     Qwen35,
     MiniCpm5Moe,
     Nanbeige,
+    HuggingFace(&'static str),
 }
 
 impl Arch {
@@ -19,7 +20,11 @@ impl Arch {
             "qwen35" => Some(Arch::Qwen35),
             "minicpm5_moe" => Some(Arch::MiniCpm5Moe),
             "nanbeige" => Some(Arch::Nanbeige),
-            _ => None,
+            _ => crate::mlx::ARCHES
+                .iter()
+                .copied()
+                .find(|&a| a == s)
+                .map(Arch::HuggingFace),
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -28,6 +33,7 @@ impl Arch {
             Arch::Qwen35 => "qwen35",
             Arch::MiniCpm5Moe => "minicpm5_moe",
             Arch::Nanbeige => "nanbeige",
+            Arch::HuggingFace(name) => name,
         }
     }
 }

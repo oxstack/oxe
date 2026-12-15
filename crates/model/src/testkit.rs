@@ -564,3 +564,99 @@ pub fn mini_minicpm5_mixed_model(path: &std::path::Path) {
     }
     w.write(path);
 }
+
+/// Tiny HF decoder with signed affine biases, deliberately split across shards.
+pub fn mlx_fixture(dir: &std::path::Path, arch: &str, bits: usize, split: bool) {
+    use serde_json::json;
+    use std::fs::write;
+    std::fs::create_dir_all(dir).unwrap();
+    write(dir.join("config.json"),json!({"model_type":arch,"hidden_size":64,"intermediate_size":64,"vocab_size":64,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"max_position_embeddings":128,"quantization_config":{"bits":bits,"group_size":64},"tie_word_embeddings":true,"eos_token_id":63}).to_string()).unwrap();
+    write(dir.join("tokenizer.json"),json!({"model":{"type":"BPE","vocab":{"a":0,"b":1,"ab":2},"merges":[["a","b"]]},"added_tokens":[{"id":63,"content":"<|im_end|>","special":true}]}).to_string()).unwrap();
+    let mut tensors = vec![];
+    let mut vector = |name: String, n: usize, v: f32| {
+        tensors.push((name, "F32", vec![n], v.to_le_bytes().repeat(n)))
+    };
+    vector("model.norm.weight".into(), 64, 1.);
+    let mut matrices = vec![("model.embed_tokens".to_owned(), 64)];
+    for l in 0..2 {
+        let p = format!("model.layers.{l}");
+        for name in ["input", "post_attention"] {
+            vector(format!("{p}.{name}_layernorm.weight"), 64, 1.);
+        }
+        for (n, r) in [("q", 64), ("k", 32), ("v", 32), ("o", 64)] {
+            let a = format!("{p}.self_attn.{n}_proj");
+            if arch == "qwen2" && n != "o" {
+                vector(format!("{a}.bias"), r, 0.02);
+            }
+            if arch == "qwen3" && matches!(n, "q" | "k") {
+                vector(format!("{p}.self_attn.{n}_norm.weight"), 32, 1.);
+            }
+            matrices.push((a, r));
+        }
+        for n in ["gate", "up", "down"] {
+            matrices.push((format!("{p}.mlp.{n}_proj"), 64));
+        }
+    }
+    let mut seed = 17u32;
+    for (name, r) in matrices {
+        let packed = (0..r * 64 * bits / 8)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        tensors.push((
+            format!("{name}.weight"),
+            "U32",
+            vec![r, 64 * bits / 32],
+            packed,
+        ));
+        for (suffix, v) in [
+            ("scales", if bits == 4 { 0x3c00u16 } else { 0x3a00 }),
+            ("biases", 0xbd80),
+        ] {
+            tensors.push((
+                format!("{name}.{suffix}"),
+                "BF16",
+                vec![r, 1],
+                v.to_le_bytes().repeat(r),
+            ));
+        }
+    }
+    let mut map = json!({});
+    let count = if split { 2 } else { 1 };
+    for shard in 0..count {
+        let file = if split {
+            format!("model-0000{}-of-00002.safetensors", shard + 1)
+        } else {
+            "model.safetensors".into()
+        };
+        let mut h = json!({});
+        let mut data = vec![];
+        for (name, dtype, shape, b) in tensors.iter().skip(shard).step_by(count) {
+            map[name] = json!(file);
+            h[name] =
+                json!({"dtype":dtype,"shape":shape,"data_offsets":[data.len(),data.len()+b.len()]});
+            data.extend_from_slice(b);
+        }
+        let mut header = h.to_string().into_bytes();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        write(
+            dir.join(file),
+            [
+                (header.len() as u64).to_le_bytes().as_slice(),
+                &header,
+                &data,
+            ]
+            .concat(),
+        )
+        .unwrap();
+    }
+    if split {
+        write(
+            dir.join("model.safetensors.index.json"),
+            json!({"weight_map":map}).to_string(),
+        )
+        .unwrap();
+    }
+}

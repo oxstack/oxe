@@ -952,6 +952,7 @@ dependencies = [
  "libc",
  "oxe-ane",
  "oxe-gpu",
+ "oxe-safetensors",
  "oxn",
  "sched",
  "serde_json",
@@ -1105,6 +1106,16 @@ dependencies = [
  "sched",
  "sha2",
  "tokenizer",
+]
+
+[[package]]
+name = "oxe-safetensors"
+version = "0.7.1"
+dependencies = [
+ "half",
+ "memmap2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -647,14 +647,17 @@ fn add(args: &[String]) -> ! {
         i += 1;
     }
     let Some(model_path) = model_path else {
-        usage("models add needs a GGUF or image manifest path");
+        usage("models add needs a GGUF, checkpoint directory or image manifest");
     };
     let model_path = absolute(&model_path).unwrap_or_else(|e| fail(&e));
     let id = id.unwrap_or_else(|| {
-        model_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "model".into())
+        (if model_path.is_dir() {
+            model_path.file_name()
+        } else {
+            model_path.file_stem()
+        })
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model".into())
     });
     let path = rest_config(config.as_deref());
     let mut cfg = load_or_empty(&path).unwrap_or_else(|e| fail(&e));
