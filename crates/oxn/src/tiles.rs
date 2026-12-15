@@ -658,8 +658,27 @@ pub unsafe fn write_act_tile_rows_checked(
     len: usize,
     rows: &[f32],
 ) -> bool {
-    use core::arch::aarch64::{vdupq_n_u32, vmaxvq_u32};
     check_write_tile(lay, rt, k0, len, rows.len());
+    // SAFETY: same output contract, each reference spans len columns.
+    unsafe { write_tile_from_rows(dst, lay, rt, k0, len, |i| &rows[i * len..(i + 1) * len]) }
+}
+
+/// Pack disjoint lane buffers without materializing a contiguous FP32 tile.
+/// # Safety
+/// Same destination contract as write_act_tile_rows_checked. Caller checks
+/// tile bounds, column alignment and the length of each row.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) unsafe fn write_tile_from_rows<'a>(
+    dst: *mut u16,
+    lay: &ActLayout,
+    rt: usize,
+    k0: usize,
+    len: usize,
+    row: impl Fn(usize) -> &'a [f32],
+) -> bool {
+    use core::arch::aarch64::{vdupq_n_u32, vmaxvq_u32};
+
     let kct = lay.kc / TILE;
     let rtiles = lay.t_pad / TILE;
     let mut bad = vdupq_n_u32(0);
@@ -671,8 +690,8 @@ pub unsafe fn write_act_tile_rows_checked(
         let tp = unsafe { dst.add(tile * TILE_ELMS) };
         let col = kt * TILE - k0;
         for p in 0..TILE / 2 {
-            let even = &rows[(2 * p) * len + col..][..TILE];
-            let odd = &rows[(2 * p + 1) * len + col..][..TILE];
+            let even = &row(2 * p)[col..][..TILE];
+            let odd = &row(2 * p + 1)[col..][..TILE];
             // SAFETY: p < 16, so line p (64 halfs) lies inside the tile.
             unsafe { f32s_to_line_checked(even.as_ptr(), odd.as_ptr(), tp.add(p * 64), &mut bad) };
         }

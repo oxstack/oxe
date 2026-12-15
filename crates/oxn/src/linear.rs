@@ -3850,6 +3850,26 @@ impl NpuAct {
         )
     }
 
+    /// Pack 32 independently allocated, full-width activation rows.
+    ///
+    /// # Safety
+    /// Same buffer ownership and device exclusion as put_tile_rows_checked.
+    #[cfg(target_arch = "aarch64")]
+    pub unsafe fn put_scattered_checked(&self, rt: usize, rows: &[&[f32]; 32]) -> bool {
+        assert!(rt < self.lay.t_pad / 32 && rows.iter().all(|r| r.len() == self.lay.k));
+        // SAFETY: full-width tile in the checked view, no overlapping writes.
+        unsafe {
+            tiles::write_tile_from_rows(
+                self.ptr.add(self.buf_off as usize / 2),
+                &self.lay,
+                rt,
+                0,
+                self.lay.k,
+                |i| rows[i],
+            )
+        }
+    }
+
     /// Write one whole 32-token tile, byte-identical to 32 `put` calls.
     ///
     /// # Safety
