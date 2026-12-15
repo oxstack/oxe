@@ -13,10 +13,12 @@ fn bits(v: &[f32]) -> Vec<u32> {
 
 /// (heads, kv_heads, hd, n, n_real): GQA groups 1/2/4/8 take the grouped kernel, 3 the fallback;
 /// hd 20 has a non-multiple-of-8 tail; 32/8/128 is the Qwen3-4B shape.
-const SHAPES: [(usize, usize, usize, usize, usize); 6] = [
+const SHAPES: [(usize, usize, usize, usize, usize); 8] = [
     (4, 2, 16, 37, 37),
     (8, 2, 16, 41, 13),
     (32, 8, 128, 70, 23),
+    (32, 8, 128, 17, 0),
+    (32, 8, 128, 65, 65),
     (4, 4, 24, 9, 5),
     (8, 1, 20, 33, 30),
     (6, 2, 16, 17, 11),
