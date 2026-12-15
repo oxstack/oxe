@@ -9594,6 +9594,7 @@ impl<'a> Engine<'a> {
         wde: WeightRef,
         split_ab: bool,
         join_previous: bool,
+        stage_only: bool,
     ) -> WaveLaunch {
         let tid = ctx.tid;
         let pack_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
@@ -9603,6 +9604,11 @@ impl<'a> Engine<'a> {
         ctx.barrier();
         let moe_sess = npu.moe_session_for_layer(l);
         let mut n_rpc = 0usize;
+        let mut staged = false;
+        // Every worker must select the same barrier schedule. For a resident
+        // pass, stage both tables in this bank and let launch_staged_wave
+        // enqueue one job. Keep the split pipeline for legacy mappings.
+        let split_ab = split_ab && !(npu.resident_moe && npu.moe_pass_enabled(moe_sess));
         if split_ab && wave.args_b.is_some() {
             self.pf_moe_pack_range(
                 pf,
@@ -9737,6 +9743,11 @@ impl<'a> Engine<'a> {
                     if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
                         wb.invalidate();
                     }
+                } else if stage_only {
+                    // No completion owed yet. The caller submits both banks
+                    // after the second pack, or falls back for both on fault.
+                    debug_assert!(wave.args_b.is_none() && !join_previous);
+                    staged = true;
                 } else if join_previous {
                     // Bank A was already submitted. Join only if the worker
                     // has not taken it yet, otherwise queue B independently.
@@ -9764,6 +9775,9 @@ impl<'a> Engine<'a> {
                     wave.gather_rows
                 )),
             );
+        }
+        if staged {
+            return WaveLaunch::new(0, 0);
         }
         let separate = split_ab || !npu.moe_pass_enabled(moe_sess);
         WaveLaunch::new(n_rpc, 1 + usize::from(separate && wave.args_b.is_some()))
@@ -10512,6 +10526,7 @@ impl<'a> Engine<'a> {
                 wde,
                 w == 0,
                 join_previous,
+                false,
             );
             // Overlap CPU tail experts immediately starting from Wave 0 & Wave 1 right after launch!
             if w + 1 < n_waves && cpu_done < n_cpu {
@@ -15588,6 +15603,7 @@ impl<'a> Engine<'a> {
                         wde,
                         true,
                         false,
+                        false,
                     )
                 } else {
                     WaveLaunch::default()
@@ -15890,9 +15906,19 @@ impl<'a> Engine<'a> {
                     false,
                 );
             }
+            // Pair only local, disjoint banks. An already submitted wave 0
+            // (start_w == 1) must be drained before repacking bank zero.
+            let session = npu.moe_session_for_layer(l);
+            let first = w - (w - start_w) % 2;
+            let pair = npu.resident_moe
+                && first + 1 < n_waves
+                && plan.waves[first].args_b.is_none()
+                && plan.waves[first + 1].args_b.is_none()
+                && npu.moe_pass_enabled(session);
             // Only the second single-table wave in a local pair can
             // join a successful predecessor. Only T0 consumes this flag.
-            let join_previous = ctx.tid == 0
+            let join_previous = !pair
+                && ctx.tid == 0
                 && (w - start_w) % 2 == 1
                 && rpcs[w - 1].complete
                 && plan.waves[w].args_b.is_none()
@@ -15914,7 +15940,17 @@ impl<'a> Engine<'a> {
                 wde,
                 true,
                 join_previous,
+                pair,
             );
+            if pair && ctx.tid == 0 && w != first {
+                let launch = if rpcs[first].complete && rpcs[w].complete {
+                    npu.launch_bank_pair(session, plan.waves[first].args_a, plan.waves[w].args_a)
+                } else {
+                    WaveLaunch::default()
+                };
+                rpcs[first] = launch;
+                rpcs[w] = launch;
+            }
             // Overlap CPU tail experts immediately during Wave 0 & Wave 1 (right after Batch A/B
             // launch!) instead of waiting until `w >= 2`!
             if cpu_done < n_cpu && (w + 1 < n_waves || w >= 1) {

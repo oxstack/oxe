@@ -7,7 +7,7 @@
 //! Two registries are not readers and are skipped: `server/src/startup_check.rs` (the list of
 //! known names it validates) and the `ARITH_KNOBS` array of `server/src/state_store.rs` (names
 //! that go into the state identity). Names built at run time would need a prefix entry here; the
-//! engine has none today.
+//! engine has none today. Also include literal getenv calls in the Qwen4 C++ graph.
 //!
 //! Rows of class `test` are read by tests, fixtures or benches only, so they are exempt from the
 //! "has a non-test reader" direction; they must still appear in some `.rs` file of the workspace.
@@ -131,6 +131,18 @@ fn names_read() -> BTreeMap<String, Vec<String>> {
     }
     let crates = engine_root().join("crates");
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // The graph also reads switches directly, without a Rust wrapper.
+    let graph = "qwen4exp/csrc/flash_graph.cpp";
+    let source = fs::read_to_string(crates.join(graph)).unwrap();
+    for call in non_test_text(&source).split("getenv(\"").skip(1) {
+        if let Some((key, _)) = call.split_once('"') {
+            if is_env_name(key) {
+                map.entry(key.to_owned())
+                    .or_default()
+                    .push(graph.to_owned());
+            }
+        }
+    }
     for f in files {
         let rel = f
             .strip_prefix(&crates)
