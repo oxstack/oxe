@@ -44,7 +44,7 @@ On Snapdragon X and M2 Linux, each speed is one server observation in tok/s. Pre
 
 MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. LLMs default to strict, 0-ULP lossless decoding. Greedy checks compare response text with plain oxe on the same build. They establish neither logit equality nor cross-engine parity. Prefill always stays strict.
 
-For daily chat, try `:fast`. For brainstorming, try `:turbo`. Both stop copying at the first disagreement with their own target. Both can be slower and can change output, including code and tool arguments. Use the base model for exact decoding. Speed depends on the prompt and hardware. See the [tier rules and M4 Pro measurements](docs/lab-notes/V071-MONOTONIC-FAST-TURBO.md).
+For daily chat, try `:fast`. For brainstorming, try `:turbo`. Both stop copying at the first disagreement with their own target. Both can be slower and can change output, including code and tool arguments. Use the base model for exact decoding. On M4 Pro, three-pass MiniCPM5 code medians were 116.0 / 118.0 / 121.6 tok/s in strict / fast / turbo order. 5 of 16 workloads followed that speed order. See the [tier rules and M4 Pro measurements](docs/lab-notes/V071-MONOTONIC-FAST-TURBO.md).
 
 ¹ [Archived Snapdragon CPU reference](https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/README.md#L79-L94) from the v0.6.0 suite. No new llama.cpp run on X Elite. X Plus used a fresh local CPU baseline. Apple M2 reused archived CPU and Vulkan runs. All llama.cpp comparisons use a4b2f3b.
 

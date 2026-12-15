@@ -1,92 +1,74 @@
 # v0.7.1 decode tiers on Apple M4 Pro
 
-**The speed target remains open.** Turbo beat strict on 14/16 requests. Only 7/16 had nondecreasing decode rates across all three tiers. Strict matched both fresh plain decoding and [Wave 5](V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md) on 16/16 request and response SHA-256 checks, finish reasons and usage. These checks cover greedy text on the same backend. They do not prove logit equality, sampling parity or Snapdragon performance.
+**The speed gate remains open.** 5/16 rows were ordered by median decode rate. 11/16 passed when allowing adjacent drops of at most 3% with overlapping sample ranges. This tolerance is a descriptive check, not a confidence interval. The measured build (`08a792be4441`, before the final rebase) matched [Wave 5 plain decoding](V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md) for all 16 strict requests in each of three passes. The 48 comparisons cover request and response SHA-256, finish reason and usage.
 
-## HTTP results
+The [rebased decoding sources](https://github.com/oxstack/oxe/commit/3edc91319d8102f82e080e9764d9c79c5dc48e68) have identical server, model, Qwen4 and benchmark files. The last rebase incorporated image-generation changes and supervisor test cleanup.
 
-Decode in tok/s, higher is better. The last column shows client wall time in milliseconds in strict / fast / turbo order, including prefill. [Measurements and hashes](V071-MONOTONIC-FAST-TURBO.json) include request and response hashes, cache counts and per-request timings.
+## Three-pass medians
+
+Decode rates are in tokens per second. HTTP wall times include prefill, in strict / fast / turbo order. The [144 observations](V071-MONOTONIC-FAST-TURBO.json) include cache counts, proposal counts, hashes, timings and execution order. Comparisons use unrounded rates.
 
 | Model and request | Input → output | Strict | Fast | Turbo | HTTP wall ms |
 |---|---:|---:|---:|---:|---:|
-| MiniCPM5 Summary | 2129 → 64 | 77.6 | 114.5 | 114.3 | 2980 / 2707 / 3061 |
-| MiniCPM5 Prose | 32 → 128 | 123.1 | 133.8 | 141.9 | 1173 / 1085 / 1043 |
-| MiniCPM5 Code | 44 → 160 | 125.1 | 128.3 | 134.6 | 1435 / 1404 / 1359 |
-| MiniCPM5 Cold edit | 983 → 192 | 140.6 | 171.4 | 168.0 | 2443 / 2178 / 2229 |
-| MiniCPM5 Warm edit | 983 → 192 | 265.7 | 227.2 | 240.4 | 724 / 847 / 800 |
-| MiniCPM5 Long summary | 3942 → 64 | 90.8 | 92.5 | 92.2 | 4807 / 4694 / 4702 |
-| Qwen4 Summary | 5548 → 64 | 63.8 | 87.3 | 88.3 | 9490 / 8630 / 8616 |
-| Qwen4 Prose | 44 → 128 | 56.1 | 60.8 | 61.9 | 2579 / 2384 / 2356 |
-| Qwen4 Code | 53 → 160 | 65.3 | 64.0 | 72.9 | 2763 / 2787 / 2492 |
-| Qwen4 Cold edit | 985 → 192 | 145.8 | 154.5 | 169.6 | 3042 / 2968 / 2911 |
-| Qwen4 Warm edit | 985 → 192 | 169.6 | 164.8 | 185.2 | 1135 / 1167 / 1039 |
-| Nanbeige Summary | 2414 → 64 | 35.7 | 34.8 | 37.4 | 8197 / 8222 / 8280 |
-| Nanbeige Prose | 54 → 128 | 41.8 | 40.9 | 42.6 | 3346 / 3412 / 3286 |
-| Nanbeige Code | 65 → 160 | 42.4 | 50.5 | 50.8 | 4083 / 3480 / 3466 |
-| Nanbeige Cold edit | 1066 → 192 | 53.7 | 62.1 | 71.3 | 6401 / 5913 / 5549 |
-| Nanbeige Warm edit | 1066 → 192 | 88.9 | 59.0 | 56.4 | 2162 / 3254 / 3403 |
+| MiniCPM5 Summary | 2129 → 64 | 74.9 | 100.5 | 101.8 | 3038 / 2818 / 2784 |
+| MiniCPM5 Prose | 32 → 128 | 117.0 | 128.0 | 126.6 | 1234 / 1141 / 1160 |
+| MiniCPM5 Code | 44 → 160 | 116.0 | 118.0 | 121.6 | 1566 / 1536 / 1516 |
+| MiniCPM5 Cold edit | 983 → 192 | 142.4 | 119.8 | 118.9 | 2444 / 2709 / 2729 |
+| MiniCPM5 Warm edit | 983 → 192 | 212.5 | 215.3 | 217.7 | 905 / 894 / 883 |
+| MiniCPM5 Long summary | 3942 → 64 | 84.1 | 90.4 | 90.1 | 4981 / 4755 / 4843 |
+| Qwen4 Summary | 5548 → 64 | 68.3 | 81.1 | 84.0 | 8859 / 8886 / 8684 |
+| Qwen4 Prose | 44 → 128 | 58.1 | 101.9 | 82.6 | 2506 / 1507 / 1824 |
+| Qwen4 Code | 53 → 160 | 69.1 | 105.3 | 76.6 | 2582 / 1790 / 2421 |
+| Qwen4 Cold edit | 985 → 192 | 156.5 | 155.5 | 158.0 | 3056 / 3168 / 3002 |
+| Qwen4 Warm edit | 985 → 192 | 178.3 | 176.5 | 174.1 | 1079 / 1090 / 1105 |
+| Nanbeige Summary | 2414 → 64 | 35.7 | 36.1 | 35.9 | 8175 / 8154 / 8192 |
+| Nanbeige Prose | 54 → 128 | 42.9 | 42.2 | 41.2 | 3270 / 3317 / 3402 |
+| Nanbeige Code | 65 → 160 | 39.2 | 41.0 | 39.6 | 4400 / 4219 / 4357 |
+| Nanbeige Cold edit | 1066 → 192 | 57.4 | 58.7 | 55.5 | 6177 / 6091 / 6342 |
+| Nanbeige Warm edit | 1066 → 192 | 89.5 | 90.7 | 91.1 | 2147 / 2119 / 2108 |
 
-Qwen4 returned identical text for all six edits. All tiers accepted 181 of 181 warm proposals, leaving no additional acceptance gain. Turbo gained 16% over strict on the cold edit and 9% warm. Fast still trailed strict warm. MiniCPM5 fast repeated its cold edit exactly after the routing change and improved from 117.8 to 227.2 tok/s warm. Strict remained faster. Turbo prose gains over fast were modest on both models.
+The five rows outside tolerance were MiniCPM5 cold edit, Qwen4 prose and code, and Nanbeige code and cold edit. For Qwen4 prose and code the reversal was between fast and turbo. Both still beat strict.
 
-Nanbeige’s warm edits accepted 183/198 proposals in strict, 176/279 in fast and 169/275 in turbo. Both relaxed repeats diverged from their own cold responses and spent more work on rejected proposals.
+## What the measurements show
 
-In separate same-session checks, each model handled a fast cold edit followed by a strict warm edit, then the same pair starting in turbo. All six strict responses reused exactly the prompt and matched plain decoding. This checks prompt replay. The unit tests cover tainted suffix and disk boundaries.
+All three tiers returned the same edit text on all three passes for each model. Warm MiniCPM5 accepted 186/186 proposals and Qwen4 accepted 181/181 every time. Neither has room for more accepted proposals on this replay. MiniCPM5 cold fast drafted 214, 215 and 214 tokens, compared with 190, 214 and 185 in strict. Equal text did not imply equal work.
+
+Nanbeige warm acceptance recovered to 183/198 in all nine observations. The earlier [single pass](https://github.com/oxstack/oxe/blob/6cecd50684c8f995d78c0eae6951d30463e6420f/docs/lab-notes/V071-MONOTONIC-FAST-TURBO.md) reported 176/279 and 169/275 for the relaxed tiers. The earlier weak-match gate and a different cold continuation both contributed to the investigation. Changing the gate alone still left warm diverging from cold.
+
+Qwen4 was sensitive to request order. Fast prose ran at 61.0 tok/s when fast was first and at 117.3 and 101.9 when fast followed strict. The latter two fast responses matched strict and accepted 105 and 98 proposals, versus 64 when first. The tiers have separate session keys but share a running process. Three passes cannot isolate calibration, proposal history, output differences and machine load. The table does not establish a general speed ranking.
 
 | Model | Peak RSS GiB | Idle CPU | Tokenization ms | HTTP remainder ms |
 |---|---:|---:|---:|---:|
-| MiniCPM5 | 10.26 | 0.0% | 0.164 | 1.336 |
-| Qwen4 | 21.95 | 0.0% | 0.007 | 1.175 |
-| Nanbeige | 5.61 | 0.0% | 0.007 | 1.212 |
+| MiniCPM5 | 10.28 | 0.0% | 0.172 | 1.408 |
+| Qwen4 | 21.64 | 0.0% | 0.007 | 1.185 |
+| Nanbeige | 5.61 | 0.0% | 0.007 | 1.218 |
 
-Peak RSS is macOS wait4 per process, including mapped weights. Idle CPU is the change in process CPU time over five seconds after one second of settling. Tokenization and HTTP remainder are per-model medians across tiers. Remainder subtracts prompt and generation time from wall time. These direct measurements exclude proxy and SSE costs and Linux cgroup behavior.
+RSS is the maximum macOS wait4 high-water mark over three servers per model, including mapped weights. Idle CPU is the largest change in process CPU time over five seconds after one second of settling, as a percentage of one core. Tokenization and HTTP remainder are medians across all timed requests for that model. Remainder subtracts prompt and generation times from client wall time. These measurements exclude SSE, proxies and Linux cgroups.
 
-## What the tiers change
+## Output checks
 
-The base model uses strict verification. Use `:fast` for everyday chat and `:turbo` for drafting ideas when changes to the response are acceptable. The order strict ≤ fast ≤ turbo is a throughput goal. Neither draft acceptance nor throughput is guaranteed to increase. A change in the target can change the entire continuation.
+On the first pass each model and tier also received two short requests. All nine JSON responses matched the explicit get_weather object for Oslo, three days and metric units. No tool ran. All nine square functions compiled and returned 9, 0 and 49 for −3, 0 and 7. The evidence includes the prompts and responses.
 
-| Decode setting | Strict | Fast | Turbo |
-|---|---:|---:|---:|
-| Greedy margin, Qwen4 and Nanbeige | 0 | 0.80 | 1.90 |
-| Greedy margin, MiniCPM5 | 0 | 0.50 | 1.10 |
-| Gap lock | off | 3.0 | 4.5 |
-| Router thresholds, shared / singleton | off | 0.035 / 0.055 | 0.10 / 0.12 |
-| Qwen4 expert floor out of 8 | 8 | 6 | 4 |
-| MiniCPM5 expert floor out of 16 | 16 | 12 | 10 |
-| Unpruned leading / trailing layers | all | 3 / 2 | 2 / 1 |
-| Qwen4 query-sparse top-k override | off | 512 | 256 |
-| Static draft row cap | configured | configured | 24,576 |
-| Nanbeige neural verification | standard | defer head to Loop 2 | defer head to Loop 2 |
+The timed LRU request stops at 160 tokens. All 21 complete standard-library imports in the 27 fragments compiled independently. Nanbeige emitted no complete import in these fragments. A previous short-context turbo trial imported Vec from std::collections. All nine final Nanbeige code fragments matched the strict response hash. MiniCPM5 no longer emitted the nonexistent BuildStorage import. These checks do not validate complete LRU implementations or general tool use.
 
-The floor limits pruning. Qwen4 can keep shared experts above the floor. MiniCPM5 uses a fixed middle-layer budget across solo and multi-lane verification. This prevents another lane’s expert selection from changing the target at the same token. Qwen4 now respects the configured minimum during singleton pruning too. The old second pass could reduce it to three. MiniCPM5 uses the wider router policy for models selecting at least 16 experts. A four-expert trial produced broken prose, invalid JSON and garbled code on MiniCPM5. Keeping ten in turbo restored readable output. Nanbeige is dense and gets no MoE savings.
+## What changed
 
-A first timed pass ordered 7 of 16 rows. MiniCPM5 fast changed from copying to discussing the edit on a warm repeat, falling to 117.8 tok/s against 241.8 strict. Nanbeige fast with the Loop 1 cascade reached 34.0 tok/s on prose against 41.0 strict. Qwen4 turbo with a 16,384-row cap reached 60.1 tok/s against 62.3 strict. The next pass tested fixed MiniCPM5 routing, deferred scoring in both Nanbeige tiers, a wider turbo draft shortlist and higher Qwen4 turbo pruning thresholds. Several changes ran together, so the comparison cannot isolate their individual effects.
+* On Nanbeige, the relaxed workspace lookup yielded to live suffixes as short as three tokens, but the dense driver required six. Both now use six. Aligning those thresholds alone still produced a different opening on warm replay. Exact verification rejected earlier relaxed wording and spent work on failed proposals. Resident Apple Silicon Nanbeige now keeps the exact target in both relaxed tiers. Those paths cap static draft rows at 32,768 and 24,576 respectively. The full target vocabulary stays available.
+* DSpark and DFlash2 verify greedy linear copies with all routed experts. The conditional head and the commit walk require an exact next edge. Qwen4 also restores full routing and attention for greedy SAM, hybrid and history-only verification, then restores the request settings. The horizon and tree policies can schedule proposals in all three tiers. Normal context, depth, sampler and output limits still apply.
+* On wide DSpark models and fully cached requests with neural copy counters, greedy speculative requests with at least 256 prompt tokens start with full verification through the first block covering 16 generated tokens. A six-token echo of the first 256 prompt tokens extends protection. A verified SAM copy of at least four tokens also protects subsequent steps for 64 generated tokens, so a rename or indentation change need not switch back to a pruned target. The requested tier still controls KV taint. These guards cannot undo earlier approximate KV.
+* The default MiniCPM5 middle-layer budgets are 12 experts in fast and 11 in turbo, out of 16. The maximum greedy margins are 0.50 and 1.10. Qwen4 retains floors of six and four out of eight, with margins of 0.80 and 1.90. Qwen4 turbo preserves its 32,768-row hot prefix. Both winner and candidate must permit a substitution. Import keywords and pieces containing `::` join the hard locks for controls, digits and logic. Other identifiers and common delimiters retain a 0.35 multiplier. A lock cannot guarantee a correct prediction.
+* Prompt prefill used strict settings throughout. Strict prefix reuse and disk persistence stop at the taint boundary. The checks here cover same-backend greedy responses. They do not establish equal full logits, sampled distribution parity or performance on Snapdragon.
 
-The draft cap applies to supported static draft heads. Dynamic rows can extend the shortlist. Qwen4 already had a hot draft head. The target vocabulary stays intact. Deferred Nanbeige verification skips the first vocabulary pass, with a conditional second wave when the existing split-loop gate allows one. It keeps the second-loop KV updates on the committed path.
+## Reproduction
 
-## Verification rules
+This is an Apple M4 Pro preview on macOS arm64 with eight performance cores, four efficiency cores and 48 GiB unified memory. The measured preview used Rust 1.99.0 with release debug symbols disabled and the default 512 MiB session parking budget. Build with `CARGO_PROFILE_RELEASE_DEBUG=0 cargo build --locked --release -p server --features flash --bin oxe-server`. Use the [model hashes, arguments and prompts](V070-APPLE-M4-PRO-VS-LLAMACPP.json) and the [Wave 5 environment](V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md#reproduction). The models are MiniCPM5-15B-A2.5B Q4_K_M with DSpark, Qwen4-35B-A3B UD-Q4_K_S with DFlash2 BF16 and Nanbeige4.3-3B Q6_K with DFlash2 Q4_K_M.
 
-* Standard requests prefill in strict mode. Approximate decode marks the KV boundary. Strict reuse and persistence stop at that boundary. The separate experimental turbo prefill opt-in was unset throughout.
-* Eligible greedy requests can try an anchor and 15 suffix tokens. Existing depth, context, prompt, output budget and horizon gates still apply. Live SAM, workspace and suffix copies stop on their first mismatch. The last active prediction supplies the correction or bonus. History-only trees use exact edges. Qwen4 also disables relaxation for hybrid trees and prompt lookup. A match is relative to the current tier’s target.
-* Neural trees take an exact child first. After rejection, both winner and candidate must permit a substitution. `TOKEN_LOCK_HARD` protects control tokens, digits, comparison and logic operators and control keywords. `TOKEN_LOCK_TIGHT` scales the margin to 0.35 for common punctuation, delimiters and identifiers. The top-two gap further reduces the margin. These checks govern substitutions, not changes from pruning.
-* Sampled trees use full verified rows and the request sampler. Greedy margins do not apply. Strict sampling and the strict Qwen4 extent requirement stay unchanged. The greedy replay check below does not test the sampled distribution.
-* With `OXE_SPEC_2BLOCK` unset, Qwen4 uses the same EcoSpec overlap and cost checks in all tiers outside adaptive horizon. It needs depth-seven survival at least 0.65, measured chain novelty below 0.90 and a predicted throughput gain. The automatic horizon requires an explicit opt-in for a second block. Setting the variable to 0 disables chaining.
+Start a fresh speculative server per model per pass with 16,384 context positions, seven requested draft tokens, Metal auto and one sequence. Wait for all 40 Qwen4 layers to prewarm. Use MiniCPM5, Nanbeige and Qwen4 for pass one, then rotate the first model to the end on each pass. Run the tiers cyclically with `--first strict`, `--first fast` and `--first turbo` for passes one through three respectively. Each tier gets summary, prose, code, cold edit and warm edit, plus the longer summary for MiniCPM5. Requests use nonstreaming loopback HTTP at temperature zero with thinking disabled. Only the warm edit requests caching, using the same session as the preceding cold edit. Timing includes generated text differences and can reflect order effects.
 
-## M4 Pro protocol
-
-This preview uses the Apple M4 Pro with eight performance and four efficiency cores, 48 GiB and macOS 27.2.1 arm64. Build the Flash release server with `cargo build --locked --release -p server --features flash --bin oxe-server`. Use the [model files, arguments and prompts](V070-APPLE-M4-PRO-VS-LLAMACPP.json) for the three speculative servers and the [Wave 5 prefill settings](V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md#reproduction). The models are MiniCPM5-15B-A2.5B Q4_K_M with DSpark, Qwen4-35B-A3B UD-Q4_K_S with DFlash2 BF16, and Nanbeige4.3-3B Q6_K with DFlash2 Q4_K_M.
-
-Run one fresh server per model with a 16,384-token context, seven requested draft tokens, Metal auto, one sequence and prewarmed Qwen4 experts. POST nonstreaming chat completions over loopback at temperature zero with thinking disabled. Within each model run the base alias, then fast, then turbo. For each tier run the summary, prose, code, cold edit and warm edit. Append the 14,000-character summary for MiniCPM5. Use the same session for each edit pair, with caching requested only for the warm repeat. The other requests have no cached prompt tokens. The table reports one observation per cell. Order effects and changes in the generated text can affect rates. Small differences do not establish a speedup.
-
-The [replay script](../../tools/lab/macos/tiers.py) uses the manifest’s loopback port and aliases. Start the corresponding speculative server and wait for prewarming. From the repository root, run the following for MiniCPM5, substituting `qwen` or `nano` and a new output path for the other models.
+Use a fresh output path for each run. Replace `mini` with `qwen` or `nano` for the other models. The last command reads three saved runs offline.
 
 ```sh
 git show v0.5.18:crates/server/src/workspace_sam.rs > wave5-source.rs
-python3 tools/lab/macos/tiers.py mini wave5-source.rs mini-results.json
+python3 tools/lab/macos/tiers.py mini wave5-source.rs mini-1.json --first strict
+python3 tools/lab/macos/tiers.py mini --medians mini-1.json mini-2.json mini-3.json
 ```
-
-## Quality checks
-
-Separate HTTP processes ran all three tiers on each model. These are spot checks without a quality score.
-
-* All nine responses matched the expected `get_weather` object when given an explicit JSON template with `arguments.city`, `days` and `metric` set to Oslo, 3 and true. With a natural-language description, all nine parsed and six matched. MiniCPM5 used `arguments.name` in all three tiers. No tool ran.
-* All nine short Rust functions squared −3, 0 and 7 correctly after compilation. Nanbeige added Markdown fences in all three modes despite the raw-code instruction. The timed LRU prompt stops at 160 tokens. MiniCPM5 turbo invented a nonexistent Rust import, `std::marker::BuildStorage`. Do not treat these short completions as working implementations.
-* Office-move plans covered phased migration and maintaining support. Some exceeded the requested word limit. Sampled autumn-leaf explanations at temperature 0.65 generally described chlorophyll loss, with some inaccurate details and extra commentary. For example, MiniCPM5 turbo incorrectly described chlorophyll as trapped by closing veins.
