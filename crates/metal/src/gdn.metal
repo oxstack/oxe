@@ -44,3 +44,119 @@ kernel void gdn_prefill(device const float *query, device const float *key,
     }
     for (uint i = 0; i < 8; ++i) state[i*16] = s[i];
 }
+
+// Eight-token WY blocks. The two Gram matrices are independent of the
+// incoming state and shared across all 16 output-column tiles of a head.
+// Products of decay factors avoid dividing by a vanishing prefix product.
+struct WyBlock {
+    float lower[64], causal[64], prefix[8], suffix[8];
+};
+
+kernel void gdn_gram(device const float *q, device const float *k, device const float2 *gate,
+                     device WyBlock *blocks, constant uint &rows,
+                     uint2 p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint h = p.y, base = p.x*8, count = min(8u,rows-base);
+    auto kk = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    auto qk = kk;
+    threadgroup float a[64], b[64];
+    for (uint i=0; i<128; i+=8) {
+        for (uint j=lane; j<64; j+=32) {
+            uint src = ((base+min(j/8,count-1))*16+h%16)*128+i+j%8;
+            a[j] = k[src];
+            b[j] = q[src];
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 key,query,kt;
+        simdgroup_load(key,a,8);
+        simdgroup_load(query,b,8);
+        simdgroup_load(kt,a,8,ulong2(0),true);
+        simdgroup_multiply_accumulate(kk,key,kt,kk);
+        simdgroup_multiply_accumulate(qk,query,kt,qk);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(kk,a,8);
+    simdgroup_store(qk,b,8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    device WyBlock &block = blocks[p.x*32+h];
+    gate += base*32+h;
+    for (uint j=lane; j<64; j+=32) {
+        uint t=j/8, r=j%8;
+        float decay = 1;
+        for (uint i=r+1; i<=t && i<count; ++i) decay *= gate[i*32].x;
+        block.lower[j] = t<count && r<t ? a[j]*decay*gate[t*32].y : 0;
+        block.causal[j] = t<count && r<=t ? b[j]*decay : 0;
+        if (r==0) block.prefix[t] = decay*gate[0].x;
+        if (t==count-1) block.suffix[r] = r<count ? decay : 0;
+    }
+}
+
+// One SIMD group retains eight rows of S transposed across chunks.
+// Solve (I+lower) delta = beta (V - prefix K S), then update S and Y.
+kernel void gdn_wy(device const float *q, device const float *k, device const float *v,
+                   device const float2 *gate, device float *state, device float *out,
+                   constant uint &rows, device const WyBlock *blocks,
+                   uint2 p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint h=p.y, col=p.x*8;
+    state += (h*128+col)*128;
+    simdgroup_float8x8 s[16];
+    for (uint i=0; i<16; ++i) simdgroup_load(s[i],state+i*8,128,ulong2(0),true);
+    threadgroup float a[64], b[64], delta[64];
+    for (uint base=0; base<rows; base+=8) {
+        uint count=min(8u,rows-base);
+        device const WyBlock &block=blocks[base/8*32+h];
+        auto ks=make_filled_simdgroup_matrix<float,8,8>(0.f);
+        auto qs=ks;
+        for (uint i=0; i<16; ++i) {
+            for (uint j=lane; j<64; j+=32) {
+                uint src=((base+min(j/8,count-1))*16+h%16)*128+i*8+j%8;
+                a[j]=k[src];
+                b[j]=q[src];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 key,query;
+            simdgroup_load(key,a,8);
+            simdgroup_load(query,b,8);
+            simdgroup_multiply_accumulate(ks,key,s[i],ks);
+            simdgroup_multiply_accumulate(qs,query,s[i],qs);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        simdgroup_store(ks,a,8);
+        simdgroup_store(qs,b,8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane<8) {
+            for (uint t=0; t<8; ++t) {
+                uint id=(base+t)*32+h;
+                float d=0;
+                if (t<count) {
+                    d=gate[id].y*(v[id*128+col+lane]-block.prefix[t]*a[t*8+lane]);
+                    for (uint r=0; r<t; ++r) d=fma(-block.lower[t*8+r],delta[r*8+lane],d);
+                }
+                delta[t*8+lane]=d;
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 change,causal;
+        simdgroup_load(change,delta,8);
+        simdgroup_load(causal,block.causal,8);
+        auto y=make_filled_simdgroup_matrix<float,8,8>(0.f);
+        simdgroup_multiply_accumulate(y,causal,change,y);
+        simdgroup_store(y,a,8);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j=lane; j<count*8; j+=32)
+            out[((base+j/8)*32+h)*128+col+j%8]=(a[j]+b[j]*block.prefix[j/8])*0.08838834764831845f;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i=0; i<16; ++i) {
+            for (uint j=lane; j<64; j+=32) {
+                uint src=((base+min(j/8,count-1))*16+h%16)*128+i*8+j%8;
+                a[j]=k[src]*block.suffix[j/8];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            simdgroup_float8x8 kt;
+            simdgroup_load(kt,a,8,ulong2(0),true);
+            for (uint e=0;e<2;++e) s[i].thread_elements()[e]*=block.prefix[count-1];
+            simdgroup_multiply_accumulate(s[i],kt,change,s[i]);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (uint i=0; i<16; ++i) simdgroup_store(s[i],state+i*8,128,ulong2(0),true);
+}

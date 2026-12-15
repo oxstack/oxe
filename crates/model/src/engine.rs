@@ -4698,6 +4698,105 @@ impl<'a> Engine<'a> {
         Scope(self.argmax_scopes.clone())
     }
 
+    /// Lend a fresh KV arena to a synchronous prompt executor.
+    /// Only completed, finite results advance the engine. A failed command
+    /// can touch padded V rows used by CPU attention, so clear both planes.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn with_metal_prompt(
+        &mut self,
+        rows: usize,
+        run: impl FnOnce(
+            &Plan,
+            &WeightStore,
+            &mut [u8],
+            &mut [f32],
+            &mut [f32],
+            usize,
+            usize,
+        ) -> Option<u32>,
+    ) -> Option<u32> {
+        let d = &self.plan.desc;
+        if self.pos() != 0
+            || self.shared_prefix
+            || self.mtp.is_some()
+            || self.trace.is_some()
+            || !self.cfg.logits
+            || !(128..=4096).contains(&rows)
+            || !(rows..=32768).contains(&self.n_ctx)
+        {
+            return None;
+        }
+        let base = self._kv_arena.base();
+        let taps = self.hidden_tap_layers();
+        let bytes = match (d.arch.as_str(), self.kv, self.n_att, d.n_embd, d.n_vocab) {
+            ("nanbeige", KvType::KV8, 44, 3072, 166144)
+                if taps.is_empty() || taps == [1, 10, 22, 32, 40] =>
+            {
+                let plane = 44 * 8 * 136 * self.n_ctx;
+                if self.kcache8.ptr != base
+                    || self.vcache8.ptr != base.wrapping_add(plane)
+                    || self.kcache8.len != plane
+                    || self.vcache8.len != plane
+                {
+                    return None;
+                }
+                2 * plane
+            }
+            ("minicpm5_moe", KvType::F16, 28, 2048, 130560)
+                if taps.is_empty() || taps == [1, 7, 13, 19, 25] =>
+            {
+                if !(self.n_ctx..=65536).contains(&self.v_stride) {
+                    return None;
+                }
+                let k = 28 * 256 * self.n_ctx;
+                let v = 28 * 256 * self.v_stride;
+                if self.kcache.ptr.cast::<u8>() != base
+                    || self.vcache.ptr.cast::<u8>() != base.wrapping_add(k * 2)
+                    || self.kcache.len != k
+                    || self.vcache.len != v
+                {
+                    return None;
+                }
+                2 * (k + v)
+            }
+            _ => return None,
+        };
+        if self._kv_arena.len() < bytes {
+            return None;
+        }
+        self.ws.select_streaming(false);
+        self.note_kv(rows);
+        // SAFETY: exclusive engine, no outstanding work. Both checked
+        // planes belong to one mapping, disjoint from taps and logits.
+        let (kv, logits, taps) = unsafe {
+            if self.hidden_tap.is_active() {
+                self.hidden_tap.resize_prefill(rows);
+            }
+            (
+                std::slice::from_raw_parts_mut(base, bytes),
+                self.scratch.logits.at(0, 0..d.n_vocab),
+                &mut *self.hidden_tap.prefill_buf.get(),
+            )
+        };
+        let winner = run(
+            self.plan,
+            self.ws,
+            kv,
+            logits,
+            taps,
+            self.n_ctx,
+            self.v_stride,
+        )
+        .filter(|&t| (t as usize) < d.n_vocab && logits.iter().all(|v| v.is_finite()));
+        if winner.is_some() {
+            self.pos.store(rows, Relaxed);
+            self.pend[2].store(0, Relaxed);
+        } else {
+            kv.fill(0);
+        }
+        winner
+    }
+
     /// Full logits of the last step (lane 0; empty unless `cfg.logits`).
     pub fn logits(&self) -> &[f32] {
         self.logits_lane(0)

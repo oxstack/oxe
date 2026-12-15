@@ -1423,6 +1423,7 @@ dependencies = [
  "libc",
  "model",
  "multer",
+ "oxe-metal",
  "oxe-supervisor",
  "oxn",
  "qwen4exp",
