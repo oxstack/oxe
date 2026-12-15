@@ -45,6 +45,16 @@ impl Linears for Stream<'_, '_> {
         let mut packed = None;
         for (&kind, out) in kinds.iter().zip(outs) {
             let m = self.w.layers[layer].mat(kind);
+            // Only the approximate CpuAuto stream reaches this branch.
+            // CpuF32 and the explicit device backend keep their arithmetic.
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if self.device.is_none()
+                && matches!(kind, Kind::Gate | Kind::Up)
+                && oxe_ane::enabled()
+                && apple::project(m, x, n, out)
+            {
+                continue;
+            }
             if let Some(dev) = &self.device {
                 let name = format!("blk.{layer}.{}", kind.gguf());
                 let mut dev = dev.lock().map_err(|_| "encoder device unavailable")?;
@@ -241,3 +251,6 @@ fn shared_input_panels_match_static_shards() {
         }
     }
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple;

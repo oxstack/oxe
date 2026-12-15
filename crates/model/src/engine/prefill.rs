@@ -3265,7 +3265,7 @@ impl<'a> Engine<'a> {
     // sum-of-squares pass. Final-layer cropping/replay must see finalized x1.
     fn defer_residual(&self, l: usize, n: usize) -> bool {
         #[cfg(feature = "llm-vulkan")]
-        if self.vk_layer(l).is_some() {
+        if self.comparison_ffn(l).is_some() {
             return false;
         }
         let d = &self.plan.desc;
@@ -6827,7 +6827,7 @@ impl<'a> Engine<'a> {
         let ff = d.ff_dense;
 
         #[cfg(feature = "llm-vulkan")]
-        if let Some(v) = self.vk_layer(l).filter(|_| n <= 512) {
+        if let Some(v) = self.comparison_ffn(l).filter(|_| n <= 512) {
             self.pf_norm_act(
                 ctx,
                 pf,
@@ -6846,17 +6846,17 @@ impl<'a> Engine<'a> {
                 unsafe {
                     let span = rows.r0 * de..(rows.r0 + n) * de;
                     let out = pf.x.s(span.clone());
-                    let ok = v.dense(l, pf.xn.s(0..n * de), out, n);
+                    let ok = v.project(l, pf.xn.s(0..n * de), out, n);
                     if ok {
                         for (y, a) in out.iter_mut().zip(pf.x1.s(span)) {
                             *y += *a;
                         }
                     }
-                    v.ok.store(ok, std::sync::atomic::Ordering::Release);
+                    v.success().store(ok, std::sync::atomic::Ordering::Release);
                 }
             }
             self.bar(ctx, pf, PH_MOE_SUM_RESIDUAL);
-            if v.ok.load(std::sync::atomic::Ordering::Acquire) {
+            if v.success().load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
         }

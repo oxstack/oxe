@@ -1553,6 +1553,8 @@ pub struct Engine<'a> {
     ordered_routers: Vec<Option<kernels_sys::ordered::Router>>,
     #[cfg(feature = "llm-vulkan")]
     vulkan: Option<Box<vulkan::Backend>>,
+    #[cfg(all(feature = "llm-vulkan", target_os = "linux"))]
+    ane_ffn: Option<Box<vulkan::AneFfn>>,
     #[cfg(feature = "hyperdrive")]
     gpu: crate::hyperdrive::Target,
     planes: std::sync::OnceLock<PlaneHead>,
@@ -2661,6 +2663,8 @@ impl<'a> Engine<'a> {
             moe_fused: moe_fused_default(),
             #[cfg(feature = "llm-vulkan")]
             vulkan: None,
+            #[cfg(all(feature = "llm-vulkan", target_os = "linux"))]
+            ane_ffn: None,
             verify_panels: std::env::var("OXE_VERIFY_PANELS").as_deref() == Ok("1"),
             #[cfg(feature = "hyperdrive")]
             gpu: crate::hyperdrive::Target::new(),
