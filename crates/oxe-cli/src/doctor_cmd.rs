@@ -1,0 +1,466 @@
+//! Read-only host and router diagnostics. Never load a model or forward credentials.
+use crate::models_cmd::{default_config_path, Config};
+use serde::Serialize;
+use serde_json::Value;
+#[cfg(any(target_os = "linux", test))]
+use std::path::Path;
+use std::{
+    env,
+    fmt::Write as _,
+    io::Read,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[derive(Default, Serialize)]
+struct Service {
+    state: String,
+    swap_current: Option<String>,
+    swap_max: Option<String>,
+    update_timer: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Model {
+    id: String,
+    kind: String,
+    context_window: Option<u64>,
+}
+
+#[derive(Default, Serialize)]
+struct Report {
+    os: String,
+    arch: String,
+    cores: usize,
+    ram_total: Option<u64>,
+    ram_available: Option<u64>,
+    features: Vec<String>,
+    accelerators: std::collections::BTreeMap<String, bool>,
+    service: Service,
+    listen: String,
+    health: bool,
+    models: Option<Vec<Model>>,
+    tips: Vec<String>,
+}
+
+fn command(name: &str, args: &[&str]) -> Option<String> {
+    // A stalled user bus or graphics driver must not hang the report.
+    let mut child = Command::new(name)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        stdout.take(512 << 10).read_to_string(&mut output).ok()?;
+        Some(output.trim().to_owned())
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return reader.join().ok()?,
+            Ok(Some(_)) => return None,
+            Ok(None) if start.elapsed() < Duration::from_millis(150) => {
+                std::thread::sleep(Duration::from_millis(3))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn service() -> Service {
+    let s = command(
+        "systemctl",
+        &[
+            "--user",
+            "show",
+            "oxe.service",
+            "-p",
+            "ActiveState,MemorySwapCurrent,MemorySwapMax",
+        ],
+    )
+    .unwrap_or_default();
+    let field = |key: &str| {
+        s.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(String::from)
+    };
+    Service {
+        state: field("ActiveState=").unwrap_or("unknown".into()),
+        swap_current: field("MemorySwapCurrent="),
+        swap_max: field("MemorySwapMax="),
+        update_timer: Some(
+            command("systemctl", &["--user", "is-active", "oxe-update.timer"])
+                .unwrap_or("inactive or unavailable".into()),
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn service() -> Service {
+    let state = command("launchctl", &["list"])
+        .map(|list| {
+            list.lines()
+                .find(|l| {
+                    l.split_whitespace().last().is_some_and(|label| {
+                        label.split('.').any(|part| part == "oxe") && !label.contains("update")
+                    })
+                })
+                .map_or("not loaded", |line| {
+                    if line.starts_with('-') {
+                        "idle"
+                    } else {
+                        "running"
+                    }
+                })
+        })
+        .unwrap_or("unknown");
+    Service {
+        state: state.into(),
+        ..Default::default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hardware(r: &mut Report) {
+    let info = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let flags = info
+        .lines()
+        .find(|s| s.starts_with("Features"))
+        .unwrap_or_default();
+    for (flag, label) in [
+        ("asimddp", "DotProd"),
+        ("i8mm", "I8MM"),
+        ("bf16", "BF16"),
+        ("sme2", "SME2"),
+    ] {
+        if flags.split_whitespace().any(|v| v == flag) {
+            r.features.push(label.into());
+        }
+    }
+    let mut dirs: Vec<_> = env::var("DSP_LIBRARY_PATH")
+        .unwrap_or_default()
+        .split([';', ':'])
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    dirs.extend([
+        "/usr/lib/oxe/dsp".into(),
+        "/usr/share/qcom/hexagon/v73".into(),
+    ]);
+    if let Some(home) = env::var_os("HOME") {
+        dirs.push(Path::new(&home).join(".local/lib/oxe/dsp"));
+    }
+    if let Ok(exe) = env::current_exe() {
+        dirs.push(exe.with_file_name("dsp"));
+    }
+    r.accelerators.insert(
+        "Hexagon v73 CDSP (/dev/fastrpc-cdsp)".into(),
+        Path::new("/dev/fastrpc-cdsp").exists(),
+    );
+    r.accelerators.insert(
+        "liboxn_skel_v73.so".into(),
+        dirs.iter().any(|p| p.join("liboxn_skel_v73.so").is_file()),
+    );
+    if let Some(info) = command("vulkaninfo", &["--summary"]) {
+        r.accelerators
+            .insert("Vulkan".into(), info.contains("deviceName"));
+    } else {
+        let icd = ["/etc/vulkan/icd.d", "/usr/share/vulkan/icd.d"]
+            .iter()
+            .any(|p| {
+                std::fs::read_dir(p).is_ok_and(|entries| {
+                    entries
+                        .flatten()
+                        .any(|e| e.path().extension().is_some_and(|x| x == "json"))
+                })
+            });
+        r.accelerators.insert(
+            "Vulkan (ICD and render node)".into(),
+            icd && Path::new("/dev/dri/renderD128").exists(),
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn hardware(r: &mut Report) {
+    for flag in ["DotProd", "I8MM", "BF16", "SME2"] {
+        if command("sysctl", &["-n", &format!("hw.optional.arm.FEAT_{flag}")]).as_deref()
+            == Some("1")
+        {
+            r.features.push(flag.into());
+        }
+    }
+    r.accelerators.insert(
+        "Metal".into(),
+        command("ioreg", &["-r", "-c", "IOAccelerator", "-d", "1"]).is_some_and(|v| !v.is_empty()),
+    );
+}
+
+fn config_tips(cfg: &Config) -> Vec<String> {
+    let mut tips = Vec::new();
+    for (id, m) in &cfg.models {
+        if m.image() || m.audio_kind().is_some() {
+            continue;
+        }
+        if m.arguments
+            .windows(2)
+            .any(|p| p[0] == "--ctx-checkpoints" && p[1].parse::<usize>().is_ok_and(|n| n < 8))
+        {
+            tips.push(format!("{id} uses fewer than 8 checkpoints. Consider --ctx-checkpoints 8 if memory permits."));
+        }
+        if m.context_window > 65536
+            && (id.to_lowercase().contains("qwen4") || m.arguments.iter().any(|s| s == "qwen4"))
+            && !cfg.environment.contains_key("OXE_QWEN4_NVME_KV")
+        {
+            tips.push(format!("{id} has no explicit OXE_QWEN4_NVME_KV. Check free disk space for Linux auto paging or set it to off."));
+        }
+    }
+    tips
+}
+
+fn router(listen: &str) -> (bool, Option<Vec<Model>>) {
+    let Ok(mut addr) = listen.parse::<std::net::SocketAddr>() else {
+        return (false, None);
+    };
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_millis(350)))
+        .build()
+        .new_agent();
+    let health = agent
+        .get(format!("http://{addr}/health"))
+        .call()
+        .is_ok_and(|r| r.status().is_success());
+    let models = (|| {
+        let body = agent
+            .get(format!("http://{addr}/v1/models"))
+            .call()
+            .ok()?
+            .body_mut()
+            .with_config()
+            .limit(1 << 20)
+            .read_to_string()
+            .ok()?;
+        let catalog: Value = serde_json::from_str(&body).ok()?;
+        catalog["data"]
+            .as_array()?
+            .iter()
+            .map(|m| {
+                Some(Model {
+                    id: m["id"].as_str()?.into(),
+                    kind: m["kind"].as_str().unwrap_or("text").into(),
+                    context_window: m["context_window"]
+                        .as_u64()
+                        .or_else(|| m["context_length"].as_u64()),
+                })
+            })
+            .collect()
+    })();
+    (health, models)
+}
+
+fn human(r: &Report) -> String {
+    let gib = |n: Option<u64>| {
+        n.map_or("unknown".into(), |n| {
+            format!("{:.1} GiB", n as f64 / 1073741824.)
+        })
+    };
+    let yes = |v| if v { "yes" } else { "no" };
+    let mut s = format!(
+        "{} {} · {} cores · {} RAM ({} available)\n",
+        r.os,
+        r.arch,
+        r.cores,
+        gib(r.ram_total),
+        gib(r.ram_available)
+    );
+    if !r.features.is_empty() {
+        writeln!(s, "CPU  {}", r.features.join("  ")).unwrap();
+    }
+    for (name, ok) in &r.accelerators {
+        writeln!(s, "{name}  {}", yes(*ok)).unwrap();
+    }
+    let svc = &r.service;
+    writeln!(
+        s,
+        "{}  {}",
+        if r.os == "macos" {
+            "oxe LaunchAgent"
+        } else {
+            "oxe.service"
+        },
+        svc.state
+    )
+    .unwrap();
+    if let Some(t) = &svc.update_timer {
+        writeln!(
+            s,
+            "MemorySwapCurrent  {}  MemorySwapMax  {}\noxe-update.timer  {t}",
+            svc.swap_current.as_deref().unwrap_or("unknown"),
+            svc.swap_max.as_deref().unwrap_or("unknown")
+        )
+        .unwrap();
+    }
+    writeln!(
+        s,
+        "{}  /health {}  /v1/models {}",
+        r.listen,
+        yes(r.health),
+        yes(r.models.is_some())
+    )
+    .unwrap();
+    for m in r.models.iter().flatten() {
+        writeln!(
+            s,
+            "  {}  {}  {}",
+            m.id,
+            m.kind,
+            m.context_window
+                .map_or("—".into(), |v| format!("{v} tokens"))
+        )
+        .unwrap();
+    }
+    for tip in &r.tips {
+        writeln!(s, "Tip  {tip}").unwrap();
+    }
+    s
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    const HELP: &str = "usage: oxe doctor [--json]";
+    let json = match args {
+        [] => false,
+        [arg] if arg == "--json" => true,
+        [arg] if arg == "-h" || arg == "--help" => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        _ => return Err(HELP.into()),
+    };
+    let path = default_config_path();
+    let mut cfg = Config::empty(path.clone());
+    let mut tips = Vec::new();
+    if path.exists() {
+        match Config::load(&path) {
+            Ok(mut c) => {
+                if let Ok(mode) = env::var("OXE_QWEN4_NVME_KV") {
+                    c.environment
+                        .entry("OXE_QWEN4_NVME_KV".into())
+                        .or_insert(mode);
+                }
+                tips = config_tips(&c);
+                cfg = c;
+            }
+            Err(e) => tips.push(format!(
+                "Fix {} ({})",
+                path.display(),
+                e.lines().next().unwrap_or("invalid config")
+            )),
+        }
+    }
+    let listen = cfg.listen;
+    let address = listen.clone();
+    let probe = std::thread::spawn(move || router(&address));
+    let svc = std::thread::spawn(service);
+    let (ram_total, ram_available) = server::cache::meminfo();
+    let mut r = Report {
+        os: env::consts::OS.into(),
+        arch: env::consts::ARCH.into(),
+        cores: std::thread::available_parallelism().map_or(0, usize::from),
+        ram_total,
+        ram_available,
+        listen,
+        tips,
+        ..Default::default()
+    };
+    hardware(&mut r);
+    r.service = svc.join().unwrap_or_default();
+    (r.health, r.models) = probe.join().unwrap_or_default();
+    if r.service
+        .swap_max
+        .as_deref()
+        .is_some_and(|s| s != "0" && s != "[not set]")
+    {
+        r.tips
+            .push("Swap allowed. Set MemorySwapMax=0 in the oxe.service override.".into());
+    }
+    if !env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .any(|dir| dir.join("gh").is_file())
+    {
+        r.tips
+            .push("Install gh for provenance-verified updates.".into());
+    }
+    if r.service.update_timer.as_deref() == Some("inactive or unavailable") {
+        r.tips
+            .push("For automatic updates, check systemctl --user status oxe-update.timer.".into());
+    }
+    if json {
+        println!("{}", serde_json::to_string(&r).map_err(|e| e.to_string())?);
+    } else {
+        print!("{}", human(&r));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn offline_report_formats() {
+        let r = Report {
+            cores: 8,
+            models: Some(vec![Model {
+                id: "demo".into(),
+                kind: "text".into(),
+                context_window: Some(4096),
+            }]),
+            ..Default::default()
+        };
+        assert!(human(&r).contains("demo  text  4096 tokens"));
+        let j = serde_json::to_value(r).unwrap();
+        assert_eq!(j["cores"], 8);
+        assert_eq!(j["models"][0]["context_window"], 4096);
+        assert_eq!(j["health"], false);
+    }
+    #[test]
+    fn config_warnings() {
+        let mut c = Config::parse(
+            Path::new("models.toml"),
+            r#"
+[models.qwen4]
+model="/demo"
+arguments=["--ctx-checkpoints","2"]
+context_window=131072
+max_output=1024
+[models.qwen4.allocation_budget]
+kv_bytes_per_position=11520
+scratch_bytes=1
+mtp_state_bytes=0
+margin_bytes=1
+"#,
+        )
+        .unwrap();
+        assert_eq!(config_tips(&c).len(), 2);
+        c.environment
+            .insert("OXE_QWEN4_NVME_KV".into(), "auto".into());
+        c.models.get_mut("qwen4").unwrap().arguments[1] = "8".into();
+        assert!(config_tips(&c).is_empty());
+    }
+}

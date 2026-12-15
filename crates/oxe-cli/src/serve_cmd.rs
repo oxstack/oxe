@@ -1789,7 +1789,44 @@ struct Host {
 }
 
 impl Host {
-    fn new(cfg: Config) -> Result<Host, String> {
+    fn new(mut cfg: Config) -> Result<Host, String> {
+        // Unlike mode aliases, a different context needs its own launch and lifecycle identity.
+        let mut sisters = BTreeSet::new();
+        let parents: Vec<_> = cfg
+            .models
+            .iter()
+            .filter(|(_, m)| m.long_ctx_1m)
+            .map(|(id, m)| (format!("{id}:1m"), m.clone()))
+            .collect();
+        for (id, mut sister) in parents {
+            sister.long_ctx_1m = false;
+            sister.fast_alias = None;
+            sister.fast_mode = false;
+            sister.turbo_alias = None;
+            sister.turbo_mode = false;
+            let ctx: u32 = 1_048_576;
+            // Qwen4 workspace grows by 2048 bytes per padded position (admission_cmd).
+            let extra = ctx.saturating_sub(sister.context_window);
+            sister.allocation_budget.scratch_bytes = sister
+                .allocation_budget
+                .scratch_bytes
+                .checked_add(u64::from(extra) * 2048)
+                .ok_or("1M workspace overflow")?;
+            sister.context_window = ctx;
+            if let Some(i) = sister
+                .arguments
+                .iter()
+                .position(|v| matches!(v.as_str(), "--ctx-size" | "-c"))
+            {
+                sister
+                    .arguments
+                    .drain(i..(i + 2).min(sister.arguments.len()));
+            }
+            sisters.insert(id.clone());
+            if cfg.models.insert(id.clone(), sister).is_some() {
+                return Err(format!("duplicate model {id}"));
+            }
+        }
         let binary = match &cfg.binary {
             Some(binary) => binary.clone(),
             None => std::env::current_exe()
@@ -1852,6 +1889,9 @@ impl Host {
             "OXN_ATTENDED",
             "FASTRPC_LIB",
             "DSP_LIBRARY_PATH",
+            "OXE_QWEN4_NVME_KV",
+            "OXE_QWEN4_NVME_KV_CACHE_MB",
+            "OXE_QWEN4_KV_PAGE_DIR",
         ] {
             if let Some(value) = std::env::var_os(key).and_then(|v| v.into_string().ok()) {
                 base_environment.insert(key.to_string(), value);
@@ -1881,12 +1921,16 @@ impl Host {
                 route_base.insert(ta.clone(), id.clone());
                 turbo_aliases.insert(ta.clone());
             }
+            let mut environment = base_environment.clone();
+            if sisters.contains(id) {
+                environment.insert("OXE_QWEN4_NVME_KV".into(), "on".into());
+            }
             let (model, endpoint, auth) = prepare_model(
                 id,
                 model,
                 fast_alias.as_deref(),
                 &binary,
-                &base_environment,
+                &environment,
                 &run_dir,
                 cfg.startup_timeout_seconds,
             )?;
@@ -1973,7 +2017,7 @@ impl Host {
                 json!({"image_generation":true})
             } else {
                 text.push(id);
-                json!({"text":true,"prefill_only":true,"snapshot_hint":server::cache::MAX_SNAP,"hint_clear":true})
+                json!({"text":true,"prefill_only":true,"cache_warming":true,"snapshot_hint":server::cache::MAX_SNAP,"hint_clear":true})
             };
             limits.insert(id.to_owned(),json!({"context_window":row["context_window"],"max_output":row["max_output"],"capabilities":caps}));
         }
@@ -2011,7 +2055,7 @@ impl Host {
             "active_model":audio_active.as_deref().or_else(||resident.filter(|_|sleeping.is_none())),"audio_active":audio_active,"hibernated_models":hibernated,
             "active_requests":self.gate.active().max(server::http::admissions()),
             "model_limits":limits,"queued_requests":self.gate.waiting(),
-            "oxe_hints":{"protocol_version":1,"prefill_only":!text.is_empty(),"hint_clear":!text.is_empty(),
+            "oxe_hints":{"protocol_version":1,"prefill_only":!text.is_empty(),"cache_warming":!text.is_empty(),"hint_clear":!text.is_empty(),
             "snapshot_keep":if text.is_empty(){0}else{server::cache::MAX_SNAP},
             "text_models":text,"image_models":images,"audio_models":audio}})
     }
@@ -2386,6 +2430,44 @@ fn describe(status: &oxe_supervisor::lifecycle::Status<'_>) -> String {
     }
 }
 
+fn required_memory(
+    model: &ModelConfig,
+    weights: u64,
+    qwen4: bool,
+    env: &BTreeMap<String, String>,
+) -> Result<u64, String> {
+    let mut budget = model.allocation_budget;
+    let context = model.context_window;
+    let mode = gguf::qwen4::parse_nvme_kv_mode(env.get("OXE_QWEN4_NVME_KV").map(String::as_str));
+    if qwen4 && mode.active(context as usize) {
+        let cache = gguf::qwen4::nvme_cache_bytes(
+            env.get("OXE_QWEN4_NVME_KV_CACHE_MB").map(String::as_str),
+        ) as u64;
+        let capacity = u64::from(context).div_ceil(256) * 256;
+        // One pooled F16 key per four positions in each of ten layers.
+        // Keep a 64 MiB allowance for page tables, DMA and indexer tails.
+        let resident = cache
+            .checked_add(64 << 20)
+            .and_then(|n| n.checked_add(capacity * 640))
+            .ok_or("paged KV budget overflow")?;
+        // The pager allocates the full Clock arena even when it exceeds unpaged KV.
+        budget.kv_bytes_per_position = 0;
+        budget.scratch_bytes = budget
+            .scratch_bytes
+            .checked_add(resident)
+            .ok_or("paged scratch overflow")?;
+    }
+    if !model.image() && !model.arguments.iter().any(|a| a == "--session-ram-bytes") {
+        budget.scratch_bytes = budget
+            .scratch_bytes
+            .checked_add(server::cache::default_session_ram_bytes(
+                server::cache::meminfo().0,
+            ))
+            .ok_or("session budget overflow")?;
+    }
+    admission::required(&budget.to_json(), context, weights).map_err(|e| e.to_string())
+}
+
 fn prepare_model(
     id: &str,
     model: &ModelConfig,
@@ -2433,12 +2515,8 @@ fn prepare_model(
     } else {
         weights.len()
     };
-    let required = admission::required(
-        &model.allocation_budget.to_json(),
-        model.context_window,
-        resident_bytes,
-    )
-    .map_err(|error| format!("models.{id}: {error}"))?;
+    let required = required_memory(model, resident_bytes, qwen4, environment)
+        .map_err(|error| format!("models.{id}: {error}"))?;
     let mut arguments: Vec<OsString> = model.arguments.iter().map(OsString::from).collect();
     admission::bind_context(&mut arguments, model.context_window)
         .map_err(|error| format!("models.{id}: {error}"))?;
@@ -2714,6 +2792,102 @@ mod tests {
         assert!(env_cpu.is_empty());
     }
 
+    fn long_context_config() -> crate::models_cmd::Config {
+        use crate::models_cmd::Config;
+        let file = std::env::current_exe().unwrap();
+        Config::parse(
+            std::path::Path::new("models.toml"),
+            &format!(
+                r#"
+binary = {file:?}
+[models.demo]
+model = {file:?}
+arguments = ["--engine","stub","-c","4096","--session-ram-bytes","0"]
+context_window = 4096
+max_output = 1024
+long_ctx_1m = true
+[models.demo.allocation_budget]
+kv_bytes_per_position = 11520
+scratch_bytes = 0
+mtp_state_bytes = 0
+margin_bytes = 1
+"#
+            ),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn long_context_sister_has_its_own_launch_and_paged_budget() {
+        use crate::models_cmd::Config;
+        let path = std::path::Path::new("models.toml");
+        let cfg = Config::parse(path, &long_context_config().to_toml()).unwrap();
+        let collision = cfg.to_toml().replace(
+            "long_ctx_1m = true",
+            "long_ctx_1m = true\nfast_alias = \"demo:1m\"",
+        );
+        assert!(Config::parse(path, &collision)
+            .unwrap_err()
+            .contains("collides"));
+        let host = super::Host::new(cfg).unwrap();
+        let id = "demo:1m";
+        assert_eq!(host.resolve_base(id), Some(id));
+        assert_eq!(
+            host.discovery()["model_limits"][id]["context_window"],
+            1048576
+        );
+        assert_eq!(
+            host.discovery()["model_limits"][id]["capabilities"]["prefill_only"],
+            true
+        );
+        let launch = &host.models[id].config;
+        assert!(launch
+            .arguments
+            .windows(2)
+            .any(|a| a[0] == "--ctx-size" && a[1] == "1048576"));
+        assert_eq!(
+            launch.environment[std::ffi::OsStr::new("OXE_QWEN4_NVME_KV")],
+            "on"
+        );
+        let mut m = host.cfg.models[id].clone();
+        let fixed = m.allocation_budget.scratch_bytes + 1;
+        let cost = |m: &crate::models_cmd::ModelConfig, mode: &str, mb: &str| {
+            super::required_memory(
+                m,
+                0,
+                true,
+                &std::collections::BTreeMap::from([
+                    ("OXE_QWEN4_NVME_KV".into(), mode.into()),
+                    ("OXE_QWEN4_NVME_KV_CACHE_MB".into(), mb.into()),
+                ]),
+            )
+            .unwrap()
+                - fixed
+        };
+        assert_eq!(cost(&m, "auto", ""), (256 + 64 + 640) << 20);
+        assert_eq!(cost(&m, "on", "128"), (128 + 64 + 640) << 20);
+        assert_eq!(cost(&m, "off", ""), 11520u64 << 20);
+        m.context_window = 65536;
+        assert_eq!(cost(&m, "auto", ""), 65536 * 11520);
+    }
+
+    #[test]
+    fn qwen4_paged_budget_charges_the_full_cache_even_when_larger_than_unpaged_kv() {
+        let mut model = long_context_config().models["demo"].clone();
+        model.context_window = 131_072;
+        let cost = |mode: &str| {
+            let env = std::collections::BTreeMap::from([
+                ("OXE_QWEN4_NVME_KV".into(), mode.into()),
+                ("OXE_QWEN4_NVME_KV_CACHE_MB".into(), "2048".into()),
+            ]);
+            super::required_memory(&model, 0, true, &env).unwrap()
+                - model.allocation_budget.margin_bytes
+        };
+        // Q8 K/V versus the Clock arena, pooled indexer and pager overhead.
+        assert_eq!(cost("off"), 1440 << 20);
+        assert_eq!(cost("on"), (2048u64 + 80 + 64) << 20);
+    }
+
     #[test]
     fn fast_alias_maps_to_base_id_advertises_both_and_passes_cli_flag() {
         use super::Host;
@@ -2744,6 +2918,7 @@ mod tests {
                 },
                 fast_alias: None,
                 fast_mode: true,
+                long_ctx_1m: false,
                 turbo_alias: None,
                 turbo_mode: false,
             },
@@ -2810,6 +2985,7 @@ mod tests {
                 },
                 fast_alias: None,
                 fast_mode: true,
+                long_ctx_1m: false,
                 turbo_alias: None,
                 turbo_mode: true,
             },
@@ -3101,6 +3277,7 @@ mod tests {
                 },
                 fast_alias: None,
                 fast_mode: false,
+                long_ctx_1m: false,
                 turbo_alias: None,
                 turbo_mode: false,
             },

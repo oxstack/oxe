@@ -450,7 +450,7 @@ impl<E: Engine> State<E> {
             "engine_status": self.cfg.engine_status.clone().unwrap_or(Json::Null),
             // v0.2.0: the request hints this server implements (a client sends H4 / H6 only when listed)
             // `sampling`: the OpenAI sampler fields this server applies (others are refused or ignored)
-            "oxe_hints": {"snapshot_keep": crate::cache::MAX_SNAP, "prefill_only": true, "hint_clear": true,
+            "oxe_hints": {"snapshot_keep": crate::cache::MAX_SNAP, "prefill_only": true, "cache_warming": true, "hint_clear": true,
                           "sampling": ["presence_penalty", "frequency_penalty", "logit_bias"], "count_only": true},
             // speculative decoding in effect: {"active": "draft-mtp"|"lookup"|"none", "depth",
             // "requested", "fallback": why a requested draft-mtp is not running, else null}

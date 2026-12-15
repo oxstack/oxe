@@ -2660,7 +2660,6 @@ impl<S> PrefixCache<S> {
     /// Load parked session `taken` and resume it at `pos` (its length or one of its checkpoints).
     /// For radix-backed sessions, performs a fast CoW fork: skips full KV blocks already live in
     /// the engine and loads only divergent KV blocks plus the recurrent/draft snapshot.
-    #[expect(clippy::needless_range_loop)]
     fn unpark<E: Engine<Snapshot = S>>(
         &mut self,
         eng: &mut E,
@@ -2694,8 +2693,7 @@ impl<S> PrefixCache<S> {
                 self.radix.cow_blocks_skipped += skip as u64;
                 self.radix.cow_blocks_loaded += (n_full - skip) as u64;
 
-                for k in skip..n_full {
-                    let (_, _, _, ref arc, _) = taken.blocks[k];
+                for (k, (_, _, _, arc, _)) in taken.blocks.iter().enumerate().skip(skip) {
                     let a = k * RADIX_BLOCK;
                     let b = a + RADIX_BLOCK;
                     if let Err(e) = eng.kv_rows_load(a, b, &mut &arc[..]) {
@@ -2919,6 +2917,33 @@ impl<S> PrefixCache<S> {
             bytes,
         });
         Ok(())
+    }
+}
+
+/// `(MemTotal, MemAvailable)` in bytes from /proc/meminfo; `None` where it cannot be read.
+#[cfg(target_os = "macos")]
+pub fn meminfo() -> (Option<u64>, Option<u64>) {
+    (sched::physical_memory(), sched::available_memory().ok())
+}
+#[cfg(target_os = "linux")]
+pub fn meminfo() -> (Option<u64>, Option<u64>) {
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|r| r.trim().strip_suffix("kB"))
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .map(|k| k * 1024)
+    };
+    (field("MemTotal:"), field("MemAvailable:"))
+}
+
+/// Budget for inactive sessions when no explicit byte count was supplied.
+pub fn default_session_ram_bytes(total: Option<u64>) -> u64 {
+    match total.unwrap_or(0) >> 30 {
+        24.. => 512 << 20,
+        16.. => 256 << 20,
+        _ => 0,
     }
 }
 

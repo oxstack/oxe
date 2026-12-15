@@ -905,7 +905,7 @@ async fn no_hint_no_change() {
     };
     assert_eq!(
         props["oxe_hints"],
-        json!({"snapshot_keep": 2, "prefill_only": true, "hint_clear": true,
+        json!({"snapshot_keep": 2, "prefill_only": true, "cache_warming": true, "hint_clear": true,
                                           "sampling": ["presence_penalty", "frequency_penalty", "logit_bias"], "count_only": true})
     );
     // H5: the turn label as the ledger keeps it

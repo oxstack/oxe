@@ -270,7 +270,10 @@ fn admission_launch_carries_cache_capacity_and_counts_session_ram() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(ram > 0, "the native launch must give parked sessions RAM");
+    assert_eq!(
+        ram,
+        server::cache::default_session_ram_bytes(server::cache::meminfo().0)
+    );
     assert_eq!(num(&r["launch"]["session_ram_bytes"]), ram);
     // the session RAM is in the budget: with it switched off the scratch term is smaller by exactly it
     let off = report(&path, &["--ctx", "1024", "--session-ram-bytes", "0"]);
