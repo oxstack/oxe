@@ -1,4 +1,4 @@
-//! Private full-forward experiment. Only two fixed GGUF geometries are admitted.
+//! Experimental full-forward graph and coherent CPU prompt handoff. Only two fixed GGUF geometries are admitted.
 //! The streamed MiniCPM5 experiment also reads route IDs to stage selected experts.
 use crate::spirv_jit::*;
 use ash::{vk, Device, Entry, Instance};
@@ -43,6 +43,7 @@ struct Gpu {
     limit: u64,
     budget: u64,
     width: u32,
+    exportable: bool,
     cooperative: bool,
     buffers: Vec<Buffer>,
     pipelines: HashMap<Op, vk::Pipeline>,
@@ -135,51 +136,75 @@ impl Gpu {
             let queues = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
                 .queue_priorities(&[1.])];
-            let extensions = [ash::khr::cooperative_matrix::NAME.as_ptr()];
+            let available = i.enumerate_device_extension_properties(p)?;
+            let supports = |name| {
+                available
+                    .iter()
+                    .any(|x| x.extension_name_as_c_str().ok() == Some(name))
+            };
+            let mut extensions = Vec::new();
+            let dma = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+            let exportable = cfg!(target_os = "linux")
+                && supports(ash::khr::external_memory_fd::NAME)
+                && supports(ash::ext::external_memory_dma_buf::NAME)
+                && {
+                    let mut props = vk::ExternalBufferProperties::default();
+                    i.get_physical_device_external_buffer_properties(
+                        p,
+                        &vk::PhysicalDeviceExternalBufferInfo::default()
+                            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                            .handle_type(dma),
+                        &mut props,
+                    );
+                    props
+                        .external_memory_properties
+                        .external_memory_features
+                        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+                };
+            if exportable {
+                extensions.extend([
+                    ash::khr::external_memory_fd::NAME.as_ptr(),
+                    ash::ext::external_memory_dma_buf::NAME.as_ptr(),
+                ]);
+            }
             let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             let mut memory = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
-            let cooperative = width == 32
-                && i.enumerate_device_extension_properties(p)?.iter().any(|x| {
-                    x.extension_name_as_c_str().ok() == Some(ash::khr::cooperative_matrix::NAME)
-                })
-                && {
-                    i.get_physical_device_features2(
-                        p,
-                        &mut vk::PhysicalDeviceFeatures2::default()
-                            .push_next(&mut matrix)
-                            .push_next(&mut memory),
-                    );
-                    let mut props = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
-                    i.get_physical_device_properties2(
-                        p,
-                        &mut vk::PhysicalDeviceProperties2::default().push_next(&mut props),
-                    );
-                    matrix.cooperative_matrix != 0
-                        && memory.vulkan_memory_model != 0
-                        && props.cooperative_matrix_supported_stages.contains(STAGE)
-                        && ash::khr::cooperative_matrix::Instance::new(&ctx._loader, i)
-                            .get_physical_device_cooperative_matrix_properties(p)?
-                            .iter()
-                            .any(|m| {
-                                m.scope == vk::ScopeKHR::SUBGROUP
-                                    && [m.m_size, m.n_size, m.k_size] == [8; 3]
-                                    && [m.a_type, m.b_type, m.c_type, m.result_type]
-                                        == [vk::ComponentTypeKHR::FLOAT32; 4]
-                                    && m.saturating_accumulation == 0
-                            })
-                };
+            let cooperative = width == 32 && supports(ash::khr::cooperative_matrix::NAME) && {
+                i.get_physical_device_features2(
+                    p,
+                    &mut vk::PhysicalDeviceFeatures2::default()
+                        .push_next(&mut matrix)
+                        .push_next(&mut memory),
+                );
+                let mut props = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
+                i.get_physical_device_properties2(
+                    p,
+                    &mut vk::PhysicalDeviceProperties2::default().push_next(&mut props),
+                );
+                matrix.cooperative_matrix != 0
+                    && memory.vulkan_memory_model != 0
+                    && props.cooperative_matrix_supported_stages.contains(STAGE)
+                    && ash::khr::cooperative_matrix::Instance::new(&ctx._loader, i)
+                        .get_physical_device_cooperative_matrix_properties(p)?
+                        .iter()
+                        .any(|m| {
+                            m.scope == vk::ScopeKHR::SUBGROUP
+                                && [m.m_size, m.n_size, m.k_size] == [8; 3]
+                                && [m.a_type, m.b_type, m.c_type, m.result_type]
+                                    == [vk::ComponentTypeKHR::FLOAT32; 4]
+                                && m.saturating_accumulation == 0
+                        })
+            };
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
             let mut matrix =
                 vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
             let mut memory =
                 vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
             if cooperative {
-                info = info
-                    .enabled_extension_names(&extensions)
-                    .push_next(&mut matrix)
-                    .push_next(&mut memory);
+                extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+                info = info.push_next(&mut matrix).push_next(&mut memory);
             }
-            let device = i.create_device(p, &info, None)?;
+            let device = i.create_device(p, &info.enabled_extension_names(&extensions), None)?;
             let queue = device.get_device_queue(family, 0);
             let mut g = Self {
                 queries: Default::default(),
@@ -191,6 +216,7 @@ impl Gpu {
                 queue,
                 mem,
                 width,
+                exportable,
                 cooperative,
                 limit,
                 budget,
@@ -251,6 +277,12 @@ impl Gpu {
         }
     }
     fn alloc(&mut self, size: u64, init: Option<&[u8]>) -> Result<usize> {
+        self.alloc_buffer(size, init, false)
+    }
+    fn alloc_buffer(&mut self, size: u64, init: Option<&[u8]>, export: bool) -> Result<usize> {
+        if export && !self.exportable {
+            return Err("streamed handoff requires DMA-BUF export".into());
+        }
         if size > self.limit || size == 0 || !size.is_multiple_of(4) || self.buffers.len() >= 512 {
             return Err(format!("unsupported storage size {size}, limit {}", self.limit).into());
         }
@@ -263,12 +295,15 @@ impl Gpu {
                 size,
                 ..Default::default()
             });
-            b.handle = d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(size)
-                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER),
-                None,
-            )?;
+            let dma = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+            let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(dma);
+            let mut info = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER);
+            if export {
+                info = info.push_next(&mut external);
+            }
+            b.handle = d.create_buffer(&info, None)?;
             let req = d.get_buffer_memory_requirements(b.handle);
             self.budget = self
                 .budget
@@ -285,12 +320,15 @@ impl Gpu {
                             .contains(flags)
                 })
                 .ok_or("no coherent unified memory")?;
-            b.mem = d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(ty),
-                None,
-            )?;
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(b.handle);
+            let mut output = vk::ExportMemoryAllocateInfo::default().handle_types(dma);
+            let mut alloc = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(ty);
+            if export {
+                alloc = alloc.push_next(&mut dedicated).push_next(&mut output);
+            }
+            b.mem = d.allocate_memory(&alloc, None)?;
             d.bind_buffer_memory(b.handle, b.mem, 0)?;
             if let Some(data) = init {
                 assert_eq!(data.len() as u64, size);
@@ -668,6 +706,7 @@ impl Builder<'_> {
                 add,
                 dst,
                 moe,
+                grouped: false,
             },
             a,
             a,
@@ -721,7 +760,14 @@ impl Builder<'_> {
                 if fmt != 0 {
                     return Err("expected float bias".into());
                 }
-                self.pass(Op::Route(3.66f32.to_bits()), bias, bias)?;
+                if self.g.width == 32 {
+                    self.pass(Op::Clear, bias, bias)?;
+                }
+                self.pass(Op::Route(3.66f32.to_bits(), false), bias, bias)?;
+                if self.g.cooperative && !self.compact {
+                    self.pass(Op::Bucket(8), bias, bias)?;
+                    self.pass(Op::Gather, bias, bias)?;
+                }
                 self.mat(&name("ffn_gate_exps"), d, 512, Y, PANEL)?;
                 self.mat(&name("ffn_down_exps"), 512, d, PANEL, MIX)?;
                 self.mat(&name("ffn_gate_shexp"), d, 512, Y, H)?;
@@ -866,7 +912,7 @@ impl Resident {
         // Preflight before touching gigabytes of mapped pages. Actual Vulkan
         // allocation requirements (including alignment) are charged again
         // against the original budget as each buffer is created.
-        let scratch = u64::from(LOGITS + vocab * BATCH) * 4;
+        let scratch = u64::from(LOGITS + vocab * VERIFY) * 4;
         let cache = u64::from(layers * kv * 256 * CTX) * 4;
         let mut staged = HashMap::new();
         let needed = file
@@ -1055,7 +1101,8 @@ impl Resident {
         if self.failed
             || tokens.is_empty()
             || tokens.len() > (CTX - self.len) as usize
-            || (all || self.profile || self.tap_stride != 0) && tokens.len() > BATCH as usize
+            || all && tokens.len() > VERIFY as usize
+            || (self.profile || self.tap_stride != 0) && tokens.len() > BATCH as usize
             || tokens.iter().any(|&t| t >= self.vocab)
         {
             return Err("invalid batch or poisoned GPU context".into());
@@ -1108,10 +1155,20 @@ impl Resident {
                     fence,
                 )?;
                 *submits += 1;
-                d.wait_for_fences(&[fence], true, u64::MAX)?;
+                if let Err(e) = d.wait_for_fences(&[fence], true, u64::MAX) {
+                    // No CPU access to shared KV until submitted work retires.
+                    let _ = d.device_wait_idle();
+                    return Err(e.into());
+                }
                 Ok(())
             };
             begin()?;
+            let can_group = g.cooperative
+                && self.passes.iter().any(|p| matches!(p.op, Op::Bucket(_)))
+                && !self
+                    .passes
+                    .iter()
+                    .any(|p| matches!(p.op, Op::Mat { dst: PANEL | MIX, fmt, .. } if !matches!(fmt, 12 | 14)));
             let mut stages = Vec::new();
             if self.profile {
                 d.cmd_reset_query_pool(cmd, g.queries, 0, self.passes.len() as u32 + 1);
@@ -1119,6 +1176,12 @@ impl Resident {
             }
             for start in (0..rows).step_by(BATCH as usize) {
                 let count = (rows - start).min(BATCH);
+                let grouped = can_group && count >= 16;
+                let height = match count {
+                    0..=127 => 8,
+                    128..=255 => 16,
+                    _ => 32,
+                };
                 for pass in &self.passes {
                     if let Some((file, stream)) = self.stream.as_ref().filter(|(_, stream)| {
                         matches!(pass.op, Op::Mat { dst: PANEL, .. })
@@ -1131,6 +1194,34 @@ impl Resident {
                     let mut op = pass.op;
                     let mut skip = 0;
                     let (nx, ny, nz) = match &mut op {
+                        Op::Pack8(_) => (16, count, 1),
+                        Op::Pack16(..) => {
+                            skip = count;
+                            (4, count.div_ceil(2), 1)
+                        }
+                        Op::Capture(d, ..) => (*d / 32, count, 1),
+                        Op::Clear if grouped => (5, 1, 1),
+                        Op::Bucket(tile) if grouped => {
+                            *tile = height;
+                            (1, 1, 1)
+                        }
+                        Op::Gather if grouped => (64, count, 16),
+                        Op::Clear | Op::Gather | Op::Bucket(_) => continue,
+                        Op::Mat {
+                            n,
+                            src,
+                            dst,
+                            tile,
+                            cooperative,
+                            ..
+                        } if grouped && matches!(*dst, PANEL | MIX) => {
+                            *cooperative = true;
+                            *tile = height;
+                            if *dst == PANEL {
+                                *src = GATHER;
+                            }
+                            (*n / 16, (count * 16).div_ceil(height) + 160, 1)
+                        }
                         Op::Quant { d, block, .. } => (*d / *block, count, 1),
                         Op::Tap(..) => (3072 / g.width, count, 1),
                         Op::Embed(d, _) => (*d / g.width, count, 1),
@@ -1159,7 +1250,7 @@ impl Resident {
                                 && (packed || matches!(*fmt, 12 | 14));
                             // Paired gate/up has twice the live accumulators. A 64-row
                             // pair spills on G14G and exceeds the shared epilogue.
-                            *tile = if *cooperative && batch == 64 && !*pair {
+                            *tile = if *cooperative && batch.is_multiple_of(64) && !*pair {
                                 64
                             } else if *cooperative && batch.is_multiple_of(32) {
                                 32
@@ -1191,8 +1282,27 @@ impl Resident {
                                 if routed { 16 } else { split },
                             )
                         }
-                        Op::Norm { .. } | Op::Route(_) => (1, count, 1),
+                        Op::Norm { grouped: g, .. } => {
+                            *g = grouped;
+                            (1, count, 1)
+                        }
+                        Op::Route(_, bucket) => {
+                            *bucket = grouped;
+                            (1, count, 1)
+                        }
                         Op::Rope { heads, .. } => (*heads * 64 / g.width, count, 1),
+                        Op::Attend { heads, kv, gated }
+                            if g.width == 32 && count.is_multiple_of(4) =>
+                        {
+                            let grid = (*heads, count / 4, 1);
+                            op = Op::Flash {
+                                heads: *heads,
+                                kv: *kv,
+                                gated: *gated,
+                            };
+                            grid
+                        }
+                        Op::Flash { .. } => unreachable!(),
                         Op::Attend { heads, .. } => (*heads, count, 1),
                     };
                     let pipe = g.pipeline(op)?;
@@ -1237,13 +1347,14 @@ impl Resident {
                                 LOGITS => "head",
                                 _ => "experts",
                             },
-                            Op::Tap(..) => "tap",
+                            Op::Pack8(_) | Op::Pack16(..) => "kv",
+                            Op::Tap(..) | Op::Capture(..) => "tap",
                             Op::Quant { .. } => "quant",
                             Op::Norm { .. } => "norm",
                             Op::Rope { .. } => "rope",
-                            Op::Attend { .. } => "attention",
+                            Op::Flash { .. } | Op::Attend { .. } => "attention",
                             Op::Embed(..) => "embed",
-                            Op::Route(_) => "router",
+                            Op::Clear | Op::Gather | Op::Bucket(_) | Op::Route(..) => "router",
                         });
                         d.cmd_write_timestamp(
                             cmd,
@@ -1299,9 +1410,307 @@ impl Resident {
     }
 }
 
+/// Owns a persistently mapped coherent KV arena. The mapping stays valid
+/// until drop. Only synchronous, fresh-context prompt runs may write it.
+pub struct Prompt {
+    target: Resident,
+    arena: usize,
+    mapped: bool,
+    capture: Option<usize>,
+    stride: usize,
+    ctx: usize,
+}
+impl Prompt {
+    pub fn new(
+        file: gguf::Gguf,
+        budget: u64,
+        ctx: usize,
+        v_stride: usize,
+        layers: &[usize],
+    ) -> Result<Self> {
+        let mini = file.header.architecture() == Some("minicpm5_moe");
+        let (d, _, _, depth, _) = profile(mini);
+        if !(128..=8192).contains(&ctx)
+            || !ctx.is_multiple_of(64)
+            || mini && (!(ctx..=16384).contains(&v_stride) || !v_stride.is_multiple_of(2))
+            || layers.len() > 5
+            || layers.iter().any(|&l| l >= depth as usize)
+        {
+            return Err("unsupported prompt layout".into());
+        }
+        let bytes = if mini {
+            28 * 256 * (ctx + v_stride) * 2
+        } else {
+            44 * 8 * 136 * ctx * 2
+        };
+        let mut target = if mini {
+            Resident::streamed(file, budget)?
+        } else {
+            Resident::open(&file, budget, false)?
+        };
+        if target.gpu.width != 32 {
+            return Err("requires SIMT32".into());
+        }
+        let g = &mut target.gpu;
+        let arena = g.alloc_buffer(bytes as u64, None, mini)?;
+        let set = g.descriptor(arena, arena)?;
+        let stride = layers.len() * d as usize;
+        let capture = if stride != 0 {
+            Some(g.alloc(ctx.min(CTX as usize) as u64 * stride as u64 * 4, None)?)
+        } else {
+            None
+        };
+        let mut layer = usize::from(mini);
+        for pass in std::mem::take(&mut target.passes) {
+            let Pass { op, kv, .. } = pass;
+            target.passes.push(pass);
+            if matches!(op, Op::Rope { .. }) {
+                let pack = if mini {
+                    Op::Pack16(ctx as u32, v_stride as u32)
+                } else {
+                    Op::Pack8(ctx as u32)
+                };
+                target.passes.push(Pass { op: pack, set, kv });
+            }
+            // Mini folds the weighted expert mix into X at the *next*
+            // norm. Nanbeige exposes X + R before the inter-loop norm.
+            let capture_point = if mini {
+                matches!(
+                    op,
+                    Op::Norm {
+                        add: true,
+                        moe: true,
+                        ..
+                    }
+                )
+            } else {
+                matches!(op, Op::Mat { src: H, dst: R, .. })
+            };
+            if capture_point {
+                for (slot, &l) in layers.iter().enumerate() {
+                    if l == layer {
+                        let buf = capture.unwrap();
+                        target.passes.push(Pass {
+                            op: Op::Capture(d, slot as u32, stride as u32),
+                            set: g.descriptor(buf, buf)?,
+                            kv,
+                        });
+                    }
+                }
+                layer += 1;
+            }
+        }
+        if mini && layers.contains(&0) {
+            return Err("unsupported first-layer tap".into());
+        }
+        Ok(Self {
+            target,
+            arena,
+            mapped: false,
+            capture,
+            stride,
+            ctx,
+        })
+    }
+    /// Map once before exposing the arena to CPU decode.
+    pub fn map(&mut self) -> Result<(*mut u8, usize)> {
+        let g = &self.target.gpu;
+        if self.mapped {
+            return Err("already mapped".into());
+        }
+        let b = &g.buffers[self.arena];
+        // SAFETY: dedicated, host-visible, coherent allocation, owned by g.
+        // The first mapping precedes any submissions or external references.
+        unsafe {
+            let p = g
+                .device
+                .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                .cast::<u8>();
+            self.mapped = true;
+            p.write_bytes(0, b.size as usize);
+            Ok((p, b.size as usize))
+        }
+    }
+    /// Transfer a reference to the completed MiniCPM5 arena to the
+    /// CPU before retiring the entire Vulkan device and its BO cache.
+    #[cfg(target_os = "linux")]
+    pub fn export_kv(&mut self) -> Result<Option<(std::fs::File, std::path::PathBuf)>> {
+        use std::os::fd::FromRawFd;
+        let Some((file, _)) = &self.target.stream else {
+            return Ok(None);
+        };
+        if self.target.failed || self.target.len == 0 {
+            return Err("no completed prompt".into());
+        }
+        let g = &self.target.gpu;
+        let ext = ash::khr::external_memory_fd::Device::new(&g._ctx.instance, &g.device);
+        let info = vk::MemoryGetFdInfoKHR::default()
+            .memory(g.buffers[self.arena].mem)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        // SAFETY: this dedicated allocation was created for DMA-BUF export.
+        // The host fence has completed and Vulkan transfers fd ownership.
+        let fd = unsafe { std::fs::File::from_raw_fd(ext.get_memory_fd(&info)?) };
+        self.target.failed = true;
+        Ok(Some((fd, file.path.clone())))
+    }
+    pub fn forward(&mut self, tokens: &[u32], taps: &mut [f32]) -> Result<Vec<f32>> {
+        if !self.mapped
+            || tokens.len() > self.ctx.min(CTX as usize)
+            || taps.len() != tokens.len() * self.stride
+        {
+            return Err("unsupported prompt size".into());
+        }
+        self.target.truncate(0);
+        let logits = self.target.forward(tokens, false)?;
+        if let Some(slot) = self.capture {
+            let g = &self.target.gpu;
+            let b = &g.buffers[slot];
+            // SAFETY: forward waited for the host barrier and fence. The
+            // checked row count fits the dedicated min(ctx, CTX) * stride allocation.
+            unsafe {
+                let ptr = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?;
+                std::ptr::copy_nonoverlapping(ptr.cast::<f32>(), taps.as_mut_ptr(), taps.len());
+                g.device.unmap_memory(b.mem);
+            }
+            if !taps.iter().all(|x| x.is_finite()) {
+                return Err("invalid hidden taps".into());
+            }
+        }
+        Ok(logits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    const BATCH: u32 = VERIFY;
+
+    #[test]
+    #[ignore = "requires SIMT32 Vulkan"]
+    fn packed_kv_and_causal_tiles() -> Result<()> {
+        // Two heads with opposite signs catch head/plane swaps. Zero
+        // queries give a uniform causal distribution over the V ramp.
+        for mini in [false, true] {
+            let mut g = Gpu::new(512 << 20)?;
+            assert_eq!(g.width, 32);
+            let kv = if mini { 2 } else { 8 };
+            let ctx = 128;
+            let stride = 160;
+            g.alloc(u64::from(LOGITS + 1) * 4, None)?;
+            let mut data = vec![0f32; (2 * CTX * kv * 128) as usize];
+            for t in 0..4 {
+                for h in 0..kv {
+                    let i = ((t * kv + h) * 128) as usize;
+                    let sign = if h % 2 == 0 { 1. } else { -1. };
+                    data[i..i + 128].fill(sign * 127.);
+                    let v = i + (CTX * kv * 128) as usize;
+                    data[v..v + 128].fill(sign * (t + 1) as f32);
+                }
+            }
+            let bytes: Vec<_> = data.iter().flat_map(|x| x.to_le_bytes()).collect();
+            g.alloc(bytes.len() as u64, Some(&bytes))?;
+            let packed = g.alloc(16 << 20, None)?;
+            let mut model = projection(g, packed, packed, 0, 32, 1)?;
+            let set = model.gpu.descriptor(packed, packed)?;
+            model.passes = vec![
+                Pass {
+                    op: if mini {
+                        Op::Pack16(ctx, stride)
+                    } else {
+                        Op::Pack8(ctx)
+                    },
+                    set,
+                    kv: 0,
+                },
+                Pass {
+                    op: Op::Attend {
+                        heads: kv,
+                        kv,
+                        gated: false,
+                    },
+                    set,
+                    kv: 0,
+                },
+            ];
+            // SAFETY: these dedicated coherent mappings live only between
+            // submissions. Q, A and the sentinel fit the scratch allocation.
+            unsafe {
+                let g = &model.gpu;
+                let b = &g.buffers[0];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<f32>();
+                p.add(Q as usize).write_bytes(0, (4 * kv * 128) as usize);
+                p.add(LOGITS as usize).write(1.);
+                g.device.unmap_memory(b.mem);
+            }
+            model.forward(&[0; 4], false)?;
+            // SAFETY: forward completed its host fence. All tested indices
+            // fit the 16 MiB output and scratch sizes allocated above.
+            unsafe {
+                let g = &model.gpu;
+                let b = &g.buffers[0];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<f32>();
+                for t in 0..4 {
+                    for h in 0..kv {
+                        let sign = if h % 2 == 0 { 1. } else { -1. };
+                        let v = *p.add((A + (t * kv + h) * 128 + 127) as usize);
+                        assert!((v - sign * (t + 2) as f32 * 0.5).abs() < 1e-5);
+                    }
+                }
+                g.device.unmap_memory(b.mem);
+                let b = &g.buffers[packed];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<u8>();
+                if mini {
+                    let v = p.cast::<u16>().add((28 * 256 * ctx) as usize);
+                    assert_eq!(*p.cast::<u16>(), 0x57f0);
+                    assert_eq!(*v.add((255 * stride + 3) as usize), 0xc400);
+                } else {
+                    for h in 0..kv {
+                        for j in 0..4 {
+                            let k = p.add(((h * ctx + 3) * 136 + j * 34) as usize);
+                            assert_eq!(*k.cast::<u16>(), 0x3c00);
+                            let v = k.add((44 * 8 * ctx * 136) as usize);
+                            for c in 2..34 {
+                                let expected = if h % 2 == 0 { 127 } else { 129 };
+                                assert_eq!(*k.add(c), expected);
+                                assert_eq!(*v.add(c), expected);
+                            }
+                        }
+                    }
+                }
+                g.device.unmap_memory(b.mem);
+            }
+            if mini {
+                model.truncate(0);
+                model.forward(&[0; 3], false)?;
+                let g = &model.gpu;
+                let b = &g.buffers[packed];
+                // SAFETY: same fenced output as above. Reusing an odd
+                // prefix must clear the old fourth V in its final word.
+                unsafe {
+                    let p = g
+                        .device
+                        .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                        .cast::<u16>();
+                    let v = p.add((28 * 256 * ctx + 255 * stride) as usize);
+                    assert_eq!(*v.add(2), 0xc200);
+                    assert_eq!(*v.add(3), 0);
+                    g.device.unmap_memory(b.mem);
+                }
+            }
+        }
+        Ok(())
+    }
 
     fn projection(
         mut gpu: Gpu,
@@ -1355,7 +1764,7 @@ mod tests {
         // FLUX.2 Klein 4B single-stream W1 and W2. Exercise real strides
         // and output sizes with exactly representable synthetic products.
         for (k, n) in [(3072, 27648), (12288, 3072)] {
-            let mut gpu = Gpu::new(256 << 20)?;
+            let mut gpu = Gpu::new(512 << 20)?;
             assert!(gpu.cooperative);
             gpu.alloc(u64::from(LOGITS + n * BATCH) * 4, None)?;
             gpu.alloc(4, None)?;
@@ -1402,7 +1811,7 @@ mod tests {
         // Every output column carries a different code pattern.
         const D: usize = 512;
         for fmt in [12, 14] {
-            let mut gpu = Gpu::new(64 << 20)?;
+            let mut gpu = Gpu::new(512 << 20)?;
             assert!(gpu.cooperative);
             gpu.alloc(4 * (LOGITS as u64 + D as u64 * BATCH as u64), None)?;
             gpu.alloc(4, None)?;

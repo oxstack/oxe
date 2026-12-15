@@ -1,0 +1,406 @@
+{
+  "commit": "e1fbd9469c2a7d76e7fa6a6e947e3e009c5d2973",
+  "platform": "M2 G14G B0, Linux aarch64, 16 GiB, Mesa Borealis Vulkan 1.4.363",
+  "scope": {
+    "MemorySwapMax": 0,
+    "MemoryMax": 13958643712
+  },
+  "prompt": "Consecutive token IDs from 1024, except llama-bench controls",
+  "hash": "SHA-256 of little-endian u32 token IDs",
+  "runs": {
+    "MiniCPM5-cpu-512": {
+      "rssKiB": 7155200,
+      "peakBytes": 8777138176,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 111.94994165006145,
+          "tg": 0.0,
+          "first": 242,
+          "sha256": "e41e2c065f55f9a21003e627b91cda581fb9c86404fc33c89c420626a8f4ed26"
+        }
+      ]
+    },
+    "MiniCPM5-v4-512": {
+      "rssKiB": 9152544,
+      "peakBytes": 9775792128,
+      "swapPeakBytes": 0,
+      "shaderdb": {
+        "reports": 26,
+        "maxGPR": 231,
+        "maxScratch": 0,
+        "maxSpills": 0,
+        "maxFills": 0
+      },
+      "measurements": [
+        {
+          "pp": 152.8807823121514,
+          "tg": 0.0,
+          "first": 112,
+          "sha256": "d3fe97979d0fbe3bf464e5001637443d72b890242a801cc221b1c8a169a69761",
+          "submitsPerPrompt": 7,
+          "bufferBytes": 7917765380
+        }
+      ]
+    },
+    "MiniCPM5-cpu-2048": {
+      "rssKiB": 9014944,
+      "peakBytes": 2799943680,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 102.60527370608841,
+          "tg": 0.0,
+          "first": 294,
+          "sha256": "c995d0510603db4f50d78ce98d46b6c55b1f60e40d430be3a083a5b6f3eea64b"
+        }
+      ]
+    },
+    "MiniCPM5-v4-2048": {
+      "rssKiB": 9626160,
+      "peakBytes": 9464004608,
+      "swapPeakBytes": 0,
+      "shaderdb": {
+        "reports": 26,
+        "maxGPR": 231,
+        "maxScratch": 0,
+        "maxSpills": 0,
+        "maxFills": 0
+      },
+      "measurements": [
+        {
+          "pp": 139.69550580830568,
+          "tg": 0.0,
+          "first": 294,
+          "sha256": "c995d0510603db4f50d78ce98d46b6c55b1f60e40d430be3a083a5b6f3eea64b",
+          "submitsPerPrompt": 25,
+          "bufferBytes": 7917765380
+        }
+      ]
+    },
+    "MiniCPM5-v3-512": {
+      "rssKiB": 9100672,
+      "peakBytes": 9770041344,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 42.27962420293771,
+          "tg": 0.0,
+          "first": 112,
+          "sha256": "d3fe97979d0fbe3bf464e5001637443d72b890242a801cc221b1c8a169a69761",
+          "submitsPerPrompt": 49,
+          "bufferBytes": 7605291904
+        }
+      ],
+      "commit": "eb1f881b277e1c7ce7d947c89597c3a63024a97b"
+    },
+    "MiniCPM5-llama-bench": {
+      "rssKiB": 10151088,
+      "peakBytes": 11446976512,
+      "swapPeakBytes": 0,
+      "pp512": {
+        "mean": 85.55,
+        "sd": 77.37
+      },
+      "pp2048": {
+        "mean": 139.31,
+        "sd": 0.44
+      }
+    },
+    "MiniCPM5-fp32-proof": {
+      "rssKiB": 10098432,
+      "peakBytes": 10415538176,
+      "swapPeakBytes": 0,
+      "top1": "16/16",
+      "maxKL": 2.2448514365009656e-10
+    },
+    "MiniCPM5-plain": {
+      "rssKiB": 10182000,
+      "peakBytes": 9672818688,
+      "swapPeakBytes": 0,
+      "shaderdb": {
+        "reports": 54,
+        "maxGPR": 231,
+        "maxScratch": 0,
+        "maxSpills": 0,
+        "maxFills": 0
+      },
+      "measurements": [
+        {
+          "pp": 89.8801847334752,
+          "tg": 8.148383324354459,
+          "first": 112,
+          "sha256": "167a5dfbe9c8aec5644edc5146e853b88c51f1eb449f2d26c3226a285e7d92ff"
+        },
+        {
+          "pp": 28.884262770821092,
+          "tg": 9.27275573645204,
+          "first": 112,
+          "sha256": "167a5dfbe9c8aec5644edc5146e853b88c51f1eb449f2d26c3226a285e7d92ff"
+        }
+      ]
+    },
+    "MiniCPM5-draft": {
+      "rssKiB": 10593712,
+      "peakBytes": 10846601216,
+      "swapPeakBytes": 0,
+      "shaderdb": {
+        "reports": 64,
+        "maxGPR": 231,
+        "maxScratch": 0,
+        "maxSpills": 0,
+        "maxFills": 0
+      },
+      "measurements": [
+        {
+          "pp": 88.1358669060136,
+          "tg": 9.483774798035693,
+          "first": 112,
+          "sha256": "167a5dfbe9c8aec5644edc5146e853b88c51f1eb449f2d26c3226a285e7d92ff"
+        },
+        {
+          "pp": 28.394994414963314,
+          "tg": 8.494557170362262,
+          "first": 112,
+          "sha256": "167a5dfbe9c8aec5644edc5146e853b88c51f1eb449f2d26c3226a285e7d92ff"
+        }
+      ]
+    },
+    "MiniCPM5-http": {
+      "rssKiB": 8761488,
+      "peakBytes": 8760033280,
+      "swapPeakBytes": 0,
+      "shaderdb": {
+        "reports": 27,
+        "maxGPR": 231,
+        "maxScratch": 0,
+        "maxSpills": 0,
+        "maxFills": 0
+      },
+      "requests": [
+        {
+          "alias": "lab:turbo",
+          "wallSeconds": 7.592962357972283,
+          "cache_n": 0,
+          "prompt_n": 512,
+          "prompt_ms": 5565.614234,
+          "prompt_per_second": 91.99344016195428,
+          "predicted_n": 16,
+          "predicted_ms": 2026.171959,
+          "predicted_per_second": 7.896664411394117,
+          "sha256": "375e2e99e914bf767e7cf42a8ba3295f22cc0b5c7c46d0eb51d23bfe4c751b0f"
+        }
+      ]
+    },
+    "Nanbeige-cpu-512": {
+      "rssKiB": 3848864,
+      "peakBytes": 4569055232,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 59.665117631560044,
+          "tg": 0.0,
+          "first": 825,
+          "sha256": "eda75bdf9fbe51d63820e550edb8e06f9ad31dc85da9ca346bc772b4f649e0fa"
+        }
+      ]
+    },
+    "Nanbeige-v4-512": {
+      "rssKiB": 7780736,
+      "peakBytes": 8513732608,
+      "swapPeakBytes": 0,
+      "shaderdb": {
+        "reports": 17,
+        "maxGPR": 199,
+        "maxScratch": 0,
+        "maxSpills": 0,
+        "maxFills": 0
+      },
+      "measurements": [
+        {
+          "pp": 105.51312975762656,
+          "tg": 0.0,
+          "first": 825,
+          "sha256": "eda75bdf9fbe51d63820e550edb8e06f9ad31dc85da9ca346bc772b4f649e0fa",
+          "submitsPerPrompt": 1,
+          "bufferBytes": 5427769220
+        }
+      ]
+    },
+    "Nanbeige-cpu-2400": {
+      "rssKiB": 4026224,
+      "peakBytes": 284884992,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 46.7070128524086,
+          "tg": 0.0,
+          "first": 13,
+          "sha256": "43c66c260828c9839f26474151db105481ff92f5e01377f75389d4ce3d2dd574"
+        }
+      ]
+    },
+    "Nanbeige-v4-2400": {
+      "rssKiB": 7779712,
+      "peakBytes": 6803619840,
+      "swapPeakBytes": 0,
+      "shaderdb": {
+        "reports": 26,
+        "maxGPR": 199,
+        "maxScratch": 0,
+        "maxSpills": 0,
+        "maxFills": 0
+      },
+      "measurements": [
+        {
+          "pp": 76.2499536960242,
+          "tg": 0.0,
+          "first": 13,
+          "sha256": "43c66c260828c9839f26474151db105481ff92f5e01377f75389d4ce3d2dd574",
+          "submitsPerPrompt": 1,
+          "bufferBytes": 5427769220
+        }
+      ]
+    },
+    "Nanbeige-v3-512": {
+      "rssKiB": 6867904,
+      "peakBytes": 6409502720,
+      "swapPeakBytes": 0,
+      "measurements": [
+        {
+          "pp": 98.76343991215572,
+          "tg": 0.0,
+          "first": 825,
+          "sha256": "eda75bdf9fbe51d63820e550edb8e06f9ad31dc85da9ca346bc772b4f649e0fa",
+          "submitsPerPrompt": 1,
+          "bufferBytes": 4494538752
+        }
+      ],
+      "commit": "eb1f881b277e1c7ce7d947c89597c3a63024a97b"
+    },
+    "Nanbeige-llama-bench": {
+      "rssKiB": 6804032,
+      "peakBytes": 7507066880,
+      "swapPeakBytes": 0,
+      "pp512": {
+        "mean": 90.9,
+        "sd": 0.1
+      },
+      "pp2400": {
+        "mean": 71.82,
+        "sd": 0.02
+      }
+    },
+    "Nanbeige-fp32-proof": {
+      "rssKiB": 7798064,
+      "peakBytes": 8417738752,
+      "swapPeakBytes": 0,
+      "top1": "16/16",
+      "maxKL": 4.9704158477082166e-08
+    },
+    "Nanbeige-plain": {
+      "rssKiB": 8544672,
+      "peakBytes": 7668154368,
+      "swapPeakBytes": 0,
+      "shaderdb": {
+        "reports": 18,
+        "maxGPR": 199,
+        "maxScratch": 0,
+        "maxSpills": 0,
+        "maxFills": 0
+      },
+      "measurements": [
+        {
+          "pp": 103.25479450655817,
+          "tg": 5.551103403899779,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        },
+        {
+          "pp": 105.01988195074024,
+          "tg": 7.294576718371813,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        }
+      ]
+    },
+    "Nanbeige-draft": {
+      "rssKiB": 9270272,
+      "peakBytes": 8295219200,
+      "swapPeakBytes": 0,
+      "shaderdb": {
+        "reports": 23,
+        "maxGPR": 199,
+        "maxScratch": 0,
+        "maxSpills": 0,
+        "maxFills": 0
+      },
+      "measurements": [
+        {
+          "pp": 103.14313980363879,
+          "tg": 9.1819165072868,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        },
+        {
+          "pp": 104.53058356007753,
+          "tg": 14.01799275707826,
+          "first": 825,
+          "sha256": "50ba06c8b6933239464e0157eeee5e605b7544e291b494b76bfc1a2a503373bc"
+        }
+      ]
+    },
+    "Nanbeige-http": {
+      "rssKiB": 8758560,
+      "peakBytes": 8562819072,
+      "swapPeakBytes": 0,
+      "shaderdb": {
+        "reports": 18,
+        "maxGPR": 199,
+        "maxScratch": 0,
+        "maxSpills": 0,
+        "maxFills": 0
+      },
+      "requests": [
+        {
+          "alias": "lab:turbo",
+          "wallSeconds": 8.612594762991648,
+          "cache_n": 0,
+          "prompt_n": 512,
+          "prompt_ms": 4944.66202,
+          "prompt_per_second": 103.54600535467944,
+          "predicted_n": 16,
+          "predicted_ms": 3667.01687,
+          "predicted_per_second": 4.363219632529261,
+          "sha256": "7b1960448375cfdf90a22189879b9370d2df5c103c223222fcc5d33f8c2b9148"
+        },
+        {
+          "alias": "lab:turbo",
+          "wallSeconds": 6.912526144995354,
+          "cache_n": 0,
+          "prompt_n": 512,
+          "prompt_ms": 4868.207202,
+          "prompt_per_second": 105.17218736902892,
+          "predicted_n": 16,
+          "predicted_ms": 2043.3340279999998,
+          "predicted_per_second": 7.830339915427671,
+          "sha256": "7b1960448375cfdf90a22189879b9370d2df5c103c223222fcc5d33f8c2b9148"
+        },
+        {
+          "alias": "lab",
+          "wallSeconds": 10.323095134983305,
+          "cache_n": 0,
+          "prompt_n": 512,
+          "prompt_ms": 8275.729401999999,
+          "prompt_per_second": 61.867658441836525,
+          "predicted_n": 16,
+          "predicted_ms": 2044.632111,
+          "predicted_per_second": 7.825368639140971,
+          "sha256": "04d5fdf334165fabb9c529da7e0db9e9472904d25d138a38792b8007fdb3e224"
+        }
+      ]
+    }
+  },
+  "controls": "llama-bench with mmap, -b 512 -ub 512 -r 2 -t 8, -ngl 16 for MiniCPM5 and 99 for Nanbeige. CPU warm-cpu with 4 P cores and 64-row microbatches.",
+  "parity": "Two independent 512-row prompts per process. SHA-256 covers 65 predictions. Decode rate includes the entire final speculative block."
+}

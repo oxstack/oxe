@@ -219,6 +219,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GDN_PAIRED_GRAM", Kind::Bool01),
     ("OXE_NPU_RESIDENT_MOE", Kind::Bool01),
     ("OXE_QWEN4_PROFILE", Kind::Bool01),
+    ("OXE_SPIRV_RESIDENT", Kind::Bool01),
     ("OXE_EV_DEPTH", Kind::Bool01),
     ("OXE_IDLE_SPIN_US", Kind::Uint(0, 10_000_000)),
     ("OXE_IMAGE_VULKAN", Kind::Word(&["auto", "on", "off"])),
