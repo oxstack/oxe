@@ -1,4 +1,4 @@
-//! Direct SPIR-V 1.6 compute emitter. IDs below 48 are the fixed module ABI.
+//! Direct SPIR-V 1.6 compute emitter. IDs below 49 are the fixed module ABI.
 //! All offsets inside the scratch arena count binary32 elements.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -10,12 +10,14 @@ pub(super) const VECTOR: u32 = 101;
 const U: Id = 2;
 const F: Id = 3;
 const BOOL: Id = 4;
+const COUNTER_VIEW: Id = 48;
 const W: Id = 20;
 const UP: Id = 21;
 const DATA: Id = 22;
 const KV: Id = 23;
-pub(super) const BATCH: u32 = 64;
-pub(super) const CTX: u32 = 512;
+pub(super) const VERIFY: u32 = 64;
+pub(super) const BATCH: u32 = 512;
+pub(super) const CTX: u32 = 2560;
 pub(super) const IDS: u32 = 0;
 pub(super) const X: u32 = CTX;
 pub(super) const Y: u32 = X + 3072 * BATCH;
@@ -28,9 +30,17 @@ pub(super) const R: u32 = A + 6144 * BATCH;
 pub(super) const H: u32 = R + 3072 * BATCH;
 pub(super) const SCORES: u32 = H + 10752 * BATCH;
 pub(super) const PICKS: u32 = SCORES + 160 * BATCH;
-pub(super) const MIX: u32 = PICKS + 32 * BATCH;
-pub(super) const PANEL: u32 = MIX + 16 * 2048 * BATCH;
-pub(super) const LOGITS: u32 = PANEL + 16 * 512 * BATCH;
+// At most one partially occupied tile per expert.
+const COUNTS: u32 = PICKS + 32 * BATCH;
+const STARTS: u32 = COUNTS + 160;
+const TILES: u32 = STARTS + 161;
+const RANKS: u32 = TILES + 160 + BATCH * 2;
+const GROUP_ROWS: u32 = 16 * BATCH + 160 * 32;
+pub(super) const GATHER: u32 = RANKS + 16 * BATCH;
+// Down overwrites the gathered inputs only after gate/up completes.
+pub(super) const MIX: u32 = GATHER;
+pub(super) const PANEL: u32 = MIX + 2048 * GROUP_ROWS;
+pub(super) const LOGITS: u32 = PANEL + 512 * GROUP_ROWS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Op {
@@ -57,6 +67,7 @@ pub(super) enum Op {
         add: bool,
         dst: u32,
         moe: bool,
+        grouped: bool,
     },
     Rope {
         heads: u32,
@@ -64,12 +75,23 @@ pub(super) enum Op {
         base: u32,
         neox: bool,
     },
+    Flash {
+        heads: u32,
+        kv: u32,
+        gated: bool,
+    },
     Attend {
         heads: u32,
         kv: u32,
         gated: bool,
     },
-    Route(u32),
+    Pack8(u32),
+    Pack16(u32, u32),
+    Capture(u32, u32, u32),
+    Clear,
+    Bucket(u32),
+    Gather,
+    Route(u32, bool),
 }
 // Core instruction numbers from the SPIR-V binary grammar. Keep them
 // distinct from result IDs and GLSL.std.450 extended instruction numbers.
@@ -78,6 +100,8 @@ enum Spv {
     Extension = 10,
     TypeArray = 28,
     ConstantComposite = 44,
+    AtomicIAdd = 234,
+    GroupNonUniformIAdd = 349,
     ControlBarrier = 224,
     TypeMatrix = 4456,
     MatrixLoad = 4457,
@@ -110,6 +134,8 @@ enum Spv {
     VectorExtractDynamic = 77,
     CompositeExtract = 81,
     CopyObject = 83,
+    CompositeConstruct = 80,
+    ConvertFToS = 110,
     ConvertFToU = 109,
     ConvertSToF = 111,
     ConvertUToF = 112,
@@ -230,12 +256,20 @@ impl Shader {
     fn ptr(&self, b: Id, i: Id) -> Id {
         self.val(
             Spv::AccessChain,
-            if b < DATA { 12 } else { 13 },
+            if b < DATA || b == COUNTER_VIEW {
+                12
+            } else {
+                13
+            },
             &[b, self.u(0), i],
         )
     }
     fn read(&self, b: Id, i: Id) -> Id {
-        self.val(Spv::Load, if b < DATA { U } else { F }, &[self.ptr(b, i)])
+        self.val(
+            Spv::Load,
+            if b < DATA || b == COUNTER_VIEW { U } else { F },
+            &[self.ptr(b, i)],
+        )
     }
     fn get(&self, base: u32, i: Id) -> Id {
         self.read(DATA, self.plus(i, base))
@@ -255,9 +289,11 @@ impl Shader {
         self.block.set(id);
     }
     fn leader(&self, lane: Id, body: impl FnOnce()) {
+        self.when(self.val(Spv::IEqual, BOOL, &[lane, self.u(0)]), body);
+    }
+    fn when(&self, first: Id, body: impl FnOnce()) {
         let yes = self.id();
         let end = self.id();
-        let first = self.val(Spv::IEqual, BOOL, &[lane, self.u(0)]);
         self.emit(Spv::SelectionMerge, &[end, 0]);
         self.emit(Spv::BranchConditional, &[first, yes, end]);
         self.label(yes);
@@ -605,11 +641,27 @@ impl Shader {
         else {
             unreachable!()
         };
-        let col = if n > 65535 {
+        let grouped = matches!(dst, PANEL | MIX);
+        let weight_col = if grouped {
+            let active = self.val(
+                Spv::ULessThan,
+                BOOL,
+                &[row, self.index(STARTS + 160, self.u(0))],
+            );
+            let done = self.id();
+            let work = self.id();
+            self.emit(Spv::SelectionMerge, &[work, 0]);
+            self.emit(Spv::BranchConditional, &[active, work, done]);
+            self.label(done);
+            self.emit(Spv::Return, &[]);
+            self.label(work);
+            self.add(self.times(self.index(TILES, row), n), col)
+        } else if n > 65535 {
             self.add(self.times(z, n / 4), col)
         } else {
             col
         };
+        let col = if grouped { col } else { weight_col };
         let first = self.times(row, tile);
         let shared = |i| self.val(Spv::AccessChain, 45, &[46, i]);
         let barrier = || self.emit(Spv::ControlBarrier, &[self.u(2), self.u(2), self.u(264)]);
@@ -622,7 +674,7 @@ impl Shader {
             |block, acc| {
                 let c = self.times(block, 32);
                 let wi = self.add(
-                    self.times(self.add(col, self.div(lane, 2)), k),
+                    self.times(self.add(weight_col, self.div(lane, 2)), k),
                     self.add(c, self.times(self.rem(lane, 2), 16)),
                 );
                 let mut acc = acc.to_vec();
@@ -717,6 +769,9 @@ impl Shader {
                 y,
             );
         }
+    }
+    fn index(&self, base: u32, i: Id) -> Id {
+        self.val(Spv::ConvertFToU, U, &[self.get(base, i)])
     }
     fn kernel(&self, op: Op) {
         let wg = self.val(Spv::Load, 5, &[25]);
@@ -931,6 +986,7 @@ impl Shader {
                 add,
                 dst,
                 moe,
+                grouped,
             } => {
                 // Four M2 subgroups share one RMS denominator. Subgroup
                 // IDs and lane IDs are independent of local index ordering.
@@ -949,14 +1005,24 @@ impl Shader {
                             let mix = self.fold(self.u(16), &[self.f(0.)], |slot, v| {
                                 let scale =
                                     self.get(PICKS + 16, self.add(self.times(row, 32), slot));
-                                let y = self.get(
-                                    MIX,
-                                    self.add(
-                                        self.times(self.add(self.times(row, 16), slot), d),
-                                        self.rem(i, d),
+                                let route = self.add(self.times(row, 16), slot);
+                                let rank = if grouped {
+                                    let e = self.index(PICKS, self.add(self.times(row, 32), slot));
+                                    self.add(self.index(STARTS, e), self.index(RANKS, route))
+                                } else {
+                                    route
+                                };
+                                let y =
+                                    self.get(MIX, self.add(self.times(rank, d), self.rem(i, d)));
+                                let zero = self.val(Spv::FOrdEqual, BOOL, &[scale, self.f(0.)]);
+                                vec![self.sum(
+                                    v[0],
+                                    self.val(
+                                        Spv::Select,
+                                        F,
+                                        &[zero, self.f(0.), self.mul(scale, y)],
                                     ),
-                                );
-                                vec![self.sum(v[0], self.mul(scale, y))]
+                                )]
                             });
                             x = self.sum(x, mix[0]);
                         }
@@ -1042,6 +1108,250 @@ impl Shader {
                 self.emit(Spv::Branch, &[end]);
                 self.label(end);
             }
+            Op::Capture(d, slot, stride) => {
+                let i = self.add(self.times(row, d), linear);
+                let x = if d == 3072 {
+                    self.sum(self.get(X, i), self.get(R, i))
+                } else {
+                    self.get(X, i)
+                };
+                let offset = self.add(self.plus(self.times(pos, stride), slot * d), linear);
+                self.emit(
+                    Spv::Store,
+                    &[self.ptr(W, offset), self.val(Spv::Bitcast, U, &[x])],
+                );
+            }
+            Op::Pack16(ctx, stride) => {
+                // K is contiguous by channel, V by position. Each invocation
+                // transposes a 2x2 panel so both stores own complete words.
+                let layer = self.div(self.push(2), CTX * 512);
+                let head = self.add(self.times(layer, 2), self.div(linear, 64));
+                let ch = self.times(self.rem(linear, 64), 2);
+                let p = self.add(self.push(0), self.times(row, 2));
+                // The last word in each V column may contain one padded
+                // position. Clear it even on a reused arena.
+                let valid = self.val(
+                    Spv::ULessThan,
+                    BOOL,
+                    &[self.plus(self.times(row, 2), 1), self.push(1)],
+                );
+                let second = |a| self.val(Spv::Select, F, &[valid, a, self.f(0.)]);
+                let src = self.add(
+                    self.push(2),
+                    self.add(self.times(p, 256), self.times(linear, 2)),
+                );
+                let pack = |a, b| {
+                    self.val(
+                        Spv::ExtInst,
+                        U,
+                        &[1, 58, self.val(Spv::CompositeConstruct, 6, &[a, b])],
+                    )
+                };
+                for j in 0..2 {
+                    let k = self.plus(src, j * 256);
+                    let ki = self.add(
+                        self.times(self.add(self.times(head, ctx), self.plus(p, j)), 64),
+                        self.rem(linear, 64),
+                    );
+                    self.emit(
+                        Spv::Store,
+                        &[self.ptr(W, ki), {
+                            let a = self.read(KV, k);
+                            let b = self.read(KV, self.plus(k, 1));
+                            if j == 0 {
+                                pack(a, b)
+                            } else {
+                                pack(second(a), second(b))
+                            }
+                        }],
+                    );
+                    let v = self.plus(src, CTX * 256 + j);
+                    let vi = self.plus(
+                        self.add(
+                            self.times(
+                                self.add(self.times(head, 128), self.plus(ch, j)),
+                                stride / 2,
+                            ),
+                            self.div(p, 2),
+                        ),
+                        28 * 128 * ctx,
+                    );
+                    self.emit(
+                        Spv::Store,
+                        &[
+                            self.ptr(W, vi),
+                            pack(self.read(KV, v), second(self.read(KV, self.plus(v, 256)))),
+                        ],
+                    );
+                }
+            }
+            Op::Pack8(ctx) => {
+                // Two adjacent 34-byte Q8_0 blocks share a word. Stage
+                // their halfwords before emitting 17 disjoint uint stores.
+                let layer = self.div(self.push(2), CTX * 2048);
+                let head = self.add(self.times(layer, 8), self.div(col, 2));
+                let dst = self.add(
+                    self.times(self.add(self.times(head, ctx), pos), 34),
+                    self.times(self.rem(col, 2), 17),
+                );
+                let src = self.add(
+                    self.push(2),
+                    self.add(self.times(pos, 1024), self.times(col, 64)),
+                );
+                let shared = |i| self.val(Spv::AccessChain, 45, &[46, i]);
+                for plane in 0..2 {
+                    for block in 0..2 {
+                        let base = self.plus(src, plane * CTX * 1024 + 32 * block);
+                        let x = self.read(KV, self.add(base, lane));
+                        let peak =
+                            self.val(Spv::GroupNonUniformFMax, F, &[self.u(3), 0, self.ext(4, x)]);
+                        let scale = self.ratio(peak, self.f(127.));
+                        let safe = self.val(
+                            Spv::Select,
+                            F,
+                            &[
+                                self.val(Spv::FOrdEqual, BOOL, &[scale, self.f(0.)]),
+                                self.f(1.),
+                                scale,
+                            ],
+                        );
+                        self.leader(lane, || {
+                            let pair = self.val(Spv::CompositeConstruct, 6, &[scale, self.f(0.)]);
+                            let bits = self.val(Spv::ExtInst, U, &[1, 58, pair]);
+                            self.emit(Spv::Store, &[shared(self.u(block * 17)), self.float(bits)]);
+                        });
+                        let code = |j| {
+                            let x = self.read(
+                                KV,
+                                self.add(base, self.plus(self.times(self.rem(lane, 16), 2), j)),
+                            );
+                            let q = self.ext(2, self.ratio(x, safe));
+                            self.bits(self.val(Spv::ConvertFToS, U, &[q]), self.u(0), 8)
+                        };
+                        let pair = self.add(code(0), self.times(code(1), 256));
+                        self.when(self.val(Spv::ULessThan, BOOL, &[lane, self.u(16)]), || {
+                            self.emit(
+                                Spv::Store,
+                                &[shared(self.plus(lane, block * 17 + 1)), self.float(pair)],
+                            )
+                        });
+                    }
+                    self.emit(Spv::ControlBarrier, &[self.u(2), self.u(2), self.u(264)]);
+                    self.when(self.val(Spv::ULessThan, BOOL, &[lane, self.u(17)]), || {
+                        let half = |j| {
+                            self.val(
+                                Spv::ConvertFToU,
+                                U,
+                                &[self.val(
+                                    Spv::Load,
+                                    F,
+                                    &[shared(self.plus(self.times(lane, 2), j))],
+                                )],
+                            )
+                        };
+                        let word = self.add(half(0), self.times(half(1), 65536));
+                        self.emit(
+                            Spv::Store,
+                            &[
+                                self.ptr(
+                                    W,
+                                    self.plus(self.add(dst, lane), plane * 44 * 8 * ctx * 34),
+                                ),
+                                word,
+                            ],
+                        );
+                    });
+                    self.emit(Spv::ControlBarrier, &[self.u(2), self.u(2), self.u(264)]);
+                }
+            }
+            Op::Flash { heads, kv, gated } => {
+                // Four queries share a 4x128 K/V tile. All subgroups traverse
+                // the same number of tiles, even on the causal diagonal.
+                let group = self.val(Spv::Load, U, &[39]);
+                let local = self.val(Spv::Load, U, &[29]);
+                let first = self.times(row, 4);
+                let query = self.add(first, group);
+                let pos = self.add(self.push(0), query);
+                let q0 = self.add(
+                    self.times(self.add(self.times(query, heads), col), 128),
+                    local,
+                );
+                let kv0 = self.add(
+                    self.push(2),
+                    self.add(self.times(self.div(col, heads / kv), 128), local),
+                );
+                let q = [0, 32, 64, 96].map(|j| self.get(Q, self.plus(q0, j)));
+                let shared = |i| self.val(Spv::AccessChain, 45, &[46, i]);
+                let barrier =
+                    || self.emit(Spv::ControlBarrier, &[self.u(2), self.u(2), self.u(264)]);
+                let end = self.plus(self.add(self.push(0), first), 4);
+                let mut init = [self.f(0.); 6];
+                init[0] = self.f(-f32::MAX);
+                let result = self.fold(self.div(self.plus(end, 3), 4), &init, |tile, acc| {
+                    let key = self.times(tile, 4);
+                    let p = self.val(
+                        Spv::ExtInst,
+                        U,
+                        &[
+                            1,
+                            38,
+                            self.add(key, group),
+                            self.plus(self.add(self.push(0), first), 3),
+                        ],
+                    );
+                    let base = self.add(kv0, self.times(p, kv * 128));
+                    let slot = self.add(self.times(group, 128), local);
+                    barrier();
+                    for j in [0, 32, 64, 96] {
+                        for (plane, offset) in [(0, 0), (512, CTX * kv * 128)] {
+                            self.emit(
+                                Spv::Store,
+                                &[
+                                    shared(self.plus(slot, plane + j)),
+                                    self.read(KV, self.plus(base, offset + j)),
+                                ],
+                            );
+                        }
+                    }
+                    barrier();
+                    let load =
+                        |t, j| self.val(Spv::Load, F, &[shared(self.plus(local, t * 128 + j))]);
+                    let mut peak = acc[0];
+                    let scores = [0, 1, 2, 3].map(|t| {
+                        let mut dot = self.f(0.);
+                        for (i, x) in q.into_iter().enumerate() {
+                            dot = self.sum(dot, self.mul(x, load(t, i as u32 * 32)));
+                        }
+                        let score = self.mul(self.reduce(dot), self.f(1. / 128f32.sqrt()));
+                        let masked = self.val(Spv::ULessThan, BOOL, &[pos, self.plus(key, t)]);
+                        let score = self.val(Spv::Select, F, &[masked, self.f(-f32::MAX), score]);
+                        peak = self.val(Spv::ExtInst, F, &[1, 40, peak, score]);
+                        score
+                    });
+                    let scale = self.ext(27, self.sub(acc[0], peak));
+                    let mut next = vec![peak];
+                    next.extend(acc[1..].iter().map(|&x| self.mul(x, scale)));
+                    for (t, score) in scores.into_iter().enumerate() {
+                        let prob = self.ext(27, self.sub(score, peak));
+                        next[1] = self.sum(next[1], prob);
+                        for j in 0..4 {
+                            next[2 + j] = self.sum(
+                                next[2 + j],
+                                self.mul(prob, load(t as u32, 512 + j as u32 * 32)),
+                            );
+                        }
+                    }
+                    next
+                });
+                for (j, &value) in result[2..].iter().enumerate() {
+                    let i = self.plus(q0, j as u32 * 32);
+                    let mut out = self.ratio(value, result[1]);
+                    if gated {
+                        out = self.mul(out, self.sigmoid(self.get(G, i)));
+                    }
+                    self.put(A, i, out);
+                }
+            }
             Op::Attend { heads, kv, gated } => {
                 let q0 = self.add(self.times(self.add(self.times(row, heads), col), 128), lane);
                 let kv0 = self.add(
@@ -1084,7 +1394,44 @@ impl Shader {
                     self.put(A, i, out);
                 }
             }
-            Op::Route(scale) => {
+            Op::Clear => self.emit(
+                Spv::Store,
+                &[self.ptr(COUNTER_VIEW, self.plus(linear, COUNTS)), self.u(0)],
+            ),
+            Op::Bucket(tile) => {
+                // One SIMT32 subgroup scans the 160 histogram bins.
+                let mut base = self.u(0);
+                for j in 0..5 {
+                    let e = self.plus(lane, j * 32);
+                    let n = self.div(
+                        self.plus(self.read(COUNTER_VIEW, self.plus(e, COUNTS)), tile - 1),
+                        tile,
+                    );
+                    let offset = self.val(Spv::GroupNonUniformIAdd, U, &[self.u(3), 2, n]);
+                    let start = self.add(base, offset);
+                    base = self.add(
+                        base,
+                        self.val(Spv::GroupNonUniformIAdd, U, &[self.u(3), 0, n]),
+                    );
+                    self.put(STARTS, e, self.float(self.times(start, tile)));
+                    self.fold(n, &[], |i, _| {
+                        self.put(TILES, self.add(start, i), self.float(e));
+                        vec![]
+                    });
+                }
+                self.leader(lane, || self.put(STARTS + 160, self.u(0), self.float(base)));
+            }
+            Op::Gather => {
+                let slot = self.add(self.times(row, 16), z);
+                let expert = self.index(PICKS, self.add(self.times(row, 32), z));
+                let rank = self.add(self.index(STARTS, expert), self.index(RANKS, slot));
+                self.put(
+                    GATHER,
+                    self.add(self.times(rank, 2048), linear),
+                    self.get(Y, self.add(self.times(row, 2048), linear)),
+                );
+            }
+            Op::Route(scale, bucket) => {
                 // Rank biased sigmoid scores, then normalize the original probabilities.
                 let count = 160u32.div_ceil(width);
                 let mut scores = Vec::new();
@@ -1128,7 +1475,20 @@ impl Shader {
                     total = self.sum(total, weight);
                     weights.push(weight);
                     self.leader(lane, || {
-                        self.put(PICKS + slot, self.times(row, 32), self.float(id))
+                        self.put(PICKS + slot, self.times(row, 32), self.float(id));
+                        if bucket {
+                            let rank = self.val(
+                                Spv::AtomicIAdd,
+                                U,
+                                &[
+                                    self.ptr(COUNTER_VIEW, self.plus(id, COUNTS)),
+                                    self.u(1),
+                                    self.u(0),
+                                    self.u(1),
+                                ],
+                            );
+                            self.put(RANKS + slot, self.times(row, 16), self.float(rank));
+                        }
                     });
                 }
                 self.leader(lane, || {
@@ -1152,7 +1512,7 @@ impl Shader {
 pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
     let s = Shader {
         width,
-        next: Cell::new(48),
+        next: Cell::new(49),
         constants: RefCell::default(),
         body: RefCell::default(),
         block: Cell::new(31),
@@ -1203,17 +1563,21 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
     );
     e(Spv::MemoryModel, &[0, if coop { 3 } else { 1 }]);
     let mut interface = vec![5, 30, 0x6e69616d, 0, 20, 21, 22, 23, 24, 25, 26, 37, 38];
-    let norm = matches!(op, Op::Norm { .. });
-    if norm {
+    let multi = matches!(op, Op::Norm { .. } | Op::Flash { .. });
+    let counters = matches!(op, Op::Clear | Op::Bucket(_) | Op::Route(_, true));
+    if counters {
+        interface.push(COUNTER_VIEW);
+    }
+    if multi {
         interface.extend([29, 39]);
     }
-    if coop || norm {
+    if coop || multi || matches!(op, Op::Pack8(_)) {
         interface.push(46);
     }
     e(Spv::EntryPoint, &interface);
     e(
         Spv::ExecutionMode,
-        &[30, 17, if norm { 128 } else { width }, 1, 1],
+        &[30, 17, if multi { 128 } else { width }, 1, 1],
     );
     // Bindings 0 and 1 each expose scalar and aligned uvec4 views.
     // Bindings 2 and 3 are scratch and KV. Push constants carry the
@@ -1232,6 +1596,10 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
         e(Spv::Decorate, &[id, 34, 0]);
         e(Spv::Decorate, &[id, 33, id - 20]);
     }
+    if counters {
+        e(Spv::Decorate, &[COUNTER_VIEW, 34, 0]);
+        e(Spv::Decorate, &[COUNTER_VIEW, 33, 2]);
+    }
     e(Spv::Decorate, &[33, 6, 16]);
     e(Spv::Decorate, &[34, 2]);
     e(Spv::MemberDecorate, &[34, 0, 35, 0]);
@@ -1239,7 +1607,7 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
         e(Spv::Decorate, &[id, 34, 0]);
         e(Spv::Decorate, &[id, 33, id - 37]);
     }
-    if norm {
+    if multi {
         e(Spv::Decorate, &[29, 11, 41]);
         e(Spv::Decorate, &[39, 11, 40]);
     }
@@ -1270,6 +1638,9 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
     e(Spv::TypePointer, &[36, 12, 32]);
     e(Spv::Variable, &[35, 37, 12]);
     e(Spv::Variable, &[35, 38, 12]);
+    if counters {
+        e(Spv::Variable, &[11, COUNTER_VIEW, 12]);
+    }
     e(Spv::Variable, &[11, W, 12]);
     e(Spv::Variable, &[11, UP, 12]);
     e(Spv::Variable, &[19, DATA, 12]);
@@ -1277,7 +1648,7 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
     e(Spv::Variable, &[15, 24, 9]);
     e(Spv::Variable, &[17, 25, 1]);
     e(Spv::Variable, &[18, 26, 1]);
-    if norm {
+    if multi {
         for id in [29, 39] {
             e(Spv::Variable, &[18, id, 1]);
         }
@@ -1295,8 +1666,19 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
         }
         e(Spv::ConstantComposite, &[42, 47, nil]);
     }
-    if coop || norm {
-        e(Spv::TypeArray, &[43, F, if coop { size } else { eight }]);
+    if coop || multi || matches!(op, Op::Pack8(_)) {
+        e(
+            Spv::TypeArray,
+            &[
+                43,
+                F,
+                if coop || matches!(op, Op::Flash { .. } | Op::Pack8(_)) {
+                    size
+                } else {
+                    eight
+                },
+            ],
+        );
         e(Spv::TypePointer, &[44, 4, 43]);
         e(Spv::TypePointer, &[45, 4, F]);
         e(Spv::Variable, &[44, 46, 4]);
@@ -1321,6 +1703,27 @@ mod tests {
         let validator = Command::new("spirv-val").arg("--version").output().is_ok();
         for width in [32, 64] {
             let ops = [
+                Op::Pack8(4096),
+                Op::Pack16(4096, 4096),
+                Op::Capture(2048, 0, 10240),
+                Op::Flash {
+                    heads: 32,
+                    kv: 2,
+                    gated: true,
+                },
+                Op::Clear,
+                Op::Bucket(32),
+                Op::Gather,
+                Op::Mat {
+                    fmt: 12,
+                    k: 2048,
+                    n: 512,
+                    src: GATHER,
+                    dst: PANEL,
+                    pair: true,
+                    tile: 8,
+                    cooperative: true,
+                },
                 Op::Mat {
                     fmt: VECTOR,
                     k: 3072,
@@ -1379,6 +1782,7 @@ mod tests {
                     add: true,
                     dst: Y,
                     moe: true,
+                    grouped: true,
                 },
                 Op::Rope {
                     heads: 32,
@@ -1391,7 +1795,7 @@ mod tests {
                     kv: 2,
                     gated: true,
                 },
-                Op::Route(3.66f32.to_bits()),
+                Op::Route(3.66f32.to_bits(), true),
             ];
             for op in ops
                 .into_iter()

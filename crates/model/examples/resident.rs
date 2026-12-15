@@ -32,12 +32,12 @@ fn cpu(
     if fully_warm {
         options.fault_in = Some(model::weights::FaultIn::new(4, 4 << 20));
     }
-    let loaded = model::load::open(path, 4, 512, &options)?;
+    let loaded = model::load::open(path, 4, 2560, &options)?;
     let eng = Engine::with_options(
         &loaded.plan,
         &loaded.ws,
         EngineConfig {
-            n_ctx: 512,
+            n_ctx: 2560,
             logits: true,
             trace: false,
             profile: false,
@@ -180,6 +180,71 @@ fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> 
     );
     Ok(())
 }
+#[cfg(feature = "f32-reference")]
+fn proof(path: &Path, prompt: &[u32]) -> Result<()> {
+    if prompt.len() > 64 {
+        return Err("reference limited to 64 rows".into());
+    }
+    let mut rows = vec![];
+    {
+        let pool = sched::Pool::new(&[7, 6, 5, 4], Duration::from_micros(50))
+            .map_err(|e| e.to_string())?;
+        let loaded = model::load::open(path, 4, 512, &model::weights::LoadOptions::default())?;
+        let mut engine = Engine::new(
+            &loaded.plan,
+            &loaded.ws,
+            EngineConfig {
+                n_ctx: 512,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+        )?;
+        let sha = model::weights::model_sha256_opt(path, &model::weights::cache_dir(None)?, false)?;
+        engine.enable_f32_reference(gguf::Gguf::open(path)?, &sha)?;
+        for &token in prompt {
+            engine.step(&pool, token);
+            rows.push(engine.logits().to_vec());
+        }
+    }
+    let file = gguf::Gguf::open(path)?;
+    let mut gpu = if file.header.architecture() == Some("minicpm5_moe") {
+        let budget = model::weights::mem_available_bytes()
+            .ok_or("memory budget unavailable")?
+            .saturating_sub(1536 << 20);
+        oxe_gpu::resident::Resident::streamed(file, budget)?
+    } else {
+        model::resident_target(path, false)?
+    };
+    let y = gpu.forward(prompt, true)?;
+    let mut max_kl = 0f64;
+    let mut agree = 0;
+    for (x, y) in rows.iter().zip(y.chunks_exact(rows[0].len())) {
+        agree += usize::from(best(x) == best(y));
+        let log_z = |v: &[f32]| {
+            let m = f64::from(v[best(v) as usize]);
+            m + v
+                .iter()
+                .map(|&a| (f64::from(a) - m).exp())
+                .sum::<f64>()
+                .ln()
+        };
+        let (a, b) = (log_z(x), log_z(y));
+        let kl = x
+            .iter()
+            .zip(y)
+            .map(|(&u, &v)| {
+                let p = f64::from(u) - a;
+                p.exp() * (p - (f64::from(v) - b))
+            })
+            .sum::<f64>();
+        assert!(kl.is_finite());
+        max_kl = max_kl.max(kl);
+    }
+    println!("FP32 top1={agree}/{} max_kl={max_kl}", rows.len());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let path = Path::new(args.get(1).ok_or(
@@ -187,8 +252,12 @@ fn main() -> Result<()> {
     )?);
     let n = args.get(2).map_or(Ok(64), |v| v.parse::<usize>())?;
     let steps = args.get(3).map_or(Ok(64), |v| v.parse::<usize>())?;
-    if !(1..=512).contains(&n) || steps > 256 || steps + n > 512 {
+    if !(1..=2560).contains(&n) || steps > 256 || steps + n > 2560 {
         return Err("invalid workload".into());
+    }
+    #[cfg(feature = "f32-reference")]
+    if args.len() == 5 && args[4] == "proof" && steps == 0 {
+        return proof(path, &(1024..1024 + n as u32).collect::<Vec<_>>());
     }
     if args.len() == 6 && args[4] == "dflash2" {
         return speculative(
@@ -265,6 +334,7 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let first = gpu.forward(&prompt, false)?;
     let pp = start.elapsed();
+    assert_eq!(warm, first, "GPU prefill was not repeatable");
     let mut ids = vec![best(&first)];
     let start = Instant::now();
     for i in 0..steps {

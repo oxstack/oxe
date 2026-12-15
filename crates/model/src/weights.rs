@@ -50,6 +50,10 @@ pub fn engine_id() -> String {
 
 /// An owned memory mapping (anonymous or file), unmapped on drop.
 pub struct Mapping {
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) prompt: Option<Box<oxe_gpu::resident::Prompt>>,
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) dma: Option<(File, PathBuf)>,
     ptr: *mut u8,
     len: usize,
 }
@@ -60,6 +64,40 @@ unsafe impl Send for Mapping {}
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    fn dma_sync(file: &File, flags: u64) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: DMA_BUF_IOCTL_SYNC takes one u64 on this owned fd.
+            if unsafe { libc::ioctl(file.as_raw_fd(), libc::_IOW::<u64>(b'b' as u32, 0), &flags) }
+                == 0
+            {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn imported(file: File, path: PathBuf, len: usize) -> std::io::Result<Self> {
+        // The caller passes the exact length of the just-exported arena.
+        let mut m = Self::file(&file, len, true)?;
+        Self::dma_sync(&file, 3)?; // START | READ | WRITE
+        m.dma = Some((file, path));
+        Ok(m)
+    }
+    #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn prompt(mut prompt: oxe_gpu::resident::Prompt) -> Result<Self, String> {
+        let (ptr, len) = prompt.map().map_err(|e| e.to_string())?;
+        Ok(Self {
+            ptr,
+            len,
+            prompt: Some(Box::new(prompt)),
+            dma: None,
+        })
+    }
     pub fn anon(len: usize, hugepages: bool) -> std::io::Result<Mapping> {
         let len = len.max(1);
         // SAFETY: anonymous private mapping; checked for MAP_FAILED.
@@ -84,6 +122,10 @@ impl Mapping {
             unsafe { libc::madvise(ptr, len, libc::MADV_HUGEPAGE) };
         }
         Ok(Mapping {
+            #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+            prompt: None,
+            #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+            dma: None,
             ptr: ptr as *mut u8,
             len,
         })
@@ -110,6 +152,10 @@ impl Mapping {
             return Err(std::io::Error::last_os_error());
         }
         Ok(Mapping {
+            #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+            prompt: None,
+            #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+            dma: None,
             ptr: ptr as *mut u8,
             len,
         })
@@ -136,7 +182,15 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: unmapping exactly what we mapped.
+        #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+        if self.prompt.is_some() {
+            return;
+        }
+        #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+        if let Some((fd, _)) = &self.dma {
+            let _ = Self::dma_sync(fd, 7);
+        } // END | READ | WRITE
+          // SAFETY: unmapping exactly what we mapped.
         unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
     }
 }

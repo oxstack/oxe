@@ -41,6 +41,7 @@ sha2.workspace = true
 model = { path = "../model", features = ["testkit"] }
 
 [features]
+resident = ["model/resident"]
 hyperdrive = ["model/hyperdrive", "qwen4exp?/hyperdrive"]
 npu-prefill = ["model/npu-prefill", "dep:oxn"]
 npu-device = ["npu-prefill", "model/npu-device", "oxn/device", "image-flow/npu-device"]
@@ -48,3 +49,7 @@ npu-device = ["npu-prefill", "model/npu-device", "oxn/device", "image-flow/npu-d
 flash = ["dep:qwen4exp"]
 flash-npu = ["flash", "npu-prefill", "qwen4exp/npu-prefill"]
 flash-npu-device = ["flash-npu", "npu-device", "qwen4exp/npu-device"]
+
+[[example]]
+name = "resident_parity"
+required-features = ["resident"]
