@@ -395,7 +395,11 @@ impl OxeEngine {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| src.display().to_string());
-                mtp_id = Some(format!("dflash2:{fname}:{}:kv1", dmodel.quant.name()));
+                mtp_id = Some(format!(
+                    "dflash2:{fname}:{}:kv1{}",
+                    dmodel.quant.name(),
+                    dmodel.draft_kv_suffix()
+                ));
                 let mut eng = Core::with_batch_rows(
                     plan,
                     ws,
@@ -455,7 +459,11 @@ impl OxeEngine {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| src.display().to_string());
-                mtp_id = Some(format!("dspark:{fname}:{}:kv1", dmodel.quant.name()));
+                mtp_id = Some(format!(
+                    "dspark:{fname}:{}:kv1{}",
+                    dmodel.quant.name(),
+                    dmodel.draft_kv_suffix()
+                ));
                 let mut eng = Core::with_batch_rows(
                     plan,
                     ws,

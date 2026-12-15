@@ -170,6 +170,8 @@ fn hardware(r: &mut Report) {
         "liboxn_skel_v73.so".into(),
         dirs.iter().any(|p| p.join("liboxn_skel_v73.so").is_file()),
     );
+    let (ane, accessible) = oxe_ane::drm::probe();
+    r.accelerators.insert(ane, accessible);
     if let Some(info) = command("vulkaninfo", &["--summary"]) {
         r.accelerators
             .insert("Vulkan".into(), info.contains("deviceName"));
@@ -192,6 +194,11 @@ fn hardware(r: &mut Report) {
 
 #[cfg(target_os = "macos")]
 fn hardware(r: &mut Report) {
+    #[cfg(target_arch = "aarch64")]
+    r.accelerators.insert(
+        "Apple Neural Engine (Core ML)".into(),
+        oxe_ane::macos::available(),
+    );
     for flag in ["DotProd", "I8MM", "BF16", "SME2"] {
         if command("sysctl", &["-n", &format!("hw.optional.arm.FEAT_{flag}")]).as_deref()
             == Some("1")
