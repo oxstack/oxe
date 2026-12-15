@@ -220,6 +220,39 @@ fn online_rows(
     att
 }
 
+fn projection_panels(
+    y: &mut [f32],
+    width: usize,
+    threads: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    project: impl Fn(usize, &mut [f32]) + Sync,
+) -> Result<()> {
+    parallel(y, width, threads, |i, panel| {
+        if !cancelled(cancel) {
+            project(i, panel);
+        }
+    });
+    if cancelled(cancel) {
+        return Err("image job cancelled".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn cancellation_during_projection_discards_partial_panels() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = AtomicBool::new(false);
+    let mut y = [0.; 128];
+    let result = projection_panels(&mut y, 64, 1, Some(&cancel), |i, panel| {
+        assert_eq!(i, 0);
+        panel.fill(1.);
+        cancel.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(result.unwrap_err(), "image job cancelled");
+    assert_eq!(y[..64], [1.; 64]);
+    assert_eq!(y[64..], [0.; 64]);
+}
+
 #[cfg(target_arch = "aarch64")]
 fn wide(
     x: &[f32],
@@ -228,7 +261,7 @@ fn wide(
     o: usize,
     threads: usize,
     cancel: Option<&std::sync::atomic::AtomicBool>,
-) -> Vec<f32> {
+) -> Result<Vec<f32>> {
     use int8_gemm::{gemm, Order, Packed};
     let n = x.len() / k;
     let w = Packed::from_f32(mat, o, k, 256);
@@ -241,10 +274,7 @@ fn wide(
     } else {
         threads
     };
-    parallel(&mut y, 64 * o, threads, |i, panel| {
-        if cancelled(cancel) {
-            return;
-        }
+    projection_panels(&mut y, 64 * o, threads, cancel, |i, panel| {
         let count = (n - i * 64).min(64);
         let a = Packed::from_f32(&x[i * 64 * k..][..count * k], count, k, 256);
         gemm(
@@ -257,9 +287,9 @@ fn wide(
             Order::Fma,
             false,
         );
-    });
+    })?;
     y.truncate(n * o);
-    y
+    Ok(y)
 }
 /// Three full evaluations, on actual scheduler times. Predictions never enter history.
 #[derive(Default)]
@@ -462,7 +492,7 @@ impl Graph {
             && o.is_multiple_of(8)
             && std::arch::is_aarch64_feature_detected!("i8mm")
         {
-            return Ok(wide(x, &mat, k, o, self.threads, w.cancellation()));
+            return wide(x, &mat, k, o, self.threads, w.cancellation());
         }
         let b = if bias {
             w.tensor(&format!("{name}.bias"), &[o])?
@@ -474,20 +504,14 @@ impl Graph {
         // changing the reduction tree of any dot product.
         let rows = (x.len() / k).div_ceil(self.threads).clamp(1, 16);
         let cancel = w.cancellation();
-        parallel(&mut y, o * rows, self.threads, |i, panel| {
-            if cancelled(cancel) {
-                return;
-            }
+        projection_panels(&mut y, o * rows, self.threads, cancel, |i, panel| {
             let input = &x[i * rows * k..];
             for (col, (m, bias)) in mat.chunks(k).zip(&b).enumerate() {
                 for (dst, src) in panel.chunks_mut(o).zip(input.chunks(k)) {
                     dst[col] = dot(src, m) + bias;
                 }
             }
-        });
-        if cancelled(cancel) {
-            return Err("image job cancelled".into());
-        }
+        })?;
         Ok(y)
     }
     fn indicate(&self, w: &dyn Weights, x: &mut [f32], out: bool, reference: bool) -> Result<()> {
@@ -1093,7 +1117,7 @@ fn apple_wide() {
         let mut times = vec![];
         for _ in 0..7 {
             let start = std::time::Instant::now();
-            let actual = wide(&x, &w, k, n, threads, None);
+            let actual = wide(&x, &w, k, n, threads, None).unwrap();
             times.push(start.elapsed());
             assert!(reference
                 .iter()

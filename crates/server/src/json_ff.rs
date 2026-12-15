@@ -5446,7 +5446,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "live MiniCPM5-15B-A2.5B benchmark on oscar-mini (run with MemorySwapMax=0)"]
+    #[ignore = "live MiniCPM5-15B-A2.5B benchmark on benchmark-host (run with MemorySwapMax=0)"]
     fn json_ff_live_minicpm5_bench() {
         let model_path = std::path::Path::new(
             "/mnt/data/models/MiniCPM5-15B-A2.5B-GGUF/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
@@ -5509,7 +5509,7 @@ mod tests {
                     "required": ["tool_name", "workspace_root", "operation", "parameters", "verification"],
                     "properties": {
                         "tool_name": { "const": "edit_file" },
-                        "workspace_root": { "const": "/home/oscar/src/oxe" },
+                        "workspace_root": { "const": "/workspace/oxe" },
                         "operation": { "type": "string", "enum": ["replace_block", "insert_after", "delete_range"] },
                         "parameters": {
                             "type": "object",
@@ -5537,14 +5537,14 @@ mod tests {
             ),
             (
                 "strict_status_report",
-                "<|im_start|>system\nOutput ONLY valid JSON matching the schema.<|im_end|>\n<|im_start|>user\nReport benchmark status for qsa_kv_pager on oscar-mini with 4x traffic reduction.<|im_end|>\n<|im_start|>assistant\n",
+                "<|im_start|>system\nOutput ONLY valid JSON matching the schema.<|im_end|>\n<|im_start|>user\nReport benchmark status for qsa_kv_pager on benchmark-host with 4x traffic reduction.<|im_end|>\n<|im_start|>assistant\n",
                 json!({
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["report_type", "host_name", "subsystem", "metrics", "checks"],
                     "properties": {
                         "report_type": { "const": "wave2_verification_summary" },
-                        "host_name": { "const": "oscar-mini" },
+                        "host_name": { "const": "benchmark-host" },
                         "subsystem": { "const": "qsa_kv_pager_4k_sectors" },
                         "metrics": {
                             "type": "object",

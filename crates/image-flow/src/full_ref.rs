@@ -895,7 +895,7 @@ impl Mods3 {
 }
 
 /// One double block: both streams, joint attention over `[txt | img]` tokens.
-#[allow(dead_code)]
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn double_block(
     d: Dims,
@@ -910,7 +910,7 @@ pub(crate) fn double_block(
     double_block_a(d, b, img, txt, mi, mt, pe, threads, Arith::F32)
 }
 
-/// [`double_block`] with activation arithmetic `a` (every double-block matrix is Q8_0).
+/// One double block with activation arithmetic `a` (every double-block matrix is Q8_0).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn double_block_a(
     d: Dims,

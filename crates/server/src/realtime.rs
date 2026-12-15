@@ -14,7 +14,10 @@ use std::{
     convert::Infallible,
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 use tokio_tungstenite::{
     tungstenite::{
         handshake::derive_accept_key,
@@ -30,8 +33,18 @@ const LIMIT: usize = 320 * 1024;
 const STALL: Duration = Duration::from_secs(5);
 
 pub fn hints(realtime: bool, full: bool, real: bool) -> Value {
+    audio_hints(
+        realtime,
+        full,
+        real,
+        real && audio_realtime::fish::q4_enabled(),
+    )
+}
+
+fn audio_hints(realtime: bool, full: bool, real: bool, q4: bool) -> Value {
     if real {
-        return json!({"backend":"s2-pro-q8","synthetic":false,"speech":true,"asr":false,"realtime":realtime,"sample_rate":RATE,"channels":1,"format":"pcm16","voice":"fish"});
+        let backend = if q4 { "s2-pro-q4" } else { "s2-pro-q8" };
+        return json!({"backend":backend,"synthetic":false,"speech":true,"asr":false,"realtime":realtime,"sample_rate":RATE,"channels":1,"format":"pcm16","voice":"fish"});
     }
     json!({"backend":if full{"s2-q8-fixture-v1"}else{"dual-ar-fixture-v1"},"synthetic":true,"speech":false,"asr":false,
     "realtime":realtime,"sample_rate":RATE,"channels":1,"format":"pcm16","voice":"fixture"})
@@ -172,13 +185,42 @@ impl Drop for ReleasePages {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum AudioFailure {
+    Cancelled,
+    Generation,
+}
+
+type AudioResult = Result<(), AudioFailure>;
+
+struct AudioJob {
+    text: String,
+    tx: mpsc::Sender<Bytes>,
+    finished: oneshot::Sender<AudioResult>,
+}
+
+struct AudioStream {
+    rx: mpsc::Receiver<Bytes>,
+    finished: oneshot::Receiver<AudioResult>,
+}
+
+impl AudioStream {
+    // The producer sends its result before dropping the last chunk sender.
+    // An unexpected worker exit must never turn partial audio into success.
+    fn result(&mut self) -> AudioResult {
+        self.finished
+            .try_recv()
+            .unwrap_or(Err(AudioFailure::Generation))
+    }
+}
+
 // One blocking producer per admitted session. Even repeated cancellation
 // cannot enqueue an unbounded number of inference tasks. The worker owns
 // the exclusive lease until all model storage has been dropped.
 pub struct Worker {
     real: bool,
     full: bool,
-    jobs: mpsc::Sender<(String, mpsc::Sender<Bytes>)>,
+    jobs: mpsc::Sender<AudioJob>,
 }
 impl Worker {
     pub fn start(
@@ -187,7 +229,7 @@ impl Worker {
         lease: impl Send + 'static,
     ) -> std::io::Result<Self> {
         let real = root.is_some();
-        let (jobs, mut rx) = mpsc::channel::<(String, mpsc::Sender<Bytes>)>(1);
+        let (jobs, mut rx) = mpsc::channel::<AudioJob>(1);
         let (ready, wait) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("audio-worker".into())
@@ -226,10 +268,11 @@ impl Worker {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                while let Some((text, tx)) = rx.blocking_recv() {
+                while let Some(AudioJob { text, tx, finished }) = rx.blocking_recv() {
                     if tx.is_closed() {
                         continue;
                     }
+                    let mut stalled = false;
                     let send = |chunk: Vec<u8>| {
                         let mut data = Bytes::from(chunk);
                         let start = Instant::now();
@@ -242,26 +285,41 @@ impl Worker {
                                     data = v;
                                     std::thread::sleep(Duration::from_micros(200));
                                 }
-                                Err(_) => return false,
+                                Err(_) => {
+                                    stalled = true;
+                                    return false;
+                                }
                             }
                         }
                     };
-                    if let (Some(speech), Some(pool)) = (&speech, &pool) {
-                        let _ = speech.generate(pool, &text, send);
+                    let ok = if let (Some(speech), Some(pool)) = (&speech, &pool) {
+                        speech.generate(pool, &text, send).is_ok()
                     } else if let (Some(model), Some(pool)) = (&weights, &pool) {
-                        let _ = audio_realtime::loopback_full(model, pool, &text, send);
-                    } else if let Ok(mut synth) = Synthesis::new(&text) {
-                        synth.all(send);
-                    }
+                        audio_realtime::loopback_full(model, pool, &text, send).is_ok()
+                    } else {
+                        Synthesis::new(&text).is_ok_and(|mut synth| synth.all(send))
+                    };
+                    let result = if stalled {
+                        Err(AudioFailure::Cancelled)
+                    } else if ok {
+                        Ok(())
+                    } else {
+                        Err(AudioFailure::Generation)
+                    };
+                    let _ = finished.send(result);
                 }
             })?;
         wait.recv().map_err(std::io::Error::other)??;
         Ok(Self { full, jobs, real })
     }
-    fn generate(&self, text: String) -> Option<mpsc::Receiver<Bytes>> {
+    fn generate(&self, text: String) -> Option<AudioStream> {
         let (tx, rx) = mpsc::channel(1);
-        self.jobs.try_send((text, tx)).ok()?;
-        Some(rx)
+        let (finished, result) = oneshot::channel();
+        self.jobs.try_send(AudioJob { text, tx, finished }).ok()?;
+        Some(AudioStream {
+            rx,
+            finished: result,
+        })
     }
 }
 
@@ -289,9 +347,14 @@ pub async fn respond(model: String, job: Job, worker: Worker) -> Reply {
         }
         Job::Speech(text, wave, real) => {
             let n = samples(text.len());
-            let mut rx = worker.generate(text).expect("fresh worker");
+            let Some(mut audio) = worker.generate(text) else {
+                return b
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Full::new(Bytes::from_static(b"Audio worker unavailable")).boxed())
+                    .unwrap();
+            };
             let first = if real {
-                let Some(first) = rx.recv().await else {
+                let Some(first) = audio.rx.recv().await else {
                     return b
                         .status(StatusCode::UNPROCESSABLE_ENTITY)
                         .body(Full::new(Bytes::from_static(b"No audio generated")).boxed())
@@ -299,12 +362,19 @@ pub async fn respond(model: String, job: Job, worker: Worker) -> Reply {
                 };
                 if wave {
                     // Dynamic EOS. Buffer at most MAX_FRAMES for an exact RIFF length.
-                    let mut pcm = first.to_vec();
-                    while let Some(data) = rx.recv().await {
-                        pcm.extend_from_slice(&data);
+                    let mut out = wav(0);
+                    out.extend_from_slice(&first);
+                    while let Some(data) = audio.rx.recv().await {
+                        out.extend_from_slice(&data);
                     }
-                    let mut out = wav(pcm.len() / 2);
-                    out.extend(pcm);
+                    if audio.result().is_err() {
+                        return b
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .body(Full::new(Bytes::from_static(b"Audio generation failed")).boxed())
+                            .unwrap();
+                    }
+                    let header = wav((out.len() - 44) / 2);
+                    out[..44].copy_from_slice(&header);
                     return b
                         .header("content-type", "audio/wav")
                         .body(Full::new(Bytes::from(out)).boxed())
@@ -314,7 +384,7 @@ pub async fn respond(model: String, job: Job, worker: Worker) -> Reply {
             } else {
                 wave.then(|| Bytes::from(wav(n)))
             };
-            let chunks = stream::unfold((first, rx), |(h, mut rx)| async move {
+            let chunks = stream::unfold((first, audio.rx), |(h, mut rx)| async move {
                 let bytes = match h {
                     Some(h) => h,
                     None => rx.recv().await?,
@@ -364,11 +434,20 @@ struct Output {
     bytes: usize,
     expected: usize,
     real: bool,
-    rx: mpsc::Receiver<Bytes>,
+    audio: AudioStream,
 }
 impl Output {
     fn event(&self, kind: &str) -> Value {
         json!({"type":kind,"response_id":self.id,"item_id":format!("out_{}",self.id),"output_index":0,"content_index":0})
+    }
+    fn finish(&mut self) -> Value {
+        let status = match self.audio.result() {
+            Ok(()) if self.real && self.bytes > 0 => "completed",
+            Ok(()) if !self.real && self.bytes == self.expected => "completed",
+            Err(AudioFailure::Cancelled) => "cancelled",
+            _ => "failed",
+        };
+        self.done(status)
     }
     fn done(&self, status: &str) -> Value {
         let samples = self.bytes / 2;
@@ -391,7 +470,7 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
     loop {
         let msg = tokio::select! {
             msg=events.socket.next()=>msg.ok_or(())?.map_err(|_|())?,
-            chunk=async{active.as_mut().unwrap().rx.recv().await},if active.is_some()=>{
+            chunk=async{active.as_mut().unwrap().audio.rx.recv().await},if active.is_some()=>{
                 let out=active.as_mut().unwrap();
                 if let Some(data)=chunk {
                     let mut delta=out.event("response.audio.delta");
@@ -401,7 +480,7 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
                     out.bytes+=data.len();
                 }else{
                     events.send(out.event("response.audio.done")).await?;
-                    events.send(out.done(if (out.real && out.bytes>0)||out.bytes==out.expected{"completed"}else{"failed"})).await?;
+                    events.send(out.finish()).await?;
                     active=None;
                 }
                 continue
@@ -502,7 +581,7 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
                         bytes: 0,
                         real: worker.real,
                         expected: 2 * samples(text.len()),
-                        rx: match worker.generate(text.clone()) {
+                        audio: match worker.generate(text.clone()) {
                             Some(rx) => rx,
                             None => {
                                 events.send(json!({"type":"error","error":{"code":"busy","message":"previous response draining","event_id":v["event_id"]}})).await?;
@@ -531,11 +610,100 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
                     .is_some_and(|a| v.get("response_id").is_none_or(|id| id == &a.id)) =>
             {
                 let out = active.take().unwrap();
-                events.send(out.done("cancelled")).await?;
+                let done = out.done("cancelled");
+                drop(out);
+                events.send(done).await?;
                 continue;
             }
             _ => "unsupported event, session option or invalid state",
         };
         events.send(json!({"type":"error","error":{"type":"invalid_request_error","code":"invalid_event","message":err,"event_id":v["event_id"]}})).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fish_discovery_matches_speech_precision() {
+        for realtime in [false, true] {
+            for (q4, backend) in [(false, "s2-pro-q8"), (true, "s2-pro-q4")] {
+                assert_eq!(audio_hints(realtime, true, true, q4)["backend"], backend);
+                assert_eq!(
+                    audio_hints(realtime, true, false, q4)["backend"],
+                    "s2-q8-fixture-v1"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_partial_audio_needs_explicit_success() {
+        for (result, status) in [
+            (Ok(()), "completed"),
+            (Err(AudioFailure::Cancelled), "cancelled"),
+            (Err(AudioFailure::Generation), "failed"),
+        ] {
+            let (jobs, mut queue) = mpsc::channel::<AudioJob>(1);
+            let worker = Worker {
+                real: true,
+                full: true,
+                jobs,
+            };
+            let mut audio = worker.generate("test".into()).unwrap();
+            let job = queue.recv().await.unwrap();
+            job.tx.send(Bytes::from_static(&[1, 2])).await.unwrap();
+            job.finished.send(result).unwrap();
+            drop(job.tx);
+            let bytes = audio.rx.recv().await.unwrap().len();
+            assert!(audio.rx.recv().await.is_none());
+            let mut output = Output {
+                id: "id".into(),
+                start: Instant::now(),
+                first: None,
+                bytes,
+                expected: 4,
+                real: true,
+                audio,
+            };
+            assert_eq!(output.finish()["response"]["status"], status);
+        }
+    }
+
+    #[tokio::test]
+    async fn wav_requires_success_after_partial_audio() {
+        for success in [false, true] {
+            let (jobs, mut queue) = mpsc::channel::<AudioJob>(1);
+            let worker = Worker {
+                real: true,
+                full: true,
+                jobs,
+            };
+            tokio::spawn(async move {
+                let job = queue.recv().await.unwrap();
+                job.tx.send(Bytes::from_static(&[1, 2])).await.unwrap();
+                let result = if success {
+                    Ok(())
+                } else {
+                    Err(AudioFailure::Generation)
+                };
+                job.finished.send(result).unwrap();
+            });
+            let response = respond(
+                String::new(),
+                Job::Speech("test".into(), true, true),
+                worker,
+            )
+            .await;
+            if success {
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(bytes[..44], wav(1));
+                assert_eq!(bytes[44..], [1, 2]);
+            } else {
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        }
     }
 }

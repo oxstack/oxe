@@ -101,6 +101,11 @@ impl Tokenizer {
     }
 }
 
+/// Shared by speech loading and model discovery before admission.
+pub fn q4_enabled() -> bool {
+    std::env::var("OXE_FISH_Q4").as_deref() == Ok("1")
+}
+
 pub struct Speech {
     model: Model,
     q4: bool,
@@ -111,7 +116,7 @@ impl Speech {
     /// Call only after memory admission. Load the codec first so archive
     /// validation scratch is released before allocating the language model.
     pub fn open(root: &Path) -> io::Result<Self> {
-        let q4 = std::env::var("OXE_FISH_Q4").as_deref() == Ok("1");
+        let q4 = q4_enabled();
         let mut dac = Dac::open(root)?;
         if q4 {
             #[cfg(target_arch = "aarch64")]

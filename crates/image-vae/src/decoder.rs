@@ -207,11 +207,14 @@ fn for_each_chunk_mut<T: Send>(
 }
 
 /// Output channels computed together per task (one input-row load feeds all of them).
+#[cfg(test)]
 const CO_BLOCK: usize = 4;
 /// Output columns held in registers per tile (4 NEON vectors per output channel).
+#[cfg(test)]
 const TILE: usize = 16;
 
 /// Padded-input view used by the blocked convolution.
+#[cfg(test)]
 struct ConvJob<'a> {
     w: &'a [f32],
     b: &'a [f32],
@@ -222,6 +225,7 @@ struct ConvJob<'a> {
     pw: usize,
 }
 
+#[cfg(test)]
 impl ConvJob<'_> {
     /// `NB` output channels x `TILE` columns starting at `(y, x0)`. The accumulation order
     /// per output element is bias, then (ci, ky, kx), the same as the reference loop.
@@ -266,6 +270,7 @@ impl ConvJob<'_> {
     }
 }
 
+#[cfg(test)]
 fn store_tile<const NB: usize>(
     planes: &mut [&mut [f32]],
     w: usize,
@@ -279,6 +284,7 @@ fn store_tile<const NB: usize>(
 }
 
 /// Fills `nb` consecutive output planes (channels `co0..co0+nb`) of one block.
+#[cfg(test)]
 fn conv_block(job: &ConvJob, co0: usize, planes: &mut [&mut [f32]], h: usize, w: usize) {
     let nb = planes.len();
     for y in 0..h {
@@ -797,7 +803,7 @@ impl Conv {
 
     /// The earlier channel-major blocked kernel (4 output channels x 16 columns), bitwise equal to
     /// the reference loop; kept for A/B timing and as a second implementation in tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn forward_blocked(&self, x: &Feat, threads: usize) -> Feat {
         assert_eq!(x.c, self.cin, "conv input channels");
         let (cin, cout, k) = (self.cin, self.cout, self.k);

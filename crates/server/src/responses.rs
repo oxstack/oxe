@@ -554,8 +554,17 @@ fn map_usage(chat_usage: Option<&Json>) -> Json {
     })
 }
 
+fn generation_status(reason: &str) -> &'static str {
+    if reason == "length" {
+        "incomplete"
+    } else {
+        "completed"
+    }
+}
+
 fn build_output_items(
     resp_id: &str,
+    status: &str,
     reasoning: &str,
     content: &str,
     tool_calls: &[(String, String, String)],
@@ -566,7 +575,7 @@ fn build_output_items(
         items.push(json!({
             "id": format!("rs_{resp_id}"),
             "type": "reasoning",
-            "status": "completed",
+            "status": if content.is_empty() && tool_calls.is_empty() { status } else { "completed" },
             "summary": [{ "type": "summary_text", "text": reasoning }],
         }));
     }
@@ -574,7 +583,7 @@ fn build_output_items(
         items.push(json!({
             "id": format!("msg_{resp_id}"),
             "type": "message",
-            "status": "completed",
+            "status": status,
             "role": "assistant",
             "content": [{
                 "type": "output_text",
@@ -594,7 +603,7 @@ fn build_output_items(
         } else {
             format!("fc_{resp_id}_{idx}")
         };
-        items.push(tools.tool_call_item(&item_id, &cid, name, arguments, "completed"));
+        items.push(tools.tool_call_item(&item_id, &cid, name, arguments, status));
     }
     items
 }
@@ -649,11 +658,7 @@ pub fn chat_json_to_response(chat: &Json, tools: &ToolRegistry) -> Json {
         .and_then(|c| c.get("finish_reason"))
         .and_then(Json::as_str)
         .unwrap_or("stop");
-    let status = if finish == "length" {
-        "incomplete"
-    } else {
-        "completed"
-    };
+    let status = generation_status(finish);
     let msg = choice.and_then(|c| c.get("message"));
     let content = msg
         .and_then(|m| m.get("content"))
@@ -684,7 +689,7 @@ pub fn chat_json_to_response(chat: &Json, tools: &ToolRegistry) -> Json {
             calls.push((cid, name, arguments));
         }
     }
-    let output = build_output_items(&resp_id, reasoning, content, &calls, tools);
+    let output = build_output_items(&resp_id, status, reasoning, content, &calls, tools);
     build_response_object(
         &resp_id,
         created_at,
@@ -768,9 +773,12 @@ pub fn bridge_chat_stream(
                 },
             };
             buf.push_str(&chunk);
-            while let Some(nl) = buf.find('\n') {
-                let line = buf[..nl].trim_end_matches('\r').to_owned();
-                buf.drain(..=nl);
+            let Some(end) = buf.rfind('\n') else {
+                continue;
+            };
+            // Borrow complete SSE lines, retaining any partial tail for the next chunk.
+            for line in buf[..=end].split_terminator('\n') {
+                let line = line.trim_end_matches('\r');
                 if line.starts_with(':') {
                     if tx.send(format!("{line}\n\n")).await.is_err() {
                         return;
@@ -1128,6 +1136,7 @@ pub fn bridge_chat_stream(
                     }
                 }
             }
+            buf.drain(..=end);
         }
 
         // Emit start events if the stream completed before producing any chunk.
@@ -1155,12 +1164,18 @@ pub fn bridge_chat_stream(
             }
         }
 
+        let status = generation_status(finish_reason.as_deref().unwrap_or("stop"));
+        let item_status = if upstream_error.is_some() || finish_reason.is_none() {
+            "incomplete"
+        } else {
+            status
+        };
         // Close any open items cleanly.
         if reasoning_open && !reasoning_closed {
             let item = json!({
                 "id": format!("rs_{resp_id}"),
                 "type": "reasoning",
-                "status": "completed",
+                "status": item_status,
                 "summary": [{"type": "summary_text", "text": reasoning_text}],
             });
             if !send_ev(
@@ -1203,7 +1218,7 @@ pub fn bridge_chat_stream(
             let item = json!({
                 "id": format!("msg_{resp_id}"),
                 "type": "message",
-                "status": "completed",
+                "status": item_status,
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": msg_text, "annotations": []}],
             });
@@ -1279,7 +1294,7 @@ pub fn bridge_chat_stream(
                 &acc.call_id,
                 &acc.name,
                 &acc.arguments,
-                "completed",
+                item_status,
             );
             if is_custom {
                 let raw_in = extract_custom_input(&acc.arguments);
@@ -1364,11 +1379,6 @@ pub fn bridge_chat_stream(
             return;
         }
 
-        let status = if finish_reason.as_deref() == Some("length") {
-            "incomplete"
-        } else {
-            "completed"
-        };
         let done_event = if status == "incomplete" {
             "response.incomplete"
         } else {
@@ -1478,6 +1488,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_limit_marks_only_unfinished_items_in_json_and_stream() {
+        for (message, expected) in [
+            (json!({"reasoning_content":"thinking"}), vec!["incomplete"]),
+            (
+                json!({"reasoning_content":"done", "content":"partial"}),
+                vec!["completed", "incomplete"],
+            ),
+            (
+                json!({"tool_calls":[{"index":0,"id":"call_a","function":{"name":"test","arguments":"{"}}]}),
+                vec!["incomplete"],
+            ),
+        ] {
+            let chat =
+                json!({"choices":[{"message":message,"delta":message,"finish_reason":"length"}]});
+            let response = chat_json_to_response(&chat, &ToolRegistry::default());
+            let check = |value: &Json| {
+                assert_eq!(value["status"], "incomplete");
+                assert_eq!(value["incomplete_details"]["reason"], "max_output_tokens");
+                assert_eq!(
+                    value["output"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|i| i["status"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            };
+            check(&response);
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(format!("data: {chat}\n\ndata: [DONE]\n\n"))
+                .await
+                .unwrap();
+            drop(tx);
+            let mut events = bridge_chat_stream(rx, "test".into(), ToolRegistry::default());
+            let mut statuses = Vec::new();
+            let mut terminal = None;
+            while let Some(frame) = events.recv().await {
+                let (_, data) = frame.split_once("data: ").unwrap();
+                let event: Json = serde_json::from_str(data).unwrap();
+                match event["type"].as_str().unwrap() {
+                    "response.output_item.done" => {
+                        statuses.push(event["item"]["status"].as_str().unwrap().to_owned())
+                    }
+                    "response.incomplete" => terminal = Some(event),
+                    _ => {}
+                }
+            }
+            assert_eq!(statuses, expected);
+            check(&terminal.unwrap()["response"]);
+        }
+    }
+
+    #[tokio::test]
     async fn bridges_chat_sse_stream_to_responses_events() {
         let (tx, rx) = mpsc::channel(16);
         let chunks = [
@@ -1501,10 +1565,16 @@ mod tests {
                 "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
             }),
         ];
-        for c in chunks {
-            tx.send(format!("data: {c}\n\n")).await.unwrap();
-        }
-        tx.send("data: [DONE]\n\n".into()).await.unwrap();
+        // Split a line across chunks and coalesce multiple events in one read.
+        tx.send(format!("data: {}\r\n\r\nda", chunks[0]))
+            .await
+            .unwrap();
+        tx.send(format!(
+            "ta: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            chunks[1], chunks[2]
+        ))
+        .await
+        .unwrap();
         drop(tx);
 
         let mut out_rx = bridge_chat_stream(rx, "fallback".into(), ToolRegistry::default());
