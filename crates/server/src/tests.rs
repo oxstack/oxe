@@ -3281,3 +3281,87 @@ fn long_ctx_stream_save_write_behind_150mib() {
     assert_eq!(rd(hdr - 8), crate::prefix_store::check64(&f[hdr..]));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn minicpm_control_tokens_reach_both_openai_apis() {
+    let controls = ["<function", "</function>", "<param", "</param>"];
+    let mut specials = vec![
+        ("<|endoftext|>", 3),
+        ("<|im_start|>", 3),
+        ("<|im_end|>", 3),
+        ("<think>", 3),
+        ("</think>", 3),
+    ];
+    specials.extend(controls.map(|tag| (tag, 3)));
+    let tok = crate::tests_echo::tokenizer_with_specials(
+        0,
+        include_str!("../../chat/src/fixtures/minicpm5.jinja"),
+        &specials,
+    );
+    let script = tok.encode(
+        r#"</think><function name="generate_image"><param name="prompt">Oslo</param></function>"#,
+        false,
+        true,
+    );
+    for tag in controls {
+        let id = tok.token_id(tag).unwrap();
+        assert!(script.contains(&id) && tok.piece(id, false).is_empty());
+    }
+    let st = crate::tests_echo::state_with_tokenizer(tok, vec![script; 4], true);
+    let function = json!({"name":"generate_image","parameters":{"type":"object","properties":{"prompt":{"type":"string"}}}});
+    for responses in [false, true] {
+        for stream in [false, true] {
+            let (path, mut body) = if responses {
+                let mut tool = function.clone();
+                tool["type"] = json!("function");
+                ("/v1/responses", json!({"input":"draw","tools":[tool]}))
+            } else {
+                (
+                    "/v1/chat/completions",
+                    json!({"messages":[{"role":"user","content":"draw"}],"tools":[{"type":"function","function":function}]}),
+                )
+            };
+            body["stream"] = json!(stream);
+            body["temperature"] = json!(0);
+            let (status, reply, frames) = call(&st, "POST", path, body).await;
+            assert_eq!(status, 200, "{reply}");
+            let wire = frames.concat();
+            let events: Vec<Json> = wire
+                .lines()
+                .filter_map(|l| l.strip_prefix("data: "))
+                .filter(|s| *s != "[DONE]")
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            assert!(!wire.contains("name=") && !reply.to_string().contains("name="));
+            let call = if responses {
+                let response = if stream {
+                    &events
+                        .iter()
+                        .find(|e| e["type"] == "response.completed")
+                        .unwrap()["response"]
+                } else {
+                    &reply
+                };
+                response["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o["type"] == "function_call")
+                    .unwrap()
+            } else if stream {
+                assert!(events
+                    .iter()
+                    .any(|e| e["choices"][0]["finish_reason"] == "tool_calls"));
+                events
+                    .iter()
+                    .find_map(|e| e.pointer("/choices/0/delta/tool_calls/0/function"))
+                    .unwrap()
+            } else {
+                assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls");
+                &reply["choices"][0]["message"]["tool_calls"][0]["function"]
+            };
+            assert_eq!(call["name"], "generate_image");
+            assert_eq!(call["arguments"], r#"{"prompt":"Oslo"}"#);
+        }
+    }
+}

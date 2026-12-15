@@ -318,8 +318,21 @@ pub fn strftime_now(fmt: &str) -> String {
 pub enum Format {
     /// Qwen3-Coder XML tool calls (Qwen3.5/3.6, Ornith, Qwen3-Coder, Nemotron Nano 3)
     Qwen3Coder,
+    /// MiniCPM5 named XML elements, with optional CDATA values.
+    MiniCpmXml,
     /// no tool-call syntax we know: plain content (+ <think> split if present)
     ContentOnly,
+}
+
+impl Format {
+    /// Tool delimiters that may be CONTROL tokens in the model vocabulary.
+    pub fn preserved_tokens(self) -> &'static [&'static str] {
+        match self {
+            Self::MiniCpmXml => &["<function", "</function>", "<param", "</param>"],
+            Self::Qwen3Coder => &["<tool_call>", "</tool_call>"],
+            Self::ContentOnly => &[],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -359,16 +372,45 @@ impl ChatTemplate {
             .replace("{%- generation -%}", "{%- if true -%}")
             .replace("{%- endgeneration -%}", "{%- endif -%}")
             .replace("[::-1]", "|reverse");
-        env.add_template_owned("chat", render_source)?;
+
         let format = if source.contains("<tool_call>")
             && source.contains("<function=")
             && source.contains("<parameter=")
             && !source.contains("'<tool_call><function=' ~ tool_call.name ~ '>'")
         {
             Format::Qwen3Coder
+        } else if source.contains("<function name=\"") && source.contains("<param name=\"") {
+            Format::MiniCpmXml
         } else {
             Format::ContentOnly
         };
+        // The MiniCPM5 GGUF assigns processed_content inside loops (loop-local
+        // in Jinja), then appends all calls again unless has_tool_sep is set.
+        // Keep the normal append path for OpenAI histories without placeholders.
+        let render_source = if format == Format::MiniCpmXml
+            && source.contains("set processed_content = content_parts[0]")
+        {
+            render_source
+                .replace(
+                    "set processed_content = content_parts[0]",
+                    "set xml = namespace(text=content_parts[0])",
+                )
+                .replace(
+                    "set processed_content = processed_content +",
+                    "set xml.text = xml.text +",
+                )
+                .replace(
+                    "set content = processed_content",
+                    "set content = xml.text if tool_sep_count else content",
+                )
+                .replace(
+                    "message.tool_calls and not has_tool_sep",
+                    "message.tool_calls and not tool_sep_count",
+                )
+        } else {
+            render_source
+        };
+        env.add_template_owned("chat", render_source)?;
         Ok(ChatTemplate {
             env,
             source: source.to_string(),
