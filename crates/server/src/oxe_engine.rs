@@ -3005,28 +3005,22 @@ impl Engine for OxeEngine {
         {
             return None;
         }
-        #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
-        if self.eng.has_spirv() {
-            return Some(format!(
-                "oxe-state-v1 {} mtp={} spirv-v4",
-                self.eng.state_layout(),
-                self.mtp_id.as_deref().unwrap_or("false")
-            ));
-        }
-        #[cfg(feature = "npu-prefill")]
-        if let Some(id) = &self.npu_prefill_identity {
-            return Some(format!(
-                "oxe-state-v1 {} mtp={} npu-prefill={id}",
-                self.eng.state_layout(),
-                self.mtp_id.as_deref().unwrap_or("false")
-            ));
-        }
-        // the MTP KV depends on which head wrote it: its weight cache name carries the source sha
-        Some(format!(
+        // The MTP identity includes the source hash and weight layout.
+        let base = format!(
             "oxe-state-v1 {} mtp={}",
             self.eng.state_layout(),
             self.mtp_id.as_deref().unwrap_or("false")
-        ))
+        );
+        #[cfg(feature = "npu-prefill")]
+        let base = match &self.npu_prefill_identity {
+            Some(id) => format!("{base} npu-prefill={id}"),
+            None => base,
+        };
+        #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+        if self.eng.has_spirv() {
+            return Some(format!("{base} spirv-v4"));
+        }
+        Some(base)
     }
     fn kv_row_bytes(&self) -> usize {
         self.eng.kv_row_bytes()

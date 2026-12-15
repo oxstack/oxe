@@ -5853,6 +5853,35 @@ mod v055_ttft_tests {
     }
 
     #[test]
+    fn resident_prefill_never_crosses_precision_modes() {
+        use crate::engine::{FastConfig, FastMode, StubEngine};
+        let tok = synth_tokenizer();
+        let prompt = vec![30; 512];
+        for mode in [
+            FastMode::Strict,
+            FastMode::NearLossless(FastConfig::default_near_lossless()),
+        ] {
+            let mut engine =
+                StubEngine::new(2048, tok.n_vocab(), tok.eos.unwrap(), vec![20, 21, 22]);
+            engine.resident_calls = Some(0);
+            let mut w = Worker::new(engine, 8);
+            w.ubatch = 512;
+            w.turbo_skip_moe = Some(60);
+            let mut gp = greedy();
+            gp.n_predict = 2;
+            gp.fast_mode = FastMode::Turbo(FastConfig::default_turbo());
+            w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+            assert_eq!(w.engine.resident_calls, Some(1));
+            assert_eq!(w.cache.strict_taint_pos(), Some(0));
+            gp.fast_mode = mode;
+            let next = w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+            assert_eq!(next.timings.cache_n, 0);
+            assert_eq!(w.engine.resident_calls, Some(1));
+            assert_eq!(w.cache.prefill_taint_pos, None);
+        }
+    }
+
+    #[test]
     fn v0519_turbo_prefill_taint_isolates_strict_fast_and_disk_stores() {
         use crate::engine::{FastConfig, FastMode};
         use crate::state_store::{Identity, StateStore};

@@ -461,6 +461,8 @@ pub trait Engine: Send + 'static {
 /// (`10.0` on the scripted token, `0.0` elsewhere, a second-best at `5.0` so n_probs
 /// has something to show). It records every call so tests can check the prefix cache.
 pub struct StubEngine {
+    #[cfg(test)]
+    pub resident_calls: Option<usize>,
     pub n_ctx: usize,
     pub n_vocab: usize,
     pub eos: u32,
@@ -532,6 +534,8 @@ impl StubEngine {
             strict_tokens: Vec::new(),
             token_lock_tiers: Vec::new(),
             released_accelerators: 0,
+            #[cfg(test)]
+            resident_calls: None,
         }
     }
 
@@ -575,6 +579,16 @@ impl StubEngine {
 }
 
 impl Engine for StubEngine {
+    #[cfg(test)]
+    fn resident_prompt(&self, rows: usize) -> bool {
+        self.resident_calls.is_some() && rows >= 128 && self.n_past() == 0
+    }
+    #[cfg(test)]
+    fn prefill_resident(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        assert_eq!(self.fast_mode, FastMode::Strict);
+        *self.resident_calls.as_mut().unwrap() += 1;
+        self.prefill(tokens)
+    }
     type Snapshot = StubSnapshot;
 
     fn n_ctx(&self) -> usize {

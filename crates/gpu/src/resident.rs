@@ -1376,7 +1376,8 @@ impl Resident {
 /// until drop. Only synchronous, fresh-context prompt runs may write it.
 pub struct Prompt {
     target: Resident,
-    arena: Option<usize>,
+    arena: usize,
+    mapped: bool,
     capture: Option<usize>,
     stride: usize,
     ctx: usize,
@@ -1466,7 +1467,8 @@ impl Prompt {
         }
         Ok(Self {
             target,
-            arena: Some(arena),
+            arena,
+            mapped: false,
             capture,
             stride,
             ctx,
@@ -1475,7 +1477,10 @@ impl Prompt {
     /// Map once before exposing the arena to CPU decode.
     pub fn map(&mut self) -> Result<(*mut u8, usize)> {
         let g = &self.target.gpu;
-        let b = &g.buffers[self.arena.take().ok_or("already mapped")?];
+        if self.mapped {
+            return Err("already mapped".into());
+        }
+        let b = &g.buffers[self.arena];
         // SAFETY: dedicated, host-visible, coherent allocation, owned by g.
         // The first mapping precedes any submissions or external references.
         unsafe {
@@ -1483,12 +1488,25 @@ impl Prompt {
                 .device
                 .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
                 .cast::<u8>();
+            self.mapped = true;
             p.write_bytes(0, b.size as usize);
             Ok((p, b.size as usize))
         }
     }
+    /// A streamed graph retires after handoff. Keeping both MiniCPM5
+    /// weight sets would evict CPU experts on every generated token.
+    pub fn reload_path(&self) -> Option<&std::path::Path> {
+        self.target
+            .stream
+            .as_ref()
+            .filter(|_| self.target.failed)
+            .map(|(file, _)| file.path.as_path())
+    }
     pub fn forward(&mut self, tokens: &[u32], taps: &mut [f32]) -> Result<Vec<f32>> {
-        if tokens.len() > self.ctx.min(CTX as usize) || taps.len() != tokens.len() * self.stride {
+        if !self.mapped
+            || tokens.len() > self.ctx.min(CTX as usize)
+            || taps.len() != tokens.len() * self.stride
+        {
             return Err("unsupported prompt size".into());
         }
         self.target.truncate(0);
@@ -1507,6 +1525,21 @@ impl Prompt {
             }
             if !taps.iter().all(|x| x.is_finite()) {
                 return Err("invalid hidden taps".into());
+            }
+        }
+        if self.target.stream.is_some() {
+            self.target.failed = true;
+            let g = &mut self.target.gpu;
+            // SAFETY: the fence retired every descriptor user. This graph
+            // can never submit again. Only the mapped KV buffer escapes.
+            for (i, b) in g.buffers.iter_mut().enumerate() {
+                if i != self.arena {
+                    let old = std::mem::take(b);
+                    unsafe {
+                        g.device.destroy_buffer(old.handle, None);
+                        g.device.free_memory(old.mem, None);
+                    }
+                }
             }
         }
         Ok(logits)
@@ -1620,6 +1653,24 @@ mod tests {
                     }
                 }
                 g.device.unmap_memory(b.mem);
+            }
+            if mini {
+                model.truncate(0);
+                model.forward(&[0; 3], false)?;
+                let g = &model.gpu;
+                let b = &g.buffers[packed];
+                // SAFETY: same fenced output as above. Reusing an odd
+                // prefix must clear the old fourth V in its final word.
+                unsafe {
+                    let p = g
+                        .device
+                        .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                        .cast::<u16>();
+                    let v = p.add((28 * 256 * ctx + 255 * stride) as usize);
+                    assert_eq!(*v.add(2), 0xc200);
+                    assert_eq!(*v.add(3), 0);
+                    g.device.unmap_memory(b.mem);
+                }
             }
         }
         Ok(())

@@ -4881,6 +4881,15 @@ impl<'a> Engine<'a> {
         {
             return Err("invalid Vulkan prompt".into());
         }
+        if let Some(path) = self
+            ._kv_arena
+            .prompt
+            .as_ref()
+            .and_then(|p| p.reload_path())
+            .map(std::path::Path::to_owned)
+        {
+            self.attach_spirv(&path)?;
+        }
         let len = tokens.len() * self.hidden_tap.stride();
         let taps = self.hidden_tap.prefill_buf.get_mut();
         taps.resize(len, 0.);
