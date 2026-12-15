@@ -753,6 +753,25 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 #endif
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    // One streaming worker owns all logits, avoiding a queue of streaming
+    // transitions and redundant activation transposes. Preserve the S1 barrier.
+    const fg_ctx *ctx = bar ? static_cast<const fg_ctx *>(bar->tap_ctx) : nullptr;
+    if (ctx && ctx->m && bar->layer_idx >= 0 && bar->layer_idx < N_LAYER &&
+        ctx->m->layers[bar->layer_idx].ffn_gate_inp == w && ctx->m->ordered[bar->layer_idx] &&
+        nt >= 1 && nt <= 16 && embd == 2048 && n_exp == 256 &&
+        cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur)) {
+        if (ith == 0 && !oxe_router_run(ctx->m->ordered[bar->layer_idx].get(),
+                                      static_cast<const float *>(cur->data), logit, nt))
+            fuse_matvec_rows(w, (const char *)cur->data, cur->nb[1], nt, logit, n_exp, 0, n_exp);
+        bar->wait(ith, nth);
+        for (int64_t t = ith; t < nt; t += nth)
+            fuse_router_token_fast(logit + t*n_exp, prob + t*n_exp, ids + t*n_used, wout + t*n_used,
+                                   n_exp, n_used, prune_tau, prune_min_k);
+        apply_batch_singleton_prune();
+        return;
+    }
+#endif
     // S0: quantise the input (when vdt == F32, read cur->data directly to skip memcpy + 40 barriers/step)
     const char * q_in = (const char *) cur->data;
     size_t q_stride = cur->nb[1];

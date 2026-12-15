@@ -1,6 +1,14 @@
 // Apple M4, SVL=512. Streaming leaves share the caller's ZA and never
 // change SM. ACLE owns the streaming boundary across pack, dot and store.
 .text
+// Query streaming vector length without changing SM or ZA. The baseline
+// caller checks the Darwin SME and SME2 feature bits before entering.
+.p2align 2
+.globl _oxe_streaming_bytes
+_oxe_streaming_bytes:
+    rdsvl x0, #1
+    ret
+
 .p2align 5
 .globl _oxe_m4_router_lane
 _oxe_m4_router_lane:

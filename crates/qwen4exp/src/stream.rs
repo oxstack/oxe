@@ -179,6 +179,8 @@ pub struct StreamCounters {
 #[expect(clippy::type_complexity)]
 pub struct Stream {
     pub cache: Cache,
+    // Cache borrows the descriptor. Stream::drop joins the I/O thread before fields drop.
+    _sidecar: std::fs::File,
     pub io: Arc<IoQueue>,
     /// the IO configuration in effect (`IoTuning::describe`), for receipts
     pub io_desc: String,
@@ -284,7 +286,7 @@ impl Stream {
             .map(|l| layer_weights.map_or(1.0, |w| w[l]) * lay.geom[l].slot as f64)
             .collect();
         let quota = Cache::quotas(&lay, cfg.cache_bytes, &w, 64);
-        let fd = crate::uring::open_direct(sidecar_path)
+        let fd = crate::uring::open_direct_file(sidecar_path)
             .map_err(|e| format!("{}: {e}", sidecar_path.display()))?;
         Stream::from_layout(lay, fd, &quota, cfg)
     }
@@ -293,7 +295,7 @@ impl Stream {
     /// build a synthetic layout and sidecar).
     fn from_layout(
         lay: Layout,
-        fd: i32,
+        sidecar: std::fs::File,
         quota: &[usize],
         cfg: &StreamConfig,
     ) -> Result<Stream, String> {
@@ -330,7 +332,9 @@ impl Stream {
                 "layer {l}: down geometry"
             );
         }
-        let cache = Cache::new(lay, quota, fd, false, cfg.prefault).map_err(|e| e.to_string())?;
+        use std::os::fd::AsRawFd;
+        let cache = Cache::new(lay, quota, sidecar.as_raw_fd(), false, cfg.prefault)
+            .map_err(|e| e.to_string())?;
         let io = Arc::new(IoQueue::new());
         // F-IO: env OXF_IO (io.rs module docs), e.g. "cpus=8,9,10,11;split=4;promote=1"; unset = the Flash default
         // (IoTuning::FLASH_DEFAULT: one IO thread, whole reads, ~1 s of spin before parking); "default" = the old parking
@@ -349,6 +353,7 @@ impl Stream {
         let max_aq = lk.iter().map(|k| k.aq_row).max().unwrap();
         Ok(Stream {
             cache,
+            _sidecar: sidecar,
             io,
             io_desc,
             io_thread: Some(io_thread),
@@ -1698,7 +1703,7 @@ mod tests {
         }
         f.sync_all().unwrap();
         drop(f);
-        let Ok(fd) = crate::uring::open_direct(&p) else {
+        let Ok(fd) = crate::uring::open_direct_file(&p) else {
             std::fs::remove_dir_all(&dir).ok();
             return None;
         };

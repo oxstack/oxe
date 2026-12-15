@@ -1549,6 +1549,8 @@ impl ScratchShape {
 
 #[expect(clippy::vec_box)]
 pub struct Engine<'a> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ordered_routers: Vec<Option<kernels_sys::ordered::Router>>,
     #[cfg(feature = "llm-vulkan")]
     vulkan: Option<Box<vulkan::Backend>>,
     #[cfg(feature = "hyperdrive")]
@@ -2549,7 +2551,48 @@ impl<'a> Engine<'a> {
                 entry_rows,
             }
         });
+        let default_tiled_min_kv = ATTN_TILED_MIN_KV;
+        // The per-head single-token path rereads K/V for all 16 query
+        // heads after speculative cooldown. Use the exact grouped kernel.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let default_tiled_min_kv = if d.arch == "minicpm5_moe"
+            && d.n_head_kv.checked_mul(16) == Some(d.n_head)
+            && d.n_head_kv != 0
+            && kernels_sys::sme_enabled()
+        {
+            1024
+        } else {
+            default_tiled_min_kv
+        };
         let e = Engine {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            ordered_routers: if d.arch != "minicpm5_moe" || !kernels_sys::ordered::routers_enabled()
+            {
+                Vec::new()
+            } else {
+                let mut budget = 64 * 1024 * 1024usize;
+                plan.layers
+                    .iter()
+                    .map(|layer| {
+                        let crate::plan::Ffn::Moe(m) = &layer.ffn else {
+                            return None;
+                        };
+                        let w = ws.refs.get(m.router)?.as_ref()?;
+                        if !w.is_f32()
+                            || w.bytes > budget
+                            || w.n_expert != 1
+                            || w.k != plan.desc.n_embd
+                            || w.rows != plan.desc.n_expert
+                            || w.bytes != w.k.checked_mul(w.rows)?.checked_mul(4)?
+                        {
+                            return None;
+                        }
+                        let panel = kernels_sys::ordered::Router::pack(w.f32_slice(), w.k)?;
+                        budget -= w.bytes;
+                        Some(panel)
+                    })
+                    .collect()
+            },
             #[cfg(feature = "f32-reference")]
             f32_reference: None,
             #[cfg(feature = "npu-prefill")]
@@ -2664,7 +2707,7 @@ impl<'a> Engine<'a> {
             attn_min_kv: std::env::var("OXE_ATTN_TILED_MIN_KV")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(ATTN_TILED_MIN_KV),
+                .unwrap_or(default_tiled_min_kv),
             scratch,
             shape,
             fork_range: ForkRange::default(),
@@ -11077,10 +11120,40 @@ impl<'a> Engine<'a> {
         self.post_norm(tss, l, tid);
         let lt = self.layer(l).moe();
         let wr = *self.w(lt.router);
-        // this thread owns router logits `rows`
-        self.mv_xn_lanes(tss, &wr, 0, rows.clone(), |ln, _| {
-            self.scratch.router.ptr_at(ln, rows.start)
-        });
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let (rows, projected) = if let Some(Some(panel)) = self
+            .ordered_routers
+            .get(l)
+            .filter(|_| self.trace.is_none() && tss.len() <= 16)
+        {
+            // Split 160 experts by whole panels. Every worker uses the same
+            // partition even if a streaming width check fails on one core.
+            let edge = |i| (wr.rows / 16 * i / nt) * 16;
+            let owned = edge(tid)..edge(tid + 1);
+            let done = owned.is_empty()
+                || (owned.len() <= 256
+                    && panel.with_output(
+                        owned.start,
+                        owned.len(),
+                        tss.iter().map(|ts| ts.xn.as_slice()),
+                        |lane, src| {
+                            // SAFETY: this worker owns the complete panel until the router barrier.
+                            unsafe { self.scratch.router.at(lane, owned.clone()) }
+                                .copy_from_slice(src);
+                        },
+                    ));
+            (owned, done)
+        } else {
+            (rows, false)
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let projected = false;
+        if !projected {
+            // this thread owns router logits `rows`
+            self.mv_xn_lanes(tss, &wr, 0, rows.clone(), |ln, _| {
+                self.scratch.router.ptr_at(ln, rows.start)
+            });
+        }
         // shared-expert gate (redundant on every thread); un-gated (1.0) when absent
         if let Some(sg_tid) = lt.shexp_gate {
             let gs = self.w(sg_tid).f32_slice();

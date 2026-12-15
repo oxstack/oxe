@@ -28,6 +28,11 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()
+            .flag("-march=armv9.2-a+sme2")
+            .file(csrc.join("ordered.S"))
+            .file(csrc.join("ordered_za.c"))
+            .compile("oxe_ordered");
+        cc::Build::new()
             .cpp(true)
             .flag("-std=c++17")
             .flag("-fobjc-arc")

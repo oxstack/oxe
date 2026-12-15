@@ -136,13 +136,14 @@ impl Drop for Arena {
 }
 
 pub fn open_direct(path: &std::path::Path) -> io::Result<i32> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: plain open.
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | DIRECT_FLAG | libc::O_CLOEXEC) };
-    if fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(fd)
-    }
+    use std::os::fd::IntoRawFd;
+    open_direct_file(path).map(IntoRawFd::into_raw_fd)
+}
+
+pub fn open_direct_file(path: &std::path::Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(DIRECT_FLAG)
+        .open(path)
 }

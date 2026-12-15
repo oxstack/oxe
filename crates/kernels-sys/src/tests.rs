@@ -3541,3 +3541,74 @@ fn expert_pair_tail() {
         }
     }
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn sme_scaled_panels_match_neon() {
+    if !sme_enabled() {
+        return;
+    }
+    let mut rng = Rng::new(601);
+    let (n, k) = (48, 3072);
+    for q in [QType::Q4K, QType::Q6K, QType::Q8_0] {
+        let src = random_rows(q, n, k, &mut rng);
+        let mut weights = vec![0; src.len()];
+        repack(q, &src, &mut weights, n, k);
+        for m in [8, 12, 16, 20, 32] {
+            let x: Vec<_> = (0..m * k).map(|_| rng.f32() * 2. - 1.).collect();
+            let mut activations = mat_act(q.act(), &x, m, k);
+            let mut expected = vec![0.; m * n];
+            let mut actual = vec![0.; m * n];
+            // SAFETY: m complete mat4 rows and n packed columns, each k codes.
+            unsafe {
+                gemm_raw(
+                    q,
+                    k,
+                    expected.as_mut_ptr(),
+                    n,
+                    weights.as_ptr(),
+                    activations.as_ptr(),
+                    m,
+                    n,
+                );
+            }
+            for lanes in [false, true] {
+                if lanes {
+                    let rb = q.act().bytes(k);
+                    for (g, block) in activations.chunks_exact_mut(4 * rb).enumerate() {
+                        let acts: [_; 4] =
+                            std::array::from_fn(|_| random_act(q.act(), k, &mut rng));
+                        for (i, a) in acts.iter().enumerate() {
+                            let off = (4 * g + i) * n;
+                            gemv(q, k, &mut expected[off..off + n], &weights, a);
+                        }
+                        let ptrs = acts.each_ref().map(|a| a.as_ptr());
+                        // SAFETY: all four complete rows live through the copy.
+                        unsafe {
+                            interleave_rows4_raw(q.act(), &ptrs, block.as_mut_ptr(), k);
+                        }
+                    }
+                }
+                actual.fill(f32::NAN);
+                assert!(sme::project(
+                    m,
+                    lanes,
+                    &mut metal::Projection {
+                        q,
+                        k,
+                        weights: &weights,
+                        activations: &activations,
+                        output: &mut actual
+                    }
+                ));
+                for (j, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{q:?} m={m} lanes={lanes} index={j}"
+                    );
+                }
+            }
+        }
+    }
+}

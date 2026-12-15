@@ -2,6 +2,7 @@
 // of four ZA tiles has its own subblock scales. Keep float updates in the
 // original GEMM or independent GEMV order. Compiled with contraction off.
 #include <stdint.h>
+#include <arm_neon.h>
 #include <stddef.h>
 #include <string.h>
 #include <math.h>
@@ -19,17 +20,21 @@ static float float_at(const uint8_t *p, int i) {
     return f;
 }
 
-static int code(int q, const uint8_t *w, int r, int k) {
-    int lane = k / 8, j = r * 8 + k % 8;
+// Decode an entire eight-code interleave at once. Low and high fields
+// use different lane permutations in the existing Q6_K repack.
+static inline uint8x8_t codes(int q, const uint8_t *w, int r, int lane) {
+    int j = r * 8;
     if (q == 8)
-        return (int8_t)w[8 + lane * 32 + j];
-    int hi = lane / 16 * 4 + lane % 4;
+        return vld1_u8(w + 8 + lane * 32 + j);
+    int lo = q == 4 ? lane / 8 * 4 + lane % 4 : lane / 16 * 8 + lane % 8;
+    uint8x8_t l = vld1_u8(w + (q == 4 ? 128 : 144) + lo * 64 + j);
+    l = lane & (q == 4 ? 4 : 8) ? vshr_n_u8(l, 4) : vand_u8(l, vdup_n_u8(15));
     if (q == 4)
-        return (w[128 + (lane / 8 * 4 + lane % 4) * 64 + j] >> (lane / 4 % 2 * 4)) & 15;
-    int lo = lane / 16 * 8 + lane % 8;
-    int l = w[144 + lo * 64 + j] >> (lane / 8 % 2 * 4);
-    int h = w[1168 + hi * 64 + j] >> (lane / 4 % 4 * 2);
-    return ((l & 15) | ((h & 3) << 4)) - 32;
+        return l;
+    int hi = lane / 16 * 4 + lane % 4;
+    uint8x8_t h = vld1_u8(w + 1168 + hi * 64 + j);
+    h = vshl_u8(h, vdup_n_s8(4 - lane / 4 % 4 * 2));
+    return vsub_u8(vorr_u8(l, vand_u8(h, vdup_n_u8(48))), vdup_n_u8(32));
 }
 
 // One 16-channel tile. Pad the final token group with zero codes.
@@ -68,9 +73,12 @@ int oxe_m4_quant(int q, int lanes, int m, int k, int n, const uint8_t *weights, 
                     for (int r = 0; r < 16; ++r) {
                         int block = b + (q == 8 ? s : 0);
                         const uint8_t *w = weights + ((c + r) / group * blocks + block) * wb;
-                        for (int j = 0; j < width; ++j) {
-                            int z = ((s / 4 * (width / 4) + j / 4) * 4 + s % 4) * 64 + r * 4 + j % 4;
-                            y[z] = code(q, w, r % group, q == 8 ? j : s * width + j);
+                        for (int j = 0; j < width; j += 8) {
+                            int z = ((s / 4 * (width / 4) + j / 4) * 4 + s % 4) * 64 + r * 4;
+                            uint8x8_t v = codes(q, w, r % group, (q == 8 ? j : s * width + j) / 8);
+                            // Consecutive words in one row are four 64-byte panels apart.
+                            memcpy(y + z, &v, 4);
+                            memcpy(y + z + 256, (const uint8_t *)&v + 4, 4);
                         }
                     }
                 }
