@@ -206,13 +206,16 @@ fn admission_report_refuses_unknown_architecture_with_reason() {
         n_kv: 0,
         tensors: vec![],
     };
-    w.str("general.architecture", "llama");
+    w.str("general.architecture", "unknown_fixture");
     w.write(&path);
     let out = admission(&path, &["--ctx", "4096"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("architecture llama is not supported"), "{err}");
+    assert!(
+        err.contains("architecture unknown_fixture is not supported"),
+        "{err}"
+    );
 
     // other refusals are explained too: unknown option, context beyond training
     let (d2, mini) = fixture("refuse", false);

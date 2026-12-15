@@ -135,6 +135,9 @@ pub fn report(h: &Header, rq: &Request) -> Result<Report, String> {
     }
     // unknown architecture, missing metadata or tensors: the descriptor says why
     let desc = ModelDesc::from_header(h)?;
+    if desc.custom_attention() && rq.kv != KvType::F16 {
+        return Err("windowed and softcapped attention require F16 KV".into());
+    }
     let capacity = validate_n_ctx(rq.n_ctx, desc.n_ctx_train)?;
     // the same plan the loader builds (and its coverage check), for the bytes-per-token section
     let plan = Plan::build(h, &desc, rq.decode_threads, capacity)?;
@@ -168,7 +171,11 @@ pub fn report(h: &Header, rq: &Request) -> Result<Report, String> {
 
     let (dec, pf) = (rq.decode_threads, rq.prefill_threads);
     let n_att = desc.n_attention();
-    let base = ctx_mem(&desc, capacity, rq.kv, n_att, 1, 1);
+    // The launch configuration may enable three SAM draft tokens. Budget
+    // their verify lanes even if the server disables drafting at runtime.
+    let (base_slots, base_lanes) =
+        lane_shape(false, if desc.transformer.is_some() { 4 } else { 1 });
+    let base = ctx_mem(&desc, capacity, rq.kv, n_att, base_lanes, base_slots);
     let (slots, lanes, engine) = if depth > 0 {
         let (slots, lanes) = lane_shape(true, depth + 1);
         (
@@ -177,7 +184,7 @@ pub fn report(h: &Header, rq: &Request) -> Result<Report, String> {
             ctx_mem(&desc, capacity, rq.kv, n_att + 1, lanes, slots),
         )
     } else {
-        (1, 1, base)
+        (base_slots, base_lanes, base)
     };
     let non_kv = |m: &CtxMem| -> Result<u64, String> {
         m.total(dec, pf)
@@ -326,11 +333,14 @@ mod tests {
             n_kv: 0,
             tensors: vec![],
         };
-        w.str("general.architecture", "llama");
+        w.str("general.architecture", "unknown_fixture");
         w.write(&path);
         let g = gguf::Gguf::open(&path).unwrap();
         let e = report(&g.header, &rq(256, 0)).unwrap_err();
-        assert!(e.contains("architecture llama is not supported"), "{e}");
+        assert!(
+            e.contains("architecture unknown_fixture is not supported"),
+            "{e}"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 }

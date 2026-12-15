@@ -40,6 +40,7 @@ pub enum PreType {
     Qwen35,
     Qwen4,
     MiniCpm5,
+    Llama3,
     /// SentencePiece BPE (`tokenizer.ggml.model = "llama"`, e.g. Nanbeige).
     Spm,
 }
@@ -163,10 +164,11 @@ impl Tokenizer {
                 "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" => PreType::Qwen2,
                 "qwen35" => PreType::Qwen35,
                 "qwen4" => PreType::Qwen4,
+                "llama-bpe" | "llama3" => PreType::Llama3,
                 "minicpm5" => PreType::MiniCpm5,
                 p => {
                     return Err(e(format!(
-                        "unsupported pre-tokenizer '{p}' (only qwen2/qwen35/qwen4/minicpm5)"
+                        "unsupported pre-tokenizer '{p}' (expected llama-bpe/llama3/qwen2/qwen35/qwen4/minicpm5)"
                     )))
                 }
             }
@@ -182,6 +184,8 @@ impl Tokenizer {
         let mut fp = 0xcbf29ce484222325u64;
         if pre == PreType::Qwen4 {
             fnv(&mut fp, b"qwen4-ignore-merges");
+        } else if pre == PreType::Llama3 {
+            fnv(&mut fp, b"llama3-ignore-merges");
         } else if pre == PreType::MiniCpm5 {
             fnv(&mut fp, b"minicpm5-ignore-merges");
         } else if pre == PreType::Spm {
@@ -284,7 +288,7 @@ impl Tokenizer {
         let add_bos = md
             .get("tokenizer.ggml.add_bos_token")
             .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|x| x != 0)))
-            .unwrap_or(false);
+            .unwrap_or(pre == PreType::Llama3);
         let add_eos = md
             .get("tokenizer.ggml.add_eos_token")
             .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|x| x != 0)))
@@ -767,7 +771,7 @@ impl Tokenizer {
     fn bpe(&self, text: &str, scratch: &mut BpeScratch, out: &mut Vec<Token>) {
         scratch.cpts.clear();
         scratch.cpts.extend(text.chars().map(|c| c as u32));
-        let lens = if self.pre == PreType::MiniCpm5 {
+        let lens = if matches!(self.pre, PreType::MiniCpm5 | PreType::Llama3) {
             unicode::split_minicpm5(&scratch.cpts)
         } else {
             unicode::split_qwen(&scratch.cpts, self.pre != PreType::Qwen2)
@@ -796,7 +800,10 @@ impl Tokenizer {
             start += len;
             // Qwen4 and MiniCPM5 set ignore_merges = true: prefer a complete pre-token
             // already in the vocabulary over running BPE merges.
-            if matches!(self.pre, PreType::Qwen4 | PreType::MiniCpm5) {
+            if matches!(
+                self.pre,
+                PreType::Qwen4 | PreType::MiniCpm5 | PreType::Llama3
+            ) {
                 if let Some(&id) = self.token_to_id.get(&scratch.word) {
                     out.push(id);
                     continue;

@@ -493,12 +493,17 @@ impl OxeEngine {
                 );
                 (eng, None, Some(drv), None, None)
             }
-        } else if plan.desc.arch_kind() == model::desc::Arch::Nanbeige
-            && plan.desc.num_loops >= 2
-            && depth > 0
-            && model::engine::nanbeige_spec_env_enabled()
+        } else if depth > 0
+            && ((plan.desc.arch_kind() == model::desc::Arch::Nanbeige
+                && plan.desc.num_loops >= 2
+                && model::engine::nanbeige_spec_env_enabled())
+                || (plan.desc.transformer.is_some() && model::dflash::sam_enabled_from_env()))
         {
-            let max_sam = model::engine::MAX_LANES - 1;
+            let max_sam = if plan.desc.transformer.is_some() {
+                depth.min(model::engine::MAX_LANES - 1)
+            } else {
+                model::engine::MAX_LANES - 1
+            };
             let loop1_d = depth.clamp(1, max_sam);
             depth = loop1_d;
             let eng = Core::with_options_and_verify_threads(
@@ -506,15 +511,16 @@ impl OxeEngine {
                 ws,
                 cfg,
                 EngineOptions {
-                    verify_lanes: model::engine::MAX_LANES,
+                    verify_lanes: max_sam + 1,
                     mtp: None,
                     kv_type: None,
                 },
                 verify_nthreads,
             )?;
-            let drv = NanbeigeSpecDriver::new(plan.desc.n_embd, loop1_d, max_sam);
+            let mut drv = NanbeigeSpecDriver::new(plan.desc.n_embd, loop1_d, max_sam);
+            drv.loop1_enabled &= plan.desc.num_loops >= 2;
             eprintln!(
-                "oxe-server: Nanbeige zero-RAM lossless speculation on (sam={}, sam_max {}, verify_threads {}, loop1={}, loop1_depth {})",
+                "oxe-server: SAM lossless speculation on (sam={}, sam_max {}, verify_threads {}, loop1={}, loop1_depth {})",
                 drv.sam_enabled, drv.max_sam_depth, eng.verify_nthreads(), drv.loop1_enabled, drv.depth
             );
             (eng, None, None, None, Some(drv))
@@ -3082,6 +3088,14 @@ impl Engine for OxeEngine {
         let id = match &self.npu_prefill_identity {
             Some(npu) => format!("{id} npu-prefill={npu}"),
             None => id,
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let id = if self.eng.plan.desc.transformer.is_some()
+            && oxe_metal::projection_prefill_enabled()
+        {
+            format!("{id} prefill=metal-panels-v1:ubatch={}", self.ubatch)
+        } else {
+            id
         };
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let id = metal_state_id(

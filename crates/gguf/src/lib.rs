@@ -193,6 +193,65 @@ pub struct Header {
 }
 
 impl Header {
+    // Row slices share the validated source extent. Split before packing so all
+    // consumers (including accelerator loaders) see ordinary projections.
+    fn split_phi3(&mut self) -> Result<()> {
+        let dim = |key: &str| self.get(key).and_then(Value::as_u64);
+        let heads = dim("phi3.attention.head_count").unwrap_or(0);
+        let hd = dim("phi3.attention.key_length")
+            .or_else(|| dim("phi3.embedding_length")?.checked_div(heads));
+        let q = hd.and_then(|d| d.checked_mul(heads));
+        let mut tensors = Vec::new();
+        for t in &self.tensors {
+            let (prefix, parts) = if let Some(prefix) = t.name.strip_suffix(".attn_qkv.weight") {
+                let q = q.ok_or_else(|| Error("bad Phi Q width".into()))?;
+                let kv = hd
+                    .and_then(|d| {
+                        d.checked_mul(dim("phi3.attention.head_count_kv").unwrap_or(heads))
+                    })
+                    .ok_or_else(|| Error("bad Phi KV width".into()))?;
+                (prefix, vec![("attn_q", q), ("attn_k", kv), ("attn_v", kv)])
+            } else if let Some(prefix) = t.name.strip_suffix(".ffn_up.weight") {
+                if self.tensor(&format!("{prefix}.ffn_gate.weight")).is_some() {
+                    tensors.push(t.clone());
+                    continue;
+                }
+                let ff = dim("phi3.feed_forward_length")
+                    .ok_or_else(|| Error("bad Phi FFN width".into()))?;
+                (prefix, vec![("ffn_gate", ff), ("ffn_up", ff)])
+            } else {
+                tensors.push(t.clone());
+                continue;
+            };
+            let bad = || Error(format!("invalid fused shape for {}", t.name));
+            if t.shape.len() != 2
+                || parts
+                    .iter()
+                    .try_fold(0u64, |sum, (_, n)| sum.checked_add(*n))
+                    != Some(t.shape[1])
+            {
+                return Err(bad());
+            }
+            let mut offset = t.offset;
+            for (suffix, n) in parts {
+                let view = TensorInfo {
+                    name: format!("{prefix}.{suffix}.weight"),
+                    shape: vec![t.shape[0], n],
+                    ty: t.ty,
+                    offset,
+                };
+                offset = offset
+                    .checked_add(view.checked_bytes().ok_or_else(bad)?)
+                    .ok_or_else(bad)?;
+                tensors.push(view);
+            }
+            if offset.checked_sub(t.offset) != t.checked_bytes() {
+                return Err(bad());
+            }
+        }
+        self.tensors = tensors;
+        Ok(())
+    }
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.metadata.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
@@ -241,7 +300,19 @@ impl Header {
 pub const OUTPUT_HEAD: &str = "output.weight";
 /// Architectures whose files may omit `output.weight` and reuse `token_embd.weight` as the head
 /// (the dense Qwen3.5 small models, MiniCPM5 MoE, Nanbeige). See [`Header::tie_output_head`].
-pub const TIED_HEAD_ARCHES: [&str; 3] = ["qwen35", "minicpm5_moe", "nanbeige"];
+pub const TIED_HEAD_ARCHES: [&str; 11] = [
+    "llama",
+    "mixtral",
+    "qwen2",
+    "qwen3",
+    "qwen3moe",
+    "gemma2",
+    "gemma3",
+    "phi3",
+    "qwen35",
+    "minicpm5_moe",
+    "nanbeige",
+];
 
 struct Cursor<'a> {
     buf: &'a [u8],
@@ -417,6 +488,9 @@ pub fn parse_header(buf: &[u8]) -> Result<Header> {
         return err(format!("general.alignment {align} is not a power of two"));
     }
     h.data_offset = (c.pos as u64).div_ceil(align) * align;
+    if h.architecture() == Some("phi3") {
+        h.split_phi3()?;
+    }
     h.tie_output_head()?;
     Ok(h)
 }

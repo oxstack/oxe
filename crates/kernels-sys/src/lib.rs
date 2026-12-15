@@ -330,7 +330,7 @@ pub mod ffi {
             mask: *mut f32,
             wp: *mut f32,
             p16: *mut u16,
-            out: *mut f32,
+            out: *mut f32, window:c_int, cap:f32,
         );
         /// Same as `oxe_attn_head_f16`, accumulating KQ dot products in f32 (for models without QK-norm).
         pub fn oxe_attn_head_f16_f32(
@@ -349,7 +349,7 @@ pub mod ffi {
             mask: *mut f32,
             wp: *mut f32,
             p16: *mut u16,
-            out: *mut f32,
+            out: *mut f32, window:c_int, cap:f32,
         );
         /// One binary16 row against eight rows of n halves, n a positive multiple of 32.
         pub fn oxe_cohort_dot8_strided(x: *const u16, y: *const u16, n: c_int, stride: i64, out: *mut f32);

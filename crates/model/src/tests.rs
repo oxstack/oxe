@@ -4447,3 +4447,177 @@ fn wave5_dense_and_moe_match_traced_steps() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn universal_transformer_families() {
+    use crate::engine::{EngineOptions, NanbeigeSpecDriver};
+    let (tmp, _) = mini_paths("universal");
+    let pool = sched::Pool::new(&test_cpus(2), Duration::from_micros(100)).unwrap();
+    let mut windowed_reference = Vec::new();
+    for (arch, tied, moe, windowed) in [
+        ("llama", false, false, false),
+        ("llama", true, false, false),
+        ("llama", false, true, true),
+        ("llama", false, true, false),
+        ("qwen2", false, false, false),
+        ("qwen3", true, false, false),
+        ("qwen3moe", false, true, false),
+        ("gemma2", true, false, false),
+        ("gemma3", true, false, false),
+        ("phi3", false, false, false),
+    ] {
+        let name = format!(
+            "{arch}-{}",
+            if windowed {
+                "moe-swa"
+            } else if moe {
+                "moe"
+            } else if tied {
+                "tied"
+            } else {
+                "dense"
+            }
+        );
+        eprintln!("{name}");
+        let path = tmp.join(format!("{name}.gguf"));
+        crate::testkit::transformer_fixture(&path, arch, tied, moe, windowed);
+        assert!(path.metadata().unwrap().len() < 200000);
+        let g = gguf::Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        let plan = Plan::build(&g.header, &desc, 2, 512).unwrap();
+        let ws = WeightStore::load(g, &plan, &mini_opts(&tmp)).unwrap();
+        let make = || {
+            Engine::with_options(
+                &plan,
+                &ws,
+                EngineConfig {
+                    n_ctx: 512,
+                    logits: true,
+                    trace: false,
+                    profile: false,
+                },
+                EngineOptions {
+                    verify_lanes: 5,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let dec = make();
+        let pf = make();
+        let tokens = [3, 5, 7, 9, 11, 3, 5, 7];
+        let mut next = 0;
+        let mut reference = Vec::new();
+        for t in tokens {
+            next = dec.step(&pool, t);
+            reference.extend_from_slice(dec.logits());
+        }
+        assert_eq!(reference.len(), 64 * tokens.len());
+        assert!(reference.iter().all(|x| x.is_finite()));
+        if windowed {
+            windowed_reference = reference.clone();
+        } else if arch == "llama" && moe {
+            assert_eq!(windowed_reference[..4 * 64], reference[..4 * 64]);
+            assert_ne!(windowed_reference[4 * 64..], reference[4 * 64..]);
+        }
+        if let Some(dir) = std::env::var_os("GGUF_FIXTURE_EXPORT") {
+            let base = std::path::Path::new(&dir).join(&name);
+            std::fs::copy(&path, base.with_extension("gguf")).unwrap();
+            std::fs::write(
+                base.with_extension("bin"),
+                reference
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+        assert_eq!(pf.prefill(&pool, &tokens, 8), Some(next));
+        for (&a, &b) in dec.logits().iter().zip(pf.logits()) {
+            assert!((a - b).abs() < 1e-4, "{name}: {a} vs {b}");
+        }
+        #[cfg(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(feature = "f32-reference")
+        ))]
+        {
+            let mut gpu = make();
+            gpu.test_metal = Some(Default::default());
+            assert_eq!(gpu.prefill(&pool, &tokens, 8), Some(next));
+            for (&a, &b) in dec.logits().iter().zip(gpu.logits()) {
+                assert!((a - b).abs() < 1e-4, "Metal {name}: {a} vs {b}");
+            }
+            eprintln!(
+                "Metal groups {}",
+                gpu.test_metal
+                    .as_ref()
+                    .unwrap()
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
+        #[cfg(feature = "npu-prefill")]
+        if !desc.is_gemma() {
+            let mut npu = make();
+            let stats = npu
+                .enable_npu_prefill(
+                    &gguf::Gguf::open(&path).unwrap(),
+                    &ws.info.model_sha256,
+                    Box::new(oxn::emu::Emu::new(8 << 20, 1)),
+                    crate::npu_prefill::Config {
+                        weight_budget: 8 << 20,
+                        pack_threads: 1,
+                        max_rows: 64,
+                        act_bytes: 1 << 20,
+                        out_bytes: 1 << 20,
+                        ..Default::default()
+                    },
+                    pool.cpus(),
+                )
+                .unwrap();
+            let prompt = tokens.repeat(4);
+            let cpu = make();
+            let target = cpu.prefill(&pool, &prompt, 32);
+            let guess = npu.prefill(&pool, &prompt, 32);
+            let calls = npu.npu_prefill_stats().unwrap().calls;
+            let err = cpu
+                .logits()
+                .iter()
+                .zip(npu.logits())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            eprintln!(
+                "NPU {name} prepared={} calls={calls} err={err} target={target:?} guess={guess:?}",
+                stats.prepared
+            );
+            assert!(calls > 0 && stats.prepared > 0 && err < 0.05);
+            assert!(npu.logits().iter().all(|v| v.is_finite()));
+            assert_eq!(target, guess);
+        }
+        let mut state = Vec::new();
+        pf.write_state(&mut state).unwrap();
+        let replay = make();
+        replay
+            .read_state(&mut state.as_slice(), tokens.len())
+            .unwrap();
+        assert_eq!(replay.step(&pool, 9), pf.step(&pool, 9));
+        assert_eq!(replay.logits(), pf.logits());
+        pf.reset();
+        assert_eq!(pf.prefill(&pool, &tokens, 8), Some(next));
+        let mut driver = NanbeigeSpecDriver::new(32, 1, 4);
+        driver.loop1_enabled = false;
+        driver.sam_enabled = true;
+        driver.observe_prefill(0, &tokens);
+        let mut out = Vec::new();
+        let mut tok = 9;
+        for _ in 0..8 {
+            driver.step(&pf, &pool, tok, &mut out);
+            for &pred in &out {
+                tok = dec.step(&pool, tok);
+                assert_eq!(pred, tok, "{name}");
+            }
+        }
+        assert!(driver.stats.sam_steps > 0);
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
+}
