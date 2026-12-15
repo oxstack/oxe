@@ -2710,7 +2710,7 @@ impl<'a> Engine<'a> {
         if self.f32_reference.is_some() {
             return pfattn::PfPath::TILED;
         }
-        if self.plan.desc.custom_attention() || self.kv.any8() || self.trace.is_some() {
+        if self.kv.any8() || self.trace.is_some() {
             return pfattn::PfPath::TILED;
         }
         pfattn::resolve_for_desc(&self.plan.desc, self.n_ctx, self.pf_attn, self.pf_auto)
@@ -2982,7 +2982,7 @@ impl<'a> Engine<'a> {
                     d.rope_freq_base,
                     1.0,
                     0.0,
-                    1.0,
+                    d.rope_attn_factor,
                     32.0,
                     1.0,
                     d.n_ctx_train as i32,
@@ -17892,7 +17892,7 @@ mod tests {
                         d.rope_freq_base,
                         1.0,
                         0.0,
-                        1.0,
+                        d.rope_attn_factor,
                         32.0,
                         1.0,
                         d.n_ctx_train as i32,

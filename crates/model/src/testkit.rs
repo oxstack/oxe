@@ -573,6 +573,10 @@ pub fn transformer_fixture(
     moe: bool,
     windowed: bool,
 ) {
+    transformer_writer(arch, tied, moe, windowed).write(path);
+}
+
+pub(crate) fn transformer_writer(arch: &str, tied: bool, moe: bool, windowed: bool) -> GgufWriter {
     let mut w = GgufWriter {
         kv: vec![],
         n_kv: 0,
@@ -725,5 +729,5 @@ pub fn transformer_fixture(
             t("ffn_down.weight", &[256, 32]);
         }
     }
-    w.write(path);
+    w
 }

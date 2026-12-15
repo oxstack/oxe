@@ -4474,6 +4474,9 @@ impl<'a> Engine<'a> {
         // f16: the string of every earlier build (existing prefix stores and session files stay
         // valid); int8 types name themselves (kv=k8|v8|kv8), so no file is read across types
         let mut kv = self.kv.state_tag();
+        if d.rope_attn_factor != 1. {
+            kv.push_str(&format!(" rope_attn={}", d.rope_attn_factor));
+        }
         if let Some(t) = &d.transformer {
             if self.plan.rope_factors[1..].iter().any(Option::is_some) {
                 kv.push_str(if self.n_ctx > t.original_ctx {
@@ -5172,6 +5175,7 @@ impl<'a> Engine<'a> {
                     _ => {}
                 }
             }
+            magnitude *= d.rope_attn_factor;
             pair[0] = angle.cos() * magnitude;
             pair[1] = angle.sin() * magnitude;
             theta *= step;
@@ -5205,7 +5209,7 @@ impl<'a> Engine<'a> {
                 d.rope_freq_base,
                 1.0,
                 0.0,
-                1.0,
+                d.rope_attn_factor,
                 32.0,
                 1.0,
                 d.n_ctx_train as i32,

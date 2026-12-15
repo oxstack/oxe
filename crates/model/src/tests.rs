@@ -4621,3 +4621,124 @@ fn universal_transformer_families() {
     }
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn custom_attention_budgets_full_f16_prefill() {
+    use crate::engine::{ctx_mem_with_auto, KvType, PfAttn};
+    let (tmp, path) = mini_paths("custom-attention-budget");
+    transformer_fixture(&path, "llama", false, false, true);
+    let g = gguf::Gguf::open(&path).unwrap();
+    let mut d = ModelDesc::from_header(&g.header).unwrap();
+    let bytes = |d: &ModelDesc, mode| {
+        ctx_mem_with_auto(
+            d,
+            262_144,
+            KvType::F16,
+            d.n_layer,
+            1,
+            1,
+            mode,
+            Default::default(),
+        )
+        .prefill_per_thread
+    };
+    let full = bytes(&d, PfAttn::Tiled);
+    for (window, cap) in [(4, 0.), (0, 2.), (0, 0.)] {
+        let t = d.transformer.as_mut().unwrap();
+        t.window = window;
+        t.attention_cap = cap;
+        for mode in [PfAttn::Auto, PfAttn::Fa2, PfAttn::Pfg] {
+            if window != 0 || cap != 0. {
+                assert_eq!(bytes(&d, mode), full, "{mode:?}");
+            } else {
+                assert!(bytes(&d, mode) < full, "{mode:?}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn phi3_longrope_attention_factor() {
+    let (tmp, path) = mini_paths("phi3-longrope");
+    let mut w = transformer_writer("phi3", false, false, false);
+    w.str("phi3.rope.scaling.type", "longrope");
+    w.u32("phi3.rope.scaling.original_context_length", 256);
+    for (kind, factor) in [("short", 1f32), ("long", 2.)] {
+        w.tensors.push((
+            format!("rope_factors_{kind}.weight"),
+            vec![8],
+            GgmlType::F32,
+            factor.to_le_bytes().repeat(8),
+        ));
+    }
+    let key = "phi3.rope.scaling.attn_factor";
+    let scale = 1.1902;
+    w.f32(key, scale);
+    w.write(&path);
+    let pool = sched::Pool::new(&test_cpus(2), Duration::from_micros(100)).unwrap();
+    let run = |factor: Option<f32>| {
+        let mut g = gguf::Gguf::open(&path).unwrap();
+        if factor.is_none() {
+            g.header.metadata.retain(|(k, _)| k != key);
+        }
+        let d = ModelDesc::from_header(&g.header).unwrap();
+        assert_eq!(d.rope_attn_factor, factor.unwrap_or(1.));
+        let plan = Plan::build(&g.header, &d, 2, 512).unwrap();
+        let ws = WeightStore::load(g, &plan, &mini_opts(&tmp)).unwrap();
+        let make = |trace| {
+            Engine::new(
+                &plan,
+                &ws,
+                EngineConfig {
+                    n_ctx: 512,
+                    logits: true,
+                    trace,
+                    profile: false,
+                },
+            )
+            .unwrap()
+        };
+        let dec = make(true);
+        let pf = make(false);
+        let tokens = [3, 5, 7, 9, 11, 3, 5, 7];
+        let mut next = 0;
+        for token in tokens {
+            next = dec.step(&pool, token);
+        }
+        assert_eq!(pf.prefill(&pool, &tokens, 8), Some(next));
+        for (a, b) in dec.logits().iter().zip(pf.logits()) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+        (
+            dec.trace.as_ref().unwrap().take(),
+            dec.logits().to_vec(),
+            dec.state_layout(),
+        )
+    };
+    let (base, logits, layout) = run(None);
+    let (scaled, changed, new_layout) = run(Some(scale));
+    assert_ne!(layout, new_layout);
+    assert!(logits
+        .iter()
+        .zip(changed)
+        .any(|(a, b)| (a - b).abs() > 1e-5));
+    // Layer zero projects the same token before either attention result feeds back.
+    for name in ["Qcur-0", "Kcur-0"] {
+        assert!(base[name].iter().any(|v| v.abs() > 1e-4));
+        for (a, b) in base[name].iter().zip(&scaled[name]) {
+            assert!((a * scale - b).abs() < 1e-5, "{name}: {a} vs {b}");
+        }
+    }
+    let mut g = gguf::Gguf::open(&path).unwrap();
+    for invalid in [0., -1., f32::NAN, f32::INFINITY] {
+        g.header
+            .metadata
+            .iter_mut()
+            .find(|(k, _)| k == key)
+            .unwrap()
+            .1 = Value::F32(invalid);
+        assert!(ModelDesc::from_header(&g.header).unwrap_err().contains(key));
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
+}

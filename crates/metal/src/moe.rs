@@ -287,7 +287,7 @@ pub(super) fn prompt(
                 d.rope_freq_base,
                 1.,
                 0.,
-                1.,
+                d.rope_attn_factor,
                 32.,
                 1.,
                 d.n_ctx_train as i32,

@@ -124,6 +124,7 @@ pub struct ModelDesc {
     /// RoPE: rotated dims (`rope.dimension_count`), base, M-RoPE sections, IMRoPE flag, training context.
     pub n_rot: usize,
     pub rope_freq_base: f32,
+    pub rope_attn_factor: f32,
     pub rope_sections: [i32; 4],
     pub is_imrope: bool,
     pub n_ctx_train: usize,
@@ -294,6 +295,14 @@ impl ModelDesc {
         if !ARCHES.contains(&arch.as_str()) {
             return Err(format!("architecture {arch} is not supported"));
         }
+        let rope_attn_factor = match h.get(&format!("{arch}.rope.scaling.attn_factor")) {
+            None => 1.,
+            Some(v) => v
+                .as_f64()
+                .map(|x| x as f32)
+                .filter(|x| x.is_finite() && *x > 0.)
+                .ok_or_else(|| format!("bad {arch}.rope.scaling.attn_factor"))?,
+        };
         let u = |k: &str| -> Result<usize, String> {
             h.get(&format!("{arch}.{k}"))
                 .and_then(|v| v.as_u64())
@@ -479,6 +488,7 @@ impl ModelDesc {
                 rms_eps: eps,
                 n_rot,
                 rope_freq_base,
+                rope_attn_factor,
                 rope_sections: [(n_rot / 2) as i32, 0, 0, 0],
                 is_imrope: false,
                 n_ctx_train,
@@ -562,6 +572,7 @@ impl ModelDesc {
                     .get(&format!("{arch}.rope.freq_base"))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(10_000.0) as f32,
+                rope_attn_factor,
                 rope_sections: [(n_rot / 2) as i32, 0, 0, 0],
                 is_imrope: false,
                 n_ctx_train: u("context_length")?,
@@ -667,6 +678,7 @@ impl ModelDesc {
                     .get(&format!("{arch}.rope.freq_base"))
                     .and_then(|v| v.as_f64())
                     .ok_or("missing rope.freq_base")? as f32,
+                rope_attn_factor,
                 rope_sections: [(n_rot / 2) as i32, 0, 0, 0],
                 is_imrope: false,
                 n_ctx_train: u("context_length")?,
@@ -751,6 +763,7 @@ impl ModelDesc {
                     .get(&format!("{arch}.rope.freq_base"))
                     .and_then(|v| v.as_f64())
                     .ok_or("missing rope.freq_base")? as f32,
+                rope_attn_factor,
                 rope_sections: {
                     let mut s = [0i32; 4];
                     match h.get(&format!("{arch}.rope.dimension_sections")) {
