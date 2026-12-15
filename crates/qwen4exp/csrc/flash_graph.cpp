@@ -326,7 +326,8 @@ struct Qwen4AttnShared {
     int32_t wave_b_end = 0;
 #if defined(__ARM_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
     alignas(64) float16_t u_qh[FG_GRAPH_SLOTS][16][HEAD_D];
-    alignas(64) float u_qd[FG_GRAPH_SLOTS][16][HEAD_D / 32];
+    // Store scales in the QK leaf's order once for every bucket.
+    alignas(64) float u_qd[2][FG_GRAPH_SLOTS][HEAD_D / 32][8];
 #endif
     // Tree verify extra tail cells per token (pre-p0 partial pool + node t's ancestor chain).
     const fg_ctx * ctx = nullptr;
@@ -3024,7 +3025,7 @@ static void qwen4_attention_verify_union(
             vm2 = vmaxq_f32(vm2, vabsq_f32(vld1q_f32(bp + 24)));
             vm3 = vmaxq_f32(vm3, vabsq_f32(vld1q_f32(bp + 28)));
             const float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(vm0, vm1), vmaxq_f32(vm2, vm3)));
-            sh->u_qd[t][h][blk_i] = amax;
+            sh->u_qd[h / 8][t][blk_i][h % 8] = amax;
             const float32x4_t vinv = vdupq_n_f32(amax > 0.0f ? (1.0f / amax) : 0.0f);
             float16_t * dst_h = sh->u_qh[t][h] + blk_i * 32;
             for (int off = 0; off < 32; off += 8) {
@@ -3036,7 +3037,8 @@ static void qwen4_attention_verify_union(
     }
     if (ith == 0) {
         if ((int64_t) sh->u_seen.size() < n_kv) {
-            sh->u_seen.assign((size_t) n_kv, 0u);
+            // The gather clears every touched entry before the next call.
+            sh->u_seen.resize((size_t) n_kv, 0u);
         }
         sh->u_pos.clear();
         for (int64_t t = 0; t < n_eff; ++t) {
@@ -3058,7 +3060,7 @@ static void qwen4_attention_verify_union(
                 const int64_t lb = qwen4_cell_logical_pos(b, sh, phys_to_raw_pos, phys_to_raw_len);
                 return la != lb ? (la < lb) : (a < b);
             });
-        } else {
+        } else if (!std::is_sorted(sh->u_pos.begin(), sh->u_pos.end())) {
             std::sort(sh->u_pos.begin(), sh->u_pos.end());
         }
         const size_t nu = sh->u_pos.size();
@@ -3184,7 +3186,7 @@ static void qwen4_attention_verify_union(
         const size_t vnb1 = v->nb[1];
 
         alignas(64) float M[FG_GRAPH_SLOTS][8];
-        alignas(64) float qd_loc[FG_GRAPH_SLOTS][HEAD_D / 32][8];
+        const auto & qd_loc = sh->u_qd[g];
         int act_cnt[FG_GRAPH_SLOTS];
         bool t_written[FG_GRAPH_SLOTS];
 
@@ -3196,11 +3198,6 @@ static void qwen4_attention_verify_union(
                 act_cnt[t] = 0;
                 t_written[t] = false;
                 for (int q_i = 0; q_i < 8; ++q_i) M[t][q_i] = -INFINITY;
-                for (int64_t bi = 0; bi < HEAD_D / 32; ++bi) {
-                    for (int q_i = 0; q_i < 8; ++q_i) {
-                        qd_loc[t][bi][q_i] = sh->u_qd[t][g * 8 + q_i][bi];
-                    }
-                }
             }
         }
 
@@ -9340,10 +9337,15 @@ static void fg_gdn_chunked_head_128(
         return true;
     };
 
+    bool final_state_written = false;
     auto run_scalar = [&](int64_t t0, int64_t cl) {
-        alignas(64) float S[128 * 128];
+        // A terminal scalar tail already produces the caller's row order.
+        // Only intermediate fallbacks need the transpose back into WY layout.
+        alignas(64) float scratch[128 * 128];
+        final_state_written = t0 + cl == T;
+        float * S = final_state_written ? st_out : scratch;
         if (s_zero) {
-            std::memset(S, 0, sizeof(S));
+            std::memset(S, 0, sizeof(scratch));
         } else {
             fg_transpose_128x128(S, S_T);
         }
@@ -9356,7 +9358,7 @@ static void fg_gdn_chunked_head_128(
             float * aout = dst_f + (size_t) ((b * T + t0 + t) * H_v + h) * 128u;
             fg_gdn_step_x4_from(S, S, qp, kp, vp, gv, bv, 128, aout, false);
         }
-        fg_transpose_128x128(S_T, S);
+        if (!final_state_written) fg_transpose_128x128(S_T, S);
         s_zero = false;
     };
 
@@ -9378,7 +9380,7 @@ static void fg_gdn_chunked_head_128(
         }
         t0 += cl;
     }
-    fg_transpose_128x128(st_out, S_T);
+    if (!final_state_written) fg_transpose_128x128(st_out, S_T);
 }
 
 // L1-hot NEON Gated DeltaNet custom op matching ggml_gated_delta_net(..., K_snaps) layout exactly.

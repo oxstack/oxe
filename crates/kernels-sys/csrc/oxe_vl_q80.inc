@@ -193,10 +193,26 @@ OXE_VL_INLINE void oxe_vl_q80_run_pre(int n, float * const * s, const void * vx,
                 const int8x16_t   x2 = vld1q_s8(x_pre[b][p][2]);
                 const int8x16_t   x3 = vld1q_s8(x_pre[b][p][3]);
                 for (int q = 0; q < 2; q++) {
+#ifdef M1_PACKED_TILES
+                    // Accumulate all four 8-code groups before the horizontal
+                    // fold. Each half holds two exact partial sums per lane.
+                    int32x4_t lo = vdupq_n_s32(0), hi = vdupq_n_s32(0);
+                    auto dot = [&](int k, int8x16_t x) {
+                        const auto w = vreinterpretq_s64_s8(W[q][k]);
+                        lo = vdotq_s32(lo, vreinterpretq_s8_s64(vdupq_laneq_s64(w, 0)), x);
+                        hi = vdotq_s32(hi, vreinterpretq_s8_s64(vdupq_laneq_s64(w, 1)), x);
+                    };
+                    dot(0, x0);
+                    dot(1, x1);
+                    dot(2, x2);
+                    dot(3, x3);
+                    const int32x4_t isum = vpaddq_s32(lo, hi);
+#else
                     int32x4_t isum = vmmlaq_s32(vdupq_n_s32(0), W[q][0], x0);
                     isum           = vmmlaq_s32(isum, W[q][1], x1);
                     isum           = vmmlaq_s32(isum, W[q][2], x2);
                     isum           = vmmlaq_s32(isum, W[q][3], x3);
+#endif
                     const float32x4_t prod = vmulq_f32(xd, wdq[q]);
                     if constexpr (ACCF_IN_MEM) {
                         float32x4_t a = vld1q_f32(accf_mem[p][q]);

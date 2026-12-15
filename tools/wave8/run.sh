@@ -17,7 +17,9 @@ git show "$base":"$src"/flash_graph.cpp |
     sed -n -e '/^struct Qwen4VerifyUnionTls/,/^\/\/ Preserve each lane/p' \
            -e '/^static inline void qwen4_attn_block_gqa(/,/^}/p' \
            -e '/^static inline void fg_gdn_steps_x4_linear(/,/^}/p' |
-    sed 's/Qwen4VerifyUnionTls/BaselineTls/g;s/qwen4_attention_verify_union/baseline_union/g;s/qwen4_attn_block_gqa(/baseline_block(/g;s/fg_gdn_steps_x4_linear/baseline_gdn/g' >"$tmp/baseline.inc"
+    sed -e 's/sh->u_qd\[t\]\[h\]\[blk_i\]/sh->u_qd[h \/ 8][t][blk_i][h % 8]/g' \
+        -e 's/sh->u_qd\[t\]\[g \* 8 + q_i\]\[bi\]/sh->u_qd[g][t][bi][q_i]/g' \
+        -e 's/Qwen4VerifyUnionTls/BaselineTls/g;s/qwen4_attention_verify_union/baseline_union/g;s/qwen4_attn_block_gqa(/baseline_block(/g;s/fg_gdn_steps_x4_linear/baseline_gdn/g' >"$tmp/baseline.inc"
 if [[ ${WAVE9:-0} == 1 ]]; then
     git show "$base":"$src"/flash_graph.cpp |
         sed -n '/^static void fg_moe_combine_op(/,/^}/p' |
@@ -31,7 +33,7 @@ for line in sys.stdin:
     if msg["reason"]=="build-script-executed" and "kernels-sys" in msg["package_id"]: print(msg["out_dir"])')
 g++ -O3 -DNDEBUG -std=c++17 -mcpu=oryon-1+rng+crc+nopauth+dotprod+i8mm+nosve+nosme -fopenmp \
     -ffunction-sections -fdata-sections -Wl,--gc-sections -I"$prod/include" -I"$src" -I"$tmp" \
-    -DFG_WAVE3 -DFG_WAVE4 -DFG_WAVE6 -DFG_WAVE8 "$check" "$src"/{wave8,wave9,oxe_gdn_qsa_asm}.S \
+    -DFG_WAVE3 -DFG_WAVE4 -DFG_WAVE6 -DFG_WAVE8 "$check" "$src"/{wave8,wave9,wave11_prefill,oxe_gdn_qsa_asm}.S \
     crates/kernels-sys/csrc/oxe_wave6_qwen.S -Wl,--start-group "$out"/*.a "$prod"/lib/libggml-base.a \
     -Wl,--end-group -o "$tmp/check"
 OXE_ASM_KERNELS=off "$tmp/check" --check
