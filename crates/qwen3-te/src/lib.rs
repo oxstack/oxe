@@ -359,6 +359,18 @@ pub fn ideogram46_with_backend(
     threads: usize,
     backend: TeBackend,
 ) -> Result<Vec<f32>, String> {
+    ideogram46_with_precision(path, user, edit, threads, backend, false)
+}
+
+/// Request packed W4 for the image encoder when the device supports it.
+pub fn ideogram46_with_precision(
+    path: &Path,
+    user: &str,
+    edit: bool,
+    threads: usize,
+    backend: TeBackend,
+    packed_w4: bool,
+) -> Result<Vec<f32>, String> {
     let tok = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.0)?;
     let tokens = ideogram_tokens(&tok, user, edit)?;
     drop(tok);
@@ -408,11 +420,15 @@ pub fn ideogram46_with_backend(
             if opts.budget_bytes < 128 << 20 || opts.kc_max != 0 {
                 return Err("Ideogram encoder requires one 128 MiB slab and whole K".into());
             }
-            let mut device = Window::new(
-                backend,
-                opts.weights == oxn::wfmt::WFmt::Fp16,
-                Cache::open(path, "te"),
-            )?;
+            let mut device = if packed_w4 && opts.weights == oxn::wfmt::WFmt::W8 {
+                Window::new_w4(backend, 64, Cache::open(path, "te-w4"))?
+            } else {
+                Window::new(
+                    backend,
+                    opts.weights == oxn::wfmt::WFmt::Fp16,
+                    Cache::open(path, "te"),
+                )?
+            };
             device.limit_workers(opts.pack_threads, opts.io_threads);
             encoder.encode(
                 &ideogram::Stream {

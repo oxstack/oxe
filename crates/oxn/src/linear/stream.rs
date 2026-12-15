@@ -122,6 +122,7 @@ pub struct Window {
     ctx: NpuCtx,
     cache: Option<Cache>,
     fp16: bool,
+    w4: Option<u32>,
     threads: usize,
 }
 
@@ -165,8 +166,34 @@ impl Window {
             ctx,
             cache,
             fp16,
+            w4: None,
             threads,
         })
+    }
+
+    /// Negotiate packed dense weights before allocating any records.
+    pub fn new_w4(
+        mut dev: Box<dyn crate::Backend>,
+        group: u32,
+        mut cache: Option<Cache>,
+    ) -> Result<Self, String> {
+        if !matches!(group, 64 | 128) {
+            return Err("unsupported W4 group".into());
+        }
+        let native = dev.supports_gemm_w4a8();
+        if let Some(c) = &mut cache {
+            c.0.push(if native {
+                format!("dense-w4-v1-g{group}")
+            } else {
+                "fallback-w8".to_owned()
+            });
+            if std::fs::create_dir_all(&c.0).is_err() {
+                cache = None;
+            }
+        }
+        let mut w = Self::new(dev, false, cache)?;
+        w.w4 = native.then_some(group);
+        Ok(w)
     }
 
     /// Cap staging and packing parallelism. Zero retains the host default.
@@ -192,7 +219,10 @@ impl Window {
             return;
         }
         if let Some(cache) = &self.cache {
-            let bytes = crate::w8a8_weight_bytes(o as u32, k as u32, 128);
+            let bytes = self.w4.map_or_else(
+                || crate::w8a8_weight_bytes(o as u32, k as u32, 128),
+                |k_blk| DenseWFmt::W4A8 { k_blk }.strip_bytes(k) * (o / 32),
+            );
             if bytes <= 128 << 20 {
                 self.next = Some((cache.record(key, (o, k), (k, 0, 0), bytes), bytes));
             }
@@ -260,10 +290,14 @@ impl Window {
         } else {
             let mut read = Some(read);
             let mut rows = None;
-            let fmt = DenseWFmt::W8A8 {
-                k_blk: 128,
-                fwht64: false,
-                two_pass: false,
+            let fmt = if let Some(k_blk) = self.w4 {
+                DenseWFmt::W4A8 { k_blk }
+            } else {
+                DenseWFmt::W8A8 {
+                    k_blk: 128,
+                    fwht64: false,
+                    two_pass: false,
+                }
             };
             self.ctx.place_linear_fmt(
                 key,
@@ -300,7 +334,8 @@ impl Window {
                         rows.as_ref().unwrap(),
                         k,
                         kc,
-                        128,
+                        self.w4.unwrap_or(128) as usize,
+                        self.w4.is_some(),
                         false,
                         c,
                         ot,
@@ -411,6 +446,60 @@ mod tests {
         }
     }
     #[test]
+    fn dense_w4_signed_groups_and_legacy_fallback() {
+        struct Pattern;
+        impl WeightRows for Pattern {
+            fn shape(&self) -> (usize, usize) {
+                (64, 256)
+            }
+            fn read_row(&self, n: usize, row: &mut [f32]) -> Result<(), String> {
+                for (k, x) in row.iter_mut().enumerate() {
+                    *x = (((k * 7 + n * 5) % 15) as f32 - 7.) * if k < 128 { 0.25 } else { 0.5 };
+                }
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (group, native) in [(64, true), (128, true), (128, false)] {
+            let caps = crate::CAP_GEMM_W8A8 | if native { crate::CAP_GEMM_W4A8 } else { 0 };
+            let dev = Box::new(crate::emu::Emu::with_moe_caps(8 << 20, 1, caps));
+            let mut w = Window::new_w4(dev, group, Some(Cache(dir.path().to_owned()))).unwrap();
+            assert_eq!(w.w4, native.then_some(group));
+            let mut x = vec![0.; 33 * 256];
+            for t in 0..33 {
+                x[t * 256 + (t * 83) % 256] = 1.;
+            }
+            let y = w
+                .project("pattern", &x, 256, 64, || Ok(Pattern), None)
+                .unwrap();
+            let mut row = [0.; 256];
+            for n in 0..64 {
+                Pattern.read_row(n, &mut row).unwrap();
+                for t in 0..33 {
+                    let expected = row[(t * 83) % 256];
+                    if native {
+                        let scale = if (t * 83) % 256 < 128 { 0.25 } else { 0.5 };
+                        let shift = if group == 64 { 1 } else { 2 };
+                        let dot = 127 * (expected / scale) as i32;
+                        let rounded = ((dot >> shift) << shift) as f32 * (scale / 127.);
+                        assert_eq!(
+                            y[t * 64 + n],
+                            crate::tiles::half_to_f32(crate::tiles::f32_to_half(rounded))
+                        );
+                    } else {
+                        assert!((y[t * 64 + n] - expected).abs() < 0.016);
+                    }
+                }
+            }
+            let bytes = if native {
+                256 / group * crate::w4a8_kblk_col_bytes(group) as u32
+            } else {
+                8704
+            };
+            assert_eq!(w.ctx.sess[0].weight_bytes, bytes as usize * 2);
+        }
+    }
+    #[test]
     fn reuse_validates_cache_and_replaces_stale_cma() {
         let dir = tempfile::tempdir().unwrap();
         let open = || {
@@ -482,3 +571,7 @@ mod tests {
             .is_err());
     }
 }
+
+#[cfg(all(test, feature = "device"))]
+#[path = "stream_bench.rs"]
+mod stream_bench;

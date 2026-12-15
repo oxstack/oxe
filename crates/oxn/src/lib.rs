@@ -96,7 +96,9 @@ pub const CAP_W4A8_MOE: u32 = 1 << 15;
 pub const CAP_FULL_PASS: u32 = 1 << 16;
 pub const CAP_VTCM_FFN: u32 = 1 << 17;
 pub const CAP_STREAM: u32 = 1 << 18;
-pub const CAPS_ALL: u32 = 0x7ffff;
+/// Packed dense W4 records on the integer GEMM command, independent of MoE.
+pub const CAP_GEMM_W4A8: u32 = 1 << 19;
+pub const CAPS_ALL: u32 = 0xfffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -396,7 +398,13 @@ pub const W8A8_F_2PASS: u32 = 0x04;
 pub const W8A8_F_X_TILES: u32 = 0x08;
 /// Wave 11B: fused gate+up HVX Q15 SwiGLU epilogue (interleaved `[g_j, u_j]` -> half-width `Y[T, O/2]`).
 pub const W8A8_F_SWIGLU: u32 = 0x10;
-pub const W8A8_F_KNOWN: u32 = 0x1f;
+/// Packed pairs of 128-byte vectors with q+8 nibbles and unchanged metadata.
+pub const W8A8_F_W4: u32 = 0x20;
+pub const W8A8_F_KNOWN: u32 = 0x3f;
+
+pub const fn w4a8_kblk_col_bytes(group: u32) -> usize {
+    group as usize * 16 + W8A8_META_BYTES
+}
 pub const W8A8_WT_TILE_BYTES: usize = 1024;
 pub const W8A8_META_BYTES: usize = 256;
 pub const W8A8_MAX_K_BLK: u32 = 2048;
@@ -1013,6 +1021,9 @@ pub trait Backend: Send {
     }
     /// One submission for up to FULL_PASS_MAX commands, without legacy chunking.
     fn supports_full_pass(&mut self) -> bool {
+        false
+    }
+    fn supports_gemm_w4a8(&mut self) -> bool {
         false
     }
     /// Execute 45 TOPS INT8xINT8 HMX GEMM (`OXN_OP_GEMM_W8A8 = 18`).
