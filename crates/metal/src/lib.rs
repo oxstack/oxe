@@ -1,4 +1,4 @@
-//! Research backend. No production engine or strict cache can consume its state.
+//! Apple Silicon research backend. Resident HTTP prefill requires explicit opt-in.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use kernels_sys::QType;
@@ -23,7 +23,6 @@ const FEATURES: usize = 5 * 3072;
 const TAPS: usize = 44 * 3072;
 const SOURCE: &str = concat!(
     include_str!("graph.metal"),
-    "#define OXE_GRAPH_GATED 1\n",
     include_str!("../../kernels-sys/csrc/apple_matrix.metal"),
     include_str!("verify.metal"),
     include_str!("../../kernels-sys/csrc/apple_exact.metal"),
@@ -47,6 +46,8 @@ unsafe extern "C" {
         mapping: *mut u8,
         length: usize,
         capacity: u32,
+        kv: *mut u8,
+        kv_bytes: usize,
     ) -> *mut c_void;
     fn oxe_graph_seed(graph: *mut c_void, layer: u32, n: u32, k: *const u8, v: *const u8);
     fn oxe_graph_kv(graph: *mut c_void) -> *const u8;
@@ -89,7 +90,8 @@ unsafe extern "C" fn prepare(ctx: *mut c_void) {
 }
 
 struct Graph<'a> {
-    _owner: &'a Loaded,
+    _owner: &'a model::weights::WeightStore,
+    _kv: Option<&'a mut [u8]>,
     handle: NonNull<c_void>,
     valid: usize,
     capacity: usize,
@@ -108,10 +110,19 @@ impl Drop for Graph<'_> {
 impl<'a> Graph<'a> {
     // Private: only accept a freshly opened, unmodified weight store.
     fn open(model: &'a Loaded, bf16: bool, capacity: usize) -> Result<Self, String> {
+        Self::open_parts(&model.plan, &model.ws, bf16, capacity, None)
+    }
+
+    fn open_parts(
+        p: &model::plan::Plan,
+        ws: &'a model::weights::WeightStore,
+        bf16: bool,
+        capacity: usize,
+        mut kv: Option<&'a mut [u8]>,
+    ) -> Result<Self, String> {
         if !(512..=4096).contains(&capacity) || !capacity.is_multiple_of(64) {
             return Err("invalid Metal graph capacity".into());
         }
-        let p = &model.plan;
         let d = &p.desc;
         if d.arch != "nanbeige"
             || d.n_blocks != 22
@@ -121,6 +132,8 @@ impl<'a> Graph<'a> {
             || d.n_head_kv != 8
             || d.head_dim != 128
             || d.n_rot != 128
+            || d.rope_neox
+            || d.is_imrope
             || d.skip_loop_final_norm
             || d.rope_freq_base != 120000000.
             || d.rms_eps != 1e-5
@@ -135,10 +148,10 @@ impl<'a> Graph<'a> {
         } else {
             SOURCE.to_owned()
         };
-        let arena = &model.ws.arena;
+        let arena = &ws.arena;
         let mut weights = Vec::with_capacity(201);
         let mut load = |id, k: usize, n: usize, raw: bool| -> Result<(), String> {
-            let w = model.ws.get(id);
+            let w = ws.get(id);
             let (q, bytes) = match w.layout {
                 Layout::F32 if n == 1 && !raw => (0, 4 * k),
                 Layout::Raw(QType::Q8_0) if raw => (8, QType::Q8_0.row_bytes(k) * n),
@@ -219,6 +232,7 @@ impl<'a> Graph<'a> {
                 );
             }
         }
+        let kv_bytes = kv.as_deref().map_or(0, |v| v.len());
         // SAFETY: 201 complete validated tensors in the live weight arena.
         // The owner outlives all submitted work and the Metal arena view.
         let handle = NonNull::new(unsafe {
@@ -229,11 +243,15 @@ impl<'a> Graph<'a> {
                 arena.base(),
                 arena.len(),
                 capacity as u32,
+                kv.as_deref_mut()
+                    .map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
+                kv_bytes,
             )
         })
         .ok_or("Metal graph initialization failed")?;
         Ok(Self {
-            _owner: model,
+            _owner: ws,
+            _kv: kv,
             handle,
             valid: 0,
             capacity,
@@ -812,4 +830,100 @@ fn capacity_reserves_verify_tail() {
     assert!(prompt_capacity(Some(&[0; 4026])).is_err());
     assert!(prompt_capacity(Some(&[0; 8])).is_err());
     assert!(prompt_capacity(Some(&[VOCAB as u32; 9])).is_err());
+}
+
+/// Process-wide experimental mode. No disk state shares this identity.
+pub fn resident_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OXE_METAL_RESIDENT").as_deref() == Ok("1")
+            && matches!(
+                std::env::var("OXE_METAL").as_deref(),
+                Err(std::env::VarError::NotPresent) | Ok("auto")
+            )
+    })
+}
+
+/// A single Metal command writes the target's actual K and V mappings.
+/// The temporary graph is dropped before the CPU decode pool can run.
+pub fn resident_prompt(engine: &mut Engine, tokens: &[u32]) -> Option<u32> {
+    if !resident_enabled() || !(128..=4096).contains(&tokens.len()) {
+        return None;
+    }
+    let capacity = tokens.len().next_multiple_of(64).max(512);
+    engine.with_metal_prompt(tokens.len(), |plan, ws, kv, logits, taps, ctx, stride| {
+        if plan.desc.arch == "minicpm5_moe" {
+            return moe::prompt(plan, ws, tokens, kv, logits, taps, (ctx, stride));
+        }
+        let mut graph = Graph::open_parts(plan, ws, false, capacity, Some(kv))
+            .inspect_err(|e| eprintln!("Metal prefill: {e}"))
+            .ok()?;
+        let (anchor, features) = graph
+            .prefill(tokens, Some(logits))
+            .inspect_err(|e| eprintln!("Metal prefill: {e}"))
+            .ok()?;
+        if !taps.is_empty() {
+            if taps.len() != features.len() {
+                return None;
+            }
+            taps.copy_from_slice(features);
+        }
+        eprintln!("oxe Metal: resident Nanbeige prompt, {} rows", tokens.len());
+        Some(anchor)
+    })
+}
+
+/// Evaluate both target distributions on the same 64 greedy GPU-prefix
+/// continuations. Decode is CPU on both sides, as in the HTTP engine.
+pub fn audit_resident(path: &Path, tokens: &[u32]) -> Result<(), String> {
+    if !(128..=4096).contains(&tokens.len()) {
+        return Err("expected 128..4096 rendered tokens".into());
+    }
+    let cpus = [7, 6, 5, 4, 3, 2, 1, 0];
+    let pool = sched::Pool::new(&cpus, Duration::from_micros(50)).map_err(|e| e.to_string())?;
+    let model = model::load::open(path, 8, 16384, &Default::default())?;
+    if tokens
+        .iter()
+        .any(|&t| t as usize >= model.plan.desc.n_vocab)
+    {
+        return Err("invalid token".into());
+    }
+    let new_engine = || {
+        Engine::with_options(
+            &model.plan,
+            &model.ws,
+            EngineConfig {
+                n_ctx: 16384,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+            EngineOptions::default(),
+        )
+    };
+    let mut gpu = new_engine()?;
+    let cpu = new_engine()?;
+    let mut actual = resident_prompt(&mut gpu, tokens).ok_or("resident graph unavailable")?;
+    let mut expected = cpu
+        .prefill(&pool, tokens, 4096)
+        .ok_or("CPU prefill failed")?;
+    let mut quality = Quality::default();
+    let mut hits = 0;
+    let mut hashes = [Sha256::new(), Sha256::new()];
+    for i in 0..64 {
+        hits += usize::from(actual == expected);
+        quality.observe(cpu.logits(), gpu.logits())?;
+        for (hash, logits) in hashes.iter_mut().zip([cpu.logits(), gpu.logits()]) {
+            for x in logits {
+                hash.update(x.to_le_bytes());
+            }
+        }
+        if i < 63 {
+            expected = cpu.step(&pool, actual);
+            actual = gpu.step(&pool, actual);
+        }
+    }
+    let [reference, metal] = hashes;
+    println!("rows=64 top1={hits} mean_kl={} mean_cosine={} max_abs={} cpu_sha256={:x} metal_sha256={:x}",quality.kl/64.,quality.cosine/64.,quality.max_abs,reference.finalize(),metal.finalize());
+    Ok(())
 }

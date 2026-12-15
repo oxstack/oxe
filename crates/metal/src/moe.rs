@@ -1,4 +1,4 @@
-//! Isolated MiniCPM5 routed-branch probe. Never publishes model state.
+//! MiniCPM5 prompt graph and isolated routed-branch probe.
 use super::*;
 use model::{desc::ExpertGating, weights::WeightRef};
 
@@ -14,6 +14,7 @@ unsafe extern "C" {
         output: *mut f32,
         rows: u32,
         seconds: *mut f64,
+        model: *const Mini,
     ) -> bool;
 }
 
@@ -116,6 +117,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
             y.as_mut_ptr(),
             rows as u32,
             seconds.as_mut_ptr(),
+            std::ptr::null(),
         )
     } {
         return Err("Metal MoE execution failed".into());
@@ -169,4 +171,187 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
         "layer={layer} rows={rows} down={qd:?} GPU seconds={seconds:?} sampled min cosine={worst}"
     );
     Ok(())
+}
+
+#[repr(C)]
+struct Mini {
+    offsets: [[usize; 15]; 28],
+    norm: usize,
+    head: usize,
+    types: [[u32; 2]; 28],
+    context: u32,
+    stride: u32,
+    kv: *mut u8,
+    taps: *mut f32,
+    rope: *const f32,
+}
+
+pub(super) fn prompt(
+    plan: &model::plan::Plan,
+    ws: &model::weights::WeightStore,
+    tokens: &[u32],
+    kv: &mut [u8],
+    logits: &mut [f32],
+    taps: &mut [f32],
+    (ctx, stride): (usize, usize),
+) -> Option<u32> {
+    let d = &plan.desc;
+    if plan.layers.len() != 28
+        || d.n_head != 32
+        || d.n_head_kv != 2
+        || d.head_dim != 128
+        || d.n_rot != 128
+        || d.rope_freq_base != 5000000.
+        || !d.rope_neox
+        || d.is_imrope
+        || d.n_ctx_train > i32::MAX as usize
+        || d.rms_eps != 1e-6
+        || d.n_expert != 160
+        || d.n_expert_used != 16
+        || !d.expert_weights_norm
+        || !matches!(d.expert_gating, ExpertGating::Sigmoid)
+        || !d.expert_weights_scale.is_finite()
+        || d.expert_weights_scale <= 0.
+        || logits.len() != 130560
+        || kv.len() != 28 * 256 * 2 * (ctx + stride)
+        || (!taps.is_empty() && taps.len() != tokens.len() * 5 * 2048)
+    {
+        return None;
+    }
+    let arena = &ws.arena;
+    let check = |id, k, n, e, q: Option<QType>| {
+        let w = ws.get(id);
+        let off = w.ptr.checked_sub(arena.base() as usize)?;
+        let len = q.map_or(4 * k, |q| q.row_bytes(k)) * n * e;
+        (w.layout == q.map_or(Layout::F32, Layout::Packed)
+            && (w.k, w.rows, w.n_expert, w.bytes) == (k, n, e, len)
+            && off % 4 == 0
+            && off <= arena.len()
+            && len <= arena.len() - off)
+            .then_some(off)
+    };
+    let ty = |id| match ws.get(id).layout {
+        Layout::Packed(QType::Q4K) => Some((Some(QType::Q4K), 4)),
+        Layout::Packed(QType::Q6K) => Some((Some(QType::Q6K), 6)),
+        _ => None,
+    };
+    let mut angles = vec![0.; tokens.len() * 128];
+    for (pos, row) in angles.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+        // SAFETY: four sections, 128 rotary dimensions, 128 outputs.
+        unsafe {
+            kernels_sys::ffi::oxe_mrope_cache_init(
+                pos as i64,
+                d.rope_sections.as_ptr(),
+                0,
+                128,
+                128,
+                d.rope_freq_base,
+                1.,
+                0.,
+                1.,
+                32.,
+                1.,
+                d.n_ctx_train as i32,
+                0,
+                row.as_mut_ptr(),
+            );
+        }
+    }
+    let mut m = Mini {
+        offsets: [[0; 15]; 28],
+        types: [[0; 2]; 28],
+        context: ctx as u32,
+        stride: stride as u32,
+        norm: check(plan.out_norm, 2048, 1, 1, None)?,
+        head: check(plan.output, 2048, 130560, 1, Some(QType::Q6K))?,
+        kv: kv.as_mut_ptr(),
+        taps: if taps.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            taps.as_mut_ptr()
+        },
+        rope: angles.as_ptr(),
+    };
+    let q4 = Some(QType::Q4K);
+    for (l, layer) in plan.layers.iter().enumerate() {
+        let Mixer::Attention {
+            q,
+            k,
+            v,
+            gate: Some(gate),
+            out,
+            q_norm: None,
+            k_norm: None,
+        } = layer.mixer
+        else {
+            return None;
+        };
+        let (vq, vt) = ty(v)?;
+        let w = &mut m.offsets[l];
+        w[..7].copy_from_slice(&[
+            check(layer.attn_norm, 2048, 1, 1, None)?,
+            check(q, 2048, 4096, 1, q4)?,
+            check(k, 2048, 256, 1, q4)?,
+            check(v, 2048, 256, 1, vq)?,
+            check(gate, 2048, 4096, 1, q4)?,
+            check(out, 4096, 2048, 1, q4)?,
+            check(layer.post_norm, 2048, 1, 1, None)?,
+        ]);
+        let (g, u, dn, width) = match &layer.ffn {
+            Ffn::Dense(f) if l == 0 => (f.gate, f.up, f.down, 8192),
+            Ffn::Moe(f) if l > 0 => {
+                w[10..].copy_from_slice(&[
+                    check(f.router, 2048, 160, 1, None)?,
+                    check(f.exp_probs_b?, 160, 1, 1, None)?,
+                    check(f.gate_exps, 2048, 512, 160, q4)?,
+                    check(f.up_exps, 2048, 512, 160, q4)?,
+                    check(f.down_exps, 512, 2048, 160, ty(f.down_shexp)?.0)?,
+                ]);
+                (f.gate_shexp, f.up_shexp, f.down_shexp, 512)
+            }
+            _ => return None,
+        };
+        let (dq, dt) = ty(dn)?;
+        w[7..10].copy_from_slice(&[
+            check(g, 2048, width, 1, q4)?,
+            check(u, 2048, width, 1, q4)?,
+            check(dn, width, 2048, 1, dq)?,
+        ]);
+        m.types[l] = [vt, dt];
+    }
+    let mut x = vec![0.; tokens.len() * 2048];
+    for (&token, row) in tokens.iter().zip(x.as_chunks_mut::<2048>().0) {
+        model::dflash::embed_token_from_weights(plan, ws, token, row).ok()?;
+    }
+    let source = format!(
+        "#define MINI_GRAPH 1\n{}{}\0",
+        &SOURCE[..SOURCE.len() - 1],
+        include_str!("moe.metal")
+    );
+    let mut seconds = [0.; 3];
+    // SAFETY: all tensor extents, cache strides and output spans checked.
+    // The caller exclusively owns the engine until this command finishes.
+    if !unsafe {
+        oxe_moe_probe(
+            source.as_ptr(),
+            arena.base(),
+            arena.len(),
+            std::ptr::null(),
+            4,
+            d.expert_weights_scale,
+            x.as_ptr(),
+            logits.as_mut_ptr(),
+            tokens.len() as u32,
+            seconds.as_mut_ptr(),
+            &m,
+        )
+    } {
+        return None;
+    }
+    eprintln!("oxe Metal: resident MiniCPM5 prompt, {} rows", tokens.len());
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
+        .map(|(i, _)| i as u32)
 }

@@ -881,11 +881,30 @@ const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
 /// >512 queued tokens while single-chunk prompts up to `max_ctx` stay 100% lazily deferred.
 const DSPARK_CHUNK_DEFER_CAP: usize = 512;
 
+fn target_prompt(
+    eng: &mut Core<'static>,
+    team: &DetachedPool,
+    tokens: &[u32],
+    ubatch: usize,
+    state_only: bool,
+) -> Option<u32> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(anchor) = oxe_metal::resident_prompt(eng, tokens) {
+        return (!state_only).then_some(anchor);
+    }
+    if state_only {
+        eng.prefill_state_only(team, tokens, ubatch);
+        None
+    } else {
+        eng.prefill(team, tokens, ubatch)
+    }
+}
+
 /// Run batched target prefill (either `prefill_state_only` for intermediate chunks or full
 /// `prefill` for the final chunk) while capturing hidden taps for DSpark and deferring the
 /// 5-layer draft K/V projection via `queue_target_features` for zero-TTFT overhead.
 fn dspark_prefill_batched(
-    eng: &Core<'static>,
+    eng: &mut Core<'static>,
     d: &mut DsparkDriver,
     team: &DetachedPool,
     tokens: &[u32],
@@ -896,12 +915,7 @@ fn dspark_prefill_batched(
     // No-op when kv_len == p0 && sam.len() == p0; clears any stale speculative rewind state.
     d.sync(p0);
     let t0 = std::time::Instant::now();
-    let g = if state_only {
-        eng.prefill_state_only(team, tokens, ubatch);
-        None
-    } else {
-        eng.prefill(team, tokens, ubatch)
-    };
+    let g = target_prompt(eng, team, tokens, ubatch, state_only);
     let t1 = std::time::Instant::now();
     let tapped = eng.tapped_prefill();
     let max_ctx = model::dflash::dspark_max_ctx_from_env();
@@ -943,7 +957,7 @@ fn dspark_prefill_batched(
 /// Run batched target prefill while capturing hidden taps for `DFlash2Driver` and deferring the
 /// 5-layer draft K/V projection via `queue_target_features` for zero-TTFT overhead.
 fn dflash2_prefill_batched(
-    eng: &Core<'static>,
+    eng: &mut Core<'static>,
     d: &mut DFlash2Driver,
     team: &DetachedPool,
     tokens: &[u32],
@@ -953,12 +967,7 @@ fn dflash2_prefill_batched(
     let p0 = eng.pos();
     d.sync(p0);
     let t0 = std::time::Instant::now();
-    let g = if state_only {
-        eng.prefill_state_only(team, tokens, ubatch);
-        None
-    } else {
-        eng.prefill(team, tokens, ubatch)
-    };
+    let g = target_prompt(eng, team, tokens, ubatch, state_only);
     let t1 = std::time::Instant::now();
     let tapped = eng.tapped_prefill();
     let max_ctx = d.model.cfg.sliding_window;
@@ -2735,6 +2744,18 @@ impl Engine for OxeEngine {
         );
         Ok(())
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn resident_prompt(&self, rows: usize) -> bool {
+        oxe_metal::resident_enabled()
+            && self.eng.pos() == 0
+            && self.mtp.is_none()
+            && (128..=4096).contains(&rows)
+            && rows <= self.ubatch
+            && matches!(
+                self.eng.plan.desc.arch.as_str(),
+                "minicpm5_moe" | "nanbeige"
+            )
+    }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         if tokens.is_empty() {
             return Err(EngineError("empty prefill".into()));
@@ -2752,21 +2773,21 @@ impl Engine for OxeEngine {
                 let mut out = Vec::new();
                 d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
             } else {
-                dspark_prefill_batched(&self.eng, d, team, tokens, self.ubatch, false);
+                dspark_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, false);
             }
         } else if let Some(d) = &mut self.dflash2 {
             if tokens.len() == 1 {
                 let mut out = Vec::new();
                 d.step_plain(&self.eng, &self.pool, tokens[0], &mut out);
             } else {
-                dflash2_prefill_batched(&self.eng, d, team, tokens, self.ubatch, false);
+                dflash2_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, false);
             }
         } else if let Some(d) = &mut self.nanbeige_spec {
             let p0 = self.eng.pos();
             if tokens.len() == 1 {
                 d.step_plain(&self.eng, &self.pool, tokens[0]);
             } else {
-                self.eng.prefill(team, tokens, self.ubatch);
+                target_prompt(&mut self.eng, team, tokens, self.ubatch, false);
                 d.observe_prefill(p0, tokens);
             }
         } else {
@@ -2782,7 +2803,7 @@ impl Engine for OxeEngine {
                     self.eng.step(&self.pool, tokens[0]);
                 }
                 None => {
-                    self.eng.prefill(team, tokens, self.ubatch);
+                    target_prompt(&mut self.eng, team, tokens, self.ubatch, false);
                 }
             }
         }
@@ -2808,12 +2829,12 @@ impl Engine for OxeEngine {
         self.ws_last_step = None;
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
         if let Some(d) = &mut self.dspark {
-            dspark_prefill_batched(&self.eng, d, team, tokens, self.ubatch, true);
+            dspark_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, true);
         } else if let Some(d) = &mut self.dflash2 {
-            dflash2_prefill_batched(&self.eng, d, team, tokens, self.ubatch, true);
+            dflash2_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, true);
         } else {
             let p0 = self.eng.pos();
-            self.eng.prefill_state_only(team, tokens, self.ubatch);
+            target_prompt(&mut self.eng, team, tokens, self.ubatch, true);
             if let Some(d) = &mut self.nanbeige_spec {
                 d.observe_prefill(p0, tokens);
             }
@@ -2909,6 +2930,15 @@ impl Engine for OxeEngine {
             + s.nanbeige_sam.as_ref().map_or(0, |v| v.len() * 4)
     }
     fn state_id(&self) -> Option<String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if oxe_metal::resident_enabled()
+            && matches!(
+                self.eng.plan.desc.arch.as_str(),
+                "nanbeige" | "minicpm5_moe"
+            )
+        {
+            return None;
+        }
         #[cfg(feature = "npu-prefill")]
         if let Some(id) = &self.npu_prefill_identity {
             return Some(format!(

@@ -182,6 +182,10 @@ pub trait Engine: Send + 'static {
     fn n_past(&self) -> usize;
     /// Drop all state (empty sequence).
     fn reset(&mut self);
+    /// A cold resident prompt should skip optional intermediate checkpoints.
+    fn resident_prompt(&self, _rows: usize) -> bool {
+        false
+    }
     /// Append `tokens` (positions `n_past..`) and return the logits after the last one.
     /// `tokens` is never empty.
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]>;

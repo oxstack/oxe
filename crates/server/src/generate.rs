@@ -3085,6 +3085,12 @@ impl<E: Engine> Worker<E> {
                 splits.push((pt, Some(crate::cache::PRIO_PRETHINK)));
             }
         }
+        // A cold resident graph owns all prompt rows. A checkpoint after
+        // the chat header would force the entire body back to CPU. Keep
+        // the normal final checkpoint, cancel checks and tail folding.
+        if n_cached == 0 && fold_tail && self.engine.resident_prompt(n) {
+            splits.clear();
+        }
         // v0.2.0 H4: the client's snapshot point. A hint never changes the arithmetic, so no split is
         // added off the request's own schedule: the point is the deepest boundary this request
         // processes on anyway, at or before the end of the last message (`p.snap_at`) and not before

@@ -324,19 +324,39 @@ inline half2 kv_pair(device const Block &block, uint index) {
     return half2(block.code[index], block.code[index+1]) * block.scale;
 }
 
+#ifdef MINI_GRAPH
+kernel void flash_prefill(device const half *q, device const half *kv, device float *out,
+                          device const float *gate,
+#else
 kernel void flash_prefill(device const Block *q, device const Block *kv, device float *out,
+#endif
                           constant uint4 &b, uint2 tile [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
     uint r = lane/16*4 + lane/2%4, c = lane/8%2*4 + lane%2*2;
     uint start = tile.y*8, row = start+r;
+#ifdef MINI_GRAPH
+    // b = {padded V stride, layer, context, rows}
+    constexpr uint heads = 32;
+    uint end = min(start+8,b.w), visible = min(row+1,b.w);
+    uint h = b.y*2+tile.x/16;
+    device const half *values = kv+28*256*b.z+h*128*b.x;
+    kv += h*b.z*128;
+    q += (min(row,b.w-1)*32+tile.x)*128;
+#else
+    constexpr uint heads = 48;
     uint end = b.x + min(start+8, b.w);
     uint visible = b.x + min(row+1, b.w);
     kv += (b.y*8 + tile.x/6)*b.z*4;
     q += (min(row,b.w-1)*48 + tile.x)*4;
+#endif
     simdgroup_half8x8 query[16];
     float2 result[16] = {};
     for (uint k=0; k<16; ++k) {
+#ifdef MINI_GRAPH
+        half2 pair = half2(q[k*8+c],q[k*8+c+1]);
+#else
         half2 pair = kv_pair(q[k/4], k%4*8+c);
+#endif
         query[k].thread_elements()[0] = pair.x;
         query[k].thread_elements()[1] = pair.y;
     }
@@ -347,13 +367,20 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
         for (uint j=0; j<4; ++j) {
             auto dot = make_filled_simdgroup_matrix<float,8,8>(0.f);
             uint key = base+j*8+c;
+#ifndef MINI_GRAPH
             device const Block *a = kv + min(key,end-1)*4;
             device const Block *bkey = kv + min(key+1,end-1)*4;
+#endif
             for (uint k=0; k<16; ++k) {
                 simdgroup_half8x8 transposed;
+#ifdef MINI_GRAPH
+                transposed.thread_elements()[0] = kv[min(key,end-1)*128+k*8+r];
+                transposed.thread_elements()[1] = kv[min(key+1,end-1)*128+k*8+r];
+#else
                 uint i = k%4*8+r;
                 transposed.thread_elements()[0] = half(a[k/4].code[i])*a[k/4].scale;
                 transposed.thread_elements()[1] = half(bkey[k/4].code[i])*bkey[k/4].scale;
+#endif
                 simdgroup_multiply_accumulate(dot,query[k],transposed,dot);
             }
             float2 s = float2(dot.thread_elements()[0],dot.thread_elements()[1])*rsqrt(128.f);
@@ -379,7 +406,11 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
             auto sum = make_filled_simdgroup_matrix<float,8,8>(0.f);
             for (uint j=0; j<4; ++j) {
                 uint t = min(base+j*8+r,end-1);
+#ifdef MINI_GRAPH
+                half2 pair = half2(values[(k*8+c)*b.x+t],values[(k*8+c+1)*b.x+t]);
+#else
                 half2 pair = kv_pair(kv[44*32*b.z+t*4+k/4],k%4*8+c);
+#endif
                 simdgroup_half8x8 value;
                 value.thread_elements()[0] = pair.x;
                 value.thread_elements()[1] = pair.y;
@@ -390,7 +421,10 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
     }
     if (row < b.w) {
         for (uint k=0; k<16; ++k) {
-            uint pos = (row*48+tile.x)*128+k*8+c;
+            uint pos = (row*heads+tile.x)*128+k*8+c;
+#ifdef MINI_GRAPH
+            result[k] *= 1.f/(1.f+exp(-float2(gate[pos],gate[pos+1])));
+#endif
             out[pos] = result[k].x/mass;
             out[pos+1] = result[k].y/mass;
         }

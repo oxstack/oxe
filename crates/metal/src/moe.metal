@@ -60,15 +60,18 @@ kernel void bucket_rows(device Route *routes, device const uint *starts, device 
     routes[s].rank = row;
 }
 
-kernel void grouped_swiglu(device const uchar *gate, device const uchar *up, device const float *x,
+kernel void grouped_pair(device const uchar *gate, device const uchar *up, device const float *x,
                            device float *y, device const uint *starts, device const uint *tiles,
-                           device const uint *tokens, constant uint &rows,
+                           device const uint *tokens, constant uint &rows, device float *other,
                            uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (tile.y>=starts[160]) return;
     uint offset = tiles[tile.y]*512*8*144;
-    threadgroup PanelScalar a[4096], b[4096];
-    matrix_tile<true>(gate+offset,x,y,uint4(4,2048,512,rows),tile,tid,
-                      tokens[tile.y*64+tid/2],a,b,up+offset);
+    // Both panels share one dispatch. The down projection reuses
+    // the up workspace once the elementwise activation is complete.
+    threadgroup PanelScalar a[2048], b[2048];
+    bool second = tile.x>=8;
+    matrix_tile((second ? up : gate)+offset,x,second ? other : y,uint4(4,2048,512,rows),
+                uint2(tile.x%8,tile.y),tid,tokens[tile.y*64+tid/2],a,b);
 }
 
 kernel void grouped_down(device const uchar *w, device const float *x, device float *y,
@@ -88,4 +91,39 @@ kernel void combine(device const Route *routes, device const float *x, device fl
         if (r.weight!=0) sum += r.weight*x[r.rank*2048+p.x];
     }
     y[p.y*2048+p.x] = sum;
+}
+
+kernel void mini_norm(device const float *x, device const float *w, device float *y,
+                      uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    float sum = 0;
+    for (uint i=lane; i<2048; i+=32) sum += x[row*2048+i]*x[row*2048+i];
+    float d = rsqrt(simd_sum(sum)/2048.f+1e-6f);
+    for (uint i=lane; i<2048; i+=32) y[row*2048+i] = (x[row*2048+i]*d)*w[i];
+}
+
+// NeoX split halves. K is contiguous per position, V is transposed with
+// the exact CPU stride including padding.
+kernel void mini_rotate(device const float *q, device const float *k, device const float *v,
+                        device half *query, device half *kv, device const float2 *rope,
+                        constant uint4 &b, uint2 p [[thread_position_in_grid]]) {
+    uint i = p.x%64, h = p.x/64;
+    float2 cs = rope[p.y*64+i];
+    uint j = p.y*4096+h*128+i;
+    query[j] = half(q[j]*cs.x-q[j+64]*cs.y);
+    query[j+64] = half(q[j+64]*cs.x+q[j]*cs.y);
+    if (h>=2) return;
+    j = p.y*256+h*128+i;
+    uint dst = ((b.y*2+h)*b.z+p.y)*128+i;
+    kv[dst] = half(k[j]*cs.x-k[j+64]*cs.y);
+    kv[dst+64] = half(k[j+64]*cs.x+k[j]*cs.y);
+    uint vt = 28*256*b.z+((b.y*2+h)*128+i)*b.x+p.y;
+    kv[vt] = half(v[j]);
+    kv[vt+64*b.x] = half(v[j+64]);
+}
+
+kernel void mini_finish(device float *x, device const float *shared, device const float *routed,
+                        device float *taps, constant uint2 &cfg, uint2 p [[thread_position_in_grid]]) {
+    uint i = p.y*2048+p.x;
+    x[i] += cfg.x ? shared[i]+routed[i] : shared[i];
+    if (cfg.y<5) taps[(p.y*5+cfg.y)*2048+p.x] = x[i];
 }
