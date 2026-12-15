@@ -57,16 +57,20 @@ pub fn attention_gqa(
 ) {
     let group = heads / kv_heads;
     match group {
-        1 => run::<1>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
-        2 => run::<2>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
-        4 => run::<4>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
-        8 => run::<8>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
+        1 => run::<1, 0>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
+        2 => run::<2, 0>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
+        // Keep the head width constant inside each worker so the compiler
+        // can vectorize the 128-wide dot and value loops without tail checks.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        4 if hd == 128 => run::<4, 128>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
+        4 => run::<4, 0>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
+        8 => run::<8, 0>(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
         _ => crate::cpu::attention(q, k, v, mask, n, heads, kv_heads, hd, out, threads),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run<const G: usize>(
+fn run<const G: usize, const HD: usize>(
     q: &[f32],
     k: &[f32],
     v: &[f32],
@@ -79,6 +83,7 @@ fn run<const G: usize>(
     threads: usize,
 ) {
     debug_assert_eq!(heads, kv_heads * G);
+    assert!(HD == 0 || HD == hd);
     let scale = 1.0 / (hd as f32).sqrt();
     let (qd, kd) = (heads * hd, kv_heads * hd);
     assert!(
@@ -99,6 +104,8 @@ fn run<const G: usize>(
             reason = "capture the Send wrapper, not its raw pointer field"
         )]
         let op = op;
+        // HD = 0 selects the general runtime head width.
+        let hd = if HD == 0 { hd } else { HD };
         let mut p = vec![0f32; G * n];
         let mut acc = vec![0f32; G * hd];
         for it in items {

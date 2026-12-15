@@ -412,6 +412,78 @@ fn cancellation_during_projection_discards_partial_panels() {
     assert_eq!(y[64..], [0.; 64]);
 }
 
+/// Quantize disjoint output rows into one allocation. A worker claims a
+/// new panel as soon as it finishes, even on mixed performance/efficiency cores.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn pack_wide(
+    mat: &[f32],
+    k: usize,
+    o: usize,
+    threads: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<int8_gemm::Packed> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const PANEL: usize = 64;
+    if k.checked_mul(o) != Some(mat.len()) || k == 0 || !k.is_multiple_of(256) {
+        return Err("bad projection weight shape".into());
+    }
+    if cancelled(cancel) {
+        return Err("image job cancelled".into());
+    }
+    let packed = int8_gemm::Packed::zeroed(o, k, 256);
+    let next = AtomicUsize::new(0);
+    let pack = || {
+        while !cancelled(cancel) {
+            let start = next.fetch_add(PANEL, Ordering::Relaxed);
+            if start >= o {
+                break;
+            }
+            for row in start..(start + PANEL).min(o) {
+                // SAFETY: each claim owns distinct eight-row groups, including
+                // their scales. No packed slice is borrowed before scope exit.
+                unsafe { packed.quantize_unsync(row, 0, &mat[row * k..][..k]) };
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(12).min(o.div_ceil(PANEL)) {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, pack)
+                .is_err()
+            {
+                break;
+            }
+        }
+        pack();
+    });
+    if next.load(Ordering::Relaxed) < o || cancelled(cancel) {
+        return Err("image job cancelled".into());
+    }
+    Ok(packed)
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn packed_panels_match_serial_and_cancel_cleanly() {
+    use std::sync::atomic::AtomicBool;
+    let (k, o) = (512, 264);
+    let mat: Vec<_> = (0..k * o)
+        .map(|i| ((i * 31 + i / 13) % 277) as f32 / 71. - 1.9)
+        .collect();
+    let reference = int8_gemm::Packed::from_f32(&mat, o, k, 256);
+    for threads in [1, 3, 12] {
+        let got = pack_wide(&mat, k, o, threads, None).unwrap();
+        assert_eq!(got.data(), reference.data());
+        assert!(got
+            .scales()
+            .iter()
+            .zip(reference.scales())
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    assert!(pack_wide(&mat[1..], k, o, 3, None).is_err());
+    assert!(pack_wide(&mat, k, o, 3, Some(&AtomicBool::new(true))).is_err());
+}
+
 #[cfg(target_arch = "aarch64")]
 fn wide(
     x: &[f32],
@@ -423,6 +495,16 @@ fn wide(
 ) -> Result<Vec<f32>> {
     use int8_gemm::{gemm, Order, Packed};
     let n = x.len() / k;
+    #[cfg(target_os = "macos")]
+    let w = if threads > 1
+        && (256..=1024).contains(&n)
+        && matches!((k, o), (4608, 12288 | 13824) | (12288, 4608))
+    {
+        pack_wide(mat, k, o, threads, cancel)?
+    } else {
+        Packed::from_f32(mat, o, k, 256)
+    };
+    #[cfg(not(target_os = "macos"))]
     let w = Packed::from_f32(mat, o, k, 256);
     let mut y = vec![0.; n.next_multiple_of(8) * o];
     // One streaming owner avoids competing SMMLA workers falling back
