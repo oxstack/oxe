@@ -7,7 +7,7 @@ const root = '127.0.0.1:' + Number(process.argv[2] || 18090);
 const output = process.argv[3];
 assert(output, 'provide port and a new WAV output path');
 const model = 'fish';
-const input = 'Hello world!';
+const input = process.argv[4] || 'Hello world!';
 const deadline = setTimeout(() => { throw Error('speech timed out'); }, 240000);
 async function get(path) {
     const r = await fetch('http://' + root + path);
@@ -19,13 +19,15 @@ assert(props.oxe_hints.audio_models.some(m => m.id === model && m.oxe_hints.spee
 const start = performance.now();
 const ws = new WebSocket('ws://' + root + '/v1/realtime?model=' + model);
 const chunks = [];
-let first, created, done;
+let first, created, done, transcript = '';
 ws.onmessage = ({data}) => {
     const event = JSON.parse(data);
     if (event.type === 'session.created') {
         assert.equal(event.session.voice, 'fish');
         created = performance.now();
         ws.send(JSON.stringify({type:'response.create', response:{instructions:input}}));
+    } else if (event.type === 'response.audio_transcript.delta') {
+        transcript += event.delta;
     } else if (event.type === 'response.audio.delta') {
         first ??= performance.now();
         chunks.push(Buffer.from(event.delta,'base64'));
@@ -37,6 +39,9 @@ ws.onmessage = ({data}) => {
 await once(ws,'open');
 assert.equal((await get('/_local/status')).active_model, model);
 await once(ws,'close');
+assert.equal(transcript, input);
+assert(Number.isFinite(done.oxe.ttfa_ms) && done.oxe.ttfa_ms > 0);
+assert(Number.isFinite(done.oxe.rtf) && done.oxe.rtf > 0);
 assert.equal(done.status,'completed');
 assert.equal(done.oxe.synthetic,false);
 const pcm = Buffer.concat(chunks);

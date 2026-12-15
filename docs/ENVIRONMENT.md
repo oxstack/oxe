@@ -12,6 +12,7 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_FISH_Q4` | audio-realtime/src/fish.rs | `1` enables, default off | Experimental mixed Q4 Fish speech with reduced residual depth, INT8 DAC and overlap on spare cores. Changes speech. | experiment |
 | `OXE_VERIFY_PANELS` | model/src/engine.rs, qwen4exp/csrc/flash_graph.cpp | `1` enables, default off | Test compact expert panel dispatch on oxe and omit terminal side-branch GDN state stores on Qwen4. | experiment |
 | `OXE_EV_DEPTH` | server/src/ev_depth.rs | `1` enables, default off | Request-local cost and conditional survival estimates for strict greedy neural speculation without a depth override or tune table. | experiment |
 | `OXE_API_KEY_FILE` | supervisor/src/client_auth.rs (oxe serve and oxe-server) | path; unset or empty: none | API key file used when `--api-key-file` is not given | option |

@@ -168,6 +168,7 @@ name = "audio-realtime"
 version = "0.7.0"
 dependencies = [
  "fancy-regex",
+ "int8-gemm",
  "libm",
  "matrixmultiply",
  "oxe-supervisor",
