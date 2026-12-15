@@ -16,8 +16,7 @@
 // activation quantised once per distinct vec_dot_type (fuse_quant_rows / fuse_matvec_rows of flash_fuse_ffn.inc);
 // elementwise ops use the op's own formula (libm expf / log1pf; ggml_vec_silu_f32 with chunk bounds on multiples of 4);
 // the rms / l2 reductions run one thread per row, a sequential double sum in element order. ssm_conv is the
-// ggml_compute_forward_ssm_conv_f32 loop with fmaf (sumf = fma(s, c, sumf) from 0.0f, tap order). No add of two
-// products is written, so no FMA contraction question arises outside ssm_conv.
+// ggml_compute_forward_ssm_conv_f32 loop in tap order (see GdnConv).
 //
 // Routing predicate (fuse_matvec_ok, flash_fuse_ffn.inc): nrows == 1 types, or nt odd for nrows == 2 types. Additionally
 // nt <= GDN_MAX_NT (= 7): the tiled kernel of production starts at nt >= 8 for K-quant weights (flash_fuse_hc.inc notes).
@@ -47,7 +46,7 @@
 //     S2  (a) conv input per channel: cin[ch][0..2] = conv state (old values), cin[ch][3+t] = qkv[t][ch]
 //         (b) per (token, head): beta = sigmoid(braw), gate = softplus(araw + dt[h]) * a[h]                | barrier 3
 //         The old conv state is read only in S2.
-//     S3  ssm_conv per channel (fmaf chain) -> g_gdn_craw; conv state write: state[ch][j] = cin[ch][nt + j]  | barrier 4
+//     S3  ssm_conv per channel -> g_gdn_craw; conv state write: state[ch][j] = cin[ch][nt + j]  | barrier 4
 //         (the write is after barrier 3, i.e. after every thread's read of the old state)
 //     S4  silu over the flat nt*CONV_CH array, chunk bounds multiples of 4 -> conv region                    | barrier 5
 //     S5  q / k rows (2 * SSM_KH * nt): rms_norm with eps EPS/128, then * (1/sqrt(128)), one thread per row
@@ -129,6 +128,66 @@ inline float gdn_rms_scale(const float * x, int64_t n, float eps) {
 }
 
 // Matvec output rows are computed with fuse_matvec_rows (flash_fuse_ffn.inc): out[t * ldo + r] for r in [r0, r1).
+
+enum class GdnConvMode { Sequential, Fma, Pairwise, Unsupported };
+
+// Share the exact arithmetic between the probe and both linear and tree windows.
+template<GdnConvMode mode>
+struct GdnConv {
+#if defined(__GNUC__) && !defined(__clang__)
+    __attribute__((optimize("fp-contract=off")))
+#endif
+    float operator()(const float * x, const float * w) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        static_assert(SSM_CONV == 4);
+        if constexpr (mode == GdnConvMode::Fma) {
+            float sum = 0.0f;
+            for (int i = 0; i < 4; ++i) sum = fmaf(x[i], w[i], sum);
+            return sum;
+        } else if constexpr (mode == GdnConvMode::Pairwise) {
+            return (x[0]*w[0] + x[1]*w[1]) + (x[2]*w[2] + x[3]*w[3]);
+        } else {
+            float sum = 0.0f;
+            for (int i = 0; i < 4; ++i) sum += x[i] * w[i];
+            return sum;
+        }
+    }
+};
+
+// Contraction depends on the compiler that built the linked ggml CPU archive.
+// Probe at graph construction, before entering any custom-op worker pool.
+static GdnConvMode ggml_ssm_conv_mode() {
+    static const GdnConvMode mode = [] {
+        // Sequential, FMA and pairwise give 0x3f4a3d70, 0x3f4a3d71 and 0x3f4a3d72.
+        const float x[] = {1.0f, 0.7f, -1.0f, -0.7f};
+        const float w[] = {1.0f, 1.0f, 0.7f, 0.3f};
+        ggml_context * ctx = ggml_init({16 * 1024, nullptr, false});
+        if (!ctx) return GdnConvMode::Unsupported;
+        auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, SSM_CONV, 1, 1);
+        auto * weight = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, SSM_CONV, 1);
+        memcpy(input->data, x, sizeof(x));
+        memcpy(weight->data, w, sizeof(w));
+        auto * out = ggml_ssm_conv(ctx, input, weight);
+        auto * graph = ggml_new_graph_custom(ctx, 4, false);
+        ggml_build_forward_expand(graph, out);
+        GdnConvMode result = GdnConvMode::Unsupported;
+        if (ggml_graph_compute_with_ctx(ctx, graph, 1) == GGML_STATUS_SUCCESS) {
+            const float seq = GdnConv<GdnConvMode::Sequential>{}(x, w);
+            const float fma = GdnConv<GdnConvMode::Fma>{}(x, w);
+            const float pair = GdnConv<GdnConvMode::Pairwise>{}(x, w);
+            if (seq != fma && seq != pair && fma != pair) {
+                if (memcmp(out->data, &seq, sizeof(float)) == 0) result = GdnConvMode::Sequential;
+                if (memcmp(out->data, &fma, sizeof(float)) == 0) result = GdnConvMode::Fma;
+                if (memcmp(out->data, &pair, sizeof(float)) == 0) result = GdnConvMode::Pairwise;
+            }
+        }
+        ggml_free(ctx);
+        return result;
+    }();
+    return mode;
+}
 
 // The P3 custom op. src: see the header comment.
 void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
@@ -407,32 +466,35 @@ void fuse_gdn_pre_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
     bar->wait(ith, nth); // barrier 3
 
-    // S3: ssm_conv (ggml_compute_forward_ssm_conv_f32: sumf = fma(s, c, sumf) from 0.0f, taps in order), and the
+    // S3: ssm_conv in tap order, and the
     // conv state write (GDN.20) when !save_cin: state[ch][j] = cin[ch][nt + j].
     const bool is_tree_sc = (bar && bar->tree_active && *bar->tree_active && bar->tree_conv_tap);
     fuse_split(conv_ch, ith, nth, 1, lo, hi);
-    for (int64_t ch = lo; ch < hi; ++ch) {
-        const float * c  = cin_buf + ch * ncs;
-        const float * wt = cwf + ch * SSM_CONV;
-        for (int64_t t = 0; t < nt; ++t) {
-            float sumf = 0.0f;
-            if (is_tree_sc) {
-                const int32_t * tp = bar->tree_conv_tap[t];
-                for (int64_t i0 = 0; i0 < SSM_CONV; ++i0) {
-                    sumf = fmaf(c[tp[i0]], wt[i0], sumf);
-                }
-            } else {
-                for (int64_t i0 = 0; i0 < SSM_CONV; ++i0) {
-                    sumf = fmaf(c[t + i0], wt[i0], sumf);
+    auto convolve = [&](auto conv) {
+        for (int64_t ch = lo; ch < hi; ++ch) {
+            const float * c  = cin_buf + ch * ncs;
+            const float * wt = cwf + ch * SSM_CONV;
+            for (int64_t t = 0; t < nt; ++t) {
+                if (is_tree_sc) {
+                    const int32_t * tp = bar->tree_conv_tap[t];
+                    const float taps[] = {c[tp[0]], c[tp[1]], c[tp[2]], c[tp[3]]};
+                    g_gdn_craw[t * conv_ch + ch] = conv(taps, wt);
+                } else {
+                    g_gdn_craw[t * conv_ch + ch] = conv(c + t, wt);
                 }
             }
-            g_gdn_craw[t * conv_ch + ch] = sumf;
-        }
-        if (!save_cin) {
-            for (int64_t j = 0; j < GDN_NS; ++j) {
-                st[ch * GDN_NS + j] = c[nt + j];
+            if (!save_cin) {
+                for (int64_t j = 0; j < GDN_NS; ++j) {
+                    st[ch * GDN_NS + j] = c[nt + j];
+                }
             }
         }
+    };
+    switch (ggml_ssm_conv_mode()) {
+        case GdnConvMode::Sequential: convolve(GdnConv<GdnConvMode::Sequential>{}); break;
+        case GdnConvMode::Fma:        convolve(GdnConv<GdnConvMode::Fma>{}); break;
+        case GdnConvMode::Pairwise:   convolve(GdnConv<GdnConvMode::Pairwise>{}); break;
+        case GdnConvMode::Unsupported: GGML_ABORT("unsupported ggml SSM convolution");
     }
     bar->wait(ith, nth); // barrier 4
 
@@ -603,7 +665,8 @@ bool fuse_gdn_pre_supported(const ggml_tensor * cur, const ggml_tensor * crow, c
     for (const ggml_tensor * v : {dt, a}) {
         if (v->type != GGML_TYPE_F32 || v->ne[0] != vh || !ggml_is_contiguous(v)) return false;
     }
-    return true;
+    // Keep the original ggml nodes if no unique arithmetic match was found.
+    return ggml_ssm_conv_mode() != GdnConvMode::Unsupported;
 }
 
 // Gate for P4. Same contract as fuse_gdn_pre_supported. ns and st may both be nullptr (MTP verify mode).
@@ -780,6 +843,10 @@ ggml_tensor * gdn_ref_l2(ggml_context * ctx, ggml_tensor * x) {
 // Flash (2560, 48 vh) and Qwen4-35B-A3B (2048, 32 vh) shapes, including verify mode (save_cin + null state write).
 // Returns 0 on pass.
 int fg_selftest_fuse_gdn(int nth) {
+    const auto mode = ggml_ssm_conv_mode();
+    if (mode == GdnConvMode::Unsupported) return 1;
+    std::fprintf(stderr, "fg_selftest_fuse_gdn nth %d ssm_conv %s\n", nth,
+                 mode == GdnConvMode::Sequential ? "sequential" : mode == GdnConvMode::Fma ? "fma" : "pairwise");
     struct Case { int64_t nt, embd, vh; bool verify; ggml_type t_qkv, t_z, t_ba, t_out; };
     const Case cases[] = {
         {1, N_EMBD, SSM_VH, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_F32,  GGML_TYPE_Q8_0},
@@ -869,7 +936,8 @@ int fg_selftest_fuse_gdn(int nth) {
             ggml_build_forward_expand(gr, ggml_cpy(ctx, ctail, cdst));
         }
         // conv output and the q / k / v views
-        ggml_tensor * silu_r = ggml_silu(ctx, ggml_ssm_conv(ctx, cin, conv1d));
+        ggml_tensor * raw_r = ggml_ssm_conv(ctx, cin, conv1d);
+        ggml_tensor * silu_r = ggml_silu(ctx, raw_r);
         const size_t rowC = ggml_row_size(GGML_TYPE_F32, C);
         ggml_tensor * q_r = gdn_ref_l2(ctx, ggml_view_4d(ctx, silu_r, D, SSM_KH, nt, 1, ggml_row_size(GGML_TYPE_F32, D),
                                                          rowC, rowC * nt, 0));
@@ -935,6 +1003,11 @@ int fg_selftest_fuse_gdn(int nth) {
             return 1;
         }
 
+        // Compare both contiguous intermediates before checking normalized Q/K.
+        const size_t conv_bytes = (size_t) (C * nt) * sizeof(float);
+        const float * silu_f = (const float *) f->data + gdn_pre_layout(nt, NV).conv;
+        const bool ok_raw = std::memcmp(raw_r->data, g_gdn_craw, conv_bytes) == 0;
+        const bool ok_silu = std::memcmp(silu_r->data, silu_f, conv_bytes) == 0;
         const bool ok_q = gdn_same_bits(q_r, q_f);
         const bool ok_k = gdn_same_bits(k_r, k_f);
         const bool ok_v = gdn_same_bits(v_r, v_f);
@@ -947,11 +1020,12 @@ int fg_selftest_fuse_gdn(int nth) {
         const bool ok_n = gdn_same_bits(ns_r, ns_f);
         const bool ok_l = gdn_same_bits(lin_r, lin_f);
         const bool ok_cin = !cs.verify || gdn_same_bits(ggml_view_2d(ctx, cin, GDN_NS + nt, C, cin->nb[1], 0), cin_f);
-        const bool ok = ok_q && ok_k && ok_v && ok_g && ok_b && ok_z && ok_c && ok_s && ok_o && ok_n && ok_l && ok_cin;
+        const bool ok = ok_raw && ok_silu && ok_q && ok_k && ok_v && ok_g && ok_b && ok_z && ok_c && ok_s && ok_o && ok_n && ok_l && ok_cin;
         std::fprintf(stderr,
                      "fg_selftest_fuse_gdn nth %d tokens %d (embd %d vh %d ver %d): bitwise %d "
-                     "(q %d k %d v %d gate %d beta %d z %d conv %d ssm %d gdn %d ns %d lin %d cin %d)\n",
-                     nth, (int) nt, (int) embd, (int) NV, (int) cs.verify, (int) ok, (int) ok_q, (int) ok_k, (int) ok_v,
+                     "(raw %d silu %d q %d k %d v %d gate %d beta %d z %d conv %d ssm %d gdn %d ns %d lin %d cin %d)\n",
+                     nth, (int) nt, (int) embd, (int) NV, (int) cs.verify, (int) ok,
+                     (int) ok_raw, (int) ok_silu, (int) ok_q, (int) ok_k, (int) ok_v,
                      (int) ok_g, (int) ok_b, (int) ok_z, (int) ok_c, (int) ok_s, (int) ok_o, (int) ok_n, (int) ok_l, (int) ok_cin);
         if (!ok) ++fails;
 
