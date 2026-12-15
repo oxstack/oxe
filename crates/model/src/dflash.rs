@@ -9757,8 +9757,8 @@ impl DsparkGuard {
     /// falls below plain decode. The exact SAM arm still runs first.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn prefer_plain_cooldown(&mut self) {
-        self.low_streak_trigger = 2;
-        self.cooldown_tiers = [32, 64, 96];
+        self.low_streak_trigger = 1;
+        self.cooldown_tiers = [64, 96, 128];
         self.plain_cooldown = true;
     }
 
@@ -10815,6 +10815,16 @@ impl DsparkDriver {
                 .filter_copy(self.sam.tokens(), x, &mut self.sam_draft_buf);
         }
         if let Some((src, match_len)) = copy.filter(|_| !self.sam_draft_buf.is_empty()) {
+            // During a plain cooldown, probe an unproven copy with at most
+            // four lanes. Exact, high-confidence edit bursts stay uncapped.
+            if self.guard.plain_cooldown
+                && !fast_mode
+                && !self.horizon
+                && self.guard.cooldown_remaining() > 0
+                && !self.copy_survivals.is_high_confidence_exact(src, match_len)
+            {
+                self.sam_draft_buf.truncate(3);
+            }
             self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
         }
@@ -18595,6 +18605,8 @@ const DFLASH2_KV_MAGIC: &[u8; 8] = b"DF2KV001";
 /// and Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`).
 pub struct DFlash2Driver {
     pub model: DFlash2Model,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub short_dense_verify: bool,
     pub depth: usize,
     pub sam_enabled: bool,
     pub sam_tree_min_match: usize,
@@ -18646,6 +18658,8 @@ impl DFlash2Driver {
         let tap_dim = model.cfg.tap_layers.len() * model.cfg.n_embd;
         let de = model.cfg.n_embd;
         Ok(Self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            short_dense_verify: false,
             model,
             depth,
             sam_enabled: sam_enabled_from_env(),
@@ -19759,6 +19773,19 @@ impl DFlash2Driver {
             .verify_lanes()
             .min(MAX_LANES)
             .min(eng.n_ctx.saturating_sub(p));
+        // A short dense prompt provides little copy history. Avoid paying
+        // for wide, mostly rejected trees until the history has grown.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let max_verify = if self.short_dense_verify
+            && p < 512
+            && !eng.is_fast_mode()
+            && !self.horizon
+            && !self.spec_tree.enabled(false)
+        {
+            max_verify.min(6)
+        } else {
+            max_verify
+        };
         let single_cap = self.model.cfg.max_draft_tokens();
         let sam_k_max = if self.depth >= single_cap {
             max_verify.saturating_sub(1)
@@ -24091,11 +24118,9 @@ mod tests {
     fn resident_dspark_restores_neural_drafting_after_a_cooldown() {
         let mut guard = DsparkGuard::new();
         guard.prefer_plain_cooldown();
-        for _ in 0..2 {
-            assert!(!guard.should_bypass_neural());
-            guard.observe_neural_step(1, 30.0, 80.0);
-        }
-        for _ in 0..32 {
+        assert!(!guard.should_bypass_neural());
+        guard.observe_neural_step(1, 30.0, 80.0);
+        for _ in 0..64 {
             assert!(guard.should_bypass_neural());
         }
         assert!(!guard.should_bypass_neural());

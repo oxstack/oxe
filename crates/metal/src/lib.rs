@@ -1,4 +1,4 @@
-//! Apple Silicon research backend. Resident HTTP prefill requires explicit opt-in.
+//! Apple Silicon resident prompt graphs and opt-in decode experiments.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use kernels_sys::QType;
@@ -896,8 +896,7 @@ fn run_resident(
     inject: Option<moe::Inject<'_>>,
 ) -> Option<u32> {
     if !resident_enabled()
-        || !matches!(engine.plan.desc.arch.as_str(), "minicpm5_moe" | "nanbeige")
-        || !(128..=4096).contains(&tokens.len())
+        || !model::engine::metal_prompt_rows(&engine.plan.desc.arch, tokens.len())
         || (integer && engine.plan.desc.arch != "nanbeige")
     {
         return None;
@@ -929,8 +928,8 @@ fn run_resident(
 /// Evaluate both target distributions on the same 64 greedy GPU-prefix
 /// continuations. Decode is CPU on both sides, as in the HTTP engine.
 pub fn audit_resident(path: &Path, tokens: &[u32], integer: bool) -> Result<(), String> {
-    if !(128..=4096).contains(&tokens.len()) {
-        return Err("expected 128..4096 rendered tokens".into());
+    if !(32..=4096).contains(&tokens.len()) {
+        return Err("expected 32..4096 rendered tokens".into());
     }
     let cpus = [7, 6, 5, 4, 3, 2, 1, 0];
     let pool = sched::Pool::new(&cpus, Duration::from_micros(50)).map_err(|e| e.to_string())?;

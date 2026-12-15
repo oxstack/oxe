@@ -409,6 +409,13 @@ impl OxeEngine {
                     batch_rows,
                 )?;
                 let drv = DFlash2Driver::new(&mut eng, dmodel, depth)?;
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let drv = {
+                    let mut drv = drv;
+                    drv.short_dense_verify =
+                        plan.desc.arch == "nanbeige" && oxe_metal::resident_enabled();
+                    drv
+                };
                 eprintln!(
                     "oxe-server: DFlash2 speculative decoding on ({} layers, block {}, depth {}, lanes {}, verify_threads {}, causal={}, sw={}, vocab {}, sam={}, tree={}, 2block={}, taps {:?})",
                     drv.model.cfg.n_layer,
@@ -929,9 +936,34 @@ fn metal_state_id(
 ) -> String {
     if enabled && matches!(arch, "nanbeige" | "minicpm5_moe") {
         let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
-        format!("{id} prefill=metal-resident-v3:{arch}:{kv:?}:ubatch={ubatch}:profile={profile}")
+        format!("{id} prefill=metal-resident-v4:{arch}:{kv:?}:ubatch={ubatch}:profile={profile}")
     } else {
         id
+    }
+}
+
+// A nearly empty last panel still streams every dense matrix. For short
+// inputs finish up to four rows on CPU with shared KV. Quiet checkpoint
+// segments and normal prompts must use the same split.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn metal_first_chunk(arch: &str, rows: usize) -> usize {
+    let tail = rows % 64;
+    if arch == "nanbeige" && (64..512).contains(&rows) && tail <= 4 {
+        rows - tail
+    } else {
+        rows
+    }
+}
+
+#[test]
+fn resident_dense_tail_keeps_full_tiles_and_long_prompts() {
+    for rows in [32, 63, 64, 69, 128, 512, 513, 4096] {
+        assert_eq!(metal_first_chunk("nanbeige", rows), rows);
+    }
+    for tail in 1..=4 {
+        assert_eq!(metal_first_chunk("nanbeige", 64 + tail), 64);
+        assert_eq!(metal_first_chunk("nanbeige", 448 + tail), 448);
+        assert_eq!(metal_first_chunk("minicpm5_moe", 128 + tail), 128 + tail);
     }
 }
 
@@ -2856,12 +2888,12 @@ impl Engine for OxeEngine {
         oxe_metal::resident_enabled()
             && self.eng.pos() == 0
             && self.mtp.is_none()
-            && (128..=4096).contains(&rows)
             && rows <= self.ubatch
-            && matches!(
-                self.eng.plan.desc.arch.as_str(),
-                "minicpm5_moe" | "nanbeige"
-            )
+            && model::engine::metal_prompt_rows(&self.eng.plan.desc.arch, rows)
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn strict_resident_chunk(&self, rows: usize) -> usize {
+        metal_first_chunk(&self.eng.plan.desc.arch, rows)
     }
     #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
     fn resident_prompt(&self, rows: usize) -> bool {

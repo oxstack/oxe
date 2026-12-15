@@ -146,7 +146,9 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 [enc dispatchThreadgroups:MTLSizeMake(width, height, 1)
                     threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             };
+            const unsigned promptRows = rows;
             auto routed = [&](Buffer inputRows, const size_t *off, unsigned kind, unsigned layer) {
+                const unsigned tiles = (rows * 16 + 63) / 64 + 160;
                 bind(0, {inputRows, arena, prob});
                 [enc setBufferOffset:off[0] atIndex:1];
                 [enc setBytes:&rows length:4 atIndex:3];
@@ -178,8 +180,10 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if (!model) {
                 routed(x, offset, down, 0);
             } else {
+                size_t residualOffset = 0;
                 auto rms = [&](size_t weight) {
                     bind(7, {x, arena, norm});
+                    if (residualOffset) [enc setBufferOffset:residualOffset atIndex:0];
                     [enc setBufferOffset:weight atIndex:1];
                     send(rows);
                 };
@@ -199,7 +203,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         if (last) [enc setBufferOffset:(rows-1)*width*4 atIndex:1];
                     }
                     [enc setBytes:shape length:16 atIndex:3];
-                    send(channels/64, last ? 1 : padded/64, 128);
+                    send(channels/64, last ? 1 : (rows+63)/64, 128);
                 };
                 unsigned tap = 0;
                 for (unsigned l=0; l<28; ++l) {
@@ -237,6 +241,13 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     project(w[5],4,4096,2048,context,shared);
                     bind(11,{x,shared});
                     send(64*rows);
+                    // Layer 27 has written every KV row. The last DSpark
+                    // tap was layer 25. Only the final residual feeds the
+                    // vocabulary head, so compact its FFN into scratch row 0.
+                    if (l == 27) {
+                        residualOffset = (rows-1)*2048*sizeof(float);
+                        rows = 1;
+                    }
                     rms(w[6]);
                     unsigned width = l ? 512 : 8192;
                     project(w[7],4,2048,width,norm,a);
@@ -246,6 +257,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     project(w[9],model->types[l][1],width,2048,a,shared);
                     if (l) routed(norm,w+10,model->types[l][1],l);
                     bind(13,{x,shared,y,l <= 25 ? taps : b});
+                    if (residualOffset) [enc setBufferOffset:residualOffset atIndex:0];
                     bool save = model->taps && (l==1 || l==7 || l==13 || l==19 || l==25);
                     uint32_t finish[] = {l,save ? tap++ : 5u};
                     [enc setBytes:finish length:8 atIndex:4];
@@ -263,6 +275,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 // Last row only. Reuse the routed workspace for the 64-row
                 // padded head, which fits even at the minimum tile count.
                 project(model->head,6,2048,130560,norm,projected,true);
+                rows = promptRows; // CPU gate overlap below still covers all rows.
             }
             [enc endEncoding];
             [cmd commit];
@@ -289,7 +302,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             }
             [cmd waitUntilCompleted];
             if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted) return false;
-            timer.report(cmd, names, rows);
+            timer.report(cmd, names, promptRows);
             seconds[run] = cmd.GPUEndTime - cmd.GPUStartTime;
         }
         if (model) {

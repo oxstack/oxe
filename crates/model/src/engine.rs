@@ -2214,6 +2214,28 @@ fn vl_l2_chunk(w: &WeightRef) -> usize {
     ((256 * 1024 / rb) / nr * nr).max(nr)
 }
 
+/// Dense projections amortize a short submission sooner than MiniCPM5's
+/// expert buckets. Keep scheduling and the actual KV handoff in sync.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+pub fn metal_prompt_rows(arch: &str, rows: usize) -> bool {
+    match arch {
+        "nanbeige" => (32..=4096).contains(&rows),
+        "minicpm5_moe" => (128..=4096).contains(&rows),
+        _ => false,
+    }
+}
+
+#[test]
+fn metal_cold_prompt_bounds() {
+    for (arch, min) in [("nanbeige", 32), ("minicpm5_moe", 128)] {
+        assert!(!metal_prompt_rows(arch, min - 1));
+        assert!(metal_prompt_rows(arch, min));
+        assert!(metal_prompt_rows(arch, 4096));
+        assert!(!metal_prompt_rows(arch, 4097));
+    }
+    assert!(!metal_prompt_rows("other", 256));
+}
+
 impl<'a> Engine<'a> {
     /// Experimental opt-in. The caller independently verifies `source_sha` for
     /// `g.path`; it must match this engine's loaded CPU model. Exclusive access
@@ -4721,7 +4743,7 @@ impl<'a> Engine<'a> {
             || self.mtp.is_some()
             || self.trace.is_some()
             || !self.cfg.logits
-            || !(128..=4096).contains(&rows)
+            || !metal_prompt_rows(&d.arch, rows)
             || !(rows..=32768).contains(&self.n_ctx)
         {
             return None;

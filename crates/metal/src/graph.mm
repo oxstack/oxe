@@ -189,8 +189,11 @@ struct Graph {
             [enc dispatchThreadgroups:MTLSizeMake(groups, height, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         };
+        const unsigned promptRows = rows;
+        unsigned residualOffset = 0;
         auto rms = [&](unsigned i, Buffer dest) {
             bind(Norm, {x, arena, dest});
+            if (residualOffset) [enc setBufferOffset:residualOffset atIndex:0];
             [enc setBufferOffset:offsets[i] atIndex:1];
             send(rows);
         };
@@ -297,6 +300,14 @@ struct Graph {
             project(i + 4, context, delta);
             bind(Add, {x, delta});
             send(rows * 96);
+            // The final FFN has no KV writes or draft taps. Keep one
+            // matrix tile, ending at the prediction row. Preserve the
+            // integer and multi-output verification schedules.
+            if (l == 43 && rows > 64 && !integerPrefill) {
+                residualOffset = (rows-64)*3072*sizeof(float);
+                finalOffset -= residualOffset;
+                rows = 64;
+            }
             rms(i + 5, norm);
             project(i + 6, norm, gate);
             project(i + 7, norm, up, dims[i + 6][0] == dims[i + 7][0]);
@@ -304,6 +315,7 @@ struct Graph {
             send(rows * 336);
             project(i + 8, gate, delta);
             bind(Add, {x, delta});
+            if (residualOffset) [enc setBufferOffset:residualOffset atIndex:0];
             send(rows * 96);
             if ((audit && rows <= 8) || ((features || rows > 8) && (l == 1 || l == 10 || l == 22 || l == 32 || l == 40))) {
                 bind(Tap, {x, taps});
@@ -318,7 +330,6 @@ struct Graph {
         }
         rms(1, norm);
         // Only the last prompt row predicts a new token.
-        unsigned promptRows = rows;
         if (rows > 8)
             rows = 1;
         project(2, norm, logits);
