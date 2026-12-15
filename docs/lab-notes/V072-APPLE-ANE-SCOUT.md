@@ -2,6 +2,32 @@
 
 15 December 2026 · v0.7.2 preview based on [8bee144](https://github.com/oxstack/oxe/commit/8bee144b97447c8af0900da1c1bc2a1198dcc8f1) · Apple M4 Pro, macOS 27.2.1 (26B131) · [raw samples and compute plans](V072-APPLE-ANE-SCOUT.json)
 
+## Live Qwen4 DFlash2 on the M4 Pro
+
+[Preview build 44bb78f](https://github.com/oxstack/oxe/commit/44bb78f6fa85504a052c4bcc5307ba16a59e22f8) · 48 GiB · Qwen4-35B-A3B UD-Q4_K_S · DFlash2 BF16 GGUF · [requests, timings and SHA-256 values](V072-APPLE-ANE-SCOUT.json)
+
+**Keep the default Q4_K CPU draft for speed.** With `OXE_DFLASH2_QUANT=bf16`, setting `OXE_ANE=auto` cut request time by 15.3% and raised decode throughput by 18.6% over CPU BF16. The ANE path added 0.64 GiB peak RSS and 4.31 s to readiness, so these five requests alone did not recover startup cost. It also changed proposal precision and acceptance, from 257 to 389 accepted draft tokens. This comparison measures the whole configuration.
+
+Forcing W8 feed-forward blocks with `OXE_ANE=1` on the default draft increased wall time by 12.3%. The standalone Metal comparisons below use a different baseline from the deployed CPU draft. ANE routing remains off by default.
+
+| Draft | Five requests | Decode tok/s | Ready | Peak RSS | Idle CPU |
+|---|---:|---:|---:|---:|---:|
+| Plain | 21.734 s | 31.34 | 5.54 s | 19.93 GiB | 0.0% |
+| CPU Q4_K | 10.564 s | 68.43 | 5.24 s | 21.15 GiB | 0.0% |
+| W8 ANE | 11.866 s | 60.67 | 9.26 s | 21.34 GiB | 0.0% |
+| CPU BF16 | 13.896 s | 50.80 | 3.70 s | 21.72 GiB | 0.0% |
+| FP16 ANE | 11.764 s | 60.28 | 8.01 s | 22.36 GiB | 0.0% |
+
+The five timed chat requests had 44, 37, 38, 60 and 39 prompt tokens. Each generated 128 tokens including reasoning. Wall time sums the five loopback HTTP requests, including prompt processing. Decode rate divides 640 tokens by total server decode time. Each configuration ran in a fresh process with all 40 expert layers prewarmed. The separate ready time includes startup and prewarming, polled every 300 ms. Each process handled one warm-up before timing and a replay of the first measured prompt afterward. Every request disabled prompt caching. The normal speculative history mechanisms stayed enabled.
+
+All 28 speculative assistant messages matched their plain counterparts, including warm-up and replay. SHA-256 covers compact, key-sorted UTF-8 JSON of the complete message including reasoning. All 35 responses reported strict mode and zero cached prompt tokens. This checks greedy response parity on the same CPU target. It does not measure logit error, sampled distributions or cross-mode KV isolation.
+
+The in-memory MIL graph covers gate, up, SiLU, multiplication and down in each of five eight-row feed-forward blocks. The server checked ANE preference for all 15 convolutions and logged successful predictions on all five layers in both ANE runs. Core ML controls execution. We did not collect hardware counters. Smaller blocks, attention, draft head and target verification stayed on the existing paths. The standalone shape allowlist has no effect on image inference.
+
+We used Rust 1.100.1, release optimization with LTO and debug info disabled and eight codegen units, the Flash server and the pinned macOS ggml libraries. Each server used a 4096-token context, 1024-token microbatch, one active sequence, CPU target prefill and at most seven draft tokens. Peak RSS is Darwin `wait4` maximum resident size for the whole process through shutdown. Idle CPU comes from the change in `ps -o time=` over five seconds after three seconds settling, at 0.01 s resolution. The JSON records the run order and raw observations. This is a single pass per configuration, so small differences can reflect system load.
+
+## Standalone projection scout
+
 **Prototype independent dense projections first.** At M1024 the Qwen3 4096→12288 W8 projection took 8.887 ms with Core ML CPUAndNeuralEngine, 18.269 ms with Metal V3 and 81.377 ms with Core ML CPUOnly. For klein's 12288→3072 W8 output projection Metal won, 13.945 vs 25.303 ms. Keep a per-shape decision.
 
 - **Dispatch and load.** A small 8×64×64 prediction cost 89.2 µs FP16 and 108.2 µs W8 on CPUAndNeuralEngine, including useful work and output handling. The median model compile took 57.7 ms for draft cases and 135.4 ms for dense ones. Across 78 non-control cases the median load was 207.4 ms for All, 2.74 ms for CPUAndNeuralEngine loaded afterward and 257.2 ms for in-memory CPUAndNeuralEngine loaded last. This order confounds setup costs with cache reuse. The in-memory route's median per-shape warm latency ratio to compiled CPUAndNeuralEngine was 1.036× on drafts and 1.006× on dense cases. Prepare outside the request path.
@@ -121,13 +147,13 @@ Run `examples/ane_probe/run.sh > results.json` from the checkout. The build uses
 - Each solo median follows three warmups including the recorded first call. Compare all outputs against FP32 Accelerate SGEMM with a relative L2 limit of 0.01. This is a numerical smoke test. Strict generation still requires same-backend plain vs speculative token parity, independent logits and KL, replay and cache isolation.
 - The overlap test runs the same shape with independent data buffers on two user-initiated threads. Each round alternates the order of a serial control and a concurrent pair. Both use the same workers and resident resources. Discard six rounds, retain eleven. Let A and G be the medians of the interleaved solo CPUAndNeuralEngine and Metal durations, and P the median concurrent span including thread wakeup and join at the completion semaphore. Saved is 100 × (A + G − P) / min(A,G). Speedup is (A + G) / P. Values outside 0–100% expose timing drift or overhead. Per-worker deltas compare paired and interleaved solo medians. Separate standalone timings in the tables can differ from these controls.
 
-## Backend decision
+## Original scout proposal
 
 Start with a **bounded, opt-in projection executor** in `crates/oxe-ane`. Keep the public Rust interface independent of both OS handles and model formats.
 
 1. Query capabilities for device, supported formats, layout, dimensions, alignment, resident byte budget and queue depth. Prepare immutable weights once per model digest, shape bucket, backend, OS/driver version, precision and layout. Charge packed copies, compilation scratch, input/output buffers and in-flight jobs against a caller budget. Evict only idle entries.
 2. Have `prepare` return a backend-owned executable. Submit borrowed, validated views and return a completion handle that retains all resources until completion. Start with one job per device. On macOS keep an Objective-C++ owner for MLModel and reusable input storage behind a narrow C ABI. For Linux let omarchy-ane own DRM allocations, mappings and fences behind the same contract. Negotiate each capability independently. Neither compiled binaries nor persistent KV should cross backend boundaries.
 3. Use CPUAndNeuralEngine for concurrent Metal work. Check the [compute plan](https://developer.apple.com/documentation/coreml/mlcomputeplan) at preparation and reject unwanted placement. Require device traces, sustained mixed-load repeats, memory limits, real weights and a full draft benchmark before enabling routing. Prefer an independent dense job where both workers have useful work ready. Target verification still depends on draft completion.
-4. On failure use the existing CPU or Metal path. Keep speculative proposals separate from verified target KV. Preserve strict prefill, target verification, sampled rejection and taint boundaries. This branch adds no engine, cache, server or release wiring.
+4. On failure use the existing CPU or Metal path. Keep speculative proposals separate from verified target KV. Preserve strict prefill, target verification, sampled rejection and taint boundaries. The standalone probe runs outside the engine. The live integration above adds opt-in draft execution.
 
 The [private AppleNeuralEngine experiment](https://github.com/maderix/ANE) illustrates direct MIL and surface binding. It could remove prediction wrapper costs, but this scout has no private-API latency measurement. Its selectors and compiler behavior lack a public compatibility contract. Signing cannot guarantee future availability or entitlement access, and [App Review guideline 2.5.1](https://developer.apple.com/app-store/review/guidelines/#software-requirements) requires public APIs. Keep private experiments out of shipped binaries. The public in-memory route here consumes serialized neural networks. A future ML Program can supply weight blobs via MLModelAsset. This probe does not parse textual MIL.
