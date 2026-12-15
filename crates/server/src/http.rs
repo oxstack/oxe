@@ -580,6 +580,7 @@ fn tokenize_completion_prompt<E: Engine>(
 /// slicing, and `st.running` registration for SIGTERM shutdown cancellation).
 async fn run_structured_blocking<E: Engine, F>(
     st: Arc<State<E>>,
+    work: Arc<crate::service::WorkGuard>,
     prompt: Vec<tokenizer::Token>,
     mut gp: crate::generate::GenParams,
     mut on_partial: F,
@@ -602,7 +603,6 @@ where
         .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
         .clone();
     let mut guard = DropCancel(flag, false);
-    let work = st.begin_work();
     if let Some(f) = st.preload.lock().unwrap().take() {
         f.store(true, Ordering::SeqCst);
     }
@@ -876,8 +876,9 @@ async fn try_handle_json_schema_request<E: Engine>(
         .unwrap_or(false);
     let fingerprint = st.cfg.fingerprint.clone();
 
+    let work = Arc::new(st.begin_work());
     if !stream {
-        let res = run_structured_blocking(st.clone(), prompt, gp.clone(), |_| true).await;
+        let res = run_structured_blocking(st, work, prompt, gp.clone(), |_| true).await;
         return Some(match res {
             Ok(r) => {
                 if is_chat {
@@ -983,7 +984,7 @@ async fn try_handle_json_schema_request<E: Engine>(
         let want_logprobs = gp.n_probs > 0;
         let probs_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let probs_sent2 = probs_sent.clone();
-        let res = run_structured_blocking(st.clone(), prompt, gp.clone(), move |part| {
+        let res = run_structured_blocking(st, work.clone(), prompt, gp.clone(), move |part| {
             if part.text.is_empty() && part.probs.is_empty() {
                 return true;
             }
@@ -1089,4 +1090,30 @@ fn hibernate_requires_configured_bearer_even_on_open_listener() {
     headers.insert("authorization", "Bearer wrong".parse().unwrap());
     headers.insert("x-api-key", "child".parse().unwrap());
     assert!(check(&access, &headers).is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn structured_stream_registers_work_before_first_poll() {
+    let st =
+        crate::tests_long_append::slow_state(std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let body = serde_json::json!({
+        "messages": [{"role":"user","content":"hi"}],
+        "stream": true, "max_tokens": 8,
+        "response_format": {"type":"json_schema","json_schema":{"schema":{"type":"string"}}}
+    });
+    let Some(Reply::Stream(mut rx)) = try_handle_json_schema_request(
+        st.clone(),
+        "/v1/chat/completions",
+        &serde_json::to_vec(&body).unwrap(),
+        None,
+        false,
+        None,
+    )
+    .await
+    else {
+        panic!("expected a structured stream")
+    };
+    assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 1);
+    while rx.recv().await.is_some() {}
+    assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

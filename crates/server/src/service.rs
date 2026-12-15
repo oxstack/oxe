@@ -115,7 +115,9 @@ pub struct State<E: Engine> {
     tok_cut_cache: Mutex<Vec<TokenCutCacheEntry>>,
 }
 
-/// One unit of [`State::work`] (dropped = done with the worker).
+/// One unit of [`State::work`]. Register streams before spawning to cover the
+/// HTTP admission handoff. Share the guard with the blocking worker since either
+/// the worker or the task sending the final frames may finish first.
 pub struct WorkGuard(Arc<std::sync::atomic::AtomicUsize>);
 
 impl Drop for WorkGuard {
@@ -1731,7 +1733,7 @@ async fn run_final<E: Engine>(
         }
         miss = Some((memo, epoch, key));
     }
-    let result = run_blocking(st.clone(), prompt, gp, |_| true).await?;
+    let result = run_blocking(st.clone(), Arc::new(st.begin_work()), prompt, gp, |_| true).await?;
     if let Some((memo, epoch, key)) = miss {
         memo.lock().unwrap().insert(epoch, key, &result);
     }
@@ -1742,6 +1744,7 @@ async fn run_final<E: Engine>(
 /// HTTP error and a 200 SSE stream, like llama-server (which pre-fetches the first result).
 async fn run_blocking<E: Engine, F>(
     st: Arc<State<E>>,
+    work: Arc<WorkGuard>,
     prompt: Vec<Token>,
     mut gp: GenParams,
     mut on_partial: F,
@@ -1768,7 +1771,6 @@ where
     let mut guard = DropCancel(flag, false);
     // PRELOAD-RACE: a long holder from now until the generation is done with the worker; a preload
     // armed after this request's start (it missed `preempt_idle`) is cancelled here
-    let work = st.begin_work();
     if let Some(f) = st.preload.lock().unwrap().take() {
         f.store(true, Ordering::SeqCst);
     }
@@ -2385,11 +2387,12 @@ async fn completion<E: Engine>(
     let session3 = session.clone();
     let stall = st.stream_stall;
     let partial_stall = st.partial_stall();
+    let work = Arc::new(st.begin_work());
     tokio::spawn(async move {
         let _cancel_guard = cancel_guard;
         let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0)); // probability rows streamed
         let sent2 = sent.clone();
-        let res = run_blocking(st2, prompt, gp.clone(), move |p: Partial| {
+        let res = run_blocking(st2, work.clone(), prompt, gp.clone(), move |p: Partial| {
             pr.decoding.store(true, Ordering::Relaxed);
             sent2.fetch_add(p.probs.len(), Ordering::Relaxed);
             let j = api::completion_partial(&p.text, p.n_decoded, n_prompt, &p.probs, post);
@@ -2618,10 +2621,11 @@ async fn v1_completion<E: Engine>(
     let session3 = session.clone();
     let stall = st.stream_stall;
     let partial_stall = st.partial_stall();
+    let work = Arc::new(st.begin_work());
     tokio::spawn(async move {
         let _cancel_guard = cancel_guard;
         let tally3 = tally2.clone();
-        let res = run_blocking(st2, prompt, gp, move |p: Partial| {
+        let res = run_blocking(st2, work.clone(), prompt, gp, move |p: Partial| {
             pr.decoding.store(true, Ordering::Relaxed);
             let mut t = tally2.lock().unwrap_or_else(|q| q.into_inner());
             t.sent += p.text.len();
@@ -2922,6 +2926,7 @@ async fn chat_completion<E: Engine>(
     // when that is all of it)
     let fed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let fed2 = fed.clone();
+    let work = Arc::new(st.begin_work());
     tokio::spawn(async move {
         let _cancel_guard = cancel_guard;
         let tx2 = tx.clone();
@@ -2937,7 +2942,7 @@ async fn chat_completion<E: Engine>(
         let pend2 = pend.clone();
         let rows_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rows_seen2 = rows_seen.clone();
-        let res = run_blocking(st2, prompt, gp, move |p: Partial| {
+        let res = run_blocking(st2, work.clone(), prompt, gp, move |p: Partial| {
             pr.decoding.store(true, Ordering::Relaxed);
             fed2.fetch_add(p.text.len(), Ordering::Relaxed);
             if !sent_role2.swap(true, Ordering::Relaxed)

@@ -13,40 +13,41 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CLI, VERSION = sys.argv[1:]
 LINUX = sys.platform == "linux"
-STEM = f"oxe-v99.1.2-{'linux' if LINUX else 'darwin'}-aarch64"
+MANAGED = ("symlinks", "symlink-rollback")
 FILES = ["bin/oxe", "bin/oxe-server"]
 if LINUX:
     FILES.append("lib/oxe/dsp/liboxn_skel_v73.so")
 
 
-def release(case):
+def release(case, version):
+    stem = f"oxe-v{version}-{'linux' if LINUX else 'darwin'}-aarch64"
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w:gz") as archive:
         for path in FILES:
-            data = f'#!/bin/sh\necho "$0" >> "$HOME/executed"\n[ "$1" = --version ] || exit 1\necho "{Path(path).name} 99.1.2"\n'
+            data = f'#!/bin/sh\necho "$0" >> "$HOME/executed"\n[ "$1" = --version ] || exit 1\necho "{Path(path).name} {version}"\n'
             if case == "version" and path == "bin/oxe-server":
                 data += "exit 1\n"
-            entry = tarfile.TarInfo(f"{STEM}/usr/{path}")
+            entry = tarfile.TarInfo(f"{stem}/usr/{path}")
             entry.size = len(data)
             archive.addfile(entry, io.BytesIO(data.encode()))
         if case in ("link", "escape"):
-            entry = tarfile.TarInfo(f"{STEM}/../../escape")
+            entry = tarfile.TarInfo(f"{stem}/../../escape")
             if case == "link":
-                entry.name = f"{STEM}/usr/bin/other"
+                entry.name = f"{stem}/usr/bin/other"
                 entry.type = tarfile.SYMTYPE
                 entry.linkname = "../outside"
             archive.addfile(entry)
     data = stream.getvalue()
     digest = hashlib.sha256(data).hexdigest()
-    root = "/download/v99.1.2"
+    root = f"/download/v{version}"
     routes = {
-        "/latest": b'{"tag_name":"v99.1.2"}',
-        f"{root}/SHA256SUMS": f"{digest}  {STEM}.tar.gz\n".encode(),
-        f"{root}/{STEM}.tar.gz": data if case != "checksum" else data[:-4],
+        "/latest": f'{{"tag_name":"v{version}"}}'.encode(),
+        f"{root}/SHA256SUMS": f"{digest}  {stem}.tar.gz\n".encode(),
+        f"{root}/{stem}.tar.gz": data if case != "checksum" else data[:-4],
         "/_local/status": b'{"active_requests":0}',
     }
     if case in ("attest", "no-gh", "verified"):
-        routes[f"{root}/oxe-v99.1.2.provenance.jsonl"] = b"{}"
+        routes[f"{root}/oxe-v{version}.provenance.jsonl"] = b"{}"
     if case == "busy":
         routes["/_local/status"] = b'{"active_requests":1}'
     if case == "legacy":
@@ -64,7 +65,7 @@ class Handler(BaseHTTPRequestHandler):
         data = self.server.routes.get(self.path)
         code = 200 if data is not None else 404
         if self.path == "/v1/models":
-            code = 503 if self.server.case == "rollback" else 200
+            code = 503 if self.server.case in ("rollback", "symlink-rollback") else 200
         self.send_response(code)
         self.end_headers()
         self.wfile.write(data or b"{}")
@@ -72,13 +73,15 @@ class Handler(BaseHTTPRequestHandler):
 
 def exercise(server, prefix, case, *args, error=None):
     server.case = case
-    server.routes = release(case)
+    managed = case in MANAGED
+    version = "0.7.1" if managed else "99.1.2"
+    server.routes = release(case, version)
     address = f"127.0.0.1:{server.server_port}"
     for folder in ("commands", "oxe", "bin", "lib/oxe/dsp"):
         (prefix / folder).mkdir(parents=True)
     for path in FILES:
         (prefix / path).write_text(f"old {path}")
-    if case == "symlinks":
+    if managed:
         versioned = prefix / "lib/oxe/v0.7.0"
         versioned.mkdir()
         for name in ("oxe", "oxe-server"):
@@ -96,6 +99,8 @@ def exercise(server, prefix, case, *args, error=None):
         cmd.chmod(0o755)
     env = dict(os.environ, HOME=str(prefix), XDG_CONFIG_HOME=str(prefix),
                PATH=f"{prefix}/commands:{os.environ['PATH']}", no_proxy="*", NO_PROXY="*")
+    if managed and tuple(map(int, VERSION.split("."))) >= (0, 7, 1):
+        args = (*args, "--force")
     if case == "no-gh":
         (prefix / "commands/curl").symlink_to(shutil.which("curl"))
         env["PATH"] = str(prefix / "commands")
@@ -112,16 +117,23 @@ def exercise(server, prefix, case, *args, error=None):
     assert config.read_text() == f'listen = "{address}"\n'
     for path in FILES:
         old = prefix / path
+        if managed and path.startswith("bin/"):
+            target = prefix / "lib/oxe/v0.7.1" if case == "symlinks" else versioned
+            assert old.readlink() == target / old.name
+        elif not managed:
+            assert not old.is_symlink()
+        if case == "symlinks" and path.startswith("lib/"):
+            assert (prefix / "lib/oxe/v0.7.1/dsp" / old.name).read_bytes() == old.read_bytes()
         if case in ("install", "symlinks", "verified"):
-            assert "99.1.2" in old.read_text()
+            assert version in old.read_text()
             assert old.stat().st_mode & 0o777 == 0o755
             old = prefix / (path + ".prev")
         if case == "symlinks" and path.startswith("bin/"):
-            assert old.is_symlink()
+            assert old.readlink() == versioned / Path(path).name
         assert old.read_text() == f"old {path}", (case, path)
     log = (prefix / "log").read_text() if (prefix / "log").exists() else ""
     assert log.count("restart" if LINUX else "kickstart") == {
-        "rollback": 2, "install": 1}.get(case, 0), (case, log)
+        "rollback": 2, "symlink-rollback": 2, "install": 1}.get(case, 0), (case, log)
     if case in ("attest", "verified"):
         assert "attestation verify" in log
     if case == "install":
@@ -154,5 +166,6 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
     for case in ("busy", "late", "legacy", "install"):
         check(case, opt_out, "--if-idle")
     check("symlinks", opt_out, "--no-restart")
+    check("symlink-rollback", opt_out, error="rolled back")
     check("rollback", opt_out, error="rolled back")
     server.shutdown()

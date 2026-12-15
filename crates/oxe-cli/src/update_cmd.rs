@@ -5,7 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     net::SocketAddr,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{symlink, DirBuilderExt, PermissionsExt},
     path::{Component, Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -375,11 +375,44 @@ fn healthy(url: &str) -> Result<()> {
     }
 }
 
-fn install(prefix: &Path, stage: &Path, files: &[&str], restart: Option<&str>) -> Result<()> {
+/// Mirror install.sh in staging so the same atomic replacement and rollback
+/// cover versioned files (including --force reinstalls), shared DSP and links.
+fn stage_layout(prefix: &Path, stage: &Path, files: &[&str], tag: &str) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    if prefix.join("bin/oxe").is_symlink() {
+        let dest = format!("lib/oxe/{tag}");
+        let dir = stage.join(&dest);
+        fs::create_dir_all(&dir)?;
+        let target = std::path::absolute(prefix)?.join(&dest);
+        for exe in ["oxe", "oxe-server"] {
+            let bin = stage.join("bin").join(exe);
+            fs::rename(&bin, dir.join(exe))?;
+            symlink(target.join(exe), bin)?;
+            names.push(format!("{dest}/{exe}"));
+        }
+        if files.contains(&DSP) {
+            let rel = DSP.strip_prefix("lib/oxe/").unwrap();
+            fs::create_dir(dir.join("dsp"))?;
+            fs::hard_link(stage.join(DSP), dir.join(rel))?;
+            names.push(format!("{dest}/{rel}"));
+        }
+    }
+    names.extend(files.iter().map(|name| name.to_string()));
+    Ok(names)
+}
+
+fn install(
+    prefix: &Path,
+    stage: &Path,
+    files: &[&str],
+    tag: &str,
+    restart: Option<&str>,
+) -> Result<()> {
+    let names = stage_layout(prefix, stage, files, tag)?;
     let mut changed = Vec::new();
     let mut attempted = false;
     let result = (|| -> Result<()> {
-        for name in files {
+        for name in &names {
             let live = prefix.join(name);
             let mut dir = prefix.to_owned();
             for part in Path::new(name).parent().unwrap() {
@@ -396,7 +429,7 @@ fn install(prefix: &Path, stage: &Path, files: &[&str], restart: Option<&str>) -
             let backup = if live.is_symlink() || live.try_exists()? {
                 let tmp = stage.join("backup");
                 if live.is_symlink() {
-                    std::os::unix::fs::symlink(fs::read_link(&live)?, &tmp)?;
+                    symlink(fs::read_link(&live)?, &tmp)?;
                 } else {
                     fs::hard_link(&live, &tmp)?;
                 }
@@ -609,7 +642,13 @@ pub fn run(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    install(&prefix, &stage.0, &files, restart.then_some(url.as_str()))?;
+    install(
+        &prefix,
+        &stage.0,
+        &files,
+        &tag,
+        restart.then_some(url.as_str()),
+    )?;
     println!("Installed {tag}");
     Ok(())
 }
