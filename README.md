@@ -38,9 +38,9 @@ Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Co
 
 ## Multi-silicon benchmarks
 
-**v0.7.0 Linux results · v0.7.1 macOS preview.** The default strict mode reached **700.9 tok/s** on a whole MiniCPM5 prompt and **216.8 tok/s** decoding a repeated edit on X Elite. In the [v0.7.0 M4 Pro CPU comparison](https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md), Qwen4 strict decoded cold edits at **3.43×** and warm edits at **3.74×** the Metal rate. Prompt processing can reverse the result.
+**v0.7.1 previews on X Elite and M4 Pro.** The default strict mode reached **830.6 tok/s** on a whole MiniCPM5 prompt and **168.3 tok/s** decoding a repeated edit on X Elite. In the [v0.7.0 M4 Pro CPU comparison](https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md), Qwen4 strict decoded cold edits at **3.43×** and warm edits at **3.74×** the Metal rate. Prompt processing can reverse the result.
 
-On Snapdragon X and M2 Linux, each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold starts with an empty session. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
+On Snapdragon X Elite we measured three passes per mode over local HTTP with greedy decoding. [See the complete results and response hashes](https://github.com/oxstack/oxe/blob/0b8cc8eb5b50e6ec06d9f8e812fd577c33ac52b8/docs/lab-notes/V071-SNAPDRAGON-TIERS.md). The Qwen4 strict warm edit fell from 139.5 tok/s in a single v0.7.0 clean-boot run to 32.8 tok/s on this live desktop. The runs differ in host state and repeat count. On X Plus and M2 Linux, each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129, Qwen4 5,548 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold edits reuse zero prompt tokens. On X Elite the server stays resident across passes. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
 
 MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. LLMs default to strict, 0-ULP lossless decoding. Greedy checks compare response text with plain oxe on the same build. They establish neither logit equality nor cross-engine parity. Prefill always stays strict.
 
@@ -48,16 +48,24 @@ For daily chat, try `:fast`. For brainstorming, try `:turbo`. Both stop copying 
 
 ¹ [Archived Snapdragon CPU reference](https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/README.md#L79-L94) from the v0.6.0 suite. No new llama.cpp run on X Elite. X Plus used a fresh local CPU baseline. Apple M2 reused archived CPU and Vulkan runs. All llama.cpp comparisons use a4b2f3b.
 
-### [Snapdragon X Elite 12c](https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md) · 32 GiB
+### [Snapdragon X Elite 12c](https://github.com/oxstack/oxe/blob/0b8cc8eb5b50e6ec06d9f8e812fd577c33ac52b8/docs/lab-notes/V071-SNAPDRAGON-TIERS.md) · 32 GiB
 
-Linux · Hexagon prefill. All 20 strict responses matched plain. The CPU reference comes from the earlier Snapdragon suite. This run timed plain oxe as its control.
+Linux · v0.7.1 preview 8bee144 · Hexagon v73 HMX prefill. Three-pass medians in tok/s. All 30 strict responses matched plain oxe. The llama.cpp CPU reference is archived. Prefill measures the uncached summary prompt. All other rows measure decode.
 
 | Workload | oxe strict | :fast | :turbo | oxe plain | llama.cpp CPU¹ |
 |---|---:|---:|---:|---:|---:|
-| MiniCPM5 · prefill | **700.9** | 785.0 | 748.6 | 757.3 | 122.7 |
-| MiniCPM5 · warm edit | **216.8** | 178.3 | 174.0 | 48.9 | — |
-| Qwen4 · cold edit | **124.8** | 90.8 | 107.6 | 30.8 | — |
-| Qwen4 · warm edit | **139.5** | 109.8 | 115.5 | 31.5 | — |
+| MiniCPM5 · cold edit | **71.3** | 67.8 | 172.4 | 50.6 | — |
+| MiniCPM5 · warm edit | **168.3** | 108.8 | 160.0 | 48.4 | — |
+| MiniCPM5 · prefill | **830.6** | 845.8 | 851.4 | 796.2 | 122.7 |
+| MiniCPM5 · summary | **39.5** | 49.3 | 50.2 | 37.5 | — |
+| MiniCPM5 · prose | **64.5** | 60.9 | 66.2 | 61.2 | — |
+| MiniCPM5 · code | **74.0** | 67.5 | 75.5 | 61.1 | — |
+| Qwen4 · cold edit | **35.8** | 34.7 | 38.5 | 19.1 | — |
+| Qwen4 · warm edit | **32.8** | 38.8 | 34.7 | 19.5 | — |
+| Qwen4 · prefill | **316.4** | 330.0 | 316.7 | 337.3 | — |
+| Qwen4 · summary | **21.3** | 24.9 | 26.2 | 18.9 | — |
+| Qwen4 · prose | **29.5** | 26.8 | 40.1 | 19.4 | — |
+| Qwen4 · code | **24.4** | 25.0 | 42.9 | 19.5 | — |
 
 ### [Snapdragon X Plus 8c](https://github.com/oxstack/oxe/blob/0a9b320e069641c141bd150878b8067ce9dbc2ea/docs/lab-notes/V070-X-PLUS-SHOWCASE.md) · 32 GiB
 
