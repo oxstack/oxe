@@ -2,7 +2,7 @@
 
 The engine reads its environment once, at start (or at engine construction), unless a row says otherwise. Rows of class `experiment` are A/B switches between code paths and are candidates for removal once lab numbers pick a winner.
 
-This page is checked by `crates/gguf/tests/env_documented.rs`: every `OXE_*`, `OXF_*` and `OXI_*` name that non-test source in `crates/*/src` or a `build.rs` reads as a string literal needs a row here, and every row (except class `test`) needs such a reader. Class `test` rows must still appear in some `.rs` file.
+This page is checked by `crates/gguf/tests/env_documented.rs`: every `OXE_*`, `OXF_*` and `OXI_*` name that non-test source in `crates/*/src` or a `build.rs` reads as a string literal, or that `install.sh` expands with braces, needs a row here, and every row (except class `test`) needs such a reader. Class `test` rows must still appear in some `.rs` file.
 
 Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (performance knob with a safe default; diagnostic switches that only add log output are listed here too), `experiment` (A/B switch between code paths), `test` (only tests, benches or fixtures read it), `build` (read or set by `build.rs`). "Read in" paths are relative to `crates/`. Most server rows are also set by a command line flag of the same meaning: the flag writes the variable before the engine starts, so a flag wins over an inherited variable.
 
@@ -12,6 +12,8 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_CHANNEL` | install.sh | `stable` (default) or `dev` | Install and save this channel for the prefix. The installer's `--channel` takes priority. | option |
+| `OXE_UPDATE_CHANNEL` | oxe-cli/src/update_cmd.rs | `stable` or `dev`, defaults to the saved channel or `stable` | Override the channel for this invocation only. `--channel` or a pinned `--version` takes priority. | option |
 | `OXE_UPDATE_BASE_URL` | oxe-cli/src/update_cmd.rs | Trusted HTTPS release root or loopback HTTP, default GitHub Releases | Override the update source. `--base-url` takes priority. | option |
 | `OXE_FISH_Q4` | audio-realtime/src/fish.rs | `1` enables, default off | Set on [`oxe serve`](SERVE.md#audio-preview-in-v071) before opening an S2-Pro model. Experimental mixed Q4 Fish speech requires ARM64 dotprod and I8MM. Uses reduced residual depth, INT8 DAC and overlap on spare cores. Changes speech. | experiment |
 | `OXE_NPU_CAL_DYN` | qwen4exp/csrc/flash_graph.cpp | `1` enables, default off | Adjust the projection split toward HMX when CPU work consistently outlasts accelerator execution. | experiment |

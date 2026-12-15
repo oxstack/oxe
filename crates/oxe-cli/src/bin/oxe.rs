@@ -3527,7 +3527,7 @@ fn cmd_npu_prefill_check(a: &Args) {
     }
 }
 
-/// The release stamp (`OX_BUILD_VERSION`, set only by packaging/release/build.sh) or the
+/// The release stamp (`OX_BUILD_VERSION`, set by release packaging, including dev builds) or the
 /// package version. The engine fingerprint stays on `CARGO_PKG_VERSION`.
 fn build_version() -> &'static str {
     match option_env!("OX_BUILD_VERSION") {

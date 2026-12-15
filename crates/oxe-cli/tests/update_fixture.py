@@ -1,6 +1,7 @@
 """Offline black-box tests. All service and attestation commands are fixtures."""
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -13,14 +14,16 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CLI, VERSION = sys.argv[1:]
 LINUX = sys.platform == "linux"
-MANAGED = ("symlinks", "symlink-rollback")
+DEV = ("dev", "dev-saved", "dev-rollback", "dev-check", "dev-check-env", "dev-attest")
+MANAGED = ("symlinks", "symlink-rollback", *DEV)
 FILES = ["bin/oxe", "bin/oxe-server"]
 if LINUX:
     FILES.append("lib/oxe/dsp/liboxn_skel_v73.so")
 
 
 def release(case, version):
-    stem = f"oxe-v{version}-{'linux' if LINUX else 'darwin'}-aarch64"
+    file_version = version.replace("+", ".")
+    stem = f"oxe-v{file_version}-{'linux' if LINUX else 'darwin'}-aarch64"
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w:gz") as archive:
         for path in FILES:
@@ -39,15 +42,20 @@ def release(case, version):
             archive.addfile(entry)
     data = stream.getvalue()
     digest = hashlib.sha256(data).hexdigest()
-    root = f"/download/v{version}"
+    root = "/download/dev" if case in DEV else f"/download/v{version}"
     routes = {
         "/latest": f'{{"tag_name":"v{version}"}}'.encode(),
         f"{root}/SHA256SUMS": f"{digest}  {stem}.tar.gz\n".encode(),
         f"{root}/{stem}.tar.gz": data if case != "checksum" else data[:-4],
         "/_local/status": b'{"active_requests":0}',
     }
-    if case in ("attest", "no-gh", "verified"):
-        routes[f"{root}/oxe-v{version}.provenance.jsonl"] = b"{}"
+    if case in DEV:
+        del routes["/latest"]
+        routes["/tags/dev"] = json.dumps({
+            "tag_name": "dev", "assets": [{"name": f"{stem}.tar.gz"}]
+        }).encode()
+    if case in ("attest", "no-gh", "verified", *DEV):
+        routes[f"{root}/oxe-v{file_version}.provenance.jsonl"] = b"{}"
     if case == "busy":
         routes["/_local/status"] = b'{"active_requests":1}'
     if case == "legacy":
@@ -65,7 +73,7 @@ class Handler(BaseHTTPRequestHandler):
         data = self.server.routes.get(self.path)
         code = 200 if data is not None else 404
         if self.path == "/v1/models":
-            code = 503 if self.server.case in ("rollback", "symlink-rollback") else 200
+            code = 503 if self.server.case in ("rollback", "symlink-rollback", "dev-rollback") else 200
         self.send_response(code)
         self.end_headers()
         self.wfile.write(data or b"{}")
@@ -75,6 +83,9 @@ def exercise(server, prefix, case, *args, error=None):
     server.case = case
     managed = case in MANAGED
     version = "0.7.1" if managed else "99.1.2"
+    if case in DEV:
+        version = "99.1.3-dev.42+1a2b3c4"
+    installed = case in ("install", "symlinks", "verified", "dev", "dev-saved")
     server.routes = release(case, version)
     address = f"127.0.0.1:{server.server_port}"
     for folder in ("commands", "oxe", "bin", "lib/oxe/dsp"):
@@ -88,6 +99,12 @@ def exercise(server, prefix, case, *args, error=None):
             live = prefix / "bin" / name
             live.rename(versioned / name)
             live.symlink_to(versioned / name)
+    channel = prefix / "lib/oxe/update-channel"
+    if case in DEV:
+        channel.write_text("dev\n" if case == "dev-saved" else "stable\n")
+    if case == "stable-equal":
+        channel.write_text("dev\n")
+        server.routes["/latest"] = json.dumps({"tag_name": f"v{VERSION}"}).encode()
     config = prefix / "oxe/models.toml"
     config.write_text(f'listen = "{address}"\n')
     for name in ("gh", "systemctl", "launchctl"):
@@ -95,11 +112,16 @@ def exercise(server, prefix, case, *args, error=None):
             continue
         cmd = prefix / "commands" / name
         cmd.write_text('#!/bin/sh\necho "$*" >> "$HOME/log"\n' +
-                       ("exit 1\n" if name == "gh" and case != "verified" else "exit 0\n"))
+                       ("exit 1\n" if name == "gh" and case not in ("verified", "dev", "dev-saved", "dev-rollback") else "exit 0\n"))
         cmd.chmod(0o755)
     env = dict(os.environ, HOME=str(prefix), XDG_CONFIG_HOME=str(prefix),
                PATH=f"{prefix}/commands:{os.environ['PATH']}", no_proxy="*", NO_PROXY="*")
-    if managed and tuple(map(int, VERSION.split("."))) >= (0, 7, 1):
+    env.pop("OXE_UPDATE_CHANNEL", None)
+    if case == "stable-equal":
+        env["OXE_UPDATE_CHANNEL"] = "dev"
+    if case == "dev-check-env":
+        env["OXE_UPDATE_CHANNEL"] = "dev"
+    if managed and case not in DEV and tuple(map(int, VERSION.split("."))) >= (0, 7, 1):
         args = (*args, "--force")
     if case == "no-gh":
         (prefix / "commands/curl").symlink_to(shutil.which("curl"))
@@ -109,31 +131,39 @@ def exercise(server, prefix, case, *args, error=None):
     assert (out.returncode == 0) == (error is None), (case, out)
     if error:
         assert error in out.stderr, out
-    if case in ("missing", "idle-missing", "required", "no-gh", "attest", "checksum"):
+    if case in ("dev-attest", "dev-check", "missing", "idle-missing", "required", "no-gh", "attest", "checksum"):
         assert not (prefix / "executed").exists(), case
     if case == "verified":
         assert len((prefix / "executed").read_text().splitlines()) == 2
+    if case in DEV:
+        assert channel.read_text() == ("dev\n" if installed else "stable\n")
+    if case == "stable-equal":
+        assert channel.read_text() == "stable\n"
+    dest = prefix / "lib/oxe" / ("v" + version.replace("+", "."))
     assert not list(prefix.glob(".oxe-update-*"))
     assert config.read_text() == f'listen = "{address}"\n'
     for path in FILES:
         old = prefix / path
         if managed and path.startswith("bin/"):
-            target = prefix / "lib/oxe/v0.7.1" if case == "symlinks" else versioned
+            target = dest if installed else versioned
             assert old.readlink() == target / old.name
         elif not managed:
             assert not old.is_symlink()
-        if case == "symlinks" and path.startswith("lib/"):
-            assert (prefix / "lib/oxe/v0.7.1/dsp" / old.name).read_bytes() == old.read_bytes()
-        if case in ("install", "symlinks", "verified"):
+        if managed and installed and path.startswith("lib/"):
+            assert (dest / "dsp" / old.name).read_bytes() == old.read_bytes()
+        if installed:
             assert version in old.read_text()
             assert old.stat().st_mode & 0o777 == 0o755
             old = prefix / (path + ".prev")
-        if case == "symlinks" and path.startswith("bin/"):
+        if managed and installed and path.startswith("bin/"):
             assert old.readlink() == versioned / Path(path).name
         assert old.read_text() == f"old {path}", (case, path)
     log = (prefix / "log").read_text() if (prefix / "log").exists() else ""
     assert log.count("restart" if LINUX else "kickstart") == {
-        "rollback": 2, "symlink-rollback": 2, "install": 1}.get(case, 0), (case, log)
+        "dev-rollback": 2, "rollback": 2, "symlink-rollback": 2, "install": 1}.get(case, 0), (case, log)
+    if case in DEV and case not in ("dev-check", "dev-check-env"):
+        assert "--signer-workflow oxstack/oxe/.github/workflows/dev-build.yml" in log
+        assert "--bundle oxe-v99.1.3-dev.42.1a2b3c4.provenance.jsonl" in log
     if case in ("attest", "verified"):
         assert "attestation verify" in log
     if case == "install":
@@ -148,6 +178,14 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
             exercise(server, Path(directory), case, *args, **kwargs)
 
     check("check", "--check")
+    check("stable-equal", "--channel", "stable", "--no-restart")
+    check("dev-check-env", "--check")
+    check("dev-check", "--channel", "dev", "--check")
+    check("dev", "--channel", "dev", "--no-restart")
+    check("dev-saved", "--if-idle", "--no-restart")
+    check("dev-attest", "--channel", "dev", error="gh attestation")
+    check("dev-rollback", "--channel", "dev", "--if-idle", error="rolled back")
+    check("invalid", "--channel", "nightly", error="expected channel")
     check("equal", "--version", f"v{VERSION}")
     check("downgrade", "--version", "v0.0.1", error="downgrade requires")
     check("forced", "--version", "v0.0.1", "--force", error="download SHA256SUMS")
