@@ -21,18 +21,42 @@ for remote traffic because the listener speaks plain HTTP.
 
 ## Updates
 
-From v0.7.1, `oxe update --check` reports the latest release without writing files.
-Run `oxe update` to install it, or pin a tag with `--version vX.Y.Z`. Reinstallation
-and downgrades require `--force`. The updater downloads with curl and checks SHA-256.
+The installer defaults to stable. Use `sh install.sh --channel dev` or
+`OXE_CHANNEL=dev sh install.sh` for the rolling signed build from main.
+On the 32 GiB or larger tier, model filenames containing Qwen4 get 262144
+tokens with `OXE_QWEN4_NVME_KV=auto`, and MiniCPM5 gets 131072 tokens.
+Other filenames keep 65536 tokens. Check the plan with `--dry-run`.
+
+```sh
+oxe update --channel dev --check   # preview without writing files
+oxe update --channel dev           # install and track dev
+oxe update                         # follow the saved channel
+oxe update --channel stable        # return to stable even if older
+```
+
+The installer and successful explicit selections save the channel in
+`<prefix>/lib/oxe/update-channel`. Both schedulers use this file. An absent
+file means stable. `OXE_UPDATE_CHANNEL` overrides the file for one invocation,
+and `--channel` takes precedence. Busy skips and failed updates preserve the
+previous selection. A one-off `--version vX.Y.Z` pins a stable release.
+Reinstalls and downgrades outside an explicit channel switch require `--force`.
+
+`oxe --version` reports the CI stamp, for example `0.7.1-dev.42+1a2b3c4`.
+Archives and installation directories use `v0.7.1-dev.42.1a2b3c4`. The
+numeric commit count orders dev builds before the corresponding stable version.
+A different SHA at the same count triggers an update.
+
+The updater downloads with curl and checks SHA-256.
 Manual and scheduled updates require GitHub CLI (`gh`) on the updater's PATH.
 Before extraction, `gh attestation verify` must verify the release bundle against
-the oxstack/oxe release workflow. `--require-attestation` states this default explicitly.
+the oxstack/oxe workflow for the channel (`release.yml` or `dev-build.yml`). `--require-attestation` states this default explicitly.
 
 For a trusted offline mirror, `--allow-unverified-provenance` permits checksum-only
 installation if the bundle or `gh` is missing. A checksum from the same mirror
 cannot establish authenticity. Failed verification still stops the update.
 Only point `--base-url`
-at a trusted mirror serving `/latest` JSON and `/download/<tag>/` assets.
+at a trusted mirror serving `/latest` JSON for stable or `/tags/dev`
+JSON with asset names for dev, plus `/download/<tag>/` assets (tag `dev` for dev).
 
 Service installs schedule `oxe update --if-idle` every six hours via the user
 `oxe-update.timer` on Linux or `eu.oxstack.oxe.update` on macOS. Pass

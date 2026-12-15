@@ -5,7 +5,8 @@ set -eu
 
 die() { printf 'oxe: %s\n' "$*" >&2; exit 1; }
 usage() {
-    echo 'Usage: sh install.sh [--check | --dry-run] [--prefix DIR] [--model FILE.gguf] [--no-service] [--no-auto-update]'
+    echo 'Usage: sh install.sh [--channel stable|dev] [--check | --dry-run] [--prefix DIR] [--model FILE.gguf] [--no-service] [--no-auto-update]'
+    echo '  --channel overrides OXE_CHANNEL (default stable) and saves the choice for updates.'
     echo '  --check probes hardware only. --dry-run prints the plan without network or writes.'
     echo '  Installation and scheduled updates require GitHub CLI (gh attestation verify).'
     echo '  Defaults to ~/.local and ~/.local/share/oxe/model.gguf. No weights are downloaded.'
@@ -106,20 +107,40 @@ replace_file() {
 release() {
     repo=oxstack/oxe
     url=https://github.com/$repo/releases
-    latest=$(fetch -o /dev/null -w '%{url_effective}' "$url/latest")
-    tag=${latest##*/}
-    printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die 'invalid release tag'
+    if [ "$channel" = dev ]; then
+        release_url=$url/download/dev
+        fetch -o "$tmp/SHA256SUMS" "$release_url/SHA256SUMS"
+        # CI publishes both platforms. Reject ambiguous manifests during a roll.
+        tag=$(awk -v suffix="-$platform-aarch64.tar.gz" '
+            NF == 2 && substr($2, length($2)-length(suffix)+1) == suffix {
+                if (++count > 1 || substr($2,1,4) != "oxe-") exit 1
+                print substr($2,5,length($2)-length(suffix)-4)
+            }' "$tmp/SHA256SUMS") || die 'ambiguous dev release'
+        printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev\.(0|[1-9][0-9]*)\.[0-9a-f]{7}$' || die 'invalid dev release'
+        stamp=${tag%.*}+${tag##*.}
+        fetch -o "$tmp/oxe-$tag.provenance.jsonl" "$release_url/oxe-$tag.provenance.jsonl"
+    else
+        latest=$(fetch -o /dev/null -w '%{url_effective}' "$url/latest")
+        tag=${latest##*/}
+        printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || die 'invalid release tag'
+        stamp=$tag
+        release_url=$url/download/$tag
+        fetch -o "$tmp/SHA256SUMS" "$release_url/SHA256SUMS"
+    fi
     stem=oxe-$tag-$platform-aarch64
     asset=$stem.tar.gz
-    fetch -o "$tmp/SHA256SUMS" "$url/download/$tag/SHA256SUMS"
-    fetch -o "$tmp/$asset" "$url/download/$tag/$asset"
+    fetch -o "$tmp/$asset" "$release_url/$asset"
     (
         cd "$tmp"
         # Never let a manifest name other files on the host.
         digest=$(awk -v name="$asset" '$2 == name && NF == 2 {print $1}' SHA256SUMS)
         [ "${#digest}" = 64 ] || die 'missing or duplicate SHA256SUMS entry'
         printf '%s  %s\n' "$digest" "$asset" | sha256sum -c -
-        gh attestation verify "$asset" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml"
+        if [ "$channel" = dev ]; then
+            gh attestation verify "$asset" --bundle "oxe-$tag.provenance.jsonl" --repo "$repo" --signer-workflow "$repo/.github/workflows/dev-build.yml"
+        else
+            gh attestation verify "$asset" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml"
+        fi
         # Older releases only ship the host binaries.
         tar -tzf "$asset" > members
         if [ "$npu" = auto ] && grep -Fxq "$stem/usr/lib/oxe/dsp/liboxn_skel_v73.so" members; then
@@ -133,7 +154,7 @@ release() {
         src=$tmp/$stem/usr/bin/$exe
         [ -f "$src" ] && [ ! -L "$src" ] && [ -x "$src" ] || die "invalid $exe"
         version=$("$src" --version) || die "cannot run $exe, check CPU and glibc compatibility"
-        [ "$version" = "$exe ${tag#v}" ] || die "version mismatch for $exe"
+        [ "$version" = "$exe ${stamp#v}" ] || die "version mismatch for $exe"
     done
     dsp=$tmp/$stem/usr/lib/oxe/dsp/liboxn_skel_v73.so
     if [ -e "$dsp" ] || [ -L "$dsp" ]; then
@@ -147,6 +168,8 @@ release() {
         ln -s "$dest/$exe" "$tmp/$exe"
         replace_file "$tmp/$exe" "$prefix/bin/$exe"
     done
+    printf '%s\n' "$channel" > "$tmp/update-channel"
+    replace_file "$tmp/update-channel" "$lib/update-channel"
     echo "Installed oxe and oxe-server $tag in $dest"
 }
 
@@ -163,6 +186,7 @@ Description=oxe local inference
 ConditionPathExists=$(printf '%s' "$model" | sed 's/%/%%/g')
 
 [Service]
+${pager:+Environment=$pager}
 ExecStart=:$(unit_arg "$prefix/bin/oxe-server") --model $(unit_arg "$model") $args
 MemoryMax=$limit
 MemorySwapMax=0
@@ -180,7 +204,7 @@ shell_escape() {
 }
 
 foreground() {
-    printf 'Run "%s/bin/oxe-server" --model "%s" %s\n' "$(shell_escape "$prefix")" "$(shell_escape "$model")" "$args"
+    printf 'Run %s"%s/bin/oxe-server" --model "%s" %s\n' "${pager:+$pager }" "$(shell_escape "$prefix")" "$(shell_escape "$model")" "$args"
 }
 
 examples() {
@@ -249,8 +273,12 @@ PLIST
     else
         echo '<key>RunAtLoad</key><true/>'
     fi
+    pager_xml=
+    if [ "$label" = eu.oxstack.oxe ] && [ -n "$pager" ]; then
+        pager_xml='<key>OXE_QWEN4_NVME_KV</key><string>auto</string>'
+    fi
     cat <<PLIST
-<key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>$pager_xml</dict>
 <key>StandardOutPath</key><string>$(xml "$logs/$label.log")</string>
 <key>StandardErrorPath</key><string>$(xml "$logs/$label.err.log")</string>
 </dict></plist>
@@ -290,9 +318,14 @@ main() {
     service=yes
     auto_update=yes
     mode=install
+    channel=${OXE_CHANNEL-stable}
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --check|--dry-run) mode=$1 ;;
+            --channel)
+                channel=${2:-}
+                [ -n "$channel" ] || die 'missing channel'
+                shift ;;
             --prefix|--model)
                 [ -n "${2:-}" ] || die "$1 requires a path"
                 if [ "$1" = --prefix ]; then prefix=$2; else model=$2; fi
@@ -304,6 +337,7 @@ main() {
         esac
         shift
     done
+    case "$channel" in stable|dev) ;; *) die 'expected channel stable or dev' ;; esac
     probe
     if [ "$mode" = --check ]; then return; fi
     case "$prefix" in /*) ;; *) prefix=$PWD/$prefix ;; esac
@@ -317,6 +351,13 @@ main() {
     alias=${model##*/}
     alias=$(printf '%s' "${alias%.gguf}" | LC_ALL=C tr -c 'a-zA-Z0-9._-' '_')
     [ -n "$alias" ] || die 'empty model name'
+    pager=
+    if [ "$tier" = 32 ]; then
+        case "$(printf '%s' "$alias" | tr '[:upper:]' '[:lower:]')" in
+            *qwen4*) ctx=262144; pager=OXE_QWEN4_NVME_KV=auto ;;
+            *minicpm5*) ctx=131072 ;;
+        esac
+    fi
     args="--alias $alias --fast-alias $alias:fast --turbo-alias $alias:turbo --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill $npu"
     lib=$prefix/lib/oxe
     units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
@@ -324,7 +365,7 @@ main() {
     agents=$HOME/Library/LaunchAgents
     logs=$HOME/Library/Logs
     if [ "$mode" = --dry-run ]; then
-        printf 'Would verify and install latest release into %s and %s/bin\n' "$lib" "$prefix"
+        printf 'Would verify and install latest %s release into %s and %s/bin\n' "$channel" "$lib" "$prefix"
         if [ "$service" = yes ] && [ "$platform" = linux ]; then write_unit; else foreground; fi
         if [ "$service:$auto_update" = yes:yes ]; then echo 'Schedule oxe update --if-idle every six hours'; fi
         examples

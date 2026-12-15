@@ -131,6 +131,19 @@ fn names_read() -> BTreeMap<String, Vec<String>> {
     }
     let crates = engine_root().join("crates");
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Include braced installer expansions such as ${NAME-default}.
+    let installer = fs::read_to_string(engine_root().join("install.sh")).unwrap();
+    for expansion in installer.split("${").skip(1) {
+        let key = expansion
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap();
+        if is_env_name(key) {
+            map.entry(key.to_owned())
+                .or_default()
+                .push("install.sh".into());
+        }
+    }
     // The graph also reads switches directly, without a Rust wrapper.
     let graph = "qwen4exp/csrc/flash_graph.cpp";
     let source = fs::read_to_string(crates.join(graph)).unwrap();
