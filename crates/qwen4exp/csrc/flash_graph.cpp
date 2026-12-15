@@ -21684,20 +21684,27 @@ int fg_selftest_gdn_verify_slab(int nth) {
         }
     }
 
-    // 2. Tree slab kernel for T = 4, 8, 15, 16 (testing both leaf primary_leaf and internal-node primary_leaf!).
-    for (int T : {4, 8, 15, 16}) {
+    // Keep the fixed forks and exercise reproducible random trees at the
+    // other widths. Compare every truncated prefix with the uncut state.
+    for (int T = 3; T <= 16; ++T) {
+        const bool fixed = T == 4 || T == 8 || T == 15 || T == 16;
         int32_t parent[16];
         int32_t branch_slot[16];
         int child_cnt[16] = {};
         parent[0] = -1;
         for (int t = 1; t < T; ++t) {
-            parent[t] = (t < 4) ? (t - 1) : ((t % 3 == 0) ? (t / 2 - 1) : (t - 1));
+            if (fixed) {
+                parent[t] = (t < 4) ? (t - 1) : ((t % 3 == 0) ? (t / 2 - 1) : (t - 1));
+            } else {
+                rng = rng * 1664525u + 1013904223u;
+                parent[t] = static_cast<int>((rng >> 8) % t);
+            }
             child_cnt[parent[t]]++;
         }
         int nslots = 0;
         for (int t = 0; t < T; ++t) branch_slot[t] = (child_cnt[t] > 0) ? nslots++ : -1;
 
-        for (int prim : {T - 1, 1}) { // T-1 has my_slot == -1; 1 has my_slot >= 0!
+        for (int prim : {T - 1, 1}) { // The last lane is a leaf. Lane one may have descendants.
             std::vector<float> ref_out((size_t) T * S, 0.0f);
             std::vector<float> ref_all((size_t) T * SE, 0.0f);
             for (int t = 0; t < T; ++t) {

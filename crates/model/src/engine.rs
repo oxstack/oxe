@@ -16276,6 +16276,87 @@ mod w5c_tests {
     }
 
     #[test]
+    fn random_tree_logits_and_partial_commits_match_serial_history() {
+        let dir = std::env::temp_dir().join(format!("oxe-random-tree-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mc = dir.join("mini.gguf");
+        let nb = dir.join("nan.gguf");
+        write_minicpm5_6layer_model(&mc);
+        write_nanbeige_mini_model(&nb, false);
+        for path in [mc, nb] {
+            let (plan, ws, pool) = load_test_parts(&path, 1);
+            let make = || {
+                Engine::with_options(
+                    &plan,
+                    &ws,
+                    cfg512(),
+                    EngineOptions {
+                        verify_lanes: 16,
+                        mtp: None,
+                        kv_type: None,
+                    },
+                )
+                .unwrap()
+            };
+            let eng = make();
+            let serial = make();
+            let mut seed = 0x853c_49e6u32;
+            let mut next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed >> 8
+            };
+            for n in 3..=16 {
+                let mut parents = vec![-1];
+                for i in 1..n {
+                    parents.push((next() as usize % i) as i32);
+                }
+                let tokens: Vec<_> = (0..n).map(|_| next() % 63).collect();
+                eng.reset();
+                eng.step(&pool, 7);
+                eng.verify_tree(&pool, &tokens, &parents);
+                let spec = fattn::TreeSpec::from_parents(&parents).unwrap();
+                let commit = next() as usize % n;
+                let mut path = Vec::new();
+                for lane in 0..n {
+                    // Follow parents independently of the attention mask and ancestor table.
+                    let mut chain = vec![lane];
+                    let mut p = parents[lane];
+                    while p >= 0 {
+                        chain.push(p as usize);
+                        p = parents[p as usize];
+                    }
+                    chain.reverse();
+                    assert_eq!(
+                        spec.mask[lane],
+                        chain.iter().fold(0u16, |m, &j| m | (1 << j))
+                    );
+                    serial.reset();
+                    serial.step(&pool, 7);
+                    for &j in &chain {
+                        serial.step(&pool, tokens[j]);
+                    }
+                    assert!(same_bits(eng.logits_lane(lane), serial.logits()));
+                    if lane == commit {
+                        path = chain;
+                    }
+                }
+                eng.commit_tree(&path);
+                serial.reset();
+                serial.step(&pool, 7);
+                for j in path {
+                    serial.step(&pool, tokens[j]);
+                }
+                for t in [13, 19] {
+                    eng.step(&pool, t);
+                    serial.step(&pool, t);
+                    assert!(same_bits(eng.logits(), serial.logits()));
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[expect(clippy::needless_range_loop)]
     fn verify_and_verify_tree_t12_t16_bitwise_minicpm5_and_nanbeige() {
         let dir = std::env::temp_dir().join(format!("oxe-v054-t16-{}", std::process::id()));
