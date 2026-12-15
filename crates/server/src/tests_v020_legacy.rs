@@ -694,3 +694,70 @@ async fn logprobs_zero_reports_the_chosen_tokens_without_candidates() {
         assert_eq!(r["choices"][0]["logprobs"], Json::Null, "{r}");
     }
 }
+
+#[test]
+fn props_background_preload_warms_turn_one() {
+    let (port, _rt) = start(srv(false, &[REPLY], None), None);
+    let host = format!("Host: 127.0.0.1:{port}");
+    fn response((code, headers, body): (u16, String, String)) -> Json {
+        assert_eq!(code, 200, "{body}");
+        if !headers.contains("transfer-encoding: chunked") {
+            return serde_json::from_str(&body).unwrap();
+        }
+        let mut wire = body.as_str();
+        let mut data = String::new();
+        loop {
+            let (hex, rest) = wire.split_once("\r\n").unwrap();
+            let len = usize::from_str_radix(hex, 16).unwrap();
+            if len == 0 {
+                break;
+            }
+            data.push_str(&rest[..len]);
+            wire = &rest[len + 2..];
+        }
+        serde_json::from_str(&data).unwrap()
+    }
+    let props = response(exchange(port, "GET", "/props", &[&host], ""));
+    assert_eq!(props["oxe_hints"]["prefill_only"], true);
+    assert_eq!(props["oxe_hints"]["cache_warming"], true);
+    let mut request = json!({"messages":[{"role":"system","content":"Answer concisely."}],
+        "tools":[{"type":"function","function":{"name":"lookup","description":"Look up a name","parameters":{"type":"object","properties":{}}}}],
+        "max_tokens":0,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}});
+    let post = |request: &Json, background: bool| {
+        let mut headers = vec![
+            host.as_str(),
+            "Content-Type: application/json",
+            "X-Oxe-Session: boot",
+        ];
+        if background {
+            headers.extend([
+                "X-Oxe-Priority: background",
+                "X-Oxe-Snapshot: keep",
+                "X-Oxe-Turn-Kind: prefill",
+            ]);
+        }
+        response(exchange(
+            port,
+            "POST",
+            "/v1/chat/completions",
+            &headers,
+            &request.to_string(),
+        ))
+    };
+    let warm = post(&request, true);
+    let usage = &warm["usage"];
+    assert_eq!(usage["completion_tokens"], 0);
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 0);
+    assert!(usage["prompt_tokens"].as_u64().unwrap() > 0);
+    request["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"user","content":"Hello"}));
+    request["max_tokens"] = json!(4);
+    let first = post(&request, false);
+    assert_eq!(
+        first["usage"]["prompt_tokens_details"]["cached_tokens"], usage["prompt_tokens"],
+        "{first}"
+    );
+    assert!(first["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+}

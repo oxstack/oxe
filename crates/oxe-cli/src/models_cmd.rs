@@ -44,6 +44,7 @@ pub struct ModelConfig {
     pub turbo_alias: Option<String>,
     /// When `true` and `turbo_alias` is `None`, auto-derives `"{id}:turbo"`.
     pub turbo_mode: bool,
+    pub long_ctx_1m: bool,
 }
 
 impl ModelConfig {
@@ -293,6 +294,17 @@ impl Config {
                     )
                 })?,
             };
+            let long_ctx_1m = match table.get("long_ctx_1m") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| format!("models.{id}.long_ctx_1m must be a boolean"))?,
+            };
+            if long_ctx_1m && (kind != "chat" || id.len() > 125) {
+                return Err(format!(
+                    "models.{id}: long_ctx_1m requires a chat model with room for the :1m suffix"
+                ));
+            }
             let audio = matches!(kind, "audio" | "realtime");
             if audio
                 && ((!matches!(model, "dual-ar-fixture-v1" | "s2-q8-fixture-v1")
@@ -326,11 +338,20 @@ impl Config {
                     fast_mode: fast_mode && !audio,
                     turbo_alias,
                     turbo_mode: turbo_mode && !audio,
+                    long_ctx_1m,
                 },
             );
         }
         let mut seen_aliases = std::collections::BTreeSet::new();
         for (id, model) in &cfg.models {
+            if model.long_ctx_1m {
+                let alias = format!("{id}:1m");
+                if cfg.models.contains_key(&alias) || !seen_aliases.insert(alias.clone()) {
+                    return Err(format!(
+                        "models.{id}: {alias} collides with another model id"
+                    ));
+                }
+            }
             if let Some(fa) = model.resolved_fast_alias(id) {
                 if cfg.models.contains_key(&fa) || !seen_aliases.insert(fa.clone()) {
                     return Err(format!(
@@ -405,6 +426,9 @@ impl Config {
             }
             if let Some(turbo_alias) = &model.turbo_alias {
                 table["turbo_alias"] = toml_edit::value(turbo_alias.as_str());
+            }
+            if model.long_ctx_1m {
+                table["long_ctx_1m"] = toml_edit::value(true);
             }
             if !model.turbo_mode {
                 table["turbo_mode"] = toml_edit::value(false);
@@ -750,6 +774,7 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
         },
         fast_alias: None,
         fast_mode: true,
+        long_ctx_1m: false,
         turbo_alias: None,
         turbo_mode: true,
     })
@@ -987,6 +1012,7 @@ fn import_value(value: &Value) -> Result<Config, String> {
                 fast_mode,
                 turbo_alias,
                 turbo_mode,
+                long_ctx_1m: false,
             },
         );
     }

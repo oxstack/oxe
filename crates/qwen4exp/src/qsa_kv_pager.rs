@@ -50,10 +50,6 @@ pub const PAGE_ALIGN: usize = 4096;
 /// Default number of tokens packed per 4 KiB-aligned K+V sector (`4` tokens = `QWEN4_KPOOL`,
 /// `3,328 B -> 4,096 B` single 4 KiB `O_DIRECT` sector for `Q8_0` K / `Q4_0` V).
 pub const DEFAULT_TOKENS_PER_PAGE: usize = QWEN4_KPOOL;
-/// Default bounded RAM hot-page Clock cache budget when NVMe QSA paging is enabled (`256 MiB`).
-pub const DEFAULT_CACHE_BYTES: usize = 256 << 20;
-/// Default auto-activation context threshold (`64K` tokens: normal `<= 64K` contexts stay in RAM).
-pub const AUTO_ACTIVATE_MIN_CTX: usize = 65_536;
 /// Default `io_uring` gather batch depth (`512` sectors × `4 KiB` = `2 MiB` = one full `top-2048`
 /// QSA gather in a single batch, while leaving generous headroom inside default `8 MiB RLIMIT_MEMLOCK`).
 pub const DEFAULT_DMA_BATCH_PAGES: usize = 512;
@@ -77,13 +73,7 @@ const MAX_DMA_BUF_BYTES: usize = 2 << 20;
 
 static NEXT_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Activation policy parsed from `OXE_QWEN4_NVME_KV`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NvmeKvMode {
-    Off,
-    On,
-    Auto,
-}
+pub use gguf::qwen4::{parse_nvme_kv_mode, NvmeKvMode, AUTO_ACTIVATE_MIN_CTX, DEFAULT_CACHE_BYTES};
 
 /// Configuration for [`QsaKvPager`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,27 +169,7 @@ impl QsaKvPagerConfig {
     }
 }
 
-/// Parse `OXE_QWEN4_NVME_KV` (`0`/`off`/unset = Off, `1`/`on`/`true` = On, `auto` = Auto above 64K).
-pub fn parse_nvme_kv_mode(val: Option<&str>) -> NvmeKvMode {
-    match val {
-        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "on" | "yes" => NvmeKvMode::On,
-            "auto" => NvmeKvMode::Auto,
-            _ => NvmeKvMode::Off,
-        },
-        None => NvmeKvMode::Off,
-    }
-}
-
-/// Resolve whether NVMe QSA paging should activate from environment variables and context size.
-///
-/// - Default (all env vars unset): returns `None` (zero overhead, zero behavior change!).
-/// - `OXE_QWEN4_NVME_KV=1` or explicit `page_dir_override`: activates with `OXE_QWEN4_NVME_KV_CACHE_MB`
-///   (default `256 MiB`) and `OXE_QWEN4_KV_PAGE_DIR` (or `page_dir_override`).
-/// - `OXE_QWEN4_NVME_KV=auto`: activates automatically when `n_ctx > 65_536`.
-///   Returns `true` when `path` (or its nearest existing ancestor) resides on a RAM-backed Linux
-///   filesystem (`tmpfs` or `ramfs`), where storing a multi-GiB KV paging file would consume RAM
-///   instead of NVMe and risk OOM-killing a `MemorySwapMax=0` server.
+/// Check the nearest existing ancestor to avoid putting the backing file in RAM.
 pub(crate) fn is_ram_backed_fs(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -273,50 +243,31 @@ pub fn config_from_env(
     k_row_bytes: usize,
     v_row_bytes: usize,
     page_dir_override: Option<PathBuf>,
-) -> Option<QsaKvPagerConfig> {
+) -> Result<Option<QsaKvPagerConfig>, String> {
     let mode_val = std::env::var("OXE_QWEN4_NVME_KV").ok();
-    let mode = parse_nvme_kv_mode(mode_val.as_deref());
+    if !parse_nvme_kv_mode(mode_val.as_deref()).active(n_ctx) {
+        return Ok(None);
+    }
     let env_dir = std::env::var("OXE_QWEN4_KV_PAGE_DIR")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let explicit_dir = page_dir_override.or(env_dir);
-    let active = match mode {
-        NvmeKvMode::On => true,
-        NvmeKvMode::Auto => n_ctx > AUTO_ACTIVATE_MIN_CTX,
-        NvmeKvMode::Off => explicit_dir.is_some(),
-    };
-    if !active {
-        return None;
-    }
     let page_dir = match explicit_dir {
-        Some(dir) => {
-            if is_ram_backed_fs(&dir) {
-                eprintln!(
-                    "qwen4-qsa-pager: refusing RAM-backed directory {} (tmpfs/ramfs would defeat KV RAM savings); point OXE_QWEN4_KV_PAGE_DIR at a disk-backed path",
-                    dir.display()
-                );
-                return None;
-            }
-            Some(dir)
+        Some(dir) if is_ram_backed_fs(&dir) => {
+            return Err(format!(
+                "{} is RAM-backed, set OXE_QWEN4_KV_PAGE_DIR to a disk-backed directory",
+                dir.display()
+            ))
         }
-        None => match resolve_default_disk_page_dir() {
-            Some(dir) => Some(dir),
-            None => {
-                eprintln!(
-                    "qwen4-qsa-pager: refusing automatic NVMe paging — no disk-backed default directory found (all candidates are tmpfs/ramfs); set OXE_QWEN4_KV_PAGE_DIR to a disk-backed path"
-                );
-                return None;
-            }
-        },
+        Some(dir) => dir,
+        None => resolve_default_disk_page_dir()
+            .ok_or("no disk-backed QSA directory, set OXE_QWEN4_KV_PAGE_DIR")?,
     };
-    let cache_bytes = std::env::var("OXE_QWEN4_NVME_KV_CACHE_MB")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|mb| mb.max(1) << 20)
-        .unwrap_or(DEFAULT_CACHE_BYTES);
-    Some(QsaKvPagerConfig {
+    let cache_bytes =
+        gguf::qwen4::nvme_cache_bytes(std::env::var("OXE_QWEN4_NVME_KV_CACHE_MB").ok().as_deref());
+    Ok(Some(QsaKvPagerConfig {
         n_layers,
         n_ctx,
         k_row_bytes,
@@ -324,11 +275,11 @@ pub fn config_from_env(
         tokens_per_page: DEFAULT_TOKENS_PER_PAGE,
         cache_bytes,
         max_cached_pages: None,
-        page_dir,
+        page_dir: Some(page_dir),
         use_direct_io: true,
         use_io_uring: true,
         dma_batch_pages: DEFAULT_DMA_BATCH_PAGES,
-    })
+    }))
 }
 
 /// Live operational counters for [`QsaKvPager`].
@@ -1994,7 +1945,12 @@ mod tests {
 
     #[test]
     fn v0516_qsa_nvme_pager_unit_roundtrip_truncate_and_fallback() {
-        assert_eq!(parse_nvme_kv_mode(None), NvmeKvMode::Off);
+        assert!(!parse_nvme_kv_mode(None).active(65536));
+        assert_eq!(
+            parse_nvme_kv_mode(None).active(65537),
+            cfg!(target_os = "linux")
+        );
+        assert!(!parse_nvme_kv_mode(Some("off")).active(1048576));
         assert_eq!(parse_nvme_kv_mode(Some("0")), NvmeKvMode::Off);
         assert_eq!(parse_nvme_kv_mode(Some("1")), NvmeKvMode::On);
         assert_eq!(parse_nvme_kv_mode(Some("auto")), NvmeKvMode::Auto);
