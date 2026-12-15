@@ -1022,6 +1022,8 @@ struct Run<'r> {
     /// Persistent output-lane offset (`hidden_tap`, `logits`, `hout`, `argmax`, `cand_val`) for
     /// Wave B of Two-Wave Split-Loop verify so Wave A lanes `0..lane_offset` remain intact.
     lane_offset: usize,
+    /// Copy verification uses all experts and exact conditional head decisions.
+    exact_copy: bool,
     /// Optional multi-slot packed batch metadata (`verify_multi_slot`); `None` for `B=1` (0 overhead).
     multi_slot: Option<&'r MultiSlotRun>,
 }
@@ -5135,6 +5137,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
+            exact_copy: false,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -5327,6 +5330,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
+            exact_copy: false,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -5442,6 +5446,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: Some(d.n_blocks - 1),
             lane_offset: 0,
+            exact_copy: false,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -5896,6 +5901,7 @@ impl<'a> Engine<'a> {
             start_at_layer: Some(d.n_blocks),
             stop_after_layer: None,
             lane_offset,
+            exact_copy: false,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -5973,6 +5979,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            exact_copy: false,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -5999,7 +6006,7 @@ impl<'a> Engine<'a> {
         tokens: &[u32],
         parents: &[i32],
     ) -> [u32; MAX_LANES] {
-        let (out, _) = self.verify_impl(pool, tokens, Some(parents), None);
+        let (out, _) = self.verify_impl(pool, tokens, Some(parents), None, false);
         out
     }
 
@@ -6023,7 +6030,19 @@ impl<'a> Engine<'a> {
             survivals.len(),
             tokens.len()
         );
-        self.verify_impl(pool, tokens, parents, Some(survivals))
+        self.verify_impl(pool, tokens, parents, Some(survivals), false)
+    }
+
+    /// Verify a greedy copy against the full router. Neither the conditional
+    /// head nor the commit walk may cross a mismatched edge.
+    pub fn verify_copy<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        survivals: &[f32],
+    ) -> ([u32; MAX_LANES], usize) {
+        assert_eq!(tokens.len(), survivals.len());
+        self.verify_impl(pool, tokens, None, Some(survivals), true)
     }
 
     /// Exact first layer index (`0..n_layer`) where Mid-Verify Lane Drop shrank `active_lanes`
@@ -6040,6 +6059,7 @@ impl<'a> Engine<'a> {
         tokens: &[u32],
         parents: Option<&[i32]>,
         survivals: Option<&[f32]>,
+        exact_copy: bool,
     ) -> ([u32; MAX_LANES], usize) {
         #[cfg(feature = "f32-reference")]
         assert!(
@@ -6113,6 +6133,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            exact_copy,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -6491,6 +6512,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            exact_copy: false,
             multi_slot: Some(&ms),
         };
         self.dispatch_run(pool, &run);
@@ -6584,6 +6606,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            exact_copy: false,
             multi_slot: None,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
@@ -6626,6 +6649,7 @@ impl<'a> Engine<'a> {
             start_at_layer: None,
             stop_after_layer: None,
             lane_offset: 0,
+            exact_copy: false,
             multi_slot: None,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
@@ -11359,7 +11383,15 @@ impl<'a> Engine<'a> {
     /// When `tss.len() >= 2` and v2 layer-adaptive pruning is active on a middle layer, counts
     /// expert frequency across lanes so shared experts (`freq[e] >= 2`, 0 MB extra DRAM!) are
     /// preserved while singleton tail experts (`freq[e] == 1`) are pruned down to `k_floor`.
-    fn route_all(&self, tss: &mut [ThreadState], l: usize) {
+    fn route_all(&self, tss: &mut [ThreadState], l: usize, exact_copy: bool) {
+        if exact_copy {
+            let k = self.plan.desc.n_expert_used;
+            for (ln, ts) in tss.iter_mut().enumerate() {
+                let sum = self.route_base(ts, l, ln);
+                self.route_finalize(ts, sum, k, k);
+            }
+            return;
+        }
         let nl = tss.len();
         // A fixed budget on a wide router must give a token the same
         // experts in solo decode and in a suffix block. Otherwise a change
@@ -11689,7 +11721,7 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let ne = d.n_embd;
         let nt = ctx.nthreads;
-        self.route_all(tss, l);
+        self.route_all(tss, l, run.exact_copy);
         if tid == 0 {
             if let Some(ms) = run.multi_slot {
                 ms.observe_routes(tss, l);
@@ -12108,7 +12140,7 @@ impl<'a> Engine<'a> {
     ) -> usize {
         let d = &self.plan.desc;
         let lt = self.layer(l).moe();
-        self.route_all(tss, l);
+        self.route_all(tss, l, run.exact_copy);
         if tid == 0 {
             if let Some(ms) = run.multi_slot {
                 ms.observe_routes(tss, l);
@@ -12730,7 +12762,7 @@ impl<'a> Engine<'a> {
             if tid == 0 {
                 let mut need_wave_b = false;
                 let mut cur = 0usize;
-                let relaxed = self.relax_delta > 0.0;
+                let relaxed = !run.exact_copy && self.relax_delta > 0.0;
                 loop {
                     let (pred_id, pred_val) = if relaxed {
                         self.gather_argmax_val(cur)
@@ -12896,6 +12928,7 @@ impl<'a> Engine<'a> {
         let (cand_hits, n_cand_hits, cand_parent_mask) = if (self.relax_delta > 0.0
             || self.fast_loop1_cascade
             || run.stop_after_layer.is_some())
+            && !run.exact_copy
             && !mtp
             && draft.is_none()
             && tss.len() > 1
@@ -13634,6 +13667,7 @@ impl<'a> Engine<'a> {
         let (cand_hits, n_cand_hits, cand_parent_mask) = if (self.relax_delta > 0.0
             || self.fast_loop1_cascade
             || run.stop_after_layer.is_some())
+            && !run.exact_copy
             && run.multi_slot.is_none()
             && tss.len() > 1
         {
@@ -17275,7 +17309,7 @@ mod w5c_tests {
         };
         {
             let all = unsafe { &mut *eng.threads[0].get() };
-            eng.route_all(&mut all[..1], l0);
+            eng.route_all(&mut all[..1], l0, false);
             assert_eq!(all[0].k_eff, 16, "edge layer must stay at full k=16");
         }
 
@@ -17286,7 +17320,7 @@ mod w5c_tests {
         // Single-lane decode: must prune down to `k_mid = 8`!
         {
             let all = unsafe { &mut *eng.threads[0].get() };
-            eng.route_all(&mut all[..1], l0);
+            eng.route_all(&mut all[..1], l0, false);
             assert_eq!(
                 all[0].k_eff, 8,
                 "single-lane middle layer must prune to k_mid=8"
@@ -17322,7 +17356,7 @@ mod w5c_tests {
         }
         {
             let all = unsafe { &mut *eng.threads[0].get() };
-            eng.route_all(&mut all[..2], l0);
+            eng.route_all(&mut all[..2], l0, false);
             assert_eq!(
                 all[0].k_eff, 10,
                 "lane 0 must keep all 10 shared experts and drop all 6 singleton tails"
@@ -17353,10 +17387,14 @@ mod w5c_tests {
         moe_cfg.moe_k_floor = 8;
         eng.set_fast_config_v2(moe_cfg);
         let mut all = std::mem::take(eng.threads[0].get_mut());
-        eng.route_all(&mut all[..1], l0);
+        eng.route_all(&mut all[..1], l0, false);
         let ids = all[0].ids[..8].to_vec();
         let weights = all[0].w[..8].to_vec();
-        eng.route_all(&mut all[..2], l0);
+        eng.route_all(&mut all[..2], l0, true);
+        assert_eq!(all[0].k_eff, 16);
+        assert_eq!(all[1].k_eff, 16);
+        // The next neural step must recover its configured budget and weights.
+        eng.route_all(&mut all[..2], l0, false);
         assert_eq!(all[0].k_eff, 8);
         assert_eq!(all[0].ids[..8], ids);
         assert_eq!(all[0].w[..8], weights);

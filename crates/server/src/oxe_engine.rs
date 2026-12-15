@@ -1321,7 +1321,7 @@ impl OxeEngine {
             } else {
                 d.depth.min(max_verify.saturating_sub(1))
             };
-            let live_min_match = if self.eng.is_fast_mode() { 3 } else { 5 };
+            let live_min_match = model::dflash::SAM_MIN_MATCH;
             let Some((copy_src, match_len)) = (if let Some(block) = triple {
                 if sam_k_max < 15 {
                     return false;
@@ -1363,9 +1363,7 @@ impl OxeEngine {
             let vteam =
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
-            let (g, active) = self
-                .eng
-                .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
+            let (g, active) = self.eng.verify_copy(vteam, &vt[..n], &surv[..n]);
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
@@ -1462,7 +1460,7 @@ impl OxeEngine {
             } else {
                 d.depth.min(max_verify.saturating_sub(1))
             };
-            let live_min_match = if self.eng.is_fast_mode() { 3 } else { 5 };
+            let live_min_match = model::dflash::SAM_MIN_MATCH;
             let Some((copy_src, match_len)) = (if let Some(block) = triple {
                 if sam_k_max < 15 {
                     return false;
@@ -1504,9 +1502,7 @@ impl OxeEngine {
             let vteam =
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
-            let (g, active) = self
-                .eng
-                .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
+            let (g, active) = self.eng.verify_copy(vteam, &vt[..n], &surv[..n]);
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
@@ -1627,9 +1623,7 @@ impl OxeEngine {
             let vteam =
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
-            let (g, active) = self
-                .eng
-                .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
+            let (g, active) = self.eng.verify_copy(vteam, &vt[..n], &surv[..n]);
             let a = model::dflash::exact_copy_prefix(&vt[..n], &g[..active]);
             self.eng.commit(a + 1);
             for &tok in &vt[..=a] {
@@ -1654,8 +1648,7 @@ impl OxeEngine {
     /// (zero reload, 0 B extra model RAM) and sync zero-RAM draft hot-vocab prefix caps.
     pub(crate) fn configure_fast_mode_v2(&mut self, cfg: model::engine::FastModeV2Config) {
         self.eng.set_fast_config_v2(cfg);
-        let fast = self.eng.is_fast_mode();
-        let cap = if fast { cfg.fast_vocab_cap } else { 0 };
+        let cap = cfg.fast_vocab_cap;
         if let Some(d) = &mut self.dspark {
             d.model.set_fast_vocab_cap(cap);
         }
@@ -2673,6 +2666,10 @@ impl Engine for OxeEngine {
             && self.eng.verify_nthreads() == 8
             && self.eng.plan.desc.n_expert > 0
     }
+    fn probe_prompt_copy(&self) -> bool {
+        self.eng.plan.desc.n_expert_used >= 16
+            && self.dspark.as_ref().is_some_and(|d| d.sam_enabled)
+    }
     fn set_auto_horizon(&mut self, enabled: bool) {
         if let Some(d) = &mut self.dspark {
             d.horizon = enabled;
@@ -2688,6 +2685,29 @@ impl Engine for OxeEngine {
         }
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
+    }
+    fn set_decode_mode(&mut self, mode: FastMode) {
+        // Loop 1 is already deferred. On long histories the dense target
+        // gains nothing from router pruning and a relaxed neural correction
+        // can invalidate a whole workspace continuation. Limit draft work only.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(cfg) = mode.config() {
+            if cfg.loop1_deferred
+                && self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify)
+                && (self.eng.pos() >= 512 || !cfg.turbo)
+            {
+                self.configure_fast_mode_v2(model::engine::FastModeV2Config {
+                    fast_vocab_cap: if cfg.turbo {
+                        cfg.fast_vocab_cap
+                    } else {
+                        32_768
+                    },
+                    ..model::engine::FastModeV2Config::strict()
+                });
+                return;
+            }
+        }
+        self.set_fast_mode(mode);
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
         if let Some(driver) = &mut self.dflash2 {
@@ -3606,7 +3626,7 @@ impl Engine for OxeEngine {
             let mut buf = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
             let len = build_workspace_sam_tail(sam.tokens(), token, &mut buf);
             let depth = self.eng.verify_lanes().saturating_sub(1);
-            if tree && !self.eng.is_fast_mode() && self.eng.plan.desc.n_recurrent() == 0 {
+            if tree && self.eng.plan.desc.n_recurrent() == 0 {
                 scope.fusion_hints(&self.lexicon, &buf[..len], depth)
             } else {
                 scope.query_tree_branches(&buf[..len], 4, 2, depth)

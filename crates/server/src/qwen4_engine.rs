@@ -3889,7 +3889,6 @@ impl Qwen4Engine {
             && choose.is_none()
             && triple.is_none()
             && self.extent.is_none()
-            && !self.is_fast_mode_active()
             && self.spec_tree.enabled(self.horizon || self.auto_horizon)
             && self
                 .dflash2
@@ -4022,8 +4021,8 @@ impl Qwen4Engine {
                     }
                 });
 
-            let sam_min_match = if fast_active { 3 } else { 5 };
-            let ws_min_match = if fast_active { 4 } else { 6 };
+            let sam_min_match = 5;
+            let ws_min_match = 6;
             let sam_len_matches = df.sam.len() == pos;
             let linear_copy_hit = if let Some(block) = triple {
                 df.sam_draft_buf.clear();
@@ -4765,8 +4764,10 @@ impl Qwen4Engine {
         // Use the same rule for the C++ wave decision and the Rust commit.
         // Copy verification needs neither candidate logits nor a relaxed wave B.
         let exact_copy = used_sam || used_hybrid || used_cheap_tree;
-        let suppress_relax = !need_all_logits && exact_copy && self.fast_relax_delta > 0.0;
-        if suppress_relax {
+        let protect_copy = !need_all_logits && exact_copy && self.is_fast_mode_active();
+        if protect_copy {
+            self.ctx.set_moe_prune_v2(0.0, 0.0, 0, 0, 0);
+            self.ctx.set_qsa_topk(0);
             self.ctx.set_verify_relax_v2(0.0, 0.0, &self.strict_tokens);
         }
         if surv_len > 0 {
@@ -4856,12 +4857,20 @@ impl Qwen4Engine {
                 self.ctx
                     .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
             };
-            if suppress_relax {
+            if protect_copy {
                 self.ctx.set_verify_relax_v2(
                     self.fast_relax_delta,
                     self.fast_gap_lock,
                     &self.strict_tokens,
                 );
+                self.ctx.set_moe_prune_v2(
+                    self.fast_moe_prune_tau,
+                    self.fast_moe_prune_tau_solo,
+                    self.fast_moe_min_k,
+                    self.fast_moe_edge_first,
+                    self.fast_moe_edge_last,
+                );
+                self.ctx.set_qsa_topk(self.fast_qsa_top_k);
             }
             verified.map_err(EngineError)?;
             let na = self.ctx.active_lanes().clamp(1, n);

@@ -86,7 +86,7 @@ const DSPARK_HOT_VOCAB_MIN_OBS: u64 = 16;
 /// Number of base-logit candidates reranked per slot in Top-64 Markov mode.
 const MARKOV_TOP_K: usize = 64;
 /// Minimum suffix match length to trigger O(1) SAM fast-path bypass.
-const SAM_MIN_MATCH: usize = 6;
+pub const SAM_MIN_MATCH: usize = 6;
 /// Minimum available continuation tokens after the matched suffix to trigger SAM bypass.
 const SAM_MIN_AVAIL: usize = 4;
 /// Default minimum SAM / N-gram match length merged into unified best-first verify trees
@@ -10542,7 +10542,7 @@ impl DsparkDriver {
         self.copy_survivals
             .fill_survivals(source, match_len, k, &mut surv[..n]);
         let vpool = eng.select_verify_team_for(pool, verify_pool, n);
-        let (g, active) = eng.verify_with_survivals(vpool, &vt[..n], None, &surv[..n]);
+        let (g, active) = eng.verify_copy(vpool, &vt[..n], &surv[..n]);
         self.recycler.observe_verify(&vt[..active], &g[..active]);
         self.ouroboros
             .harvest_verify_linear(&vt[..active], &g[..active]);
@@ -10763,15 +10763,13 @@ impl DsparkDriver {
 
         // Sync zero-RAM `:fast` prefix slice cap (`0` = keep full/strict vocab; explicit `>0` caps prefix)
         // BEFORE `observe_tokens` so any misses outside an explicit cap land in `dyn_w`!
-        let fast_mode = eng.is_fast_mode();
-        let fast_cap = if fast_mode { eng.fast_vocab_cap() } else { 0 };
+        let fast_cap = eng.fast_vocab_cap();
         self.model.set_fast_vocab_cap(fast_cap);
         self.model.observe_tokens(&[x]);
 
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
-        let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
-        let fusion = !fast_mode
-            && self.tree_enabled
+        let sam_min_match = SAM_MIN_MATCH;
+        let fusion = self.tree_enabled
             && eng.plan.desc.n_recurrent() == 0
             && self.spec_tree.enabled(self.horizon);
         let sam_k_max = if fusion || self.horizon {
@@ -11252,7 +11250,7 @@ impl DsparkDriver {
         self.model.observe_tokens(&[x]);
 
         // Arm 1: `LinearCopy` (SAM / indent re-anchor / 1-token skip-anchor with empirical survivals!).
-        let sam_min_match = if eng.is_fast_mode() { 3 } else { SAM_MIN_MATCH };
+        let sam_min_match = SAM_MIN_MATCH;
         let copy = self.try_linear_copy_sam(x, p, sam_min_match, k_max, adaptive);
         if adaptive && copy.is_some() {
             self.episodic
@@ -19431,7 +19429,7 @@ impl DFlash2Driver {
             (commit_m - 1, active_l2, dl)
         } else {
             let vpool = eng.select_verify_team_for(pool, verify_pool, n);
-            let (g, active) = eng.verify_with_survivals(vpool, &vt[..n], None, &surv[..n]);
+            let (g, active) = eng.verify_copy(vpool, &vt[..n], &surv[..n]);
             if !self.causal_harvest(eng) {
                 self.recycler.observe_verify(&vt[..active], &g[..active]);
                 self.ouroboros
@@ -19712,21 +19710,15 @@ impl DFlash2Driver {
 
         // Sync zero-RAM `:fast` prefix slice cap (`0` = keep full/strict vocab; explicit `>0` caps prefix)
         // BEFORE `observe_tokens` so any misses outside an explicit cap land in `dyn_w`!
-        let fast_mode = eng.is_fast_mode();
-        let fast_cap = if fast_mode { eng.fast_vocab_cap() } else { 0 };
+        let fast_cap = eng.fast_vocab_cap();
         self.model.set_fast_vocab_cap(fast_cap);
         self.model.observe_tokens(&[x]);
 
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
         // Dense verification has no expert bandwidth savings to offset
         // a rejected short copy. Keep the strict evidence threshold.
-        let sam_min_match = if fast_mode && eng.plan.desc.n_expert > 0 {
-            3
-        } else {
-            SAM_MIN_MATCH
-        };
-        let fusion = !fast_mode
-            && self.tree_enabled
+        let sam_min_match = SAM_MIN_MATCH;
+        let fusion = self.tree_enabled
             && eng.plan.desc.n_recurrent() == 0
             && self.spec_tree.enabled(self.horizon);
         let sam_k_max = if fusion || self.horizon {
