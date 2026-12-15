@@ -1,11 +1,18 @@
 //! Fish S2-Pro causal DAC. All tensors are time-major after loading.
 //! Storage numbers are specific to the SHA-pinned PyTorch ZIP. Read only
 //! uncompressed numeric arrays, never execute or deserialize data.pkl.
+use int8_gemm::Packed;
 use sched::Pool;
 use std::{io, path::Path, sync::Mutex};
 type Row = Vec<f32>;
 const D: usize = 1024;
-pub(crate) struct Dac(Vec<Row>);
+// One-token transformer projections use SDOT. Long convolution
+// batches use the shared SMMLA kernel with a single scale per row.
+enum Weight {
+    Rows(Vec<i8>, Row),
+    Tiles(Packed),
+}
+pub(crate) struct Dac(Vec<Row>, std::collections::HashMap<usize, Weight>);
 #[derive(Default)]
 pub(crate) struct State {
     history: std::collections::HashMap<usize, Row>,
@@ -188,13 +195,105 @@ impl Dac {
             }
             *w = packed;
         }
-        Ok(Self(t))
+        Ok(Self(t, Default::default()))
+    }
+
+    pub(crate) fn accelerate(&mut self) {
+        let widths = [426, 454, 482, 510].map(|i| self.0[i].len());
+        let mut pack = |i: usize, k: usize, tiles: bool| {
+            let w = std::mem::take(&mut self.0[i]);
+            let n = w.len() / k;
+            let weight = if tiles {
+                assert!(n.is_multiple_of(8));
+                Weight::Tiles(Packed::from_f32(&w, n, k, k))
+            } else {
+                let mut bytes = vec![0; w.len()];
+                let scales = w
+                    .chunks_exact(k)
+                    .zip(bytes.chunks_exact_mut(k))
+                    .map(|(x, q)| crate::s2::quantize(x, q))
+                    .collect();
+                Weight::Rows(bytes, scales)
+            };
+            self.1.insert(i, weight);
+        };
+        for i in (349..421).step_by(9) {
+            for j in 0..5 {
+                pack(i + j, if j == 4 { 3 * D } else { D }, false);
+            }
+        }
+        for i in [250, 261] {
+            pack(i, D, false);
+            pack(i + 7, D, false);
+            pack(i + 9, 4 * D, false);
+        }
+        pack(424, 7 * D, false);
+        for (s, width) in widths.into_iter().enumerate() {
+            pack(428 + s * 28, width * 2, s != 0);
+            for j in 0..3 {
+                let i = 432 + s * 28 + j * 8;
+                pack(i, 7 * width, true);
+                pack(i + 4, width, true);
+            }
+        }
+    }
+    fn project(&self, pool: &Pool, x: &[f32], i: usize, k: usize) -> Row {
+        let Some(w) = self.1.get(&i) else {
+            return linear(pool, x, &self.0[i], k);
+        };
+        assert!(x.len().is_multiple_of(k));
+        let m = x.len() / k;
+        match w {
+            Weight::Rows(bytes, scales) => {
+                let n = scales.len();
+                assert_eq!(bytes.len(), n * k);
+                let mut y = vec![0.; m * n];
+                let mut q = vec![0; k];
+                for (input, out) in x.chunks_exact(k).zip(y.chunks_exact_mut(n)) {
+                    let scale = crate::s2::quantize(input, &mut q);
+                    let step = n.div_ceil(pool.nthreads());
+                    let parts: Vec<_> = out.chunks_mut(step).map(Mutex::new).collect();
+                    pool.run(|ctx| {
+                        if let Some(part) = parts.get(ctx.tid) {
+                            let start = step * ctx.tid;
+                            for (j, a) in part.lock().unwrap().iter_mut().enumerate() {
+                                let r = start + j;
+                                *a = crate::s2::dot(&q, &bytes[r * k..(r + 1) * k]) as f32
+                                    * scale
+                                    * scales[r];
+                            }
+                        }
+                    });
+                }
+                y
+            }
+            Weight::Tiles(w) => {
+                assert_eq!(k, w.k());
+                assert!(m.is_multiple_of(8));
+                let n = w.n();
+                let mut y = vec![0.; m * n];
+                let step = m.div_ceil(pool.nthreads()).next_multiple_of(8);
+                let parts: Vec<_> = y.chunks_mut(step * n).map(Mutex::new).collect();
+                pool.run(|ctx| {
+                    if let Some(part) = parts.get(ctx.tid) {
+                        let start = ctx.tid * step;
+                        let end = m.min(start + step);
+                        let a = Packed::from_f32(&x[start * k..end * k], end - start, k, k);
+                        let mut dst = part.lock().unwrap();
+                        for (g, out) in dst.chunks_exact_mut(8 * n).enumerate() {
+                            int8_gemm::gemm_rows1(&a, w, g, 0..w.groups(), out, n);
+                        }
+                    }
+                });
+                y
+            }
+        }
     }
 
     fn post(&self, pool: &Pool, state: &mut State, mut x: Row) -> Row {
         let t = &self.0;
         for i in (349..421).step_by(9) {
-            let mut qkv = linear(pool, &norm(&x, &t[i + 6], false), &t[i], D);
+            let mut qkv = self.project(pool, &norm(&x, &t[i + 6], false), i, D);
             for head in qkv[..2 * D].as_chunks_mut::<64>().0 {
                 for (pair, cs) in head
                     .as_chunks_mut::<2>()
@@ -238,19 +337,19 @@ impl Dac {
             }
             for ((a, v), g) in x
                 .iter_mut()
-                .zip(linear(pool, &y, &t[i + 1], D))
+                .zip(self.project(pool, &y, i + 1, D))
                 .zip(&t[i + 7])
             {
                 *a += v * g;
             }
             let z = norm(&x, &t[i + 5], false);
-            let mut gate = linear(pool, &z, &t[i + 2], D);
-            for (v, b) in gate.iter_mut().zip(linear(pool, &z, &t[i + 3], D)) {
+            let mut gate = self.project(pool, &z, i + 2, D);
+            for (v, b) in gate.iter_mut().zip(self.project(pool, &z, i + 3, D)) {
                 *v = *v / (1. + (-*v).exp()) * b;
             }
             for ((a, v), g) in x
                 .iter_mut()
-                .zip(linear(pool, &gate, &t[i + 4], 3 * D))
+                .zip(self.project(pool, &gate, i + 4, 3 * D))
                 .zip(&t[i + 8])
             {
                 *a += v * g;
@@ -266,7 +365,7 @@ impl Dac {
         let width = bias.len();
         let k = if residual { 2 * width } else { width };
         let step = stride * width;
-        let raw = linear(pool, x, &t[i], k);
+        let raw = self.project(pool, x, i, k);
         let mut y = if residual {
             let tail = state.history.entry(i).or_insert_with(|| vec![0.; step]);
             let mut y = Vec::with_capacity(raw.len() / 2);
@@ -284,7 +383,11 @@ impl Dac {
 
     fn conv(&self, pool: &Pool, state: &mut State, x: &[f32], i: usize, dilation: usize) -> Row {
         let t = &self.0;
-        let width = t[i + 2].len() / t[i].len() / 7;
+        let width = match self.1.get(&(i + 2)) {
+            Some(Weight::Tiles(w)) => w.k() / 7,
+            Some(Weight::Rows(w, _)) => w.len() / t[i].len() / 7,
+            None => t[i + 2].len() / t[i].len() / 7,
+        };
         let pad = 6 * dilation * width;
         let buf = state.history.entry(i).or_insert_with(|| vec![0.; pad]);
         buf.extend_from_slice(x);
@@ -297,7 +400,7 @@ impl Dac {
         }
         buf.copy_within(x.len().., 0);
         buf.truncate(pad);
-        let mut y = linear(pool, &cols, &t[i + 2], 7 * width);
+        let mut y = self.project(pool, &cols, i + 2, 7 * width);
         add(&mut y, &t[i]);
         y
     }
@@ -305,10 +408,18 @@ impl Dac {
     pub(crate) fn frame(&self, pool: &Pool, state: &mut State, codes: [usize; 10]) -> Row {
         let t = &self.0;
         let mut x = vec![0.; D];
-        for (b, c) in codes.into_iter().enumerate() {
+        for (b, c) in codes
+            .into_iter()
+            .take(if self.1.is_empty() {
+                10
+            } else {
+                crate::s2::Q4_BOOKS
+            })
+            .enumerate()
+        {
             let i = 161 + 7 * b;
             let start = c.min(t[i + 3].len() / 8 - 1) * 8;
-            let mut e = linear(pool, &t[i + 3][start..start + 8], &t[i + 2], 8);
+            let mut e = self.project(pool, &t[i + 3][start..start + 8], i + 2, 8);
             add(&mut e, &t[i]);
             add(&mut x, &e);
         }
@@ -329,12 +440,12 @@ impl Dac {
                 }
                 z = norm(&z, &t[i + 5], true);
                 add(&mut z, &t[i + 6]);
-                z = linear(pool, &z, &t[i + 7], D);
+                z = self.project(pool, &z, i + 7, D);
                 add(&mut z, &t[i + 8]);
                 for v in &mut z {
                     *v *= 0.5 * (1. + libm::erff(*v * std::f32::consts::FRAC_1_SQRT_2));
                 }
-                z = linear(pool, &z, &t[i + 9], 4 * D);
+                z = self.project(pool, &z, i + 9, 4 * D);
                 add(&mut z, &t[i + 10]);
                 for ((v, b), g) in row.iter_mut().zip(z).zip(&t[i + 2]) {
                     *v += b * g;
@@ -350,7 +461,7 @@ impl Dac {
             for (j, dilation) in [1, 3, 9].into_iter().enumerate() {
                 let a = i + 4 + j * 8;
                 let z = self.conv(pool, state, &snake(x.clone(), &t[a]), a + 1, dilation);
-                let mut y = linear(pool, &snake(z, &t[a + 4]), &t[a + 7], t[a + 5].len());
+                let mut y = self.project(pool, &snake(z, &t[a + 4]), a + 7, t[a + 5].len());
                 add(&mut y, &t[a + 5]);
                 add(&mut x, &y);
             }
@@ -366,6 +477,27 @@ impl Dac {
 mod tests {
     use super::*;
 
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn packed_convolution() {
+        if !std::arch::is_aarch64_feature_detected!("i8mm") {
+            return;
+        }
+        let cpus = sched::online_allowed_cpus();
+        let pool = Pool::new(&cpus[..cpus.len().min(3)], std::time::Duration::ZERO).unwrap();
+        let w: Row = (0..16 * 64).map(|i| (i % 7) as f32 - 3.).collect();
+        let x: Row = (0..40 * 64).map(|i| (i % 5) as f32 - 2.).collect();
+        let expected = linear(&pool, &x, &w, 64);
+        let dac = Dac(
+            vec![vec![]],
+            [(0, Weight::Tiles(Packed::from_f32(&w, 16, 64, 64)))].into(),
+        );
+        let actual = dac.project(&pool, &x, 0, 64);
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert!((a - b).abs() < 0.3);
+        }
+    }
     #[test]
     fn split_matches_contiguous() {
         // Two-tap overlap and a dilated causal convolution across boundaries.
@@ -379,7 +511,7 @@ mod tests {
         t[428] = vec![1., 0., 0., 1., 2., 0., 0., 2.];
         t[422] = vec![0.];
         t[424] = vec![1.; 7];
-        let dac = Dac(t);
+        let dac = Dac(t, Default::default());
         let decode = |state: &mut State, x: &[f32]| {
             let up = dac.upsample(&pool, state, x, 428, 2);
             dac.conv(&pool, state, &up, 422, 3)
