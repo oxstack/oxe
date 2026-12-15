@@ -155,6 +155,14 @@ exact match fails. On resident Apple Silicon Nanbeige, both tiers limit
 draft vocabulary work and keep exact target decisions. Strict requests
 cannot reuse approximate decode KV beyond the first affected position.
 
+For greedy DSpark requests with SAM enabled, at least 16 routed experts
+and at least 256 prompt tokens, a prompt echo or verified copy during
+the opening probe keeps full verification through at least 256 generated
+tokens. This helps replay edits with long
+explanations. An unrelated reply that echoes the question may also lose
+some pruning speed. The [Yoga replay study](lab-notes/V072-CROSS-SILICON-ASM.md)
+compares cold and warm requests.
+
 For code, arithmetic or tool calls where exact target behavior matters,
 use strict. Token locks limit substitutions but cannot guarantee valid JSON
 or correct arguments. Validate tool arguments before use. Compare rates on

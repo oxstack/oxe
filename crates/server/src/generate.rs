@@ -4687,19 +4687,21 @@ impl<E: Engine> Worker<E> {
                             // Keep the same verifier through gaps in a copy (renames,
                             // indentation, etc.). Switching back to a pruned target at
                             // every gap can invalidate the rest of a warm replay.
-                            if copy_before.is_some()
+                            let verified_copy = copy_before.is_some()
                                 && result.as_ref().is_some_and(|(extra, _)| extra.len() >= 4)
-                                && copy_before != self.engine.neural_copy_rounds()
-                            {
+                                && copy_before != self.engine.neural_copy_rounds();
+                            let opening_echo = run.copy_until == COPY_PROBE
+                                && run.n_decoded >= COPY_PROBE
+                                && echoes_prompt(&self.cache.tokens, &run.tokens);
+                            if verified_copy || opening_echo {
                                 if run.copy_until == 0 {
                                     self.engine.set_decode_mode(FastMode::Strict);
                                 }
-                                run.copy_until = run.n_decoded.saturating_add(64);
-                            } else if run.copy_until == COPY_PROBE
-                                && run.n_decoded >= COPY_PROBE
-                                && echoes_prompt(&self.cache.tokens, &run.tokens)
-                            {
-                                run.copy_until = run.n_decoded.saturating_add(64);
+                                run.copy_until = copy_deadline(
+                                    run.copy_until,
+                                    run.n_decoded,
+                                    self.engine.probe_prompt_copy(),
+                                );
                             } else if run.copy_until != 0 && run.n_decoded >= run.copy_until {
                                 run.copy_until = 0;
                                 self.engine.set_decode_mode(p.fast_mode);
@@ -4936,6 +4938,19 @@ impl<E: Engine> Worker<E> {
 
 const COPY_PROBE: usize = 16;
 
+// A wide DSpark router can spend more than 64 tokens explaining an edit
+// between the opening echo and the source copy. Protect the opening
+// only on positive evidence while the initial KV is still exact.
+// Later SAM hits can extend the deadline but must never shorten it.
+fn copy_deadline(previous: usize, decoded: usize, wide: bool) -> usize {
+    let next = previous.max(decoded.saturating_add(64));
+    if wide && previous == COPY_PROBE {
+        next.max(256)
+    } else {
+        next
+    }
+}
+
 // Only probe the opening of the response and a bounded prompt prefix.
 // Exclude the generated suffix already appended to the live cache.
 fn echoes_prompt(cache: &[Token], generated: &[Token]) -> bool {
@@ -5145,6 +5160,17 @@ mod v055_ttft_tests {
             &[1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6]
         ));
         assert!(!echoes_prompt(&echo, &[]));
+    }
+
+    #[test]
+    fn wide_opening_copy_bridges_explanation_without_extending_late_hits() {
+        let first = copy_deadline(COPY_PROBE, 17, true);
+        assert_eq!(first, 256);
+        assert_eq!(copy_deadline(first, 40, true), first);
+        assert_eq!(copy_deadline(first, 240, true), 304);
+        assert_eq!(copy_deadline(COPY_PROBE, 17, false), 81);
+        assert_eq!(copy_deadline(0, 21, true), 85);
+        assert_eq!(copy_deadline(0, usize::MAX, true), usize::MAX);
     }
 
     #[test]
