@@ -260,7 +260,7 @@ fn drop_sends_sigterm_grace_before_sigkill() {
     cfg.arguments = vec![
         "-I".into(),
         "-c".into(),
-        "import signal,sys; signal.signal(signal.SIGTERM, lambda *_: (open(sys.argv[2], 'x').close(), sys.exit(0))); open(sys.argv[1], 'x').close(); signal.pause()".into(),
+        "import signal,sys,time; signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.6), open(sys.argv[2], 'x').close(), sys.exit(0))); open(sys.argv[1], 'x').close(); signal.pause()".into(),
         ready.clone().into_os_string(),
         done.clone().into_os_string(),
     ];
@@ -315,8 +315,7 @@ fn drop_escalates_to_sigkill_when_child_ignores_sigterm() {
     let started = Instant::now();
     drop(s);
     assert!(
-        started.elapsed() >= Duration::from_millis(300)
-            && started.elapsed() < Duration::from_secs(3),
+        started.elapsed() >= Duration::from_secs(2) && started.elapsed() < Duration::from_secs(3),
         "Drop grace window out of bounds: {:?}",
         started.elapsed()
     );

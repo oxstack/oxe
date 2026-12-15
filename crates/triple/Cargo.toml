@@ -8,7 +8,6 @@ publish = false
 
 [dependencies]
 oxe-gpu = { path = "../gpu", features = ["suffix"] }
-libc = "0.2"
 gguf = { path = "../gguf" }
 model = { path = "../model", features = ["npu-device"] }
 kernels-sys = { path = "../kernels-sys" }

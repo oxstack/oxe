@@ -4,7 +4,7 @@ The engine reads its environment once, at start (or at engine construction), unl
 
 The [three-pass M4 Pro tier run](lab-notes/V071-MONOTONIC-FAST-TURBO.md) used `OXE_METAL=auto`, `OXE_BATCH_MAX_SEQS=1` and Qwen4 `OXE_PREWARM=1` with the speculation overrides unset. MiniCPM5 summary medians were 74.9 / 100.5 / 101.8 tok/s in strict / fast / turbo order. 5/16 rows were ordered across all three tiers.
 
-This page is checked by `crates/gguf/tests/env_documented.rs`: every `OXE_*`, `OXF_*` and `OXI_*` name that non-test source in `crates/*/src` or a `build.rs` reads as a string literal, or that `install.sh` expands with braces, needs a row here, and every row (except class `test`) needs such a reader. Class `test` rows must still appear in some `.rs` file.
+This page is checked by `crates/gguf/tests/env_documented.rs`: every `OXE_*`, `OXF_*`, `OXI_*` and `OXN_*` name that non-test source in `crates/*/src` or a `build.rs` reads as a string literal, that the Qwen4 graph or FastRPC host reads with `getenv`, or that `install.sh` expands with braces, needs a row here, and every row (except class `test`) needs such a reader. Class `test` rows must still appear in some `.rs` file.
 
 Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (performance knob with a safe default; diagnostic switches that only add log output are listed here too), `experiment` (A/B switch between code paths), `test` (only tests, benches or fixtures read it), `build` (read or set by `build.rs`). "Read in" paths are relative to `crates/`. Most server rows are also set by a command line flag of the same meaning: the flag writes the variable before the engine starts, so a flag wins over an inherited variable.
 
@@ -176,7 +176,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_TRIPLE_SILICON` | model/src/triple.rs, model/src/hyperdrive.rs, qwen4exp/src/triple.rs, triple/src/main.rs | `auto` (default), `on`, `off` | With the [hyperdrive feature](lab-notes/HYPERDRIVE-TRIPLE-SILICON-ENGINE.md), only `on` enables attended in-process mixed-dot target tiles. For large packed projections see [asynchronous dense prefill](lab-notes/X-ELITE-ASYNC-ADRENO-PREFILL.md). This includes [Qwen4 overflow gates and vocabulary strips](lab-notes/HYPERDRIVE-QWEN4-TRIPLE-SILICON.md) when built with flash and hyperdrive. Auto leaves these tiles on CPU pending hardware qualification. Strict greedy 16-lane suffix drafting with the optional sibling `oxe-triple`. Auto requires conflicting continuations. On also permits unambiguous copies. Both require an attended device installation, zero cgroup swap allowance and 1 GiB available headroom (2 GiB below 112 MiB CmaFree). Off skips device checks. See [deployment and evidence](lab-notes/TRIPLE-SILICON-PROD.md). The standalone T5-E benchmark still uses `1`. | option |
 | `OXE_TRIPLE_GPU` | model/src/triple.rs, triple/src/strict/suffix.rs | `auto` (default), `staged`, `f16` | Suffix proposals only. Auto selects signed INT8 via packed mixed dot when Vulkan 1.3 reports mixed acceleration without signed acceleration. It tries the immutable Hexagon system-heap DMA-BUF first. Staged skips sharing. Both fall back to the existing FP16 ensemble. Use f16 for a control. Target verification and KV remain unchanged. | tuning |
 | `OXE_TRIPLE_AUDIT` | server/src/generate.rs, server/src/oxe_engine.rs, model/src/hyperdrive.rs, qwen4exp/src/npu_prefill.rs, metal/src/lib.rs | `1` enables, default off | Hash every strict plain greedy prediction row as little-endian f32 with SHA-256. On Apple Silicon, log the first successful FMOPA router and each Metal submission type. The standalone Metal DFlash2 example also compares committed rows to CPU replay. Forces full rows and logs the digest. Both engines also log cumulative NPU timings and cycle counts. With OXE_BATCH_PROFILE=1 the oxe engine includes cumulative prefill phase thread-seconds. Hyperdrive also compares every submitted tile with the CPU reference before publication. The helper also reports job count, setup time, worker overlap and peak RSS. Keep off for timing. | experiment |
-| `OXN_Q4K_HMX` | oxn/src/device/probes.rs | `off` (default), `on` | Enable the ignored attended Q4_K projection benchmark only. No effect on inference. | option |
+| `OXN_Q4K_HMX` | oxn/src/device/probes.rs | `off` (default), `on` | Enable the ignored attended Q4_K projection benchmark only. No effect on inference. | test |
 | `OXN_DOORBELL` | npu/oxn/host/oxn_host.c, oxn/src/device/probes.rs | `auto` (default), `off`, `on` | `auto` uses the doorbell on stream-capable AArch64/v73 sessions for MiniCPM5 MoE NPU passes of 2048–3072 tokens and partially resident Qwen4 passes of at least 1024 tokens with Q4_K or IQ4_XS gates and Q5_K down projections. It joins workers before decode and retains 16 KiB per PD. `on` enables persistent dispatch (50 ms idle timeout). `off` and older images use ordinary FastRPC. Also selects the ignored attended doorbell probes. | option |
 | `OXN_ATTENDED` | model/src/triple.rs, npu/oxn/host/oxn_host.c | `1` enables, default off | Permit attended FastRPC sessions. Required for device lookahead in both auto and on modes. | option |
 | `OXE_VK_ATTN` | model/src/vk_attn.rs | `0` disables, `1` forces on, unset defaults to off on Apple Silicon and auto elsewhere | Adreno Vulkan GPU prefill attention offload (`GQA=4..16`, `D=128/256`); `:strict` verify stays on CPU unless `OXE_VK_VERIFY=1` | experiment |
@@ -185,9 +185,9 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_VK_DUAL_UB_PERMILLE` | model/src/engine/prefill.rs | integer `0..=1000` (`0` = 100% CPU, `1000` = 100% GPU); unset: calibrated per arch/cores | DualPipe `uB` (`slot 1`) causal FLOP share (permille) assigned to Adreno GPU vs Oryon CPU | tuning |
 | `OXE_VK_ZEROCOPY` | model/src/vk_attn.rs | `0` disables; `1`/`auto` or unset: on when ICD supports `VK_EXT_external_memory_host` | zero-copy host-pointer Vulkan buffer import in `vk_attn.rs` (falls back to unified staging) | experiment |
 | `OXN_POLL_MODE` | npu/oxn/host/oxn_host.c | `0` disables; `1` or unset: `10000` µs poll window; integer `1..=10000` | enables Linux FastRPC `RPC_POLL_QOS` / `FASTRPC_POLL_MODE` polling (eliminates GLINK IRQ jitter) | tuning |
-| `OXN_WAVE18_READY` | qwen4exp/src/npu_prefill.rs | unset (default), `1` | With full passes enabled, queue the first Qwen4 MoE bank immediately. Merge its partner only if the worker has yet to claim the first bank. | performance |
-| `OXN_WAVE18_FFN` | oxn/src/linear.rs | unset (default), `1` | Experimental private VTCM edge for an already selected W8A8 SwiGLU/down pair with CAP_VTCM_FFN. Independent of Wave 16. No precision or placement change. | performance |
-| `OXN_WAVE16_PASS` | oxn/src/linear.rs | `auto` (default), `on`, `off` | At context creation, auto and on use resident passes up to 256 commands with CAP_BATCH + CAP_FULL_PASS. Older skeletons and off retain legacy batches and individual routed waves. | performance |
+| `OXN_WAVE18_READY` | qwen4exp/src/npu_prefill.rs | unset (default), `1` | With full passes enabled, queue the first Qwen4 MoE bank immediately. Merge its partner only if the worker has yet to claim the first bank. | experiment |
+| `OXN_WAVE18_FFN` | oxn/src/linear.rs | unset (default), `1` | Experimental private VTCM edge for an already selected W8A8 SwiGLU/down pair with CAP_VTCM_FFN. Independent of Wave 16. No precision or placement change. | experiment |
+| `OXN_WAVE16_PASS` | oxn/src/linear.rs | `auto` (default), `on`, `off` | At context creation, auto and on use resident passes up to 256 commands with CAP_BATCH + CAP_FULL_PASS. Older skeletons and off retain legacy batches and individual routed waves. | experiment |
 | `OXN_W8A8` | oxn/src/wfmt.rs, model/src/npu_prefill.rs, qwen4exp/src/npu_prefill.rs, image-dit/src/fast_model.rs | `off`/`0` (default for `:strict`); `auto`, `1`/`3pass`, `2pass`, `nofwht` | enables Wave 5 / Wave 11B 45 TOPS INT8 HMX dense prefill (`OXN_OP_GEMM_W8A8` + `OXN_W8A8_F_SWIGLU`) with FWHT-64 & dynamic per-row INT8 quant; isolated in `arith_id` and `state_id`. Klein fast/turbo `npu_dit` uses safe auto when unset and honors `off` | experiment |
 | `OXN_W4A8_MOE` | oxn/src/wfmt.rs, model/src/npu_prefill.rs, qwen4exp/src/npu_prefill.rs | `off`/`0` (default); `auto`, `1`/`on`/`true` | opt-in Wave 12 Coarse-Scale W4A8 INT8xINT8 HMX MoE (`OXN_MOE_W_W4A8`, `CAP_W4A8_MOE`); default `off` keeps lossless `:strict` Wave 11A `Q4_K`/`Q5_K`/`Q6_K` MoE untouched | experiment |
 | `OXE_WEIGHTS_BACKING` | model/src/weights.rs | `mmap`, `anon`, or `auto`; default `auto` | backing memory strategy for repacked model weight buffers | tuning |
@@ -294,6 +294,40 @@ Read only by tests, ignored tests and benches, never by a serving process.
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_TEST_CTX` | server/src/qwen4_engine.rs | tokens, default 4096 | Qwen4 test context window | test |
+| `OXE_TEST_NGEN` | server/src/qwen4_engine.rs | tokens, default 64 | Qwen4 test generation length | test |
+| `OXE_SKIP_PLAIN` | server/src/qwen4_engine.rs | `1` to skip, unset by default | skip the plain comparison in the Qwen4 test | test |
+| `OXE_TEST_THREADS` | server/src/qwen4_engine.rs, model/src/dflash.rs | integer, default 8 | worker count for Qwen4 and DSpark tests | test |
+| `OXE_TEST_TARGET_GGUF` | model/src/dflash.rs | path, default MiniCPM5 Q4_K_M fixture | target weights for the DSpark test | test |
+| `OXE_TEST_DSPARK_GGUF` | model/src/dflash.rs | path, default MiniCPM5 DSpark fixture | draft weights for the DSpark test | test |
+| `OXE_TEST_N_GEN` | model/src/dflash.rs | tokens, default 96 | DSpark test generation length | test |
+| `OXE_SCHED_EPIPE_CHILD` | sched/src/tests_cli.rs | internal `hook` or `none`, unset in parent | select the broken-pipe test child behavior | test |
+| `OXI_NOISE_DUMPS` | image-flow/src/noise.rs | directory, default local imageflow fixture tree | sd-cli noise reference dumps for bitwise comparison | test |
+| `OXI_PE_HANDOFFS` | image-flow/src/pe.rs | colon-separated directories, required for the ignored test | reference handoffs for positional embedding checks | test |
+| `OXI_VAE_FIXTURE_1024` | image-vae/src/decoder.rs, image-vae/tests/prod_shape.rs | unset by default, set to `1` for both tests | enable the 1024-pixel fixture | test |
+| `OXI_VAE_REPS` | image-vae/tests/prod_shape.rs | integer, default 2 | timed repetitions per decoder variant | test |
+| `OXI_VAE_ARMS` | image-vae/tests/prod_shape.rs | comma-separated indices, default all | select decoder variants | test |
+| `OXI_PEAK_THREADS` | int8-gemm/src/tests.rs | integer, default 12 | workers for the INT8 peak benchmark | test |
+| `OXI_PEAK_SCALE` | int8-gemm/src/tests.rs | multiplier, default 1 | scale work per benchmark case | test |
+| `OXI_PEAK_CASES` | int8-gemm/src/tests.rs | comma-separated indices, default all | select INT8 benchmark cases | test |
+| `OXE_DECPB_LAYERS` | kernels-sys/tests/dec_pb_kbench.rs | integer, default 4 | decode benchmark layer count | test |
+| `OXE_DECPB_NATT` | kernels-sys/tests/dec_pb_kbench.rs | integer, default 10 | attention layer count | test |
+| `OXE_DECPB_NCTX` | kernels-sys/tests/dec_pb_kbench.rs | tokens, default 65536 | context capacity | test |
+| `OXE_DECPB_PB` | kernels-sys/tests/dec_pb_kbench.rs | list, default `256,512,1024` | decode partition sizes | test |
+| `OXE_DECPB_POS` | kernels-sys/tests/dec_pb_kbench.rs | list, default `16384,32768,49152,65536` | decode positions | test |
+| `OXE_DECPB_REPS` | kernels-sys/tests/dec_pb_kbench.rs | integer, default 8 | benchmark repetitions | test |
+| `OXE_DECPB_THREADS` | kernels-sys/tests/dec_pb_kbench.rs | list, default `8` | worker counts | test |
+| `OXE_PFBENCH_THREADS` | model/tests/pfattn_kbench.rs | integer, default 12 | prefill attention benchmark workers | test |
+| `OXE_PFBENCH_CPUS` | model/tests/pfattn_kbench.rs | CPU list, automatic by default | pin benchmark workers | test |
+| `OXE_PFBENCH_DEPTH` | model/tests/pfattn_kbench.rs | token counts, default `32768,65536,131072` or first two for PFG | cached prefix lengths | test |
+| `OXE_PFBENCH_APPEND` | model/tests/pfattn_kbench.rs | token counts, default `512,2048,8192` or `2048` for PFG | appended prompt lengths | test |
+| `OXE_PFBENCH_BLOCKS` | model/tests/pfattn_kbench.rs | integer, default 24 | sampled PFG blocks | test |
+| `OXE_PFBENCH_UNITS` | model/tests/pfattn_kbench.rs | integer, default 96 | sampled append units | test |
+| `OXE_PFBENCH_REPS` | model/tests/pfattn_kbench.rs | integer, default 3 | benchmark repetitions | test |
+| `OXE_PFBENCH_OLD` | model/tests/pfattn_kbench.rs | `0` to disable, enabled by default | include the tiled baseline | test |
+| `OXE_PFBENCH_FA2X` | model/tests/pfattn_kbench.rs | `0` to disable, enabled by default | include FA2X in the PFG comparison | test |
+| `OXE_PFBENCH_X` | model/tests/pfattn_kbench.rs | comma-separated `fold:ch`, default `8:128,16:128,8:256` | FA2X parameter sweep | test |
+| `OXE_PFBENCH_G` | model/tests/pfattn_kbench.rs | comma-separated `fq:fp:ch:tb:mk`, default built-in sweep | PFG tile and microkernel choices | test |
 | `OXE_MODEL_QWEN4` | server/src/tests_qwen4_strict_gate.rs, server/src/qwen4_engine.rs | path to the first target GGUF shard | Qwen4 real-model parity tests | test |
 | `OXE_TEST_QWEN4_REPLAY` | server/src/tests_qwen4_strict_gate.rs | internal JSON tuple of ubatch, speculative flag and full-logit flag | passed by the Qwen4 replay parent to one child only | test |
 | `OXE_TEST_MODEL` | server/src/tests.rs | path to a model GGUF | model for server tests that need one | test |

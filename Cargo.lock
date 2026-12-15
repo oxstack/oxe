@@ -746,6 +746,7 @@ dependencies = [
  "sched",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1076,6 +1077,7 @@ dependencies = [
  "server",
  "sha2",
  "tar",
+ "tempfile",
  "tokenizer",
  "tokio",
  "toml_edit",
@@ -1272,6 +1274,7 @@ dependencies = [
  "sched",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokenizer",
 ]
 

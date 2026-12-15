@@ -45,6 +45,7 @@ struct Report {
 
 fn command(name: &str, args: &[&str]) -> Option<String> {
     // A stalled user bus or graphics driver must not hang the report.
+    let deadline = Instant::now() + Duration::from_millis(150);
     let mut child = Command::new(name)
         .args(args)
         .stdin(Stdio::null())
@@ -53,19 +54,22 @@ fn command(name: &str, args: &[&str]) -> Option<String> {
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut output = String::new();
-        stdout.take(512 << 10).read_to_string(&mut output).ok()?;
-        Some(output.trim().to_owned())
+        if stdout.take(512 << 10).read_to_string(&mut output).is_ok() {
+            let _ = tx.send(output.trim().to_owned());
+        }
     });
-    let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return reader.join().ok()?,
-            Ok(Some(_)) => return None,
-            Ok(None) if start.elapsed() < Duration::from_millis(150) => {
-                std::thread::sleep(Duration::from_millis(3))
+            Ok(Some(status)) if status.success() => {
+                return rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .ok()
             }
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(3)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -445,6 +449,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_stdout_cannot_extend_command_deadline() {
+        let start = Instant::now();
+        assert_eq!(command("sh", &["-c", "sleep 2 & echo done"]), None);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(command("echo", &["done"]).as_deref(), Some("done"));
+    }
+
     #[test]
     fn offline_report_formats() {
         let r = Report {

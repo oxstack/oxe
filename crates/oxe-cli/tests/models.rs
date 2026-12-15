@@ -226,6 +226,27 @@ fn import_oxa_dry_run_prints_but_writes_nothing() {
     );
     assert!(String::from_utf8_lossy(&dry.stdout).contains("[models.m]"));
     assert!(!config.exists(), "a dry run must not write the config");
+
+    // Importing m would make its implicit fast alias collide with the existing model.
+    let original = "[models.'m:fast']\nkind='image'\nmodel='/srv/art.json'\n";
+    std::fs::write(&config, original).unwrap();
+    for dry in [true, false] {
+        let mut args = vec![
+            "import-oxa",
+            "--from",
+            source.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+        ];
+        if dry {
+            args.push("--dry-run");
+        }
+        let rejected = oxe(&dir, &args);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("collides"));
+        assert!(rejected.stdout.is_empty());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    }
     std::fs::remove_dir_all(dir).ok();
 }
 

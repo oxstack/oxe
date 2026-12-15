@@ -121,7 +121,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 #[test]
 fn f87_per_token_and_batched_expert_ops_are_bitwise_equal() {
     const NE: usize = 64;
-    let Some((mut st, dir)) = synth_stream("f87", NE, 160) else {
+    let Some((dir, mut st)) = synth_stream("f87", NE, 160) else {
         return;
     };
     let cap = st.per_token_cap();
@@ -156,7 +156,7 @@ fn f87_per_token_and_batched_expert_ops_are_bitwise_equal() {
     }
     eprintln!("F87 expert ops: per-token == batched, bitwise, at widths 1..={cap} x 4 batched variants ({checked} checks)");
     drop(st);
-    std::fs::remove_dir_all(&dir).ok();
+    drop(dir);
 }
 
 /// F87, dense matmuls (evidence; ggml's mul_mat is the known width-dependent component, flash_split_test.inc): the
@@ -218,7 +218,7 @@ fn f123_protect_hot_keeps_hot_residents_same_reads_same_bits() {
     let hot_used: Vec<i32> = (0..10).filter(|e| used.contains(e)).collect();
     let mut rows = Vec::new();
     for (name, protect) in [("order1", false), ("order1+protect", true)] {
-        let Some((mut st, dir)) = synth_stream(&format!("f123p-{name}"), NE, Q) else {
+        let Some((dir, mut st)) = synth_stream(&format!("f123p-{name}"), NE, Q) else {
             return;
         };
         st.cache.policy = crate::cache::Policy::Lfu;
@@ -246,7 +246,7 @@ fn f123_protect_hot_keeps_hot_residents_same_reads_same_bits() {
         eprintln!("F123 {name}: op reads {reads} experts; hot experts used by the op {} (resident + count >= 2 before: {hot_before}); resident after the op {kept}; protected {protected}", hot_used.len());
         rows.push((reads, kept, protected, hot_before, bits(&out)));
         drop(st);
-        std::fs::remove_dir_all(&dir).ok();
+        drop(dir);
     }
     let (o1, pr) = (&rows[0], &rows[1]);
     assert!(o1.4 == pr.4, "protection changed the op's output bits");
@@ -278,7 +278,7 @@ fn f123_protect_hot_keeps_hot_residents_same_reads_same_bits() {
 /// non-overflowing op protects nothing.
 #[test]
 fn f123_protect_hot_only_in_overflowing_order1_ops() {
-    let Some((mut st, dir)) = synth_stream("f123p-small", 120, 40) else {
+    let Some((dir, mut st)) = synth_stream("f123p-small", 120, 40) else {
         return;
     };
     st.cache.policy = crate::cache::Policy::Lfu;
@@ -304,7 +304,7 @@ fn f123_protect_hot_only_in_overflowing_order1_ops() {
         "pf_order off: the switch is inert"
     );
     drop(st);
-    std::fs::remove_dir_all(&dir).ok();
+    drop(dir);
 }
 
 /// F127-3: the decision carries the controller's guard mode; F118 terms pinned (16 GiB at 16K needs 26.125 GiB).

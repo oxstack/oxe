@@ -1094,7 +1094,7 @@ impl DFlash2HotVocab {
     }
 
     #[inline]
-    #[allow(dead_code)]
+    #[cfg(test)]
     fn dyn_union_len(&self) -> usize {
         self.dyn_union.len()
     }

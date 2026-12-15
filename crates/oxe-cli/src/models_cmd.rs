@@ -447,13 +447,47 @@ impl Config {
         doc.to_string()
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        std::fs::write(&self.path, self.to_toml())
-            .map_err(|e| format!("{}: {e}", self.path.display()))
+    fn candidate(&self) -> Result<String, String> {
+        let candidate = self.to_toml();
+        Config::parse(&self.path, &candidate)?;
+        Ok(candidate)
     }
+}
+
+// Lock a stable sibling inode because publication replaces the catalogue inode.
+// Admission and import parsing must finish before entering this transaction.
+fn update_catalogue(
+    path: &Path,
+    edit: impl FnOnce(&mut Config) -> Result<(), String>,
+) -> Result<Config, String> {
+    use std::fs::{self, File};
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let error = |e: std::io::Error| format!("{}: {e}", path.display());
+    fs::create_dir_all(parent).map_err(error)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_added_extension("lock"))
+        .map_err(error)?;
+    lock.lock().map_err(error)?;
+
+    let mut cfg = load_or_empty(path)?;
+    edit(&mut cfg)?;
+    let candidate = cfg.candidate()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
+    tmp.write_all(candidate.as_bytes()).map_err(error)?;
+    tmp.as_file().sync_all().map_err(error)?;
+    tmp.persist(path).map_err(|e| error(e.error))?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(error)?;
+    Ok(cfg)
 }
 
 fn positive(doc: &toml_edit::DocumentMut, key: &str, default: u64) -> Result<u64, String> {
@@ -532,7 +566,10 @@ pub fn config_home() -> PathBuf {
 }
 
 fn load_or_empty(path: &Path) -> Result<Config, String> {
-    if path.exists() {
+    if path
+        .try_exists()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+    {
         Config::load(path)
     } else {
         Ok(Config::empty(path.to_path_buf()))
@@ -645,7 +682,6 @@ fn add(args: &[String]) -> ! {
             .unwrap_or_else(|| "model".into())
     });
     let path = rest_config(config.as_deref());
-    let mut cfg = load_or_empty(&path).unwrap_or_else(|e| fail(&e));
     let report = admission_report_with_opts(
         &gguf,
         ctx,
@@ -655,17 +691,19 @@ fn add(args: &[String]) -> ! {
     )
     .unwrap_or_else(|e| fail(&e));
     let model = model_from_admission(&gguf, &report).unwrap_or_else(|e| fail(&e));
-    if cfg.models.contains_key(&id) {
-        eprintln!("oxe models: replacing existing model {id}");
-    }
     println!(
         "oxe models: {id}: ctx={} arguments={} budget={}",
         model.context_window,
         model.arguments.len(),
         serde_json::to_string(&model.allocation_budget.to_json()).unwrap_or_default()
     );
-    cfg.models.insert(id, model);
-    cfg.save().unwrap_or_else(|e| fail(&e));
+    update_catalogue(&path, |cfg| {
+        if cfg.models.insert(id.clone(), model).is_some() {
+            eprintln!("oxe models: replacing existing model {id}");
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|e| fail(&e));
     println!("oxe models: wrote {}", path.display());
     std::process::exit(0)
 }
@@ -690,14 +728,13 @@ fn rm(args: &[String]) -> ! {
         usage("models rm needs a model id");
     };
     let path = rest_config(config.as_deref());
-    let mut cfg = Config::load(&path).unwrap_or_else(|e| fail(&e));
-    if cfg.models.remove(&id).is_none() {
-        fail(&format!(
-            "model {id} is not configured in {}",
-            path.display()
-        ));
-    }
-    cfg.save().unwrap_or_else(|e| fail(&e));
+    update_catalogue(&path, |cfg| {
+        cfg.models
+            .remove(&id)
+            .ok_or_else(|| format!("model {id} is not configured in {}", path.display()))?;
+        Ok(())
+    })
+    .unwrap_or_else(|e| fail(&e));
     println!("oxe models: removed {id} from {}", path.display());
     std::process::exit(0)
 }
@@ -834,40 +871,44 @@ pub fn run_import_oxa(args: &[String]) -> ! {
         serde_json::from_str(&text).unwrap_or_else(|e| fail(&format!("{}: {e}", from.display())));
     let imported = import_value(&value).unwrap_or_else(|e| fail(&e));
     let path = rest_config(config.as_deref());
-    let mut cfg = load_or_empty(&path).unwrap_or_else(|e| fail(&e));
-    let collisions: Vec<_> = imported
-        .models
-        .keys()
-        .filter(|id| cfg.models.contains_key(*id))
-        .cloned()
-        .collect();
-    if !collisions.is_empty() && !force {
-        fail(&format!(
-            "{} already configures {}; pass --force to overwrite",
-            path.display(),
-            collisions.join(", ")
-        ));
-    }
-    // The default engine stays "oxe-server beside the oxe executable": the source's binary
-    // path is another machine's install location, so it is copied only when asked for.
-    if keep_binary {
-        cfg.binary = imported.binary.or(cfg.binary);
-    }
-    cfg.idle_unload_seconds = imported.idle_unload_seconds;
-    cfg.startup_timeout_seconds = imported.startup_timeout_seconds;
-    cfg.environment = imported.environment;
-    for (id, model) in imported.models {
-        cfg.models.insert(id, model);
-    }
+    let merge = |cfg: &mut Config| {
+        let collisions: Vec<_> = imported
+            .models
+            .keys()
+            .filter(|id| cfg.models.contains_key(*id))
+            .cloned()
+            .collect();
+        if !collisions.is_empty() && !force {
+            return Err(format!(
+                "{} already configures {}; pass --force to overwrite",
+                path.display(),
+                collisions.join(", ")
+            ));
+        }
+        // The default engine stays "oxe-server beside the oxe executable": the source's binary
+        // path is another machine's install location, so it is copied only when asked for.
+        if keep_binary {
+            cfg.binary = imported.binary.or_else(|| cfg.binary.take());
+        }
+        cfg.idle_unload_seconds = imported.idle_unload_seconds;
+        cfg.startup_timeout_seconds = imported.startup_timeout_seconds;
+        cfg.environment = imported.environment;
+        for (id, model) in imported.models {
+            cfg.models.insert(id, model);
+        }
+        Ok(())
+    };
     if dry_run {
-        print!("{}", cfg.to_toml());
+        let mut cfg = load_or_empty(&path).unwrap_or_else(|e| fail(&e));
+        merge(&mut cfg).unwrap_or_else(|e| fail(&e));
+        print!("{}", cfg.candidate().unwrap_or_else(|e| fail(&e)));
         eprintln!(
             "oxe import-oxa: dry run; {} was not modified",
             path.display()
         );
         std::process::exit(0)
     }
-    cfg.save().unwrap_or_else(|e| fail(&e));
+    let cfg = update_catalogue(&path, merge).unwrap_or_else(|e| fail(&e));
     println!(
         "oxe import-oxa: imported {} model(s) from {} into {}",
         cfg.models.len(),
@@ -1046,6 +1087,46 @@ fn fail(message: &str) -> ! {
 #[cfg(test)]
 mod fast_alias_tests {
     use super::*;
+
+    #[test]
+    fn invalid_catalogue_never_replaces_live_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.toml");
+        let original = "[models.art]\nkind='image'\nmodel='/srv/art.json'\n";
+        std::fs::write(&path, original).unwrap();
+        for id in ["bad\nid", "art:strict"] {
+            let result = update_catalogue(&path, |cfg| {
+                cfg.models.insert(id.into(), cfg.models["art"].clone());
+                Ok(())
+            });
+            assert!(result.is_err(), "{id:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn concurrent_catalogue_edits_replace_inode_and_preserve_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.toml");
+        let snapshot = dir.path().join("original");
+        update_catalogue(&path, |_| Ok(())).unwrap();
+        std::fs::hard_link(&path, &snapshot).unwrap();
+        std::thread::scope(|scope| {
+            for id in ["one", "two", "three", "four"] {
+                let path = &path;
+                scope.spawn(move || {
+                    update_catalogue(path, |cfg| {
+                        cfg.environment.insert(id.into(), id.into());
+                        Ok(())
+                    })
+                    .unwrap()
+                });
+            }
+        });
+        assert!(Config::load(&snapshot).unwrap().environment.is_empty());
+        assert_eq!(Config::load(&path).unwrap().environment.len(), 4);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
 
     #[test]
     fn voice_catalog_roundtrip() {
