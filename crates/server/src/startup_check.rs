@@ -1,6 +1,6 @@
 //! Start-up checks of `oxe-server`, run as the first statement of `main` (v0.1.3 lane G):
 //!
-//! - **CPU features** (F-CI4): the release build targets Oryon (`target-cpu=oryon-1`, ggml
+//! - **CPU features** (F-CI4): the Linux release build targets Oryon (`target-cpu=oryon-1`, ggml
 //!   `armv8.6-a+i8mm+bf16+dotprod+fp16`). On a core without one of them the binary used to die
 //!   with SIGILL somewhere in the first kernel; now it stops at start with a clear message
 //!   (exit [`EXIT_CPU`]).
@@ -25,6 +25,9 @@ use std::io::Write;
 pub const EXIT_CPU: i32 = 3;
 
 /// The aarch64 features the release build assumes (rustc and ggml flags).
+#[cfg(target_os = "macos")]
+pub const REQUIRED_CPU_FEATURES: [&str; 2] = ["dotprod", "fp16"];
+#[cfg(not(target_os = "macos"))]
 pub const REQUIRED_CPU_FEATURES: [&str; 4] = ["i8mm", "bf16", "dotprod", "fp16"];
 
 /// Known bits of `OXE_PF_TILES` (model::engine prefill: bits 0..=11).
@@ -123,10 +126,15 @@ pub fn missing_cpu_features(has: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
 
 pub fn cpu_message(missing: &[&str]) -> String {
     format!(
-        "oxe-server: this CPU lacks {} (needed: {}). This build targets Snapdragon X (Oryon, Armv8.6-A); \
+        "oxe-server: this CPU lacks {} (needed: {}). This build targets {}; \
          on this CPU it would crash with an illegal instruction. Use a build for this CPU.",
         missing.join(", "),
-        REQUIRED_CPU_FEATURES.join(", ")
+        REQUIRED_CPU_FEATURES.join(", "),
+        if cfg!(target_os = "macos") {
+            "Apple Silicon (M1 or newer)"
+        } else {
+            "Snapdragon X (Oryon, Armv8.6-A)"
+        }
     )
 }
 
@@ -564,4 +572,16 @@ pub fn flags_not_in_usage(args: &[String], usage: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[test]
+fn m1_baseline_is_sufficient_only_on_macos() {
+    let missing = missing_cpu_features(&|f| matches!(f, "dotprod" | "fp16"));
+    #[cfg(target_os = "macos")]
+    assert!(missing.is_empty());
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(missing, ["i8mm", "bf16"]);
+    for required in ["dotprod", "fp16"] {
+        assert_eq!(missing_cpu_features(&|f| f != required), [required]);
+    }
 }

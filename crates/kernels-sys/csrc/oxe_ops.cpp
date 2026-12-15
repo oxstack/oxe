@@ -1551,7 +1551,7 @@ static inline float oxe_q8_d(const uint8_t * b) {
 
 }  // namespace
 
-#ifdef KERNELS_SYS_WAVE2_ENABLED
+#if defined(KERNELS_SYS_WAVE2_ENABLED) && defined(__ARM_FEATURE_MATMUL_INT8)
 #include "oxe_qk8_asm.inc"
 #endif
 
@@ -1777,7 +1777,7 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                     }
                 }
             }
-#ifdef OXE_W4_KV
+#if defined(OXE_W4_KV) && defined(__ARM_FEATURE_MATMUL_INT8)
             if (nr == 4 && ox == 1 && cg_cnt % 2 == 0 && cg_base + cg_cnt <= ny / 4) {
                 for (int cg = 0; cg < cg_cnt; cg += 2) {
                     oxe_w4_qk8(nb, xr[0], xs, y_qs[cg * nb], y_dy[cg * nb],
@@ -1827,7 +1827,7 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                     float32x4_t acc10 = zf, acc11 = zf;
                     float32x4_t acc20 = zf, acc21 = zf;
                     float32x4_t acc30 = zf, acc31 = zf;
-#ifdef KERNELS_SYS_WAVE2_ENABLED
+#if defined(KERNELS_SYS_WAVE2_ENABLED) && defined(__ARM_FEATURE_MATMUL_INT8)
                     oxe_qk8<true>(nb, x01_buf, x23_buf, x_dx, nullptr,
                         y_qs[cg * nb], y_qs[(cg + 1) * nb], y_dy[cg * nb], y_dy[(cg + 1) * nb],
                         acc00, acc01, acc10, acc11, acc20, acc21, acc30, acc31);
@@ -1939,7 +1939,7 @@ static void __attribute__((noinline)) oxe_dot_q8_tile_hoist_smmla(int nb, const 
                 float32x4_t acc10 = zf, acc11 = zf;
                 float32x4_t acc20 = zf, acc21 = zf;
                 float32x4_t acc30 = zf, acc31 = zf;
-#ifdef KERNELS_SYS_WAVE2_ENABLED
+#if defined(KERNELS_SYS_WAVE2_ENABLED) && defined(__ARM_FEATURE_MATMUL_INT8)
                 oxe_qk8<false>(nb, xr[0], xr[1], xr[2], xr[3],
                     y_qs[cg * nb], y_qs[(cg + 1) * nb], y_dy[cg * nb], y_dy[(cg + 1) * nb],
                     acc00, acc01, acc10, acc11, acc20, acc21, acc30, acc31);

@@ -3,6 +3,11 @@
 // ggml's repack_<t>_to_<t>_8_bl (minus the ggml_tensor plumbing), and adds small helpers
 // used by the M0 timing runner.
 #include <cstdio>
+#ifdef M1_PACKED_TILES
+// Retain the packed GEMV-order folds. dotprod.h supplies both matrix
+// intrinsics using SDOT, without enabling the ISA extension in Clang.
+#define __ARM_FEATURE_MATMUL_INT8 1
+#endif
 #include "repack_subset.cpp"
 
 // NR rows interleaved, blocks of QK values, interleave block IB bytes.
@@ -228,3 +233,30 @@ size_t oxe_sizeof_block_q8_Kx4(void) { return sizeof(block_q8_Kx4); }
 
 // ---- verify-lane GEMVs (OD-6b): weights read and unpacked once for 2-4 lanes, bitwise the GEMV per lane
 #include "oxe_vl.inc"
+
+#ifdef M1_PACKED_TILES
+// Preserve the Wave 6 shape contract while using the SDOT lane kernels.
+extern "C" bool oxe_w6_q4k(int n, float *const *s, const void *w, const void *const *a, int m, int nc) {
+    if (!oxe_w6_split_quant() || n <= 0 || n % 512 || n > 2048 || nc <= 0 || nc % 8 || (m != 1 && m != 4)) return false;
+    return oxe_vl_gemv(4, n, s, w, a, m, nc);
+}
+extern "C" bool oxe_w6_q80(int n, float *const *s, const void *w, const void *const *a, int m, int nc) {
+    if (n <= 0 || n % 64 || n > 2048 || nc <= 0 || nc % 4 || (m != 1 && m != 4)) return false;
+    return oxe_vl_gemv(80, n, s, w, a, m, nc);
+}
+#endif
+
+#ifdef M1_WAVE10
+// The fused assembly leaf assumes I8MM even for narrow panels. Reuse the
+// ordinary lane kernels and the same final gate/quantization for each 256 rows.
+extern "C" void oxe_w10_lanes(int type, const void *gate, const void *up, const void *const *a,
+                              float *const *g, float *const *u, void *const *dst, int m, int blocks) {
+    const OxeGateUp gu{blocks, up, u, dst};
+    const size_t stride = 32 * 8 * (type == 4 ? sizeof(block_q4_Kx8) : sizeof(block_q6_Kx8));
+    for (int i = 0; i < blocks; ++i) {
+        oxe_vl_gemv(type, 2048, g, static_cast<const uint8_t *>(gate) + i * stride, a, m, 256);
+        oxe_vl_gemv(type, 2048, u, static_cast<const uint8_t *>(up) + i * stride, a, m, 256);
+        oxe_gu_finish(gu, i, g, m);
+    }
+}
+#endif

@@ -1,3 +1,5 @@
+#[path = "../apple-cpu/build.rs"]
+mod apple_cpu;
 // Builds the vendored ggml subset plus our shims with EXACTLY the flags llama.cpp uses for the
 // library each item comes from (read from the pinned build's build.ninja, KleidiAI off):
 //   ggml-cpu  (repack kernels, arm quants, vec.cpp, ported ops):
@@ -34,6 +36,8 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=Foundation");
     }
+    let darwin = apple_cpu::darwin();
+    let arch = if darwin { apple_cpu::M1 } else { CPU_ARCH };
     let base = |b: &mut cc::Build| {
         b.opt_level(3)
             .define("NDEBUG", None)
@@ -62,7 +66,7 @@ fn main() {
     }
     c1.include(&vendor)
         .include(&generated)
-        .flag(CPU_ARCH)
+        .flag(arch)
         .file(csrc.join("oxe_quants.c"))
         .file(csrc.join("oxe_cohort_kv.c"))
         .file(csrc.join("oxe_exact_delta.c"))
@@ -72,6 +76,28 @@ fn main() {
     // ggml-cpu C++: repack kernels + interleavers (shim includes repack_subset.cpp)
     let mut cpp = cc::Build::new();
     base(&mut cpp);
+    cpp.cpp(true)
+        .include(&vendor)
+        .include(&generated)
+        .include(&csrc)
+        .flag("-std=gnu++17")
+        .file(csrc.join("oxe_shim.cpp"))
+        .file(csrc.join("oxe_plane_head.cpp"))
+        .file(csrc.join("oxe_native_quant.cpp"));
+    let mut cpp_m1 = cpp.clone();
+    if darwin {
+        cpp_m1.define("M1_PACKED_TILES", None);
+        if use_asm {
+            // Wave 4 quantization uses baseline NEON and resolves signed
+            // ties in memory order, including the first negative maximum.
+            cpp_m1
+                .define("KERNELS_SYS_WAVE4_KV", None)
+                .define("M1_WAVE10", None)
+                .file(csrc.join("oxe_wave13_ldnp.S"));
+        } else {
+            cpp_m1.define("NO_ASM_KERNELS", None);
+        }
+    }
     if use_asm {
         cpp.define("KERNELS_SYS_WAVE13", None)
             .file(csrc.join("oxe_wave13_ldnp.S"));
@@ -92,16 +118,11 @@ fn main() {
     } else {
         cpp.define("NO_ASM_KERNELS", None);
     }
-    cpp.cpp(true)
-        .include(&vendor)
-        .include(&generated)
-        .include(&csrc)
-        .flag(CPU_ARCH)
-        .flag("-std=gnu++17")
-        .file(csrc.join("oxe_shim.cpp"))
-        .file(csrc.join("oxe_plane_head.cpp"))
-        .file(csrc.join("oxe_native_quant.cpp"))
-        .compile("oxe_ggml_cpp");
+    if darwin {
+        apple_cpu::variants("oxe_ggml_cpp", &mut cpp_m1, &mut cpp, CPU_ARCH);
+    } else {
+        cpp.flag(CPU_ARCH).compile("oxe_ggml_cpp");
+    }
 
     // ggml-cpu C++: upstream vec.cpp verbatim + the ported ops (against the upstream headers)
     let mut ops = cc::Build::new();
@@ -110,6 +131,26 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         ops.flag("-ffp-contract=fast");
     }
+    ops.cpp(true)
+        .include(upstream.join("src"))
+        .include(upstream.join("src/ggml-cpu"))
+        .include(upstream.join("include"))
+        .flag("-std=gnu++17");
+    let vec = upstream.join("src/ggml-cpu/vec.cpp");
+    if darwin {
+        // One shared copy owns the GELU tables. The ISA benchmark checks
+        // individual features before selecting an instruction loop.
+        ops.clone().flag(apple_cpu::M1).file(vec).compile("oxe_vec");
+        ops.clone()
+            .flag(CPU_ARCH)
+            .file(csrc.join("oxe_isa_roof.cpp"))
+            .compile("oxe_isa_roof");
+    } else {
+        ops.file(vec);
+    }
+    ops.file(csrc.join("oxe_ops.cpp"))
+        .file(csrc.join("oxe_pfa2x.cpp"))
+        .file(csrc.join("oxe_pfg.cpp"));
     if use_asm {
         ops.define("KERNELS_SYS_WAVE4_KV", None);
         ops.define("KERNELS_SYS_WAVE2", None);
@@ -119,18 +160,15 @@ fn main() {
     } else {
         ops.define("NO_ASM_KERNELS", None);
     }
-    ops.cpp(true)
-        .include(upstream.join("src"))
-        .include(upstream.join("src/ggml-cpu"))
-        .include(upstream.join("include"))
-        .flag(CPU_ARCH)
-        .flag("-std=gnu++17")
-        .file(upstream.join("src/ggml-cpu/vec.cpp"))
-        .file(csrc.join("oxe_ops.cpp"))
-        .file(csrc.join("oxe_pfa2x.cpp"))
-        .file(csrc.join("oxe_pfg.cpp"))
-        .file(csrc.join("oxe_isa_roof.cpp"))
-        .compile("oxe_ggml_ops");
+    if darwin {
+        // Keep the FP32 GDN and FP16 attention leaves on M1. Only QK8
+        // assembly needs I8MM, guarded separately in oxe_ops.cpp.
+        apple_cpu::variants("oxe_ggml_ops", &mut ops.clone(), &mut ops, CPU_ARCH);
+    } else {
+        ops.file(csrc.join("oxe_isa_roof.cpp"))
+            .flag(CPU_ARCH)
+            .compile("oxe_ggml_ops");
+    }
 
     if use_asm {
         println!("cargo:rustc-cfg=draft_asm");

@@ -16124,7 +16124,9 @@ static bool ex_pure(const ggml_tensor * t) {
             ggml_custom_op_t fun = nullptr;
             std::memcpy(&fun, t->op_params, sizeof(fun));
             return fun == repack_mm_op || fun == repack_pack_op ||
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
                    fun == bf16_mm_op || fun == bf16_pack_op ||
+#endif
                    fun == mm_cols_op || fun == repack_moe_op ||
                    fun == fg_gdn_alpha_gate_op || fun == fg_tok_embd_op ||
                    fun == fg_ple_conv_silu_op || fun == fg_ssm_conv_tree_op ||

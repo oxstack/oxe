@@ -9,6 +9,12 @@
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn arm_kernels_record_their_compile_arguments() {
+    #[cfg(target_os = "macos")]
+    {
+        assert!(crate::KERNEL_CFLAGS.starts_with("M1 DotProd (-mcpu=apple-m1) or "));
+        assert!(crate::KERNEL_CFLAGS.contains("-march=armv8.6-a+dotprod+i8mm"));
+    }
+    #[cfg(not(target_os = "macos"))]
     // The flags are part of the numerics (see build.rs): the +i8mm/+fp16 extensions and FMA
     // contraction decide the machine code, and +fp16fml is deliberately kept off the int8 kernels.
     // build.rs records what it passed to cc; asserting the exact string means a flag edit cannot

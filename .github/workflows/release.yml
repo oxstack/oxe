@@ -111,7 +111,7 @@ jobs:
             echo "| File | Contents |"
             echo "|---|---|"
             echo "| \`oxe-$TAG-linux-aarch64.tar.gz\` | Linux aarch64: \`usr/bin/oxe\`, \`usr/bin/oxe-server\`, \`usr/bin/local-ai-memlat-boot\`, Zero-SDK open-LLVM \`liboxn_skel_v73.so\`, licences and README.txt |"
-            echo "| \`oxe-$TAG-darwin-aarch64.tar.gz\` | macOS Apple Silicon (15+ arm64): \`usr/bin/oxe\`, \`usr/bin/oxe-server\`, licences and README.txt |"
+            echo "| \`oxe-$TAG-darwin-aarch64.tar.gz\` | Apple Silicon M1–M4 (macOS 15+ arm64, M1 NEON DotProd + Metal V3, runtime I8MM/BF16/SME2 where available): \`usr/bin/oxe\`, \`usr/bin/oxe-server\`, licences and README.txt |"
             echo "| \`SHA256SUMS\` | SHA-256 sums for both tarballs |"
             echo "| \`oxe-$FILE_VERSION.provenance.jsonl\` | Sigstore build provenance attestation bundle |"
             echo
