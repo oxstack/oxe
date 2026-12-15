@@ -2419,7 +2419,7 @@ impl<E: Engine> Worker<E> {
             // Preserve explicit checkpoint splits. Avoid a second graph
             // just for the ordinary two-ubatch cancellation boundary.
             let take = if cur == 0 && self.engine.strict_resident_prompt(seg.len()) {
-                seg.len()
+                self.engine.strict_resident_chunk(seg.len())
             } else {
                 (next - cur).min(seg.len() - i)
             };
@@ -2502,7 +2502,7 @@ impl<E: Engine> Worker<E> {
             // Preserve explicit checkpoint splits. Avoid a second graph
             // just for the ordinary two-ubatch cancellation boundary.
             let take = if cur == 0 && self.engine.strict_resident_prompt(seg.len()) {
-                seg.len()
+                self.engine.strict_resident_chunk(seg.len())
             } else {
                 (next - cur).min(seg.len() - i)
             };
