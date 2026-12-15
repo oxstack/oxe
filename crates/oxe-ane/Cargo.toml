@@ -18,6 +18,7 @@ sha2.workspace = true
 serde_json.workspace = true
 
 [features]
+bench-interop = ["oxe-gpu/jit"]
 bench-vulkan = ["oxe-gpu/image"]
 
 [target.'cfg(target_os = "linux")'.dev-dependencies.oxe-gpu]

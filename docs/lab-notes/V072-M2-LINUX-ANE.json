@@ -2001,5 +2001,257 @@
         ]
       }
     ]
+  },
+  "phase4": {
+    "rustc": "1.100.1",
+    "resident_max": 8,
+    "firmware_counters": [
+      "ane_t6021_prog_load_ioctl",
+      "ane_rtclient_send_load",
+      "ane_t6021_prog_unload_op"
+    ],
+    "prime": {
+      "vulkan_export_bytes": 16384,
+      "ane_import_errno": 22,
+      "ane_export_errno": 2,
+      "handoff": false
+    },
+    "DFlash2": {
+      "model": "Nanbeige4.3-3B Q6_K",
+      "decode": [
+        {
+          "mode": "plain",
+          "prompt_tok_s": 4.31,
+          "decode_s": 10.975,
+          "decode_tok_s": 5.831,
+          "computed": 64,
+          "sha256": "e25e94eb5f7f429d62d9bc246d3c980a06bdaacc0d121909a9c4b0ab26c5877e",
+          "matching_ids": 65,
+          "VmHWM_KiB": 3182912
+        },
+        {
+          "mode": "cpu",
+          "prompt_tok_s": 31.26,
+          "decode_s": 3.888,
+          "decode_tok_s": 16.46,
+          "computed": 65,
+          "sha256": "e25e94eb5f7f429d62d9bc246d3c980a06bdaacc0d121909a9c4b0ab26c5877e",
+          "matching_ids": 65,
+          "VmHWM_KiB": 4324592,
+          "steps": 16,
+          "draft_ms_per_block": 51.717,
+          "accepted": 49,
+          "drafted": 76,
+          "plain_steps": 0
+        },
+        {
+          "mode": "ane",
+          "prompt_tok_s": 5.88,
+          "decode_s": 5.96,
+          "decode_tok_s": 10.738,
+          "computed": 65,
+          "sha256": "e25e94eb5f7f429d62d9bc246d3c980a06bdaacc0d121909a9c4b0ab26c5877e",
+          "matching_ids": 65,
+          "VmHWM_KiB": 5389008,
+          "steps": 16,
+          "draft_ms_per_block": 125.475,
+          "accepted": 48,
+          "drafted": 83,
+          "plain_steps": 1,
+          "matrices": 47,
+          "cpu_fallback": 0,
+          "setup_prog_load_ioctls": 234,
+          "firmware_loads": 7,
+          "peak_resident": 7,
+          "firmware_reloads": 0,
+          "teardown_unloads": 7
+        }
+      ],
+      "first_ffn_pp64": {
+        "tile_rows": 8,
+        "cpu_tok_s": 50.73,
+        "ane_tok_s": 50.452,
+        "kl_cpu_ane": 0.0059214957,
+        "matching_ids": 17,
+        "total_ids": 17
+      }
+    },
+    "DSpark": {
+      "model": "MiniCPM5-15B-A2.5B Q4_K_M",
+      "decode": [
+        {
+          "mode": "plain",
+          "prompt_tok_s": 3.98,
+          "decode_s": 23.191,
+          "decode_tok_s": 2.76,
+          "computed": 64,
+          "sha256": "1ec2aa4c73178fde9d7e13afc0ef524956eb1ea7a40e91be7c0069523f91bfbe",
+          "matching_ids": 65,
+          "VmHWM_KiB": 6833072
+        },
+        {
+          "mode": "cpu",
+          "prompt_tok_s": 5.77,
+          "decode_s": 12.115,
+          "decode_tok_s": 5.283,
+          "computed": 65,
+          "sha256": "1ec2aa4c73178fde9d7e13afc0ef524956eb1ea7a40e91be7c0069523f91bfbe",
+          "matching_ids": 65,
+          "VmHWM_KiB": 7171184,
+          "steps": 13,
+          "draft_ms_per_block": 25.67,
+          "accepted": 51,
+          "drafted": 68,
+          "plain_steps": 1
+        },
+        {
+          "mode": "ane",
+          "prompt_tok_s": 4.06,
+          "decode_s": 28.732,
+          "decode_tok_s": 2.227,
+          "computed": 65,
+          "sha256": "1ec2aa4c73178fde9d7e13afc0ef524956eb1ea7a40e91be7c0069523f91bfbe",
+          "matching_ids": 65,
+          "VmHWM_KiB": 6569952,
+          "steps": 13,
+          "draft_ms_per_block": 52.808,
+          "accepted": 51,
+          "drafted": 65,
+          "plain_steps": 1,
+          "matrices": 36,
+          "cpu_fallback": 0,
+          "setup_prog_load_ioctls": 70,
+          "firmware_loads": 3,
+          "peak_resident": 3,
+          "firmware_reloads": 0,
+          "teardown_unloads": 3
+        }
+      ],
+      "first_ffn_pp64": {
+        "tile_rows": 8,
+        "cpu_tok_s": 16.391,
+        "ane_tok_s": 5.296,
+        "kl_cpu_ane": 0.0186560479,
+        "matching_ids": 5,
+        "total_ids": 17
+      }
+    },
+    "qkv": [
+      {
+        "rows": 8,
+        "k": 1024,
+        "n": 3072,
+        "mean_ms": 0.365,
+        "tflops": 0.138,
+        "exec_ms": 0.354,
+        "exec_tflops": 0.142
+      },
+      {
+        "rows": 64,
+        "k": 1024,
+        "n": 3072,
+        "mean_ms": 0.689,
+        "tflops": 0.585,
+        "exec_ms": 0.375,
+        "exec_tflops": 1.075
+      },
+      {
+        "rows": 256,
+        "k": 1024,
+        "n": 3072,
+        "mean_ms": 2.299,
+        "tflops": 0.7,
+        "exec_ms": 0.673,
+        "exec_tflops": 2.394
+      },
+      {
+        "rows": 256,
+        "k": 2048,
+        "n": 2048,
+        "mean_ms": 1.705,
+        "tflops": 1.26,
+        "exec_ms": 0.701,
+        "exec_tflops": 3.064
+      }
+    ],
+    "rect": [
+      {
+        "rows": 7,
+        "k": 2048,
+        "n": 256,
+        "mean_ms": 0.157,
+        "tflops": 0.047
+      },
+      {
+        "rows": 8,
+        "k": 3072,
+        "n": 768,
+        "mean_ms": 0.528,
+        "tflops": 0.071
+      },
+      {
+        "rows": 8,
+        "k": 3072,
+        "n": 6144,
+        "mean_ms": 1.639,
+        "tflops": 0.184
+      },
+      {
+        "rows": 8,
+        "k": 10752,
+        "n": 3072,
+        "mean_ms": 2.733,
+        "tflops": 0.193
+      },
+      {
+        "rows": 8,
+        "k": 3072,
+        "n": 10752,
+        "mean_ms": 3.122,
+        "tflops": 0.169
+      },
+      {
+        "rows": 7,
+        "k": 2048,
+        "n": 8192,
+        "mean_ms": 1.141,
+        "tflops": 0.206
+      },
+      {
+        "rows": 1,
+        "k": 320,
+        "n": 576,
+        "mean_ms": 0.303,
+        "tflops": 0.001
+      },
+      {
+        "rows": 64,
+        "k": 3072,
+        "n": 10752,
+        "mean_ms": 5.792,
+        "tflops": 0.73
+      },
+      {
+        "rows": 512,
+        "k": 2048,
+        "n": 2048,
+        "mean_ms": 1.808,
+        "tflops": 2.376
+      },
+      {
+        "rows": 512,
+        "k": 4096,
+        "n": 8192,
+        "mean_ms": 18.321,
+        "tflops": 1.875
+      },
+      {
+        "rows": 512,
+        "k": 12288,
+        "n": 4096,
+        "mean_ms": 26.76,
+        "tflops": 1.926
+      }
+    ]
   }
 }

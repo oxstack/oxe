@@ -6,7 +6,111 @@ The firmware matched its pin, the device tree and driver were bound,
 and both the H14 DRM and Vulkan probes passed. No ABI change was needed.
 The hardware example opens the device explicitly and propagates failures.
 
-## Live LLM trials on M2 Linux, 2026-12-15
+## Phase 4 · Firmware residency, 2026-12-15
+
+The running Aurora driver reported **eight firmware slots** in debugfs
+`fw_memory`. Its [program table and execution path](https://github.com/omacom/linux-aurora/blob/22cfb236476a9423e4e870f209616047c87b538f/drivers/accel/ane/ane_t6021_rtclient_main.c#L1462-L1480)
+differ from the standalone omarchy-ane driver. Aurora keys a program by
+its section bytes, privately copies those sections, and restores evicted
+programs on EXEC. Rewriting the original section 2 BO cannot change those
+weights. Phase 3 exceeded the slot limit even with every handle open.
+A separate allocation failure can prevent a matrix from loading at all.
+
+The Rust emitter now relocates each kernel DMA read to BAR 5, past the
+aligned activation area. Each tile owns its input BO, with the packed
+weights written once at setup. Only the activation prefix changes on
+each call. A fixed section 2 placeholder keeps the firmware image
+identical across matrices of the same geometry. Per-file setup still
+issues PROG_LOAD for each tile. Aurora deduplicates these requests.
+During inference only EXEC is needed. This uses the existing ABI and
+leaves standalone drivers on the embedded-weight path.
+
+### Strict greedy decode
+
+| Target | Route | Matrices | Firmware loads | Reloads | Draft ms/block | Decode tok/s |
+|---|---|---:|---:|---:|---:|---:|
+| Nanbeige4.3-3B Q6_K | Plain CPU | — | — | — | — | 5.831 |
+| Nanbeige4.3-3B Q6_K | CPU DFlash2 | — | — | — | 51.717 | 16.460 |
+| Nanbeige4.3-3B Q6_K | H14 DFlash2 | 47 | 7 | 0 | 125.475 | 10.738 |
+| MiniCPM5-15B-A2.5B Q4_K_M | Plain CPU | — | — | — | — | 2.760 |
+| MiniCPM5-15B-A2.5B Q4_K_M | CPU DSpark | — | — | — | 25.670 | 5.283 |
+| MiniCPM5-15B-A2.5B Q4_K_M | H14 DSpark | 36 | 3 | 0 | 52.808 | 2.227 |
+
+The protocol matches the Phase 3 harness below, using Rust 1.100.1.
+The byte hashes match those below and all 65 token IDs were also compared
+directly. Each row is a fresh process. File-backed weight residency varied
+substantially on this 16 GiB machine. Treat these as individual observations.
+All draft matrices loaded on the final run, with no reported fallback.
+Earlier tilings hit allocation failures. DSpark fell from 1,820.718 to
+52.808 ms/block and DFlash2 from 2,536.848 to 125.475 ms/block against
+the previous observations. Both remain slower than CPU drafting here.
+CPU drafting remains the default.
+
+System-wide perf kprobe counters covered `ane_t6021_prog_load_ioctl`,
+`ane_rtclient_send_load` and `ane_t6021_prog_unload_op`. The last two
+count firmware load requests and driver unload operations. The observed
+load totals equaled the distinct resident program counts. Unloads occurred
+at teardown. The firmware generation stayed unchanged. Sharing relies on
+available slots and does not pin a program against another client's work.
+
+Aurora parks published BOs by page count. About 2.48 GiB remained
+accounted to the driver after the experiments, including earlier pooled
+allocations. Process VmHWM excludes some of this cost. An allocation
+retry can reuse a nearby larger draft BO or split a wide input tile.
+Further failures retain CPU fallback. Do not infer available BO space
+from the configured 12 GiB accounting ceiling.
+
+### Fused QKV and DMA-BUF
+
+One synthetic program per shape stages the activation once and writes
+three projections with separate KDMA panel offsets. The first three rows
+use 1024 outputs each for Q, K and V. The last uses 1024, 512 and 512.
+The test alternates two sets of one-hot weights and verifies every output.
+Projection means include surface conversion and EXEC over 20 calls after
+two warm-ups. EXEC means time 20 additional synchronous calls on populated
+BOs, excluding host copies, output poisoning and validation. Rates use
+2MKN operations. Model decode above still uses separate projection calls.
+
+| M×K×N | Projection ms | TFLOP/s | EXEC ms | EXEC TFLOP/s |
+|---|---:|---:|---:|---:|
+| 8×1024×3072 | 0.365 | 0.138 | 0.354 | 0.142 |
+| 64×1024×3072 | 0.689 | 0.585 | 0.375 | 1.075 |
+| 256×1024×3072 | 2.299 | 0.700 | 0.673 | 2.394 |
+| 256×2048×2048 | 1.705 | 1.260 | 0.701 | 3.064 |
+
+The separate rectangular sweep reached 2.376 TFLOP/s including copies
+at 512×2048×2048. Timings vary with load. A QKV pass immediately after
+model teardown took 22.654 ms at 256×1024×3072 despite zero reloads.
+The table reports a separate pass. None of these results reaches 5 TFLOP/s.
+
+The Vulkan backend exported a dedicated 16 KiB storage allocation via
+`VK_KHR_external_memory_fd` with `DMA_BUF_EXT`. ANE PRIME import returned
+`EINVAL`. The reverse probe on a real BO_INIT handle returned `ENOENT`
+from PRIME_HANDLE_TO_FD. Aurora looks up EXEC buffers in a private per-file
+list. A GEM handle would need driver support to participate in that lookup.
+No tensor crossed the device boundary and no zero-copy path was enabled.
+
+### Isolated 64-token prefill
+
+Both first dense FFNs retried with 8-row programs after 64-row allocation
+failures. CPU prompt chunks remained 64 tokens. One timed FFN invocation
+ran per model after warm-up. These trials overlapped integration
+tests. They use private state and approximate FP16
+projections. They are unsuitable for strict target prefill.
+
+| Target | CPU tok/s | H14 first FFN tok/s | KL from CPU, nats | Matching IDs |
+|---|---:|---:|---:|---:|
+| Nanbeige4.3-3B Q6_K | 50.730 | 50.452 | 0.0059214957 | 17/17 |
+| MiniCPM5-15B-A2.5B Q4_K_M | 16.391 | 5.296 | 0.0186560479 | 5/17 |
+
+Use the LLM commands below for both targets. For the hardware probes run
+
+```sh
+cargo test --release -p oxe-ane --lib fused_qkv -- --ignored --nocapture
+cargo test --release -p oxe-ane --features bench-interop prime_probe -- --ignored --nocapture
+```
+
+## Phase 3 · Live LLM trials on M2 Linux, 2026-12-15
 
 **Keep CPU drafting as the default.** Both ANE draft trials reproduced the
 plain engine's first 65 greedy token IDs and the corresponding output bytes.

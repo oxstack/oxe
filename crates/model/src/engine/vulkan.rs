@@ -439,10 +439,22 @@ impl AneFfn {
         let Ffn::Dense(f) = &loaded.plan.layers[0].ffn else {
             return Err("expected dense first layer".into());
         };
-        let load =
-            |i: usize| crate::ane::load(&g, &g.header.tensors[i], 64).map_err(|e| e.to_string());
+        let load = |rows| {
+            let project = |i: usize| crate::ane::load(&g, &g.header.tensors[i], rows);
+            std::io::Result::Ok([project(f.gate)?, project(f.up)?, project(f.down)?])
+        };
+        // Aurora pools published BOs by exact size. Reuse draft geometries
+        // under allocation pressure, keeping the CPU prompt schedule intact.
+        let projections = match load(64) {
+            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                eprintln!("ANE prefill retry with 8-row tiles");
+                load(8)
+            }
+            result => result,
+        }
+        .map_err(|e| e.to_string())?;
         Ok(Self {
-            projections: Mutex::new([load(f.gate)?, load(f.up)?, load(f.down)?]),
+            projections: Mutex::new(projections),
             ff: loaded.plan.desc.ff_dense,
             ok: false.into(),
             calls: 0.into(),

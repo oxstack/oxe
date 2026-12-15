@@ -239,12 +239,47 @@ impl Drop for Resident {
 
 impl Resident {
     fn load(file: File, aurora: bool, p: &Program) -> io::Result<Self> {
+        Self::build(file, aurora, p, false)
+    }
+    fn build(file: File, aurora: bool, p: &Program, dynamic: bool) -> io::Result<Self> {
         let size = p.surface_size();
+        let input_size = size + if dynamic { p.packed().len() * 2 } else { 0 };
         let guard = if p.chip == Chip::H14 { 16384 } else { 0 };
-        let input = Bo::new(&file, size + guard)?;
+        // Published Aurora buffers are pooled by page count until a
+        // firmware restart. On ENOMEM try the next larger draft input
+        // allocation (including its activation prefix and guard). The
+        // descriptor still exposes only the exact input span.
+        let input_bytes = input_size + guard;
+        let mut input = match Bo::new(&file, input_bytes) {
+            Err(e) if dynamic && e.kind() == io::ErrorKind::OutOfMemory => {
+                let pooled = [
+                    (1024, 1024),
+                    (1024, 1536),
+                    (1024, 3072),
+                    (2048, 2048),
+                    (2048, 3072),
+                    (2048, 4096),
+                ]
+                .map(|(k, n)| 2 * k * n + 16 * k.max(n) + guard)
+                .into_iter()
+                .find(|&bytes| bytes > input_bytes && bytes - input_bytes <= 2 << 20);
+                Bo::new(&file, pooled.ok_or(e)?)?
+            }
+            other => other?,
+        };
+        if dynamic {
+            for (dst, w) in input.map[size..input_size]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(p.packed())
+            {
+                *dst = w.to_le_bytes();
+            }
+        }
         let output = Bo::new(&file, size + guard)?;
         let mut resources = Vec::new();
-        let command = if let Some(records) = hwx::sections(p) {
+        let command = if let Some(records) = hwx::records(p, dynamic) {
             let mut sections = Vec::with_capacity(6);
             for (id, data) in records {
                 let mut bo = Bo::new(&file, data.len() + guard)?;
@@ -263,7 +298,7 @@ impl Resident {
                     handle,
                     dir,
                     pad: 0,
-                    size: size as u64,
+                    size: if id == 5 { input_size } else { size } as u64,
                 });
             let mut load = Load {
                 sections: sections.as_ptr() as u64,
@@ -490,15 +525,52 @@ impl Projection {
         {
             return Err(invalid());
         }
+        let load = |step| Self::load_tiles(device, rows, k, n, w, step);
+        let narrow = rows == 8 && k.is_multiple_of(1536);
+        if narrow && n <= 1024 {
+            return load(1024);
+        }
+        match load(2048) {
+            // A second pass may reuse smaller pooled BOs. Drop all tiles
+            // from the failed attempt before allocating the replacement.
+            Err(e)
+                if narrow && n.is_multiple_of(1536) && e.kind() == io::ErrorKind::OutOfMemory =>
+            {
+                load(1024)
+            }
+            result => result,
+        }
+    }
+
+    fn load_tiles(
+        device: &Device,
+        rows: usize,
+        k: usize,
+        n: usize,
+        w: &[f16],
+        step: usize,
+    ) -> io::Result<Self> {
         let mut tiles = Vec::new();
-        for k0 in (0..k).step_by(2048) {
-            let count = (k - k0).min(2048);
-            let width = count.max(256).next_power_of_two();
+        // Limit 1536-aligned draft networks to two K pitches. Narrow
+        // outputs share the 1024 program across all input tiles, as does
+        // the 512-channel tail of the 10752-wide down projection.
+        let uniform = rows == 8 && k.is_multiple_of(1536);
+        for k0 in (0..k).step_by(step) {
+            let count = (k - k0).min(step);
+            let width = count
+                .max(if uniform { 1024 } else { 256 })
+                .next_power_of_two();
             let mut n0 = 0;
             while n0 < n {
                 // Reuse staged inputs across output panels on draft blocks.
                 let left = n - n0;
-                let cols = if rows == 8 && width >= 1024 && left >= 3072 {
+                // Q, K and V share one activation stage and write separate
+                // 1024-column ranges (two panels per range at 256 rows).
+                let cols = if k == 1024 && n == 3072 {
+                    n
+                } else if uniform && left.is_multiple_of(1536) {
+                    left.min(3072)
+                } else if rows == 8 && width >= 1024 && left >= 3072 {
                     // Prefer 3072 for 1536-aligned projections. This avoids
                     // 16 MiB weight BOs and extra narrow tail programs.
                     if left.is_multiple_of(1536) || left < 4096 {
@@ -516,7 +588,7 @@ impl Projection {
                 if chip != Chip::H14 {
                     return Err(invalid());
                 }
-                let mut resident = Resident::load(file, aurora, &p)?;
+                let mut resident = Resident::build(file, aurora, &p, aurora)?;
                 // Only Device's replaceable slot needs the host identity.
                 resident.weights = Arc::from([]);
                 tiles.push(Tile {
@@ -633,6 +705,161 @@ fn pack_tile(rows: usize, width: usize, count: usize, cols: usize, k: usize, w: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "bench-interop")]
+    #[test]
+    #[ignore = "requires live H14 and Vulkan"]
+    fn prime_probe() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        record!(Export 0x2d {handle:u32,flags:u32,fd:i32});
+        record!(Import 0x2e {handle:u32,flags:u32,fd:i32});
+        let device = Device::open(Chip::H14)?;
+        let open = || File::options().read(true).write(true).open(&device.path);
+        let ane = open()?;
+        let bo = Bo::new(&ane, 16384)?;
+        let mut export = Export {
+            handle: bo.handle,
+            flags: (libc::O_CLOEXEC | libc::O_RDWR) as u32,
+            fd: -1,
+        };
+        match export.call(&ane) {
+            Ok(()) if export.fd >= 0 => {
+                // SAFETY: successful PRIME_HANDLE_TO_FD transfers one new fd.
+                let _fd = unsafe { OwnedFd::from_raw_fd(export.fd) };
+                println!("ANE PRIME export succeeded");
+            }
+            Ok(()) => return Err(invalid().into()),
+            Err(e) => println!("ANE PRIME export: {e}"),
+        }
+        let vk = oxe_gpu::resident::dma_buf_probe()?;
+        // Use a fresh file with no private handles. GEM import alone cannot
+        // make a handle valid for Aurora EXEC's private BO lookup.
+        let other = open()?;
+        let mut import = Import {
+            fd: vk.as_raw_fd(),
+            ..Default::default()
+        };
+        match import.call(&other) {
+            Ok(()) => println!("Vulkan DMA-BUF imported into GEM only"),
+            Err(e) => println!("Vulkan DMA-BUF exported, ANE PRIME import: {e}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_program_key_and_kdma_ranges() {
+        let w = vec![f16::ONE; 256 * 768];
+        let a = pack_tile(8, 256, 256, 768, 256, &w);
+        let b = pack_tile(8, 256, 256, 768, 256, &vec![f16::ZERO; w.len()]);
+        let records = hwx::records(&a, true).unwrap();
+        assert_eq!(records, hwx::records(&b, true).unwrap());
+        assert_ne!(hwx::sections(&a), hwx::sections(&b));
+        let words = |i: usize| {
+            records[i]
+                .1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let size = a.surface_size() as u32;
+        assert_eq!(words(0)[138], size + 2 * 256 * 768);
+        assert_eq!(words(0)[150], size);
+        let desc = words(2);
+        let offsets: Vec<_> = desc
+            .windows(3)
+            .filter(|w| w[0] == 0x22808642)
+            .map(|w| w[1])
+            .collect();
+        assert_eq!(offsets, [size, size + 2 * 256 * 256, size + 4 * 256 * 256]);
+    }
+
+    #[test]
+    #[ignore = "requires live Aurora H14"]
+    fn fused_qkv() -> io::Result<()> {
+        let device = Device::open(Chip::H14)?;
+        // Equal heads and a grouped-query layout (Q=1024, K=V=512).
+        for (rows, k, n) in [
+            (8, 1024, 3072),
+            (64, 1024, 3072),
+            (256, 1024, 3072),
+            (256, 2048, 2048),
+        ] {
+            let source = |c: usize, shift: usize| {
+                let head = if c < 1024 {
+                    0
+                } else if c < 1024 + (n - 1024) / 2 {
+                    1
+                } else {
+                    2
+                };
+                (31 * c + head + shift) % k
+            };
+            let x: Vec<_> = (0..rows * k)
+                .map(|i| ((i * 73 + i / k) % 1021) as f32)
+                .collect();
+            let mut y = vec![0.; rows * n];
+            let mut programs = Vec::new();
+            // Alternate two independently packed QKV sets to catch stale
+            // bindings. Each of Q,K,V selects a distinct input permutation.
+            for shift in [0, 13] {
+                let mut w = vec![f16::ZERO; k * n];
+                for c in 0..n {
+                    w[c * k + source(c, shift)] = f16::ONE;
+                }
+                let p = Projection::load(&device, rows, k, n, &w)?;
+                assert_eq!(p.tiles.len(), 1);
+                assert!(p.tiles[0].resident.aurora);
+                programs.push((p, shift));
+            }
+            let mut elapsed = std::time::Duration::ZERO;
+            for trial in 0..22 {
+                let (p, shift) = &mut programs[trial % 2];
+                let start = std::time::Instant::now();
+                p.run(&x, &mut y)?;
+                if trial >= 2 {
+                    elapsed += start.elapsed();
+                }
+                for (i, &v) in y.iter().enumerate() {
+                    let c = i % n;
+                    assert_eq!(v, x[i / n * k + source(c, *shift)]);
+                }
+            }
+            let ms = elapsed.as_secs_f64() * 50.;
+            let gflop = (2 * rows * k * n) as f64 / 1e9;
+            // Also price just the synchronous calls with both input BOs
+            // already populated. Check output again after each submission.
+            let mut exec = std::time::Duration::ZERO;
+            for trial in 0..20 {
+                let (p, shift) = &mut programs[trial % 2];
+                let r = &mut p.tiles[0].resident;
+                r.output.map[..2 * rows * n].fill(0xff);
+                let start = std::time::Instant::now();
+                r.submit(1)?;
+                exec += start.elapsed();
+                for (i, &v) in r.output.map[..2 * rows * n]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    assert_eq!(
+                        f16::from_le_bytes(v).to_f32(),
+                        x[i / n * k + source(i % n, *shift)]
+                    );
+                }
+            }
+            let exec_ms = exec.as_secs_f64() * 50.;
+            println!(
+                "QKV {rows}x{k}x{n} {ms:.3} ms {:.3} TFLOP/s EXEC {exec_ms:.3} ms {:.3} TFLOP/s",
+                gflop / ms,
+                gflop / exec_ms
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn contract() {
         assert_eq!(

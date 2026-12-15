@@ -97,7 +97,7 @@ impl Task {
     }
 }
 
-fn h14(p: &Program) -> Vec<u32> {
+fn h14(p: &Program, dynamic: bool) -> Vec<u32> {
     let m = p.rows as u32;
     let d = p.width as u32;
     // Transpose dense rows into channel-major SRAM. Larger spatial
@@ -180,7 +180,13 @@ fn h14(p: &Program) -> Vec<u32> {
                 &[0x1010e31 + (i << 16), 2 * outputs, 0x1302031],
             );
         }
-        dot.dense(0x642 | 0x20800000, &[2 * i * n * d, 0]);
+        // BAR5 contains the activation surface followed by packed KDMA panels.
+        let (bar, base) = if dynamic {
+            (5, p.surface_size() as u32)
+        } else {
+            (1, 0)
+        };
+        dot.dense(0x642 | 0x20000000 | (bar << 23), &[base + 2 * i * n * d, 0]);
         dot.dense(0x542 | 0x22000000, &[2 * i * n, 0]);
         let (units, control, live) = if last {
             (34, 0xfff868, 0)
@@ -203,7 +209,7 @@ impl Program {
                 let d = self.width as u32;
                 let m = self.rows as u32;
                 (
-                    h14(self),
+                    h14(self, false),
                     38 + u32::from(m > 1),
                     self.task_count(),
                     64,
@@ -237,6 +243,10 @@ impl Program {
 
 /// H14 firmware load records, including the three BAR bindings.
 pub fn sections(p: &Program) -> Option<[(u32, Vec<u8>); 6]> {
+    records(p, false)
+}
+
+pub(crate) fn records(p: &Program, dynamic: bool) -> Option<[(u32, Vec<u8>); 6]> {
     if p.chip != Chip::H14 {
         return None;
     }
@@ -254,7 +264,12 @@ pub fn sections(p: &Program) -> Option<[(u32, Vec<u8>); 6]> {
             0,
             0,
             0,
-            p.surface_size() as u32,
+            (p.surface_size()
+                + if dynamic && id == 5 {
+                    p.packed().len() * 2
+                } else {
+                    0
+                }) as u32,
             0,
             65535,
             0,
@@ -266,9 +281,13 @@ pub fn sections(p: &Program) -> Option<[(u32, Vec<u8>); 6]> {
     }
     op.resize(260, 0);
     let procedure = [1, 0, 24, 0, 32, 0, 1, 3, 0, 0, 1, 0, u32::MAX, 4];
-    let desc = bytes(&h14(p));
+    let desc = bytes(&h14(p, dynamic));
     let props = [1, 0, 0, p.task_count(), 0, 0, 0, 0, desc.len() as u32, 0];
-    let weights = p.packed().iter().flat_map(|w| w.to_le_bytes()).collect();
+    let weights = if dynamic {
+        vec![0; 16384]
+    } else {
+        p.packed().iter().flat_map(|w| w.to_le_bytes()).collect()
+    };
     Some([
         (1, bytes(&generic)),
         (2, weights),

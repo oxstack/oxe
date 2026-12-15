@@ -73,7 +73,29 @@ impl Drop for Gpu {
         }
     }
 }
+/// Export an initialized 16 KiB storage allocation for an external-memory
+/// capability check. No model state or outstanding GPU work is shared.
+#[cfg(target_os = "linux")]
+pub fn dma_buf_probe() -> Result<std::fs::File> {
+    let mut gpu = Gpu::new(1 << 20)?;
+    let slot = gpu.alloc_buffer(16384, Some(&[0; 16384]), true)?;
+    gpu.export_buffer(slot)
+}
+
 impl Gpu {
+    #[cfg(target_os = "linux")]
+    fn export_buffer(&self, slot: usize) -> Result<std::fs::File> {
+        use std::os::fd::FromRawFd;
+        let ext = ash::khr::external_memory_fd::Device::new(&self._ctx.instance, &self.device);
+        let info = vk::MemoryGetFdInfoKHR::default()
+            .memory(self.buffers[slot].mem)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        // SAFETY: this dedicated allocation was created for DMA-BUF export.
+        // There are no pending submissions and Vulkan transfers fd ownership.
+        let fd = unsafe { std::fs::File::from_raw_fd(ext.get_memory_fd(&info)?) };
+        Ok(fd)
+    }
+
     fn new(budget: u64) -> Result<Self> {
         // SAFETY: loader outlives the instance, queue family and device come from it.
         // All temporary Vulkan create-info pointers remain valid through their calls.
@@ -1608,7 +1630,6 @@ impl Prompt {
     /// CPU before retiring the entire Vulkan device and its BO cache.
     #[cfg(target_os = "linux")]
     pub fn export_kv(&mut self) -> Result<Option<(std::fs::File, std::path::PathBuf)>> {
-        use std::os::fd::FromRawFd;
         let Some((file, _)) = &self.target.stream else {
             return Ok(None);
         };
@@ -1616,13 +1637,7 @@ impl Prompt {
             return Err("no completed prompt".into());
         }
         let g = &self.target.gpu;
-        let ext = ash::khr::external_memory_fd::Device::new(&g._ctx.instance, &g.device);
-        let info = vk::MemoryGetFdInfoKHR::default()
-            .memory(g.buffers[self.arena].mem)
-            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-        // SAFETY: this dedicated allocation was created for DMA-BUF export.
-        // The host fence has completed and Vulkan transfers fd ownership.
-        let fd = unsafe { std::fs::File::from_raw_fd(ext.get_memory_fd(&info)?) };
+        let fd = g.export_buffer(self.arena)?;
         self.target.failed = true;
         Ok(Some((fd, file.path.clone())))
     }
