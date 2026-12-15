@@ -376,6 +376,33 @@ fn health_and_models_list_every_configured_model() {
 }
 
 #[test]
+fn router_discovery_before_and_after_chat() {
+    let fixture = Fixture::new(&[("tiny", "")]);
+    let _serve = fixture.start();
+    let get = |path: &str| {
+        let mut response = agent()
+            .get(format!("http://127.0.0.1:{}{}", fixture.listen, path))
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        serde_json::from_str::<Value>(&response.body_mut().read_to_string().unwrap()).unwrap()
+    };
+    let props = get("/props");
+    assert_eq!(props["oxe_hints"]["protocol_version"], 1);
+    assert_eq!(props["oxe_hints"]["prefill_only"], true);
+    assert_eq!(props["oxe_hints"]["snapshot_keep"], server::cache::MAX_SNAP);
+    assert!(get("/_local/status")["active_model"].is_null());
+    assert_eq!(chat(fixture.listen, "tiny").0, 200);
+    let status = get("/_local/status");
+    assert_eq!(status["active_model"], "tiny");
+    assert_eq!(status["model_limits"]["tiny:fast"]["context_window"], 4096);
+    assert_eq!(
+        status["model_limits"]["tiny"]["capabilities"]["snapshot_hint"],
+        props["oxe_hints"]["snapshot_keep"]
+    );
+}
+
+#[test]
 fn routing_by_model_streams_comments_and_switches_the_child() {
     let fixture = Fixture::new(&[("tiny", ""), ("other", "")]);
     let _serve = fixture.start();
@@ -596,6 +623,8 @@ fn authentication_precedes_body_and_child_launch() {
         ("POST", "/v1/images/edits"),
         ("POST", "/v1/chat/completions"),
         ("POST", "/v1/completions"),
+        ("GET", "/props"),
+        ("GET", "/_local/status"),
         ("GET", "/v1/models"),
         ("GET", "/models"),
         ("GET", "/health"),

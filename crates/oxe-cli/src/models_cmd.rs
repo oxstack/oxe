@@ -295,7 +295,8 @@ impl Config {
             };
             let audio = matches!(kind, "audio" | "realtime");
             if audio
-                && (!matches!(model, "dual-ar-fixture-v1" | "s2-q8-fixture-v1")
+                && ((!matches!(model, "dual-ar-fixture-v1" | "s2-q8-fixture-v1")
+                    && !Path::new(model).is_absolute())
                     || fast_alias.is_some()
                     || turbo_alias.is_some()
                     || ["fast_mode", "turbo_mode"]
@@ -303,7 +304,7 @@ impl Config {
                         .any(|key| table.get(key).and_then(|v| v.as_bool()) == Some(true)))
             {
                 return Err(format!(
-                    "models.{id}: expected dual-ar-fixture-v1 or s2-q8-fixture-v1 without mode aliases"
+                    "models.{id}: expected an absolute S2-Pro directory or audio fixture without mode aliases"
                 ));
             }
             if !audio

@@ -1,4 +1,4 @@
-//! Opt-in audio fixture transport for the authenticated oxe serve listener.
+//! Opt-in speech and audio fixture transport for the authenticated oxe serve listener.
 use audio_realtime::{samples, transcribe, Synthesis, MAX_FRAMES, RATE};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
@@ -29,14 +29,17 @@ type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 const LIMIT: usize = 320 * 1024;
 const STALL: Duration = Duration::from_secs(5);
 
-pub fn hints(realtime: bool, full: bool) -> Value {
+pub fn hints(realtime: bool, full: bool, real: bool) -> Value {
+    if real {
+        return json!({"backend":"s2-pro-q8","synthetic":false,"speech":true,"asr":false,"realtime":realtime,"sample_rate":RATE,"channels":1,"format":"pcm16","voice":"fish"});
+    }
     json!({"backend":if full{"s2-q8-fixture-v1"}else{"dual-ar-fixture-v1"},"synthetic":true,"speech":false,"asr":false,
     "realtime":realtime,"sample_rate":RATE,"channels":1,"format":"pcm16","voice":"fixture"})
 }
 
 pub enum Job {
     Socket(hyper::upgrade::OnUpgrade, String),
-    Speech(String, bool),
+    Speech(String, bool, bool),
     Transcript(String, bool),
 }
 fn only(v: &Value, keys: &[&str]) -> bool {
@@ -100,8 +103,10 @@ pub async fn parse(mut req: Request<Incoming>) -> Result<(String, Job), &'static
         .to_bytes();
     if parts.uri.path() == "/v1/audio/speech" {
         let v: Value = serde_json::from_slice(&data).map_err(|_| "invalid JSON")?;
-        if !only(&v, &["model", "input", "voice", "response_format"]) || v["voice"] != "fixture" {
-            return Err("expected fixture voice and supported speech fields");
+        if !only(&v, &["model", "input", "voice", "response_format"])
+            || !matches!(v["voice"].as_str(), Some("fixture" | "fish"))
+        {
+            return Err("expected fish or fixture voice and supported speech fields");
         }
         let text = v["input"].as_str().ok_or("missing input")?;
         audio_realtime::validate(text)?;
@@ -112,7 +117,7 @@ pub async fn parse(mut req: Request<Incoming>) -> Result<(String, Job), &'static
         };
         return Ok((
             v["model"].as_str().ok_or("missing model")?.into(),
-            Job::Speech(text.into(), wav),
+            Job::Speech(text.into(), wav, v["voice"] == "fish"),
         ));
     }
     let boundary = parts
@@ -151,22 +156,57 @@ pub async fn parse(mut req: Request<Incoming>) -> Result<(String, Job), &'static
     ))
 }
 
+// The many medium-sized DAC and projection buffers can leave over a GiB
+// of free pages in glibc arenas. Return them after dropping the weights and
+// before releasing the operation lease, including on failed model loads.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+struct ReleasePages;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for ReleasePages {
+    fn drop(&mut self) {
+        // SAFETY: glibc's thread-safe allocator hint takes no pointers.
+        // It only releases unused pages and may be ignored by the allocator.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+}
+
 // One blocking producer per admitted session. Even repeated cancellation
 // cannot enqueue an unbounded number of inference tasks. The worker owns
 // the exclusive lease until all model storage has been dropped.
 pub struct Worker {
+    real: bool,
     full: bool,
     jobs: mpsc::Sender<(String, mpsc::Sender<Bytes>)>,
 }
 impl Worker {
-    pub fn start(full: bool, lease: impl Send + 'static) -> std::io::Result<Self> {
+    pub fn start(
+        full: bool,
+        root: Option<std::path::PathBuf>,
+        lease: impl Send + 'static,
+    ) -> std::io::Result<Self> {
+        let real = root.is_some();
         let (jobs, mut rx) = mpsc::channel::<(String, mpsc::Sender<Bytes>)>(1);
         let (ready, wait) = std::sync::mpsc::sync_channel(1);
         std::thread::Builder::new()
-            .name("audio-fixture".into())
+            .name("audio-worker".into())
             .spawn(move || {
                 let _lease = lease;
-                let weights = full.then(audio_realtime::s2::Model::synthetic);
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                let _pages = if full { Some(ReleasePages) } else { None };
+                let speech = match root
+                    .as_deref()
+                    .map(audio_realtime::fish::Speech::open)
+                    .transpose()
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return;
+                    }
+                };
+                let weights = (full && !real).then(audio_realtime::s2::Model::synthetic);
                 let pool = if full {
                     let mut cpus = sched::online_allowed_cpus();
                     cpus.truncate(8);
@@ -203,7 +243,9 @@ impl Worker {
                             }
                         }
                     };
-                    if let (Some(model), Some(pool)) = (&weights, &pool) {
+                    if let (Some(speech), Some(pool)) = (&speech, &pool) {
+                        let _ = speech.generate(pool, &text, send);
+                    } else if let (Some(model), Some(pool)) = (&weights, &pool) {
                         let _ = audio_realtime::loopback_full(model, pool, &text, send);
                     } else if let Ok(mut synth) = Synthesis::new(&text) {
                         synth.all(send);
@@ -211,7 +253,7 @@ impl Worker {
                 }
             })?;
         wait.recv().map_err(std::io::Error::other)??;
-        Ok(Self { full, jobs })
+        Ok(Self { full, jobs, real })
     }
     fn generate(&self, text: String) -> Option<mpsc::Receiver<Bytes>> {
         let (tx, rx) = mpsc::channel(1);
@@ -220,7 +262,7 @@ impl Worker {
     }
 }
 
-pub fn respond(model: String, job: Job, worker: Worker) -> Reply {
+pub async fn respond(model: String, job: Job, worker: Worker) -> Reply {
     let b = Response::builder();
     match job {
         Job::Socket(upgrade, accept) => {
@@ -242,19 +284,46 @@ pub fn respond(model: String, job: Job, worker: Worker) -> Reply {
                 .body(Full::new(Bytes::new()).boxed())
                 .unwrap()
         }
-        Job::Speech(text, wave) => {
+        Job::Speech(text, wave, real) => {
             let n = samples(text.len());
-            let header = wave.then(|| Bytes::from(wav(n)));
-            let rx = worker.generate(text).expect("fresh worker");
-            let chunks = stream::unfold((header, rx), |(h, mut rx)| async move {
+            let mut rx = worker.generate(text).expect("fresh worker");
+            let first = if real {
+                let Some(first) = rx.recv().await else {
+                    return b
+                        .status(StatusCode::UNPROCESSABLE_ENTITY)
+                        .body(Full::new(Bytes::from_static(b"No audio generated")).boxed())
+                        .unwrap();
+                };
+                if wave {
+                    // Dynamic EOS. Buffer at most MAX_FRAMES for an exact RIFF length.
+                    let mut pcm = first.to_vec();
+                    while let Some(data) = rx.recv().await {
+                        pcm.extend_from_slice(&data);
+                    }
+                    let mut out = wav(pcm.len() / 2);
+                    out.extend(pcm);
+                    return b
+                        .header("content-type", "audio/wav")
+                        .body(Full::new(Bytes::from(out)).boxed())
+                        .unwrap();
+                }
+                Some(first)
+            } else {
+                wave.then(|| Bytes::from(wav(n)))
+            };
+            let chunks = stream::unfold((first, rx), |(h, mut rx)| async move {
                 let bytes = match h {
                     Some(h) => h,
                     None => rx.recv().await?,
                 };
                 Some((Ok(Frame::data(bytes)), (None, rx)))
             });
+            let b = if real {
+                b
+            } else {
+                b.header("content-length", 2 * n + 44 * usize::from(wave))
+            };
             b.header("content-type", if wave { "audio/wav" } else { "audio/pcm" })
-                .header("content-length", 2 * n + 44 * usize::from(wave))
                 .body(BodyExt::boxed(StreamBody::new(chunks)))
                 .unwrap()
         }
@@ -291,6 +360,7 @@ struct Output {
     first: Option<f64>,
     bytes: usize,
     expected: usize,
+    real: bool,
     rx: mpsc::Receiver<Bytes>,
 }
 impl Output {
@@ -301,13 +371,13 @@ impl Output {
         let samples = self.bytes / 2;
         let rtf = (samples > 0)
             .then(|| self.start.elapsed().as_secs_f64() * RATE as f64 / samples as f64);
-        json!({"type":"response.done","response":{"id":self.id,"status":status,"usage":{"output_audio_samples":samples},"oxe":{"synthetic":true,"ttfa_ms":self.first,"rtf":rtf}}})
+        json!({"type":"response.done","response":{"id":self.id,"status":status,"usage":{"output_audio_samples":samples},"oxe":{"synthetic":!self.real,"ttfa_ms":self.first,"rtf":rtf}}})
     }
 }
 
 async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()> {
     let mut events = Events { socket, seq: 0 };
-    let config = json!({"model":model,"input_audio_format":"pcm16","output_audio_format":"pcm16","turn_detection":null,"voice":"fixture","oxe_hints":hints(true,worker.full)});
+    let config = json!({"model":model,"input_audio_format":"pcm16","output_audio_format":"pcm16","turn_detection":null,"voice":if worker.real{"fish"}else{"fixture"},"oxe_hints":hints(true,worker.full,worker.real)});
     events
         .send(json!({"type":"session.created","session":config}))
         .await?;
@@ -328,7 +398,7 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
                     out.bytes+=data.len();
                 }else{
                     events.send(out.event("response.audio.done")).await?;
-                    events.send(out.done(if out.bytes==out.expected{"completed"}else{"failed"})).await?;
+                    events.send(out.done(if (out.real && out.bytes>0)||out.bytes==out.expected{"completed"}else{"failed"})).await?;
                     active=None;
                 }
                 continue
@@ -372,7 +442,7 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
                     .await?;
                 continue;
             }
-            "input_audio_buffer.append" => {
+            "input_audio_buffer.append" if !worker.real => {
                 if let Some(b) = v["audio"]
                     .as_str()
                     .and_then(|s| STANDARD.decode(s).ok())
@@ -427,6 +497,7 @@ async fn session(socket: Socket, model: String, worker: Worker) -> Result<(), ()
                         start,
                         first: None,
                         bytes: 0,
+                        real: worker.real,
                         expected: 2 * samples(text.len()),
                         rx: match worker.generate(text.clone()) {
                             Some(rx) => rx,

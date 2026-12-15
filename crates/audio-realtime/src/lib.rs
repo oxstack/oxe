@@ -1,6 +1,6 @@
-//! Deterministic, small-width Dual-AR transport fixture. No trained weights.
+//! S2-Pro research speech and deterministic Dual-AR transport fixtures.
 //! A frequency pilot carries one UTF-8 byte per frame for loopback testing.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 use std::array::from_fn;
 
 const D: usize = 16;
@@ -320,6 +320,8 @@ mod tests {
         assert!(transcribe(&vec![0; 2 * samples(1)]).is_err());
     }
 }
+mod dac;
+pub mod fish;
 pub mod s2;
 
 /// Full-size bandwidth fixture. The side channel is independent of the model

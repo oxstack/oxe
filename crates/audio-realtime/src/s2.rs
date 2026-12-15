@@ -1,5 +1,5 @@
 //! Research-only S2-Pro Q8 code generator. Input is an already templated
-//! sequence of token IDs. This path has no tokenizer, codec or HTTP exposure.
+//! sequence of token IDs. The speech backend adds Fish embedding scaling.
 use sched::Pool;
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -47,7 +47,44 @@ fn quantize(x: &[f32], q: &mut [i8]) -> f32 {
     }
     scale
 }
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "dotprod")]
+unsafe fn sdot(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+    let mut sums = [vdupq_n_s32(0); 4];
+    for (x, y) in a.as_chunks::<64>().0.iter().zip(b.as_chunks::<64>().0) {
+        for (i, sum) in sums.iter_mut().enumerate() {
+            // SAFETY: each 64-byte chunk contains four full unaligned loads.
+            unsafe {
+                *sum = vdotq_s32(
+                    *sum,
+                    vld1q_s8(x.as_ptr().add(i * 16)),
+                    vld1q_s8(y.as_ptr().add(i * 16)),
+                );
+            }
+        }
+    }
+    vaddvq_s32(vaddq_s32(
+        vaddq_s32(sums[0], sums[1]),
+        vaddq_s32(sums[2], sums[3]),
+    ))
+}
+
+#[allow(unsafe_code)]
 fn dot(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    if a.len().is_multiple_of(64)
+        && a.len() == b.len()
+        && std::arch::is_aarch64_feature_detected!("dotprod")
+    {
+        // SAFETY: runtime CPU feature check above.
+        return unsafe { sdot(a, b) };
+    }
+    scalar_dot(a, b)
+}
+
+fn scalar_dot(a: &[i8], b: &[i8]) -> i32 {
     // Largest projection has 9728 columns. The reduction fits i32.
     a.iter()
         .zip(b)
@@ -63,70 +100,167 @@ impl Matrix {
     fn row(&self, r: usize) -> &[i8] {
         &self.values[r * self.cols..(r + 1) * self.cols]
     }
-    fn embed(&self, r: usize) -> Vec<f32> {
-        self.row(r)
-            .iter()
-            .map(|&v| v as f32 * self.scales[r])
-            .collect()
+    fn embed(&self, r: usize, dst: &mut [f32]) {
+        for (out, &v) in dst.iter_mut().zip(self.row(r)) {
+            *out = v as f32 * self.scales[r];
+        }
     }
+}
+
+// One preallocated workspace for all prompt, slow and depth projections.
+// The row layout is shared by serial, paired and verified execution.
+const BATCH: usize = 8;
+struct Projection {
+    q: Vec<i8>,
+    out: Vec<AtomicU32>,
+}
+impl Projection {
     fn project(
-        &self,
-        inputs: &[&[f32]],
+        &mut self,
         pool: &Pool,
+        m: &Matrix,
+        input: &[f32],
+        gate: Option<&Matrix>,
         rows: std::ops::Range<usize>,
-    ) -> Vec<Vec<f32>> {
-        let q: Vec<_> = inputs
-            .iter()
-            .map(|x| {
-                assert_eq!(x.len(), self.cols);
-                let mut q = vec![0; self.cols];
-                let scale = quantize(x, &mut q);
-                (q, scale)
-            })
-            .collect();
-        let out: Vec<Vec<_>> = inputs
-            .iter()
-            .map(|_| (0..rows.len()).map(|_| AtomicU32::new(0)).collect())
-            .collect();
-        // A worker owns the same rows across all input positions. Consume
-        // the weight row while hot, preserving the serial dot reduction.
+    ) {
+        let n = input.len() / m.cols;
+        let mut scales = [0.; BATCH];
+        for ((x, q), scale) in input
+            .chunks_exact(m.cols)
+            .zip(self.q.chunks_exact_mut(m.cols))
+            .zip(&mut scales)
+        {
+            *scale = quantize(x, q);
+        }
+        // Reuse the same quantized activation for W1 and W3. Fuse SiLU
+        // before publishing each row so W2 consumes one gate buffer.
         pool.run(|ctx| {
             let step = rows.len().div_ceil(ctx.nthreads);
             let start = ctx.tid * step;
             for i in start..(start + step).min(rows.len()) {
-                let row = rows.start + i;
-                let w = self.row(row);
-                for ((x, scale), dst) in q.iter().zip(&out) {
-                    let v = dot(w, x) as f32 * scale * self.scales[row];
-                    dst[i].store(v.to_bits(), Ordering::Relaxed);
+                let r = rows.start + i;
+                let w = m.row(r);
+                for (j, (&scale, q)) in scales[..n]
+                    .iter()
+                    .zip(self.q.chunks_exact(m.cols))
+                    .enumerate()
+                {
+                    let mut v = dot(w, q) as f32 * scale * m.scales[r];
+                    if let Some(up) = gate {
+                        let u = dot(up.row(r), q) as f32 * scale * up.scales[r];
+                        v = v / (1. + (-v).exp()) * u;
+                    }
+                    self.out[j * rows.len() + i].store(v.to_bits(), Ordering::Relaxed);
                 }
             }
         });
-        out.into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .map(|v| f32::from_bits(v.into_inner()))
-                    .collect()
-            })
-            .collect()
     }
-    fn logits(&self, x: &[f32], pool: &Pool, slow: bool) -> usize {
+    fn values(&self) -> impl Iterator<Item = f32> + '_ {
+        self.out
+            .iter()
+            .map(|v| f32::from_bits(v.load(Ordering::Relaxed)))
+    }
+    fn logits(&mut self, pool: &Pool, m: &Matrix, x: &[f32], slow: bool) -> usize {
         let start = if slow { FIRST } else { 0 };
-        let mut rows = self.project(&[x], pool, start..start + BOOK);
-        let logits = rows.pop().unwrap();
+        self.project(pool, m, x, None, start..start + BOOK);
         let mut best = if slow {
-            (END, self.project(&[x], pool, END..END + 1)[0][0])
+            let scale = quantize(x, &mut self.q[..D]);
+            (
+                END,
+                dot(m.row(END), &self.q[..D]) as f32 * scale * m.scales[END],
+            )
         } else {
             (0, f32::NEG_INFINITY)
         };
-        for (r, v) in logits.into_iter().enumerate() {
+        for (i, v) in self.values().take(BOOK).enumerate() {
             if v > best.1 {
-                best = (start + r, v);
+                best = (start + i, v);
             }
         }
         best.0
     }
 }
+
+struct Layer<'a> {
+    cache: Cache,
+    attention_norm: &'a [f32],
+    qk: Option<(&'a [f32], &'a [f32])>,
+    ffn_norm: &'a [f32],
+    qkv: &'a Matrix,
+    wo: &'a Matrix,
+    w1: &'a Matrix,
+    w2: &'a Matrix,
+    w3: &'a Matrix,
+}
+struct Stack<'a> {
+    layers: Vec<Layer<'a>>,
+    norm: &'a [f32],
+}
+struct Scratch {
+    proj: Projection,
+    z: Vec<f32>,
+    qkv: Vec<f32>,
+    scores: Vec<f32>,
+}
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            proj: Projection {
+                q: vec![0; BATCH * FF],
+                out: (0..BATCH * FF).map(|_| AtomicU32::new(0)).collect(),
+            },
+            z: vec![0.; BATCH * FF],
+            qkv: vec![0.; QUERY + 2 * KV],
+            scores: vec![0.; 1024],
+        }
+    }
+    fn batch(&mut self, pool: &Pool, stack: &mut Stack<'_>, x: &mut [f32]) {
+        let n = x.len() / D;
+        for layer in &mut stack.layers {
+            let z = &mut self.z[..x.len()];
+            z.copy_from_slice(x);
+            for row in z.as_chunks_mut::<D>().0 {
+                rms(row, layer.attention_norm);
+            }
+            self.proj
+                .project(pool, layer.qkv, z, None, 0..QUERY + 2 * KV);
+            let att = &mut self.z[..n * QUERY];
+            {
+                let mut values = self.proj.values();
+                for row in att.as_chunks_mut::<QUERY>().0 {
+                    for (v, a) in self.qkv.iter_mut().zip(&mut values) {
+                        *v = a;
+                    }
+                    layer
+                        .cache
+                        .attend(&mut self.qkv, layer.qk, row, &mut self.scores);
+                }
+            }
+            self.proj.project(pool, layer.wo, att, None, 0..D);
+            for (v, a) in x.iter_mut().zip(self.proj.values()) {
+                *v += a;
+            }
+            let z = &mut self.z[..x.len()];
+            z.copy_from_slice(x);
+            for row in z.as_chunks_mut::<D>().0 {
+                rms(row, layer.ffn_norm);
+            }
+            self.proj.project(pool, layer.w1, z, Some(layer.w3), 0..FF);
+            let gate = &mut self.z[..n * FF];
+            for (v, a) in gate.iter_mut().zip(self.proj.values()) {
+                *v = a;
+            }
+            self.proj.project(pool, layer.w2, gate, None, 0..D);
+            for (v, a) in x.iter_mut().zip(self.proj.values()) {
+                *v += a;
+            }
+        }
+        for row in x.as_chunks_mut::<D>().0 {
+            rms(row, stack.norm);
+        }
+    }
+}
+
 enum Tensor {
     Weight(Matrix),
     Gamma(Vec<f32>),
@@ -253,35 +387,51 @@ fn rms(x: &mut [f32], gamma: &[f32]) {
     }
 }
 fn rope(x: &mut [f32], pos: usize) {
+    static TABLE: std::sync::OnceLock<Vec<[(f32, f32); HEAD / 2]>> = std::sync::OnceLock::new();
+    let angles = &TABLE.get_or_init(|| {
+        (0..1024)
+            .map(|pos| {
+                std::array::from_fn(|i| {
+                    (pos as f32 * 1e6_f32.powf(-(2. * i as f32) / HEAD as f32)).sin_cos()
+                })
+            })
+            .collect()
+    })[pos];
     for (i, p) in x.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-        let (s, c) = (pos as f32 * 1e6_f32.powf(-(2. * i as f32) / HEAD as f32)).sin_cos();
+        let (s, c) = angles[i];
         (p[0], p[1]) = (p[0] * c - p[1] * s, p[1] * c + p[0] * s);
     }
 }
 #[derive(Default)]
 struct Cache {
-    rows: Vec<Vec<f32>>,
+    rows: Vec<f32>,
 }
 impl Cache {
-    fn attend(&mut self, qkv: &mut [f32], gamma: Option<(&[f32], &[f32])>) -> Vec<f32> {
+    fn attend(
+        &mut self,
+        qkv: &mut [f32],
+        gamma: Option<(&[f32], &[f32])>,
+        out: &mut [f32],
+        scores: &mut [f32],
+    ) {
         let (q, kv) = qkv.split_at_mut(QUERY);
-        let pos = self.rows.len();
+        let pos = self.rows.len() / (2 * KV);
         for key in kv[..KV].as_chunks_mut::<HEAD>().0 {
             if let Some((_, g)) = gamma {
                 rms(key, g);
             }
             rope(key, pos);
         }
-        self.rows.push(kv.to_vec());
-        let mut out = vec![0.; QUERY];
-        let mut scores = vec![0.; pos + 1];
+        self.rows.extend_from_slice(kv);
+        out.fill(0.);
+        let scores = &mut scores[..pos + 1];
         for (h, query) in q.as_chunks_mut::<HEAD>().0.iter_mut().enumerate() {
             if let Some((g, _)) = gamma {
                 rms(query, g);
             }
             rope(query, pos);
             let k = h / 4 * HEAD;
-            for (score, row) in scores.iter_mut().zip(&self.rows) {
+            for (score, row) in scores.iter_mut().zip(self.rows.as_chunks::<{ 2 * KV }>().0) {
                 *score = query
                     .iter()
                     .zip(&row[k..k + HEAD])
@@ -291,18 +441,17 @@ impl Cache {
             }
             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.;
-            for score in &mut scores {
+            for score in scores.iter_mut() {
                 *score = (*score - max).exp();
                 sum += *score;
             }
-            for (score, row) in scores.iter().zip(&self.rows) {
+            for (score, row) in scores.iter().zip(self.rows.as_chunks::<{ 2 * KV }>().0) {
                 let weight = score / sum;
                 for (o, v) in out[h * HEAD..(h + 1) * HEAD].iter_mut().zip(&row[KV + k..]) {
                     *o += weight * v;
                 }
             }
         }
-        out
     }
 }
 
@@ -315,12 +464,20 @@ pub enum Depth {
 
 pub struct Model {
     tensors: Tensors,
+    scale_audio: bool,
 }
 impl Model {
     /// About 4.6 GB of resident Q8 weights. Call only after memory admission.
     pub fn open(root: &Path) -> io::Result<Self> {
         Ok(Self {
             tensors: read_shards(root)?,
+            scale_audio: false,
+        })
+    }
+    pub(crate) fn for_speech(root: &Path) -> io::Result<Self> {
+        Ok(Self {
+            tensors: read_shards(root)?,
+            scale_audio: true,
         })
     }
     /// Same shapes and DRAM traffic, generated parameters. Explicit opt-in only.
@@ -346,7 +503,10 @@ impl Model {
                 (name, t)
             })
             .collect();
-        Self { tensors }
+        Self {
+            tensors,
+            scale_audio: false,
+        }
     }
     fn matrix(&self, key: &str) -> &Matrix {
         let Tensor::Weight(m) = &self.tensors[key] else {
@@ -360,111 +520,32 @@ impl Model {
         };
         v
     }
-    fn batch(
-        &self,
-        pool: &Pool,
-        prefix: &str,
-        cache: &mut [Cache],
-        mut inputs: Vec<Vec<f32>>,
-    ) -> Vec<Vec<f32>> {
-        for (i, kv) in cache.iter_mut().enumerate() {
-            let key = |name: &str| format!("{prefix}.layers.{i}.{name}.weight");
-            let gamma = |name: &str| self.gamma(&key(name));
-            let project = |name: &str, z: &[Vec<f32>]| {
-                let m = self.matrix(&key(name));
-                let refs: Vec<_> = z.iter().map(Vec::as_slice).collect();
-                m.project(&refs, pool, 0..m.scales.len())
-            };
-            let mut z = inputs.clone();
-            let att_norm = gamma("attention_norm");
-            for row in &mut z {
-                rms(row, att_norm);
-            }
-            let g =
-                (prefix == SLOW).then(|| (gamma("attention.q_norm"), gamma("attention.k_norm")));
-            let att: Vec<_> = project("attention.wqkv", &z)
-                .into_iter()
-                .map(|mut row| kv.attend(&mut row, g))
-                .collect();
-            for (r, v) in inputs
-                .iter_mut()
-                .flatten()
-                .zip(project("attention.wo", &att).into_iter().flatten())
-            {
-                *r += v;
-            }
-            z.clone_from(&inputs);
-            let ffn_norm = gamma("ffn_norm");
-            for row in &mut z {
-                rms(row, ffn_norm);
-            }
-            let mut gate = project("feed_forward.w1", &z);
-            for (v, u) in gate
-                .iter_mut()
-                .flatten()
-                .zip(project("feed_forward.w3", &z).into_iter().flatten())
-            {
-                *v = *v / (1. + (-*v).exp()) * u;
-            }
-            for (r, v) in inputs
-                .iter_mut()
-                .flatten()
-                .zip(project("feed_forward.w2", &gate).into_iter().flatten())
-            {
-                *r += v;
-            }
-        }
-        let g = self.gamma(&format!("{prefix}.norm.weight"));
-        for row in &mut inputs {
-            rms(row, g);
-        }
-        inputs
-    }
-
-    // Position zero and the slow winner are both known. Additional
-    // positions can be verified together, but only a matching prefix
-    // and the target correction may influence subsequent rows.
-    fn depth(
-        &self,
-        pool: &Pool,
-        state: Vec<f32>,
-        primary: usize,
-        draft: Option<[usize; 10]>,
-        mode: Depth,
-    ) -> [usize; 10] {
-        let fast = self.matrix("audio_decoder.embeddings.weight");
-        let head = self.matrix("audio_decoder.output.weight");
-        let mut cache: [Cache; 4] = std::array::from_fn(|_| Cache::default());
-        let mut codes = [0; 10];
-        codes[0] = primary;
-        let mut pos = 1;
-        let mut prefix = vec![state];
-        if mode == Depth::Serial {
-            self.batch(pool, FAST, &mut cache, std::mem::take(&mut prefix));
-        }
-        while pos < 10 {
-            let skip = prefix.len();
-            prefix.push(fast.embed(codes[pos - 1]));
-            if let Some(d) = draft {
-                for &id in d.iter().take(9).skip(pos).take(2) {
-                    prefix.push(fast.embed(id));
+    fn stack(&self, prefix: &str, count: usize, capacity: usize) -> Stack<'_> {
+        let layers = (0..count)
+            .map(|i| {
+                let key = |name: &str| format!("{prefix}.layers.{i}.{name}.weight");
+                let gamma = |name: &str| self.gamma(&key(name));
+                let matrix = |name: &str| self.matrix(&key(name));
+                Layer {
+                    cache: Cache {
+                        rows: Vec::with_capacity(capacity * 2 * KV),
+                    },
+                    attention_norm: gamma("attention_norm"),
+                    qk: (prefix == SLOW)
+                        .then(|| (gamma("attention.q_norm"), gamma("attention.k_norm"))),
+                    ffn_norm: gamma("ffn_norm"),
+                    qkv: matrix("attention.wqkv"),
+                    wo: matrix("attention.wo"),
+                    w1: matrix("feed_forward.w1"),
+                    w2: matrix("feed_forward.w2"),
+                    w3: matrix("feed_forward.w3"),
                 }
-            }
-            let rows = self.batch(pool, FAST, &mut cache, std::mem::take(&mut prefix));
-            for row in rows.iter().skip(skip) {
-                let token = head.logits(row, pool, false);
-                codes[pos] = token;
-                let miss = draft.is_some_and(|d| d[pos] != token);
-                pos += 1;
-                if miss {
-                    for kv in &mut cache {
-                        kv.rows.truncate(pos);
-                    }
-                    break;
-                }
-            }
+            })
+            .collect();
+        Stack {
+            layers,
+            norm: self.gamma(&format!("{prefix}.norm.weight")),
         }
-        codes
     }
     /// Greedy generation for a pre-tokenized prompt without reference audio.
     /// No cross-call reuse. Cap KV to 1024 positions for the research runner.
@@ -486,32 +567,63 @@ impl Model {
         let text = self.matrix("text_model.model.embeddings.weight");
         let audio = self.matrix("audio_decoder.codebook_embeddings.weight");
 
-        let mut slow: [Cache; 36] = std::array::from_fn(|_| Cache::default());
-        let mut state = Vec::new();
-        for chunk in prompt.chunks(if mode == Depth::Serial { 1 } else { 8 }) {
-            state = self
-                .batch(
-                    pool,
-                    SLOW,
-                    &mut slow,
-                    chunk.iter().map(|&token| text.embed(token)).collect(),
-                )
-                .pop()
-                .unwrap();
+        let fast = self.matrix("audio_decoder.embeddings.weight");
+        let head = self.matrix("audio_decoder.output.weight");
+        let mut slow = self.stack(SLOW, 36, prompt.len() + limit);
+        let mut depth = self.stack(FAST, 4, 10);
+        let mut scratch = Scratch::new();
+        let mut batch = vec![0.; D * BATCH];
+        for chunk in prompt.chunks(if mode == Depth::Serial { 1 } else { BATCH }) {
+            for (&id, row) in chunk.iter().zip(batch.as_chunks_mut::<D>().0) {
+                text.embed(id, row);
+            }
+            let end = chunk.len() * D;
+            scratch.batch(pool, &mut slow, &mut batch[..end]);
+            batch.copy_within(end - D..end, 0);
         }
-        let mut draft = None;
+        let mut draft: Option<[usize; 10]> = None;
         for frame in 0..limit {
-            let primary = text.logits(&state, pool, true);
+            let primary = scratch.proj.logits(pool, text, &batch[..D], true);
             if primary == END {
                 break;
             }
-            let codes = self.depth(
-                pool,
-                std::mem::take(&mut state),
-                primary - FIRST,
-                draft,
-                mode,
-            );
+            for layer in &mut depth.layers {
+                layer.cache.rows.clear();
+            }
+            let mut codes = [0; 10];
+            codes[0] = primary - FIRST;
+            let mut pos = 1;
+            let mut skip = 1;
+            if mode == Depth::Serial {
+                scratch.batch(pool, &mut depth, &mut batch[..D]);
+                skip = 0;
+            }
+            // Position zero and the primary are known. Draft at most two
+            // additional rows and rewind to the verified prefix on mismatch.
+            while pos < 10 {
+                fast.embed(codes[pos - 1], &mut batch[skip * D..][..D]);
+                let mut n = skip + 1;
+                if let Some(d) = draft {
+                    for &id in d.iter().take(9).skip(pos).take(2) {
+                        fast.embed(id, &mut batch[n * D..][..D]);
+                        n += 1;
+                    }
+                }
+                scratch.batch(pool, &mut depth, &mut batch[..n * D]);
+                for row in batch[skip * D..n * D].as_chunks::<D>().0 {
+                    let token = scratch.proj.logits(pool, head, row, false);
+                    codes[pos] = token;
+                    let miss = draft.is_some_and(|d| d[pos] != token);
+                    pos += 1;
+                    if miss {
+                        for layer in &mut depth.layers {
+                            layer.cache.rows.truncate(pos * 2 * KV);
+                        }
+                        break;
+                    }
+                }
+                skip = 0;
+            }
             if mode == Depth::Verify {
                 draft = Some(codes);
             }
@@ -519,13 +631,20 @@ impl Model {
                 break;
             }
             if frame + 1 < limit {
-                let mut x = text.embed(primary);
+                let x = &mut batch[..D];
+                text.embed(primary, x);
                 for (i, id) in codes.into_iter().enumerate() {
-                    for (v, r) in x.iter_mut().zip(audio.embed(i * BOOK + id)) {
-                        *v += r;
+                    let r = i * BOOK + id;
+                    for (v, &a) in x.iter_mut().zip(audio.row(r)) {
+                        *v += a as f32 * audio.scales[r];
                     }
                 }
-                state = self.batch(pool, SLOW, &mut slow, vec![x]).pop().unwrap();
+                if self.scale_audio {
+                    for v in x.iter_mut() {
+                        *v /= 11_f32.sqrt();
+                    }
+                }
+                scratch.batch(pool, &mut slow, x);
             }
         }
         Ok(())
@@ -535,6 +654,14 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_integer_reduction() {
+        for n in [63, 64, 128, D, FF] {
+            let a: Vec<_> = (0..n).map(|i| i as i8).collect();
+            let b: Vec<_> = a.iter().copied().rev().collect();
+            assert_eq!(dot(&a, &b), scalar_dot(&a, &b));
+        }
+    }
     #[test]
     fn layout() {
         assert_eq!(
@@ -550,7 +677,8 @@ mod tests {
             for (i, v) in row[QUERY + KV..].iter_mut().enumerate() {
                 *v = (i / HEAD + t) as f32;
             }
-            let output = cache.attend(&mut row, None);
+            let mut output = vec![0.; QUERY];
+            cache.attend(&mut row, None, &mut output, &mut [0.; 2]);
             for (i, v) in output.iter().enumerate() {
                 assert_eq!(*v, (i / HEAD / 4) as f32 + t as f32 * 0.5);
             }
