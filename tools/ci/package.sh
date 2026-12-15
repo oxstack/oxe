@@ -61,7 +61,9 @@ done
 
 if [[ $platform == darwin ]]; then
   cat > "$STAGE/README.txt" <<EOF
-$NAME $VERSION for macOS 15+ arm64 with I8MM and BF16
+$NAME $VERSION for Apple Silicon M1–M4 (macOS 15+ arm64)
+M1 uses NEON DotProd and Metal V3 for eligible prompts.
+M2–M4 use I8MM, BF16 and SME2 when detected at runtime.
 Run usr/bin/oxe-server --model /path/to/model.gguf
 Model weights are supplied separately. See LICENSE, NOTICE and licenses/.
 EOF

@@ -65,19 +65,18 @@ platform_flags=()
 if [[ $(uname -s) == Darwin ]]; then
   # The fused router requires ggml's sequential double sum, including on small rows.
   platform_flags=(-DGGML_ACCELERATE=OFF)
-  read -r -a probe_flags <<<"$FLASH_FLAGS"
-  if ! printf 'int main(void){return 0;}\n' | cc -x c - "${probe_flags[@]}" -o /dev/null 2>/dev/null; then
-    FLASH_FLAGS='-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme -U__ARM_FEATURE_SVE -U__ARM_FEATURE_SME'
-  fi
+  FLASH_FLAGS='-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme -U__ARM_FEATURE_SVE -U__ARM_FEATURE_SME'
 fi
 # The qualified build used a GCC configured with --enable-default-pie (Arch), so its objects are
 # PIE and link into Rust's PIE executables. Fedora's GCC is not default-PIE: ask for it.
 if ! cc -v 2>&1 | grep -q -- --enable-default-pie; then
   FLASH_FLAGS="$FLASH_FLAGS -fPIE"
 fi
-cmake -S "$WORK/parent" -B "$WORK/build" -G Ninja ${platform_flags[@]+"${platform_flags[@]}"} \
+build_cpu() {
+local build=$1 flags=$2
+cmake -S "$WORK/parent" -B "$build" -G Ninja ${platform_flags[@]+"${platform_flags[@]}"} \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cc -DCMAKE_CXX_COMPILER=c++ \
-  -DCMAKE_C_FLAGS="$FLASH_FLAGS" -DCMAKE_CXX_FLAGS="$FLASH_FLAGS" \
+  -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" \
   -DBMOE_BUILD_CLI=ON -DBMOE_BUILD_SERVER=ON -DBMOE_BUILD_DESKTOP=OFF \
   -DBMOE_BUILD_TESTS=ON -DBMOE_BUILD_TOOLS=OFF -DBMOE_BACKEND_MODULES=OFF \
   -DBUILD_SHARED_LIBS=OFF -DGGML_BACKEND_DL=OFF -DGGML_CPU=ON \
@@ -87,10 +86,18 @@ cmake -S "$WORK/parent" -B "$WORK/build" -G Ninja ${platform_flags[@]+"${platfor
   -DGGML_CUDA=OFF -DGGML_HIP=OFF -DGGML_METAL=OFF \
   -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_UI=OFF \
   -DLLAMA_LLGUIDANCE=OFF -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF
-cmake --build "$WORK/build" --parallel "$JOBS" --target ggml-base ggml-cpu
+cmake --build "$build" --parallel "$JOBS" --target ggml-base ggml-cpu
+}
+build_cpu "$WORK/build" "$FLASH_FLAGS"
 
 BIGMOE_BUILD="$WORK/build" "$ROOT/tools/sync_ggml_prod.sh" "$WORK/parent"
 DST=${OXF_GGML_PROD:-$HOME/.cache/local-ai/snapdragon-engine/ggml-prod}
+if [[ $(uname -s) == Darwin ]]; then
+  build_cpu "$WORK/build-m1" '-mcpu=apple-m1 -fPIE'
+  mkdir -p "$DST/lib/m1"
+  cp "$WORK/build-m1/third_party/llama.cpp/ggml/src/"libggml-{base,cpu}.a "$DST/lib/m1/"
+  (cd "$DST" && sha256sum lib/m1/*.a) >> "$DST/MANIFEST"
+fi
 # Keep both pinned build-source licences, with explicit NOTICE absence and hashes.
 "$ROOT/tools/ci/flash_licenses.sh" collect \
   "$WORK/parent" "$WORK/parent/third_party/llama.cpp" "$DST"

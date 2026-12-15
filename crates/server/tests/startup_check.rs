@@ -185,16 +185,13 @@ fn unknown_names_and_inherited_kv_type_only_warn() {
 #[test]
 fn cpu_feature_check_names_what_is_missing() {
     assert!(missing_cpu_features(&|_| true).is_empty());
-    assert_eq!(
-        missing_cpu_features(&|f| f != "i8mm" && f != "bf16"),
-        vec!["i8mm", "bf16"]
-    );
+    assert_eq!(missing_cpu_features(&|f| f != "fp16"), ["fp16"]);
     let m = cpu_message(&["i8mm"]);
     assert!(
         m.contains("lacks i8mm") && m.contains("illegal instruction"),
         "{m}"
     );
-    // the CI helper (Apple M2) and the Snapdragon have all four
+    // Check the actual runner against its platform baseline.
     #[cfg(target_arch = "aarch64")]
     assert!(
         missing_cpu_features(&cpu_has).is_empty(),

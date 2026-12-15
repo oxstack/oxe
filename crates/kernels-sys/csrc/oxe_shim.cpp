@@ -3,6 +3,11 @@
 // ggml's repack_<t>_to_<t>_8_bl (minus the ggml_tensor plumbing), and adds small helpers
 // used by the M0 timing runner.
 #include <cstdio>
+#ifdef M1_PACKED_TILES
+// Retain the packed GEMV-order folds. dotprod.h supplies both matrix
+// intrinsics using SDOT, without enabling the ISA extension in Clang.
+#define __ARM_FEATURE_MATMUL_INT8 1
+#endif
 #include "repack_subset.cpp"
 
 // NR rows interleaved, blocks of QK values, interleave block IB bytes.
@@ -228,3 +233,10 @@ size_t oxe_sizeof_block_q8_Kx4(void) { return sizeof(block_q8_Kx4); }
 
 // ---- verify-lane GEMVs (OD-6b): weights read and unpacked once for 2-4 lanes, bitwise the GEMV per lane
 #include "oxe_vl.inc"
+
+#if defined(M1_PACKED_TILES)
+// Wave 6 decode uses inline SMMLA. Decline these shapes so the caller
+// continues to the packed NEON implementation in this translation unit.
+extern "C" bool oxe_w6_q4k(int, float *const *, const void *, const void *const *, int, int) { return false; }
+extern "C" bool oxe_w6_q80(int, float *const *, const void *, const void *const *, int, int) { return false; }
+#endif

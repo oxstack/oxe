@@ -1,3 +1,5 @@
+#[path = "../apple-cpu/build.rs"]
+mod apple_cpu;
 // Builds the vendored Flash kernel subset (vendor/ggml-flash, see its PROVENANCE.md) with the same
 // ggml-cpu flags as crates/kernels-sys: -O3 -DNDEBUG -std=gnu11 -march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme.
 // GCC FMA contraction (-ffp-contract=fast, the GNU default) is part of the numerics.
@@ -29,7 +31,6 @@ fn main() {
         .define("_GNU_SOURCE", None)
         .warnings(false)
         .flag("-std=gnu11")
-        .flag(CPU_ARCH)
         .flag_if_supported("-fno-fast-math")
         .include(&v)
         .include(&g)
@@ -41,7 +42,7 @@ fn main() {
     if v.join("compat.c").exists() {
         b.file(v.join("compat.c"));
     }
-    b.compile("oxf_flash");
+    apple_cpu::compile("oxf_flash", &mut b, CPU_ARCH);
 
     // PREFILL expert tiles (csrc/pf_expert.c + the tiles of pf_kernels.c), FMA contraction OFF: the fold is explicit
     let mut pf = cc::Build::new();
@@ -50,23 +51,11 @@ fn main() {
     let use_asm = (darwin || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux"))
         && std::env::var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
         && std::env::var("OXE_ASM_KERNELS").as_deref() != Ok("off");
-    if use_asm {
-        println!("cargo:rerun-if-changed=../kernels-sys/csrc/oxe_asm_macros.h");
-        pf.define("QWEN4_LUT4_ASM", None)
-            .define("FG_WAVE4", None)
-            .file("csrc/pf_lut4.S")
-            .file("csrc/wave11_prefill.S")
-            .file("csrc/iq4xs_decode.S")
-            .file("csrc/oxe_lowrank_asm.S");
-    } else {
-        pf.define("NO_ASM_KERNELS", None);
-    }
     pf.opt_level(3)
         .define("NDEBUG", None)
         .define("_GNU_SOURCE", None)
         .warnings(false)
         .flag("-std=gnu11")
-        .flag(CPU_ARCH)
         .flag("-ffp-contract=off")
         .flag("-fno-fast-math")
         .include(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc"))
@@ -81,8 +70,30 @@ fn main() {
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_iq4xs.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_lut4.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_down.c"))
-        .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_kernels.c"))
-        .compile("oxf_pf");
+        .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_kernels.c"));
+    let mut pf_m1 = pf.clone();
+    if darwin && use_asm {
+        pf_m1
+            .define("FG_WAVE4", None)
+            .file("csrc/iq4xs_decode.S")
+            .file("csrc/oxe_lowrank_asm.S");
+    }
+    if use_asm {
+        println!("cargo:rerun-if-changed=../kernels-sys/csrc/oxe_asm_macros.h");
+        pf.define("QWEN4_LUT4_ASM", None)
+            .define("FG_WAVE4", None)
+            .file("csrc/pf_lut4.S")
+            .file("csrc/wave11_prefill.S")
+            .file("csrc/iq4xs_decode.S")
+            .file("csrc/oxe_lowrank_asm.S");
+    } else {
+        pf.define("NO_ASM_KERNELS", None);
+    }
+    if darwin {
+        apple_cpu::variants("oxf_pf", &mut pf_m1, &mut pf, CPU_ARCH);
+    } else {
+        pf.flag(CPU_ARCH).compile("oxf_pf");
+    }
 
     // The qwen4exp graph port, linked against the PRODUCTION ggml objects (tools/sync_ggml_prod.sh).
     // Compiled with the production ggml-cpu C++ flags; it does no float arithmetic of its own.
@@ -97,179 +108,28 @@ fn main() {
         );
     }
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
-    let mut graph_cc = cc::Build::new();
-    graph_cc.define(
-        "QWEN_METAL_ENV",
-        Some(format!("\"{}\"", "OXE_METAL_QWEN_PREFILL").as_str()),
-    );
-    graph_cc.define(
-        "WY_AUDIT_ENV",
-        Some(format!("\"{}\"", "OXE_METAL_WY_AUDIT").as_str()),
-    );
-    if cfg!(feature = "hyperdrive") {
-        graph_cc.define("FG_HYPERDRIVE", None);
-    }
-    if use_asm {
-        let wave6 = csrc.join("../../kernels-sys/csrc/oxe_wave6_qwen.S");
-        println!("cargo:rerun-if-changed={}", wave6.display());
-        graph_cc.define("FG_WAVE6", None).file(wave6);
-        println!("cargo:rustc-cfg=qsa_asm");
-        graph_cc
-            .define("FG_WAVE8", None)
-            .file(csrc.join("wave11_prefill.S"))
-            .file(csrc.join("wave8.S"))
-            .file(csrc.join("wave9.S"))
-            .define("FG_WAVE3", None)
-            .define("FG_WAVE4", None)
-            .file(csrc.join("oxe_gdn_qsa_asm.S"));
-    } else {
-        graph_cc.define("PF_ATTN_INTRINSICS", None);
-    }
-    if darwin {
-        let omp = PathBuf::from("/opt/homebrew/opt/libomp");
-        graph_cc
-            .flag(CPU_ARCH)
-            .flag("-Xpreprocessor")
-            .flag("-fopenmp")
-            .include(omp.join("include"));
-        println!(
-            "cargo:rustc-link-search=native={}",
-            omp.join("lib").display()
-        );
-    } else {
-        graph_cc
-            .flag("-mcpu=oryon-1+rng+crc+nopauth+dotprod+i8mm+nosve+nosme")
-            .flag("-fopenmp");
-    }
-    let objs = graph_cc
-        .cpp(true)
-        .opt_level(3)
-        .define("NDEBUG", None)
-        .warnings(false)
-        .flag("-std=c++17")
-        .include(prod.join("include"))
-        .include(&csrc)
-        .file(csrc.join("flash_graph.cpp"))
-        .file(csrc.join("flash_dense.cpp"))
-        .file(csrc.join("pf_attn.cpp"))
-        .file(csrc.join("pf_phase.cpp"))
-        .compile_intermediates();
-    // prefill tiles (WORKSTREAM PREFILL): C, FMA contraction OFF (the fold order is the contract, see pf_kernels.c)
-    let pf_objs = cc::Build::new()
-        .opt_level(3)
-        .define("NDEBUG", None)
-        .warnings(true)
-        .flag("-std=gnu11")
-        .flag(CPU_ARCH)
-        .flag("-ffp-contract=off")
-        .flag("-fno-fast-math")
-        .include(&csrc)
-        .file(csrc.join("pf_kernels.c"))
-        .compile_intermediates();
-    // One relocatable object = the graph port + the production ggml members it needs, with every
-    // symbol but the fg_* C API made local. Production ggml is then invisible to the rest of the
-    // link (kernels-sys vendors other copies of some ggml kernels for the oxe engine; no clash,
-    // no symbol interposition either way). The code is unchanged: same objects, same machine code.
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let all = out.join("fg_prod_all.o");
-    let mut ld = Command::new("ld");
-    ld.arg("-r").arg("-o").arg(&all);
-    if !darwin {
-        ld.arg("--wrap=GOMP_barrier");
-    }
-    // ld -r otherwise accepts missing assembly definitions. Check before
-    // localization, independently of which server features consume the graph.
-    let required = [
-        "pf_wave11_v4",
-        "fg_w8_qk",
-        "fg_w8_pv",
-        "fg_w8_gdn",
-        "fg_w9_qk2",
-        "fg_w9_combine",
-    ];
-    if use_asm && !darwin {
-        for symbol in required {
-            ld.arg(format!("--require-defined={symbol}"));
-        }
-    }
-    for o in objs.iter().chain(pf_objs.iter()) {
-        ld.arg(o);
-    }
+    let all = graph_object(&prod, &csrc, use_asm, false);
     if darwin {
-        ld.arg(prod.join("lib/libggml-cpu.a"))
-            .arg(prod.join("lib/libggml-base.a"));
-        assert!(
-            ld.status().expect("ld -r").success(),
-            "Mach-O graph link failed"
-        );
-        let symbols = Command::new("nm")
-            .args(["-gjU"])
-            .arg(&all)
-            .output()
-            .expect("nm");
-        assert!(symbols.status.success());
-        let exports = out.join("exports");
-        let names = String::from_utf8(symbols.stdout).unwrap();
-        if use_asm {
-            for symbol in required {
-                assert!(
-                    names
-                        .lines()
-                        .any(|name| name.strip_prefix('_') == Some(symbol)),
-                    "missing {symbol}"
-                );
-            }
-        }
-        std::fs::write(
-            &exports,
-            names
-                .lines()
-                .filter(|s| s.starts_with("_fg_"))
-                .collect::<Vec<_>>()
-                .join("\n")
-                + "\n",
-        )
-        .unwrap();
-        assert!(Command::new("nmedit")
-            .arg("-s")
-            .arg(exports)
-            .arg(&all)
-            .status()
-            .expect("nmedit")
-            .success());
+        let baseline = graph_object(&prod, &csrc, use_asm, true);
+        apple_cpu::dispatch("oxf_flash_graph", vec![baseline], vec![all]);
     } else {
-        ld.arg("--start-group")
-            .arg(prod.join("lib/libggml-cpu.a"))
-            .arg(prod.join("lib/libggml-base.a"))
-            .arg("--end-group");
-        let st = ld.status().expect("ld -r");
-        assert!(st.success(), "ld -r failed");
-        let st = Command::new("objcopy")
-            .arg("-w")
-            .arg("--keep-global-symbol=fg_*")
+        let lib = out.join("liboxf_flash_graph.a");
+        std::fs::remove_file(&lib).ok();
+        let st = Command::new("ar")
+            .arg("crs")
+            .arg(&lib)
             .arg(&all)
             .status()
-            .expect("objcopy");
-        assert!(st.success(), "objcopy failed");
+            .expect("ar");
+        assert!(st.success(), "ar failed");
     }
-    let lib = out.join("liboxf_flash_graph.a");
-    std::fs::remove_file(&lib).ok();
-    let st = Command::new("ar")
-        .arg("crs")
-        .arg(&lib)
-        .arg(&all)
-        .status()
-        .expect("ar");
-    assert!(st.success(), "ar failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=oxf_flash_graph");
     if darwin {
         let omp_static = PathBuf::from("/opt/homebrew/opt/libomp/lib/libomp.a");
-        if omp_static.exists() {
-            println!("cargo:rustc-link-lib=static=omp");
-        } else {
-            println!("cargo:rustc-link-lib=dylib=omp");
-        }
+        assert!(omp_static.exists(), "Flash requires static libomp.a");
+        println!("cargo:rustc-link-lib=static=omp");
         let shader = csrc.join("../../metal/src/gdn.metal");
         println!("cargo:rerun-if-changed={}", shader.display());
         let source = std::fs::read_to_string(shader).expect("read Metal recurrence");
@@ -355,4 +215,180 @@ fn record_git_commit() {
     println!("cargo:rustc-env=OXE_GIT_COMMIT={s}");
     println!("cargo:rerun-if-changed=../../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../../.git/index");
+}
+
+fn graph_object(
+    prod: &std::path::Path,
+    csrc: &std::path::Path,
+    use_asm: bool,
+    m1: bool,
+) -> PathBuf {
+    let darwin = apple_cpu::darwin();
+    let arch = if m1 { apple_cpu::M1 } else { CPU_ARCH };
+    let libs = prod.join(if m1 { "lib/m1" } else { "lib" });
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let out = if m1 { out.join("m1") } else { out };
+    std::fs::create_dir_all(&out).unwrap();
+    let mut graph_cc = cc::Build::new();
+    graph_cc.out_dir(&out);
+    graph_cc.define(
+        "QWEN_METAL_ENV",
+        Some(format!("\"{}\"", "OXE_METAL_QWEN_PREFILL").as_str()),
+    );
+    graph_cc.define(
+        "WY_AUDIT_ENV",
+        Some(format!("\"{}\"", "OXE_METAL_WY_AUDIT").as_str()),
+    );
+    if cfg!(feature = "hyperdrive") {
+        graph_cc.define("FG_HYPERDRIVE", None);
+    }
+    if use_asm {
+        let wave6 = csrc.join("../../kernels-sys/csrc/oxe_wave6_qwen.S");
+        println!("cargo:rerun-if-changed={}", wave6.display());
+        graph_cc.define("FG_WAVE6", None).file(wave6);
+        println!("cargo:rustc-cfg=qsa_asm");
+        graph_cc
+            .define("FG_WAVE8", None)
+            .file(csrc.join("wave11_prefill.S"))
+            .file(csrc.join("wave8.S"))
+            .file(csrc.join("wave9.S"))
+            .define("FG_WAVE3", None)
+            .define("FG_WAVE4", None)
+            .file(csrc.join("oxe_gdn_qsa_asm.S"));
+    } else {
+        graph_cc.define("PF_ATTN_INTRINSICS", None);
+    }
+    if darwin {
+        let omp = PathBuf::from("/opt/homebrew/opt/libomp");
+        graph_cc
+            .flag(arch)
+            .flag("-Xpreprocessor")
+            .flag("-fopenmp")
+            .include(omp.join("include"));
+        println!(
+            "cargo:rustc-link-search=native={}",
+            omp.join("lib").display()
+        );
+    } else {
+        graph_cc
+            .flag("-mcpu=oryon-1+rng+crc+nopauth+dotprod+i8mm+nosve+nosme")
+            .flag("-fopenmp");
+    }
+    let objs = graph_cc
+        .cpp(true)
+        .opt_level(3)
+        .define("NDEBUG", None)
+        .warnings(false)
+        .flag("-std=c++17")
+        .include(prod.join("include"))
+        .include(csrc)
+        .file(csrc.join("flash_graph.cpp"))
+        .file(csrc.join("flash_dense.cpp"))
+        .file(csrc.join("pf_attn.cpp"))
+        .file(csrc.join("pf_phase.cpp"))
+        .compile_intermediates();
+    // prefill tiles (WORKSTREAM PREFILL): C, FMA contraction OFF (the fold order is the contract, see pf_kernels.c)
+    let mut tiles = cc::Build::new();
+    tiles.out_dir(&out);
+    if m1 {
+        tiles.flag("-include").flag("../apple-cpu/dotprod.h");
+    }
+    let pf_objs = tiles
+        .opt_level(3)
+        .define("NDEBUG", None)
+        .warnings(true)
+        .flag("-std=gnu11")
+        .flag(arch)
+        .flag("-ffp-contract=off")
+        .flag("-fno-fast-math")
+        .include(csrc)
+        .file(csrc.join("pf_kernels.c"))
+        .compile_intermediates();
+    // One relocatable object = the graph port + the production ggml members it needs, with every
+    // symbol but the fg_* C API made local. Production ggml is then invisible to the rest of the
+    // link (kernels-sys vendors other copies of some ggml kernels for the oxe engine; no clash,
+    // no symbol interposition either way). The code is unchanged: same objects, same machine code.
+
+    let all = out.join("fg_prod_all.o");
+    let mut ld = Command::new("ld");
+    ld.arg("-r").arg("-o").arg(&all);
+    if !darwin {
+        ld.arg("--wrap=GOMP_barrier");
+    }
+    // ld -r otherwise accepts missing assembly definitions. Check before
+    // localization, independently of which server features consume the graph.
+    let required = [
+        "pf_wave11_v4",
+        "fg_w8_qk",
+        "fg_w8_pv",
+        "fg_w8_gdn",
+        "fg_w9_qk2",
+        "fg_w9_combine",
+    ];
+    if use_asm && !darwin {
+        for symbol in required {
+            ld.arg(format!("--require-defined={symbol}"));
+        }
+    }
+    for o in objs.iter().chain(pf_objs.iter()) {
+        ld.arg(o);
+    }
+    if darwin {
+        ld.arg(libs.join("libggml-cpu.a"))
+            .arg(libs.join("libggml-base.a"));
+        assert!(
+            ld.status().expect("ld -r").success(),
+            "Mach-O graph link failed"
+        );
+        let symbols = Command::new("nm")
+            .args(["-gjU"])
+            .arg(&all)
+            .output()
+            .expect("nm");
+        assert!(symbols.status.success());
+        let exports = out.join("exports");
+        let names = String::from_utf8(symbols.stdout).unwrap();
+        if use_asm {
+            for symbol in required {
+                assert!(
+                    names
+                        .lines()
+                        .any(|name| name.strip_prefix('_') == Some(symbol)),
+                    "missing {symbol}"
+                );
+            }
+        }
+        std::fs::write(
+            &exports,
+            names
+                .lines()
+                .filter(|s| s.starts_with("_fg_"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        assert!(Command::new("nmedit")
+            .arg("-s")
+            .arg(exports)
+            .arg(&all)
+            .status()
+            .expect("nmedit")
+            .success());
+    } else {
+        ld.arg("--start-group")
+            .arg(libs.join("libggml-cpu.a"))
+            .arg(libs.join("libggml-base.a"))
+            .arg("--end-group");
+        let st = ld.status().expect("ld -r");
+        assert!(st.success(), "ld -r failed");
+        let st = Command::new("objcopy")
+            .arg("-w")
+            .arg("--keep-global-symbol=fg_*")
+            .arg(&all)
+            .status()
+            .expect("objcopy");
+        assert!(st.success(), "objcopy failed");
+    }
+    all
 }

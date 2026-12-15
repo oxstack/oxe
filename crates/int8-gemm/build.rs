@@ -1,3 +1,5 @@
+#[path = "../apple-cpu/build.rs"]
+mod apple_cpu;
 // The micro-kernels are C with NEON intrinsics (SMMLA needs +i8mm; std::arch's vmmlaq_s32 is not stable).
 // -ffp-contract=off: the float fix-up order is part of the API contract (see src/lib.rs), so the
 // compiler must not fuse a multiply and an add unless the code asks for it (vfmaq_f32).
@@ -42,23 +44,28 @@ fn main() {
             .flag("-ffp-contract=off")
             .compile("oxe_sme");
     }
-    cc::Build::new()
+    let mut kernels = cc::Build::new();
+    kernels
         .file(dir.join("i8g_kernels.c"))
         .file(dir.join("i8g_sinks.c"))
         .opt_level(3)
         .define("NDEBUG", None)
         .flag("-std=gnu11")
-        .flag(CPU_ARCH)
         .flag("-ffp-contract=off")
         .flag("-fno-fast-math")
-        .warnings(true)
-        .compile("oxe_int8_gemm");
+        .warnings(true);
+    apple_cpu::compile("oxe_int8_gemm", &mut kernels, CPU_ARCH);
+    let fattn_arch = if apple_cpu::darwin() {
+        apple_cpu::M1
+    } else {
+        FATTN_ARCH
+    };
     cc::Build::new()
         .file(dir.join("i8g_fattn.c"))
         .opt_level(3)
         .define("NDEBUG", None)
         .flag("-std=gnu11")
-        .flag(FATTN_ARCH)
+        .flag(fattn_arch)
         .flag("-ffp-contract=off")
         .flag("-fno-fast-math")
         .warnings(true)
@@ -66,8 +73,8 @@ fn main() {
     // The flags above are part of the numerics; record them (asserted by the aarch64 test in
     // src/target_arch_tests.rs) so a silent change is visible in reports and in CI.
     println!(
-        "cargo:rustc-env=OXE_INT8_GEMM_CFLAGS=i8g_kernels+i8g_sinks: -O3 -DNDEBUG -std=gnu11 {CPU_ARCH} -ffp-contract=off -fno-fast-math; \
-i8g_fattn: -O3 -DNDEBUG -std=gnu11 {FATTN_ARCH} -ffp-contract=off -fno-fast-math"
+        "cargo:rustc-env=OXE_INT8_GEMM_CFLAGS={}i8g_kernels+i8g_sinks: -O3 -DNDEBUG -std=gnu11 {CPU_ARCH} -ffp-contract=off -fno-fast-math; \
+i8g_fattn: -O3 -DNDEBUG -std=gnu11 {fattn_arch} -ffp-contract=off -fno-fast-math", if apple_cpu::darwin() { "M1 DotProd (-mcpu=apple-m1) or " } else { "" }
     );
     println!("cargo:rerun-if-changed={}", dir.display());
 }

@@ -961,7 +961,7 @@ extern "C" int oxe_delta_q4k(int n, float * const * out, const block_q4_Kx8 * we
     return 1;
 }
 
-#if defined(KERNELS_SYS_WAVE2) && defined(KERNELS_SYS_Q4K_ASM)
+#if defined(M1_PACKED_TILES) || defined(KERNELS_SYS_WAVE2) && defined(KERNELS_SYS_Q4K_ASM)
 extern "C" {
 // The leaves use separate multiply and add/subtract for the final
 // correction. Check the actual intrinsic lowering in this translation unit.
@@ -975,6 +975,9 @@ bool oxe_w6_split_quant() {
     }();
     return split;
 }
+#ifdef M1_PACKED_TILES
+}
+#else
 using W6K = void(const void *, const void *, float *const *, size_t, int);
 W6K oxe_w6_k0, oxe_w6_k1;
 }
@@ -1018,4 +1021,5 @@ extern "C" bool oxe_w6_q4k(int n, float *const *s, const void *vx, const void *c
     }
     return true;
 }
+#endif
 #endif
