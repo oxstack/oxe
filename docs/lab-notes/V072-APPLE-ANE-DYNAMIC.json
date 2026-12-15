@@ -1,0 +1,178 @@
+[
+  {
+    "input_transposed": false,
+    "weight_output_major": false,
+    "result_transposed": false,
+    "asset_and_plan_ms": 135.325,
+    "prediction_ms": [
+      60.197,
+      42.804,
+      42.671,
+      40.193,
+      40.315,
+      40.354
+    ],
+    "first_output": [
+      8.0,
+      -8.0,
+      8.0,
+      -8.0,
+      8.0,
+      -8.0
+    ]
+  },
+  {
+    "input_transposed": false,
+    "weight_output_major": false,
+    "result_transposed": true,
+    "asset_and_plan_ms": 186.197,
+    "prediction_ms": [
+      59.279,
+      42.705,
+      42.806,
+      42.9,
+      42.927,
+      43.02
+    ],
+    "first_output": [
+      8.0,
+      -8.0,
+      8.0,
+      -8.0,
+      8.0,
+      -8.0
+    ]
+  },
+  {
+    "input_transposed": false,
+    "weight_output_major": true,
+    "result_transposed": false,
+    "asset_and_plan_ms": 78.563,
+    "prediction_ms": [
+      58.99,
+      41.995,
+      42.281,
+      42.238,
+      42.434,
+      42.309
+    ],
+    "first_output": [
+      8.0,
+      -8.0,
+      8.0,
+      -8.0,
+      8.0,
+      -8.0
+    ]
+  },
+  {
+    "input_transposed": false,
+    "weight_output_major": true,
+    "result_transposed": true,
+    "asset_and_plan_ms": 181.759,
+    "prediction_ms": [
+      60.082,
+      42.934,
+      42.917,
+      42.925,
+      43.177,
+      42.671
+    ],
+    "first_output": [
+      8.0,
+      -8.0,
+      8.0,
+      -8.0,
+      8.0,
+      -8.0
+    ]
+  },
+  {
+    "input_transposed": true,
+    "weight_output_major": false,
+    "result_transposed": false,
+    "asset_and_plan_ms": 70.865,
+    "prediction_ms": [
+      57.465,
+      40.857,
+      40.371,
+      40.444,
+      40.607,
+      40.362
+    ],
+    "first_output": [
+      8.0,
+      -8.0,
+      8.0,
+      -8.0,
+      8.0,
+      -8.0
+    ]
+  },
+  {
+    "input_transposed": true,
+    "weight_output_major": false,
+    "result_transposed": true,
+    "asset_and_plan_ms": 187.339,
+    "prediction_ms": [
+      59.609,
+      43.158,
+      43.084,
+      43.156,
+      43.347,
+      43.635
+    ],
+    "first_output": [
+      8.0,
+      -8.0,
+      8.0,
+      -8.0,
+      8.0,
+      -8.0
+    ]
+  },
+  {
+    "input_transposed": true,
+    "weight_output_major": true,
+    "result_transposed": false,
+    "asset_and_plan_ms": 59.448,
+    "prediction_ms": [
+      61.919,
+      42.629,
+      42.506,
+      42.589,
+      44.412,
+      42.938
+    ],
+    "first_output": [
+      8.0,
+      -8.0,
+      8.0,
+      -8.0,
+      8.0,
+      -8.0
+    ]
+  },
+  {
+    "input_transposed": true,
+    "weight_output_major": true,
+    "result_transposed": true,
+    "asset_and_plan_ms": 183.593,
+    "prediction_ms": [
+      62.4,
+      43.86,
+      43.658,
+      43.392,
+      43.351,
+      43.218
+    ],
+    "first_output": [
+      8.0,
+      -8.0,
+      8.0,
+      -8.0,
+      8.0,
+      -8.0
+    ]
+  }
+]

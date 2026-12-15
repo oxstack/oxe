@@ -2,6 +2,18 @@
 
 15 December 2026 · v0.7.2 preview based on [8bee144](https://github.com/oxstack/oxe/commit/8bee144b97447c8af0900da1c1bc2a1198dcc8f1) · Apple M4 Pro, macOS 27.2.1 (26B131) · [raw samples and compute plans](V072-APPLE-ANE-SCOUT.json)
 
+## From experiments to automatic routing
+
+[Main now shares encoder activations and schedules 64-channel panels](https://github.com/oxstack/oxe/blob/63a6afabd45f960b4ec1e585ff8af1644005495e/docs/lab-notes/V072-M4-ENCODER.md). At 1024 tokens the first Qwen3-VL block took 174.72 ms at the service's 12 threads. Use this faster CPU path as the control for any new accelerator work.
+
+We tried removing per-layer model compilation entirely. One public Core ML 6 MIL matmul took two changing FP16 inputs, activations and weights, with no embedded constants for weights. On the same M4 Pro, all eight combinations of operand and output orientation preferred ANE in the compute plan. At 1024×4096×12288, warm medians were **40.35–43.39 ms** even with both buffers already in Core ML layout. Reversing the operands and transpose flags produced the transposed output. We used rank-four tensors with two leading singleton dimensions, activations of 1/16 and weights alternating ±1/32. The first result alternated ±8 on every call. This was a placement and timing probe, with no accuracy claim. [Six predictions per layout](V072-APPLE-ANE-DYNAMIC.json), first discarded for timing. No dynamic-weight route ships.
+
+### Promotion criteria
+
+1. **Encoder**. Test a resident graph only for repeat users of the same weights. With Phase 3 costs, 665 ms of preparation divided by 16.11 ms saved requires 42 uses of one gate just to break even against the older CPU control. Recompute this for the new control. Avoid retaining all 72 models. Count weight conversion, memory pressure, evictions and cold starts. [Core ML specialization can be evicted](https://developer.apple.com/documentation/coreml/analyzing-a-core-ml-model-s-performance-in-xcode), so include cache misses. Require measured whole-encoder and image time gains on real prompts, plus conditioning and rendered-image accuracy gates, before routing a shape automatically. Keep strict arithmetic unchanged.
+2. **Draft**. Keep Q4_K as the reference. Test overlapping independent work only when both resources have useful inputs ready. Include proposal acceptance, target stalls, first-request latency and resident memory. Require interleaved wins exceeding the repository's 3% noise threshold, exact same-target strict output and replay, cache isolation and sampled distribution checks. A BF16-only improvement cannot justify replacing Q4_K.
+3. **Dispatch**. Qualify a hardware, OS, model and shape combination offline. Route the winning cases automatically with an available-memory check and existing CPU fallback. Keep unknown configurations on their proven paths and avoid running calibration during startup or idle time.
+
 ## Phase 3 on M4 Pro
 
 [Raw measurements and response hashes](V072-APPLE-ANE-PHASE3.json) · preview based on [1913bb5](https://github.com/oxstack/oxe/commit/1913bb5e1277fb2af7ab1b8105a351b90ab57464) · 48 GiB · macOS 27.2.1 · Rust 1.100.1

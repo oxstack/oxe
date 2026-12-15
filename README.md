@@ -8,13 +8,18 @@ Run a coding assistant on Snapdragon X Linux or Apple Silicon with macOS or Linu
 
 The installer selects the [latest stable release](https://github.com/oxstack/oxe/releases). Install GitHub CLI (`gh` with `attestation verify`) first. The installer checks the archive with `sha256sum` or `shasum -a 256` and verifies its build provenance before extraction. Features marked v0.7.1 require a build that includes them.
 
+**One-command install (engine + recommended model + drafter)**
+
 ```sh
-curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto
 ```
 
-**Install signed [rolling `dev` builds](https://github.com/oxstack/oxe/releases/tag/dev)**
+**Engine only** · [stable](https://github.com/oxstack/oxe/releases/latest) or signed [rolling dev](https://github.com/oxstack/oxe/releases/tag/dev)
 
 ```sh
+# Stable
+curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
+# Dev
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --channel dev
 ```
 
@@ -25,6 +30,61 @@ curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s
 - Place a matching draft beside your GGUF for automatic speculation. Check available aliases with `curl -fsS http://127.0.0.1:8090/v1/models`.
 
 Starting with v0.7.1, run `oxe update --check` to check for releases or `oxe update` to install one. Service installs schedule [idle updates](docs/SERVE.md#updates) every six hours. Both manual and scheduled updates require `gh attestation verify` and the release provenance bundle before extraction. Pass `--no-auto-update` to skip scheduling or `--no-service` to skip both services.
+
+## Models & Companion Drafters
+
+`auto` uses detected RAM. Choose a specific pair with `--with-model qwen4`, `minicpm5` or `nanbeige`. Allow about 33, 10 or 4 GiB of disk space respectively. [Preview paths, resume downloads or change directories](docs/SERVE.md#install-a-model).
+
+| Preset | Detected RAM | Model | Companion |
+|---|---|---|---|
+| `qwen4` | ≥30 GiB | Qwen4-35B-A3B UD-Q4_K_S [1/2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf) · [2/2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf) | [DFlash2 BF16](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf) |
+| `minicpm5` | 15 to <30 GiB | [MiniCPM5-15B-A2.5B Q4_K_M](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf) | [DSpark](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/main/MiniCPM5-15B-A2.5B-DSpark.gguf) |
+| `nanbeige` | 8 to <15 GiB | [Nanbeige4.3-3B Q6_K](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q6_K.gguf) | [DFlash2 Q4_K_M](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF/resolve/main/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf) |
+| Manual image | — | [FLUX.2-klein 4B Q8_0](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q8_0.gguf) | [Qwen3 encoder](https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q8_0.gguf) · [VAE](https://huggingface.co/unsloth/FLUX.2-VAE/resolve/main/split_files/vae/flux2-vae.safetensors) |
+| Manual image | — | [Ideogram-4.6-dev snapshot](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) | [Prepare weights](docs/IMAGES.md) |
+| Manual speech | — | [Fish Speech S2-Pro snapshot](https://huggingface.co/fishaudio/s2-pro/tree/1de9996b6be38b745688de084d87a5633f714e4e) | [Audio setup](docs/SERVE.md#audio-preview-in-v071) |
+
+<details>
+<summary>Manual downloads with the optional Hugging Face CLI</summary>
+
+Run the block for your model. Keep the chat drafter beside the target so `oxe models add` auto-pairs it without draft flags. Pass shard 1 for Qwen4. Run `oxe doctor` (v0.7.1) to check that the configured drafter file exists and is nonempty.
+
+```sh
+hf download unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf --local-dir qwen4
+hf download unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf --local-dir qwen4
+hf download gufo-org/Qwen4-35B-A3B-DFlash2-GGUF Qwen4-35B-A3B-DFlash2-BF16.gguf --local-dir qwen4/UD-Q4_K_S
+oxe models add qwen4/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf --id qwen4
+```
+
+```sh
+hf download openbmb/MiniCPM5-15B-A2.5B-GGUF MiniCPM5-15B-A2.5B-Q4_K_M.gguf --local-dir minicpm5
+hf download openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF MiniCPM5-15B-A2.5B-DSpark.gguf --local-dir minicpm5
+oxe models add minicpm5/MiniCPM5-15B-A2.5B-Q4_K_M.gguf --id minicpm5
+```
+
+```sh
+hf download Nanbeige/Nanbeige4.3-3B-GGUF Nanbeige4.3-3B-Q6_K.gguf --local-dir nanbeige
+hf download Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf --local-dir nanbeige
+oxe models add nanbeige/Nanbeige4.3-3B-Q6_K.gguf --id nanbeige
+```
+
+Review each repository's license and access requirements before downloading image or speech weights. Follow the linked setup guides after download.
+
+```sh
+hf download unsloth/FLUX.2-klein-4B-GGUF flux-2-klein-4b-Q8_0.gguf --local-dir klein
+hf download unsloth/Qwen3-4B-GGUF Qwen3-4B-Q8_0.gguf --local-dir klein
+hf download unsloth/FLUX.2-VAE split_files/vae/flux2-vae.safetensors --local-dir klein
+```
+
+```sh
+hf download ideogram-ai/Ideogram-4.6-dev --local-dir ideogram
+```
+
+```sh
+hf download fishaudio/s2-pro --revision 1de9996b6be38b745688de084d87a5633f714e4e --local-dir s2-pro
+```
+
+</details>
 
 ## Serving paths
 
@@ -38,9 +98,9 @@ Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Co
 
 ## Multi-silicon benchmarks
 
-**v0.7.0 Linux results · v0.7.1 macOS preview.** The default strict mode reached **700.9 tok/s** on a whole MiniCPM5 prompt and **216.8 tok/s** decoding a repeated edit on X Elite. In the [v0.7.0 M4 Pro CPU comparison](https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md), Qwen4 strict decoded cold edits at **3.43×** and warm edits at **3.74×** the Metal rate. Prompt processing can reverse the result.
+**v0.7.0 results · v0.7.1 X Elite and macOS previews.** The default strict mode reached **757.7 tok/s** on a whole MiniCPM5 prompt and **197.0 tok/s** decoding a repeated edit on X Elite. In the [v0.7.0 M4 Pro CPU comparison](https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md), Qwen4 strict decoded cold edits at **3.43×** and warm edits at **3.74×** the Metal rate. Prompt processing can reverse the result.
 
-On Snapdragon X and M2 Linux, each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold starts with an empty session. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
+The X Elite preview reports three-pass medians in tok/s. X Plus and M2 Linux report one observation per cell. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold reuses zero prompt tokens. The X Elite server stays resident between passes. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
 
 MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. LLMs default to strict, 0-ULP lossless decoding. Greedy checks compare response text with plain oxe on the same build. They establish neither logit equality nor cross-engine parity. Prefill always stays strict.
 
@@ -48,16 +108,16 @@ For daily chat, try `:fast`. For brainstorming, try `:turbo`. Both stop copying 
 
 ¹ [Archived Snapdragon CPU reference](https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/README.md#L79-L94) from the v0.6.0 suite. No new llama.cpp run on X Elite. X Plus used a fresh local CPU baseline. Apple M2 reused archived CPU and Vulkan runs. All llama.cpp comparisons use a4b2f3b.
 
-### [Snapdragon X Elite 12c](https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md) · 32 GiB
+### [Snapdragon X Elite 12c](https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md) · 32 GiB
 
-Linux · Hexagon prefill. All 20 strict responses matched plain. The CPU reference comes from the earlier Snapdragon suite. This run timed plain oxe as its control.
+Linux · Hexagon prefill · v0.7.1 preview 8bee144. Three-pass medians. All 30 strict responses matched plain. Measured on a live desktop; The llama.cpp CPU reference is archived.
 
 | Workload | oxe strict | :fast | :turbo | oxe plain | llama.cpp CPU¹ |
 |---|---:|---:|---:|---:|---:|
-| MiniCPM5 · prefill | **700.9** | 785.0 | 748.6 | 757.3 | 122.7 |
-| MiniCPM5 · warm edit | **216.8** | 178.3 | 174.0 | 48.9 | — |
-| Qwen4 · cold edit | **124.8** | 90.8 | 107.6 | 30.8 | — |
-| Qwen4 · warm edit | **139.5** | 109.8 | 115.5 | 31.5 | — |
+| MiniCPM5 · prefill | **757.7** | 761.3 | 626.1 | 668.3 | 122.7 |
+| MiniCPM5 · warm edit | **197.0** | 113.9 | 111.0 | 50.2 | — |
+| Qwen4 · cold edit | **102.6** | 107.8 | 120.8 | 30.4 | — |
+| Qwen4 · warm edit | **87.5** | 111.0 | 111.9 | 29.8 | — |
 
 ### [Snapdragon X Plus 8c](https://github.com/oxstack/oxe/blob/0a9b320e069641c141bd150878b8067ce9dbc2ea/docs/lab-notes/V070-X-PLUS-SHOWCASE.md) · 32 GiB
 

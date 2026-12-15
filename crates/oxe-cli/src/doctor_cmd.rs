@@ -221,6 +221,17 @@ fn config_tips(cfg: &Config) -> Vec<String> {
         if m.image() || m.audio_kind().is_some() {
             continue;
         }
+        for pair in m.arguments.windows(2) {
+            if pair[0] == "--draft-model" && pair[1] != "none" {
+                let status =
+                    if std::fs::metadata(&pair[1]).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                        "present"
+                    } else {
+                        "missing or empty"
+                    };
+                tips.push(format!("{id} companion drafter {status}"));
+            }
+        }
         if m.arguments
             .windows(2)
             .any(|p| p[0] == "--ctx-checkpoints" && p[1].parse::<usize>().is_ok_and(|n| n < 8))
@@ -472,5 +483,22 @@ margin_bytes=1
             .insert("OXE_QWEN4_NVME_KV".into(), "auto".into());
         c.models.get_mut("qwen4").unwrap().arguments[1] = "8".into();
         assert!(config_tips(&c).is_empty());
+        let args = &mut c.models.get_mut("qwen4").unwrap().arguments;
+        args.extend([
+            "--draft-model".into(),
+            std::env::current_exe().unwrap().display().to_string(),
+        ]);
+        assert_eq!(config_tips(&c), ["qwen4 companion drafter present"]);
+        c.models
+            .get_mut("qwen4")
+            .unwrap()
+            .arguments
+            .last_mut()
+            .unwrap()
+            .clear();
+        assert_eq!(
+            config_tips(&c),
+            ["qwen4 companion drafter missing or empty"]
+        );
     }
 }
