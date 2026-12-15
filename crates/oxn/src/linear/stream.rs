@@ -6,6 +6,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// Fit the 1024 output patches and text prefix in a single projection,
+// including the widest (13824-column) FP16 output.
+const IO_BYTES: usize = 32 << 20;
+
 /// A private, disposable cache for immutable local model files.
 pub struct Cache(PathBuf);
 
@@ -57,6 +61,21 @@ impl Cache {
         None
     }
 
+    fn record(
+        &self,
+        key: &str,
+        shape: (usize, usize),
+        tile: (usize, usize, usize),
+        bytes: usize,
+    ) -> PathBuf {
+        let (o, k) = shape;
+        let (kc, c, ot) = tile;
+        self.0.join(format!(
+            "{:x}-{o}-{k}-{kc}-{c}-{ot}-{bytes}",
+            Sha256::digest(key)
+        ))
+    }
+
     fn load(path: &Path, dst: &mut [u8]) -> std::io::Result<bool> {
         let mut file = std::fs::File::open(path)?;
         if file.metadata()?.len() != dst.len() as u64 + 32 {
@@ -92,11 +111,26 @@ impl Cache {
     }
 }
 
+struct Pending {
+    file: PathBuf,
+    worker: std::thread::JoinHandle<Option<Vec<u8>>>,
+}
+
 pub struct Window {
+    next: Option<(PathBuf, usize)>,
+    pending: Option<Pending>,
     ctx: NpuCtx,
     cache: Option<Cache>,
     fp16: bool,
     threads: usize,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if let Some(job) = self.pending.take() {
+            let _ = job.worker.join();
+        }
+    }
 }
 
 impl Window {
@@ -118,14 +152,16 @@ impl Window {
             weights: crate::wfmt::WFmt::Fp16,
             max_blob_bytes: 128 << 20,
             audit: false,
-            act_bytes: 16 << 20,
-            out_bytes: 16 << 20,
+            act_bytes: IO_BYTES,
+            out_bytes: IO_BYTES,
         };
         let ctx = NpuCtx::new(dev, cfg)?;
         if !fp16 && !ctx.supports_w8a8() {
             return Err("dense W8A8 unavailable".into());
         }
         Ok(Self {
+            next: None,
+            pending: None,
             ctx,
             cache,
             fp16,
@@ -140,6 +176,42 @@ impl Window {
         }
         if io > 0 {
             self.threads = self.threads.min(io)
+        }
+    }
+
+    /// Stage at most one validated host record during the following publish.
+    /// A change in execution order (e.g. a Taylor skip) discards that record.
+    pub fn hint_next(&mut self, key: &str, k: usize, o: usize) {
+        self.next = None;
+        if self.fp16
+            || !(128..=13824).contains(&k)
+            || !(32..=13824).contains(&o)
+            || !k.is_multiple_of(128)
+            || !o.is_multiple_of(32)
+        {
+            return;
+        }
+        if let Some(cache) = &self.cache {
+            let bytes = crate::w8a8_weight_bytes(o as u32, k as u32, 128);
+            if bytes <= 128 << 20 {
+                self.next = Some((cache.record(key, (o, k), (k, 0, 0), bytes), bytes));
+            }
+        }
+    }
+
+    fn prefetch(&mut self) {
+        if let Some((file, len)) = self.next.take() {
+            if self.cache.is_none() || !file.is_file() {
+                return;
+            }
+            let src = file.clone();
+            let worker = std::thread::Builder::new().spawn(move || {
+                let mut data = vec![0; len];
+                Cache::load(&src, &mut data).ok()?.then_some(data)
+            });
+            if let Ok(worker) = worker {
+                self.pending = Some(Pending { file, worker });
+            }
         }
     }
 
@@ -201,13 +273,19 @@ impl Window {
                 None,
                 1,
                 |dst, kc, c, ot, threads, cpus| {
-                    let file = self.cache.as_ref().map(|cache| {
-                        cache.0.join(format!(
-                            "{:x}-{o}-{k}-{kc}-{c}-{ot}-{}",
-                            Sha256::digest(key),
-                            dst.len()
-                        ))
-                    });
+                    let file = self
+                        .cache
+                        .as_ref()
+                        .map(|cache| cache.record(key, (o, k), (kc, c, ot), dst.len()));
+                    if let Some(job) = self.pending.take() {
+                        let data = job.worker.join().ok().flatten();
+                        if let Some(data) = data
+                            .filter(|d| file.as_ref() == Some(&job.file) && d.len() == dst.len())
+                        {
+                            dst.copy_from_slice(&data);
+                            return Ok(0);
+                        }
+                    }
                     if file
                         .as_ref()
                         .is_some_and(|p| Cache::load(p, dst).unwrap_or(false))
@@ -240,10 +318,11 @@ impl Window {
             )?
         }
         .ok_or_else(|| format!("HMX placement failed for {key}"))?;
+        self.prefetch();
         let mut y = vec![0.; x.len() / k * o];
         // Balance the final panel to avoid re-streaming a matrix for a few rows.
         let n = x.len() / k;
-        let capacity = ((16 << 20) / (2 * k.max(o)) / 32 * 32).min(1024);
+        let capacity = (IO_BYTES / (2 * k.max(o)) / 32 * 32).min(1152);
         let panel = n
             .div_ceil(n.div_ceil(capacity).max(1))
             .max(1)
@@ -377,7 +456,11 @@ mod tests {
             )
             .unwrap()
         };
+        w.hint_next("one", 128, 32);
         assert_eq!(first, hit(&mut w));
+        assert!(w.pending.is_some());
+        assert_eq!(first, hit(&mut w));
+        assert!(w.pending.is_none());
         drop(w);
         let mut w = open();
         assert_eq!(first, hit(&mut w));

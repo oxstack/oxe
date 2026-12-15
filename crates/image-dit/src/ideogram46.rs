@@ -171,7 +171,16 @@ fn online_rows(
         }
         bounds
     });
-    parallel(&mut att, d * TILE, threads, |panel, dst| {
+    // Balance the query panels independently of the key tiles. With 1024
+    // patches plus a short prefix, fixed 64-row panels use only nine of
+    // twelve workers. Keep key boundaries and the reduction order fixed.
+    let query_tile = if margin.is_some() {
+        let per_worker = queries.div_ceil(threads.max(1)).max(1);
+        per_worker.div_ceil(per_worker.div_ceil(TILE))
+    } else {
+        TILE
+    };
+    parallel(&mut att, d * query_tile, threads, |panel, dst| {
         let mut scores: ScoreRow = [0f32; TILE];
         // Avoid accumulating tens of thousands of V contributions in one f32
         // chain. Long grids fold each tile into an f64 panel.
@@ -192,7 +201,7 @@ fn online_rows(
                 }
                 let len = kv.len() / (3 * d);
                 for (i, row) in dst.chunks_exact_mut(d).enumerate() {
-                    let q = &qkv[(panel * TILE + i) * 3 * d + off..][..hd];
+                    let q = &qkv[(panel * query_tile + i) * 3 * d + off..][..hd];
                     let old = maxima[i];
                     if let (Some(bounds), Some(gap)) = (&bounds, margin) {
                         if b == 0 {
@@ -332,6 +341,7 @@ pub struct Cache {
     probe: Vec<f32>,
     history: std::collections::VecDeque<(f32, Vec<f32>)>,
     refresh: bool,
+    short_schedule: bool,
     active: Vec<bool>,
     pub skips: usize,
     pub rejected: usize,
@@ -341,6 +351,13 @@ pub struct Cache {
     pub last_relative_l1: f32,
 }
 impl Cache {
+    pub fn with_linear_predictor() -> Self {
+        Self {
+            short_schedule: true,
+            ..Self::default()
+        }
+    }
+
     /// RAS mask applies only to output rows. The prefix is always active.
     pub fn select_regions(&mut self, velocity: &[f32], keep: usize) {
         let mut rank: Vec<_> = velocity
@@ -400,9 +417,32 @@ impl Cache {
             .collect();
         pred.iter().all(|v| v.is_finite()).then_some(pred)
     }
+    // On short schedules a third evaluation would leave just one possible
+    // skip. Bound extrapolation to one observed interval on the nonuniform grid.
+    fn linear_forecast(&self, t: f32) -> Option<Vec<f32>> {
+        let mut knots = self.history.iter().rev();
+        let (b, y) = knots.next()?;
+        let (a, x) = knots.next()?;
+        let ratio = (t - b) / (b - a);
+        if !(ratio > 0. && ratio <= 3.) {
+            return None;
+        }
+        let pred: Vec<_> = x
+            .iter()
+            .zip(y)
+            .map(|(&u, &v)| v + ratio.min(1.) * (v - u))
+            .collect();
+        pred.iter().all(|v| v.is_finite()).then_some(pred)
+    }
+
     fn verify(&mut self, x: &mut [f32], t: f32, limit: f32, ctx: &Context) -> bool {
         if self.probe.len() == x.len() && !self.refresh && limit > 0. {
-            if let Some(pred) = self.forecast(t) {
+            let pred = if self.short_schedule {
+                self.linear_forecast(t)
+            } else {
+                self.forecast(t)
+            };
+            if let Some(pred) = pred {
                 let delta: f32 = x.iter().zip(&self.probe).map(|(a, b)| (a - b).abs()).sum();
                 let base: f32 = self.probe.iter().map(|a| a.abs()).sum();
                 self.last_relative_l1 = delta / base;
@@ -416,7 +456,8 @@ impl Cache {
                         if frozen {
                             self.frozen += 1;
                             for (j, v) in row.iter_mut().enumerate() {
-                                *v = self.probe[offset + j] + self.history[2].1[offset + j]
+                                *v = self.probe[offset + j]
+                                    + self.history.back().unwrap().1[offset + j]
                             }
                         } else {
                             for (v, r) in row.iter_mut().zip(&pred[offset..]) {
@@ -914,6 +955,32 @@ fn strict_projection_parity() {
 }
 
 #[test]
+fn linear_prediction_caps_extrapolation_and_forces_refresh() {
+    let mut state = Cache::with_linear_predictor();
+    state.probe = vec![1.; 2];
+    state.record(0., &[1.; 2]);
+    assert!(state.linear_forecast(0.1).is_none());
+    state.record(0.125, &[1.25; 2]);
+    assert_eq!(state.linear_forecast(0.375).unwrap(), [0.5; 2]);
+    assert!(state.linear_forecast(0.625).is_none());
+    assert!(state.linear_forecast(0.125).is_none());
+    let ctx = Context {
+        prefix: vec![],
+        d: 1,
+        outputs: 2,
+        rope: vec![],
+    };
+    state.active = vec![true, false];
+    let mut x = [1.; 2];
+    assert!(state.verify(&mut x, 0.375, 0.13, &ctx));
+    assert_eq!(x, [1.5, 1.25]);
+    assert_eq!(state.history.len(), 2);
+    assert!(!state.verify(&mut [1.; 2], 0.4, 0.13, &ctx));
+    assert!(!state.verify(&mut [2.; 2], 0.45, 0.13, &ctx));
+    assert_eq!((state.skips, state.rejected, state.frozen), (1, 1, 1));
+}
+
+#[test]
 fn forecast_verify_and_region_refresh() {
     let mut state = Cache {
         probe: vec![1.; 4],
@@ -1174,5 +1241,6 @@ fn production_head_width_fused_attention_tracks_strict() {
         .collect();
     let strict = online_rows(&qkv, 67, 256, 256, 1, None, None);
     let fast = online_rows(&qkv, 67, 256, 256, 2, Some(10.), None);
+    assert_eq!(fast, online_rows(&qkv, 67, 256, 256, 3, Some(10.), None));
     assert!(strict.iter().zip(fast).all(|(&a, b)| (a - b).abs() < 1e-5));
 }

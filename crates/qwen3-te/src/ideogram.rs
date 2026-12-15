@@ -43,10 +43,20 @@ impl Linears for Stream<'_, '_> {
             let m = self.w.layers[layer].mat(kind);
             if let Some(dev) = &self.device {
                 let name = format!("blk.{layer}.{}", kind.gguf());
-                *out = dev
-                    .lock()
-                    .map_err(|_| "encoder device unavailable")?
-                    .project(&name, x, m.k(), m.o(), || Ok(Borrowed(m)), None)?;
+                let mut dev = dev.lock().map_err(|_| "encoder device unavailable")?;
+                // Encoder::encode visits Kind::ALL in order, once per layer.
+                let next = Kind::ALL.iter().position(|&k| k == kind).unwrap() + 1;
+                let next_layer = layer + next / Kind::ALL.len();
+                if let Some(l) = self.w.layers.get(next_layer) {
+                    let kind = Kind::ALL[next % Kind::ALL.len()];
+                    let mat = l.mat(kind);
+                    dev.hint_next(
+                        &format!("blk.{next_layer}.{}", kind.gguf()),
+                        mat.k(),
+                        mat.o(),
+                    );
+                }
+                *out = dev.project(&name, x, m.k(), m.o(), || Ok(Borrowed(m)), None)?;
             } else {
                 cpu(m, x, n, out, self.threads)?;
             }

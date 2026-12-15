@@ -536,6 +536,7 @@ impl oxn::linear::WeightRows for Rows {
     }
 }
 pub(crate) struct HmxWindow {
+    order: Vec<crate::plan::Linear>,
     window: oxn::linear::stream::Window,
     w4: bool,
 }
@@ -545,8 +546,12 @@ impl HmxWindow {
         format: crate::plan::ImageFormat,
         cache: Option<oxn::linear::stream::Cache>,
     ) -> Result<Self, String> {
-        crate::plan::ideogram46(format, dev.vtcm_bytes() as usize)?;
+        let order = crate::plan::ideogram46(format, dev.vtcm_bytes() as usize)?
+            .into_iter()
+            .flat_map(|w| w.members)
+            .collect();
         Ok(Self {
+            order,
             window: oxn::linear::stream::Window::new(
                 dev,
                 format == crate::plan::ImageFormat::Fp16,
@@ -564,6 +569,14 @@ impl HmxWindow {
         load: impl FnOnce() -> Result<Vec<f32>, String>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<f32>, String> {
+        if let Some(next) = self
+            .order
+            .windows(2)
+            .find(|pair| pair[0].name == key)
+            .map(|pair| &pair[1])
+        {
+            self.window.hint_next(&next.name, next.in_dim, next.out_dim);
+        }
         self.window.project(
             key,
             x,
