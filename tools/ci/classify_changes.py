@@ -5,6 +5,7 @@ Outputs shell-friendly key=value lines for GITHUB_OUTPUT:
   code=true|false       - whether Rust/C/shader/script builds & tests need to run
   macos=true|false      - whether the macOS (darwin-aarch64) job needs to run
   memlat=true|false     - whether the Linux memlat differential job needs to run
+  qwen4exp=true|false   - whether macOS PR checks should run the 15-min qwen4exp test suite
   full_macos=true|false - whether macOS should run full LTO + full workspace tests
 """
 
@@ -98,6 +99,15 @@ def needs_full_macos(raw: str) -> bool:
     return any(path.startswith(prefix) for prefix in FULL_MACOS_PREFIXES)
 
 
+def needs_qwen4exp(raw: str) -> bool:
+    path = normalize_path(raw)
+    if not path:
+        return False
+    if path.startswith("crates/qwen4exp/"):
+        return True
+    return needs_full_macos(path)
+
+
 def classify(event_name: str, paths: Iterable[str]) -> dict[str, bool]:
     # Non-PR events (push to main, merge_group, workflow_dispatch) always run full CI.
     if event_name != "pull_request":
@@ -105,6 +115,7 @@ def classify(event_name: str, paths: Iterable[str]) -> dict[str, bool]:
             "code": True,
             "macos": True,
             "memlat": True,
+            "qwen4exp": True,
             "full_macos": True,
         }
 
@@ -115,17 +126,20 @@ def classify(event_name: str, paths: Iterable[str]) -> dict[str, bool]:
             "code": True,
             "macos": True,
             "memlat": True,
+            "qwen4exp": True,
             "full_macos": False,
         }
 
     code = any(not is_docs_only_path(p) for p in cleaned)
     macos = any(not is_linux_only_path(p) for p in cleaned)
     memlat = any(needs_memlat(p) for p in cleaned)
+    qwen4exp = macos and any(needs_qwen4exp(p) for p in cleaned)
     full_macos = macos and any(needs_full_macos(p) for p in cleaned)
     return {
         "code": code,
         "macos": macos,
         "memlat": memlat,
+        "qwen4exp": qwen4exp,
         "full_macos": full_macos,
     }
 
@@ -141,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     paths = args.paths if args.paths else sys.stdin.read().splitlines()
     result = classify(args.event, paths)
-    for key in ("code", "macos", "memlat", "full_macos"):
+    for key in ("code", "macos", "memlat", "qwen4exp", "full_macos"):
         print(f"{key}={'true' if result[key] else 'false'}")
     return 0
 
