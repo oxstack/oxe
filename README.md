@@ -31,6 +31,25 @@ curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s
 
 Starting with v0.7.1, run `oxe update --check` to check for releases or `oxe update` to install one. Service installs schedule [idle updates](docs/SERVE.md#updates) every six hours. Both manual and scheduled updates require `gh attestation verify` and the release provenance bundle before extraction. Pass `--no-auto-update` to skip scheduling or `--no-service` to skip both services.
 
+### Pull and chat (v0.7.2 preview)
+
+With a build that includes these commands, start with `oxe run auto`. On a fresh install it picks a model for your RAM, downloads its companion drafter and opens a strict chat. Keep `oxe-server` beside `oxe` for local inference.
+
+```sh
+oxe pull --list                         # RAM, disk space, companions and URLs
+oxe pull auto --dry-run                 # preview this machine’s pair
+oxe pull auto                           # download and register without starting a chat
+oxe run auto                            # interactive chat
+oxe run qwen4 "Explain RoPE in 3 bullets"
+oxe run minicpm5 --endpoint http://127.0.0.1:8090
+```
+
+`run` uses a listening server at `127.0.0.1:8090` or starts a temporary local engine and stops it on exit. A running server uses its own catalog. Restart `oxe serve` after adding models so it reads the new entries. In chat, use `/model` to see the active ID, `/stats` for the last turn’s prefill and decode tok/s, `/clear` to reset history, and `/exit` or Ctrl-D to leave. One-shot replies stream to stdout.
+
+`pull` stores each model under `~/.local/share/oxe/models/<id>/` by default. Set `OXE_MODELS_DIR` or pass `--dir DIR` to change the root. Rerun after an interruption to resume. Presets verify the installer’s SHA-256 pins before renaming each `.part` file. Registration uses the same engine admission checks as `oxe models add`. Both commands accept `--config PATH` for a different `models.toml`.
+
+For another public repo, use `oxe pull hf:owner/repo[:quant_or_file]`. For example, `oxe pull hf:openbmb/MiniCPM5-15B-A2.5B-GGUF:Q4_K_M --dry-run` queries metadata only. The default preference is Q4_K_M, Q4_K_S, then Q6_K. A split file selects all its shards. Run the printed `owner--repo` ID after pulling. The engine must support the GGUF architecture. Use the curated aliases below for automatic companion downloads.
+
 ## Models & Companion Drafters
 
 `auto` uses detected RAM. Choose a specific pair with `--with-model qwen4`, `minicpm5` or `nanbeige`. Allow about 33, 10 or 4 GiB of disk space respectively. [Preview paths, resume downloads or change directories](docs/SERVE.md#install-a-model).

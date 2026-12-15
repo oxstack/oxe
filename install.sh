@@ -146,28 +146,29 @@ weight() {
     esac
 }
 
+# weight SHA256 URL BYTES. The Rust CLI reads these calls at build time.
 weights() {
     action=$1
     case "$preset" in
         qwen4)
             weight abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080 \
-                https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf
+                https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf 22655508576
             weight 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 \
-                https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf
+                https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf 11520258240
             weight f06ee2892f8fb7c7124eb8487c1c36a7739dce41fb295cc6e29f3fe4941b7d5b \
-                https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf
+                https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf 801484032
             ;;
         minicpm5)
             weight 658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523 \
-                https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf
+                https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf 9115883936
             weight 13841d58795d722acfe260b30f8ef2bcd7dfa83709309287d399bb7ecd46df9e \
-                https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/main/MiniCPM5-15B-A2.5B-DSpark.gguf
+                https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/main/MiniCPM5-15B-A2.5B-DSpark.gguf 862445472
             ;;
         nanbeige)
             weight 5d89fb9600b8ffa82a5291f13b5f1f7f6a3ff38d1c6158668621fbbff4bfca1c \
-                https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q6_K.gguf
+                https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q6_K.gguf 3722832480
             weight f6973fb3f00262bf5af11c53a8883038ceecdef25dcd275970edb272fdd00b85 \
-                https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF/resolve/main/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf
+                https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF/resolve/main/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf 513918176
             ;;
     esac
 }
@@ -411,7 +412,7 @@ main() {
     model=
     draft=
     with_model=${OXE_WITH_MODEL:-}
-    model_dir=${OXE_MODEL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/oxe/models}
+    model_dir=${OXE_MODELS_DIR:-${OXE_MODEL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/oxe/models}}
     service=yes
     auto_update=yes
     mode=install
