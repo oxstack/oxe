@@ -670,13 +670,6 @@ fn rm(args: &[String]) -> ! {
     std::process::exit(0)
 }
 
-/// Run the engine's own allocation report (`oxe admission --json`) with `--oxe-npu-prefill auto`
-/// by default. Reads the GGUF header only: no weights are mapped and no inference runs.
-#[allow(dead_code)]
-pub fn admission_report(gguf: &Path, ctx: Option<u32>) -> Result<Value, String> {
-    admission_report_with_opts(gguf, ctx, Some("auto"), None, None)
-}
-
 pub fn admission_report_with_opts(
     gguf: &Path,
     ctx: Option<u32>,

@@ -120,7 +120,7 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
     let run = |batched: bool| {
         let mut results = Vec::new();
         if batched {
-            execute_batch_gemms(&ctx, 8 << 20, out, store, &qkv, &x).unwrap();
+            execute_batch_gemms(&ctx, 8 << 20, out, store, qkv.iter(), &x).unwrap();
             results.extend(snapshot(out, 8192));
         } else {
             for lin in &qkv {
@@ -262,7 +262,7 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
     if let Some([a, b, _]) = moe.filter(|_| prefill.moe_pass_enabled(0)) {
         let expected = snapshot(out, 8192);
         // Overwrite both outputs with QKV before testing the two-bank job.
-        execute_batch_gemms(&ctx, 8 << 20, out, store, &qkv, &x).unwrap();
+        execute_batch_gemms(&ctx, 8 << 20, out, store, qkv.iter(), &x).unwrap();
         assert_ne!(snapshot(out, 8192), expected);
         let before = usage.full_submissions.load(Ordering::Relaxed);
         let launch = prefill.launch_bank_pair(0, a, b);

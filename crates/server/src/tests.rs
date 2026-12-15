@@ -3185,7 +3185,7 @@ fn long_ctx_disk_park_streams_large_sessions() {
     w.cache.spill = true;
     w.cache.park_disk_min = 100_000; // stub state = 4 B/token: 40K tokens park to disk, 31 to RAM
     let run = |w: &mut Worker<StubEngine>, prompt: &[u32], gen: &[u32]| -> usize {
-        w.park_large(prompt);
+        w.park_large_with_taint(prompt, crate::cache::TaintReuse::Strict);
         let n = w.cache.prepare(&mut w.engine, prompt, true).unwrap();
         let rest = &prompt[n..];
         if rest.len() > 1 {

@@ -2574,21 +2574,6 @@ impl<E: Engine> Worker<E> {
     /// message resumes there). The next `prepare` then does not park; a later request finds the
     /// session through the session-cache lookup. Off unless `--park-disk-min-bytes` and
     /// `--session-cache` are set. Returns the number of entries written.
-    #[allow(dead_code)]
-    pub(crate) fn park_large(&mut self, prompt: &[Token]) -> usize {
-        self.park_large_with_taint(prompt, TaintReuse::Strict)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn park_large_for(&mut self, prompt: &[Token], allow_fast_taint: bool) -> usize {
-        let reuse = if allow_fast_taint {
-            TaintReuse::Fast
-        } else {
-            TaintReuse::Strict
-        };
-        self.park_large_with_taint(prompt, reuse)
-    }
-
     pub(crate) fn park_large_with_taint(&mut self, prompt: &[Token], reuse: TaintReuse) -> usize {
         if self.cache.park_disk_min == 0 || self.sessions.is_none() || !self.legacy_writes {
             return 0;
