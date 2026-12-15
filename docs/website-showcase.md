@@ -2,13 +2,13 @@
 
 ## Homepage
 ### Code and create locally
-Run models on Snapdragon X Linux or Apple Silicon with macOS or Linux. In the M4 Pro preview, oxe strict processed a 3,942-token MiniCPM5 prompt at **960.4 tok/s** versus **836.5 tok/s** for llama.cpp Metal.
+Run models on Snapdragon X Linux or Apple Silicon with macOS or Linux. In the M4 Pro preview, oxe strict processed a 3,942-token MiniCPM5 prompt at **984.1 tok/s** versus **836.5 tok/s** for llama.cpp Metal.
 
 [Explore oxe](/oxe)
 
 ## Hero
 ### Edit code on your own hardware
-Run local AI on Snapdragon X Linux and Apple Silicon with macOS or Linux. In the M4 Pro preview, oxe strict processed a 3,942-token MiniCPM5 prompt at **960.4 tok/s** versus **836.5 tok/s** for llama.cpp Metal.
+Run local AI on Snapdragon X Linux and Apple Silicon with macOS or Linux. In the M4 Pro preview, oxe strict processed a 3,942-token MiniCPM5 prompt at **984.1 tok/s** versus **836.5 tok/s** for llama.cpp Metal.
 
 - [Get started](#quickstart)
 - [Compare hardware](#benchmarks)
@@ -92,7 +92,7 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       {
         "id": "m4",
         "title": "Apple M4 Pro · macOS",
-        "detail": "Wave 4A preview · 0730963. Resident Metal prefill is on by default for eligible MiniCPM5 and Nanbeige prompts. Qwen4 is opt-in. oxe led all four summary prefills against llama.cpp Metal.",
+        "detail": "Wave 5A preview · 4d0b7a4. Resident Metal prefill is on by default for eligible MiniCPM5, Nanbeige and Qwen4 prompts. oxe led 4 of 4 summary prefills and 16 of 16 HTTP wall times against llama.cpp Metal.",
         "intent": "Compare long prompts and cached edits"
       },
       {
@@ -434,7 +434,7 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       "series": [
         {
           "label": "oxe strict",
-          "value": 962.6,
+          "value": 998.2,
           "highlight": true
         },
         {
@@ -444,8 +444,8 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
         }
       ],
       "evidence": {
-        "label": "Wave 4A preview · HTTP runs",
-        "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+        "label": "Wave 5A preview · HTTP runs",
+        "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
       }
     },
     {
@@ -458,7 +458,7 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       "series": [
         {
           "label": "oxe strict",
-          "value": 960.4,
+          "value": 984.1,
           "highlight": true
         },
         {
@@ -468,21 +468,21 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
         }
       ],
       "evidence": {
-        "label": "Wave 4A preview · HTTP runs",
-        "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+        "label": "Wave 5A preview · HTTP runs",
+        "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
       }
     },
     {
       "buyerGroup": "m4",
       "ramBadge": "48 GiB · macOS",
-      "title": "Qwen4 · prefill · opt-in",
+      "title": "Qwen4 · prefill",
       "context": "5,548 fresh → 64 · UD-Q4_K_S",
       "metric": "prefill",
       "unit": "tok/s",
       "series": [
         {
           "label": "oxe strict",
-          "value": 665.1,
+          "value": 645.9,
           "highlight": true
         },
         {
@@ -492,8 +492,8 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
         }
       ],
       "evidence": {
-        "label": "Wave 4A preview · HTTP runs",
-        "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+        "label": "Wave 5A preview · HTTP runs",
+        "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
       }
     },
     {
@@ -506,7 +506,7 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       "series": [
         {
           "label": "oxe strict",
-          "value": 372.4,
+          "value": 375.5,
           "highlight": true
         },
         {
@@ -516,8 +516,8 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
         }
       ],
       "evidence": {
-        "label": "Wave 4A preview · HTTP runs",
-        "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+        "label": "Wave 5A preview · HTTP runs",
+        "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
       }
     },
     {
@@ -530,7 +530,7 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       "series": [
         {
           "label": "oxe strict",
-          "value": 152.0,
+          "value": 120.4,
           "highlight": true
         },
         {
@@ -540,8 +540,8 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
         }
       ],
       "evidence": {
-        "label": "Wave 4A preview · HTTP runs",
-        "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+        "label": "Wave 5A preview · HTTP runs",
+        "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
       }
     },
     {
@@ -554,7 +554,7 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       "series": [
         {
           "label": "oxe strict",
-          "value": 217.0,
+          "value": 219.4,
           "highlight": true
         },
         {
@@ -564,21 +564,21 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
         }
       ],
       "evidence": {
-        "label": "Wave 4A preview · HTTP runs",
-        "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+        "label": "Wave 5A preview · HTTP runs",
+        "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
       }
     },
     {
       "buyerGroup": "m4",
       "ramBadge": "48 GiB · macOS",
-      "title": "Qwen4 · cold edit · opt-in",
+      "title": "Qwen4 · cold edit",
       "context": "985 fresh → 192 · UD-Q4_K_S",
       "metric": "decode",
       "unit": "tok/s",
       "series": [
         {
           "label": "oxe strict",
-          "value": 136.9,
+          "value": 146.6,
           "highlight": true
         },
         {
@@ -588,21 +588,21 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
         }
       ],
       "evidence": {
-        "label": "Wave 4A preview · HTTP runs",
-        "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+        "label": "Wave 5A preview · HTTP runs",
+        "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
       }
     },
     {
       "buyerGroup": "m4",
       "ramBadge": "48 GiB · macOS",
-      "title": "Qwen4 · warm edit · opt-in",
+      "title": "Qwen4 · warm edit",
       "context": "985 cached → 192 · UD-Q4_K_S",
       "metric": "decode",
       "unit": "tok/s",
       "series": [
         {
           "label": "oxe strict",
-          "value": 162.8,
+          "value": 175.0,
           "highlight": true
         },
         {
@@ -612,8 +612,8 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
         }
       ],
       "evidence": {
-        "label": "Wave 4A preview · HTTP runs",
-        "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+        "label": "Wave 5A preview · HTTP runs",
+        "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
       }
     },
     {
@@ -626,7 +626,7 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       "series": [
         {
           "label": "oxe strict",
-          "value": 56.1,
+          "value": 56.2,
           "highlight": true
         },
         {
@@ -636,8 +636,8 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
         }
       ],
       "evidence": {
-        "label": "Wave 4A preview · HTTP runs",
-        "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+        "label": "Wave 5A preview · HTTP runs",
+        "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
       }
     },
     {
@@ -650,7 +650,7 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       "series": [
         {
           "label": "oxe strict",
-          "value": 92.4,
+          "value": 90.4,
           "highlight": true
         },
         {
@@ -660,8 +660,8 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
         }
       ],
       "evidence": {
-        "label": "Wave 4A preview · HTTP runs",
-        "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+        "label": "Wave 5A preview · HTTP runs",
+        "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
       }
     },
     {
@@ -837,11 +837,11 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
       "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
     },
     {
-      "value": "3.77",
+      "value": "4.05",
       "unit": "×",
       "label": "Faster warm edit · wall time",
-      "context": "M4 Pro preview · Qwen4 strict opt-in vs llama.cpp Metal",
-      "url": "https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md"
+      "context": "M4 Pro preview · Qwen4 strict vs llama.cpp Metal",
+      "url": "https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md"
     },
     {
       "value": "17.91",
@@ -903,19 +903,19 @@ Compare whole-prompt prefill and edit decode in tokens per second. Higher is fas
 
 ## Methodology
 ### How we measured
-**[Wave 4A preview · 0730963](https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md) · [HTTP measurements and hashes](https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.json)**
+**[Wave 5A preview · 4d0b7a4](https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md) · [HTTP measurements and hashes](https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.json)**
 
-Apple M4 Pro (8P + 4E, 48 GiB), macOS 27.2.1 arm64. Each oxe result is the median for that metric across five strict HTTP passes (`fast44`) against one llama.cpp Metal run at `a4b2f3b` with identical weights and request hashes. The release build used Flash, a 16,384-token context, temperature zero and `OXE_METAL=auto`. Both `OXE_METAL_RESIDENT` and `OXE_METAL_PREFILL` were unset.
+Apple M4 Pro (8P + 4E, 48 GiB), macOS 27.2.1 arm64. Each oxe result is the median for that metric across five strict HTTP passes (`731e998`) against the single Wave 4A llama.cpp Metal run at `a4b2f3b` with identical weights and request hashes. The release build used Flash, a 16,384-token context, temperature zero and `OXE_METAL=auto`. We left `OXE_METAL_RESIDENT`, `OXE_METAL_QWEN_PREFILL` and `OXE_METAL_PREFILL` unset.
 
 **MiniCPM5 and Nanbeige** use strict resident Metal V3 prefill by default for eligible cold prompts on macOS Apple Silicon. Unsupported prompts fall back to CPU. Set `OXE_METAL_RESIDENT=0` to disable resident prefill.
 
-**Qwen4 defaults to CPU prefill.** The preview measured the full 40-layer resident Metal V3 path with `OXE_METAL_QWEN_PREFILL=1` and prewarmed experts. Decode runs on CPU.
+**Qwen4** uses resident Metal prefill by default on eligible Apple Silicon requests with prewarmed experts. Set `OXE_METAL_QWEN_PREFILL=0` to disable it for Qwen4. Decode runs on CPU.
 
-For the four uncached summaries (64 output tokens each), oxe led llama.cpp Metal on prefill. The 5,548-token Qwen4 prompt reached 665.1 vs 561.8 tok/s. Cold edits start fresh. Warm edits repeat the input with caching enabled. The charts compare edit decode because the engines reuse different amounts of the prompt.
+For the four uncached summaries (64 output tokens each), oxe led llama.cpp Metal on 4 of 4 prefills. The 5,548-token Qwen4 prompt reached 645.9 vs 561.8 tok/s. Cold edits start fresh. Warm edits repeat the input with caching enabled. The charts compare edit decode because the engines reuse different amounts of the prompt.
 
-**Qwen4 trade-off.** The 5,548-token summary took 9,361 vs 11,383 ms end to end. The cached 985-token edit finished **3.77× faster** than llama.cpp Metal (1,182 vs 4,454 ms for 192 output tokens). In a separate single oxe CPU control with both offloads disabled, summary prefill reached 259.8 tok/s and decode reached 69.5 tok/s versus 61.8 after Metal prefill. The continuations differed, which can change draft acceptance. Warm-edit responses matched across backends, with decode at 166.2 tok/s for the CPU control versus 162.8 after Metal prefill.
+**Qwen4 strict.** The 5,548-token summary took 9,593 / 11,383 ms (oxe / llama.cpp Metal). The warm edit completed **4.05× faster** with oxe (1,099 / 4,454 ms for 192 output tokens). The [lab notes](https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md) compare CPU and Metal prefill and explain how the different continuations affected draft acceptance.
 
-**Strict checks.** All 16 greedy speculative responses matched plain oxe on the same backend and repeated exactly. Checks covered request and response hashes, finish reason and token usage. Sampled speculation was untested. Across 64 forced predictions per summary, finite full-vocabulary logits from the final resident paths had lower mean KL divergence than oxe CPU against both independent FP32 and llama.cpp Metal references on these prompts.
+**Strict checks.** All 16 greedy speculative responses matched plain oxe on the same backend and repeated exactly. Checks covered request and response hashes, finish reason and token usage. Sampled speculation was untested. The full-vocabulary logit hashes for 64 predictions per summary matched Wave 4A. On those trajectories resident Metal had lower mean KL divergence than oxe CPU against both independent FP32 and llama.cpp Metal references.
 
 On Snapdragon X and M2 Linux, each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold starts with an empty session. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
 
@@ -925,7 +925,7 @@ MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16
 
 ## Quickstart
 ### Run oxe locally
-The installer selects the latest stable release. The M4 Pro preview requires a build that includes Wave 4A. For the features below, check that [v0.7.0 is published](https://github.com/oxstack/oxe/releases) or build from source.
+The installer selects the latest stable release. The M4 Pro preview requires a build that includes Wave 5A. For the features below, check that [v0.7.0 is published](https://github.com/oxstack/oxe/releases) or build from source.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh

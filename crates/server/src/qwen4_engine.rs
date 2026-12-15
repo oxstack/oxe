@@ -2496,6 +2496,22 @@ fn qwen4_metal_tag(kv_v_q4: bool, profile: bool) -> String {
     format!(" prefill=metal-qsa-wy-grouped-v8:{layout}:profile={profile}")
 }
 
+fn greedy_verify_end(context: usize, prompt: usize, predict: i64) -> usize {
+    usize::try_from(predict).map_or(context, |n| {
+        prompt.saturating_add(n.saturating_sub(1)).min(context)
+    })
+}
+
+#[test]
+fn greedy_verify_budget_accounts_for_prefill_and_context() {
+    assert_eq!(greedy_verify_end(128, 64, -1), 128);
+    assert_eq!(greedy_verify_end(128, 64, 0), 64);
+    assert_eq!(greedy_verify_end(128, 64, 1), 64);
+    assert_eq!(greedy_verify_end(128, 64, 4), 67);
+    assert_eq!(greedy_verify_end(128, 127, 4), 128);
+    assert_eq!(greedy_verify_end(128, usize::MAX, i64::MAX), 128);
+}
+
 #[test]
 fn qwen4_metal_identity_separates_layout_and_profile() {
     let tag = qwen4_metal_tag(false, false);
@@ -2549,6 +2565,8 @@ pub struct Qwen4Engine {
     context: usize,
     threads: usize,
     threads_verify: usize,
+    // Upper bound on useful greedy verification positions in this request.
+    verify_end: usize,
     threads_batch: usize,
     logits: Vec<f32>,
     logits_dirty_row: Option<usize>,
@@ -3309,6 +3327,7 @@ impl Qwen4Engine {
             context,
             threads,
             threads_verify: threads_batch,
+            verify_end: context,
             threads_batch,
             logits: vec![0.; qwen4exp::model::N_VOCAB],
             logits_dirty_row: None,
@@ -3782,20 +3801,21 @@ impl Qwen4Engine {
                 let tap_start = cur_pos + tokens.len() - n_cap;
                 let window = df.model.cfg.sliding_window;
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                let window = if cur_pos == 0 && qwen4exp::qwen4_experts::metal_qwen_enabled() {
-                    // Bound the first neural draft's deferred projection. This
-                    // changes only proposals. Target KV and the verified path
-                    // retain every row, and the draft ring grows normally.
-                    window.min(512)
-                } else {
-                    window
-                };
+                let resident = cur_pos == 0 && qwen4exp::qwen4_experts::metal_qwen_enabled();
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                let resident = false;
+                let window = if resident { window.min(512) } else { window };
                 let (eff_taps, eff_start, eff_n) =
                     slice_dflash_prompt_tail(taps, tap_start, n_cap, tap_dim, window);
-                // Zero-TTFT deferred DFlash2 prompt-tail injection: memcpy only the trailing
-                // `min(n_cap, sliding_window)` taps now (0.0 ms neural projection on Token #1);
-                // `draft_tree_block` / `draft_block` flushes `pending_taps` on Token #2!
-                df.model.queue_target_features(eff_taps, eff_start, eff_n);
+                if resident && !quiet && eff_n == 512 {
+                    // Project directly from the final prompt taps. Otherwise
+                    // the first draft pays a large copy and the one-time KV
+                    // projection biases the adaptive cost of every proposal.
+                    df.model
+                        .push_target_features(&df.pool, eff_taps, eff_start, eff_n);
+                } else {
+                    df.model.queue_target_features(eff_taps, eff_start, eff_n);
+                }
             }
             df.sam.extend_slice(tokens);
             df.episodic.observe_prefill(cur_pos, tokens);
@@ -3846,7 +3866,18 @@ impl Qwen4Engine {
         choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         let pos = self.ctx.pos();
-        let avail = self.context.saturating_sub(pos + 1);
+        // The first output is supplied by prefill. Avoid building a wide
+        // tree just to discard and rewind its suffix at the output limit.
+        let end = if !need_all_logits
+            && triple.is_none()
+            && self.extent.is_none()
+            && !self.is_fast_mode_active()
+        {
+            self.verify_end
+        } else {
+            self.context
+        };
+        let avail = end.saturating_sub(pos + 1);
         let (df_depth, single_cap) = {
             let df = self.dflash2.as_ref().unwrap();
             (
@@ -4561,6 +4592,17 @@ impl Qwen4Engine {
                                     df.conf_thresh,
                                 )
                             } else {
+                                // Keep single-block neural verification within one
+                                // block on Apple. Copy bursts keep their own budget.
+                                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                                let budget = if !fast_active
+                                    && !block2_ran
+                                    && qwen4exp::qwen4_experts::metal_qwen_enabled()
+                                {
+                                    budget.min(single_cap + 1)
+                                } else {
+                                    budget
+                                };
                                 let sel = self
                                     .spec_cost
                                     .select_optimal_subtree_2d(&cand, budget, cal, block2_ms);
@@ -5769,7 +5811,10 @@ impl Engine for Qwen4Engine {
         self.sleeping = true;
         true
     }
-    fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
+    fn admit_request(&mut self, prompt: usize, predict: i64) -> Result<()> {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            self.verify_end = greedy_verify_end(self.context, prompt, predict);
+        }
         if !self.sleeping {
             return Ok(());
         }

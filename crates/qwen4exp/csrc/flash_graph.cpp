@@ -9395,7 +9395,12 @@ extern "C" bool fg_metal_qwen_enabled() {
         const char *s = std::getenv(QWEN_METAL_ENV);
         const char *backend = std::getenv("OXE_METAL");
         const char *resident = std::getenv("OXE_METAL_RESIDENT");
-        return s && !std::strcmp(s,"1") &&
+#if defined(__aarch64__) && TARGET_OS_OSX
+        const bool requested = !s || !std::strcmp(s, "1");
+#else
+        const bool requested = s && !std::strcmp(s, "1");
+#endif
+        return requested &&
             (!backend || !std::strcmp(backend,"auto")) &&
             (!resident || !std::strcmp(resident,"1"));
     }();
