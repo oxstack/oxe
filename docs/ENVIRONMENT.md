@@ -2,6 +2,8 @@
 
 The engine reads its environment once, at start (or at engine construction), unless a row says otherwise. Rows of class `experiment` are A/B switches between code paths and are candidates for removal once lab numbers pick a winner.
 
+The [three-pass M4 Pro tier run](lab-notes/V071-MONOTONIC-FAST-TURBO.md) used `OXE_METAL=auto`, `OXE_BATCH_MAX_SEQS=1` and Qwen4 `OXE_PREWARM=1` with the speculation overrides unset. MiniCPM5 summary medians were 74.9 / 100.5 / 101.8 tok/s in strict / fast / turbo order. 5/16 rows were ordered across all three tiers.
+
 This page is checked by `crates/gguf/tests/env_documented.rs`: every `OXE_*`, `OXF_*` and `OXI_*` name that non-test source in `crates/*/src` or a `build.rs` reads as a string literal, or that `install.sh` expands with braces, needs a row here, and every row (except class `test`) needs such a reader. Class `test` rows must still appear in some `.rs` file.
 
 Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (performance knob with a safe default; diagnostic switches that only add log output are listed here too), `experiment` (A/B switch between code paths), `test` (only tests, benches or fixtures read it), `build` (read or set by `build.rs`). "Read in" paths are relative to `crates/`. Most server rows are also set by a command line flag of the same meaning: the flag writes the variable before the engine starts, so a flag wins over an inherited variable.

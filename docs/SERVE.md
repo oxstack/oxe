@@ -115,13 +115,20 @@ By default all three use strict prompt prefill. On eligible greedy edits they
 can verify up to 15 copied tokens plus the anchor together. A copy stops at
 the first disagreement with that tier’s target. The relaxed tiers can change
 the target through pruning, and can accept close neural proposals after an
-exact match fails. Turbo also limits draft vocabulary work. Strict requests
+exact match fails. On resident Apple Silicon Nanbeige, both tiers limit
+draft vocabulary work and keep exact target decisions. Strict requests
 cannot reuse approximate decode KV beyond the first affected position.
 
 For code, arithmetic or tool calls where exact target behavior matters,
 use strict. Token locks limit substitutions but cannot guarantee valid JSON
 or correct arguments. Validate tool arguments before use. Compare rates on
 your workload with the [M4 Pro tier measurements](lab-notes/V071-MONOTONIC-FAST-TURBO.md).
+
+On the M4 Pro, warm edit medians in strict / fast / turbo order were
+212.5 / 215.3 / 217.7 tok/s for MiniCPM5, 178.3 / 176.5 / 174.1 for Qwen4
+and 89.5 / 90.7 / 91.1 for Nanbeige. All edit responses matched across
+tiers and passes. The full matrix had 5/16 ordered rows, or 11/16 allowing
+adjacent drops up to 3% with overlapping observed ranges.
 
 ### Warm the first turn
 
