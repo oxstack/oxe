@@ -338,6 +338,49 @@ pub async fn serve_with<E: Engine>(
     }
 }
 
+/// Hold a shared directory lock through upload and admission. Once a
+/// streaming response opens, its engine lease/work guard covers the rest.
+/// The updater takes the exclusive lock before its final status probe.
+pub struct Admission(Option<std::fs::File>);
+static ADMISSIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn admissions() -> usize {
+    ADMISSIONS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+impl Admission {
+    pub fn enter() -> Option<Self> {
+        static BIN: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let dir = BIN.get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let parent = exe.parent()?;
+            if parent.ends_with("bin") {
+                Some(parent.to_owned())
+            } else if parent.parent()?.ends_with("lib/oxe") {
+                Some(parent.ancestors().nth(3)?.join("bin"))
+            } else {
+                None
+            }
+        });
+        let file = if let Some(dir) = dir {
+            let f = std::fs::File::open(dir).ok()?;
+            f.try_lock_shared().ok()?;
+            Some(f)
+        } else {
+            None
+        };
+        ADMISSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(Self(file))
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        ADMISSIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        drop(self.0.take());
+    }
+}
+
 /// One request, from the access checks to the reply (the caller adds `x-request-id`).
 async fn answer<E: Engine>(
     st: Arc<State<E>>,
@@ -352,6 +395,14 @@ async fn answer<E: Engine>(
     if let Err((code, msg)) = access.check(&method, &path, req.headers()) {
         return json_resp(code, &crate::api::error_json(code, msg));
     }
+    let _admission = if method == "POST" {
+        let Some(guard) = Admission::enter() else {
+            return json_resp(503, &crate::api::error_json(503, "server updating"));
+        };
+        Some(guard)
+    } else {
+        None
+    };
     if method == "POST" && path == "/internal/hibernate" {
         if !loopback {
             return json_resp(403, &crate::api::error_json(403, "loopback only"));

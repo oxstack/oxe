@@ -314,6 +314,9 @@ async fn handle(
         }
         (&Method::GET, "/v1/realtime")
         | (&Method::POST, "/v1/audio/speech" | "/v1/audio/transcriptions") => {
+            let Some(_admission) = server::http::Admission::enter() else {
+                return busy_response();
+            };
             audio(request, host).await
         }
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
@@ -323,6 +326,9 @@ async fn handle(
         | (&Method::POST, "/v1/chat/completions")
         | (&Method::POST, "/v1/completions")
         | (&Method::POST, "/v1/responses" | "/responses") => {
+            let Some(_admission) = server::http::Admission::enter() else {
+                return busy_response();
+            };
             let path = request.uri().path().to_string();
             chat(request, host, path).await
         }
@@ -2003,6 +2009,7 @@ impl Host {
             .map(|r| &r["context_window"]);
         json!({"state":state,"model":model,"model_alias":model,"n_ctx":context,
             "active_model":audio_active.as_deref().or_else(||resident.filter(|_|sleeping.is_none())),"audio_active":audio_active,"hibernated_models":hibernated,
+            "active_requests":self.gate.active().max(server::http::admissions()),
             "model_limits":limits,"queued_requests":self.gate.waiting(),
             "oxe_hints":{"protocol_version":1,"prefill_only":!text.is_empty(),"hint_clear":!text.is_empty(),
             "snapshot_keep":if text.is_empty(){0}else{server::cache::MAX_SNAP},

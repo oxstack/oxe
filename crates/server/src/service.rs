@@ -1136,6 +1136,12 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 .await
             }
         }
+        ("GET", "/_local/status") => Reply::Json(
+            200,
+            json!({
+                "active_requests":st.work.load(Ordering::SeqCst).max(crate::http::admissions())
+            }),
+        ),
         ("GET", "/props") => Reply::Json(200, st.props()),
         ("GET", "/slots") => {
             if !st.cfg.slots {

@@ -388,6 +388,7 @@ fn router_discovery_before_and_after_chat() {
         serde_json::from_str::<Value>(&response.body_mut().read_to_string().unwrap()).unwrap()
     };
     let props = get("/props");
+    assert_eq!(props["active_requests"], 0);
     assert_eq!(props["oxe_hints"]["protocol_version"], 1);
     assert_eq!(props["oxe_hints"]["prefill_only"], true);
     assert_eq!(props["oxe_hints"]["snapshot_keep"], server::cache::MAX_SNAP);
@@ -513,6 +514,12 @@ fn a_full_queue_answers_503_with_retry_after() {
     let first = std::thread::spawn(move || chat(listen, "slow"));
     // Let the first request take the only lease (the child sleeps 1 s before replying).
     std::thread::sleep(Duration::from_millis(300));
+    let mut status = agent()
+        .get(format!("http://127.0.0.1:{listen}/_local/status"))
+        .call()
+        .unwrap();
+    let body: Value = serde_json::from_str(&status.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(body["active_requests"], 1);
     let mut response = agent()
         .post(format!(
             "http://127.0.0.1:{}/v1/chat/completions",

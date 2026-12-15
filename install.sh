@@ -5,7 +5,7 @@ set -eu
 
 die() { printf 'oxe: %s\n' "$*" >&2; exit 1; }
 usage() {
-    echo 'Usage: sh install.sh [--check | --dry-run] [--prefix DIR] [--model FILE.gguf] [--no-service]'
+    echo 'Usage: sh install.sh [--check | --dry-run] [--prefix DIR] [--model FILE.gguf] [--no-service] [--no-auto-update]'
     echo '  --check probes hardware only. --dry-run prints the plan without network or writes.'
     echo '  Defaults to ~/.local and ~/.local/share/oxe/model.gguf. No weights are downloaded.'
 }
@@ -16,7 +16,6 @@ probe() {
             platform=darwin
             version=$(sw_vers -productVersion)
             [ "${version%%.*}" -ge 15 ] || die 'requires macOS 15 or later'
-            service=no
             npu=none
             cores=$(sysctl -n hw.physicalcpu)
             for feature in I8MM BF16 DotProd; do
@@ -190,10 +189,105 @@ examples() {
     done
 }
 
+check_managed() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        if [ -L "$1" ] || ! grep -Fqx "$2" "$1"; then
+            die "existing $1, try --no-service"
+        fi
+    fi
+}
+
+write_updates() {
+    cat > "$tmp/oxe-update.service" <<UNIT
+# Managed by oxe install.sh
+[Unit]
+Description=Update oxe while idle
+
+[Service]
+Type=oneshot
+ExecStart=:$(unit_arg "$prefix/bin/oxe") update --if-idle
+TimeoutStartSec=infinity
+UNIT
+    cat > "$tmp/oxe-update.timer" <<'UNIT'
+# Managed by oxe install.sh
+[Unit]
+Description=Check for oxe updates every six hours
+
+[Timer]
+OnBootSec=10m
+OnUnitActiveSec=6h
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+    for name in oxe-update.service oxe-update.timer; do
+        replace_file "$tmp/$name" "$units/$name"
+    done
+}
+
+xml() {
+    printf '%s' "$1" | sed 's/\&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+}
+
+write_agent() {
+    label=$1
+    shift
+    cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Managed by oxe install.sh -->
+<plist version="1.0"><dict>
+<key>Label</key><string>$label</string>
+<key>ProgramArguments</key><array>
+PLIST
+    for arg do printf '<string>%s</string>\n' "$(xml "$arg")"; done
+    echo '</array>'
+    if [ "$label" = eu.oxstack.oxe.update ]; then
+        echo '<key>StartInterval</key><integer>21600</integer>'
+    else
+        echo '<key>RunAtLoad</key><true/>'
+    fi
+    cat <<PLIST
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
+<key>StandardOutPath</key><string>$(xml "$logs/$label.log")</string>
+<key>StandardErrorPath</key><string>$(xml "$logs/$label.err.log")</string>
+</dict></plist>
+PLIST
+}
+
+load_agent() {
+    plist=$agents/$1.plist
+    write_agent "$@" > "$tmp/$1.plist"
+    replace_file "$tmp/$1.plist" "$plist"
+    if launchctl print "$domain/$1" >/dev/null 2>&1; then
+        launchctl bootout "$domain/$1"
+    fi
+    launchctl enable "$domain/$1"
+    launchctl bootstrap "$domain" "$plist"
+}
+
+install_agents() {
+    mkdir -p "$agents" "$logs" "$prefix/share/oxe"
+    domain=gui/$(id -u)
+    if [ -f "$model" ]; then
+        # args consists only of fixed flags, sanitized aliases and integers.
+        # shellcheck disable=SC2086
+        load_agent eu.oxstack.oxe "$prefix/bin/oxe-server" --model "$model" $args
+    else
+        foreground
+    fi
+    if [ "$auto_update" = yes ]; then
+        load_agent eu.oxstack.oxe.update "$prefix/bin/oxe" update --if-idle
+    fi
+}
+
+
 main() {
     prefix=$HOME/.local
     model=
     service=yes
+    auto_update=yes
     mode=install
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -202,6 +296,7 @@ main() {
                 [ -n "${2:-}" ] || die "$1 requires a path"
                 if [ "$1" = --prefix ]; then prefix=$2; else model=$2; fi
                 shift ;;
+            --no-auto-update) auto_update=no ;;
             --no-service) service=no ;;
             --help|-h) usage; return ;;
             *) usage >&2; die "unknown option $1" ;;
@@ -225,9 +320,12 @@ main() {
     lib=$prefix/lib/oxe
     units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
     unit=$units/oxe.service
+    agents=$HOME/Library/LaunchAgents
+    logs=$HOME/Library/Logs
     if [ "$mode" = --dry-run ]; then
         printf 'Would verify and install latest release into %s and %s/bin\n' "$lib" "$prefix"
-        if [ "$service" = yes ]; then write_unit; else foreground; fi
+        if [ "$service" = yes ] && [ "$platform" = linux ]; then write_unit; else foreground; fi
+        if [ "$service:$auto_update" = yes:yes ]; then echo 'Schedule oxe update --if-idle every six hours'; fi
         examples
         return
     fi
@@ -237,11 +335,18 @@ main() {
         sha256sum() { shasum -a 256 "$@"; }
     fi
     for tool in curl tar gzip sha256sum mktemp; do command -v "$tool" >/dev/null || die "missing $tool"; done
-    if [ "$service" = yes ]; then
+    if [ "$service:$platform" = yes:linux ]; then
         systemctl --user show-environment >/dev/null || die 'user systemd unavailable, try --no-service'
-        if [ -e "$unit" ] || [ -L "$unit" ]; then
-            grep -qx '# Managed by oxe install.sh' "$unit" || die "existing $unit, try --no-service"
+        check_managed "$unit" '# Managed by oxe install.sh'
+        if [ "$auto_update" = yes ]; then
+            for name in oxe-update.service oxe-update.timer; do
+                check_managed "$units/$name" '# Managed by oxe install.sh'
+            done
         fi
+    elif [ "$service" = yes ]; then
+        command -v launchctl >/dev/null || die 'launchctl unavailable, try --no-service'
+        if [ -f "$model" ]; then check_managed "$agents/eu.oxstack.oxe.plist" '<!-- Managed by oxe install.sh -->'; fi
+        if [ "$auto_update" = yes ]; then check_managed "$agents/eu.oxstack.oxe.update.plist" '<!-- Managed by oxe install.sh -->'; fi
     fi
     for exe in oxe oxe-server; do
         link=$prefix/bin/$exe
@@ -254,11 +359,15 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     release
-    if [ "$service" = yes ]; then
+    if [ "$service:$platform" = yes:darwin ]; then
+        install_agents
+    elif [ "$service" = yes ]; then
         mkdir -p "$units" "$prefix/share/oxe"
         write_unit > "$tmp/oxe.service"
         replace_file "$tmp/oxe.service" "$unit"
+        if [ "$auto_update" = yes ]; then write_updates; fi
         systemctl --user daemon-reload
+        if [ "$auto_update" = yes ]; then systemctl --user enable --now oxe-update.timer; fi
         systemctl --user enable oxe.service
         if [ -f "$model" ]; then
             systemctl --user restart oxe.service

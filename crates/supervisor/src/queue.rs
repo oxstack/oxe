@@ -183,6 +183,10 @@ impl RequestQueue {
         }
     }
 
+    pub fn active(&self) -> usize {
+        1 - self.engine.available_permits()
+    }
+
     /// Approximate status, including a granted ticket not yet resumed by its
     /// caller. Never use this count to decide whether unload is safe: take a lease.
     pub fn waiting(&self) -> usize {
