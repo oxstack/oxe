@@ -1725,7 +1725,7 @@ pub struct Engine<'a> {
     #[cfg(feature = "npu-prefill")]
     pub(crate) batch_npu: bool,
     #[cfg(all(test, feature = "npu-prefill"))]
-    batch_probe_half_tile: bool,
+    batch_probe_quarter_tile: bool,
     /// v0.5.11 Nanbeige cascaded split-loop verify toggle (`false` = strict full 2-loop).
     fast_loop1_cascade: bool,
     /// v0.5.17 100% bit-exact Two-Wave Split-Loop strict verify mode (`OXE_NANBEIGE_SPLIT_VERIFY`).
@@ -2689,7 +2689,7 @@ impl<'a> Engine<'a> {
             #[cfg(feature = "npu-prefill")]
             batch_npu: batch_npu_enabled(),
             #[cfg(all(test, feature = "npu-prefill"))]
-            batch_probe_half_tile: false,
+            batch_probe_quarter_tile: false,
             fast_loop1_cascade: false,
             nanbeige_split_verify: NanbeigeSplitVerifyMode::from_env(),
             loop1_prune_delta: 0.0,
@@ -6553,8 +6553,8 @@ impl<'a> Engine<'a> {
                     // homogeneous relaxed batches with a full hardware tile.
                     let min_rows = 32;
                     #[cfg(test)]
-                    let min_rows = if self.batch_probe_half_tile {
-                        16
+                    let min_rows = if self.batch_probe_quarter_tile {
+                        8
                     } else {
                         min_rows
                     };

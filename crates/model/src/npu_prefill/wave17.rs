@@ -259,6 +259,22 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
     } else {
         assert_eq!(usage.full_submissions.load(Ordering::Relaxed), 0);
     }
+    if let Some([a, b, _]) = moe.filter(|_| prefill.moe_pass_enabled(0)) {
+        let expected = snapshot(out, 8192);
+        // Overwrite both outputs with QKV before testing the two-bank job.
+        execute_batch_gemms(&ctx, 8 << 20, out, store, &qkv, &x).unwrap();
+        assert_ne!(snapshot(out, 8192), expected);
+        let before = usage.full_submissions.load(Ordering::Relaxed);
+        let launch = prefill.launch_bank_pair(0, a, b);
+        assert!(launch.complete);
+        assert_eq!(launch.pending, 1);
+        for _ in 0..2 {
+            prefill.wait_moe_ffn().unwrap();
+        }
+        assert!(prefill.wait_moe_ffn().is_err());
+        assert_eq!(usage.full_submissions.load(Ordering::Relaxed), before + 1);
+        assert_eq!(snapshot(out, 8192), expected);
+    }
     eprintln!(
         "routed={routed} standalone={standalone} calls={calls} fp16={} mismatches=0",
         actual.len() / 2

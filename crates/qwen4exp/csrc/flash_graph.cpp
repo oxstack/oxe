@@ -9032,6 +9032,43 @@ static inline void fg_gdn_gram_lower_128(
     }
 }
 
+// Compute K K^T and Q K^T together. The two 4x8 products share each key
+// load and keep 16 accumulators live. Each lane visits i in exactly the
+// same order as fg_gdn_gram_lower_128, including the diagonal 4x4 tail.
+// Caller supplies packed groups of four, with M a multiple of four.
+static void fg_gdn_gram_pair_128(float * a, float * p, int64_t ld,
+                                 const float * k, const float * q, int64_t m) {
+    for (int64_t t = 0; t < m; t += 4) {
+        for (int64_t r = 0; r <= t; r += 8) {
+            const bool full = r + 8 <= t + 4;
+            float32x4_t lo[8] = {}, hi[8] = {};
+            for (int i = 0; i < 128; ++i) {
+                const int64_t ti = t * 128 + 4 * i;
+                const float32x4_t keys = vld1q_f32(k + ti);
+                const float32x4_t queries = vld1q_f32(q + ti);
+                const float * rhs = k + r * 128 + 4 * i;
+                auto outer = [&](float32x4_t * acc, float32x4_t b) {
+                    acc[0] = vfmaq_laneq_f32(acc[0], b, keys, 0);
+                    acc[1] = vfmaq_laneq_f32(acc[1], b, keys, 1);
+                    acc[2] = vfmaq_laneq_f32(acc[2], b, keys, 2);
+                    acc[3] = vfmaq_laneq_f32(acc[3], b, keys, 3);
+                    acc[4] = vfmaq_laneq_f32(acc[4], b, queries, 0);
+                    acc[5] = vfmaq_laneq_f32(acc[5], b, queries, 1);
+                    acc[6] = vfmaq_laneq_f32(acc[6], b, queries, 2);
+                    acc[7] = vfmaq_laneq_f32(acc[7], b, queries, 3);
+                };
+                outer(lo, vld1q_f32(rhs));
+                if (full) outer(hi, vld1q_f32(rhs + 4 * 128));
+            }
+            for (int j = 0; j < 8; ++j) {
+                float * out = (j < 4 ? a : p) + (t + j % 4) * ld + r;
+                vst1q_f32(out, lo[j]);
+                if (full) vst1q_f32(out + 4, hi[j]);
+            }
+        }
+    }
+}
+
 // Outer-product 4x16 NEON FMA SGEMM: S[128, 128] = e_end * S + Delta[M, 128]^T @ K_c[M, 128].
 static inline void fg_gdn_state_update_128(float * S, float e_end, const float * Delta, const float * K_c, int64_t M) {
     const float32x4_t ve = vdupq_n_f32(e_end);
@@ -9140,8 +9177,16 @@ static void fg_gdn_chunked_head_128(
         }
 
         // 2. Lower-triangular Gram matrices via 4x16 outer-product NEON SGEMM (zero inner expf calls):
-        fg_gdn_gram_lower_128(A_mat, C_MAX, K_p, K_c, K_p, K_c, cl);
-        fg_gdn_gram_lower_128(P_mat, C_MAX, Q_p, Q_c, K_p, K_c, cl);
+        static const bool paired = [] {
+            const char * flag = std::getenv("OXE_GDN_PAIRED_GRAM");
+            return flag && std::strcmp(flag, "1") == 0;
+        }();
+        if (paired && cl % 4 == 0) {
+            fg_gdn_gram_pair_128(A_mat, P_mat, C_MAX, K_p, Q_p, cl);
+        } else {
+            fg_gdn_gram_lower_128(A_mat, C_MAX, K_p, K_c, K_p, K_c, cl);
+            fg_gdn_gram_lower_128(P_mat, C_MAX, Q_p, Q_c, K_p, K_c, cl);
+        }
         for (int64_t t = 0; t < cl; ++t) {
             const float bt_t = beta_c[t];
             const float ep = e_pos[t];
@@ -18137,6 +18182,31 @@ int fg_selftest_gdn_chunked(int nth) {
     };
     const int64_t S_v = 128, H_k = 4, H_v = 8;
     bool ok = true;
+
+    // Compare every live coefficient, including diagonal and partial tiles.
+    {
+        std::vector<float> k(64 * 128), q(k.size());
+        std::vector<float> a(64 * 64), p(a.size()), ref(a.size());
+        for (float & x : k) x = rnd();
+        for (float & x : q) x = rnd();
+        for (int m = 4; m <= 64; m += 4) {
+            fg_gdn_gram_pair_128(a.data(), p.data(), 64, k.data(), q.data(), m);
+            for (int which = 0; which < 2; ++which) {
+                // No raw tail for a multiple of four.
+                fg_gdn_gram_lower_128(ref.data(), 64, which ? q.data() : k.data(), nullptr,
+                                      k.data(), nullptr, m);
+                const float * got = which ? p.data() : a.data();
+                for (int t = 0; t < m; ++t) {
+                    if (std::memcmp(got + 64*t, ref.data() + 64*t, (t+1)*sizeof(float))) {
+                        std::fprintf(stderr, "paired Gram mismatch m=%d row=%d matrix=%d\n", m, t, which);
+                        ggml_free(ctx);
+                        return 1;
+                    }
+                }
+            }
+        }
+        rng = 0x9e3779b9u;
+    }
 
     struct Case {
         const char * name;
