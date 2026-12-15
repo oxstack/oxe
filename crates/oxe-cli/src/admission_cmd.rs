@@ -345,7 +345,12 @@ fn qwen4_report(
         }
         Some(m) => Some(m.to_string()),
     };
-    let ubatch = ubatch_opt.unwrap_or(if resolved_npu.is_some() { 2048 } else { 256 });
+    let ubatch = ubatch_opt.unwrap_or_else(|| {
+        server::defaults::default_qwen4_ubatch(
+            resolved_npu.is_some(),
+            cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        )
+    });
 
     // Ten attention layers: Q8_0 K and Q8_0 or Q4_0 V (2 x 256 each)
     // and compact pooled F16 indexer keys (128 * 2 / 4 = 64 B/pos; raw tail ring is 8 KiB/layer).
