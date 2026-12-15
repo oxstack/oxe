@@ -43,35 +43,58 @@ inline Panel4 unpack4(device const uchar *w, uint q, uint n, uint k, uint stride
 
 // Four SIMD groups share a 64x32 panel of each operand. Each group owns
 // 32x32 outputs, with FP32 accumulators persistent across the K loop.
+template<bool Gated = false>
 inline void matrix_tile(device const uchar *w, device const float *x, device float *y,
                         uint4 p, uint2 tile, uint tid, uint input,
-                        threadgroup PanelScalar *a, threadgroup PanelScalar *b) {
-    uint m = tile.y*64, n = tile.x*64;
+                        threadgroup PanelScalar *left, threadgroup PanelScalar *right,
+                        device const uchar *up = nullptr) {
+    uint m = tile.y*64, n = tile.x*(Gated ? 32 : 64);
     uint i = tid/64*32, j = tid/32%2*32;
+    // Each SIMD group owns 16 gate columns and their matching up
+    // columns. Alternate two banks so the next write cannot clobber
+    // the current panel before all four groups finish reading it.
     simdgroup_float8x8 c[4][4];
     for (uint u=0; u<4; ++u)
         for (uint v=0; v<4; ++v)
             c[u][v] = make_filled_simdgroup_matrix<float,8,8>(0.f);
     for (uint k=0; k<p.y; k+=32) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!Gated) threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint bank = Gated ? (k/32%2)*2048 : 0;
+        threadgroup PanelScalar *a = left+bank, *b = right+bank;
         uint col = tid%2*16;
         for (uint h=0; h<16; h+=4) {
             *(threadgroup Panel4 *)(a+tid*16+h) = input < p.w ?
                 Panel4(*(device const float4 *)(x+input*p.y+k+col+h)) : Panel4(0);
-            *(threadgroup Panel4 *)(b+tid*16+h) = unpack4(w,p.x,n+tid/2,k+col+h,p.y);
+            *(threadgroup Panel4 *)(b+tid*16+h) = unpack4(
+                Gated && tid>=64 ? up : w, p.x, n+tid/2%(Gated ? 32 : 64), k+col+h, p.y);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint t=0; t<32; t+=8) {
             PanelMatrix l[4], r[4];
             for (uint u=0; u<4; ++u) {
                 simdgroup_load(l[u],a+(i+8*u)*32+t,32);
-                simdgroup_load(r[u],b+(j+8*u)*32+t,32,ulong2(0),true);
+                uint channel = Gated ? j/2+8*(u%2)+32*(u/2) : j+8*u;
+                simdgroup_load(r[u],b+channel*32+t,32,ulong2(0),true);
             }
             for (uint u=0; u<4; ++u)
                 for (uint v=0; v<4; ++v)
                     simdgroup_multiply_accumulate(c[u][v],l[u],r[v],c[u][v]);
         }
     }
+#ifdef OXE_GRAPH_GATED
+    if (Gated) {
+        for (uint u=0; u<4; ++u)
+            for (uint v=0; v<2; ++v) {
+                for (uint e=0; e<2; ++e) {
+                    float g = c[u][v].thread_elements()[e];
+                    c[u][v].thread_elements()[e] =
+                        quotient(g,1.f+exp_arm(-g))*c[u][v+2].thread_elements()[e];
+                }
+                simdgroup_store(c[u][v],y+(m+i+8*u)*p.z+n+j/2+8*v,p.z);
+            }
+        return;
+    }
+#endif
     // Output allocations round up to 64 rows. Consumers read only p.w.
     for (uint u=0; u<4; ++u)
         for (uint v=0; v<4; ++v)
@@ -96,3 +119,14 @@ kernel void routed_panel(device const uchar *w, device const float *x, device fl
     device const ExpertTile &route = routes[tile.y];
     matrix_tile(w + route.offset, x, y, p, tile, tid, route.token[tid/2], a, b);
 }
+
+
+#ifdef OXE_GRAPH_GATED
+kernel void matrix_swiglu(device const uchar *gate, device const uchar *up,
+                          device const float *x, device float *y, constant uint4 &p,
+                          uint2 tile [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup PanelScalar a[4096], b[4096];
+    matrix_tile<true>(gate,x,y,p,tile,tid,tile.y*64+tid/2,a,b,up);
+}
+#endif

@@ -21,6 +21,7 @@ static float reduce16(const float *a) {
     return (r[0]+r[1]) + (r[2]+r[3]);
 }
 
+template<unsigned Rows>
 static bool check_gdn(id<MTLDevice> dev, id<MTLCommandQueue> queue, MTLCompileOptions *options) {
     NSError *err = nil;
     auto source = [NSString stringWithContentsOfFile:@"crates/metal/src/gdn.metal"
@@ -33,7 +34,7 @@ static bool check_gdn(id<MTLDevice> dev, id<MTLCommandQueue> queue, MTLCompileOp
         NSLog(@"%@", err);
         return false;
     }
-    constexpr unsigned rows = 37;
+    constexpr unsigned rows = Rows;
     std::mt19937 rng(73);
     std::vector<float> q(rows*2048), k(q.size()), v(rows*4096), gates(rows*64);
     std::vector<float> state(32*128*128), out(v.size());
@@ -43,6 +44,7 @@ static bool check_gdn(id<MTLDevice> dev, id<MTLCommandQueue> queue, MTLCompileOp
         gates[i] = std::exp(-float(rng()%127)/512.f);
         gates[i+1] = (rng()%256)/256.f;
     }
+    auto initial = state;
     auto cmd = [queue commandBuffer];
     auto enc = [cmd computeCommandEncoder];
     if (!enc) return false;
@@ -60,30 +62,76 @@ static bool check_gdn(id<MTLDevice> dev, id<MTLCommandQueue> queue, MTLCompileOp
     [enc dispatchThreadgroups:MTLSizeMake(64,32,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
     [enc endEncoding];
     [cmd commit];
-    for (unsigned t = 0; t < rows; ++t) {
-        for (unsigned h = 0; h < 32; ++h) {
-            unsigned x = (t*16+h%16)*128;
-            for (unsigned r = 0; r < 128; ++r) {
-                unsigned y = (t*32+h)*128+r;
-                float *s = state.data() + (h*128+r)*128;
-                float kdot[16] = {}, qdot[16] = {};
-                for (unsigned i = 0; i < 128; ++i) {
-                    s[i] *= gates[(t*32+h)*2];
-                    kdot[i%16] = std::fma(s[i],k[x+i],kdot[i%16]);
+    if constexpr (rows <= 64) {
+        for (unsigned t = 0; t < rows; ++t) {
+            for (unsigned h = 0; h < 32; ++h) {
+                unsigned x = (t*16+h%16)*128;
+                for (unsigned r = 0; r < 128; ++r) {
+                    unsigned y = (t*32+h)*128+r;
+                    float *s = state.data() + (h*128+r)*128;
+                    float kdot[16] = {}, qdot[16] = {};
+                    for (unsigned i = 0; i < 128; ++i) {
+                        s[i] *= gates[(t*32+h)*2];
+                        kdot[i%16] = std::fma(s[i],k[x+i],kdot[i%16]);
+                    }
+                    float delta = (v[y]-reduce16(kdot))*gates[(t*32+h)*2+1];
+                    for (unsigned i = 0; i < 128; ++i) {
+                        s[i] = std::fma(k[x+i],delta,s[i]);
+                        qdot[i%16] = std::fma(s[i],q[x+i],qdot[i%16]);
+                    }
+                    out[y] = reduce16(qdot)*(1.f/std::sqrt(128.f));
                 }
-                float delta = (v[y]-reduce16(kdot))*gates[(t*32+h)*2+1];
-                for (unsigned i = 0; i < 128; ++i) {
-                    s[i] = std::fma(k[x+i],delta,s[i]);
-                    qdot[i%16] = std::fma(s[i],q[x+i],qdot[i%16]);
-                }
-                out[y] = reduce16(qdot)*(1.f/std::sqrt(128.f));
             }
         }
     }
     [cmd waitUntilCompleted];
     if (cmd.status != MTLCommandBufferStatusCompleted) return false;
-    return !memcmp(buffers[4].contents,state.data(),state.size()*sizeof(float)) &&
-           !memcmp(buffers[5].contents,out.data(),out.size()*sizeof(float));
+    if constexpr (rows <= 64) {
+        if (memcmp(buffers[4].contents,state.data(),state.size()*sizeof(float)) ||
+            memcmp(buffers[5].contents,out.data(),out.size()*sizeof(float))) return false;
+    } else {
+        // Long-shape comparison uses the sequential GPU kernel as oracle.
+        memcpy(state.data(),buffers[4].contents,state.size()*sizeof(float));
+        memcpy(out.data(),buffers[5].contents,out.size()*sizeof(float));
+    }
+    memcpy(buffers[4].contents,initial.data(),initial.size()*sizeof(float));
+    memset(buffers[5].contents,0,out.size()*sizeof(float));
+    auto gram = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gdn_gram"] error:&err];
+    auto wy = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"gdn_wy"] error:&err];
+    constexpr unsigned chunks = (rows+7)/8;
+    auto blocks = [dev newBufferWithLength:chunks*32*144*sizeof(float) options:MTLResourceStorageModeShared];
+    if (!gram || !wy || !blocks) return false;
+    auto chunked = [queue commandBuffer];
+    enc = [chunked computeCommandEncoder];
+    if (!enc) return false;
+    [enc setComputePipelineState:gram];
+    [enc setBuffer:buffers[0] offset:0 atIndex:0];
+    [enc setBuffer:buffers[1] offset:0 atIndex:1];
+    [enc setBuffer:buffers[3] offset:0 atIndex:2];
+    [enc setBuffer:blocks offset:0 atIndex:3];
+    [enc setBytes:&rows length:4 atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(chunks,32,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    [enc setComputePipelineState:wy];
+    for (unsigned i=0; i<6; ++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
+    [enc setBytes:&rows length:4 atIndex:6];
+    [enc setBuffer:blocks offset:0 atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(16,32,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    [enc endEncoding];
+    [chunked commit];
+    [chunked waitUntilCompleted];
+    if (chunked.status != MTLCommandBufferStatusCompleted) return false;
+    float worst = 0;
+    index = 4;
+    for (auto *vec : {&state,&out}) {
+        auto actual = static_cast<const float *>(buffers[index++].contents);
+        for (float expected : *vec) {
+            if (!std::isfinite(*actual)) return false;
+            worst = std::max(worst,std::abs(*actual++ - expected));
+        }
+    }
+    printf("GDN WY rows=%u state and output max_abs=%.9g sequential_ms=%.3f WY_ms=%.3f\n",
+           rows,worst,1000*(cmd.GPUEndTime-cmd.GPUStartTime),1000*(chunked.GPUEndTime-chunked.GPUStartTime));
+    return worst < 1e-5f;
 }
 
 int main() {
@@ -104,8 +152,9 @@ int main() {
             return 1;
         }
         auto queue = [dev newCommandQueue];
-        if (!check_gdn(dev, queue, options)) return 1;
-        puts("GDN state and output match bitwise");
+        if (!check_gdn<37>(dev, queue, options)) return 1;
+        puts("Sequential GDN state and output match CPU bitwise at 37 rows");
+        if (!check_gdn<5548>(dev, queue, options)) return 1;
         std::mt19937 rng(42);
         // Include a partially visible final key tile, an unaligned prefix,
         // all GQA heads, and both sides of the old capacity boundary.
@@ -123,12 +172,19 @@ int main() {
                 return [dev newBufferWithBytes:x.data() length:x.size()*sizeof(Block)
                                        options:MTLResourceStorageModeShared];
             };
-            auto q = buffer(query), cache = buffer(kv);
+            auto q = buffer(query);
+            // Exercise the final logical layer in the production plane layout.
+            auto cache = [dev newBufferWithLength:44*n*64*sizeof(Block) options:MTLResourceStorageModeShared];
+            if (!cache) return 1;
+            auto dst = static_cast<Block *>(cache.contents);
+            for (unsigned t=0; t<n; ++t)
+                for (unsigned h=0; h<16; ++h)
+                    memcpy(dst+(((h/8*44+43)*8+h%8)*n+t)*4, &kv[t*64+h*4], 4*sizeof(Block));
             auto output = [dev newBufferWithLength:rows*6144*sizeof(float) options:MTLResourceStorageModeShared];
             auto cmd = [queue commandBuffer];
             auto enc = [cmd computeCommandEncoder];
             if (!q || !cache || !output || !enc) return 1;
-            unsigned args[] = {prefix, 0, n, rows};
+            unsigned args[] = {prefix, 43, n, rows};
             [enc setComputePipelineState:pipeline];
             [enc setBuffer:q offset:0 atIndex:0];
             [enc setBuffer:cache offset:0 atIndex:1];

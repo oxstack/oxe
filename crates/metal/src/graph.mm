@@ -31,6 +31,9 @@ enum Op {
     Matrix,
     MatrixVerify,
     Flash,
+    Exact6,
+    Exact8,
+    Gated,
     Count
 };
 constexpr unsigned Tensors = 3 + 22 * 9;
@@ -42,7 +45,7 @@ struct Graph {
     Buffer arena;
     size_t offsets[Tensors];
     uint32_t dims[Tensors][3];
-    Buffer taps, rope, x, norm, packed, q, k, v, context, kv, gate, up, delta, logits, ids;
+    Buffer taps, rope, x, norm, packed, k, v, kv, gate, up, delta, logits, ids;
 
     bool setup(const char *source, const Tensor *t, const float *angles, void *mapping, size_t length, unsigned rows) {
         if (rows < 512 || rows > 4096 || rows % 64)
@@ -64,7 +67,7 @@ struct Graph {
         NSArray *names = @[
             @"embed", @"rms", @"pack_act", @"rotate_cache", @"attend", @"residual", @"swiglu", @"winner",
             @"paired_one", @"paired_four", @"group_one", @"group_four", @"tap_hidden", @"paired_eight",
-            @"group_eight", @"matrix_panel", @"matrix_verify", @"flash_prefill"
+            @"group_eight", @"matrix_panel", @"matrix_verify", @"flash_prefill", @"exact6", @"exact8", @"matrix_swiglu"
         ];
         for (unsigned i = 0; i < Count; ++i) {
             auto fn = [lib newFunctionWithName:names[i]];
@@ -107,9 +110,11 @@ struct Graph {
                                   options:MTLResourceStorageModeShared];
         kv = [device newBufferWithLength:44 * capacity * 64 * 34 options:MTLResourceStorageModeShared];
         logits = [device newBufferWithLength:8 * 166144 * 4 options:MTLResourceStorageModeShared];
+        // Packed rows hold at most 42 Q8_K blocks (12,264 bytes),
+        // or 336 Q8_0 blocks. Packed queries need only 192 Q8_0 blocks.
         return rope && kv && logits && alloc(tokenIds, 1) && alloc(taps, 5 * 3072) && alloc(x, 3072) && alloc(norm, 3072) &&
-               alloc(packed, 10752) && alloc(q, 6144) && alloc(k, 1024) && alloc(v, 1024) &&
-               alloc(context, 6144) && alloc(gate, 10752) && alloc(up, 10752) && alloc(delta, 3072) &&
+               alloc(packed, 3072) && alloc(k, 1024) && alloc(v, 1024) &&
+               alloc(gate, 10752) && alloc(up, 10752) && alloc(delta, 3072) &&
                alloc(ids, 1);
     }
 
@@ -152,10 +157,10 @@ struct Graph {
                 return;
             }
             bool eight = d[0] == 8;
-            // pack_act interleaves eight rows per block. The final group
+            // pack_act interleaves four prompt rows per block. The final group
             // can read padding only within the 64-row-aligned workspace.
             // Its unused outputs never enter attention or the final head.
-            unsigned width = rows > 8 ? 8 : rows;
+            unsigned width = rows > 8 ? 4 : rows;
             uint32_t shape[] = {d[0], d[1] / (eight ? 32u : 256u), d[2], width};
             if (!reuse) {
                 bind(Pack, {input, packed});
@@ -163,6 +168,16 @@ struct Graph {
                     [enc setBufferOffset:finalOffset atIndex:0];
                 [enc setBytes:shape length:sizeof(shape) atIndex:2];
                 send(shape[1], rows);
+            }
+            if (rows > 8) {
+                // The exact kernels own 32x32 tiles. Advertise the final
+                // complete interleave group, never an incomplete pair.
+                shape[3] = (rows + 3) & ~3u;
+                bind(eight ? Exact8 : Exact6, {arena, packed, dest});
+                [enc setBufferOffset:offsets[i] atIndex:0];
+                [enc setBytes:shape length:sizeof(shape) atIndex:3];
+                send(d[2] / 32, (rows + 31) / 32);
+                return;
             }
             bind(eight ? (rows == 1   ? Q8
                           : rows == 4 ? Q8Batch
@@ -182,6 +197,9 @@ struct Graph {
         memcpy(tokenIds.contents, tokens, rows * sizeof(*tokens));
         [enc setBuffer:tokenIds offset:0 atIndex:2];
         send(96, rows);
+        // Sequential encoder. Attention consumes Q and context before
+        // either FFN projection writes, so share the two larger buffers.
+        Buffer q = gate, context = up;
         unsigned tapIndex = 0;
         for (unsigned l = 0; l < 44; ++l) {
             unsigned i = 3 + (l % 22) * 9;
@@ -212,14 +230,24 @@ struct Graph {
             bind(Add, {x, delta});
             send(rows * 96);
             rms(i + 5, norm);
-            project(i + 6, norm, gate);
-            project(i + 7, norm, up, dims[i + 6][0] == dims[i + 7][0]);
-            bind(Swi, {gate, up});
-            send(rows * 336);
+            if (rows > 8 && !integerPrefill && dims[i + 6][0] == dims[i + 7][0]) {
+                bind(Gated, {arena, arena, norm, gate});
+                [enc setBufferOffset:offsets[i + 6] atIndex:0];
+                [enc setBufferOffset:offsets[i + 7] atIndex:1];
+                uint32_t panel[] = {dims[i + 6][0], 3072, 10752, rows};
+                [enc setBytes:panel length:sizeof(panel) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(10752 / 32, (rows + 63) / 64, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                project(i + 6, norm, gate);
+                project(i + 7, norm, up, dims[i + 6][0] == dims[i + 7][0]);
+                bind(Swi, {gate, up});
+                send(rows * 336);
+            }
             project(i + 8, gate, delta);
             bind(Add, {x, delta});
             send(rows * 96);
-            if ((audit && rows <= 8) || (features && (l == 1 || l == 10 || l == 22 || l == 32 || l == 40))) {
+            if ((audit && rows <= 8) || ((features || rows > 8) && (l == 1 || l == 10 || l == 22 || l == 32 || l == 40))) {
                 bind(Tap, {x, taps});
                 uint32_t tap[] = {rows > 8 ? tapIndex++ : l, rows > 8 ? 5u : 44u};
                 [enc setBytes:tap length:sizeof(tap) atIndex:2];
@@ -250,9 +278,7 @@ struct Graph {
             memcpy(audit, logits.contents, rows * 166144 * 4);
             if (promptRows <= 8) memcpy(audit + rows * 166144, taps.contents, rows * 44 * 3072 * 4);
         }
-        if (features && promptRows > 8) {
-            memcpy(features, taps.contents, promptRows * 5 * 3072 * 4);
-        } else if (features) {
+        if (features && promptRows <= 8) {
             const unsigned layers[] = {1, 10, 22, 32, 40};
             auto base = static_cast<const float *>(taps.contents);
             for (unsigned t = 0; t < promptRows; ++t)
@@ -279,19 +305,23 @@ extern "C" bool oxe_graph_run(Graph *g, const uint32_t *tokens, unsigned rows, u
         return g->run(tokens, rows, prefix, next, logits, features, ctx, prepare, matrixVerify, integerPrefill);
     }
 }
+extern "C" const float *oxe_graph_taps(Graph *g) {
+    return static_cast<const float *>(g->taps.contents);
+}
 extern "C" void oxe_graph_drop(Graph *g) { delete g; }
 
 // Optional phase handoff, before the first GPU verify. CPU exports each
 // plane in [head][position][4 Q8_0 blocks] order. No in-flight commands.
 extern "C" void oxe_graph_seed(Graph *g, unsigned layer, unsigned n, const uint8_t *k,
                                const uint8_t *v) {
-    auto dst = static_cast<uint8_t *>(g->kv.contents) + layer * g->capacity * 64 * 34;
-    for (unsigned t = 0; t < n; ++t) {
-        for (unsigned h = 0; h < 8; ++h) {
-            size_t src = (h * n + t) * 136;
-            memcpy(dst + h * 136, k + src, 136);
-            memcpy(dst + (8 + h) * 136, v + src, 136);
-        }
-        dst += 64 * 34;
+    auto dst = static_cast<uint8_t *>(g->kv.contents);
+    for (unsigned h = 0; h < 8; ++h) {
+        size_t index = (layer * 8 + h) * g->capacity * 136;
+        memcpy(dst + index, k + h * n * 136, n * 136);
+        memcpy(dst + index + 44 * 8 * g->capacity * 136, v + h * n * 136, n * 136);
     }
+}
+
+extern "C" const uint8_t *oxe_graph_kv(Graph *g) {
+    return static_cast<const uint8_t *>(g->kv.contents);
 }

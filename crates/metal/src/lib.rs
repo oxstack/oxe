@@ -16,13 +16,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod moe;
+
 const VOCAB: usize = 166144;
 const FEATURES: usize = 5 * 3072;
 const TAPS: usize = 44 * 3072;
 const SOURCE: &str = concat!(
     include_str!("graph.metal"),
+    "#define OXE_GRAPH_GATED 1\n",
     include_str!("../../kernels-sys/csrc/apple_matrix.metal"),
     include_str!("verify.metal"),
+    include_str!("../../kernels-sys/csrc/apple_exact.metal"),
     "\0"
 );
 
@@ -45,6 +49,8 @@ unsafe extern "C" {
         capacity: u32,
     ) -> *mut c_void;
     fn oxe_graph_seed(graph: *mut c_void, layer: u32, n: u32, k: *const u8, v: *const u8);
+    fn oxe_graph_kv(graph: *mut c_void) -> *const u8;
+    fn oxe_graph_taps(graph: *mut c_void) -> *const f32;
     fn oxe_graph_drop(graph: *mut c_void);
     fn oxe_graph_run(
         graph: *mut c_void,
@@ -264,6 +270,66 @@ impl<'a> Graph<'a> {
         Ok(())
     }
 
+    fn audit_kv(&self, cpu: &Engine) -> Result<usize, String> {
+        let n = cpu.pos();
+        if n != self.valid || n == 0 || cpu.kv_type() != model::engine::KvType::KV8 {
+            return Err("expected equal Q8 prefixes".into());
+        }
+        let stride = self.capacity * 136;
+        let plane = 44 * 8 * stride;
+        // SAFETY: setup allocated both planes in shared storage at this
+        // bounded capacity. No command is in flight during the comparison.
+        let kv =
+            unsafe { std::slice::from_raw_parts(oxe_graph_kv(self.handle.as_ptr()), 2 * plane) };
+        let mut unequal = 0;
+        for layer in 0..44 {
+            let (k, v) = cpu.kv_layer_bytes(layer);
+            for (name, offset, data) in [("K", 0, k), ("V", plane, v)] {
+                if data.len() != n * 8 * 136 {
+                    return Err("invalid CPU plane".into());
+                }
+                for (head, expected) in data.chunks_exact(n * 136).enumerate() {
+                    let start = offset + (layer * 8 + head) * stride;
+                    let actual = &kv[start..start + expected.len()];
+                    if actual != expected {
+                        if unequal == 0 {
+                            let byte = actual
+                                .iter()
+                                .zip(expected)
+                                .position(|(a, b)| a != b)
+                                .unwrap();
+                            println!("first KV difference {name} layer={layer} head={head} token={} byte={}", byte / 136, byte % 136);
+                        }
+                        unequal += 1;
+                    }
+                }
+            }
+        }
+        Ok(unequal)
+    }
+
+    /// Borrow the completed prompt's five tap planes until the next submission.
+    fn prefill(
+        &mut self,
+        tokens: &[u32],
+        audit: Option<&mut [f32]>,
+    ) -> Result<(u32, &[f32]), String> {
+        if tokens.len() <= 8 {
+            return Err("expected a prompt submission".into());
+        }
+        let anchor = self.run(0, tokens, audit, None)?[0];
+        // SAFETY: run checked the token count against capacity and waited for
+        // all five writes into the graph-owned shared buffer. The borrow of
+        // self prevents another submission or drop while the slice is live.
+        let taps = unsafe {
+            std::slice::from_raw_parts(
+                oxe_graph_taps(self.handle.as_ptr()),
+                tokens.len() * FEATURES,
+            )
+        };
+        Ok((anchor, taps))
+    }
+
     fn run(
         &mut self,
         prefix: usize,
@@ -289,7 +355,7 @@ impl<'a> Graph<'a> {
         if !matches!(rows, 1 | 4 | 8..=4096)
             || features
                 .as_ref()
-                .is_some_and(|v| v.len() != rows * FEATURES)
+                .is_some_and(|v| rows > 8 || v.len() != rows * FEATURES)
             || prefix > self.valid
             || prefix + rows > self.capacity
             || tokens.iter().any(|&t| t as usize >= VOCAB)
@@ -545,7 +611,6 @@ pub fn speculative_prompt(
         }
         prompt
     };
-    let mut features = vec![0.; prompt.len() * FEATURES];
     let mut embedding = vec![0.; 3072];
     let mut result = Vec::with_capacity(65);
     let mut cpu = Engine::with_options(
@@ -592,17 +657,18 @@ pub fn speculative_prompt(
         }
     } else {
         let buf = audit.as_mut().map(|v| &mut v[..VOCAB]);
-        anchor = graph.run(0, &prompt, buf, Some(&mut features))?[0];
+        let (winner, taps) = graph.prefill(&prompt, buf)?;
+        anchor = winner;
         if let Some(buf) = &audit {
             quality.observe(cpu.logits(), &buf[..VOCAB])?;
             for v in &buf[..VOCAB] {
                 logits.update(v.to_le_bytes());
             }
         }
-        neural.push_target_features(&pool, &features, 0, prompt.len());
+        neural.push_target_features(&pool, taps, 0, prompt.len());
     }
     neural.observe_tokens(&prompt);
-    features.truncate(8 * FEATURES);
+    let mut features = vec![0.; 8 * FEATURES];
     if audit.is_some() {
         top1 += usize::from(
             cpu.logits()
@@ -619,6 +685,15 @@ pub fn speculative_prompt(
     }
     neural.observe_tokens(&[anchor]);
     let pp = now.elapsed();
+    let mut kv_mismatches = 0;
+    if audit.is_some() && gpu_prefill {
+        kv_mismatches = graph.audit_kv(&cpu)?;
+        println!(
+            "prompt logits SHA256={:x} CPU={:x} unequal KV heads={kv_mismatches}/704",
+            logits.clone().finalize(),
+            reference.clone().finalize()
+        );
+    }
     let now = Instant::now();
     let mut rounds = 0;
     let mut lookahead = Lookahead::default();
@@ -709,7 +784,7 @@ pub fn speculative_prompt(
         let actual = logits.finalize();
         let expected = reference.finalize();
         println!("65 logits SHA256={actual:x} CPU={expected:x} top1={top1} first={first:?} decode unequal={unequal} max_abs={} mean_KL={} mean_cosine={}", quality.max_abs,quality.kl/65.,quality.cosine/65.);
-        if actual != expected || first.is_some() || top1 != 65 {
+        if kv_mismatches != 0 || actual != expected || first.is_some() || top1 != 65 {
             return Err("trajectory failed CPU parity".into());
         }
     }
