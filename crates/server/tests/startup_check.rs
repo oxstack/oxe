@@ -58,6 +58,10 @@ fn help_prints_the_usage_and_the_capability_marker() {
     let t = String::from_utf8_lossy(&o.stdout);
     assert!(t.starts_with("usage: oxe-server --model PATH"), "{t:.80}");
     assert!(t.contains("oxe-capability state-preload-v1"));
+    let flash = if cfg!(feature = "flash") { "yes" } else { "no" };
+    assert!(t
+        .lines()
+        .any(|line| line == format!("Compiled flash: {flash}")));
 }
 
 #[test]
