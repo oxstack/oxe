@@ -17398,6 +17398,24 @@ mod w5c_tests {
         assert_eq!(all[0].k_eff, 8);
         assert_eq!(all[0].ids[..8], ids);
         assert_eq!(all[0].w[..8], weights);
+        // Fixed caps should select only strong experts on both lanes and
+        // preserve the model's router scale after dropping the tail.
+        for cap in [6, 5, 4, 3] {
+            moe_cfg.moe_k_floor = cap;
+            moe_cfg.moe_k_mid = cap;
+            eng.set_fast_config_v2(moe_cfg);
+            eng.route_all(&mut all[..2], l0, false);
+            for lane in &all[..2] {
+                assert_eq!(lane.k_eff, cap);
+                assert!(lane.ids[..cap].iter().all(|id| (0..10).contains(id)));
+                let scale = match d.expert_weights_scale {
+                    0.0 => 1.0,
+                    s => s,
+                };
+                let sum: f32 = lane.w[..cap].iter().sum();
+                assert!((sum - scale).abs() < 1e-5, "cap {cap}, sum {sum}");
+            }
+        }
         *eng.threads[0].get_mut() = all;
         std::fs::remove_dir_all(&dir).ok();
     }
