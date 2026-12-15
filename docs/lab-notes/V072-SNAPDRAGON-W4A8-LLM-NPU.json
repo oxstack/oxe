@@ -1,0 +1,158 @@
+{
+  "confirm": {
+    "binary_sha256": "47fe7fe4bcb2231dd518132bc731bc7d29150f7ab17164afd0399ef9f3a42122",
+    "skeleton_sha256": "ca52a615481868599cc3ae88404fa791f043ebaae8b9d3a3d9118954e7724fd7",
+    "runs": [
+      {
+        "flags": {
+          "OXE_IDEOGRAM_PANELS": "0",
+          "OXE_IDEOGRAM_EMBEDDINGS": "0"
+        },
+        "rows": [
+          {
+            "pass": 0,
+            "seconds": 50.43474588,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          },
+          {
+            "pass": 1,
+            "seconds": 50.394730914,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          },
+          {
+            "pass": 2,
+            "seconds": 50.477474485,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          }
+        ],
+        "median": 50.43474588
+      },
+      {
+        "flags": {
+          "OXE_IDEOGRAM_PANELS": "1",
+          "OXE_IDEOGRAM_EMBEDDINGS": "0"
+        },
+        "rows": [
+          {
+            "pass": 0,
+            "seconds": 52.794783276,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          },
+          {
+            "pass": 1,
+            "seconds": 49.175337306,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          },
+          {
+            "pass": 2,
+            "seconds": 50.674733618,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          }
+        ],
+        "median": 50.674733618
+      },
+      {
+        "flags": {
+          "OXE_IDEOGRAM_PANELS": "1",
+          "OXE_IDEOGRAM_EMBEDDINGS": "1"
+        },
+        "rows": [
+          {
+            "encoder_pass": 0,
+            "floats": 798720,
+            "seconds": 12.896772039
+          },
+          {
+            "encoder_pass": 1,
+            "floats": 798720,
+            "seconds": 0.068292135
+          },
+          {
+            "encoder_pass": 2,
+            "floats": 798720,
+            "seconds": 0.071568795
+          },
+          {
+            "encoder_pass": 3,
+            "floats": 798720,
+            "seconds": 0.067346326
+          },
+          {
+            "pass": 0,
+            "seconds": 47.887531349,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          },
+          {
+            "pass": 1,
+            "seconds": 49.213137968,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          },
+          {
+            "pass": 2,
+            "seconds": 47.737315101,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          }
+        ],
+        "median": 47.887531349
+      },
+      {
+        "flags": {
+          "OXE_IDEOGRAM_PANELS": "0",
+          "OXE_IDEOGRAM_EMBEDDINGS": "1"
+        },
+        "rows": [
+          {
+            "encoder_pass": 0,
+            "floats": 798720,
+            "seconds": 13.674478346
+          },
+          {
+            "encoder_pass": 1,
+            "floats": 798720,
+            "seconds": 0.067670056
+          },
+          {
+            "encoder_pass": 2,
+            "floats": 798720,
+            "seconds": 0.066263562
+          },
+          {
+            "encoder_pass": 3,
+            "floats": 798720,
+            "seconds": 0.065952721
+          },
+          {
+            "pass": 0,
+            "seconds": 48.138950698,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          },
+          {
+            "pass": 1,
+            "seconds": 47.325329324,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          },
+          {
+            "pass": 2,
+            "seconds": 48.375524960999996,
+            "steps": 5,
+            "png_sha256": "94b13efef7517eebcc3afffb76ae93b424267c04945b647948132f64ec92976d"
+          }
+        ],
+        "median": 48.138950698
+      }
+    ],
+    "peak_bytes": 9855569920,
+    "swap_bytes": 0
+  }
+}
