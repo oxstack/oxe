@@ -1432,7 +1432,49 @@ static __attribute__((noinline)) void dense_unpack_worker(void *arg, uint32_t ti
     }
 }
 
+/* Final W4 group, four rows at a time. Keep the original half conversions
+ * before sigmoid and both multiplies, but bypass VTCM gate/up temporaries. */
+static inline HVX_VectorPair oxn_hvx_w8a8_dense_final_four(const float *acc, const uint8_t *lo,
+        const uint8_t *hi, HVX_Vector ws, HVX_Vector as, uint32_t g) {
+    const uint32_t m = 4u * g;
+    HVX_Vector a, b, c, d;
+    hvx_w8a8_2pass_4rows_qf32(hvx_vmem(lo + 128u*g), hvx_vmem(hi + 128u*g),
+                              ws, as, m, &a, &b, &c, &d);
+    const HVX_Vector *sum = (const HVX_Vector *)acc + m;
+    a = Q6_Vqf32_vadd_Vqf32Vqf32(a, sum[0]);
+    b = Q6_Vqf32_vadd_Vqf32Vqf32(b, sum[1]);
+    c = Q6_Vqf32_vadd_Vqf32Vqf32(c, sum[2]);
+    d = Q6_Vqf32_vadd_Vqf32Vqf32(d, sum[3]);
+    return Q6_W_vcombine_VV(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(d, c)),
+                            Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(b, a)));
+}
+
+static __attribute__((noinline)) void oxn_hvx_w8a8_dense_w4_swiglu(
+        const float *acc_g, const float *acc_u, uint16_t *dst0, uint16_t *dst1,
+        const uint8_t *og0, const uint8_t *og1, const uint8_t *ou0, const uint8_t *ou1,
+        const float *act, const float *wg, const float *wu, uint32_t shift) {
+    const HVX_Vector scale = hvx_vec_splat_f32((float)(1u << shift));
+    const HVX_Vector sg = Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(wg), scale);
+    const HVX_Vector su = Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(wu), scale);
+    const HVX_Vector gs = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(sg, sg));
+    const HVX_Vector us = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(su, su));
+    const HVX_Vector as = hvx_w8a8_prep_act_scales_hf(act);
+    #pragma clang loop unroll(disable)
+    for (uint32_t g = 0; g < (dst1 ? 16u : 8u); ++g) {
+        const HVX_VectorPair gate = oxn_hvx_w8a8_dense_final_four(acc_g, og0, og1, gs, as, g);
+        const HVX_Vector a = Q6_V_lo_W(gate), b = Q6_V_hi_W(gate);
+        const HVX_VectorPair sig = oxn_moe_sigmoid_hf_pair(a, b);
+        const HVX_Vector x = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a, Q6_V_lo_W(sig)));
+        const HVX_Vector y = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(b, Q6_V_hi_W(sig)));
+        const HVX_VectorPair up = oxn_hvx_w8a8_dense_final_four(acc_u, ou0, ou1, us, as, g);
+        HVX_Vector *dst = (HVX_Vector *)(g < 8u ? dst0 : dst1) + 2u * (g & 7u);
+        dst[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(x, Q6_V_lo_W(up)));
+        dst[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(y, Q6_V_hi_W(up)));
+    }
+}
+
 struct w8a8_combine_job {
+    int w4;
     struct dense_unpack unpack;
     float         *acc_f32;    /* may be NULL when first_kblk && y_fp16 != NULL (nkb == 1) */
     const uint8_t *out0;
@@ -1515,7 +1557,10 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
                     : ((size_t)r32_1 * j->h_stride_tiles + p) * OXN_TILE_ELMS);
             }
 
-            if (j->two_pass) {
+            if (j->w4 && j->two_pass && !j->first_kblk) {
+                oxn_hvx_w8a8_dense_w4_swiglu(acc_g, acc_u, dst0, dst1, og0, og1, ou0, ou1,
+                                         as, ws_g, ws_u, j->shift);
+            } else if (j->two_pass) {
                 oxn_hvx_w8a8_combine_2pass_swiglu(acc_g, acc_u, dst0, dst1,
                                                   og0, og1, ou0, ou1,
                                                   as, ws_g, ws_u, j->shift, j->first_kblk);
@@ -2065,6 +2110,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     cj.two_pass   = two_pass;
                     cj.first_kblk = (kb == 0u);
                     cj.ycol         = ycol;
+                    cj.w4           = w4;
                     cj.swiglu       = swiglu;
                     cj.static_split = (use_pool && !t0_hvx);
                     atomic_init(&cj.next_tile, 0u);
@@ -2395,6 +2441,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 cj.two_pass   = two_pass;
                 cj.first_kblk = (kb == 0u);
                 cj.ycol         = ycol;
+                cj.w4           = w4;
                 cj.swiglu       = swiglu;
                 cj.static_split = (use_pool && !t0_hvx);
                 atomic_store_explicit(&cj.next_tile, 0u, memory_order_relaxed);
