@@ -86,7 +86,7 @@ const DSPARK_HOT_VOCAB_MIN_OBS: u64 = 16;
 /// Number of base-logit candidates reranked per slot in Top-64 Markov mode.
 const MARKOV_TOP_K: usize = 64;
 /// Minimum suffix match length to trigger O(1) SAM fast-path bypass.
-const SAM_MIN_MATCH: usize = 6;
+pub const SAM_MIN_MATCH: usize = 6;
 /// Minimum available continuation tokens after the matched suffix to trigger SAM bypass.
 const SAM_MIN_AVAIL: usize = 4;
 /// Default minimum SAM / N-gram match length merged into unified best-first verify trees
@@ -4546,6 +4546,18 @@ impl Default for DsparkTreeDraft {
     }
 }
 
+/// Linear copies include an anchor. Reserve the last active prediction for
+/// the bonus and stop at the first divergence, even in relaxed modes.
+pub fn exact_copy_prefix(block: &[u32], winners: &[u32]) -> usize {
+    block
+        .iter()
+        .skip(1)
+        .zip(winners)
+        .take(winners.len().saturating_sub(1))
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
 impl DsparkTreeDraft {
     /// Both drivers walk only live rows. In strict mode follow the exact
     /// target winner, emitting one correction or bonus outside committed KV.
@@ -4556,37 +4568,45 @@ impl DsparkTreeDraft {
         path: &mut [usize; MAX_LANES],
         out: &mut Vec<u32>,
     ) -> usize {
+        self.walk_path(g, path, out, (eng.relax_delta() > 0.0).then_some(eng))
+    }
+
+    // History-only trees pass None. Never let a near match displace an
+    // exact sibling, even when the near match appears first in lane order.
+    fn walk_path(
+        &self,
+        g: &[u32],
+        path: &mut [usize; MAX_LANES],
+        out: &mut Vec<u32>,
+        relax: Option<&Engine>,
+    ) -> usize {
         let active = g.len();
         debug_assert!((1..=self.len).contains(&active));
         let mut commit_m = 1usize;
         path[0] = 0;
         let mut cur = 0usize;
-        let relaxed = eng.relax_delta() > 0.0;
         loop {
-            let (pred_id, pred_val) = if relaxed {
-                eng.gather_argmax_val(cur)
-            } else {
-                (g[cur], 0.0)
-            };
-            let mut next_lane = None;
-            let mut best_relaxed = f32::NEG_INFINITY;
-            for ln in (cur + 1)..active {
-                if self.parents[ln] == cur as i32 {
-                    let tok = self.tokens[ln];
-                    if tok == pred_id {
-                        next_lane = Some(ln);
-                        break;
-                    }
-                    if relaxed {
-                        if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
-                            if val > best_relaxed {
-                                best_relaxed = val;
-                                next_lane = Some(ln);
+            let pred_id = g[cur];
+            let children = || ((cur + 1)..active).filter(|&ln| self.parents[ln] == cur as i32);
+            let next_lane = children()
+                .find(|&ln| self.tokens[ln] == pred_id)
+                .or_else(|| {
+                    let eng = relax?;
+                    let (_, pred_val) = eng.gather_argmax_val(cur);
+                    let mut best = f32::NEG_INFINITY;
+                    let mut lane = None;
+                    for ln in children() {
+                        if let Some(val) =
+                            eng.accepts_child(cur, ln, self.tokens[ln], pred_id, pred_val)
+                        {
+                            if val > best {
+                                best = val;
+                                lane = Some(ln);
                             }
                         }
                     }
-                }
-            }
+                    lane
+                });
             match next_lane {
                 Some(ln) => {
                     out.push(self.tokens[ln]);
@@ -10522,28 +10542,11 @@ impl DsparkDriver {
         self.copy_survivals
             .fill_survivals(source, match_len, k, &mut surv[..n]);
         let vpool = eng.select_verify_team_for(pool, verify_pool, n);
-        let (g, active) = eng.verify_with_survivals(vpool, &vt[..n], None, &surv[..n]);
+        let (g, active) = eng.verify_copy(vpool, &vt[..n], &surv[..n]);
         self.recycler.observe_verify(&vt[..active], &g[..active]);
         self.ouroboros
             .harvest_verify_linear(&vt[..active], &g[..active]);
-        let relaxed = eng.relax_delta() > 0.0;
-        let mut a = 0usize;
-        while a < k && a + 1 < active {
-            let d = self.sam_draft_buf[a];
-            let ok = if d == g[a] {
-                true
-            } else if relaxed {
-                let (pred_id, pred_val) = eng.gather_argmax_val(a);
-                eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
-            } else {
-                false
-            };
-            if ok {
-                a += 1;
-            } else {
-                break;
-            }
-        }
+        let a = exact_copy_prefix(&vt[..n], &g[..active]);
         eng.commit(a + 1);
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
@@ -10633,48 +10636,7 @@ impl DsparkDriver {
         );
 
         let mut path = [0usize; MAX_LANES];
-        let mut commit_m = 1usize;
-        path[0] = 0;
-        let mut cur = 0usize;
-        let relaxed = eng.relax_delta() > 0.0;
-        loop {
-            let (pred_id, pred_val) = if relaxed {
-                eng.gather_argmax_val(cur)
-            } else {
-                (g[cur], 0.0)
-            };
-            let mut next_lane = None;
-            let mut best_relaxed = f32::NEG_INFINITY;
-            for ln in (cur + 1)..active {
-                if tree.parents[ln] == cur as i32 {
-                    let tok = tree.tokens[ln];
-                    if tok == pred_id {
-                        next_lane = Some(ln);
-                        break;
-                    }
-                    if relaxed {
-                        if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
-                            if val > best_relaxed {
-                                best_relaxed = val;
-                                next_lane = Some(ln);
-                            }
-                        }
-                    }
-                }
-            }
-            match next_lane {
-                Some(ln) => {
-                    out.push(tree.tokens[ln]);
-                    path[commit_m] = ln;
-                    commit_m += 1;
-                    cur = ln;
-                }
-                None => {
-                    out.push(pred_id);
-                    break;
-                }
-            }
-        }
+        let commit_m = tree.walk_path(&g[..active], &mut path, out, None);
         let a = commit_m - 1;
         if is_tree {
             eng.commit_tree(&path[..commit_m]);
@@ -10801,25 +10763,22 @@ impl DsparkDriver {
 
         // Sync zero-RAM `:fast` prefix slice cap (`0` = keep full/strict vocab; explicit `>0` caps prefix)
         // BEFORE `observe_tokens` so any misses outside an explicit cap land in `dyn_w`!
-        let fast_mode = eng.is_fast_mode();
-        let fast_cap = if fast_mode { eng.fast_vocab_cap() } else { 0 };
+        let fast_cap = eng.fast_vocab_cap();
         self.model.set_fast_vocab_cap(fast_cap);
         self.model.observe_tokens(&[x]);
 
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
-        let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
-        let fusion = !fast_mode
-            && self.tree_enabled
+        let sam_min_match = SAM_MIN_MATCH;
+        let fusion = self.tree_enabled
             && eng.plan.desc.n_recurrent() == 0
             && self.spec_tree.enabled(self.horizon);
-        let sam_k_max = if fusion || (self.horizon && !fast_mode) {
+        let sam_k_max = if fusion || self.horizon {
             sam_k_max.min(SPEC_TREE_MAX_VERIFY - 1)
         } else {
             sam_k_max
         };
-        let copy =
-            self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max, self.horizon && !fast_mode);
-        if copy.is_some() && self.horizon && !fast_mode {
+        let copy = self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max, self.horizon);
+        if copy.is_some() && self.horizon {
             self.episodic
                 .filter_copy(self.sam.tokens(), x, &mut self.sam_draft_buf);
         }
@@ -10827,7 +10786,6 @@ impl DsparkDriver {
             // During a plain cooldown, probe an unproven copy with at most
             // four lanes. Exact, high-confidence edit bursts stay uncapped.
             if self.guard.plain_cooldown
-                && !fast_mode
                 && !self.horizon
                 && self.guard.cooldown_remaining() > 0
                 && !self.copy_survivals.is_high_confidence_exact(src, match_len)
@@ -10844,7 +10802,7 @@ impl DsparkDriver {
         } else {
             (k_max + 1).min(tree_max_verify)
         };
-        let adaptive = self.horizon && !eng.is_fast_mode();
+        let adaptive = self.horizon;
         let cand_cap = if fusion {
             horizon::FUSION_HINT_CAP
         } else if adaptive {
@@ -10864,7 +10822,7 @@ impl DsparkDriver {
                 self.step_plain(eng, pool, x, out);
                 return;
             }
-            GuardDecision::Cooldown if self.guard.plain_cooldown && !adaptive && !fast_mode => {
+            GuardDecision::Cooldown if self.guard.plain_cooldown && !adaptive => {
                 self.step_plain(eng, pool, x, out);
                 return;
             }
@@ -11273,7 +11231,7 @@ impl DsparkDriver {
         }
         out.clear();
         let p = eng.pos();
-        let adaptive = self.horizon && !eng.is_fast_mode();
+        let adaptive = self.horizon;
         let k_max = self
             .depth
             .min(self.model.cfg.max_draft_tokens())
@@ -11292,7 +11250,7 @@ impl DsparkDriver {
         self.model.observe_tokens(&[x]);
 
         // Arm 1: `LinearCopy` (SAM / indent re-anchor / 1-token skip-anchor with empirical survivals!).
-        let sam_min_match = if eng.is_fast_mode() { 3 } else { SAM_MIN_MATCH };
+        let sam_min_match = SAM_MIN_MATCH;
         let copy = self.try_linear_copy_sam(x, p, sam_min_match, k_max, adaptive);
         if adaptive && copy.is_some() {
             self.episodic
@@ -18613,6 +18571,8 @@ const DFLASH2_KV_MAGIC: &[u8; 8] = b"DF2KV001";
 /// featuring O(1) SAM bypass, Hybrid SAM-in-Tree merge, exact Sequoia/OPT-Tree 2D Tree-DP,
 /// and Conditional 2-Block Chaining (`OXE_SPEC_2BLOCK=1`).
 pub struct DFlash2Driver {
+    /// Defer the head until Loop 2, splitting its tail when the cost gate permits.
+    pub loop1_deferred: bool,
     pub model: DFlash2Model,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub short_dense_verify: bool,
@@ -18669,6 +18629,7 @@ impl DFlash2Driver {
         Ok(Self {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             short_dense_verify: false,
+            loop1_deferred: false,
             model,
             depth,
             sam_enabled: sam_enabled_from_env(),
@@ -19168,8 +19129,7 @@ impl DFlash2Driver {
         if mode == NanbeigeSplitVerifyMode::Off
             || eng.plan.desc.num_loops < 2
             || eng.plan.desc.n_recurrent() != 0
-            || eng.fast_loop1_cascade()
-            || eng.relax_delta() > 0.0
+            || (!self.loop1_deferred && (eng.fast_loop1_cascade() || eng.relax_delta() > 0.0))
             || npu_active
             || !eng.split_loop_attn_invariant(pos0, max_depth, n)
         {
@@ -19469,30 +19429,13 @@ impl DFlash2Driver {
             (commit_m - 1, active_l2, dl)
         } else {
             let vpool = eng.select_verify_team_for(pool, verify_pool, n);
-            let (g, active) = eng.verify_with_survivals(vpool, &vt[..n], None, &surv[..n]);
+            let (g, active) = eng.verify_copy(vpool, &vt[..n], &surv[..n]);
             if !self.causal_harvest(eng) {
                 self.recycler.observe_verify(&vt[..active], &g[..active]);
                 self.ouroboros
                     .harvest_verify_linear(&vt[..active], &g[..active]);
             }
-            let relaxed = eng.relax_delta() > 0.0;
-            let mut a = 0usize;
-            while a < k && a + 1 < active {
-                let d = self.sam_draft_buf[a];
-                let ok = if d == g[a] {
-                    true
-                } else if relaxed {
-                    let (pred_id, pred_val) = eng.gather_argmax_val(a);
-                    eng.accepts_child(a, a + 1, d, pred_id, pred_val).is_some()
-                } else {
-                    false
-                };
-                if ok {
-                    a += 1;
-                } else {
-                    break;
-                }
-            }
+            let a = exact_copy_prefix(&vt[..n], &g[..active]);
             eng.commit(a + 1);
             out.extend_from_slice(&self.sam_draft_buf[..a]);
             out.push(g[a]);
@@ -19633,48 +19576,7 @@ impl DFlash2Driver {
                 );
             }
 
-            let mut commit_m = 1usize;
-            path[0] = 0;
-            let mut cur = 0usize;
-            let relaxed = eng.relax_delta() > 0.0;
-            loop {
-                let (pred_id, pred_val) = if relaxed {
-                    eng.gather_argmax_val(cur)
-                } else {
-                    (g[cur], 0.0)
-                };
-                let mut next_lane = None;
-                let mut best_relaxed = f32::NEG_INFINITY;
-                for ln in (cur + 1)..active {
-                    if tree.parents[ln] == cur as i32 {
-                        let tok = tree.tokens[ln];
-                        if tok == pred_id {
-                            next_lane = Some(ln);
-                            break;
-                        }
-                        if relaxed {
-                            if let Some(val) = eng.accepts_child(cur, ln, tok, pred_id, pred_val) {
-                                if val > best_relaxed {
-                                    best_relaxed = val;
-                                    next_lane = Some(ln);
-                                }
-                            }
-                        }
-                    }
-                }
-                match next_lane {
-                    Some(ln) => {
-                        out.push(tree.tokens[ln]);
-                        path[commit_m] = ln;
-                        commit_m += 1;
-                        cur = ln;
-                    }
-                    None => {
-                        out.push(pred_id);
-                        break;
-                    }
-                }
-            }
+            let commit_m = tree.walk_path(&g[..active], &mut path, out, None);
             if is_tree {
                 eng.commit_tree(&path[..commit_m]);
             } else {
@@ -19787,7 +19689,6 @@ impl DFlash2Driver {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let max_verify = if self.short_dense_verify
             && p < 512
-            && !eng.is_fast_mode()
             && !self.horizon
             && !self.spec_tree.enabled(false)
         {
@@ -19809,25 +19710,24 @@ impl DFlash2Driver {
 
         // Sync zero-RAM `:fast` prefix slice cap (`0` = keep full/strict vocab; explicit `>0` caps prefix)
         // BEFORE `observe_tokens` so any misses outside an explicit cap land in `dyn_w`!
-        let fast_mode = eng.is_fast_mode();
-        let fast_cap = if fast_mode { eng.fast_vocab_cap() } else { 0 };
+        let fast_cap = eng.fast_vocab_cap();
         self.model.set_fast_vocab_cap(fast_cap);
         self.model.observe_tokens(&[x]);
 
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
-        let sam_min_match = if fast_mode { 3 } else { SAM_MIN_MATCH };
-        let fusion = !fast_mode
-            && self.tree_enabled
+        // Dense verification has no expert bandwidth savings to offset
+        // a rejected short copy. Keep the strict evidence threshold.
+        let sam_min_match = SAM_MIN_MATCH;
+        let fusion = self.tree_enabled
             && eng.plan.desc.n_recurrent() == 0
             && self.spec_tree.enabled(self.horizon);
-        let sam_k_max = if fusion || (self.horizon && !fast_mode) {
+        let sam_k_max = if fusion || self.horizon {
             sam_k_max.min(SPEC_TREE_MAX_VERIFY - 1)
         } else {
             sam_k_max
         };
-        let copy =
-            self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max, self.horizon && !fast_mode);
-        if copy.is_some() && self.horizon && !fast_mode {
+        let copy = self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max, self.horizon);
+        if copy.is_some() && self.horizon {
             self.episodic
                 .filter_copy(self.sam.tokens(), x, &mut self.sam_draft_buf);
         }
@@ -19844,7 +19744,7 @@ impl DFlash2Driver {
         };
         let prev_tok = self.sam.tokens().last().copied();
         let use_tree = self.tree_enabled && eng.plan.desc.n_recurrent() == 0;
-        let adaptive = self.horizon && !eng.is_fast_mode();
+        let adaptive = self.horizon;
         let cand_cap = if fusion {
             horizon::FUSION_HINT_CAP
         } else if adaptive {
@@ -20161,7 +20061,7 @@ impl DFlash2Driver {
 
         // 3. Target verification (tree or linear):
         //    - `:fast` / `:turbo` CPU-only: v0.5.11 cascaded split-loop verify (`use_loop1_cascade`)
-        //    - `:strict` CPU-only Nanbeige: v0.5.17 100% bit-exact Two-Wave Split-Loop strict verify
+        //    - Strict or deferred Nanbeige: v0.5.17 100% bit-exact Two-Wave Split-Loop strict verify
         //      (`split_wave_a = Some(m)`): runs Loop 1 (`head_mask=0`) on `0..n`, Wave A Loop 2 +
         //      Head on causal prefix `0..m`, early-exiting on Wave A rejection and running Wave B
         //      only on the surviving subtree when Wave A accepts into `m..n`!
@@ -20170,6 +20070,7 @@ impl DFlash2Driver {
         let is_tree = (1..n).any(|i| tree.parents[i] != (i as i32) - 1);
         let npu_active = eng.npu_dense_verify_active(n);
         let use_loop1_cascade = eng.plan.desc.num_loops >= 2
+            && !self.loop1_deferred
             && eng.fast_loop1_cascade()
             && n >= 2
             && eng.plan.desc.n_recurrent() == 0
@@ -20551,6 +20452,15 @@ impl DFlash2Driver {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn copy_streak_stops_at_rejection_or_dropped_lane() {
+        let block = [10, 20, 30, 40];
+        assert_eq!(exact_copy_prefix(&block, &[20, 30, 40, 50]), 3);
+        assert_eq!(exact_copy_prefix(&block, &[20, 31, 40, 50]), 1);
+        assert_eq!(exact_copy_prefix(&block, &[20, 30]), 1);
+        assert_eq!(exact_copy_prefix(&block, &[20]), 0);
+    }
+
     use super::*;
     use crate::engine::{EngineConfig, EngineOptions};
     use crate::testkit::{mini_minicpm5_model, GgufWriter};
