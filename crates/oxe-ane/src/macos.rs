@@ -187,13 +187,71 @@ mod tests {
         for i in 0..256 {
             w[i * 256 + 255 - i] = f16::ONE;
         }
-        let mut model = Resident::load(256, 256, 256, &[&w], Precision::W8, false).unwrap();
-        for (rows, sign) in [(256, 1.), (33, -1.), (1, 0.), (256, -1.)] {
+        let mut model = Resident::load(512, 256, 256, &[&w], Precision::W8, false).unwrap();
+        for (rows, sign) in [(512, 1.), (33, -1.), (1, 0.), (512, -1.)] {
             let x: Vec<_> = (0..rows * 256).map(|i| sign * (i % 251) as f32).collect();
             let mut y = vec![f32::NAN; x.len()];
             model.run(&x, &mut y).unwrap();
             for (src, dst) in x.as_chunks::<256>().0.iter().zip(y.as_chunks::<256>().0) {
                 assert!(src.iter().rev().zip(dst).all(|(a, b)| (a - b).abs() < 0.25));
+            }
+        }
+    }
+
+    // Large, live differential check for the actual MIL emitter and FP32 bridge.
+    // Bypass routing policy so a benchmark cannot itself admit a new shape.
+    #[test]
+    #[ignore = "requires a Mac with ANE and several GiB of free memory"]
+    fn image_projections() {
+        use std::time::Instant;
+
+        assert!(available());
+        let mut state = 42u32;
+        let mut draw = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 8) % 255) as f32 - 127.
+        };
+        for m in [256, 512, 1024] {
+            for (k, n) in [(3072, 3072), (4096, 12288)] {
+                let w: Vec<_> = (0..k * n).map(|_| f16::from_f32(draw() / 4096.)).collect();
+                let x: Vec<_> = (0..m * k).map(|_| draw() / 128.).collect();
+                let mut y = vec![f32::NAN; m * n];
+                let start = Instant::now();
+                let mut model = Resident::load(m, k, n, &[&w], Precision::W8, true).unwrap();
+                let load_us = start.elapsed().as_micros();
+                let mut runs = Vec::new();
+                for _ in 0..12 {
+                    let start = Instant::now();
+                    model.run(&x, &mut y).unwrap();
+                    runs.push(start.elapsed().as_micros());
+                }
+                // Sample across all rows and 32 channels including both ends.
+                let (mut dot, mut aa, mut bb) = (0., 0., 0.);
+                for (src, dst) in x.chunks_exact(k).zip(y.chunks_exact(n)) {
+                    for i in 0..32 {
+                        let col = i * (n - 1) / 31;
+                        let filter = &w[col * k..(col + 1) * k];
+                        let a = f64::from(
+                            src.iter()
+                                .zip(filter)
+                                .map(|(v, f)| v * f.to_f32())
+                                .sum::<f32>(),
+                        );
+                        let b = f64::from(dst[col]);
+                        dot += a * b;
+                        aa += a * a;
+                        bb += b * b;
+                    }
+                }
+                let cosine = dot / (aa * bb).sqrt();
+                assert!(cosine > 0.999, "{m}x{k}x{n} cosine {cosine}");
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "m": m, "k": k, "n": n, "cosine": cosine,
+                        "load_us": load_us, "first_us": runs[0], "samples_us": &runs[1..]
+                    })
+                );
             }
         }
     }

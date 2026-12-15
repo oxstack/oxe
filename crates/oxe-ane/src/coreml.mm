@@ -1,6 +1,7 @@
 #import <CoreML/CoreML.h>
 #include <algorithm>
 #include <cmath>
+#include <arm_neon.h>
 
 // Rust serializes predictions per resident. Keep the provider and its
 // fixed-shape input alive across all synchronous calls on that graph.
@@ -85,6 +86,26 @@ extern "C" void oxe_ane_release(void *model) {
   }
 }
 
+// Keep small batches on the original loop. A worker must own whole
+// groups of four channels and the row loop uses complete 16-row blocks.
+static bool tiledConversion(size_t rows, size_t channels) {
+  return rows >= 512 && rows % 16 == 0 && channels % 4 == 0;
+}
+
+// Transpose four FP16 rows in registers. The two shuffles exchange
+// individual elements, then adjacent pairs. No alignment requirement.
+static inline float16x4x4_t transpose4(float16x4x4_t x) {
+  auto a = vtrn_f16(x.val[0], x.val[1]);
+  auto b = vtrn_f16(x.val[2], x.val[3]);
+  for (int t = 0; t < 2; ++t) {
+    auto pair = vtrn_u32(vreinterpret_u32_f16(a.val[t]),
+                         vreinterpret_u32_f16(b.val[t]));
+    x.val[t] = vreinterpret_f16_u32(pair.val[0]);
+    x.val[t + 2] = vreinterpret_f16_u32(pair.val[1]);
+  }
+  return x;
+}
+
 // Predictions are synchronous. Divide large conversions into disjoint
 // channel ranges, keeping the eight-row draft on its calling thread.
 template<class Convert>
@@ -121,6 +142,20 @@ extern "C" bool oxe_ane_run(void *ptr, size_t m, size_t k, size_t n,
           if (size < NSInteger(m*k*2) || s[1].unsignedLongValue != m || s[3].intValue != 1)
             return;
           ok = convertChannels(m, k, [=](size_t first, size_t end) {
+            if (tiledConversion(m, end - first)) {
+              auto out = static_cast<__fp16 *>(bytes);
+              for (size_t base = 0; base < m; base += 16)
+                for (size_t j = first; j < end; j += 4)
+                  for (size_t i = base; i < base + 16; i += 4) {
+                    float16x4x4_t tile;
+                    for (int t = 0; t < 4; ++t)
+                      tile.val[t] = vcvt_f16_f32(vld1q_f32(src + (i + t) * k + j));
+                    tile = transpose4(tile);
+                    for (int t = 0; t < 4; ++t)
+                      vst1_f16(out + (j + t) * m + i, tile.val[t]);
+                  }
+              return true;
+            }
             for (size_t base = 0; base < m; base += 16)
               for (size_t j = first; j < end; ++j)
                 for (size_t i = base; i < std::min(base + 16, m); ++i)
@@ -140,6 +175,25 @@ extern "C" bool oxe_ane_run(void *ptr, size_t m, size_t k, size_t n,
           if (size <= 0 || stride < m || stride > size_t(size)/2/n ||
               y.strides[3].intValue != 1) return;
           ok = convertChannels(m, n, [=](size_t first, size_t end) {
+            if (tiledConversion(m, end - first)) {
+              auto in = static_cast<const __fp16 *>(bytes);
+              uint16x4_t peak = vdup_n_u16(0);
+              for (size_t base = 0; base < m; base += 16)
+                for (size_t j = first; j < end; j += 4)
+                  for (size_t i = base; i < base + 16; i += 4) {
+                    float16x4x4_t tile;
+                    for (int t = 0; t < 4; ++t) {
+                      tile.val[t] = vld1_f16(in + (j + t) * stride + i);
+                      auto bits = vreinterpret_u16_f16(tile.val[t]);
+                      peak = vmax_u16(peak, vand_u16(bits, vdup_n_u16(0x7fff)));
+                    }
+                    tile = transpose4(tile);
+                    for (int t = 0; t < 4; ++t)
+                      vst1q_f32(dst + (i + t) * n + j, vcvt_f32_f16(tile.val[t]));
+                  }
+              // All FP16 infinities and NaNs have magnitude bits >= 0x7c00.
+              return vmaxv_u16(peak) < 0x7c00;
+            }
             for (size_t base = 0; base < m; base += 16)
               for (size_t j = first; j < end; ++j)
                 for (size_t i = base; i < std::min(base + 16, m); ++i) {

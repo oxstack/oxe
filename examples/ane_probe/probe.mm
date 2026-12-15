@@ -273,11 +273,14 @@ template <class F, class G> static NSDictionary *overlap(F &predict, G &gpu) {
 }
 
 template <class F>
-static double validate(Shape s, const vector<float> &reference, F read) {
-  double sum = 0, err = 0;
+static void validate(Dict *stats, Shape s, const vector<float> &reference,
+                     F read) {
+  double sum = 0, err = 0, dot = 0, norm = 0;
   for (int i = 0; i < s.m; i++)
     for (int j = 0; j < s.n; j++) {
-      double r = reference[i * s.n + j], diff = read(i, j) - r;
+      double r = reference[i * s.n + j], value = read(i, j), diff = value - r;
+      dot += r * value;
+      norm += value * value;
       sum += r * r;
       err += diff * diff;
     }
@@ -285,7 +288,10 @@ static double validate(Shape s, const vector<float> &reference, F read) {
   if (!(rel < .01))
     fprintf(stderr, "relative L2 %.6g\n", rel);
   check(rel < .01, "invalid projection");
-  return rel;
+  double cosine = dot / sqrt(sum * norm);
+  check(cosine > .999, "projection cosine");
+  stats[@"cosine"] = @(cosine);
+  stats[@"relative_l2"] = @(rel);
 }
 
 static NSDictionary *bench(GPU &gpu, NSURL *file, Shape s, bool q) {
@@ -358,9 +364,9 @@ static NSDictionary *bench(GPU &gpu, NSURL *file, Shape s, bool q) {
     }
   };
   Dict *mt = measure(metal, ops);
-  mt[@"relative_l2"] = @(validate(s, ref, [&](int i, int j) {
+  validate(mt, s, ref, [&](int i, int j) {
     return ((float *)out.contents)[i * n + j];
-  }));
+  });
   Dict *row = [@{
     @"m" : @(m),
     @"k" : @(k),
@@ -412,8 +418,8 @@ static NSDictionary *bench(GPU &gpu, NSURL *file, Shape s, bool q) {
             "output");
       auto values = (Half *)y.dataPointer;
       int step = y.strides[1].intValue, col = y.strides[3].intValue;
-      stats[@"relative_l2"] = @(validate(
-          s, ref, [&](int i, int j) { return values[j * step + i * col]; }));
+      validate(stats, s, ref,
+               [&](int i, int j) { return values[j * step + i * col]; });
       stats[@"preferred"] = placement(asset, cfg);
       row[key] = stats;
       if ([key isEqual:@"cpu_ane"]) {
@@ -427,28 +433,38 @@ static NSDictionary *bench(GPU &gpu, NSURL *file, Shape s, bool q) {
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    check(argc == 2, "workdir");
+    bool images = argc == 3 && string(argv[2]) == "--images";
+    check(argc == 2 || images, "workdir [--images]");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
     NSURL *file = [[NSURL fileURLWithPath:@(argv[1])]
         URLByAppendingPathComponent:@"projection.mlmodel"];
     GPU gpu;
     NSMutableArray *rows = [NSMutableArray array];
-    vector<Shape> shapes = {{8, 64, 64, 1}};
-    for (int m : {8, 16, 32, 64}) {
-      for (int n : {2048, 4096, 6144, 8192})
-        shapes.push_back({m, 2048, n, 1});
-      shapes.push_back({m, 4096, 4096, 1});
-      shapes.push_back({m, 2048, 2048, 5});
-    }
-    for (int m : {128, 512, 1024}) {
-      shapes.push_back({m, 2560, 9728, 1});
-      shapes.push_back({m, 3072, 3072, 1});
-      shapes.push_back({m, 12288, 3072, 1});
-      shapes.push_back({m, 4096, 12288, 1});
-      shapes.push_back({m, 4608, 12288, 1});
+    vector<Shape> shapes;
+    if (images) {
+      for (int m : {256, 512, 1024}) {
+        shapes.push_back({m, 3072, 3072, 1});  // Klein attention output
+        shapes.push_back({m, 4096, 12288, 1}); // Ideogram Qwen3 gate/up
+      }
+    } else {
+      shapes = {{8, 64, 64, 1}};
+      for (int m : {8, 16, 32, 64}) {
+        for (int n : {2048, 4096, 6144, 8192})
+          shapes.push_back({m, 2048, n, 1});
+        shapes.push_back({m, 4096, 4096, 1});
+        shapes.push_back({m, 2048, 2048, 5});
+      }
+      for (int m : {128, 512, 1024}) {
+        shapes.push_back({m, 2560, 9728, 1});
+        shapes.push_back({m, 3072, 3072, 1});
+        shapes.push_back({m, 12288, 3072, 1});
+        shapes.push_back({m, 4096, 12288, 1});
+        shapes.push_back({m, 4608, 12288, 1});
+      }
     }
     for (Shape s : shapes) {
       for (bool q : {false, true}) {
+        if (images && !q) continue;
         @autoreleasepool {
           auto row = bench(gpu, file, s, q);
           [rows addObject:row];

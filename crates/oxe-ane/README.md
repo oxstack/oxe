@@ -37,6 +37,13 @@ also enables an experimental W8 route for 1024-token gate/up projections in
 the approximate Ideogram Qwen3-VL encoder. The strict encoder stays on CPU. See [environment controls](../../docs/ENVIRONMENT.md)
 and [live measurements](../../docs/lab-notes/V072-APPLE-ANE-SCOUT.md).
 
+The [M4 Pro promotion trial](../../docs/lab-notes/V072-MACOS-ANE-DEFAULT-ON.md)
+compares CPU drafting, Core ML, IOSurface and CPU overlap. It also measures
+the tiled FP32/FP16 conversion used by large projections. Run
+`examples/ane_probe/run.sh --images` for the prepared-buffer comparison.
+The live `image_projections` test includes host conversion and reports
+setup separately.
+
 ## Linux
 ### Run
 
