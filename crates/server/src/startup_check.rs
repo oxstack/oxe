@@ -43,7 +43,8 @@ pub fn run(usage: &str) {
         sched::cli::exit_zero_on_epipe();
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        write_out_and_exit(&format!("{usage}\n"), 0);
+        let flash = if cfg!(feature = "flash") { "yes" } else { "no" };
+        write_out_and_exit(&format!("{usage}\nCompiled flash: {flash}\n"), 0);
     }
     let missing = missing_cpu_features(&cpu_has);
     if !missing.is_empty() {

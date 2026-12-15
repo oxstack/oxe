@@ -281,6 +281,15 @@ fn session_ram_bytes(explicit: Option<usize>) -> usize {
 }
 
 fn main() {
+    // Still single-threaded. Configure libomp before any ggml call can initialize it.
+    #[cfg(target_os = "macos")]
+    {
+        let env = std::env::vars_os().collect();
+        if let Some(threads) = server::defaults::darwin_omp_threads(&env, sched::performance_cpus())
+        {
+            std::env::set_var("OMP_NUM_THREADS", threads);
+        }
+    }
     if std::env::args().skip(1).collect::<Vec<_>>() == ["--version"] {
         // Before any CPU, model or port work: a release check must work on any machine.
         println!("oxe-server {}", build_version());
@@ -1763,10 +1772,11 @@ fn main() {
             };
             let qwen4_ubatch = if ubatch_set {
                 ubatch
-            } else if eng.npu_active() {
-                2048
             } else {
-                256
+                server::defaults::default_qwen4_ubatch(
+                    eng.npu_active(),
+                    cfg!(all(target_os = "macos", target_arch = "aarch64")),
+                )
             };
             serve(
                 cfg,

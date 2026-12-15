@@ -8,6 +8,11 @@ pub fn is_apple_silicon() -> bool {
     cfg!(target_arch = "aarch64")
 }
 
+/// Size compute teams to the performance cores. Darwin controls placement.
+pub fn performance_cpus() -> usize {
+    topology().0.max(1)
+}
+
 pub(super) fn topology() -> (usize, usize) {
     static LEVELS: OnceLock<(usize, usize)> = OnceLock::new();
     *LEVELS.get_or_init(|| {
