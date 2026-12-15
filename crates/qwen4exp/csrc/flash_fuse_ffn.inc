@@ -691,7 +691,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 if (e >= 0 && e < n_exp && freq[e] < 255) freq[e]++;
             }
         }
-        const int64_t k_floor = (prune_min_k > 0) ? std::min<int64_t>(prune_min_k, 3) : 3;
+        const int64_t k_floor = (prune_min_k > 0) ? std::min<int64_t>(prune_min_k, n_used) : 3;
         for (int64_t t = 0; t < nt; ++t) {
             int32_t * sel_t = ids + t * n_used;
             float   * wn_t  = wout + t * n_used;

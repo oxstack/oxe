@@ -42,7 +42,9 @@ Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Co
 
 On Snapdragon X and M2 Linux, each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold starts with an empty session. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
 
-MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. Strict is the lossless default. Greedy checks compare response text with plain oxe on the same build. They establish neither logit equality nor cross-engine parity. `:fast` and `:turbo` can change output and can be slower. Prefill always stays strict.
+MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. Strict is the lossless default. Greedy checks compare response text with plain oxe on the same build. They establish neither logit equality nor cross-engine parity.
+
+For daily chat, try `:fast`. For brainstorming, try `:turbo`. Both keep strict prefill by default and stop copying at the first disagreement with their own target. Both can change output, including code and tool arguments. Use the base model for exact decoding. Speed depends on the prompt and hardware. See the [tier rules and M4 Pro measurements](docs/lab-notes/V071-MONOTONIC-FAST-TURBO.md).
 
 ¹ [Archived Snapdragon CPU reference](https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/README.md#L79-L94) from the v0.6.0 suite. No new llama.cpp run on X Elite. X Plus used a fresh local CPU baseline. Apple M2 reused archived CPU and Vulkan runs. All llama.cpp comparisons use a4b2f3b.
 

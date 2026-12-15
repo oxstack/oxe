@@ -1297,9 +1297,8 @@ impl OxeEngine {
             return false;
         }
         let p = self.eng.pos();
-        let adaptive = !self.eng.is_fast_mode()
-            && (self.dspark.as_ref().is_some_and(|d| d.horizon)
-                || self.dflash2.as_ref().is_some_and(|d| d.horizon));
+        let adaptive = self.dspark.as_ref().is_some_and(|d| d.horizon)
+            || self.dflash2.as_ref().is_some_and(|d| d.horizon);
         let max_verify = self
             .eng
             .verify_lanes()
@@ -1370,26 +1369,7 @@ impl OxeEngine {
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
-            let relaxed = self.eng.relax_delta() > 0.0;
-            let mut a = 0usize;
-            while a < k && a + 1 < active {
-                let tok = self.ws_sam_draft_buf[a];
-                let ok = if tok == g[a] {
-                    true
-                } else if relaxed {
-                    let (pred_id, pred_val) = self.eng.gather_argmax_val(a);
-                    self.eng
-                        .accepts_child(a, a + 1, tok, pred_id, pred_val)
-                        .is_some()
-                } else {
-                    false
-                };
-                if ok {
-                    a += 1;
-                } else {
-                    break;
-                }
-            }
+            let a = model::dflash::exact_copy_prefix(&vt[..n], &g[..active]);
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
@@ -1530,26 +1510,7 @@ impl OxeEngine {
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
-            let relaxed = self.eng.relax_delta() > 0.0;
-            let mut a = 0usize;
-            while a < k && a + 1 < active {
-                let tok = self.ws_sam_draft_buf[a];
-                let ok = if tok == g[a] {
-                    true
-                } else if relaxed {
-                    let (pred_id, pred_val) = self.eng.gather_argmax_val(a);
-                    self.eng
-                        .accepts_child(a, a + 1, tok, pred_id, pred_val)
-                        .is_some()
-                } else {
-                    false
-                };
-                if ok {
-                    a += 1;
-                } else {
-                    break;
-                }
-            }
+            let a = model::dflash::exact_copy_prefix(&vt[..n], &g[..active]);
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
@@ -1669,26 +1630,7 @@ impl OxeEngine {
             let (g, active) = self
                 .eng
                 .verify_with_survivals(vteam, &vt[..n], None, &surv[..n]);
-            let relaxed = self.eng.relax_delta() > 0.0;
-            let mut a = 0usize;
-            while a < k && a + 1 < active {
-                let tok = self.ws_sam_draft_buf[a];
-                let ok = if tok == g[a] {
-                    true
-                } else if relaxed {
-                    let (pred_id, pred_val) = self.eng.gather_argmax_val(a);
-                    self.eng
-                        .accepts_child(a, a + 1, tok, pred_id, pred_val)
-                        .is_some()
-                } else {
-                    false
-                };
-                if ok {
-                    a += 1;
-                } else {
-                    break;
-                }
-            }
+            let a = model::dflash::exact_copy_prefix(&vt[..n], &g[..active]);
             self.eng.commit(a + 1);
             for &tok in &vt[..=a] {
                 d.sam.extend(tok);
@@ -2748,11 +2690,15 @@ impl Engine for OxeEngine {
         self.sam_scope = scope;
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
+        if let Some(driver) = &mut self.dflash2 {
+            driver.loop1_deferred = mode.config().is_some_and(|cfg| cfg.loop1_deferred);
+        }
         match mode {
             FastMode::Strict => {
                 self.configure_fast_mode_v2(model::engine::FastModeV2Config::strict())
             }
             FastMode::NearLossless(cfg) => {
+                let cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
                 let mut v2 = if cfg.turbo {
                     model::engine::FastModeV2Config::turbo()
                 } else {
@@ -2765,6 +2711,7 @@ impl Engine for OxeEngine {
                 if cfg.moe_min_k > 0 {
                     v2.moe_min_k = cfg.moe_min_k;
                     v2.moe_k_mid = cfg.moe_min_k;
+                    v2.moe_k_floor = cfg.moe_min_k;
                 }
                 v2.moe_edge_first = cfg.moe_edge_first;
                 v2.moe_edge_last = cfg.moe_edge_last;
@@ -3481,7 +3428,7 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
-            if d.horizon && !self.eng.is_fast_mode() {
+            if d.horizon {
                 if let Some(scope) = &self.sam_scope {
                     scope.reject_edges(d.episodic.rejected_edges());
                 }
@@ -3530,7 +3477,7 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
-            if d.horizon && !self.eng.is_fast_mode() {
+            if d.horizon {
                 if let Some(scope) = &self.sam_scope {
                     scope.reject_edges(d.episodic.rejected_edges());
                 }
@@ -3608,10 +3555,7 @@ impl Engine for OxeEngine {
         block: &[u32; 16],
         retain: bool,
     ) -> Result<Option<crate::engine::VerifiedBlock>> {
-        if !self.triple_capable()
-            || self.eng.is_fast_mode()
-            || block.iter().any(|&t| t as usize >= self.n_vocab)
-        {
+        if !self.triple_capable() || block.iter().any(|&t| t as usize >= self.n_vocab) {
             return Ok(None);
         }
         let mut out = Vec::new();
@@ -3695,7 +3639,7 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
-            if d.horizon && !self.eng.is_fast_mode() {
+            if d.horizon {
                 if let Some(scope) = &self.sam_scope {
                     scope.reject_edges(d.episodic.rejected_edges());
                 }
@@ -3727,7 +3671,7 @@ impl Engine for OxeEngine {
                 &hint_refs,
                 &mut out,
             );
-            if d.horizon && !self.eng.is_fast_mode() {
+            if d.horizon {
                 if let Some(scope) = &self.sam_scope {
                     scope.reject_edges(d.episodic.rejected_edges());
                 }

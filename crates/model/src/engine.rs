@@ -1704,7 +1704,7 @@ pub struct Engine<'a> {
     /// `</tool_call>`) for which Lever A relaxed acceptance always enforces `delta = 0.0`.
     strict_tokens: Vec<u32>,
     /// v0.5.11 packed 2-bit per-token lock tiers (4 tokens/byte = 64 KiB for 256K vocab):
-    /// `0=open`, `1=soft (0.5x)`, `2=tight (0.25x)`, `3=hard (0.0)`.
+    /// `0=open`, `1=soft (0.5x)`, `2=tight (0.35x)`, `3=hard (0.0)`.
     token_lock_tiers: Vec<u8>,
     /// Lever B dynamic MoE pruning threshold (`0.0` = disabled / strict).
     moe_prune_tau: f32,
@@ -3086,7 +3086,7 @@ impl<'a> Engine<'a> {
 
     /// Compute the effective Gap12-adaptive relaxed acceptance margin `delta_eff(gap12, tier)`:
     /// - `tier == 3` (`HARD`) or `relax_delta <= 0.0`: `0.0` (exact match only).
-    /// - Tier multipliers: `0 (OPEN) -> 1.0`, `1 (SOFT) -> 0.5`, `2 (TIGHT) -> 0.25`.
+    /// - Tier multipliers: `0 (OPEN) -> 1.0`, `1 (SOFT) -> 0.5`, `2 (TIGHT) -> 0.35`.
     /// - When `gap_lock > 0.0` and `gap12.is_finite()`: smoothly tapers from `1.0` at `gap12 == 0`
     ///   to `0.0` at `gap12 >= gap_lock` (protecting decisive top-1 predictions!).
     #[inline]
@@ -3097,7 +3097,7 @@ impl<'a> Engine<'a> {
         let tier_scale = match tier {
             Self::TOKEN_LOCK_OPEN => 1.0f32,
             Self::TOKEN_LOCK_SOFT => 0.5f32,
-            Self::TOKEN_LOCK_TIGHT => 0.25f32,
+            Self::TOKEN_LOCK_TIGHT => 0.35f32,
             _ => return 0.0,
         };
         let gap_scale = if self.gap_lock > 0.0 && gap12.is_finite() {
@@ -11361,7 +11361,14 @@ impl<'a> Engine<'a> {
     /// preserved while singleton tail experts (`freq[e] == 1`) are pruned down to `k_floor`.
     fn route_all(&self, tss: &mut [ThreadState], l: usize) {
         let nl = tss.len();
+        // A fixed budget on a wide router must give a token the same
+        // experts in solo decode and in a suffix block. Otherwise a change
+        // in sibling lanes alone can invalidate a previously copied prefix.
+        let fixed_width = self.moe_k_mid > 0
+            && self.moe_k_floor == self.moe_k_mid
+            && self.plan.desc.n_expert_used >= 16;
         let v2_batch = nl >= 2
+            && !fixed_width
             && (self.moe_k_mid > 0 || self.moe_tau_solo > 0.0)
             && !self.is_moe_edge_layer(l);
         if !v2_batch {
@@ -17209,7 +17216,7 @@ mod w5c_tests {
         assert!((eng.delta_eff(0.0, Engine::TOKEN_LOCK_OPEN) - 0.40).abs() < 1e-6);
         assert!((eng.delta_eff(1.0, Engine::TOKEN_LOCK_OPEN) - 0.20).abs() < 1e-6);
         assert!((eng.delta_eff(1.0, Engine::TOKEN_LOCK_SOFT) - 0.10).abs() < 1e-6);
-        assert!((eng.delta_eff(1.0, Engine::TOKEN_LOCK_TIGHT) - 0.05).abs() < 1e-6);
+        assert!((eng.delta_eff(1.0, Engine::TOKEN_LOCK_TIGHT) - 0.07).abs() < 1e-6);
         assert_eq!(eng.delta_eff(0.0, Engine::TOKEN_LOCK_HARD), 0.0);
         assert_eq!(eng.delta_eff(2.5, Engine::TOKEN_LOCK_OPEN), 0.0);
 
@@ -17234,6 +17241,8 @@ mod w5c_tests {
         assert!(eng.accepts_child(0, 1, 4, 0, 10.0).is_some()); // tok 4 is OPEN (out of packed table)
         assert!(eng.accepts_child(0, 1, 1, 0, 10.0).is_none()); // tok 1 is SOFT (0.10 < 0.15)
         assert!(eng.accepts_child(0, 1, 3, 0, 10.0).is_none()); // tok 3 is HARD (0.00)
+
+        assert!(eng.accepts_child(0, 1, 4, 3, 10.0).is_none()); // HARD winner
 
         // 2. Verify Layer-Adaptive MoE Pruning + Batch-Aware Singleton Tail Pruning!
         let moe_layers: Vec<usize> = plan
@@ -17339,6 +17348,19 @@ mod w5c_tests {
                 );
             }
         }
+        // With a fixed budget, shared tail experts must not depend on
+        // whether an unrelated lane was scheduled alongside the anchor.
+        moe_cfg.moe_k_floor = 8;
+        eng.set_fast_config_v2(moe_cfg);
+        let mut all = std::mem::take(eng.threads[0].get_mut());
+        eng.route_all(&mut all[..1], l0);
+        let ids = all[0].ids[..8].to_vec();
+        let weights = all[0].w[..8].to_vec();
+        eng.route_all(&mut all[..2], l0);
+        assert_eq!(all[0].k_eff, 8);
+        assert_eq!(all[0].ids[..8], ids);
+        assert_eq!(all[0].w[..8], weights);
+        *eng.threads[0].get_mut() = all;
         std::fs::remove_dir_all(&dir).ok();
     }
 
