@@ -1,8 +1,28 @@
 /* SPDX-License-Identifier: MIT
  * cc -I/usr/include/fastrpc -I../common test_mapping.c -ldl -pthread && ./a.out
  * Fake transport only. Never opens a device. */
+#define dlopen fake_dlopen
+#define dlclose fake_dlclose
+#define dlsym fake_dlsym
 #include "oxn_host.c"
 #include <assert.h>
+
+static int loader_refs, close_error;
+void *fake_dlopen(const char *path, int flags) {
+    (void)path;
+    assert(flags & RTLD_NODELETE);
+    loader_refs++;
+    return &loader_refs;
+}
+int fake_dlclose(void *lib) {
+    assert(lib == &loader_refs && loader_refs == 1);
+    loader_refs--;
+    return 0;
+}
+void *fake_dlsym(void *lib, const char *name) {
+    (void)lib; (void)name;
+    return NULL; /* fail symbol resolution after a successful open */
+}
 
 static int closed, freed, lost_reply;
 static void *allocate(int heap, uint32_t flags, int n) {
@@ -26,12 +46,19 @@ static int invoke(remote_handle64 handle, uint32_t op, remote_arg *args) {
     rsp->op = cmd->op;
     return lost_reply ? -1 : 0;
 }
-static int finish(remote_handle64 handle) { (void)handle; closed++; return 0; }
+static int finish(remote_handle64 handle) { (void)handle; if (close_error) return -1; closed++; return 0; }
 static void release(void *p) { assert(closed == 1); freed++; free(p); }
 
 int main(void) {
+    struct oxn_host *partial = NULL;
+    assert(!setenv("FASTRPC_LIB", "/dev/null", 1));
+    assert(!setenv("OXN_ATTENDED", "1", 1));
+    assert(oxn_host_open(&partial, 1, NULL, 0) == -3);
+    assert(!partial && !loader_refs);
+
     for (lost_reply = 0; lost_reply <= 1; lost_reply++) {
         struct oxn_host *h = calloc(1, sizeof *h);
+        h->lib = fake_dlopen(NULL, RTLD_NODELETE);
         h->n = h->s[0].handle_open = 1;
         h->alloc = allocate;
         h->free_ = release;
@@ -49,7 +76,11 @@ int main(void) {
         assert(h->failed && !freed && h->s[0].nbuf == 1);
         assert(h->s[0].bufs[0].pending == lost_reply);
         assert(oxn_host_window_bytes(h, 0) == 4096);
+        close_error = 1;
         oxn_host_close(h);
-        assert(freed == 1);
+        assert(!freed && loader_refs == 1);
+        close_error = 0;
+        oxn_host_close(h);
+        assert(freed == 1 && !loader_refs);
     }
 }

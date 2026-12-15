@@ -662,11 +662,6 @@ impl Cache {
     }
 }
 
-#[allow(dead_code)]
-fn _n(_: usize) -> usize {
-    N_LAYER
-}
-
 #[cfg(test)]
 mod pf_tests {
     use super::*;
