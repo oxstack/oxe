@@ -59,6 +59,16 @@ class ClassifyChangesTests(unittest.TestCase):
             {"code": True, "macos": True, "memlat": True, "full_macos": False},
         )
 
+    def test_leading_dot_paths_preserved(self) -> None:
+        self.assertEqual(
+            classify("pull_request", [".github/workflows/ci.yml"]),
+            {"code": True, "macos": True, "memlat": True, "full_macos": False},
+        )
+        self.assertEqual(
+            classify("pull_request", ["./.gitignore", ".github/ISSUE_TEMPLATE/bug.md"]),
+            {"code": False, "macos": False, "memlat": False, "full_macos": False},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

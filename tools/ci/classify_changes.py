@@ -41,8 +41,15 @@ FULL_MACOS_EXACT = {
 FULL_MACOS_PREFIXES = ("patches/",)
 
 
+def normalize_path(raw: str) -> str:
+    path = raw.strip()
+    while path.startswith("./"):
+        path = path[2:]
+    return path.lstrip("/")
+
+
 def is_docs_only_path(raw: str) -> bool:
-    path = raw.strip().lstrip("./")
+    path = normalize_path(raw)
     if not path:
         return True
     # docs/ENVIRONMENT.md is validated by Rust unit/doc tests, so keep Linux code CI on for it.
@@ -63,7 +70,7 @@ def is_docs_only_path(raw: str) -> bool:
 
 
 def is_linux_only_path(raw: str) -> bool:
-    path = raw.strip().lstrip("./")
+    path = normalize_path(raw)
     if not path:
         return True
     if is_docs_only_path(path):
@@ -74,7 +81,7 @@ def is_linux_only_path(raw: str) -> bool:
 
 
 def needs_memlat(raw: str) -> bool:
-    path = raw.strip().lstrip("./")
+    path = normalize_path(raw)
     if not path:
         return False
     if path in MEMLAT_EXACT:
@@ -83,7 +90,7 @@ def needs_memlat(raw: str) -> bool:
 
 
 def needs_full_macos(raw: str) -> bool:
-    path = raw.strip().lstrip("./")
+    path = normalize_path(raw)
     if not path:
         return False
     if path in FULL_MACOS_EXACT:
@@ -101,7 +108,7 @@ def classify(event_name: str, paths: Iterable[str]) -> dict[str, bool]:
             "full_macos": True,
         }
 
-    cleaned = [p.strip().lstrip("./") for p in paths if p.strip()]
+    cleaned = [normalize_path(p) for p in paths if normalize_path(p)]
     # Fail-safe: if diff is empty/unavailable, run PR checks rather than silently skipping.
     if not cleaned:
         return {
