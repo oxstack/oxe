@@ -876,6 +876,12 @@ enum DsparkWeight {
         k: usize,
         rows: usize,
     },
+    #[cfg(target_os = "linux")]
+    Ane {
+        cpu: Box<DsparkWeight>,
+        projection: std::sync::Mutex<Option<oxe_ane::drm::Projection>>,
+        rows: usize,
+    },
     Packed {
         ty: QType,
         data: ThpBytes,
@@ -890,11 +896,24 @@ enum DsparkWeight {
 }
 
 impl DsparkWeight {
+    fn is_ane(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self, Self::Ane { .. })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     #[inline]
     fn k(&self) -> usize {
         match self {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Paired { k, .. } => *k,
+            #[cfg(target_os = "linux")]
+            Self::Ane { cpu, .. } => cpu.k(),
             DsparkWeight::Packed { k, .. } | DsparkWeight::Bf16 { k, .. } => *k,
         }
     }
@@ -902,6 +921,8 @@ impl DsparkWeight {
     #[inline]
     fn act_type(&self) -> Option<ActType> {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Ane { cpu, .. } => cpu.act_type(),
             DsparkWeight::Packed { ty, .. } => Some(ty.act()),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Paired { .. } => None,
@@ -911,6 +932,17 @@ impl DsparkWeight {
 
     fn bytes(&self) -> usize {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Ane {
+                cpu, projection, ..
+            } => {
+                cpu.bytes()
+                    + projection
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map_or(0, |p| p.mapped_bytes())
+            }
             DsparkWeight::Packed { data, .. } => data.len(),
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             Self::Paired { k, rows, .. } => k * rows * 2,
@@ -922,6 +954,8 @@ impl DsparkWeight {
     #[inline]
     fn packed_q4k_slice(&self) -> Option<&[u8]> {
         match self {
+            #[cfg(target_os = "linux")]
+            Self::Ane { cpu, .. } => cpu.packed_q4k_slice(),
             DsparkWeight::Packed {
                 ty: QType::Q4K,
                 data,
@@ -930,6 +964,14 @@ impl DsparkWeight {
             _ => None,
         }
     }
+}
+
+fn kv_projection_suffix(flags: impl Iterator<Item = bool> + Clone) -> String {
+    if !flags.clone().any(|v| v) {
+        return String::new();
+    }
+    let bits: String = flags.map(|v| if v { '1' } else { '0' }).collect();
+    format!(":h14-v1-{bits}")
 }
 
 struct DsparkLayer {
@@ -2715,6 +2757,16 @@ impl DsparkModel {
             .map(|dh| (dh.static_rows(), dh.dyn_rows()))
     }
 
+    /// Distinguish persisted draft KV by the actual feature and K/V projections.
+    pub fn draft_kv_suffix(&self) -> String {
+        let flags = std::iter::once(self.fc.is_ane()).chain(
+            self.layers
+                .iter()
+                .flat_map(|l| [l.attn_k.is_ane(), l.attn_v.is_ane()]),
+        );
+        kv_projection_suffix(flags)
+    }
+
     pub fn weight_bytes(&self) -> usize {
         let layer_b: usize = self
             .layers
@@ -4019,7 +4071,8 @@ impl DsparkModel {
                             (gr, ur)
                         };
 
-                        if g_range == u_range {
+                        if g_range == u_range && !layer.ffn_gate.is_ane() && !layer.ffn_up.is_ane()
+                        {
                             // FUSED L1-hot SwiGLU on this thread's exact `[r0..r1)` columns!
                             let (r0, r1) = g_range;
                             if r1 > r0 {
@@ -11896,6 +11949,38 @@ unsafe fn matmul_dspark_in_job(
     rem: usize,
 ) -> (usize, usize) {
     match w {
+        #[cfg(target_os = "linux")]
+        DsparkWeight::Ane {
+            cpu,
+            projection,
+            rows,
+        } => {
+            // All callers publish the input before this phase. Only worker zero
+            // writes the projection, including on CPU replay. The caller
+            // synchronizes before sharing these columns for SwiGLU.
+            if tid != 0 {
+                return (0, 0);
+            }
+            if (1..=512).contains(&m) && out_stride == *rows && col_off == 0 {
+                let mut slot = projection.lock().unwrap();
+                if let Some(p) = slot.as_mut() {
+                    // SAFETY: same dense spans as the BF16 loop below. The
+                    // loader bounds K,N and the job owns m contiguous rows.
+                    let x = std::slice::from_raw_parts(x_ptr, m * cpu.k());
+                    let y = std::slice::from_raw_parts_mut(out_ptr, m * rows);
+                    match p.run(x, y) {
+                        Ok(()) => return (0, *rows),
+                        Err(e) => {
+                            eprintln!("ANE draft projection disabled: {e}");
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+            matmul_dspark_in_job(
+                0, 1, cpu, x_ptr, act4_ptr, act1_ptr, out_ptr, out_stride, col_off, m, m4, rem,
+            )
+        }
         DsparkWeight::Packed { ty, data, k, rows } => matmul_packed_in_job(
             tid,
             nth,
@@ -13457,12 +13542,35 @@ fn compute_bf16_row_norms(w: &[u16], rows: usize, rank: usize, nth: usize) -> Bo
     norms
 }
 
-#[expect(clippy::manual_is_multiple_of)]
 fn load_dense_weight(
     g: &Gguf,
     ti: &TensorInfo,
     quant: DsparkQuant,
 ) -> Result<DsparkWeight, String> {
+    let cpu = load_cpu_weight(g, ti, quant)?;
+    #[cfg(target_os = "linux")]
+    if (ti.name.starts_with("blk.")
+        || ti.name == "fc.weight"
+        || ti.name == "selector_hidden.weight")
+        && oxe_ane::enabled()
+    {
+        match crate::ane::load(g, ti, 8) {
+            Ok(p) => {
+                eprintln!("ANE draft loaded {}", ti.name);
+                return Ok(DsparkWeight::Ane {
+                    rows: ti.shape[1] as usize,
+                    cpu: Box::new(cpu),
+                    projection: std::sync::Mutex::new(Some(p)),
+                });
+            }
+            Err(e) => eprintln!("ANE draft CPU fallback {}: {e}", ti.name),
+        }
+    }
+    Ok(cpu)
+}
+
+#[expect(clippy::manual_is_multiple_of)]
+fn load_cpu_weight(g: &Gguf, ti: &TensorInfo, quant: DsparkQuant) -> Result<DsparkWeight, String> {
     if ti.shape.len() != 2 {
         return Err(format!(
             "{}: expected 2D tensor, got {:?}",
@@ -13589,6 +13697,10 @@ fn load_dense_weight_par(
     quant: DsparkQuant,
     nth: usize,
 ) -> Result<DsparkWeight, String> {
+    #[cfg(target_os = "linux")]
+    if oxe_ane::enabled() {
+        return load_dense_weight(g, ti, quant);
+    }
     if nth <= 1 || ti.shape.len() != 2 {
         return load_dense_weight(g, ti, quant);
     }
@@ -14603,7 +14715,44 @@ impl DFlash2KvRing {
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn apple_draft_ffn(
+    g: &Gguf,
+    tensors: [&TensorInfo; 3],
+    precision: oxe_ane::macos::Precision,
+) -> Option<std::sync::Mutex<Option<oxe_ane::macos::Resident>>> {
+    use oxe_ane::{f16, macos::Resident};
+    let read = |ti: &TensorInfo, shape: [u64; 2]| -> Option<Vec<f16>> {
+        if ti.ty != GgmlType(30) || ti.shape != shape {
+            return None;
+        }
+        let data = g.tensor_data(ti);
+        if data.len() != 2048 * 6144 * 2 {
+            return None;
+        }
+        Some(
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| f16::from_f32(bf16_to_f32_scalar(u16::from_le_bytes([v[0], v[1]]))))
+                .collect(),
+        )
+    };
+    let gate = read(tensors[0], [2048, 6144])?;
+    let up = read(tensors[1], [2048, 6144])?;
+    let down = read(tensors[2], [6144, 2048])?;
+    match Resident::draft_ffn([&gate, &up, &down], precision) {
+        Ok(model) => Some(std::sync::Mutex::new(Some(model))),
+        Err(e) => {
+            eprintln!("DFlash2: {e}, keeping CPU draft FFN");
+            None
+        }
+    }
+}
+
 struct DFlash2Layer {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    apple_ffn: Option<std::sync::Mutex<Option<oxe_ane::macos::Resident>>>,
     attn_norm: Box<[f32]>,
     attn_conv_base: Box<[f32]>, // [4 * de]: (side=0,tap=0), (0,1), (1,0), (1,1)
     attn_conv_proj: DsparkWeight,
@@ -15064,6 +15213,18 @@ impl DFlash2Model {
                 QType::Q4K
             };
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let precision = if quant == DFlash2Quant::Bf16 {
+            oxe_ane::macos::Precision::Fp16
+        } else {
+            oxe_ane::macos::Precision::W8
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mut use_ane = (n_layer, n_embd, n_ff, block_size) == (5, 2048, 6144, 8)
+            && oxe_ane::enabled()
+            // Leave room for the CPU fallback, five programs and transient compiler copies.
+            && sched::available_memory().is_ok_and(|bytes| bytes >= 2 << 30)
+            && oxe_ane::macos::available();
         let mut layers = Vec::with_capacity(n_layer);
         for l in 0..n_layer {
             let p = |s: &str| format!("blk.{l}.{s}");
@@ -15076,6 +15237,22 @@ impl DFlash2Model {
                 ));
             }
             layers.push(DFlash2Layer {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                apple_ffn: if use_ane {
+                    let model = apple_draft_ffn(
+                        &g,
+                        [
+                            tensor(&p("ffn_gate.weight"))?,
+                            tensor(&p("ffn_up.weight"))?,
+                            tensor(&p("ffn_down.weight"))?,
+                        ],
+                        precision,
+                    );
+                    use_ane = model.is_some();
+                    model
+                } else {
+                    None
+                },
                 attn_norm: load_f32_vec(&g, tensor(&p("attn_norm.weight"))?)?,
                 attn_conv_base,
                 attn_conv_proj: load_dense_weight_par(
@@ -15110,6 +15287,15 @@ impl DFlash2Model {
             });
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if use_ane {
+            eprintln!("DFlash2: five resident {precision:?} FFNs, Core ML plan prefers Apple Neural Engine");
+        } else {
+            // Avoid mixed placement when any layer failed to load.
+            for layer in &mut layers {
+                layer.apple_ffn = None;
+            }
+        }
         let mut mask_emb = vec![0.0f32; n_embd].into_boxed_slice();
         embed_token(mask_token_id, &mut mask_emb)?;
 
@@ -15511,6 +15697,16 @@ impl DFlash2Model {
         self.fc.k()
     }
 
+    /// Distinguish persisted draft KV by the actual feature and K/V projections.
+    pub fn draft_kv_suffix(&self) -> String {
+        let flags = std::iter::once(self.fc.is_ane()).chain(
+            self.layers
+                .iter()
+                .flat_map(|l| [l.attn_k.is_ane(), l.attn_v.is_ane()]),
+        );
+        kv_projection_suffix(flags)
+    }
+
     pub fn weight_bytes(&self) -> usize {
         let layer_b: usize = self
             .layers
@@ -15532,6 +15728,17 @@ impl DFlash2Model {
                         * 4
             })
             .sum();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let layer_b = layer_b
+            + self.layers.iter().filter(|l| l.apple_ffn.is_some()).count()
+                * 3
+                * 2048
+                * 6144
+                * if self.quant == DFlash2Quant::Bf16 {
+                    2
+                } else {
+                    1
+                };
         self.fc.bytes()
             + self.selector_hidden.bytes()
             + layer_b
@@ -16219,6 +16426,8 @@ impl DFlash2Model {
             let npu_step_ok = std::sync::atomic::AtomicBool::new(false);
             #[cfg(feature = "npu-prefill")]
             let npu_live = std::sync::atomic::AtomicBool::new(npu.is_some());
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let apple_ok = std::sync::atomic::AtomicBool::new(false);
             let pred_raw = self.draft_gguf.tensor_data(&self.pred_ti);
             let succ_raw = self.draft_gguf.tensor_data(&self.succ_ti);
             let pred_ty = self.pred_ti.ty;
@@ -17009,6 +17218,44 @@ impl DFlash2Model {
                     #[cfg(not(feature = "npu-prefill"))]
                     let ffn_npu_done = false;
 
+                    // All workers take the same barrier even if prediction fails.
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    let ffn_npu_done = if let Some(slot) = layer
+                        .apple_ffn
+                        .as_ref()
+                        .filter(|_| !ffn_npu_done && n_blk == 8)
+                    {
+                        use std::sync::atomic::Ordering;
+                        if tid == 0 {
+                            let mut model = slot.lock().unwrap();
+                            let ok = model.as_mut().is_some_and(|r| {
+                                // SAFETY: the preceding barrier completed x_tilde. Only
+                                // worker zero writes proj_out until the barrier below.
+                                let (x, y) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(
+                                            x_tilde_ptr as *const f32,
+                                            n_blk * de,
+                                        ),
+                                        std::slice::from_raw_parts_mut(
+                                            proj_out_ptr as *mut f32,
+                                            n_blk * de,
+                                        ),
+                                    )
+                                };
+                                r.run(x, y).is_ok()
+                            });
+                            if !ok && model.take().is_some() {
+                                eprintln!("DFlash2: ANE prediction failed, disabling layer {l}");
+                            }
+                            apple_ok.store(ok, Ordering::Release);
+                        }
+                        ctx.barrier();
+                        apple_ok.load(Ordering::Acquire)
+                    } else {
+                        ffn_npu_done
+                    };
+
                     if !ffn_npu_done {
                         let (g_range, u_range) = if gu_same {
                             if !fuse_2jk {
@@ -17122,7 +17369,8 @@ impl DFlash2Model {
                             };
                             (gr, ur)
                         };
-                        if g_range == u_range {
+                        if g_range == u_range && !layer.ffn_gate.is_ane() && !layer.ffn_up.is_ane()
+                        {
                             let (r0, r1) = g_range;
                             if r1 > r0 {
                                 for b in 0..n_blk {
@@ -20495,6 +20743,15 @@ impl DFlash2Driver {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn draft_kv_backend_identity_tracks_partial_offload() {
+        assert_eq!(kv_projection_suffix([false; 3].into_iter()), "");
+        let k = kv_projection_suffix([false, true, false].into_iter());
+        assert!(!k.is_empty());
+        assert_ne!(k, kv_projection_suffix([false, false, true].into_iter()));
+        assert_ne!(k, kv_projection_suffix([true, true, false].into_iter()));
+    }
+
     #[test]
     fn copy_streak_stops_at_rejection_or_dropped_lane() {
         let block = [10, 20, 30, 40];
