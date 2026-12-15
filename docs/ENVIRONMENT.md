@@ -12,6 +12,8 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
+| `OXE_WITH_MODEL` | install.sh | unset (engine only), `auto`, `qwen4`, `minicpm5` or `nanbeige` | Download and register a target and companion. `--with-model` takes priority. | option |
+| `OXE_MODEL_DIR` | install.sh | directory, default `${XDG_DATA_HOME:-$HOME/.local/share}/oxe/models` | Store each pair under its preset name. `--model-dir` takes priority. | option |
 | `OXE_CHANNEL` | install.sh | `stable` (default) or `dev` | Install and save this channel for the prefix. The installer's `--channel` takes priority. | option |
 | `OXE_UPDATE_CHANNEL` | oxe-cli/src/update_cmd.rs | `stable` or `dev`, defaults to the saved channel or `stable` | Override the channel for this invocation only. `--channel` or a pinned `--version` takes priority. | option |
 | `OXE_UPDATE_BASE_URL` | oxe-cli/src/update_cmd.rs | Trusted HTTPS release root or loopback HTTP, default GitHub Releases | Override the update source. `--base-url` takes priority. | option |

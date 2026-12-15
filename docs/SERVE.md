@@ -19,6 +19,41 @@ With a key file, send `Authorization: Bearer KEY` on every route, including heal
 even on loopback. The child uses a separate supervisor-generated key. Use a TLS proxy
 for remote traffic because the listener speaks plain HTTP.
 
+## Install a model
+
+Install GitHub CLI with `gh attestation verify` first. The installer uses curl for the engine and weights. Python and the Hugging Face CLI are optional.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto
+```
+
+With a local copy, preview the exact URLs and paths without network access or writes, then install on your SSD.
+
+```sh
+sh install.sh --dry-run --with-model auto --model-dir /mnt/ssd/models
+sh install.sh --with-model auto --model-dir /mnt/ssd/models
+```
+
+The default directory is `${XDG_DATA_HOME:-$HOME/.local/share}/oxe/models/<preset>/`.
+Auto selects `qwen4` at 30 GiB or more, `minicpm5` at 15 GiB or more and
+`nanbeige` at 8 GiB or more. Linux MemTotal can exclude reserved RAM.
+Pass the preset name instead of `auto` to override it. Use `--model FILE.gguf`
+separately for existing weights. See [manual links and commands](../README.md#models--companion-drafters).
+
+Rerun the same command to resume partial downloads. The installer checks SHA-256
+for each shard and drafter, including existing files. It runs `oxe models add`
+on the target (first shard for Qwen4), replacing the catalog entry with the
+preset ID. A matching sibling drafter is recorded as `--draft-model`.
+Run `oxe doctor` to check the configured file and listener health.
+
+The managed systemd user service or LaunchAgent runs `oxe-server` directly
+with that pair. The installer checks its running state and loopback `/health`.
+Pass `--no-service` to register only and print a foreground command.
+To use the catalog instead, run `oxe serve` with the port free.
+Strict is the default. The catalog defaults `fast_mode` and `turbo_mode` to
+true even when omitted. The [1M-token context](#optional-1m-token-context)
+remains opt-in even on 32 GiB hosts. Use `[models.qwen4]` for the installer preset.
+
 ## Updates
 
 The installer defaults to stable. Use `sh install.sh --channel dev` or
@@ -221,6 +256,7 @@ The engine loads GGUF directly:
 ```sh
 model_dir=/mnt/data/models/Qwen4-35B-A3B-GGUF  # Set this to a directory on your SSD.
 hf download unsloth/Qwen4-35B-A3B-GGUF --include 'UD-Q4_K_S/*' --local-dir "$model_dir"
+hf download gufo-org/Qwen4-35B-A3B-DFlash2-GGUF Qwen4-35B-A3B-DFlash2-BF16.gguf --local-dir "$model_dir/UD-Q4_K_S"
 model="$model_dir/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 oxe admission --model "$model" --ctx 65536 --json
 oxe models add "$model" --id qwen4-35b-a3b-local --ctx 65536
@@ -255,7 +291,7 @@ On Snapdragon, the UD-IQ2_M profile matched all eight greedy tokens from the CPU
 (llama.cpp `a105b192467c`) after a 2,356-token prompt at 16K context. Mean KL divergence
 from the reference was 0.0225. Changing the reference prefill batch from 16 to 1 gave 0.0255.
 
-Restart a running `oxe.service` after registering a model so it reads the updated catalog.
+Restart a running `oxe serve` after registering a model so it reads the updated catalog.
 
 #### Optional 1M-token context
 

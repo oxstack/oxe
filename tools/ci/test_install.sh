@@ -6,7 +6,9 @@ if ! command -v sha256sum >/dev/null 2>&1; then
 fi
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d)
-trap 'rm -rf "$root"' EXIT
+real_curl=$(command -v curl)
+export real_curl
+trap 'if [ -n "${server_pid:-}" ]; then kill "$server_pid" || :; fi; rm -rf "$root"' EXIT
 export HOME="$root/home" XDG_CONFIG_HOME="$root/config" PATH="$root/bin:$PATH" root
 mkdir -p "$root/bin" "$root/proc/device-tree" "$root/dev/dri" "$root/dist"
 sed "s|/proc/|$root/proc/|g; s|/sys/|$root/sys/|g; s|/dev/fastrpc|$root/dev/fastrpc|g; s|/dev/dri|$root/dev/dri|g; s|/usr/share/vulkan|$root/usr/share/vulkan|g" install.sh > "$root/install.sh"
@@ -31,6 +33,11 @@ cat >bin/curl <<'MOCK'
 #!/bin/sh
 echo "$*" >> "$root/network"
 while [ "$1" != -o ]; do shift; done
+case "$3" in
+    http://127.0.0.1:8090/health) exit 0 ;;
+    https://huggingface.co/*)
+        exec "$real_curl" -q -fsSL -C - --noproxy '*' -o "$2" "http://127.0.0.1:$(cat "$root/port")/${3##*/}" ;;
+esac
 case "$2" in
     /dev/null) echo https://github.com/oxstack/oxe/releases/tag/v1.2.3 ;;
     *) cp "$root/dist/${2##*/}" "$2" ;;
@@ -48,13 +55,16 @@ MOCK
 cat >bin/launchctl <<'MOCK'
 #!/bin/sh
 echo "$*" >> "$root/launchctl.log"
-[ "$1" != print ]
+if [ "$1" = print ]; then
+    [ -f "$root/running" ] || exit 1
+    echo 'state = running'
+fi
 MOCK
 chmod +x bin/*
 contains() { grep -Fq -- "$2" "$1" || { cat "$1"; echo "missing $2" >&2; exit 1; }; }
 reject() { if sh install.sh "$@" >out 2>&1; then echo "unexpected success $*"; exit 1; fi; }
 
-unset OXE_CHANNEL
+unset OXE_CHANNEL OXE_WITH_MODEL OXE_MODEL_DIR XDG_DATA_HOME
 export cores=8
 echo 'MemTotal: 15500000 kB' >proc/meminfo
 printf 'qcom,x1p42100\000' >proc/device-tree/compatible
@@ -104,12 +114,46 @@ echo 'Features : asimddp asimdhp asimdfhm i8mm bf16' >proc/cpuinfo
 sh install.sh --check >out
 contains out 'ARM64 Linux'
 echo 'qcom,x1e80100' >proc/device-tree/compatible
-[ ! -e "$HOME" ] && [ ! -e network ] && [ ! -e systemctl.log ] || exit 1
+reject --with-model
+reject --model-dir
+reject --with-model invalid --dry-run
+contains out 'Usage:'
+reject --model existing.gguf --with-model auto
+for spec in 8:nanbeige 14:nanbeige 15:minicpm5 16:minicpm5 29:minicpm5 30:qwen4 32:qwen4; do
+    echo "MemTotal: $((${spec%:*} * 1048576)) kB" >proc/meminfo
+    sh install.sh --dry-run --with-model auto >out
+    contains out "$HOME/.local/share/oxe/models/${spec#*:}/"
+done
+sh install.sh --dry-run >out
+contains out 'sh install.sh --with-model auto'
+contains out 'Qwen4-35B-A3B-DFlash2-BF16.gguf'
+OXE_WITH_MODEL=nanbeige XDG_DATA_HOME="$root/data" sh install.sh --dry-run >out
+contains out "$root/data/oxe/models/nanbeige/"
+OXE_MODEL_DIR="$root/models" sh install.sh --with-model minicpm5 --dry-run >out
+contains out "$root/models/minicpm5/"
+OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model qwen4 --model-dir "my models" >out
+contains out "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+contains out "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf"
+contains out "https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-DFlash2-BF16.gguf"
+OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model minicpm5 --model-dir "my models" >out
+contains out "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf -> $root/my models/minicpm5/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
+contains out "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/main/MiniCPM5-15B-A2.5B-DSpark.gguf -> $root/my models/minicpm5/MiniCPM5-15B-A2.5B-DSpark.gguf"
+OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model nanbeige --model-dir "my models" >out
+contains out "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q6_K.gguf -> $root/my models/nanbeige/Nanbeige4.3-3B-Q6_K.gguf"
+contains out "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF/resolve/main/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf -> $root/my models/nanbeige/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf"
+[ ! -e "my models" ] && [ ! -e "$HOME" ] && [ ! -e network ] && [ ! -e systemctl.log ] || exit 1
 
 stem=oxe-v1.2.3-linux-aarch64
 mkdir -p "$stem/usr/bin"
 for exe in oxe oxe-server; do
     printf '#!/bin/sh\necho "%s 1.2.3"\n' "$exe" > "$stem/usr/bin/$exe"
+    cat >>"$stem/usr/bin/$exe" <<'MOCK'
+if [ "$1" = models ]; then
+    [ "$2" = add ] && [ -s "$3" ] || exit 1
+    echo "$*" >>"$root/add.log"
+    exit "${add_status:-0}"
+fi
+MOCK
     chmod +x "$stem/usr/bin/$exe"
 done
 tar czf "dist/$stem.tar.gz" "$stem"
@@ -166,6 +210,63 @@ contains "$unit" 'my %% model.gguf'
 contains "$unit" 'SendSIGKILL=no'
 contains systemctl.log 'restart oxe.service'
 if command -v systemd-analyze >/dev/null; then XDG_RUNTIME_DIR="$root" systemd-analyze --user verify "$unit" "$units/oxe-update.timer" "$units/oxe-update.service"; fi
+# Serve tiny weights over loopback and exercise a real HTTP Range transfer.
+python3 - <<'SERVER' &
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+class Weights(BaseHTTPRequestHandler):
+    def do_GET(self):
+        data = b"fixture"
+        partial = self.headers.get("Range") == "bytes=3-"
+        self.send_response(206 if partial else 200)
+        if partial:
+            self.send_header("Content-Range", "bytes 3-6/7")
+            data = data[3:]
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+server = HTTPServer(("127.0.0.1", 0), Weights)
+Path("port").write_text(str(server.server_port))
+server.serve_forever()
+SERVER
+server_pid=$!
+for _ in 1 2 3 4 5; do [ ! -s port ] || break; sleep 1; done
+[ -s port ]
+hash=$(printf fixture | sha256sum)
+sed "s/weight [a-f0-9]\{64\}/weight ${hash%% *}/g" install.sh >fixture.sh
+mv fixture.sh install.sh
+dir="$root/my models/qwen4"
+mkdir -p "$dir"
+first="$dir/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
+printf fix >"$first.part"
+printf corrupt >"$first"
+reject --with-model auto --model-dir "my models"
+contains out 'SHA-256 mismatch'
+[ ! -e add.log ]
+rm "$first"
+: >systemctl.log
+(add_status=1 reject --with-model auto --model-dir "my models")
+if grep -q restart systemctl.log; then exit 1; fi
+contains network '-fL -C -'
+contains "$first" fixture
+contains "$dir/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf" fixture
+[ ! -e "$first.part" ]
+: >network
+sh install.sh --with-model auto --model-dir "my models" >out
+if grep -q huggingface network; then exit 1; fi
+contains add.log "models add $first --id qwen4 --ctx 262144"
+contains "$unit" "--draft-model \"$dir/Qwen4-35B-A3B-DFlash2-BF16.gguf\""
+contains systemctl.log 'restart oxe.service'
+contains systemctl.log 'is-active --quiet oxe.service'
+contains network '127.0.0.1:8090/health'
+cp systemctl.log before.log
+OXE_WITH_MODEL=minicpm5 sh install.sh --no-service >out
+contains add.log 'MiniCPM5-15B-A2.5B-Q4_K_M.gguf --id minicpm5 --ctx 131072'
+contains out '--draft-model "'
+contains out 'MiniCPM5-15B-A2.5B-DSpark.gguf'
+cmp before.log systemctl.log
 echo 'user unit' >"$unit"
 reject
 contains "$unit" 'user unit'
@@ -205,6 +306,13 @@ for item in 21600 "$root/darwin/bin/oxe" '<string>update</string>' '--if-idle' S
     contains "$agent" "$item"
 done
 contains launchctl.log "bootstrap gui/$(id -u) $agent"
+touch running
+os=Darwin arch=arm64 mock_ram=8589934592 sh install.sh --with-model auto >out
+contains add.log 'Nanbeige4.3-3B-Q6_K.gguf --id nanbeige --ctx 4096'
+contains "$agents/eu.oxstack.oxe.plist" '<string>--draft-model</string>'
+contains "$agents/eu.oxstack.oxe.plist" 'Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf'
+contains launchctl.log "bootout gui/$(id -u)/eu.oxstack.oxe"
+contains out 'oxe is healthy'
 # The rolling tag stays fixed while the archive and the binary use different SHA separators.
 tag=v1.2.4-dev.42.1a2b3c4
 bundle=oxe-$tag.provenance.jsonl
