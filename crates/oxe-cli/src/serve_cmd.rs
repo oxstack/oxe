@@ -1,6 +1,6 @@
 //! `oxe serve`: one OpenAI-compatible listener over supervised local engines.
 //!
-//! One lease serializes chat and image jobs. An image may retain a sleeping chat child.
+//! Same-model chats share a lifecycle lease. An image may retain a sleeping chat child.
 //! SSE bytes pass through unchanged, including `:` comments and in-stream error events.
 use crate::models_cmd::{self, Config, ModelConfig};
 use bytes::Bytes;
@@ -12,7 +12,6 @@ use hyper_util::rt::TokioIo;
 use oxe_supervisor::child_auth::ChildAuth;
 use oxe_supervisor::lifecycle::{Lifecycle, MemorySample, Model, Policy, RequestLease};
 use oxe_supervisor::memory::MemorySource;
-use oxe_supervisor::queue::AdmissionError;
 use oxe_supervisor::Config as LaunchConfig;
 use oxe_supervisor::{admission, client_auth};
 use serde_json::{json, Value};
@@ -24,8 +23,10 @@ use std::io::{self, ErrorKind, IoSlice};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Weak;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 type ServeBody = BoxBody<Bytes, Infallible>;
 
@@ -196,13 +197,39 @@ pub fn run(args: &[String]) -> ! {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(&format!("tokio runtime: {e}")));
-    if let Err(error) = runtime.block_on(serve(host, address, keys)) {
+    if let Err(error) = runtime.block_on(serve(host, address, keys, RunMode::Foreground)) {
         fail(&format!("serve: {error}"));
     }
     std::process::exit(0)
 }
 
-async fn serve(host: Arc<Host>, address: SocketAddr, keys: Vec<Vec<u8>>) -> io::Result<()> {
+pub fn check(
+    cfg: Config,
+    mut address: SocketAddr,
+    keys: Vec<Vec<u8>>,
+    model: Option<String>,
+) -> Result<(), String> {
+    let host = Arc::new(Host::new(cfg)?);
+    address.set_port(0);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?
+        .block_on(serve(host, address, keys, RunMode::Check(model)))
+        .map_err(|e| e.to_string())
+}
+
+enum RunMode {
+    Foreground,
+    Check(Option<String>),
+}
+
+async fn serve(
+    host: Arc<Host>,
+    address: SocketAddr,
+    keys: Vec<Vec<u8>>,
+    mode: RunMode,
+) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     let access = Arc::new(ClientAccess {
@@ -218,11 +245,33 @@ async fn serve(host: Arc<Host>, address: SocketAddr, keys: Vec<Vec<u8>>) -> io::
         host.cfg.models.len(),
         host.binary.display()
     );
-    loop {
+    let checking = matches!(mode, RunMode::Check(_));
+    let client = access.clone();
+    let verification = async move {
+        let RunMode::Check(model) = mode else {
+            return std::future::pending().await;
+        };
+        tokio::task::spawn_blocking(move || {
+            crate::start_cmd::verify(address, model, client.keys.first().map(Vec::as_slice))
+        })
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)
+    };
+    tokio::pin!(verification);
+    let interrupted = || {
+        if checking {
+            Err(io::Error::new(ErrorKind::Interrupted, "check interrupted"))
+        } else {
+            Ok(())
+        }
+    };
+    let result = loop {
         let (stream, _) = tokio::select! {
-            accepted = listener.accept() => accepted?,
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
+            result = &mut verification => break result,
+            accepted = listener.accept() => match accepted { Ok(v)=>v, Err(e)=>break Err(e) },
+            _ = terminate.recv() => break interrupted(),
+            _ = interrupt.recv() => break interrupted(),
         };
         let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
@@ -239,13 +288,14 @@ async fn serve(host: Arc<Host>, address: SocketAddr, keys: Vec<Vec<u8>>) -> io::
                 .with_upgrades()
                 .await;
         });
-    }
+    };
     drop(listener);
     eprintln!("oxe serve: stopping the engine");
     let stopping = host.clone();
     tokio::task::spawn_blocking(move || stopping.shutdown())
         .await
-        .unwrap_or_else(|error| Err(io::Error::other(format!("shutdown task: {error}"))))
+        .unwrap_or_else(|error| Err(io::Error::other(format!("shutdown task: {error}"))))?;
+    result
 }
 
 struct ClientAccess {
@@ -383,11 +433,10 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
             "wrong_modality",
         );
     }
-    let Ok(Ok(lease)) =
-        tokio::time::timeout(Duration::from_secs(2), host.gate.acquire_operation()).await
-    else {
+    let Ok(Ok(lease)) = tokio::time::timeout(Duration::from_secs(2), host.exclusive()).await else {
         return busy_response();
     };
+    let activity = Activity::new(&host, 1);
     let full = host.cfg.models[&model].model == Path::new("s2-q8-fixture-v1");
     let path = &host.cfg.models[&model].model;
     let real = path.is_absolute().then(|| path.clone());
@@ -438,7 +487,7 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
             needs_model,
             real,
             AudioLease {
-                host,
+                activity,
                 _lease: lease,
             },
         )
@@ -1661,21 +1710,55 @@ struct Endpoint {
     token: String,
 }
 
+// Only live streams (and the FIFO head waiting for a slot) pin the supervisor
+// lease. A weak reference lets the idle timer resume after the final drop.
+struct ChatGroup {
+    id: String,
+    pid: u32,
+    _lease: RequestLease,
+    slots: Arc<Semaphore>,
+}
+
+enum ChatAdmission {
+    Shared(Arc<ChatGroup>, OwnedSemaphorePermit),
+    Exclusive(RequestLease),
+}
+
+// Count admitted work from the start of a load through cleanup. Supervisor
+// leases alone also cover background operations such as idle unload.
+struct Activity(Arc<Host>);
+
+impl Activity {
+    fn new(host: &Arc<Host>, limit: usize) -> Self {
+        host.active_limit.store(limit, Ordering::Release);
+        host.active_requests.fetch_add(1, Ordering::AcqRel);
+        Self(host.clone())
+    }
+}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        self.0.active_requests.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct Active {
+    // Drop the counter before releasing the slot to its next owner.
+    activity: Option<Activity>,
+    _slot: Option<(OwnedSemaphorePermit, Arc<ChatGroup>)>,
     lease: Option<RequestLease>,
     image: Option<Lifecycle>,
     pid: u32,
-    host: Arc<Host>,
 }
 
 impl Active {
-    fn new(lease: RequestLease, pid: u32, host: Arc<Host>) -> Self {
-        host.active_requests.fetch_add(1, Ordering::AcqRel);
+    fn new(lease: RequestLease, pid: u32, activity: Activity) -> Self {
         Self {
+            activity: Some(activity),
             lease: Some(lease),
+            _slot: None,
             image: None,
             pid,
-            host,
         }
     }
 }
@@ -1683,20 +1766,18 @@ impl Active {
 impl Drop for Active {
     fn drop(&mut self) {
         if let Some(image) = self.image.take() {
-            let host = self.host.clone();
+            let activity = self.activity.take().expect("active image");
             let lease = self.lease.take();
             // Even on disconnect, finish TERM and reap before admitting the next turn.
             tokio::task::spawn_blocking(move || {
-                host.pool.clear();
-                host.clear_healthy();
+                activity.0.pool.clear();
+                activity.0.clear_healthy();
                 if let Err(e) = image.finish_transient() {
                     eprintln!("oxe serve: image shutdown: {e}");
                 }
-                host.active_requests.fetch_sub(1, Ordering::AcqRel);
+                drop(activity);
                 drop(lease);
             });
-        } else {
-            self.host.active_requests.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -1757,13 +1838,14 @@ fn sample() -> MemorySample {
 }
 
 struct AudioLease {
-    host: Arc<Host>,
+    activity: Activity,
     _lease: RequestLease,
 }
 impl Drop for AudioLease {
     fn drop(&mut self) {
         *self
-            .host
+            .activity
+            .0
             .audio_active
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
@@ -1786,6 +1868,9 @@ struct Host {
     pool: Arc<UpstreamPool>,
     sleeping: Mutex<Option<(u32, u64, u64)>>,
     last_healthy: Mutex<Option<(u32, Instant)>>,
+    turn: tokio::sync::Mutex<Weak<ChatGroup>>,
+    waiters: Semaphore,
+    active_limit: AtomicUsize,
     active_requests: AtomicUsize,
     ticker: AtomicBool,
 }
@@ -1931,6 +2016,8 @@ impl Host {
             auths.push(auth);
         }
         Ok(Host {
+            turn: tokio::sync::Mutex::default(),
+            waiters: Semaphore::new(cfg.max_waiters),
             cfg,
             binary,
             models,
@@ -1945,6 +2032,7 @@ impl Host {
             sleeping: Mutex::new(None),
             audio_active: Mutex::new(None),
             last_healthy: Mutex::new(None),
+            active_limit: AtomicUsize::new(1),
             active_requests: AtomicUsize::new(0),
             ticker: AtomicBool::new(false),
         })
@@ -2006,7 +2094,10 @@ impl Host {
                 text.push(id);
                 json!({"text":true,"prefill_only":true,"cache_warming":true,"snapshot_hint":server::cache::MAX_SNAP,"hint_clear":true})
             };
-            limits.insert(id.to_owned(),json!({"context_window":row["context_window"],"max_output":row["max_output"],"capabilities":caps}));
+            let limit = self
+                .resolve_base(id)
+                .map_or(1, |base| self.cfg.models[base].max_concurrent);
+            limits.insert(id.to_owned(),json!({"max_concurrent":limit,"context_window":row["context_window"],"max_output":row["max_output"],"capabilities":caps}));
         }
         // Never block a Tokio worker behind synchronous spawn or sleep.
         let guard = self.lifecycle.try_lock().ok();
@@ -2038,10 +2129,19 @@ impl Host {
         let context = model
             .and_then(|id| limits.get(id))
             .map(|r| &r["context_window"]);
+        let active = self.active_requests.load(Ordering::Acquire);
+        let limit = if active > 0 {
+            self.active_limit.load(Ordering::Acquire)
+        } else {
+            model
+                .and_then(|id| self.cfg.models.get(id))
+                .map_or(1, |m| m.max_concurrent)
+        };
         json!({"state":state,"model":model,"model_alias":model,"n_ctx":context,
             "active_model":audio_active.as_deref().or_else(||resident.filter(|_|sleeping.is_none())),"audio_active":audio_active,"hibernated_models":hibernated,
-            "active_requests":self.gate.active().max(server::http::admissions()),
-            "model_limits":limits,"queued_requests":self.gate.waiting(),
+            "active_requests":active,"max_concurrent":limit,
+            "busy":active>0 || self.gate.active()>0 || server::http::admissions()>0,
+            "model_limits":limits,"queued_requests":self.cfg.max_waiters - self.waiters.available_permits(),
             "oxe_hints":{"protocol_version":1,"prefill_only":!text.is_empty(),"cache_warming":!text.is_empty(),"hint_clear":!text.is_empty(),
             "snapshot_keep":if text.is_empty(){0}else{server::cache::MAX_SNAP},
             "text_models":text,"image_models":images,"audio_models":audio}})
@@ -2122,11 +2222,8 @@ impl Host {
         id: &str,
         job: image_flow::images::Job,
     ) -> Result<Active, ServeError> {
-        let lease = self
-            .gate
-            .acquire_operation()
-            .await
-            .map_err(|_| ServeError::Busy)?;
+        let lease = self.exclusive().await?;
+        let activity = Activity::new(self, 1);
         let host = self.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -2166,7 +2263,7 @@ impl Host {
                 .load(model, Instant::now(), host.probe.host())
                 .map_err(|e| ServeError::Engine(e.to_string()))?;
             let pid = host.wait_ready(&mut image, &id)?;
-            let mut active = Active::new(lease, pid, host.clone());
+            let mut active = Active::new(lease, pid, activity);
             active.image = Some(image);
             Ok(active)
         })
@@ -2174,18 +2271,97 @@ impl Host {
         .map_err(|e| ServeError::Engine(e.to_string()))?
     }
 
-    async fn acquire(self: &Arc<Self>, id: &str) -> Result<Active, ServeError> {
-        if !self.models.contains_key(id) {
-            return Err(ServeError::Unknown);
+    // Charge only suspended admissions against max_waiters, including the
+    // FIFO head. Cancellation drops both the ticket and the pending future.
+    async fn bounded<T>(
+        &self,
+        future: impl std::future::Future<Output = Result<T, ServeError>>,
+    ) -> Result<T, ServeError> {
+        use futures_util::FutureExt;
+        let mut future = std::pin::pin!(future);
+        if let Some(result) = future.as_mut().now_or_never() {
+            return result;
         }
-        let lease = self
-            .gate
-            .acquire_operation()
-            .await
-            .map_err(|error| match error {
-                AdmissionError::Full => ServeError::Busy,
-                AdmissionError::Closed => ServeError::Engine("engine queue is closed".into()),
-            })?;
+        let _ticket = self.waiters.try_acquire().map_err(|_| ServeError::Busy)?;
+        future.await
+    }
+
+    async fn exclusive(&self) -> Result<RequestLease, ServeError> {
+        self.bounded(async {
+            let _turn = self.turn.lock().await;
+            self.gate
+                .acquire_operation()
+                .await
+                .map_err(|_| ServeError::Busy)
+        })
+        .await
+    }
+
+    async fn acquire(self: &Arc<Self>, id: &str) -> Result<Active, ServeError> {
+        let limit = self
+            .cfg
+            .models
+            .get(id)
+            .ok_or(ServeError::Unknown)?
+            .max_concurrent;
+        if limit == 1 {
+            let lease = self.exclusive().await?;
+            let activity = Activity::new(self, limit);
+            let (lease, pid) = self.ready(id, lease).await?;
+            return Ok(Active::new(lease, pid, activity));
+        }
+        // Keep the FIFO turn through a cold load or switch. Once a writer
+        // queues, later readers cannot jump ahead and starve it.
+        let (mut turn, admission) = self
+            .bounded(async {
+                let turn = self.turn.lock().await;
+                if let Some(group) = turn.upgrade().filter(|g| g.id == id) {
+                    let permit = group
+                        .slots
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("open slot pool");
+                    return Ok((turn, ChatAdmission::Shared(group, permit)));
+                }
+                let lease = self
+                    .gate
+                    .acquire_operation()
+                    .await
+                    .map_err(|_| ServeError::Busy)?;
+                Ok((turn, ChatAdmission::Exclusive(lease)))
+            })
+            .await?;
+        let activity = Activity::new(self, limit);
+        let (group, permit) = match admission {
+            ChatAdmission::Shared(group, permit) => (group, permit),
+            ChatAdmission::Exclusive(lease) => {
+                let (lease, pid) = self.ready(id, lease).await?;
+                let group = Arc::new(ChatGroup {
+                    id: id.to_owned(),
+                    pid,
+                    _lease: lease,
+                    slots: Arc::new(Semaphore::new(limit)),
+                });
+                let permit = group.slots.clone().try_acquire_owned().expect("first slot");
+                *turn = Arc::downgrade(&group);
+                (group, permit)
+            }
+        };
+        Ok(Active {
+            activity: Some(activity),
+            pid: group.pid,
+            _slot: Some((permit, group)),
+            lease: None,
+            image: None,
+        })
+    }
+
+    async fn ready(
+        self: &Arc<Self>,
+        id: &str,
+        lease: RequestLease,
+    ) -> Result<(RequestLease, u32), ServeError> {
         // Hot path: when the requested base model is already resident and was confirmed healthy
         // within HEALTH_FRESHNESS (1000 ms), skip spawn_blocking, /proc reads, and GET /health.
         {
@@ -2194,7 +2370,7 @@ impl Host {
             if status.state == oxe_supervisor::State::Ready && status.model == Some(id) {
                 if let Some(pid) = status.pid {
                     if self.is_freshly_healthy(pid, Instant::now()) {
-                        return Ok(Active::new(lease, pid, self.clone()));
+                        return Ok((lease, pid));
                     }
                 }
             }
@@ -2206,7 +2382,11 @@ impl Host {
             .map_err(|error| ServeError::Engine(format!("supervisor task: {error}")))?
     }
 
-    fn install(self: &Arc<Self>, id: &str, lease: RequestLease) -> Result<Active, ServeError> {
+    fn install(
+        self: &Arc<Self>,
+        id: &str,
+        lease: RequestLease,
+    ) -> Result<(RequestLease, u32), ServeError> {
         let model = self.models.get(id).cloned().ok_or(ServeError::Unknown)?;
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let already_ready = {
@@ -2231,7 +2411,7 @@ impl Host {
             .take_ready_request()
             .ok_or_else(|| ServeError::Engine("engine ready without its load lease".into()))?;
         self.start_ticker();
-        Ok(Active::new(lease, pid, self.clone()))
+        Ok((lease, pid))
     }
 
     fn wait_ready(&self, lifecycle: &mut Lifecycle, id: &str) -> Result<u32, ServeError> {
@@ -2298,6 +2478,9 @@ impl Host {
     fn tick(&self) -> TickOutcome {
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let status = lifecycle.status();
+        if status.state == oxe_supervisor::State::Ready && self.gate.active() > 0 {
+            return TickOutcome::Ready;
+        }
         if status.pid.is_none()
             && matches!(
                 status.state,
@@ -2790,6 +2973,28 @@ mod tests {
         assert!(env_cpu.is_empty());
     }
 
+    #[test]
+    fn concurrency_is_opt_in_bounded_and_persisted() {
+        use crate::models_cmd::Config;
+        let cfg = long_context_config();
+        assert_eq!(cfg.models["demo"].max_concurrent, 1);
+        let parse = |value: &str| {
+            Config::parse(
+                &cfg.path,
+                &cfg.to_toml().replace(
+                    "[models.demo]",
+                    &format!("[models.demo]\nmax_concurrent = {value}"),
+                ),
+            )
+        };
+        for bad in ["0", "-1", "33", "true"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let two = parse("2").unwrap();
+        assert_eq!(two.models["demo"].max_concurrent, 2);
+        assert_eq!(Config::parse(&two.path, &two.to_toml()).unwrap(), two);
+    }
+
     fn long_context_config() -> crate::models_cmd::Config {
         use crate::models_cmd::Config;
         let file = std::env::current_exe().unwrap();
@@ -2904,6 +3109,7 @@ margin_bytes = 1
         cfg.models.insert(
             "demo".into(),
             ModelConfig {
+                max_concurrent: 1,
                 model: weights,
                 arguments: vec!["--engine".into(), "stub".into()],
                 context_window: 4096,
@@ -2971,6 +3177,7 @@ margin_bytes = 1
         cfg.models.insert(
             "demo".into(),
             ModelConfig {
+                max_concurrent: 1,
                 model: weights,
                 arguments: vec!["--engine".into(), "stub".into()],
                 context_window: 4096,
@@ -3268,6 +3475,7 @@ margin_bytes = 1
         cfg.models.insert(
             "demo".into(),
             ModelConfig {
+                max_concurrent: 2,
                 model: weights,
                 arguments: vec!["60".into()],
                 context_window: 4096,
@@ -3335,7 +3543,23 @@ margin_bytes = 1
             assert_eq!(host_calls.load(Ordering::SeqCst), 0);
             assert_eq!(child_calls.load(Ordering::SeqCst), 0);
             assert_eq!(host.active_requests.load(Ordering::SeqCst), 1);
+            let second = host.acquire("demo").await.unwrap();
+            assert_eq!(second.pid, active.pid);
+            {
+                let mut queued = std::pin::pin!(host.acquire("demo"));
+                assert!(futures_util::FutureExt::now_or_never(queued.as_mut()).is_none());
+                assert_eq!(host.discovery()["queued_requests"], 1);
+            }
+            assert_eq!(host.discovery()["queued_requests"], 0);
+            // Audio and image jobs need the exclusive supervisor lease.
+            let mut writer = std::pin::pin!(host.exclusive());
+            assert!(futures_util::FutureExt::now_or_never(writer.as_mut()).is_none());
             drop(active);
+            assert!(futures_util::FutureExt::now_or_never(writer.as_mut()).is_none());
+            drop(second);
+            assert!(futures_util::FutureExt::now_or_never(writer.as_mut())
+                .unwrap()
+                .is_ok());
             assert_eq!(host.active_requests.load(Ordering::SeqCst), 0);
         });
 

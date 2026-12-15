@@ -5,8 +5,17 @@ child and optional in-process audio workers. Any client that speaks the OpenAI c
 (`--wire chat_completions`), Codex, Claude Code through `ox`, or plain `curl`.
 
 ```
+oxe start [--check] [--model ID] [--config PATH] [--listen 127.0.0.1:8090]
 oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 ```
+
+`oxe start` runs the router in the foreground. Use `oxe start --check` to probe CPU and RAM,
+check router health and send a short, temperature-zero chat to the first text model.
+Choose another with `--model ID`. The check prints the reply and the worker’s prefill
+and decode rates. It reuses the loopback listener if available. If the connection is
+refused, it starts a temporary router from the catalog on a free loopback port and
+stops it after the check. Use `--listen 127.0.0.1:0` to force a temporary router.
+For a protected router, set `OXE_API_KEY_FILE` to the client key file.
 
 The default config path is `${XDG_CONFIG_HOME:-$HOME/.config}/oxe/models.toml`. By default,
 the listener accepts loopback requests without a key. Send the bound port in the Host header
@@ -127,7 +136,7 @@ and zero below that or if RAM is unknown. Explicit byte counts win, including
 | `POST /v1/completions` | same routing, legacy completions path |
 | `POST /v1/responses` or `/responses` | Stateless JSON or SSE. Send `model` and full `input` history on each turn. Omit `previous_response_id`. |
 | `POST /v1/images/generations`, `POST /v1/images/edits` | Select a configured image model. |
-| `GET /props`, `GET /_local/status` | Same discovery JSON with `active_model`, `hibernated_models`, `model_limits`, `active_requests`, `queued_requests` and `oxe_hints`. |
+| `GET /props`, `GET /_local/status` | Same discovery JSON with `active_model`, `hibernated_models`, `model_limits`, `active_requests`, `queued_requests`, `max_concurrent` and `oxe_hints`. |
 | `GET /v1/realtime?model=ID` | Native WebSocket v13 upgrade without Origin. Requires `kind = "realtime"`. |
 | `POST /v1/audio/speech` | JSON with `model`, `input`, `voice` (`fish` or `fixture`) and `response_format` (`pcm` or `wav`). |
 | `POST /v1/audio/transcriptions` | Synthetic fixture signals only. Multipart `model` and `file` (canonical 24 kHz mono PCM16 WAV), optional `response_format` (`json` or `text`). |
@@ -190,7 +199,12 @@ have a 320 KiB limit including multipart framing and a five-second upload deadli
 
 ### Scheduling
 
-Image and audio jobs can retain a hibernated text child. One operation runs at a time.
+Each text model defaults to one in-flight request. Set `max_concurrent = 2` in its
+`[models.ID]` table to forward two requests to the same child. Mode aliases share
+the limit (1–32). The worker still applies its own batching policy and memory
+limits (see [OXE_BATCH_MAX_SEQS](ENVIRONMENT.md)). Queued work runs in FIFO order.
+A pending switch, image or audio job blocks later chats until all active streams drain.
+Image and audio jobs can retain a hibernated text child.
 Switching text models waits for in-flight requests,
 stops the old child (TERM, then KILL after the grace period) and admits the new one only after
 memory admission passes. SSE bytes are passed through unchanged: `:` comment lines (prefill
@@ -209,7 +223,7 @@ listen = "127.0.0.1:8090"
 allow_remote = false
 idle_unload_seconds = 600
 startup_timeout_seconds = 180
-# Requests that may wait for the single engine slot. 0 = no queue (503 when busy).
+# Requests that may wait for a slot or a switch. 0 = no queue (503 when busy).
 max_waiters = 8
 
 [environment]
@@ -220,6 +234,7 @@ max_waiters = 8
 HF_HUB_OFFLINE = "1"
 
 [models.ornith]
+max_concurrent = 1
 model = "/home/me/models/Ornith-1.0-35B-Q4_K_M.gguf"
 arguments = ["--engine", "oxe", "--ctx-size", "131072", "--oxe-cpus", "0-7"]
 context_window = 131072

@@ -73,11 +73,24 @@ class Handler(BaseHTTPRequestHandler):
             }) + "\n")
         if self.path not in ("/v1/chat/completions", "/v1/completions"):
             return self.reply(404, b'{}')
+        req = json.loads(body)
+        if req.get("stream") is False:
+            text = "" if alias == "empty" else "Hello from " + alias + "."
+            return self.reply(200, json.dumps({
+                "choices": [{"message": {"content": text}}],
+                "timings": {"prompt_per_second": 123.5, "predicted_per_second": 34.25}
+            }).encode())
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         try:
+            if alias == "held":
+                tag = req["messages"][0]["content"]
+                self.chunk(b": held\n\n")
+                mark("." + tag)
+                while not os.path.exists(os.path.join(run, "release." + tag)):
+                    time.sleep(0.01)
             if mode == "endless":
                 while True:
                     self.chunk(b": queued wait_s=1\n\n")
@@ -158,12 +171,16 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
+        self.router_command("serve")
+    }
+
+    fn router_command(&self, command: &str) -> Command {
         let mut cmd = Command::new(OXE);
         cmd.env_clear()
             .env("HOME", &self.root)
             .env("PATH", "/usr/bin:/bin")
             .env("OXE_SERVE_FAKE_MEMORY", "1")
-            .args(["serve", "--config"])
+            .args([command, "--config"])
             .arg(&self.config);
         cmd
     }
@@ -319,8 +336,12 @@ fn free_port() -> u16 {
 }
 
 fn chat(listen: u16, model: &str) -> (u16, String) {
+    chat_message(listen, model, "hi")
+}
+
+fn chat_message(listen: u16, model: &str, message: &str) -> (u16, String) {
     let body =
-        json!({"model": model, "messages": [{"role": "user", "content": "hi"}], "stream": true});
+        json!({"model": model, "messages": [{"role": "user", "content": message}], "stream": true});
     let mut response = agent()
         .post(format!("http://127.0.0.1:{listen}/v1/chat/completions"))
         .header("Authorization", "Bearer local-only")
@@ -789,4 +810,144 @@ fn turbo_alias_routes_to_same_child_with_zero_restart_and_forwards_oxe_headers()
     assert_eq!(lines[0]["x-oxe-mode"], Value::Null);
     assert_eq!(lines[1]["x-oxe-session"], "sess-2");
     assert_eq!(lines[1]["x-oxe-mode"], "turbo");
+}
+
+#[test]
+fn shared_streams_fill_slots_then_drain_before_switch() {
+    let fixture = Fixture::new(&[("held", ""), ("other", "")]);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("[models.held]", "[models.held]\nmax_concurrent = 2")
+        .replace("idle_unload_seconds = 600", "idle_unload_seconds = 1");
+    std::fs::write(&fixture.config, config).unwrap();
+    let _serve = fixture.start();
+    let port = fixture.listen;
+    let send = |tag: &'static str| std::thread::spawn(move || chat_message(port, "held", tag));
+    let started = |tag: &str| {
+        assert!(
+            wait_for(&fixture.marker("held.", tag), Duration::from_secs(5)),
+            "worker never received {tag}"
+        )
+    };
+    let release = |tag: &str| std::fs::write(fixture.marker("release.", tag), "").unwrap();
+    let counts = |active: u64, queued: u64| {
+        for path in ["/props", "/_local/status"] {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                let mut response = agent()
+                    .get(format!("http://127.0.0.1:{port}{path}"))
+                    .call()
+                    .unwrap();
+                let v: Value =
+                    serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+                if v["active_requests"] == active && v["queued_requests"] == queued {
+                    assert_eq!(v["max_concurrent"], 2);
+                    assert_eq!(v["model_limits"]["other"]["max_concurrent"], 1);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{path} expected {active} active, {queued} queued: {v}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let first = send("first");
+    started("first");
+    let pid = fixture.pid("held").unwrap();
+    let second = send("second");
+    started("second");
+    counts(2, 0);
+    let third = send("third");
+    counts(2, 1);
+    assert!(!fixture.marker("held.", "third").exists());
+    release("first");
+    assert!(first.join().unwrap().1.contains("[DONE]"));
+    started("third");
+    counts(2, 0);
+    let switch = std::thread::spawn(move || chat(port, "other"));
+    counts(2, 1);
+    release("second");
+    assert!(second.join().unwrap().1.contains("[DONE]"));
+    counts(1, 1);
+    // A later reader cannot pass a queued switch, even with one free slot.
+    let last = send("last");
+    counts(1, 2);
+    assert!(!exited(pid));
+    assert!(fixture.pid("other").is_none());
+    release("third");
+    assert!(third.join().unwrap().1.contains("[DONE]"));
+    assert!(switch.join().unwrap().1.contains("hello from other"));
+    assert!(reaped(pid));
+    started("last");
+    let restarted = fixture.pid("held").unwrap();
+    // Keep a single shared reader past the idle deadline, then let it go.
+    assert!(!wait_exit_of(restarted, Duration::from_millis(2200)));
+    release("last");
+    assert!(last.join().unwrap().1.contains("[DONE]"));
+    assert!(wait_exit_of(restarted, Duration::from_secs(8)));
+}
+
+fn check(f: &Fixture, args: &[&str]) -> std::process::Output {
+    f.router_command("start")
+        .arg("--check")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn start_check_uses_running_router_and_selected_model() {
+    let f = Fixture::new(&[("alpha", ""), ("beta", "")]);
+    let _serve = f.start_command(f.router_command("start"));
+    for (id, args) in [("alpha", vec![]), ("beta", vec!["--model", "beta"])] {
+        let out = check(&f, &args);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        for expected in [
+            format!("Model: {id}"),
+            format!("Hello from {id}."),
+            "123.50 tok/s".into(),
+            "34.25 tok/s".into(),
+        ] {
+            assert!(text.contains(&expected), "{text}");
+        }
+        let log = std::fs::read_to_string(f.marker(id, ".log")).unwrap();
+        let body: Value = serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(body["model"], id);
+        assert_eq!(body["temperature"], 0);
+        assert_eq!(body["max_tokens"], 32);
+        assert_eq!(body["stream"], false);
+        assert!(!exited(f.pid(id).unwrap()));
+    }
+}
+
+#[test]
+fn start_check_reaps_temporary_worker_on_success_and_failure() {
+    for id in ["tiny", "empty"] {
+        let f = Fixture::new(&[(id, "")]);
+        let out = check(
+            &f,
+            if id == "tiny" {
+                &[]
+            } else {
+                &["--listen", "127.0.0.1:0"]
+            },
+        );
+        assert_eq!(out.status.success(), id == "tiny", "{out:?}");
+        assert!(reaped(f.pid(id).unwrap()));
+    }
+}
+
+#[test]
+fn start_check_explains_empty_catalog() {
+    let f = Fixture::new(&[]);
+    let out = check(&f, &[]);
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        text.contains("install.sh --with-model auto") && text.contains("oxe models add"),
+        "{text}"
+    );
 }

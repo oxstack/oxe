@@ -388,9 +388,13 @@ cargo build --release --locked -p server --bin oxe-server --features flash
 With a binaries-only installation, register a model and serve it on port 8090.
 
 ```sh
-oxe models add            # register a GGUF file; see docs/SERVE.md
-oxe serve                 # OpenAI-compatible server on 127.0.0.1:8090
+oxe models add /path/to/model.gguf
+oxe start --check         # verify a chat and print prefill and decode tok/s
+oxe start                 # run oxe serve on 127.0.0.1:8090
 ```
+
+Use `--model ID` with `--check` to select a text model. Set `max_concurrent = 2` in its
+[`models.toml` entry](docs/SERVE.md#scheduling) to forward two chats at once (default 1).
 
 Model arguments, cache and API-key handling are in [docs/SERVE.md](docs/SERVE.md). Use it from
 `ox` as a local provider:

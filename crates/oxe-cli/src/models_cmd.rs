@@ -33,6 +33,7 @@ impl Budget {
 pub struct ModelConfig {
     pub model: PathBuf,
     pub arguments: Vec<String>,
+    pub max_concurrent: usize,
     pub context_window: u32,
     pub max_output: u32,
     pub allocation_budget: Budget,
@@ -161,15 +162,17 @@ impl Config {
         cfg.idle_unload_seconds = positive(&doc, "idle_unload_seconds", cfg.idle_unload_seconds)?;
         cfg.startup_timeout_seconds =
             positive(&doc, "startup_timeout_seconds", cfg.startup_timeout_seconds)?;
-        // Zero is meaningful: one active request and no queued waiters, so an extra request
+        // Zero is meaningful: no queued waiters, so an extra request
         // gets the documented 503 immediately.
         cfg.max_waiters = match doc.get("max_waiters") {
             None => cfg.max_waiters,
             Some(value) => usize::try_from(
                 value
                     .as_integer()
-                    .filter(|v| *v >= 0)
-                    .ok_or("max_waiters must be a non-negative integer")?,
+                    .filter(|v| (0..=tokio::sync::Semaphore::MAX_PERMITS as i64).contains(v))
+                    .ok_or(
+                        "max_waiters must be a non-negative integer within the semaphore limit",
+                    )?,
             )
             .map_err(|_| "max_waiters is out of range".to_string())?,
         };
@@ -342,6 +345,18 @@ impl Config {
             cfg.models.insert(
                 id.to_string(),
                 ModelConfig {
+                    max_concurrent: match table.get("max_concurrent") {
+                        None => 1,
+                        Some(v) => v
+                            .as_integer()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|n| {
+                                (1..=server::batch::MAX_BATCH_SEQS).contains(n) && kind == "chat"
+                            })
+                            .ok_or_else(|| {
+                                format!("models.{id}.max_concurrent expects 1..=32 on a text model")
+                            })?,
+                    },
                     model: PathBuf::from(model),
                     arguments,
                     context_window,
@@ -411,6 +426,9 @@ impl Config {
                 let mut arguments = toml_edit::Array::new();
                 for argument in &model.arguments {
                     arguments.push(argument.as_str());
+                }
+                if model.max_concurrent != 1 {
+                    table["max_concurrent"] = toml_edit::value(model.max_concurrent as i64);
                 }
                 table["arguments"] = toml_edit::value(arguments);
                 table["context_window"] = toml_edit::value(i64::from(model.context_window));
@@ -700,6 +718,7 @@ fn add(args: &[String]) -> ! {
         }
         image_flow::images::Manifest::open(&model_path).unwrap_or_else(|e| fail(&e));
         ModelConfig {
+            max_concurrent: 1,
             model: model_path,
             arguments: vec!["--engine".into(), "image".into()],
             context_window: 1,
@@ -849,6 +868,7 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
             .ok_or_else(|| format!("the admission report has no allocation_budget.{key}"))
     };
     Ok(ModelConfig {
+        max_concurrent: 1,
         model: absolute(gguf)?,
         arguments,
         context_window,
@@ -1090,6 +1110,7 @@ fn import_value(value: &Value) -> Result<Config, String> {
         cfg.models.insert(
             id.clone(),
             ModelConfig {
+                max_concurrent: 1,
                 model: PathBuf::from(model),
                 arguments,
                 context_window,
