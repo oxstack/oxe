@@ -17,6 +17,7 @@ pub mod config;
 pub mod cpu;
 pub mod encoder;
 pub mod ggml;
+mod ideogram;
 pub mod metrics;
 pub mod npu;
 pub mod prompt;
@@ -348,6 +349,16 @@ pub fn read_f32(path: &Path) -> Result<Vec<f32>, String> {
 }
 
 pub fn ideogram46(path: &Path, user: &str, edit: bool, threads: usize) -> Result<Vec<f32>, String> {
+    ideogram46_with_backend(path, user, edit, threads, TeBackend::CpuF32)
+}
+
+pub fn ideogram46_with_backend(
+    path: &Path,
+    user: &str,
+    edit: bool,
+    threads: usize,
+    backend: TeBackend,
+) -> Result<Vec<f32>, String> {
     let tok = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.0)?;
     let tokens = ideogram_tokens(&tok, user, edit)?;
     drop(tok);
@@ -373,14 +384,47 @@ pub fn ideogram46(path: &Path, user: &str, edit: bool, threads: usize) -> Result
         min_len: 0,
         ..KleinSpec::klein()
     };
-    let (mut taps, _) = Encoder::new(&w, spec, threads)?.encode(
-        &CpuLinears {
-            w: &w,
-            threads,
-            mode: CpuMode::F32,
-        },
-        &input,
-    )?;
+    let encoder = Encoder::new(&w, spec, threads)?;
+    let (mut taps, _) = match backend {
+        TeBackend::CpuF32 => encoder.encode(
+            &CpuLinears {
+                w: &w,
+                threads,
+                mode: CpuMode::F32,
+            },
+            &input,
+        )?,
+        TeBackend::CpuAuto => encoder.encode(
+            &ideogram::Stream {
+                w: &w,
+                device: None,
+                threads,
+            },
+            &input,
+        )?,
+        TeBackend::NpuGgml { backend, opts } => {
+            use oxn::linear::stream::{Cache, Window};
+            // All native encoder matrices fit in a single 128 MiB slab.
+            if opts.budget_bytes < 128 << 20 || opts.kc_max != 0 {
+                return Err("Ideogram encoder requires one 128 MiB slab and whole K".into());
+            }
+            let mut device = Window::new(
+                backend,
+                opts.weights == oxn::wfmt::WFmt::Fp16,
+                Cache::open(path, "te"),
+            )?;
+            device.limit_workers(opts.pack_threads, opts.io_threads);
+            encoder.encode(
+                &ideogram::Stream {
+                    w: &w,
+                    device: Some(std::sync::Mutex::new(device)),
+                    threads,
+                },
+                &input,
+            )?
+        }
+        _ => return Err("unsupported Ideogram encoder backend".into()),
+    };
     tap_fastest(&mut taps);
     Ok(taps)
 }

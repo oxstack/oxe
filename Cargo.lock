@@ -1125,6 +1125,8 @@ dependencies = [
  "kernels-sys",
  "libc",
  "sched",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -1230,6 +1232,7 @@ name = "qwen3-te"
 version = "0.7.0"
 dependencies = [
  "gguf",
+ "int8-gemm",
  "kernels-sys",
  "oxn",
  "sched",
