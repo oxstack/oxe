@@ -66,7 +66,7 @@ const NEUTRAL_WITH_VALUE: &[&str] = &[
 ];
 const NEUTRAL_FLAGS: &[&str] = &["--mlock", "--mtp-sampled", "--json"];
 
-/// Qwen4 + DFlash2 skips loading `blk.40` MTP (`-593 MiB`) and adds DFlash2 (`+160 MiB`)
+/// On models with an MTP head, DFlash2 skips loading `blk.40` MTP (`-593 MiB`) and adds DFlash2 (`+160 MiB`)
 /// for a net `-433 MiB` RSS savings in `allocation_budget`.
 pub const QWEN4_MTP_SKIP_BYTES: u64 = 593 << 20;
 pub const QWEN4_DFLASH2_RSS_BYTES: u64 = 160 << 20;
@@ -350,16 +350,18 @@ fn qwen4_report(
     // Ten attention layers: Q8_0 K and Q8_0 or Q4_0 V (2 x 256 each)
     // and compact pooled F16 indexer keys (128 * 2 / 4 = 64 B/pos; raw tail ring is 8 KiB/layer).
     // Reserve scratch for the bounded ubatch, attention mask and indexer, graph arenas,
-    // recurrent state and snapshots. When DFlash2 is active, Qwen4 skips loading `blk.40` MTP
-    // (-593 MiB) and loads DFlash2 (+160 MiB) = net -433 MiB RSS savings.
+    // recurrent state and snapshots. Only credit skipped MTP if the head exists.
     let v_block = if kv_quant == Some("q4_0") { 18 } else { 34 };
     let kv = 10 * (2 * 256 / 32 * (34 + v_block) + 128 * 2 / 4);
-    let workspace = qwen4_workspace_bytes(ctx, has_dflash2);
+    let has_mtp = !weights.mtp_tensors.is_empty();
+    let workspace = qwen4_workspace_bytes(ctx, has_dflash2, has_mtp);
     let admission_weights = weights.admission_resident_bytes();
-    let weights_note = if has_dflash2 {
+    let weights_note = if has_dflash2 && !has_mtp {
+        "DFlash2 adds 160 MiB to the workspace budget. This model has no MTP head."
+    } else if has_dflash2 {
         "oxe serve counts dense backbone tensors plus the minimum auto-sized routed-expert LFU cache; DFlash2 skips blk.40 MTP (-593 MiB) and adds +160 MiB DFlash2 (net -433 MiB RSS)"
     } else if admission_weights < weights.resident_bytes {
-        "oxe serve counts dense backbone + MTP tensors plus the minimum auto-sized routed-expert LFU cache; remaining routed experts stream via O_DIRECT and the n-gram table is read by row"
+        "oxe serve counts dense backbone + any MTP tensors plus the minimum auto-sized routed-expert LFU cache; remaining routed experts stream via O_DIRECT and the n-gram table is read by row"
     } else {
         "oxe serve counts the backbone tensors across all shards; the n-gram table is read by row"
     };
@@ -413,9 +415,11 @@ fn qwen4_report(
     }))
 }
 
-fn qwen4_workspace_bytes(ctx: usize, has_dflash2: bool) -> u64 {
+fn qwen4_workspace_bytes(ctx: usize, has_dflash2: bool, has_mtp: bool) -> u64 {
     let base = (2u64 << 30) + 2048 * (ctx as u64).next_multiple_of(256);
-    if has_dflash2 {
+    if has_dflash2 && !has_mtp {
+        base + QWEN4_DFLASH2_RSS_BYTES
+    } else if has_dflash2 {
         base.saturating_sub(QWEN4_DFLASH2_NET_SAVINGS_BYTES)
     } else {
         base
@@ -721,10 +725,16 @@ mod tests {
 
     #[test]
     fn qwen4_dflash2_budget_saves_433_mib() {
-        let without = qwen4_workspace_bytes(65_536, false);
-        let with_df2 = qwen4_workspace_bytes(65_536, true);
+        let without = qwen4_workspace_bytes(65_536, false, true);
+        let with_df2 = qwen4_workspace_bytes(65_536, true, true);
         assert_eq!(QWEN4_DFLASH2_NET_SAVINGS_BYTES, 433u64 << 20);
         assert_eq!(without - with_df2, 433u64 << 20);
+    }
+
+    #[test]
+    fn qwen4_dflash2_without_mtp_only_adds_draft_memory() {
+        let base = qwen4_workspace_bytes(4096, false, false);
+        assert_eq!(qwen4_workspace_bytes(4096, true, false), base + (160 << 20));
     }
 
     #[test]

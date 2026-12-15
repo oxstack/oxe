@@ -1,6 +1,6 @@
 //! The text backbone of Qwen4-35B-A3B. Shards and tensor views are resolved
 //! from headers. The n-gram table is accessed by row and stays file-backed.
-use super::{Gguf, Header, TensorInfo, Value};
+use super::{GgmlType, Gguf, Header, TensorInfo, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -92,7 +92,7 @@ fn take_tensor(
     {
         t.ty.0 == 0
     } else if name.ends_with(".ple_conv1d.weight") {
-        matches!(t.ty.0, 0 | 1)
+        matches!(t.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
     } else {
         matches!(t.ty.0,0..=3|6..=8|10..=14|16..=23|29|30)
     };
@@ -113,6 +113,19 @@ fn split_projection(t: TensorInfo, first: String, second: String, rows: u64) -> 
     right.shape[1] -= rows;
     right.offset += left.bytes();
     [left, right]
+}
+
+fn has_mtp_head(h: &Header) -> Result<bool, String> {
+    let mtp = h
+        .get("qwen4exp.nextn_predict_layers")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if !matches!(mtp, 0 | 1)
+        || h.get("qwen4exp.block_count").and_then(Value::as_u64) != Some(40 + mtp)
+    {
+        return Err("expected 40 Qwen4 backbone layers".into());
+    }
+    Ok(mtp == 1)
 }
 
 impl Weights {
@@ -153,15 +166,7 @@ impl Weights {
                 return Err(format!("unsupported Qwen4 {key}"));
             }
         }
-        let mtp = h
-            .get("qwen4exp.nextn_predict_layers")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if !matches!(mtp, 0 | 1)
-            || h.get("qwen4exp.block_count").and_then(Value::as_u64) != Some(40 + mtp)
-        {
-            return Err("expected 40 Qwen4 backbone layers".into());
-        }
+        let has_mtp = has_mtp_head(h)?;
         if array::<u64, 4>(h, "qwen4exp.rope.dimension_sections")? != [11, 11, 10, 0]
             || array::<u64, 1>(h, "qwen4exp.ple.layers")? != [1]
             || h.get("qwen4exp.rope.freq_base").and_then(Value::as_f64) != Some(10_000_000.)
@@ -343,7 +348,7 @@ impl Weights {
         }
         tensors.push((shard, ple));
         let mut mtp_tensors = Vec::new();
-        if mtp == 1 {
+        if has_mtp {
             let mut take_mtp = |name: &str,
                                 dims: &[u64],
                                 split: Option<(&str, &str, u64)>|
@@ -497,7 +502,52 @@ fn streamed_expert_bytes(tensors: &[(usize, TensorInfo)]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GgmlType;
+
+    #[test]
+    fn community_backbone_weights_keep_their_storage_types() {
+        use GgmlType as T;
+        for (name, shape, ty) in [
+            ("blk.1.ple_conv1d.weight", [4, 8192], T::BF16),
+            ("blk.1.ple_conv1d.weight", [4, 8192], T::F16),
+            ("blk.1.ple_conv1d.weight", [4, 8192], T::F32),
+            ("blk.1.ple_key.weight", [2048, 8192], T::Q8_0),
+            ("blk.1.ple_value.weight", [2048, 2048], T::Q8_0),
+            ("blk.1.hc_ffn_down_inject.weight", [8192, 260], T::BF16),
+            ("blk.1.hc_ffn_up.weight", [256, 8192], T::BF16),
+            ("blk.1.ssm_beta_alpha.weight", [2048, 64], T::BF16),
+            ("output_hc_down.weight", [8192, 256], T::BF16),
+            ("output_hc_up.weight", [256, 8192], T::BF16),
+            ("output.weight", [2048, 248320], T::Q8_0),
+            ("token_embd.weight", [2048, 248320], T::Q8_0),
+        ] {
+            let t = TensorInfo {
+                name: name.into(),
+                shape: shape.to_vec(),
+                ty,
+                offset: 4096,
+            };
+            let mut table = TensorIndex::from([(name.into(), (1, t))]);
+            let (shard, loaded) = take_tensor(&mut table, name, &shape).unwrap();
+            assert_eq!((shard, loaded.ty, loaded.offset), (1, ty, 4096));
+        }
+    }
+
+    #[test]
+    fn backbone_without_nextn_skips_mtp_tensor_lookup() {
+        let mut h = Header {
+            version: 3,
+            metadata: vec![("qwen4exp.block_count".into(), Value::U32(40))],
+            tensors: vec![],
+            data_offset: 0,
+            header_bytes_read: 0,
+        };
+        assert!(!has_mtp_head(&h).unwrap());
+        h.metadata
+            .push(("qwen4exp.nextn_predict_layers".into(), Value::U32(1)));
+        assert!(has_mtp_head(&h).is_err());
+        h.metadata[0].1 = Value::U32(41);
+        assert!(has_mtp_head(&h).unwrap());
+    }
 
     #[test]
     fn packed_projections_split_on_quantized_row_boundaries() {
