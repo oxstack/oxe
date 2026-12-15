@@ -291,6 +291,14 @@ impl OxeEngine {
             ..LoadOptions::default()
         };
         let (plan, ws) = model::load::open_static(requested, cpus.len(), n_ctx, &opt)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if oxe_metal::resident_enabled() {
+            match plan.desc.arch.as_str() {
+                "minicpm5_moe" => oxe_metal::moe::prepare(),
+                "nanbeige" => oxe_metal::prepare_nanbeige(),
+                _ => {}
+            }
+        }
         // OXE_IDLE_SPIN_US (diagnostic): how long idle decode workers spin before sleeping
         // (default 200 us, as `oxe bench`); between tokens the server's own work decides
         // whether the team sleeps
@@ -454,6 +462,14 @@ impl OxeEngine {
                     batch_rows,
                 )?;
                 let drv = DsparkDriver::new(&mut eng, dmodel, depth)?;
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let drv = {
+                    let mut drv = drv;
+                    if plan.desc.arch == "minicpm5_moe" && oxe_metal::resident_enabled() {
+                        drv.guard.prefer_plain_cooldown();
+                    }
+                    drv
+                };
                 eprintln!(
                     "oxe-server: DSpark speculative decoding on ({} layers, block {}, depth {}, lanes {}, verify_threads {}, quant {}, markov {}, stop {}, sam={}, 2block={}, taps {:?})",
                     drv.model.cfg.n_layer,
@@ -900,6 +916,40 @@ const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
 /// >512 queued tokens while single-chunk prompts up to `max_ctx` stay 100% lazily deferred.
 const DSPARK_CHUNK_DEFER_CAP: usize = 512;
 
+// This identifies the whole scheduling policy, including CPU continuation
+// and fallback. The store opens before the first prompt is submitted.
+// Bump the version for changes to prompt arithmetic or the KV handoff.
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn metal_state_id(
+    id: String,
+    enabled: bool,
+    arch: &str,
+    kv: model::engine::KvType,
+    ubatch: usize,
+) -> String {
+    if enabled && matches!(arch, "nanbeige" | "minicpm5_moe") {
+        let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
+        format!("{id} prefill=metal-resident-v3:{arch}:{kv:?}:ubatch={ubatch}:profile={profile}")
+    } else {
+        id
+    }
+}
+
+#[test]
+fn resident_identity_separates_backend_layout_and_policy() {
+    use model::engine::KvType::{F16, KV8};
+    let cpu = "oxe-state-v1 att=44 conv=0 ssm=0 kv=kv8 mtp=false";
+    let id = |enabled, arch, kv, batch| metal_state_id(cpu.into(), enabled, arch, kv, batch);
+    let metal = id(true, "nanbeige", KV8, 4096);
+    assert_eq!(cpu, id(false, "nanbeige", KV8, 4096));
+    assert_eq!(cpu, id(true, "other", KV8, 4096));
+    assert_ne!(cpu, metal);
+    assert_ne!(metal, id(true, "nanbeige", F16, 4096));
+    assert_ne!(metal, id(true, "nanbeige", KV8, 2048));
+    assert_ne!(metal, id(true, "minicpm5_moe", F16, 4096));
+    assert_eq!(metal, id(true, "nanbeige", KV8, 4096));
+}
+
 fn target_prompt(
     eng: &mut Core<'static>,
     team: &DetachedPool,
@@ -907,6 +957,10 @@ fn target_prompt(
     ubatch: usize,
     state_only: bool,
 ) -> Option<u32> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if let Some(anchor) = oxe_metal::resident_prompt(eng, tokens) {
+        return (!state_only).then_some(anchor);
+    }
     if state_only {
         eng.prefill_state_only(team, tokens, ubatch);
         None
@@ -931,33 +985,69 @@ fn dspark_prefill_batched(
     // No-op when kv_len == p0 && sam.len() == p0; clears any stale speculative rewind state.
     d.sync(p0);
     let t0 = std::time::Instant::now();
-    let g = resident.or_else(|| target_prompt(eng, team, tokens, ubatch, state_only));
-    let t1 = std::time::Instant::now();
-    let tapped = eng.tapped_prefill();
     let max_ctx = model::dflash::dspark_max_ctx_from_env();
-    let tap_dim = if tokens.is_empty() {
-        0
-    } else {
-        tapped.len() / tokens.len()
-    };
-    // Keep full `max_ctx` (default 2048) tokens in DSpark KV, while flushing older chunks on the
-    // prefill team once pending taps exceed `min(512, max_ctx)` so decode step #1 stays fast.
-    let defer_cap = DSPARK_CHUNK_DEFER_CAP.min(max_ctx);
-    if tokens.len() > max_ctx {
-        let skip = tokens.len() - max_ctx;
-        d.model
-            .push_target_features(team, &tapped[skip * tap_dim..], p0 + skip, max_ctx);
-    } else if dspark_defer_prefill() && d.model.kv_len() == p0 {
-        let cur_pending = d
-            .model
-            .kv_len()
-            .saturating_sub(d.model.materialized_kv_len());
-        if cur_pending > 0 && cur_pending + tokens.len() > defer_cap {
-            d.model.flush_pending(team);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let (g, injected) = if p0 == 0 && oxe_metal::resident_enabled() {
+        let mut injected = false;
+        let anchor = oxe_metal::resident_dspark(eng, tokens, &mut |features| {
+            let count = tokens.len().min(max_ctx);
+            let skip = tokens.len() - count;
+            d.model
+                .push_target_features(team, &features[skip * 10240..], skip, count);
+            injected = true;
+        });
+        if let Some(tok) = anchor {
+            ((!state_only).then_some(tok), injected)
+        } else {
+            if injected {
+                d.model.reset();
+            }
+            let g = if state_only {
+                eng.prefill_state_only(team, tokens, ubatch);
+                None
+            } else {
+                eng.prefill(team, tokens, ubatch)
+            };
+            (g, false)
         }
-        d.model.queue_target_features(tapped, p0, tokens.len());
     } else {
-        d.model.push_target_features(team, tapped, p0, tokens.len());
+        (
+            resident.or_else(|| target_prompt(eng, team, tokens, ubatch, state_only)),
+            false,
+        )
+    };
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let (g, injected) = (
+        resident.or_else(|| target_prompt(eng, team, tokens, ubatch, state_only)),
+        false,
+    );
+    let t1 = std::time::Instant::now();
+    if !injected {
+        let tapped = eng.tapped_prefill();
+        let tap_dim = if tokens.is_empty() {
+            0
+        } else {
+            tapped.len() / tokens.len()
+        };
+        // Keep full `max_ctx` (default 2048) tokens in DSpark KV, while flushing older chunks on the
+        // prefill team once pending taps exceed `min(512, max_ctx)` so decode step #1 stays fast.
+        let defer_cap = DSPARK_CHUNK_DEFER_CAP.min(max_ctx);
+        if tokens.len() > max_ctx {
+            let skip = tokens.len() - max_ctx;
+            d.model
+                .push_target_features(team, &tapped[skip * tap_dim..], p0 + skip, max_ctx);
+        } else if dspark_defer_prefill() && d.model.kv_len() == p0 {
+            let cur_pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if cur_pending > 0 && cur_pending + tokens.len() > defer_cap {
+                d.model.flush_pending(team);
+            }
+            d.model.queue_target_features(tapped, p0, tokens.len());
+        } else {
+            d.model.push_target_features(team, tapped, p0, tokens.len());
+        }
     }
     d.sam.extend_slice(tokens);
     d.model.observe_tokens(tokens);
@@ -2762,7 +2852,7 @@ impl Engine for OxeEngine {
         Ok(())
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn resident_prompt(&self, rows: usize) -> bool {
+    fn strict_resident_prompt(&self, rows: usize) -> bool {
         oxe_metal::resident_enabled()
             && self.eng.pos() == 0
             && self.mtp.is_none()
@@ -2772,39 +2862,6 @@ impl Engine for OxeEngine {
                 self.eng.plan.desc.arch.as_str(),
                 "minicpm5_moe" | "nanbeige"
             )
-    }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn prefill_resident(&mut self, tokens: &[u32]) -> Result<&[f32]> {
-        let Some(anchor) = oxe_metal::resident_prompt(&mut self.eng, tokens) else {
-            return self.prefill(tokens);
-        };
-        let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
-        self.ws_last_step = None;
-        if let Some(d) = &mut self.dspark {
-            dspark_prefill_batched(
-                &mut self.eng,
-                d,
-                team,
-                tokens,
-                self.ubatch,
-                false,
-                Some(anchor),
-            );
-        } else if let Some(d) = &mut self.dflash2 {
-            dflash2_prefill_batched(
-                &mut self.eng,
-                d,
-                team,
-                tokens,
-                self.ubatch,
-                false,
-                Some(anchor),
-            );
-        } else if let Some(d) = &mut self.nanbeige_spec {
-            d.observe_prefill(0, tokens);
-        }
-        self.observe_sam_scope(tokens);
-        Ok(self.eng.logits())
     }
     #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
     fn resident_prompt(&self, rows: usize) -> bool {
@@ -3019,31 +3076,31 @@ impl Engine for OxeEngine {
             + s.nanbeige_sam.as_ref().map_or(0, |v| v.len() * 4)
     }
     fn state_id(&self) -> Option<String> {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if oxe_metal::resident_enabled()
-            && matches!(
-                self.eng.plan.desc.arch.as_str(),
-                "nanbeige" | "minicpm5_moe"
-            )
-        {
-            return None;
-        }
-        // The MTP identity includes the source hash and weight layout.
-        let base = format!(
+        // Both disk stores and parked sessions derive their keys from this
+        // layout. Keep the historical CPU identity byte-for-byte unchanged.
+        let id = format!(
             "oxe-state-v1 {} mtp={}",
             self.eng.state_layout(),
             self.mtp_id.as_deref().unwrap_or("false")
         );
         #[cfg(feature = "npu-prefill")]
-        let base = match &self.npu_prefill_identity {
-            Some(id) => format!("{base} npu-prefill={id}"),
-            None => base,
+        let id = match &self.npu_prefill_identity {
+            Some(npu) => format!("{id} npu-prefill={npu}"),
+            None => id,
         };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let id = metal_state_id(
+            id,
+            oxe_metal::resident_enabled(),
+            &self.eng.plan.desc.arch,
+            self.eng.kv_type(),
+            self.ubatch,
+        );
         #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
         if self.eng.has_spirv() {
-            return Some(format!("{base} spirv-v5"));
+            return Some(format!("{id} spirv-v5"));
         }
-        Some(base)
+        Some(id)
     }
     fn kv_row_bytes(&self) -> usize {
         self.eng.kv_row_bytes()

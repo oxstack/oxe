@@ -2,7 +2,22 @@
 use super::*;
 use model::{desc::ExpertGating, weights::WeightRef};
 
+fn source() -> String {
+    format!(
+        "#define MINI_GRAPH 1\n{}{}\0",
+        &SOURCE[..SOURCE.len() - 1],
+        include_str!("moe.metal")
+    )
+}
+
+/// Compile model-independent kernels at engine startup.
+pub fn prepare() {
+    // SAFETY: preparation consumes the NUL-terminated source synchronously.
+    unsafe { oxe_mini_prepare(source().as_ptr()) }
+}
+
 unsafe extern "C" {
+    fn oxe_mini_prepare(source: *const u8);
     fn oxe_moe_probe(
         source: *const u8,
         mapping: *mut u8,
@@ -89,11 +104,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
             ));
         }
     }
-    let source = format!(
-        "{}{}\0",
-        &SOURCE[..SOURCE.len() - 1],
-        include_str!("moe.metal")
-    );
+    let source = source();
     let mut seed = 12345u32;
     let x: Vec<_> = (0..rows * 2048)
         .map(|_| {
@@ -184,8 +195,35 @@ struct Mini {
     kv: *mut u8,
     taps: *mut f32,
     rope: *const f32,
+    ready: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const f32, usize)>,
+    context_ptr: *mut std::ffi::c_void,
 }
 
+pub(super) type Inject<'a> = &'a mut dyn FnMut(&[f32]);
+
+struct Callback<'a> {
+    inject: Option<Inject<'a>>,
+    len: usize,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+unsafe extern "C" fn ready(ctx: *mut std::ffi::c_void, ptr: *const f32, len: usize) {
+    // SAFETY: oxe_moe_probe calls this synchronously at most once on the
+    // calling thread. The shared event fences all writes to the buffer,
+    // which the native caller retains through command completion.
+    let cb = unsafe { &mut *ctx.cast::<Callback<'_>>() };
+    if ptr.is_null() || len != cb.len {
+        return;
+    }
+    if let Some(inject) = cb.inject.take() {
+        cb.panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            inject(unsafe { std::slice::from_raw_parts(ptr, len) });
+        }))
+        .err();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prompt(
     plan: &model::plan::Plan,
     ws: &model::weights::WeightStore,
@@ -194,6 +232,7 @@ pub(super) fn prompt(
     logits: &mut [f32],
     taps: &mut [f32],
     (ctx, stride): (usize, usize),
+    inject: Option<Inject<'_>>,
 ) -> Option<u32> {
     let d = &plan.desc;
     if plan.layers.len() != 28
@@ -257,7 +296,14 @@ pub(super) fn prompt(
             );
         }
     }
+    let mut cb = Callback {
+        inject,
+        len: taps.len(),
+        panic: None,
+    };
     let mut m = Mini {
+        ready: cb.inject.is_some().then_some(ready),
+        context_ptr: std::ptr::from_mut(&mut cb).cast(),
         offsets: [[0; 15]; 28],
         types: [[0; 2]; 28],
         context: ctx as u32,
@@ -323,15 +369,11 @@ pub(super) fn prompt(
     for (&token, row) in tokens.iter().zip(x.as_chunks_mut::<2048>().0) {
         model::dflash::embed_token_from_weights(plan, ws, token, row).ok()?;
     }
-    let source = format!(
-        "#define MINI_GRAPH 1\n{}{}\0",
-        &SOURCE[..SOURCE.len() - 1],
-        include_str!("moe.metal")
-    );
+    let source = source();
     let mut seconds = [0.; 3];
     // SAFETY: all tensor extents, cache strides and output spans checked.
     // The caller exclusively owns the engine until this command finishes.
-    if !unsafe {
+    let ok = unsafe {
         oxe_moe_probe(
             source.as_ptr(),
             arena.base(),
@@ -345,7 +387,11 @@ pub(super) fn prompt(
             seconds.as_mut_ptr(),
             &m,
         )
-    } {
+    };
+    if let Some(payload) = cb.panic {
+        std::panic::resume_unwind(payload);
+    }
+    if !ok {
         return None;
     }
     eprintln!("oxe Metal: resident MiniCPM5 prompt, {} rows", tokens.len());

@@ -2491,6 +2491,19 @@ fn format_qwen4_arith_id(
     )
 }
 
+fn qwen4_metal_tag(kv_v_q4: bool, profile: bool) -> String {
+    let layout = if kv_v_q4 { "q80k_q40v" } else { "q80k_q80v" };
+    format!(" prefill=metal-qsa-wy-grouped-v8:{layout}:profile={profile}")
+}
+
+#[test]
+fn qwen4_metal_identity_separates_layout_and_profile() {
+    let tag = qwen4_metal_tag(false, false);
+    assert!(!tag.is_empty());
+    assert_ne!(tag, qwen4_metal_tag(true, false));
+    assert_ne!(tag, qwen4_metal_tag(false, true));
+}
+
 fn format_qwen4_state_id_prefix(
     context: usize,
     threads: usize,
@@ -2578,8 +2591,21 @@ pub struct Qwen4Engine {
     sam_scope_new_turn: bool,
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn release_metal_scratch() {
+    if qwen4exp::qwen4_experts::metal_qwen_enabled() {
+        unsafe extern "C" {
+            fn fg_metal_chain_release();
+        }
+        // SAFETY: synchronized global buffer pools, no engine pointers.
+        unsafe { fg_metal_chain_release() };
+    }
+}
+
 impl Drop for Qwen4Engine {
     fn drop(&mut self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        release_metal_scratch();
         if let Some(exp) = &mut self._experts {
             // Stop and join the background pre-warm thread before clearing handles or dropping ctx.
             exp.stop_prewarm();
@@ -2667,6 +2693,14 @@ impl Qwen4Engine {
         ctx.set_expert_async(true);
         if qwen4exp::qwen4_experts::Qwen4Experts::prewarm_enabled_from_env() {
             qwen4exp::qwen4_experts::Qwen4Experts::start_background_prewarm(&mut exp);
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if qwen4exp::qwen4_experts::metal_qwen_enabled() {
+            unsafe extern "C" {
+                fn fg_metal_chain_prepare();
+            }
+            // SAFETY: only initializes process-owned, mutex-protected pipelines.
+            unsafe { fg_metal_chain_prepare() };
         }
         Ok(exp)
     }
@@ -3146,6 +3180,9 @@ impl Qwen4Engine {
         // at >= 90% residency, zero-barrier FG_FUSE_COMB is faster.
         let overlap_shexp = experts.as_ref().is_some_and(|e| e.quota_per_layer < 230);
         let profile_graph = std::env::var("OXE_QWEN4_PROFILE").as_deref() == Ok("1");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let profile_graph =
+            profile_graph || std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
         let graph_options = FgOptions {
             shexp_first: i32::from(overlap_shexp),
             batch_min_tokens: if experts.is_some() { 1 } else { 0 },
@@ -3171,17 +3208,31 @@ impl Qwen4Engine {
         #[cfg(not(feature = "flash-npu"))]
         let (qsa_attn_tag, w4a8_moe_active, w8a8_dense_tag) = ("qsa-off", false, "off");
         let has_mtp = usize::from(mtp.is_some());
-        let state_id = weights.files.iter().try_fold(
-            format_qwen4_state_id_prefix(
-                context,
-                threads,
-                threads_batch,
-                has_mtp,
-                kv_v_q4,
-                w4a8_moe_active,
-                w8a8_dense_tag,
-            ),
-            |mut id, shard| {
+        let prefix = format_qwen4_state_id_prefix(
+            context,
+            threads,
+            threads_batch,
+            has_mtp,
+            kv_v_q4,
+            w4a8_moe_active,
+            w8a8_dense_tag,
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let metal = qwen4exp::qwen4_experts::metal_qwen_enabled();
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let metal = false;
+        let tag = if metal {
+            let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
+            qwen4_metal_tag(kv_v_q4, profile)
+        } else {
+            String::new()
+        };
+        // Admission compares the tail of the identity with the live shard
+        // metadata on wake, so the backend tag belongs before all shards.
+        let state_id = weights
+            .files
+            .iter()
+            .try_fold(prefix + &tag, |mut id, shard| {
                 let m = shard.file().metadata().ok()?;
                 use std::fmt::Write as _;
                 write!(
@@ -3195,8 +3246,7 @@ impl Qwen4Engine {
                 )
                 .ok()?;
                 Some(id)
-            },
-        );
+            });
         let arith_id = format_qwen4_arith_id(
             effective_npu_mode,
             gpu_mode,
@@ -3204,7 +3254,7 @@ impl Qwen4Engine {
             qsa_attn_tag,
             w4a8_moe_active,
             w8a8_dense_tag,
-        );
+        ) + &tag;
         if spec_depth > 0 && mtp.is_none() && dflash2.is_none() {
             qwen4exp::mtp_graph::set_verify_cache(true);
             eprintln!(
@@ -3730,13 +3780,18 @@ impl Qwen4Engine {
             let tap_dim = df.model.tap_dim();
             if n_cap > 0 && taps.len() == n_cap * tap_dim {
                 let tap_start = cur_pos + tokens.len() - n_cap;
-                let (eff_taps, eff_start, eff_n) = slice_dflash_prompt_tail(
-                    taps,
-                    tap_start,
-                    n_cap,
-                    tap_dim,
-                    df.model.cfg.sliding_window,
-                );
+                let window = df.model.cfg.sliding_window;
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let window = if cur_pos == 0 && qwen4exp::qwen4_experts::metal_qwen_enabled() {
+                    // Bound the first neural draft's deferred projection. This
+                    // changes only proposals. Target KV and the verified path
+                    // retain every row, and the draft ring grows normally.
+                    window.min(512)
+                } else {
+                    window
+                };
+                let (eff_taps, eff_start, eff_n) =
+                    slice_dflash_prompt_tail(taps, tap_start, n_cap, tap_dim, window);
                 // Zero-TTFT deferred DFlash2 prompt-tail injection: memcpy only the trailing
                 // `min(n_cap, sliding_window)` taps now (0.0 ms neural projection on Token #1);
                 // `draft_tree_block` / `draft_block` flushes `pending_taps` on Token #2!
@@ -5794,6 +5849,8 @@ impl Engine for Qwen4Engine {
         Ok(())
     }
     fn release_accelerators(&mut self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        release_metal_scratch();
         #[cfg(feature = "flash-npu")]
         {
             // Tear down in strict reverse dependency order so Hexagon FastRPC CDSP PDs close
@@ -5947,6 +6004,13 @@ impl Engine for Qwen4Engine {
         self.observe_workspace_sam(&tokens);
         Ok(())
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn strict_resident_prompt(&self, rows: usize) -> bool {
+        self.ctx.pos() == 0
+            && (128..=6144).contains(&rows)
+            && qwen4exp::qwen4_experts::metal_qwen_enabled()
+    }
+
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         self.repair = None;
         self.extent = None;

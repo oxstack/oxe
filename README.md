@@ -1,6 +1,6 @@
 # oxe · Multi-Silicon Local AI Engine
 
-Run a coding assistant on Snapdragon X Linux or Apple Silicon with macOS or Linux. **On M4 Pro, a cold Qwen4 edit finished in 4.97 s with oxe strict versus 6.14 s with llama.cpp Metal.** [See the timed requests](docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md)
+Run a coding assistant on Snapdragon X Linux or Apple Silicon with macOS or Linux. In the M4 Pro preview, oxe strict processed a 3,942-token MiniCPM5 prompt at **960.4 tok/s** versus **836.5 tok/s** for llama.cpp Metal. [Wave 4A results](https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md)
 
 [Install](#quick-start) · [Compare four chips](#multi-silicon-benchmarks) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md)
 
@@ -16,21 +16,21 @@ curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh
 - **macOS 15+ arm64** · The native macos-15 workflow builds the Sigstore-attested `darwin-aarch64` archive with static OpenMP and no Homebrew runtime dependencies. Use the foreground command printed by the installer. It includes the model path, port 8090 and both speed aliases.
 - Place a matching draft beside your GGUF for automatic speculation. Check available aliases with `curl -fsS http://127.0.0.1:8090/v1/models`.
 
-## What's new in oxe v0.7.0
+## Serving paths
 
 | Platform | Serving path | Engineering notes |
 |---|---|---|
 | Snapdragon X · Linux | Oryon ARM64 assembly and 45 TOPS Hexagon v73 HMX NPU prefill | [Zero-SDK Open LLVM](docs/lab-notes/ZERO-SDK-OPEN-LLVM-HEXAGON.md) and [live Rust Hexagon JIT tile tests](docs/lab-notes/MAGIC1-LIVE-RUST-HEXAGON-HMX-JIT.md) |
-| Apple Silicon · macOS | Native ARM64 CPU with eligible SME2 acceleration | [Static libomp](docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md) and [experimental Metal resident graphs](docs/lab-notes/MOONSHOT-MTPLX-SLAYER-P2.md) |
+| Apple Silicon · macOS | v0.7.1 preview · Resident Metal prefill by default for eligible MiniCPM5 and Nanbeige prompts, opt-in for Qwen4 | [Wave 4A](https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md) · [v0.7.0 CPU with eligible SME2](docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md) |
 | Apple Silicon · Linux | ARM64 assembly with performance cores for decode | [Pure-Rust direct SPIR-V 1.6 JIT](docs/lab-notes/MOONSHOT-SPIRV-JIT-V2.md) runs separately from strict inference |
 
 Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Codex CLI `wire_api = "responses"`), `/v1/images/generations` and `/v1/images/edits` routes. In the v0.7.1 preview, [`oxe serve`](docs/SERVE.md#endpoints) adds experimental Fish speech at `/v1/audio/speech`, WebSocket sessions at `/v1/realtime` and fixture-only `/v1/audio/transcriptions`. Inspect the catalog and resident state at `/props` or `/_local/status`.
 
 ## Multi-silicon benchmarks
 
-**v0.7.0 preview · tok/s · higher is faster.** The default strict mode reached **700.9 tok/s** on a whole MiniCPM5 prompt and **216.8 tok/s** decoding a repeated edit on X Elite. On M4 Pro, Qwen4 strict decoded cold edits at **3.43×** and warm edits at **3.74×** the Metal rate. Prompt processing can reverse the result.
+**v0.7.0 Linux results · v0.7.1 macOS preview.** The default strict mode reached **700.9 tok/s** on a whole MiniCPM5 prompt and **216.8 tok/s** decoding a repeated edit on X Elite. In the [v0.7.0 M4 Pro CPU comparison](https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md), Qwen4 strict decoded cold edits at **3.43×** and warm edits at **3.74×** the Metal rate. Prompt processing can reverse the result.
 
-Each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold starts with an empty session. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
+On Snapdragon X and M2 Linux, each speed is one server observation in tok/s. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold starts with an empty session. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
 
 MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 BF16 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. Strict is the lossless default. Greedy checks compare response text with plain oxe on the same build. They establish neither logit equality nor cross-engine parity. `:fast` and `:turbo` can change output and can be slower. Prefill always stays strict.
 
@@ -58,9 +58,41 @@ Linux · Preview build 329009e. Strict matched 194/194 controls including batch 
 | Qwen4 · cold edit | **92.1** | 104.1 | 108.5 | 16.7 |
 | Qwen4 · warm edit | **105.5** | 121.6 | 122.5 | 11.1 |
 
-### [Apple M4 Pro · macOS](https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md) · 48 GiB
+### Apple M4 Pro · macOS · v0.7.1 preview
 
-CPU with eligible SME2 · 15/15 strict matches. Metal led every summary prefill. Qwen4 cold edits finished in 4.97 s on oxe versus 6.14 s on Metal. Metal finished cold MiniCPM5 and Nanbeige edits first.
+**[Wave 4A preview · 0730963](https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.md) · [HTTP measurements and hashes](https://github.com/oxstack/oxe/blob/0730963cb4c55b2a744d521077452cdcb7bbabe2/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE4.json)**
+
+Apple M4 Pro (8P + 4E, 48 GiB), macOS 27.2.1 arm64. Each oxe result is the median for that metric across five strict HTTP passes (`fast44`) against one llama.cpp Metal run at `a4b2f3b` with identical weights and request hashes. The release build used Flash, a 16,384-token context, temperature zero and `OXE_METAL=auto`. Both `OXE_METAL_RESIDENT` and `OXE_METAL_PREFILL` were unset.
+
+**MiniCPM5 and Nanbeige** use strict resident Metal V3 prefill by default for eligible cold prompts on macOS Apple Silicon. Unsupported prompts fall back to CPU. Set `OXE_METAL_RESIDENT=0` to disable resident prefill.
+
+**Qwen4 defaults to CPU prefill.** The preview measured the full 40-layer resident Metal V3 path with `OXE_METAL_QWEN_PREFILL=1` and prewarmed experts. Decode runs on CPU.
+
+Each pair shows **oxe strict / llama.cpp Metal**. oxe led all four uncached summary prefills. The shorter MiniCPM5 summary still took 11 ms longer overall. Cold edits start fresh. Warm edits repeat the input with caching enabled, so the remaining prompt lengths differ by engine.
+
+| Workload | Input → output | Prefill (tok/s) | Decode (tok/s) | HTTP wall (ms) |
+|---|---:|---:|---:|---:|
+| MiniCPM5 summary | 2,129 → 64 | 962.6 / 894.9 | 71.9 / 87.5 | 3,117 / 3,106 |
+| MiniCPM5 summary | 3,942 → 64 | 960.4 / 836.5 | 86.2 / 84.1 | 4,847 / 5,467 |
+| Qwen4 summary · opt-in | 5,548 → 64 | 665.1 / 561.8 | 61.8 / 42.0 | 9,361 / 11,383 |
+| Nanbeige summary | 2,414 → 64 | 372.4 / 349.6 | 37.8 / 33.4 | 8,178 / 8,799 |
+| MiniCPM5 cold edit | 983 → 192 | 917.5 / 934.0 | 152.0 / 93.6 | 2,356 / 3,095 |
+| MiniCPM5 warm edit | 983 → 192 | — | 217.0 / 92.3 | 886 / 2,084 |
+| Qwen4 cold edit · opt-in | 985 → 192 | 551.1 / 576.0 | 136.9 / 42.7 | 3,173 / 6,189 |
+| Qwen4 warm edit · opt-in | 985 → 192 | — | 162.8 / 43.4 | 1,182 / 4,454 |
+| Nanbeige cold edit | 1,066 → 192 | 371.8 / 371.1 | 56.1 / 35.0 | 6,290 / 8,331 |
+| Nanbeige warm edit | 1,066 → 192 | — | 92.4 / 35.1 | 2,080 / 5,481 |
+
+**Qwen4 trade-off.** The 5,548-token summary took 9,361 vs 11,383 ms end to end. The cached 985-token edit finished **3.77× faster** than llama.cpp Metal (1,182 vs 4,454 ms for 192 output tokens). In a separate single oxe CPU control with both offloads disabled, summary prefill reached 259.8 tok/s and decode reached 69.5 tok/s versus 61.8 after Metal prefill. The continuations differed, which can change draft acceptance. Warm-edit responses matched across backends, with decode at 166.2 tok/s for the CPU control versus 162.8 after Metal prefill.
+
+**Strict checks.** All 16 greedy speculative responses matched plain oxe on the same backend and repeated exactly. Checks covered request and response hashes, finish reason and token usage. Sampled speculation was untested. Across 64 forced predictions per summary, finite full-vocabulary logits from the final resident paths had lower mean KL divergence than oxe CPU against both independent FP32 and llama.cpp Metal references on these prompts.
+
+<details>
+<summary>Historical v0.7.0 M4 Pro CPU results · tok/s</summary>
+
+[Apple M4 Pro · macOS](https://github.com/oxstack/oxe/blob/de25d5eb8a5e79d64f965830d5edd4d14f6322a0/docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md) · 48 GiB
+
+With eligible SME2, 15/15 strict responses matched plain oxe. In this CPU run, llama.cpp Metal led all summary prefills. Qwen4 cold edits finished in 4.97 s on oxe versus 6.14 s on Metal. Metal finished cold MiniCPM5 and Nanbeige edits first.
 
 | Workload | oxe strict | :fast | :turbo | llama.cpp CPU | llama.cpp Metal |
 |---|---:|---:|---:|---:|---:|
@@ -68,6 +100,8 @@ CPU with eligible SME2 · 15/15 strict matches. Metal led every summary prefill.
 | MiniCPM5 · warm edit | **207.1** | 175.4 | 170.2 | 71.4 | 93.1 |
 | Qwen4 · cold edit | **147.9** | 150.7 | 163.0 | 41.6 | 43.1 |
 | Qwen4 · warm edit | **160.2** | 162.7 | 167.7 | 42.0 | 42.8 |
+
+</details>
 
 ### [Apple M2 · Linux](https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md) · 16 GiB
 
@@ -144,7 +178,7 @@ The server uses performance cores for decode and verification and all allowed
 cores for prompt segments of at least 64 tokens. Use
 `--oxe-cpus 4,5,6,7` on the tested M2 to pin a single team or add
 `--oxe-prefill-cpus 0,1,2,3,4,5,6,7` for a separate prompt team. CPU attention
-is the Apple default because forced Vulkan attention changed greedy output.
+is the Apple Linux default because forced Vulkan attention changed greedy output.
 
 > **Recommended companion draft GGUFs (auto-discovered when placed beside your model, or pass `--draft-model`):**
 > - **`Qwen4-35B-A3B` (`UD-Q4_K_S`)**: pair with `Qwen4-35B-A3B-DFlash2-BF16.gguf` (`Tree-DFlash2 + SAM-15 + WorkspaceSam + TokenRecycler/Ouroboros`, auto-discovered, skips `blk.40` MTP to save ~593 MiB RAM) + `--oxe-npu-prefill device --ubatch-size 2048`.

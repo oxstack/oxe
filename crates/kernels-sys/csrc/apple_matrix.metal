@@ -12,6 +12,22 @@ using PanelMatrix = simdgroup_half8x8;
 // Keep scales in float until the final conversion to the matrix operand.
 inline Panel4 unpack4(device const uchar *w, uint q, uint n, uint k, uint stride) {
     uint r = n % 8, j = k % 256 / 8;
+#ifdef QWEN_GROUPED
+    if (q == 17) {
+        ushort4 bits=*(device const ushort4 *)(w+(n*stride+k)*2);
+        return Panel4(as_type<float4>(uint4(bits)<<16));
+    }
+    if (q == 23) {
+        // block_lut4_r4 stores rows 0/1 in low nibbles and 2/3 in high.
+        constexpr char lut[] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+        w += (n/4*(stride/256)+k/256)*560;
+        uint sub = j/4;
+        float scale = ((device const float *)w)[n%4]*char(w[16+sub*4+n%4]);
+        uchar4 codes = *(device const uchar4 *)(w+48+sub*64+j%4*16+n%2*8+k%8);
+        codes = (codes >> (n/2%2*4)) & 15;
+        return Panel4(scale*float4(lut[codes.x],lut[codes.y],lut[codes.z],lut[codes.w]));
+    }
+#endif
     if (q == 8) {
         w += (n / 4 * (stride / 32) + k / 32) * 136;
         return Panel4(float(((device const half *)w)[n%4]) *
@@ -27,7 +43,7 @@ inline Panel4 unpack4(device const uchar *w, uint q, uint n, uint k, uint stride
         // the Q4-style nibbles. Each bit selects a 32-element sub-block.
         device const uchar *stripe = w + 128 + j%4*64 + r*8 + k%8;
         uchar4 lo = *(device const uchar4 *)(stripe + (q == 5 ? 256 : 0) + j/8*256);
-        uchar4 code = (lo >> (j/4%2*4)) & 15;
+        uchar4 code = as_type<uchar4>((as_type<uint>(lo) >> (j/4%2*4)) & 0x0f0f0f0fu);
         if (q == 5) {
             uchar4 hi = *(device const uchar4 *)stripe;
             code |= ((hi >> (j/4)) & 1) << 4;
@@ -37,43 +53,86 @@ inline Panel4 unpack4(device const uchar *w, uint q, uint n, uint k, uint stride
     }
     uchar4 lo = *(device const uchar4 *)(w+k%8+144+(j/16*8+j%8)*64+r*8);
     uchar4 hi = *(device const uchar4 *)(w+k%8+1168+(j/16*4+j%4)*64+r*8);
-    uchar4 code = ((lo >> (j/8%2*4)) & 15) | (((hi >> (j/4%4*2)) & 3)<<4);
+    uchar4 code = as_type<uchar4>(((as_type<uint>(lo) >> (j/8%2*4)) & 0x0f0f0f0fu) | (((as_type<uint>(hi) >> (j/4%4*2)) & 0x03030303u)<<4));
     return Panel4((d*char(w[16+j/2*8+r]))*(float4(code)-32.f));
 }
 
 // Four SIMD groups share a 64x32 panel of each operand. Each group owns
 // 32x32 outputs, with FP32 accumulators persistent across the K loop.
+template<uint U=4>
 inline void matrix_tile(device const uchar *w, device const float *x, device float *y,
                         uint4 p, uint2 tile, uint tid, uint input,
                         threadgroup PanelScalar *a, threadgroup PanelScalar *b) {
     uint m = tile.y*64, n = tile.x*64;
-    uint i = tid/64*32, j = tid/32%2*32;
-    simdgroup_float8x8 c[4][4];
-    for (uint u=0; u<4; ++u)
+    uint i = tid/64*(8*U), j = tid/32%2*32;
+    simdgroup_float8x8 c[U][4];
+    for (uint u=0; u<U; ++u)
         for (uint v=0; v<4; ++v)
             c[u][v] = make_filled_simdgroup_matrix<float,8,8>(0.f);
     for (uint k=0; k<p.y; k+=32) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Issue both device reads before waiting for the previous panel.
+        // The barrier protects threadgroup storage only.
+        Panel4 weights[4], acts[4];
         uint col = tid%2*16;
-        for (uint h=0; h<16; h+=4) {
-            *(threadgroup Panel4 *)(a+tid*16+h) = input < p.w ?
-                Panel4(*(device const float4 *)(x+input*p.y+k+col+h)) : Panel4(0);
-            *(threadgroup Panel4 *)(b+tid*16+h) = unpack4(w,p.x,n+tid/2,k+col+h,p.y);
+        for (uint h=0; h<4; ++h) {
+            acts[h] = tid<U*32 && input < p.w ? Panel4(*(device const float4 *)(x+input*p.y+k+col+h*4)) : Panel4(0);
+        }
+#ifdef RESIDENT_PANEL
+        // The packed Q4_K panel shares a scale and minimum across
+        // both eight-code stripes. Load each stripe as one aligned pair.
+        if (p.x == 4) {
+            uint row = n + tid/2;
+            uint r = row%8;
+            uint section = k/32%8;
+            device const uchar *block = w+(row/8*(p.y/256)+k/256)*1152;
+            device const uchar *scales = block+32+section*12+r%4;
+            uint scale = r<4 ? scales[0]&63 : (scales[8]&15) | ((scales[0]>>6)<<4);
+            uint bias = r<4 ? scales[4]&63 : (scales[8]>>4) | ((scales[4]>>6)<<4);
+            float d = float(((device const half *)block)[r])*scale;
+            float m = float(((device const half *)block)[8+r])*bias;
+            device const uchar *stripe = block+128+section/2*256+r*8+tid%2*128;
+            for(uint j=0;j<2;++j) {
+                uint2 bits = *(device const uint2 *)(stripe+j*64);
+                bits = (bits >> (section%2*4)) & 0x0f0f0f0f;
+                weights[j*2] = Panel4(float4(as_type<uchar4>(bits.x))*d-m);
+                weights[j*2+1] = Panel4(float4(as_type<uchar4>(bits.y))*d-m);
+            }
+        } else
+#endif
+        {
+            for (uint h=0; h<4; ++h) {
+#ifdef RESIDENT_PANEL
+                if (p.x == 16)
+                    weights[h] = *(device const Panel4 *)((device const PanelScalar *)w+n*p.y+k*64+tid*16+h*4);
+                else
+#endif
+                    weights[h] = unpack4(w,p.x,n+tid/2,k+col+h*4,p.y);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint h=0; h<4; ++h) {
+            // Four 64x8 slabs make each 8x8 fragment contiguous.
+            uint offset = (col+h*4)/8*512+tid/2*8+h%2*4;
+            *(threadgroup Panel4 *)(a+offset) = acts[h];
+            *(threadgroup Panel4 *)(b+offset) = weights[h];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
         for (uint t=0; t<32; t+=8) {
-            PanelMatrix l[4], r[4];
-            for (uint u=0; u<4; ++u) {
-                simdgroup_load(l[u],a+(i+8*u)*32+t,32);
-                simdgroup_load(r[u],b+(j+8*u)*32+t,32,ulong2(0),true);
+            PanelMatrix l[U], r[4];
+            for (uint u=0; u<U; ++u) {
+                simdgroup_load(l[u],a+(i+8*u)*8+t*64,8);
             }
-            for (uint u=0; u<4; ++u)
+            for (uint u=0; u<4; ++u) {
+                simdgroup_load(r[u],b+(j+8*u)*8+t*64,8,ulong2(0),true);
+            }
+            for (uint u=0; u<U; ++u)
                 for (uint v=0; v<4; ++v)
                     simdgroup_multiply_accumulate(c[u][v],l[u],r[v],c[u][v]);
         }
     }
     // Output allocations round up to 64 rows. Consumers read only p.w.
-    for (uint u=0; u<4; ++u)
+    for (uint u=0; u<U; ++u)
         for (uint v=0; v<4; ++v)
             simdgroup_store(c[u][v],y+(m+i+8*u)*p.z+n+j+8*v,p.z);
 }
@@ -84,6 +143,51 @@ kernel void matrix_panel(device const uchar *w, device const float *x, device fl
     threadgroup PanelScalar a[2048], b[2048];
     matrix_tile(w, x, y, p, tile, tid, tile.y*64+tid/2, a, b);
 }
+
+// Cold prompt graphs bind a fixed format per projection. Specialize the
+// unpack before entering the K loop and retain the generic probe entry.
+#ifdef RESIDENT_PANEL
+template<uint Q>
+kernel void resident_matrix(device const uchar *w, device const float *x, device float *y,
+                            constant uint4 &p, uint2 tile [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup PanelScalar a[2048], b[2048];
+    matrix_tile(w, x, y, uint4(Q,p.yzw), tile, tid, tile.y*64+tid/2, a, b);
+}
+
+#define PANEL(Q) template [[host_name("panel" #Q)]] kernel void resident_matrix<Q>(device const uchar *, device const float *, device float *, constant uint4 &, uint2, uint);
+PANEL(4)
+PANEL(6)
+PANEL(8)
+PANEL(16)
+#ifdef QWEN_GROUPED
+PANEL(17)
+#endif
+
+// Expand once per dense projection into a single reusable 64x32-tiled
+// buffer. Unpacked values have exactly the same rounding as matrix_tile.
+#ifdef QWEN_GROUPED
+kernel void expand8(device const uchar *w, device Panel4 *out, constant uint4 &p,
+                    uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint n = tile.x*64, k = tile.y*32;
+    for (uint h=0; h<4; ++h)
+        out[(n*p.y+k*64)/4+tid*4+h] = unpack4(w,8,n+tid/2,k+tid%2*16+h*4,p.y);
+}
+#endif
+kernel void expand6(device const uchar *w, device Panel4 *out, constant uint4 &p,
+                    uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint n = tile.x*64, k = tile.y*32;
+    for (uint h=0; h<4; ++h)
+        out[(n*p.y+k*64)/4+tid*4+h] = unpack4(w,6,n+tid/2,k+tid%2*16+h*4,p.y);
+}
+kernel void expand4(device const uchar *w, device Panel4 *out, constant uint4 &p,
+                    uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint n = tile.x*64, k = tile.y*32;
+    for (uint h=0; h<4; ++h)
+        out[(n*p.y+k*64)/4+tid*4+h] = unpack4(w,4,n+tid/2,k+tid%2*16+h*4,p.y);
+}
+#undef PANEL
+#endif
 
 // One descriptor per group of up to 64 routes to the same expert.
 // Gather activations directly, without duplicating input rows on the CPU.

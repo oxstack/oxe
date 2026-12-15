@@ -9,6 +9,9 @@
   - Greedy speculative decoding (`DFlash2`, `DSpark`, `SAM-15`, `WorkspaceSam`, `Ouroboros`, `TokenRecycler`) must never alter the verified target token on `:strict`.
   - Sampled speculative decoding (`T > 0`) must preserve the exact target distribution via Leviathan rejection sampling (`min(1, p_target/q_draft)` + normalized residual resample).
   - Prompt prefill always runs under `FastMode::Strict`, even on `:fast` / `:turbo` requests.
+  - On Apple Silicon macOS, resident Metal prefill with FP32 accumulation is a strict backend. Check speculative outputs against plain decoding on the same backend, including replay and cache isolation. Assess cross-backend rounding using finite full-vocabulary logits and KL against independent FP32 and llama.cpp Metal references. CPU top-1 agreement alone cannot establish accuracy.
+  - Keep CPU and resident prefill identities distinct in disk state and prefix keys, including the KV layout. Require the numerical, exactness, isolation and live performance gates before enabling a model by default.
+- **Apple Silicon strict prefill on macOS** uses FP32 accumulation in the supported resident Metal graphs. Verify lossless speculation against plain decoding with the same backend, KV layout and prompt schedule. Compare full logits to independent FP32 and llama.cpp references for numerical quality. Differences in CPU top-1 alone do not establish which backend is more accurate. Keep persisted state separate by backend and preserve the CPU tail boundaries after a reusable system anchor.
 - **`fast_taint_pos` isolation:**
   - Switching `:fast` / `:turbo` -> `:strict` on the same resident engine must clamp prefix reuse to `<= fast_taint_pos`, never leaking fast-decoded KV into strict completions.
   - Disk `StateStore` / `PrefixStore` must never persist KV past `fast_taint_pos`.

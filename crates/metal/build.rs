@@ -1,6 +1,10 @@
 fn main() {
     if std::env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin") {
         cc::Build::new()
+            .define(
+                "PROFILE_ENV",
+                Some(format!("\"{}\"", "OXE_METAL_RESIDENT_PROFILE").as_str()),
+            )
             .cpp(true)
             .flag("-std=c++17")
             .flag("-fobjc-arc")
@@ -8,8 +12,10 @@ fn main() {
             .file("src/moe.mm")
             .compile("oxe_graph");
         println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=Accelerate");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rerun-if-changed=src/graph.mm");
+        println!("cargo:rerun-if-changed=src/profile.h");
         println!("cargo:rerun-if-changed=src/moe.mm");
     }
 }
