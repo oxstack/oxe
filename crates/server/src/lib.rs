@@ -2,6 +2,7 @@
 //! [`engine::Engine`] trait (real engine: crates/model once M2 lands; [`engine::StubEngine`]
 //! until then). See archived docs/lab-notes/SERVER.md.
 
+pub mod anthropic;
 pub mod api;
 pub mod batch;
 pub mod cache;

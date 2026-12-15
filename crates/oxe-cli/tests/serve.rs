@@ -71,6 +71,25 @@ class Handler(BaseHTTPRequestHandler):
                 "x-oxe-mode": self.headers.get("X-Oxe-Mode"),
                 "x-oxe-session": self.headers.get("X-Oxe-Session"),
             }) + "\n")
+        if self.path.startswith("/v1/messages"):
+            req = json.loads(body)
+            if self.headers.get("x-api-key"):
+                return self.reply(400, b'{}')
+            if self.path == "/v1/messages/count_tokens":
+                return self.reply(200, b'{"input_tokens":12}')
+            if "max_tokens" not in req:
+                return self.reply(400, b'{"type":"error","error":{"type":"invalid_request_error","message":"missing max_tokens"}}')
+            if not req.get("stream"):
+                return self.reply(200, json.dumps({"type":"message","model":alias,"content":req["messages"][-1]["content"]}).encode())
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for event in ("message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"):
+                self.chunk(("event: " + event + "\ndata: " + json.dumps({"type":event}) + "\n\n").encode())
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
         if self.path not in ("/v1/chat/completions", "/v1/completions"):
             return self.reply(404, b'{}')
         req = json.loads(body)
@@ -1009,4 +1028,73 @@ fn run_interrupt_during_stream_reaps_the_temporary_engine() {
     kill(Pid::from_raw(run.child.id() as i32), Signal::SIGINT).unwrap();
     assert!(run.wait_exit(Duration::from_secs(15)).unwrap().success());
     assert!(reaped(pid));
+}
+
+#[test]
+fn anthropic_routes_preserve_body_and_worker_events() {
+    let fixture = Fixture::new(&[("tiny", ""), ("other", "")]);
+    let file = fixture.root.join("keys");
+    std::fs::write(&file, "local-only\n").unwrap();
+    let mut cmd = fixture.command();
+    cmd.arg("--api-key-file").arg(file);
+    let _serve = fixture.start_command(cmd);
+    let post = |suffix: &str, body: &Value, status: u16| {
+        let mut r = agent()
+            .post(format!(
+                "http://127.0.0.1:{}/v1/messages{suffix}",
+                fixture.listen
+            ))
+            .header("x-api-key", "local-only")
+            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-beta", "prompt-caching-2024-07-31")
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .unwrap();
+        assert_eq!(r.status().as_u16(), status);
+        r.body_mut().read_to_string().unwrap()
+    };
+    let parse = |s: String| serde_json::from_str::<Value>(&s).unwrap();
+    assert_eq!(
+        parse(post("", &json!({}), 400))["error"]["type"],
+        "invalid_request_error"
+    );
+    assert_eq!(
+        parse(post("", &json!({"model":"missing","max_tokens":2}), 404))["error"]["type"],
+        "not_found_error"
+    );
+    let mut body = json!({"model":"other","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"ok"},{"type":"tool_use","name":"lookup","id":"one","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"one","content":"done"}]}]});
+    assert_eq!(
+        parse(post("/count_tokens", &body, 200)),
+        json!({"input_tokens":12})
+    );
+    assert_eq!(
+        parse(post("", &body, 400))["error"]["type"],
+        "invalid_request_error"
+    );
+    body["max_tokens"] = 10.into();
+    let reply = parse(post("", &body, 200));
+    assert_eq!(reply["model"], "other");
+    assert_eq!(reply["content"], body["messages"][2]["content"]);
+    let log = std::fs::read_to_string(fixture.marker("other", ".log")).unwrap();
+    assert!(log.contains("/v1/messages/count_tokens\n"));
+    assert!(log.contains(&body.to_string()));
+    body["model"] = "tiny".into();
+    body["stream"] = true.into();
+    let s = post("", &body, 200);
+    assert_eq!(
+        s.lines()
+            .filter_map(|l| l.strip_prefix("event: "))
+            .collect::<Vec<_>>(),
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert!(std::fs::read_to_string(fixture.marker("tiny", ".log"))
+        .unwrap()
+        .contains(&body.to_string()));
 }

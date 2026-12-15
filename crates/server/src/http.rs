@@ -392,12 +392,20 @@ async fn answer<E: Engine>(
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
+    let error = |code, msg: &str| {
+        let body = if crate::anthropic::is_messages(&path) {
+            crate::anthropic::error(code, msg)
+        } else {
+            crate::api::error_json(code, msg)
+        };
+        json_resp(code, &body)
+    };
     if let Err((code, msg)) = access.check(&method, &path, req.headers()) {
-        return json_resp(code, &crate::api::error_json(code, msg));
+        return error(code, msg);
     }
     let _admission = if method == "POST" {
         let Some(guard) = Admission::enter() else {
-            return json_resp(503, &crate::api::error_json(503, "server updating"));
+            return error(503, "server updating");
         };
         Some(guard)
     } else {
@@ -438,7 +446,7 @@ async fn answer<E: Engine>(
     // LAN share: the controller's state policy for a request from another device
     let ephemeral = match state_policy(req.headers()) {
         Ok(e) => e,
-        Err(msg) => return json_resp(400, &crate::api::error_json(400, msg)),
+        Err(msg) => return error(400, msg),
     };
     // CACHE-PERFECT: the controller's session hint (a hint, never a cache key)
     let session = req
@@ -481,13 +489,14 @@ async fn answer<E: Engine>(
                 | "/v1/completions"
                 | "/v1/chat/completions"
                 | "/chat/completions"
+                | "/v1/messages"
                 | "/v1/responses"
                 | "/responses"
         ))
     .then(|| crate::memo::request(req.headers(), &path, &query, local_loopback));
     let body = match collect(req.into_body(), capacity).await {
         Ok(b) => b,
-        Err(e) => return json_resp(400, &crate::api::error_json(400, &e)),
+        Err(e) => return error(400, &e),
     };
     if method == "POST" && (path == "/v1/chat/completions" || path == "/completion") {
         if let Some(reply) = try_handle_json_schema_request(
