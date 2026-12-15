@@ -3780,13 +3780,18 @@ impl Qwen4Engine {
             let tap_dim = df.model.tap_dim();
             if n_cap > 0 && taps.len() == n_cap * tap_dim {
                 let tap_start = cur_pos + tokens.len() - n_cap;
-                let (eff_taps, eff_start, eff_n) = slice_dflash_prompt_tail(
-                    taps,
-                    tap_start,
-                    n_cap,
-                    tap_dim,
-                    df.model.cfg.sliding_window,
-                );
+                let window = df.model.cfg.sliding_window;
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                let window = if cur_pos == 0 && qwen4exp::qwen4_experts::metal_qwen_enabled() {
+                    // Bound the first neural draft's deferred projection. This
+                    // changes only proposals. Target KV and the verified path
+                    // retain every row, and the draft ring grows normally.
+                    window.min(512)
+                } else {
+                    window
+                };
+                let (eff_taps, eff_start, eff_n) =
+                    slice_dflash_prompt_tail(taps, tap_start, n_cap, tap_dim, window);
                 // Zero-TTFT deferred DFlash2 prompt-tail injection: memcpy only the trailing
                 // `min(n_cap, sliding_window)` taps now (0.0 ms neural projection on Token #1);
                 // `draft_tree_block` / `draft_block` flushes `pending_taps` on Token #2!
