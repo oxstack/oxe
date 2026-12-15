@@ -1146,7 +1146,7 @@ impl Pf {
             } else {
                 0
             }),
-            rope: Sb::new(ub * d.head_dim),
+            rope: Sb::new(ub * d.head_dim * (1 + usize::from(d.is_gemma()))),
             router: Sb::new(ub * d.n_expert),
             probs: Sb::new(ub * d.n_expert),
             ids: Sb::new(ub * ku),
@@ -2961,6 +2961,18 @@ impl<'a> Engine<'a> {
         // SAFETY: no run in flight.
         unsafe {
             for t in 0..n {
+                if d.transformer.is_some() {
+                    let hd = d.head_dim;
+                    self.transformer_rope(p0 + t, false, pf.rope.s(t * hd..(t + 1) * hd));
+                    if d.is_gemma() {
+                        self.transformer_rope(
+                            p0 + t,
+                            true,
+                            pf.rope.s((pf.ub + t) * hd..(pf.ub + t + 1) * hd),
+                        );
+                    }
+                    continue;
+                }
                 ffi::oxe_mrope_cache_init(
                     (p0 + t) as i64,
                     d.rope_sections.as_ptr(),
@@ -2970,7 +2982,7 @@ impl<'a> Engine<'a> {
                     d.rope_freq_base,
                     1.0,
                     0.0,
-                    1.0,
+                    d.rope_attn_factor,
                     32.0,
                     1.0,
                     d.n_ctx_train as i32,
@@ -3050,7 +3062,9 @@ impl<'a> Engine<'a> {
             let r = self.ws.get(self.plan.embd);
             let row = self.ws.embedding_row(self.plan, toks[t] as usize);
             // SAFETY: row t of x is owned by this thread in this step.
-            kernels_sys::dequantize_row(r.qtype(), row, unsafe { pf.x.s(t * de..(t + 1) * de) });
+            let x = unsafe { pf.x.s(t * de..(t + 1) * de) };
+            kernels_sys::dequantize_row(r.qtype(), row, x);
+            d.scale_embedding(x);
         }
         self.bar(ctx, pf, PH_EMBED);
         let nl = d.n_layer;
@@ -3269,7 +3283,8 @@ impl<'a> Engine<'a> {
             return false;
         }
         let d = &self.plan.desc;
-        kernels_sys::fused::enabled()
+        !d.is_gemma()
+            && kernels_sys::fused::enabled()
             && l + 1 < d.n_layer
             && n.is_multiple_of(4)
             && matches!(&self.plan.layers[l].ffn,Ffn::Dense(f)
@@ -3834,7 +3849,10 @@ impl<'a> Engine<'a> {
     fn metal_dense(ops: &[Dense], n: usize, cols: usize) -> bool {
         use kernels_sys::metal::{execute, Projection};
         let full = n - n % 4;
-        let mut outputs: Vec<_> = ops.iter().map(|_| vec![0f32; full * cols]).collect();
+        let mut outputs: Vec<_> = ops
+            .iter()
+            .map(|op| vec![0f32; full * cols.min(op.w.rows)])
+            .collect();
         // SAFETY: same live packed rows and activation ranges as dense_unit.
         // Ticket zero exclusively owns the reserved prefixes. Staging
         // preserves strided destinations and possible residual aliases.
@@ -3844,6 +3862,7 @@ impl<'a> Engine<'a> {
                 .zip(&mut outputs)
                 .map(|(op, y)| {
                     let w = &op.w;
+                    let cols = cols.min(w.rows);
                     let q = w.qtype();
                     Projection {
                         q,
@@ -3867,6 +3886,7 @@ impl<'a> Engine<'a> {
             }
             for (op, y) in ops.iter().zip(outputs) {
                 let w = &op.w;
+                let cols = cols.min(w.rows);
                 let q = w.qtype();
                 for t in 0..n {
                     let dst = op.out.add(t * op.os);
@@ -3897,6 +3917,32 @@ impl<'a> Engine<'a> {
     fn pf_dense(&self, pf: &Pf, ts: &mut PfThread, ops: &[Dense], n: usize) {
         let ctr = step_ctr(pf, ts);
         let next = || ctr.fetch_add(1, Relaxed);
+        #[cfg(all(
+            test,
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(feature = "f32-reference")
+        ))]
+        let probe = self.test_metal.is_some() && (4..=512).contains(&n);
+        #[cfg(all(
+            not(test),
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(feature = "f32-reference")
+        ))]
+        let probe = false;
+        // All projections of a conventional transformer group can use Metal
+        // when the complete group fits the executor's staging budget. Keep
+        // normalization, KV writes and residuals on the normal CPU schedule.
+        #[cfg(all(
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(feature = "f32-reference")
+        ))]
+        let whole = probe
+            || (self.plan.desc.transformer.is_some()
+                && kernels_sys::metal::prefill()
+                && (128..=4096).contains(&n));
         // Ticket zero owns a column prefix of each projection in the group.
         // Peers compute disjoint suffixes while Metal runs. All workers
         // advance step_ctr and meet at the caller's normal phase barrier.
@@ -3905,8 +3951,9 @@ impl<'a> Engine<'a> {
             target_arch = "aarch64",
             not(feature = "f32-reference")
         ))]
-        if (((kernels_sys::metal::forced() || kernels_sys::sme::forced())
-            && (64..=512).contains(&n))
+        if (whole
+            || ((kernels_sys::metal::forced() || kernels_sys::sme::forced())
+                && (64..=512).contains(&n))
             || (kernels_sys::metal::prefill()
                 && (128..=4096).contains(&n)
                 && ops.iter().any(|op| op.w.rows >= 2048)
@@ -3928,11 +3975,35 @@ impl<'a> Engine<'a> {
                 ) && op.w.n_expert == 1
                     && op.w.k <= 16384
                     && op.cu == CU
-                    && op.w.rows >= CU
+                    && (op.w.rows >= CU || whole)
                     && op.w.rows <= 16384
             })
         {
             let units = ops.iter().map(|op| op.units()).sum::<usize>();
+            if whole
+                && ops
+                    .iter()
+                    .map(|op| (op.w.qtype().act().bytes(op.w.k) + 4 * op.w.rows) * n)
+                    .sum::<usize>()
+                    <= 64 << 20
+            {
+                if next() == 0 {
+                    let cols = ops.iter().map(|op| op.w.rows).max().unwrap();
+                    if Self::metal_dense(ops, n, cols) {
+                        #[cfg(test)]
+                        if let Some(count) = &self.test_metal {
+                            count.fetch_add(1, Relaxed);
+                        }
+                    } else {
+                        for op in ops {
+                            for start in (0..op.w.rows).step_by(CU) {
+                                self.dense_unit(op, n, start, (start + CU).min(op.w.rows));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             let prefix = if kernels_sys::sme::forced() {
                 1
             } else if kernels_sys::metal::prefill() {
@@ -4973,7 +5044,7 @@ impl<'a> Engine<'a> {
             }
         }
         self.bar(ctx, pf, phq);
-        let residual = if self.defer_residual(l, n) {
+        let residual = if self.plan.residual_norms[l][0].is_some() || self.defer_residual(l, n) {
             std::ptr::null()
         } else {
             pf.x.p(0)
@@ -4981,6 +5052,21 @@ impl<'a> Engine<'a> {
         let op = self.dense(pf, n, wout, pf.o.p(0), pf.x1.p(0), de, residual);
         self.pf_dense(pf, ts, &[op], n);
         self.bar(ctx, pf, phd);
+        if let Some(id) = self.plan.residual_norms[l][0] {
+            for t in share(pf, ts, n, 1, ctx.tid) {
+                // SAFETY: projections complete, each worker owns whole rows.
+                unsafe {
+                    let r = t * de..(t + 1) * de;
+                    let y = pf.x1.s(r.clone());
+                    let norm = pf.xn.s(r.clone());
+                    ops::rms_norm_mul(y, self.w(id).f32_slice(), norm, self.plan.desc.rms_eps);
+                    for ((v, x), skip) in y.iter_mut().zip(norm).zip(pf.x.s(r)) {
+                        *v = *x + *skip;
+                    }
+                }
+            }
+            self.bar(ctx, pf, phd);
+        }
         if self.trace.is_some() && ctx.tid == 0 {
             // SAFETY: complete after the barrier.
             unsafe { self.ptr(l, "attn_residual", n * de, 0, pf.x1.s(0..n * de)) };
@@ -5408,7 +5494,17 @@ impl<'a> Engine<'a> {
             // SAFETY: token t's rows (q16, K/V cache at pos) are owned by this thread; the rope
             // cache is read-only during the run.
             unsafe {
-                let cache = pf.rope.s(t * hd..(t + 1) * hd);
+                let r = if d.is_gemma() && d.window(l) > 0 {
+                    pf.ub + t
+                } else {
+                    t
+                };
+                let cache = pf.rope.s(r * hd..(r + 1) * hd);
+                if d.transformer.is_some() {
+                    self.add_bias(l, 0, 0, pf.qkv.s(t * att_w..(t + 1) * att_w));
+                    self.add_bias(l, 1, 0, pf.kr.s(t * kvw..(t + 1) * kvw));
+                    self.add_bias(l, 2, 0, pf.vr.s(t * kvw..(t + 1) * kvw));
+                }
                 for h in 0..nh {
                     let src = if gate.is_some() || !d.has_attn_gate {
                         pf.qkv.s(t * att_w + h * hd..t * att_w + (h + 1) * hd)
@@ -5530,6 +5626,10 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        // V bias is applied by token owners above. Publish it before the transpose repartitions rows.
+        if self.plan.biases[l][2].is_some() && !self.kv.packed_v() {
+            self.bar(ctx, pf, PH_ATT_PROJ_DENSE);
+        }
         // V^T cache write in 32-position cache-line blocks (NEON 8×8 FP32->FP16 transpose on aarch64).
         if !self.kv.packed_v() {
             #[cfg(feature = "f32-reference")]
@@ -5595,7 +5695,10 @@ impl<'a> Engine<'a> {
         //     (vec_dot_f16 K^T q over positions <= pos, softmax over n_kv with the mask,
         //     probabilities to f16, vec_dot_f16 with V^T over n_kv)
         let n_kv = padded_n_kv(p0 + n - 1, self.n_ctx);
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = d
+            .transformer
+            .as_ref()
+            .map_or_else(|| 1.0 / (hd as f32).sqrt(), |t| t.attention_scale);
         #[cfg(feature = "f32-reference")]
         if let Some(reference) = &self.f32_reference {
             // Full f32 K/Q/V/probabilities. qf already holds normalized, roped
@@ -5921,7 +6024,8 @@ impl<'a> Engine<'a> {
         // (`pf.cap` under fa2: PFA_MIN_KV or the auto cutoff; pf.fa2 implies f16 KV, no trace, no
         // f32 reference); the rest stays on today's kernels
         let fa2 = pf.fa2 && padded_n_kv(p0 + n - 1, self.n_ctx) > pf.cap;
-        let can_cpu_tiled = fa2 || (self.attn_tiled && !trace) || self.kv.any8();
+        let can_cpu_tiled =
+            !d.custom_attention() && (fa2 || (self.attn_tiled && !trace) || self.kv.any8());
         // Adreno Vulkan Dense GQA FlashAttention-2 (`OXE_VK_ATTN=1|auto|0`) with cooperative
         // multi-threaded staging, fused `attn_gate * sigmoid` epilogue, and strictly lossless
         // hybrid Adreno GPU (`0..gpu_kvh`) + Oryon CPU (`gpu_kvh..nkv`) KV-head split when
@@ -5932,59 +6036,60 @@ impl<'a> Engine<'a> {
         let test_vk_ov = test_vk_attn_override(self as *const Self as usize);
         #[cfg(not(test))]
         let test_vk_ov: Option<()> = None;
-        let vk_split = if !trace && matches!(self.kv, KvType::F16 | KvType::KV8) {
-            #[cfg(test)]
-            let resolved = match test_vk_ov {
-                Some(TestVkAttnOverride::Off) => None,
-                Some(TestVkAttnOverride::GpuKvh(g)) => {
-                    if g == nkv {
-                        Some(VkSplitPlan::FullGpu)
-                    } else if g > 0 && g < nkv && can_cpu_tiled {
-                        Some(VkSplitPlan::HeadSplit { gpu_kvh: g })
-                    } else {
-                        None
+        let vk_split =
+            if !d.custom_attention() && !trace && matches!(self.kv, KvType::F16 | KvType::KV8) {
+                #[cfg(test)]
+                let resolved = match test_vk_ov {
+                    Some(TestVkAttnOverride::Off) => None,
+                    Some(TestVkAttnOverride::GpuKvh(g)) => {
+                        if g == nkv {
+                            Some(VkSplitPlan::FullGpu)
+                        } else if g > 0 && g < nkv && can_cpu_tiled {
+                            Some(VkSplitPlan::HeadSplit { gpu_kvh: g })
+                        } else {
+                            None
+                        }
                     }
-                }
-                Some(TestVkAttnOverride::TokenSplit(q_gpu)) => {
-                    if q_gpu == n {
-                        Some(VkSplitPlan::FullGpu)
-                    } else if q_gpu > 0 && q_gpu < n && can_cpu_tiled {
-                        Some(VkSplitPlan::TokenSplit { q_gpu })
-                    } else {
-                        None
+                    Some(TestVkAttnOverride::TokenSplit(q_gpu)) => {
+                        if q_gpu == n {
+                            Some(VkSplitPlan::FullGpu)
+                        } else if q_gpu > 0 && q_gpu < n && can_cpu_tiled {
+                            Some(VkSplitPlan::TokenSplit { q_gpu })
+                        } else {
+                            None
+                        }
                     }
-                }
-                None => single_batch_vk_split(
-                    vk_mode,
-                    vk_allow_auto,
-                    can_cpu_tiled,
-                    hd,
-                    group,
-                    nkv,
-                    n,
-                    p0,
-                    pf.nth,
-                ),
+                    None => single_batch_vk_split(
+                        vk_mode,
+                        vk_allow_auto,
+                        can_cpu_tiled,
+                        hd,
+                        group,
+                        nkv,
+                        n,
+                        p0,
+                        pf.nth,
+                    ),
+                };
+                #[cfg(not(test))]
+                let resolved = {
+                    let _ = test_vk_ov;
+                    single_batch_vk_split(
+                        vk_mode,
+                        vk_allow_auto,
+                        can_cpu_tiled,
+                        hd,
+                        group,
+                        nkv,
+                        n,
+                        p0,
+                        pf.nth,
+                    )
+                };
+                resolved
+            } else {
+                None
             };
-            #[cfg(not(test))]
-            let resolved = {
-                let _ = test_vk_ov;
-                single_batch_vk_split(
-                    vk_mode,
-                    vk_allow_auto,
-                    can_cpu_tiled,
-                    hd,
-                    group,
-                    nkv,
-                    n,
-                    p0,
-                    pf.nth,
-                )
-            };
-            resolved
-        } else {
-            None
-        };
         if let Some(split_plan) = vk_split {
             let is_q8 = matches!(self.kv, KvType::KV8);
             let (q_gpu, gpu_kvh) = match split_plan {
@@ -6346,6 +6451,8 @@ impl<'a> Engine<'a> {
                         ts.wp.as_mut_ptr(),
                         ts.p16.as_mut_ptr(),
                         ts.aout.as_mut_ptr(),
+                        d.window(l).min(i32::MAX as usize) as i32,
+                        d.transformer.as_ref().map_or(0., |t| t.attention_cap),
                     );
                     if trace {
                         self.ptr(
@@ -7007,7 +7114,7 @@ impl<'a> Engine<'a> {
                                     let (a, b) = (t_npu + 4 * g, (t_npu + 4 * g + 4).min(n));
                                     unsafe {
                                         for t in a..b {
-                                            ops::swiglu(
+                                            d.activate(
                                                 pf.shg.s(t * ff..(t + 1) * ff),
                                                 pf.shu.s(t * ff..(t + 1) * ff),
                                                 pf.shh.s(t * ff..(t + 1) * ff),
@@ -7134,7 +7241,7 @@ impl<'a> Engine<'a> {
                                 let (a, b) = (4 * g, (4 * g + 4).min(t_npu));
                                 unsafe {
                                     for t in a..b {
-                                        ops::swiglu(
+                                        d.activate(
                                             pf.shg.s(t * ff..(t + 1) * ff),
                                             pf.shu.s(t * ff..(t + 1) * ff),
                                             pf.shh.s(t * ff..(t + 1) * ff),
@@ -7432,7 +7539,7 @@ impl<'a> Engine<'a> {
         #[cfg(not(feature = "npu-prefill"))]
         let (npu_down, t_npu_d, _chunk_d) = (false, 0usize, 0usize);
 
-        let pack_down = self.only_q8k(&wd) && kernels_sys::fused::enabled();
+        let pack_down = !d.is_gemma() && self.only_q8k(&wd) && kernels_sys::fused::enabled();
         let full = n - n % 4;
         for g in share(pf, ts, n.div_ceil(4), 1, tid) {
             let (a, b) = (4 * g, (4 * g + 4).min(n));
@@ -7443,7 +7550,7 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 for t in a..b {
-                    ops::swiglu(
+                    d.activate(
                         pf.shg.s(t * ff..(t + 1) * ff),
                         pf.shu.s(t * ff..(t + 1) * ff),
                         pf.shh.s(t * ff..(t + 1) * ff),
@@ -7534,7 +7641,11 @@ impl<'a> Engine<'a> {
                 pf.shh.p(0),
                 pf.x.p(rows.r0 * de),
                 de,
-                pf.x1.p(rows.r0 * de),
+                if self.plan.residual_norms[l][1].is_some() {
+                    std::ptr::null()
+                } else {
+                    pf.x1.p(rows.r0 * de)
+                },
             );
             let down = Dense {
                 act: if at.is_some() {
@@ -7556,7 +7667,11 @@ impl<'a> Engine<'a> {
                 pf.shh.p(0),
                 pf.x.p(rows.r0 * de),
                 de,
-                pf.x1.p(rows.r0 * de),
+                if self.plan.residual_norms[l][1].is_some() {
+                    std::ptr::null()
+                } else {
+                    pf.x1.p(rows.r0 * de)
+                },
             );
             let down = Dense {
                 act: if at.is_some() {
@@ -7567,6 +7682,21 @@ impl<'a> Engine<'a> {
                 ..down
             };
             self.pf_dense(pf, ts, &[down], n);
+            self.bar(ctx, pf, PH_MOE_SUM_RESIDUAL);
+        }
+        if let Some(id) = self.plan.residual_norms[l][1] {
+            for t in share(pf, ts, n, 1, tid) {
+                // SAFETY: the down projection is complete and rows are disjoint.
+                unsafe {
+                    let r = (rows.r0 + t) * de..(rows.r0 + t + 1) * de;
+                    let y = pf.x.s(r.clone());
+                    let norm = pf.xn.s(t * de..(t + 1) * de);
+                    ops::rms_norm_mul(y, self.w(id).f32_slice(), norm, d.rms_eps);
+                    for ((v, x), skip) in y.iter_mut().zip(norm).zip(pf.x1.s(r)) {
+                        *v = *x + *skip;
+                    }
+                }
+            }
             self.bar(ctx, pf, PH_MOE_SUM_RESIDUAL);
         }
         if self.trace.is_some() {
@@ -7688,14 +7818,15 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")]
         if !trace && rows.r0 == 0 {
             if let Some(npu) = self.npu_prefill.as_ref() {
-                let shared_ov = npu.shared_overlap(
-                    [
-                        self.ws.get(lt.gate_shexp).ptr,
-                        self.ws.get(lt.up_shexp).ptr,
-                        self.ws.get(lt.down_shexp).ptr,
-                    ],
-                    n,
-                );
+                let shared_ov = ffs > 0
+                    && npu.shared_overlap(
+                        [
+                            self.ws.get(lt.gate_shexp).ptr,
+                            self.ws.get(lt.up_shexp).ptr,
+                            self.ws.get(lt.down_shexp).ptr,
+                        ],
+                        n,
+                    );
                 if !shared_ov && n >= npu.min_rows() && n <= npu.max_rows() {
                     if let Some(meta) = npu.moe_layer_meta(l) {
                         self.pf_moe_npu_single(ctx, pf, ts, l, n, meta);
@@ -7729,7 +7860,8 @@ impl<'a> Engine<'a> {
             self.dense(pf, n, lt.up_shexp, xn, pf.shu.p(0), ffs, std::ptr::null()),
         ];
         #[cfg(feature = "npu-prefill")]
-        let shared_overlap = !trace
+        let shared_overlap = ffs > 0
+            && !trace
             && self.npu_prefill.as_ref().is_some_and(|p| {
                 p.shared_overlap(
                     [
@@ -7742,7 +7874,16 @@ impl<'a> Engine<'a> {
             });
         #[cfg(not(feature = "npu-prefill"))]
         let shared_overlap = false;
-        self.pf_dense(pf, ts, if shared_overlap { &ops[..1] } else { &ops }, n);
+        self.pf_dense(
+            pf,
+            ts,
+            if ffs == 0 || shared_overlap {
+                &ops[..1]
+            } else {
+                &ops
+            },
+            n,
+        );
         if let Some(sg_tid) = lt.shexp_gate {
             let gs = self.ws.get(sg_tid).f32_slice();
             for t in share(pf, ts, n, 8, tid) {
@@ -7762,7 +7903,8 @@ impl<'a> Engine<'a> {
         }
         self.bar(ctx, pf, PH_MOE_ROUTER_SHARED);
 
-        let pack_shared = !shared_overlap
+        let pack_shared = ffs > 0
+            && !shared_overlap
             && self.only_q8k(self.ws.get(lt.down_shexp))
             && kernels_sys::fused::enabled();
         // [3] routing per token; shared expert swiglu + its down activations
@@ -7813,7 +7955,7 @@ impl<'a> Engine<'a> {
                         *x *= sc;
                     }
                 }
-                if !shared_overlap && !pack_shared {
+                if ffs > 0 && !shared_overlap && !pack_shared {
                     ops::swiglu(
                         pf.shg.s(t * ffs..(t + 1) * ffs),
                         pf.shu.s(t * ffs..(t + 1) * ffs),
@@ -7829,7 +7971,7 @@ impl<'a> Engine<'a> {
         } else {
             Some(wds.qtype().act())
         };
-        if let Some(at) = sh_at.filter(|_| !shared_overlap) {
+        if let Some(at) = sh_at.filter(|_| ffs > 0 && !shared_overlap) {
             // shared down activations: forward_mul_mat layout over the n rows of shh
             let rb = at.bytes(ffs);
             let full = n - n % 4;
@@ -7994,7 +8136,13 @@ impl<'a> Engine<'a> {
         {
             let ctr = step_ctr(pf, ts);
             let next = || ctr.fetch_add(1, Relaxed);
-            let shared_units = if shared_overlap { 1 } else { sd.units() };
+            let shared_units = if ffs == 0 {
+                0
+            } else if shared_overlap {
+                1
+            } else {
+                sd.units()
+            };
             let total = nu + shared_units;
             loop {
                 let u = next();
@@ -8158,7 +8306,9 @@ impl<'a> Engine<'a> {
                     .count();
                 if active_k == 0 {
                     for c in 0..de {
-                        let s = if lt.shexp_gate.is_some() {
+                        let s = if ffs == 0 {
+                            0.
+                        } else if lt.shexp_gate.is_some() {
                             sdn[c] * sg
                         } else {
                             sdn[c]
@@ -8172,7 +8322,9 @@ impl<'a> Engine<'a> {
                             let p = dn[j * ds + c] * w[j];
                             m += p;
                         }
-                        let s = if lt.shexp_gate.is_some() {
+                        let s = if ffs == 0 {
+                            0.
+                        } else if lt.shexp_gate.is_some() {
                             sdn[c] * sg
                         } else {
                             sdn[c]
@@ -10131,6 +10283,18 @@ impl<'a> Engine<'a> {
         let d = &self.plan.desc;
         let lt = self.plan.layers[l].moe();
         let (de, ffs, tid) = (d.n_embd, d.ff_shexp, ctx.tid);
+        if ffs == 0 {
+            // The combination kernel consumes a shared contribution on every
+            // row, including when the routed waves fall back to CPU.
+            for i in split(n_sub, tid, pf.nth) {
+                let start = (t_off + i) * de;
+                // SAFETY: disjoint rows, published at the caller's barrier.
+                unsafe {
+                    pf.sdn.s(start..start + de).fill(0.);
+                }
+            }
+            return;
+        }
         let ats = self.acts_of(&[lt.gate_shexp, lt.up_shexp]);
         for &at in &ats {
             let buf = self.act_buf(pf, at);
@@ -16353,6 +16517,7 @@ impl<'a> Engine<'a> {
                     )
                 }
             };
+            d.cap_logits(out);
             // Prefill seeds from the first row even for -inf or NaN.
             if best.1 == u32::MAX {
                 best = (out[0], r0 as u32);
@@ -17727,7 +17892,7 @@ mod tests {
                         d.rope_freq_base,
                         1.0,
                         0.0,
-                        1.0,
+                        d.rope_attn_factor,
                         32.0,
                         1.0,
                         d.n_ctx_train as i32,

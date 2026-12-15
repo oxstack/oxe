@@ -230,6 +230,12 @@ fn minicpm5_pre_tokenizer_splits_digits_and_ignores_merges() {
     // ignore_merges = true: whole pre-tokens "abc" and "123" match directly in vocab
     assert_eq!(tok.encode("abc", false, false), vec![9]);
     assert_eq!(tok.encode("1234", false, false), vec![4, 3]);
+    let mut llama = md;
+    llama.insert("tokenizer.ggml.pre".into(), Meta::Str("llama-bpe".into()));
+    let bpe = Tokenizer::from_metadata(&llama).unwrap();
+    assert_eq!(bpe.pre_type(), PreType::Llama3);
+    assert!(bpe.add_bos);
+    assert_eq!(bpe.encode("abc1234", false, false), vec![9, 4, 3]);
 }
 
 #[test]

@@ -472,6 +472,8 @@ fn attn_tiled_matches_attn_head() {
                     wp.as_mut_ptr(),
                     ref_p16[h * n_ctx..].as_mut_ptr(),
                     ref_out[h * hd..].as_mut_ptr(),
+                    0,
+                    0.,
                 );
             }
         }

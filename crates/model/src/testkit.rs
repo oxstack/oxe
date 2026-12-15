@@ -564,3 +564,170 @@ pub fn mini_minicpm5_mixed_model(path: &std::path::Path) {
     }
     w.write(path);
 }
+
+/// Two-layer GQA fixtures with quantized matrices and nonconstant learned norms.
+pub fn transformer_fixture(
+    path: &std::path::Path,
+    arch: &str,
+    tied: bool,
+    moe: bool,
+    windowed: bool,
+) {
+    transformer_writer(arch, tied, moe, windowed).write(path);
+}
+
+pub(crate) fn transformer_writer(arch: &str, tied: bool, moe: bool, windowed: bool) -> GgufWriter {
+    let mut w = GgufWriter {
+        kv: vec![],
+        n_kv: 0,
+        tensors: vec![],
+    };
+    w.str("general.architecture", arch);
+    // A tiny independent SPM vocabulary also makes the fixtures usable in
+    // end-to-end admission and chat-template smoke tests.
+    w.str("tokenizer.ggml.model", "llama");
+    w.str(
+        "tokenizer.chat_template",
+        "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}",
+    );
+    w.u32("tokenizer.ggml.bos_token_id", 1);
+    w.u32("tokenizer.ggml.eos_token_id", 2);
+    w.u32("tokenizer.ggml.unknown_token_id", 0);
+    w.bool("tokenizer.ggml.add_bos_token", false);
+    let mut words = vec!["<unk>".to_owned(), "<s>".into(), "</s>".into(), "▁".into()];
+    words.extend(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567"
+            .chars()
+            .map(|c| c.to_string()),
+    );
+    assert_eq!(words.len(), 64);
+    w.key("tokenizer.ggml.tokens", 9);
+    w.kv.extend(8u32.to_le_bytes());
+    w.kv.extend(64u64.to_le_bytes());
+    for word in words {
+        w.kv.extend((word.len() as u64).to_le_bytes());
+        w.kv.extend(word.as_bytes());
+    }
+    let mut types = [1; 64];
+    types[..3].copy_from_slice(&[2, 3, 3]);
+    w.arr_i32("tokenizer.ggml.token_type", &types);
+    w.key("tokenizer.ggml.scores", 9);
+    w.kv.extend(6u32.to_le_bytes());
+    w.kv.extend(64u64.to_le_bytes());
+    w.kv.extend([0u8; 64 * 4]);
+    for (key, value) in [
+        ("block_count", 2),
+        ("context_length", 512),
+        ("embedding_length", 32),
+        ("attention.head_count", 2),
+        ("attention.head_count_kv", 1),
+        ("attention.key_length", 16),
+        ("attention.value_length", 16),
+        ("rope.dimension_count", 16),
+        ("feed_forward_length", 256),
+        ("vocab_size", 64),
+    ] {
+        w.u32(&format!("{arch}.{key}"), value);
+    }
+    w.f32(&format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5);
+    w.f32(&format!("{arch}.rope.freq_base"), 10000.);
+    if moe {
+        for (k, v) in [
+            ("expert_count", 3),
+            ("expert_used_count", 2),
+            ("expert_feed_forward_length", 256),
+        ] {
+            w.u32(&format!("{arch}.{k}"), v);
+        }
+    }
+    let gemma = arch.starts_with("gemma");
+    if gemma || windowed {
+        w.u32(&format!("{arch}.attention.sliding_window"), 4);
+    }
+    if arch == "gemma3" {
+        w.u32("gemma3.attention.sliding_window_pattern", 2);
+        w.f32("gemma3.rope.freq_base_swa", 5000.);
+    }
+    if arch == "gemma2" {
+        w.f32("gemma2.attn_logit_softcapping", 2.);
+        w.f32("gemma2.final_logit_softcapping", 3.);
+    }
+    if arch == "llama" && !tied && !moe {
+        w.str("llama.rope.scaling.type", "linear");
+        w.f32("llama.rope.scaling.factor", 2.);
+    }
+    let mut add = |name: &str, shape: &[u64]| {
+        let vector = shape.len() == 1 || name.ends_with("gate_inp.weight");
+        let seed = 12347 * (w.tensors.len() as u64 + 1);
+        w.tensor(
+            name,
+            shape,
+            if vector {
+                GgmlType::F32
+            } else {
+                GgmlType::Q8_0
+            },
+            seed,
+        );
+        let data = &mut w.tensors.last_mut().unwrap().3;
+        if name.ends_with("norm.weight") {
+            for x in data.as_chunks_mut::<4>().0 {
+                let v = f32::from_le_bytes(*x);
+                x.copy_from_slice(&(1. + v).to_le_bytes());
+            }
+        }
+        if !vector {
+            for block in data.as_chunks_mut::<34>().0 {
+                block[..2].copy_from_slice(&0x1400u16.to_le_bytes());
+            }
+        }
+    };
+    add("token_embd.weight", &[32, 64]);
+    if !tied {
+        add("output.weight", &[32, 64]);
+    }
+    add("output_norm.weight", &[32]);
+    for l in 0..2 {
+        let mut t = |name: &str, shape: &[u64]| add(&format!("blk.{l}.{name}"), shape);
+        for name in ["attn_norm.weight", "ffn_norm.weight"] {
+            t(name, &[32]);
+        }
+        if gemma {
+            for name in ["post_attention_norm.weight", "post_ffw_norm.weight"] {
+                t(name, &[32]);
+            }
+        }
+        if matches!(arch, "qwen3" | "qwen3moe" | "gemma3") {
+            for name in ["attn_q_norm.weight", "attn_k_norm.weight"] {
+                t(name, &[16]);
+            }
+        }
+        if arch == "phi3" {
+            t("attn_qkv.weight", &[32, 64]);
+        } else {
+            for (name, n) in [("q", 32), ("k", 16), ("v", 16)] {
+                t(&format!("attn_{name}.weight"), &[32, n]);
+                if arch == "qwen2" {
+                    t(&format!("attn_{name}.bias"), &[n]);
+                }
+            }
+        }
+        t("attn_output.weight", &[32, 32]);
+        if moe {
+            t("ffn_gate_inp.weight", &[32, 3]);
+            for name in ["gate", "up"] {
+                t(&format!("ffn_{name}_exps.weight"), &[32, 256, 3]);
+            }
+            t("ffn_down_exps.weight", &[256, 32, 3]);
+        } else {
+            if arch == "phi3" {
+                t("ffn_up.weight", &[32, 512]);
+            } else {
+                t("ffn_gate.weight", &[32, 256]);
+                t("ffn_up.weight", &[32, 256]);
+            }
+            t("ffn_down.weight", &[256, 32]);
+        }
+    }
+    w
+}

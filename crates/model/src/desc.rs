@@ -1,7 +1,4 @@
-//! `ModelDesc`: the qwen35moe architecture (and its dense sibling `qwen35`) read from GGUF
-//! metadata and the tensor table.
-//! Nothing here is hard-coded per model; the hot loop only sees these numbers.
-
+//! Transformer geometry and execution features derived from GGUF.
 use gguf::{GgmlType, Header, TensorInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,11 +7,28 @@ pub enum Arch {
     Qwen35,
     MiniCpm5Moe,
     Nanbeige,
+    Llama,
+    Mixtral,
+    Qwen2,
+    Qwen3,
+    Qwen3moe,
+    Gemma2,
+    Gemma3,
+    Phi3,
 }
 
 impl Arch {
     pub fn parse(s: &str) -> Option<Arch> {
         match s {
+            "llama" => Some(Self::Llama),
+            "mixtral" => Some(Self::Mixtral),
+            "qwen2" => Some(Self::Qwen2),
+            "qwen3" => Some(Self::Qwen3),
+            "qwen3moe" => Some(Self::Qwen3moe),
+            "gemma2" => Some(Self::Gemma2),
+            "gemma3" => Some(Self::Gemma3),
+            "phi3" => Some(Self::Phi3),
+
             "qwen35moe" => Some(Arch::Qwen35Moe),
             "qwen35" => Some(Arch::Qwen35),
             "minicpm5_moe" => Some(Arch::MiniCpm5Moe),
@@ -24,6 +38,15 @@ impl Arch {
     }
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Llama => "llama",
+            Self::Mixtral => "mixtral",
+            Self::Qwen2 => "qwen2",
+            Self::Qwen3 => "qwen3",
+            Self::Qwen3moe => "qwen3moe",
+            Self::Gemma2 => "gemma2",
+            Self::Gemma3 => "gemma3",
+            Self::Phi3 => "phi3",
+
             Arch::Qwen35Moe => "qwen35moe",
             Arch::Qwen35 => "qwen35",
             Arch::MiniCpm5Moe => "minicpm5_moe",
@@ -57,7 +80,22 @@ pub enum ExpertGating {
 }
 
 #[derive(Clone, Debug)]
+pub struct Transformer {
+    pub window: usize,
+    pub local_layers: Vec<bool>,
+    pub attention_scale: f32,
+    pub local_base: f32,
+    pub attention_cap: f32,
+    pub final_cap: f32,
+    pub gemma: bool,
+    pub scaling: String,
+    pub factor: f32,
+    pub original_ctx: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct ModelDesc {
+    pub transformer: Option<Transformer>,
     pub arch: String,
     /// Target layers (MTP / nextn layers excluded).
     pub n_layer: usize,
@@ -86,6 +124,7 @@ pub struct ModelDesc {
     /// RoPE: rotated dims (`rope.dimension_count`), base, M-RoPE sections, IMRoPE flag, training context.
     pub n_rot: usize,
     pub rope_freq_base: f32,
+    pub rope_attn_factor: f32,
     pub rope_sections: [i32; 4],
     pub is_imrope: bool,
     pub n_ctx_train: usize,
@@ -120,10 +159,65 @@ pub struct ModelDesc {
     pub has_exp_probs_b: bool,
 }
 
-/// Architectures the engine runs: `qwen35moe`, its dense sibling `qwen35`, `minicpm5_moe`, and `nanbeige`.
-pub const ARCHES: [&str; 4] = ["qwen35moe", "qwen35", "minicpm5_moe", "nanbeige"];
+/// Accepted GGUF architecture names.
+pub const ARCHES: [&str; 12] = [
+    "llama",
+    "mixtral",
+    "qwen2",
+    "qwen3",
+    "qwen3moe",
+    "gemma2",
+    "gemma3",
+    "phi3",
+    "qwen35moe",
+    "qwen35",
+    "minicpm5_moe",
+    "nanbeige",
+];
 
 impl ModelDesc {
+    pub fn scale_embedding(&self, x: &mut [f32]) {
+        if self.is_gemma() {
+            let scale = (self.n_embd as f32).sqrt();
+            for v in x {
+                *v *= scale;
+            }
+        }
+    }
+    pub fn activate(&self, g: &[f32], u: &[f32], out: &mut [f32]) {
+        if self.is_gemma() {
+            for ((y, &x), &up) in out.iter_mut().zip(g).zip(u) {
+                *y = 0.5 * x * (1. + (0.7978846 * x * (1. + 0.044715 * x * x)).tanh()) * up;
+            }
+        } else {
+            kernels_sys::ops::swiglu(g, u, out);
+        }
+    }
+    pub fn is_gemma(&self) -> bool {
+        self.transformer.as_ref().is_some_and(|t| t.gemma)
+    }
+    pub fn window(&self, l: usize) -> usize {
+        let Some(t) = &self.transformer else { return 0 };
+        if t.local_layers[l] {
+            t.window
+        } else {
+            0
+        }
+    }
+    pub fn custom_attention(&self) -> bool {
+        self.transformer
+            .as_ref()
+            .is_some_and(|t| t.window > 0 || t.attention_cap > 0.)
+    }
+    pub fn cap_logits(&self, x: &mut [f32]) {
+        if let Some(t) = &self.transformer {
+            if t.final_cap > 0. {
+                for v in x {
+                    *v = t.final_cap * (*v / t.final_cap).tanh();
+                }
+            }
+        }
+    }
     /// Typed architecture kind.
     #[inline]
     pub fn arch_kind(&self) -> Arch {
@@ -199,10 +293,16 @@ impl ModelDesc {
             .ok_or("no general.architecture")?
             .to_string();
         if !ARCHES.contains(&arch.as_str()) {
-            return Err(format!(
-                "architecture {arch} is not supported (qwen35moe, qwen35, minicpm5_moe, or nanbeige only)"
-            ));
+            return Err(format!("architecture {arch} is not supported"));
         }
+        let rope_attn_factor = match h.get(&format!("{arch}.rope.scaling.attn_factor")) {
+            None => 1.,
+            Some(v) => v
+                .as_f64()
+                .map(|x| x as f32)
+                .filter(|x| x.is_finite() && *x > 0.)
+                .ok_or_else(|| format!("bad {arch}.rope.scaling.attn_factor"))?,
+        };
         let u = |k: &str| -> Result<usize, String> {
             h.get(&format!("{arch}.{k}"))
                 .and_then(|v| v.as_u64())
@@ -235,7 +335,193 @@ impl ModelDesc {
             .and_then(|v| v.as_f64())
             .ok_or("missing rms eps")? as f32;
         let output = h.tensor("output.weight").ok_or("no output.weight")?;
-        let d = if arch == "nanbeige" {
+        if output.shape.len() != 2 {
+            return Err("expected a matrix output head".into());
+        }
+        let d = if !matches!(
+            arch.as_str(),
+            "nanbeige" | "minicpm5_moe" | "qwen35" | "qwen35moe"
+        ) {
+            let n_layer = u("block_count")?;
+            let n_embd = u("embedding_length")?;
+            let n_head = u("attention.head_count")?;
+            let n_head_kv = u("attention.head_count_kv").unwrap_or(n_head);
+            let head_dim = u("attention.key_length")
+                .unwrap_or(n_embd.checked_div(n_head).ok_or("zero heads")?);
+            let n_rot = u("rope.dimension_count").unwrap_or(head_dim);
+            let n_ctx_train = u("context_length")?;
+            let n_vocab = output.shape[1] as usize;
+            if !(1..=1024).contains(&n_layer)
+                || !(1..=65536).contains(&n_embd)
+                || !(1..=1024).contains(&n_head)
+                || !(1..=1024).contains(&head_dim)
+                || n_head_kv > n_head
+                || n_rot == 0
+                || u("attention.value_length").unwrap_or(head_dim) != head_dim
+                || !(1..=1048576).contains(&n_vocab)
+                || output.shape[0] != n_embd as u64
+                || h.tensor("token_embd.weight")
+                    .is_none_or(|t| t.shape != output.shape)
+            {
+                return Err("invalid transformer geometry".into());
+            }
+            let get = |k: &str| h.get(&format!("{arch}.{k}"));
+            let float = |k: &str, default: f32| {
+                get(k)
+                    .and_then(|v| v.as_f64())
+                    .map_or(default, |v| v as f32)
+            };
+            let n_expert = u("expert_count").unwrap_or(0);
+            let moe = n_expert > 0;
+            let lead = u("leading_dense_block_count").unwrap_or(if moe { 0 } else { n_layer });
+            if n_expert > 1024
+                || lead > n_layer
+                || moe != (lead < n_layer)
+                || (!moe && matches!(arch.as_str(), "mixtral" | "qwen3moe"))
+            {
+                return Err("invalid MoE geometry".into());
+            }
+            let ff_dense = if lead > 0 {
+                u_or_uniform_arr("feed_forward_length")?
+            } else {
+                0
+            };
+            let ff_exp = if moe {
+                u_or_uniform_arr("expert_feed_forward_length")
+                    .or_else(|_| u_or_uniform_arr("feed_forward_length"))?
+            } else {
+                0
+            };
+            let ff_shexp = u("expert_shared_feed_forward_length").unwrap_or(
+                ff_exp
+                    .checked_mul(u("expert_shared_count").unwrap_or(0))
+                    .ok_or("shared width overflow")?,
+            );
+            if ff_dense.max(ff_exp).max(ff_shexp) > 262144 || (moe && ff_exp == 0) {
+                return Err("bad FFN width".into());
+            }
+            let rope_freq_base = float("rope.freq_base", 10000.);
+            let gemma = matches!(arch.as_str(), "gemma2" | "gemma3");
+            let scaling = get("rope.scaling.type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none")
+                .to_owned();
+            let factor = float("rope.scaling.factor", 1.);
+            if !matches!(
+                scaling.as_str(),
+                "none" | "linear" | "yarn" | "llama3" | "longrope"
+            ) || !factor.is_finite()
+                || factor <= 0.
+                || !rope_freq_base.is_finite()
+                || rope_freq_base <= 1.
+            {
+                return Err("unsupported RoPE scaling".into());
+            }
+            let pattern = "attention.sliding_window_pattern";
+            let local_layers = match get(pattern) {
+                Some(gguf::Value::Array(v)) if v.len() == n_layer => v
+                    .iter()
+                    .map(|x| {
+                        x.as_bool()
+                            .or_else(|| x.as_u64().map(|n| n != 0))
+                            .ok_or("bad sliding window pattern")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                Some(gguf::Value::Array(_)) => return Err("sliding window pattern length".into()),
+                _ => {
+                    let period = u(pattern).unwrap_or(match arch.as_str() {
+                        "gemma2" => 2,
+                        "gemma3" => 6,
+                        _ => 0,
+                    });
+                    (1..=n_layer)
+                        .map(|i| period == 0 || !i.is_multiple_of(period))
+                        .collect()
+                }
+            };
+            let scale_dim = if matches!((arch.as_str(), n_layer), ("gemma2", 46) | ("gemma3", 62)) {
+                n_embd / n_head
+            } else {
+                head_dim
+            };
+            let transformer = Some(Transformer {
+                window: u("attention.sliding_window").unwrap_or(if arch == "gemma2" {
+                    4096
+                } else {
+                    0
+                }),
+                local_layers,
+                attention_scale: 1. / (scale_dim as f32).sqrt(),
+                local_base: float(
+                    "rope.freq_base_swa",
+                    if arch == "gemma3" {
+                        10000.
+                    } else {
+                        rope_freq_base
+                    },
+                ),
+                attention_cap: float("attn_logit_softcapping", 0.),
+                final_cap: float("final_logit_softcapping", 0.),
+                gemma,
+                scaling,
+                factor,
+                original_ctx: u("rope.scaling.original_context_length").unwrap_or(n_ctx_train),
+            });
+            ModelDesc {
+                transformer,
+                n_layer,
+                n_embd,
+                n_vocab,
+                n_head,
+                n_head_kv,
+                head_dim,
+                n_expert,
+                n_expert_used: if moe { u("expert_used_count")? } else { 0 },
+                ff_dense,
+                ff_exp,
+                ff_shexp,
+                ssm_conv_kernel: 0,
+                ssm_d_state: 0,
+                ssm_n_kheads: 0,
+                ssm_n_vheads: 0,
+                ssm_d_inner: 0,
+                rms_eps: eps,
+                n_rot,
+                rope_freq_base,
+                rope_attn_factor,
+                rope_sections: [(n_rot / 2) as i32, 0, 0, 0],
+                is_imrope: false,
+                n_ctx_train,
+                layers: vec![LayerKind::Attention; n_layer],
+                ffn_layers: (0..n_layer)
+                    .map(|i| {
+                        if i < lead {
+                            FfnKind::Dense
+                        } else {
+                            FfnKind::Moe
+                        }
+                    })
+                    .collect(),
+                has_qk_norm: matches!(arch.as_str(), "qwen3" | "qwen3moe" | "gemma3"),
+                has_attn_gate: false,
+                attn_gate_separate: false,
+                rope_neox: !matches!(arch.as_str(), "llama" | "mixtral"),
+                n_blocks: n_layer,
+                num_loops: 1,
+                skip_loop_final_norm: true,
+                expert_gating: ExpertGating::Softmax,
+                expert_weights_norm: get("expert_weights_norm")
+                    .or_else(|| get("norm_top_k_prob"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                expert_weights_scale: float("expert_weights_scale", 1.),
+                has_shexp_gate: ff_shexp > 0
+                    && h.tensor(&format!("blk.{lead}.ffn_gate_inp_shexp.weight"))
+                        .is_some(),
+                has_exp_probs_b: false,
+                arch,
+            }
+        } else if arch == "nanbeige" {
             let n_blocks = u("block_count")?;
             let num_loops = u("num_loops").unwrap_or(1);
             if n_blocks == 0 || num_loops == 0 {
@@ -263,6 +549,7 @@ impl ModelDesc {
                 .and_then(|v| v.as_bool().or_else(|| v.as_u64().map(|x| x != 0)))
                 .unwrap_or(false);
             ModelDesc {
+                transformer: None,
                 n_layer,
                 n_embd,
                 n_vocab: output.shape[1] as usize,
@@ -285,6 +572,7 @@ impl ModelDesc {
                     .get(&format!("{arch}.rope.freq_base"))
                     .and_then(|v| v.as_f64())
                     .unwrap_or(10_000.0) as f32,
+                rope_attn_factor,
                 rope_sections: [(n_rot / 2) as i32, 0, 0, 0],
                 is_imrope: false,
                 n_ctx_train: u("context_length")?,
@@ -363,6 +651,7 @@ impl ModelDesc {
                 })
                 .collect();
             ModelDesc {
+                transformer: None,
                 n_layer,
                 n_embd: u("embedding_length")?,
                 n_vocab: output.shape[1] as usize,
@@ -389,6 +678,7 @@ impl ModelDesc {
                     .get(&format!("{arch}.rope.freq_base"))
                     .and_then(|v| v.as_f64())
                     .ok_or("missing rope.freq_base")? as f32,
+                rope_attn_factor,
                 rope_sections: [(n_rot / 2) as i32, 0, 0, 0],
                 is_imrope: false,
                 n_ctx_train: u("context_length")?,
@@ -442,6 +732,7 @@ impl ModelDesc {
             }
             let ffn_layers = vec![if dense { FfnKind::Dense } else { FfnKind::Moe }; n_layer];
             ModelDesc {
+                transformer: None,
                 n_layer,
                 n_embd: u("embedding_length")?,
                 n_vocab: output.shape[1] as usize,
@@ -472,6 +763,7 @@ impl ModelDesc {
                     .get(&format!("{arch}.rope.freq_base"))
                     .and_then(|v| v.as_f64())
                     .ok_or("missing rope.freq_base")? as f32,
+                rope_attn_factor,
                 rope_sections: {
                     let mut s = [0i32; 4];
                     match h.get(&format!("{arch}.rope.dimension_sections")) {
@@ -514,9 +806,103 @@ impl ModelDesc {
         Ok(d)
     }
 
+    fn check_transformer(&self, h: &Header, t: &Transformer) -> Result<(), String> {
+        if !self.rms_eps.is_finite()
+            || self.rms_eps <= 0.
+            || t.original_ctx == 0
+            || !t.local_base.is_finite()
+            || t.local_base <= 1.
+            || !t.attention_scale.is_finite()
+            || [t.attention_cap, t.final_cap]
+                .iter()
+                .any(|v| !v.is_finite() || *v < 0.)
+            || self.n_expert_used > 64
+            || self.n_head * self.head_dim > 65536
+            || !self.head_dim.is_multiple_of(8)
+        {
+            return Err("invalid transformer parameters".into());
+        }
+        let vector = |name: &str, n: usize, required: bool| -> Result<(), String> {
+            match h.tensor(name) {
+                None if !required => Ok(()),
+                Some(v) if v.ty == GgmlType::F32 && v.shape == [n as u64] => Ok(()),
+                _ => Err(format!("expected {name} F32 [{n}]")),
+            }
+        };
+        let e = self.n_embd;
+        vector("output_norm.weight", e, true)?;
+        for name in [
+            "rope_freqs.weight",
+            "rope_factors_short.weight",
+            "rope_factors_long.weight",
+        ] {
+            vector(name, self.n_rot / 2, false)?;
+        }
+        for name in ["output.weight", "token_embd.weight"] {
+            if h.tensor(name).and_then(|v| qtype(v.ty)).is_none() {
+                return Err(format!("{name} requires quantized rows"));
+            }
+        }
+        for l in 0..self.n_layer {
+            let p = |name: &str| format!("blk.{l}.{name}");
+            for name in ["attn_norm.weight", "ffn_norm.weight"] {
+                vector(&p(name), e, true)?;
+            }
+            for name in ["post_attention_norm.weight", "post_ffw_norm.weight"] {
+                vector(&p(name), e, false)?;
+            }
+            for name in ["attn_q_norm.weight", "attn_k_norm.weight"] {
+                vector(&p(name), self.head_dim, self.has_qk_norm)?;
+            }
+            for (name, heads) in [
+                ("attn_q.bias", self.n_head),
+                ("attn_k.bias", self.n_head_kv),
+                ("attn_v.bias", self.n_head_kv),
+            ] {
+                vector(&p(name), heads * self.head_dim, false)?;
+            }
+            if self.layer_is_dense(l) {
+                continue;
+            }
+            let matrix = |name: &str, dims: &[usize]| -> Result<(), String> {
+                let tensor = h
+                    .tensor(&p(name))
+                    .ok_or_else(|| format!("missing {}", p(name)))?;
+                if !tensor
+                    .shape
+                    .iter()
+                    .copied()
+                    .eq(dims.iter().map(|&v| v as u64))
+                    || (name != "ffn_gate_inp.weight" && qtype(tensor.ty).is_none())
+                {
+                    return Err(format!("bad {}", p(name)));
+                }
+                Ok(())
+            };
+            let f = self.ff_exp;
+            let n = self.n_expert;
+            matrix("ffn_gate_inp.weight", &[e, n])?;
+            for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight"] {
+                matrix(name, &[e, f, n])?;
+            }
+            matrix("ffn_down_exps.weight", &[f, e, n])?;
+            if self.ff_shexp > 0 {
+                for name in ["ffn_gate_shexp.weight", "ffn_up_shexp.weight"] {
+                    matrix(name, &[e, self.ff_shexp])?;
+                }
+                matrix("ffn_down_shexp.weight", &[self.ff_shexp, e])?;
+                vector(&p("ffn_gate_inp_shexp.weight"), e, self.has_shexp_gate)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Shape cross-checks between metadata and tensors (what the plan relies on).
     #[expect(clippy::manual_is_multiple_of)]
     fn check(&self, h: &Header) -> Result<(), String> {
+        if let Some(t) = &self.transformer {
+            self.check_transformer(h, t)?;
+        }
         let shape = |n: &str| {
             h.tensor(n)
                 .map(|t| t.shape.clone())

@@ -765,6 +765,21 @@ pub(crate) fn parse_step_in_place<'a>(
     }
 }
 
+/// The parser uses a ChatML turn boundary internally. Content-only templates
+/// may instead render a Llama header, a Gemma turn, a Phi role, or no marker.
+/// Never send this parser boundary to the model or expose it as output.
+pub(crate) fn parser_prefix<'a>(cfg: &ParserConfig, prompt: &'a str) -> &'a str {
+    if cfg.format == Format::ContentOnly && !prompt.starts_with(GEN_PREFIX) {
+        if cfg.supports_thinking && prompt.trim_end().ends_with("<think>") {
+            "<|im_start|>assistant\n<think>"
+        } else {
+            GEN_PREFIX
+        }
+    } else {
+        prompt
+    }
+}
+
 /// Parse the output of a supported template. `text` is the model output only;
 /// `generation_prompt` is prepended like llama.cpp does.
 pub fn parse(
@@ -773,7 +788,7 @@ pub fn parse(
     text: &str,
     partial: bool,
 ) -> Result<ChatMsg, ParseError> {
-    let full = format!("{generation_prompt}{text}");
+    let full = format!("{}{text}", parser_prefix(cfg, generation_prompt));
     parse_full(cfg, &full, partial).map(|r| r.0)
 }
 
