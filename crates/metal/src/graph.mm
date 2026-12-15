@@ -269,7 +269,9 @@ struct Graph {
         unsigned tapIndex = 0;
         for (unsigned l = 0; l < 44; ++l) {
             unsigned i = 3 + (l % 22) * 9;
-            unsigned groups = rows > 8 && prefix + rows > 256 ? 4 : 1;
+            // Four groups cover the four PV channel blocks. Short verify
+            // batches need enough KV tiles to amortize synchronization.
+            unsigned groups = prefix + rows >= 1024 || (rows > 8 && prefix + rows > 256) ? 4 : 1;
             uint32_t args[] = {prefix, l, kvCapacity, groups};
             rms(i, norm);
             project(i + 1, norm, q);
