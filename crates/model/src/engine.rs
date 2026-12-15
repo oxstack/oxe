@@ -2551,9 +2551,25 @@ impl<'a> Engine<'a> {
                 entry_rows,
             }
         });
+        let default_tiled_min_kv = ATTN_TILED_MIN_KV;
+        // The per-head single-token path rereads K/V for all 16 query
+        // heads after speculative cooldown. Use the exact grouped kernel.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let default_tiled_min_kv = if d.arch == "minicpm5_moe"
+            && d.n_head_kv.checked_mul(16) == Some(d.n_head)
+            && d.n_head_kv != 0
+            && kernels_sys::sme_enabled()
+        {
+            1024
+        } else {
+            default_tiled_min_kv
+        };
         let e = Engine {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            ordered_routers: {
+            ordered_routers: if d.arch != "minicpm5_moe" || !kernels_sys::ordered::routers_enabled()
+            {
+                Vec::new()
+            } else {
                 let mut budget = 64 * 1024 * 1024usize;
                 plan.layers
                     .iter()
@@ -2691,19 +2707,7 @@ impl<'a> Engine<'a> {
             attn_min_kv: std::env::var("OXE_ATTN_TILED_MIN_KV")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| {
-                    // The single-token per-head loop rereads the same K/V
-                    // for all 16 query heads after speculative cooldown.
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                    if d.arch == "minicpm5_moe"
-                        && d.n_head_kv > 0
-                        && d.n_head / d.n_head_kv == 16
-                        && kernels_sys::sme_enabled()
-                    {
-                        return 1024;
-                    }
-                    ATTN_TILED_MIN_KV
-                }),
+                .unwrap_or(default_tiled_min_kv),
             scratch,
             shape,
             fork_range: ForkRange::default(),

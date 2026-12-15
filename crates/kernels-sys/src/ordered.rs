@@ -25,6 +25,14 @@ fn supported() -> bool {
     crate::sme_enabled()
 }
 
+/// Keep the HTTP qualification path independent of Metal prefill and the
+/// experimental SMOPA backend. This switch only affects ordered FP32 routers.
+pub fn routers_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| supported() && std::env::var("OXE_SME2_ROUTERS").as_deref() == Ok("1"))
+}
+
+/// Persistent FP32 router panels in the same reduction order as GGML NEON.
 pub struct Router {
     panels: Vec<f32>,
     k: usize,
@@ -75,7 +83,9 @@ impl Router {
         for (dst, src) in xs.iter_mut().zip(x) {
             *dst = src;
         }
-        thread_local! { static WORK:std::cell::RefCell<Vec<f32>>=const {std::cell::RefCell::new(Vec::new())}; }
+        thread_local! {
+            static WORK: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         WORK.with_borrow_mut(|buf| {
             let needed = 16 * self.k + 256;
             buf.resize(needed + m * rows, 0.);
@@ -139,6 +149,8 @@ impl Router {
     }
 }
 
+/// Draft-only paired BF16 panels. FP32 inputs are rounded before BFMOPA,
+/// so this representation must never be used for verified target logits.
 pub struct Bfloat {
     panels: Vec<u32>,
     k: usize,
@@ -162,7 +174,7 @@ impl Bfloat {
         panels.resize(w.len() / 2, 0);
         for (src, dst) in w.chunks_exact(16 * k).zip(panels.chunks_exact_mut(8 * k)) {
             for (r, row) in src.chunks_exact(k).enumerate() {
-                for (i, pair) in row.chunks_exact(2).enumerate() {
+                for (i, pair) in row.as_chunks::<2>().0.iter().enumerate() {
                     dst[i * 16 + r] = u32::from(pair[0]) | (u32::from(pair[1]) << 16);
                 }
             }
@@ -191,7 +203,7 @@ impl Bfloat {
             // time for the original NEON BF16 x F32 dot product.
             let mut w = vec![0u16; k];
             for r in rows.clone() {
-                for (i, pair) in w.chunks_exact_mut(2).enumerate() {
+                for (i, pair) in w.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let bits = self.panels[r / 16 * 8 * k + i * 16 + r % 16];
                     pair[0] = bits as u16;
                     pair[1] = (bits >> 16) as u16;
@@ -222,7 +234,7 @@ impl Bfloat {
         }
         let mut a = vec![0; 8 * k];
         for (lane, x) in x.chunks_exact(k).enumerate() {
-            for (i, pair) in x.chunks_exact(2).enumerate() {
+            for (i, pair) in x.as_chunks::<2>().0.iter().enumerate() {
                 let round = |x: f32| {
                     let b = x.to_bits();
                     b.wrapping_add(0x7fff + ((b >> 16) & 1)) >> 16
@@ -248,7 +260,7 @@ impl Bfloat {
 // shape. The model owns each handle until all graphs have been destroyed.
 #[no_mangle]
 unsafe extern "C" fn oxe_router_pack(w: *const f32) -> *mut Router {
-    if w.is_null() || !w.is_aligned() || !supported() {
+    if w.is_null() || !w.is_aligned() || !routers_enabled() {
         return std::ptr::null_mut();
     }
     // SAFETY: graph loader supplied one contiguous FP32 [256,2048] tensor.
@@ -281,9 +293,12 @@ unsafe extern "C" fn oxe_router_run(
             std::slice::from_raw_parts_mut(y, m * 256),
         )
     };
-    panel.with_output(0, 256, x.chunks_exact(2048), |lane, row| {
-        y[lane * 256..(lane + 1) * 256].copy_from_slice(row)
-    })
+    panel.with_output(
+        0,
+        256,
+        x.as_chunks::<2048>().0.iter().map(|r| r.as_slice()),
+        |lane, row| y[lane * 256..(lane + 1) * 256].copy_from_slice(row),
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -334,7 +349,7 @@ mod tests {
         for m in 1..=16 {
             let x: Vec<_> = (0..m * 32).map(|i| (i % 7) as f32).collect();
             assert!(p.project(0, 32, &x, &mut out));
-            for (lane, row) in x.chunks_exact(32).enumerate() {
+            for (lane, row) in x.as_chunks::<32>().0.iter().enumerate() {
                 let dot = crate::ops::dot_bf16_f32(&w[..32], row);
                 assert!(out[lane * 32..lane * 32 + 32].iter().all(|&v| v == dot));
             }
@@ -343,6 +358,32 @@ mod tests {
         assert!(p.project(0, 16, &x, &mut out));
         assert_ne!(out[0], crate::ops::dot_bf16_f32(&w[..32], &x));
     }
+    #[test]
+    fn bfloat_odd_worker_split() {
+        if !supported() {
+            return;
+        }
+        let weights: Vec<_> = (0..48 * 32)
+            .map(|i| (((i % 11) as f32).to_bits() >> 16) as u16)
+            .collect();
+        let panel = Bfloat::pack(&weights, 32).unwrap();
+        let x: Vec<_> = (0..16 * 32).map(|i| (i % 5) as f32).collect();
+        let mut seen = 0;
+        panel.apply(9..39, &x, |t, out| {
+            assert_eq!(out.len(), 30);
+            assert_eq!(seen, t);
+            seen += 1;
+            for (j, &value) in out.iter().enumerate() {
+                let off = (9 + j) * 32;
+                assert_eq!(
+                    value,
+                    crate::ops::dot_bf16_f32(&weights[off..off + 32], &x[t * 32..t * 32 + 32])
+                );
+            }
+        });
+        assert_eq!(seen, 16);
+    }
+
     #[test]
     fn rejects_partial_panels() {
         assert!(Router::pack(&[1.; 16], 0).is_none());

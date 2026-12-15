@@ -3,6 +3,7 @@ use std::ffi::{c_char, c_void, CStr};
 
 static ENGINE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 extern "C" {
+    fn oxe_streaming_bytes() -> usize;
     fn oxe_sme_router(
         x: *const f32,
         w: *const f32,
@@ -56,15 +57,19 @@ fn feature(name: &CStr) -> bool {
 pub fn enabled() -> bool {
     static ENABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLE.get_or_init(|| {
+        // Darwin exposes the arithmetic subfeatures without FEAT_.
+        let arithmetic = |standard, darwin| query(standard).unwrap_or_else(|| feature(darwin));
         matches!(
             std::env::var("OXE_METAL").as_deref(),
             Err(std::env::VarError::NotPresent) | Ok("on" | "auto" | "sme")
         ) && feature(c"hw.optional.arm.FEAT_SME")
             && feature(c"hw.optional.arm.FEAT_SME2")
-            // Darwin exposes the arithmetic subfeatures without FEAT_.
-            && query(c"hw.optional.arm.FEAT_SME_F32F32").unwrap_or_else(|| feature(c"hw.optional.arm.SME_F32F32"))
-            && query(c"hw.optional.arm.FEAT_SME_I8I32").unwrap_or_else(|| feature(c"hw.optional.arm.SME_I8I32"))
-            && query(c"hw.optional.arm.FEAT_SME_B16F32").unwrap_or_else(|| feature(c"hw.optional.arm.SME_B16F32"))
+            && arithmetic(c"hw.optional.arm.FEAT_SME_F32F32", c"hw.optional.arm.SME_F32F32")
+            && arithmetic(c"hw.optional.arm.FEAT_SME_I8I32", c"hw.optional.arm.SME_I8I32")
+            && arithmetic(c"hw.optional.arm.FEAT_SME_B16F32", c"hw.optional.arm.SME_B16F32")
+            // SAFETY: RDSVL is reached only on SME2. Reject unsupported
+            // lengths before allocating panels. Each leaf rechecks SVL.
+            && unsafe { oxe_streaming_bytes() == 64 }
     })
 }
 /// Explicit CPU-only qualification of the quantized SME paths.
