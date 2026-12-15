@@ -394,6 +394,58 @@ impl WorkerScratch {
             .pages_read
             .fetch_add(self.unique_pages.len() as u64, Relaxed);
 
+        // Darwin's compatibility ring executes each pread synchronously.
+        // Overlap independent n-gram misses with layer zero, keeping the
+        // small decode path and the bounded row cache unchanged.
+        #[cfg(target_os = "macos")]
+        if self.unique_pages.len() >= 512 && self.miss_rows.len() <= (8 << 20) / row_bytes {
+            let mut data = vec![0u8; self.miss_rows.len() * row_bytes];
+            let block = self.miss_rows.len().div_ceil(16);
+            self.miss_rows.sort_unstable_by_key(|r| r.row_id);
+            let failed = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for (batch, bytes) in self
+                    .miss_rows
+                    .chunks(block)
+                    .zip(data.chunks_mut(block * row_bytes))
+                {
+                    let err = &failed;
+                    let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        for (r, dst) in batch.iter().zip(bytes.chunks_exact_mut(row_bytes)) {
+                            let off = base_offset + u64::from(r.row_id) * row_bytes as u64;
+                            // SAFETY: the worker owns the descriptor until all
+                            // scoped reads join. launch checked row bounds and
+                            // each thread has disjoint, full-size output rows.
+                            let n = unsafe {
+                                libc::pread(fd, dst.as_mut_ptr().cast(), row_bytes, off as i64)
+                            };
+                            if n != row_bytes as isize {
+                                err.store(true, Relaxed);
+                                break;
+                            }
+                        }
+                    });
+                    if worker.is_err() {
+                        failed.store(true, Relaxed);
+                        break;
+                    }
+                }
+            });
+            if failed.load(Relaxed) {
+                return true;
+            }
+            for (r, src) in self.miss_rows.iter().zip(data.chunks_exact(row_bytes)) {
+                cache.insert(r.row_id, src);
+                let mut out = r.first_out;
+                while out != EMPTY_SLOT {
+                    let dst = out as usize * row_bytes;
+                    raw_buf[dst..dst + row_bytes].copy_from_slice(src);
+                    out = self.dup_next[out as usize];
+                }
+            }
+            return false;
+        }
+
         self.free_slots.clear();
         for s in (0..DMA_QD as u16).rev() {
             self.free_slots.push(s);

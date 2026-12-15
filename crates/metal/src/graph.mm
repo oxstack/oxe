@@ -3,6 +3,7 @@
 #include <memory>
 #include <new>
 #include <unistd.h>
+#include "profile.h"
 
 // The Rust loader checks every layout and extent before constructing a graph.
 // Tensor order: embedding, final norm, head, then 9 tensors per physical layer.
@@ -28,17 +29,64 @@ enum Op {
     Tap,
     Q6Wide,
     Q8Wide,
-    Matrix,
+    Panel6,
+    Panel8,
     MatrixVerify,
     Flash,
     Exact6,
     Exact8,
+    Expand6,
+    Panel16,
+    ExpandKV,
     Count
 };
 constexpr unsigned Tensors = 3 + 22 * 9;
+struct GraphProgram {
+    id<MTLDevice> device=MTLCreateSystemDefaultDevice();
+    NSArray *names;
+    id<MTLComputePipelineState> pipeline[Count]={};
+    bool valid=false;
+
+    explicit GraphProgram(const char *source) {
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        NSError *error = nil;
+        auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
+                                        options:options
+                                          error:&error];
+        names = @[
+            @"embed", @"rms", @"pack_act", @"rotate_cache", @"attend", @"residual", @"swiglu", @"winner",
+            @"paired_one", @"paired_four", @"group_one", @"group_four", @"tap_hidden", @"paired_eight",
+            @"group_eight", @"panel6", @"panel8", @"matrix_verify", @"flash_prefill", @"exact6", @"exact8", @"expand6", @"panel16", @"expand_kv"
+        ];
+        for (unsigned i = 0; i < Count; ++i) {
+            auto fn = [lib newFunctionWithName:names[i]];
+            if (fn)
+                pipeline[i] = [device newComputePipelineStateWithFunction:fn error:&error];
+            if (pipeline[i].threadExecutionWidth != 32) {
+                if (error)
+                    fprintf(stderr, "Metal graph: %s\n", error.localizedDescription.UTF8String);
+                return;
+            }
+        }
+        valid=true;
+    }
+};
+
+static const GraphProgram &resident_program(const char *source) {
+    static GraphProgram program(source);
+    return program;
+}
+
+extern "C" void oxe_graph_prepare(const char *source) {
+    @autoreleasepool { resident_program(source); }
+}
+
 struct Graph {
     unsigned capacity, kvCapacity;
-    Buffer tokenIds;
+    NSArray *names;
+    Buffer tokenIds, expanded;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> pipeline[Count];
     Buffer arena;
@@ -56,28 +104,16 @@ struct Graph {
         queue = [device newCommandQueue];
         if (!queue)
             return false;
-        MTLCompileOptions *options = [MTLCompileOptions new];
-        options.mathMode = MTLMathModeSafe;
-        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-        NSError *error = nil;
-        auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source]
-                                        options:options
-                                          error:&error];
-        NSArray *names = @[
-            @"embed", @"rms", @"pack_act", @"rotate_cache", @"attend", @"residual", @"swiglu", @"winner",
-            @"paired_one", @"paired_four", @"group_one", @"group_four", @"tap_hidden", @"paired_eight",
-            @"group_eight", @"matrix_panel", @"matrix_verify", @"flash_prefill", @"exact6", @"exact8"
-        ];
-        for (unsigned i = 0; i < Count; ++i) {
-            auto fn = [lib newFunctionWithName:names[i]];
-            if (fn)
-                pipeline[i] = [device newComputePipelineStateWithFunction:fn error:&error];
-            if (pipeline[i].threadExecutionWidth != 32) {
-                if (error)
-                    fprintf(stderr, "Metal graph: %s\n", error.localizedDescription.UTF8String);
-                return false;
-            }
-        }
+        // Resident runs share only immutable pipelines. Standalone probes
+        // can supply alternate source (including bfloat operands).
+        auto install = [&](const GraphProgram &program) {
+            if (!program.valid || program.device != device) return false;
+            names = program.names;
+            for (unsigned i=0; i<Count; ++i) pipeline[i] = program.pipeline[i];
+            return true;
+        };
+        if (!(external ? install(resident_program(source)) : install(GraphProgram(source))))
+            return false;
         // The mapped cache owns the final partial page. Bind it once for
         // the graph lifetime and use per-tensor offsets for both loops.
         const size_t mask = getpagesize() - 1;
@@ -119,6 +155,10 @@ struct Graph {
         } else {
             kv = [device newBufferWithLength:capacity * perToken options:MTLResourceStorageModeShared];
         }
+        // The largest eligible dense projection is 3072 x 10752.
+        // A failed allocation keeps the direct packed path available.
+        if (external && rows >= 1024)
+            expanded = [device newBufferWithLength:3072*10752*2 options:MTLResourceStorageModeShared];
         logits = [device newBufferWithLength:8 * 166144 * 4 options:MTLResourceStorageModeShared];
         // Packed rows hold at most 42 Q8_K blocks (12,264 bytes),
         // or 336 Q8_0 blocks. Packed queries need only 192 Q8_0 blocks.
@@ -136,7 +176,10 @@ struct Graph {
         auto enc = [cmd computeCommandEncoder];
         if (!enc)
             return false;
+        StageTimer timer;
+        static_assert(Count <= 32);
         auto bind = [&](Op op, std::initializer_list<Buffer> buffers) {
+            timer.begin(op, queue, cmd, enc);
             [enc setComputePipelineState:pipeline[op]];
             unsigned i = 0;
             for (auto b : buffers)
@@ -155,9 +198,19 @@ struct Graph {
         auto project = [&](unsigned i, Buffer input, Buffer dest, bool reuse = false) {
             auto d = dims[i];
             if (((rows > 8 && !integerPrefill) || (matrixVerify && rows == 8)) && i != 2) {
-                bind(rows == 8 ? MatrixVerify : Matrix, {arena, input, dest});
-                [enc setBufferOffset:offsets[i] atIndex:0];
                 uint32_t panel[] = {d[0], d[1], d[2], rows};
+                if (expanded && rows >= 1024 && d[0] == 6 &&
+                    size_t(d[1])*d[2] <= expanded.length/2) {
+                    bind(Expand6, {arena, expanded});
+                    [enc setBufferOffset:offsets[i] atIndex:0];
+                    [enc setBytes:panel length:sizeof(panel) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(d[2]/64, d[1]/32, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    bind(Panel16, {expanded, input, dest});
+                } else {
+                    bind(rows == 8 ? MatrixVerify : (d[0] == 8 ? Panel8 : Panel6), {arena, input, dest});
+                    [enc setBufferOffset:offsets[i] atIndex:0];
+                }
                 [enc setBytes:panel length:sizeof(panel) atIndex:3];
                 if (rows == 8)
                     send(d[2] / 16);
@@ -225,8 +278,13 @@ struct Graph {
             [enc setBuffer:rope offset:0 atIndex:6];
             send(192, rows);
             if (rows > 8 && !integerPrefill) {
-                bind(Flash, {packed, kv, context});
+                // A float K projection row has room for both half K/V
+                // planes. Capacity is rounded to 64 and includes prefix.
                 args[3] = rows;
+                bind(ExpandKV, {kv, k});
+                [enc setBytes:args length:sizeof(args) atIndex:2];
+                send(32, (prefix+rows+31)&~31u);
+                bind(Flash, {packed, k, context});
                 [enc setBytes:args length:sizeof(args) atIndex:3];
                 send(48, (rows + 7) / 8);
             } else {
@@ -271,8 +329,9 @@ struct Graph {
         if (prepare)
             prepare(ctx);
         [cmd waitUntilCompleted];
-        if (cmd.status != MTLCommandBufferStatusCompleted)
+        if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted)
             return false;
+        timer.report(cmd, names, promptRows);
         memcpy(next, ids.contents, rows * 4);
         if (audit) {
             memcpy(audit, logits.contents, rows * 166144 * 4);

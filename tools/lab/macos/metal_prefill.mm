@@ -171,6 +171,170 @@ static bool check_rounding(id<MTLDevice> dev, id<MTLCommandQueue> queue, id<MTLL
     return true;
 }
 
+// The CPU gate reads FP32 rows produced from the ggml Q8_0 x4 layout.
+// Exercise all four row lanes, both halves of the matrix and signed codes.
+static bool check_gate(id<MTLDevice> dev, id<MTLCommandQueue> queue, MTLCompileOptions *options) {
+    auto text=[NSString stringWithContentsOfFile:@"crates/qwen4exp/csrc/chain.metal"
+                                         encoding:NSUTF8StringEncoding error:nil];
+    if (!text) return false;
+    auto begin=[text rangeOfString:@"kernel void gate_rows"].location;
+    auto end=[text rangeOfString:@"kernel void hc_inject"].location;
+    if (begin==NSNotFound || end==NSNotFound || begin>=end) return false;
+    auto code=[text substringWithRange:NSMakeRange(begin,end-begin)];
+    auto src=[@"#include <metal_stdlib>\nusing namespace metal;\n" stringByAppendingString:code];
+    auto lib=[dev newLibraryWithSource:src options:options error:nil];
+    auto fn=[lib newFunctionWithName:@"gate_rows"];
+    auto pipe=fn ? [dev newComputePipelineStateWithFunction:fn error:nil] : nil;
+    constexpr unsigned rows=8, width=2048;
+    struct Pack { __fp16 scales[4]; int8_t codes[4][4][8]; };
+    static_assert(sizeof(Pack)==136);
+    auto raw=[dev newBufferWithLength:rows*width/128*sizeof(Pack) options:MTLResourceStorageModeShared];
+    auto out=[dev newBufferWithLength:rows*width*4 options:MTLResourceStorageModeShared];
+    if (!pipe || !raw || !out) return false;
+    std::vector<float> expected(rows*width);
+    auto blocks=static_cast<Pack *>(raw.contents);
+    for (unsigned i=0;i<rows;++i) {
+        for (unsigned j=0;j<width;++j) {
+            auto &b=blocks[i/4*(width/32)+j/32];
+            auto &scale=b.scales[i%4];
+            scale=(i*17+j/32+1)/321.f;
+            auto &code=b.codes[(j/8)%4][i%4][j%8];
+            code=int((i*83+j*13)%256)-128;
+            expected[i*width+j]=float(scale)*code;
+        }
+    }
+    auto cmd=[queue commandBuffer];
+    auto enc=[cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipe];
+    [enc setBuffer:raw offset:0 atIndex:0];
+    [enc setBuffer:out offset:0 atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(rows*width/512,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status!=MTLCommandBufferStatusCompleted ||
+        memcmp(expected.data(),out.contents,expected.size()*sizeof(float))) return false;
+    printf("Q8_0 x4 gate rows match FP32 expansion bitwise\n");
+    return true;
+}
+
+// Check every top-512 candidate list, including ties and incomplete tails.
+static bool check_pools(id<MTLDevice> dev,id<MTLCommandQueue> cq,MTLCompileOptions *options) {
+    auto text=[NSString stringWithContentsOfFile:@"crates/qwen4exp/csrc/chain.metal"
+                                         encoding:NSUTF8StringEncoding error:nil];
+    if(!text) return false;
+    auto start=[text rangeOfString:@"kernel void qsa_indices"];
+    if(start.location==NSNotFound) return false;
+    auto src=[@"#include <metal_stdlib>\nusing namespace metal;\n" stringByAppendingString:[text substringFromIndex:start.location]];
+    auto lib=[dev newLibraryWithSource:src options:options error:nil];
+    if(!lib) return false;
+    auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qsa_indices"] error:nil];
+    if(!pipe)return false;
+    constexpr unsigned rows=6144;
+    auto q=[dev newBufferWithLength:rows*512*4 options:MTLResourceStorageModeShared];
+    auto k=[dev newBufferWithLength:rows/4*128*2 options:MTLResourceStorageModeShared];
+    auto sel=[dev newBufferWithLength:rows*2052*4 options:MTLResourceStorageModeShared];
+    for(unsigned i=0;i<rows;++i)((float*)q.contents)[i*512]=i%2;
+    for(unsigned i=0;i<rows/4;++i)((__fp16*)k.contents)[i*128]=(i*173)%97;
+    auto cmd=[cq commandBuffer];
+    auto enc=[cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipe];
+    [enc setBuffer:q offset:0 atIndex:0];
+    [enc setBuffer:k offset:0 atIndex:1];
+    [enc setBuffer:sel offset:0 atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+    [enc endEncoding];[cmd commit];[cmd waitUntilCompleted];
+    if(cmd.status!=MTLCommandBufferStatusCompleted)return false;
+    for(unsigned t=0;t<rows;++t) {
+        std::vector<unsigned> idx;
+        unsigned n=(t+1)/4;
+        for(unsigned i=0;i<n;++i)idx.push_back(i);
+        if(n>512) {
+            if(t%2) std::stable_sort(idx.begin(),idx.end(),[](unsigned i,unsigned j){return (i*173)%97>(j*173)%97;});
+            idx.resize(512);
+            std::sort(idx.begin(),idx.end());
+        }
+        auto m=(unsigned*)sel.contents+t*2052;
+        if(m[0]!=idx.size()*4+(t+1)%4)return false;
+        for(unsigned i=0;i<m[0];++i) {
+            unsigned j=i/4<idx.size()?idx[i/4]:n;
+            if(m[i+1]!=j*4+i%4) {printf("mismatch t=%u i=%u got=%u want=%u\n",t,i,m[i+1],j*4+i%4);return false;}
+        }
+    }
+    printf("QSA selection 6144/6144 rows OK %.3fms\n",(cmd.GPUEndTime-cmd.GPUStartTime)*1000);
+    return true;
+}
+
+// Compare disjoint, non-prefix selections against a scalar FP32 softmax.
+static bool check_qsa(id<MTLDevice> dev, id<MTLCommandQueue> queue, MTLCompileOptions *options) {
+    auto source = [NSString stringWithContentsOfFile:@"crates/qwen4exp/csrc/qsa.metal"
+                                            encoding:NSUTF8StringEncoding error:nil];
+    if (!source) return false;
+    auto lib = [dev newLibraryWithSource:source options:options error:nil];
+    auto fn = [lib newFunctionWithName:@"qsa"];
+    if (!fn) return false;
+    auto pipe = [dev newComputePipelineStateWithFunction:fn error:nil];
+    if (pipe.threadExecutionWidth != 32) return false;
+    constexpr unsigned rows=7, keys=256, width=131;
+    auto alloc=[&](unsigned bytes) {
+        return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    };
+    id<MTLBuffer> buffers[] = {alloc(rows*16384),alloc(keys*544),alloc(keys*544),
+                               alloc(rows*width*4),alloc(rows*16384)};
+    for (auto b:buffers) if (!b) return false;
+    std::mt19937 rng(124);
+    auto q=static_cast<float *>(buffers[0].contents);
+    auto k=static_cast<Block *>(buffers[1].contents);
+    auto v=static_cast<Block *>(buffers[2].contents);
+    auto mask=static_cast<unsigned *>(buffers[3].contents);
+    auto out=static_cast<float *>(buffers[4].contents);
+    for (unsigned i=0;i<rows*4096;++i) q[i]=float(int(rng()%256)-128)/128;
+    for (auto ptr:{k,v}) for (unsigned i=0;i<keys*16;++i) {
+        ptr[i].scale=0.002f*(1+rng()%4);
+        for (auto &x:ptr[i].codes) x=int(rng()%255)-127;
+    }
+    unsigned counts[]={1,7,31,32,33,65,127};
+    for (unsigned t=0;t<rows;++t) {
+        mask[t*width]=counts[t];
+        for (unsigned j=0;j<counts[t];++j) mask[t*width+1+j]=2*j+(t&1);
+    }
+    auto cmd=[queue commandBuffer];
+    auto enc=[cmd computeCommandEncoder];
+    [enc setComputePipelineState:pipe];
+    for (unsigned i=0;i<5;++i) [enc setBuffer:buffers[i] offset:0 atIndex:i];
+    unsigned shape[]={width,8,keys*8,0};
+    [enc setBytes:shape length:sizeof(shape) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(2,rows,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
+    float worst=0;
+    for (unsigned t=0;t<rows;++t) for (unsigned h=0;h<16;++h) {
+        float total=0, sum[256]={};
+        unsigned offset=(t*16+h)*256;
+        for (unsigned j=0;j<counts[t];++j) {
+            unsigned base=(h/8*keys+mask[t*width+1+j])*8;
+            auto elem=[&](const Block *data,unsigned d) {
+                auto &b=data[base+d/32];
+                return float(b.scale)*b.codes[d%32];
+            };
+            float dot=0;
+            for (unsigned d=0;d<256;++d) dot+=q[offset+d]*elem(k,d);
+            float p=std::exp(dot/16);
+            total+=p;
+            for (unsigned d=0;d<256;++d) sum[d]+=p*elem(v,d);
+        }
+        for (unsigned d=0;d<256;++d) {
+            float diff=std::abs(sum[d]/total-out[offset+d]);
+            if (!std::isfinite(diff)) return false;
+            worst=std::max(worst,diff);
+        }
+    }
+    printf("QSA sparse heads=16 max_abs=%.8f\n",worst);
+    return worst<0.001f;
+}
+
 int main() {
     @autoreleasepool {
         auto dev = MTLCreateSystemDefaultDevice();
@@ -188,7 +352,16 @@ int main() {
             NSLog(@"%@", err);
             return 1;
         }
+        auto staged = [dev newLibraryWithSource:[@"#define EXPAND_KV 1\n" stringByAppendingString:src]
+                                        options:options error:&err];
+        if (!staged) { NSLog(@"%@", err); return 1; }
+        auto expand = [dev newComputePipelineStateWithFunction:[staged newFunctionWithName:@"expand_kv"] error:&err];
+        auto packed = [dev newComputePipelineStateWithFunction:[staged newFunctionWithName:@"flash_prefill"] error:&err];
+        if (!expand || !packed) return 1;
         auto queue = [dev newCommandQueue];
+        if (!check_gate(dev,queue,options)) return 1;
+        if (!check_pools(dev,queue,options)) return 1;
+        if (!check_qsa(dev,queue,options)) return 1;
         if (!check_rounding(dev, queue, lib)) return 1;
         puts("Q8_K panel and scalar tail rounding match CPU");
         if (!check_gdn<37>(dev, queue, options)) return 1;
@@ -230,10 +403,29 @@ int main() {
             [enc setBuffer:output offset:0 atIndex:2];
             [enc setBytes:args length:sizeof(args) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(48,(rows+7)/8,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            unsigned stride = (n+31)&~31u;
+            auto scratch = [dev newBufferWithLength:stride*1024*4 options:MTLResourceStorageModeShared];
+            auto actual = [dev newBufferWithLength:output.length options:MTLResourceStorageModeShared];
+            if (!scratch || !actual) return 1;
+            [enc setComputePipelineState:expand];
+            [enc setBuffer:cache offset:0 atIndex:0];
+            [enc setBuffer:scratch offset:0 atIndex:1];
+            [enc setBytes:args length:sizeof(args) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(32,stride,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc setComputePipelineState:packed];
+            [enc setBuffer:q offset:0 atIndex:0];
+            [enc setBuffer:scratch offset:0 atIndex:1];
+            [enc setBuffer:actual offset:0 atIndex:2];
+            [enc setBytes:args length:sizeof(args) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(48,(rows+7)/8,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             if (cmd.status != MTLCommandBufferStatusCompleted) return 1;
+            if (memcmp(output.contents, actual.contents, output.length)) {
+                fprintf(stderr, "Staged KV differs at prefix %u\n", prefix);
+                return 1;
+            }
             double worst = 0;
             for (unsigned t : {0u, 7u, 8u, 31u, 32u, rows-1}) {
                 for (unsigned h = 0; h < 48; ++h) {

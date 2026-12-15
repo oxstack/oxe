@@ -22,7 +22,9 @@ const VOCAB: usize = 166144;
 const FEATURES: usize = 5 * 3072;
 const TAPS: usize = 44 * 3072;
 const SOURCE: &str = concat!(
+    "#ifndef MINI_GRAPH\n#define EXPAND_KV 1\n#endif\n",
     include_str!("graph.metal"),
+    "\n#define RESIDENT_PANEL 1\n",
     include_str!("../../kernels-sys/csrc/apple_matrix.metal"),
     include_str!("verify.metal"),
     include_str!("../../kernels-sys/csrc/apple_exact.metal"),
@@ -39,6 +41,7 @@ struct Tensor {
 }
 
 unsafe extern "C" {
+    fn oxe_graph_prepare(source: *const u8);
     fn oxe_graph_open(
         source: *const u8,
         weights: *const Tensor,
@@ -832,26 +835,68 @@ fn capacity_reserves_verify_tail() {
     assert!(prompt_capacity(Some(&[VOCAB as u32; 9])).is_err());
 }
 
-/// Process-wide experimental mode. No disk state shares this identity.
+/// Compile the fixed cold-prompt program before processing requests.
+pub fn prepare_nanbeige() {
+    // SAFETY: SOURCE is a static NUL-terminated string. The call only
+    // initializes process-owned pipelines and retains no engine data.
+    unsafe { oxe_graph_prepare(SOURCE.as_ptr()) }
+}
+
+/// Cold prompts on supported MiniCPM5 and Nanbeige layouts use Metal by default.
+/// The server namespaces disk state by backend and KV layout.
 pub fn resident_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("OXE_METAL_RESIDENT").as_deref() == Ok("1")
-            && matches!(
-                std::env::var("OXE_METAL").as_deref(),
-                Err(std::env::VarError::NotPresent) | Ok("auto")
-            )
+        resident_policy(
+            std::env::var_os("OXE_METAL").as_deref(),
+            std::env::var_os("OXE_METAL_RESIDENT").as_deref(),
+        )
     })
+}
+
+fn resident_policy(metal: Option<&std::ffi::OsStr>, resident: Option<&std::ffi::OsStr>) -> bool {
+    metal.is_none_or(|s| s == "auto") && resident.is_none_or(|s| s == "1")
+}
+
+#[test]
+fn resident_defaults_and_explicit_opt_out() {
+    use std::ffi::OsStr;
+    assert!(resident_policy(None, None));
+    assert!(resident_policy(
+        Some(OsStr::new("auto")),
+        Some(OsStr::new("1"))
+    ));
+    assert!(!resident_policy(None, Some(OsStr::new("0"))));
+    assert!(!resident_policy(
+        Some(OsStr::new("off")),
+        Some(OsStr::new("1"))
+    ));
 }
 
 /// A single Metal command writes the target's actual K and V mappings.
 /// The temporary graph is dropped before the CPU decode pool can run.
 pub fn resident_prompt(engine: &mut Engine, tokens: &[u32]) -> Option<u32> {
-    run_resident(engine, tokens, false)
+    run_resident(engine, tokens, false, None)
 }
 
-fn run_resident(engine: &mut Engine, tokens: &[u32], integer: bool) -> Option<u32> {
+/// Overlap DSpark feature projection with the final MiniCPM5 layers.
+/// If the graph subsequently fails, the caller must discard the projection.
+pub fn resident_dspark(
+    engine: &mut Engine,
+    tokens: &[u32],
+    inject: &mut dyn FnMut(&[f32]),
+) -> Option<u32> {
+    run_resident(engine, tokens, false, Some(inject))
+}
+
+fn run_resident(
+    engine: &mut Engine,
+    tokens: &[u32],
+    integer: bool,
+    inject: Option<moe::Inject<'_>>,
+) -> Option<u32> {
     if !resident_enabled()
+        || !matches!(engine.plan.desc.arch.as_str(), "minicpm5_moe" | "nanbeige")
         || !(128..=4096).contains(&tokens.len())
         || (integer && engine.plan.desc.arch != "nanbeige")
     {
@@ -860,7 +905,7 @@ fn run_resident(engine: &mut Engine, tokens: &[u32], integer: bool) -> Option<u3
     let capacity = tokens.len().next_multiple_of(64).max(512);
     engine.with_metal_prompt(tokens.len(), |plan, ws, kv, logits, taps, ctx, stride| {
         if plan.desc.arch == "minicpm5_moe" {
-            return moe::prompt(plan, ws, tokens, kv, logits, taps, (ctx, stride));
+            return moe::prompt(plan, ws, tokens, kv, logits, taps, (ctx, stride), inject);
         }
         let mut graph = Graph::open_parts(plan, ws, false, capacity, Some(kv))
             .inspect_err(|e| eprintln!("Metal prefill: {e}"))
@@ -911,7 +956,8 @@ pub fn audit_resident(path: &Path, tokens: &[u32], integer: bool) -> Result<(), 
     };
     let mut gpu = new_engine()?;
     let cpu = new_engine()?;
-    let mut actual = run_resident(&mut gpu, tokens, integer).ok_or("resident graph unavailable")?;
+    let mut actual =
+        run_resident(&mut gpu, tokens, integer, None).ok_or("resident graph unavailable")?;
     let mut expected = cpu
         .prefill(&pool, tokens, 4096)
         .ok_or("CPU prefill failed")?;

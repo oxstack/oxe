@@ -14,3 +14,10 @@ kernels-sys = { path = "../kernels-sys" }
 sched = { path = "../sched" }
 sha2.workspace = true
 tokenizer = { path = "../tokenizer" }
+
+[features]
+f32-reference = ["model/f32-reference", "dep:gguf"]
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies.gguf]
+path = "../gguf"
+optional = true

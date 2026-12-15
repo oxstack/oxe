@@ -2415,7 +2415,14 @@ impl<E: Engine> Worker<E> {
             let step = u * chunk_ubatches(seg.len() - i, u);
             let cur = self.cache.tokens.len();
             let next = base + ((cur.saturating_sub(base)) / step + 1) * step;
-            let take = (next - cur).min(seg.len() - i);
+            // A cold resident graph has its own bounded row capacity.
+            // Preserve explicit checkpoint splits. Avoid a second graph
+            // just for the ordinary two-ubatch cancellation boundary.
+            let take = if cur == 0 && self.engine.strict_resident_prompt(seg.len()) {
+                seg.len()
+            } else {
+                (next - cur).min(seg.len() - i)
+            };
             let chunk = &seg[i..i + take];
             let resident =
                 cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
@@ -2491,7 +2498,14 @@ impl<E: Engine> Worker<E> {
             let step = u * chunk_ubatches(seg.len() - i, u);
             let cur = self.cache.tokens.len();
             let next = base + ((cur.saturating_sub(base)) / step + 1) * step;
-            let take = (next - cur).min(seg.len() - i);
+            // A cold resident graph has its own bounded row capacity.
+            // Preserve explicit checkpoint splits. Avoid a second graph
+            // just for the ordinary two-ubatch cancellation boundary.
+            let take = if cur == 0 && self.engine.strict_resident_prompt(seg.len()) {
+                seg.len()
+            } else {
+                (next - cur).min(seg.len() - i)
+            };
             let chunk = &seg[i..i + take];
             let is_last = i + take == seg.len();
             let resident =
@@ -3099,13 +3113,11 @@ impl<E: Engine> Worker<E> {
                 splits.push((pt, Some(crate::cache::PRIO_PRETHINK)));
             }
         }
-        // A cold resident graph owns all prompt rows. A checkpoint after
-        // the chat header would force the entire body back to CPU. Keep
-        // the normal final checkpoint, cancel checks and tail folding.
-        // Only `:turbo` requests may enter approximate floating-point resident prefill;
-        // `:strict` and `:fast` keep bit-exact prompt prefill.
-        if n_cached == 0 && fold_tail && p.fast_mode.is_turbo() && self.engine.resident_prompt(n) {
-            splits.clear();
+        // Skip short chat header splits before the first resident submission.
+        // After a system anchor keep the normal message and pre-think splits.
+        // Restarting at that anchor uses those same CPU batch boundaries.
+        if n_cached == 0 && fold_tail && self.engine.strict_resident_prompt(n) {
+            retain_resident_splits(&mut splits, |pos| self.engine.strict_resident_prompt(pos));
         }
         // v0.2.0 H4: the client's snapshot point. A hint never changes the arithmetic, so no split is
         // added off the request's own schedule: the point is the deepest boundary this request
@@ -5017,6 +5029,16 @@ struct Suspended<S> {
     bytes: usize,
 }
 
+fn retain_resident_splits(splits: &mut Vec<(usize, Option<u8>)>, eligible: impl Fn(usize) -> bool) {
+    let first = splits
+        .iter()
+        .filter_map(|&(pos, prio)| {
+            (prio == Some(crate::cache::PRIO_ANCHOR) && eligible(pos)).then_some(pos)
+        })
+        .min();
+    splits.retain(|&(pos, _)| first.is_some_and(|start| pos >= start));
+}
+
 #[cfg(test)]
 mod v055_ttft_tests {
     use super::*;
@@ -5025,6 +5047,23 @@ mod v055_ttft_tests {
     use crate::prefix_store::PrefixStore;
     use crate::sampling::SamplingParams;
     use crate::tests_echo::synth_tokenizer;
+
+    #[test]
+    fn resident_prefill_keeps_the_same_tail_as_an_anchor_restore() {
+        let mut splits = vec![
+            (13, None),
+            (2122, Some(PRIO_ANCHOR)),
+            (2132, None),
+            (2134, Some(PRIO_PRETHINK)),
+        ];
+        let resumed = splits[2..].to_vec();
+        let mut ineligible = splits.clone();
+        retain_resident_splits(&mut splits, |pos| pos >= 128);
+        assert_eq!(splits[0], (2122, Some(PRIO_ANCHOR)));
+        assert_eq!(&splits[1..], resumed);
+        retain_resident_splits(&mut ineligible, |_| false);
+        assert!(ineligible.is_empty());
+    }
 
     #[test]
     fn prefill_rewind_follows_cold_splits() {

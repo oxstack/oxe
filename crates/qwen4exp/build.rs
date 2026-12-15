@@ -98,6 +98,14 @@ fn main() {
     }
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
     let mut graph_cc = cc::Build::new();
+    graph_cc.define(
+        "QWEN_METAL_ENV",
+        Some(format!("\"{}\"", "OXE_METAL_QWEN_PREFILL").as_str()),
+    );
+    graph_cc.define(
+        "WY_AUDIT_ENV",
+        Some(format!("\"{}\"", "OXE_METAL_WY_AUDIT").as_str()),
+    );
     if cfg!(feature = "hyperdrive") {
         graph_cc.define("FG_HYPERDRIVE", None);
     }
@@ -262,6 +270,43 @@ fn main() {
         } else {
             println!("cargo:rustc-link-lib=dylib=omp");
         }
+        let shader = csrc.join("../../metal/src/gdn.metal");
+        println!("cargo:rerun-if-changed={}", shader.display());
+        let source = std::fs::read_to_string(shader).expect("read Metal recurrence");
+        std::fs::write(out.join("gdn_source.h"), format!("R\"gdn({source})gdn\""))
+            .expect("embed Metal recurrence");
+        let matrix = csrc.join("../../kernels-sys/csrc/apple_matrix.metal");
+        println!("cargo:rerun-if-changed={}", matrix.display());
+        let panels = std::fs::read_to_string(matrix).expect("read Metal projections");
+        let qsa = std::fs::read_to_string(csrc.join("qsa.metal")).expect("read Metal QSA");
+        std::fs::write(out.join("qsa_source.h"), format!("R\"qsa({qsa})qsa\""))
+            .expect("embed Metal QSA");
+        let grouped =
+            std::fs::read_to_string(csrc.join("grouped.metal")).expect("read Metal experts");
+        std::fs::write(out.join("grouped_source.h"),
+            format!("R\"moe(#include <metal_stdlib>\nusing namespace metal;\n#define RESIDENT_PANEL 1\n#define QWEN_GROUPED 1\n{panels}\n{grouped})moe\""))
+            .expect("embed Metal experts");
+        let chain = std::fs::read_to_string(csrc.join("chain.metal")).expect("read Metal chain");
+        std::fs::write(out.join("chain_source.h"),
+            format!("R\"metal(#include <metal_stdlib>\nusing namespace metal;\n#define RESIDENT_PANEL 1\n#define QWEN_GROUPED 1\n{panels}\n{grouped}\n{source}\n{qsa}\n{chain})metal\""))
+            .expect("embed Metal chain");
+        cc::Build::new()
+            .cpp(true)
+            .flag("-std=c++17")
+            .flag("-fobjc-arc")
+            .include(&out)
+            .include(prod.join("include"))
+            .file(csrc.join("gdn_audit.mm"))
+            .file(csrc.join("grouped.mm"))
+            .file(csrc.join("chain.mm"))
+            .define(
+                "PROFILE_ENV",
+                Some(format!("\"{}\"", "OXE_METAL_RESIDENT_PROFILE").as_str()),
+            )
+            .file(csrc.join("qsa.mm"))
+            .compile("oxf_wy_audit");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=Accelerate");
         println!("cargo:rustc-link-lib=dylib=c++");
     } else {

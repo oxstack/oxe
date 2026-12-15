@@ -1,9 +1,50 @@
+#define ACCELERATE_NEW_LAPACK
+#import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <initializer_list>
 #include <unistd.h>
+#include "profile.h"
 
 using Buffer = id<MTLBuffer>;
+
+// The source is fixed by the build. Both the isolated expert probe and
+// the production graph use the same entry points. Retain no model data.
+struct MiniProgram {
+    id<MTLDevice> device;
+    NSArray *names;
+    NSArray<id<MTLComputePipelineState>> *ops;
+    explicit MiniProgram(const char *source) {
+        device = MTLCreateSystemDefaultDevice();
+        auto options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        NSError *error = nil;
+        auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
+        names = @[@"router", @"choose", @"buckets", @"bucket_rows",
+                           @"grouped_pair", @"grouped_down4", @"combine", @"mini_norm", @"panel4",
+                           @"mini_rotate", @"flash_prefill", @"residual", @"swiglu", @"mini_finish", @"panel6", @"grouped_down6", @"expand4", @"panel16", @"mini_gate_rows", @"mini_attention_gate"];
+        NSMutableArray *result = [NSMutableArray array];
+        for (unsigned i = 0; i < 20; ++i) {
+            auto fn = [lib newFunctionWithName:names[i]];
+            if (!fn) return;
+            auto op = [device newComputePipelineStateWithFunction:fn error:&error];
+            if (op.threadExecutionWidth != 32 || op.maxTotalThreadsPerThreadgroup < 128)
+                return;
+            [result addObject:op];
+        }
+        ops = [result copy];
+    }
+};
+
+static const MiniProgram &mini_program(const char *source) {
+    static const MiniProgram program(source);
+    return program;
+}
+
+extern "C" void oxe_mini_prepare(const char *source) {
+    @autoreleasepool { mini_program(source); }
+}
 
 // 15 offsets per block: norms and attention, shared/dense FFN, routed FFN.
 struct Mini {
@@ -12,6 +53,8 @@ struct Mini {
     void *kv;
     float *taps;
     const float *rope;
+    void (*ready)(void *, const float *, size_t);
+    void *contextPtr;
 };
 
 // One fixed-shape routed branch or the complete target prompt. Offsets come from the checked Rust loader.
@@ -32,22 +75,10 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
         auto arena = [device newBufferWithBytesNoCopy:mapping length:length
                                              options:MTLResourceStorageModeShared deallocator:nil];
         auto queue = [device newCommandQueue];
-        auto options = [MTLCompileOptions new];
-        options.mathMode = MTLMathModeSafe;
-        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
-        NSError *error = nil;
-        auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
-        NSArray *names = @[@"router", @"choose", @"buckets", @"bucket_rows",
-                           @"grouped_pair", @"grouped_down", @"combine", @"mini_norm", @"matrix_panel",
-                           @"mini_rotate", @"flash_prefill", @"residual", @"swiglu", @"mini_finish"];
-        id<MTLComputePipelineState> ops[14];
-        for (unsigned i = 0; i < (14u); ++i) {
-            auto fn = [lib newFunctionWithName:names[i]];
-            if (!fn) return false;
-            ops[i] = [device newComputePipelineStateWithFunction:fn error:&error];
-            if (ops[i].threadExecutionWidth != 32 || ops[i].maxTotalThreadsPerThreadgroup < 128)
-                return false;
-        }
+        auto &program = mini_program(source);
+        if (program.device!=device || !program.ops) return false;
+        auto names = program.names;
+        auto ops = program.ops;
         unsigned tiles = (rows * 16 + 63) / 64 + 160;
         auto alloc = [&](size_t words) {
             return [device newBufferWithLength:words * 4 options:MTLResourceStorageModeShared];
@@ -89,7 +120,24 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             auto cmd = [queue commandBuffer];
             auto enc = [cmd computeCommandEncoder];
             if (!enc) return false;
+            StageTimer timer;
+            id<MTLSharedEvent> ready = nil;
+            if (model && model->ready && model->taps && !timer.enabled)
+                ready = [device newSharedEvent];
+            static_assert(20 <= 32);
+            Buffer gateWeights=nil;
+            id<MTLSharedEvent> gateReady=nil, gateDone=nil;
+            if (@available(macOS 12.0, *)) {
+                if (model && !timer.enabled && rows>=768) {
+                    gateWeights=alloc(2048*4096);
+                    gateReady=[device newSharedEvent];
+                    gateDone=[device newSharedEvent];
+                    if(!gateReady || !gateDone || !gateWeights) return false;
+                }
+            }
+            const unsigned parallelLayers=(gateWeights && gateReady && gateDone) ? 26 : 0;
             auto bind = [&](unsigned i, std::initializer_list<Buffer> buffers) {
+                timer.begin(i, queue, cmd, enc);
                 [enc setComputePipelineState:ops[i]];
                 unsigned slot = 0;
                 for (auto b : buffers) [enc setBuffer:b offset:0 atIndex:slot++];
@@ -101,7 +149,8 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             auto routed = [&](Buffer inputRows, const size_t *off, unsigned kind, unsigned layer) {
                 bind(0, {inputRows, arena, prob});
                 [enc setBufferOffset:off[0] atIndex:1];
-                send(160, rows);
+                [enc setBytes:&rows length:4 atIndex:3];
+                send(40, (rows+7)/8);
                 bind(1, {prob, arena, routes, counts});
                 [enc setBufferOffset:off[1] atIndex:1];
                 [enc setBytes:&scale length:4 atIndex:4];
@@ -120,9 +169,8 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 send(16, tiles, 128);
                 bind(12,{hidden,projected});
                 send(tiles*64*512/32);
-                bind(5, {arena, hidden, projected, starts, experts});
+                bind(kind == 4 ? 5 : 15, {arena, hidden, projected, starts, experts});
                 [enc setBufferOffset:off[4] atIndex:0];
-                [enc setBytes:&kind length:4 atIndex:5];
                 send(32, tiles, 128);
                 bind(6, {routes, projected, y});
                 send(64, rows);
@@ -137,10 +185,19 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 };
                 auto project = [&](size_t weight, unsigned q, unsigned width, unsigned channels,
                                    Buffer inputRows, Buffer dest, bool last=false) {
-                    bind(8, {arena, inputRows, dest});
-                    [enc setBufferOffset:weight atIndex:0];
-                    if (last) [enc setBufferOffset:(rows-1)*width*4 atIndex:1];
                     uint32_t shape[] = {q, width, channels, last ? 1u : rows};
+                    // Reuse routed output between layers for full dense tiles.
+                    if (!last && q == 4 && rows >= 768 && size_t(width)*channels*2 <= projected.length) {
+                        bind(16, {arena, projected});
+                        [enc setBufferOffset:weight atIndex:0];
+                        [enc setBytes:shape length:16 atIndex:2];
+                        send(channels/64, width/32, 128);
+                        bind(17, {projected,inputRows,dest});
+                    } else {
+                        bind(q == 4 ? 8 : 14, {arena, inputRows, dest});
+                        [enc setBufferOffset:weight atIndex:0];
+                        if (last) [enc setBufferOffset:(rows-1)*width*4 atIndex:1];
+                    }
                     [enc setBytes:shape length:16 atIndex:3];
                     send(channels/64, last ? 1 : padded/64, 128);
                 };
@@ -148,17 +205,35 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 for (unsigned l=0; l<28; ++l) {
                     const auto w = model->offsets[l];
                     rms(w[0]);
+                    if (l<parallelLayers) {
+                        bind(18,{arena,gateWeights});
+                        [enc setBufferOffset:w[4] atIndex:0];
+                        send(2048*4096/4/128,1,128);
+                        [enc endEncoding];
+                        [cmd encodeSignalEvent:gateReady value:l+1];
+                        enc=[cmd computeCommandEncoder];
+                        if (!enc) return false;
+                    }
                     project(w[1],4,2048,4096,norm,a);
                     project(w[2],4,2048,256,norm,k);
                     project(w[3],model->types[l][0],2048,256,norm,v);
-                    project(w[4],4,2048,4096,norm,b);
+                    if (l>=parallelLayers) project(w[4],4,2048,4096,norm,b);
                     uint32_t args[] = {model->stride,l,model->context,rows};
                     bind(9,{a,k,v,query,kv,rope});
                     [enc setBytes:args length:16 atIndex:6];
-                    send(64,rows);
-                    bind(10,{query,kv,context,b});
+                    [enc setBuffer:hidden offset:0 atIndex:7];
+                    send(64,(rows+31)&~31u);
+                    bind(10,{query,hidden,context,a});
                     [enc setBytes:args length:16 atIndex:4];
                     send(32,(rows+7)/8);
+                    if (l<parallelLayers) {
+                        [enc endEncoding];
+                        [cmd encodeWaitForEvent:gateDone value:l+1];
+                        enc=[cmd computeCommandEncoder];
+                        if (!enc) return false;
+                    }
+                    bind(19,{context,b,a});
+                    send(rows*16,1,128);
                     project(w[5],4,4096,2048,context,shared);
                     bind(11,{x,shared});
                     send(64*rows);
@@ -170,11 +245,19 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     send(rows*width/32);
                     project(w[9],model->types[l][1],width,2048,a,shared);
                     if (l) routed(norm,w+10,model->types[l][1],l);
-                    bind(13,{x,shared,y,taps});
+                    bind(13,{x,shared,y,l <= 25 ? taps : b});
                     bool save = model->taps && (l==1 || l==7 || l==13 || l==19 || l==25);
                     uint32_t finish[] = {l,save ? tap++ : 5u};
                     [enc setBytes:finish length:8 atIndex:4];
                     send(64,rows);
+                    // The last draft feature is now final. The remaining
+                    // layers never touch the feature buffer again.
+                    if (ready && l == 25) {
+                        [enc endEncoding];
+                        [cmd encodeSignalEvent:ready value:1];
+                        enc = [cmd computeCommandEncoder];
+                        if (!enc) return false;
+                    }
                 }
                 rms(model->norm);
                 // Last row only. Reuse the routed workspace for the 64-row
@@ -183,8 +266,30 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             }
             [enc endEncoding];
             [cmd commit];
+            if (@available(macOS 12.0, *)) {
+                for(unsigned l=0;l<parallelLayers;++l) {
+                    while (![gateReady waitUntilSignaledValue:l+1 timeoutMS:100]) {
+                        if (cmd.status>=MTLCommandBufferStatusCompleted) return false;
+                    }
+                    cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasTrans,rows,4096,2048,1.f,
+                                (const float *)norm.contents,2048,(const float *)gateWeights.contents,2048,
+                                0.f,(float *)b.contents,4096);
+                    gateDone.signaledValue=l+1;
+                }
+            }
+            if (ready) {
+                if (@available(macOS 12.0, *)) {
+                    while (cmd.status < MTLCommandBufferStatusCompleted) {
+                        if ([ready waitUntilSignaledValue:1 timeoutMS:100]) {
+                            model->ready(model->contextPtr, (const float *)taps.contents, taps.length/4);
+                            break;
+                        }
+                    }
+                }
+            }
             [cmd waitUntilCompleted];
-            if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+            if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted) return false;
+            timer.report(cmd, names, rows);
             seconds[run] = cmd.GPUEndTime - cmd.GPUStartTime;
         }
         if (model) {
