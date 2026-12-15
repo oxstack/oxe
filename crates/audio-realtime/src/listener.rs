@@ -14,13 +14,13 @@ const TAPS: usize = 49;
 const HISTORY: usize = 300;
 pub type Frame = [f32; MELS];
 
-fn resampler(phase: f32) -> [f32; TAPS] {
+pub(crate) fn resampler(phase: f32, cutoff: f32) -> [f32; TAPS] {
     // Causal polyphase low-pass with 24 source samples of fixed delay.
     let mut taps: [f32; TAPS] = from_fn(|i| {
         let x = i as f32 - 24. + phase;
-        let omega = 0.625 * PI;
+        let omega = cutoff * PI;
         let sinc = if x == 0. {
-            0.625
+            cutoff
         } else {
             (x * omega).sin() / (x * PI)
         };
@@ -81,7 +81,7 @@ impl Default for Listener {
             })
             .collect();
         Self {
-            phases: [resampler(0.5), resampler(0.)],
+            phases: [resampler(0.5, 0.625), resampler(0., 0.625)],
             delay: [0.; TAPS],
             source_phase: 0,
             basis,

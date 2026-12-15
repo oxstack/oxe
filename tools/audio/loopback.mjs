@@ -17,6 +17,10 @@ const row = models.data.find(m => m.id === model);
 assert(row.oxe_hints.synthetic && row.oxe_hints.realtime);
 const props = await (await request('/props')).json();
 assert(props.oxe_hints.audio_models.some(m => m.id === model));
+assert.equal(props.oxe_hints.protocol_version, 1);
+const local = await (await request("/_local/status")).json();
+assert.equal(local.model_limits[model].capabilities.realtime, true);
+assert(Array.isArray(local.hibernated_models));
 async function synth(response_format) {
     const response = await request('/v1/audio/speech', {
         method: 'POST', headers: {'Content-Type':'application/json'},
