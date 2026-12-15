@@ -14,27 +14,145 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const GITHUB: &str = "https://github.com/oxstack/oxe/releases";
 const DSP: &str = "lib/oxe/dsp/liboxn_skel_v73.so";
-const USAGE: &str = "oxe update [--check] [--if-idle] [--version vX.Y.Z] [--force] [--no-restart]
+const USAGE: &str = "oxe update [--channel stable|dev] [--check] [--if-idle] [--version vX.Y.Z] [--force] [--no-restart]
            [--prefix DIR] [--base-url URL]
            [--require-attestation | --allow-unverified-provenance]
-Check or install the latest stable release. --force allows reinstalls and downgrades.
+Default: saved channel or stable. --check never saves a selection.
+A successful --channel switch is saved, even when switching to an older release. --force allows reinstalls and downgrades.
 Provenance requires a release bundle and gh attestation verify by default.
 Only use a trusted mirror. SHA256SUMS is always required.";
 
-fn version(s: &str) -> Result<[u64; 3]> {
-    let mut v = [0; 3];
-    let mut fields = s.split('.');
-    for n in &mut v {
-        let part = fields.next().ok_or("expected X.Y.Z")?;
-        *n = part.parse()?;
-        if n.to_string() != part {
-            return Err("noncanonical release number".into());
+const CHANNEL_FILE: &str = "lib/oxe/update-channel";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Channel {
+    Stable,
+    Dev,
+}
+
+impl Channel {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "stable" => Ok(Self::Stable),
+            "dev" => Ok(Self::Dev),
+            _ => Err("expected channel stable or dev".into()),
         }
+    }
+
+    fn saved(prefix: &Path) -> Result<Self> {
+        match File::open(prefix.join(CHANNEL_FILE)) {
+            Ok(file) => {
+                let mut value = String::new();
+                file.take(32).read_to_string(&mut value)?;
+                if value.len() == 32 {
+                    return Err("invalid saved channel".into());
+                }
+                Self::parse(value.trim())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::Stable),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn signer(self) -> &'static str {
+        match self {
+            Self::Stable => "oxstack/oxe/.github/workflows/release.yml",
+            Self::Dev => "oxstack/oxe/.github/workflows/dev-build.yml",
+        }
+    }
+}
+
+// Only the two release forms emitted by tools/ci/dev_version.py are supported.
+// Compare precedence numerically and keep the SHA solely for build identity.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Release {
+    Dev(u64),
+    Stable,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Version<'a> {
+    precedence: ([u64; 3], Release),
+    sha: Option<&'a str>,
+}
+
+impl Version<'_> {
+    fn channel(&self) -> Channel {
+        match self.precedence.1 {
+            Release::Dev(_) => Channel::Dev,
+            Release::Stable => Channel::Stable,
+        }
+    }
+
+    fn update_from(&self, current: &Self, explicit: bool) -> bool {
+        self.precedence > current.precedence
+            || (self.precedence == current.precedence && self.sha != current.sha)
+            || (explicit && self.channel() != current.channel())
+    }
+}
+
+fn number(part: &str) -> Result<u64> {
+    let n: u64 = part.parse()?;
+    if n.to_string() != part {
+        return Err("noncanonical release number".into());
+    }
+    Ok(n)
+}
+
+fn version(s: &str) -> Result<Version<'_>> {
+    let (core, release, sha) = match s.split_once("-dev.") {
+        None => (s, Release::Stable, None),
+        Some((core, suffix)) => {
+            let (count, sha) = match suffix.split_once(['+', '.']) {
+                Some((count, sha))
+                    if sha.len() == 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    (count, Some(sha))
+                }
+                Some(_) => return Err("expected seven hexadecimal SHA digits".into()),
+                None => (suffix, None),
+            };
+            (core, Release::Dev(number(count)?), sha)
+        }
+    };
+    let mut fields = core.split('.');
+    let mut v = [0; 3];
+    for n in &mut v {
+        *n = number(fields.next().ok_or("expected X.Y.Z")?)?;
     }
     if fields.next().is_some() {
         return Err("expected X.Y.Z".into());
     }
-    Ok(v)
+    Ok(Version {
+        precedence: (v, release),
+        sha,
+    })
+}
+
+fn release_tag(json: &serde_json::Value, channel: Channel, platform: &str) -> Result<String> {
+    let tag = json["tag_name"].as_str().ok_or("missing tag_name")?;
+    if channel == Channel::Stable {
+        return Ok(tag.to_owned());
+    }
+    if tag != "dev" {
+        return Err("expected dev release".into());
+    }
+    let suffix = format!("-{platform}-aarch64.tar.gz");
+    let mut assets = json["assets"]
+        .as_array()
+        .ok_or("missing assets")?
+        .iter()
+        .filter_map(|asset| {
+            asset["name"]
+                .as_str()?
+                .strip_prefix("oxe-v")?
+                .strip_suffix(&suffix)
+        });
+    let build = assets.next().ok_or("missing dev archive")?;
+    if assets.next().is_some() || build.contains('+') || version(build)?.sha.is_none() {
+        return Err("ambiguous or invalid dev archive".into());
+    }
+    Ok(format!("v{build}"))
 }
 
 fn curl(url: &str) -> Command {
@@ -94,7 +212,13 @@ fn download(root: &str, name: &str, stage: &Path, optional: bool) -> Result<bool
     .into())
 }
 
-fn verify(stage: &Path, asset: &str, bundle: Option<&str>, allow_unverified: bool) -> Result<()> {
+fn verify(
+    channel: Channel,
+    stage: &Path,
+    asset: &str,
+    bundle: Option<&str>,
+    allow_unverified: bool,
+) -> Result<()> {
     let manifest = fs::read_to_string(stage.join("SHA256SUMS"))?;
     let mut matches = manifest.lines().filter_map(|line| {
         let mut f = line.split_whitespace();
@@ -120,7 +244,7 @@ fn verify(stage: &Path, asset: &str, bundle: Option<&str>, allow_unverified: boo
                 "--repo",
                 "oxstack/oxe",
                 "--signer-workflow",
-                "oxstack/oxe/.github/workflows/release.yml",
+                channel.signer(),
             ])
             .status()
         {
@@ -407,8 +531,24 @@ fn install(
     files: &[&str],
     tag: &str,
     restart: Option<&str>,
+    save: Option<Channel>,
 ) -> Result<()> {
-    let names = stage_layout(prefix, stage, files, tag)?;
+    let mut names = if files.is_empty() {
+        Vec::new()
+    } else {
+        stage_layout(prefix, stage, files, tag)?
+    };
+    if let Some(channel) = save {
+        fs::create_dir_all(stage.join("lib/oxe"))?;
+        fs::write(
+            stage.join(CHANNEL_FILE),
+            match channel {
+                Channel::Stable => "stable\n",
+                Channel::Dev => "dev\n",
+            },
+        )?;
+        names.push(CHANNEL_FILE.to_owned());
+    }
     let mut changed = Vec::new();
     let mut attempted = false;
     let result = (|| -> Result<()> {
@@ -501,6 +641,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut allow_unverified = false;
     let mut prefix = None;
     let mut tag = None;
+    let mut selection = None;
     let mut base = env::var("OXE_UPDATE_BASE_URL").ok();
     let mut args = args.iter();
     while let Some(flag) = args.next() {
@@ -521,6 +662,7 @@ pub fn run(args: &[String]) -> Result<()> {
             "--require-attestation" => require = true,
             "--allow-unverified-provenance" => allow_unverified = true,
             "--prefix" => prefix = Some(PathBuf::from(value()?)),
+            "--channel" => selection = Some(Channel::parse(&value()?)?),
             "--version" => tag = Some(value()?),
             "--base-url" => base = Some(value()?),
             _ => return Err(format!("unknown option {flag}\n{USAGE}").into()),
@@ -541,6 +683,26 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         eprintln!("Warning: trusting a custom release source for downloads and checksums");
     }
+    let prefix = match prefix {
+        Some(p) => p,
+        None => default_prefix()?,
+    };
+    let platform = match env::consts::OS {
+        "linux" => "linux",
+        "macos" => "darwin",
+        _ => return Err("updates require Linux or macOS arm64".into()),
+    };
+    let pinned = tag.is_some();
+    let channel = match selection {
+        Some(Channel::Dev) if pinned => return Err("--version conflicts with --channel dev".into()),
+        Some(c) => c,
+        None if pinned => Channel::Stable,
+        None => match env::var("OXE_UPDATE_CHANNEL") {
+            Ok(value) => Channel::parse(&value)?,
+            Err(env::VarError::NotPresent) => Channel::saved(&prefix)?,
+            Err(e) => return Err(e.into()),
+        },
+    };
     let tag = match tag {
         Some(tag) => tag,
         None => {
@@ -548,47 +710,51 @@ pub fn run(args: &[String]) -> Result<()> {
                 .as_deref()
                 .unwrap_or("https://api.github.com/repos/oxstack/oxe/releases")
                 .trim_end_matches('/');
-            let out = curl(&format!("{api}/latest"))
+            let endpoint = match channel {
+                Channel::Stable => "latest",
+                Channel::Dev => "tags/dev",
+            };
+            let out = curl(&format!("{api}/{endpoint}"))
                 .args(["-f", "--max-filesize", "4194304"])
                 .output()?;
             if !out.status.success() {
                 return Err(format!(
-                    "latest release lookup failed: {}",
+                    "release lookup failed: {}",
                     String::from_utf8_lossy(&out.stderr)
                 )
                 .into());
             }
-            serde_json::from_slice::<serde_json::Value>(&out.stdout)?["tag_name"]
-                .as_str()
-                .ok_or("missing tag_name")?
-                .to_owned()
+            release_tag(&serde_json::from_slice(&out.stdout)?, channel, platform)?
         }
     };
-    let expected = tag.strip_prefix('v').ok_or("expected vX.Y.Z")?;
-    let target = version(expected)?;
+    let build = tag.strip_prefix('v').ok_or("expected vX.Y.Z")?;
+    let target = version(build)?;
+    if target.channel() != channel {
+        return Err("unexpected release channel".into());
+    }
     let current = version(crate::build_version())?;
+    let update = target.update_from(&current, selection.is_some() && !pinned);
+    let equal = target == current;
     println!(
         "Installed v{}, target {tag}: {}",
         crate::build_version(),
-        if target > current {
+        if update {
             "update available"
-        } else if target == current {
+        } else if equal {
             "up to date"
         } else {
             "installed version is newer"
         }
     );
-    if check || (!force && target == current) {
+    if check || (!force && equal && selection.is_none()) {
         return Ok(());
     }
-    if target < current && !force {
+    if !update && !equal && !force {
         return Err("downgrade requires --force".into());
     }
-    let platform = match (env::consts::OS, env::consts::ARCH) {
-        ("linux", "aarch64") => "linux",
-        ("macos", "aarch64") => "darwin",
-        _ => return Err("updates require Linux or macOS arm64".into()),
-    };
+    if env::consts::ARCH != "aarch64" {
+        return Err("updates require Linux or macOS arm64".into());
+    }
     let url = if if_idle || !no_restart {
         router()?
     } else {
@@ -597,33 +763,42 @@ pub fn run(args: &[String]) -> Result<()> {
     if if_idle && !idle(&url, !no_restart && service::active()?) {
         return Ok(());
     }
-    let prefix = match prefix {
-        Some(p) => p,
-        None => default_prefix()?,
-    };
     let lock = File::open(&prefix)?;
     lock.try_lock()
         .map_err(|e| format!("cannot lock install prefix: {e}"))?;
     let path = prefix.join(format!(".oxe-update-staging-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     let stage = Stage(path);
+    if equal && !force {
+        return install(&prefix, &stage.0, &[], &tag, None, selection);
+    }
     let stem = format!("oxe-{tag}-{platform}-aarch64");
     let asset = format!("{stem}.tar.gz");
     let bundle = format!("oxe-{tag}.provenance.jsonl");
+    let download_tag = if channel == Channel::Dev { "dev" } else { &tag };
     let root = format!(
-        "{}/download/{tag}",
+        "{}/download/{download_tag}",
         base.as_deref().unwrap_or(GITHUB).trim_end_matches('/')
     );
     download(&root, "SHA256SUMS", &stage.0, false)?;
     download(&root, &asset, &stage.0, false)?;
     let present = download(&root, &bundle, &stage.0, true)?;
     verify(
+        channel,
         &stage.0,
         &asset,
         present.then_some(bundle.as_str()),
         allow_unverified,
     )?;
-    let files = extract(&stage.0, &stem, expected)?;
+    // CI uses '+' for build metadata and '.' in GitHub asset names.
+    let expected = match channel {
+        Channel::Stable => build.to_owned(),
+        Channel::Dev => {
+            let (pre, sha) = build.rsplit_once('.').ok_or("missing dev SHA")?;
+            format!("{pre}+{sha}")
+        }
+    };
+    let files = extract(&stage.0, &stem, &expected)?;
     let restart = !no_restart && service::active()?;
     let _admission = if if_idle {
         let bin = File::open(prefix.join("bin"))?;
@@ -648,6 +823,7 @@ pub fn run(args: &[String]) -> Result<()> {
         &files,
         &tag,
         restart.then_some(url.as_str()),
+        selection,
     )?;
     println!("Installed {tag}");
     Ok(())
@@ -655,9 +831,61 @@ pub fn run(args: &[String]) -> Result<()> {
 
 #[test]
 fn stable_release_order() {
-    assert!(version("0.7.0").unwrap() < version("0.7.1").unwrap());
-    assert!(version("0.7.9").unwrap() < version("0.7.10").unwrap());
+    assert!(version("0.7.0").unwrap().precedence < version("0.7.1").unwrap().precedence);
+    assert!(version("0.7.9").unwrap().precedence < version("0.7.10").unwrap().precedence);
     for bad in ["0.7", "0.7.01", "0.7.1/../", "0.7.1-rc.1"] {
         assert!(version(bad).is_err());
+    }
+}
+
+#[test]
+fn dev_precedence_and_rebuilds() {
+    let ordered = [
+        "0.7.0",
+        "0.7.1-dev.1",
+        "0.7.1-dev.2",
+        "0.7.1-dev.10",
+        "0.7.1-dev.14",
+        "0.7.1-dev.15",
+        "0.7.1",
+    ]
+    .map(|v| version(v).unwrap());
+    for pair in ordered.windows(2) {
+        assert!(pair[1].update_from(&pair[0], false));
+        assert!(!pair[0].update_from(&pair[1], false));
+    }
+    let a = version("0.7.1-dev.15.abc1234").unwrap();
+    let b = version("0.7.1-dev.15.def5678").unwrap();
+    assert_eq!(a, version("0.7.1-dev.15+abc1234").unwrap());
+    assert!(!a.update_from(&a, false));
+    assert!(a.update_from(&b, false) && b.update_from(&a, false));
+    assert!(ordered[0].update_from(&a, true));
+    assert!(a.update_from(&ordered[6], true));
+    assert!(!ordered[1].update_from(&a, true));
+    for bad in [
+        "0.7.1-dev.01",
+        "0.7.1-dev.2.xyz1234",
+        "0.7.1-dev.3+12345678",
+    ] {
+        assert!(version(bad).is_err());
+    }
+}
+
+#[test]
+fn discover_dev_assets() {
+    let mut json = serde_json::json!({"tag_name":"dev","assets":[
+        {"name":"oxe-v0.7.1-dev.42.1a2b3c4-linux-aarch64.tar.gz"},
+        {"name":"oxe-v0.7.1-dev.42.1a2b3c4-darwin-aarch64.tar.gz"},
+        {"name":"SHA256SUMS"}
+    ]});
+    for platform in ["linux", "darwin"] {
+        assert_eq!(
+            release_tag(&json, Channel::Dev, platform).unwrap(),
+            "v0.7.1-dev.42.1a2b3c4"
+        );
+    }
+    json["assets"][1] = json["assets"][0].clone();
+    for platform in ["linux", "darwin"] {
+        assert!(release_tag(&json, Channel::Dev, platform).is_err());
     }
 }

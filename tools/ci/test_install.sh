@@ -54,6 +54,7 @@ chmod +x bin/*
 contains() { grep -Fq -- "$2" "$1" || { cat "$1"; echo "missing $2" >&2; exit 1; }; }
 reject() { if sh install.sh "$@" >out 2>&1; then echo "unexpected success $*"; exit 1; fi; }
 
+unset OXE_CHANNEL
 export cores=8
 echo 'MemTotal: 15500000 kB' >proc/meminfo
 printf 'qcom,x1p42100\000' >proc/device-tree/compatible
@@ -75,6 +76,15 @@ sh install.sh --dry-run >out
 for item in 'X Elite | 12c | 32 GiB' 'MemoryMax=28G' '--ctx-size 65536' '--ubatch-size 4096' '--oxe-npu-prefill auto'; do
     contains out "$item"
 done
+reject --channel
+reject --channel beta
+sh install.sh --channel dev --dry-run --model Qwen4-35B.gguf >out
+contains out 'latest dev release'
+contains out '--ctx-size 262144'
+contains out 'Environment=OXE_QWEN4_NVME_KV=auto'
+OXE_CHANNEL=dev sh install.sh --channel stable --dry-run --model MiniCPM5.gguf >out
+contains out 'latest stable release'
+contains out '--ctx-size 131072'
 (arch=x86_64 reject --check)
 reject --model
 reject --model missing.gguf
@@ -189,4 +199,36 @@ for item in 21600 "$root/darwin/bin/oxe" '<string>update</string>' '--if-idle' S
     contains "$agent" "$item"
 done
 contains launchctl.log "bootstrap gui/$(id -u) $agent"
+# The rolling tag stays fixed while the archive and the binary use different SHA separators.
+tag=v1.2.4-dev.42.1a2b3c4
+bundle=oxe-$tag.provenance.jsonl
+echo '{}' >"dist/$bundle"
+: >dist/SHA256SUMS
+for platform in linux darwin; do
+    stem=oxe-$tag-$platform-aarch64
+    mkdir -p "$stem/usr/bin"
+    for exe in oxe oxe-server; do
+        printf '#!/bin/sh\necho "%s 1.2.4-dev.42+1a2b3c4"\n' "$exe" > "$stem/usr/bin/$exe"
+        chmod +x "$stem/usr/bin/$exe"
+    done
+    tar czf "dist/$stem.tar.gz" "$stem"
+    (cd dist && sha256sum "$stem.tar.gz" >> SHA256SUMS)
+done
+: >network
+saved=$HOME/.local/lib/oxe/update-channel
+(attest=1 reject --channel dev --no-service)
+contains "$saved" stable
+OXE_CHANNEL=dev sh install.sh --no-service >out
+contains "$saved" dev
+contains network "/download/dev/oxe-$tag-linux-aarch64.tar.gz"
+contains network "--bundle $bundle --repo oxstack/oxe --signer-workflow oxstack/oxe/.github/workflows/dev-build.yml"
+[ "$(readlink "$HOME/.local/bin/oxe")" = "$HOME/.local/lib/oxe/$tag/oxe" ]
+touch Qwen4.gguf
+os=Darwin arch=arm64 sh install.sh --channel dev --prefix "$root/darwin" --model Qwen4.gguf >out
+contains "$agents/eu.oxstack.oxe.plist" '<key>OXE_QWEN4_NVME_KV</key><string>auto</string>'
+contains network "/download/dev/oxe-$tag-darwin-aarch64.tar.gz"
+contains "$root/darwin/lib/oxe/update-channel" dev
+(cd dist && sha256sum oxe-v1.2.3-linux-aarch64.tar.gz > SHA256SUMS)
+sh install.sh --channel stable --no-service >out
+contains "$saved" stable
 echo 'installer tests passed'
