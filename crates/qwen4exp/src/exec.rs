@@ -25,7 +25,6 @@
 
 use crate::cache::{Cache, Entry};
 use crate::dense::{Dense, Mat};
-use crate::ffi::W;
 use crate::io::{IoQueue, ReqClass};
 use crate::model::*;
 use crate::ngram::NgramTable;
@@ -1229,9 +1228,6 @@ impl<'a> Engine<'a> {
         out
     }
 }
-
-#[allow(dead_code)]
-fn _w(_: W) {}
 
 #[cfg(test)]
 mod tests {

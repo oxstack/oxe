@@ -937,9 +937,6 @@ pub fn selftest_tree(nth: usize) -> bool {
     unsafe { fg_selftest_tree(nth as c_int) == 0 }
 }
 
-#[allow(dead_code)]
-fn _unused(_: *mut c_void) {}
-
 #[cfg(test)]
 mod tests {
     #[test]

@@ -1635,6 +1635,27 @@ mod tests_v013;
 mod tests {
     use super::*;
 
+    fn fixture_dir(tag: &str) -> tempfile::TempDir {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::Builder::new()
+            .prefix(&format!("pf-stream-test-{tag}-"))
+            .tempdir_in(root)
+            .unwrap()
+    }
+
+    #[test]
+    fn fixture_cleanup_on_unwind() {
+        let dir = fixture_dir("unwind");
+        let path = dir.path().to_owned();
+        let result = std::panic::catch_unwind(move || {
+            let _sidecar = std::fs::File::create(dir.path().join("sidecar.bin")).unwrap();
+            panic!("interrupted fixture");
+        });
+        assert!(result.is_err());
+        assert!(!path.exists());
+    }
+
     /// Synthetic IQ2_S / IQ4_NL layout (every layer alike) + a sparse sidecar with random experts 0..n_exp of layers
     /// 0 and 1, on the target directory's file system (O_DIRECT; on this machine dm-crypt). None if O_DIRECT is refused.
     #[expect(clippy::chunks_exact_to_as_chunks, clippy::needless_range_loop)]
@@ -1642,7 +1663,7 @@ mod tests {
         tag: &str,
         n_exp: usize,
         quota: usize,
-    ) -> Option<(Stream, std::path::PathBuf)> {
+    ) -> Option<(tempfile::TempDir, Stream)> {
         use crate::ffi::W;
         use std::os::unix::fs::FileExt;
         let (gw, dw) = (W::Iq2S, W::Iq4Nl);
@@ -1662,11 +1683,9 @@ mod tests {
             .map(|l| (l * slot * crate::model::N_EXPERT) as u64)
             .collect();
         let total = (N_LAYER * slot * crate::model::N_EXPERT) as u64;
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(format!("pf-stream-test-{}-{tag}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("sidecar.bin");
+        // Bind the directory first at every call site so Stream drops first on unwind.
+        let dir = fixture_dir(tag);
+        let p = dir.path().join("sidecar.bin");
         let f = std::fs::File::create(&p).unwrap();
         f.set_len(total).unwrap();
         let mut x = 0x9e37_79b9_7f4a_7c15u64; // the same experts in every stream
@@ -1704,7 +1723,6 @@ mod tests {
         f.sync_all().unwrap();
         drop(f);
         let Ok(fd) = crate::uring::open_direct_file(&p) else {
-            std::fs::remove_dir_all(&dir).ok();
             return None;
         };
         let lay = Layout {
@@ -1726,7 +1744,6 @@ mod tests {
             Ok(st) => st,
             Err(e) if e.contains("os error 12") => {
                 eprintln!("expert pool of {quota} slots/layer refused ({e}); skipping");
-                std::fs::remove_dir_all(&dir).ok();
                 return None;
             }
             Err(e) => panic!("{e}"),
@@ -1734,7 +1751,7 @@ mod tests {
         st.pf_order = false;
         st.pf_readahead = 0;
         st.pf_readahead_auto = false;
-        Some((st, dir))
+        Some((dir, st))
     }
 
     /// F38: on a tiny pool the per-token cap keeps tokens x TOP_K within half the pool, the cap query answers through
@@ -1765,7 +1782,7 @@ mod tests {
         let xs: Vec<f32> = (0..N_EMBD * nt)
             .map(|_| ((rnd() % 2001) as f32 - 1000.0) / 1000.0)
             .collect();
-        let Some((big, d0)) = synth_stream("capbig", NE, 160) else {
+        let Some((d0, big)) = synth_stream("capbig", NE, 160) else {
             return;
         };
         let want = batch_op(&big, 1, &ids, &xs);
@@ -1775,8 +1792,8 @@ mod tests {
             "160 slots: (160 - 4) / 10 = 15 tokens"
         );
         drop(big);
-        std::fs::remove_dir_all(&d0).ok();
-        let Some((small, d1)) = synth_stream("capsmall", NE, 24) else {
+        drop(d0);
+        let Some((d1, small)) = synth_stream("capsmall", NE, 24) else {
             return;
         };
         let cap = small.per_token_cap();
@@ -1811,7 +1828,7 @@ mod tests {
             "batched op on a tiny pool differs"
         );
         drop(small);
-        std::fs::remove_dir_all(&d1).ok();
+        drop(d1);
     }
 
     /// One decode token's expert ops on layer `l` (FETCH, GATE, UP, DOWN; single graph thread): gate | up | down outputs.
@@ -1946,10 +1963,10 @@ mod tests {
             .collect();
         let run =
             |tag: &str, on: Option<usize>| -> Option<(Vec<Vec<f32>>, Stats, Option<la::LaStats>)> {
-                let (mut st, dir) = synth_stream(tag, NE, 32)?;
+                let (dir, mut st) = synth_stream(tag, NE, 32)?;
                 st.cache.policy = crate::cache::Policy::Lfu;
                 if let Some(max) = on {
-                    let p = dir.join("la.lat");
+                    let p = dir.path().join("la.lat");
                     std::fs::write(&p, &tb).unwrap();
                     st.enable_lookahead(&p, max, 64).unwrap();
                 }
@@ -1964,19 +1981,19 @@ mod tests {
                 }
                 let r = (out, st.stats(), st.lookahead_stats());
                 drop(st);
-                std::fs::remove_dir_all(&dir).ok();
+                drop(dir);
                 Some(r)
             };
         let Some((want, s_off, la_off)) = run("laoff", None) else {
             return;
         };
         // a pool below the minimum is refused, not run into "no evictable slot"
-        if let Some((mut small, d)) = synth_stream("lasmall", NE, 24) {
-            let p = d.join("la.lat");
+        if let Some((d, mut small)) = synth_stream("lasmall", NE, 24) {
+            let p = d.path().join("la.lat");
             std::fs::write(&p, &tb).unwrap();
             assert!(small.enable_lookahead(&p, 2, 2).is_err());
             drop(small);
-            std::fs::remove_dir_all(&d).ok();
+            drop(d);
         }
         assert!(la_off.is_none() && s_off.spec_issued == 0);
         for max in [2usize, 8] {
@@ -2082,7 +2099,7 @@ mod tests {
         let xs: Vec<f32> = (0..nt * N_EMBD)
             .map(|_| ((rnd() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0)
             .collect();
-        let Some((base, d0)) = synth_stream("base", NE, 40) else {
+        let Some((d0, base)) = synth_stream("base", NE, 40) else {
             return;
         };
         let want0 = batch_op(&base, 0, &ids, &xs);
@@ -2093,7 +2110,7 @@ mod tests {
                 && want0 != want1
         );
         drop(base);
-        std::fs::remove_dir_all(&d0).ok();
+        drop(d0);
         let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         for (name, tile, order, ra, last) in [
             ("tile", true, false, 0usize, false),
@@ -2104,7 +2121,7 @@ mod tests {
             ("order-last", false, true, 0, true), // F123 (--flash-pf-order 2)
             ("order-last+readahead+tile", true, true, 28, true),
         ] {
-            let Some((mut st, dir)) = synth_stream(name, NE, 40) else {
+            let Some((dir, mut st)) = synth_stream(name, NE, 40) else {
                 return;
             };
             st.batch_tile = tile;
@@ -2170,7 +2187,7 @@ mod tests {
                 );
             }
             drop(st);
-            std::fs::remove_dir_all(&dir).ok();
+            drop(dir);
         }
     }
 
@@ -2197,16 +2214,16 @@ mod tests {
         let xs: Vec<f32> = (0..nt * N_EMBD)
             .map(|_| ((rnd() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0)
             .collect();
-        let Some((base, d0)) = synth_stream("wbase", NE, 64) else {
+        let Some((d0, base)) = synth_stream("wbase", NE, 64) else {
             return;
         };
         let want = batch_op(&base, 1, &ids, &xs);
         drop(base);
-        std::fs::remove_dir_all(&d0).ok();
+        drop(d0);
         let mut pending_hits = 0u64;
         let mut fails = 0;
         for rep in 0..6 {
-            let Some((st, dir)) = synth_stream(&format!("warm{rep}"), NE, 64) else {
+            let Some((dir, st)) = synth_stream(&format!("warm{rep}"), NE, 64) else {
                 return;
             };
             let list: Vec<(u16, u16)> = (0..30u16).map(|e| (1u16, e)).collect();
@@ -2226,7 +2243,7 @@ mod tests {
             pending_hits += cs.demand_promoted + cs.demand_awaited;
             fails += !same as usize;
             drop(st);
-            std::fs::remove_dir_all(&dir).ok();
+            drop(dir);
         }
         assert_eq!(
             fails, 0,
@@ -2257,13 +2274,13 @@ mod tests {
         let xs: Vec<f32> = (0..nt * N_EMBD)
             .map(|_| ((rnd() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0)
             .collect();
-        let Some((base, d0)) = synth_stream("abase", NE, 64) else {
+        let Some((d0, base)) = synth_stream("abase", NE, 64) else {
             return;
         };
         let want: Vec<Vec<f32>> = (0..2).map(|l| batch_op(&base, l, &ids, &xs)).collect();
         drop(base);
-        std::fs::remove_dir_all(&d0).ok();
-        let Some((mut st, dir)) = synth_stream("auto", NE, 64) else {
+        drop(d0);
+        let Some((dir, mut st)) = synth_stream("auto", NE, 64) else {
             return;
         };
         st.pf_order = true;
@@ -2309,7 +2326,7 @@ mod tests {
             "FP-9 stage clocks"
         );
         drop(st);
-        std::fs::remove_dir_all(&dir).ok();
+        drop(dir);
     }
 
     /// W4-I / FP-8, model-free read count: the same 48 tokens through one layer as ONE op vs TWO ops of 24 (two ubatches).
@@ -2348,7 +2365,7 @@ mod tests {
             ("two", 2, false),
             ("two+order", 2, true),
         ] {
-            let Some((mut st, dir)) = synth_stream(name, NE, 24) else {
+            let Some((dir, mut st)) = synth_stream(name, NE, 24) else {
                 return;
             };
             st.pf_order = order;
@@ -2370,7 +2387,7 @@ mod tests {
             reads.push(n);
             outs.push(out);
             drop(st);
-            std::fs::remove_dir_all(&dir).ok();
+            drop(dir);
         }
         let distinct = (0..NE as i32).filter(|e| ids.contains(e)).count() as u64;
         assert_eq!(
@@ -2468,7 +2485,7 @@ mod tests {
             ("order1", true, false),
             ("order2", true, true),
         ] {
-            let Some((mut st, dir)) = synth_stream(&format!("f123-{name}"), NE, 40) else {
+            let Some((dir, mut st)) = synth_stream(&format!("f123-{name}"), NE, 40) else {
                 return;
             };
             st.pf_order = order;
@@ -2484,7 +2501,7 @@ mod tests {
             eprintln!("F123 {name}: op reads {reads} experts, last two tokens' experts resident after the op {kept} of {}", tail.len());
             rows.push((reads, kept, bits(&out)));
             drop(st);
-            std::fs::remove_dir_all(&dir).ok();
+            drop(dir);
         }
         let (plain, o1, o2) = (&rows[0], &rows[1], &rows[2]);
         assert!(
