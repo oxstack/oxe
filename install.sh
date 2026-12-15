@@ -5,11 +5,13 @@ set -eu
 
 die() { printf 'oxe: %s\n' "$*" >&2; exit 1; }
 usage() {
-    echo 'Usage: sh install.sh [--channel stable|dev] [--check | --dry-run] [--prefix DIR] [--model FILE.gguf] [--no-service] [--no-auto-update]'
+    echo 'Usage: sh install.sh [--channel stable|dev] [--check | --dry-run] [--prefix DIR] [--model FILE.gguf | --with-model auto|qwen4|minicpm5|nanbeige] [--model-dir DIR] [--no-service] [--no-auto-update]'
     echo '  --channel overrides OXE_CHANNEL (default stable) and saves the choice for updates.'
     echo '  --check probes hardware only. --dry-run prints the plan without network or writes.'
     echo '  Installation and scheduled updates require GitHub CLI (gh attestation verify).'
-    echo '  Defaults to ~/.local and ~/.local/share/oxe/model.gguf. No weights are downloaded.'
+    echo '  Defaults to ~/.local and ~/.local/share/oxe/model.gguf. Weights are opt-in.'
+    echo '  --with-model overrides OXE_WITH_MODEL. auto selects by RAM (8/15/30 GiB).'
+    echo '  --model-dir overrides OXE_MODEL_DIR (default ${XDG_DATA_HOME:-$HOME/.local/share}/oxe/models).'
 }
 
 probe() {
@@ -56,16 +58,23 @@ probe() {
             ;;
         *) die 'requires Linux aarch64 or Darwin arm64' ;;
     esac
-    if [ "$platform" = darwin ] && [ "$kb" -lt 16777216 ]; then
-        [ "$kb" -ge 8388608 ] || die 'requires at least 8 GiB unified RAM'
-        echo 'oxe: under 16 GiB, choose Nanbeige4.3-3B. Allow 16 GiB+ for 15B and 32 GiB+ for 35B.' >&2
-        tier=8; limit=6G; ctx=4096; ubatch=512
-    elif [ "$kb" -ge 29360128 ]; then
+    if [ "$kb" -ge 31457280 ]; then
+        recommended=qwen4
+    elif [ "$kb" -ge 15728640 ]; then
+        recommended=minicpm5
+    elif [ "$kb" -ge 8388608 ]; then
+        recommended=nanbeige
+        echo 'oxe: choose Nanbeige4.3-3B. Allow 16 GiB+ for 15B and 32 GiB+ for 35B.' >&2
+    else
+        die 'requires at least 8 GiB RAM'
+    fi
+    # Linux MemTotal excludes reserved memory. Preserve existing service budgets.
+    if [ "$kb" -ge 29360128 ]; then
         tier=32; limit=28G; ctx=65536
-    elif [ "$kb" -ge 12582912 ]; then
+    elif [ "$kb" -ge 15728640 ] || { [ "$platform" = linux ] && [ "$kb" -ge 12582912 ]; }; then
         tier=16; limit=13G; ctx=16384; ubatch=2048
     else
-        die 'requires the 16 GiB or larger RAM tier'
+        tier=8; limit=6G; ctx=4096; ubatch=512
     fi
     if [ "$npu" = none ]; then
         # Two grouped prompt microbatches share the 16 GiB M2 with the
@@ -104,6 +113,88 @@ replace_file() {
     else
         mv -fT "$1" "$2"
     fi
+}
+
+# Pin the Hugging Face LFS SHA-256 values even though resolve/main can move.
+weight() {
+    file=$model_dir/${2##*/}
+    case "$action" in
+        paths)
+            # Each preset lists the first target shard first and the drafter last.
+            if [ -z "$model" ]; then model=$file; else draft=$file; fi ;;
+        links) echo "  $2" ;;
+        plan) echo "Download $2 -> $file" ;;
+        install)
+            partial=$file.part
+            for path in "$file" "$partial"; do
+                if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+                    die "expected a regular file at $path"
+                fi
+            done
+            source=$file
+            if [ ! -f "$file" ]; then
+                echo "Downloading $file"
+                curl -q -fL -C - --proto '=https' --retry 3 --connect-timeout 15 \
+                    --progress-bar -o "$partial" "$2" || die "download interrupted, rerun to resume $partial"
+                source=$partial
+            fi
+            echo "Verifying $source"
+            checksum=$(sha256sum < "$source")
+            [ "${checksum%% *}" = "$1" ] || die "SHA-256 mismatch, move aside $source and retry"
+            if [ "$source" = "$partial" ]; then replace_file "$partial" "$file"; fi
+            ;;
+    esac
+}
+
+weights() {
+    action=$1
+    case "$preset" in
+        qwen4)
+            weight abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080 \
+                https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf
+            weight 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 \
+                https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf
+            weight f06ee2892f8fb7c7124eb8487c1c36a7739dce41fb295cc6e29f3fe4941b7d5b \
+                https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf
+            ;;
+        minicpm5)
+            weight 658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523 \
+                https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf
+            weight 13841d58795d722acfe260b30f8ef2bcd7dfa83709309287d399bb7ecd46df9e \
+                https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/main/MiniCPM5-15B-A2.5B-DSpark.gguf
+            ;;
+        nanbeige)
+            weight 5d89fb9600b8ffa82a5291f13b5f1f7f6a3ff38d1c6158668621fbbff4bfca1c \
+                https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q6_K.gguf
+            weight f6973fb3f00262bf5af11c53a8883038ceecdef25dcd275970edb272fdd00b85 \
+                https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF/resolve/main/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf
+            ;;
+    esac
+}
+
+next_step() {
+    if [ -z "$with_model" ]; then
+        echo "Next step: download your recommended model + drafter ($recommended)"
+        echo '  curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto'
+        echo '  Local copy: sh install.sh --with-model auto'
+        echo 'Or download these files into one directory and run oxe models add on the first file:'
+        weights links
+    fi
+}
+
+verify_service() {
+    attempts=0
+    until curl -q -fs --noproxy '*' --max-time 2 -o /dev/null http://127.0.0.1:8090/health; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 120 ] || die 'service did not become healthy on port 8090, check the service logs'
+        sleep 1
+    done
+    if [ "$platform" = linux ]; then
+        systemctl --user is-active --quiet oxe.service || die 'oxe.service is inactive'
+    else
+        launchctl print "$domain/eu.oxstack.oxe" | grep -q 'state = running' || die 'oxe LaunchAgent is inactive'
+    fi
+    echo "oxe is healthy at http://127.0.0.1:8090"
 }
 
 release() {
@@ -189,7 +280,7 @@ ConditionPathExists=$(printf '%s' "$model" | sed 's/%/%%/g')
 
 [Service]
 ${pager:+Environment=$pager}
-ExecStart=:$(unit_arg "$prefix/bin/oxe-server") --model $(unit_arg "$model") $args
+ExecStart=:$(unit_arg "$prefix/bin/oxe-server") --model $(unit_arg "$model")${draft:+ --draft-model $(unit_arg "$draft")} $args
 MemoryMax=$limit
 MemorySwapMax=0
 TimeoutStopSec=120
@@ -206,7 +297,7 @@ shell_escape() {
 }
 
 foreground() {
-    printf 'Run %s"%s/bin/oxe-server" --model "%s" %s\n' "${pager:+$pager }" "$(shell_escape "$prefix")" "$(shell_escape "$model")" "$args"
+    printf 'Run %s"%s/bin/oxe-server" --model "%s"%s %s\n' "${pager:+$pager }" "$(shell_escape "$prefix")" "$(shell_escape "$model")" "${draft:+ --draft-model \"$(shell_escape "$draft")\"}" "$args"
 }
 
 examples() {
@@ -302,9 +393,11 @@ install_agents() {
     mkdir -p "$agents" "$logs" "$prefix/share/oxe"
     domain=gui/$(id -u)
     if [ -f "$model" ]; then
+        set -- --model "$model"
+        if [ -n "$draft" ]; then set -- "$@" --draft-model "$draft"; fi
         # args consists only of fixed flags, sanitized aliases and integers.
         # shellcheck disable=SC2086
-        load_agent eu.oxstack.oxe "$prefix/bin/oxe-server" --model "$model" $args
+        load_agent eu.oxstack.oxe "$prefix/bin/oxe-server" "$@" $args
     else
         foreground
     fi
@@ -317,6 +410,9 @@ install_agents() {
 main() {
     prefix=$HOME/.local
     model=
+    draft=
+    with_model=${OXE_WITH_MODEL:-}
+    model_dir=${OXE_MODEL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/oxe/models}
     service=yes
     auto_update=yes
     mode=install
@@ -327,6 +423,14 @@ main() {
             --channel)
                 channel=${2:-}
                 [ -n "$channel" ] || die 'missing channel'
+                shift ;;
+            --with-model)
+                with_model=${2:-}
+                [ -n "$with_model" ] || { usage >&2; die '--with-model requires a preset'; }
+                shift ;;
+            --model-dir)
+                model_dir=${2:-}
+                [ -n "$model_dir" ] || die '--model-dir requires a path'
                 shift ;;
             --prefix|--model)
                 [ -n "${2:-}" ] || die "$1 requires a path"
@@ -340,10 +444,21 @@ main() {
         shift
     done
     case "$channel" in stable|dev) ;; *) die 'expected channel stable or dev' ;; esac
+    case "$with_model" in
+        '') ;;
+        auto|qwen4|minicpm5|nanbeige) [ -z "$model" ] || die 'choose --model or --with-model' ;;
+        *) usage >&2; die 'expected --with-model auto, qwen4, minicpm5 or nanbeige' ;;
+    esac
     probe
     if [ "$mode" = --check ]; then return; fi
     case "$prefix" in /*) ;; *) prefix=$PWD/$prefix ;; esac
-    if [ -z "$model" ]; then
+    preset=$with_model
+    case "$preset" in auto|'') preset=$recommended ;; esac
+    if [ -n "$with_model" ]; then
+        case "$model_dir" in /*) ;; *) model_dir=$PWD/$model_dir ;; esac
+        model_dir=${model_dir%/}/$preset
+        weights paths
+    elif [ -z "$model" ]; then
         model=$prefix/share/oxe/model.gguf
     elif [ "$mode" = install ]; then
         [ -f "$model" ] && [ -r "$model" ] || die "cannot read $model"
@@ -353,6 +468,7 @@ main() {
     alias=${model##*/}
     alias=$(printf '%s' "${alias%.gguf}" | LC_ALL=C tr -c 'a-zA-Z0-9._-' '_')
     [ -n "$alias" ] || die 'empty model name'
+    if [ -n "$with_model" ]; then alias=$preset; fi
     pager=
     if [ "$tier" = 32 ]; then
         case "$(printf '%s' "$alias" | tr '[:upper:]' '[:lower:]')" in
@@ -368,9 +484,14 @@ main() {
     logs=$HOME/Library/Logs
     if [ "$mode" = --dry-run ]; then
         printf 'Would verify and install latest %s release into %s and %s/bin\n' "$channel" "$lib" "$prefix"
+        if [ -n "$with_model" ]; then
+            weights plan
+            echo "Would run $prefix/bin/oxe models add \"$model\" --id $alias --ctx $ctx"
+        fi
         if [ "$service" = yes ] && [ "$platform" = linux ]; then write_unit; else foreground; fi
         if [ "$service:$auto_update" = yes:yes ]; then echo 'Schedule oxe update --if-idle every six hours'; fi
         examples
+        next_step
         return
     fi
     command -v gh >/dev/null ||
@@ -389,7 +510,7 @@ main() {
         fi
     elif [ "$service" = yes ]; then
         command -v launchctl >/dev/null || die 'launchctl unavailable, try --no-service'
-        if [ -f "$model" ]; then check_managed "$agents/eu.oxstack.oxe.plist" '<!-- Managed by oxe install.sh -->'; fi
+        if [ -n "$with_model" ] || [ -f "$model" ]; then check_managed "$agents/eu.oxstack.oxe.plist" '<!-- Managed by oxe install.sh -->'; fi
         if [ "$auto_update" = yes ]; then check_managed "$agents/eu.oxstack.oxe.update.plist" '<!-- Managed by oxe install.sh -->'; fi
     fi
     for exe in oxe oxe-server; do
@@ -403,6 +524,11 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 1' HUP INT TERM
     release
+    if [ -n "$with_model" ]; then
+        mkdir -p "$model_dir"
+        weights install
+        "$prefix/bin/oxe" models add "$model" --id "$alias" --ctx "$ctx"
+    fi
     if [ "$service:$platform" = yes:darwin ]; then
         install_agents
     elif [ "$service" = yes ]; then
@@ -422,6 +548,8 @@ main() {
     else
         foreground
     fi
+    if [ "$service" = yes ] && [ -n "$with_model" ]; then verify_service; fi
     examples
+    next_step
 }
 main "$@"
