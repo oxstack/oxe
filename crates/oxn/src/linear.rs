@@ -13,6 +13,8 @@
 //! format of [`NpuConfig::weights`] (W8 records or fp16 tiles), outputs column-major (`GF_YCOL`) with
 //! one partial sum per K chunk, summed by `NpuOut::row`.
 
+pub mod stream;
+
 use std::collections::BTreeMap;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};

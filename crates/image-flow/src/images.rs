@@ -607,6 +607,22 @@ impl Job {
             _ => Ok(()),
         }
     }
+    fn sample_steps(&self, manifest: &Manifest, mode: &str) -> usize {
+        self.steps.unwrap_or(match manifest {
+            Manifest::Klein { .. } => 4,
+            Manifest::Ideogram { .. }
+                if self.refs.is_empty() && (self.width, self.height) == (512, 512) =>
+            {
+                match mode {
+                    "fast" => 8,
+                    "turbo" => 6,
+                    _ => 12,
+                }
+            }
+            _ => 12,
+        })
+    }
+
     pub fn run(
         &self,
         manifest: &Manifest,
@@ -618,13 +634,7 @@ impl Job {
         let (width, height) = (self.width, self.height);
         let grid = (height / 16, width / 16);
         let count = grid.0 * grid.1;
-        let steps = self
-            .steps
-            .unwrap_or(if matches!(manifest, Manifest::Klein { .. }) {
-                4
-            } else {
-                12
-            });
+        let steps = self.sample_steps(manifest, mode);
         let threshold = match mode {
             "fast" => 0.03,
             "turbo" => 0.09,
@@ -659,11 +669,45 @@ impl Job {
                     stats,
                     hmx,
                 } => {
-                    let text = qwen3_te::ideogram46(
+                    let mut device = if threshold > 0. && hmx.is_some() {
+                        match open_hmx() {
+                            Ok(dev) => Some(dev),
+                            Err(err) => {
+                                eprintln!("Ideogram using CPU/GPU fallback ({err})");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let use_hmx = device
+                        .as_mut()
+                        .is_some_and(|dev| matches!(hmx, Some(Hmx::Fp16)) || dev.supports_w8a8());
+                    let backend = if let Some(backend) = device.filter(|_| {
+                        // FP16-only devices can still accelerate the transformer.
+                        use_hmx && !matches!(hmx, Some(Hmx::Fp16))
+                    }) {
+                        qwen3_te::TeBackend::NpuGgml {
+                            backend,
+                            opts: qwen3_te::npu::NpuOpts {
+                                weights: oxn::wfmt::WFmt::W8,
+                                budget_bytes: 320 << 20,
+                                kc_max: 0,
+                                pack_threads: threads,
+                                io_threads: threads,
+                            },
+                        }
+                    } else if threshold > 0. {
+                        qwen3_te::TeBackend::CpuAuto
+                    } else {
+                        qwen3_te::TeBackend::CpuF32
+                    };
+                    let text = qwen3_te::ideogram46_with_backend(
                         text_encoder,
                         &self.prompt,
                         !refs.is_empty(),
                         threads,
+                        backend,
                     )?;
                     let mut packed = vec![];
                     let mut grids = vec![];
@@ -681,14 +725,15 @@ impl Job {
                     }
                     let (z, cache) = {
                         let source = Shards::open(transformer)?;
-                        let accelerated = hmx.filter(|_| threshold > 0.).map(|fmt| {
+                        let accelerated = hmx.filter(|_| use_hmx).map(|fmt| {
                             let format = match fmt {
                                 Hmx::W4A8 => image_npu::plan::ImageFormat::W4A8,
                                 Hmx::W8A8 => image_npu::plan::ImageFormat::W8A8,
                                 Hmx::Fp16 => image_npu::plan::ImageFormat::Fp16,
                             };
                             let mut hmx =
-                                image_npu::hybrid::IdeogramHmx::new(&source, &open_hmx, format);
+                                image_npu::hybrid::IdeogramHmx::new(&source, &open_hmx, format)
+                                    .with_cache(transformer);
                             hmx.cancel = Some(cancel);
                             hmx
                         });
@@ -723,6 +768,9 @@ impl Job {
                         image_vae::VaeDecoder::decode
                     };
                     let planes = decode(&dec, &stats.unpack(&z), 128, grid.0, grid.1, threads)?;
+                    if !planes.iter().all(|v| v.is_finite()) {
+                        return Err("non-finite Ideogram decode".into());
+                    }
                     let pixels = width * height;
                     let data = (0..pixels * 3)
                         .map(|i| {
@@ -997,6 +1045,38 @@ fn geometry_4k() {
     for size in ["4096x672", "4112x4112", "256x255", "1025x256", "0x0"] {
         assert!(parse_size(size).is_err())
     }
+}
+
+#[test]
+fn ideogram_generation_schedules_are_scoped() {
+    let manifest = Manifest::Ideogram {
+        transformer: Default::default(),
+        text_encoder: Default::default(),
+        vae: Default::default(),
+        stats: Stats {
+            shift: vec![0.; 128],
+            scale: vec![1.; 128],
+        },
+        hmx: Some(Hmx::W8A8),
+    };
+    let mut job = parse(
+        "application/json",
+        br#"{"model":"art","prompt":"card","size":"512x512"}"#,
+        false,
+    )
+    .unwrap();
+    assert_eq!(job.sample_steps(&manifest, "strict"), 12);
+    assert_eq!(job.sample_steps(&manifest, "fast"), 8);
+    assert_eq!(job.sample_steps(&manifest, "turbo"), 6);
+    job.steps = Some(7);
+    assert!(job.validate(&manifest, "strict").is_err());
+    assert_eq!(job.sample_steps(&manifest, "fast"), 7);
+    job.steps = None;
+    job.refs.push(vec![]);
+    assert_eq!(job.sample_steps(&manifest, "turbo"), 12);
+    job.refs.clear();
+    job.width = 1024;
+    assert_eq!(job.sample_steps(&manifest, "fast"), 12);
 }
 
 #[test]

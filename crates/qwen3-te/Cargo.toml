@@ -12,6 +12,7 @@ default = []
 npu-device = ["oxn/device"]
 
 [dependencies]
+int8-gemm = { path = "../int8-gemm" }
 gguf = { path = "../gguf" }
 kernels-sys = { path = "../kernels-sys" }
 tokenizer = { path = "../tokenizer" }

@@ -51,6 +51,43 @@ pub struct Context {
 fn silu(x: f32) -> f32 {
     x / (1. + (-x).exp())
 }
+// Sixteen independent lanes lower to four NEON FMLA chains on AArch64.
+// Keep the reference reduction and unfused value update for strict graphs.
+#[inline]
+fn score(q: &[f32], k: &[f32], fast: bool) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    if fast && q.len() == 256 && k.len() == 256 {
+        let mut acc = [0f32; 16];
+        for (a, b) in q.as_chunks::<16>().0.iter().zip(k.as_chunks::<16>().0) {
+            for i in 0..16 {
+                acc[i] = a[i].mul_add(b[i], acc[i]);
+            }
+        }
+        for i in 0..8 {
+            acc[i] += acc[i + 8]
+        }
+        for i in 0..4 {
+            acc[i] += acc[i + 4]
+        }
+        return (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    }
+    let _ = fast;
+    dot(q, k)
+}
+
+#[inline]
+fn add_value(out: &mut [f32], v: &[f32], p: f32, fast: bool) {
+    if cfg!(target_arch = "aarch64") && fast {
+        for (y, &x) in out.iter_mut().zip(v) {
+            *y = p.mul_add(x, *y)
+        }
+    } else {
+        for (y, &x) in out.iter_mut().zip(v) {
+            *y += p * x
+        }
+    }
+}
+
 fn norm(x: &mut [f32], w: &[f32], eps: f32) {
     for row in x.chunks_mut(w.len()) {
         let r = (dot(row, row) / row.len() as f32 + eps).sqrt().recip();
@@ -134,7 +171,16 @@ fn online_rows(
         }
         bounds
     });
-    parallel(&mut att, d * TILE, threads, |panel, dst| {
+    // Balance the query panels independently of the key tiles. With 1024
+    // patches plus a short prefix, fixed 64-row panels use only nine of
+    // twelve workers. Keep key boundaries and the reduction order fixed.
+    let query_tile = if margin.is_some() {
+        let per_worker = queries.div_ceil(threads.max(1)).max(1);
+        per_worker.div_ceil(per_worker.div_ceil(TILE))
+    } else {
+        TILE
+    };
+    parallel(&mut att, d * query_tile, threads, |panel, dst| {
         let mut scores: ScoreRow = [0f32; TILE];
         // Avoid accumulating tens of thousands of V contributions in one f32
         // chain. Long grids fold each tile into an f64 panel.
@@ -155,7 +201,7 @@ fn online_rows(
                 }
                 let len = kv.len() / (3 * d);
                 for (i, row) in dst.chunks_exact_mut(d).enumerate() {
-                    let q = &qkv[(panel * TILE + i) * 3 * d + off..][..hd];
+                    let q = &qkv[(panel * query_tile + i) * 3 * d + off..][..hd];
                     let old = maxima[i];
                     if let (Some(bounds), Some(gap)) = (&bounds, margin) {
                         if b == 0 {
@@ -168,7 +214,7 @@ fn online_rows(
                     }
                     let mut top = old;
                     for (s, r) in scores.iter_mut().zip(kv.chunks_exact(3 * d)) {
-                        *s = dot(q, &r[d + off..][..hd]) * scale;
+                        *s = score(q, &r[d + off..][..hd], margin.is_some()) * scale;
                         top = top.max(*s);
                     }
                     let out = &mut row[off..][..hd];
@@ -192,9 +238,7 @@ fn online_rows(
                     for (s, r) in scores[..len].iter().zip(kv.chunks_exact(3 * d)) {
                         let p = (*s - top).exp();
                         sums[i] += p as f64;
-                        for (v, &x) in out.iter_mut().zip(&r[2 * d + off..]) {
-                            *v += p * x
-                        }
+                        add_value(out, &r[2 * d + off..][..hd], p, margin.is_some());
                     }
                     if !panel_sum.is_empty() {
                         for (acc, &v) in panel_sum[i * hd..][..hd].iter_mut().zip(out.iter()) {
@@ -297,6 +341,7 @@ pub struct Cache {
     probe: Vec<f32>,
     history: std::collections::VecDeque<(f32, Vec<f32>)>,
     refresh: bool,
+    short_schedule: bool,
     active: Vec<bool>,
     pub skips: usize,
     pub rejected: usize,
@@ -306,6 +351,13 @@ pub struct Cache {
     pub last_relative_l1: f32,
 }
 impl Cache {
+    pub fn with_linear_predictor() -> Self {
+        Self {
+            short_schedule: true,
+            ..Self::default()
+        }
+    }
+
     /// RAS mask applies only to output rows. The prefix is always active.
     pub fn select_regions(&mut self, velocity: &[f32], keep: usize) {
         let mut rank: Vec<_> = velocity
@@ -365,9 +417,32 @@ impl Cache {
             .collect();
         pred.iter().all(|v| v.is_finite()).then_some(pred)
     }
+    // On short schedules a third evaluation would leave just one possible
+    // skip. Bound extrapolation to one observed interval on the nonuniform grid.
+    fn linear_forecast(&self, t: f32) -> Option<Vec<f32>> {
+        let mut knots = self.history.iter().rev();
+        let (b, y) = knots.next()?;
+        let (a, x) = knots.next()?;
+        let ratio = (t - b) / (b - a);
+        if !(ratio > 0. && ratio <= 3.) {
+            return None;
+        }
+        let pred: Vec<_> = x
+            .iter()
+            .zip(y)
+            .map(|(&u, &v)| v + ratio.min(1.) * (v - u))
+            .collect();
+        pred.iter().all(|v| v.is_finite()).then_some(pred)
+    }
+
     fn verify(&mut self, x: &mut [f32], t: f32, limit: f32, ctx: &Context) -> bool {
         if self.probe.len() == x.len() && !self.refresh && limit > 0. {
-            if let Some(pred) = self.forecast(t) {
+            let pred = if self.short_schedule {
+                self.linear_forecast(t)
+            } else {
+                self.forecast(t)
+            };
+            if let Some(pred) = pred {
                 let delta: f32 = x.iter().zip(&self.probe).map(|(a, b)| (a - b).abs()).sum();
                 let base: f32 = self.probe.iter().map(|a| a.abs()).sum();
                 self.last_relative_l1 = delta / base;
@@ -381,7 +456,8 @@ impl Cache {
                         if frozen {
                             self.frozen += 1;
                             for (j, v) in row.iter_mut().enumerate() {
-                                *v = self.probe[offset + j] + self.history[2].1[offset + j]
+                                *v = self.probe[offset + j]
+                                    + self.history.back().unwrap().1[offset + j]
                             }
                         } else {
                             for (v, r) in row.iter_mut().zip(&pred[offset..]) {
@@ -599,7 +675,7 @@ impl Graph {
         let mut qkv = self.linear(w, &format!("{key}.qkv"), h, d, 3 * d, false)?;
         for (a, s) in ["q", "k"].iter().enumerate() {
             let gain = w.tensor(&format!("{key}.norm_{s}.weight"), &[hd])?;
-            for (i, row) in qkv.chunks_mut(3 * d).enumerate() {
+            parallel(&mut qkv, 3 * d, self.threads, |i, row| {
                 let v = &mut row[a * d..][..d];
                 norm(v, &gain, 1e-5);
                 for head in v.chunks_mut(hd) {
@@ -610,7 +686,7 @@ impl Graph {
                         head[j + half] = y * cos + x * sin;
                     }
                 }
-            }
+            });
         }
         let att = online_rows(
             &qkv,
@@ -663,33 +739,36 @@ impl Graph {
         )?;
         for (a, branch) in ["attention", "ffn"].iter().enumerate() {
             let mut h = x.to_vec();
-            norm(
-                &mut h,
-                &w.tensor(&format!("{key}.{branch}_norm1.weight"), &[d])?,
-                1e-5,
-            );
-            for (i, v) in h.iter_mut().enumerate() {
-                *v *= 1. + m[2 * a * d + i % d]
-            }
+            let gain = w.tensor(&format!("{key}.{branch}_norm1.weight"), &[d])?;
+            let scale = &m[2 * a * d..][..d];
+            parallel(&mut h, d, self.threads, |_, row| {
+                norm(row, &gain, 1e-5);
+                for (v, &s) in row.iter_mut().zip(scale) {
+                    *v *= 1. + s
+                }
+            });
             let mut y = if a == 0 {
                 self.attention(w, &format!("{key}.attention"), &h, ctx)?
             } else {
                 let mut g =
                     self.linear(w, &format!("{key}.feed_forward.w1"), &h, d, self.ff, false)?;
                 let u = self.linear(w, &format!("{key}.feed_forward.w3"), &h, d, self.ff, false)?;
-                for (v, b) in g.iter_mut().zip(u) {
-                    *v = silu(*v) * b
-                }
+                parallel(&mut g, self.ff, self.threads, |i, row| {
+                    for (v, &b) in row.iter_mut().zip(&u[i * self.ff..]) {
+                        *v = silu(*v) * b
+                    }
+                });
+                drop(u);
                 self.linear(w, &format!("{key}.feed_forward.w2"), &g, self.ff, d, false)?
             };
-            norm(
-                &mut y,
-                &w.tensor(&format!("{key}.{branch}_norm2.weight"), &[d])?,
-                1e-5,
-            );
-            for (i, (v, b)) in x.iter_mut().zip(y).enumerate() {
-                *v += m[(2 * a + 1) * d + i % d].tanh() * b
-            }
+            let gain = w.tensor(&format!("{key}.{branch}_norm2.weight"), &[d])?;
+            parallel(&mut y, d, self.threads, |_, row| norm(row, &gain, 1e-5));
+            let gate: Vec<_> = m[(2 * a + 1) * d..][..d].iter().map(|s| s.tanh()).collect();
+            parallel(x, d, self.threads, |i, row| {
+                for ((v, &s), &b) in row.iter_mut().zip(&gate).zip(&y[i * d..]) {
+                    *v += s * b
+                }
+            });
         }
         Ok(())
     }
@@ -873,6 +952,32 @@ fn strict_projection_parity() {
     assert!(g
         .prepare(&Fixture, text, &refs, &[], (usize::MAX, 1))
         .is_err())
+}
+
+#[test]
+fn linear_prediction_caps_extrapolation_and_forces_refresh() {
+    let mut state = Cache::with_linear_predictor();
+    state.probe = vec![1.; 2];
+    state.record(0., &[1.; 2]);
+    assert!(state.linear_forecast(0.1).is_none());
+    state.record(0.125, &[1.25; 2]);
+    assert_eq!(state.linear_forecast(0.375).unwrap(), [0.5; 2]);
+    assert!(state.linear_forecast(0.625).is_none());
+    assert!(state.linear_forecast(0.125).is_none());
+    let ctx = Context {
+        prefix: vec![],
+        d: 1,
+        outputs: 2,
+        rope: vec![],
+    };
+    state.active = vec![true, false];
+    let mut x = [1.; 2];
+    assert!(state.verify(&mut x, 0.375, 0.13, &ctx));
+    assert_eq!(x, [1.5, 1.25]);
+    assert_eq!(state.history.len(), 2);
+    assert!(!state.verify(&mut [1.; 2], 0.4, 0.13, &ctx));
+    assert!(!state.verify(&mut [2.; 2], 0.45, 0.13, &ctx));
+    assert_eq!((state.skips, state.rejected, state.frozen), (1, 1, 1));
 }
 
 #[test]
@@ -1127,4 +1232,15 @@ fn apple_wide() {
         times.sort();
         eprintln!("{threads} workers median {:?}", times[3]);
     }
+}
+
+#[test]
+fn production_head_width_fused_attention_tracks_strict() {
+    let qkv: Vec<_> = (0..(3 * 256 * 67))
+        .map(|i| ((i as f32) * 0.123).sin())
+        .collect();
+    let strict = online_rows(&qkv, 67, 256, 256, 1, None, None);
+    let fast = online_rows(&qkv, 67, 256, 256, 2, Some(10.), None);
+    assert_eq!(fast, online_rows(&qkv, 67, 256, 256, 3, Some(10.), None));
+    assert!(strict.iter().zip(fast).all(|(&a, b)| (a - b).abs() < 1e-5));
 }
