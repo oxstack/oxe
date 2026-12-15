@@ -189,6 +189,14 @@ fn online_rows(
         } else {
             vec![]
         };
+        // A 4608-wide QKV row puts successive keys 54 KiB apart. Gather
+        // one head once per query panel, preserving key and FMA order.
+        // Bound scratch to 128 KiB per active worker on relaxed graphs.
+        let mut tile = if margin.is_some() && hd == 256 && query_tile >= 8 {
+            vec![0.; 2 * TILE * hd]
+        } else {
+            Vec::new()
+        };
         for a in 0..heads {
             panel_sum.fill(0.);
             let off = a * hd;
@@ -200,6 +208,17 @@ fn online_rows(
                     return;
                 }
                 let len = kv.len() / (3 * d);
+                let (keys, values, stride, offset, value_offset) = if tile.is_empty() {
+                    (kv, kv, 3 * d, d + off, 2 * d + off)
+                } else {
+                    let (keys, values) = tile.split_at_mut(TILE * hd);
+                    for (j, r) in kv.chunks_exact(3 * d).enumerate() {
+                        keys[j * hd..][..hd].copy_from_slice(&r[d + off..][..hd]);
+                        values[j * hd..][..hd].copy_from_slice(&r[2 * d + off..][..hd]);
+                    }
+                    (&keys[..], &values[..], hd, 0, 0)
+                };
+
                 for (i, row) in dst.chunks_exact_mut(d).enumerate() {
                     let q = &qkv[(panel * query_tile + i) * 3 * d + off..][..hd];
                     let old = maxima[i];
@@ -213,8 +232,8 @@ fn online_rows(
                         }
                     }
                     let mut top = old;
-                    for (s, r) in scores.iter_mut().zip(kv.chunks_exact(3 * d)) {
-                        *s = score(q, &r[d + off..][..hd], margin.is_some()) * scale;
+                    for (s, r) in scores[..len].iter_mut().zip(keys.chunks_exact(stride)) {
+                        *s = score(q, &r[offset..][..hd], margin.is_some()) * scale;
                         top = top.max(*s);
                     }
                     let out = &mut row[off..][..hd];
@@ -235,10 +254,10 @@ fn online_rows(
                         }
                         maxima[i] = top;
                     }
-                    for (s, r) in scores[..len].iter().zip(kv.chunks_exact(3 * d)) {
+                    for (s, r) in scores[..len].iter().zip(values.chunks_exact(stride)) {
                         let p = (*s - top).exp();
                         sums[i] += p as f64;
-                        add_value(out, &r[2 * d + off..][..hd], p, margin.is_some());
+                        add_value(out, &r[value_offset..][..hd], p, margin.is_some());
                     }
                     if !panel_sum.is_empty() {
                         for (acc, &v) in panel_sum[i * hd..][..hd].iter_mut().zip(out.iter()) {
@@ -1006,6 +1025,17 @@ fn forecast_verify_and_region_refresh() {
     state.record(0.625, &[1.390625; 4]);
     assert!(!state.verify(&mut [9.; 4], 0.75, 0.01, &ctx));
     assert_eq!((state.skips, state.rejected, state.frozen), (1, 1, 1));
+}
+
+#[test]
+fn gathered_heads_match_one_query_walk_with_tail() {
+    let (n, d, hd) = (73, 512, 256);
+    let qkv: Vec<_> = (0..3 * n * d)
+        .map(|i| ((i * 19 % 67) as f32 - 33.) / 32.)
+        .collect();
+    let full = online_rows(&qkv, 8, d, hd, 1, Some(15.), None);
+    let direct = online_rows(&qkv, 7, d, hd, 1, Some(15.), None);
+    assert_eq!(&full[..7 * d], direct);
 }
 
 #[test]

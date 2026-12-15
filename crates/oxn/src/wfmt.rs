@@ -66,6 +66,9 @@ pub enum DenseWFmt {
     Lut4Iq4Xs,
     Lut4Iq3S,
     Lut4Iq3Xxs,
+    W4A8 {
+        k_blk: u32,
+    },
     W8A8 {
         k_blk: u32,
         fwht64: bool,
@@ -97,6 +100,12 @@ impl DenseWFmt {
             DenseWFmt::Lut4Iq4Xs => moe_strip32_bytes(MOE_KIND_LUT4_IQ4_XS, kc as u32) as usize,
             DenseWFmt::Lut4Iq3S => moe_strip32_bytes(MOE_KIND_LUT4_IQ3_S, kc as u32) as usize,
             DenseWFmt::Lut4Iq3Xxs => moe_strip32_bytes(MOE_KIND_LUT4_IQ3_XXS, kc as u32) as usize,
+            DenseWFmt::W4A8 { k_blk } => {
+                assert!(matches!(k_blk, 64 | 128) && kc.is_multiple_of(k_blk as usize));
+                (kc / k_blk as usize)
+                    .checked_mul(crate::w4a8_kblk_col_bytes(k_blk))
+                    .expect("W4 strip overflow")
+            }
             DenseWFmt::W8A8 { k_blk, .. } => {
                 assert!(
                     k_blk > 0 && k_blk % 64 == 0 && kc % k_blk as usize == 0,
@@ -120,7 +129,7 @@ impl DenseWFmt {
             DenseWFmt::Lut4Iq4Xs => GF_LUT4_IQ4_XS,
             DenseWFmt::Lut4Iq3S => GF_LUT4_IQ3_S,
             DenseWFmt::Lut4Iq3Xxs => GF_LUT4_IQ3_XXS,
-            DenseWFmt::W8A8 { .. } => 0,
+            DenseWFmt::W4A8 { .. } | DenseWFmt::W8A8 { .. } => 0,
         }
     }
 
@@ -133,7 +142,9 @@ impl DenseWFmt {
             DenseWFmt::Lut4Iq4Xs => Some(MOE_KIND_LUT4_IQ4_XS),
             DenseWFmt::Lut4Iq3S => Some(MOE_KIND_LUT4_IQ3_S),
             DenseWFmt::Lut4Iq3Xxs => Some(MOE_KIND_LUT4_IQ3_XXS),
-            DenseWFmt::W8 | DenseWFmt::Fp16 | DenseWFmt::W8A8 { .. } => None,
+            DenseWFmt::W8 | DenseWFmt::Fp16 | DenseWFmt::W4A8 { .. } | DenseWFmt::W8A8 { .. } => {
+                None
+            }
         }
     }
 
@@ -142,7 +153,7 @@ impl DenseWFmt {
     }
 
     pub const fn is_w8a8(self) -> bool {
-        matches!(self, DenseWFmt::W8A8 { .. })
+        matches!(self, DenseWFmt::W4A8 { .. } | DenseWFmt::W8A8 { .. })
     }
 
     pub const fn name(self) -> &'static str {
@@ -155,6 +166,7 @@ impl DenseWFmt {
             DenseWFmt::Lut4Iq4Xs => "iq4_xs",
             DenseWFmt::Lut4Iq3S => "iq3_s",
             DenseWFmt::Lut4Iq3Xxs => "iq3_xxs",
+            DenseWFmt::W4A8 { .. } => "w4a8",
             DenseWFmt::W8A8 { .. } => "w8a8",
         }
     }
@@ -555,6 +567,28 @@ pub fn fwht64_inplace(v: &mut [f32; 64]) {
     for x in v.iter_mut() {
         *x *= 0.125;
     }
+}
+
+/// One symmetric group, with offset-binary nibbles paired across HVX vectors.
+pub(crate) fn pack_w4a8_record_row(rec: &mut [u8], nl: usize, src: &[f32]) {
+    let peak = src.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let scale = peak / 7.;
+    let meta = src.len() * 16 + nl * 4;
+    rec[meta..meta + 4].copy_from_slice(&scale.to_le_bytes());
+    let mut sum = 0;
+    for (k, &v) in src.iter().enumerate() {
+        let q = if scale > 0. {
+            (v / scale).round_ties_even().clamp(-7., 7.) as i32
+        } else {
+            0
+        };
+        sum += q;
+        let idx = k / 32 * 1024 + w8a8_wt_byte_idx(k % 32, nl);
+        let byte = &mut rec[idx / 256 * 128 + idx % 128];
+        let shift = idx / 128 % 2 * 4;
+        *byte = (*byte & !(15 << shift)) | (((q + 8) as u8) << shift);
+    }
+    rec[meta + 128..meta + 132].copy_from_slice(&(-128 * sum).to_le_bytes());
 }
 
 /// Pack one logical output row (`nl in 0..32`) across one `k_blk` slice (`src.len() == k_blk`)

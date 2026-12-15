@@ -53,7 +53,10 @@ enum {
 #define OXN_W8A8_F_2PASS   0x04u /* 2-pass shifted 16-bit HMX readout (else 3-pass exact 24-bit) */
 #define OXN_W8A8_F_X_TILES 0x08u /* X in standard HMX fp16 activation tiles [T/32][K/32] (else row-major fp16 [T][K]) */
 #define OXN_W8A8_F_SWIGLU  0x10u /* Wave 11B: fused gate+up HVX SwiGLU (interleaved [g_j,u_j] -> half-width Y[T,O/2]) */
-#define OXN_W8A8_F_KNOWN   0x1fu
+/* Pairs of consecutive 128-byte HMX vectors share a byte per lane,
+ * low vector first, signed q stored as q+8. FP32 scales and i32 bias unchanged. */
+#define OXN_W8A8_F_W4      0x20u
+#define OXN_W8A8_F_KNOWN   0x3fu
 
 static inline size_t oxn_w8a8_wt_byte_idx(uint32_t kl, uint32_t nl) {
     return (size_t)(kl >> 2) * 128u + (size_t)nl * 4u + (kl & 3u);
@@ -117,6 +120,7 @@ static inline int oxn_w8a8_check(const uint32_t * a, const struct oxn_slot_view 
         *detail = K_blk;
         return OXN_E_GEMM_DIMS;
     }
+    if ((flags & OXN_W8A8_F_W4) && (K_blk != 64u && K_blk != 128u)) { *detail = K_blk; return OXN_E_GEMM_DIMS; }
     if (flags & ~OXN_W8A8_F_KNOWN) { *detail = flags; return OXN_E_GEMM_FLAGS; }
     const uint32_t swiglu = (flags & OXN_W8A8_F_SWIGLU) != 0u;
     if (swiglu && (O % 64u)) { *detail = O; return OXN_E_GEMM_DIMS; }
@@ -126,7 +130,7 @@ static inline int oxn_w8a8_check(const uint32_t * a, const struct oxn_slot_view 
     const uint32_t off[3] = { a[OXN_W8A8_X_OFF],  a[OXN_W8A8_W_OFF],  a[OXN_W8A8_Y_OFF] };
     const uint64_t len[3] = {
         2ull * T * K,
-        (uint64_t)(K / K_blk) * (uint64_t)(O / 32u) * (uint64_t)oxn_w8a8_kblk_col_bytes(K_blk),
+        (uint64_t)(K / K_blk) * (uint64_t)(O / 32u) * ((flags & OXN_W8A8_F_W4) ? 16u * K_blk + 256u : oxn_w8a8_kblk_col_bytes(K_blk)),
         swiglu ? ((uint64_t)T * O) : (2ull * T * O),
     };
     for (int i = 0; i < 3; i++) {

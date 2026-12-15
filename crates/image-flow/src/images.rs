@@ -702,12 +702,13 @@ impl Job {
                     } else {
                         qwen3_te::TeBackend::CpuF32
                     };
-                    let text = qwen3_te::ideogram46_with_backend(
+                    let text = qwen3_te::ideogram46_with_precision(
                         text_encoder,
                         &self.prompt,
                         !refs.is_empty(),
                         threads,
                         backend,
+                        matches!(hmx, Some(Hmx::W4A8)),
                     )?;
                     let mut packed = vec![];
                     let mut grids = vec![];

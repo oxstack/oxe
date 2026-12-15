@@ -1405,7 +1405,35 @@ static __attribute__((noinline)) void w8a8_prep_worker(void *arg, uint32_t tid, 
 
 /* Phase B worker: combine HMX readout tiles -> acc_f32, and on the final K-block
  * immediately emit FP16 HMX tiles into y_fp16 without touching acc_f32 when nkb == 1! */
+/* Land compressed records against the end of each expanded VTCM record.
+ * Forward expansion never overwrites an unread vector. Metadata lands at
+ * its final address, so both HMX readout paths keep their existing stride. */
+static inline int dense_weight_dma(dma_queue *dq, uint8_t *dst, const uint8_t *src,
+                                   uint32_t count, uint32_t rec, uint32_t wire) {
+    if (wire == rec) {
+        uint32_t bytes = count * rec;
+        return dma_queue_push(dq, dma_make_data(dst, src), bytes, bytes, bytes, 1);
+    }
+    return dma_queue_push(dq, dma_make_data(dst + (rec - wire), src), rec, wire, wire, count);
+}
+
+struct dense_unpack { uint8_t *base; uint32_t count, rec; };
+static __attribute__((noinline)) void dense_unpack_worker(void *arg, uint32_t tid, uint32_t nw) {
+    const struct dense_unpack *job = arg;
+    const uint32_t half = (job->rec - 256u) / 256u;
+    const HVX_Vector mask = Q6_Vb_vsplat_R(15), eight = Q6_Vb_vsplat_R(8);
+    for (uint32_t i = tid; i < job->count; i += nw) {
+        HVX_Vector *v = (HVX_Vector *)(job->base + i * job->rec);
+        for (uint32_t j = 0; j < half; ++j) {
+            HVX_Vector x = v[half + j];
+            v[2*j] = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(x, mask), eight);
+            v[2*j+1] = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(x, 4), eight);
+        }
+    }
+}
+
 struct w8a8_combine_job {
+    struct dense_unpack unpack;
     float         *acc_f32;    /* may be NULL when first_kblk && y_fp16 != NULL (nkb == 1) */
     const uint8_t *out0;
     const uint8_t *out1;
@@ -1443,6 +1471,7 @@ static inline uint32_t w8a8_claim_tile(atomic_uint *next, uint32_t idx,
 
 static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct w8a8_combine_job *j = (struct w8a8_combine_job *)arg;
+    if (j->unpack.count) dense_unpack_worker(&j->unpack, tid, nw);
     const uint32_t R64 = j->R64;
     const uint32_t R32 = j->R32;
     const uint32_t Cb  = j->Cb;
@@ -1590,15 +1619,15 @@ static int w8a8_push_y_block(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
 static int w8a8_push_w_cb_full(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
                                uint8_t *wbuf_full, const uint8_t *w_ddr,
                                uint32_t c0, uint32_t Cb, uint32_t not_, uint32_t nkb,
-                               uint32_t rec_b, uint64_t *wait_pc) {
+                               uint32_t rec_b, uint32_t wire, uint64_t *wait_pc) {
     const uint32_t w_bytes = Cb * rec_b;
     for (uint32_t kb = 0; kb < nkb; ++kb) {
         if (*pushed - *popped >= 48u) {
             *wait_pc += w8a8_wait(dq, popped, *popped);
         }
-        const uint8_t *src = w_ddr + ((size_t)kb * not_ + c0) * rec_b;
+        const uint8_t *src = w_ddr + ((size_t)kb * not_ + c0) * wire;
         uint8_t *dst       = wbuf_full + (size_t)kb * w_bytes;
-        if (!dma_queue_push(dq, dma_make_data(dst, src), w_bytes, w_bytes, w_bytes, 1)) {
+        if (!dense_weight_dma(dq, dst, src, Cb, rec_b, wire)) {
             return OXN_GEMM_EDMA;
         }
         (*pushed)++;
@@ -1700,6 +1729,8 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     const int local_y = resident_edge && swiglu;
     const uint32_t not_out = swiglu ? (not_ >> 1) : not_;
     const uint32_t rec_b   = (uint32_t)oxn_w8a8_kblk_col_bytes(K_blk);
+    const int w4 = (flags & OXN_W8A8_F_W4) != 0u;
+    const uint32_t wire = w4 ? 16u * K_blk + 256u : rec_b;
     const size_t   sc_off  = (size_t)nkt_blk * OXN_W8A8_WT_BYTES;
 
     /* Acquire HVX pool first so VTCM scratch sizing knows exact thread slot count
@@ -1883,7 +1914,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         {
             const uint32_t Cb0 = (not_ < C32) ? not_ : C32;
             rc = w8a8_push_w_cb_full(dq, &pushed, &popped, wbuf_full[0], w_ddr,
-                                     0u, Cb0, not_, nkb, rec_b, &st->wait_pcycles);
+                                     0u, Cb0, not_, nkb, rec_b, wire, &st->wait_pcycles);
             if (!rc) w_seq[0] = pushed - 1u;
         }
 
@@ -1902,11 +1933,21 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 const uint32_t c1  = (cb + 1u) * C32;
                 const uint32_t Cb1 = (not_ - c1) < C32 ? (not_ - c1) : C32;
                 rc = w8a8_push_w_cb_full(dq, &pushed, &popped, wbuf_full[wb ^ 1u], w_ddr,
-                                         c1, Cb1, not_, nkb, rec_b, &st->wait_pcycles);
+                                         c1, Cb1, not_, nkb, rec_b, wire, &st->wait_pcycles);
                 if (rc) break;
                 w_seq[wb ^ 1u] = pushed - 1u;
             }
 
+            if (w4) {
+                struct dense_unpack job = {wbuf_full[wb], Cb * nkb, rec_b};
+                if (use_pool) {
+                    oxn_hvx_pool_submit(pool, dense_unpack_worker, &job);
+                    oxn_hvx_pool_wait(pool);
+                } else {
+                    dense_unpack_worker(&job, 0, 1);
+                    asm volatile("syncht" ::: "memory");
+                }
+            }
             /* Kick off first activation K-block prefetch for (rb64=0, kb=0) */
             uint32_t x_seq[2] = { 0u, 0u };
             if (!local_x) {
@@ -2005,7 +2046,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 }
                 {
                     const uint64_t d0 = w8a8_cycles();
-                    struct w8a8_combine_job cj;
+                    struct w8a8_combine_job cj = {0};
                     cj.acc_f32    = acc_f32;
                     cj.out0       = o0;
                     cj.out1       = o1;
@@ -2172,8 +2213,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 if (!local_x) st->wait_pcycles += w8a8_wait(dq, &popped, x_seq[xb]);
 
                 if (pk + 1u == total_pk && wbuf[0] >= pa) {
-                    const uint32_t bytes = C32 * rec_b;
-                    if (!dma_queue_push(dq, dma_make_data(wbuf[0], w_ddr), bytes, bytes, bytes, 1)) {
+                    if (!dense_weight_dma(dq, wbuf[0], w_ddr, C32, rec_b, wire)) {
                         rc = OXN_GEMM_EDMA;
                         break;
                     }
@@ -2227,17 +2267,16 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 const uint32_t pkb     = ps - pcb * nkb;
                 const uint32_t pc0     = pcb * C32;
                 const uint32_t pCb     = (not_ - pc0) < C32 ? (not_ - pc0) : C32;
-                const uint32_t pw_b    = pCb * rec_b;
-                const uint8_t *wsrc    = w_ddr + ((size_t)pkb * not_ + pc0) * rec_b;
-                if (!dma_queue_push(dq, dma_make_data(wbuf[ps], wsrc), pw_b, pw_b, pw_b, 1)) {
+                const uint8_t *wsrc    = w_ddr + ((size_t)pkb * not_ + pc0) * wire;
+                if (!dense_weight_dma(dq, wbuf[ps], wsrc, pCb, rec_b, wire)) {
                     rc = OXN_GEMM_EDMA; break;
                 }
                 w_seq[ps] = pushed++;
             }
             if (rc) break;
 
-            struct w8a8_combine_job cj;
-            memset(&cj, 0, sizeof(cj));
+            struct w8a8_combine_job cj = {0};
+
             int      pool_pending    = 0;
             int      pending_is_last = 0;
             uint32_t pending_cb      = 0u;
@@ -2255,6 +2294,20 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 const uint32_t wb = depth == 3u ? step % 3u : b;
                 st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[wb]);
 
+                /* With three strips, combine s expands s+2 while T0 runs
+                 * HMX s+1. The join before refill publishes both results. */
+                const int pipeline = w4 && depth == 3u && use_pool && !t0_hvx;
+                if (w4 && (!pipeline || step < 2u)) {
+                    struct dense_unpack job = {wbuf[wb], Cb, rec_b};
+                    if (use_pool) {
+                        if (pool_pending) oxn_hvx_pool_wait(pool);
+                        oxn_hvx_pool_submit(pool, dense_unpack_worker, &job);
+                        oxn_hvx_pool_wait(pool);
+                    } else {
+                        dense_unpack_worker(&job, 0, 1);
+                        asm volatile("syncht" ::: "memory");
+                    }
+                }
                 uint8_t *o0 = out_slot[b];
                 uint8_t *o1 = o0 + out_stride_pass;
                 uint8_t *o2 = o1 + out_stride_pass;
@@ -2306,12 +2359,11 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     const uint32_t nkb2 = next - ncb * nkb;
                     const uint32_t nc0  = ncb * C32;
                     const uint32_t nCb  = (not_ - nc0) < C32 ? (not_ - nc0) : C32;
-                    const uint32_t nw_b = nCb * rec_b;
-                    const uint8_t *wn   = w_ddr + ((size_t)nkb2 * not_ + nc0) * rec_b;
+                    const uint8_t *wn   = w_ddr + ((size_t)nkb2 * not_ + nc0) * wire;
                     if (pushed - popped >= 48u) {
                         st->wait_pcycles += w8a8_wait(dq, &popped, popped);
                     }
-                    if (!dma_queue_push(dq, dma_make_data(wbuf[next_wb], wn), nw_b, nw_b, nw_b, 1)) {
+                    if (!dense_weight_dma(dq, wbuf[next_wb], wn, nCb, rec_b, wire)) {
                         rc = OXN_GEMM_EDMA; break;
                     }
                     w_seq[next_wb] = pushed++;
@@ -2347,6 +2399,13 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 cj.static_split = (use_pool && !t0_hvx);
                 atomic_store_explicit(&cj.next_tile, 0u, memory_order_relaxed);
 
+                cj.unpack.count = 0;
+                if (pipeline && step + 2u < total_steps) {
+                    uint32_t ahead = (step + 2u) % 3u;
+                    uint32_t left = not_ - ((step + 2u) / nkb) * C32;
+                    st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[ahead]);
+                    cj.unpack = (struct dense_unpack){wbuf[ahead], left < C32 ? left : C32, rec_b};
+                }
                 if (use_pool && step + 1u < total_steps) {
                     oxn_hvx_pool_submit(pool, w8a8_combine_worker, &cj);
                     pool_pending    = 1;

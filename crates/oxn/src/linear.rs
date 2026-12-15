@@ -1080,19 +1080,8 @@ impl NpuCtx {
         cmds: &mut Vec<BatchCmd>,
     ) {
         let col_bytes = (x.lay.t_pad / 32) * tiles::TILE_BYTES;
-        match lin.fmt {
-            DenseWFmt::W8A8 {
-                k_blk,
-                fwht64,
-                two_pass,
-            } => {
-                let mut flags = W8A8_F_YCOL | W8A8_F_X_TILES;
-                if fwht64 {
-                    flags |= W8A8_F_FWHT64;
-                }
-                if two_pass {
-                    flags |= W8A8_F_2PASS;
-                }
+        match dense_readout(lin.fmt) {
+            Some((k_blk, flags, shift_plus_1)) => {
                 for b in &lin.blobs {
                     let c = b.chunk as usize;
                     let a = GemmW8a8Args {
@@ -1108,13 +1097,14 @@ impl NpuCtx {
                         o: 32 * b.nt,
                         k_blk,
                         flags,
-                        shift_plus_1: 0,
+                        shift_plus_1,
                         vtcm_cap: 0,
                     };
                     cmds.push(BatchCmd::gemm_w8a8(&a));
                 }
             }
-            fmt => {
+            None => {
+                let fmt = lin.fmt;
                 let flags = fmt.gemm_flag() | GF_YCOL;
                 for b in &lin.blobs {
                     let c = b.chunk as usize;
@@ -1373,7 +1363,7 @@ impl NpuCtx {
                         crate::moe_strip32_bytes(crate::MOE_KIND_LUT4_IQ3_XXS, gate_up.kc as u32)
                             as usize
                     }
-                    DenseWFmt::W8A8 { .. } => unreachable!(),
+                    DenseWFmt::W4A8 { .. } | DenseWFmt::W8A8 { .. } => unreachable!(),
                 };
                 let gu_flags = gate_up.fmt.gemm_flag() | crate::GF_SWIGLU;
                 let mut c_gu = pick_c_dense(vtcm, x.lay.t_pad, gate_up.kc, chunk_o, gate_up.fmt);
@@ -2425,6 +2415,7 @@ impl NpuCtx {
                     k,
                     kc,
                     k_blk as usize,
+                    false,
                     fwht64,
                     chunk,
                     ot0,
@@ -2496,7 +2487,12 @@ impl NpuCtx {
         if fmt.is_native_quant() && kc % 256 != 0 {
             return None;
         }
-        if let DenseWFmt::W8A8 { k_blk, .. } = fmt {
+        if let DenseWFmt::W4A8 { k_blk } = fmt {
+            if !matches!(k_blk, 64 | 128) || !self.backend.lock().ok()?.be.supports_gemm_w4a8() {
+                return None;
+            }
+        }
+        if let Some((k_blk, _, _)) = dense_readout(fmt) {
             if k_blk == 0
                 || k_blk % 64 != 0
                 || k_blk > crate::W8A8_MAX_K_BLK
@@ -3036,19 +3032,8 @@ impl NpuCtx {
             }
             if !batched_done {
                 st.ensure_hold_session(lin.session)?;
-                match lin.fmt {
-                    DenseWFmt::W8A8 {
-                        k_blk,
-                        fwht64,
-                        two_pass,
-                    } => {
-                        let mut flags = W8A8_F_YCOL | W8A8_F_X_TILES;
-                        if fwht64 {
-                            flags |= W8A8_F_FWHT64;
-                        }
-                        if two_pass {
-                            flags |= W8A8_F_2PASS;
-                        }
+                match dense_readout(lin.fmt) {
+                    Some((k_blk, flags, shift_plus_1)) => {
                         for b in &lin.blobs {
                             let c = b.chunk as usize;
                             let a = GemmW8a8Args {
@@ -3063,7 +3048,7 @@ impl NpuCtx {
                                 o: 32 * b.nt,
                                 k_blk,
                                 flags,
-                                shift_plus_1: 0,
+                                shift_plus_1,
                                 vtcm_cap: 0,
                             };
                             let s = st.be.gemm_w8a8(lin.session, &a)?;
@@ -3075,7 +3060,8 @@ impl NpuCtx {
                             deq += s.deq_pcycles;
                         }
                     }
-                    fmt => {
+                    None => {
+                        let fmt = lin.fmt;
                         let flags = fmt.gemm_flag() | GF_YCOL;
                         for b in &lin.blobs {
                             let c = b.chunk as usize;
@@ -3314,7 +3300,7 @@ fn pick_c_dense_with_r(
         let c = c.min(not.max(1));
         let fixed = match fmt {
             DenseWFmt::Fp16 => 2 * c * tk,
-            DenseWFmt::W8A8 { .. } => return (0, 0),
+            DenseWFmt::W4A8 { .. } | DenseWFmt::W8A8 { .. } => return (0, 0),
             _ => {
                 let s_pad = if fmt.is_native_quant() { 128 } else { 0 };
                 let s_blk = (c * fmt.strip_bytes(kc) + s_pad).div_ceil(2048) * 2048;
@@ -3554,9 +3540,36 @@ fn pack_blob(
     }
 }
 
-/// Pack W8A8 records (`[kc / k_blk][nt]` records) for one blob in parallel across output tiles,
+/// Shared by single commands and batch publication. Return the K group,
+/// format flags and the ABI shift-plus-one (zero selects W8 auto shift).
+fn dense_readout(fmt: DenseWFmt) -> Option<(u32, u32, u32)> {
+    let mut flags = W8A8_F_YCOL | W8A8_F_X_TILES;
+    match fmt {
+        DenseWFmt::W4A8 { k_blk } => {
+            // 127 * 8 * group fits signed 16 bits after shifting by log2(group/32).
+            let shift = if k_blk == 64 { 1 } else { 2 };
+            Some((k_blk, flags | crate::W8A8_F_W4 | W8A8_F_2PASS, shift + 1))
+        }
+        DenseWFmt::W8A8 {
+            k_blk,
+            fwht64,
+            two_pass,
+        } => {
+            if fwht64 {
+                flags |= W8A8_F_FWHT64;
+            }
+            if two_pass {
+                flags |= W8A8_F_2PASS;
+            }
+            Some((k_blk, flags, 0))
+        }
+        _ => None,
+    }
+}
+
+/// Pack W4A8 or W8A8 records (`[kc / k_blk][nt]` records) for one blob in parallel across output tiles,
 /// using only one reusable `k`-element row buffer and one `k_blk`-element scratch buffer per worker
-/// (zero full-blob FP32 temporary allocation). Produces bit-identical bytes to
+/// (zero full-blob FP32 temporary allocation). W8 produces identical bytes to
 /// [`wfmt::pack_w8a8_from_f32`].
 #[allow(clippy::too_many_arguments)]
 fn pack_w8a8_rows_blob(
@@ -3565,6 +3578,7 @@ fn pack_w8a8_rows_blob(
     k: usize,
     kc: usize,
     k_blk: usize,
+    w4: bool,
     fwht64: bool,
     chunk: usize,
     ot0: usize,
@@ -3572,7 +3586,11 @@ fn pack_w8a8_rows_blob(
     cpus: &[usize],
 ) -> Result<usize, String> {
     let nkb = kc / k_blk;
-    let rec_bytes = crate::w8a8_kblk_col_bytes(k_blk as u32);
+    let rec_bytes = if w4 {
+        crate::w4a8_kblk_col_bytes(k_blk as u32)
+    } else {
+        crate::w8a8_kblk_col_bytes(k_blk as u32)
+    };
     let strip = nkb * rec_bytes;
     let nt = dst.len() / strip;
     debug_assert_eq!(dst.len(), nt * strip);
@@ -3604,7 +3622,11 @@ fn pack_w8a8_rows_blob(
                 }
                 for (kb, rec) in tile_recs.iter_mut().enumerate() {
                     let src = &chunk_row[kb * k_blk..(kb + 1) * k_blk];
-                    wfmt::pack_w8a8_record_row(rec, nl, src, k_blk, fwht64, &mut blk_buf);
+                    if w4 {
+                        wfmt::pack_w4a8_record_row(rec, nl, src);
+                    } else {
+                        wfmt::pack_w8a8_record_row(rec, nl, src, k_blk, fwht64, &mut blk_buf);
+                    }
                 }
             }
         }
