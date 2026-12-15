@@ -355,17 +355,7 @@ fn health_and_models_list_every_configured_model() {
     assert_eq!(value["object"], "list");
     let rows = value["data"].as_array().unwrap();
     let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
-    assert_eq!(
-        ids,
-        [
-            "other",
-            "other:fast",
-            "other:turbo",
-            "tiny",
-            "tiny:fast",
-            "tiny:turbo"
-        ]
-    );
+    assert_eq!(ids, ["other", "tiny"]);
     for row in rows {
         // `context_length` is the OpenRouter-style spelling clients like ox and Claude Code read;
         // without it they assume a 1M window. `context_window` and `max_output` stay as well.
@@ -396,7 +386,7 @@ fn router_discovery_before_and_after_chat() {
     assert_eq!(chat(fixture.listen, "tiny").0, 200);
     let status = get("/_local/status");
     assert_eq!(status["active_model"], "tiny");
-    assert_eq!(status["model_limits"]["tiny:fast"]["context_window"], 4096);
+    assert!(status["model_limits"].get("tiny:fast").is_none());
     assert_eq!(
         status["model_limits"]["tiny"]["capabilities"]["snapshot_hint"],
         props["oxe_hints"]["snapshot_keep"]
@@ -733,6 +723,15 @@ fn sigkilled_serve_takes_the_engine_child_with_it() {
 #[test]
 fn turbo_alias_routes_to_same_child_with_zero_restart_and_forwards_oxe_headers() {
     let fixture = Fixture::new(&[("tiny", "")]);
+    let catalog = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        catalog.replace(
+            "[models.tiny]",
+            "[models.tiny]\nfast_mode = true\nturbo_mode = true",
+        ),
+    )
+    .unwrap();
     let _serve = fixture.start();
 
     let mut models = agent()

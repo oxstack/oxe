@@ -69,9 +69,10 @@ export cores=8
 echo 'MemTotal: 15500000 kB' >proc/meminfo
 printf 'qcom,x1p42100\000' >proc/device-tree/compatible
 sh install.sh --dry-run --model 'test one.gguf' --prefix "$root/my prefix" >out
-for item in 'X Plus | 8c | 16 GiB' 'CDSP unavailable' 'MEMLAT not detected' 'MemoryMax=13G' 'MemorySwapMax=0' '--ctx-size 16384' '--ubatch-size 2048' 'my prefix/bin/oxe-server' '"model":"test_one"' '"model":"test_one:fast"' '"model":"test_one:turbo"'; do
+for item in 'X Plus | 8c | 16 GiB' 'CDSP unavailable' 'MEMLAT not detected' 'MemoryMax=13G' 'MemorySwapMax=0' '--ctx-size 16384' '--ubatch-size 2048' 'my prefix/bin/oxe-server' '"model":"test_one"' '0-ULP lossless decoding'; do
     contains out "$item"
 done
+if grep -Eq -- '--(fast|turbo)-alias|:(fast|turbo)' out; then cat out; exit 1; fi
 [ ! -e "$root/my prefix" ]
 export cores=12
 echo 'MemTotal: 31900000 kB' >proc/meminfo
@@ -108,7 +109,7 @@ echo 'MemTotal: 31900000 kB' >proc/meminfo
 contains out '--ubatch-size 1024'
 contains out 'Apple Silicon Linux | 8c'
 contains out '--oxe-npu-prefill none'
-contains out '--alias model --fast-alias model:fast --turbo-alias model:turbo'
+contains out '--alias model --host 127.0.0.1'
 if grep -Eq 'Snapdragon|CDSP|Adreno|FastRPC' out; then exit 1; fi
 echo 'Features : asimddp asimdhp asimdfhm i8mm bf16' >proc/cpuinfo
 sh install.sh --check >out
@@ -295,7 +296,7 @@ else
 fi
 contains out '--host 127.0.0.1 --port 8090'
 contains out '--oxe-npu-prefill none'
-contains out '--alias model --fast-alias model:fast --turbo-alias model:turbo'
+contains out '--alias model --host 127.0.0.1'
 contains out '48 GiB unified RAM'
 [ -x "$root/darwin/bin/oxe-server" ]
 [ -x "$root/darwin/bin/oxe" ]
