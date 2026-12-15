@@ -16,6 +16,7 @@ kernels-sys = { path = "../kernels-sys" }
 oxn = { path = "../oxn", optional = true }
 sched = { path = "../sched" }
 libc.workspace = true
+rustix = { version = "1", features = ["fs"] }
 serde_json.workspace = true
 sha2.workspace = true
 lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }

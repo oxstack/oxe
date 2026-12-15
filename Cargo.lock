@@ -1252,6 +1252,7 @@ dependencies = [
  "model",
  "oxe2",
  "oxn",
+ "rustix",
  "sched",
  "serde_json",
  "sha2",
