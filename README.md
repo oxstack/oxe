@@ -359,6 +359,27 @@ and switches its `current` symlink; it does not touch `PATH` or any stable insta
 
 ## Build from source
 
+### Apple Silicon on macOS
+
+The prebuilt macOS release installed by `install.sh` already includes `--features flash`
+for Qwen4 with Metal and DFlash2. For a source build, use Apple clang from the Xcode
+Command Line Tools, Rust 1.100.1 and Homebrew:
+
+```sh
+brew install cmake ninja libomp
+export OpenMP_ROOT=/opt/homebrew/opt/libomp
+export LIBRARY_PATH=/opt/homebrew/opt/libomp/lib
+export OXF_GGML_PROD="$PWD/target/ggml-prod"
+tools/ci/build_ggml_prod.sh "$(mktemp -d)"
+cargo build --release --locked -p server --bin oxe-server --features flash
+cargo build --release --locked -p oxe-cli --bin oxe
+```
+
+Check `target/release/oxe-server --help` for `Compiled flash: yes`.
+On Apple Silicon, Qwen4 defaults to a prefill microbatch of 2048.
+
+### Linux aarch64
+
 Linux aarch64, Rust (CI pins 1.100.1 via `tools/ci/setup_toolchain.sh`) and GCC 16 for the vendored C
 kernels. `.cargo/config.toml` sets `target-cpu=oryon-1`; change it for another core (the per-target
 setting and the owner gate are in [docs/CPU-TARGET-AND-PLACEMENT.md](docs/CPU-TARGET-AND-PLACEMENT.md)).

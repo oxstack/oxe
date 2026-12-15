@@ -1945,6 +1945,7 @@ impl Host {
                 idle_timeout: Some(Duration::from_secs(cfg.idle_unload_seconds)),
             },
         );
+        lifecycle.forward_child_stderr();
         if probe.host_memory_mode() {
             lifecycle.use_host_memory();
         }
@@ -2592,9 +2593,13 @@ impl Host {
 }
 
 fn describe(status: &oxe_supervisor::lifecycle::Status<'_>) -> String {
-    match status.stop_reason {
+    let summary = match status.stop_reason {
         Some(reason) => format!("engine stopped ({reason:?})"),
         None => format!("engine ended in state {:?}", status.state),
+    };
+    match status.diagnostic {
+        Some(detail) => format!("{summary}: {detail}"),
+        None => summary,
     }
 }
 
@@ -2733,6 +2738,23 @@ fn prepare_model(
         .iter()
         .map(|(key, value)| (OsString::from(key), OsString::from(value)))
         .collect();
+    #[cfg(target_os = "macos")]
+    {
+        for key in [
+            "OMP_NUM_THREADS",
+            "OMP_WAIT_POLICY",
+            "KMP_BLOCKTIME",
+            "OXE_METAL",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                child_environment.entry(key.into()).or_insert(value);
+            }
+        }
+        child_environment.extend(server::defaults::darwin_omp_defaults(
+            &child_environment,
+            sched::performance_cpus(),
+        ));
+    }
     inject_npu_env_if_needed(
         &model.arguments,
         &mut child_environment,

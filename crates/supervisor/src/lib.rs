@@ -1,4 +1,4 @@
-//! Caller-driven ownership of one local engine. No daemon or background thread.
+//! Caller-driven ownership of one local engine. Optional stderr forwarding runs on a reader thread.
 #![cfg(unix)]
 
 pub mod admission;
@@ -85,6 +85,10 @@ pub enum Failure {
 pub struct Supervisor {
     config: Config,
     child: Option<Child>,
+    forward_stderr: bool,
+    // Keep Supervisor Sync when held by an HTTP response body.
+    stderr_reader: Option<std::sync::Mutex<std::sync::mpsc::Receiver<String>>>,
+    diagnostic: Option<String>,
     pub(crate) platform: Option<std::sync::Arc<dyn platform::PlatformLauncher>>,
     state: State,
     deadline: Instant,
@@ -95,6 +99,50 @@ pub struct Supervisor {
     wanted: bool,
     killed: bool,
     failure: Option<Failure>,
+}
+
+/// Bound even newline-free output. Keep forwarding after startup for the service log.
+fn forward_stderr(mut reader: impl io::Read, mut log: impl io::Write) -> String {
+    const LIMIT: usize = 4096;
+    let mut tail = std::collections::VecDeque::with_capacity(LIMIT);
+    let mut buf = [0; LIMIT];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        tail.drain(..(tail.len() + n).saturating_sub(LIMIT));
+        tail.extend(&buf[..n]);
+        let _ = log.write_all(&buf[..n]);
+    }
+    let text = String::from_utf8_lossy(tail.make_contiguous());
+    let mut lines: Vec<_> = text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(16)
+        .collect();
+    lines.reverse();
+    lines.join("\n")
+}
+
+#[test]
+fn stderr_tail_is_bounded_and_log_is_complete() {
+    let mut input = vec![b'x'; 131072];
+    input.extend_from_slice(b"\nfirst\n\nlast\n");
+    let mut log = Vec::new();
+    let tail = forward_stderr(input.as_slice(), &mut log);
+    assert_eq!(log, input);
+    assert!(tail.len() <= 4096);
+    assert!(tail.ends_with("first\nlast"));
+    let lines = "line\n".repeat(32);
+    assert_eq!(
+        forward_stderr(lines.as_bytes(), io::sink()).lines().count(),
+        16
+    );
 }
 
 impl Supervisor {
@@ -114,6 +162,9 @@ impl Supervisor {
         Ok(Self {
             config,
             child: None,
+            forward_stderr: false,
+            stderr_reader: None,
+            diagnostic: None,
             platform: None,
             state: State::Stopped,
             deadline: now,
@@ -149,6 +200,7 @@ impl Supervisor {
     }
 
     fn spawn(&mut self, now: Instant) -> io::Result<()> {
+        self.diagnostic = None;
         self.launch_started = Instant::now();
         let result = (|| {
             let gated = self
@@ -173,7 +225,20 @@ impl Supervisor {
                 .envs(&self.config.environment)
                 .stdin(if gated { Stdio::piped() } else { Stdio::null() })
                 .stdout(if gated { Stdio::piped() } else { Stdio::null() })
-                .stderr(Stdio::null())
+                .stderr(if self.forward_stderr {
+                    // Start draining before spawn, so reader setup failure leaves no child.
+                    let (reader, writer) = io::pipe()?;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::Builder::new()
+                        .name("oxe-engine-stderr".into())
+                        .spawn(move || {
+                            let _ = tx.send(forward_stderr(reader, io::stderr()));
+                        })?;
+                    self.stderr_reader = Some(std::sync::Mutex::new(rx));
+                    Stdio::from(writer)
+                } else {
+                    Stdio::null()
+                })
                 .process_group(0);
             // Never `.spawn()` here: the child's parent-death signal is bound to the thread that
             // forked it, so the fork must happen on the process-lifetime spawner thread.
@@ -296,6 +361,15 @@ impl Supervisor {
                 // before discarding ownership or starting a replacement process.
                 self.signal(Signal::SIGKILL)?;
                 self.child = None;
+                if let Some(reader) = self.stderr_reader.take() {
+                    // A descendant may have inherited the pipe. Never wait indefinitely for EOF.
+                    self.diagnostic = reader
+                        .into_inner()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .recv_timeout(Duration::from_millis(250))
+                        .ok()
+                        .filter(|s| !s.is_empty());
+                }
                 if self.state != State::Stopping {
                     self.failure = Some(Failure::Exited);
                 }

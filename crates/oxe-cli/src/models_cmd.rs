@@ -647,6 +647,41 @@ fn list(path: PathBuf) -> ! {
     }
 }
 
+// Older servers list Flash flags even without the engine. Only warn on an
+// explicit negative capability report, leaving custom and offline setups alone.
+fn flash_missing(help: &[u8]) -> bool {
+    help.split(|&b| b == b'\n')
+        .any(|line| line == b"Compiled flash: no")
+}
+
+fn warn_missing_flash(arguments: &[String]) {
+    if !arguments
+        .windows(2)
+        .any(|a| a[0] == "--engine" && matches!(a[1].as_str(), "qwen4" | "flash"))
+    {
+        return;
+    }
+    let binary = std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name("oxe-server"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| "oxe-server".into());
+    if let Ok(output) = std::process::Command::new(binary).arg("--help").output() {
+        if output.status.success() && flash_missing(&output.stdout) {
+            eprintln!("oxe models: warning: oxe-server lacks Flash support. Install the prebuilt release with install.sh or rebuild oxe-server with --features flash.");
+        }
+    }
+}
+
+#[test]
+fn flash_probe_requires_explicit_negative_report() {
+    assert!(flash_missing(
+        b"usage: --engine flash\nCompiled flash: no\n"
+    ));
+    assert!(!flash_missing(b"Compiled flash: yes\n"));
+    assert!(!flash_missing(b"usage: --engine flash"));
+}
+
 fn add(args: &[String]) -> ! {
     let mut model_path = None;
     let mut id = None;
@@ -744,6 +779,7 @@ fn add(args: &[String]) -> ! {
         .unwrap_or_else(|e| fail(&e));
         model_from_admission(&model_path, &report).unwrap_or_else(|e| fail(&e))
     };
+    warn_missing_flash(&model.arguments);
     println!(
         "oxe models: {id}: ctx={} arguments={} budget={}",
         model.context_window,

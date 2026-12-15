@@ -122,6 +122,7 @@ pub struct Status<'a> {
     pub state: State,
     pub pid: Option<u32>,
     pub waiting: usize,
+    pub diagnostic: Option<&'a str>,
     pub stop_reason: Option<StopReason>,
 }
 
@@ -252,6 +253,7 @@ pub struct Lifecycle {
     pub(crate) platform: Option<Arc<dyn crate::platform::PlatformLauncher>>,
     ready: Arc<AtomicBool>,
     supervisor: Option<Supervisor>,
+    forward_stderr: bool,
     model: Option<Model>,
     next: Option<Model>,
     control: Option<Lease>,
@@ -289,6 +291,7 @@ impl Lifecycle {
             platform: None,
             ready: Arc::new(AtomicBool::new(false)),
             supervisor: None,
+            forward_stderr: false,
             model: None,
             next: None,
             control: None,
@@ -306,6 +309,11 @@ impl Lifecycle {
             parked_rss: None,
         }
     }
+    /// Opt in for serve launches. Other embedders keep their silent child policy.
+    pub fn forward_child_stderr(&mut self) {
+        self.forward_stderr = true;
+    }
+
     pub fn status(&self) -> Status<'_> {
         Status {
             model: self.model.as_ref().map(|m| m.name.as_str()),
@@ -315,6 +323,10 @@ impl Lifecycle {
                 .map_or(State::Stopped, Supervisor::state),
             pid: self.supervisor.as_ref().and_then(Supervisor::pid),
             waiting: self.queue.waiting(),
+            diagnostic: self
+                .supervisor
+                .as_ref()
+                .and_then(|s| s.diagnostic.as_deref()),
             stop_reason: self.stop_reason,
         }
     }
@@ -532,6 +544,7 @@ impl Lifecycle {
     ) -> io::Result<()> {
         self.ready.store(false, Ordering::Release);
         self.model = Some(model);
+        supervisor.forward_stderr = self.forward_stderr;
         supervisor.platform = self.platform.clone();
         self.supervisor = Some(supervisor);
         self.guard = Some(Guard::new(sample, now));

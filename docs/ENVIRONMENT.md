@@ -12,6 +12,12 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 
 ## Server (`oxe-server`)
 
+On macOS, `oxe serve` and `oxe-server` default `OMP_NUM_THREADS` to the performance-core
+count capped at eight. Darwin controls thread placement. Both launch paths set
+`KMP_BLOCKTIME=0` only when neither `KMP_BLOCKTIME` nor `OMP_WAIT_POLICY` is set.
+The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
+`OMP_WAIT_POLICY` and `OXE_METAL` overrides.
+
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
 | `OXE_WITH_MODEL` | install.sh | unset (engine only), `auto`, `qwen4`, `minicpm5` or `nanbeige` | Download and register a target and companion. `--with-model` takes priority. | option |
@@ -41,7 +47,7 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 | `OXE_METAL_WY_AUDIT` | qwen4exp/csrc/flash_graph.cpp | `0` (default), `1` | Shadow Qwen4 GDN prefill on macOS arm64 for 128–6144 rows. Compare all heads of the serial CPU recurrence against Metal output and state. CPU remains authoritative. Exclude from timing runs. | experiment |
 | `OXE_METAL_PREFILL` | kernels-sys/src/metal.rs | `0` (default), `1` | Experimental macOS arm64 prompt projection offload with `OXE_METAL=auto`. Uses integer codes and FP32 SIMD-group accumulation for aligned Q4_K, Q6_K and Q8_0 panels. CPU handles unsupported shapes and failed submissions. Leaves speculative decoding and verification unchanged. Independent of the resident prompt experiment. | option |
 | `OXE_SME2_ROUTERS` | kernels-sys/src/ordered.rs | `1` enables, default off | On supported macOS arm64 hosts with 512-bit streaming vectors, prepack FP32 router panels for MiniCPM5 and Qwen4 decode and verification. Up to 64 MiB per MiniCPM5 model or 80 MiB per Qwen4-35B model. Disabled by `OXE_METAL=off`. | experiment |
-| `OXE_METAL` | kernels-sys/src/metal.rs, int8-gemm/src/apple.rs, gpu/src/image_metal.rs | `auto` (default), `off`, `on`, `sme` | macOS arm64 only. Auto uses SME2 for eligible wide F32 prefill and int8 DiT tiles, ARM64 elsewhere. Off selects ARM64 CPU reference. On additionally tries Metal projection panels, eligible NHWC VAE convolutions and accelerated Ideogram float projections at existing image GPU dispatch points. On also tries paired Q4_K/Q6_K routed gate/up panels on eligible MiniCPM5 and Qwen4 paths. Experimental CPU-only `sme` tries SMOPA for eligible GGUF prefill panels and uses one streaming worker for wide Ideogram int8 projections. Unsupported shapes use CPU fallback. The [standalone FP16 graph](lab-notes/MOONSHOT-MTPLX-SLAYER-P2.md) is excluded from server dispatch because its logits differ. | option |
+| `OXE_METAL` | oxe-cli/src/serve_cmd.rs, kernels-sys/src/metal.rs, int8-gemm/src/apple.rs, gpu/src/image_metal.rs | `auto` (default), `off`, `on`, `sme` | macOS arm64 only. Auto uses SME2 for eligible wide F32 prefill and int8 DiT tiles, ARM64 elsewhere. Off selects ARM64 CPU reference. On additionally tries Metal projection panels, eligible NHWC VAE convolutions and accelerated Ideogram float projections at existing image GPU dispatch points. On also tries paired Q4_K/Q6_K routed gate/up panels on eligible MiniCPM5 and Qwen4 paths. Experimental CPU-only `sme` tries SMOPA for eligible GGUF prefill panels and uses one streaming worker for wide Ideogram int8 projections. Unsupported shapes use CPU fallback. The [standalone FP16 graph](lab-notes/MOONSHOT-MTPLX-SLAYER-P2.md) is excluded from server dispatch because its logits differ. | option |
 | `OXE_WEIGHTS` | server/src/oxe_engine.rs | `file` (default) or `anon` | weight backing: file-backed cache mapping, or a THP-advised anonymous arena (`--oxe-weights`) | option |
 | `OXE_MLOCK` | server/src/oxe_engine.rs | any value (even `0`) enables; unset: off | lock the weights in RAM, or fail to start (`--mlock`) | option |
 | `OXE_STATE_BUDGET_SCOPE` | server/src/state_store.rs | `own` = per-store budget; anything else or unset: global | scope of the state cache byte budget (`--state-budget-scope`) | option |

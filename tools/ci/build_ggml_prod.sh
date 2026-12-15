@@ -63,6 +63,14 @@ pgit -C "$WORK/parent" add third_party/llama.cpp
 FLASH_FLAGS='-mcpu=oryon-1+rng+crc+nopauth+dotprod+i8mm+nosve+nosme -U__ARM_FEATURE_SVE -U__ARM_FEATURE_SME'
 platform_flags=()
 if [[ $(uname -s) == Darwin ]]; then
+  if [[ -z ${OpenMP_ROOT+x} ]]; then
+    for prefix in /opt/homebrew/opt/libomp /usr/local/opt/libomp; do
+      if [[ -d "$prefix" ]]; then
+        export OpenMP_ROOT="$prefix"
+        break
+      fi
+    done
+  fi
   # The fused router requires ggml's sequential double sum, including on small rows.
   platform_flags=(-DGGML_ACCELERATE=OFF)
   FLASH_FLAGS='-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme -U__ARM_FEATURE_SVE -U__ARM_FEATURE_SME'
