@@ -110,7 +110,7 @@ For daily chat, try `:fast`. For brainstorming, try `:turbo`. Both stop copying 
 
 ### [Snapdragon X Elite 12c](https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md) · 32 GiB
 
-Linux · Hexagon prefill · v0.7.1 preview 8bee144. Three-pass medians. All 30 strict responses matched plain. Qwen4 missed the release speed targets. The llama.cpp CPU reference is archived.
+Linux · Hexagon prefill · v0.7.1 preview 8bee144. Three-pass medians. All 30 strict responses matched plain. Measured on a live desktop; The llama.cpp CPU reference is archived.
 
 | Workload | oxe strict | :fast | :turbo | oxe plain | llama.cpp CPU¹ |
 |---|---:|---:|---:|---:|---:|

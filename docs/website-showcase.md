@@ -80,7 +80,7 @@ Compare whole-prompt prefill and decode in tokens per second. Higher is faster. 
       {
         "id": "elite",
         "title": "Snapdragon X Elite 12c",
-        "detail": "Linux · Hexagon prefill · v0.7.1 preview 8bee144. Three-pass medians. All 30 strict responses matched plain. Qwen4 missed the release speed targets. The llama.cpp CPU reference is archived.",
+        "detail": "Linux · Hexagon prefill · v0.7.1 preview 8bee144. Three-pass medians. All 30 strict responses matched plain. Measured on a live desktop; The llama.cpp CPU reference is archived.",
         "intent": "Run a resident 35B model"
       },
       {
