@@ -404,6 +404,9 @@ fn classify_token_piece_tier(piece: &[u8]) -> u8 {
     // Hard-lock logical/control keywords (trimmed of leading/trailing ASCII whitespace) so
     // relaxed acceptance can never invert meaning (`not`/`true`/`false`) or control flow.
     let trimmed = piece.trim_ascii();
+    if trimmed.windows(2).any(|pair| pair == b"::") {
+        return TOKEN_LOCK_HARD;
+    }
     if trimmed.len() <= 6
         && (trimmed.eq_ignore_ascii_case(b"not")
             || trimmed.eq_ignore_ascii_case(b"no")
@@ -413,6 +416,11 @@ fn classify_token_piece_tier(piece: &[u8]) -> u8 {
             || trimmed.eq_ignore_ascii_case(b"null")
             || trimmed.eq_ignore_ascii_case(b"none")
             || trimmed.eq_ignore_ascii_case(b"return")
+            || trimmed.eq_ignore_ascii_case(b"use")
+            || trimmed.eq_ignore_ascii_case(b"import")
+            || trimmed.eq_ignore_ascii_case(b"from")
+            || trimmed.eq_ignore_ascii_case(b"std")
+            || trimmed.eq_ignore_ascii_case(b"crate")
             || trimmed.eq_ignore_ascii_case(b"break"))
     {
         return TOKEN_LOCK_HARD;
@@ -3926,6 +3934,18 @@ impl<E: Engine> Worker<E> {
             ),
             t1,
             spec0,
+            // Keep one block of clean KV while a prompt echo is still
+            // too short for SAM. A later mode change cannot repair that KV.
+            copy_until: if fast
+                && p.fast_mode.is_fast()
+                && n >= 256
+                && max_d > 0
+                && self.engine.probe_prompt_copy()
+            {
+                COPY_PROBE
+            } else {
+                0
+            },
             greedy,
             spec_ok,
             legacy,
@@ -4018,7 +4038,11 @@ impl<E: Engine> Worker<E> {
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<bool, GenError> {
         if !run.prefill_only {
-            self.engine.set_decode_mode(p.fast_mode);
+            self.engine.set_decode_mode(if run.copy_until > 0 {
+                FastMode::Strict
+            } else {
+                p.fast_mode
+            });
         }
         if run.auto_horizon {
             self.engine.set_auto_horizon(true);
@@ -4606,6 +4630,11 @@ impl<E: Engine> Worker<E> {
                                     Instant::now(),
                                 )
                             });
+                            let copy_before = if run.fast && p.fast_mode.is_fast() {
+                                self.engine.neural_copy_rounds()
+                            } else {
+                                None
+                            };
                             let mut verified = None;
                             let mut trial = None;
                             if let Some(look) = run.triple.as_mut() {
@@ -4654,6 +4683,26 @@ impl<E: Engine> Worker<E> {
                                     (e, r.into_iter().map(NextRow::Logits).collect::<Vec<_>>())
                                 })
                             };
+                            // Keep the same verifier through gaps in a copy (renames,
+                            // indentation, etc.). Switching back to a pruned target at
+                            // every gap can invalidate the rest of a warm replay.
+                            if copy_before.is_some()
+                                && result.as_ref().is_some_and(|(extra, _)| extra.len() >= 4)
+                                && copy_before != self.engine.neural_copy_rounds()
+                            {
+                                if run.copy_until == 0 {
+                                    self.engine.set_decode_mode(FastMode::Strict);
+                                }
+                                run.copy_until = run.n_decoded.saturating_add(64);
+                            } else if run.copy_until == COPY_PROBE
+                                && run.n_decoded >= COPY_PROBE
+                                && echoes_prompt(&self.cache.tokens, &run.tokens)
+                            {
+                                run.copy_until = run.n_decoded.saturating_add(64);
+                            } else if run.copy_until != 0 && run.n_decoded >= run.copy_until {
+                                run.copy_until = 0;
+                                self.engine.set_decode_mode(p.fast_mode);
+                            }
                             if let (Some(ev), Some((past, before, start)), Some((extra, _))) =
                                 (&mut run.ev, measurement, &result)
                             {
@@ -4884,6 +4933,22 @@ impl<E: Engine> Worker<E> {
     }
 }
 
+const COPY_PROBE: usize = 16;
+
+// Only probe the opening of the response and a bounded prompt prefix.
+// Exclude the generated suffix already appended to the live cache.
+fn echoes_prompt(cache: &[Token], generated: &[Token]) -> bool {
+    const MATCH: usize = model::dflash::SAM_MIN_MATCH;
+    if !(MATCH..=64).contains(&generated.len()) {
+        return false;
+    }
+    let prompt_len = cache.len().saturating_sub(generated.len() - 1);
+    let prompt = &cache[..prompt_len.min(256)];
+    generated
+        .windows(MATCH)
+        .any(|span| prompt.windows(MATCH).any(|w| w == span))
+}
+
 // DSpark only benefits on small edits after substantial prefix reuse.
 fn edit_candidate(cached: usize, prompt: usize) -> bool {
     cached >= 256 && (1..=32).contains(&prompt.saturating_sub(cached))
@@ -4905,6 +4970,7 @@ pub struct GenRun {
     t1: Instant,
     /// the engine's (drafted, accepted) counters at the loop start
     spec0: (u64, u64),
+    copy_until: usize,
     greedy: bool,
     /// this request may speculate (greedy, or sampled with `Worker::mtp_sampled`)
     spec_ok: bool,
@@ -5067,6 +5133,17 @@ mod v055_ttft_tests {
         assert_eq!(rewind(911, 2048, true, true), 911);
         assert_eq!(rewind(919, 2048, true, true), 917);
         assert_eq!(rewind(918, 2048, true, false), 915);
+    }
+
+    #[test]
+    fn prompt_echo_excludes_generated_history() {
+        let echo = [1, 2, 3, 4, 5, 6];
+        assert!(echoes_prompt(&[1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5], &echo));
+        assert!(!echoes_prompt(
+            &[7, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5],
+            &[1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6]
+        ));
+        assert!(!echoes_prompt(&echo, &[]));
     }
 
     #[test]
@@ -5600,6 +5677,13 @@ mod v055_ttft_tests {
             b"None",
             b" return",
             b"break",
+            b" use",
+            b"std",
+            b"::",
+            b"::{",
+            b"import",
+            b"from",
+            b"crate",
         ] {
             assert_eq!(
                 classify_token_piece_tier(hard),
@@ -5843,7 +5927,7 @@ mod v055_ttft_tests {
         assert!(tc.loop1_cascade);
         assert!(tc.loop1_deferred);
         assert_eq!(tc.for_router(8).moe_min_k, 4);
-        assert_eq!(tc.for_router(16).moe_min_k, 10);
+        assert_eq!(tc.for_router(16).moe_min_k, 11);
         assert_eq!(fc.for_router(16).moe_min_k, 12);
         assert!(tc.npu_verify);
         assert!(tc.turbo);

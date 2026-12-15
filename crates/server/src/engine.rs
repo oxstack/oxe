@@ -72,7 +72,7 @@ impl FastConfig {
     /// absolute floor here caused incoherent output in live HTTP trials.
     pub(crate) fn for_router(mut self, used: usize) -> Self {
         if used >= 16 {
-            self.moe_min_k = self.moe_min_k.max(if self.turbo { 10 } else { 12 });
+            self.moe_min_k = self.moe_min_k.max(if self.turbo { 11 } else { 12 });
             self.relax_delta = self.relax_delta.min(if self.turbo { 1.1 } else { 0.5 });
         }
         self
@@ -252,7 +252,11 @@ pub trait Engine: Send + 'static {
     fn auto_horizon_eligible(&self, _short_edit: bool) -> bool {
         false
     }
-    /// Scope automatic proposals to one strict greedy decode slice.
+    /// Wide routers can change the opening KV before a copy is detectable.
+    fn probe_prompt_copy(&self) -> bool {
+        false
+    }
+    /// Scope automatic proposals to one greedy decode slice.
     /// Explicit horizon settings bypass this hook.
     fn set_auto_horizon(&mut self, _enabled: bool) {}
     /// Generation only. Even an explicitly relaxed prompt stays outside this scope.

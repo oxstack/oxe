@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+from statistics import median
 import time
 import urllib.request
 
@@ -58,15 +59,22 @@ def measure(body, mode, case):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", choices=("mini", "qwen", "nano"))
-    parser.add_argument("source", type=Path, help="workspace_sam.rs from v0.5.18")
-    parser.add_argument("output", type=Path, help="new JSON file for measurements and responses")
+    parser.add_argument("--medians", nargs=3, type=Path, help="report three saved passes offline")
+    parser.add_argument("source", nargs="?", type=Path, help="workspace_sam.rs from v0.5.18")
+    parser.add_argument("output", nargs="?", type=Path, help="new JSON file for measurements and responses")
     args = parser.parse_args()
-    source = args.source.read_bytes()
     base = json.loads((NOTES / "V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.json").read_text())
+    refs = base["runs"]["plain"][args.model]["rows"]
+    if args.medians:
+        if args.source or args.output:
+            parser.error("--medians takes only three pass files after the model")
+        return report(refs, [json.loads(path.read_text()) for path in args.medians])
+    if not args.source or not args.output:
+        parser.error("measurement requires source and output")
+    source = args.source.read_bytes()
     if sha(source) != base["source_sha256"]:
         parser.error("source SHA-256 differs from the Wave 5 input")
     prompts = json.loads((NOTES / base["manifest"]).read_text())["prompts"]
-    refs = base["runs"]["plain"][args.model]["rows"]
     rows = []
     with args.output.open("x") as out:
         for mode in MODES:
@@ -79,15 +87,34 @@ def main():
         json.dump(rows, out, indent=2)
         out.write("\n")
 
-    passed = ordered = 0
+    report(refs, [rows])
+
+
+def report(refs, passes):
+    passed = ordered = within_noise = 0
+    if any(len(rows) != len(refs) * len(MODES) for rows in passes):
+        raise ValueError("Incomplete tier pass")
     for i, ref in enumerate(refs):
-        triple = rows[i::len(refs)]
-        rates = [r["timings"]["predicted_per_second"] for r in triple]
-        same = all(triple[0][k] == ref[k] for k in ("sha256", "finish", "usage"))
+        triples = [rows[i::len(refs)] for rows in passes]
+        for triple in triples:
+            for mode, row in zip(MODES, triple):
+                if row["mode"] != mode or row["case"] != ref["case"]:
+                    raise ValueError("Unexpected tier or case order")
+        samples = [[r["timings"]["predicted_per_second"] for r in group]
+                   for group in zip(*triples)]
+        rates = [median(group) for group in samples]
+        same = all(triple[0][k] == ref[k] for triple in triples
+                   for k in ("request_sha256", "sha256", "finish", "usage"))
         passed += same
         ordered += rates[0] <= rates[1] <= rates[2]
+        within_noise += all(
+            a <= b or (b >= 0.97 * a and min(left) <= max(right))
+            for a, b, left, right in zip(rates, rates[1:], samples, samples[1:])
+        )
         print(ref["case"], *(f"{v:.1f}" for v in rates), "match" if same else "MISMATCH")
     print(f"Strict matches {passed}/{len(refs)}, ordered decode rates {ordered}/{len(refs)}")
+    if len(passes) > 1:
+        print(f"Ordered or within 3% with overlapping ranges: {within_noise}/{len(refs)}")
     if passed != len(refs):
         raise SystemExit(1)
 
