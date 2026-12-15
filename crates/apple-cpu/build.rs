@@ -24,7 +24,7 @@ pub fn compile(name: &str, build: &mut cc::Build, arch: &str) {
 pub fn variants(name: &str, m1: &mut cc::Build, build: &mut cc::Build, arch: &str) {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(name);
     fs::create_dir_all(&out).unwrap();
-    let base = baseline(m1.out_dir(out).define("NO_ASM_KERNELS", None)).compile_intermediates();
+    let base = baseline(m1.out_dir(out)).compile_intermediates();
     let fast = build.flag(arch).compile_intermediates();
     dispatch(name, base, fast);
 }

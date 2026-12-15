@@ -86,7 +86,9 @@ fn main() {
         .file(csrc.join("oxe_native_quant.cpp"));
     let mut cpp_m1 = cpp.clone();
     if darwin {
-        cpp_m1.define("M1_PACKED_TILES", None);
+        cpp_m1
+            .define("M1_PACKED_TILES", None)
+            .define("NO_ASM_KERNELS", None);
         if use_asm {
             cpp_m1
                 .define("M1_WAVE10", None)
@@ -146,7 +148,6 @@ fn main() {
     ops.file(csrc.join("oxe_ops.cpp"))
         .file(csrc.join("oxe_pfa2x.cpp"))
         .file(csrc.join("oxe_pfg.cpp"));
-    let mut ops_m1 = ops.clone();
     if use_asm {
         ops.define("KERNELS_SYS_WAVE4_KV", None);
         ops.define("KERNELS_SYS_WAVE2", None);
@@ -157,7 +158,9 @@ fn main() {
         ops.define("NO_ASM_KERNELS", None);
     }
     if darwin {
-        apple_cpu::variants("oxe_ggml_ops", &mut ops_m1, &mut ops, CPU_ARCH);
+        // Keep the FP32 GDN and FP16 attention leaves on M1. Only QK8
+        // assembly needs I8MM, guarded separately in oxe_ops.cpp.
+        apple_cpu::variants("oxe_ggml_ops", &mut ops.clone(), &mut ops, CPU_ARCH);
     } else {
         ops.file(csrc.join("oxe_isa_roof.cpp"))
             .flag(CPU_ARCH)

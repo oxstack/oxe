@@ -234,11 +234,16 @@ size_t oxe_sizeof_block_q8_Kx4(void) { return sizeof(block_q8_Kx4); }
 // ---- verify-lane GEMVs (OD-6b): weights read and unpacked once for 2-4 lanes, bitwise the GEMV per lane
 #include "oxe_vl.inc"
 
-#if defined(M1_PACKED_TILES)
-// Wave 6 decode uses inline SMMLA. Decline these shapes so the caller
-// continues to the packed NEON implementation in this translation unit.
-extern "C" bool oxe_w6_q4k(int, float *const *, const void *, const void *const *, int, int) { return false; }
-extern "C" bool oxe_w6_q80(int, float *const *, const void *, const void *const *, int, int) { return false; }
+#ifdef M1_PACKED_TILES
+// Preserve the Wave 6 shape contract while using the SDOT lane kernels.
+extern "C" bool oxe_w6_q4k(int n, float *const *s, const void *w, const void *const *a, int m, int nc) {
+    if (!oxe_w6_split_quant() || n <= 0 || n % 512 || n > 2048 || nc <= 0 || nc % 8 || (m != 1 && m != 4)) return false;
+    return oxe_vl_gemv(4, n, s, w, a, m, nc);
+}
+extern "C" bool oxe_w6_q80(int n, float *const *s, const void *w, const void *const *a, int m, int nc) {
+    if (n <= 0 || n % 64 || n > 2048 || nc <= 0 || nc % 4 || (m != 1 && m != 4)) return false;
+    return oxe_vl_gemv(80, n, s, w, a, m, nc);
+}
 #endif
 
 #ifdef M1_WAVE10
