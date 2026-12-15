@@ -244,7 +244,18 @@ struct fg_tok_cache {
     }
 };
 
+#if defined(__APPLE__) && defined(__aarch64__)
+extern "C" void *oxe_router_pack(const float *);
+extern "C" void oxe_router_free(void *);
+extern "C" bool oxe_router_run(const void *, const float *, float *, size_t);
+#endif
+
 struct fg_model {
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Owned by this model, shared by its graphs. No cross-model pointer cache.
+    struct DropRouter { void operator()(void *p) const { oxe_router_free(p); } };
+    std::unique_ptr<void, DropRouter> ordered[N_LAYER];
+#endif
 #ifdef FG_HYPERDRIVE
     const void *prefill_target = nullptr;
 #endif
@@ -14789,6 +14800,13 @@ fg_model * fg_model_new(const fg_tensor_ref * refs, int n, const fg_region * reg
             L.ple_conv1d = get(n("ple_conv1d.weight"));
         }
         L.ffn_gate_inp = get(n("ffn_gate_inp.weight"));
+#if defined(__APPLE__) && defined(__aarch64__)
+        const auto *router = L.ffn_gate_inp;
+        if (ple->qwen4_35b && il < N_LAYER && router && router->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(router) && router->ne[0] == 2048 && router->ne[1] == 256 &&
+            ggml_nbytes(router) == 2048 * 256 * sizeof(float))
+            m->ordered[il].reset(oxe_router_pack(static_cast<const float *>(router->data)));
+#endif
         L.ffn_up_exps = get(n("ffn_up_exps.weight"), false);
         L.ffn_gate_exps = get(n("ffn_gate_exps.weight"), false);
         L.ffn_down_exps = get(n("ffn_down_exps.weight"), false);

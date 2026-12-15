@@ -236,6 +236,8 @@ const KNOWN: &[(&str, Kind)] = &[
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_PREFILL", Kind::Bool01),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    ("OXE_SME2_ROUTERS", Kind::Bool01),
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_RESIDENT", Kind::Bool01),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_RESIDENT_PROFILE", Kind::Bool01),
