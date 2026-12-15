@@ -44,6 +44,7 @@ jobs:
       code: ${{ steps.classify.outputs.code }}
       macos: ${{ steps.classify.outputs.macos }}
       memlat: ${{ steps.classify.outputs.memlat }}
+      qwen4exp: ${{ steps.classify.outputs.qwen4exp }}
       full_macos: ${{ steps.classify.outputs.full_macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -458,7 +459,15 @@ jobs:
           cargo test --release --locked -p oxe-cli --bin oxe
           cargo test --release --locked -p oxe-cli --test update
           cargo test --release --locked -p server --test startup_check
-          cargo test --release --locked --no-fail-fast --lib -p kernels-sys -p int8-gemm -p qwen4exp -p oxe-metal -p oxe-gpu
+          cargo test --release --locked --no-fail-fast --lib -p kernels-sys -p int8-gemm -p oxe-metal -p oxe-gpu
+      - name: Flash Qwen4 macOS PR tests (only when qwen4exp/Flash inputs change)
+        if: needs.changes.outputs.full_macos != 'true' && needs.changes.outputs.qwen4exp == 'true'
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          ulimit -c 0
+          cargo test --release --locked --no-fail-fast --lib -p qwen4exp
       - name: Model-free tests on native Apple Silicon (full main suite)
         if: needs.changes.outputs.full_macos == 'true'
         env:
