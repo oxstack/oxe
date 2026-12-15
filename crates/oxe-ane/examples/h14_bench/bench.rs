@@ -1,8 +1,7 @@
+use half::slice::HalfFloatSliceExt;
 use oxe_ane::{drm::Device, emu::Emu, f16, AneBackend, Chip, Program};
 use serde_json::{json, Value};
 use std::{io, time::Instant};
-
-const D: usize = 256;
 
 fn errors(y: &[f16], reference: &[f16]) -> Value {
     assert_eq!(y.len(), reference.len());
@@ -29,24 +28,25 @@ fn time(count: usize, flops: usize, mut op: impl FnMut() -> io::Result<()>) -> i
         op()?;
         us.push(t.elapsed().as_secs_f64() * 1e6);
     }
+    Ok(stats(us, flops))
+}
+
+fn stats(mut us: Vec<f64>, flops: usize) -> Value {
+    let count = us.len();
     let mean = us.iter().sum::<f64>() / count as f64;
     us.sort_by(f64::total_cmp);
-    Ok(json!({
+    json!({
         "calls": count, "mean_us": mean,
         "median_us": (us[(count-1)/2]+us[count/2])/2.,
         "p95_us": us[(95*count).div_ceil(100)-1],
         "gflops": flops as f64/mean/1000.
-    }))
+    })
 }
 
-// Fixed benchmark shapes only. Stream tiles through the one-entry device cache.
-// Each tile runs all rows before switching programs.
 struct Projection {
-    m: usize,
-    d: usize,
     x: Vec<f16>,
     w: Vec<f16>,
-    tiles: Vec<Program>,
+    program: Program,
 }
 impl Projection {
     fn new(m: usize, d: usize, integer: bool) -> io::Result<Self> {
@@ -62,47 +62,8 @@ impl Projection {
         };
         let x = (0..m * d).map(|_| draw()).collect();
         let w: Vec<_> = (0..d * d).map(|_| draw()).collect();
-        let mut tiles = vec![];
-        for panel in w.chunks_exact(D * d) {
-            for j in (0..d).step_by(D) {
-                let b: Vec<_> = panel
-                    .chunks_exact(d)
-                    .flat_map(|r| r[j..j + D].iter().copied())
-                    .collect();
-                tiles.push(Program::new(Chip::H14, D, D, &b)?);
-            }
-        }
-        Ok(Self { m, d, x, w, tiles })
-    }
-
-    fn project(&self, b: &mut impl AneBackend, y: &mut [f16]) -> io::Result<()> {
-        let d = self.d;
-        if d == D {
-            return b.gemm(&self.tiles[0], &self.x, y);
-        }
-        let mut x = vec![f16::ZERO; self.m * D];
-        let mut partial = x.clone();
-        let mut sum = vec![0f32; y.len()];
-        for (i, panel) in self.tiles.chunks_exact(d / D).enumerate() {
-            for (dst, row) in x
-                .as_chunks_mut::<D>()
-                .0
-                .iter_mut()
-                .zip(self.x.chunks_exact(d))
-            {
-                dst.copy_from_slice(&row[i * D..][..D]);
-            }
-            for (j, p) in panel.iter().enumerate() {
-                b.gemm(p, &x, &mut partial)?;
-                for (dst, row) in sum.chunks_exact_mut(d).zip(partial.as_chunks::<D>().0) {
-                    for (s, v) in dst[j * D..].iter_mut().zip(row) {
-                        *s += v.to_f32()
-                    }
-                }
-            }
-        }
-        round(&sum, y);
-        Ok(())
+        let program = Program::h14(m, d, &w)?;
+        Ok(Self { x, w, program })
     }
 }
 
@@ -134,65 +95,55 @@ fn measure(device: &mut Device, m: usize, d: usize, integer: bool) -> io::Result
     cpu(&x, &w, d, &mut full);
     let mut reference = vec![f16::ZERO; m * d];
     round(&full, &mut reference);
-    let mut emu = reference.clone();
-    p.project(&mut Emu, &mut emu)?;
-    if d == D {
-        assert_eq!(reference, emu)
-    }
-    let mut y = vec![f16::NAN; m * d];
-    p.project(device, &mut y)?;
+    let mut emu = vec![f16::NAN; p.x.len()];
+    Emu.gemm(&p.program, &p.x, &mut emu)?;
+    assert_eq!(reference, emu);
+    let mut y = vec![f16::NAN; p.x.len()];
+    device.gemm(&p.program, &p.x, &mut y)?;
+    let accuracy = errors(&y, &emu);
+    eprintln!("M={m} D={d} {accuracy}");
+    assert!(accuracy["rel_rmse"].as_f64().unwrap() < 0.001);
     let mut result = json!({
         "m": m, "d": d, "integer": integer,
-        "ane_vs_emu": errors(&y,&emu), "ane_vs_full": errors(&y,&reference)
+        "ane_vs_emu": accuracy
     });
     if integer {
         assert_eq!(result["ane_vs_emu"]["exact"], m * d)
     }
     let mut observed = y.clone();
-    let calls = if m == 8 && d == D { 100 } else { 5 };
+    let calls = 100;
     result["ane"] = time(calls, flops, || {
-        p.project(device, &mut observed)?;
-        assert_eq!(observed, y);
+        device.gemm(&p.program, &p.x, &mut observed)?;
+        assert!(observed.reinterpret_cast() == y.reinterpret_cast());
         Ok(())
     })?;
+    // Match the old packed-input to readable-output dispatch interval.
+    let mut dispatch = Vec::with_capacity(calls);
+    for _ in 0..calls {
+        let mut start = None;
+        let end = device.with_surfaces(
+            &p.program,
+            1,
+            |input| {
+                p.program.pack_input(&p.x, input)?;
+                start = Some(Instant::now());
+                Ok(())
+            },
+            |output| {
+                let end = Instant::now();
+                p.program.unpack_output(output, &mut observed)?;
+                Ok(end)
+            },
+        )?;
+        assert!(observed.reinterpret_cast() == y.reinterpret_cast());
+        dispatch.push(end.duration_since(start.unwrap()).as_secs_f64() * 1e6);
+    }
+    result["dispatch"] = stats(dispatch, flops);
     result["cpu"] = time(5, flops, || {
         cpu(&x, &w, d, &mut full);
         std::hint::black_box(&full);
         Ok(())
     })?;
-    if integer {
-        let tile = &p.tiles[0];
-        let mut dispatch = vec![];
-        for _ in 0..100 {
-            let mut start = None;
-            let t = device.with_surfaces(
-                tile,
-                1,
-                |s| {
-                    tile.pack_input(&p.x[..D], s)?;
-                    start = Some(Instant::now());
-                    Ok(())
-                },
-                |s| {
-                    let t = Instant::now();
-                    tile.unpack_output(s, &mut observed[..D])?;
-                    Ok(t)
-                },
-            )?;
-            assert_eq!(observed[..D], y[..D]);
-            dispatch.push(t.duration_since(start.unwrap()).as_secs_f64() * 1e6);
-        }
-        result["dispatch_us"] = json!(dispatch);
-        result["repeat_16"] = match device.repeat(tile, &p.x[..D], &mut observed[..D], 16) {
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => json!("unsupported"),
-            Err(e) => return Err(e),
-            Ok(()) => {
-                assert_eq!(observed[..D], y[..D]);
-                // Legacy drivers may silently ignore the repeat field.
-                json!("accepted, execution count unverified")
-            }
-        };
-    }
     #[cfg(feature = "bench-vulkan")]
     {
         let mut a = x;
@@ -202,34 +153,41 @@ fn measure(device: &mut Device, m: usize, d: usize, integer: bool) -> io::Result
             oxe_gpu::image::project(&a, &wt, d, d)
                 .ok_or_else(|| io::Error::other("Vulkan projection unavailable"))
         };
-        round(&gpu()?[..m * d], &mut observed);
-        result["gpu_vs_full"] = errors(&observed, &reference);
+        let mut gpu_out = vec![f16::NAN; m * d];
+        round(&gpu()?[..m * d], &mut gpu_out);
+        result["gpu_vs_full"] = errors(&gpu_out, &reference);
+        assert_eq!(gpu_out, reference);
         result["gpu_padded_m256"] = time(5, flops, || {
             std::hint::black_box(gpu()?);
             Ok(())
         })?;
-        if m == 256 && d == D {
-            // Balance one resident ANE sweep against several synchronous GPU calls.
-            let batch = || -> io::Result<()> {
+        if m == 256 && d >= 1024 {
+            // Balance useful work using the measured standalone means.
+            let count = (result["gpu_padded_m256"]["mean_us"].as_f64().unwrap()
+                / result["ane"]["mean_us"].as_f64().unwrap())
+            .round()
+            .clamp(1., 128.) as usize;
+            result["ane_calls_per_gpu"] = json!(count);
+            let gpu_checked = || -> io::Result<()> {
                 let mut out = vec![f16::ZERO; m * d];
-                for _ in 0..8 {
-                    round(&gpu()?, &mut out);
-                    assert_eq!(out, reference);
-                }
+                round(&gpu()?, &mut out);
+                assert!(out.reinterpret_cast() == gpu_out.reinterpret_cast());
                 Ok(())
             };
             let mut ane = || -> io::Result<()> {
-                p.project(device, &mut observed)?;
-                assert_eq!(observed, y);
+                for _ in 0..count {
+                    device.gemm(&p.program, &p.x, &mut observed)?;
+                    assert!(observed.reinterpret_cast() == y.reinterpret_cast());
+                }
                 Ok(())
             };
-            result["serial_ane1_gpu8"] = time(10, 9 * flops, || {
+            result["serial"] = time(10, (count + 1) * flops, || {
                 ane()?;
-                batch()
+                gpu_checked()
             })?;
-            result["concurrent_ane1_gpu8"] = time(10, 9 * flops, || {
+            result["concurrent"] = time(10, (count + 1) * flops, || {
                 std::thread::scope(|scope| {
-                    let task = scope.spawn(batch);
+                    let task = scope.spawn(gpu_checked);
                     ane()?;
                     task.join().unwrap()
                 })
@@ -241,36 +199,15 @@ fn measure(device: &mut Device, m: usize, d: usize, integer: bool) -> io::Result
 
 pub fn run() -> io::Result<()> {
     let mut device = Device::open(Chip::H14)?;
-    let mut rows = vec![measure(&mut device, 8, D, true)?];
-    for d in [256, 512, 1024] {
+    let mut rows = vec![measure(&mut device, 8, 256, true)?];
+    for d in [256, 512, 1024, 2048] {
+        if d == 2048 {
+            rows.push(measure(&mut device, 7, d, false)?);
+        }
         for m in [8, 32, 64, 256] {
-            eprintln!("M={m} D={d}");
             rows.push(measure(&mut device, m, d, false)?);
         }
     }
-    rows.push(measure(&mut device, 7, 2048, false)?);
     println!("{}", serde_json::to_string_pretty(&rows)?);
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tile_order_and_reduction() {
-        let p = Projection::new(3, 512, true).unwrap();
-        let mut tiled = vec![f16::NAN; 3 * 512];
-        p.project(&mut Emu, &mut tiled).unwrap();
-        let mut sum = vec![0.; tiled.len()];
-        cpu(
-            &p.x.iter().map(|x| x.to_f32()).collect::<Vec<_>>(),
-            &p.w.iter().map(|w| w.to_f32()).collect::<Vec<_>>(),
-            512,
-            &mut sum,
-        );
-        let mut expected = vec![f16::ZERO; tiled.len()];
-        round(&sum, &mut expected);
-        assert_eq!(errors(&tiled, &expected)["exact"], tiled.len());
-    }
 }

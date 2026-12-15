@@ -6,19 +6,20 @@ pub struct Emu;
 impl AneBackend for Emu {
     fn gemm(&mut self, p: &Program, x: &[f16], y: &mut [f16]) -> io::Result<()> {
         p.check(x, y)?;
-        let d = p.chip.width();
+        let d = p.width;
+        let mut sums = vec![0f32; p.n];
         for (row, out) in x.chunks_exact(p.k).zip(y.chunks_exact_mut(p.n)) {
-            let mut sums = [0f32; 512];
+            sums.fill(0.);
             for (r, a) in row.iter().enumerate() {
                 let a = a.to_f32();
-                for (group, acc) in sums[..p.n].chunks_mut(16).enumerate() {
-                    let at = index(d, r, group * 16);
+                for (group, acc) in sums.chunks_mut(16).enumerate() {
+                    let at = index(p.rows, d, r, group * 16);
                     for (sum, w) in acc.iter_mut().zip(&p.weights[at..]) {
                         *sum += a * w.to_f32();
                     }
                 }
             }
-            for (v, sum) in out.iter_mut().zip(sums) {
+            for (v, &sum) in out.iter_mut().zip(&sums) {
                 *v = if sum.is_nan() {
                     f16::from_bits(0x7e00)
                 } else {

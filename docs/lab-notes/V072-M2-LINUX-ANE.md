@@ -6,6 +6,93 @@ The firmware matched its pin, the device tree and driver were bound,
 and both the H14 DRM and Vulkan probes passed. No ABI change was needed.
 The hardware example opens the device explicitly and propagates failures.
 
+## Native spatial GEMM, 2026-12-15
+
+**256×2048×2048 reached 2.235 TFLOP/s** with dense FP16 weights in
+one warm EXEC. The 256×1024×1024 mean fell from 1,173.924 ms to
+0.4344 ms (0.4410 ms p95). The new program replaces 4,096 single-row
+submissions and repeated program loads with one resident submission.
+The [measurement file](V072-M2-LINUX-ANE.json) keeps the original
+`rows` and adds `spatial.rows` for this run. All results are synthetic
+projections on the hardware above. Model routing and strict mode are unchanged.
+
+### Warm calls on Rust 1.100.1
+
+M rows, K = N = D. Times are means in ms. Speedup divides the historical
+ANE mean at `17d8a91` by the new mean. A dash means no prior measurement.
+CPU and Vulkan were measured again. The first row uses small integers.
+All other rows use the original random FP16 generator.
+
+| M | D | Old ANE | Speedup | New ANE | ANE TFLOP/s | CPU | Vulkan | Max abs | Rel RMSE |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 8 int | 256 | 1.133 | 8.0× | 0.1423 | 0.0074 | 0.040 | 3.953 | 0 | 0 |
+| 8 | 256 | 1.137 | 8.0× | 0.1427 | 0.0073 | 0.040 | 3.741 | 0.00390625 | 5.87e-05 |
+| 32 | 256 | 4.527 | 31.7× | 0.1427 | 0.0294 | 0.173 | 3.718 | 0.0078125 | 7.11e-05 |
+| 64 | 256 | 9.129 | 65.0× | 0.1405 | 0.0597 | 0.337 | 3.725 | 0.015625 | 7.86e-05 |
+| 256 | 256 | 36.379 | 226.9× | 0.1603 | 0.2093 | 1.323 | 3.958 | 0.0078125 | 7.96e-05 |
+| 8 | 512 | 92.086 | 655.6× | 0.1405 | 0.0299 | 0.159 | 4.095 | 0.0078125 | 7.18e-05 |
+| 32 | 512 | 108.311 | 760.4× | 0.1424 | 0.1178 | 0.635 | 4.181 | 0.015625 | 6.97e-05 |
+| 64 | 512 | 136.620 | 865.5× | 0.1578 | 0.2126 | 1.271 | 4.138 | 0.015625 | 7.38e-05 |
+| 256 | 512 | 229.619 | 958.3× | 0.2396 | 0.5602 | 5.077 | 4.346 | 0.015625 | 7.79e-05 |
+| 8 | 1024 | 472.529 | 2,668.2× | 0.1771 | 0.0947 | 0.626 | 5.953 | 0.015625 | 7.87e-05 |
+| 32 | 1024 | 597.177 | 3,336.4× | 0.1790 | 0.3749 | 2.507 | 5.955 | 0.015625 | 7.77e-05 |
+| 64 | 1024 | 649.403 | 3,247.6× | 0.2000 | 0.6712 | 5.027 | 5.946 | 0.03125 | 7.95e-05 |
+| 256 | 1024 | 1173.924 | 2,702.5× | 0.4344 | 1.2360 | 20.312 | 6.022 | 0.03125 | 7.67e-05 |
+| 7 | 2048 | 2104.378 | 5,264.7× | 0.3997 | 0.1469 | 2.360 | 9.558 | 0.03125 | 7.34e-05 |
+| 8 | 2048 | — | — | 0.3911 | 0.1716 | 2.828 | 10.768 | 0.03125 | 8.16e-05 |
+| 32 | 2048 | — | — | 0.3910 | 0.6865 | 10.958 | 10.898 | 0.03125 | 7.82e-05 |
+| 64 | 2048 | — | — | 0.7196 | 0.7461 | 21.591 | 10.465 | 0.03125 | 7.78e-05 |
+| 256 | 2048 | — | — | 0.9608 | 2.2351 | 83.766 | 10.469 | 0.03125 | 7.75e-05 |
+
+Each program received one warm-up, then 100 timed GEMMs including input
+copy, output clearing, synchronous EXEC, readback and a bitwise check
+against the warm-up. All 1,800 calls reproduced their first result.
+The original soak used FP16 value equality. The new check compares raw
+bits, including signed zeros. Program load and packing are excluded.
+Rates count 2MD² operations. A separate 100-call interval from packed
+input through output clearing and EXEC to readable output averaged
+317.81 µs for 256×1024×1024 and 729.52 µs for 256×2048×2048
+(2.944 TFLOP/s). It excludes host copies and comparisons.
+
+Errors compare all outputs against Emu, using ordered FP32 accumulation
+and one FP16 rounding. The independent row-major CPU loop agreed with
+Emu. All 2,048 integer outputs were exact. Random FP16 remained inexact,
+so these results do not qualify strict inference. CPU and Vulkan each
+ran five timed calls using the baseline APIs described below. Vulkan
+still pads M to 256 and includes setup. Its rounded results matched the
+reference on every shape. The seven-row ANE case runs exactly seven rows.
+
+### Concurrent projections
+
+| M × D × D | ANE calls + Vulkan calls | Serial ms | Concurrent ms | Speedup | Aggregate TFLOP/s |
+|---|---:|---:|---:|---:|---:|
+| 256 × 1024 × 1024 | 14 + 1 | 11.861 | 7.391 | 1.60× | 1.090 |
+| 256 × 2048 × 2048 | 11 + 1 | 22.519 | 14.071 | 1.60× | 1.831 |
+
+The benchmark rounds the ratio of standalone Vulkan and ANE means to
+choose the ANE call count. Each mode runs ten trials, checking all
+outputs. The concurrent mode includes spawning and joining the Vulkan
+thread. Both workloads finish sooner together than in sequence. The
+aggregate rate stays below standalone ANE throughput on both shapes.
+
+### H14 layout and limits
+
+The staging task transposes dense rows into on-chip storage. A 1×1
+projection then uses the row count as spatial width. An early unsplit
+256×1024×1024 attempt timed out and the driver recovered automatically.
+For 256 rows the final emitter chains two 512-output tasks at D=1024
+or eight 256-output tasks at D=2048. They share staged input and write
+disjoint columns at the full row pitch. Every output reduces all K
+channels on the ANE. No host summation or intermediate FP16 partials
+are needed. The other measured shapes use one projection task.
+
+The [H14 encoder report](https://github.com/joshuaswarren/omarchy-ane/blob/15ccaf35944a01727900356a06be29d94946258b/docs/t6021-ane-bringup-findings.md#24-the-whole-parakeet-encoder-as-one-h14-program-2026-10-01)
+describes palettized constants in an Apple-compiled program. The reviewed
+records did not establish a reproducible W8 layout and scaling contract
+for this projection. All measured weights use two bytes per element.
+
+## Historical single-row baseline at `17d8a91`
+
 **The integer smoke passed. Random FP16 was not bit-exact.** The standalone
 8×256×256 test averaged 1.134 ms over 100 warm calls (0.924 GFLOP/s).
 The [measurement file](V072-M2-LINUX-ANE.json) records a second sweep.
@@ -14,7 +101,7 @@ All 2,048 integer results matched Emu. For random inputs of the same shape,
 0.00005868. The CPU loop was faster than the ANE on every shape.
 These results do not qualify the ANE for strict inference or change routing.
 
-## Dispatch and overlap
+### Dispatch and overlap
 
 - The second integer run averaged 1,132.90 µs per eight rows, with a
   1,147.04 µs p95 and 0.926 GFLOP/s (0.000926 TFLOP/s). Both eight-row
@@ -31,7 +118,7 @@ These results do not qualify the ANE for strict inference or change routing.
   calls, including GPU setup. There was no device trace to establish
   simultaneous arithmetic or quantify kernel overlap.
 
-## Shape sweep
+### Shape sweep
 
 M rows by D inputs by D outputs. The first row uses integers and all
 subsequent rows use seeded random fractions. Times are arithmetic means.
@@ -59,7 +146,7 @@ ANE to one full FP32 accumulation rounded once to FP16.
 The last case uses the block length and hidden width of MiniCPM5 DSpark
 with synthetic square weights. It measures one projection only.
 
-## Method
+### Method
 
 - Rust 1.99.1 release build with repository defaults. One warm-up per
   shape, then five trials except for the soaks and overlap runs above.
@@ -93,5 +180,5 @@ cargo run --release -p oxe-ane --example projection -- h14
 cargo run --release -p oxe-ane --features bench-vulkan --example h14_bench
 ```
 
-The final command emits the JSON rows. The accompanying file adds the
-platform, firmware check and standalone smoke result.
+The final command emits the new `spatial.rows` array. Run the same command
+at `17d8a91` to reproduce the original single-row sweep.

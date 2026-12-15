@@ -63,3 +63,56 @@ fn interleaved_weights() {
         assert_eq!(p.packed()[plane * 8192..][..16], weights[n..n + 16]);
     }
 }
+
+#[test]
+fn h14_chained_panels() {
+    for (d, n) in [(1024, 512), (2048, 256)] {
+        let mut w = vec![f16::ZERO; d * d];
+        for c in 0..d {
+            w[3 * d + c] = f16::from_f32(c as f32);
+        }
+        let p = Program::h14(256, d, &w).unwrap();
+        let size = 256 * d * 2;
+        assert_eq!(p.surface_size(), size);
+        let sections = hwx::sections(&p).unwrap();
+        let words = |i: usize| {
+            sections[i]
+                .1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|a| u32::from_le_bytes(*a) as usize)
+                .collect::<Vec<_>>()
+        };
+        let generic = words(0);
+        assert_eq!([generic[138], generic[150]], [size; 2]);
+        let desc = words(2);
+        assert_eq!(words(5)[3], 1 + d / n);
+        assert_eq!(words(5)[8], desc.len() * 4);
+        let mut pos = 4;
+        assert_eq!(desc[pos] >> 16, 39);
+        for panel in 0..d / n {
+            pos = (pos + (desc[pos] >> 16)).next_multiple_of(4);
+            assert_eq!(desc[pos] & 0xffff, panel + 1);
+            let end = pos + (desc[pos] >> 16);
+            assert_eq!(
+                &desc[end - 6..end],
+                &[
+                    0x20808642,
+                    panel * n * d * 2,
+                    0,
+                    0x22008542,
+                    panel * n * 2,
+                    0
+                ]
+            );
+            // Physical order within each KDMA plane, independent of Emu.
+            for block in 0..n / 16 {
+                let col = panel * n + (block % (n / 256)) * 256 + block / (n / 256) * 16;
+                let at = panel * n * d + block * d * 16 + 3 * 16;
+                assert_eq!(p.packed()[at..at + 16], w[3 * d + col..3 * d + col + 16]);
+            }
+        }
+        assert_eq!(pos + (desc[pos] >> 16), desc.len());
+    }
+}

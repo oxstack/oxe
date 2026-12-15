@@ -239,7 +239,7 @@ impl Drop for Resident {
 
 impl Resident {
     fn load(file: File, aurora: bool, p: &Program) -> io::Result<Self> {
-        let size = p.chip.surface_size();
+        let size = p.surface_size();
         let guard = if p.chip == Chip::H14 { 16384 } else { 0 };
         let input = Bo::new(&file, size + guard)?;
         let output = Bo::new(&file, size + guard)?;
@@ -379,6 +379,25 @@ impl Device {
         produce: impl FnOnce(&mut [u8]) -> io::Result<()>,
         consume: impl FnOnce(&[u8]) -> io::Result<T>,
     ) -> io::Result<T> {
+        self.execute(
+            p,
+            batch,
+            |input| {
+                input.fill(0);
+                produce(input)
+            },
+            consume,
+        )
+    }
+
+    // The producer initializes the complete input, including any padding.
+    fn execute<T>(
+        &mut self,
+        p: &Program,
+        batch: u32,
+        produce: impl FnOnce(&mut [u8]) -> io::Result<()>,
+        consume: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> io::Result<T> {
         if self.chip != p.chip || !(1..=16).contains(&batch) {
             return Err(invalid());
         }
@@ -399,10 +418,8 @@ impl Device {
         if batch > 1 && (r.aurora || self.chip != Chip::H14) {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let size = p.chip.surface_size();
-        let input = &mut r.input.map[..size];
-        input.fill(0);
-        produce(input)?;
+        let size = p.surface_size();
+        produce(&mut r.input.map[..size])?;
         r.output.map[..size].fill(0);
         if let Err(e) = r.submit(batch) {
             self.resident = None;
@@ -412,14 +429,14 @@ impl Device {
     }
     fn dispatch(&mut self, p: &Program, x: &[f16], y: &mut [f16], batch: u32) -> io::Result<()> {
         p.check(x, y)?;
-        for (a, b) in x.chunks_exact(p.k).zip(y.chunks_exact_mut(p.n)) {
-            self.with_surfaces(
+        for (a, b) in x
+            .chunks_exact(p.k * p.rows)
+            .zip(y.chunks_exact_mut(p.n * p.rows))
+        {
+            self.execute(
                 p,
                 batch,
-                |input| {
-                    p.write_row(a, input);
-                    Ok(())
-                },
+                |input| p.pack_input(a, input),
                 |output| p.unpack_output(output, b),
             )?;
         }

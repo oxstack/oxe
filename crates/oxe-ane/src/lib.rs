@@ -42,6 +42,8 @@ pub struct Program {
     chip: Chip,
     k: usize,
     n: usize,
+    rows: usize,
+    width: usize,
     weights: Arc<[f16]>,
 }
 impl Program {
@@ -50,18 +52,39 @@ impl Program {
         if !(1..=d).contains(&k) || !(1..=d).contains(&n) || b.len() != k * n {
             return Err(invalid());
         }
+        Ok(Self::pack(chip, 1, d, k, n, b))
+    }
+
+    /// One H14 EXEC per complete block of rows, with square D by D weights.
+    pub fn h14(rows: usize, d: usize, b: &[f16]) -> io::Result<Self> {
+        if !(matches!(rows, 8 | 32 | 64 | 256) || (rows, d) == (7, 2048))
+            || !matches!(d, 256 | 512 | 1024 | 2048)
+            || b.len() != d * d
+        {
+            return Err(invalid());
+        }
+        Ok(Self::pack(Chip::H14, rows, d, d, d, b))
+    }
+
+    pub fn surface_size(&self) -> usize {
+        (self.rows * self.width * self.chip.stride()).next_multiple_of(16384)
+    }
+
+    fn pack(chip: Chip, rows: usize, d: usize, k: usize, n: usize, b: &[f16]) -> Self {
         let mut weights = vec![f16::ZERO; d * d];
         for (r, row) in b.chunks_exact(n).enumerate() {
             for (c, &w) in row.iter().enumerate() {
-                weights[index(d, r, c)] = w;
+                weights[index(rows, d, r, c)] = w;
             }
         }
-        Ok(Self {
+        Self {
+            rows,
+            width: d,
             chip,
             k,
             n,
             weights: weights.into(),
-        })
+        }
     }
     pub fn chip(&self) -> Chip {
         self.chip
@@ -69,22 +92,33 @@ impl Program {
     pub fn packed(&self) -> &[f16] {
         &self.weights
     }
+    /// Pack one complete block into a native surface.
     pub fn pack_input(&self, row: &[f16], surface: &mut [u8]) -> io::Result<()> {
-        if row.len() != self.k || surface.len() != self.chip.surface_size() {
+        if row.len() != self.k * self.rows || surface.len() != self.surface_size() {
             return Err(invalid());
         }
+        if self.chip == Chip::H14 {
+            surface[row.len() * 2..].fill(0);
+            for (v, lane) in row.iter().zip(surface.as_chunks_mut::<2>().0) {
+                *lane = v.to_le_bytes();
+            }
+            return Ok(());
+        }
         surface.fill(0);
-        self.write_row(row, surface);
-        Ok(())
-    }
-    fn write_row(&self, row: &[f16], surface: &mut [u8]) {
         for (v, lane) in row.iter().zip(surface.chunks_exact_mut(self.chip.stride())) {
             lane[..2].copy_from_slice(&v.to_le_bytes());
         }
+        Ok(())
     }
     pub fn unpack_output(&self, surface: &[u8], row: &mut [f16]) -> io::Result<()> {
-        if row.len() != self.n || surface.len() != self.chip.surface_size() {
+        if row.len() != self.n * self.rows || surface.len() != self.surface_size() {
             return Err(invalid());
+        }
+        if self.chip == Chip::H14 {
+            for (v, &lane) in row.iter_mut().zip(surface.as_chunks::<2>().0) {
+                *v = f16::from_le_bytes(lane);
+            }
+            return Ok(());
         }
         for (v, lane) in row.iter_mut().zip(surface.chunks_exact(self.chip.stride())) {
             *v = f16::from_le_bytes([lane[0], lane[1]]);
@@ -93,7 +127,7 @@ impl Program {
     }
     fn check(&self, x: &[f16], y: &[f16]) -> io::Result<()> {
         if x.is_empty()
-            || !x.len().is_multiple_of(self.k)
+            || !x.len().is_multiple_of(self.k * self.rows)
             || (x.len() / self.k).checked_mul(self.n) != Some(y.len())
         {
             return Err(invalid());
@@ -102,9 +136,20 @@ impl Program {
     }
 }
 
-// Sixteen DMA groups, each containing interleaved blocks of sixteen outputs.
-fn index(d: usize, r: usize, c: usize) -> usize {
-    ((c / 16 % 16) * (d / 256) + c / 256) * d * 16 + r * 16 + c % 16
+// Keep the largest spatial programs within the measured per-task weight budget.
+fn panel_width(rows: usize, d: usize) -> usize {
+    match (rows, d) {
+        (256, 1024) => 512,
+        (256, 2048) => 256,
+        _ => d,
+    }
+}
+// Each panel contains sixteen DMA groups of interleaved 16-output blocks.
+fn index(rows: usize, d: usize, r: usize, c: usize) -> usize {
+    let n = panel_width(rows, d);
+    let base = (c / n) * n * d;
+    let c = c % n;
+    base + ((c / 16 % 16) * (n / 256) + c / 256) * d * 16 + r * 16 + c % 16
 }
 
 pub trait AneBackend {

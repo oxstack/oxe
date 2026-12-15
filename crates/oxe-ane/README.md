@@ -27,7 +27,8 @@ requires measuring device rounding, reduction order, subnormals and overflow.
 
 For the [M2 Linux measurements](../../docs/lab-notes/V072-M2-LINUX-ANE.md),
 run the H14 sweep with optional Vulkan comparisons. Omit the feature for
-ANE and CPU only. The tiled example reduces FP16 partials in FP32 on the CPU.
+ANE and CPU only. The sweep checks native spatial blocks against Emu and an independent
+row-major FP32 loop, then times 100 warm calls per shape.
 
 ```sh
 cargo run --release -p oxe-ane --features bench-vulkan --example h14_bench
@@ -42,6 +43,12 @@ cargo run --release -p oxe-ane --features bench-vulkan --example h14_bench
 - H13 uses a 512 × 512 tile, 64-byte channel spacing, command and bootstrap
   BOs and ABI 1 SUBMIT. H14 uses a 256 × 256 tile, dense halfwords in 16 KiB
   surfaces and six firmware records for ABI 2 LOAD, CREATE and EXEC.
+- `Program::h14(rows, d, weights)` accepts square FP16 weights with
+  D in 256, 512, 1024 or 2048 and row blocks of 8, 32, 64 or 256.
+  D=2048 also supports 7 rows. GEMM accepts whole blocks and submits
+  each block in one EXEC. Use `program.surface_size()` for either dense
+  surface. At M=256, D=1024 and 2048 use two and eight output panels
+  respectively, each reducing the entire K dimension on the ANE.
   `Program::anec` emits the Linux ANEC container around HWX task records and
   packed constants. The emitter handles these fixed kernels only.
 - `drm::Device` retains one program with its mappings and file description.
@@ -50,7 +57,7 @@ cargo run --release -p oxe-ane --features bench-vulkan --example h14_bench
   dispatch. The M2 driver has private BO handles. No DMA-BUF export or
   Vulkan synchronization is implemented.
 - On out-of-tree ABI 2 drivers supporting the repeated-call extension,
-  `repeat` accepts 1–16 calls with identical bindings per row. Older drivers
+  `repeat` accepts 1–16 calls with identical bindings per block. Older drivers
   may reject or ignore this extension. Aurora reserves this field and the
   runner rejects repeats there. Callers must verify driver support before
   measuring repeated-call throughput.
@@ -71,3 +78,10 @@ The [DRM interface](https://github.com/joshuaswarren/omarchy-ane/blob/15ccaf3594
 and [task and weight descriptions](https://github.com/joshuaswarren/mil-hwx-compiler/blob/145478ff6d5fd3e41dbc87e8595fcd496cbf045d/docs/ane/task-descriptors.md)
 describe the two generations. Aurora's in-tree UAPI adds GET_CAPS and reserves
 EXEC padding. Tests pin request values and record sizes on Linux.
+
+The spatial emitter uses the [decoded H14 register observations](https://github.com/joshuaswarren/mil-hwx-compiler/tree/145478ff6d5fd3e41dbc87e8595fcd496cbf045d/research/oracles/h14)
+for constant matmuls, including `matmul_m8_k256_n256_ty1`,
+`env_mm_r2rb_m32_k2048_n2048_tx0_ty1`, `matmul_m64_k2048_n2048_ty1`
+and the chained `env_mm_r2rb_m256_k2048_n2048_tx0_ty1`.
+Scheduling hints are estimates. The supported combinations were checked
+on M2 Linux with the benchmark above.
