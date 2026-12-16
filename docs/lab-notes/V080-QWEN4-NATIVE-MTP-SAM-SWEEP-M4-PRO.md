@@ -1,5 +1,7 @@
 # Qwen4 built-in MTP and widened SAM on Apple M4 Pro
 
+> This development sweep isolates the Metal prefill change. Its prompt sizes differ from the release sweep. [See the v0.8.0 release measurements](V080-BENCH-M4-PRO.md).
+
 **v0.8.0 preview · 16 December 2026 · [Metal capture build](https://github.com/oxstack/oxe/commit/2c16e033c430dd7656fbe71a9cb655d444b3931e) · [earlier sweep](https://github.com/oxstack/oxe/blob/b7482879b4befe8bdd0f712aabaf62a7deae3905/docs/lab-notes/V080-QWEN4-NATIVE-MTP-SAM-SWEEP-M4-PRO.json)**
 
 Native MTP now runs the 40-layer Metal chain. Median whole-prompt prefill rose **52.3%**, from 399.92 to 609.16 tok/s. DFlash2 reached 630.44 tok/s on this run, leaving a 3.4% gap. Median peak RSS was effectively tied. Native led on prose, code and one sampled workload without a separate draft model. DFlash2 retained the lead on decode after prefill and both edits.

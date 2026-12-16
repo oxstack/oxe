@@ -1,5 +1,7 @@
 # Native MTP on Apple M4 Pro
 
+> The preliminary cold-start mismatch below predates the prewarm fix. The release candidate passed all three cold-start Metal replays. [See the v0.8.0 release measurements](V080-BENCH-M4-PRO.md).
+
 On 16 December 2026, the built-in Qwen4 head at depth cap 3 produced 63.02 tok/s on prose and 78.85 tok/s on code, with no companion model. Plain decoding reached 31.34 and 32.46 tok/s. DFlash2 plus SAM reached 114.37 tok/s on the cold edit and 147.07 tok/s on the warm edit. These short runs do not establish a preferred default.
 
 ## Controlled CPU comparison

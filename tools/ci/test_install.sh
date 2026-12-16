@@ -69,7 +69,7 @@ export cores=8
 echo 'MemTotal: 15500000 kB' >proc/meminfo
 printf 'qcom,x1p42100\000' >proc/device-tree/compatible
 sh install.sh --dry-run --model 'test one.gguf' --prefix "$root/my prefix" >out
-for item in 'X Plus | 8c | 16 GiB' 'CDSP unavailable' 'MEMLAT not detected' 'MemoryMax=13G' 'MemorySwapMax=0' '--ctx-size 16384' '--ubatch-size 2048' 'my prefix/bin/oxe-server' '"model":"test_one"' '0-ULP lossless decoding'; do
+for item in 'X Plus | 8c | 16 GiB' 'CDSP unavailable' 'MEMLAT not detected' 'MemoryMax=13G' 'MemorySwapMax=0' '--ctx-size 16384' '--ubatch-size 2048' 'my prefix/bin/oxe-server' '"model":"test_one"' 'strict lossless decoding'; do
     contains out "$item"
 done
 if grep -Eq -- '--(fast|turbo)-alias|:(fast|turbo)' out; then cat out; exit 1; fi
