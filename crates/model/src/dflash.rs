@@ -502,6 +502,11 @@ fn sorted_gguf_files(dir: &Path) -> Vec<PathBuf> {
 pub fn find_companion_draft(model_path: &Path) -> Option<PathBuf> {
     let g = Gguf::open(model_path).ok()?;
     let (arch, is_qwen4, target_n_embd, target_n_vocab) = target_draft_shape(&g.header)?;
+    // Explicit paths are resolved before discovery. A stale sibling must
+    // never replace the built-in Qwen4 head on a fresh registration.
+    if is_qwen4 && gguf::qwen4::has_mtp_head(&g.header).ok()? {
+        return None;
+    }
     let expect_dflash2 = is_qwen4 || arch == "nanbeige";
     let model_dir = model_path.parent()?;
     let model_canon = std::fs::canonicalize(model_path).ok();

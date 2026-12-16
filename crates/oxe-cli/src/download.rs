@@ -195,7 +195,7 @@ impl Weight {
 }
 
 /// The engine opens the first shard and resolves its siblings by filename.
-/// A preset ends with a separate draft GGUF, never concatenate these files.
+/// A paired preset ends with a separate draft GGUF, never concatenate these files.
 pub fn fetch_set(
     agent: &ureq::Agent,
     dir: &Path,
