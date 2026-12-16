@@ -281,7 +281,13 @@ unsafe extern "C" fn oxe_router_run(
     y: *mut f32,
     m: usize,
 ) -> bool {
-    if !(1..=16).contains(&m) || x.is_null() || y.is_null() || !x.is_aligned() || !y.is_aligned() {
+    if handle.is_null()
+        || !(1..=25).contains(&m)
+        || x.is_null()
+        || y.is_null()
+        || !x.is_aligned()
+        || !y.is_aligned()
+    {
         return false;
     }
     // SAFETY: the graph supplies m complete input rows and disjoint output
@@ -293,12 +299,18 @@ unsafe extern "C" fn oxe_router_run(
             std::slice::from_raw_parts_mut(y, m * 256),
         )
     };
-    panel.with_output(
-        0,
-        256,
-        x.as_chunks::<2048>().0.iter().map(|r| r.as_slice()),
-        |lane, row| y[lane * 256..(lane + 1) * 256].copy_from_slice(row),
-    )
+    // A Burst-24 verification has 25 rows. Reuse the same bounded scratch
+    // for the tail. On failure the caller recomputes the entire projection.
+    x.chunks(16 * 2048)
+        .zip(y.chunks_mut(16 * 256))
+        .all(|(x, y)| {
+            panel.with_output(
+                0,
+                256,
+                x.as_chunks::<2048>().0.iter().map(|r| r.as_slice()),
+                |lane, row| y[lane * 256..(lane + 1) * 256].copy_from_slice(row),
+            )
+        })
 }
 #[cfg(test)]
 mod tests {
@@ -333,6 +345,39 @@ mod tests {
                             crate::ops::dot_f32(row, r).to_bits()
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qwen_router_tail_matches_neon() {
+        if !supported() {
+            return;
+        }
+        let mut seed = 57u32;
+        let mut data = |n| {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    seed as i32 as f32 * 1.3e-9
+                })
+                .collect::<Vec<_>>()
+        };
+        let w = data(256 * 2048);
+        let panel = Router::pack(&w, 2048).unwrap();
+        let x = data(25 * 2048);
+        let mut y = vec![f32::INFINITY; 25 * 256 + 1];
+        for m in 17..=25 {
+            // SAFETY: the panel and both buffers span every active row.
+            assert!(unsafe { oxe_router_run(&panel, x.as_ptr(), y.as_mut_ptr(), m) });
+            assert_eq!(y[m * 256], f32::INFINITY);
+            for (lane, input) in x.as_chunks::<2048>().0.iter().take(m).enumerate() {
+                for (r, weight) in w.as_chunks::<2048>().0.iter().enumerate() {
+                    assert_eq!(
+                        y[lane * 256 + r].to_bits(),
+                        crate::ops::dot_f32(input, weight).to_bits()
+                    );
                 }
             }
         }
