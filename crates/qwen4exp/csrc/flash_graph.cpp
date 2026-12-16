@@ -16212,12 +16212,29 @@ void fg_q2_grouped(int type, size_t k, const uint8_t * weights, size_t rows, con
 }
 #endif
 
+#ifdef FG_Q2_0_ASM
+// Same C ABI as the grouped fallback. Each entry consumes exactly its lane count.
+decltype(fg_q2_grouped) fg_q2_0_1, fg_q2_0_2, fg_q2_0_3, fg_q2_0_4,
+                        fg_q2_0_5, fg_q2_0_6, fg_q2_0_7, fg_q2_0_8;
+#endif
+
 void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
                 float * const * outs, size_t lanes) {
 #if defined(__linux__) && defined(__aarch64__)
     // Constant lane count keeps the singleton Q2_K accumulator in registers.
     // Share the block loop so the FP fold stays identical to grouped verify.
     if (lanes == 1 && type == GGML_TYPE_Q2_K) return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 1);
+#ifdef FG_Q2_0_ASM
+    // Both assembly loops count down from a positive trip count. Leave
+    // larger batches on the existing multi-tile path.
+    if (type == GGML_TYPE_Q2_0 && lanes >= 1 && lanes <= 8 && rows && k && k % 64 == 0) {
+        static decltype(&fg_q2_grouped) const kernels[] = {
+            fg_q2_0_1, fg_q2_0_2, fg_q2_0_3, fg_q2_0_4,
+            fg_q2_0_5, fg_q2_0_6, fg_q2_0_7, fg_q2_0_8,
+        };
+        return kernels[lanes - 1](type, k, weights, rows, acts, outs, lanes);
+    }
+#endif
     fg_q2_grouped(type, k, weights, rows, acts, outs, lanes);
 #else
     fg_q2_tile(type, k, weights, rows, acts, outs, lanes);

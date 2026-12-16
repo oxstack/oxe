@@ -15,7 +15,7 @@ using Dot = void(int, float *, size_t, const void *, size_t, const void *, size_
 using Slab = void(float *, float *, const float *, const float *, const float *,
                   const float *, float *, float *, float, float, float);
 using Rows = void(int, size_t, const uint8_t *, size_t, const uint8_t *const *, float *const *, size_t);
-Rows gcc_rows, clang_rows, routed_1, routed_2, routed_3, routed_4, routed_8;
+Rows gcc_rows, clang_rows, fg_q2_0_1, fg_q2_0_2, fg_q2_0_3, fg_q2_0_4, fg_q2_0_5, fg_q2_0_6, fg_q2_0_7, fg_q2_0_8;
 using Solve = void(float *, const float *, const float *, const float *);
 using Score = void(const float *, const float *, float *, float);
 Solve gcc_wy, clang_wy, lab_wy;
@@ -67,8 +67,8 @@ int main(int argc, char **argv) {
     rewind(rows);
     for (int i = 3072; i < 4096; ++i) requant(rows, x[i], nullptr);
     rewind(rows);
-    constexpr int counts[] = {1, 2, 3, 4, 8};
-    Rows *kernels[] = {routed_1, routed_2, routed_3, routed_4, routed_8};
+    constexpr int counts[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    Rows *kernels[] = {fg_q2_0_1, fg_q2_0_2, fg_q2_0_3, fg_q2_0_4, fg_q2_0_5, fg_q2_0_6, fg_q2_0_7, fg_q2_0_8};
     const uint8_t *acts[8];
     float *outs[8];
     static uint8_t inputs[8][2176];
@@ -86,7 +86,7 @@ int main(int argc, char **argv) {
             if (i < 384) fill(input, sizeof(input), 34);
             else if (fread(input, 1, sizeof(input), rows) != sizeof(input)) return 2;
         }
-        for (int idx = 0; idx < 5; ++idx) {
+        for (int idx = 0; idx < 8; ++idx) {
             for (int v = 0; v < 3; ++v) {
                 memset(dst, 0xff, sizeof(dst));
                 route(idx, v, i < 384 ? 1+i%32 : 32, 8, i*8);
@@ -138,7 +138,7 @@ int main(int argc, char **argv) {
         bench(count == 1 ? "dot" : "rows", 3, 16384, 32, 86, [&](int v, int j) {
             dots[v](2048, result, 0, x[j%count], 0, y, 0, 1);
         });
-    for (int idx = 0; idx < 5; ++idx) {
+    for (int idx = 0; idx < 8; ++idx) {
         char name[16];
         snprintf(name, sizeof(name), "routed%d", counts[idx]);
         bench(name, 3, 32, 256*32, 18+68*counts[idx], [&](int v, int j) {

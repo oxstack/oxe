@@ -16,7 +16,7 @@ selected = {
     "gcc_slab", "clang_slab", "gcc_scores", "clang_scores", "lab_q2", "lab_q2k",
     "lab_slab", "lab_wy", "lab_pldl1keep",
 }
-selected.update(f"routed_{n}" for n in [1, 2, 3, 4, 8])
+selected.update(f"fg_q2_0_{n}" for n in range(1, 9))
 selected.update(f"ggml_{op}_q{q}_K_8x8_q8_K" for op in ["gemm", "gemv"] for q in range(3, 7))
 result = {}
 for binary in sys.argv[1:]:
