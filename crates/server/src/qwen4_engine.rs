@@ -711,7 +711,7 @@ impl PromptLookup {
             let limit = match len {
                 4 => 4,
                 5..=7 => PL_MAX_DEPTH,
-                _ if self.hit_ewma < 0.55 => 15,
+                _ if self.hit_ewma < 0.8 => 15,
                 _ => 24,
             };
             out.truncate(limit);
@@ -5251,14 +5251,7 @@ impl Qwen4Engine {
             return self.run_dflash2_cycle(triple, token, need_all_logits, choose);
         }
         let pos = self.ctx.pos();
-        // The prefill already supplied one output. Avoid wide copies past
-        // the request boundary that would be immediately rewound.
-        let end = if !need_all_logits && triple.is_none() && self.extent.is_none() {
-            self.verify_end
-        } else {
-            self.context
-        };
-        let avail = end.saturating_sub(pos + 1);
+        let avail = self.context.saturating_sub(pos + 1);
         let max_draft = self.verify_cap().saturating_sub(1).min(avail);
         if max_draft == 0 {
             return Ok(None);
@@ -5987,7 +5980,7 @@ impl Engine for Qwen4Engine {
         true
     }
     fn admit_request(&mut self, prompt: usize, predict: i64) -> Result<()> {
-        if self.mtp.is_some() || cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             self.verify_end = greedy_verify_end(self.context, prompt, predict);
         }
         if !self.sleeping {
@@ -6301,7 +6294,7 @@ impl Engine for Qwen4Engine {
         Ok(Some((extra, rows)))
     }
     fn plain_final_argmax(&self) -> bool {
-        (self.dflash2.is_some() || self.mtp.is_some()) && self.extent.is_none()
+        self.dflash2.is_some() && self.extent.is_none()
     }
     fn triple_capable(&self) -> bool {
         self.spec_enabled && self.verify_cap() >= 16 && self.extent.is_none()
@@ -7087,9 +7080,9 @@ mod tests {
         assert_eq!(lookup.native_copy(43, 4, 24, None).unwrap(), [5, 6, 7, 8]);
         lookup.extend(&[4, 5, 6, 7]);
         assert_eq!(lookup.native_copy(47, 8, 24, None).unwrap().len(), 15);
-        lookup.observe(15, 15);
-        assert_eq!(lookup.native_copy(47, 8, 24, None).unwrap().len(), 15);
-        lookup.observe(15, 15);
+        for _ in 0..4 {
+            lookup.observe(15, 15);
+        }
         assert_eq!(
             lookup.native_copy(47, 8, 24, None).unwrap(),
             (9..=32).collect::<Vec<_>>()
