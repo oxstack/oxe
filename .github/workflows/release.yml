@@ -48,7 +48,7 @@ jobs:
     needs: [version, build]
     if: github.ref_type == 'tag' && !github.event.repository.private
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 150
     environment: release
     env:
       FILE_VERSION: ${{ needs.version.outputs.file_version }}
@@ -71,7 +71,17 @@ jobs:
             test -x "$stage_root/$stem/usr/bin/$bin"
           done
           echo "stage_root=$stage_root" >> "$GITHUB_ENV"
-      - name: Sign and notarize macOS binaries
+      - name: Assemble Arcade before loading signing credentials
+        run: |
+          pkg=apps/oxe-arcade/packaging/macos
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          python3 -m venv "$RUNNER_TEMP/arcade-env"
+          source "$RUNNER_TEMP/arcade-env/bin/activate"
+          pip install -r "$pkg/requirements.txt"
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          bin="$stage_root/oxe-$FILE_VERSION-darwin-aarch64/usr/bin"
+          "$pkg/build_dmg.sh" --app-only "$bin/oxe" "$bin/oxe-server"
+      - name: Sign and notarize macOS binaries, Arcade and disk image
         env:
           APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
           APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
@@ -79,10 +89,12 @@ jobs:
           APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: tools/ci/sign_notarize_macos.sh true "$stage_root/oxe-$FILE_VERSION-darwin-aarch64/usr/bin"
+        run: tools/ci/sign_notarize_macos.sh true "$stage_root/oxe-$FILE_VERSION-darwin-aarch64/usr/bin" --arcade
       - name: Remove temporary signing files and keychain
         if: always()
         run: tools/ci/sign_notarize_macos.sh --cleanup
+      - name: Verify mounted Arcade bundle and Finder layout
+        run: apps/oxe-arcade/packaging/macos/verify_dmg.sh dist/*.dmg
       - name: Verify signed versions and repack macOS archive
         run: |
           set -euo pipefail
@@ -141,7 +153,7 @@ jobs:
           for platform in linux darwin; do
             test -s "oxe-$FILE_VERSION-$platform-aarch64.tar.gz"
           done
-          sha256sum -- "${archives[@]}" > SHA256SUMS
+          sha256sum -- "${archives[@]}" "OXE-Arcade-${FILE_VERSION#v}-darwin-aarch64.dmg" > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
       - name: Build provenance
@@ -150,6 +162,7 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.gz
+            dist/*.dmg
             dist/SHA256SUMS
       - name: Keep the attestation with the assets
         env:
@@ -169,12 +182,13 @@ jobs:
             echo "|---|---|"
             echo "| \`oxe-$TAG-linux-aarch64.tar.gz\` | Linux aarch64: \`usr/bin/oxe\`, \`usr/bin/oxe-server\`, \`usr/bin/local-ai-memlat-boot\`, Zero-SDK open-LLVM \`liboxn_skel_v73.so\`, licences and README.txt |"
             echo "| \`oxe-$TAG-darwin-aarch64.tar.gz\` | Apple Developer ID signed and notarized for Apple Silicon M1–M4 (macOS 15+ arm64, M1 NEON DotProd + Metal V3, runtime I8MM/BF16/SME2 where available): \`usr/bin/oxe\`, \`usr/bin/oxe-server\`, licences and README.txt |"
-            echo "| \`SHA256SUMS\` | SHA-256 sums for both tarballs |"
+            echo "| \`OXE-Arcade-${FILE_VERSION#v}-darwin-aarch64.dmg\` | Signed and notarized OXE Arcade for Apple Silicon. Drag into Applications. |"
+            echo "| \`SHA256SUMS\` | SHA-256 sums for both tarballs and the disk image |"
             echo "| \`oxe-$FILE_VERSION.provenance.jsonl\` | Sigstore SLSA build provenance attestation bundle |"
             echo
             echo "Includes native Qwen4-35B-A3B text inference on Snapdragon. See [model registration](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/SERVE.md#qwen4-35b-a3b-on-snapdragon)."
             echo
-            echo "Verify after downloading both archives and SHA256SUMS (on macOS substitute shasum -a 256 for sha256sum and darwin for linux):"
+            echo "Verify after downloading both archives, the disk image and SHA256SUMS (on macOS substitute shasum -a 256 for sha256sum and darwin for linux):"
             echo
             echo '```sh'
             echo "sha256sum -c SHA256SUMS"
@@ -200,6 +214,6 @@ jobs:
           } > notes.md
           opts=()
           case $TAG in *-*) opts+=(--prerelease);; esac
-          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS dist/*.provenance.jsonl \
+          gh release create "$TAG" dist/*.tar.gz dist/*.dmg dist/SHA256SUMS dist/*.provenance.jsonl \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "oxe $TAG" --notes-file notes.md \
             ${opts[@]+"${opts[@]}"}

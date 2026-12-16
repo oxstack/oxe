@@ -1,0 +1,33 @@
+use gpui::*;
+use gpui_component::{Root, Theme, input::CursorBlink};
+use oxe_gpui::OxeArcadeView;
+
+fn main() {
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(|cx| {
+            gpui_component::init(cx);
+            Theme::global_mut(cx).cursor_blink = CursorBlink::steady();
+            let bounds = Bounds::centered(None, size(px(1120.), px(790.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(940.), px(630.))),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    window.set_window_title("OXE Arcade");
+                    let view = cx.new(|cx| OxeArcadeView::new(window, cx));
+                    cx.new(|cx| Root::new(view, window, cx))
+                },
+            )
+            .expect("open OXE Arcade window");
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit()
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
+}

@@ -1,0 +1,390 @@
+//! Blocking I/O runs on a worker. Bounded messages wake GPUI only on activity.
+use async_channel::Sender;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value as Json, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub enum Event {
+    Snapshot(Box<Snapshot>),
+    Delta(String, u128),
+    Timings(Json),
+    Wave(Vec<f32>),
+    Image(Vec<u8>),
+    Progress(String),
+    Note(String),
+    Failed(String),
+}
+#[derive(Default)]
+pub struct Snapshot {
+    pub local: Json,
+    pub cluster: Json,
+    pub models: Vec<Json>,
+}
+pub fn endpoint(s: &str) -> Result<String> {
+    let s = s.trim().trim_end_matches('/');
+    let uri = s.parse::<ureq::http::Uri>()?;
+    if !matches!(uri.scheme_str(), Some("http" | "https"))
+        || uri.host().is_none()
+        || uri.path() != "/"
+        || uri.query().is_some()
+        || s.contains('@')
+    {
+        return Err("Use an HTTP(S) origin without a path or credentials".into());
+    }
+    Ok(s.into())
+}
+fn agent(timeout: u64) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_per_read(Some(Duration::from_secs(timeout)))
+        .build()
+        .into()
+}
+pub fn discover(base: &str) -> Result<Snapshot> {
+    let base = endpoint(base)?;
+    let http = agent(5);
+    let get = |path: &str| -> Result<Json> {
+        let data = http
+            .get(format!("{base}{path}"))
+            .call()?
+            .body_mut()
+            .with_config()
+            .limit(4 << 20)
+            .read_to_vec()?;
+        Ok(serde_json::from_slice(&data)?)
+    };
+    let mut catalog = get("/v1/models")?;
+    let models = catalog["data"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .ok_or("Invalid model catalog")?;
+    let mut local = get("/_local/status").unwrap_or_default();
+    let cluster = get("/_cluster/status").unwrap_or_default();
+    if local.is_null()
+        && let Some(nodes) = cluster["nodes"].as_array()
+    {
+        local = nodes
+            .iter()
+            .find(|n| n["role"] == "master")
+            .or_else(|| nodes.first())
+            .cloned()
+            .unwrap_or_default();
+    }
+    Ok(Snapshot {
+        local,
+        cluster,
+        models,
+    })
+}
+fn stream(reader: impl Read, start: Instant, tx: &Sender<Event>) -> Result<()> {
+    for line in BufReader::new(reader.take(16 << 20)).lines() {
+        let line = line?;
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            return Ok(());
+        }
+        let chunk: Json = serde_json::from_str(data)?;
+        if let Some(error) = chunk["error"]["message"].as_str() {
+            return Err(error.into());
+        }
+        if let Some(text) = chunk["choices"][0]["delta"]["content"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        {
+            tx.send_blocking(Event::Delta(text.into(), start.elapsed().as_millis()))?;
+        }
+        if chunk["timings"].is_object() {
+            tx.send_blocking(Event::Timings(chunk["timings"].clone()))?
+        }
+    }
+    Err("Chat stream interrupted before [DONE]".into())
+}
+pub fn submit(base: &str, path: &str, mut payload: Json, tx: &Sender<Event>) -> Result<()> {
+    if let Some(path) = payload["source_path"].as_str() {
+        let mut bytes = vec![];
+        std::fs::File::open(path)?
+            .take((32 << 20) + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 32 << 20 {
+            return Err("Edit input exceeds 32 MiB".into());
+        }
+        payload.as_object_mut().unwrap().remove("source_path");
+        payload["image"] = json!([STANDARD.encode(bytes)]);
+    }
+    let start = Instant::now();
+    let mut response = agent(7200)
+        .post(format!("{}/v1/{path}", endpoint(base)?))
+        .header("Content-Type", "application/json")
+        .send(payload.to_string())?;
+    let body = response.body_mut();
+    match path {
+        "chat/completions" => stream(body.as_reader(), start, tx),
+        "audio/speech" => play(body.with_config().limit(64 << 20).read_to_vec()?, tx),
+        _ => {
+            let data = body.with_config().limit(96 << 20).read_to_vec()?;
+            let reply: Json = serde_json::from_slice(&data)?;
+            let png = STANDARD.decode(
+                reply["data"][0]["b64_json"]
+                    .as_str()
+                    .ok_or("Expected a PNG response")?,
+            )?;
+            if !png.starts_with(b"\x89PNG\r\n\x1a\n")
+                || png.len() < 24
+                || [16, 20]
+                    .iter()
+                    .any(|i| u32::from_be_bytes(png[*i..*i + 4].try_into().unwrap()) > 4096)
+            {
+                return Err("Invalid or oversized PNG".into());
+            }
+            tx.send_blocking(Event::Image(png))?;
+            Ok(())
+        }
+    }
+}
+// oxe speech returns mono PCM16 with a canonical WAV header. Sample a
+// short slice at the playback position only while the player is running.
+fn play(wav: Vec<u8>, tx: &Sender<Event>) -> Result<()> {
+    if wav.len() < 44 || &wav[..4] != b"RIFF" || &wav[36..40] != b"data" {
+        return Err("Expected PCM WAV".into());
+    }
+    let rate = u32::from_le_bytes(wav[24..28].try_into()?) as usize;
+    let mut file = tempfile::Builder::new().suffix(".wav").tempfile()?;
+    file.write_all(&wav)?;
+    let mut player = Command::new(if cfg!(target_os = "macos") {
+        "afplay"
+    } else {
+        "aplay"
+    })
+    .arg(file.path())
+    .spawn()?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = player.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err("Audio playback failed".into())
+            };
+        }
+        let offset = (start.elapsed().as_secs_f64() * rate as f64) as usize;
+        let wave = wav[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .skip(offset)
+            .take(384)
+            .step_by(3)
+            .map(|v| i16::from_le_bytes([v[0], v[1]]) as f32 / 32768.)
+            .collect();
+        if tx.send_blocking(Event::Wave(wave)).is_err() {
+            let _ = player.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    Ok(())
+}
+pub fn hf_spec(url: &str) -> Option<String> {
+    let path = url
+        .trim()
+        .strip_prefix("https://huggingface.co/")?
+        .trim_end_matches('/');
+    let parts = path.split('/').collect::<Vec<_>>();
+    if parts.iter().any(|s| {
+        s.is_empty()
+            || matches!(*s, "." | "..")
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    }) {
+        return None;
+    }
+    match parts.as_slice() {
+        [org, repo] => Some(format!("hf:{org}/{repo}")),
+        [org, repo, "resolve" | "blob", "main", file] => Some(format!("hf:{org}/{repo}:{file}")),
+        _ => None,
+    }
+}
+pub fn progress(line: &str) -> Option<f32> {
+    let (done, total) = line.trim().trim_end_matches(" MiB").split_once(" MiB / ")?;
+    let total = total.parse::<u64>().ok()?;
+    (total > 0).then_some(done.parse::<u64>().ok()? as f32 / total as f32)
+}
+pub fn pull(spec: &str, dry: bool, tx: &Sender<Event>) -> Result<()> {
+    let binary = std::env::current_exe()?.with_file_name("oxe");
+    let mut cmd = Command::new(if binary.is_file() {
+        binary
+    } else {
+        "oxe".into()
+    });
+    cmd.args(["pull", spec]);
+    if dry {
+        let output = cmd.arg("--dry-run").output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        tx.send_blocking(Event::Note(
+            String::from_utf8_lossy(&output.stdout)
+                .chars()
+                .take(2048)
+                .collect(),
+        ))?;
+        return Ok(());
+    }
+    let mut child = cmd.stderr(Stdio::piped()).spawn()?;
+    let mut last = String::new();
+    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
+        last = line?;
+        let _ = tx.send_blocking(Event::Progress(last.clone()));
+    }
+    if !child.wait()?.success() {
+        return Err(format!("Pull failed · {last}").into());
+    }
+    tx.send_blocking(Event::Note(
+        "Registered. Restart oxe serve to reload its catalog.".into(),
+    ))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn urls() {
+        assert_eq!(
+            hf_spec("https://huggingface.co/org/repo/blob/main/a.gguf").unwrap(),
+            "hf:org/repo:a.gguf"
+        );
+        assert!(hf_spec("https://huggingface.co/../x").is_none());
+        assert!(endpoint("http://localhost:8090/").is_ok());
+        assert!(endpoint("https://u@host").is_err());
+        assert!(endpoint("http://host/v1").is_err());
+        assert_eq!(progress("  2 MiB / 8 MiB"), Some(0.25));
+    }
+    #[test]
+    fn sse() {
+        let (tx, rx) = async_channel::bounded(4);
+        let data = ": ping\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"ø\"}}]}\r\n\r\ndata: {\"timings\":{\"cache_n\":7}}\n\ndata: [DONE]\n";
+        stream(data.as_bytes(), Instant::now(), &tx).unwrap();
+        assert!(matches!(rx.try_recv(),Ok(Event::Delta(s,_)) if s=="ø"));
+        assert!(matches!(rx.try_recv(),Ok(Event::Timings(t)) if t["cache_n"]==7));
+        assert!(stream("data: {}".as_bytes(), Instant::now(), &tx).is_err());
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    // Use real HTTP framing so these cover request paths, content type,
+    // streaming and base64 conversion as well as the individual parsers.
+    fn server(
+        replies: Vec<(&'static str, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<Json>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut requests = vec![];
+            for (route, reply) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), format!("{route} HTTP/1.1"));
+                let mut len = 0;
+                let mut json_type = false;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let header = line.trim().to_ascii_lowercase();
+                    if let Some(n) = header.strip_prefix("content-length: ") {
+                        len = n.parse().unwrap()
+                    }
+                    json_type |= header == "content-type: application/json";
+                }
+                if len > 0 {
+                    assert!(json_type);
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).unwrap();
+                    requests.push(serde_json::from_slice(&body).unwrap());
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        (base, worker)
+    }
+    #[test]
+    fn discover_cluster_and_chat() {
+        let (base, worker) = server(vec![
+            (
+                "GET /v1/models",
+                json!({"data":[{"id":"demo"}]}).to_string(),
+            ),
+            ("GET /_local/status", "null".into()),
+            (
+                "GET /_cluster/status",
+                json!({"nodes":[{"role":"master","silicon":"M4"}]}).to_string(),
+            ),
+            (
+                "POST /v1/chat/completions",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n".into(),
+            ),
+        ]);
+        let snap = discover(&base).unwrap();
+        assert_eq!(snap.local["silicon"], "M4");
+        let (tx, rx) = async_channel::bounded(4);
+        submit(
+            &base,
+            "chat/completions",
+            json!({"model":snap.models[0]["id"],"stream":true}),
+            &tx,
+        )
+        .unwrap();
+        assert!(matches!(rx.try_recv(),Ok(Event::Delta(s,_)) if s=="OK"));
+        assert_eq!(worker.join().unwrap()[0]["model"], "demo");
+    }
+    #[test]
+    fn png_generation_and_edit() {
+        let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
+        let reply = json!({"data":[{"b64_json":STANDARD.encode(&png)}]}).to_string();
+        let (base, worker) = server(vec![
+            ("POST /v1/images/generations", reply.clone()),
+            ("POST /v1/images/edits", reply),
+        ]);
+        let (tx, rx) = async_channel::bounded(4);
+        let mut source = tempfile::NamedTempFile::new().unwrap();
+        source.write_all(&png).unwrap();
+        submit(&base, "images/generations", json!({"prompt":"blue"}), &tx).unwrap();
+        submit(
+            &base,
+            "images/edits",
+            json!({"source_path":source.path(),"prompt":"green"}),
+            &tx,
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(rx.try_recv(),Ok(Event::Image(bytes)) if bytes==png))
+        }
+        let edits = &worker.join().unwrap()[1];
+        assert!(edits.get("source_path").is_none());
+        assert_eq!(edits["image"][0], STANDARD.encode(png));
+    }
+}
