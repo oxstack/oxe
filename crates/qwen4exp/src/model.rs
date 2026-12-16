@@ -63,11 +63,33 @@ impl Shards {
         }
         let mut files = Vec::new();
         let mut tensors = Vec::new();
-        for (i, p) in paths.iter().enumerate() {
+        let mut trunk_paths = Vec::new();
+        for p in &paths {
             let g = gguf::Gguf::open(p).map_err(|e| e.0)?;
+            // A separate MTP GGUF may live next to the shards. Keep it out
+            // of the expert-sidecar manifest and dense arena.
+            if g.header
+                .get("split.count")
+                .and_then(gguf::Value::as_u64)
+                .unwrap_or(1)
+                <= 1
+                && g.header.tensor(crate::mtp_head::HEAD_MARKER).is_some()
+                && g.header
+                    .tensors
+                    .iter()
+                    .all(|t| t.name.starts_with("blk.48."))
+            {
+                continue;
+            }
+            let i = files.len();
+            trunk_paths.push(p.clone());
             for t in &g.header.tensors {
+                if t.name.starts_with("blk.48.") {
+                    continue; // mapped independently by HeadFile
+                }
                 let w = W::from_ggml(t.ty.0)
                     .ok_or_else(|| format!("{}: unsupported type {}", t.name, t.ty.0))?;
+                validate_layout(t, w.block())?;
                 tensors.push(Tensor {
                     name: t.name.clone(),
                     shard: i,
@@ -80,12 +102,19 @@ impl Shards {
             files.push(g);
         }
         let s = Shards {
-            paths,
+            paths: trunk_paths,
             files,
             tensors,
         };
         s.check_hparams()?;
         Ok(s)
+    }
+
+    pub fn embedded_head(&self) -> Option<&Path> {
+        self.files
+            .iter()
+            .find(|f| f.header.tensor(crate::mtp_head::HEAD_MARKER).is_some())
+            .map(|f| f.path.as_path())
     }
 
     pub fn get(&self, name: &str) -> Option<&Tensor> {
@@ -122,6 +151,12 @@ impl Shards {
             ("qwen4exp.attention.head_count", N_HEAD as u64),
         ];
         for (k, v) in want {
+            if k == "qwen4exp.block_count"
+                && self.meta_u64(k) == Some(v + 1)
+                && self.embedded_head().is_some()
+            {
+                continue;
+            }
             if self.meta_u64(k) != Some(v) {
                 return Err(format!(
                     "{k} = {:?}, prototype written for {v}",
@@ -201,5 +236,119 @@ pub fn expert_geom(s: &Shards, l: usize) -> ExpertGeom {
         down_bytes,
         record,
         slot: record.div_ceil(4096) * 4096,
+    }
+}
+
+pub(crate) fn validate_layout(
+    t: &gguf::TensorInfo,
+    (block, bytes): (usize, usize),
+) -> Result<(), String> {
+    if t.shape.is_empty()
+        || t.shape.len() > 4
+        || t.shape.iter().any(|&x| x == 0 || x > i64::MAX as u64)
+        || !t.shape[0].is_multiple_of(block as u64)
+        || t.checked_elements()
+            .filter(|&n| n <= i64::MAX as u64)
+            .and_then(|n| (n / block as u64).checked_mul(bytes as u64))
+            .is_none_or(|n| n != t.bytes() || n > isize::MAX as u64)
+    {
+        return Err(format!(
+            "{}: invalid {} layout {:?}",
+            t.name,
+            t.ty.name(),
+            t.shape
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn embedded_and_separate_heads_stay_out_of_trunk() {
+        use crate::mtp_head::{HeadFile, HEAD_MARKER};
+        fn string(buf: &mut Vec<u8>, s: &str) {
+            buf.extend((s.len() as u64).to_le_bytes());
+            buf.extend(s.as_bytes());
+        }
+        fn write(path: &Path, head: bool, trunk: bool) {
+            let mut ts = Vec::new();
+            if trunk {
+                ts.extend([("blk.0.q", 6u32), ("blk.0.k", 7), ("blk.0.v", 16)]);
+            }
+            if head {
+                ts.push((HEAD_MARKER, 6));
+            }
+            let meta = [
+                ("block_count", if head && trunk { 49u32 } else { 48 }),
+                ("embedding_length", 2560),
+                ("expert_count", 512),
+                ("expert_used_count", 10),
+                ("expert_feed_forward_length", 640),
+                ("ssm.inner_size", 6144),
+                ("hyper_connection.count", 4),
+                ("hyper_connection.low_rank", 320),
+                ("attention.head_count", 24),
+            ];
+            let mut buf = b"GGUF".to_vec();
+            buf.extend(3u32.to_le_bytes());
+            buf.extend((ts.len() as u64).to_le_bytes());
+            buf.extend((1 + meta.len() as u64).to_le_bytes());
+            string(&mut buf, "general.architecture");
+            buf.extend(8u32.to_le_bytes());
+            string(&mut buf, "qwen4exp");
+            for (key, value) in meta {
+                string(&mut buf, &format!("qwen4exp.{key}"));
+                buf.extend(4u32.to_le_bytes());
+                buf.extend(value.to_le_bytes());
+            }
+            for (i, (name, id)) in ts.iter().enumerate() {
+                string(&mut buf, name);
+                buf.extend(1u32.to_le_bytes());
+                buf.extend(256u64.to_le_bytes());
+                buf.extend(id.to_le_bytes());
+                buf.extend((256 * i as u64).to_le_bytes());
+            }
+            buf.resize(buf.len().next_multiple_of(32) + ts.len() * 256, 0);
+            std::fs::write(path, buf).unwrap();
+        }
+        for embedded in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let trunk = dir.path().join("model.gguf");
+            write(&trunk, embedded, true);
+            let side = dir.path().join("head.gguf");
+            if !embedded {
+                write(&side, true, false);
+            }
+            let s = Shards::open(dir.path()).unwrap();
+            assert_eq!(s.paths, vec![trunk.clone()]);
+            assert_eq!(s.embedded_head(), embedded.then_some(trunk.as_path()));
+            assert!(s.get(HEAD_MARKER).is_none());
+            assert_eq!(
+                s.tensors.iter().map(|t| t.bytes).collect::<Vec<_>>(),
+                [176, 192, 66]
+            );
+            let head = HeadFile::open(s.embedded_head().unwrap_or(&side)).unwrap();
+            assert_eq!(head.expert_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn unsloth_rows_must_be_individually_aligned() {
+        for id in [6, 7, 16] {
+            let w = W::from_ggml(id).unwrap();
+            let mut t = gguf::TensorInfo {
+                name: "test".into(),
+                ty: gguf::GgmlType(id),
+                offset: 0,
+                shape: vec![2560, 640],
+            };
+            validate_layout(&t, w.block()).unwrap();
+            t.shape = vec![w.block().0 as u64 / 2, 2];
+            assert!(validate_layout(&t, w.block()).is_err());
+            t.shape = vec![2560, u64::MAX];
+            assert!(validate_layout(&t, w.block()).is_err());
+        }
     }
 }

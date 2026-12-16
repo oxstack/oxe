@@ -58,6 +58,18 @@ impl<'a> MtpEngine<'a> {
         }
     }
 
+    /// Resume a resident Flash head. Its KV is already in the graph, but
+    /// the next head input needs the last committed trunk residual too.
+    pub fn resume(g: &'a mut GraphCtx, n_ctx: usize, threads: usize, pending: &[f32]) -> Self {
+        let mut engine = Self::new(g, n_ctx, threads, true);
+        engine.pending_h.copy_from_slice(pending);
+        engine
+    }
+
+    pub fn pending(&self) -> &[f32] {
+        &self.pending_h
+    }
+
     /// Prefill `prompt` in ubatches; the head (if any) follows every ubatch. `logits`: the last row's.
     pub fn prefill(
         &mut self,
@@ -72,16 +84,27 @@ impl<'a> MtpEngine<'a> {
                 self.g.decode(ch, threads_batch, logits, None)?;
                 continue;
             }
+            // Leave room for the previous residual so no full-size shift
+            // or second copy is needed. Limit the separate head graph's
+            // scratch without changing the trunk's admitted pass schedule.
+            const HEAD_CHUNK: usize = 512;
             let n = ch.len();
-            let mut h = vec![0f32; n * H_DIM];
-            self.g.decode_h(ch, threads_batch, logits, &mut h)?;
-            // head row i = (token i, residual of the position before it)
-            let mut hh = vec![0f32; n * H_DIM];
-            hh[..H_DIM].copy_from_slice(&self.pending_h);
-            hh[H_DIM..].copy_from_slice(&h[..(n - 1) * H_DIM]);
+            let mut h = vec![0f32; (n + 1) * H_DIM];
+            h[..H_DIM].copy_from_slice(&self.pending_h);
             self.g
-                .mtp_step(ch, &hh, pos0, threads_batch, false, &mut [])?;
-            self.pending_h.copy_from_slice(&h[(n - 1) * H_DIM..]);
+                .decode_h(ch, threads_batch, logits, &mut h[H_DIM..])?;
+            for (i, part) in ch.chunks(HEAD_CHUNK).enumerate() {
+                let start = i * HEAD_CHUNK;
+                self.g.mtp_step(
+                    part,
+                    &h[start * H_DIM..],
+                    pos0 + start,
+                    threads_batch,
+                    false,
+                    &mut [],
+                )?;
+            }
+            self.pending_h.copy_from_slice(&h[n * H_DIM..]);
         }
         self.drafted = false;
         Ok(())
@@ -92,6 +115,9 @@ impl Target for MtpEngine<'_> {
     #[expect(clippy::chunks_exact_to_as_chunks)]
     fn verify(&mut self, toks: &[i32]) -> Result<Rows, String> {
         let n = toks.len();
+        if !(1..=crate::mtp_graph::MAX_VERIFY).contains(&n) {
+            return Err(format!("invalid Flash verify width {n}"));
+        }
         self.lbuf.resize(n * N_VOCAB, 0.0);
         self.hbuf.resize(n * H_DIM, 0.0);
         let t = Instant::now();
