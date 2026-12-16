@@ -705,7 +705,8 @@ impl PromptLookup {
             return None;
         }
         let mut out = Vec::new();
-        if let Some(len) = sam.try_draft_with_match_len(anchor, 4, 4, cap, &mut out) {
+        let min_match = if self.hit_ewma >= 0.35 { 4 } else { 5 };
+        if let Some(len) = sam.try_draft_with_match_len(anchor, min_match, 4, cap, &mut out) {
             // Short code fragments often diverge. Only widen linear copies on
             // long suffixes, and reserve the largest graph for proven streaks.
             let limit = match len {
@@ -5251,7 +5252,14 @@ impl Qwen4Engine {
             return self.run_dflash2_cycle(triple, token, need_all_logits, choose);
         }
         let pos = self.ctx.pos();
-        let avail = self.context.saturating_sub(pos + 1);
+        // The prefill already supplied one output. Avoid wide copies past
+        // the request boundary that would be immediately rewound.
+        let end = if !need_all_logits && triple.is_none() && self.extent.is_none() {
+            self.verify_end
+        } else {
+            self.context
+        };
+        let avail = end.saturating_sub(pos + 1);
         let max_draft = self.verify_cap().saturating_sub(1).min(avail);
         if max_draft == 0 {
             return Ok(None);
@@ -5509,7 +5517,7 @@ impl Qwen4Engine {
                 }
                 if i > 0 {
                     // Upper-bound check before paying for another serial blk.40 draft call.
-                    if cur_cum_p < MTP_CUM_PROB_FLOOR {
+                    if cur_cum_p < MTP_CUM_PROB_FLOOR || (i == 1 && cur_cum_p < MTP_PROB_FLOOR) {
                         break;
                     }
                     // If only one verify slot remains and a zero-draft-cost sibling already beats
@@ -5575,9 +5583,11 @@ impl Qwen4Engine {
                 let next_cum = cur_cum_p * p0_step;
                 let m_depth_ms = self.spec_cost.marginal_verify_ms(n_nodes, cur_n_eff, false);
                 let cur_rate = exp_tokens / exp_ms.max(1e-3);
-                if p0_step < MTP_PROB_FLOOR
-                    || next_cum < MTP_CUM_PROB_FLOOR
-                    || (i > 0 && next_cum < cur_rate * m_depth_ms)
+                // The root draft has already been paid for. Charge only the
+                // extra verify lane there, retaining the chain confidence
+                // floors before extending with another serial draft.
+                if next_cum < cur_rate * m_depth_ms
+                    || (i > 0 && (p0_step < MTP_PROB_FLOOR || next_cum < MTP_CUM_PROB_FLOOR))
                 {
                     break;
                 }
@@ -5980,7 +5990,7 @@ impl Engine for Qwen4Engine {
         true
     }
     fn admit_request(&mut self, prompt: usize, predict: i64) -> Result<()> {
-        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        if self.mtp.is_some() || cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             self.verify_end = greedy_verify_end(self.context, prompt, predict);
         }
         if !self.sleeping {
@@ -6294,7 +6304,7 @@ impl Engine for Qwen4Engine {
         Ok(Some((extra, rows)))
     }
     fn plain_final_argmax(&self) -> bool {
-        self.dflash2.is_some() && self.extent.is_none()
+        (self.dflash2.is_some() || self.mtp.is_some()) && self.extent.is_none()
     }
     fn triple_capable(&self) -> bool {
         self.spec_enabled && self.verify_cap() >= 16 && self.extent.is_none()
@@ -7077,6 +7087,8 @@ mod tests {
         lookup.native_sam = Some(model::dflash::SuffixAutomaton::new());
         lookup.extend(&(1..=40).collect::<Vec<_>>());
         lookup.extend(&[1, 2, 3]);
+        assert!(lookup.native_copy(43, 4, 24, None).is_none());
+        lookup.observe(4, 4);
         assert_eq!(lookup.native_copy(43, 4, 24, None).unwrap(), [5, 6, 7, 8]);
         lookup.extend(&[4, 5, 6, 7]);
         assert_eq!(lookup.native_copy(47, 8, 24, None).unwrap().len(), 15);
