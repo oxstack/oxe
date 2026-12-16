@@ -814,7 +814,11 @@ fn plan(reports: &[Report], m: &str, size: Option<Size>) -> Value {
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 type Key = [u8; 32];
+const INFERENCE_LIMIT: usize = 32;
+const CONNECTION_LIMIT: usize = INFERENCE_LIMIT + 16;
+
 struct Router {
+    inference: Arc<tokio::sync::Semaphore>,
     fleet: Mutex<BTreeMap<String, Entry>>,
     join: Option<String>,
     fallbacks: BTreeMap<String, Fallback>,
@@ -1250,6 +1254,10 @@ impl Router {
             ) => {}
             _ => return error(StatusCode::NOT_FOUND, "unknown endpoint"),
         }
+        // Never queue inference on sockets needed for heartbeats and drain.
+        let Ok(permit) = self.inference.clone().try_acquire_owned() else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "inference capacity full");
+        };
         let (parts, body) = req.into_parts();
         let body = match timeout(
             Duration::from_secs(30),
@@ -1380,10 +1388,10 @@ impl Router {
                 }
             }
             let stream = futures_util::stream::unfold(
-                (body, driver, pending),
-                |(mut body, driver, pending)| async move {
+                (body, driver, pending, permit),
+                |(mut body, driver, pending, permit)| async move {
                     let frame = body.frame().await?;
-                    Some((frame, (body, driver, pending)))
+                    Some((frame, (body, driver, pending, permit)))
                 },
             );
             return out.body(StreamBody::new(stream).boxed_unsync()).unwrap();
@@ -1406,6 +1414,7 @@ async fn serve(
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     let router = Arc::new(Router {
+        inference: Arc::new(tokio::sync::Semaphore::new(INFERENCE_LIMIT)),
         fleet: Mutex::new(
             nodes
                 .into_iter()
@@ -1430,7 +1439,7 @@ async fn serve(
         }
     });
     eprintln!("oxe cluster listening on http://{address}");
-    let slots = Arc::new(tokio::sync::Semaphore::new(32));
+    let slots = Arc::new(tokio::sync::Semaphore::new(CONNECTION_LIMIT));
     loop {
         let permit = slots.clone().acquire_owned().await.unwrap();
         let (socket, _) = listener.accept().await?;
@@ -1444,7 +1453,7 @@ async fn serve(
             let _ = hyper::server::conn::http1::Builder::new()
                 .keep_alive(false)
                 .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(10))
+                .header_read_timeout(Duration::from_secs(5))
                 .serve_connection(TokioIo::new(socket), service)
                 .await;
         });

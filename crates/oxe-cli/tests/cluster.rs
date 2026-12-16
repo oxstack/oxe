@@ -594,6 +594,63 @@ fn control_plane_is_separate_and_bounded() {
     assert_eq!(get_json(&a, &url, STATUS)["total"], 32);
 }
 #[test]
+fn control_plane_remains_available_at_inference_capacity() {
+    let f = Fleet::new();
+    f.elastic("");
+    let (_master, url, a) = f.router();
+    let control = |op: &str, body| {
+        data(post_json(
+            &a,
+            &url,
+            &format!("/_cluster/nodes/{op}"),
+            "membership",
+            body,
+        ))
+    };
+    let worker = format!("http://127.0.0.1:{}", f.b_port);
+    control(
+        "register",
+        json!({"name":"laptop","url":worker,"api_key":"b"}),
+    );
+
+    // Only the dynamic worker serves minicpm5. Wait for each stream to start.
+    let mut streams = Vec::new();
+    for _ in 0..32 {
+        let response = post_json(
+            &a,
+            &url,
+            CHAT,
+            "client",
+            json!({"model":"minicpm5","stream":true,"hold":true}),
+        );
+        assert_eq!(response.status(), 200);
+        let mut stream = response.into_body().into_reader();
+        let mut ready = [0; 9];
+        stream.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b": ready\n\n");
+        streams.push(stream);
+    }
+
+    let start = Instant::now();
+    let mut busy = post_json(&a, &url, CHAT, "client", json!({"model":"minicpm5"}));
+    assert_eq!(busy.status(), 503);
+    let error: Value = serde_json::from_str(&busy.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "overloaded_error");
+    assert_eq!(
+        control("heartbeat", json!({"name":"laptop"}))["in_flight"],
+        32
+    );
+    for path in ["/health", STATUS, "/v1/models"] {
+        get_json(&a, &url, path);
+    }
+    let drain = control("drain", json!({"name":"laptop"}));
+    assert_eq!(drain["state"], "draining");
+    assert_eq!(drain["in_flight"], 32);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    drop(streams);
+}
+
+#[test]
 fn elastic_agent_drains_during_sse() {
     let f = Fleet::new();
     f.elastic("");
