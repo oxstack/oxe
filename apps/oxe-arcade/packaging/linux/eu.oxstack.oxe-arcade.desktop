@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OXE Arcade
+Comment=Run local AI models, chat, create images and synthesize speech
+Exec=oxe-arcade
+Icon=eu.oxstack.oxe-arcade
+StartupWMClass=eu.oxstack.oxe-arcade
+Terminal=false
+Categories=Graphics;
+Keywords=AI;Chat;Speech;Image;Fleet;MCP;

@@ -1,0 +1,268 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    process::{Command, Stdio},
+};
+
+fn mcp() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxe"));
+    cmd.arg("mcp");
+    cmd
+}
+
+#[test]
+fn rejects_remote_and_prints_config_without_writing() {
+    for url in [
+        "http://10.0.0.1:8090",
+        "http://127.0.0.1:8090@external.org",
+        "https://example.com:80",
+        "http://localhost:80/evil",
+    ] {
+        assert!(!mcp()
+            .args(["--endpoint", url])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = |client| {
+        let out = mcp()
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .args(["print-config", "--client", client])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let claude: Value = serde_json::from_str(&config("claude")).unwrap();
+    assert_eq!(claude["mcpServers"]["oxe"]["args"], json!(["mcp"]));
+    let codex = config("codex").parse::<toml_edit::DocumentMut>().unwrap();
+    assert_eq!(codex["mcp_servers"]["oxe"]["command"].as_str(), Some("oxe"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nmock";
+const WAV: &[u8] = b"RIFF\x04\0\0\0WAVE";
+
+fn mock(listener: TcpListener) {
+    for expected in [
+        "/v1/models",
+        "/_control/v1/models",
+        "/v1/images/generations",
+        "/v1/images/edits",
+        "/v1/audio/speech",
+        "/v1/audio/speech",
+        "/v1/models",
+        "/v1/chat/completions",
+        "/v1/models",
+    ] {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut lines = reader.by_ref().lines().map(|l| l.unwrap());
+        let request = lines.next().unwrap();
+        let len = lines
+            .take_while(|l| !l.is_empty())
+            .filter_map(|l| {
+                l.to_lowercase()
+                    .strip_prefix("content-length: ")
+                    .map(|s| s.parse::<usize>().unwrap())
+            })
+            .last()
+            .unwrap_or_default();
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).unwrap();
+        let method = if len == 0 { "GET" } else { "POST" };
+        assert_eq!(request, format!("{method} {expected} HTTP/1.1"));
+        let a: Value = if len == 0 {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        let response=match expected{
+            "/v1/models"=>json!({"data":[{"id":"chat","base_id":"chat","mode":"strict","kind":"text"},{"id":"other","base_id":"chat","mode":"fast","kind":"text"}]}).to_string().into_bytes(),
+            "/_control/v1/models"=>json!({"installed":[{"id":"chat","fit":"fits_comfortably"}]}).to_string().into_bytes(),
+            "/v1/images/generations"|"/v1/images/edits"=>{
+                if expected.ends_with("edits"){
+                    assert_eq!(a["image"],json!([STANDARD.encode(PNG)]));
+                }else{
+                    assert_eq!(a["model"],"klein:turbo");
+                    assert_eq!(a["seed"],7);
+                    assert_eq!(a["size"],"512x512");
+                }
+                json!({"data":[{"b64_json":STANDARD.encode(PNG)}],"oxe":{"seed":7}}).to_string().into_bytes()
+            }
+            "/v1/audio/speech"=>if a["response_format"]=="wav"{WAV.to_vec()}else{vec![1,2]},
+            _=>{
+                assert_eq!(a["model"],"chat");
+                assert_eq!(a["messages"][0]["content"],"hi");
+                json!({"choices":[{"message":{"content":"hello"}}]}).to_string().into_bytes()
+            }
+        };
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            response.len()
+        )
+        .unwrap();
+        stream.write_all(&response).unwrap();
+    }
+}
+
+#[test]
+fn stdio_tool_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || mock(listener));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    std::os::unix::fs::symlink("a.png", path.join("link.png")).unwrap();
+    let mut child = mcp()
+        .args(["--endpoint", &url])
+        .current_dir(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut rpc = |method: &str, params: Value| {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":"one","method":method,"params":params})
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], "one");
+        if method == "initialize" {
+            writeln!(
+                input,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .unwrap();
+        }
+        reply["result"].clone()
+    };
+    assert_eq!(
+        rpc("initialize", json!({"protocolVersion":"2025-06-18"}))["protocolVersion"],
+        "2025-06-18"
+    );
+    assert_eq!(rpc("ping", json!({})), json!({}));
+    assert_eq!(
+        rpc("tools/list", json!({}))["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    let mut call =
+        |name: &str, args: Value| rpc("tools/call", json!({"name":name,"arguments":args}));
+    let text = |r: Value| {
+        assert_eq!(r["isError"], false, "{r}");
+        r["content"][0]["text"].as_str().unwrap().to_owned()
+    };
+    assert!(text(call("oxe_list_models", json!({}))).contains("fits_comfortably"));
+    let image = text(call(
+        "oxe_generate_image",
+        json!({"model":"klein:turbo","prompt":"sky","seed":7,"size":"512x512","output":"a.png"}),
+    ));
+    assert_eq!(
+        serde_json::from_str::<Value>(&image).unwrap()["metadata"]["seed"],
+        7
+    );
+    text(call(
+        "oxe_edit_image",
+        json!({"model":"ideogram-46:strict","prompt":"sun","image":"a.png","output":"b.png"}),
+    ));
+    assert_eq!(fs::read(path.join("b.png")).unwrap(), PNG);
+    for format in ["wav", "pcm"] {
+        text(call(
+            "oxe_speak",
+            json!({"model":"s2-pro","input":"hi","format":format,"output":format!("a.{format}")}),
+        ));
+    }
+    assert_eq!(fs::read(path.join("a.wav")).unwrap(), WAV);
+    assert_eq!(fs::read(path.join("a.pcm")).unwrap(), [1, 2]);
+    assert_eq!(
+        text(call(
+            "oxe_local_chat",
+            json!({"model":"chat","prompt":"hi"})
+        )),
+        "hello"
+    );
+    assert_eq!(
+        call("oxe_local_chat", json!({"model":"other","prompt":"hi"}))["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            "oxe_speak",
+            json!({"model":"s","input":"hi","output":"../escape.wav"})
+        )["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            "oxe_edit_image",
+            json!({"model":"i","prompt":"hi","image":"link.png","output":"c.png"})
+        )["isError"],
+        true
+    );
+    for output in ["a.png", "link.png"] {
+        let result = call(
+            "oxe_generate_image",
+            json!({"model":"i","prompt":"hi","output":output}),
+        );
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("new output filename"));
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    worker.join().unwrap();
+}
+
+#[test]
+fn redirect_is_a_tool_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        for line in BufReader::new(&stream).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let mut child = mcp()
+        .args(["--endpoint", &url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"oxe_list_models"}})
+    )
+    .unwrap();
+    let out = child.wait_with_output().unwrap();
+    worker.join().unwrap();
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("redirect"),
+        "{reply}"
+    );
+}

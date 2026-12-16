@@ -52,3 +52,22 @@ packaging/macos/verify_dmg.sh dist/OXE-Arcade-v0.8.0-darwin-aarch64.dmg
 Both engine binaries must report the version in `FILE_VERSION` without the leading v. No model weights are bundled. Finder layout is authored by dmgbuild without opening Finder. The verifier mounts the image read-only and checks the bundle, dynamic libraries, icon representations, backgrounds, Applications link and Finder metadata.
 
 Only the protected tag job in [release.yml](../../.github/workflows/release.yml) performs Developer ID signing and Apple notarization. It stages the app with both release binaries before loading credentials, signs the nested tools and bundle, submits a ZIP, staples the app, then packages that same bundle. The DMG is signed, submitted, stapled and assessed separately. Both archives and the installer are covered by checksums and provenance.
+
+## Linux ARM64 bundle
+
+The Linux Arcade tarball contains the native app, a private copy of the matching Linux engine release, an XDG desktop entry and hicolor icons. Install a Vulkan driver for your GPU and `alsa-utils` for speech playback. Use the release tag you downloaded below.
+
+```sh
+tag=v0.9.0
+archive=oxe-arcade-$tag-linux-aarch64.tar.gz
+gh release download "$tag" --repo oxstack/oxe -p "$archive" -p SHA256SUMS
+gh attestation verify "$archive" --repo oxstack/oxe --signer-workflow oxstack/oxe/.github/workflows/release.yml
+grep -F "  $archive" SHA256SUMS | sha256sum -c -
+mkdir -p "$HOME/.local"
+tar -xzf "$archive" --strip-components=2 -C "$HOME/.local"
+"$HOME/.local/bin/oxe-arcade" --version
+```
+
+Include `~/.local/bin` in your desktop session PATH and search for **OXE Arcade** in the launcher. The private engine lives in `~/.local/lib/oxe-arcade/usr/bin`. Use its absolute `oxe` path for [MCP](../../docs/AI_SETUP.md) if you have no separate CLI installation.
+
+For Arch Linux ARM or Omarchy, copy [PKGBUILD](packaging/linux/PKGBUILD) to an empty directory, set its release version and SHA-256 from the verified archive, then run `makepkg -si`. To build from this workspace on ARM64 Linux, install the GPUI build dependencies from the Arcade CI job and `desktop-file-utils`, then run `FILE_VERSION=v0.9.0 packaging/linux/build_linux_bundle.sh /path/to/oxe-v0.9.0-linux-aarch64.tar.gz`. The script stages the matching engine archive and writes the bundle and checksum to `dist/`.

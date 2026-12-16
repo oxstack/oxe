@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+bin=$(dirname "$(readlink -f "$0")")/../lib/oxe-arcade/usr/bin
+export PATH="$bin:$PATH"
+exec "$bin/oxe-arcade" "$@"
