@@ -28,6 +28,54 @@ With a key file, send `Authorization: Bearer KEY` on every route, including heal
 even on loopback. The Anthropic routes also accept `x-api-key: KEY`. The child uses a separate supervisor-generated key. Use a TLS proxy
 for remote traffic because the listener speaks plain HTTP.
 
+## Use Claude Code or Codex locally
+
+Start `oxe serve` with a local text model, then run one of these in another terminal.
+
+```sh
+oxe use claude
+oxe use codex --model qwen4
+oxe use claude --endpoint http://127.0.0.1:8090 --print-command
+oxe use codex --print-command
+```
+
+Both commands query `/v1/models` on a keyless HTTP loopback endpoint. They prefer the
+resident text model, then the first configured text model. An explicit ID must be
+advertised. Discovery disables proxies and redirects. If discovery fails the client
+doesn't start. Use `--print-command` to inspect the invocation without launching it.
+
+Claude Code gets the listener root, a dummy API key and no inherited Anthropic auth
+token. Codex gets a process-local Responses provider at `/v1` with WebSockets disabled.
+OXE does not edit either client's configuration. These settings select the inference
+endpoint. They do not sandbox the client's tools or other network activity.
+
+## Local control protocol v1
+
+Only a loopback-bound listener accepts `/_control/v1/` requests. The peer must also be
+loopback. Send the exact listener address or `localhost` with the bound port as Host.
+An Origin, if present, must match `http://` plus that Host. Normal bearer authentication
+still applies to protected listeners, where launch commands are withheld.
+
+| Method | Suffix | Result |
+| --- | --- | --- |
+| GET | `capabilities` | Protocol and standalone API support. Fixture transcription and experimental mesh functions are excluded. |
+| GET | `status` | Model state, active and queued counts, hardware and memory in bytes. Unknown counters are null. Warm KV is reported when the child supplies a hibernation count. |
+| GET | `models` | Installed models with supervisor budgets where available, plus five curated estimates in MiB. |
+| GET | `jobs` | Bounded history of engine-owned pulls. |
+| POST | `jobs/{id}/cancel` | Cancel a queued, running or paused job. |
+| GET | `integrations` | Executable availability and launch plans for the recommended text model. |
+| GET | `events` | SSE snapshot followed by status and jobs updates. Slow readers receive a fresh snapshot after lagging. |
+
+The curated estimates include scratch space, separate draft weights and KV at the
+listed context, plus a 1 GiB host reserve in the fit check. Actual admission uses
+the installed model's budget. A fleet verdict requires a known remote capacity.
+The Qwen4 cartridge describes single-file built-in MTP support. The pinned
+`oxe pull qwen4` preset still downloads two shards.
+
+The v1 jobs API exposes observation and cancellation only. The Rust owner supplies
+the transport and partial file for each pull. Standalone `oxe pull` runs in its own
+process and does not register with a running listener.
+
 ## Install a model
 
 Install GitHub CLI with `gh attestation verify` first. The installer uses curl for the engine and weights. Python and the Hugging Face CLI are optional.

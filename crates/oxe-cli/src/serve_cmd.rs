@@ -28,6 +28,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+#[path = "control.rs"]
+mod control;
+use oxe_control::jobs::{Event, Jobs};
+
 type ServeBody = BoxBody<Bytes, Infallible>;
 
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
@@ -310,7 +314,7 @@ async fn serve_listener(
         }
     };
     let result = loop {
-        let (stream, _) = tokio::select! {
+        let (stream, peer) = tokio::select! {
             result = &mut verification => break result,
             accepted = listener.accept() => match accepted { Ok(v)=>v, Err(e)=>break Err(e) },
             _ = terminate.recv() => break interrupted(),
@@ -325,7 +329,7 @@ async fn serve_listener(
             let service = service_fn(move |request| {
                 let host = host.clone();
                 let access = access.clone();
-                async move { Ok::<_, Infallible>(handle(request, host, &access).await) }
+                async move { Ok::<_, Infallible>(handle(request, host, &access, address, peer).await) }
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, service)
@@ -409,10 +413,15 @@ async fn handle(
     request: Request<Incoming>,
     host: Arc<Host>,
     access: &ClientAccess,
+    address: SocketAddr,
+    peer: SocketAddr,
 ) -> Response<ServeBody> {
     let messages = server::anthropic::is_messages(request.uri().path());
     if let Some(reply) = access.rejection(request.headers(), messages) {
         return reply;
+    }
+    if request.uri().path().starts_with("/_control/") {
+        return control::route(request, host, address, peer, !access.keys.is_empty());
     }
     match (request.method(), request.uri().path()) {
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
@@ -429,7 +438,9 @@ async fn handle(
             audio(request, host).await
         }
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
-            json_response(StatusCode::OK, host.models_body())
+            let mut catalog = host.models_body();
+            catalog["recommended"] = json!(host.recommended());
+            json_response(StatusCode::OK, catalog)
         }
         (&Method::POST, "/v1/images/generations" | "/v1/images/edits")
         | (&Method::POST, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens")
@@ -542,6 +553,7 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
         }
         drop(resident);
         *host.audio_active.lock().unwrap_or_else(|e| e.into_inner()) = Some(audio_id);
+        host.jobs.notify(Event::Status);
         server::realtime::Worker::start(
             needs_model,
             real,
@@ -1801,6 +1813,7 @@ impl Activity {
     fn new(host: &Arc<Host>, limit: usize) -> Self {
         host.active_limit.store(limit, Ordering::Release);
         host.active_requests.fetch_add(1, Ordering::AcqRel);
+        host.jobs.notify(Event::Status);
         Self(host.clone())
     }
 }
@@ -1808,6 +1821,7 @@ impl Activity {
 impl Drop for Activity {
     fn drop(&mut self) {
         self.0.active_requests.fetch_sub(1, Ordering::AcqRel);
+        self.0.jobs.notify(Event::Status);
     }
 }
 
@@ -1844,6 +1858,11 @@ impl Drop for Active {
                 if let Err(e) = image.finish_transient() {
                     eprintln!("oxe serve: image shutdown: {e}");
                 }
+                *activity
+                    .0
+                    .image_active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 drop(activity);
                 drop(lease);
             });
@@ -1922,6 +1941,8 @@ impl Drop for AudioLease {
 }
 
 struct Host {
+    jobs: Jobs,
+    image_active: Mutex<Option<String>>,
     audio_active: Mutex<Option<String>>,
     cfg: Config,
     binary: PathBuf,
@@ -2086,6 +2107,8 @@ impl Host {
             auths.push(auth);
         }
         Ok(Host {
+            jobs: Jobs::default(),
+            image_active: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
             waiters: Semaphore::new(cfg.max_waiters),
             cfg,
@@ -2335,6 +2358,8 @@ impl Host {
                 .map_err(|e| ServeError::Engine(e.to_string()))?;
             let pid = host.wait_ready(&mut image, &id)?;
             let mut active = Active::new(lease, pid, activity);
+            *host.image_active.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+            host.jobs.notify(Event::Status);
             active.image = Some(image);
             Ok(active)
         })
@@ -2353,7 +2378,17 @@ impl Host {
         if let Some(result) = future.as_mut().now_or_never() {
             return result;
         }
+        // Drop the permit before publishing the new queue depth, including on disconnect.
+        struct QueueChange<'a>(&'a Jobs);
+        impl Drop for QueueChange<'_> {
+            fn drop(&mut self) {
+                self.0.notify(Event::Status);
+            }
+        }
+        let changed;
         let _ticket = self.waiters.try_acquire().map_err(|_| ServeError::Busy)?;
+        changed = QueueChange(&self.jobs);
+        changed.0.notify(Event::Status);
         future.await
     }
 
@@ -2481,6 +2516,8 @@ impl Host {
         let lease = lifecycle
             .take_ready_request()
             .ok_or_else(|| ServeError::Engine("engine ready without its load lease".into()))?;
+        drop(lifecycle);
+        self.jobs.notify(Event::Status);
         self.start_ticker();
         Ok((lease, pid))
     }
@@ -2563,6 +2600,7 @@ impl Host {
             self.ticker.store(false, Ordering::SeqCst);
             return TickOutcome::Stop;
         }
+        let before = status.state;
         let current = status.model.map(str::to_owned);
         let pid = status.pid;
         let mut probed_ok = false;
@@ -2580,7 +2618,8 @@ impl Host {
         let now = Instant::now();
         let _ = lifecycle.poll(now, sample, healthy);
         let after = lifecycle.status();
-        if after.state == oxe_supervisor::State::Ready {
+        let changed = before != after.state;
+        let outcome = if after.state == oxe_supervisor::State::Ready {
             if probed_ok {
                 if let Some(pid) = after.pid {
                     self.record_healthy(pid, now);
@@ -2601,7 +2640,12 @@ impl Host {
             self.pool.clear();
             self.clear_healthy();
             TickOutcome::Transitioning
+        };
+        drop(lifecycle);
+        if changed {
+            self.jobs.notify(Event::Status);
         }
+        outcome
     }
 
     fn health(&self, id: Option<&str>) -> io::Result<bool> {

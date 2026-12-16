@@ -1,0 +1,127 @@
+use crate::admission::Estimate;
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct Cartridge {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub draft: Option<&'static str>,
+    pub estimate: Estimate,
+}
+
+// Planning estimates for quantized weights, not measured peaks or launch admission.
+pub const CATALOG: &[Cartridge] = &[
+    Cartridge {
+        id: "qwen4",
+        name: "Qwen4-35B-A3B",
+        kind: "text",
+        draft: Some("single-file built-in blk.40 MTP + SAM"),
+        estimate: Estimate {
+            resident_mib: 22528,
+            draft_mib: 0,
+            kv_mib: 4096,
+            context: 65536,
+        },
+    },
+    Cartridge {
+        id: "minicpm5",
+        name: "MiniCPM5-15B",
+        kind: "text",
+        draft: Some("DSpark"),
+        estimate: Estimate {
+            resident_mib: 9728,
+            draft_mib: 823,
+            kv_mib: 1024,
+            context: 16384,
+        },
+    },
+    Cartridge {
+        id: "nanbeige",
+        name: "Nanbeige4.3-3B",
+        kind: "text",
+        draft: Some("DFlash2"),
+        estimate: Estimate {
+            resident_mib: 3072,
+            draft_mib: 1024,
+            kv_mib: 512,
+            context: 4096,
+        },
+    },
+    Cartridge {
+        id: "flux2-klein",
+        name: "FLUX.2 Klein",
+        kind: "image",
+        draft: None,
+        estimate: Estimate {
+            resident_mib: 8192,
+            draft_mib: 0,
+            kv_mib: 0,
+            context: 0,
+        },
+    },
+    Cartridge {
+        id: "ideogram",
+        name: "Ideogram 4.6",
+        kind: "image",
+        draft: None,
+        estimate: Estimate {
+            resident_mib: 20480,
+            draft_mib: 0,
+            kv_mib: 0,
+            context: 0,
+        },
+    },
+];
+
+#[derive(Debug, Serialize)]
+pub struct HubCandidates {
+    pub spec: String,
+    pub gguf: Vec<String>,
+    pub mlx: Option<String>,
+}
+
+/// Inspect a Hub file listing without trusting URLs, revisions or path traversal.
+pub fn inspect(url: &str, files: &[&str]) -> Option<HubCandidates> {
+    let repo = url
+        .strip_prefix("https://huggingface.co/")
+        .or_else(|| url.strip_prefix("hf:"))?
+        .trim_end_matches('/');
+    let (owner, name) = repo.split_once('/')?;
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 96
+            && !s.starts_with('.')
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+    };
+    if !valid(owner) || !valid(name) {
+        return None;
+    }
+    let spec = format!("hf:{repo}");
+    let gguf = files
+        .iter()
+        .filter(|f| f.ends_with(".gguf") && f.split('/').all(valid))
+        .map(|f| format!("{spec}:{f}"))
+        .collect();
+    let mlx = (files.contains(&"config.json")
+        && files
+            .iter()
+            .any(|f| valid(f) && f.ends_with(".safetensors")))
+    .then(|| format!("{spec}:mlx"));
+    Some(HubCandidates { spec, gguf, mlx })
+}
+
+#[test]
+fn hub_candidates() {
+    let c = inspect(
+        "https://huggingface.co/org/model/",
+        &["q.gguf", "../bad.gguf", "config.json", "model.safetensors"],
+    )
+    .unwrap();
+    assert_eq!(c.spec, "hf:org/model");
+    assert_eq!(c.gguf, ["hf:org/model:q.gguf"]);
+    assert_eq!(c.mlx.unwrap(), "hf:org/model:mlx");
+    assert!(inspect("https://huggingface.co/org/model/tree/main", &[]).is_none());
+}

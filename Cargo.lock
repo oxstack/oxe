@@ -2629,6 +2629,7 @@ dependencies = [
  "model",
  "nix",
  "oxe-ane",
+ "oxe-control",
  "oxe-supervisor",
  "oxn",
  "sched",
@@ -2642,6 +2643,14 @@ dependencies = [
  "tokio",
  "toml_edit",
  "ureq",
+]
+
+[[package]]
+name = "oxe-control"
+version = "0.7.2"
+dependencies = [
+ "serde",
+ "tokio",
 ]
 
 [[package]]
