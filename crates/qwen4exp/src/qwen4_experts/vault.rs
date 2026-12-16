@@ -9,37 +9,6 @@ const BLOCK: usize = 32 * 1024;
 const OVERHEAD: usize = 32 * 1024;
 const HUGE: usize = 2 << 20;
 
-// Like server::cow_pool, respect finite parent slices. A missing
-// controller or unreadable counter disables the optional vault.
-#[cfg(target_os = "macos")]
-pub(super) fn cgroup_free() -> Option<u64> {
-    None
-}
-#[cfg(target_os = "linux")]
-pub(super) fn cgroup_free() -> Option<u64> {
-    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let group = groups.lines().find_map(|l| l.strip_prefix("0::/"))?;
-    let root = std::path::Path::new("/sys/fs/cgroup");
-    let dir = root.join(group);
-    let mut free = u64::MAX;
-    for parent in dir.ancestors().take_while(|p| p.starts_with(root)) {
-        if parent == root && !parent.join("memory.max").exists() {
-            break;
-        }
-        let max = std::fs::read_to_string(parent.join("memory.max")).ok()?;
-        if max.trim() != "max" {
-            let used = std::fs::read_to_string(parent.join("memory.current")).ok()?;
-            free = free.min(
-                max.trim()
-                    .parse::<u64>()
-                    .ok()?
-                    .saturating_sub(used.trim().parse().ok()?),
-            );
-        }
-    }
-    Some(free)
-}
-
 pub(super) fn layer_budget(free: usize, cache: usize, layers: usize) -> usize {
     // Arena::new rounds up to 2 MiB. Only spend the remainder of a uniform
     // quota after the original floor and the service cap have been applied.

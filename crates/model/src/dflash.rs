@@ -2494,6 +2494,9 @@ impl DsparkModel {
 
         for ti in &g.header.tensors {
             g.release_range(ti, 0, ti.bytes() as usize);
+            // DSpark owns the repacked tensors. DFlash2 retains live GGUF views.
+            #[cfg(target_os = "linux")]
+            g.drop_cache(ti);
         }
         Ok(model)
     }
