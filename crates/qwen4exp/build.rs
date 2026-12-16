@@ -158,6 +158,10 @@ fn main() {
         std::fs::write(out.join("chain_source.h"),
             format!("R\"metal(#include <metal_stdlib>\nusing namespace metal;\n#define RESIDENT_PANEL 1\n#define QWEN_GROUPED 1\n{panels}\n{grouped}\n{source}\n{qsa}\n{chain})metal\""))
             .expect("embed Metal chain");
+        let step = std::fs::read_to_string(csrc.join("step.metal")).expect("read Metal step");
+        std::fs::write(out.join("step_source.h"),
+            format!("R\"metal(#include <metal_stdlib>\nusing namespace metal;\n#define RESIDENT_PANEL 1\n#define QWEN_GROUPED 1\n#define QWEN_STEP 1\n{panels}\n{grouped}\n{source}\n{qsa}\n{chain}\n{step})metal\""))
+            .expect("embed Metal step");
         cc::Build::new()
             .cpp(true)
             .flag("-std=c++17")

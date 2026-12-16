@@ -266,6 +266,8 @@ kernel_decls! {
     fn fg_ctx_set_dual_microbatch(c: *mut FgCtx, on: c_int);
     fn fg_ctx_set_options(c: *mut FgCtx, o: *const FgOptions);
     fn fg_ctx_profile_text(c: *const FgCtx, buf: *mut c_char, cap: usize) -> usize;
+    #[cfg(target_os = "macos")]
+    fn fg_ctx_metal_step_widths(c: *const FgCtx) -> u32;
     fn fg_ctx_profile_reset(c: *mut FgCtx);
     fn fg_ctx_timing(c: *mut FgCtx, out5: *mut f64, reset: c_int);
     fn fg_ctx_set_graph_reuse(c: *mut FgCtx, on: c_int);
@@ -1761,6 +1763,13 @@ impl GraphCtx {
         };
         // SAFETY: valid context and slice.
         unsafe { fg_ctx_set_verify_survival(self.c, ptr, surv.len() as c_int, witness) };
+    }
+
+    /// Bit n means this context completed a resident Metal step of width n.
+    #[cfg(target_os = "macos")]
+    pub fn metal_step_widths(&self) -> u32 {
+        // SAFETY: read-only access to the context owned by self.
+        unsafe { fg_ctx_metal_step_widths(self.c) }
     }
 
     /// Number of verify lanes that actually survived mid-verify lane dropping in the last verify call.

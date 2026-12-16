@@ -2596,6 +2596,19 @@ fn format_qwen4_arith_id(
     )
 }
 
+fn metal_step_enabled() -> bool {
+    static STEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            qwen4exp::qwen4_experts::metal_qwen_enabled()
+                && std::env::var("OXE_METAL_QWEN_STEP").as_deref() == Ok("1")
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        false
+    })
+}
+
 fn qwen4_metal_tag(kv_v_q4: bool, profile: bool, native: bool, window: bool) -> String {
     let layout = if kv_v_q4 { "q80k_q40v" } else { "q80k_q80v" };
     // Earlier native servers tagged CPU prefill as Metal despite bypassing the chain.
@@ -3365,7 +3378,11 @@ impl Qwen4Engine {
             let window = qwen4exp::qwen4_experts::metal_window_enabled();
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             let window = false;
-            qwen4_metal_tag(kv_v_q4, profile, mtp.is_some(), window)
+            let mut tag = qwen4_metal_tag(kv_v_q4, profile, mtp.is_some(), window);
+            if metal_step_enabled() {
+                tag.push_str(":step-v1");
+            }
+            tag
         } else {
             String::new()
         };
@@ -3764,6 +3781,7 @@ impl Qwen4Engine {
             .as_ref()
             .map(|exp| {
                 if (tokens.len() >= 128 && qwen4exp::qwen4_experts::metal_qwen_enabled())
+                    || metal_step_enabled()
                     || qwen4exp::qwen4_experts::metal_window_enabled()
                 {
                     exp.pause_for_resident_prefill().map_err(EngineError)
@@ -5715,8 +5733,15 @@ impl Qwen4Engine {
             }
         }
 
-        // Determine if the verified topology is a branching tree or a simple linear chain.
-        let n = n_nodes;
+        // A sibling would switch the target back to CPU arithmetic. Keep
+        // the contiguous draft prefix, including any widened SAM match.
+        let n = if metal_step_enabled() {
+            (1..n_nodes)
+                .find(|&i| parents[i] != i as i32 - 1)
+                .unwrap_or(n_nodes)
+        } else {
+            n_nodes
+        };
         let is_tree = (1..n).any(|i| parents[i] != (i as i32) - 1);
         let n_siblings = Qwen4SpecCost::count_tree_siblings(&parents[..n]);
         let n_drafts = n - 1;
@@ -7689,7 +7714,8 @@ mod tests {
         assert!(reference.iter().all(|v| v.is_finite()));
         let _pause = engine._experts.as_ref().map(|e| e.pause_prewarm());
         let mut failures = Vec::new();
-        for width in [2, 4, 8, 16, 25] {
+        let widths = (2..=25).filter(|w| metal_step_enabled() || [2, 4, 8, 16, 25].contains(w));
+        for width in widths {
             engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
             engine
                 .ctx
@@ -7708,6 +7734,9 @@ mod tests {
                 .zip(reference.chunks_exact(vocab))
                 .enumerate()
             {
+                if metal_step_enabled() && actual != plain {
+                    failures.push(format!("width {width} full logits row {row}"));
+                }
                 if winner(actual) != winner(plain) {
                     failures.push(format!("width {width} greedy row {row}"));
                 }
@@ -7750,6 +7779,9 @@ mod tests {
                 failures.push(format!("width {width} replay logit {offset}"));
             }
             engine.ctx.commit(1).unwrap();
+        }
+        if metal_step_enabled() {
+            assert_eq!(engine.ctx.metal_step_widths(), (1 << 26) - 2);
         }
         assert!(failures.is_empty(), "{failures:?}");
     }

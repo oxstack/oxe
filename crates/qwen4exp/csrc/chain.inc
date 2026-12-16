@@ -113,3 +113,92 @@ static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows,ggml_tensor 
         return status==GGML_STATUS_SUCCESS ? full() : status;
     return run(limit,nn);
 }
+
+static bool step_enabled() {
+    static const bool enabled=[] {
+        auto v=std::getenv("OXE_METAL_QWEN_STEP");
+        return v && !strcmp(v,"1") && fg_metal_qwen_enabled();
+    }();
+    return enabled;
+}
+
+// Called after token append, before any CPU graph allocation or PLE launch.
+// The two sparse IQ4_NL embedding tables remain host-gathered.
+static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
+                    const int32_t *pleRows,const fg_ext *ext,float *logits) {
+    auto &m=*c->m;
+    auto &a=m.layers[1];
+    auto check=[](ggml_tensor *t,ggml_type type,int k,int n=1) {
+        return t && t->data && t->type==type && t->ne[0]==k && t->ne[1]==n &&
+               t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t) &&
+               (type==GGML_TYPE_F32 || type==GGML_TYPE_F16 || type==GGML_TYPE_BF16 || fg_is_repacked(t));
+    };
+    if(!check(m.hc_head_norm,GGML_TYPE_F32,2048,4) ||
+       !check(m.hc_head_down,GGML_TYPE_Q8_0,8192,256) ||
+       !check(m.hc_head_up,GGML_TYPE_Q8_0,256,8192) ||
+       !check(m.output,GGML_TYPE_Q6_K,2048,N_VOCAB) ||
+       !check(a.ple_key,GGML_TYPE_BF16,2048,8192) || !check(a.ple_value,GGML_TYPE_BF16,2048,2048) ||
+       !check(a.ple_norm_key,GGML_TYPE_F32,2048,4) || !check(a.ple_norm_query,GGML_TYPE_F32,2048,4) ||
+       !check(a.ple_norm_conv,GGML_TYPE_F32,2048,4) || !check(a.ple_conv1d,GGML_TYPE_F16,4,8192) ||
+       !check(c->p_l,GGML_TYPE_F32,73728)) return 1;
+    std::vector<RecurrentLayer> layers(40);
+    c->deferred.finish();
+    for(int il=0;il<40;++il) if(!chain_layer(c,il,layers[il])) return 1;
+    std::vector<float> input(rows*4096);
+    auto gather=[](ggml_tensor *t,const int32_t *ids,unsigned n,int width,float *out) {
+        if(!t || !t->data || t->type!=GGML_TYPE_IQ4_NL || t->ne[0]!=width ||
+           !ggml_is_contiguous(t)) return false;
+        auto convert=ggml_get_type_traits(t->type)->to_float;
+        if(!convert) return false;
+        for(unsigned i=0;i<n;++i) {
+            if(ids[i]<0 || ids[i]>=t->ne[1]) return false;
+            convert(static_cast<const char *>(t->data)+size_t(ids[i])*t->nb[1],out+i*width,width);
+        }
+        return true;
+    };
+    if(!gather(m.tok_embd,tokens,rows,2048,input.data()) ||
+       !gather(m.per_layer_tok_embd,pleRows,rows*16,128,input.data()+rows*2048)) return 1;
+    PleView ple={a.ple_key,a.ple_value,a.ple_norm_key,a.ple_norm_query,a.ple_norm_conv,
+                 a.ple_conv1d,c->p_l,nullptr,nullptr};
+    StepIn in={base,rows,tokens,input.data(),input.data()+rows*2048,
+               m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output};
+    StepOut out{};
+    if(!fg_metal_step(c->step,layers.data(),ple,in,out)) return -3;
+    if(!(c->stepWidths&(1u<<rows))) {
+        fprintf(stderr,"Qwen4 Metal step layers=40 rows=%u\n",rows);
+        c->stepWidths|=1u<<rows;
+    }
+    c->invalidate_bounds();
+    c->lane_drop_armed=c->lane_drop_enabled=0;
+    c->active_lanes.store(rows,std::memory_order_relaxed);
+    c->drop_layer.store(40,std::memory_order_relaxed);
+    c->fused_am.logits_skipped=c->fused_am.active=c->fused_am.done=false;
+    c->last_verify_logits=out.logits;
+    c->last_verify_n=rows;
+    if(ext && ext->h_all) memcpy(ext->h_all,out.hidden,rows*8192*4);
+    if(ext && ext->argmax_out) {
+        for(unsigned t=0;t<rows;++t) {
+            int id=out.winners[t];
+            if(id<0 || id>=N_VOCAB) return -3;
+            ext->argmax_out[t]=id;
+            c->fused_am.max_val[t]=out.logits[t*N_VOCAB+id];
+            c->fused_am.cand_val[t]=out.watched[t];
+            c->fused_am.second_val[t]=-INFINITY;
+        }
+    }
+    if(ext && ext->vmode==1) {
+        if(ext->logits_all) memcpy(ext->logits_all,out.logits,rows*N_VOCAB*4);
+        auto &p=c->pend;
+        p.gdn.clear(); p.gdn_layers.clear(); p.conv.clear();
+        p.two_bank=p.tree_mode=false;
+        p.n=p.active_n=rows;
+        p.p0=base;
+        p.active=p.rewind_ok=c->stepVerify=true;
+        c->mtp_stats[0]++;
+        c->mtp_stats[1]+=rows;
+    } else {
+        fg_step_accept(c->step,rows);
+        if(logits && !(ext && ext->argmax_out)) memcpy(logits,out.logits,N_VOCAB*4);
+    }
+    return 0;
+}

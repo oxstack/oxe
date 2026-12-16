@@ -10,12 +10,13 @@
 
 struct Comparison {
     unsigned hits = 0;
-    double kl = 0;
+    double kl = 0, max_abs = 0;
     void add(const float *a, const float *b, int n) {
         auto x = std::max_element(a,a+n), y = std::max_element(b,b+n);
         hits += (x-a) == (y-b);
         double p=0, q=0, diff=0;
         for (int i=0; i<n; ++i) {
+            max_abs = std::max(max_abs, std::abs(double(a[i])-b[i]));
             const double u = double(a[i])-*x, v = double(b[i])-*y;
             p += std::exp(u);
             q += std::exp(v);
@@ -110,8 +111,8 @@ int main(int argc, char **argv) {
     for (int j : {0,2,3}) if (input[j].peek()!=EOF) return 1;
     for (int a=0; a<2; ++a)
         for (int b=a+1; b<4; ++b)
-            printf("reference=%s backend=%s rows=64 top1=%u mean_kl=%.12g\n",
-                   name[a],name[b],result[a][b].hits,result[a][b].kl/64);
+            printf("reference=%s backend=%s rows=64 top1=%u mean_kl=%.12g max_abs=%.12g\n",
+                   name[a],name[b],result[a][b].hits,result[a][b].kl/64,result[a][b].max_abs);
 #endif
     llama_batch_free(batch);
     llama_free(ctx);

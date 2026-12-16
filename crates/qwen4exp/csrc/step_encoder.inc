@@ -1,0 +1,318 @@
+// Context-owned storage. No borrowed graph allocation is cached. Expert
+// arenas are revalidated at every submission under the resident pool pause.
+#include <arm_neon.h>
+namespace {
+constexpr unsigned MaxRows=25, Channels=8192;
+struct Records {
+    Buffer conv, key, delta, gate;
+};
+struct LayerBuffers {
+    Records bank[2];
+    Buffer state, arena;
+    Arg cache[3];
+    bool owned[3]={};
+    RecurrentLayer layer{};
+};
+float *fp(Buffer b) { return static_cast<float *>(b.contents); }
+void import_history(Buffer b,ggml_tensor *hist,unsigned n) {
+    auto src=static_cast<const float *>(hist->data);
+    for(unsigned j=0;j<Channels;++j)
+        for(unsigned t=0;t<n;++t) fp(b)[t*Channels+j]=src[j*n+t];
+}
+void export_history(ggml_tensor *hist,Buffer b,unsigned n,unsigned accepted) {
+    auto dst=static_cast<float *>(hist->data);
+    for(unsigned j=0;j<Channels;++j)
+        for(unsigned t=0;t<n;++t) dst[j*n+t]=fp(b)[(accepted+t)*Channels+j];
+}
+}
+struct MetalStep {
+    LayerBuffers layers[40];
+    std::map<ggml_tensor *,Arg> weights;
+    Buffer scratch[24]={}, ple[2]={};
+    ggml_tensor *pleHist=nullptr;
+    unsigned bank=0,accepted=0,pos=0;
+    bool live=false;
+};
+void fg_step_free(MetalStep *s) { delete s; }
+void fg_step_accept(MetalStep *s,unsigned n) { s->accepted=n; s->live=true; }
+
+// Checkpoint/backend boundary. The GPU base stays intact so rewind after
+// serialization can publish a shorter prefix from the very same records.
+void fg_step_finish(MetalStep *s,ggml_tensor *const *bank0) {
+    if(!s || !s->live) return;
+    unsigned n=s->accepted;
+    export_history(s->pleHist,s->ple[s->bank],9,n);
+    for(unsigned i=0;i<40;++i) {
+        auto &l=s->layers[i];
+        auto &a=l.layer;
+        auto &b=l.bank[s->bank];
+        if(a.query) {
+            ggml_tensor *cache[]={a.kc,a.vc,a.pk};
+            for(unsigned j=0;j<3;++j) if(l.owned[j]) {
+                size_t count=j==2 ? (s->pos+n)/4 : s->pos+n;
+                memcpy(cache[j]->data,l.cache[j].b.contents,count*cache[j]->nb[1]);
+            }
+            auto tail=static_cast<uint16_t *>(a.tail->data);
+            auto src=static_cast<const uint16_t *>(b.conv.contents);
+            for(unsigned t=0;t<32;++t)
+                memcpy(tail+((s->pos+n+t)%32)*128,src+(n+t)*128,256);
+            continue;
+        }
+        // Raw state access can normalize the CPU banks between a
+        // checkpoint and rewind. Always write the currently active one.
+        auto dst=bank0 ? static_cast<float *>(bank0[i]->data) : a.state;
+        export_history(a.history,b.conv,3,n);
+        for(unsigned h=0;h<32;++h) for(unsigned r=0;r<128;++r) {
+            unsigned row=(h*128+r)*128;
+            for(unsigned j=0;j<128;j+=4) {
+                auto v=vld1q_f32(fp(l.state)+row+j);
+                for(unsigned t=0;t<n;++t) {
+                    auto k=vld1q_f32(fp(b.key)+(t*16+h%16)*128+j);
+                    v=vfmaq_n_f32(vmulq_n_f32(v,fp(b.gate)[(t*32+h)*2]),k,
+                                  fp(b.delta)[(t*32+h)*128+r]);
+                }
+                vst1q_f32(dst+row+j,v);
+            }
+        }
+    }
+    s->live=false;
+}
+
+bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
+                   const StepIn &in,StepOut &result) {
+    @autoreleasepool {
+        static Chain chain(true);
+        std::lock_guard guard(chain.lock);
+        auto dev=chain.dev;
+        unsigned rows=in.rows,base=in.pos;
+        if(!chain.lib || !rows || rows>MaxRows || !dev.hasUnifiedMemory ||
+           dev.recommendedMaxWorkingSetSize<(28ull<<30)) return false;
+        if(!ctx) ctx=new(std::nothrow) MetalStep;
+        if(!ctx) return false;
+        auto &s=*ctx;
+        bool ok=true;
+        unsigned slot=0,prev=s.bank,next=prev^1;
+        auto alloc=[&](__strong Buffer &b,size_t words) -> Buffer {
+            if(!b) b=[dev newBufferWithLength:words*4 options:MTLResourceStorageModeShared];
+            if(!b || b.length<words*4) ok=false;
+            return b;
+        };
+        auto tmp=[&](unsigned words) -> Buffer {
+            if(slot>=24) { ok=false; return nil; }
+            return alloc(s.scratch[slot++],words);
+        };
+        auto res=tmp(25*8192),wide=tmp(25*8192),norm=tmp(25*8192),mixed=tmp(25*2048);
+        auto inj=tmp(25*4),out=tmp(25*2048),q=tmp(25*2048),v=tmp(25*4096);
+        auto low=tmp(25*512),up=tmp(25*512),scale=tmp(25),proj=tmp(25*8*2048);
+        auto tiles=tmp(200*27),counts=tmp(256),picks=tmp(25*24),emb=tmp(25*2048);
+        auto logits=tmp(25*248320),ids=tmp(25),tokens=tmp(25),watch=tmp(25);
+        auto scores=tmp(25*16384);
+        auto current=alloc(s.ple[next],34*8192);
+        s.pleHist=ple.hist;
+        if(!ok) return false;
+        if(!s.live) import_history(current,ple.hist,9);
+        memcpy(mixed.contents,in.embedding,rows*2048*4);
+        memcpy(emb.contents,in.features,rows*2048*4);
+        memcpy(tokens.contents,in.tokens,rows*4);
+        auto cmd=[chain.queue commandBuffer];
+        auto enc=[cmd computeCommandEncoder];
+        if(!enc) return false;
+        auto start=[&](const char *name,std::initializer_list<Arg> args) {
+            if(!ok) return;
+            auto pipe=chain.pipeline(name);
+            if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<256) {
+                fprintf(stderr,"Qwen4 Metal step unavailable pipeline %s\n",name);
+                ok=false; return;
+            }
+            [enc setComputePipelineState:pipe];
+            unsigned i=0;
+            for(auto a:args) {
+                if(!a.b) {
+                    fprintf(stderr,"Qwen4 Metal step missing %s buffer %u\n",name,i);
+                    ok=false; return;
+                }
+                [enc setBuffer:a.b offset:a.offset atIndex:i++];
+            }
+        };
+        auto bytes=[&](unsigned i,const void *p,size_t n) {
+            if(ok) [enc setBytes:p length:n atIndex:i];
+        };
+        auto send=[&](unsigned w,unsigned h=1,unsigned t=32) {
+            if(ok) [enc dispatchThreadgroups:MTLSizeMake(w,h,1) threadsPerThreadgroup:MTLSizeMake(t,1,1)];
+        };
+        auto flat=[&](unsigned n) { send(n/128,1,128); };
+        auto weight=[&](ggml_tensor *t) {
+            auto &a=s.weights[t];
+            if(!a.b) {
+                size_t n=t->nb[1]*t->ne[1];
+                a.b=qwen_scratch().view(dev,t,n,a.offset);
+                if(!a.b) a.b=[dev newBufferWithBytes:t->data length:n options:MTLResourceStorageModeShared];
+            }
+            return a;
+        };
+        unsigned group=rows==1 ? 1 : rows<=4 ? 4 : rows<=8 ? 8 : 13;
+        auto dense=[&](ggml_tensor *t,Buffer x,Arg y) {
+            unsigned dims[]={unsigned(t->ne[0]),unsigned(t->ne[1]),rows,0};
+            auto fmt=t->type==GGML_TYPE_BF16 ? "17" : t->type==GGML_TYPE_Q6_K ? "6" : "8";
+            auto name=std::string("step_mm")+fmt+"_"+std::to_string(group);
+            start(name.c_str(),{weight(t),x,y});
+            bytes(3,dims,16); send(dims[1],(rows+group-1)/group);
+        };
+        auto history=[&](Buffer old,Buffer dst,unsigned n) {
+            if(!s.live) return;
+            start("step_history",{old,dst}); bytes(2,&s.accepted,4); flat(n*8192);
+        };
+        auto mix=[&](ggml_tensor *gamma,ggml_tensor *down,ggml_tensor *raise,
+                     ggml_tensor *inject,bool post) {
+            if(post) start("step_post_norm",{res,out,inj,weight(gamma),norm});
+            else start("hc_norm",{res,weight(gamma),norm});
+            send(rows*4);
+            if(inject) { start("hc_inject",{weight(inject),norm,inj}); send(4,rows); }
+            dense(down,norm,low);
+            start("hc_silu",{low}); flat(rows*256);
+            dense(raise,low,wide);
+            start("hc_mix",{norm,wide,mixed}); flat(rows*2048);
+        };
+        start("hc_init",{mixed,res}); flat(rows*2048);
+        unsigned span[]={s.live ? s.accepted : 0,rows};
+        for(unsigned i=0;i<40 && ok;++i) {
+            auto &l=s.layers[i];
+            auto &a=l.layer=layers[i];
+            auto &b=l.bank[next],&old=l.bank[prev];
+            auto &e=a.experts;
+            if(!l.arena || l.arena.contents!=e.base || l.arena.length!=size_t(e.slot)*256)
+                l.arena=qwen_scratch().borrow(dev,e.base,size_t(e.slot)*256);
+            if(i==1) {
+                history(s.ple[prev],current,9);
+                dense(ple.key,emb,wide); dense(ple.value,emb,out);
+                start("hc_norm",{wide,weight(ple.kn),norm}); send(rows*4);
+                start("hc_norm",{res,weight(ple.qn),wide}); send(rows*4);
+                start("ple_mix",{norm,wide,out,proj}); send(rows*4);
+                start("hc_norm",{proj,weight(ple.cn),Arg(current,9*8192*4)}); send(rows*4);
+                start("step_ple",{current,weight(ple.conv),proj,res}); flat(rows*8192);
+            }
+            mix(a.norm[0],a.down[0],a.up[0],a.inject[0],false);
+            if(!a.query) {
+                alloc(b.conv,28*8192); alloc(b.key,25*2048); alloc(b.delta,25*4096);
+                alloc(b.gate,25*64); alloc(l.state,524288);
+                if(!ok) break;
+                if(!s.live) {
+                    import_history(b.conv,a.history,3);
+                    memcpy(l.state.contents,a.state,524288*4);
+                }
+                history(old.conv,b.conv,3);
+                dense(a.qkv,mixed,Arg(b.conv,3*8192*4));
+                unsigned fresh=1;
+                start("recurrent_conv",{b.conv,weight(a.conv),b.conv,q,b.key,v});
+                bytes(6,&fresh,4);
+                // The first threadgroup sees three preceding columns.
+                send(64,rows);
+                start("recurrent_gates",{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate});
+                send(32,rows);
+                auto &prior=s.live ? old : b;
+                start("step_gdn",{q,b.key,v,b.gate,l.state,norm,b.delta,prior.key,prior.delta,prior.gate});
+                bytes(10,span,8); send(64,32);
+                dense(a.z,mixed,wide);
+                start("recurrent_norm",{norm,weight(a.g_norm),wide}); send(rows*32);
+            } else {
+                auto cache=[&](ggml_tensor *t,unsigned j) {
+                    auto &view=l.cache[j];
+                    if(!view.b) {
+                        size_t size=t->nb[1]*t->ne[1];
+                        view.b=qwen_scratch().view(dev,t,size,view.offset);
+                        if(!view.b) {
+                            view.b=[dev newBufferWithLength:size options:MTLResourceStorageModeShared];
+                            l.owned[j]=true;
+                        }
+                    }
+                    if(view.b && l.owned[j] && !s.live)
+                        memcpy(view.b.contents,t->data,(j==2 ? base/4 : base)*t->nb[1]);
+                    return view;
+                };
+                auto kc=cache(a.kc,0),vc=cache(a.vc,1),pk=cache(a.pk,2);
+                auto tail=alloc(b.conv,57*128/2);
+                if(!ok) break;
+                if(!s.live) {
+                    auto src=static_cast<const uint16_t *>(a.tail->data);
+                    for(unsigned t=0;t<32;++t)
+                        memcpy(static_cast<uint16_t *>(tail.contents)+t*128,src+((base+t)%32)*128,256);
+                }
+                auto rope=[&](Buffer x,ggml_tensor *gamma,Buffer dst,unsigned d,unsigned heads,
+                              unsigned stride,unsigned step,unsigned pos,unsigned n) {
+                    unsigned shape[]={d,heads,stride,step};
+                    start("qsa_rope",{x,weight(gamma),dst});
+                    bytes(3,shape,16); bytes(4,&pos,4); send(heads,n);
+                };
+                dense(a.ik,mixed,low);
+                start("step_tail",{s.live ? old.conv : tail,tail,low}); bytes(3,span,8);
+                flat((32+rows)*128);
+                unsigned off=base%4,pools=(off+rows)/4;
+                if(pools) {
+                    start("step_pool",{tail,up}); bytes(2,&off,4); flat(pools*128);
+                    rope(up,a.ik_norm,low,128,1,128,4,base-off,pools);
+                    start("qsa_pool_store",{low,Arg(pk.b,pk.offset+base/4*256)}); flat(pools*128);
+                }
+                if(base+rows>=2052) {
+                    dense(a.iq,mixed,low);
+                    rope(low,a.iq_norm,up,128,4,128,1,base,rows);
+                }
+                start("step_indices",{up,pk,proj,scores}); bytes(4,&base,4); send(rows,1,256);
+                dense(a.key,mixed,low);
+                dense(a.value,mixed,up);
+                dense(a.query,mixed,wide);
+                start("step_qkv",{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc});
+                bytes(8,&base,4); send(20,rows);
+                unsigned shape[]={2052,16,8,0};
+                start("qsa",{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
+                start("qsa_gate",{norm,wide}); flat(rows*4096);
+            }
+            dense(a.proj,norm,out);
+            mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
+            unsigned routes=rows*8;
+            start("step_reset",{counts}); flat(256);
+            start("expert_scores",{mixed,weight(a.router),low}); send(32,rows);
+            start("expert_choose",{low,picks,counts}); send(rows);
+            start("step_tiles",{picks,counts,tiles}); bytes(3,e.offsets,sizeof(e.offsets));
+            bytes(4,&routes,4); send(1,1,256);
+            start(e.gate==140*4096 ? "step_expert23" : "step_expert4",{l.arena,mixed,norm,tiles});
+            bytes(4,&e.gate,4); send(512,routes);
+            if(rows>1) {
+                start("step_expert5",{l.arena,norm,proj,tiles});
+                bytes(4,&e.gate,4); send(2048,routes);
+            }
+            dense(a.shared_gate,mixed,low); dense(a.shared_up,mixed,up);
+            start("shared_act",{low,up}); flat(rows*512);
+            dense(a.shared_down,low,out);
+            start("shared_scale",{mixed,weight(a.shared_scale),scale}); send(rows);
+            if(rows==1) {
+                start("step_down_one",{l.arena,norm,picks});
+                bytes(3,e.offsets,sizeof(e.offsets)); bytes(4,&e.gate,4);
+                if(ok) {
+                    [enc setBuffer:out offset:0 atIndex:5];
+                    [enc setBuffer:scale offset:0 atIndex:6];
+                    [enc setBuffer:inj offset:0 atIndex:7];
+                    [enc setBuffer:res offset:0 atIndex:8];
+                }
+                send(2048,1,256);
+            } else {
+                start("expert_post",{res,proj,picks,out,scale,inj}); flat(rows*512);
+            }
+        }
+        mix(in.norm,in.down,in.up,nullptr,false);
+        dense(in.head,mixed,logits);
+        unsigned dims[]={248320,rows};
+        start("step_argmax",{logits,ids,tokens,watch}); bytes(4,dims,8); send(rows,1,256);
+        [enc endEncoding];
+        if(!ok) return false;
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if(cmd.status!=MTLCommandBufferStatusCompleted) {
+            fprintf(stderr,"Qwen4 Metal step failed: %s\n",cmd.error.localizedDescription.UTF8String);
+            s.live=false;
+            return false;
+        }
+        s.bank=next; s.pos=base; s.live=false;
+        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents)};
+        return true;
+    }
+}
