@@ -1853,6 +1853,16 @@ fn main() {
                 None => true,
             });
             let o = server::flash_engine::FlashOptions {
+                mtp_depth: if spec_mtp == Some(false) {
+                    0
+                } else {
+                    draft_n_max.unwrap_or(4).clamp(1, 4)
+                },
+                mtp_head: draft_model
+                    .as_deref()
+                    .filter(|p| !p.eq_ignore_ascii_case("none"))
+                    .or(mtp_head.as_deref())
+                    .map(std::path::PathBuf::from),
                 threads: flash_threads,
                 threads_batch: flash_threads_batch,
                 ubatch: if ubatch_set { ubatch } else { 4096 },
@@ -1917,7 +1927,7 @@ fn main() {
                 repeat_watchdog,
                 None,
                 None,
-                false,
+                mtp_sampled,
                 access,
             )
         }

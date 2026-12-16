@@ -24,16 +24,173 @@
 //!   prefix) it would evict experts in use.
 //!   Warm-up READS (the hot-set queue at start and on state resume) happen only with `--flash-warmup 1`
 //!   (`FlashOptions::warmup`, default off); the hot-set file is still written.
-//! - Model, dense arena and cache are leaked for the life of the process.
+//! - Native blk.48 MTP and incremental SAM share the provisional target graph. Prefixes
+//!   save only committed head cells and the last residual. SAM rebuilds from trunk tokens.
+//! - Model, dense arena, optional head mapping and cache live for the life of the process.
 
 use crate::engine::{Engine, EngineError, Result};
+use model::dflash::SuffixAutomaton;
 use qwen4exp::dense::{Dense, DenseMode};
 use qwen4exp::graph::{FgOptions, GraphCtx, GraphModel};
 use qwen4exp::model::{Shards, N_VOCAB};
+use qwen4exp::mtp::{Draft, Rows, Target};
+use qwen4exp::mtp_engine::MtpEngine;
+use qwen4exp::mtp_graph::H_DIM;
+use qwen4exp::mtp_head::HeadFile;
 use qwen4exp::stream::{Stream, StreamConfig};
 use std::path::Path;
 
+type Choose<'a> = dyn FnMut(usize, &[f32], Option<u32>) -> u32 + 'a;
+type Burst = (Vec<u32>, Vec<Vec<f32>>);
+
+struct FlashSpec {
+    identity: String,
+    max_depth: usize,
+    depth: usize,
+    pending: Vec<f32>,
+    sam: Option<SuffixAutomaton>,
+    streak: usize,
+    drafted: u64,
+    accepted: u64,
+    // Only the most recent committed path can be shortened by the
+    // server (EOS, stop string, penalties or output budget).
+    window: Option<Rows>,
+}
+
+impl FlashSpec {
+    fn new(identity: String, depth: usize, sam: bool) -> Self {
+        let depth = depth.clamp(1, 4);
+        Self {
+            identity,
+            max_depth: depth,
+            depth,
+            pending: vec![0.; H_DIM],
+            sam: sam.then(SuffixAutomaton::new),
+            streak: 0,
+            drafted: 0,
+            accepted: 0,
+            window: None,
+        }
+    }
+
+    fn rebuild(&mut self, tokens: &[u32]) {
+        self.window = None;
+        self.streak = 0;
+        if let Some(sam) = &mut self.sam {
+            sam.rebuild_from(tokens);
+        }
+    }
+
+    fn cycle<B: Draft + Target>(
+        &mut self,
+        backend: &mut B,
+        anchor: u32,
+        room: usize,
+        mut choose: Option<&mut Choose<'_>>,
+    ) -> std::result::Result<Vec<u32>, String> {
+        self.window = None;
+        let width = [4, 7, 15, 24][self.streak.min(3)];
+        let cap = room.min(if choose.is_some() {
+            width.min(15)
+        } else {
+            width
+        });
+        let mut proposals = Vec::new();
+        let copy = cap >= 4
+            && self
+                .sam
+                .as_ref()
+                .is_some_and(|sam| sam.try_draft(anchor, 5, 4, cap, &mut proposals));
+        if !copy {
+            proposals.clear();
+            for (id, _) in backend.propose(anchor as i32, self.depth.min(room), 0.)? {
+                if id as usize >= N_VOCAB {
+                    return Err("invalid Flash MTP token".into());
+                }
+                proposals.push(id as u32);
+            }
+        }
+        let toks: Vec<i32> = std::iter::once(anchor)
+            .chain(proposals.iter().copied())
+            .map(|t| t as i32)
+            .collect();
+        let mut rows = backend.verify(&toks)?;
+        let mut out = Vec::with_capacity(toks.len());
+        for (i, row) in rows.logits.iter().enumerate() {
+            let proposal = proposals.get(i).copied();
+            // The server's tree_draw calls Sampler::verify with a point mass
+            // (or no proposal on the bonus row), accounting for penalties.
+            let token = match &mut choose {
+                Some(draw) => draw(i, row, proposal),
+                None => crate::sampling::argmax(row),
+            };
+            out.push(token);
+            if Some(token) != proposal {
+                break;
+            }
+        }
+        // The mismatch/residual or bonus token is the next anchor, never
+        // an input to this commit. Catch up even for a pure SAM burst.
+        let m = out.len();
+        backend.commit(m)?;
+        backend.rewind()?;
+        rows.logits.truncate(m);
+        rows.h.truncate(m);
+        backend.catch_up(&toks[..m], &rows.h)?;
+        self.pending.copy_from_slice(&rows.h[m - 1]);
+        if let Some(sam) = &mut self.sam {
+            sam.extend(anchor);
+            sam.extend_slice(&out[..m - 1]);
+        }
+        self.drafted += proposals.len() as u64;
+        self.accepted += (m - 1) as u64;
+        self.streak = if copy && m == toks.len() {
+            (self.streak + 1).min(3)
+        } else {
+            0
+        };
+        self.window = Some(rows);
+        if choose.is_none() {
+            out.pop();
+        }
+        Ok(out)
+    }
+
+    fn rewind(
+        &mut self,
+        keep: usize,
+        pos: usize,
+        logits: &mut [f32],
+        rewind: impl FnOnce(usize) -> std::result::Result<(), String>,
+    ) -> Result<()> {
+        let Some(rows) = &mut self.window else {
+            return Ok(());
+        };
+        let n = rows.h.len();
+        if keep >= n {
+            return Ok(());
+        }
+        if keep == 0 {
+            return Err(EngineError("cannot rewind past Flash anchor".into()));
+        }
+        rewind(keep).map_err(EngineError)?;
+        // Head and target KV cells are position-indexed and masked beyond
+        // pos. Only the residual and the automaton need explicit rollback.
+        rows.h.truncate(keep);
+        rows.logits.truncate(keep);
+        self.pending.copy_from_slice(&rows.h[keep - 1]);
+        logits.copy_from_slice(&rows.logits[keep - 1]);
+        if let Some(sam) = &mut self.sam {
+            sam.rewind(pos - n + keep);
+        }
+        self.streak = 0;
+        self.accepted -= (n - keep) as u64;
+        Ok(())
+    }
+}
+
 pub struct FlashEngine {
+    spec: Option<FlashSpec>,
     ctx: GraphCtx,
     st: &'static Stream,
     threads: usize,
@@ -64,11 +221,16 @@ pub struct FlashEngine {
 }
 
 pub struct FlashSnapshot {
+    pending: Option<Vec<f32>>,
+    logits: Vec<f32>,
     pos: usize,
     rec: Vec<u8>,
 }
 
 pub struct FlashOptions {
+    /// Zero disables both proposers. SAM copies have a separate cap.
+    pub mtp_depth: usize,
+    pub mtp_head: Option<std::path::PathBuf>,
     pub threads: usize,
     pub threads_batch: usize,
     pub ubatch: usize,
@@ -253,10 +415,43 @@ impl FlashEngine {
         } else {
             model.parent().ok_or("model path")?.to_path_buf()
         };
-        let s: &'static Shards = Box::leak(Box::new(Shards::open(&dir)?));
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            &dir
+        };
+        let s: &'static Shards = Box::leak(Box::new(Shards::open(dir)?));
         let d: &'static Dense = Box::leak(Box::new(Dense::load(s, DenseMode::VecDot)?));
         // the expert shard mappings are only used by the exact path's mapped-expert prefill
-        let gm: &'static GraphModel = Box::leak(Box::new(GraphModel::new(s, d, o.exact)?));
+        let mut gm = GraphModel::new(s, d, o.exact)?;
+        let mut spec = None;
+        if o.mtp_depth > 0 {
+            let path = model::mtp::mtp_head_path(
+                model,
+                o.mtp_head.as_deref().or_else(|| s.embedded_head()),
+            );
+            if let Some(path) = path.as_deref().filter(|p| p.is_file()) {
+                let head = HeadFile::open(path)?;
+                let meta = path.metadata().map_err(|e| e.to_string())?;
+                let identity = format!(
+                    "{:?}-{}-{:?}",
+                    path.canonicalize().map_err(|e| e.to_string())?,
+                    meta.len(),
+                    meta.modified().ok()
+                );
+                head.attach(&mut gm)?;
+                // GraphModel borrows the mapping for the server lifetime.
+                Box::leak(Box::new(head));
+                spec = Some(FlashSpec::new(
+                    identity,
+                    o.mtp_depth,
+                    model::dflash::sam_enabled_from_env(),
+                ));
+            } else {
+                eprintln!("oxe-server: flash: no blk.48 head found, using plain decode");
+            }
+        }
+        let gm = Box::leak(Box::new(gm));
         let sidecar = o
             .sidecar
             .clone()
@@ -312,7 +507,19 @@ impl FlashEngine {
             }
         }
         let st: &'static Stream = Box::leak(stb);
-        let mut ctx = GraphCtx::try_new(gm, o.n_ctx as u32)?;
+        let mut ctx = GraphCtx::try_new(
+            gm,
+            u32::try_from(o.n_ctx).map_err(|_| "Flash context too large")?,
+        )?;
+        if let Some(driver) = &spec {
+            ctx.mtp_init()?;
+            qwen4exp::mtp_graph::set_verify_cache(true);
+            eprintln!(
+                "oxe-server: flash: blk.48 depth {}, SAM {}",
+                driver.depth,
+                driver.sam.is_some()
+            );
+        }
         // the per-token expert op needs every expert of a chunk resident at once: chunks that could exceed the
         // smallest layer pool go to the batched (wave) op, which sizes its waves from the pool (QC-052: a 6 GiB
         // cache panicked "no evictable slot" on the first multi-token prefill; 18-21 GiB pools are 137-155 slots
@@ -340,6 +547,7 @@ impl FlashEngine {
         }
         ctx.set_options(&opts);
         Ok(FlashEngine {
+            spec,
             ctx,
             st,
             threads: o.threads.max(1),
@@ -364,7 +572,7 @@ impl FlashEngine {
         })
     }
 
-    fn eval(&mut self, toks: &[i32], streaming: bool, threads: usize) -> Result<()> {
+    fn stream_experts(&mut self, streaming: bool) {
         // SAFETY: the stream is leaked ('static).
         unsafe {
             if streaming {
@@ -376,15 +584,66 @@ impl FlashEngine {
                 self.ctx.set_expert_fn(None, std::ptr::null_mut());
             }
         }
-        self.ctx
-            .decode(toks, threads, &mut self.logits, None)
-            .map_err(EngineError)?;
+    }
+    fn eval(&mut self, toks: &[i32], streaming: bool, threads: usize) -> Result<()> {
+        self.stream_experts(streaming);
+        if let Some(spec) = &mut self.spec {
+            let mut engine = MtpEngine::resume(&mut self.ctx, self.n_ctx, threads, &spec.pending);
+            engine
+                .prefill(toks, toks.len(), threads, &mut self.logits)
+                .map_err(EngineError)?;
+            spec.pending.copy_from_slice(engine.pending());
+        } else {
+            self.ctx
+                .decode(toks, threads, &mut self.logits, None)
+                .map_err(EngineError)?;
+        }
         // an expert read failed or timed out during this decode: its logits are invalid; fail the request, not the
         // server (the failed slots are re-read by the next lookup)
         match self.st.take_error() {
             Some(e) => Err(EngineError(format!("flash: {e}"))),
             None => Ok(()),
         }
+    }
+    fn burst(
+        &mut self,
+        token: u32,
+        choose: Option<&mut Choose<'_>>,
+    ) -> Result<Option<(Vec<u32>, &Rows)>> {
+        let pos = self.ctx.pos();
+        if let Some(spec) = &mut self.spec {
+            spec.window = None;
+        } else {
+            return Ok(None);
+        }
+        if token as usize >= N_VOCAB {
+            return Err(EngineError("invalid Flash anchor".into()));
+        }
+        if pos == 0 || pos + 1 >= self.n_ctx {
+            return Ok(None);
+        }
+        self.stream_experts(true);
+        let spec = self.spec.as_mut().unwrap();
+        let mut engine = MtpEngine::resume(&mut self.ctx, self.n_ctx, self.threads, &spec.pending);
+        let result = spec.cycle(&mut engine, token, self.n_ctx - pos - 1, choose);
+        if let Some(error) = self.st.take_error() {
+            self.reset();
+            return Err(EngineError(format!("flash: {error}")));
+        }
+        let out = match result {
+            Ok(out) => out,
+            Err(e) => {
+                self.reset();
+                return Err(EngineError(e));
+            }
+        };
+        let rows = self
+            .spec
+            .as_ref()
+            .and_then(|s| s.window.as_ref())
+            .expect("cycle committed");
+        self.logits.copy_from_slice(rows.logits.last().unwrap());
+        Ok(Some((out, rows)))
     }
 }
 
@@ -402,6 +661,58 @@ impl Engine for FlashEngine {
     }
     fn reset(&mut self) {
         self.ctx.clear();
+        if let Some(spec) = &mut self.spec {
+            spec.pending.fill(0.);
+            spec.rebuild(&[]);
+        }
+    }
+    fn spec_max_depth(&self) -> usize {
+        self.spec.as_ref().map_or(0, |s| s.max_depth)
+    }
+    fn spec_set_depth(&mut self, depth: usize) {
+        if let Some(spec) = &mut self.spec {
+            spec.depth = depth.clamp(1, spec.max_depth);
+        }
+    }
+    fn spec_counters(&self) -> (u64, u64) {
+        self.spec
+            .as_ref()
+            .map_or((0, 0), |s| (s.drafted, s.accepted))
+    }
+    fn decode_spec(&mut self, token: u32) -> Result<Option<Burst>> {
+        Ok(self
+            .burst(token, None)?
+            .map(|(out, rows)| (out, rows.logits.clone())))
+    }
+    fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        Ok(self.burst(token, None)?.map(|(out, rows)| {
+            let mut winners = out.clone();
+            winners.push(crate::sampling::argmax(rows.logits.last().unwrap()));
+            (out, winners)
+        }))
+    }
+    fn decode_sampled_tree(
+        &mut self,
+        token: u32,
+        retain: bool,
+        choose: &mut Choose<'_>,
+    ) -> Result<Option<Burst>> {
+        Ok(self.burst(token, Some(choose))?.map(|(out, rows)| {
+            let logits = if retain {
+                rows.logits.clone()
+            } else {
+                vec![Vec::new(); out.len()]
+            };
+            (out, logits)
+        }))
+    }
+    fn spec_rewind(&mut self, keep: usize) -> Result<()> {
+        if let Some(spec) = &mut self.spec {
+            spec.rewind(keep, self.ctx.pos(), &mut self.logits, |k| {
+                self.ctx.rewind(k)
+            })?;
+        }
+        Ok(())
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         if tokens.is_empty() {
@@ -413,16 +724,23 @@ impl Engine for FlashEngine {
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= N_VOCAB) {
             return Err(EngineError(format!("token {t} out of vocab")));
         }
+        if let Some(spec) = &mut self.spec {
+            spec.window = None;
+            spec.streak = 0;
+        }
         let toks: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         if toks.len() == 1 {
-            self.eval(&toks, true, self.threads)?;
+            if let Err(e) = self.eval(&toks, true, self.threads) {
+                self.reset();
+                return Err(e);
+            }
         } else {
             // F4: a cancel stops this call between graph nodes; the recurrent state is then rolled back to the call's
             // start (snapshot ~118 MB, ~25 ms against seconds of prefill), so engine and cache stay in step
             let snap = match &self.cancel {
                 Some(f) if !f.load(std::sync::atomic::Ordering::Relaxed) => {
                     self.ctx.set_abort(Some(f.clone()));
-                    Some(self.ctx.save_recurrent())
+                    Some(self.snapshot()?)
                 }
                 _ => None,
             };
@@ -527,17 +845,28 @@ impl Engine for FlashEngine {
                 }
             }
             if let Err(e) = res {
-                if let (Some((pos, rec)), true) =
-                    (&snap, e.0.contains(qwen4exp::graph::DECODE_ABORTED))
-                {
-                    self.ctx.restore_recurrent(*pos, rec).map_err(EngineError)?;
-                    return Err(EngineError(format!(
-                        "{} flash prefill aborted at the cancel; state back at {pos}",
-                        crate::engine::CANCELLED_MARK
-                    )));
+                if let Some(snapshot) = &snap {
+                    self.restore(snapshot)?;
+                    if e.0.contains(qwen4exp::graph::DECODE_ABORTED)
+                        || self
+                            .cancel
+                            .as_ref()
+                            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return Err(EngineError(format!(
+                            "{} flash prefill aborted at the cancel; state back at {}",
+                            crate::engine::CANCELLED_MARK,
+                            snapshot.pos
+                        )));
+                    }
+                } else {
+                    self.reset();
                 }
                 return Err(e);
             }
+        }
+        if let Some(sam) = self.spec.as_mut().and_then(|s| s.sam.as_mut()) {
+            sam.extend_slice(tokens);
         }
         Ok(&self.logits)
     }
@@ -546,9 +875,20 @@ impl Engine for FlashEngine {
     }
     fn snapshot(&mut self) -> Result<FlashSnapshot> {
         let (pos, rec) = self.ctx.save_recurrent();
-        Ok(FlashSnapshot { pos, rec })
+        Ok(FlashSnapshot {
+            pos,
+            rec,
+            pending: self.spec.as_ref().map(|s| s.pending.clone()),
+            logits: self.logits.clone(),
+        })
     }
     fn state_id(&self) -> Option<String> {
+        if let Some(spec) = &self.spec {
+            return Some(format!(
+                "flash-state-v3 n_ctx={} exact={} opts={:?} head={}",
+                self.n_ctx, self.exact, self.opts, spec.identity
+            ));
+        }
         Some(format!(
             "flash-state-v2 n_ctx={} exact={} opts={:?}",
             self.n_ctx, self.exact, self.opts
@@ -562,6 +902,23 @@ impl Engine for FlashEngine {
         for c in self.logits.chunks(16384) {
             w.write_all(&c.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
                 .map_err(e)?;
+        }
+        if let Some(spec) = &self.spec {
+            w.write_all(
+                &self
+                    .ctx
+                    .mtp_save_compact(self.ctx.pos())
+                    .map_err(EngineError)?,
+            )
+            .map_err(e)?;
+            w.write_all(
+                &spec
+                    .pending
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(e)?;
         }
         // SAFETY: engine thread, no compute in progress.
         let hot = unsafe { self.st.hot_list() };
@@ -578,15 +935,26 @@ impl Engine for FlashEngine {
         for x in &self.logits {
             out.extend_from_slice(&x.to_le_bytes());
         }
+        if let Some(spec) = &self.spec {
+            self.ctx
+                .mtp_append_compact(self.ctx.pos(), &mut out)
+                .map_err(EngineError)?;
+            out.extend(spec.pending.iter().flat_map(|x| x.to_le_bytes()));
+        }
         out.extend_from_slice(&hot);
         Ok(out)
     }
     fn state_size_hint(&self) -> usize {
         // the hot list (<= 8 + 4 * 48 * 512 bytes) is not included: callers reserve it on top or let the Vec grow once
-        8 + 4 * self.ctx.pos() + self.ctx.compact_bytes() + N_VOCAB * 4
+        8 + 4 * self.ctx.pos()
+            + self.ctx.compact_bytes()
+            + N_VOCAB * 4
+            + self.spec.as_ref().map_or(0, |_| {
+                self.ctx.mtp_compact_bytes_at(self.ctx.pos()) + 4 * H_DIM
+            })
     }
     fn snapshot_bytes(s: &FlashSnapshot) -> usize {
-        s.rec.len()
+        s.rec.len() + 4 * (s.logits.len() + s.pending.as_ref().map_or(0, Vec::len))
     }
     fn warm_hint(&mut self) -> Option<Vec<u8>> {
         // SAFETY: engine thread, no compute in progress.
@@ -637,6 +1005,9 @@ impl Engine for FlashEngine {
             .chunks(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
             .collect();
+        if toks.iter().any(|&t| t as usize >= N_VOCAB) {
+            return Err(EngineError("invalid token in Flash state".into()));
+        }
         let mut b = vec![0u8; n];
         r.read_exact(&mut b).map_err(e)?;
         let mut lb = vec![0u8; N_VOCAB * 4];
@@ -645,6 +1016,20 @@ impl Engine for FlashEngine {
         self.ctx.load_compact(&toks, &b).map_err(EngineError)?;
         for (x, c) in self.logits.iter_mut().zip(lb.chunks(4)) {
             *x = f32::from_le_bytes(c.try_into().unwrap());
+        }
+        drop(b);
+        if let Some(spec) = &mut self.spec {
+            let mut cells = vec![0u8; self.ctx.mtp_compact_bytes_at(n_pos)];
+            r.read_exact(&mut cells).map_err(e)?;
+            self.ctx
+                .mtp_load_compact(n_pos, &cells)
+                .map_err(EngineError)?;
+            let pending = &mut lb[..4 * H_DIM];
+            r.read_exact(pending).map_err(e)?;
+            for (x, c) in spec.pending.iter_mut().zip(pending.as_chunks::<4>().0) {
+                *x = f32::from_le_bytes(*c);
+            }
+            spec.rebuild(&self.ctx.tokens_u32());
         }
         let hot = read_hot(r)?;
         if !self.warmup {
@@ -673,7 +1058,17 @@ impl Engine for FlashEngine {
         }
         self.ctx
             .restore_recurrent(s.pos, &s.rec)
-            .map_err(EngineError)
+            .map_err(EngineError)?;
+        self.logits.copy_from_slice(&s.logits);
+        if let Some(spec) = &mut self.spec {
+            spec.pending.copy_from_slice(
+                s.pending
+                    .as_ref()
+                    .ok_or_else(|| EngineError("missing Flash head snapshot".into()))?,
+            );
+            spec.rebuild(&self.ctx.tokens_u32());
+        }
+        Ok(())
     }
 }
 
@@ -688,6 +1083,222 @@ mod tests {
     use qwen4exp::sidecar::Layout;
     use std::sync::atomic::Ordering::Release;
 
+    // Tiny recurrent target. A row depends on the whole preceding path.
+    // The head deliberately guesses wrong at a configurable depth.
+    #[derive(Default)]
+    struct Tiny {
+        kv: Vec<i32>,
+        gdn: Vec<usize>,
+        head: Vec<i32>,
+        provisional: Vec<i32>,
+        miss: Option<usize>,
+        calls: usize,
+        uniform: bool,
+    }
+
+    impl Tiny {
+        fn row(&self, t: i32, state: usize) -> Vec<f32> {
+            if self.uniform {
+                return vec![0., 0.];
+            }
+            let mut row = vec![-1.; 97];
+            row[(t as usize + 1 + state) % 97] = 1.;
+            row
+        }
+        fn advance(state: usize, t: i32) -> usize {
+            (state * 3 + t as usize) % 97
+        }
+        fn truncate(&mut self, n: usize) {
+            self.kv.truncate(n);
+            self.gdn.truncate(n);
+            self.head.truncate(n);
+        }
+    }
+    impl Target for Tiny {
+        fn verify(&mut self, toks: &[i32]) -> std::result::Result<Rows, String> {
+            self.provisional = toks.to_vec();
+            let mut state = self.gdn.last().copied().unwrap_or_default();
+            let mut rows = Rows {
+                logits: Vec::new(),
+                h: Vec::new(),
+            };
+            for &t in toks {
+                rows.logits.push(self.row(t, state));
+                state = Self::advance(state, t);
+                rows.h.push(vec![state as f32; H_DIM]);
+            }
+            Ok(rows)
+        }
+        fn commit(&mut self, n: usize) -> std::result::Result<(), String> {
+            for &t in &self.provisional[..n] {
+                self.kv.push(t);
+                self.gdn.push(Self::advance(
+                    self.gdn.last().copied().unwrap_or_default(),
+                    t,
+                ));
+            }
+            Ok(())
+        }
+    }
+    impl Draft for Tiny {
+        fn propose(
+            &mut self,
+            mut t: i32,
+            k: usize,
+            _: f32,
+        ) -> std::result::Result<Vec<(i32, f32)>, String> {
+            self.calls += 1;
+            let mut state = self.gdn.last().copied().unwrap_or_default();
+            let mut out = Vec::new();
+            for i in 0..k {
+                let next = crate::sampling::argmax(&self.row(t, state)) as i32;
+                state = Self::advance(state, t);
+                t = if self.miss == Some(i) {
+                    (next + 1) % 97
+                } else {
+                    next
+                };
+                out.push((t, 0.8));
+            }
+            Ok(out)
+        }
+        fn rewind(&mut self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn catch_up(&mut self, toks: &[i32], h: &[Vec<f32>]) -> std::result::Result<(), String> {
+            self.head.extend_from_slice(toks);
+            assert_eq!(self.head, self.kv);
+            assert_eq!(h.last().unwrap()[0], *self.gdn.last().unwrap() as f32);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn flash_mtp_matches_serial_target_through_reject_and_stop() {
+        let mut spec = FlashSpec::new("test".into(), 9, true);
+        let mut target = Tiny::default();
+        let mut anchor = 3;
+        for miss in [Some(2), None, Some(0), Some(1), None] {
+            target.miss = miss;
+            let start = target.kv.len();
+            let extra = spec.cycle(&mut target, anchor, 32, None).unwrap();
+            assert_eq!(extra.len(), miss.unwrap_or(4));
+            if miss.is_none() {
+                let mut logits = vec![0.; 97];
+                spec.rewind(2, target.kv.len(), &mut logits, |k| {
+                    target.truncate(start + k);
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(logits, target.row(target.kv[start + 1], target.gdn[start]));
+            }
+            let mut serial = 3;
+            let mut state = 0;
+            for &t in &target.kv {
+                assert_eq!(serial, t);
+                serial = crate::sampling::argmax(&target.row(t, state)) as i32;
+                state = Tiny::advance(state, t);
+            }
+            assert_eq!(spec.pending[0], state as f32);
+            assert_eq!(spec.sam.as_ref().unwrap().len(), target.kv.len());
+            assert_eq!(target.head, target.kv);
+            anchor = serial as u32;
+        }
+        assert_eq!(spec.drafted, 20);
+        assert_eq!(spec.accepted, 5);
+    }
+
+    #[test]
+    fn flash_sam_streak_sampled_cap_and_prefix_isolation() {
+        let mut spec = FlashSpec::new("test".into(), 1, true);
+        let mut target = Tiny {
+            uniform: true,
+            ..Default::default()
+        };
+        // A long previous run supplies a continuation even at width 24.
+        let history = vec![0; 100];
+        spec.rebuild(&history);
+        for width in [4, 7, 15, 24] {
+            assert_eq!(spec.cycle(&mut target, 0, 32, None).unwrap().len(), width);
+        }
+        let out = spec
+            .cycle(&mut target, 0, 32, Some(&mut |_, _, p| p.unwrap_or(1)))
+            .unwrap();
+        assert_eq!(out.len(), 16);
+        assert_eq!(out[15], 1);
+        assert_eq!(target.calls, 0);
+        let before = target.kv.len();
+        let mut visited = Vec::new();
+        let rejected = spec
+            .cycle(
+                &mut target,
+                0,
+                32,
+                Some(&mut |lane, _, proposal| {
+                    visited.push(lane);
+                    assert_eq!(proposal, Some(0));
+                    u32::from(lane == 2)
+                }),
+            )
+            .unwrap();
+        assert_eq!(visited, [0, 1, 2]);
+        assert_eq!(rejected, [0, 0, 1]);
+        assert_eq!(target.kv.len(), before + 3);
+        assert_eq!(spec.sam.as_ref().unwrap().len(), history.len() + before + 3);
+        assert_eq!(spec.streak, 0);
+        spec.rebuild(&[1, 0, 1]);
+        assert!(spec.window.is_none());
+        spec.rewind(1, 3, &mut [], |_| panic!("stale window"))
+            .unwrap();
+        spec.cycle(&mut target, 0, 1, None).unwrap();
+        assert_eq!(target.calls, 1);
+        assert_eq!(spec.sam.as_ref().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn flash_sampled_point_rejection_is_seeded_and_lossless() {
+        use crate::sampling::{Sampler, SamplingParams};
+        let run = |seed| {
+            let mut spec = FlashSpec::new("test".into(), 4, false);
+            let mut target = Tiny {
+                uniform: true,
+                ..Default::default()
+            };
+            let mut sampler = Sampler::new(SamplingParams {
+                seed,
+                temperature: 0.7,
+                top_p: 1.,
+                min_p: 0.,
+                ..Default::default()
+            });
+            let mut seq = Vec::new();
+            let mut anchor = 0;
+            for _ in 0..512 {
+                let n = target.kv.len();
+                let out = spec
+                    .cycle(
+                        &mut target,
+                        anchor,
+                        4,
+                        Some(&mut |_, row, p| sampler.tree_draw(row, p)),
+                    )
+                    .unwrap();
+                assert_eq!(target.kv.len() - n, out.len());
+                assert!(out[..out.len() - 1].iter().all(|&t| t == 0));
+                if out.len() < 5 {
+                    assert_eq!(out.last(), Some(&1));
+                }
+                anchor = *out.last().unwrap();
+                seq.extend(out);
+            }
+            seq
+        };
+        let seq = run(41);
+        assert_eq!(seq, run(41));
+        assert_ne!(seq, run(42));
+        let p = seq.iter().sum::<u32>() as f64 / seq.len() as f64;
+        assert!((p - 0.5).abs() < 0.06, "uniform target: {p}");
+    }
     /// A cache of `quota` 4 KiB slots per layer over a synthetic layout; no sidecar, no IO thread.
     fn tiny_cache(quota: usize) -> Cache {
         let g = ExpertGeom {
