@@ -902,21 +902,34 @@ pub(crate) fn parse_full_with_delims(
     let mut tail = None;
     while ncalls < max_calls {
         let first = ncalls == 0;
+        // Keep p at the original suffix until the entire recovered call commits.
+        let candidate = if first {
+            p
+        } else {
+            parallel_opener(s, p).unwrap_or(p)
+        };
+        let recovering = candidate != p;
         let mut str_tail = None;
         let (st, q, call) = parse_call(
             cfg,
             s,
-            p,
-            partial,
+            candidate,
+            // Disable lenient EOF closing-tag repair during resynchronization.
+            partial || recovering,
             first && is_qwen3_coder_model,
             &mut str_tail,
         );
         match st {
             St::Ok => {
-                msg.tool_calls.push(call.unwrap());
+                let call = call.unwrap();
                 p = skip_space(s, q);
+                if msg.tool_calls.contains(&call) {
+                    continue;
+                }
+                msg.tool_calls.push(call);
                 ncalls += 1;
             }
+            St::More if !partial => break,
             St::More => {
                 if let Some(c) = call {
                     msg.tool_calls.push(c);
@@ -933,7 +946,7 @@ pub(crate) fn parse_full_with_delims(
     if msg.tool_calls.is_empty() {
         tail = content_tail;
     }
-    if !partial && cfg.lenient && p < s.len() {
+    if !partial && (cfg.lenient || ncalls > 0) && p < s.len() {
         // a call that cannot be parsed (or text after the last call): return it as text
         // instead of dropping it
         msg.content.push_str(&s[p..]);
@@ -944,6 +957,34 @@ pub(crate) fn parse_full_with_delims(
         msg.tool_calls.len()
     };
     Ok((msg, tail, complete))
+}
+
+// Only consume a short run of known formatting leaks. Never search past prose,
+// arbitrary XML, or a malformed call (which may contain examples in source code).
+fn parallel_opener(s: &str, p: usize) -> Option<usize> {
+    const MAX_GAP: usize = 256;
+    let suffix = &s[p..];
+    let end = suffix.floor_char_boundary(MAX_GAP + "<tool_call>".len());
+    let mut rest = &suffix[..end];
+    let mut offset = p;
+    while offset - p <= MAX_GAP {
+        if rest.starts_with("<tool_call>") {
+            return Some(offset);
+        }
+        let next = [
+            "</think>",
+            "</tool_call>",
+            "<tool_calls>",
+            "</tool_calls>",
+            "</function>",
+            "```",
+        ]
+        .iter()
+        .find_map(|tag| rest.strip_prefix(tag))?;
+        rest = next.trim_start_matches(is_space_char);
+        offset = p + (end - rest.len());
+    }
+    None
 }
 
 fn clear_ws_reasoning(msg: &mut ChatMsg) {

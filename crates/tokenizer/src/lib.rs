@@ -421,6 +421,16 @@ impl Tokenizer {
 
     /// `llama_tokenize(text, add_special, parse_special)`.
     pub fn encode(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<Token> {
+        self.encode_inner(text, add_special, parse_special, true)
+    }
+
+    fn encode_inner(
+        &self,
+        text: &str,
+        add_special: bool,
+        parse_special: bool,
+        memoize: bool,
+    ) -> Vec<Token> {
         let mut out = Vec::new();
         if add_special && self.add_bos {
             if let Some(b) = self.bos {
@@ -429,13 +439,14 @@ impl Tokenizer {
         }
         if !text.is_empty() {
             let mut scratch = BpeScratch::default();
+            let mut memo = BpeMemo::new(memoize && text.len() >= 2048 && self.pre != PreType::Spm);
             for (fi, frag) in self.partition(text, parse_special).into_iter().enumerate() {
                 match frag {
                     Frag::Text(s) => {
                         if self.pre == PreType::Spm {
                             self.spm(s, fi == 0 && self.add_space_prefix, &mut out);
                         } else {
-                            self.bpe(s, &mut scratch, &mut out);
+                            self.bpe(s, &mut scratch, &mut out, &mut memo);
                         }
                     }
                     Frag::Tok(t, _) => out.push(t),
@@ -471,13 +482,14 @@ impl Tokenizer {
         }
         if !text.is_empty() {
             let mut scratch = BpeScratch::default();
+            let mut memo = BpeMemo::new(text.len() >= 2048 && self.pre != PreType::Spm);
             for (fi, frag) in self.partition(text, parse_special).into_iter().enumerate() {
                 match frag {
                     Frag::Text(s) => {
                         if self.pre == PreType::Spm {
                             self.spm(s, fi == 0 && self.add_space_prefix, &mut out);
                         } else {
-                            self.bpe(s, &mut scratch, &mut out);
+                            self.bpe(s, &mut scratch, &mut out, &mut memo);
                         }
                     }
                     Frag::Tok(t, off) => {
@@ -772,7 +784,13 @@ impl Tokenizer {
     }
 
     /// Port of `llm_tokenizer_bpe_session::tokenize` for one raw-text fragment.
-    fn bpe(&self, text: &str, scratch: &mut BpeScratch, out: &mut Vec<Token>) {
+    fn bpe<'a>(
+        &self,
+        text: &'a str,
+        scratch: &mut BpeScratch,
+        out: &mut Vec<Token>,
+        memo: &mut BpeMemo<'a>,
+    ) {
         scratch.cpts.clear();
         scratch.cpts.extend(text.chars().map(|c| c as u32));
         let lens = if matches!(self.pre, PreType::MiniCpm5 | PreType::Llama3) {
@@ -781,39 +799,66 @@ impl Tokenizer {
             unicode::split_qwen(&scratch.cpts, self.pre != PreType::Qwen2)
         };
         let bmap = unicode::byte_to_cpt_table();
-        let mut start = 0usize;
+        let mut rest = text;
+        let ascii = text.is_ascii();
+        let mut start = 0;
         for len in lens {
-            scratch.word.clear();
-            scratch.syms.clear();
-            let mut b = [0u8; 4];
-            for &c in &scratch.cpts[start..start + len] {
-                for &x in char::from_u32(c).unwrap().encode_utf8(&mut b).as_bytes() {
-                    let ch = bmap[x as usize];
-                    let w_off = scratch.word.len();
-                    scratch.word.push(ch);
-                    let sym_idx = scratch.syms.len() as i32;
-                    scratch.syms.push(BpeSym {
-                        prev: sym_idx - 1,
-                        next: -1,
-                        start: w_off,
-                        n: ch.len_utf8(),
-                        id: self.byte_tok_id[x as usize],
-                    });
-                }
-            }
+            let bytes = if ascii {
+                len
+            } else {
+                scratch.cpts[start..start + len]
+                    .iter()
+                    .map(|&c| char::from_u32(c).unwrap().len_utf8())
+                    .sum()
+            };
             start += len;
-            // Qwen4 and MiniCPM5 set ignore_merges = true: prefer a complete pre-token
-            // already in the vocabulary over running BPE merges.
-            if matches!(
-                self.pre,
-                PreType::Qwen4 | PreType::MiniCpm5 | PreType::Llama3
-            ) {
-                if let Some(&id) = self.token_to_id.get(&scratch.word) {
-                    out.push(id);
+            let (word, next) = rest.split_at(bytes);
+            rest = next;
+            let key = word.as_bytes();
+            let slot = memo.slot(key);
+            if let Some(i) = slot {
+                let entry = &memo.0[i];
+                if entry.key == key {
+                    out.extend_from_within(entry.start..entry.end);
                     continue;
                 }
             }
-            self.bpe_word(scratch, out);
+            let before = out.len();
+            scratch.word.clear();
+            scratch.syms.clear();
+            for &x in key {
+                let ch = bmap[x as usize];
+                let w_off = scratch.word.len();
+                scratch.word.push(ch);
+                let sym_idx = scratch.syms.len() as i32;
+                scratch.syms.push(BpeSym {
+                    prev: sym_idx - 1,
+                    next: -1,
+                    start: w_off,
+                    n: ch.len_utf8(),
+                    id: self.byte_tok_id[x as usize],
+                });
+            }
+            // Qwen4 and MiniCPM5 set ignore_merges = true: prefer a complete pre-token
+            // already in the vocabulary over running BPE merges.
+            let whole = matches!(
+                self.pre,
+                PreType::Qwen4 | PreType::MiniCpm5 | PreType::Llama3
+            )
+            .then(|| self.token_to_id.get(&scratch.word))
+            .flatten();
+            if let Some(&id) = whole {
+                out.push(id);
+            } else {
+                self.bpe_word(scratch, out);
+            }
+            if let Some(i) = slot {
+                memo.0[i] = MemoEntry {
+                    key,
+                    start: before,
+                    end: out.len(),
+                };
+            }
         }
     }
 
@@ -990,6 +1035,36 @@ struct BpeSym {
     start: usize,
     n: usize,
     id: u32,
+}
+
+// Borrow the immutable input and index the append-only output. No owned keys or ID lists.
+#[derive(Clone, Default)]
+struct MemoEntry<'a> {
+    key: &'a [u8],
+    start: usize,
+    end: usize,
+}
+
+struct BpeMemo<'a>(Vec<MemoEntry<'a>>);
+impl BpeMemo<'_> {
+    const SLOTS: usize = 4096;
+    fn new(enabled: bool) -> Self {
+        Self(vec![
+            MemoEntry::default();
+            if enabled { Self::SLOTS } else { 0 }
+        ])
+    }
+
+    fn slot(&self, key: &[u8]) -> Option<usize> {
+        if self.0.is_empty() {
+            return None;
+        }
+        // Hash only selects a slot. Even adversarial collisions just replace an entry.
+        let hash = key
+            .iter()
+            .fold(0u32, |h, &b| h.wrapping_mul(257).wrapping_add(u32::from(b)));
+        Some(hash.wrapping_mul(0x9e3779b9) as usize >> 20)
+    }
 }
 
 #[derive(Default)]

@@ -640,6 +640,8 @@ pub struct Worker<E: Engine> {
     /// [`Worker::plan_restore`]; defaults from the v0.1.2 Qwen 82K gate (78,876 positions in
     /// 1.95 s, 82,716 in 2.66 s at 20,480 B/position)
     pub restore_bps: (f64, f64),
+    /// Estimate from substantial local prefills, starting at 500 tokens/s.
+    prefill_ms_per_token: f64,
     /// disk restores attempted (tests: one per request)
     pub restores: u64,
     /// the legacy disk stores (prefix store, session cache) while the disk budget is 0: off
@@ -1364,6 +1366,7 @@ impl<E: Engine> Worker<E> {
                 .unwrap_or(false),
             turbo_skip_moe: turbo_skip_moe_keep_pct(),
             restore_bps: (0.83e9, 0.64e9),
+            prefill_ms_per_token: 2.0,
             restores: 0,
         }
     }
@@ -1646,7 +1649,7 @@ impl<E: Engine> Worker<E> {
     /// gives) are listed. Pure: no engine or store state changes.
     #[cfg(test)]
     pub(crate) fn plan_restore(&self, prompt: &[Token], n_cached: usize) -> Vec<RestoreSrc> {
-        self.plan_restore_with_state(prompt, n_cached).0
+        self.plan_restore_with_state(prompt, n_cached, None).0
     }
 
     /// Like [`Worker::plan_restore`], also returning the already-computed `StateStore::lookup`
@@ -1656,6 +1659,7 @@ impl<E: Engine> Worker<E> {
         &self,
         prompt: &[Token],
         n_cached: usize,
+        agent: Option<(&GenParams, f64)>,
     ) -> (Vec<RestoreSrc>, Option<crate::state_store::Plan>) {
         let lim = prompt.len() - 1;
         let rb = self.engine.kv_row_bytes().max(1) as f64;
@@ -1669,9 +1673,18 @@ impl<E: Engine> Worker<E> {
             .filter(|s| s.budget > 0 && self.engine.kv_row_bytes() > 0)
         {
             if let Some(pl) = st.lookup(prompt, lim, n_cached) {
+                let shared = if agent.is_some() {
+                    self.cache.shared_strict_rows(&pl.blocks)
+                } else {
+                    0
+                };
                 c.push((
                     pl.snap.pos,
-                    restore(pl.snap.pos, pl.snap.bytes, self.restore_bps.0),
+                    restore(
+                        pl.snap.pos.saturating_sub(shared),
+                        pl.snap.bytes,
+                        self.restore_bps.0,
+                    ),
                     0,
                     RestoreSrc::State,
                 ));
@@ -1687,6 +1700,31 @@ impl<E: Engine> Worker<E> {
                 .filter(|&p| p > n_cached)
             {
                 c.push((pos, restore(pos, 0, self.restore_bps.1), rank, src));
+            }
+        }
+        // An exact decoded continuation has priority over re-prefill (restart
+        // identity). Price only replayable agent boundaries, against the best
+        // taint-clamped live/parked option, before mutating either tier.
+        if let Some((p, ram_ms)) = agent {
+            let replayable = c.iter().all(|&(pos, _, _, src)| match src {
+                RestoreSrc::Session => false,
+                RestoreSrc::Prefix => p.first_user.is_some_and(|end| pos <= end),
+                RestoreSrc::State => state_plan.as_ref().is_some_and(|pl| {
+                    matches!(pl.snap.class.as_str(), "turn" | "anchor" | "query" | "cut")
+                        && (p.msg_starts.binary_search(&pos).is_ok() || p.first_user == Some(pos))
+                }),
+            });
+            if replayable {
+                let savings = |pos: usize, io: f64| {
+                    (pos - n_cached) as f64 * self.prefill_ms_per_token + ram_ms - io
+                };
+                c.retain(|&(pos, io, _, _)| savings(pos, io) > 0.0);
+                c.sort_by(|a, b| {
+                    savings(b.0, b.1)
+                        .total_cmp(&savings(a.0, a.1))
+                        .then(a.2.cmp(&b.2))
+                });
+                return (c.into_iter().map(|x| x.3).collect(), state_plan);
             }
         }
         c.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));
@@ -2942,7 +2980,25 @@ impl<E: Engine> Worker<E> {
         let pre_think = self.cache.max_pre > 0;
         let u = self.ubatch.max(1);
         let align = |limit| p.prefill_rewind(limit, prompt.len(), u, msg_split, pre_think);
-        let mut n_cached = if p.cache_prompt
+        let mut n_cached = if p.cache_prompt && !p.ephemeral && !p.tool_starts.is_empty() {
+            let ram = self.cache.ram_plan(
+                &self.engine,
+                prompt,
+                reuse,
+                align,
+                Some((self.prefill_ms_per_token, &p.msg_starts)),
+            );
+            let plan = self.plan_restore_with_state(prompt, ram.pos(), Some((p, ram.restore_ms)));
+            let disk = !plan.0.is_empty();
+            pre_plan = Some(plan);
+            if disk {
+                self.cache.park_for_cow_restore(&mut self.engine)?;
+                deferred_reset = true;
+                0
+            } else {
+                self.cache.prepare_planned(&mut self.engine, ram)?
+            }
+        } else if p.cache_prompt
             && self.engine.kv_row_bytes() > 0
             && self.states.as_ref().is_some_and(|s| s.budget > 0)
             && self
@@ -2950,7 +3006,7 @@ impl<E: Engine> Worker<E> {
                 .would_reset_live_with_taint(&self.engine, prompt, reuse)
         {
             let live_hex = self.cache.live_blocks_hex(self.engine.n_past());
-            let (order, sp) = self.plan_restore_with_state(prompt, 0);
+            let (order, sp) = self.plan_restore_with_state(prompt, 0, None);
             let cow_shared = order.first() == Some(&RestoreSrc::State)
                 && sp.as_ref().is_some_and(|pl| {
                     live_hex
@@ -2994,7 +3050,7 @@ impl<E: Engine> Worker<E> {
             // failed restore falls back to the next candidate.
             let (order, mut state_plan) = pre_plan
                 .take()
-                .unwrap_or_else(|| self.plan_restore_with_state(prompt, n_cached));
+                .unwrap_or_else(|| self.plan_restore_with_state(prompt, n_cached, None));
             for src in order {
                 let before = n_cached;
                 n_cached = match src {
@@ -3810,6 +3866,13 @@ impl<E: Engine> Worker<E> {
             logits
         };
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let fresh = n.saturating_sub(n_cached);
+        if !p.ephemeral && fresh >= 256 {
+            let sample = (prompt_ms - self.req_restore_ms) / fresh as f64;
+            if sample > 0.0 {
+                self.prefill_ms_per_token = self.prefill_ms_per_token * 0.75 + sample * 0.25;
+            }
+        }
         // v0.2.0 H6 (`max_tokens: 0`): prefill only. The prompt is in the state (and checkpointed at
         // the end below); nothing is sampled or decoded, no token is generated, the reply is empty
         // with stop = length (the limit of 0 tokens).

@@ -3365,3 +3365,67 @@ async fn minicpm_control_tokens_reach_both_openai_apis() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovered_parallel_calls_are_emitted_once_per_wire() {
+    let second = CALL[CALL.find("<tool_call>").unwrap()..].replace("/tmp/a", "/tmp/β");
+    let output = format!("{CALL}</think>\n{second}</think>{second}");
+    let tool = serde_json::from_str::<Json>(TOOLS).unwrap()[0].clone();
+    let params = &tool["function"]["parameters"];
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/responses"] {
+        let st = crate::tests_state_v013::srv(false, &[&output], None);
+        let mut body = json!({"model":"synth","temperature":0,"stream":true,"max_tokens":1024,"messages":[{"role":"user","content":"read both"}],"tools":[tool]});
+        match path {
+            "/v1/messages" => body["tools"] = json!([{"name":"read_file","input_schema":params}]),
+            "/v1/responses" => {
+                body = json!({"model":"synth","input":"read both","temperature":0,"stream":true,"tools":[{"type":"function","name":"read_file","parameters":params}]})
+            }
+            _ => {}
+        }
+        let (code, j, frames) = call(&st, "POST", path, body).await;
+        assert_eq!(code, 200, "{path} {j}");
+        let wire = frames.concat();
+        let mut ids = vec![];
+        let mut args = String::new();
+        for data in wire
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .filter(|d| *d != "[DONE]")
+        {
+            let v: Json = serde_json::from_str(data).unwrap();
+            match path {
+                "/v1/messages" => {
+                    if v["content_block"]["type"] == "tool_use" {
+                        ids.push(v["content_block"]["id"].clone());
+                    }
+                    args.push_str(v["delta"]["partial_json"].as_str().unwrap_or_default());
+                }
+                "/v1/responses" => {
+                    if v["type"] == "response.output_item.added"
+                        && v["item"]["type"] == "function_call"
+                    {
+                        ids.push(v["item"]["call_id"].clone());
+                    }
+                    if v["type"] == "response.function_call_arguments.delta" {
+                        args.push_str(v["delta"].as_str().unwrap());
+                    }
+                }
+                _ => {
+                    if let Some(calls) = v["choices"][0]["delta"]["tool_calls"].as_array() {
+                        for c in calls {
+                            if c["id"].is_string() {
+                                ids.push(c["id"].clone());
+                            }
+                            args.push_str(c["function"]["arguments"].as_str().unwrap_or_default());
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(ids.len(), 2, "{path} {wire}");
+        assert_ne!(ids[0], ids[1]);
+        for file in ["/tmp/a", "/tmp/β"] {
+            assert_eq!(args.matches(file).count(), 1, "{path} {wire}");
+        }
+    }
+}

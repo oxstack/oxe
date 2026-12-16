@@ -706,3 +706,86 @@ fn single_pass_partition_and_bpe_scratch_microbench() {
         "expected >=1.5x full encode speedup, got {enc_speedup:.2}x (old={old_enc:?}, new={new_enc:?})"
     );
 }
+
+#[test]
+fn memo_exact_across_fragments_and_fixtures() {
+    assert_eq!(
+        std::mem::size_of::<MemoEntry>() * BpeMemo::SLOTS,
+        128 * 1024
+    );
+    assert_eq!(BpeMemo::new(false).0.capacity(), 0);
+    let mut vocab: Vec<_> = unicode::byte_to_cpt_table()
+        .iter()
+        .map(|c| Meta::Str(c.to_string()))
+        .collect();
+    vocab.extend(["ab", "abc", "<|im_start|>"].map(|s| Meta::Str(s.into())));
+    let mut tok = load().unwrap_or_else(|| {
+        Tokenizer::from_metadata(&HashMap::from([
+            ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
+            ("tokenizer.ggml.pre".into(), Meta::Str("qwen35".into())),
+            ("tokenizer.ggml.tokens".into(), Meta::Array(vocab)),
+            (
+                "tokenizer.ggml.merges".into(),
+                Meta::Array(vec![Meta::Str("a b".into())]),
+            ),
+        ]))
+        .unwrap()
+    });
+    let mut text =
+        "abc aba 🧑🏽‍💻 e\u{301} 波\n<|im_start|>user\n## Test\n```rs\nfn f() {}\n```\n".repeat(64);
+    for line in include_str!("../tests/fixtures/qwen35_llama_tokenize.jsonl").lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        text.push_str(v["text"].as_str().unwrap());
+        text.push('\n');
+    }
+    for pre in [
+        PreType::Qwen2,
+        PreType::Qwen35,
+        PreType::Qwen4,
+        PreType::MiniCpm5,
+        PreType::Llama3,
+    ] {
+        tok.pre = pre;
+        for sp in [true, false] {
+            let plain = tok.encode_inner(&text, sp, sp, false);
+            assert_eq!(tok.encode(&text, sp, sp), plain);
+            assert_eq!(tok.encode_cuts(&text, sp, sp, &[0, 2048]).0, plain);
+        }
+    }
+}
+
+#[test]
+#[ignore = "release microbenchmark requires OXE_TOKENIZER_GGUF"]
+fn memo_bench() {
+    let tok = load().expect("supply a BPE vocabulary");
+    for size in [32768usize, 131072] {
+        let src = include_str!("lib.rs");
+        let unit = tok.encode(src, false, false);
+        let ids = unit.repeat(size.div_ceil(unit.len()));
+        let input = tok.decode(&ids[..size], true);
+        let input = input.as_str();
+        let expected = tok.encode_inner(input, false, false, false);
+        assert_eq!(expected.len(), size);
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..21 {
+            for i in [round % 2, 1 - round % 2] {
+                let now = std::time::Instant::now();
+                let ids = tok.encode_inner(input, false, false, i == 1);
+                times[i].push(now.elapsed().as_micros());
+                assert_eq!(ids, expected);
+            }
+        }
+        for t in &mut times {
+            t.sort_unstable();
+        }
+        eprintln!(
+            "{:?} {} bytes {} tokens: {} -> {} us ({:.2}x)",
+            tok.pre,
+            input.len(),
+            expected.len(),
+            times[0][10],
+            times[1][10],
+            times[0][10] as f64 / times[1][10] as f64
+        );
+    }
+}
