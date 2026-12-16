@@ -97,6 +97,75 @@ async fn affine_transactions_and_isolation() -> Result<()> {
 
 #[cfg(target_arch = "aarch64")]
 #[test]
+fn gguf_target_checks_draft_token_ids_across_formats() -> Result<()> {
+    use oxe_mesh::real::EdgeDraft;
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("oxe-mesh-draft-{}", std::process::id()));
+    testkit::mlx_fixture(&dir, "qwen2", 4, true);
+    let path = dir.join("target.gguf");
+    testkit::transformer_fixture(&path, "llama", false, false, false);
+    let target = ModelStage::open(&path, 0..1, false)?;
+
+    // Export the fixture's SPM vocabulary to HF, keeping the MLX weights.
+    let t = tokenizer::Tokenizer::from_gguf(&path)?;
+    let cfg = dir.join("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&cfg)?)?;
+    config["max_position_embeddings"] = CONTEXT.into();
+    config["bos_token_id"] = json!(t.bos);
+    config["eos_token_id"] = json!(t.eos);
+    fs::write(&cfg, config.to_string())?;
+    let mut vocab = serde_json::Map::new();
+    for id in 0..64 {
+        vocab.insert(t.token_text(id).unwrap().into(), json!(id));
+    }
+    let specials = (0..3)
+        .map(|id| {
+            json!({
+                "id": id, "content": t.token_text(id), "special": true
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut hf = json!({
+        "model": {"type": "BPE", "vocab": vocab, "merges": []},
+        "added_tokens": specials
+    });
+    let file = dir.join("tokenizer.json");
+    fs::write(&file, hf.to_string())?;
+    let other = dir.join("draft.gguf");
+    testkit::transformer_fixture(&other, "qwen2", false, false, false);
+    let other_stage = ModelStage::open(&other, 0..1, false)?;
+    assert_ne!(target.fingerprint(), other_stage.fingerprint());
+    drop(other_stage);
+    for draft in [dir.as_path(), other.as_path()] {
+        let mut edge = EdgeDraft::open(draft, &target)?;
+        edge.prefill(&[4; 17])?;
+        let proposal = edge.propose(17, 5, 2)?;
+        edge.commit(17, &proposal, 1)?;
+        assert_eq!(edge.propose(18, 6, 1)?.len(), 2);
+    }
+    let mlx = ModelStage::open(&dir, 0..1, false)?;
+    EdgeDraft::open(&other, &mlx)?;
+
+    config["eos_token_id"] = json!(1);
+    fs::write(&cfg, config.to_string())?;
+    assert!(EdgeDraft::open(&dir, &target).is_err());
+    config["eos_token_id"] = json!(t.eos);
+    fs::write(&cfg, config.to_string())?;
+
+    let vocab = hf["model"]["vocab"].as_object_mut().unwrap();
+    let id = vocab.remove("a").unwrap();
+    vocab.insert("!".into(), id);
+    fs::write(file, hf.to_string())?;
+    let error = EdgeDraft::open(&dir, &target)
+        .err()
+        .expect("changed token accepted");
+    assert_eq!(error.to_string(), "draft tokenizer mismatch");
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
 fn gguf_physical_ranges_and_replay() -> Result<()> {
     use model::{engine::GgufWeights, mlx::LayerRange};
     let dir = std::env::temp_dir().join(format!("oxe-gguf-shards-{}", std::process::id()));

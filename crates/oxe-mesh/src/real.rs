@@ -63,7 +63,9 @@ pub struct ModelStage {
     passes: usize,
     memory: Memory,
     fingerprint: String,
-    tokenizer: String,
+    prepare_tokenizer: String,
+    // Token-ID-only runs can use checkpoints without a supported tokenizer.
+    tokenizer: Result<TokenizerIdentity>,
     greedy: bool,
 }
 pub fn is_gguf(path: &Path) -> bool {
@@ -76,6 +78,47 @@ fn digest(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
+}
+#[derive(PartialEq, Eq)]
+struct TokenizerIdentity {
+    vocab: usize,
+    digest: [u8; 32],
+}
+
+// Drafts consume target IDs directly. Hash the ordered vocabulary, independent
+// of checkpoint weights, chat templates, JSON serialization and merge ranks.
+fn tokenizer_identity(path: &Path) -> Result<TokenizerIdentity> {
+    use tokenizer::{attr, PreType, Tokenizer};
+    let t = Tokenizer::from_gguf(path)?;
+    let vocab = t.n_vocab();
+    let mut hash = Sha256::new();
+    let count = u32::try_from(vocab)?;
+    hash.update(count.to_le_bytes());
+    // SPM and byte-level BPE decode the same spelling differently.
+    hash.update([
+        (t.pre_type() == PreType::Spm) as u8,
+        t.add_bos as u8,
+        t.add_eos as u8,
+    ]);
+    for special in [t.bos, t.eos, t.eot, t.pad] {
+        hash.update(special.unwrap_or(u32::MAX).to_le_bytes());
+    }
+    for id in 0..count {
+        let text = t.token_text(id).ok_or("missing token")?;
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text.as_bytes());
+        // HF represents GGUF unknown tokens as added special tokens.
+        let kind = match t.token_attr(id) {
+            attr::UNKNOWN => attr::CONTROL,
+            other => other,
+        };
+        hash.update(kind.to_le_bytes());
+        hash.update([t.is_eog(id) as u8]);
+    }
+    Ok(TokenizerIdentity {
+        vocab,
+        digest: hash.finalize().into(),
+    })
 }
 pub fn layer_count(path: &Path) -> Result<usize> {
     if is_gguf(path) {
@@ -92,8 +135,15 @@ pub fn layer_count(path: &Path) -> Result<usize> {
 impl ModelStage {
     pub fn open(path: &Path, layers: Range<usize>, greedy: bool) -> Result<Self> {
         let range = LayerRange::new(layers.start, layers.end, layer_count(path)?);
+        // Only the driver needs to interpret token IDs. Workers authenticate
+        // the original checkpoint bytes without expanding the vocabulary.
+        let tokenizer = if range.has_embed {
+            tokenizer_identity(path)
+        } else {
+            Err("edge draft requires an embedding stage".into())
+        };
         if is_gguf(path) {
-            return Self::gguf(path, range, greedy);
+            return Self::gguf(path, range, greedy, tokenizer);
         }
         let shard = LayerShard::open(path, range, CONTEXT)?;
         if wire::frame_rows(shard.width()) < 16 || wire::frame_rows(shard.vocab()) == 0 {
@@ -111,7 +161,7 @@ impl ModelStage {
             hash.update(t.data);
         }
         let fingerprint = format!("{:x}", hash.finalize());
-        let tokenizer = digest(&path.join("tokenizer.json"))?;
+        let prepare_tokenizer = digest(&path.join("tokenizer.json"))?;
         let s = &shard;
         let memory = Memory {
             layers: s.range().start..s.range().end,
@@ -127,13 +177,19 @@ impl ModelStage {
             range,
             passes: 1,
             memory,
-            backend: Backend::Mlx(Box::new(shard)),
             fingerprint,
+            prepare_tokenizer,
             tokenizer,
+            backend: Backend::Mlx(Box::new(shard)),
             greedy,
         })
     }
-    fn gguf(path: &Path, range: LayerRange, greedy: bool) -> Result<Self> {
+    fn gguf(
+        path: &Path,
+        range: LayerRange,
+        greedy: bool,
+        tokenizer: Result<TokenizerIdentity>,
+    ) -> Result<Self> {
         use std::sync::mpsc::sync_channel;
         let path = path.to_owned();
         let (init, ready) = sync_channel(0);
@@ -179,9 +235,9 @@ impl ModelStage {
                         &mut hash,
                     )?;
                     hash.update(stage.weights().info.model_sha256.as_bytes());
-                    let tokenizer = format!("{:x}", hash.finalize());
+                    let checkpoint = format!("{:x}", hash.finalize());
                     let mut hash = Sha256::new();
-                    hash.update(tokenizer.as_bytes());
+                    hash.update(checkpoint.as_bytes());
                     hash.update(serde_json::to_vec(&memory.layers)?);
                     let mut packed = std::fs::File::open(&stage.weights().info.cache_path)?;
                     std::io::Seek::seek(
@@ -201,7 +257,7 @@ impl ModelStage {
                         stage.total(),
                         passes,
                         memory,
-                        tokenizer,
+                        checkpoint,
                         fingerprint,
                     )))
                     .map_err(|_| "stage dropped")?;
@@ -224,7 +280,8 @@ impl ModelStage {
                     let _ = init.send(Err(e));
                 }
             })?;
-        let (width, vocab, total, passes, memory, tokenizer, fingerprint) = ready.recv()??;
+        let (width, vocab, total, passes, memory, prepare_tokenizer, fingerprint) =
+            ready.recv()??;
         Ok(Self {
             backend: Backend::Gguf(GgufWorker { tx, rx, pos: 0 }),
             range,
@@ -233,6 +290,7 @@ impl ModelStage {
             vocab,
             passes,
             memory,
+            prepare_tokenizer,
             tokenizer,
             fingerprint,
             greedy,
@@ -337,7 +395,7 @@ impl Worker for ModelStage {
         Plan {
             version: 2,
             model: self.fingerprint.clone(),
-            tokenizer: self.tokenizer.clone(),
+            tokenizer: self.prepare_tokenizer.clone(),
             layers,
             context: CONTEXT,
             strict: true,
@@ -529,47 +587,89 @@ impl ModelMesh {
 /// Optional edge model. Its logits only propose tokens. The target always
 /// supplies the first mismatch and the bonus token after a fully accepted draft.
 pub struct EdgeDraft {
-    model: model::mlx::Model,
-    cache: model::mlx::Cache,
+    backend: DraftBackend,
+}
+enum DraftBackend {
+    Mlx(Box<model::mlx::Model>, model::mlx::Cache),
+    Gguf(Box<ModelStage>),
 }
 impl EdgeDraft {
     pub fn open(path: &Path, target: &ModelStage) -> Result<Self> {
-        if digest(&path.join("tokenizer.json"))? != target.tokenizer {
+        let identity = target.tokenizer.as_ref().map_err(|e| e.to_string())?;
+        let draft = tokenizer_identity(path)?;
+        if draft != *identity || draft.vocab != target.vocab {
             return Err("draft tokenizer mismatch".into());
         }
-        let model = model::mlx::Model::open(path)?;
-        if model.desc.n_vocab != target.vocab {
-            return Err("draft vocabulary mismatch".into());
+        let backend = if is_gguf(path) {
+            let total = layer_count(path)?;
+            let range = LayerRange::new(0, total, total);
+            let stage = ModelStage::gguf(path, range, false, Ok(draft))?;
+            if stage.vocab != target.vocab {
+                return Err("draft vocabulary mismatch".into());
+            }
+            DraftBackend::Gguf(Box::new(stage))
+        } else {
+            let model = model::mlx::Model::open(path)?;
+            if model.desc.n_vocab != target.vocab {
+                return Err("draft vocabulary mismatch".into());
+            }
+            let cache = model.cache(CONTEXT)?;
+            DraftBackend::Mlx(Box::new(model), cache)
+        };
+        Ok(Self { backend })
+    }
+    fn pos(&self) -> usize {
+        match &self.backend {
+            DraftBackend::Mlx(_, cache) => cache.len(),
+            DraftBackend::Gguf(stage) => stage.pos(),
         }
-        let cache = model.cache(CONTEXT)?;
-        Ok(Self { model, cache })
+    }
+    fn rewind(&mut self, pos: usize) -> Result<()> {
+        match &mut self.backend {
+            DraftBackend::Mlx(_, cache) => Ok(cache.rewind(pos)?),
+            DraftBackend::Gguf(stage) => stage.rewind(pos),
+        }
+    }
+    fn forward(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        match &mut self.backend {
+            DraftBackend::Mlx(model, cache) => Ok(model.forward(cache, ids)?),
+            DraftBackend::Gguf(stage) => stage.tokens(ids),
+        }
     }
     pub fn prefill(&mut self, prompt: &[u32]) -> Result<()> {
-        self.cache.rewind(0)?;
-        self.model.forward(&mut self.cache, prompt)?;
+        if prompt.is_empty() || prompt.len() > CONTEXT {
+            return Err("invalid draft prompt length".into());
+        }
+        self.rewind(0)?;
+        let batch = match self.backend {
+            DraftBackend::Mlx(..) => CONTEXT,
+            DraftBackend::Gguf(_) => 16,
+        };
+        for chunk in prompt.chunks(batch) {
+            self.forward(chunk)?;
+        }
         Ok(())
     }
     pub fn propose(&mut self, base: usize, seed: u32, k: usize) -> Result<Vec<u32>> {
-        if self.cache.len() != base || k > 15 || k >= CONTEXT - base {
+        if self.pos() != base || k > 15 || k >= CONTEXT - base {
             return Err("invalid draft position or width".into());
         }
         let mut input = vec![seed];
         for i in 0..k {
-            let logits = self.model.forward(&mut self.cache, &input[i..])?;
+            let logits = self.forward(&input[i..])?;
             input.push(winner(&logits));
         }
         Ok(input)
     }
     pub fn commit(&mut self, base: usize, input: &[u32], n: usize) -> Result<()> {
-        if !(1..=input.len()).contains(&n)
-            || base.checked_add(input.len() - 1) != Some(self.cache.len())
+        if !(1..=input.len()).contains(&n) || base.checked_add(input.len() - 1) != Some(self.pos())
         {
             return Err("invalid draft commit".into());
         }
         if n == input.len() {
-            self.model.forward(&mut self.cache, &input[n - 1..])?;
+            self.forward(&input[n - 1..])?;
         } else {
-            self.cache.rewind(base + n)?;
+            self.rewind(base + n)?;
         }
         Ok(())
     }
