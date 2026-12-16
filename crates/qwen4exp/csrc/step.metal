@@ -1,12 +1,12 @@
 // The same SIMD reduction order at every width is essential for replay.
-template<uint W, uint Q>
+template<uint W, uint Q, uint Outputs=0>
 kernel void step_mm(device const uchar *w,device const float4 *x,device float *y,
                     constant uint3 &dims,uint2 p [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]]) {
     uint first=p.y*W, width=dims.x/4;
     // Adjacent quantized outputs reuse each activation. Keep the lane's K
     // sequence and the half rounding of unpack4 identical at every width.
-    constexpr uint N=Q==8 ? (W<=4 ? 4 : 2) : Q==6 && W<=8 ? 2 : 1;
+    constexpr uint N=Outputs ? Outputs : Q==8 ? (W<=4 ? 4 : 2) : Q==6 && W<=8 ? 2 : 1;
     float sums[N][W]={};
     for(uint j=lane;j<width;j+=32) {
         float4 a[N];
@@ -33,8 +33,40 @@ WIDTHS(8)
 WIDTHS(17)
 WIDTHS(6)
 MM(25,6)
+// The 8192 -> 256 hyperconnection and 2048 -> 512 K/V
+// projections need more independent groups than a four-output tile gives.
+#define SMALL(W) template [[host_name("step_small_" #W)]] kernel void step_mm<W,8,1>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
+SMALL(1) SMALL(2) SMALL(4) SMALL(8) SMALL(13)
+#undef SMALL
 #undef WIDTHS
 #undef MM
+
+// One SIMD group per shared channel. Both projections consume the same
+// FP32 input, and only the activated product goes to device memory.
+template<uint W>
+kernel void step_shared(device const uchar *gate,device const uchar *up,
+                        device const float4 *x,device float *out,constant uint &rows,
+                        uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint first=p.y*W;
+    float g[W]={},u[W]={};
+    for(uint j=lane;j<512;j+=32) {
+        float4 a=float4(unpack4(gate,8,p.x,j*4,2048));
+        float4 b=float4(unpack4(up,8,p.x,j*4,2048));
+        #pragma unroll
+        for(uint t=0;t<W;++t) if(first+t<rows) {
+            float4 v=x[(first+t)*512+j];
+            g[t]+=dot(a,v);
+            u[t]+=dot(b,v);
+        }
+    }
+    for(uint t=0;t<W;++t) if(first+t<rows) {
+        float v=simd_sum(g[t]),z=simd_sum(u[t]);
+        if(!lane) out[(first+t)*512+p.x]=v*logistic(v)*z;
+    }
+}
+#define SHARED(W) template [[host_name("step_shared_" #W)]] kernel void step_shared<W>(device const uchar *,device const uchar *,device const float4 *,device float *,constant uint &,uint2,uint);
+SHARED(1) SHARED(2) SHARED(4) SHARED(8) SHARED(13)
+#undef SHARED
 
 kernel void step_post_norm(device float4 *res, device const float4 *out,
                            device const float *inject, device const float4 *gamma,
@@ -95,6 +127,25 @@ kernel void step_expert(device const uchar *arena, device const float4 *x,device
     uint count=tile->count;
     if(!count) return;
     auto w=arena+tile->offset+(down ? 2*bytes : 0);
+    // A singleton needs neither the route loop nor a four-route register tile.
+    if(count==1) {
+        uint route=tile->route[0];
+        float2 g=0,u=0;
+        for(uint j=lane;j<width/4;j+=32) {
+            float4 v=x[(down ? route : route/8)*(width/4)+j];
+            for(uint r=0;r<2;++r) {
+                g[r]+=dot(float4(unpack4(w,Q,2*p.x+r,j*4,width)),v);
+                if(!down) u[r]+=dot(float4(unpack4(w+bytes,Q,2*p.x+r,j*4,width)),v);
+            }
+        }
+        g=simd_sum(g);
+        if(!down) {
+            u=simd_sum(u);
+            for(uint r=0;r<2;++r) g[r]=g[r]*logistic(g[r])*u[r];
+        }
+        if(!lane) *(device float2 *)(out+route*(down ? 2048 : 512)+2*p.x)=g;
+        return;
+    }
     // Two adjacent output channels share each activation. The first
     // route is always present. Resolve route IDs before the K loop.
     for(uint first=0;first<count;first+=4) {
