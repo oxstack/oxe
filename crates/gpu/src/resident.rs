@@ -1156,7 +1156,8 @@ impl Resident {
     /// Optional numerical ablation on the empty Nanbeige target. Round
     /// activations and/or attention operands before the FP32 GPU dots.
     pub fn round_inputs(&mut self, activations: bool, attention: bool) -> Result<()> {
-        if self.vocab != 166144
+        if self.gpu.options.fp16_kv
+            || self.vocab != 166144
             || self.gpu.width != 32
             || self.submits != 0
             || self.profile

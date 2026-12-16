@@ -1,4 +1,5 @@
 //! Isolated GPU benchmark. Never attaches approximate state to a strict Engine.
+use model::dflash::DFlash2Model;
 use model::engine::{Engine, EngineConfig, EngineOptions};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,6 +13,11 @@ fn hash(ids: &[u32]) -> String {
         h.update(id.to_le_bytes());
     }
     format!("{:x}", h.finalize())
+}
+fn record(digest: &mut Sha256, row: &[f32]) {
+    for x in row {
+        digest.update(x.to_le_bytes());
+    }
 }
 fn best(x: &[f32]) -> u32 {
     x.iter()
@@ -75,15 +81,17 @@ fn cpu(
     );
     Ok((ids, logits))
 }
-// Benchmark only. Greedy decisions use the approximate GPU target and
-// never advance an Engine or export a prefix.
-fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> Result<()> {
+fn load_draft<'a>(
+    file: &'a gguf::Gguf,
+    path: &Path,
+    draft_path: &Path,
+    ctx: usize,
+) -> Result<(
+    sched::Pool,
+    DFlash2Model,
+    impl Fn(u32, &mut [f32]) -> std::result::Result<(), String> + 'a,
+)> {
     use kernels_sys::QType;
-    use model::dflash::DFlash2Model;
-    if prompt.len() > 64 || steps == 0 {
-        return Err("expected up to 64 prompt IDs and nonzero steps".into());
-    }
-    let file = gguf::Gguf::open(path)?;
     let t = file
         .header
         .tensor("token_embd.weight")
@@ -98,7 +106,7 @@ fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> 
         _ => return Err("unsupported embedding".into()),
     };
     let data = file.tensor_data(t);
-    let embed = |id: u32, out: &mut [f32]| -> std::result::Result<(), String> {
+    let embed = move |id: u32, out: &mut [f32]| -> std::result::Result<(), String> {
         if id >= 166144 || out.len() != 3072 {
             return Err("invalid embedding".into());
         }
@@ -113,23 +121,35 @@ fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> 
     };
     let pool =
         sched::Pool::new(&[7, 6, 5, 4], Duration::from_micros(50)).map_err(|e| e.to_string())?;
-    let mut draft = DFlash2Model::load_with_ctx(
+    let draft = DFlash2Model::load_with_ctx(
         draft_path,
         path,
         44,
         3072,
         166144,
-        Some(512),
+        Some(ctx),
         4,
         false,
         embed,
     )?;
-    if !matches!(draft.vocab_mode,model::dflash::DFlash2Vocab::Static(n) if n<166144) {
+    if !matches!(draft.vocab_mode,model::dflash::DFlash2Vocab::Static(n) if (1..166144).contains(&n))
+    {
         return Err("the resident experiment requires the hot vocabulary draft head".into());
     }
     if draft.cfg.tap_hc_mixed || draft.tap_dim() != draft.cfg.tap_layers.len() * 3072 {
         return Err("unsupported draft taps".into());
     }
+    Ok((pool, draft, embed))
+}
+
+// Benchmark only. Greedy decisions use the approximate GPU target and
+// never advance an Engine or export a prefix.
+fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> Result<()> {
+    if prompt.len() > 64 || steps == 0 {
+        return Err("expected up to 64 prompt IDs and nonzero steps".into());
+    }
+    let file = gguf::Gguf::open(path)?;
+    let (pool, mut draft, embed) = load_draft(&file, path, draft_path, 512)?;
     let mut gpu = model::resident_target(path, false)?;
     gpu.tap_layers(&draft.cfg.tap_layers)?;
     let mut pos = prompt.len();
@@ -251,7 +271,13 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()>
     use model::dflash::SuffixAutomaton;
     use oxe_gpu::resident::{PackedOptions, Resident};
     use serde_json::json;
-    let source = std::fs::read_to_string(source)?;
+    // All slices end before 7200 characters. Bound input even for an unrelated file.
+    use std::io::Read;
+    let mut source_text = String::new();
+    std::fs::File::open(source)?
+        .take(4 * 7200)
+        .read_to_string(&mut source_text)?;
+    let source = source_text;
     let manifest: serde_json::Value = serde_json::from_str(include_str!(
         "../../../docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.json"
     ))?;
@@ -272,7 +298,11 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()>
         if format!("{:x}", Sha256::digest(content.as_bytes())) != t["sha256"] {
             return Err("Wave 5 prompt digest mismatch".into());
         }
-        let text=format!("<|im_start|>system\n你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。<|im_end|>\n<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let text = format!(
+            "<|im_start|>system\n你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。<|im_end|>\n\
+             <|im_start|>user\n{content}<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
         let ids = tok.encode(&text, false, true);
         let limit = t["max_tokens"].as_u64().unwrap() as usize;
         if ids.len() != n || !(2..=2560 - n).contains(&limit) {
@@ -280,57 +310,10 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()>
         }
         cases.push((case, ids, limit));
     }
-    use kernels_sys::QType;
-    use model::dflash::DFlash2Model;
     let eog = tok.eog_tokens().to_vec();
     drop(tok);
     let file = gguf::Gguf::open(path)?;
-    let t = file
-        .header
-        .tensor("token_embd.weight")
-        .ok_or("missing embedding")?;
-    if file.header.architecture() != Some("nanbeige") || t.shape != [3072, 166144] {
-        return Err("expected Nanbeige".into());
-    }
-    let ty = match t.ty.0 {
-        8 => QType::Q8_0,
-        14 => QType::Q6K,
-        12 => QType::Q4K,
-        _ => return Err("unsupported embedding".into()),
-    };
-    let data = file.tensor_data(t);
-    let embed = |id: u32, out: &mut [f32]| -> std::result::Result<(), String> {
-        if id >= 166144 || out.len() != 3072 {
-            return Err("invalid embedding".into());
-        }
-        let bytes = ty.row_bytes(3072);
-        let start = id as usize * bytes;
-        kernels_sys::dequantize_row(
-            ty,
-            data.get(start..start + bytes).ok_or("short embedding")?,
-            out,
-        );
-        Ok(())
-    };
-    let pool =
-        sched::Pool::new(&[7, 6, 5, 4], Duration::from_micros(50)).map_err(|e| e.to_string())?;
-    let mut draft = DFlash2Model::load_with_ctx(
-        draft_path,
-        path,
-        44,
-        3072,
-        166144,
-        Some(2560),
-        4,
-        false,
-        embed,
-    )?;
-    if !matches!(draft.vocab_mode,model::dflash::DFlash2Vocab::Static(n) if n<166144) {
-        return Err("the resident experiment requires the hot vocabulary draft head".into());
-    }
-    if draft.cfg.tap_hc_mixed || draft.tap_dim() != draft.cfg.tap_layers.len() * 3072 {
-        return Err("unsupported draft taps".into());
-    }
+    let (pool, mut draft, embed) = load_draft(&file, path, draft_path, 2560)?;
     let budget = model::weights::mem_available_bytes()
         .ok_or("memory budget unavailable")?
         .saturating_sub(1536 << 20);
@@ -344,45 +327,7 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()>
     )?;
     gpu.tap_layers(&draft.cfg.tap_layers)?;
     let mut embedding = vec![0.; 3072];
-    // Exercise every width with identical forced histories, including a
-    // changed future suffix. Truncation must mask all earlier surplus writes.
-    let probe: Vec<_> = (1024..1280).collect();
-    gpu.forward(&probe, false)?;
-    let forced = &probe[..8];
-    let mut oracle = vec![];
-    for &id in forced {
-        oracle.extend(gpu.greedy(&[id])?);
-    }
-    for width in 2..=8 {
-        gpu.truncate(256);
-        let rows = gpu.greedy(&forced[..width])?;
-        if !rows
-            .iter()
-            .zip(&oracle)
-            .all(|(x, y)| x.to_bits() == y.to_bits())
-        {
-            return Err(format!("forced history mismatch at {width}").into());
-        }
-        gpu.truncate(256);
-        let mut changed = forced[..width].to_vec();
-        changed[width - 1] += 1;
-        if !gpu.greedy(&changed)?[..(width - 1) * 166144]
-            .iter()
-            .zip(&oracle)
-            .all(|(x, y)| x.to_bits() == y.to_bits())
-        {
-            return Err("future input changed causal prefix".into());
-        }
-    }
-    for pass in 1..=3 {
-        gpu.truncate(0);
-        let start = Instant::now();
-        let row = gpu.forward(&probe, false)?;
-        println!(
-            "{}",
-            json!({"probe":256,"pass":pass,"fp16_prompt":half,"pp":256./start.elapsed().as_secs_f64(),"first":best(&row),"forced_widths":7,"gpu_bytes":gpu.stats().4})
-        );
-    }
+    probe_widths(&mut gpu, half)?;
     if half {
         return Ok(());
     }
@@ -413,12 +358,7 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()>
                     let mut anchor = best(&first);
                     let mut ids = vec![anchor];
                     let mut digest = Sha256::new();
-                    let mut record = |row: &[f32]| {
-                        for x in row {
-                            digest.update(x.to_le_bytes());
-                        }
-                    };
-                    record(&first);
+                    record(&mut digest, &first);
                     let mut sam = SuffixAutomaton::new();
                     if spec {
                         sam.extend_slice(prompt);
@@ -448,7 +388,7 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()>
                         let mut committed = 0;
                         for row in logits.chunks_exact(166144) {
                             anchor = best(row);
-                            record(row);
+                            record(&mut digest, row);
                             ids.push(anchor);
                             committed += 1;
                             if eog.contains(&anchor) || block.get(committed) != Some(&anchor) {
@@ -500,7 +440,7 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()>
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let path = Path::new(args.get(1).ok_or(
-        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT",
+        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-spec|packed-half DRAFT SOURCE",
     )?);
     if args.len() == 5 && matches!(args[2].as_str(), "packed-spec" | "packed-half") {
         return wave(
@@ -681,6 +621,49 @@ fn main() -> Result<()> {
                 width as f64 / elapsed.as_secs_f64()
             );
         }
+    }
+    Ok(())
+}
+
+fn probe_widths(gpu: &mut oxe_gpu::resident::Resident, half: bool) -> Result<()> {
+    // Exercise every width with identical forced histories, including a
+    // changed future suffix. Truncation must mask all earlier surplus writes.
+    let probe: Vec<_> = (1024..1280).collect();
+    gpu.forward(&probe, false)?;
+    let forced = &probe[..8];
+    let mut oracle = vec![];
+    for &id in forced {
+        oracle.extend(gpu.greedy(&[id])?);
+    }
+    for width in 2..=8 {
+        gpu.truncate(256);
+        let rows = gpu.greedy(&forced[..width])?;
+        if !rows
+            .iter()
+            .zip(&oracle)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+        {
+            return Err(format!("forced history mismatch at {width}").into());
+        }
+        gpu.truncate(256);
+        let mut changed = forced[..width].to_vec();
+        changed[width - 1] += 1;
+        if !gpu.greedy(&changed)?[..(width - 1) * 166144]
+            .iter()
+            .zip(&oracle)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+        {
+            return Err("future input changed causal prefix".into());
+        }
+    }
+    for pass in 1..=3 {
+        gpu.truncate(0);
+        let start = Instant::now();
+        let row = gpu.forward(&probe, false)?;
+        println!(
+            "{}",
+            json!({"probe":256,"pass":pass,"fp16_prompt":half,"pp":256./start.elapsed().as_secs_f64(),"first":best(&row),"forced_widths":7,"gpu_bytes":gpu.stats().4})
+        );
     }
     Ok(())
 }
