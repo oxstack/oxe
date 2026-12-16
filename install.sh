@@ -120,8 +120,8 @@ weight() {
     file=$model_dir/${2##*/}
     case "$action" in
         paths)
-            # Each preset lists the first target shard first and the drafter last.
-            if [ -z "$model" ]; then model=$file; else draft=$file; fi ;;
+            # Qwen4 has two target shards. Only the other presets end in a drafter.
+            if [ -z "$model" ]; then model=$file; elif [ "$preset" != qwen4 ]; then draft=$file; fi ;;
         links) echo "  $2" ;;
         plan) echo "Download $2 -> $file" ;;
         install)
@@ -155,8 +155,6 @@ weights() {
                 https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf 22655508576
             weight 419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4 \
                 https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf 11520258240
-            weight f06ee2892f8fb7c7124eb8487c1c36a7739dce41fb295cc6e29f3fe4941b7d5b \
-                https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf 801484032
             ;;
         minicpm5)
             weight 658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523 \
@@ -175,7 +173,7 @@ weights() {
 
 next_step() {
     if [ -z "$with_model" ]; then
-        echo "Next step: download your recommended model + drafter ($recommended)"
+        echo "Next step: download your recommended model ($recommended)"
         echo '  curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto'
         echo '  Local copy: sh install.sh --with-model auto'
         echo '  Rolling build: sh install.sh --channel dev --with-model auto'
@@ -454,6 +452,9 @@ main() {
     case "$prefix" in /*) ;; *) prefix=$PWD/$prefix ;; esac
     preset=$with_model
     case "$preset" in auto|'') preset=$recommended ;; esac
+    if [ "$preset" = qwen4 ] && { [ -n "$with_model" ] || [ -z "$model" ]; }; then
+        echo 'Qwen4 needs ~32 GiB disk for two shards with built-in blk.40 MTP + SAM. No companion required.'
+    fi
     if [ -n "$with_model" ]; then
         case "$model_dir" in /*) ;; *) model_dir=$PWD/$model_dir ;; esac
         model_dir=${model_dir%/}/$preset
@@ -477,6 +478,9 @@ main() {
         esac
     fi
     args="--alias $alias --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill $npu"
+    if [ -n "$with_model" ] && [ "$preset" = qwen4 ]; then
+        args="$args --spec-type mtp --draft 3"
+    fi
     lib=$prefix/lib/oxe
     units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
     unit=$units/oxe.service

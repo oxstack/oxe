@@ -127,7 +127,7 @@ for spec in 8:nanbeige 14:nanbeige 15:minicpm5 16:minicpm5 29:minicpm5 30:qwen4 
 done
 sh install.sh --dry-run >out
 contains out 'sh install.sh --with-model auto'
-contains out 'Qwen4-35B-A3B-DFlash2-BF16.gguf'
+contains out 'built-in blk.40 MTP + SAM'
 OXE_WITH_MODEL=nanbeige XDG_DATA_HOME="$root/data" sh install.sh --dry-run >out
 contains out "$root/data/oxe/models/nanbeige/"
 OXE_MODEL_DIR="$root/models" sh install.sh --with-model minicpm5 --dry-run >out
@@ -135,7 +135,8 @@ contains out "$root/models/minicpm5/"
 OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model qwen4 --model-dir "my models" >out
 contains out "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 contains out "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf"
-contains out "https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-DFlash2-BF16.gguf"
+if grep -Eq 'DFlash2|--draft-model' out; then exit 1; fi
+contains out '--spec-type mtp --draft 3'
 OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model minicpm5 --model-dir "my models" >out
 contains out "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf -> $root/my models/minicpm5/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
 contains out "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/main/MiniCPM5-15B-A2.5B-DSpark.gguf -> $root/my models/minicpm5/MiniCPM5-15B-A2.5B-DSpark.gguf"
@@ -258,7 +259,8 @@ contains "$dir/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf" fixture
 sh install.sh --with-model auto --model-dir "my models" >out
 if grep -q huggingface network; then exit 1; fi
 contains add.log "models add $first --id qwen4 --ctx 262144"
-contains "$unit" "--draft-model \"$dir/Qwen4-35B-A3B-DFlash2-BF16.gguf\""
+contains "$unit" '--spec-type mtp --draft 3'
+if grep -q -- '--draft-model' "$unit"; then exit 1; fi
 contains systemctl.log 'restart oxe.service'
 contains systemctl.log 'is-active --quiet oxe.service'
 contains network '127.0.0.1:8090/health'
@@ -308,6 +310,10 @@ for item in 21600 "$root/darwin/bin/oxe" '<string>update</string>' '--if-idle' S
 done
 contains launchctl.log "bootstrap gui/$(id -u) $agent"
 touch running
+os=Darwin arch=arm64 sh install.sh --with-model qwen4 >out
+contains "$agents/eu.oxstack.oxe.plist" '<string>mtp</string>'
+contains "$agents/eu.oxstack.oxe.plist" '<string>--draft</string>'
+if grep -q -- '--draft-model' "$agents/eu.oxstack.oxe.plist"; then exit 1; fi
 os=Darwin arch=arm64 mock_ram=8589934592 sh install.sh --with-model auto >out
 contains add.log 'Nanbeige4.3-3B-Q6_K.gguf --id nanbeige --ctx 4096'
 contains "$agents/eu.oxstack.oxe.plist" '<string>--draft-model</string>'

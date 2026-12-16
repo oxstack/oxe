@@ -52,7 +52,8 @@ separately for existing weights. See [manual links and commands](../README.md#mo
 Rerun the same command to resume partial downloads. The installer checks SHA-256
 for each shard and drafter, including existing files. It runs `oxe models add`
 on the target (first shard for Qwen4), replacing the catalog entry with the
-preset ID. A matching sibling drafter is recorded as `--draft-model`.
+preset ID. Qwen4 downloads only the two target shards (~32 GiB). MiniCPM5
+and Nanbeige also download a companion and record it as `--draft-model`.
 Run `oxe doctor` to check the configured file and listener health.
 
 The managed systemd user service or LaunchAgent runs `oxe-server` directly
@@ -302,16 +303,17 @@ The engine loads GGUF directly:
 ```sh
 model_dir=/mnt/data/models/Qwen4-35B-A3B-GGUF  # Set this to a directory on your SSD.
 hf download unsloth/Qwen4-35B-A3B-GGUF --include 'UD-Q4_K_S/*' --local-dir "$model_dir"
-hf download gufo-org/Qwen4-35B-A3B-DFlash2-GGUF Qwen4-35B-A3B-DFlash2-BF16.gguf --local-dir "$model_dir/UD-Q4_K_S"
 model="$model_dir/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 oxe admission --model "$model" --ctx 65536 --json
 oxe models add "$model" --id qwen4-35b-a3b-local --ctx 65536
 ```
 
-The native `qwen4` engine runs the 40-layer text backbone with strictly lossless **`Tree-DFlash2 +
-SAM-15 + WorkspaceSam`** speculative decoding when `Qwen4-35B-A3B-DFlash2-BF16.gguf` is placed next
-to the model (falling back to built-in `blk.40` MTP + 32K prompt-lookup when no DFlash2 file is
-present), stores compact `Q8_0`/`Q4_0` KV (`kv_bytes_per_position = 11520`, ~12.7 KiB/tok total),
+Qwen4 checkpoints with a built-in `blk.40` head default to native MTP and widened SAM
+(`--spec-type mtp --draft 3`). A nearby DFlash2 file is ignored. To use it, pass
+`--draft-model /path/to/Qwen4-35B-A3B-DFlash2-BF16.gguf` to `oxe models add`.
+Existing explicit draft paths in `models.toml` continue to work.
+
+The native `qwen4` engine stores compact `Q8_0`/`Q4_0` KV (`kv_bytes_per_position = 11520`, ~12.7 KiB/tok total),
 and streams the 11.5 GiB n-gram table from SSD via async `io_uring` `O_DIRECT` into a bounded
 64 MiB Clock row cache. For Snapdragon X, install the [open LLVM Hexagon v73
 skeleton](HEXAGON-NPU.md) and matching device runtime (optional Adreno/CPU
