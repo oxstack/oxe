@@ -30,7 +30,13 @@ template [[host_name("qwen_pair_iq4")]] kernel void qwen_pair<23>(
     device const uchar *, device const float *, device float *, device float *,
     device const RoutedTile *, constant uint &, uint2, uint);
 
-kernel void qwen_swish(device float *gate, device const float *up,
+kernel void qwen_swish(device float *gate, device const float *up, uint2 pos [[thread_position_in_grid]]) {
+    uint i = pos.y*32768+pos.x;
+    float g = gate[i];
+    gate[i] = (g/(1.f+exp(-g)))*up[i];
+}
+
+kernel void qwen_swish_active(device float *gate, device const float *up,
                        device const RoutedTile *tiles, uint2 pos [[thread_position_in_grid]]) {
     if (tiles[pos.y].offset == UINT_MAX || tiles[pos.y].route[pos.x/512] == UINT_MAX) return;
     uint i = pos.y*32768+pos.x;

@@ -7599,6 +7599,7 @@ mod tests {
         let mut hidden = vec![f32::NAN; engine.ctx.h_dim() * ids.len()];
         let mut reference = Vec::with_capacity(logits.len());
         engine.prefill(&prompt).unwrap();
+        let (prefix, checkpoint) = engine.ctx.save_compact();
         engine.ctx.set_trace(true);
         for &id in &ids {
             reference.extend_from_slice(engine.prefill(&[id as u32]).unwrap());
@@ -7606,10 +7607,10 @@ mod tests {
         eprintln!("width=1\n{}", engine.ctx.trace_text());
         engine.ctx.set_trace(false);
         assert!(reference.iter().all(|v| v.is_finite()));
+        let _pause = engine._experts.as_ref().map(|e| e.pause_prewarm());
+        let mut failures = Vec::new();
         for width in [2, 4, 8, 16, 25] {
-            engine.reset();
-            engine.prefill(&prompt).unwrap();
-            let _pause = engine._experts.as_ref().map(|e| e.pause_prewarm());
+            engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
             engine.ctx.set_trace(true);
             engine
                 .ctx
@@ -7625,11 +7626,14 @@ mod tests {
                     .unwrap()
                     .0
             };
-            for (actual, plain) in logits[..width * vocab]
+            for (row, (actual, plain)) in logits[..width * vocab]
                 .chunks_exact(vocab)
                 .zip(reference.chunks_exact(vocab))
+                .enumerate()
             {
-                assert_eq!(winner(actual), winner(plain), "width {width}");
+                if winner(actual) != winner(plain) {
+                    failures.push(format!("width {width} greedy row {row}"));
+                }
             }
             engine.ctx.commit(width).unwrap();
             let keep = width / 2;
@@ -7641,33 +7645,36 @@ mod tests {
                 .unwrap();
             let replay = logits[..vocab].to_vec();
             engine.ctx.commit(1).unwrap();
-            drop(_pause);
 
             // Re-evaluate the identical window and commit only its accepted prefix.
             // This exercises both recurrent banks and the convolution histories.
-            engine.reset();
-            engine.prefill(&prompt).unwrap();
-            let _pause = engine._experts.as_ref().map(|e| e.pause_prewarm());
+            engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
             engine
                 .ctx
                 .verify(&ids[..width], 8, &mut logits, &mut hidden)
                 .unwrap();
             engine.ctx.commit(keep).unwrap();
-            assert!(
-                state == engine.ctx.save_recurrent(),
-                "recurrent state at width {width}"
-            );
+            let direct = engine.ctx.save_recurrent();
+            assert_eq!(state.0, direct.0);
+            assert_eq!(state.1.len(), direct.1.len());
+            if let Some(offset) = state.1.iter().zip(&direct.1).position(|(a, b)| a != b) {
+                failures.push(format!("width {width} recurrent byte {offset}"));
+            }
             engine
                 .ctx
                 .verify(&ids[keep..keep + 1], 8, &mut logits, &mut hidden)
                 .unwrap();
             assert!(replay.iter().all(|v| v.is_finite()));
-            assert!(replay
+            if let Some(offset) = replay
                 .iter()
-                .map(|x| x.to_bits())
-                .eq(logits[..vocab].iter().map(|x| x.to_bits())));
+                .zip(&logits[..vocab])
+                .position(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                failures.push(format!("width {width} replay logit {offset}"));
+            }
             engine.ctx.commit(1).unwrap();
         }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     #[test]

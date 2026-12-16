@@ -9907,7 +9907,11 @@ unsafe fn metal_grouped(engine: &Qwen4Experts, c: &FgExpertCall, publish: bool) 
     // between the two worker barriers, and the native call is synchronous.
     unsafe {
         fg_metal_grouped(
-            pool.metal_view.0.get(),
+            if metal_window_enabled() {
+                pool.metal_view.0.get()
+            } else {
+                std::ptr::null_mut()
+            },
             pool.cpu_base,
             g.slot as u32,
             pool.map.as_ptr(),
@@ -9930,6 +9934,7 @@ struct ExpertView {
     slot: u32,
     gate: u32,
     offsets: [u32; 256],
+    window_preview: u32,
 }
 
 unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
@@ -9975,6 +9980,7 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
                 slot: g.slot as u32,
                 gate: gate as u32,
                 offsets: std::array::from_fn(|i| pool.map[i] as u32 * g.slot as u32),
+                window_preview: u32::from(metal_window_enabled()),
             });
             return;
         }

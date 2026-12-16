@@ -27,12 +27,12 @@ extern "C" bool fg_metal_grouped(void **view, void *base, uint32_t slot, const i
         // Register the layer once. Re-registering 18 GiB for every
         // decode token costs more than the expert math itself.
         const size_t span = size_t(slot)*256;
-        id<MTLBuffer> w = (__bridge id<MTLBuffer>)*view;
+        id<MTLBuffer> w = view ? (__bridge id<MTLBuffer>)*view : nil;
         if (!w) {
             w = [dev newBufferWithBytesNoCopy:base length:span
                          options:MTLResourceStorageModeShared deallocator:nil];
             if (!w) return false;
-            *view = (__bridge_retained void *)w;
+            if (view) *view = (__bridge_retained void *)w;
         }
         if (w.device!=dev || w.contents!=base || w.length!=span) return false;
         auto &pool = qwen_scratch();
@@ -103,7 +103,7 @@ extern "C" bool fg_metal_grouped(void **view, void *base, uint32_t slot, const i
             send(1,@[w,gate,output,desc],256,bytes);
         } else {
             send(0,@[w,input,gate,output,desc],16,rows);
-            send(1,@[gate,output,desc],256,0);
+            send(1,@[gate,output],256,0);
             send(2,@[w,gate,output,desc],32,bytes);
         }
         // ggml typically aligns tensors to a cache line, not a VM page.

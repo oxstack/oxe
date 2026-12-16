@@ -169,6 +169,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             [enc setBytes:shape length:16 atIndex:3];
             send(n/64,capacity/64,128);
         };
+        const bool preview=layers[0].experts.window_preview!=0;
         auto pair=[&](ggml_tensor *left,ggml_tensor *right,Buffer first,Buffer second) {
             auto a=weight(left), b=weight(right);
             if(rows>=1024) {
@@ -248,10 +249,12 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 dense(a.iq,mixed,low);
                 rope(low,a.iq_norm,up,128,4,128,1);
                 start("qsa_indices",{up,pk,proj});send(rows,1,256);
-                pair(a.key,a.value,low,v);
+                if(preview) pair(a.key,a.value,low,v);
+                else dense(a.key,mixed,low);
                 rope(low,a.k_norm,up,256,2,256,1);
                 start("qsa_cache",{up,kc,k});send(rows*16);
-                start("qsa_cache",{v,vc,q});send(rows*16);
+                if(!preview) dense(a.value,mixed,low);
+                start("qsa_cache",{preview ? v : low,vc,q});send(rows*16);
                 dense(a.query,mixed,wide);
                 rope(wide,a.q_norm,v,256,16,512,1);
                 unsigned dims[]={2052,16,8,0};
@@ -306,10 +309,16 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             [enc setBytes:&routes length:4 atIndex:3]; send((routes+127)/128,1,128);
             start(e.gate==140*4096 ? "qwen_pair_iq4" : "qwen_pair4",{arena,mixed,act,proj,tiles});
             [enc setBytes:&rows length:4 atIndex:5]; send(16,groups,128);
-            start("qwen_swish",{act,proj,tiles}); send(256,groups,128);
+            if(preview) start("qwen_swish_active",{act,proj,tiles});
+            else start("qwen_swish",{act,proj});
+            send(256,groups,128);
             start("qwen_down",{arena,act,proj,tiles});
             [enc setBytes:&e.gate length:4 atIndex:4]; send(32,groups,128);
-            pair(a.shared_gate,a.shared_up,low,up);
+            if(preview) pair(a.shared_gate,a.shared_up,low,up);
+            else {
+                dense(a.shared_gate,mixed,low);
+                dense(a.shared_up,mixed,up);
+            }
             start("shared_act",{low,up}); flat(rows*512);
             dense(a.shared_down,low,out);
             start("shared_scale",{mixed,weight(a.shared_scale),scale}); send(rows);
