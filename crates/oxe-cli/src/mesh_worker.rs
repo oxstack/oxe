@@ -201,21 +201,104 @@ impl Worker {
         };
         self.decoding.store(true, Ordering::Release);
         let tok = tokenizer::Tokenizer::from_gguf(&self.path)?;
-        let mut ids = Vec::new();
-        let mut reason = "length";
+        let mut completion = Completion::default();
         for i in 0..req.max_tokens {
             let next = winner(&logits);
-            if tok.is_eog(next) {
-                reason = "stop";
+            completion.record(next, tok.is_eog(next));
+            if completion.stopped {
                 break;
             }
-            ids.push(next);
             if i + 1 < req.max_tokens {
                 logits = stage.tokens(&[next])?;
             }
         }
-        Ok(
-            json!({"shared":shared,"response":{"model":req.model,"object":"text_completion","choices":[{"index":0,"text":tok.decode(&ids,false),"finish_reason":reason,"logprobs":null}],"usage":{"prompt_tokens":req.prompt.len(),"completion_tokens":ids.len(),"total_tokens":req.prompt.len()+ids.len()}}}),
-        )
+        let response = completion.response(
+            &req.model,
+            req.prompt.len(),
+            tok.decode(&completion.ids, false),
+        );
+        Ok(json!({"shared": shared, "response": response}))
+    }
+}
+
+#[derive(Default)]
+struct Completion {
+    ids: Vec<u32>,
+    n_decoded: usize,
+    stopped: bool,
+}
+
+impl Completion {
+    // EOG counts toward usage but never appears in the decoded text.
+    fn record(&mut self, token: u32, is_eog: bool) {
+        self.n_decoded += 1;
+        self.stopped = is_eog;
+        if !is_eog {
+            self.ids.push(token);
+        }
+    }
+
+    fn response(&self, model: &str, prompt_tokens: usize, text: String) -> Value {
+        json!({
+            "id": format!("cmpl-{}", &server::api::random_hex()[..24]),
+            "object": "text_completion",
+            "created": server::api::now_secs(),
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "text": text,
+                "finish_reason": if self.stopped { "stop" } else { "length" },
+                "logprobs": null
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": self.n_decoded,
+                "total_tokens": prompt_tokens + self.n_decoded
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_has_unique_id_and_creation_time() {
+        let mut completion = Completion::default();
+        completion.record(42, false);
+        let before = server::api::now_secs();
+        let response = completion.response("model", 3, "hello".into());
+        let created = response["created"].as_u64().unwrap();
+        assert!((before..=server::api::now_secs()).contains(&created));
+        let id = response["id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("cmpl-")
+            .unwrap();
+        assert_eq!(id.len(), 24);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(
+            response["id"],
+            completion.response("model", 3, "hello".into())["id"]
+        );
+        assert_eq!(response["choices"][0]["finish_reason"], "length");
+        assert_eq!(response["usage"]["completion_tokens"], 1);
+    }
+
+    #[test]
+    fn usage_counts_eog_even_when_it_is_the_first_token() {
+        for visible in [vec![], vec![42, 43]] {
+            let mut completion = Completion::default();
+            for &token in &visible {
+                completion.record(token, false);
+            }
+            completion.record(99, true);
+            assert_eq!(completion.ids, visible);
+            let response = completion.response("model", 3, String::new());
+            assert_eq!(response["choices"][0]["finish_reason"], "stop");
+            assert_eq!(response["usage"]["completion_tokens"], visible.len() + 1);
+            assert_eq!(response["usage"]["total_tokens"], 3 + visible.len() + 1);
+        }
     }
 }
