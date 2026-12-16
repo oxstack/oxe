@@ -29,6 +29,8 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1120.), px(790.)), cx);
             cx.open_window(
                 WindowOptions {
+                    #[cfg(target_os = "linux")]
+                    app_id: Some("eu.oxstack.oxe-arcade".into()),
                     titlebar: Some(TitlebarOptions {
                         appears_transparent: true,
                         traffic_light_position: Some(point(px(14.), px(14.))),

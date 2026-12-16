@@ -1,0 +1,20 @@
+# Set pkgver and paste the matching verified release SHA256SUMS entry below.
+pkgname=oxe-arcade-bin
+pkgver=0.9.0
+pkgrel=1
+pkgdesc='Native OXE Arcade desktop and bundled local inference engine'
+arch=('aarch64')
+url='https://github.com/oxstack/oxe'
+license=('MIT')
+depends=('bash' 'coreutils' 'gcc-libs' 'glibc' 'fontconfig' 'freetype2' 'libx11'
+         'libxcb' 'libxkbcommon-x11' 'wayland' 'vulkan-icd-loader' 'openssl' 'alsa-lib')
+optdepends=('alsa-utils: speech playback')
+options=('!strip')
+_stem="oxe-arcade-v$pkgver-linux-aarch64"
+source=("$url/releases/download/v$pkgver/$_stem.tar.gz")
+sha256sums=('REPLACE_WITH_VERIFIED_RELEASE_SHA256')
+
+package() {
+    cp -a "$srcdir/$_stem/usr" "$pkgdir/"
+    install -Dm644 "$pkgdir/usr/lib/oxe-arcade/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

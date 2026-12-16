@@ -74,6 +74,8 @@ mod f32_proof;
 mod fused_ref_cmd;
 #[path = "../hf.rs"]
 mod hf;
+#[path = "../mcp_cmd.rs"]
+mod mcp_cmd;
 #[path = "../models_cmd.rs"]
 mod models_cmd;
 #[path = "../pull_cmd.rs"]
@@ -440,7 +442,7 @@ fn cmd_npu_f32_check(_a: &Args) {
 fn usage_line() -> String {
     let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe compile --help\n       oxe update --help\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
+        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe compile --help\n       oxe update --help\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
         names.join("|")
     )
 }
@@ -3607,6 +3609,9 @@ fn main() {
                 return use_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&format!("use: {e}")))
             }
             Some("serve") => serve_cmd::run(&raw[1..]),
+            Some("mcp") => {
+                return mcp_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&format!("mcp: {e}")))
+            }
             Some("models") => models_cmd::run_models(&raw[1..]),
             Some("import-oxa") => models_cmd::run_import_oxa(&raw[1..]),
             _ => (),

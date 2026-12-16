@@ -1041,6 +1041,13 @@ impl OxeArcadeView {
                 ))
         }));
         tools
+            .child(col().p_3().bg(rgb(p.canvas)).rounded_lg()
+                .child(label("Local MCP tools  ·  oxe mcp  ·  stdio", p.accent))
+                .child(label("Models, images, speech and strict chat via 127.0.0.1:8090. Run in a writable workspace.", p.secondary))
+                .child(row().children(["claude", "codex"].map(|client| {
+                    copy(p, if client == "claude" {"Copy Claude setup command"} else {"Copy Codex setup command"},
+                         format!("oxe mcp print-config --client {client}"), cx)
+                }))))
             .child(label(
                 "Default terminal app for Claude Code and Codex",
                 p.secondary,
