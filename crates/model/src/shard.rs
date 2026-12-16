@@ -223,3 +223,43 @@ impl LayerShard {
         keys.into_iter().map(|k| (k, w.get(k).unwrap()))
     }
 }
+
+impl LayerRange {
+    /// GGUF assignments name physical blocks. A loop reuses their weights but
+    /// needs independent KV and a separate phase schedule for each visit.
+    pub(crate) fn gguf_plan(self, plan: &mut crate::plan::Plan) -> Result<Vec<usize>> {
+        let d = &mut plan.desc;
+        self.validate(d.n_blocks)?;
+        if self.has_embed && self.has_head {
+            let mut ids = plan.tensors();
+            ids.sort_unstable();
+            ids.dedup();
+            return Ok(ids);
+        }
+        let selected: Vec<_> = (0..d.n_layer)
+            .filter(|&l| (self.start..self.end).contains(&d.phys_block(l)))
+            .collect();
+        fn select<T: Clone>(v: &mut Vec<T>, selected: &[usize]) {
+            *v = selected.iter().map(|&i| v[i].clone()).collect();
+        }
+        select(&mut plan.layers, &selected);
+        select(&mut plan.biases, &selected);
+        select(&mut plan.residual_norms, &selected);
+        select(&mut d.layers, &selected);
+        select(&mut d.ffn_layers, &selected);
+        if let Some(t) = &mut d.transformer {
+            select(&mut t.local_layers, &selected);
+        }
+        d.n_blocks = self.end - self.start;
+        d.n_layer = selected.len();
+        plan.phases = crate::plan::Plan::build_phases(d, plan.nthreads);
+        let mut ids = plan.tensors();
+        ids.retain(|&id| {
+            (self.has_embed || id != plan.embd)
+                && (self.has_head || (id != plan.output && id != plan.out_norm))
+        });
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+}

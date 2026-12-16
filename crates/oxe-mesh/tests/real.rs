@@ -94,3 +94,138 @@ async fn affine_transactions_and_isolation() -> Result<()> {
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn gguf_physical_ranges_and_replay() -> Result<()> {
+    use model::{engine::GgufWeights, mlx::LayerRange};
+    let dir = std::env::temp_dir().join(format!("oxe-gguf-shards-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    for (arch, tied, moe, windowed) in [
+        ("llama", false, false, false),
+        ("llama", false, true, true),
+        ("qwen2", false, false, false),
+        ("qwen3", true, false, false),
+        ("qwen3moe", false, true, false),
+        ("gemma2", true, false, false),
+        ("gemma3", true, false, false),
+        ("phi3", false, false, false),
+        ("minicpm5_moe", false, true, false),
+    ] {
+        let path = dir.join(format!("{arch}-{moe}.gguf"));
+        if arch == "minicpm5_moe" {
+            testkit::mini_minicpm5_model(&path);
+        } else {
+            testkit::transformer_fixture(&path, arch, tied, moe, windowed);
+        }
+        let total = GgufWeights::blocks(&path)?;
+        let open = |a, b| GgufWeights::open(&path, LayerRange::new(a, b, total), CONTEXT);
+        assert!(open(1, 1).is_err());
+        assert!(open(0, total + 1).is_err());
+        let full = open(0, total)?;
+        let mut reference = full.stage()?;
+        let parts = (0..total)
+            .map(|i| open(i, i + 1))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut stages = parts
+            .iter()
+            .map(GgufWeights::stage)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(
+            stages.iter().map(|s| s.memory().kv).sum::<usize>(),
+            reference.memory().kv
+        );
+        for (i, t) in reference.weights().refs.iter().enumerate() {
+            assert_eq!(
+                stages
+                    .iter()
+                    .filter(|s| s.weights().refs[i].is_some())
+                    .count(),
+                usize::from(t.is_some())
+            );
+        }
+        for (base, ids) in [
+            (0, &[7, 1, 9][..]),
+            (1, &[6, 5]),
+            (1, &[4, 8]),
+            (0, &[7, 1, 9]),
+        ] {
+            reference.rewind(base)?;
+            let expected = reference.tokens(ids)?;
+            for s in &mut stages {
+                s.rewind(base)?;
+            }
+            let mut x = stages[0].tokens(ids)?;
+            for stage in &mut stages[1..] {
+                x = stage.hidden(&x)?;
+            }
+            assert_eq!(x.len(), expected.len());
+            assert!(
+                x.iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()),
+                "{arch}"
+            );
+        }
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn gguf_iroh_greedy_after_partial_commit() -> Result<()> {
+    use oxe_mesh::{real::winner, wire::LayerShardBackend};
+    let path = std::env::temp_dir().join(format!("oxe-mesh-moe-{}.gguf", std::process::id()));
+    testkit::mini_minicpm5_model(&path);
+    let mut reference = ModelStage::open(&path, 0..3, false)?;
+    let mut trials = Vec::new();
+    for (pos, ids) in [(0, vec![1, 2, 3]), (1, vec![10, 12]), (1, vec![7])] {
+        reference.rewind(pos)?;
+        let expected = reference
+            .tokens(&ids)?
+            .chunks_exact(reference.vocab())
+            .map(|row| winner(row) as f32)
+            .collect::<Vec<_>>();
+        trials.push((pos, ids, expected));
+    }
+    drop(reference);
+    let driver = wire::endpoint(&Network::Local).await?;
+    let first = ModelStage::open(&path, 0..1, true)?;
+    let mut workers = vec![];
+    let mut jobs = vec![];
+    for start in [1, 2] {
+        let layers = start..start + 1;
+        let stage = ModelStage::open(&path, layers.clone(), true)?;
+        let worker = wire::endpoint(&Network::Local).await?;
+        workers.push(Assignment {
+            addr: worker.addr(),
+            layers,
+            fingerprint: stage.fingerprint().into(),
+        });
+        let id = driver.id();
+        jobs.push(tokio::spawn(async move { stage.serve(&worker, id).await }));
+    }
+    let mut mesh = ModelMesh::connect(
+        &driver,
+        first,
+        workers,
+        Codec::Fp32ByteShuffleZstd,
+        Link::default(),
+    )
+    .await?;
+    for (pos, ids, expected) in trials {
+        assert_eq!(mesh.verify_burst(pos, &ids).await?, expected);
+        if ids.len() == 2 {
+            mesh.rollback().await?;
+        } else {
+            mesh.commit(1).await?;
+        }
+    }
+    mesh.cancel().await?;
+    for job in jobs {
+        job.await??;
+    }
+    fs::remove_file(path)?;
+    Ok(())
+}
