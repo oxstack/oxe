@@ -642,6 +642,10 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         if (!q_pipe_entered && !t0_hvx) return OXN_GEMM_EVTCM;
     }
 
+    /* Keep Q6_K expansion out of the concurrent HMX dot window. On v73
+     * overlapping these two operations can change whole output channels
+     * even when the packed weights and activations are identical. Both
+     * loop orders still prefetch the next packed weights with DMA. */
     if (q_pipe && cb_outer) {
         /* cb-outer 3-way pipeline: weight block cb is fetched & dequantized ONCE and reused
          * across all n_rb row blocks while cb+1 dequant & cb+2 UDMA overlap with HMX! */
@@ -712,7 +716,11 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 st->wait_pcycles += wait_seq(dq, &popped, s_seq[(cb + 1u) & 1u]);
                 gemm_deq_prepare(&deq_job, wbuf[(cb + 1u) & 1u], sbuf[(cb + 1u) & 1u], nCb, nkt);
                 oxn_hvx_pool_submit(pool, gemm_deq_worker, &deq_job);
-                deq_pending = 1;
+                if (native_kind == (int)OXN_MOE_Q6K_8X8) {
+                    oxn_hvx_pool_wait(pool);
+                } else {
+                    deq_pending = 1;
+                }
             }
 
             for (uint32_t rb = 0; rb < n_rb; rb++, s++) {
@@ -871,7 +879,11 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 st->wait_pcycles += wait_seq(dq, &popped, s_seq[(s + 1u) & 1u]);
                 gemm_deq_prepare(&deq_job, wbuf[(s + 1u) & 1u], sbuf[(s + 1u) & 1u], nCb, nkt);
                 oxn_hvx_pool_submit(pool, gemm_deq_worker, &deq_job);
-                deq_pending = 1;
+                if (native_kind == (int)OXN_MOE_Q6K_8X8) {
+                    oxn_hvx_pool_wait(pool);
+                } else {
+                    deq_pending = 1;
+                }
             }
 
             /* Wait for abuf and previous obuf/hbuf[s&1] writeback before HMX/HVX writes */
