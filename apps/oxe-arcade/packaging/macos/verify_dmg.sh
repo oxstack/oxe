@@ -11,14 +11,25 @@ trap 'hdiutil detach "$mountpoint"' EXIT
     codesign --verify --deep --strict "$app"
     plutil -lint "$app/Contents/Info.plist"
     test "$(readlink Applications)" = /Applications
-    test -x "$app/Contents/MacOS/OXE Arcade"
+    version=$(plutil -extract OXEVersion raw "$app/Contents/Info.plist")
+    [[ "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" == "${version%%-*}" ]]
+    [[ "${dmg##*/}" == "OXE-Arcade-v$version-darwin-aarch64.dmg" ]]
+    for name in "OXE Arcade" oxe oxe-server; do
+        exe="$app/Contents/MacOS/$name"
+        test -f "$exe" && test -x "$exe" || { echo "Missing executable: $exe" >&2; exit 1; }
+    done
     cmp .VolumeIcon.icns "$app/Contents/Resources/OXEArcade.icns"
     for exe in "$app/Contents/MacOS/"*; do
-        lipo -verify_arch arm64 "$exe"
+        lipo "$exe" -verify_arch arm64
         if otool -L "$exe" | tail -n +2 | grep -Ev '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
             echo "Unexpected dylib dependency in $exe" >&2
             exit 1
         fi
+    done
+    for name in "OXE Arcade" oxe oxe-server; do
+        actual=$("$app/Contents/MacOS/$name" --version)
+        echo "$actual"
+        [[ "$actual" == "$name $version" ]] || exit 1
     done
     python3 - <<'PY'
 from ds_store import DSStore

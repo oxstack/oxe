@@ -124,17 +124,29 @@ fn link(node: &Json) -> Link {
 }
 impl OxeArcadeView {
     fn status(&self) -> (&'static str, u32) {
+        if matches!(self.busy, Some("Connecting" | "Starting")) {
+            return ("LOADING", AMBER);
+        }
         if matches!(
             self.busy,
-            Some("Connecting" | "Developing" | "Reading aloud")
-        ) || (self.busy == Some("Generating") && self.ttft.is_none())
-            || matches!(self.local()["state"].as_str(), Some("loading" | "starting"))
+            Some("Generating" | "Reading aloud" | "Developing")
+        ) {
+            return ("BUSY", AMBER);
+        }
+        match self.local()["state"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
         {
-            ("LOADING", AMBER)
-        } else if self.snapshot.is_some() {
-            ("READY", self.p.phosphor)
-        } else {
-            ("OFFLINE", RED)
+            "empty" => ("EMPTY", NIGHT.muted),
+            "offline" => ("OFFLINE", RED),
+            "loading" | "starting" => ("LOADING", AMBER),
+            "ready" => ("READY", self.p.phosphor),
+            "busy" => ("BUSY", AMBER),
+            "hibernated" => ("HIBERNATED", CYAN),
+            _ if self.snapshot.is_none() => ("OFFLINE", RED),
+            _ => ("UNKNOWN", NIGHT.muted),
         }
     }
     fn open(&mut self, page: Page, cx: &mut Cx) {
@@ -248,29 +260,56 @@ impl OxeArcadeView {
             (true, "▶   Use in Claude Code", AMBER, "Copy Claude command"),
             (false, "▶   Use in Codex", CYAN, "Copy Codex command"),
         ] {
-            let line = terminal::command(claude, &self.settings.endpoint, &self.model);
-            let valid = self.mode == Mode::Chat && !self.model.is_empty();
+            let integration = if claude { "claude" } else { "codex" };
+            let line = self.snapshot.as_ref().and_then(|s| {
+                let addr = control::address(&self.settings.endpoint)?;
+                if self.mode != Mode::Chat
+                    || self.selected()["mode"] != "strict"
+                    || s.integrations[integration]["reason"] == "keyless loopback required"
+                {
+                    return None;
+                }
+                Some(terminal::command(
+                    s.launcher.as_deref(),
+                    claude,
+                    addr,
+                    &self.model,
+                ))
+            });
             let mut card = panel(p).flex_1().child(led(tint)).child(
                 key(p, name, false, cx, {
                     let line = line.clone();
-                    move |v, _, _| {
-                        if !valid {
-                            v.note = "Select a text model first.".into();
+                    move |v, _, cx| {
+                        let Some(command) = line.clone() else {
+                            v.note =
+                                "Select a confirmed strict text route on a local keyless listener."
+                                    .into();
                             return;
-                        }
-                        if let Err(e) = terminal::launch(v.settings.terminal, &line) {
-                            v.note = e.to_string()
-                        }
+                        };
+                        let index = v.settings.terminal;
+                        cx.spawn(async move |this, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move { terminal::launch(index, &command) })
+                                .await;
+                            if let Err(e) = result {
+                                let _ = this.update(cx, |v, cx| {
+                                    v.note = format!("Cannot launch terminal. Check Settings. {e}");
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
                     }
                 })
                 .py_4()
                 .border_b_4()
                 .border_color(rgb(tint)),
             );
-            if valid {
+            if let Some(line) = line {
                 card = card.child(copy(p, copy_name, line, cx).text_size(px(12.)))
             } else {
-                card = card.child(label("Requires a text model", p.muted))
+                card = card.child(label("Requires a local strict route", p.muted))
             }
             keys = keys.child(card)
         }
@@ -288,83 +327,91 @@ impl OxeArcadeView {
                 )
                 .child(label("Chat    /    Talk    /    Create", p.muted)),
         );
-        col()
-            .gap_4()
-            .child(
-                panel(p).bg(rgb(p.chassis)).p_2().child(
-                    screen(p)
-                        .gap_5()
-                        .child(
-                            row()
-                                .child(label("OXE   /   01", NIGHT.muted))
-                                .child(div().flex_1())
-                                .child(led(color))
-                                .child(label(state, color)),
-                        )
-                        .child(label(
-                            format!("{silicon}   /   {backend}      ·      Resident   {active}"),
-                            NIGHT.secondary,
-                        ))
-                        .child(
-                            row()
-                                .justify_between()
-                                .child(
-                                    title(hero.to_owned())
-                                        .text_size(px(36.))
-                                        .text_color(rgb(p.phosphor)),
-                                )
-                                .child(self.selector(cx)),
-                        )
-                        .child(label(
-                            if self.model == "qwen4" && self.mode == Mode::Chat {
-                                "SINGLE-FILE MTP + SAM   ·   STRICT ✓"
-                            } else if self.model.is_empty() {
-                                "Choose a cartridge in Models, then refresh."
-                            } else {
-                                match self.mode {
-                                    Mode::Chat => "STRICT ✓",
-                                    Mode::Talk => "SPEECH",
-                                    Mode::Create => "IMAGE STUDIO",
-                                }
-                            },
-                            WHITE,
-                        ))
-                        .child(meter(ratio, p.phosphor))
-                        .child(label(ram, NIGHT.secondary)),
-                ),
-            )
-            .child(keys)
-            .child(
-                row()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .p_2()
-                    .pl_5()
-                    .child(label("LOCAL API", p.muted))
-                    .child(self.settings.endpoint.clone())
-                    .child(div().flex_1())
-                    .child(copy(p, "Copy URL", self.settings.endpoint.clone(), cx))
-                    .child(key(p, "Integrations", false, cx, |v, _, _| {
-                        v.overlay = Some(Overlay::Integrations)
-                    })),
-            )
-            .child(
-                row()
-                    .justify_between()
-                    .p_3()
+        let mut home = col().gap_4();
+        if self.snapshot.is_none()
+            && self.busy.is_none()
+            && control::address(&self.settings.endpoint).is_some()
+        {
+            home = home.child(
+                key(p, "▶ Start local engine", true, cx, |v, _, cx| {
+                    v.start_engine(cx)
+                })
+                .py_4(),
+            );
+        }
+        home.child(
+            panel(p).bg(rgb(p.chassis)).p_2().child(
+                screen(p)
+                    .gap_5()
+                    .child(
+                        row()
+                            .child(label("OXE   /   01", NIGHT.muted))
+                            .child(div().flex_1())
+                            .child(led(color))
+                            .child(label(state, color)),
+                    )
                     .child(label(
-                        format!(
-                            "HOME FLEET     /     {} nodes    ·    {} models",
-                            self.nodes().len(),
-                            self.models().count()
-                        ),
-                        p.secondary,
+                        format!("{silicon}   /   {backend}      ·      Resident   {active}"),
+                        NIGHT.secondary,
                     ))
-                    .child(key(p, "View fleet  →", false, cx, |v, _, cx| {
-                        v.open(Page::Fleet, cx)
-                    })),
-            )
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                title(hero.to_owned())
+                                    .text_size(px(36.))
+                                    .text_color(rgb(p.phosphor)),
+                            )
+                            .child(self.selector(cx)),
+                    )
+                    .child(label(
+                        if self.model.is_empty() {
+                            "Choose a cartridge in Models, then refresh."
+                        } else {
+                            match self.mode {
+                                Mode::Chat => route_badge(self.selected()),
+                                Mode::Talk => "SPEECH",
+                                Mode::Create => "IMAGE STUDIO",
+                            }
+                        },
+                        WHITE,
+                    ))
+                    .child(meter(ratio, p.phosphor))
+                    .child(label(ram, NIGHT.secondary)),
+            ),
+        )
+        .child(keys)
+        .child(
+            row()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(p.line))
+                .p_2()
+                .pl_5()
+                .child(label("LOCAL API", p.muted))
+                .child(self.settings.endpoint.clone())
+                .child(div().flex_1())
+                .child(copy(p, "Copy URL", self.settings.endpoint.clone(), cx))
+                .child(key(p, "Integrations", false, cx, |v, _, _| {
+                    v.overlay = Some(Overlay::Integrations)
+                })),
+        )
+        .child(
+            row()
+                .justify_between()
+                .p_3()
+                .child(label(
+                    format!(
+                        "HOME FLEET     /     {} nodes    ·    {} models",
+                        self.nodes().len(),
+                        self.models().count()
+                    ),
+                    p.secondary,
+                ))
+                .child(key(p, "View fleet  →", false, cx, |v, _, cx| {
+                    v.open(Page::Fleet, cx)
+                })),
+        )
     }
     fn cartridge(&self, i: usize, cx: &Cx) -> Div {
         let p = self.p;
@@ -448,7 +495,26 @@ impl OxeArcadeView {
                                 },
                             )),
                     )
-                    .child(meter(self.progress, p.accent)),
+                    .child(label("Local download · oxe pull", p.muted))
+                    .child(meter(self.progress, p.accent))
+                    .children(
+                        self.snapshot
+                            .iter()
+                            .filter_map(|s| s.jobs.as_array())
+                            .flatten()
+                            .take(32)
+                            .map(|j| {
+                                label(
+                                    format!(
+                                        "Engine download · {} · {} · {} MiB",
+                                        j["model"].as_str().unwrap_or("—"),
+                                        j["state"].as_str().unwrap_or("—"),
+                                        j["downloaded"].as_u64().unwrap_or_default() >> 20
+                                    ),
+                                    p.secondary,
+                                )
+                            }),
+                    ),
             )
             .child(grid)
     }
@@ -480,6 +546,18 @@ impl OxeArcadeView {
                     .child(turn["content"].as_str().unwrap_or_default().to_owned()),
             )
         }
+        if let Some(prompt) = &self.retry {
+            let prompt = prompt.clone();
+            transcript = transcript.child(
+                row()
+                    .child(label("Response interrupted", p.muted))
+                    .child(key(p, "Retry", true, cx, move |v, _, cx| {
+                        if v.busy.is_none() {
+                            v.submit_prompt(prompt.clone(), None, cx);
+                        }
+                    })),
+            );
+        }
         let t = &self.timings;
         let speed = t["predicted_per_second"]
             .as_f64()
@@ -510,8 +588,7 @@ impl OxeArcadeView {
                             match self.timings["mode"].as_str() {
                                 Some("fast") => "FAST",
                                 Some("turbo") => "TURBO",
-                                Some("strict") => "STRICT ✓",
-                                _ => "STRICT",
+                                _ => route_badge(self.selected()),
                             },
                             GREEN,
                         ))
@@ -539,6 +616,7 @@ impl OxeArcadeView {
     }
     fn clear_chat(&mut self) {
         self.turns.clear();
+        self.retry = None;
         self.timings = Json::Null;
         self.ttft = None
     }
@@ -860,7 +938,17 @@ impl OxeArcadeView {
             let name = id.to_owned();
             list = list.child(key(
                 self.p,
-                name.clone(),
+                if mode == Mode::Chat {
+                    let row = self
+                        .snapshot
+                        .iter()
+                        .flat_map(|s| &s.models)
+                        .find(|r| r["id"] == id)
+                        .unwrap_or(&Json::Null);
+                    format!("{name}  ·  {}", route_badge(row))
+                } else {
+                    name.clone()
+                },
                 id == self.model,
                 cx,
                 move |v, _, _| {

@@ -125,14 +125,60 @@ fn omarchy(s: &str) -> Option<Palette> {
         }
         u32::from_str_radix(v, 16).ok()
     };
+    let canvas = color("background")?;
+    let light = luminance(canvas) > 0.179;
+    let ink = if light { 0 } else { 0xffffff };
+    let paper = ink ^ 0xffffff;
+    let surface = mix(canvas, paper, 12);
+    let raised = mix(canvas, paper, 25);
+    let readable = |c| {
+        if contrast(c, canvas) >= 4.5 { c } else { ink }
+    };
+    let text = readable(color("foreground")?);
+    let accent = color("accent").or_else(|| color("color2")).unwrap_or(text);
+    let display = mix(canvas, 0, 85);
     Some(Palette {
-        canvas: color("background")?,
-        text: color("foreground")?,
-        accent: color("accent").or_else(|| color("color2")).unwrap_or(GREEN),
-        nav: color("color0").unwrap_or(NIGHT.nav),
-        ..NIGHT
+        canvas,
+        text,
+        surface,
+        raised,
+        display,
+        nav: mix(canvas, paper, 5),
+        chassis: mix(canvas, paper, 8),
+        line: mix(canvas, ink, 22),
+        secondary: readable(mix(canvas, text, 86)),
+        muted: readable(mix(canvas, text, 68)),
+        accent: readable(accent),
+        phosphor: if contrast(accent, display) >= 4.5 {
+            accent
+        } else {
+            GREEN
+        },
     })
 }
+
+fn mix(a: u32, b: u32, percent: u32) -> u32 {
+    [0, 8, 16].into_iter().fold(0, |rgb, shift| {
+        let channel = |color: u32| (color >> shift) & 255;
+        rgb | (((channel(a) * (100 - percent) + channel(b) * percent) / 100) << shift)
+    })
+}
+fn luminance(rgb: u32) -> f64 {
+    let linear = |shift: u32| {
+        let value = ((rgb >> shift) & 255) as f64 / 255.;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+}
+fn contrast(a: u32, b: u32) -> f64 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
 #[test]
 fn daylight_and_omarchy_preserve_the_display() {
     let p = Settings {
@@ -145,5 +191,26 @@ fn daylight_and_omarchy_preserve_the_display() {
         (0x142421, 0x08734D, GREEN)
     );
     let p = omarchy("background='#123456'\nforeground='#abcdef'\naccent='#667788'").unwrap();
-    assert_eq!((p.canvas, p.accent), (0x123456, 0x667788));
+    assert_eq!(p.canvas, 0x123456);
+    let light = omarchy("background='#fffcfa'\nforeground='#fafafa'\naccent='#66ffaa'").unwrap();
+    assert!(luminance(light.surface) > 0.8 && luminance(p.surface) < 0.2);
+    for palette in [p, light] {
+        for bg in [
+            palette.canvas,
+            palette.surface,
+            palette.raised,
+            palette.nav,
+            palette.chassis,
+        ] {
+            for fg in [
+                palette.text,
+                palette.secondary,
+                palette.muted,
+                palette.accent,
+            ] {
+                assert!(contrast(fg, bg) >= 4.5);
+            }
+        }
+        assert!(contrast(palette.display, palette.phosphor) >= 4.5);
+    }
 }

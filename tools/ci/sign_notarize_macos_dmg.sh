@@ -7,7 +7,7 @@ set -euo pipefail
    ${GITHUB_WORKFLOW_REF:-} == */.github/workflows/release.yml@refs/tags/* ]] || exit 1
 arcade=apps/oxe-arcade
 app="$arcade/dist/OXE Arcade.app"
-DMG="$arcade/dist/OXE-Arcade-${FILE_VERSION#v}-darwin-aarch64.dmg"
+DMG="$arcade/dist/OXE-Arcade-v${FILE_VERSION#v}-darwin-aarch64.dmg"
 sign_arcade() {
     codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" --keychain "$KEYCHAIN" "$@" >/dev/null 2>&1
 }
