@@ -1753,7 +1753,11 @@ impl GraphCtx {
     pub fn arm_verify(&mut self, surv: &[f32], strict_greedy: bool) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let witness = strict_greedy
-            && *ON.get_or_init(|| std::env::var("OXE_REJECT_WITNESS").as_deref() == Ok("on"));
+            && *ON.get_or_init(|| match std::env::var("OXE_REJECT_WITNESS").as_deref() {
+                Ok("on") => true,
+                Ok("off") => false,
+                _ => std::env::var("OXE_PLANE_V2").as_deref() == Ok("1"),
+            });
         let ptr = if surv.is_empty() {
             std::ptr::null()
         } else {

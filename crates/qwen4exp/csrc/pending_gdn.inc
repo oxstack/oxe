@@ -13,16 +13,16 @@
 
 template<int Layers = 30, int Heads = 32, int Keys = 16>
 class PendingGdn {
-    static constexpr int D = 128, Max = 16;
+    static constexpr int D = 128, Max = FG_GRAPH_SLOTS;
     static_assert(Layers > 0 && Layers <= 30 && Heads > 0 && Heads <= 32 &&
                   Keys > 0 && Keys <= 16 && Heads % Keys == 0);
     struct Step {
         float k[Keys][D], delta[Heads][D], decay[Heads];
     };
-    struct Layer {
-        Step steps[Max];
-    };
-    std::unique_ptr<Layer[]> arena;
+    // Capacity is fixed at context creation. Only accepted columns are touched.
+    int capacity = 0;
+    std::unique_ptr<Step[]> arena;
+    Step * layer(int l) { return arena.get() + l * capacity; }
     struct Bank {
         float * base;
         float * committed;
@@ -41,13 +41,13 @@ public:
         int m;
         bool * done;
 
-        Path(const Layer & layer, int h, int depth, Bank & b)
+        Path(const Step * steps, int h, int depth, Bank & b)
             : base(b.base + h * D * D), committed(b.committed + h * D * D),
               m(depth), done(&b.done[h]) {
             for (int t = 0; t < m; ++t) {
-                k[t] = layer.steps[t].k[h % Keys];
-                delta[t] = layer.steps[t].delta[h];
-                decay[t] = layer.steps[t].decay[h];
+                k[t] = steps[t].k[h % Keys];
+                delta[t] = steps[t].delta[h];
+                decay[t] = steps[t].decay[h];
             }
         }
 
@@ -93,8 +93,11 @@ public:
     }
 
     // Allocate once with the second bank. On allocation failure retain eager replay.
-    bool reserve() {
-        if (!arena) arena.reset(new (std::nothrow) Layer[Layers]);
+    bool reserve(bool wide = false) {
+        if (!arena) {
+            capacity = wide ? Max : 16;
+            arena.reset(new (std::nothrow) Step[Layers * capacity]);
+        }
         return bool(arena);
     }
     bool pending() const { return depth != 0; }
@@ -104,7 +107,7 @@ public:
     template<class Context>
     bool defer(Context & c, const int32_t * path, int m) {
         const auto & p = c.pend;
-        if (!arena || pending() || !p.two_bank || m <= 0 || m > Max ||
+        if (!arena || pending() || !p.two_bank || m <= 0 || m > capacity ||
             p.gdn_layers.size() != Layers || (path && path[0] != 0)) return false;
         for (int r = 1; path && r < m; ++r)
             if (path[r] <= path[r - 1]) return false;
@@ -133,7 +136,7 @@ public:
             const auto & q = c.pend_qkv[p.gdn_layers[l]];
             for (int r = 0; r < m; ++r) {
                 const int t = path ? path[r] : r;
-                auto & s = arena[l].steps[r];
+                auto & s = layer(l)[r];
                 std::memcpy(s.k, q.k.data() + t * Keys * D, sizeof s.k);
                 std::memcpy(s.delta, q.v.data() + t * Heads * D, sizeof s.delta);
                 std::memcpy(s.decay, q.g.data() + t * Heads, sizeof s.decay);
@@ -155,7 +158,7 @@ public:
             for (int i = first; i < Layers * Heads; ++i) {
                 auto & b = banks[i / Heads];
                 if (b.done[i % Heads]) continue;
-                const Path a(arena[i / Heads], i % Heads, depth, b);
+                const Path a(layer(i / Heads), i % Heads, depth, b);
                 fg_gdn_delta_replay(a.committed, a.base, a.k, a.delta, a.decay, depth, D);
             }
         }
@@ -166,6 +169,6 @@ public:
     // omit every fourth (attention) layer. No shared read-modify-write.
     Path head(int il, int h) {
         const int l = il - il / 4;
-        return Path(arena[l], h, depth, banks[l]);
+        return Path(layer(l), h, depth, banks[l]);
     }
 };

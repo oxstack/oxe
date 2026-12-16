@@ -336,6 +336,18 @@ pub trait Engine: Send + 'static {
         Ok(None)
     }
 
+    /// Optional unadjusted top-k tree walk. A zero rank requests exhaustive rows.
+    #[expect(clippy::type_complexity)]
+    fn decode_ranked_tree(
+        &mut self,
+        token: u32,
+        retain: bool,
+        _rank: i32,
+        choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        self.decode_sampled_tree(token, retain, choose)
+    }
+
     /// Exact Leviathan speculation for `temperature > 0`: append `token` and `k` drafted tokens
     /// `extra`, returning `(extra, rows, draft_probs)` where `rows.len() == extra.len() + 1` are
     /// target logit rows and `draft_probs[i]` is the normalized draft probability distribution

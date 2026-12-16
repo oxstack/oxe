@@ -1090,7 +1090,12 @@ pub(crate) fn sample_tree<E: Engine>(
     anchor: Token,
     retain_logits: bool,
 ) -> crate::engine::Result<Option<(Vec<Token>, Vec<Vec<f32>>)>> {
-    let tree = engine.decode_sampled_tree(anchor, retain_logits, &mut |_, row, draft| {
+    let rank = if !retain_logits && !sampler.p.adjusts_logits() && sampler.p.temperature > 0.0 {
+        sampler.p.top_k
+    } else {
+        0
+    };
+    let tree = engine.decode_ranked_tree(anchor, retain_logits, rank, &mut |_, row, draft| {
         sampler.tree_draw(row, draft)
     })?;
     if let Some((out, rows)) = &tree {

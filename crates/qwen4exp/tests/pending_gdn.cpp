@@ -195,8 +195,8 @@ struct fg_ctx {
     } kv_pager{};
     float * gdn_bank_ptr(int il, int b) const { return const_cast<float *>(bank[b].data()) + (il - il / 4) * E; }
 
-    explicit fg_ctx(bool enable) : bank{Floats(L * E), Floats(L * E)}, conv(L * 3 + 1), inputs(L * 20) {
-        if (enable) assert(deferred.reserve());
+    explicit fg_ctx(bool enable) : bank{Floats(L * E), Floats(L * E)}, conv(L * 3 + 1), inputs(L * 28) {
+        if (enable) assert(deferred.reserve(true));
         for (int i = 0; i < L * E; ++i)
             bank[0][i] = i % 751 ? sample(i) : -0.0f;
         ple = {&conv.back(), sizeof(float)};
@@ -207,15 +207,15 @@ struct fg_ctx {
             history[l] = {conv.data() + l * 3, 3 * sizeof(float)};
             s_l[il] = &state[l];
             r_l[il] = &history[l];
-            pend.conv.push_back({history[l].data, inputs.data() + l * 20, 3, 1});
+            pend.conv.push_back({history[l].data, inputs.data() + l * 28, 3, 1});
             auto & pq = pend_qkv[il];
             pq.H_k = K;
             pq.H_v = H;
             pq.S_v = D;
-            pq.k.resize(17 * K * D);
-            pq.v.resize(17 * H * D);
-            pq.g.resize(17 * H);
-            pq.b.resize(17 * H);
+            pq.k.resize(25 * K * D);
+            pq.v.resize(25 * H * D);
+            pq.g.resize(25 * H);
+            pq.b.resize(25 * H);
         }
     }
 
@@ -244,7 +244,7 @@ void fg_ctx::verify(int seed, int n, bool tree, int limit) {
     pend.tree_mode = tree;
     // Primary is 0 -> 1. The other chain is 0 -> 2 -> 3 ... -> 16.
     pend.tree_primary_leaf = tree ? 1 : n - 1;
-    int32_t parent[17], slots[17];
+    int32_t parent[25], slots[25];
     Floats query(n * D), key(n * D), val(n * D);
     for (int i = 0; i < n * D; ++i) {
         query[i] = sample(seed * 8192 + i);
@@ -261,16 +261,16 @@ void fg_ctx::verify(int seed, int n, bool tree, int limit) {
     for (int l = 0; l < L; ++l) {
         int il = pend.gdn_layers[l];
         pend.layer_n[il] = pend_qkv[il].T = n;
-        std::memcpy(&inputs[l * 20], &conv[l * 3], 3 * sizeof(float));
+        std::memcpy(&inputs[l * 28], &conv[l * 3], 3 * sizeof(float));
         for (int i = 0; i < n; ++i)
-            inputs[l * 20 + 3 + i] = sample(seed * 1000 + l * 20 + i);
+            inputs[l * 28 + 3 + i] = sample(seed * 1000 + l * 28 + i);
     }
 #pragma omp parallel for schedule(static)
     for (int idx = 0; idx < limit; ++idx) {
         const int l = idx / H, h = idx % H, il = pend.gdn_layers[l];
         auto & pq = pend_qkv[il];
-        const float *q[17], *k[17], *v[17];
-        float *out[17], g[17], beta[17];
+        const float *q[25], *k[25], *v[25];
+        float *out[25], g[25], beta[25];
         for (int t = 0; t < n; ++t) {
             q[t] = &query[t * D];
             k[t] = &key[((t + h % K + l) % n) * D];
@@ -331,7 +331,7 @@ static void check_round(fg_ctx & a, fg_ctx & b, int seed, int n, bool tree, int 
         }
         return;
     }
-    int32_t path[17]{};
+    int32_t path[25]{};
     for (int i = 1; i < keep; ++i)
         path[i] = i + 1;
     for (auto c : {&a, &b}) {
@@ -347,11 +347,11 @@ static void parity() {
     fg_ctx a(false), b(true);
     int seed = 1;
     for (bool tree : {false, true}) {
-        for (int keep = 0; keep <= 16; ++keep) {
-            check_round(a, b, seed++, tree ? 17 : 16, tree, keep);
+        for (int keep = 0; keep <= 24; ++keep) {
+            check_round(a, b, seed++, tree ? 25 : 24, tree, keep);
             check_round(a, b, seed++, 3, !tree, 2);
             equal(a.save(), b.save());
-            check_round(a, b, seed++, tree ? 17 : 16, tree, keep);
+            check_round(a, b, seed++, tree ? 25 : 24, tree, keep);
             if (keep > 1) {
                 assert(!fg_rewind(&a, keep - 1) && !fg_rewind(&b, keep - 1));
                 equal(a.conv, b.conv);
@@ -372,7 +372,7 @@ static void parity() {
         check_round(a, b, seed++, 4, i % 2, 1 + i % 3);
     check_round(a, b, seed++, 1, false, 1);
     equal(a.save(), b.save());
-    std::puts("0 ULP: depths 0..16 linear/tree, both banks, hidden, fixture logits, conv, rewind, restore, "
+    std::puts("0 ULP: depths 0..24 linear/tree, both banks, hidden, fixture logits, conv, rewind, restore, "
               "cancellation, 1000 partial commits");
 }
 
