@@ -487,6 +487,7 @@ impl GraphCtx {
         logits_all: &mut [f32],
         h_all: &mut [f32],
     ) -> Result<(), String> {
+        let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
         if n == 0 || n > MAX_VERIFY {
             return Err(format!("verify width {n}: 1..={MAX_VERIFY}"));
@@ -516,6 +517,7 @@ impl GraphCtx {
         argmax_out: &mut [i32],
         h_all: &mut [f32],
     ) -> Result<(), String> {
+        let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
         if n == 0 || n > MAX_VERIFY {
             return Err(format!("verify width {n}: 1..={MAX_VERIFY}"));
@@ -555,6 +557,7 @@ impl GraphCtx {
         logits_all: &mut [f32],
         h_all: &mut [f32],
     ) -> Result<(), String> {
+        let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
         if n == 0 || n > MAX_VERIFY || parents.len() != n {
             return Err(format!("verify_tree width {n}: 1..={MAX_VERIFY}"));
@@ -585,6 +588,7 @@ impl GraphCtx {
         nth: usize,
         legal: &[Vec<u32>],
     ) -> Result<Vec<Vec<f32>>, String> {
+        let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
         if !(1..=16).contains(&n) || n != parents.len() || n != legal.len() {
             return Err("invalid legal tree width".into());
@@ -622,6 +626,7 @@ impl GraphCtx {
         argmax_out: &mut [i32],
         h_all: &mut [f32],
     ) -> Result<(), String> {
+        let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
         if n == 0 || n > MAX_VERIFY || parents.len() != n {
             return Err(format!("verify_tree_argmax width {n}: 1..={MAX_VERIFY}"));

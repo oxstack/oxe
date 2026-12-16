@@ -2916,6 +2916,7 @@ impl Qwen4Engine {
         }
         ctx.set_expert_async(true);
         if qwen4exp::qwen4_experts::Qwen4Experts::prewarm_enabled_from_env() {
+            exp.bind_verify_prewarm(ctx);
             qwen4exp::qwen4_experts::Qwen4Experts::start_background_prewarm(&mut exp);
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

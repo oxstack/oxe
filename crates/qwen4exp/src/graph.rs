@@ -1533,6 +1533,7 @@ unsafe extern "C" fn ex_pool_run_cb(
 }
 
 pub struct GraphCtx {
+    pub(crate) verify_prewarm: Option<std::sync::Arc<crate::qwen4_experts::PrewarmCtl>>,
     pub(crate) c: *mut FgCtx,
     /// serving cancel flag (kept alive while registered)
     abort: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -1653,6 +1654,7 @@ impl GraphCtx {
             None
         };
         Ok(GraphCtx {
+            verify_prewarm: None,
             c,
             abort: None,
             kv_layout,
@@ -2170,6 +2172,7 @@ impl GraphCtx {
     /// # Safety
     /// `ud` must stay valid while the context evaluates.
     pub unsafe fn set_expert_fn(&mut self, f: Option<ExpertFn>, ud: *mut c_void) {
+        self.verify_prewarm = None;
         fg_ctx_set_expert_fn(self.c, f, ud)
     }
     /// Enable async `FG_EXP_BATCH_LAUNCH`/`FG_EXP_BATCH_WAIT` overlap for the attached expert callback.

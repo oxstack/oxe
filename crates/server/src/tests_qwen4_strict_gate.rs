@@ -216,3 +216,83 @@ fn detects_single_ulp_before_greedy_divergence() {
     assert_eq!(first_difference(&baseline, &changed, true), Some(51));
     assert_eq!(first_difference(&baseline, &baseline, true), None);
 }
+
+/// Repeat the same native verification windows from one compact checkpoint.
+/// Compare every row, including lanes discarded by the partial commit.
+#[test]
+#[ignore = "requires OXE_MODEL_QWEN4 and Snapdragon device prefill"]
+fn native_mtp_full_row_replay() {
+    use crate::sampling::{sample_distribution, SamplingParams};
+    let model = std::env::var("OXE_MODEL_QWEN4").unwrap();
+    let mut engine = Qwen4Engine::open_with_dflash(
+        Path::new(&model),
+        4608,
+        12,
+        12,
+        3,
+        &[],
+        Some("device"),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let prompt: Vec<u32> = (42..298).cycle().take(4096).collect();
+    let first = fingerprint(engine.prefill(&prompt).unwrap());
+    assert!(engine._npu.as_ref().unwrap().calls() > 0);
+    engine.reset();
+    assert_eq!(first, fingerprint(engine.prefill(&prompt).unwrap()));
+    println!("prefill {first:?} experts {:?}", engine.expert_residency());
+    assert_eq!(engine.n_vocab(), 248_320);
+    let vocab = engine.n_vocab();
+    let mut row = vec![0.0; vocab];
+    let params = SamplingParams {
+        temperature: 0.6,
+        top_k: 32,
+        top_p: 0.9,
+        ..Default::default()
+    };
+    for width in [2, 4, 8, 25] {
+        let ids: Vec<_> = (300..).take(width).collect();
+        let mut hidden = vec![0.0; width * engine.ctx.h_dim()];
+        let mut logits = vec![f32::NAN; width * vocab];
+        let (prefix, checkpoint) = engine.ctx.save_compact();
+        engine
+            .ctx
+            .verify(&ids, 12, &mut logits, &mut hidden)
+            .unwrap();
+        engine.ctx.commit(width - 1).unwrap();
+        engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
+        let mut winners = vec![-1; width];
+        engine
+            .ctx
+            .verify_argmax(&ids, 12, &mut winners, &mut hidden)
+            .unwrap();
+        let mut hashes = String::new();
+        for (i, scores) in logits.chunks_exact(vocab).enumerate() {
+            let (best, hash) = fingerprint(scores);
+            hashes.push_str(&hash.unwrap());
+            engine.ctx.verify_copy_logits_row(i, &mut row).unwrap();
+            if let Some(j) = scores
+                .iter()
+                .zip(&row)
+                .position(|(a, b)| a.to_bits() != b.to_bits())
+            {
+                panic!(
+                    "width {width} row {i} token {j} dense {} replay {}",
+                    scores[j], row[j]
+                );
+            }
+            assert_eq!(best, winners[i] as u32);
+            assert_eq!(
+                sample_distribution(scores, &params),
+                sample_distribution(&row, &params)
+            );
+        }
+        if width == 2 {
+            println!("state {}", sha256_hex(&checkpoint));
+        }
+        println!("width {width} {}", sha256_hex(hashes.as_bytes()));
+        engine.ctx.commit(width - 1).unwrap();
+    }
+}
