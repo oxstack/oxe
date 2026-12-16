@@ -176,7 +176,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 profile=false;
             }
         }
-        auto enc=profile ? probe.begin(cmd,Hyper) : [cmd computeCommandEncoder];
+        auto enc=profile ? probe.begin(cmd,Hyper) : [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         auto stage=[&](Stage nextStage) {
             if(!profile || !ok) return;
             [enc endEncoding];
@@ -184,7 +184,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(!enc) ok=false;
         };
         if(!enc) return false;
-        auto start=[&](const char *name,std::initializer_list<Arg> args) {
+        auto start=[&](const char *name,std::initializer_list<Arg> args,bool independent=false) {
+            // Default to ordered dispatch. Only independent siblings may
+            // share a barrier interval. Diagnostic encoders are serial.
+            if(ok && !profile && !independent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             if(!ok) return;
             auto pipe=chain.pipeline(name);
             if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<256) {
@@ -218,14 +221,15 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             return a;
         };
         unsigned group=rows<=2 ? rows : rows<=4 ? 4 : rows<=8 ? 8 : 13;
-        auto dense=[&](ggml_tensor *t,Buffer x,Arg y) {
+        auto dense=[&](ggml_tensor *t,Buffer x,Arg y,bool independent=false) {
             unsigned dims[]={unsigned(t->ne[0]),unsigned(t->ne[1]),rows,0};
             auto fmt=t->type==GGML_TYPE_BF16 ? "17" : t->type==GGML_TYPE_Q6_K ? "6" : "8";
             unsigned tile=t->type==GGML_TYPE_Q6_K && rows>13 ? 25 : group;
-            auto name=std::string("step_mm")+fmt+"_"+std::to_string(tile);
-            start(name.c_str(),{weight(t),x,y});
+            bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512;
+            auto name=small ? "step_small_"+std::to_string(tile) : std::string("step_mm")+fmt+"_"+std::to_string(tile);
+            start(name.c_str(),{weight(t),x,y},independent);
             // Match the output channels per SIMD group in step_mm.
-            unsigned channels=t->type==GGML_TYPE_Q8_0 ? (tile<=4 ? 4 : 2)
+            unsigned channels=small ? 1 : t->type==GGML_TYPE_Q8_0 ? (tile<=4 ? 4 : 2)
                               : t->type==GGML_TYPE_Q6_K && tile<=8 ? 2 : 1;
             bytes(3,dims,16);
             send(dims[1]/channels,(rows+tile-1)/tile);
@@ -339,8 +343,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start("step_indices",{up,pk,proj,scores}); bytes(4,&base,4); send(rows,1,256);
                 stage(Dense);
                 dense(a.key,mixed,low);
-                dense(a.value,mixed,up);
-                dense(a.query,mixed,wide);
+                dense(a.value,mixed,up,true);
+                dense(a.query,mixed,wide,true);
                 stage(Qsa);
                 start("step_qkv",{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc});
                 bytes(8,&base,4); send(20,rows);
@@ -355,7 +359,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             stage(Router);
             unsigned routes=rows*8;
             start("step_reset",{counts}); flat(256);
-            start("expert_scores",{mixed,weight(a.router),low}); send(32,rows);
+            start("expert_scores",{mixed,weight(a.router),low},true); send(32,rows);
             start("expert_choose",{low,picks,counts}); send(rows);
             start("step_tiles",{picks,counts,tiles}); bytes(3,e.offsets,sizeof(e.offsets));
             bytes(4,&routes,4);
@@ -366,18 +370,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             bytes(4,&e.gate,4);
             if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:0
                        threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            // Routed gate/up writes norm, while shared gate/up writes up.
+            // Both branches read mixed. Join before consuming either result.
+            stage(Shared);
+            auto shared="step_shared_"+std::to_string(group);
+            start(shared.c_str(),{weight(a.shared_gate),weight(a.shared_up),mixed,up},true);
+            bytes(4,&rows,4); send(512,(rows+group-1)/group);
+            start("shared_scale",{mixed,weight(a.shared_scale),scale},true); send(rows);
+            dense(a.shared_down,up,out);
             if(rows>1) {
                 stage(Down);
-                start("step_expert5",{l.arena,norm,proj,tiles});
+                start("step_expert5",{l.arena,norm,proj,tiles},true);
                 bytes(4,&e.gate,4);
                 if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:12
                            threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             }
-            stage(Shared);
-            dense(a.shared_gate,mixed,low); dense(a.shared_up,mixed,up);
-            start("shared_act",{low,up}); flat(rows*512);
-            dense(a.shared_down,low,out);
-            start("shared_scale",{mixed,weight(a.shared_scale),scale}); send(rows);
             if(rows==1) {
                 stage(Down);
                 start("step_down_one",{l.arena,norm,picks});
