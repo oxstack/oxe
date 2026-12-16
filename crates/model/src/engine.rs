@@ -14990,6 +14990,7 @@ impl GgufWeights {
         Ok(GgufStage {
             owner: self,
             split: None,
+            imported: 0,
             pool,
             engine,
             pass: 0,
@@ -15000,6 +15001,7 @@ impl GgufWeights {
 
 /// Canonical little-endian, layer-major K[head,pos,dim], V[head,dim,pos].
 pub struct KvSlicePayload {
+    pub start_pos: usize,
     pub layers: Range<usize>,
     pub positions: usize,
     pub heads: usize,
@@ -15015,8 +15017,21 @@ impl Engine<'_> {
         layers: Range<usize>,
         payload: KvSlicePayload,
     ) -> Result<(), String> {
+        if payload.positions != self.pos() {
+            return Err("incomplete KV range".into());
+        }
+        self.import_kv_chunk(layers, 0, payload)
+    }
+
+    fn import_kv_chunk(
+        &mut self,
+        layers: Range<usize>,
+        start: usize,
+        payload: KvSlicePayload,
+    ) -> Result<(), String> {
         let d = &self.plan.desc;
-        let n = self.pos();
+        let n = payload.positions;
+        let end = start.checked_add(n).ok_or("KV position overflow")?;
         if !cfg!(target_endian = "little")
             || self.kv_type() != KvType::F16
             || d.num_loops != 1
@@ -15028,8 +15043,9 @@ impl Engine<'_> {
             || payload.heads != d.n_head_kv
             || payload.dim != d.head_dim
             || n == 0
-            || n != payload.positions
-            || n > self.n_ctx
+            || start != payload.start_pos
+            || end > self.pos()
+            || end > self.n_ctx
             || kv_size(layers.len(), n, d)? != payload.bytes.len()
             || crate::weights::hash_bytes(&payload.bytes) != payload.checksum
         {
@@ -15037,7 +15053,7 @@ impl Engine<'_> {
         }
         // All fallible validation precedes writes. The exact-size slice cannot
         // short-read and the F16 layout consumes precisely kv_size bytes.
-        self.read_kv_layers(0, n, layers, &mut payload.bytes.as_slice())
+        self.read_kv_layers(start, end, layers, &mut payload.bytes.as_slice())
             .map_err(|e| e.to_string())
     }
 }
@@ -15054,6 +15070,7 @@ fn kv_size(layers: usize, n: usize, d: &ModelDesc) -> Result<usize, String> {
 pub struct GgufStage<'a> {
     owner: &'a GgufWeights,
     split: Option<usize>,
+    imported: usize,
     pool: sched::Pool,
     engine: Engine<'a>,
     pass: usize,
@@ -15065,11 +15082,19 @@ impl GgufStage<'_> {
         self.owner.range.start..self.owner.range.end
     }
     pub fn export_kv_range(&self, valid_len: usize) -> Result<KvSlicePayload, String> {
+        self.export_kv_chunk(0, valid_len)
+    }
+    pub fn export_kv_chunk(
+        &self,
+        start: usize,
+        valid_len: usize,
+    ) -> Result<KvSlicePayload, String> {
+        let end = start.checked_add(valid_len).ok_or("KV position overflow")?;
         let r = self.owner.range;
         let d = self.desc();
         if !cfg!(target_endian = "little")
             || self.split.is_some()
-            || valid_len > self.pos()
+            || end > self.pos()
             || d.num_loops != 1
             || self.engine.kv_type() != KvType::F16
         {
@@ -15082,9 +15107,10 @@ impl GgufStage<'_> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size).map_err(|e| e.to_string())?;
         self.engine
-            .write_kv_rows(0, valid_len, &mut bytes)
+            .write_kv_rows(start, end, &mut bytes)
             .map_err(|e| e.to_string())?;
         Ok(KvSlicePayload {
+            start_pos: start,
             layers: r.start..r.end,
             positions: valid_len,
             heads: d.n_head_kv,
@@ -15099,11 +15125,43 @@ impl GgufStage<'_> {
         layers: Range<usize>,
         payload: KvSlicePayload,
     ) -> Result<(), String> {
-        if self.split != Some(layers.start) || layers.end != self.total() {
+        if payload.positions != self.pos() {
+            return Err("incomplete KV range".into());
+        }
+        self.import_kv_chunk(layers, 0, payload)
+    }
+    /// Only contiguous returns can unlock local decode.
+    pub fn import_kv_chunk(
+        &mut self,
+        layers: Range<usize>,
+        start: usize,
+        payload: KvSlicePayload,
+    ) -> Result<(), String> {
+        if start != self.imported || self.split != Some(layers.start) || layers.end != self.total()
+        {
             return Err("wrong pending suffix".into());
         }
-        self.engine.import_kv_range(layers, payload)?;
-        self.split = None;
+        let count = payload.positions;
+        self.engine.import_kv_chunk(layers, start, payload)?;
+        self.imported += count;
+        if self.imported == self.pos() {
+            self.split = None;
+        }
+        Ok(())
+    }
+    /// Reserve a cold, full-model return. As with prefix(), the cursor
+    /// advances but all decode/readout stays locked until import completes.
+    pub fn begin_remote_prefill(&mut self, n: usize) -> Result<(), String> {
+        if self.pos() != 0
+            || self.split.is_some()
+            || self.layers() != (0..self.total())
+            || self.desc().num_loops != 1
+            || !(1..=self.owner.context).contains(&n)
+        {
+            return Err("invalid remote prefill".into());
+        }
+        self.split = Some(0);
+        self.engine.pos.store(n, Relaxed);
         Ok(())
     }
     /// While only prefix layers are populated, decode is forbidden.
@@ -15137,7 +15195,11 @@ impl GgufStage<'_> {
         self.engine.pos()
     }
     pub fn rewind(&mut self, keep: usize) -> Result<(), String> {
+        if keep > 0 && self.split.is_some() {
+            return Err("partial KV requires full rewind".into());
+        }
         if keep == 0 {
+            self.imported = 0;
             self.split = None;
         }
         if keep > self.pos() {

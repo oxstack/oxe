@@ -17,6 +17,8 @@ pub struct Link {
     pub rtt_ms: u32,
     pub mbps: u32,
 }
+pub(crate) type ChunkJob =
+    tokio::task::JoinHandle<Result<(model::engine::KvSlicePayload, Transfer)>>;
 pub(crate) struct Peer {
     input: usize,
     pub activation_bytes: usize,
@@ -486,15 +488,6 @@ impl Peer {
         let n = timeout(DEADLINE, wire::write(&mut self.tx, &h, b)).await??;
         Ok((h, n))
     }
-    async fn pace(&self, t: Instant, n: usize) {
-        let mut delay = Duration::from_millis(self.link.rtt_ms.into());
-        if self.link.mbps > 0 {
-            delay += Duration::from_secs_f64(n as f64 * 8e-6 / self.link.mbps as f64)
-        }
-        if delay > t.elapsed() {
-            sleep_until((t + delay).into()).await
-        }
-    }
     pub(crate) async fn diagonal(
         &mut self,
         base: usize,
@@ -528,7 +521,7 @@ impl Peer {
         }
         let compute = Duration::from_nanos(compute_ns).min(start.elapsed());
         let bytes = sent + n + b.len();
-        self.pace(start + compute, bytes).await;
+        self.link.pace(start + compute, bytes).await;
         let y = if last {
             self.codec.decode(&b, self.width, self.width)?
         } else {
@@ -542,70 +535,139 @@ impl Peer {
         shape: [usize; 5],
         codec: wire::KvCodec,
     ) -> Result<(model::engine::KvSlicePayload, Transfer)> {
-        let [start, end, positions, heads, dim] = shape;
-        let raw = [end - start, positions, heads, dim, 4]
-            .into_iter()
-            .try_fold(1usize, usize::checked_mul)
-            .filter(|&n| n > 0 && n <= 1 << 30)
-            .ok_or("invalid KV size")?;
-        if model::weights::mem_available_bytes().is_some_and(|n| n < 2 * raw as u64 + (1 << 30)) {
-            return Err("insufficient handoff memory".into());
-        }
         let t = Instant::now();
         let (h, framed) = self.send_op(Op::FetchKv { codec }, &[]).await?;
-        let mut stats = Transfer {
-            raw,
-            framed,
-            ..Default::default()
-        };
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(raw)?;
-        bytes.resize(raw, 0);
-        let mut check = None;
-        for (i, dst) in bytes.chunks_mut(wire::KV_FRAME).enumerate() {
-            let (r, b, n) = timeout(DEADLINE, wire::read(&mut self.rx)).await??;
-            if r.key() != h.key() {
-                return Err("wrong KV identity".into());
-            }
-            let Op::KvHandoff {
-                offset,
-                shape: s,
-                codec: c,
-                dtype,
-                checksum,
-                encode_ns,
-            } = r.op
-            else {
-                return Err("missing KV".into());
-            };
-            if offset != i * wire::KV_FRAME
-                || s != shape
-                || c != codec
-                || dtype != "F16"
-                || check.replace(checksum).is_some_and(|old| old != checksum)
-            {
-                return Err("wrong KV metadata".into());
-            }
-            stats.encode_ms += encode_ns as f64 / 1e6;
-            stats.encoded += b.len();
-            stats.framed += b.len() + n;
-            let d = Instant::now();
-            codec.decode(&b, dst)?;
-            stats.decode_ms += d.elapsed().as_secs_f64() * 1000.;
-            self.pace(t, stats.framed).await;
+        receive_kv(
+            &mut self.rx,
+            shape,
+            codec,
+            h.key(),
+            self.link,
+            Some((t, framed)),
+        )
+        .await
+    }
+
+    pub(crate) async fn stream_kv(&mut self, codec: wire::KvCodec) -> Result<()> {
+        self.send_op(Op::StreamKv { codec }, &[]).await?;
+        Ok(())
+    }
+
+    pub(crate) fn receive_chunk(
+        &self,
+        shape: [usize; 5],
+        base: usize,
+        codec: wire::KvCodec,
+    ) -> ChunkJob {
+        let conn = self.conn.clone();
+        let key = (self.id, self.epoch, base as u64);
+        let link = self.link;
+        tokio::spawn(async move {
+            let mut rx = timeout(DEADLINE, conn.accept_uni()).await??;
+            receive_kv(&mut rx, shape, codec, key, link, None).await
+        })
+    }
+}
+
+async fn receive_kv(
+    rx: &mut RecvStream,
+    shape: [usize; 5],
+    codec: wire::KvCodec,
+    key: (u64, u64, u64),
+    link: Link,
+    batch_request: Option<(Instant, usize)>,
+) -> Result<(model::engine::KvSlicePayload, Transfer)> {
+    let [start, end, positions, heads, dim] = shape;
+    let raw = [end - start, positions, heads, dim, 4]
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .filter(|&n| n > 0 && n <= 1 << 30)
+        .ok_or("invalid KV size")?;
+    if model::weights::mem_available_bytes().is_some_and(|n| n < 2 * raw as u64 + (1 << 30)) {
+        return Err("insufficient handoff memory".into());
+    }
+    // On a dedicated return stream the sequence is the first token position.
+    // Batch replies reuse the control sequence and always start at zero.
+    let (start_pos, mut started, framed) = match batch_request {
+        Some((t, bytes)) => (0, Some(t), bytes),
+        None => (usize::try_from(key.2)?, None, 0),
+    };
+    let mut stats = Transfer {
+        raw,
+        framed,
+        ..Default::default()
+    };
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(raw)?;
+    bytes.resize(raw, 0);
+    let mut check = None;
+    for (i, dst) in bytes.chunks_mut(wire::KV_FRAME).enumerate() {
+        let (r, b, n) = timeout(DEADLINE, wire::read(rx)).await??;
+        let t = *started.get_or_insert_with(Instant::now);
+        if r.key() != key {
+            return Err("wrong KV identity".into());
         }
-        stats.fetch_ms = t.elapsed().as_secs_f64() * 1000.;
-        Ok((
-            model::engine::KvSlicePayload {
-                layers: start..end,
-                positions,
-                heads,
-                dim,
-                dtype: "F16".into(),
-                checksum: check.ok_or("empty KV")?,
-                bytes,
-            },
-            stats,
-        ))
+        let Op::KvHandoff {
+            offset,
+            shape: s,
+            codec: c,
+            dtype,
+            checksum,
+            encode_ns,
+        } = r.op
+        else {
+            return Err("missing KV".into());
+        };
+        if offset != i * wire::KV_FRAME
+            || s != shape
+            || c != codec
+            || dtype != "F16"
+            || check.replace(checksum).is_some_and(|old| old != checksum)
+        {
+            return Err("wrong KV metadata".into());
+        }
+        stats.encode_ms += encode_ns as f64 / 1e6;
+        stats.encoded += b.len();
+        stats.framed += b.len() + n;
+        let d = Instant::now();
+        codec.decode(&b, dst)?;
+        stats.decode_ms += d.elapsed().as_secs_f64() * 1000.;
+        link.pace(t, stats.framed).await;
+    }
+
+    Ok((
+        model::engine::KvSlicePayload {
+            start_pos,
+            layers: start..end,
+            positions,
+            heads,
+            dim,
+            dtype: "F16".into(),
+            checksum: check.ok_or("empty KV")?,
+            bytes,
+        },
+        stats,
+    ))
+}
+
+impl Link {
+    async fn pace(&self, t: Instant, n: usize) {
+        let mut delay = Duration::from_millis(self.rtt_ms.into());
+        if self.mbps > 0 {
+            delay += Duration::from_secs_f64(n as f64 * 8e-6 / self.mbps as f64)
+        }
+        if delay > t.elapsed() {
+            sleep_until((t + delay).into()).await
+        }
+    }
+}
+
+impl Transfer {
+    pub(crate) fn accumulate(&mut self, other: Self) {
+        self.raw += other.raw;
+        self.encoded += other.encoded;
+        self.framed += other.framed;
+        self.encode_ms += other.encode_ms;
+        self.decode_ms += other.decode_ms;
     }
 }

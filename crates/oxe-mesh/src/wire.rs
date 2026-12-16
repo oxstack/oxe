@@ -100,6 +100,9 @@ impl Plan {
 pub(crate) enum Op {
     Prepare(Plan),
     Ready,
+    StreamKv {
+        codec: KvCodec,
+    },
     FetchKv {
         codec: KvCodec,
     },

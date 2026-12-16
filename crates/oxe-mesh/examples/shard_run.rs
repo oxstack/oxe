@@ -425,6 +425,42 @@ fn range(s: &str) -> Result<Range<usize>> {
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let opt = |key: &str| args.windows(2).find(|a| a[0] == key).map(|a| a[1].as_str());
+    if args.first().is_some_and(|m| m == "prefill-plan") {
+        use oxe_mesh::planner::PrefillPlanController;
+        let input = std::fs::File::open(
+            opt("--input").ok_or("prefill-plan --input measurements.json [--text]")?,
+        )?;
+        let controller: PrefillPlanController =
+            serde_json::from_reader(std::io::Read::take(input, 1 << 20))?;
+        let decision = controller.decide();
+        if args.iter().any(|s| s == "--text") {
+            println!(
+                "Selected {:?}   helper {}",
+                decision.plan,
+                decision.helper.as_deref().unwrap_or("none")
+            );
+            if let Some(ms) = decision.local_expected_ms {
+                println!("Local expected {ms:.3} ms");
+            }
+            for e in [decision.best_remote, decision.best_diagonal]
+                .into_iter()
+                .flatten()
+            {
+                println!("{:?} on {}   p95 {:.3} ms", e.plan, e.helper, e.p95_ttft_ms);
+                println!(
+                    "  pipeline {:.3} ms (owner {:.3}, helper {:.3}, activation {:.3})",
+                    e.pipeline_ms, e.owner_compute_ms, e.helper_compute_ms, e.activation_ms
+                );
+                println!(
+                    "  exposed KV {:.3} ms   recurrent {:.3} ms   setup {:.3} ms   p95 factor {}",
+                    e.exposed_kv_ms, e.recurrent_ms, e.setup_ms, e.p95_factor
+                );
+            }
+        } else {
+            println!("{}", serde_json::to_string_pretty(&decision)?);
+        }
+        return Ok(());
+    }
     let path = Path::new(opt("--model").ok_or("missing --model")?);
     let mode = args
         .first()
@@ -586,7 +622,7 @@ use model::{
     mlx::LayerRange,
 };
 use oxe_mesh::{
-    real::{serve_handoff, Handoff},
+    real::{serve_handoff, serve_handoff_with_disconnect, Handoff},
     wire::KvCodec,
 };
 
@@ -609,7 +645,7 @@ async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
         .map(str::parse)
         .transpose()?
         .unwrap_or(total / 2);
-    if !(1..=8192).contains(&n) || !matches!(chunk, 64 | 128 | 256) || !(1..total).contains(&mid) {
+    if !(1..=8192).contains(&n) || !matches!(chunk, 64 | 128 | 256) || mid >= total {
         return Err("invalid prompt length, split or chunk".into());
     }
     let codec = match opt("--kv-codec").unwrap_or("raw") {
@@ -618,7 +654,14 @@ async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
         _ => return Err("expected raw or zstd".into()),
     };
     let serial = args.iter().any(|s| s == "--serial");
+    let streaming_kv = args.iter().any(|s| s == "--streaming-kv");
+    let disconnect_after = opt("--disconnect-after").map(str::parse).transpose()?;
     let role = opt("--role").unwrap_or("local");
+    if disconnect_after
+        .is_some_and(|k| role != "local" || !streaming_kv || k == 0 || k >= n.div_ceil(chunk))
+    {
+        return Err("disconnect requires an intermediate loopback streaming chunk".into());
+    }
     let net = match role {
         "local" => Network::Local,
         "driver" | "worker" => Network::Direct(opt("--bind").ok_or("missing --bind")?.parse()?),
@@ -665,57 +708,93 @@ async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
             stage.weights().info.model_sha256.clone(),
         )
     };
-    let ep = wire::handoff_endpoint(&net).await?;
-    let mut job = None;
-    let addr = if role == "local" {
-        let worker = wire::handoff_endpoint(&Network::Local).await?;
-        let addr = worker.addr();
-        let id = ep.id();
-        let path = path.to_owned();
-        let (ready, rx) = tokio::sync::oneshot::channel();
-        job = Some(tokio::task::spawn_blocking(move || -> Result<()> {
-            let weights = GgufWeights::open_for_pipeline(&path, worker_range, n + 32, !serial)?;
-            let mut stage = weights.stage()?;
-            ready.send(()).map_err(|_| "driver dropped")?;
-            tokio::runtime::Handle::current()
-                .block_on(serve_handoff(&worker, id, &mut stage, mid, n))
-        }));
-        if rx.await.is_err() {
-            job.take().unwrap().await??;
-            return Err("worker failed".into());
-        }
-        addr
+    // Reuse only the unsharded reference. Every link gets fresh stages,
+    // endpoints and a full logit comparison.
+    let sweep = args.iter().any(|s| s == "--sweep-links");
+    if sweep && role != "local" {
+        return Err("sweep requires loopback".into());
+    }
+    let cases = if sweep {
+        vec![
+            (150, KvCodec::Raw),
+            (300, KvCodec::ByteShuffleZstd),
+            (1000, KvCodec::ByteShuffleZstd),
+        ]
     } else {
-        eprintln!("Driver ID {}. Enter trusted worker ID", ep.id());
-        let mut id = String::new();
-        std::io::stdin().read_line(&mut id)?;
-        EndpointAddr::new(id.trim().parse()?)
-            .with_ip_addr(opt("--peer-addr").ok_or("missing peer address")?.parse()?)
+        vec![(link.mbps, codec)]
     };
-    let mut stage = weights.stage()?;
-    let (first, stats) = Handoff {
-        serial,
-        mid,
-        chunk,
-        link,
-        codec,
-    }
-    .prefill_handoff(&ep, addr, &mut stage, &ids)
-    .await?;
-    if let Some(job) = job {
-        job.await??
-    }
-    ep.close().await;
-    let (trace, tps) = local_trace(&mut stage, first)?;
-    for (i, (a, b)) in reference.iter().zip(&trace).enumerate() {
-        exact(a, b).map_err(|e| format!("row {i}: {e}"))?;
-        if winner(a) != winner(b) {
-            return Err("different token".into());
+    for (mbps, codec) in cases {
+        let link = Link { mbps, ..link };
+        let ep = wire::handoff_endpoint(&net).await?;
+        let mut job = None;
+        let addr = if role == "local" {
+            let worker = wire::handoff_endpoint(&Network::Local).await?;
+            let addr = worker.addr();
+            let id = ep.id();
+            let path = path.to_owned();
+            let (ready, rx) = tokio::sync::oneshot::channel();
+            job = Some(tokio::task::spawn_blocking(move || -> Result<()> {
+                let weights = GgufWeights::open_for_pipeline(&path, worker_range, n + 32, !serial)?;
+                let mut stage = weights.stage()?;
+                ready.send(()).map_err(|_| "driver dropped")?;
+                tokio::runtime::Handle::current().block_on(serve_handoff_with_disconnect(
+                    &worker,
+                    id,
+                    &mut stage,
+                    mid,
+                    n,
+                    disconnect_after,
+                ))
+            }));
+            if rx.await.is_err() {
+                job.take().unwrap().await??;
+                return Err("worker failed".into());
+            }
+            addr
+        } else {
+            eprintln!("Driver ID {}. Enter trusted worker ID", ep.id());
+            let mut id = String::new();
+            std::io::stdin().read_line(&mut id)?;
+            EndpointAddr::new(id.trim().parse()?)
+                .with_ip_addr(opt("--peer-addr").ok_or("missing peer address")?.parse()?)
+        };
+        let mut stage = weights.stage()?;
+        let (first, stats) = Handoff {
+            streaming_kv,
+            serial,
+            mid,
+            chunk,
+            link,
+            codec,
         }
+        .prefill_handoff(&ep, addr, &mut stage, &ids)
+        .await?;
+        if stats.fallback.is_some() {
+            ep.close().await;
+        }
+        if let Some(job) = job {
+            let result = job.await?;
+            if stats.fallback.is_none() || disconnect_after.is_some() {
+                result?;
+            }
+        }
+        if stats.fallback.is_none() {
+            ep.close().await;
+        }
+        if disconnect_after.is_some() && stats.fallback.is_none() {
+            return Err("expected helper disconnect".into());
+        }
+        let (trace, tps) = local_trace(&mut stage, first)?;
+        for (i, (a, b)) in reference.iter().zip(&trace).enumerate() {
+            exact(a, b).map_err(|e| format!("row {i}: {e}"))?;
+            if winner(a) != winner(b) {
+                return Err("different token".into());
+            }
+        }
+        println!(
+            "{}",
+            json!({"streaming_kv":streaming_kv,"disconnect_after":disconnect_after,"serial":serial,"model_sha256":sha,"role":role,"n":n,"chunk":chunk,"mid":mid,"codec":codec,"mbps":link.mbps,"rtt_ms":link.rtt_ms,"baseline_ms":baseline_ms,"baseline_tps":baseline_tps,"decode_tps":tps,"trace_ids":trace.iter().map(|r|winner(r)).collect::<Vec<_>>(),"exact_logits":trace.len()*stage.desc().n_vocab,"max_ulp":0,"handoff":stats,"memory_kib":model::load::memory_report()})
+        );
     }
-    println!(
-        "{}",
-        json!({"serial":serial,"model_sha256":sha,"role":role,"n":n,"chunk":chunk,"mid":mid,"codec":codec,"mbps":link.mbps,"rtt_ms":link.rtt_ms,"baseline_ms":baseline_ms,"baseline_tps":baseline_tps,"decode_tps":tps,"trace_ids":trace.iter().map(|r|winner(r)).collect::<Vec<_>>(),"exact_logits":trace.len()*stage.desc().n_vocab,"max_ulp":0,"handoff":stats,"memory_kib":model::load::memory_report()})
-    );
     Ok(())
 }
