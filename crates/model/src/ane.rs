@@ -93,3 +93,167 @@ pub(crate) fn gate_up(
         })
         .collect()
 }
+
+use oxe_ane::drm::DraftFfn;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+
+pub(crate) struct DraftLayer {
+    programs: Mutex<Option<Programs>>,
+    ok: AtomicBool,
+    pub bytes: usize,
+    staged: usize,
+}
+pub(crate) struct Programs {
+    projection: Projection,
+    joined: Vec<f32>,
+    pub ffn: DraftFfn,
+    d: usize,
+    q: usize,
+    kv: usize,
+}
+
+impl DraftLayer {
+    // Only worker zero accesses the accelerator and output scratch. All
+    // workers must see the same success flag before deciding on CPU replay.
+    pub fn execute(
+        &self,
+        ctx: &mut sched::Ctx,
+        run: impl FnOnce(&mut Programs) -> io::Result<()>,
+    ) -> bool {
+        if ctx.tid == 0 {
+            let mut slot = self.programs.lock().unwrap();
+            let ok = slot.as_mut().is_some_and(|p| match run(p) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("H14 draft layer disabled: {e}");
+                    false
+                }
+            });
+            if !ok {
+                *slot = None;
+            }
+            self.ok.store(ok, Ordering::Release);
+        }
+        ctx.barrier();
+        self.ok.load(Ordering::Acquire)
+    }
+}
+impl Programs {
+    pub fn qkv(
+        &mut self,
+        x: &[f32],
+        q: &mut [f32],
+        k: &mut [f32],
+        v: &mut [f32],
+    ) -> io::Result<()> {
+        let rows = x.len() / self.d;
+        if !(1..=8).contains(&rows)
+            || x.len() != rows * self.d
+            || q.len() != rows * self.q
+            || k.len() != rows * self.kv
+            || v.len() != k.len()
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let n = self.q + 2 * self.kv;
+        let joined = &mut self.joined[..rows * n];
+        self.projection.run(x, joined)?;
+        for (i, row) in joined.chunks_exact(n).enumerate() {
+            let (qr, rest) = row.split_at(self.q);
+            let (kr, vr) = rest.split_at(self.kv);
+            q[i * self.q..][..self.q].copy_from_slice(qr);
+            k[i * self.kv..][..self.kv].copy_from_slice(kr);
+            v[i * self.kv..][..self.kv].copy_from_slice(vr);
+        }
+        Ok(())
+    }
+}
+
+/// Only transient proposal rows use these weights. Feature injection and
+/// the persisted KV projection identity continue to use the original CPU path.
+pub(crate) fn draft(g: &Gguf, layers: usize, d: usize, h: usize) -> std::vec::IntoIter<DraftLayer> {
+    if std::env::var("OXE_M2_ANE_DRAFT").as_deref() != Ok("1") || oxe_ane::enabled() || layers != 5
+    {
+        return Vec::new().into_iter();
+    }
+    let (q, kv) = match (d, h) {
+        (2048, 8192) => (4096, 256),
+        (3072, 10752) => (6144, 1024),
+        _ => return Vec::new().into_iter(),
+    };
+    let _guard = LOAD.lock().unwrap();
+    let n = q + 2 * kv;
+    let load = || -> io::Result<Vec<DraftLayer>> {
+        // Account for resident FP16 weights, BO padding, the largest
+        // conversion workspace and headroom for the CPU fallback.
+        let reserve = (2u64 << 30) + (layers * 3 * d * (n + 3 * h) + 8 * d * h) as u64;
+        if crate::weights::mem_available_bytes().unwrap_or(0) < reserve {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        let device = Device::open(Chip::H14)?;
+        (0..layers)
+            .map(|l| {
+                let read = |name: &str, k: usize, m: usize| {
+                    let t = g
+                        .header
+                        .tensor(&format!("blk.{l}.{name}.weight"))
+                        .ok_or(io::ErrorKind::InvalidInput)?;
+                    if t.shape != [k as u64, m as u64] {
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                    convert(g, t, k, m)
+                };
+                let mut weights = Vec::with_capacity(n * d);
+                for (name, m) in [("attn_q", q), ("attn_k", kv), ("attn_v", kv)] {
+                    weights.extend(read(name, d, m)?);
+                }
+                let projection = Projection::load(&device, 8, d, n, &weights)?;
+                drop(weights);
+                let ffn = DraftFfn::load(
+                    &device,
+                    d,
+                    h,
+                    [
+                        &read("ffn_gate", d, h)?,
+                        &read("ffn_up", d, h)?,
+                        &read("ffn_down", h, d)?,
+                    ],
+                )?;
+                let staged = ffn.staged_bytes();
+                let bytes = projection.mapped_bytes() + ffn.mapped_bytes() + staged;
+                let programs = Programs {
+                    projection,
+                    ffn,
+                    joined: vec![0.; 8 * n],
+                    d,
+                    q,
+                    kv,
+                };
+                Ok(DraftLayer {
+                    bytes,
+                    staged,
+                    programs: Mutex::new(Some(programs)),
+                    ok: AtomicBool::new(false),
+                })
+            })
+            .collect()
+    };
+    match load() {
+        Ok(v) => {
+            eprintln!(
+                "H14 draft: {} QKV + SwiGLU layers, {} mapped bytes, {} staged bytes",
+                v.len(),
+                v.iter().map(|l| l.bytes - l.staged).sum::<usize>(),
+                v.iter().map(|l| l.staged).sum::<usize>()
+            );
+            v.into_iter()
+        }
+        Err(e) => {
+            eprintln!("H14 draft CPU fallback: {e}");
+            Vec::new().into_iter()
+        }
+    }
+}

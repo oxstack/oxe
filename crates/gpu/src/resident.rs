@@ -814,6 +814,7 @@ impl Builder<'_> {
                 dst,
                 moe,
                 grouped: false,
+                tap: None,
             },
             a,
             a,
@@ -912,6 +913,7 @@ pub struct Resident {
     failed: bool,
     submits: usize,
     profile: bool,
+    fused: bool,
     tap_stride: usize,
     taps: Vec<f32>,
 }
@@ -1095,6 +1097,7 @@ impl Resident {
             failed: false,
             submits: 0,
             profile: false,
+            fused: false,
             tap_stride: 0,
             taps: vec![],
         })
@@ -1148,6 +1151,41 @@ impl Resident {
                 layer += 1;
             }
         }
+        Ok(())
+    }
+    /// Opt in after tap_layers, before recording. Merge each tap with its
+    /// consumer and share packed strips across the entire verification block.
+    pub fn fuse_verification(&mut self) -> Result<()> {
+        if self.submits != 0 || self.tap_stride == 0 || self.profile || self.fused {
+            return Err("expected fresh tapped target".into());
+        }
+        let mut passes = Vec::with_capacity(self.passes.len());
+        let mut pending = None;
+        for mut pass in self.passes.iter().copied() {
+            if let Some(t) = pending.take() {
+                let Op::Norm {
+                    d: 3072,
+                    add: true,
+                    moe: false,
+                    ref mut tap,
+                    ..
+                } = pass.op
+                else {
+                    return Err("expected one tap before residual norm".into());
+                };
+                *tap = Some(t);
+            }
+            if let Op::Tap(slot, stride) = pass.op {
+                pending = Some((slot, stride));
+            } else {
+                passes.push(pass);
+            }
+        }
+        if pending.is_some() {
+            return Err("unconsumed tap".into());
+        }
+        self.passes = passes;
+        self.fused = true;
         Ok(())
     }
     /// Token-major features of the last successful batch.
@@ -1466,7 +1504,11 @@ impl Resident {
                                 ..
                             }
                         ) {
-                        1 << ny.trailing_zeros().min(2)
+                        if self.fused && ny <= 8 {
+                            ny
+                        } else {
+                            1 << ny.trailing_zeros().min(2)
+                        }
                     } else {
                         1
                     };
@@ -1542,11 +1584,25 @@ impl Resident {
                 )?;
                 let mask = u64::MAX >> (64 - g.timestamp_bits);
                 let mut totals = std::collections::BTreeMap::new();
+                let mut layers = Vec::new();
+                let mut layer_us = 0.;
                 for (stage, t) in stages.iter().zip(times.windows(2)) {
-                    *totals.entry(stage).or_insert(0.) +=
-                        (t[1].wrapping_sub(t[0]) & mask) as f64 * g.period / 1000.;
+                    let us = (t[1].wrapping_sub(t[0]) & mask) as f64 * g.period / 1000.;
+                    *totals.entry(stage).or_insert(0.) += us;
+                    // Boundaries at down include the preceding residual norm
+                    // and any standalone tap from the previous block.
+                    if *stage != "embed" {
+                        layer_us += us;
+                    }
+                    if *stage == "down" {
+                        layers.push(layer_us);
+                        layer_us = 0.;
+                    }
                 }
-                println!("GPU rows={rows} stage_us={totals:?}");
+                eprintln!(
+                    "GPU rows={rows} dispatches={} stage_us={totals:?} layer_us={layers:?}",
+                    stages.len()
+                );
                 self.profile = false;
             }
             let scratch = &g.buffers[0];
@@ -2012,6 +2068,7 @@ mod tests {
             failed: false,
             submits: 0,
             profile: false,
+            fused: false,
             tap_stride: 0,
             taps: vec![],
         })

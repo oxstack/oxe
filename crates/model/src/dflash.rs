@@ -975,6 +975,8 @@ fn kv_projection_suffix(flags: impl Iterator<Item = bool> + Clone) -> String {
 }
 
 struct DsparkLayer {
+    #[cfg(target_os = "linux")]
+    h14: Option<crate::ane::DraftLayer>,
     attn_norm: Box<[f32]>,
     attn_q: DsparkWeight,
     attn_k: DsparkWeight,
@@ -2314,6 +2316,8 @@ impl DsparkModel {
         let enc_output_norm = load_f32_vec(&g, tensor("enc.output_norm.weight")?)?;
         let output_norm = load_f32_vec(&g, tensor("output_norm.weight")?)?;
 
+        #[cfg(target_os = "linux")]
+        let mut h14 = crate::ane::draft(&g, n_layer, n_embd, n_ff);
         let mut layers = Vec::with_capacity(n_layer);
         for l in 0..n_layer {
             let attn_norm = load_f32_vec(&g, tensor(&format!("blk.{l}.attn_norm.weight"))?)?;
@@ -2334,6 +2338,8 @@ impl DsparkModel {
             let ffn_up = dense_iter.next().unwrap();
             let ffn_down = dense_iter.next().unwrap();
             layers.push(DsparkLayer {
+                #[cfg(target_os = "linux")]
+                h14: h14.next(),
                 attn_norm,
                 attn_q,
                 attn_k,
@@ -2772,7 +2778,12 @@ impl DsparkModel {
             .layers
             .iter()
             .map(|l| {
-                l.attn_q.bytes()
+                #[cfg(target_os = "linux")]
+                let mapped = l.h14.as_ref().map_or(0, |p| p.bytes);
+                #[cfg(not(target_os = "linux"))]
+                let mapped = 0;
+                mapped
+                    + l.attn_q.bytes()
                     + l.attn_k.bytes()
                     + l.attn_v.bytes()
                     + l.attn_out.bytes()
@@ -3606,6 +3617,32 @@ impl DsparkModel {
                     };
                     #[cfg(not(feature = "npu-prefill"))]
                     let qkv_npu_done = false;
+                    #[cfg(target_os = "linux")]
+                    let qkv_npu_done = if let Some(h14) =
+                        layer.h14.as_ref().filter(|_| !qkv_npu_done && n_blk <= 8)
+                    {
+                        // SAFETY: the previous barrier published all input rows. Worker
+                        // zero exclusively fills these disjoint draft scratch buffers
+                        // until execute's barrier. A failed run replays the CPU path.
+                        h14.execute(ctx, |p| unsafe {
+                            let input =
+                                std::slice::from_raw_parts(norm_ptr as *const f32, n_blk * de);
+                            p.qkv(
+                                input,
+                                std::slice::from_raw_parts_mut(q_ptr as *mut f32, n_blk * q_dim),
+                                std::slice::from_raw_parts_mut(
+                                    k_blk_ptr as *mut f32,
+                                    n_blk * kv_dim,
+                                ),
+                                std::slice::from_raw_parts_mut(
+                                    v_blk_ptr as *mut f32,
+                                    n_blk * kv_dim,
+                                ),
+                            )
+                        })
+                    } else {
+                        qkv_npu_done
+                    };
 
                     if !qkv_npu_done && qkv_same_act {
                         unsafe {
@@ -3986,6 +4023,40 @@ impl DsparkModel {
                     };
                     #[cfg(not(feature = "npu-prefill"))]
                     let ffn_npu_done = false;
+                    #[cfg(target_os = "linux")]
+                    let ffn_npu_done = if let Some(h14) =
+                        layer.h14.as_ref().filter(|_| !ffn_npu_done && n_blk <= 8)
+                    {
+                        // SAFETY: the previous barrier published all input rows. Worker
+                        // zero exclusively fills these disjoint draft scratch buffers
+                        // until execute's barrier. A failed run replays the CPU path.
+                        let ok = h14.execute(ctx, |p| unsafe {
+                            let input =
+                                std::slice::from_raw_parts(norm_ptr as *const f32, n_blk * de);
+                            p.ffn.run(
+                                input,
+                                std::slice::from_raw_parts_mut(
+                                    proj_out_ptr as *mut f32,
+                                    n_blk * de,
+                                ),
+                            )
+                        });
+                        if ok {
+                            for b in (tid..n_blk).step_by(nth) {
+                                // SAFETY: each worker owns disjoint residual rows after execute.
+                                unsafe {
+                                    for i in b * de..(b + 1) * de {
+                                        *(h_ptr as *mut f32).add(i) +=
+                                            *(proj_out_ptr as *const f32).add(i);
+                                    }
+                                }
+                            }
+                            ctx.barrier();
+                        }
+                        ok
+                    } else {
+                        ffn_npu_done
+                    };
 
                     if !ffn_npu_done {
                         let (g_range, u_range) = if gu_same_act {
@@ -14751,6 +14822,8 @@ fn apple_draft_ffn(
 }
 
 struct DFlash2Layer {
+    #[cfg(target_os = "linux")]
+    h14: Option<crate::ane::DraftLayer>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     apple_ffn: Option<std::sync::Mutex<Option<oxe_ane::macos::Resident>>>,
     attn_norm: Box<[f32]>,
@@ -15225,6 +15298,8 @@ impl DFlash2Model {
             // Leave room for the CPU fallback, five programs and transient compiler copies.
             && sched::available_memory().is_ok_and(|bytes| bytes >= 2 << 30)
             && oxe_ane::macos::available();
+        #[cfg(target_os = "linux")]
+        let mut h14 = crate::ane::draft(&g, n_layer, n_embd, n_ff);
         let mut layers = Vec::with_capacity(n_layer);
         for l in 0..n_layer {
             let p = |s: &str| format!("blk.{l}.{s}");
@@ -15237,6 +15312,8 @@ impl DFlash2Model {
                 ));
             }
             layers.push(DFlash2Layer {
+                #[cfg(target_os = "linux")]
+                h14: h14.next(),
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 apple_ffn: if use_ane {
                     let model = apple_draft_ffn(
@@ -15712,7 +15789,12 @@ impl DFlash2Model {
             .layers
             .iter()
             .map(|l| {
-                l.attn_q.bytes()
+                #[cfg(target_os = "linux")]
+                let mapped = l.h14.as_ref().map_or(0, |p| p.bytes);
+                #[cfg(not(target_os = "linux"))]
+                let mapped = 0;
+                mapped
+                    + l.attn_q.bytes()
                     + l.attn_k.bytes()
                     + l.attn_v.bytes()
                     + l.attn_out.bytes()
@@ -16696,6 +16778,32 @@ impl DFlash2Model {
                     };
                     #[cfg(not(feature = "npu-prefill"))]
                     let qkv_npu_done = false;
+                    #[cfg(target_os = "linux")]
+                    let qkv_npu_done = if let Some(h14) =
+                        layer.h14.as_ref().filter(|_| !qkv_npu_done && n_blk <= 8)
+                    {
+                        // SAFETY: the previous barrier published all input rows. Worker
+                        // zero exclusively fills these disjoint draft scratch buffers
+                        // until execute's barrier. A failed run replays the CPU path.
+                        h14.execute(ctx, |p| unsafe {
+                            let input =
+                                std::slice::from_raw_parts(x_tilde_ptr as *const f32, n_blk * de);
+                            p.qkv(
+                                input,
+                                std::slice::from_raw_parts_mut(q_ptr as *mut f32, n_blk * q_dim),
+                                std::slice::from_raw_parts_mut(
+                                    k_blk_ptr as *mut f32,
+                                    n_blk * kv_dim,
+                                ),
+                                std::slice::from_raw_parts_mut(
+                                    v_blk_ptr as *mut f32,
+                                    n_blk * kv_dim,
+                                ),
+                            )
+                        })
+                    } else {
+                        qkv_npu_done
+                    };
 
                     if !qkv_npu_done && qkv_same {
                         if !fuse_2cd_uniform {
@@ -17217,6 +17325,27 @@ impl DFlash2Model {
                     };
                     #[cfg(not(feature = "npu-prefill"))]
                     let ffn_npu_done = false;
+                    #[cfg(target_os = "linux")]
+                    let ffn_npu_done = if let Some(h14) =
+                        layer.h14.as_ref().filter(|_| !ffn_npu_done && n_blk <= 8)
+                    {
+                        // SAFETY: the previous barrier published all input rows. Worker
+                        // zero exclusively fills these disjoint draft scratch buffers
+                        // until execute's barrier. A failed run replays the CPU path.
+                        h14.execute(ctx, |p| unsafe {
+                            let input =
+                                std::slice::from_raw_parts(x_tilde_ptr as *const f32, n_blk * de);
+                            p.ffn.run(
+                                input,
+                                std::slice::from_raw_parts_mut(
+                                    proj_out_ptr as *mut f32,
+                                    n_blk * de,
+                                ),
+                            )
+                        })
+                    } else {
+                        ffn_npu_done
+                    };
 
                     // All workers take the same barrier even if prediction fails.
                     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

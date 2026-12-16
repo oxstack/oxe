@@ -1,10 +1,8 @@
 //! Synthetic, resident, single-thread latency experiment. No model routing.
 #![cfg(target_os = "linux")]
 use oxe_ane::{
-    drm::{Device, Projection, ResidentGraph},
-    f16,
-    graph::{Graph, Output},
-    Chip,
+    drm::{Device, DraftFfn, Projection},
+    f16, Chip,
 };
 use std::{hint::black_box, io, time::Instant};
 
@@ -99,40 +97,19 @@ fn dense() -> io::Result<()> {
         }
         let up = rng.values(h * d, 3. / (d as f32).sqrt());
         let down = rng.values(h * d, 3. / (h as f32).sqrt());
-        let mut graphs = Vec::new();
-        for i in (0..h).step_by(tile) {
-            let slice = i * d..(i + tile) * d;
-            let dw: Vec<_> = down
-                .chunks_exact(h)
-                .flat_map(|r| r[i..i + tile].iter().copied())
-                .collect();
-            let g = Graph::compile(
-                Chip::H14,
-                d,
-                tile,
-                Output::Down,
-                &[&gate[slice.clone()], &up[slice], &dw],
-            )?;
-            graphs.push(ResidentGraph::load(&dev, &g)?);
-        }
-        println!(
-            "mapped {}",
-            graphs
-                .iter()
-                .map(ResidentGraph::mapped_bytes)
-                .sum::<usize>()
-        );
+        let mut ffn = DraftFfn::load(&dev, d, h, [&gate, &up, &down])?;
+        println!("mapped {}", ffn.mapped_bytes());
         let (ane, y) = median(|| {
-            let mut sum = vec![0.; 8 * d];
-            let mut partial = vec![f16::ZERO; 8 * d];
-            for r in &mut graphs {
-                r.run(&x, &mut partial)?;
-                for (s, v) in sum.iter_mut().zip(&partial) {
-                    *s += v.to_f32();
-                }
-            }
-            Ok(sum)
+            let mut y = vec![0.; 8 * d];
+            ffn.run(&xf, &mut y)?;
+            Ok(y)
         })?;
+        // Reuse resident programs across a short block and a full replay.
+        for rows in [1, 7, 8] {
+            let mut replay = vec![0.; rows * d];
+            ffn.run(&xf[..rows * d], &mut replay)?;
+            assert_eq!(replay, y[..rows * d]);
+        }
         let gate = widen(&gate);
         let up = widen(&up);
         let down = widen(&down);
@@ -144,7 +121,7 @@ fn dense() -> io::Result<()> {
             }
             Ok(project(&a, &down))
         })?;
-        println!("FFN {d} {h} {cpu} CPU {ane} ANE {} graphs", graphs.len());
+        println!("FFN {d} {h} {cpu} CPU {ane} ANE {} graphs", h / tile);
         report(&y, &reference);
     }
     for line in std::fs::read_to_string("/proc/self/status")?

@@ -93,21 +93,55 @@ fn main() -> Result<(), String> {
     oxe_ane::drm::profile::take();
     let mut ids = vec![x];
     let mut block = Vec::new();
-    let now = Instant::now();
+    let mut logits = Sha256::new();
+    let mut record = |row: &[f32]| {
+        assert_eq!(row.len(), plan.desc.n_vocab);
+        for value in row {
+            assert!(value.is_finite());
+            logits.update(value.to_le_bytes());
+        }
+    };
+    record(eng.logits());
+    let mut measured = Duration::ZERO;
     while ids.len() < 65 {
+        let now = Instant::now();
         if let Some(d) = &mut driver {
             match d {
                 Driver::Spark(d) => d.step(&eng, &pool, x, &mut block),
                 Driver::Flash(d) => d.step(&eng, &pool, x, &mut block),
             }
             x = *block.last().ok_or("empty block")?;
+            measured += now.elapsed();
+            // A tree can commit non-contiguous lanes. Exclude surplus rows
+            // in the final block from both digests, but charge all work.
+            let path = match d {
+                Driver::Spark(d) => d.last_path(),
+                Driver::Flash(d) => d.last_path(),
+            };
+            assert_eq!(path.len(), block.len());
+            for &lane in path.iter().take(65 - ids.len()) {
+                record(eng.logits_lane(lane));
+            }
             ids.extend_from_slice(&block);
         } else {
             x = eng.step(&pool, x);
+            measured += now.elapsed();
+            record(eng.logits());
             ids.push(x);
         }
     }
-    let elapsed = now.elapsed().as_secs_f64();
+    let elapsed = measured.as_secs_f64();
+    let mut tokens = Sha256::new();
+    for id in &ids[..65] {
+        tokens.update(id.to_le_bytes());
+    }
+    println!(
+        "ids65_sha256={:x} logits65_sha256={:x} wall_s={:.6} pp_s={:.6}",
+        tokens.finalize(),
+        logits.finalize(),
+        start.elapsed().as_secs_f64(),
+        pp.as_secs_f64()
+    );
     #[cfg(all(target_os = "linux", feature = "ane-profile"))]
     println!(
         "exec_count_pack_ns_exec_ns_unpack_ns={:?}",

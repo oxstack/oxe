@@ -275,7 +275,15 @@ fn proof(path: &Path, prompt: &[u32]) -> Result<()> {
 
 /// Replay the single-user, thinking-disabled Wave 5 requests with Nanbeige's
 /// native chat framing. Supply workspace_sam.rs from v0.5.18 as the source.
-fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool, probe_only: bool) -> Result<()> {
+fn wave(
+    path: &Path,
+    draft_path: &Path,
+    source: &Path,
+    half: bool,
+    probe_only: bool,
+    fused: bool,
+    width: Option<usize>,
+) -> Result<()> {
     use model::dflash::SuffixAutomaton;
     use oxe_gpu::resident::{PackedOptions, Resident};
 
@@ -334,6 +342,9 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool, probe_only: b
         },
     )?;
     gpu.tap_layers(&draft.cfg.tap_layers)?;
+    if fused {
+        gpu.fuse_verification()?;
+    }
     let mut embedding = vec![0.; 3072];
     probe_widths(&mut gpu, half)?;
     if probe_only {
@@ -341,9 +352,14 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool, probe_only: b
     }
 
     let mut references = std::collections::HashMap::new();
-    for pass in 1..=3 {
+    for pass in 1..=if width.is_some() { 1 } else { 3 } {
         for &(case, ref prompt, limit) in &cases {
-            for spec in [false, true] {
+            let widths: &[usize] = match width {
+                Some(0) => &[0, 7, 6, 5, 4, 3, 2, 1],
+                _ => &[0, width.unwrap_or(7)],
+            };
+            for &k in widths {
+                let spec = k != 0;
                 gpu.truncate(0);
                 draft.reset();
                 let now = Instant::now();
@@ -391,7 +407,7 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool, probe_only: b
                     let mut copies = 0;
                     let start = Instant::now();
                     while ids.len() < limit && !eog.contains(&anchor) {
-                        let cap = 7.min(2560 - pos - 1).min(limit - ids.len() - 1);
+                        let cap = k.min(2560 - pos - 1).min(limit - ids.len() - 1);
                         let mut proposal = vec![];
                         if spec && cap > 0 {
                             if cap >= 2 && sam.try_draft(anchor, 6, 2, cap, &mut proposal) {
@@ -406,7 +422,9 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool, probe_only: b
                         }
                         let mut block = vec![anchor];
                         block.extend(proposal.into_iter().take(cap));
+                        let before = gpu.stats().1;
                         let logits = gpu.greedy(&block)?;
+                        assert_eq!(gpu.stats().1 - before, 1);
                         let mut committed = 0;
                         for row in logits.as_chunks::<166144>().0 {
                             anchor = best(row);
@@ -443,7 +461,7 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool, probe_only: b
                     };
                     println!(
                         "{}",
-                        json!({"pass":pass,"case":name,"spec":spec,"n":prompt.len(),"out":ids.len(),"pp":(!warm).then_some(pp),"tg":tg,"ids":hashes.0,"logits":hashes.1,"hist":hist,"sam":copies})
+                        json!({"k":k,"pass":pass,"case":name,"spec":spec,"n":prompt.len(),"out":ids.len(),"pp":(!warm).then_some(pp),"tg":tg,"ids":hashes.0,"logits":hashes.1,"hist":hist,"sam":copies})
                     );
                     if let Some(expected) = references.get(case) {
                         if expected != &hashes {
@@ -462,17 +480,31 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool, probe_only: b
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let path = Path::new(args.get(1).ok_or(
-        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-spec|packed-half DRAFT SOURCE [probe-only]",
+        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-spec|packed-half|packed-fused DRAFT SOURCE [probe-only|sweep|K]",
     )?);
-    if (args.len() == 5 || args.len() == 6 && args[5] == "probe-only")
-        && matches!(args[2].as_str(), "packed-spec" | "packed-half")
+    if (5..=6).contains(&args.len())
+        && matches!(
+            args[2].as_str(),
+            "packed-spec" | "packed-half" | "packed-fused"
+        )
     {
         return wave(
             path,
             Path::new(&args[3]),
             Path::new(&args[4]),
             args[2] == "packed-half",
-            args.len() == 6,
+            args.get(5).is_some_and(|v| v == "probe-only"),
+            args[2] == "packed-fused",
+            match args.get(5).map(String::as_str) {
+                None | Some("probe-only") => None,
+                Some("sweep") => Some(0),
+                Some(k) => Some(
+                    k.parse()
+                        .ok()
+                        .filter(|n| (1..=7).contains(n))
+                        .ok_or("expected K=1..7")?,
+                ),
+            },
         );
     }
     let n = args.get(2).map_or(Ok(64), |v| v.parse::<usize>())?;
@@ -656,13 +688,31 @@ fn probe_widths(gpu: &mut oxe_gpu::resident::Resident, half: bool) -> Result<()>
     let probe: Vec<_> = (1024..1280).collect();
     gpu.forward(&probe, false)?;
     let forced = &probe[..8];
+    for width in [1, 8] {
+        gpu.truncate(256);
+        gpu.profile_next()?;
+        let before = gpu.stats().1;
+        gpu.greedy(&forced[..width])?;
+        assert_eq!(gpu.stats().1 - before, 1);
+    }
+    gpu.truncate(256);
     let mut oracle = vec![];
+    let mut taps = vec![];
     for &id in forced {
         oracle.extend(gpu.greedy(&[id])?);
+        taps.extend_from_slice(gpu.taps());
     }
     for width in 2..=8 {
         gpu.truncate(256);
         let rows = gpu.greedy(&forced[..width])?;
+        if !gpu
+            .taps()
+            .iter()
+            .zip(&taps)
+            .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits())
+        {
+            return Err(format!("forced tap mismatch at {width}").into());
+        }
         if !rows
             .iter()
             .zip(&oracle)

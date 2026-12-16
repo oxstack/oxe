@@ -558,7 +558,8 @@ pub mod profile {
     pub(super) fn add(i: usize, n: u64) {
         TOTALS[i].fetch_add(n, Relaxed);
     }
-    /// EXEC count, pack ns, synchronous EXEC ns, unpack and reduction ns.
+    /// EXEC count, pack ns, synchronous EXEC ns, unpack ns (including
+    /// projection reductions, excluding inter-graph accumulation).
     pub fn take() -> [u64; 4] {
         std::array::from_fn(|i| TOTALS[i].swap(0, Relaxed))
     }
@@ -622,22 +623,26 @@ impl Projection {
                 let left = n - n0;
                 // Q, K and V share one activation stage and write separate
                 // ranges. Wide QKV uses three 1536-channel panels.
-                let cols =
-                    if (k == 1024 && n == 3072) || (rows, k, n, step) == (8, 2048, 4608, 2048) {
-                        n
-                    } else if uniform && left.is_multiple_of(1536) {
-                        left.min(3072)
-                    } else if rows == 8 && width >= 1024 && left >= 3072 {
-                        // Prefer 3072 for 1536-aligned projections. This avoids
-                        // 16 MiB weight BOs and extra narrow tail programs.
-                        if left.is_multiple_of(1536) || left < 4096 {
-                            3072
-                        } else {
-                            4096
-                        }
+                // Joined DFlash2 uses pooled 3072/3072/2048 panels.
+                // A 4096 panel can require an unavailable 16 MiB BO.
+                let cols = if (k == 1024 && n == 3072)
+                    || (rows, k, n, step) == (8, 2048, 4608, 2048)
+                {
+                    n
+                } else if uniform && (left.is_multiple_of(1536) || (rows, k, n) == (8, 3072, 8192))
+                {
+                    left.min(3072)
+                } else if rows == 8 && width >= 1024 && left >= 3072 {
+                    // Prefer 3072 for 1536-aligned projections. This avoids
+                    // 16 MiB weight BOs and extra narrow tail programs.
+                    if left.is_multiple_of(1536) || left < 4096 {
+                        3072
                     } else {
-                        left.min(width)
-                    };
+                        4096
+                    }
+                } else {
+                    left.min(width)
+                };
                 let p = pack_tile(rows, width, count, cols, k, &w[n0 * k + k0..]);
                 let outputs = p.n;
                 let file = File::options().read(true).write(true).open(&device.path)?;
@@ -1079,12 +1084,25 @@ impl ResidentGraph {
             return Err(invalid());
         }
         let r = &mut self.resident;
+        #[cfg(feature = "profile")]
+        let start = std::time::Instant::now();
         for (a, b) in x.iter().zip(r.input.map.as_chunks_mut::<2>().0) {
             *b = a.to_le_bytes();
         }
+        #[cfg(feature = "profile")]
+        let packed = std::time::Instant::now();
         r.submit(1)?;
+        #[cfg(feature = "profile")]
+        let done = std::time::Instant::now();
         for (a, &b) in y.iter_mut().zip(r.output.map.as_chunks::<2>().0) {
             *a = f16::from_le_bytes(b);
+        }
+        #[cfg(feature = "profile")]
+        {
+            profile::add(0, 1);
+            profile::add(1, (packed - start).as_nanos() as u64);
+            profile::add(2, (done - packed).as_nanos() as u64);
+            profile::add(3, done.elapsed().as_nanos() as u64);
         }
         Ok(())
     }
@@ -1104,4 +1122,101 @@ fn full_graph_capacity() -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Eight-row H14 SwiGLU. Each output panel stays in SRAM through down;
+/// the host adds the resulting partial projections in FP32 panel order.
+pub struct DraftFfn {
+    panels: Vec<ResidentGraph>,
+    staged: Vec<Vec<u8>>,
+    input: Vec<f16>,
+    partial: Vec<f16>,
+}
+impl DraftFfn {
+    pub fn load(device: &Device, d: usize, h: usize, weights: [&[f16]; 3]) -> io::Result<Self> {
+        use super::graph::{Graph, Output};
+        let tile = match (d, h) {
+            (2048, 8192) => 1024,
+            (3072, 10752) => 512,
+            _ => return Err(invalid()),
+        };
+        if weights.iter().any(|w| w.len() != d * h) {
+            return Err(invalid());
+        }
+        let [gate, up, down] = weights;
+        // Aurora retains BOs by page count. Bound DFlash2 to twelve
+        // pooled 12 MiB inputs per layer. The last slot streams the
+        // remaining immutable packed panels after each synchronous EXEC.
+        let fixed = if d == 3072 { 11 } else { h / tile };
+        let mut panels = Vec::with_capacity(h / tile);
+        let mut staged = Vec::new();
+        let mut dw = Vec::with_capacity(d * tile);
+        for i in (0..h).step_by(tile) {
+            let range = i * d..(i + tile) * d;
+            dw.clear();
+            for row in down.chunks_exact(h) {
+                dw.extend_from_slice(&row[i..i + tile]);
+            }
+            let graph = Graph::compile(
+                Chip::H14,
+                d,
+                tile,
+                Output::Down,
+                &[&gate[range.clone()], &up[range], &dw],
+            )?;
+            if panels.len() <= fixed {
+                panels.push(ResidentGraph::load(device, &graph)?);
+            }
+            if i / tile >= fixed {
+                let p = &graph.program;
+                if p.input_span() != 8 * d * 2 || p.input_weights() != p.packed().len() {
+                    return Err(invalid());
+                }
+                staged.push(p.packed().iter().flat_map(|v| v.to_le_bytes()).collect());
+            }
+        }
+        Ok(Self {
+            panels,
+            staged,
+            input: vec![f16::ZERO; 8 * d],
+            partial: vec![f16::ZERO; 8 * d],
+        })
+    }
+    pub fn mapped_bytes(&self) -> usize {
+        self.panels.iter().map(ResidentGraph::mapped_bytes).sum()
+    }
+    pub fn staged_bytes(&self) -> usize {
+        self.staged.iter().map(Vec::len).sum()
+    }
+    /// Discard y on error. Pad short blocks with zeros.
+    pub fn run(&mut self, x: &[f32], y: &mut [f32]) -> io::Result<()> {
+        use half::slice::HalfFloatSliceExt;
+        if x.is_empty()
+            || x.len() != y.len()
+            || x.len() > self.input.len()
+            || !x.len().is_multiple_of(self.input.len() / 8)
+        {
+            return Err(invalid());
+        }
+        self.input[..x.len()].convert_from_f32_slice(x);
+        self.input[x.len()..].fill(f16::ZERO);
+        y.fill(0.);
+        let fixed = self.panels.len() - usize::from(!self.staged.is_empty());
+        for i in 0..fixed + self.staged.len() {
+            let panel = &mut self.panels[i.min(fixed)];
+            if i >= fixed {
+                let weights = &self.staged[i - fixed];
+                let start = self.input.len() * 2;
+                panel.resident.input.map[start..start + weights.len()].copy_from_slice(weights);
+            }
+            panel.run(&self.input, &mut self.partial)?;
+            for (s, v) in y.iter_mut().zip(&self.partial) {
+                *s += v.to_f32();
+            }
+        }
+        if !y.iter().all(|v| v.is_finite()) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
