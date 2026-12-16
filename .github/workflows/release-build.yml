@@ -1,6 +1,6 @@
 name: release-build
-# Builds and packages the one release tarball. Artifact only: no tags, no credentials and no
-# publication here; release.yml and dev-build.yml call it and publish its artifact.
+# Build unsigned Linux and macOS artifacts without signing credentials.
+# release.yml and dev-build.yml handle publication.
 #
 # The tarball holds oxe, oxe-server and local-ai-memlat-boot under usr/bin/, built by the pinned
 # Rust toolchain and the Fedora 44 GCC 16 container the vendored kernels were bit-matched with
@@ -216,8 +216,9 @@ jobs:
         run: |
           set -euo pipefail
           for bin in ./target/release/oxe ./target/release/oxe-server; do
-            otool -L "$bin"
-            if otool -L "$bin" | grep -Eq '(/opt/homebrew|/usr/local|libomp)'; then
+            dependencies=$(otool -L "$bin")
+            echo "$dependencies"
+            if grep -Eq '(/opt/homebrew|/usr/local|libomp)' <<< "$dependencies"; then
               echo "error: $bin links a non-system Homebrew or OpenMP dylib" >&2
               exit 1
             fi
