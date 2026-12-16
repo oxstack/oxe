@@ -2,7 +2,7 @@
 
 ## Homepage
 ### Edit code on your own machine
-Run a local coding assistant on Snapdragon X Linux, Apple M4 Pro with macOS or Apple M2 with Omarchy Linux. On X Elite, MiniCPM5 decoded a repeated 192-token edit at **194.92 tok/s** with all 983 input tokens cached. Use **Home Fleet** to connect machines over `oxe://` and try experimental **Shared Prefill**. The upcoming **OXE Arcade** desktop app brings one-click Claude Code and Codex launchers to Linux and macOS.
+Run a local coding assistant on Snapdragon X Linux, Apple M4 Pro with macOS or Apple M2 with Omarchy Linux. On X Elite, MiniCPM5 decoded a repeated 192-token edit at **194.92 tok/s** with all 983 input tokens cached. Use **Home Fleet** to connect machines over `oxe://` and try experimental **Shared Prefill**. With **OXE Arcade** in v0.8.0, launch Claude Code or Codex with one click on Linux or Apple Silicon macOS.
 
 [Compare results and install oxe](/oxe)
 
@@ -10,7 +10,7 @@ Run a local coding assistant on Snapdragon X Linux, Apple M4 Pro with macOS or A
 ### Run a local coding assistant
 On Snapdragon X Elite Linux, MiniCPM5 decoded 192 tokens at **194.92 tok/s** on a repeated edit with 983 cached tokens. Run `oxe use claude` or `oxe use codex` to connect your coding tool to a local model.
 
-**OXE Arcade**, a native GPUI app for Linux and macOS, is coming with one-click launchers, a background login service, automatic update checks and verified installs. A signed and notarized macOS `.dmg` is planned.
+**OXE Arcade** ships in v0.8.0 for Linux and Apple Silicon macOS. Choose **Use in Claude Code** or **Use in Codex**, try **Playground** (Chat · Talk · Create), or pair computers in **Home Fleet** without using the command line.
 
 **Home Fleet** connects machines over `oxe://`. iroh 1.7.0 prefers hybrid post-quantum key exchange. Experimental **Shared Prefill** streams KV data back while the worker processes the prompt.
 
@@ -1090,7 +1090,9 @@ With H14 loaded, MiniCPM5 code decode reached **6.51 tok/s**. Nanbeige needed fi
 #### What’s new in v0.8.0
 
 - **[Local coding](https://github.com/oxstack/oxe/blob/378d3080116341f27cac091e72476c787ef80723/docs/SERVE.md#use-claude-code-or-codex-locally)** · Start `oxe serve`, then run `oxe use claude` or `oxe use codex`. The launcher selects a strict local model for that client process only.
-- **[OXE Arcade](https://github.com/oxstack/oxe/blob/58e821fcbb86a20bf837bcc1460f2e1dede3bbd3/apps/oxe-arcade/README.md)** is an upcoming native GPUI app for Linux and macOS with one-click Claude Code and Codex launchers, an optional background service at login and automatic update checks. The macOS release plan includes a signed and notarized `.dmg` and verified updates via **Install & Restart**. Linux uses `oxe update` for the engine.
+- **[OXE Arcade](https://github.com/oxstack/oxe/blob/90a56a005b1a6372397a23efba6dfc2288460881/apps/oxe-arcade/README.md)** ships in v0.8.0 as a native GPUI desktop app for Linux and Apple Silicon macOS. Choose **Use in Claude Code** or **Use in Codex** with one click, try **Playground** (Chat · Talk · Create), or pair computers in **Home Fleet** without a terminal. You can run the engine in the background at login.
+  - **Linux** supports Wayland, including Omarchy. Arcade uses `oxe update` to update the engine.
+  - **Apple Silicon macOS** · Open the signed, notarized and stapled `.dmg` and drag Arcade to Applications. In Settings, click **Install 'oxe' in Terminal** to add `oxe` to your PATH. Arcade checks for updates automatically. Choose **Install & Restart** to verify and install the update.
 - **Qwen4-35B-A3B** drafts with its own `blk.40` native MTP head and widened SAM. The default uses one checkpoint (two GGUF shards) and skips the 3.5 GB DFlash2 download. In earlier controlled sweeps, native drafting beat DFlash2 on [four of five X Elite decode medians](https://github.com/oxstack/oxe/blob/ff74bc36b5f5317011fa4bbc28d2b5c160bc0087/docs/lab-notes/V080-QWEN4-NATIVE-MTP-SAM-SWEEP-X-ELITE.md). On M4 Pro, [warm prefill reached **609.2 tok/s**](https://github.com/oxstack/oxe/blob/ff74bc36b5f5317011fa4bbc28d2b5c160bc0087/docs/lab-notes/V080-QWEN4-NATIVE-MTP-SAM-SWEEP-M4-PRO.md) on 5,548 fresh tokens through the 40-layer Metal chain, up 52.3% over the earlier native build.
 - **Release archives** pair Zero-SDK Open-LLVM Hexagon v73 on `linux-aarch64` with [Apple Developer ID signing and notarization](https://github.com/oxstack/oxe/issues/198) on `darwin-aarch64`. Both use Sigstore attestations for SLSA build provenance.
 - **[Home Fleet](https://github.com/oxstack/oxe/blob/ff74bc36b5f5317011fa4bbc28d2b5c160bc0087/docs/CLUSTER.md)** connects machines over `oxe://` with automatic Helsinki relay enrollment. iroh 1.7.0 prefers hybrid post-quantum `X25519MLKEM768`. Experimental **Shared Prefill** streams KV data back while the worker processes the prompt. [Streaming versus batch handoff](https://github.com/oxstack/oxe/blob/ff74bc36b5f5317011fa4bbc28d2b5c160bc0087/docs/lab-notes/V080-MESH-STREAMING-KV-HANDOFF.md) reduced exposed fetch wait by 92.9%–98.4% at 2K–8K on emulated links on one X Elite. Total time sometimes rose.
