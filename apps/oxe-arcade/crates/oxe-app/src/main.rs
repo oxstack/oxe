@@ -2,12 +2,23 @@ use gpui::*;
 use gpui_component::{Root, Theme, input::CursorBlink};
 use oxe_gpui::OxeArcadeView;
 
+fn version() -> &'static str {
+    option_env!("OX_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(target_os = "macos")]
+fn confirm_startup() {
+    use std::io::Write;
+    if let Some(marker) = std::env::var_os("OXE_ARCADE_UPDATE_READY_FILE")
+        && let Ok(mut file) = std::fs::File::create_new(marker)
+    {
+        let _ = write!(file, "{} {}", version(), std::process::id());
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
-        println!(
-            "OXE Arcade {}",
-            option_env!("OX_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
-        );
+        println!("OXE Arcade {}", version());
         return;
     }
     gpui_platform::application()
@@ -32,6 +43,8 @@ fn main() {
                 |window, cx| {
                     window.set_window_title("OXE Arcade");
                     let view = cx.new(|cx| OxeArcadeView::standalone(window, cx));
+                    #[cfg(target_os = "macos")]
+                    window.on_next_frame(|_, _| confirm_startup());
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )

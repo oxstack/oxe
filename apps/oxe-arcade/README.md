@@ -29,7 +29,7 @@ In the standalone app, **Settings** has separate switches for the engine and Arc
 
 - macOS uses `~/Library/LaunchAgents/eu.oxstack.oxe.serve.plist` and `eu.oxstack.oxe.arcade.plist`. Engine logs go to `~/Library/Logs/oxe/`.
 - Linux uses `systemd/user/oxe.service` and `autostart/oxe-arcade.desktop` under the XDG configuration directory.
-- **Auto-check for updates** controls startup checks. **Check now** runs a single check. Stable macOS installs require a newer tagged DMG, a matching SHA-256 checksum, notarization and the same Developer ID team as the installed app. **Install & Restart** needs write access to the parent directory. Ad hoc builds cannot self-update. Dev checks the rolling CLI release without changing the signed app. Linux delegates engine checks and installation to `oxe update`.
+- **Auto-check for updates** controls startup checks. **Check now** runs a single check. Stable macOS installs require a newer tagged DMG, a matching SHA-256 checksum, notarization and the same Developer ID team as the installed app. **Install & Restart** needs write access to the parent directory. Arcade keeps the previous bundle until the replacement confirms its version and PID on its first window frame. If it exits early or fails to confirm within 30 seconds, Arcade restores and reopens the previous bundle. Ad hoc builds cannot self-update. Dev checks the rolling CLI release without changing the signed app. Linux delegates engine checks and installation to `oxe update`.
 - Model cartridge layout badges describe curated catalog entries. They do not certify arbitrary locally registered checkpoints.
 
 ## Apple Silicon installer
@@ -39,7 +39,7 @@ From this directory on a Mac with Python 3.12 or newer, run the following for an
 ```sh
 python3 -m venv /tmp/arcade-packaging
 source /tmp/arcade-packaging/bin/activate
-pip install -r packaging/macos/requirements.txt
+pip install --require-hashes --no-deps -r packaging/macos/dmgbuild-requirements.txt
 # Use matching release binaries, or build them after the root Flash prerequisites.
 export FILE_VERSION=v0.8.0
 packaging/macos/build_dmg.sh ../../target/release/oxe ../../target/release/oxe-server

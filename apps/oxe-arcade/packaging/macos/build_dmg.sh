@@ -17,7 +17,7 @@ fi
 if [[ $mode != --image-only ]]; then
     (cd "$root" && OX_BUILD_VERSION="$version" cargo build --release --locked -p oxe-app)
     mkdir -p "$out"
-    python3 "$here/assets.py" "$out"
+    "${DMG_PYTHON:-python3}" "$here/assets.py" "$out"
     rm -rf "$app"
     bin="$app/Contents/MacOS"
     mkdir -p "$bin" "$app/Contents/Resources"
@@ -37,14 +37,14 @@ if [[ $mode != --image-only ]]; then
             echo "Unexpected dylib dependency in $exe" >&2
             exit 1
         fi
-        codesign --force --sign - "$exe"
+        /usr/bin/codesign --force --sign - "$exe"
     done
-    codesign --force --sign - --entitlements "$here/entitlements.plist" "$app"
+    /usr/bin/codesign --force --sign - --entitlements "$here/entitlements.plist" "$app"
 fi
-codesign --verify --deep --strict "$app"
+/usr/bin/codesign --verify --deep --strict "$app"
 if [[ $mode != --app-only ]]; then
     dmg="$out/OXE-Arcade-v$version-darwin-aarch64.dmg"
     rm -f "$dmg"
-    dmgbuild -s "$here/dmg-settings.py" -D "app=$app" "OXE Arcade" "$dmg"
-    hdiutil verify "$dmg"
+    "${DMGBUILD_BIN:-dmgbuild}" -s "$here/dmg-settings.py" -D "app=$app" "OXE Arcade" "$dmg"
+    /usr/bin/hdiutil verify "$dmg"
 fi

@@ -3,12 +3,12 @@
 set -euo pipefail
 dmg=${1:?pass a disk image}
 mountpoint=$(mktemp -d)
-hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$dmg"
-trap 'hdiutil detach "$mountpoint"' EXIT
+/usr/bin/hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$dmg"
+trap '/usr/bin/hdiutil detach "$mountpoint"' EXIT
 (
     cd "$mountpoint"
     app="OXE Arcade.app"
-    codesign --verify --deep --strict "$app"
+    /usr/bin/codesign --verify --deep --strict "$app"
     plutil -lint "$app/Contents/Info.plist"
     test "$(readlink Applications)" = /Applications
     version=$(plutil -extract OXEVersion raw "$app/Contents/Info.plist")
@@ -31,7 +31,7 @@ trap 'hdiutil detach "$mountpoint"' EXIT
         echo "$actual"
         [[ "$actual" == "$name $version" ]] || exit 1
     done
-    python3 - <<'PY'
+    "${DMG_PYTHON:-python3}" - <<'PY'
 from ds_store import DSStore
 from PIL import Image
 from pathlib import Path

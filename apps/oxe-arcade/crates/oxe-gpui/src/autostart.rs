@@ -148,15 +148,64 @@ fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 #[cfg(target_os = "macos")]
+fn unloaded(code: Option<i32>, stderr: &str) -> bool {
+    let msg = stderr.to_ascii_lowercase();
+    ![
+        "permission denied",
+        "operation not permitted",
+        "invalid domain",
+        "could not find domain",
+        "bad domain",
+        "domain does not exist",
+    ]
+    .iter()
+    .any(|error| msg.contains(error))
+        && (code == Some(3)
+            || msg.contains("no such process")
+            || msg.contains("could not find specified service")
+            || msg.contains("could not find service"))
+}
+
+#[cfg(target_os = "macos")]
+fn bootout(
+    code: Option<i32>,
+    stderr: &str,
+    absent: impl FnOnce() -> std::io::Result<bool>,
+) -> Result<()> {
+    if code == Some(0)
+        || unloaded(code, stderr)
+        || (code == Some(5)
+            && stderr.to_ascii_lowercase().contains("input/output error")
+            && absent()?)
+    {
+        return Ok(());
+    }
+    Err(format!("launchctl bootout ({code:?}): {stderr}").into())
+}
+
+#[cfg(target_os = "macos")]
 fn service(enable: bool, path: &Path) -> Result<()> {
     let domain = format!("gui/{}", rustix::process::getuid().as_raw());
     let mut cmd = Command::new("/bin/launchctl");
     if enable {
         run(cmd.args(["bootstrap", &domain]).arg(path))
     } else {
-        run(cmd
-            .arg("bootout")
-            .arg(format!("{domain}/{}", Engine.label())))
+        let target = format!("{domain}/{}", Engine.label());
+        let out = cmd.args(["bootout", &target]).output()?;
+        bootout(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stderr),
+            || {
+                let status = Command::new("/bin/launchctl")
+                    .args(["print", &target])
+                    .output()?;
+                Ok(!status.status.success()
+                    && unloaded(
+                        status.status.code(),
+                        &String::from_utf8_lossy(&status.stderr),
+                    ))
+            },
+        )
     }
 }
 #[cfg(not(target_os = "macos"))]
@@ -185,6 +234,12 @@ fn write_new(path: &Path, body: &str) -> Result<()> {
     Ok(())
 }
 
+fn disable(path: &Path, stop: impl FnOnce() -> Result<()>) -> Result<()> {
+    stop()?;
+    fs::remove_file(path)?;
+    Ok(())
+}
+
 pub fn change(item: Item, enable: bool, child: &mut Option<OwnedChild>) -> Result<()> {
     let path = item.path()?;
     if owned(&path)? == enable {
@@ -192,7 +247,7 @@ pub fn change(item: Item, enable: bool, child: &mut Option<OwnedChild>) -> Resul
     }
     if !enable {
         if item == Engine {
-            service(false, &path)?;
+            return disable(&path, || service(false, &path));
         }
         fs::remove_file(path)?;
         return Ok(());
@@ -235,6 +290,34 @@ pub fn change(item: Item, enable: bool, child: &mut Option<OwnedChild>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn disable_unloaded_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("agent.plist");
+        for (code, msg, absent, ok) in [
+            (3, "", false, true),
+            (1, "No such process", false, true),
+            (1, "Could not find specified service", false, true),
+            (
+                113,
+                "Could not find service in domain for user gui: 501",
+                false,
+                true,
+            ),
+            (5, "Input/output error", true, true),
+            (5, "Input/output error", false, false),
+            (3, "Invalid domain", true, false),
+            (1, "Permission denied", true, false),
+        ] {
+            fs::write(&path, "agent").unwrap();
+            let result = disable(&path, || bootout(Some(code), msg, || Ok(absent)));
+            assert_eq!(result.is_ok(), ok, "{msg}");
+            assert_eq!(path.exists(), !ok);
+        }
+        assert!(disable(tmp.path(), || Ok(())).is_err());
+    }
+
     #[test]
     fn login_files_roundtrip_without_touching_home() {
         let tmp = tempfile::tempdir().unwrap();

@@ -75,13 +75,14 @@ jobs:
         run: |
           pkg=apps/oxe-arcade/packaging/macos
           xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
-          python3 -m venv "$RUNNER_TEMP/arcade-env"
-          source "$RUNNER_TEMP/arcade-env/bin/activate"
-          pip install -r "$pkg/requirements.txt"
-          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/dmg-venv"
+          # Avoid implicit, unpinned source build dependencies on runners.
+          PIP_ONLY_BINARY=:all: "$RUNNER_TEMP/dmg-venv/bin/pip" install --require-hashes --no-deps -r apps/oxe-arcade/packaging/macos/dmgbuild-requirements.txt
+          "$RUNNER_TEMP/dmg-venv/bin/pip" check
+          export DMG_PYTHON="$RUNNER_TEMP/dmg-venv/bin/python"
           bin="$stage_root/oxe-$FILE_VERSION-darwin-aarch64/usr/bin"
           "$pkg/build_dmg.sh" --app-only "$bin/oxe" "$bin/oxe-server"
-      - name: Sign and notarize macOS binaries, Arcade and disk image
+      - name: Sign and notarize macOS binaries and Arcade
         env:
           APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
           APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
@@ -93,8 +94,23 @@ jobs:
       - name: Remove temporary signing files and keychain
         if: always()
         run: tools/ci/sign_notarize_macos.sh --cleanup
+      - name: Build disk image from stapled Arcade
+        run: |
+          DMGBUILD_BIN="$RUNNER_TEMP/dmg-venv/bin/dmgbuild" apps/oxe-arcade/packaging/macos/build_dmg.sh --image-only
+      - name: Sign, notarize and staple disk image
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: tools/ci/sign_notarize_macos.sh true "" --image-only
+      - name: Remove temporary signing files and keychain
+        if: always()
+        run: tools/ci/sign_notarize_macos.sh --cleanup
       - name: Verify mounted Arcade bundle and Finder layout
-        run: apps/oxe-arcade/packaging/macos/verify_dmg.sh dist/*.dmg
+        run: DMG_PYTHON="$RUNNER_TEMP/dmg-venv/bin/python" apps/oxe-arcade/packaging/macos/verify_dmg.sh dist/*.dmg
       - name: Verify signed versions and repack macOS archive
         run: |
           set -euo pipefail

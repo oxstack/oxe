@@ -111,10 +111,13 @@ jobs:
           export FILE_VERSION="v$OX_BUILD_VERSION"
           cargo build --release --locked -p server --bin oxe-server --features flash
           cargo build --release --locked -p oxe-cli --bin oxe
+          python3 -m venv "$RUNNER_TEMP/dmg-venv"
+          # Avoid implicit, unpinned source build dependencies on runners.
+          PIP_ONLY_BINARY=:all: "$RUNNER_TEMP/dmg-venv/bin/pip" install --require-hashes --no-deps -r apps/oxe-arcade/packaging/macos/dmgbuild-requirements.txt
+          "$RUNNER_TEMP/dmg-venv/bin/pip" check
+          export DMG_PYTHON="$RUNNER_TEMP/dmg-venv/bin/python"
+          export DMGBUILD_BIN="$RUNNER_TEMP/dmg-venv/bin/dmgbuild"
           cd apps/oxe-arcade
-          python3 -m venv "$RUNNER_TEMP/arcade-env"
-          source "$RUNNER_TEMP/arcade-env/bin/activate"
-          pip install -r packaging/macos/requirements.txt
           packaging/macos/build_dmg.sh ../../target/release/oxe ../../target/release/oxe-server
           packaging/macos/verify_dmg.sh "dist/OXE-Arcade-$FILE_VERSION-darwin-aarch64.dmg"
 

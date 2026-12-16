@@ -10,6 +10,10 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 
 `server/src/startup_check.rs` validates the form of most `OXE_*` values at start and refuses a malformed one.
 
+## OXE Arcade (macOS)
+
+`OXE_ARCADE_UPDATE_READY_FILE` is an internal, one-launch path in the updater’s private staging directory. The replacement creates it on its first window frame with its version and process ID. Leave it unset during normal use.
+
 ## Server (`oxe-server`)
 
 On macOS, `oxe serve` and `oxe-server` default `OMP_NUM_THREADS` to the performance-core

@@ -345,18 +345,95 @@ mod mac {
         }
         copied?;
         verify_bundle(&new, &team, &r)?;
-        exchange(app, &new)?;
-        if let Err(err) = run(Command::new("/usr/bin/open").arg("-n").arg(app)) {
-            if exchange(app, &new).is_err() {
-                return Err(format!(
-                    "Relaunch and rollback failed. Previous app saved in {}",
-                    stage.keep().display()
-                )
-                .into());
-            }
-            return Err(err);
+        replace(
+            app,
+            stage,
+            &r.version.to_string(),
+            Duration::from_secs(30),
+            || run(Command::new("/usr/bin/open").arg("-n").arg(app)).map(|_| ()),
+        )
+    }
+
+    // Keep the current GUI alive as supervisor until the replacement has
+    // processed a frame. Launch the executable directly to track its real PID.
+    fn replace(
+        app: &Path,
+        stage: tempfile::TempDir,
+        version: &str,
+        timeout: Duration,
+        relaunch: impl FnOnce() -> Result<()>,
+    ) -> Result<String> {
+        let backup = stage.path().join("OXE Arcade.new.app");
+        let marker = stage.path().join("ready");
+        exchange(app, &backup)?;
+        let startup = Command::new(app.join("Contents/MacOS/OXE Arcade"))
+            .env("OXE_ARCADE_UPDATE_READY_FILE", &marker)
+            .spawn()
+            .and_then(|mut child| {
+                let expected = format!("{version} {}", child.id());
+                let start = std::time::Instant::now();
+                while start.elapsed() < timeout {
+                    let ready = fs::read_to_string(&marker).is_ok_and(|s| s == expected);
+                    match child.try_wait() {
+                        Ok(Some(_)) => return Ok(false),
+                        Ok(None) if ready => return Ok(true),
+                        Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                        Err(_) => break,
+                    }
+                }
+                child.kill()?;
+                child.wait()?;
+                Ok(false)
+            });
+        if matches!(startup, Ok(true)) {
+            return Ok("Restarting Arcade…".into());
         }
-        Ok("Restarting Arcade…".into())
+        if let Err(err) = exchange(app, &backup) {
+            return Err(format!(
+                "Rollback failed ({err}). Previous app saved in {}",
+                stage.keep().display()
+            )
+            .into());
+        }
+        relaunch()?;
+        Ok("Startup failed. Restored previous Arcade.".into())
+    }
+
+    #[test]
+    fn replacement_requires_healthy_startup() {
+        use std::os::unix::fs::PermissionsExt;
+        for (script, healthy) in [
+            (
+                r#"printf '1.2.3 %s' "$$" > "$OXE_ARCADE_UPDATE_READY_FILE"; exec /bin/sleep 1"#,
+                true,
+            ),
+            ("exit 0", false),
+            (
+                r#"echo wrong > "$OXE_ARCADE_UPDATE_READY_FILE"; exec /bin/sleep 5"#,
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let app = dir.path().join(APP);
+            fs::create_dir(&app).unwrap();
+            fs::write(app.join("original"), "old").unwrap();
+            let stage = tempfile::tempdir_in(dir.path()).unwrap();
+            let path = stage.path().to_owned();
+            let exe = path.join("OXE Arcade.new.app/Contents/MacOS/OXE Arcade");
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut relaunched = false;
+            replace(&app, stage, "1.2.3", Duration::from_millis(500), || {
+                assert!(app.join("original").exists());
+                relaunched = true;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(relaunched, !healthy);
+            assert_eq!(app.join("original").exists(), !healthy);
+            assert!(!path.exists());
+        }
     }
     #[test]
     fn swap_and_rollback() {
