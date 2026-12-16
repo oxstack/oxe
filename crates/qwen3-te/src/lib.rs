@@ -431,6 +431,8 @@ pub fn ideogram46_with_precision(
             &ideogram::Stream {
                 w: &w,
                 device: None,
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                file: Some(g.file()),
                 threads,
             },
             &input,
@@ -455,6 +457,8 @@ pub fn ideogram46_with_precision(
                 &ideogram::Stream {
                     w: &w,
                     device: Some(std::sync::Mutex::new(device)),
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    file: None,
                     threads,
                 },
                 &input,

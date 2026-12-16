@@ -31,17 +31,29 @@ pub fn schedule(width: usize, height: usize, steps: usize) -> Result<Vec<f32>, S
         })
         .collect())
 }
-pub struct Shards(Vec<SafeTensors>, Option<gguf::Gguf>);
+pub struct Shards(
+    Vec<SafeTensors>,
+    Option<gguf::Gguf>,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))] image_dit::ideogram46::ImageWeights,
+);
 impl Shards {
+    fn new(shards: Vec<SafeTensors>, file: Option<gguf::Gguf>) -> Self {
+        Self(
+            shards,
+            file,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Default::default(),
+        )
+    }
     pub fn open(path: &Path) -> Result<Self, String> {
         if path.is_file() {
             if path.extension().is_some_and(|ext| ext == "gguf") {
-                return Ok(Self(
+                return Ok(Self::new(
                     vec![],
                     Some(gguf::Gguf::open(path).map_err(|e| e.to_string())?),
                 ));
             }
-            return Ok(Self(vec![SafeTensors::streamed(path)?], None));
+            return Ok(Self::new(vec![SafeTensors::streamed(path)?], None));
         }
         let mut shards = vec![];
         for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
@@ -53,7 +65,7 @@ impl Shards {
                 shards.push(SafeTensors::streamed(&p)?)
             }
         }
-        Ok(Self(shards, None))
+        Ok(Self::new(shards, None))
     }
 
     fn quantized(&self, key: &str, k: usize, o: usize) -> Option<Quantized<'_>> {
@@ -74,6 +86,10 @@ impl Shards {
     }
 }
 impl Weights for Shards {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn fused_ffn(&self, layer: usize, x: &[f32]) -> Result<Option<Vec<f32>>, String> {
+        Ok(self.2.ffn(self, layer, x))
+    }
     fn project_packed(&self, key: &str, x: &[f32], k: usize, o: usize) -> Option<Vec<f32>> {
         let file = self.1.as_ref()?;
         let t = file.header.tensor(key)?;

@@ -14,6 +14,8 @@ pub(super) struct Stream<'w, 'a> {
     pub w: &'w TeWeights<'a>,
     pub device: Option<Mutex<Window>>,
     pub threads: usize,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub file: Option<&'w std::fs::File>,
 }
 struct Borrowed<'a>(&'a dyn WeightRows);
 impl WeightRows for Borrowed<'_> {
@@ -26,6 +28,10 @@ impl WeightRows for Borrowed<'_> {
 }
 
 impl Linears for Stream<'_, '_> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn fused_ffn(&self, layer: usize, x: &[f32], n: usize) -> Option<Vec<f32>> {
+        self.apple(layer, &[Kind::Gate, Kind::Up, Kind::Down], x, n)
+    }
     fn name(&self) -> String {
         if self.device.is_some() {
             "hmx-stream"
@@ -51,11 +57,8 @@ impl Linears for Stream<'_, '_> {
             // Only the approximate CpuAuto stream reaches this branch.
             // CpuF32 and the explicit device backend keep their arithmetic.
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if self.device.is_none()
-                && matches!(kind, Kind::Gate | Kind::Up)
-                && oxe_ane::enabled()
-                && apple::project(m, x, n, out)
-            {
+            if let Some(y) = self.apple(layer, &[kind], x, n) {
+                *out = y;
                 continue;
             }
             if let Some(dev) = &self.device {

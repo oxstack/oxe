@@ -25,17 +25,22 @@ device for every convolution before admitting a resident model. Core ML
 controls actual scheduling. Keep the returned handle alive across calls.
 
 The compiler encodes a fixed set of Core ML 6 operations directly in the
-Model and MIL protobuf formats. It uses inline FP16 constants or signed W8
-with a symmetric scale per tensor. Each graph accepts at most 56,623,104
-weight elements, with M ≤ 1024. The draft owns five models and retains CPU
-weights for fallback. No on-disk weight cache or background polling thread
-is created by oxe-ane. System framework caching is managed by macOS.
+Model and MIL protobuf formats. Single projections have at most 56,623,104
+weights. Fixed image FFNs can include three such matrices, with M in
+256, 512 or 1024. The draft owns five models and retains CPU weights for
+fallback. macOS manages system framework caching. The image cache lives
+in memory and has no background thread.
 
-Each resident reuses a fixed-shape Core ML input and feature provider.
-The text generation opt-in changes only draft proposals. Explicit `OXE_ANE=1`
-also enables an experimental W8 route for 1024-token gate/up projections in
-the approximate Ideogram Qwen3-VL encoder. The strict encoder stays on CPU. See [environment controls](../../docs/ENVIRONMENT.md)
-and [live measurements](../../docs/lab-notes/V072-APPLE-ANE-SCOUT.md).
+Each image resident reuses FP16 input and output IOSurfaces. `run_pair`
+feeds the first output directly to the next program. `ImageCache` keys
+each executable by immutable weight identity, shape, graph and precision.
+The shared image routes admit only block zero to preserve reuse across
+long sequential scans. Explicit `OXE_ANE=on` tries per-output-channel W8
+gate/up on approximate Qwen3-VL at 512 and 1024 rows. The strict encoder
+stays on CPU. The slower whole FFN requires an additional measurement
+opt-in. The uniform 4-bit palette stays in the benchmark.
+See [environment controls](../../docs/ENVIRONMENT.md) and
+[M4 Pro measurements](../../docs/lab-notes/V080-M4-ANE-PERSISTENT-IMAGE-FFN.md).
 
 ## Linux
 ### Run
