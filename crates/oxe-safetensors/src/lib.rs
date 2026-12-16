@@ -118,6 +118,8 @@ fn parse(b: &[u8], remaining: &mut usize) -> Result<Header> {
     let mut ranges = Vec::new();
     for t in h.0.values() {
         let [lo, hi] = t.data_offsets;
+        // Older MLX writers omit JSON padding. Our readers operate on bytes
+        // (including packed U32 weights), never on aligned typed references.
         let size = t.dtype.size();
         if t.shape.len() > 16
             || t.shape
@@ -126,9 +128,8 @@ fn parse(b: &[u8], remaining: &mut usize) -> Result<Header> {
                 .and_then(|s| s.checked_add(lo))
                 != Some(hi)
             || hi > b.len() - start
-            || !(start + lo).is_multiple_of(size)
         {
-            return Err("invalid tensor range or alignment".into());
+            return Err("invalid tensor range".into());
         }
         ranges.push((lo, hi));
     }
@@ -219,6 +220,16 @@ impl Checkpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unpadded_mlx_header() {
+        let mut h = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#.to_vec();
+        while h.len() % 4 != 2 {
+            h.push(b' ');
+        }
+        let bytes = [h.len().to_le_bytes().as_slice(), &h, &1f32.to_le_bytes()].concat();
+        let mut budget = LIMIT;
+        assert!(parse(&bytes, &mut budget).is_ok());
+    }
     #[test]
     fn corrupt_headers() {
         for bytes in [&[][..], &u64::MAX.to_le_bytes(), &64u64.to_le_bytes()] {
@@ -324,7 +335,18 @@ mod tests {
                     .unwrap();
                     for m in [1, 3, 4, 8, 15, 16] {
                         let x: Vec<_> = (0..m * 256).map(|i| (i as f32 * 0.37).cos()).collect();
-                        assert_eq!(a.mul(&x), affine::mlx_affine_matmul_ref(&a, &x));
+                        let expected = affine::mlx_affine_matmul_ref(&a, &x);
+                        assert_eq!(a.mul(&x), expected);
+                        assert_eq!(a.portable(&x), expected);
+                        assert_eq!(
+                            a.mul_rows(&x, 1..3),
+                            expected
+                                .as_chunks::<3>()
+                                .0
+                                .iter()
+                                .flat_map(|r| r[1..].iter().copied())
+                                .collect::<Vec<_>>()
+                        );
                         let small: Vec<_> = x.iter().map(|v| v / 64.).collect();
                         for (v, w) in a
                             .mul_grouped(&small)

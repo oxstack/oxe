@@ -1,0 +1,607 @@
+{
+  "track": "v0.8.0 Track 3 preview",
+  "base": "bb231eac06c5288866885d1ec178a8d53371f797",
+  "date": "2026-12-16",
+  "device": "Apple M4 Pro 48 GiB",
+  "os": "macOS 27.2.1",
+  "rust": "1.99.0",
+  "model": "mlx-community/Qwen2.5-3B-Instruct-4bit",
+  "revision": "4f83f8f146fdf28b512a06562b671d7af4fab457",
+  "weight_sha256": "f212cf6fb9923281a09c135e05d43a052ee5ef7121f5b1dc0b0fb2de80f97cfd",
+  "bits": 4,
+  "group_size": 64,
+  "scale_bias": "F16",
+  "kv": "F32",
+  "temperature": 0,
+  "plain": {
+    "context": 256,
+    "max_tokens": 24,
+    "cases": [
+      {
+        "prompt": "Name the capital of France in one sentence.",
+        "input_ids": [
+          151644,
+          872,
+          198,
+          675,
+          279,
+          6722,
+          315,
+          9625,
+          304,
+          825,
+          11652,
+          13,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ],
+        "output_ids": [
+          785,
+          6722,
+          315,
+          9625,
+          374,
+          12095,
+          13,
+          151645
+        ],
+        "output": "The capital of France is Paris.",
+        "output_sha256": "a1b7eb2ee7a6aded8dda4e6cf30826f5afffb28a5597ee9389e91eb326d4e319"
+      },
+      {
+        "prompt": "Reply with only a Python expression for x squared. No explanation.",
+        "input_ids": [
+          151644,
+          872,
+          198,
+          20841,
+          448,
+          1172,
+          264,
+          13027,
+          7493,
+          369,
+          856,
+          52263,
+          13,
+          2308,
+          16148,
+          13,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ],
+        "output_ids": [
+          87,
+          334,
+          17,
+          151645
+        ],
+        "output": "x**2",
+        "output_sha256": "7e2ea4f45552ebd7c40cc7a2e66ea1829f26e6ad2233d64c531f1f5741d03033"
+      },
+      {
+        "prompt": "What is 17 + 25? Answer only with the number.",
+        "input_ids": [
+          151644,
+          872,
+          198,
+          3838,
+          374,
+          220,
+          16,
+          22,
+          488,
+          220,
+          17,
+          20,
+          30,
+          21806,
+          1172,
+          448,
+          279,
+          1372,
+          13,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ],
+        "output_ids": [
+          19,
+          17,
+          151645
+        ],
+        "output": "42",
+        "output_sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049"
+      },
+      {
+        "prompt": "Return only JSON with key \"color\" and value \"blue\".",
+        "input_ids": [
+          151644,
+          872,
+          198,
+          5598,
+          1172,
+          4718,
+          448,
+          1376,
+          330,
+          3423,
+          1,
+          323,
+          897,
+          330,
+          12203,
+          3263,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ],
+        "output_ids": [
+          73594,
+          2236,
+          198,
+          515,
+          220,
+          330,
+          3423,
+          788,
+          330,
+          12203,
+          698,
+          532,
+          73594,
+          151645
+        ],
+        "output": "```json\n{\n  \"color\": \"blue\"\n}\n```",
+        "output_sha256": "a238e8f1d8401961e06acc4a941467a73a64b9ca7071a216871cc8ed81987547"
+      }
+    ],
+    "results": {
+      "scalar": {
+        "aggregate": {
+          "prefill_tps": 1.5971,
+          "decode_tps": 0.8831,
+          "mean_ttft_ms": 12992.2,
+          "max_rss_mib": 1743.484375
+        },
+        "runs": [
+          {
+            "peak_rss_bytes": 1828175872,
+            "generated_ids_le_u32_sha256": "26652eb203cc4d1f9548b9998ab0648464297f3513843085be13b64a101b2b21",
+            "output_sha256": [
+              "a1b7eb2ee7a6aded8dda4e6cf30826f5afffb28a5597ee9389e91eb326d4e319",
+              "7e2ea4f45552ebd7c40cc7a2e66ea1829f26e6ad2233d64c531f1f5741d03033",
+              "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+              "a238e8f1d8401961e06acc4a941467a73a64b9ca7071a216871cc8ed81987547"
+            ],
+            "measurements": [
+              {
+                "ttft_ms": 10682.395542,
+                "prefill_tps": 1.591403,
+                "decode_tps": 0.927591
+              },
+              {
+                "ttft_ms": 12943.513958,
+                "prefill_tps": 1.622434,
+                "decode_tps": 0.891572
+              },
+              {
+                "ttft_ms": 15403.865083,
+                "prefill_tps": 1.558051,
+                "decode_tps": 0.925144
+              },
+              {
+                "ttft_ms": 12939.026458,
+                "prefill_tps": 1.622997,
+                "decode_tps": 0.853185
+              }
+            ]
+          }
+        ]
+      },
+      "original_neon": {
+        "aggregate": {
+          "prefill_tps": 5.4945,
+          "decode_tps": 1.9314,
+          "mean_ttft_ms": 3776.473,
+          "max_rss_mib": 1743.65625
+        },
+        "runs": [
+          {
+            "peak_rss_bytes": 1828356096,
+            "generated_ids_le_u32_sha256": "26652eb203cc4d1f9548b9998ab0648464297f3513843085be13b64a101b2b21",
+            "output_sha256": [
+              "a1b7eb2ee7a6aded8dda4e6cf30826f5afffb28a5597ee9389e91eb326d4e319",
+              "7e2ea4f45552ebd7c40cc7a2e66ea1829f26e6ad2233d64c531f1f5741d03033",
+              "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+              "a238e8f1d8401961e06acc4a941467a73a64b9ca7071a216871cc8ed81987547"
+            ],
+            "measurements": [
+              {
+                "ttft_ms": 2877.932166,
+                "prefill_tps": 5.907019,
+                "decode_tps": 1.937202
+              },
+              {
+                "ttft_ms": 4334.272292,
+                "prefill_tps": 4.845104,
+                "decode_tps": 1.936152
+              },
+              {
+                "ttft_ms": 3473.774209,
+                "prefill_tps": 6.908912,
+                "decode_tps": 1.947214
+              },
+              {
+                "ttft_ms": 4419.91275,
+                "prefill_tps": 4.751225,
+                "decode_tps": 1.92475
+              }
+            ]
+          }
+        ]
+      },
+      "parallel_neon": {
+        "aggregate": {
+          "prefill_tps": 30.5007,
+          "decode_tps": 10.5706,
+          "mean_ttft_ms": 680.312,
+          "max_rss_mib": 1795.53125
+        },
+        "runs": [
+          {
+            "peak_rss_bytes": 1873985536,
+            "generated_ids_le_u32_sha256": "26652eb203cc4d1f9548b9998ab0648464297f3513843085be13b64a101b2b21",
+            "output_sha256": [
+              "a1b7eb2ee7a6aded8dda4e6cf30826f5afffb28a5597ee9389e91eb326d4e319",
+              "7e2ea4f45552ebd7c40cc7a2e66ea1829f26e6ad2233d64c531f1f5741d03033",
+              "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+              "a238e8f1d8401961e06acc4a941467a73a64b9ca7071a216871cc8ed81987547"
+            ],
+            "measurements": [
+              {
+                "ttft_ms": 458.065791,
+                "prefill_tps": 37.112573,
+                "decode_tps": 11.233735
+              },
+              {
+                "ttft_ms": 763.874209,
+                "prefill_tps": 27.491437,
+                "decode_tps": 10.948992
+              },
+              {
+                "ttft_ms": 618.550625,
+                "prefill_tps": 38.800381,
+                "decode_tps": 11.03396
+              },
+              {
+                "ttft_ms": 745.369334,
+                "prefill_tps": 28.173952,
+                "decode_tps": 10.426061
+              }
+            ]
+          },
+          {
+            "peak_rss_bytes": 1882750976,
+            "generated_ids_le_u32_sha256": "26652eb203cc4d1f9548b9998ab0648464297f3513843085be13b64a101b2b21",
+            "output_sha256": [
+              "a1b7eb2ee7a6aded8dda4e6cf30826f5afffb28a5597ee9389e91eb326d4e319",
+              "7e2ea4f45552ebd7c40cc7a2e66ea1829f26e6ad2233d64c531f1f5741d03033",
+              "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+              "a238e8f1d8401961e06acc4a941467a73a64b9ca7071a216871cc8ed81987547"
+            ],
+            "measurements": [
+              {
+                "ttft_ms": 689.994875,
+                "prefill_tps": 24.637864,
+                "decode_tps": 10.552769
+              },
+              {
+                "ttft_ms": 712.044292,
+                "prefill_tps": 29.492547,
+                "decode_tps": 10.362591
+              },
+              {
+                "ttft_ms": 712.052791,
+                "prefill_tps": 33.705366,
+                "decode_tps": 10.60236
+              },
+              {
+                "ttft_ms": 742.544417,
+                "prefill_tps": 28.281136,
+                "decode_tps": 10.28984
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "http": {
+    "context": 16384,
+    "max_tokens": 32,
+    "stream": true,
+    "requests": [
+      {
+        "endpoint": "/v1/chat/completions",
+        "prompt": "What is 17 + 25? Answer only with the number.",
+        "output": "42",
+        "sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+        "original": {
+          "ttft_ms": 11224.685,
+          "total_ms": 12210.504,
+          "usage": {
+            "completion_tokens": 3,
+            "prompt_tokens": 45,
+            "total_tokens": 48,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 45,
+            "prompt_ms": 10175.1345,
+            "prompt_per_token_ms": 226.1141,
+            "prompt_per_second": 4.422545962414551,
+            "predicted_n": 3,
+            "predicted_ms": 985.70025,
+            "predicted_per_token_ms": 328.56675,
+            "predicted_per_second": 3.04352159797058,
+            "queue_ms": 0.039166,
+            "render_ms": 1.2365,
+            "tokenize_ms": 0.081042,
+            "restore_ms": 0.03975,
+            "ckpt_ms": 0.0013340000000000001,
+            "mode": "strict",
+            "resume_src": "cold",
+            "resume_ms": 0.0
+          }
+        },
+        "parallel": {
+          "ttft_ms": 2742.954,
+          "total_ms": 2969.448,
+          "usage": {
+            "completion_tokens": 3,
+            "prompt_tokens": 45,
+            "total_tokens": 48,
+            "prompt_tokens_details": {
+              "cached_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 45,
+            "prompt_ms": 2193.838417,
+            "prompt_per_token_ms": 48.75196482222222,
+            "prompt_per_second": 20.51199379648752,
+            "predicted_n": 3,
+            "predicted_ms": 226.49366700000002,
+            "predicted_per_token_ms": 75.497889,
+            "predicted_per_second": 13.24540345757217,
+            "queue_ms": 0.03975,
+            "render_ms": 1.123625,
+            "tokenize_ms": 0.090125,
+            "restore_ms": 0.010041,
+            "ckpt_ms": 0.001708,
+            "mode": "strict",
+            "resume_src": "cold",
+            "resume_ms": 0.0
+          }
+        }
+      },
+      {
+        "endpoint": "/v1/chat/completions",
+        "prompt": "Name the capital of France in one sentence.",
+        "output": "Paris is the capital of France.",
+        "sha256": "557be7eca214f1889cdb6dfa348eb7c937648c9d6be72bfc1b8204adf7552a43",
+        "original": {
+          "ttft_ms": 7480.606,
+          "total_ms": 16844.712,
+          "usage": {
+            "completion_tokens": 8,
+            "prompt_tokens": 38,
+            "total_tokens": 46,
+            "prompt_tokens_details": {
+              "cached_tokens": 21
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 21,
+            "prompt_n": 17,
+            "prompt_ms": 7479.306541999999,
+            "prompt_per_token_ms": 439.9592083529411,
+            "prompt_per_second": 2.272937992919077,
+            "predicted_n": 8,
+            "predicted_ms": 9364.083583,
+            "predicted_per_token_ms": 1170.510447875,
+            "predicted_per_second": 0.8543281282242694,
+            "queue_ms": 0.006375,
+            "render_ms": 0.012792000000000001,
+            "tokenize_ms": 0.027,
+            "restore_ms": 0.004333,
+            "ckpt_ms": 0.001166,
+            "mode": "strict",
+            "resume_src": "ram",
+            "resume_ms": 0.0
+          }
+        },
+        "parallel": {
+          "ttft_ms": 1328.859,
+          "total_ms": 3014.12,
+          "usage": {
+            "completion_tokens": 8,
+            "prompt_tokens": 38,
+            "total_tokens": 46,
+            "prompt_tokens_details": {
+              "cached_tokens": 21
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 21,
+            "prompt_n": 17,
+            "prompt_ms": 1327.5200419999999,
+            "prompt_per_token_ms": 78.08941423529411,
+            "prompt_per_second": 12.805833028621048,
+            "predicted_n": 8,
+            "predicted_ms": 1685.316167,
+            "predicted_per_token_ms": 210.664520875,
+            "predicted_per_second": 4.746883793466867,
+            "queue_ms": 0.005167,
+            "render_ms": 0.011958,
+            "tokenize_ms": 0.029875000000000002,
+            "restore_ms": 0.003875,
+            "ckpt_ms": 0.0013340000000000001,
+            "mode": "strict",
+            "resume_src": "ram",
+            "resume_ms": 0.0
+          }
+        }
+      },
+      {
+        "endpoint": "/v1/messages",
+        "prompt": "Reply with only a Python expression for x squared. No explanation.",
+        "output": "x**2",
+        "sha256": "7e2ea4f45552ebd7c40cc7a2e66ea1829f26e6ad2233d64c531f1f5741d03033",
+        "original": {
+          "ttft_ms": 4703.337,
+          "total_ms": 6185.8,
+          "usage": {
+            "input_tokens": 21,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 21
+          }
+        },
+        "parallel": {
+          "ttft_ms": 1042.63,
+          "total_ms": 1376.433,
+          "usage": {
+            "input_tokens": 21,
+            "output_tokens": 4,
+            "cache_read_input_tokens": 21
+          }
+        }
+      },
+      {
+        "endpoint": "/v1/chat/completions",
+        "prompt": "What is 17 + 25? Answer only with the number.",
+        "output": "42",
+        "sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+        "original": {
+          "ttft_ms": 6000.299,
+          "total_ms": 7208.537,
+          "usage": {
+            "completion_tokens": 3,
+            "prompt_tokens": 45,
+            "total_tokens": 48,
+            "prompt_tokens_details": {
+              "cached_tokens": 21
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 21,
+            "prompt_n": 24,
+            "prompt_ms": 5998.96525,
+            "prompt_per_token_ms": 249.95688541666667,
+            "prompt_per_second": 4.000689952321361,
+            "predicted_n": 3,
+            "predicted_ms": 1208.102167,
+            "predicted_per_token_ms": 402.7007223333333,
+            "predicted_per_second": 2.4832336882978208,
+            "queue_ms": 0.005958000000000001,
+            "render_ms": 0.017416,
+            "tokenize_ms": 0.0265,
+            "restore_ms": 0.003708,
+            "ckpt_ms": 0.001001,
+            "mode": "strict",
+            "resume_src": "ram",
+            "resume_ms": 0.0
+          }
+        },
+        "parallel": {
+          "ttft_ms": 1163.84,
+          "total_ms": 1384.946,
+          "usage": {
+            "completion_tokens": 3,
+            "prompt_tokens": 45,
+            "total_tokens": 48,
+            "prompt_tokens_details": {
+              "cached_tokens": 21
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 0
+            }
+          },
+          "timings": {
+            "cache_n": 21,
+            "prompt_n": 24,
+            "prompt_ms": 1162.5485410000001,
+            "prompt_per_token_ms": 48.43952254166667,
+            "prompt_per_second": 20.644299273177616,
+            "predicted_n": 3,
+            "predicted_ms": 221.057042,
+            "predicted_per_token_ms": 73.68568066666667,
+            "predicted_per_second": 13.571157800980618,
+            "queue_ms": 0.008083,
+            "render_ms": 0.019167,
+            "tokenize_ms": 0.047708,
+            "restore_ms": 0.00425,
+            "ckpt_ms": 0.001,
+            "mode": "strict",
+            "resume_src": "ram",
+            "resume_ms": 0.0
+          }
+        }
+      },
+      {
+        "endpoint": "/v1/messages",
+        "prompt": "Return only JSON with key \"color\" and value \"blue\".",
+        "output": "```json\n{\n  \"color\": \"blue\"\n}\n```",
+        "sha256": "a238e8f1d8401961e06acc4a941467a73a64b9ca7071a216871cc8ed81987547",
+        "original": {
+          "ttft_ms": 5028.102,
+          "total_ms": 16946.341,
+          "usage": {
+            "input_tokens": 21,
+            "output_tokens": 14,
+            "cache_read_input_tokens": 21
+          }
+        },
+        "parallel": {
+          "ttft_ms": 953.842,
+          "total_ms": 3411.682,
+          "usage": {
+            "input_tokens": 21,
+            "output_tokens": 14,
+            "cache_read_input_tokens": 21
+          }
+        }
+      }
+    ]
+  }
+}
