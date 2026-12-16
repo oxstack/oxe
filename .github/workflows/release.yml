@@ -140,11 +140,12 @@ jobs:
             {
               echo 'for bin in usr/bin/oxe usr/bin/oxe-server; do'
               echo '  codesign -dvv "$bin"'
-              echo '  codesign --verify --strict "$bin"'
-              echo '  spctl --assess --type execute --verbose=4 "$bin"'
+              echo '  codesign --verify --strict --check-notarization "$bin"'
               echo 'done'
             }
             echo '```'
+            echo
+            echo "An optional \`spctl --assess --type execute --verbose=4 usr/bin/oxe\` check can reject standalone tools as non-apps. Use the codesign check above to verify notarization."
             echo
             echo "No model weights are included."
           } > notes.md

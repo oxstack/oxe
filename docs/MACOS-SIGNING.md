@@ -13,14 +13,18 @@ tar -xzf "$archive"
 cd "oxe-$tag-darwin-aarch64"
 for bin in usr/bin/oxe usr/bin/oxe-server; do
   codesign -dvv "$bin"
-  codesign --verify --strict "$bin"
-  spctl --assess --type execute --verbose=4 "$bin"
+  codesign --verify --strict --check-notarization "$bin"
 done
 ```
 
 Look for a Developer ID Application authority, a secure timestamp and the
 runtime flag. Standalone Mach-O executables cannot carry stapled tickets.
 Gatekeeper can contact Apple on first assessment. Leave quarantine intact.
+
+An optional policy check with `spctl --assess --type execute --verbose=4 usr/bin/oxe`
+can report “the code is valid but does not seem to be an app” for either
+command-line executable. Use the `codesign --check-notarization` check above
+to verify the ticket independently of that app assessment.
 
 ## Release checks
 
