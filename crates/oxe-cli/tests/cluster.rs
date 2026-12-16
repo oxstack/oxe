@@ -14,7 +14,7 @@ use std::{
 const OXE: &str = env!("CARGO_BIN_EXE_oxe");
 const MOCK: &str = r#"
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
-import json,sys,pathlib
+import json,sys,pathlib,time
 name=sys.argv[1]
 class Node(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
@@ -37,6 +37,7 @@ class Node(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.valid_host(): return
         if not self.authorized(): return self.reply({},401)
+        if self.path=="/health" and name=="b" and pathlib.Path("sick").exists(): return self.reply({},503)
         if self.path=="/health": return self.reply(dict(status="ok"))
         if self.path=="/props": return self.reply(dict(platform="linux",silicon="test"))
         if self.path=="/_local/status":
@@ -56,12 +57,17 @@ class Node(BaseHTTPRequestHandler):
         if name=="a" and pathlib.Path("busy").exists():
             pathlib.Path("retried").touch()
             return self.reply({},503)
-        if not body.get("stream"): return self.reply(dict(node=name,path=self.path))
+        if not body.get("stream"): return self.reply(dict(node=name,path=self.path,body=body))
         self.send_response(200)
         self.send_header("Content-Type","text/event-stream")
         self.end_headers()
         self.wfile.write(b": ready\n\n")
         self.wfile.flush()
+        if body.get("pause"):
+            for i in range(500):
+                if pathlib.Path("finish").exists(): break
+                time.sleep(.01)
+            self.wfile.write(b"data: second\n\n")
         if body.get("hold"):
             self.connection.settimeout(6)
             try:
@@ -80,7 +86,9 @@ struct Process(Child);
 impl Process {
     fn stop(&mut self) {
         if self.0.try_wait().unwrap().is_none() {
-            let _ = kill(Pid::from_raw(self.0.id() as i32), Signal::SIGTERM);
+            let pid = Pid::from_raw(self.0.id() as i32);
+            let _ = kill(pid, Signal::SIGCONT); // May be suspended by the sleep test.
+            let _ = kill(pid, Signal::SIGTERM);
             self.0.wait().unwrap();
         }
     }
@@ -93,6 +101,7 @@ impl Drop for Process {
 struct Fleet {
     a: Process,
     a_port: u16,
+    b_port: u16,
     _b: Process,
     dir: tempfile::TempDir,
 }
@@ -141,6 +150,7 @@ layers = 12
         Self {
             a,
             a_port: x,
+            b_port: y,
             _b: b,
             dir,
         }
@@ -151,7 +161,8 @@ layers = 12
             .arg("cluster")
             .args(args)
             .args(["--config", "cluster.toml"])
-            .env_remove("OXE_API_KEY_FILE");
+            .env_remove("OXE_API_KEY_FILE")
+            .env_remove("OXE_CLUSTER_JOIN_KEY_FILE");
         c
     }
     fn report(&self, args: &[&str]) -> Value {
@@ -168,17 +179,20 @@ layers = 12
             .unwrap()
             .local_addr()
             .unwrap();
-        let p = Process(
-            self.cmd(&[
-                "serve",
-                "--listen",
-                &addr.to_string(),
-                "--api-key-file",
-                "client.key",
-            ])
-            .spawn()
-            .unwrap(),
-        );
+        self.router_at(addr)
+    }
+    fn router_at(&self, addr: std::net::SocketAddr) -> (Process, String, ureq::Agent) {
+        let mut cmd = self.cmd(&[
+            "serve",
+            "--listen",
+            &addr.to_string(),
+            "--api-key-file",
+            "client.key",
+        ]);
+        if self.dir.path().join("join.key").exists() {
+            cmd.args(["--join-key-file", "join.key"]);
+        }
+        let p = Process(cmd.spawn().unwrap());
         let url = format!("http://{addr}");
         let agent = ureq::Agent::config_builder()
             .proxy(None)
@@ -436,4 +450,357 @@ fn stream_events_and_cancel_on_disconnect() {
         .unwrap();
     assert_eq!(&ready, b": ready\n\n");
     wait(|| f.dir.path().join("closed").exists());
+}
+
+impl Fleet {
+    fn elastic(&self, extra: &str) {
+        fs::write(self.dir.path().join("join.key"), "membership\n").unwrap();
+        fs::write(
+            self.dir.path().join("cluster.toml"),
+            format!(
+                r#"
+ [nodes.a]
+ role="master"
+ url="http://127.0.0.1:{}"
+ host="127.0.0.1:8090"
+ api_key="a"
+ {extra}
+ "#,
+                self.a_port
+            ),
+        )
+        .unwrap();
+    }
+    fn join(&self, url: &str) -> Process {
+        let worker = format!("http://127.0.0.1:{}", self.b_port);
+        Process(
+            Command::new(OXE)
+                .current_dir(self.dir.path())
+                .args([
+                    "cluster",
+                    "join",
+                    "--master",
+                    url,
+                    "--master-host",
+                    url.strip_prefix("http://").unwrap(),
+                    "--join-key-file",
+                    "join.key",
+                    "--name",
+                    "laptop",
+                    "--advertise",
+                    &worker,
+                    "--local",
+                    &worker,
+                    "--worker-key-file",
+                    "node.key",
+                    "--priority",
+                    "10",
+                    "--throughput",
+                    "3",
+                    "--tags",
+                    "linux,test",
+                    "--lease-secs",
+                    "10",
+                    "--heartbeat-secs",
+                    "1",
+                ])
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+fn post_json(
+    agent: &ureq::Agent,
+    url: &str,
+    path: &str,
+    key: &str,
+    v: Value,
+) -> hyper::Response<ureq::Body> {
+    agent
+        .post(format!("{url}{path}"))
+        .header("Authorization", format!("Bearer {key}"))
+        .header("content-type", "application/json")
+        .send(v.to_string().as_bytes())
+        .unwrap()
+}
+fn data(mut r: hyper::Response<ureq::Body>) -> Value {
+    assert_eq!(r.status(), 200);
+    serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap()
+}
+const CHAT: &str = "/v1/chat/completions";
+const STATUS: &str = "/_cluster/status";
+#[test]
+fn control_plane_is_separate_and_bounded() {
+    let f = Fleet::new();
+    let path = "/_cluster/nodes/register";
+    let (_disabled, base, a) = f.router();
+    assert_eq!(
+        post_json(&a, &base, path, "client", json!({})).status(),
+        404
+    );
+    f.elastic("");
+    let (_master, url, a) = f.router();
+    let register = |key: &str, v| post_json(&a, &url, path, key, v).status();
+    let worker = format!("http://127.0.0.1:{}", f.b_port);
+    let node = json!({"name":"laptop","url":worker,"api_key":"b"});
+    for token in ["wrong", "client"] {
+        assert_eq!(register(token, node.clone()), 401)
+    }
+    let add = |v| register("membership", v);
+    assert_eq!(add(json!({"name":"a","url":worker})), 409);
+    for (field, bad) in [
+        ("url", "http://user@localhost"),
+        ("url", "http://localhost/path"),
+        ("url", "http://localhost\r\nx:1"),
+        ("host", "localhost:0"),
+        ("host", "localhost\r\nx:1"),
+        ("name", "x\ny"),
+        ("api_key", "b\r\nX: evil"),
+        ("api_key_file", "test"),
+    ] {
+        let mut v = node.clone();
+        v[field] = json!(bad);
+        assert_eq!(add(v), 400, "{field}");
+    }
+    for ttl in [9, 301] {
+        let mut v = node.clone();
+        v["lease_ttl_secs"] = json!(ttl);
+        assert_eq!(add(v), 400);
+    }
+    assert_eq!(add(json!({"name":"a".repeat(16384)})), 413);
+    assert_eq!(add(node), 200);
+    assert_eq!(add(json!({"name":"laptop","url":"http://localhost"})), 409);
+    for op in ["heartbeat", "drain", "leave"] {
+        let path = format!("/_cluster/nodes/{op}");
+        assert_eq!(
+            post_json(&a, &url, &path, "client", json!({"name":"laptop"})).status(),
+            401
+        );
+        assert_eq!(
+            post_json(&a, &url, &path, "membership", json!({"name":"a"})).status(),
+            409
+        );
+    }
+    let status = get_json(&a, &url, STATUS);
+    assert_eq!(status["nodes"][1]["lease_ttl_secs"], 30);
+    assert_eq!(status["nodes"][1]["state"], "online");
+    for i in 0..30 {
+        assert_eq!(
+            add(json!({"name":format!("extra-{i}"),"url":worker,"api_key":"b"})),
+            200
+        );
+    }
+    assert_eq!(add(json!({"name":"excess","url":worker})), 409);
+    assert_eq!(get_json(&a, &url, STATUS)["total"], 32);
+}
+#[test]
+fn control_plane_remains_available_at_inference_capacity() {
+    let f = Fleet::new();
+    f.elastic("");
+    let (_master, url, a) = f.router();
+    let control = |op: &str, body| {
+        data(post_json(
+            &a,
+            &url,
+            &format!("/_cluster/nodes/{op}"),
+            "membership",
+            body,
+        ))
+    };
+    let worker = format!("http://127.0.0.1:{}", f.b_port);
+    control(
+        "register",
+        json!({"name":"laptop","url":worker,"api_key":"b"}),
+    );
+
+    // Only the dynamic worker serves minicpm5. Wait for each stream to start.
+    let mut streams = Vec::new();
+    for _ in 0..32 {
+        let response = post_json(
+            &a,
+            &url,
+            CHAT,
+            "client",
+            json!({"model":"minicpm5","stream":true,"hold":true}),
+        );
+        assert_eq!(response.status(), 200);
+        let mut stream = response.into_body().into_reader();
+        let mut ready = [0; 9];
+        stream.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b": ready\n\n");
+        streams.push(stream);
+    }
+
+    let start = Instant::now();
+    let mut busy = post_json(&a, &url, CHAT, "client", json!({"model":"minicpm5"}));
+    assert_eq!(busy.status(), 503);
+    let error: Value = serde_json::from_str(&busy.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(error["error"]["type"], "overloaded_error");
+    assert_eq!(
+        control("heartbeat", json!({"name":"laptop"}))["in_flight"],
+        32
+    );
+    for path in ["/health", STATUS, "/v1/models"] {
+        get_json(&a, &url, path);
+    }
+    let drain = control("drain", json!({"name":"laptop"}));
+    assert_eq!(drain["state"], "draining");
+    assert_eq!(drain["in_flight"], 32);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    drop(streams);
+}
+
+#[test]
+fn elastic_agent_drains_during_sse() {
+    let f = Fleet::new();
+    f.elastic("");
+    let (_master, url, a) = f.router();
+    let chat = |v| post_json(&a, &url, CHAT, "client", v);
+    let route = || data(chat(json!({"model":"qwen4","prompt":"same"})))["node"].clone();
+    assert_eq!(route(), "a");
+    let mut agent = f.join(&url);
+    let status = || get_json(&a, &url, STATUS);
+    wait(|| status()["nodes"][1]["state"] == "online");
+    assert_eq!(route(), "b");
+    let models = || {
+        get_json(&a, &url, "/v1/models")
+            .to_string()
+            .contains("minicpm5")
+    };
+    assert!(models());
+    let live = |cmd: &[&str]| {
+        let o = Command::new(OXE)
+            .current_dir(f.dir.path())
+            .arg("cluster")
+            .args(cmd)
+            .args(["--master", &url, "--api-key-file", "client.key", "--json"])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    assert_eq!(live(&["status"])["nodes"][1]["origin"], "dynamic");
+    let mut stream = chat(json!({"model":"minicpm5","stream":true,"pause":true}))
+        .into_body()
+        .into_reader();
+    let mut ready = [0; 9];
+    stream.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b": ready\n\n");
+    kill(Pid::from_raw(agent.0.id() as i32), Signal::SIGTERM).unwrap();
+    wait(|| status()["nodes"][1]["state"] == "draining");
+    assert_eq!(status()["nodes"][1]["in_flight"], 1);
+    assert_eq!(route(), "a");
+    assert!(!models());
+    assert_eq!(
+        live(&["plan", "minicpm5"])["plan"]["when_awake"][0]["name"],
+        "laptop"
+    );
+    assert_eq!(chat(json!({"model":"minicpm5"})).status(), 503);
+    fs::write(f.dir.path().join("finish"), "").unwrap();
+    let mut rest = String::new();
+    stream.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "data: second\n\ndata: [DONE]\n\n");
+    wait(|| agent.0.try_wait().unwrap().is_some());
+    assert!(agent.0.wait().unwrap().success());
+    assert_eq!(status()["total"], 1);
+}
+#[test]
+fn sleep_expiry_wake_and_local_health() {
+    let f = Fleet::new();
+    f.elastic("");
+    let (_master, url, a) = f.router();
+    let status = || get_json(&a, &url, STATUS);
+    let chat = |m: &str| post_json(&a, &url, CHAT, "client", json!({"model":m}));
+    let route = || data(chat("qwen4"))["node"].clone();
+    let mut agent = f.join(&url);
+    wait(|| status()["nodes"][1]["state"] == "online");
+    assert_eq!(route(), "b");
+    // Stop only the agent. A reachable HTTP worker must still lose its lease.
+    let pid = Pid::from_raw(agent.0.id() as i32);
+    kill(pid, Signal::SIGSTOP).unwrap();
+    std::thread::sleep(Duration::from_secs(11));
+    let expired = status();
+    let failed_over = route();
+    let unavailable = chat("minicpm5").status();
+    kill(pid, Signal::SIGCONT).unwrap();
+    assert_eq!(expired["nodes"][1]["state"], "expired");
+    assert_eq!(failed_over, "a");
+    assert_eq!(unavailable, 503);
+    wait(|| status()["nodes"][1]["state"] == "online");
+    assert_eq!(route(), "b");
+    let sick = f.dir.path().join("sick");
+    fs::write(&sick, "").unwrap();
+    wait(|| status()["total"] == 1);
+    assert_eq!(route(), "a");
+    fs::remove_file(sick).unwrap();
+    wait(|| route() == "b");
+    agent.stop();
+}
+#[test]
+fn explicit_fallback_and_strict_unavailability() {
+    let f = Fleet::new();
+    for enabled in [false, true] {
+        f.elastic(if enabled {
+            "[fallbacks]\nminicpm5=['missing','qwen4']\nlarge='qwen4'"
+        } else {
+            ""
+        });
+        let (_master, url, a) = f.router();
+        let _agent = f.join(&url);
+        wait(|| get_json(&a, &url, STATUS)["nodes"][1]["state"] == "online");
+        let request = |model: &str| {
+            post_json(
+                &a,
+                &url,
+                CHAT,
+                "client",
+                json!({"model":model,"prompt":{"model":"minicpm5"}}),
+            )
+        };
+        assert_eq!(data(request("minicpm5"))["node"], "b");
+        data(post_json(
+            &a,
+            &url,
+            "/_cluster/nodes/drain",
+            "membership",
+            json!({"name":"laptop"}),
+        ));
+        let mut r = request("minicpm5");
+        if enabled {
+            assert_eq!(r.headers()["x-oxe-fallback-from"], "minicpm5");
+            assert_eq!(r.headers()["x-oxe-fallback-model"], "qwen4");
+            assert_eq!(
+                data(r)["body"],
+                json!({"model":"qwen4","prompt":{"model":"minicpm5"}})
+            );
+            assert_eq!(data(request("large"))["node"], "a");
+        } else {
+            assert_eq!(r.status(), 503);
+            assert!(r.body_mut().read_to_string().unwrap().contains("laptop"));
+        }
+    }
+}
+
+#[test]
+fn master_restart_and_static_wake() {
+    let f = Fleet::new();
+    let sick = f.dir.path().join("sick");
+    fs::write(&sick, "").unwrap();
+    let (mut master, url, a) = f.router();
+    assert_eq!(get_json(&a, &url, STATUS)["nodes"][1]["state"], "offline");
+    fs::remove_file(&sick).unwrap();
+    wait(|| get_json(&a, &url, STATUS)["nodes"][1]["state"] == "online");
+    master.stop();
+
+    f.elastic("");
+    let (mut master, url, a) = f.router();
+    let mut agent = f.join(&url);
+    wait(|| get_json(&a, &url, STATUS)["nodes"][1]["state"] == "online");
+    master.stop();
+    let (_new_master, url, a) = f.router_at(url.strip_prefix("http://").unwrap().parse().unwrap());
+    wait(|| get_json(&a, &url, STATUS)["nodes"][1]["state"] == "online");
+    kill(Pid::from_raw(agent.0.id() as i32), Signal::SIGINT).unwrap();
+    wait(|| agent.0.try_wait().unwrap().is_some());
+    assert!(agent.0.wait().unwrap().success());
+    assert_eq!(get_json(&a, &url, STATUS)["total"], 1);
 }
