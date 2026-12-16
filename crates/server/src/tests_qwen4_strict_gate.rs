@@ -298,6 +298,16 @@ fn native_mtp_full_row_replay() {
 #[test]
 #[ignore = "requires the live Qwen4 target, device prefill and OXE_PLANE_V2=1"]
 fn wave2b_full_rows() {
+    check_full_rows(true);
+}
+
+#[test]
+#[ignore = "requires the live Qwen4 target and device prefill in a fresh default process"]
+fn wave3b_exhaustive_full_rows() {
+    check_full_rows(false);
+}
+
+fn check_full_rows(check_candidates: bool) {
     use crate::sampling::{sample_distribution, SamplingParams};
     let model = std::env::var("OXE_MODEL_QWEN4").unwrap();
     let mut engine = Qwen4Engine::open_with_dflash(
@@ -320,15 +330,31 @@ fn wave2b_full_rows() {
     assert_eq!(first, fingerprint(engine.prefill(&prompt).unwrap()));
     println!("prefill {first:?} experts {:?}", engine.expert_residency());
     let mut row = vec![0.0; engine.n_vocab()];
+    assert_eq!(row.len(), 248_320);
     let mut sparse = row.clone();
     for (k, n) in [(8, 2), (16, 4), (32, 8), (64, 25)] {
         let ids: Vec<_> = (300..).take(n).collect();
         let mut hidden = vec![0.0; n * engine.ctx.h_dim()];
+        let mut hashes = String::new();
+        if !check_candidates {
+            // Use the ordinary dense verify path as an independent reference
+            // for the lazy full rows reconstructed by the plane test.
+            let mut logits = vec![0.0; n * row.len()];
+            engine
+                .ctx
+                .verify(&ids, 12, &mut logits, &mut hidden)
+                .unwrap();
+            for scores in logits.chunks_exact(row.len()) {
+                hashes.push_str(&fingerprint(scores).1.unwrap());
+            }
+            println!("rank {k} width {n} {}", sha256_hex(hashes.as_bytes()));
+            engine.ctx.commit(n - 1).unwrap();
+            continue;
+        }
         let winners = engine
             .ctx
             .verify_topk(&ids, None, 12, k, &mut hidden)
             .unwrap();
-        let mut hashes = String::new();
         let params = SamplingParams {
             temperature: 0.6,
             top_k: k,
