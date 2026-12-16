@@ -156,12 +156,17 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
         }
         return true;
     };
+    static const bool profile=[] {
+        auto v=std::getenv("OXE_METAL_STEP_PROFILE");
+        return v && !strcmp(v,"1");
+    }();
+    auto before=profile ? ggml_time_us() : 0;
     if(!gather(m.tok_embd,tokens,rows,2048,input.data()) ||
        !gather(m.per_layer_tok_embd,pleRows,rows*16,128,input.data()+rows*2048)) return 1;
     PleView ple={a.ple_key,a.ple_value,a.ple_norm_key,a.ple_norm_query,a.ple_norm_conv,
                  a.ple_conv1d,c->p_l,nullptr,nullptr};
     StepIn in={base,rows,tokens,input.data(),input.data()+rows*2048,
-               m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output};
+               m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.};
     StepOut out{};
     if(!fg_metal_step(c->step,layers.data(),ple,in,out)) return -3;
     if(!(c->stepWidths&(1u<<rows))) {

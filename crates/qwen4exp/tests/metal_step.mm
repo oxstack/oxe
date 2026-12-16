@@ -89,6 +89,45 @@ int main() {
             for(unsigned j=0;j<n%4;++j) { ++count; assert(ids[count]==4*pools+j); }
             assert(ids[0]==count);
         }
-        puts("25 GDN replay widths and 7 QSA contexts passed");
+        // Reuse the same buffers as the grid shrinks. Include expert 255
+        // and routes that cross every SIMD prefix boundary.
+        auto picks=buffer(200*3),counts=buffer(256),tiles=buffer(200*27);
+        auto map=buffer(256),grid=buffer(6);
+        auto fn=[lib newFunctionWithName:@"step_tiles"];
+        auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+        assert(pipe && pipe.threadExecutionWidth==32);
+        for(unsigned distinct:{200u,37u,8u}) {
+            memset(counts.contents,0,counts.length);
+            auto freq=static_cast<unsigned *>(counts.contents);
+            auto pick=static_cast<unsigned *>(picks.contents);
+            auto offsets=static_cast<unsigned *>(map.contents);
+            for(unsigned i=0;i<200;++i) {
+                unsigned e=255-i%distinct;
+                offsets[e]=e*4096;
+                pick[3*i]=e;
+                pick[3*i+1]=freq[e]++;
+            }
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            [enc setComputePipelineState:pipe];
+            unsigned index=0,routes=200;
+            for(auto b:{picks,counts,tiles,map}) [enc setBuffer:b offset:0 atIndex:index++];
+            [enc setBytes:&routes length:4 atIndex:4];
+            [enc setBuffer:grid offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            unsigned expectedGrid[]={256,distinct,1,1024,distinct,1};
+            assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
+            for(unsigned i=0;i<distinct;++i) {
+                unsigned e=256-distinct+i;
+                auto tile=static_cast<unsigned *>(tiles.contents)+27*i;
+                assert(tile[0]==offsets[e] && tile[1]==freq[e]);
+                for(unsigned j=0;j<freq[e];++j) assert(tile[2+j]==255-e+j*distinct);
+            }
+        }
+        puts("25 GDN replay widths, 7 QSA contexts and 3 indirect grids passed");
     }
 }

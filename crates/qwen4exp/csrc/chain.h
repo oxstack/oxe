@@ -36,6 +36,7 @@ struct StepIn {
     const int32_t *tokens;
     const float *embedding, *features;
     ggml_tensor *norm,*down,*up,*head;
+    double gather_ms;
 };
 struct StepOut {
     const float *logits, *hidden, *watched;
