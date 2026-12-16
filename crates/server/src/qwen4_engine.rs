@@ -2567,7 +2567,7 @@ fn walk_candidates(
     parents: &[i32],
     scratch: &mut Vec<f32>,
     vocab: usize,
-    draw: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
+    mut draw: impl FnMut(usize, &[f32], Option<u32>) -> u32,
     path: &mut [i32],
     output: &mut Vec<u32>,
 ) -> Result<usize> {
