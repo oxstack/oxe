@@ -276,6 +276,9 @@ kernel_decls! {
 pub enum W {
     F32,
     Bf16,
+    Q5_0,
+    Q5_1,
+    Iq2Xxs,
     Q8_0,
     Q3K,
     Q4K,
@@ -294,6 +297,9 @@ impl W {
         Some(match t {
             0 => W::F32,
             30 => W::Bf16,
+            6 => W::Q5_0,
+            7 => W::Q5_1,
+            16 => W::Iq2Xxs,
             8 => W::Q8_0,
             11 => W::Q3K,
             12 => W::Q4K,
@@ -312,6 +318,9 @@ impl W {
         match self {
             W::F32 => 0,
             W::Bf16 => 30,
+            W::Q5_0 => 6,
+            W::Q5_1 => 7,
+            W::Iq2Xxs => 16,
             W::Q8_0 => 8,
             W::Q3K => 11,
             W::Q4K => 12,
@@ -330,6 +339,9 @@ impl W {
         match self {
             W::F32 => (1, 4),
             W::Bf16 => (1, 2),
+            W::Q5_0 => (32, 22),
+            W::Q5_1 => (32, 24),
+            W::Iq2Xxs => (256, 66),
             W::Q8_0 => (32, 34),
             W::Q3K => (256, 110),
             W::Q4K => (256, 144),
@@ -349,15 +361,22 @@ impl W {
         assert!(k % qk == 0, "{self:?}: k={k} not a multiple of {qk}");
         k / qk * bb
     }
-    /// Activation format of the vec_dot (None = f32 / bf16 handled in Rust).
+    /// Activation format of the vec_dot for standalone kernels. Q5_1 uses Q8_1 only available
+    /// through the graph and stream, which query ggml directly.
     pub fn act(self) -> Option<kernels_sys::ActType> {
         use kernels_sys::ActType::*;
         match self {
-            W::Q3K | W::Q4K | W::Q5K | W::Q6K | W::Iq2S | W::Iq3Xxs | W::Iq3S | W::Iq4Xs => {
-                Some(Q8K)
-            }
-            W::Q8_0 | W::Iq4Nl | W::Q2_0 => Some(Q8_0),
-            W::F32 | W::Bf16 => None,
+            W::Iq2Xxs
+            | W::Q3K
+            | W::Q4K
+            | W::Q5K
+            | W::Q6K
+            | W::Iq2S
+            | W::Iq3Xxs
+            | W::Iq3S
+            | W::Iq4Xs => Some(Q8K),
+            W::Q5_0 | W::Q8_0 | W::Iq4Nl | W::Q2_0 => Some(Q8_0),
+            W::F32 | W::Bf16 | W::Q5_1 => None,
         }
     }
     pub fn vec_dot(self) -> Option<VecDot> {
@@ -369,7 +388,15 @@ impl W {
             W::Iq4Xs => oxf_vec_dot_iq4_xs_q8_K,
             W::Iq4Nl => oxf_vec_dot_iq4_nl_q8_0,
             W::Q2_0 => oxf_vec_dot_q2_0_q8_0,
-            W::F32 | W::Bf16 | W::Q3K | W::Q4K | W::Q5K | W::Iq3S => return None,
+            W::F32
+            | W::Bf16
+            | W::Q5_0
+            | W::Q5_1
+            | W::Iq2Xxs
+            | W::Q3K
+            | W::Q4K
+            | W::Q5K
+            | W::Iq3S => return None,
         })
     }
     /// The R4 layout exists for this type (gate/up expert slices only).
@@ -525,6 +552,66 @@ pub fn dequant_iq4_nl(src: &[u8], out: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const UNSLOTH: [(u32, W, usize, usize); 3] = [
+        (6, W::Q5_0, 32, 22),
+        (7, W::Q5_1, 32, 24),
+        (16, W::Iq2Xxs, 256, 66),
+    ];
+
+    #[test]
+    fn unsloth_block_layouts() {
+        for (id, w, n, b) in UNSLOTH {
+            assert_eq!(W::from_ggml(id), Some(w));
+            assert_eq!(w.ggml_type(), id as i32);
+            assert_eq!(w.block(), (n, b));
+            assert_eq!(w.row_bytes(2560), 2560 / n * b);
+            assert!(w.r4().is_none());
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn unsloth_ggml_row_and_dequantized_dot() {
+        use crate::stream::{fg_from_float, fg_row_size, fg_vec_dot, fg_vec_dot_type};
+        for (_, w, n, b) in UNSLOTH {
+            let ty = w.ggml_type();
+            // Unit FP16 scale, zero codes: Q5_0 gives -16, Q5_1 with
+            // minimum 1 gives 1, IQ2_XXS grid zero gives 8 * 0.125.
+            let mut block = [0u16; 33];
+            block[0] = 0x3c00;
+            if w == W::Q5_1 {
+                block[1] = 0x3c00;
+            }
+            let mut act = [0u32; 80];
+            let mut dot = 0.;
+            // SAFETY: one complete aligned block and one activation row,
+            // with both lengths checked against the linked ggml traits.
+            unsafe {
+                assert_eq!(fg_row_size(ty, n as i64), b);
+                let vdt = fg_vec_dot_type(ty);
+                assert_eq!(
+                    vdt,
+                    match w {
+                        W::Q5_0 => 8,
+                        W::Q5_1 => 9,
+                        _ => 15,
+                    }
+                );
+                assert!(fg_row_size(vdt, n as i64) <= std::mem::size_of_val(&act));
+                fg_from_float(vdt, [1f32; 256].as_ptr(), act.as_mut_ptr().cast(), n as i64);
+                fg_vec_dot(
+                    ty,
+                    n as i32,
+                    &mut dot,
+                    block.as_ptr().cast(),
+                    act.as_ptr().cast(),
+                );
+            }
+            let expected = n as f32 * if w == W::Q5_0 { -16. } else { 1. };
+            assert!((dot - expected).abs() < 0.5, "{w:?}: {dot}");
+        }
+    }
+
     #[test]
     fn f16_roundtrip_basics() {
         assert_eq!(f16_to_f32(0x3c00), 1.0);

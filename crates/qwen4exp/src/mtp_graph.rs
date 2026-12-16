@@ -1,7 +1,7 @@
 //! WP-T2: the graph side of MTP speculative decoding (`csrc/flash_mtp.inc`), as methods on `GraphCtx` /
 //! `GraphModel`. Three pieces:
 //!
-//! * `verify` / `commit`: evaluate 1..=16 tokens PROVISIONALLY with one logit row and one pre-head residual
+//! * `verify` / `commit`: evaluate 1..=25 tokens PROVISIONALLY with one logit row and one pre-head residual
 //!   `h` (N_EMBD x 4 = 10240 floats) per token. KV / indexer cells are written (cells are positions; cells at
 //!   or beyond the committed position are never visible), the recurrent state (GDN ssm + conv, PLE history)
 //!   is NOT advanced. `commit(m)` then advances it to "after the first m tokens": the GDN op wrote one state
@@ -694,6 +694,7 @@ impl GraphCtx {
             )
         } {
             0 => Ok(()),
+            -6 => Err(crate::graph::DECODE_ABORTED.into()),
             r => Err(format!("fg_decode_h: {r}")),
         }
     }
@@ -736,11 +737,20 @@ impl GraphCtx {
     }
     /// Save the MTP head's KV / indexer cells for positions `[0..pos)` into a byte buffer.
     pub fn mtp_save_compact(&self, pos: usize) -> Result<Vec<u8>, String> {
+        let mut buf = Vec::new();
+        self.mtp_append_compact(pos, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Append directly into the prefix-store buffer, avoiding a second head KV allocation.
+    pub fn mtp_append_compact(&self, pos: usize, out: &mut Vec<u8>) -> Result<(), String> {
         let nb = self.mtp_compact_bytes_at(pos);
-        let mut buf = vec![0u8; nb];
+        let start = out.len();
+        out.resize(start.checked_add(nb).ok_or("MTP state too large")?, 0);
+        let buf = &mut out[start..];
         // SAFETY: buffer sized to exact `nb`.
         match unsafe { fg_mtp_save_compact(self.c, buf.as_mut_ptr().cast(), pos as u32) } {
-            0 => Ok(buf),
+            0 => Ok(()),
             r => Err(format!("fg_mtp_save_compact({pos}): {r}")),
         }
     }
