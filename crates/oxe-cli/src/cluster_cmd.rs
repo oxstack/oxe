@@ -28,6 +28,9 @@ use tokio::{
 
 #[path = "cluster_iroh.rs"]
 mod mesh;
+#[path = "shared.rs"]
+mod shared;
+use crate::fleet::Prefix;
 const HELP: &str = "oxe cluster id [--iroh-key PATH]
 Use oxe://ID (Helsinki) or iroh://ID with [--iroh-key PATH] [--relay ox|public | --relay-url HTTPS_URL].
 serve and join accept --iroh [--allow-peer ID].
@@ -38,7 +41,7 @@ oxe cluster join --master URL [--name NAME] (--advertise URL | --iroh) [--local 
   [--host HOST] [--master-host HOST] [--worker-key-file PATH] [--role worker] [--tags a,b]
   [--priority N] [--throughput N] [--lease-secs 30] [--heartbeat-secs 10] [--drain-timeout-secs 30]
 oxe cluster serve [--listen 127.0.0.1:8095] [--allow-remote] [--api-key-file PATH]
-  [--join-key-file PATH] [--local URL]
+  [--join-key-file PATH] [--local URL] [--shared-prefill auto|off]
 Static commands accept --config PATH (default ~/.config/oxe/cluster.toml) and --nodes URL[=HOST],...
 For tunnels use --nodes http://127.0.0.1:18090=127.0.0.1:8090
 See docs/CLUSTER.md for node credentials and model sizing.";
@@ -93,6 +96,7 @@ struct Node {
     host: header::HeaderValue,
     auth: Option<header::HeaderValue>,
     pending: AtomicUsize,
+    link_sample: Mutex<Option<(Instant, f64)>>,
 }
 
 fn worker_host(uri: &Uri, configured: Option<&str>) -> Result<header::HeaderValue, &'static str> {
@@ -200,6 +204,7 @@ impl Node {
             host,
             auth,
             pending: AtomicUsize::new(0),
+            link_sample: Mutex::default(),
         })
     }
 }
@@ -261,6 +266,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut json = false;
     let mut address: SocketAddr = "127.0.0.1:8095".parse().unwrap();
     let mut key_file = None;
+    let mut shared = true;
     let mut remote = false;
     while let Some(a) = args.next() {
         let mut value = || {
@@ -269,6 +275,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("missing value for {a}"))
         };
         match a.as_str() {
+            "--shared-prefill" if cmd == "serve" => {
+                shared = match value()?.as_str() {
+                    "auto" => true,
+                    "off" => false,
+                    _ => return Err("expected --shared-prefill auto|off".into()),
+                }
+            }
             "--json" if cmd != "serve" => json = true,
             "--config" => config = Some(PathBuf::from(value()?)),
             "--nodes" => urls.extend(value()?.split(',')),
@@ -442,7 +455,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 join,
                 cfg.fallbacks,
                 cfg.models,
-                listen,
+                (listen, shared),
             )
             .await
             .map_err(|e| e.to_string());
@@ -553,6 +566,16 @@ const MODEL_LIMITS: [&str; 3] = ["context_window", "context_length", "max_output
 
 #[derive(Clone, Deserialize, Serialize, Default)]
 struct Report {
+    #[serde(default)]
+    prefix: Option<Prefix>,
+    #[serde(default)]
+    cache_epoch: Option<u64>,
+    #[serde(default)]
+    mesh_gguf: Option<crate::fleet::Capability>,
+    #[serde(default)]
+    link_mbps: Option<f64>,
+    #[serde(default)]
+    mesh_decoding: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     iroh_origin: Option<String>,
     origin: String,
@@ -615,7 +638,16 @@ async fn probe(node: &Node) -> Report {
     };
     let string = |k| field(k).as_str().map(str::to_owned);
     let num = |k| field(k).as_u64();
+    let cache_epoch = num("cache_epoch");
+    let prefix = serde_json::from_value::<Prefix>(s["prefix"].clone())
+        .ok()
+        .filter(|p| p.live(cache_epoch));
+    let mesh_gguf = serde_json::from_value::<crate::fleet::Capability>(s["mesh_gguf"].clone()).ok();
     let mut r = Report {
+        mesh_decoding: s["mesh_decoding"] == true,
+        cache_epoch,
+        prefix,
+        mesh_gguf,
         iroh_origin: node
             .peer
             .map(|id| format!("{}://{id}", node.uri.scheme_str().unwrap())),
@@ -904,6 +936,7 @@ const INFERENCE_LIMIT: usize = 32;
 const CONNECTION_LIMIT: usize = INFERENCE_LIMIT + 16;
 
 struct Router {
+    shared: shared::Policy,
     iroh_origin: Option<String>,
     inference: Arc<tokio::sync::Semaphore>,
     fleet: Mutex<BTreeMap<String, Entry>>,
@@ -968,6 +1001,10 @@ impl Input<'_> {
         let mut hash = Sha256::new();
         hash.update((self.model.len() as u64).to_le_bytes());
         hash.update(&self.model);
+        if let Some(mode) = headers.get("x-oxe-mode") {
+            hash.update((mode.len() as u64).to_le_bytes());
+            hash.update(mode);
+        }
         if let Some(s) = headers.get("x-oxe-session").filter(|s| !s.is_empty()) {
             hash.update(b"session");
             hash.update(s);
@@ -1040,6 +1077,7 @@ impl Entry {
         r.state = self.state().into();
         r.healthy = r.state == "online";
         r.in_flight = self.pending();
+        r.prefix = r.prefix.filter(|p| r.healthy && p.live(r.cache_epoch));
         r.origin = if self.ttl.is_some() {
             "dynamic"
         } else {
@@ -1086,6 +1124,7 @@ impl Router {
             .collect();
         futures_util::future::join_all(nodes.into_iter().map(|node| async move {
             let mut report = probe(&node).await;
+            self.measure(&node, &mut report).await;
             let mut fleet = self.fleet.lock().unwrap();
             if let Some(e) = fleet
                 .get_mut(&node.name)
@@ -1102,7 +1141,7 @@ impl Router {
         }))
         .await;
     }
-    fn candidates(&self, m: &str, key: Option<Key>) -> Vec<Arc<Node>> {
+    fn candidates(&self, m: &str, key: Option<Key>, prefix: Option<&Prefix>) -> Vec<Arc<Node>> {
         let pin = key.and_then(|k| self.affinity.lock().unwrap().get(&k)?.upgrade());
         let fleet = self.fleet.lock().unwrap();
         let elastic = fleet
@@ -1112,8 +1151,29 @@ impl Router {
         entries.sort_by_cached_key(|e| {
             let pending = e.pending() as u64;
             let r = &e.report;
+            let hit = r
+                .prefix
+                .as_ref()
+                .filter(|p| p.live(r.cache_epoch) && r.resident(m))
+                .zip(prefix)
+                .map_or(0, |(p, q)| p.estimated_hit(q));
+            let insufficient = !r.resident(m)
+                && self
+                    .model_sizes
+                    .get(m)
+                    .or_else(|| r.sizes.get(m))
+                    .zip(r.available_memory_bytes)
+                    .is_some_and(|(size, free)| size.required_bytes > free);
+            let speed = r
+                .mesh_gguf
+                .as_ref()
+                .filter(|c| c.model == m)
+                .map_or(r.throughput, |c| c.prefill_tps as u32);
             (
                 r.busy(pending),
+                insufficient,
+                std::cmp::Reverse(hit),
+                std::cmp::Reverse(if hit > 0 { speed } else { 0 }),
                 std::cmp::Reverse(if elastic { r.priority } else { 0 }),
                 r.rank(
                     m,
@@ -1326,7 +1386,9 @@ impl Router {
                 };
             }
             (&Method::GET, "/_cluster/status") => {
-                let mut result = summary(&self.snapshot());
+                let snapshot = self.snapshot();
+                let mut result = summary(&snapshot);
+                result["shared_prefill"] = self.shared.status(&snapshot);
                 if let Some(origin) = &self.iroh_origin {
                     result["iroh_origin"] = json!(origin);
                 }
@@ -1368,11 +1430,19 @@ impl Router {
         let key = input.key(&parts.headers);
         let requested = input.model;
         let mut actual = &requested;
-        let mut ids = self.candidates(actual, key);
+        let mode = parts
+            .headers
+            .get("x-oxe-mode")
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or("");
+        let prefix = Prefix::build(&body, parts.uri.path(), actual, mode);
+        // A stale first-message pin must not outlive a long-prompt eviction.
+        let key = key.filter(|_| prefix.is_none() || parts.headers.contains_key("x-oxe-session"));
+        let mut ids = self.candidates(actual, key, prefix.as_ref());
         if ids.is_empty() {
             if let Some(f) = self.fallbacks.get(actual) {
                 for m in f.models() {
-                    ids = self.candidates(m, key);
+                    ids = self.candidates(m, key, None);
                     if !ids.is_empty() {
                         actual = m;
                         break;
@@ -1429,6 +1499,11 @@ impl Router {
             let Some(pending) = self.reserve(&node, actual) else {
                 continue;
             };
+            if !fallback && parts.uri.path() == "/v1/completions" && matches!(mode, "" | "strict") {
+                if let Some(response) = self.greedy(&node, actual, &body).await {
+                    return response;
+                }
+            }
             let mut request = Request::post(parts.uri.path_and_query().unwrap().as_str())
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Full::new(body.clone()))
@@ -1503,11 +1578,12 @@ async fn serve(
     join: Option<String>,
     fallbacks: BTreeMap<String, Fallback>,
     model_sizes: BTreeMap<String, Size>,
-    listen: Option<(&'static mesh::Mesh, Vec<iroh::EndpointId>)>,
+    (listen, shared): (Option<(&'static mesh::Mesh, Vec<iroh::EndpointId>)>, bool),
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     let router = Arc::new(Router {
+        shared: shared::Policy::new(shared),
         iroh_origin: listen.as_ref().map(|(m, _)| m.origin()),
         inference: Arc::new(tokio::sync::Semaphore::new(INFERENCE_LIMIT)),
         fleet: Mutex::new(

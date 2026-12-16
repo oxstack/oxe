@@ -1,6 +1,6 @@
 # Route requests across oxe nodes
 
-Use one endpoint for models hosted on different machines. Each generation runs on one node. The router can recommend a future layer split for a model too large for any one machine.
+Use one endpoint for models hosted on different machines. Each request has one decode owner. Compatible workers can share strict GGUF prefill. The router can recommend a future layer split for a model too large for any one machine.
 
 ## Home Master + Elastic Laptops
 
@@ -155,7 +155,7 @@ Through SSH use port 18095 and add `--master-host 127.0.0.1:8095`. Live queries 
 - Send bearer-authenticated JSON POSTs up to 16 KiB to `/_cluster/nodes/{register,heartbeat,drain,leave}`. Register takes `name`, `url`, optional `host`, `api_key`, `priority`, `throughput`, `role`, `tags` and `lease_ttl_secs` (10–300, default 30). Use letters, digits, dots, underscores and hyphens in names (1–64 ASCII characters). Other operations take `name`. Heartbeat can also change the TTL. Static names are reserved. Leave before changing an advertised address or key.
 - The fleet holds up to 32 nodes. Expired entries stay visible until re-registration or reuse of a freeable slot. A health probe alone cannot renew a lease. Agents check local health before joining and renewing, drain and leave on local failure, and retry registration after network loss or a master restart.
 - SIGINT and SIGTERM stop new admissions via drain. The agent polls `in_flight` until zero or the drain timeout, then leaves. Keep the worker and tunnel running until current streams finish. Abrupt power or link loss can interrupt a stream already in progress. New requests can use surviving replicas.
-- In an elastic fleet, higher priority wins among workers with spare capacity, ahead of affinity and residency. Draining, offline and expired replicas disappear from the catalog. A known unavailable model returns 503. Only an explicit fallback entry allows substitution, in listed order, when no replica is online. The router rewrites the top-level model and returns `X-Oxe-Fallback-From` and `X-Oxe-Fallback-Model`. A busy online replica never triggers a model substitution.
+- In an elastic fleet, priority breaks ties after capacity, memory fit and warm-prefix scoring. Draining, offline and expired replicas disappear from the catalog. A known unavailable model returns 503. Only an explicit fallback entry allows substitution, in listed order, when no replica is online. The router rewrites the top-level model and returns `X-Oxe-Fallback-From` and `X-Oxe-Fallback-Model`. A busy online replica never triggers a model substitution.
 
 ## Connect two or more hosts
 
@@ -222,8 +222,37 @@ Use `http://127.0.0.1:8095/v1` as the OpenAI base URL or `http://127.0.0.1:8095`
 
 - `GET /health` succeeds when at least one worker is healthy. `GET /_cluster/status` returns the latest snapshot. `GET /v1/models` lists each healthy catalog ID once with its source node names in `nodes`.
 - POST JSON with an explicit `model` to `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/images/generations`, `/v1/messages` or `/v1/messages/count_tokens`. The router accepts 32 simultaneous connections and up to 8 MiB per request. Except for configured model substitutions, it forwards the original request bytes and mode headers. It never changes decoding mode.
-- Only healthy hosts listing that exact ID qualify. A queued or saturated worker yields to one with spare capacity. Send a stable `x-oxe-session` to prefer the last successful host for this model. Otherwise the router hashes up to 512 bytes of the first message or prompt/input prefix. It stores up to 4096 hash mappings in memory. No KV moves between hosts. A failover can require a fresh prefill.
+- Only healthy hosts listing that exact ID qualify. A queued or saturated worker yields to one with spare capacity. Send a stable `x-oxe-session` to prefer the last successful host for this model. For short requests without a session, the router hashes up to 512 bytes of the first message or prompt/input prefix. It stores up to 4096 affinity mappings in memory. Long requests use the worker fingerprints below. A failover can require a fresh prefill.
 - Next come resident copies, lower queue and stream counts (including local in-flight requests), higher priority, lower RTT rounded to milliseconds, higher throughput and more free memory. A refused connection or HTTP 503 before forwarding headers tries the next candidate. An ambiguous failure after submission ends the request. SSE events and comments stream directly with backpressure. Disconnecting closes the worker connection. A stream already started is never replayed.
+
+### Warm routing
+
+After a successful text response, `oxe serve` publishes one rolling SHA-256 summary in `/_local/status`. The router polls it and exposes it under `nodes[].prefix` in `/_cluster/status`. Each 128-bit digest covers another 4 KiB of serialized messages, prompt or input, up to 128 blocks. The hash includes the endpoint, exact model ID, mode header, system instructions, tools and a worker epoch bound to the child PID and model configuration. Changing JSON formatting can reduce hits. Use a different model ID for every quantization.
+
+Workers suppress the summary while busy or asleep. A new generation replaces it and it expires after 60 seconds. The router estimates 1,024 tokens per matching block. An idle worker with a longer match wins before session affinity. Real cache reuse still requires the engine's own checks. The estimate can overstate reuse after eviction or context truncation. Status contains no prompt bytes. Treat status as private because someone who knows a candidate prefix could test for a match.
+
+### Shared prefill preview
+
+On two trusted aarch64 hosts with the same single-pass attention-only GGUF, opt in on **each** worker. Substitute your configured base model ID and the worker's private interface IP.
+
+```sh
+oxe serve --api-key-file node.key --mesh-gguf my-model@192.168.1.20
+oxe cluster serve --config ~/.config/oxe/cluster.toml --shared-prefill auto
+```
+
+Run the second command once on the router. Use the authenticated worker connections described above. The workers must also reach each other directly over UDP on ephemeral ports. Each helper accepts one authenticated iroh handoff from the selected owner. Use dedicated worker credentials and trusted machines. Helpers receive token IDs or activations and produce KV. Reloading the supervisor configuration clears the opt-in until restart.
+
+The initial path supports non-streaming `POST /v1/completions` requests with exactly the following fields and optional `"stream":false`. Supply real token IDs from the matching tokenizer.
+
+```json
+{"model":"my-model","prompt":[1,2,3],"temperature":0,"max_tokens":16}
+```
+
+The short example runs locally. The mesh CPU stage supports up to 8,192 input tokens and 256 output tokens within the configured context. Both `auto` (default) and `off` use fresh strict CPU stages for eligible requests on opted-in nodes. `off` disables sharing and bandwidth probes. Chat, sampled generation, relaxed modes and other request shapes use ordinary routing. Supervised resident KV stays separate.
+
+At startup each opted-in worker measures 20 local 16-token tiles. The router measures health RTT and 64 KiB probe goodput over each worker connection, caching bandwidth for 30 seconds. Planning uses the slower leg and summed RTT as a proxy for the direct link. Model loading and tokenizer startup can reduce the realized saving. The planner requires at least 1,024 cold tokens, matching checkpoint SHA-256, sufficient memory and a predicted p95 improvement above 15%. A failed setup runs locally. A failed handoff rewinds and replays locally. The owner discards a timed-out stage and recomputes from scratch before emitting output.
+
+Inspect `shared_prefill` on `/_cluster/status` for policy, enabled state, transfer count, selected owner and helper, predicted savings in milliseconds and the current or most recent decision. Telemetry follows request preparation and worker polls, so transitions can lag by one poll.
 
 ## Credentials
 

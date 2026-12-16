@@ -69,6 +69,8 @@ mod expert_price;
 #[cfg(feature = "f32-reference")]
 #[path = "../f32_proof.rs"]
 mod f32_proof;
+#[path = "../fleet.rs"]
+mod fleet;
 #[cfg(feature = "f32-reference")]
 #[path = "../fused_ref_cmd.rs"]
 mod fused_ref_cmd;

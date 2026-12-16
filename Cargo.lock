@@ -2630,6 +2630,7 @@ dependencies = [
  "nix",
  "oxe-ane",
  "oxe-control",
+ "oxe-mesh",
  "oxe-supervisor",
  "oxn",
  "sched",

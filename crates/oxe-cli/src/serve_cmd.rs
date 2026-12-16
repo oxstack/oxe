@@ -30,6 +30,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 #[path = "control.rs"]
 mod control;
+#[path = "mesh_worker.rs"]
+mod mesh_worker;
 use oxe_control::jobs::{Event, Jobs};
 
 type ServeBody = BoxBody<Bytes, Infallible>;
@@ -55,7 +57,7 @@ pub(crate) const FORWARD_HEADERS: &[(&str, &str)] = &[
 ];
 
 const USAGE: &str = "\
-usage: oxe serve [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
+usage: oxe serve [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
 Use --allow-empty to start before installing models. POST /_control/v1/reload refreshes the local catalog.
@@ -140,6 +142,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
 pub fn run(args: &[String]) -> ! {
     let mut config = models_cmd::default_config_path();
     let mut listen: Option<String> = None;
+    let mut mesh_spec = None;
     let mut allow_empty = false;
     let mut allow_remote = false;
     let mut api_key_file = None;
@@ -157,6 +160,10 @@ pub fn run(args: &[String]) -> ! {
             "--api-key-file" => {
                 i += 1;
                 api_key_file = Some(value(args, i, "--api-key-file").to_owned());
+            }
+            "--mesh-gguf" => {
+                i += 1;
+                mesh_spec = Some(value(args, i, "--mesh-gguf"));
             }
             "--allow-empty" => allow_empty = true,
             "--allow-remote" => allow_remote = true,
@@ -209,6 +216,15 @@ pub fn run(args: &[String]) -> ! {
         .enable_all()
         .build()
         .unwrap_or_else(|e| fail(&format!("tokio runtime: {e}")));
+    if let Some(spec) = mesh_spec {
+        if keys.is_empty() {
+            fail("--mesh-gguf requires an API key")
+        }
+        let worker = runtime
+            .block_on(mesh_worker::Worker::new(spec, &host.cfg))
+            .unwrap_or_else(|e| fail(&e.to_string()));
+        host.mesh_worker.set(Arc::new(worker)).ok();
+    }
     if let Err(error) = runtime.block_on(serve(host, address, keys, RunMode::Foreground)) {
         fail(&format!("serve: {error}"));
     }
@@ -452,6 +468,23 @@ async fn handle(
     }
     let host = host.current.read().await.clone();
     match (request.method(), request.uri().path()) {
+        (_, path)
+            if path.starts_with("/_local/mesh/")
+                && host.mesh_worker.get().is_some()
+                && host.active_requests.load(Ordering::Acquire) == 0 =>
+        {
+            match host
+                .mesh_worker
+                .get()
+                .unwrap()
+                .clone()
+                .handle(request, host.clone())
+                .await
+            {
+                Ok(v) => json_response(StatusCode::OK, v),
+                Err(_) => busy_response(false),
+            }
+        }
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())
         }
@@ -749,6 +782,10 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
             )
         }
     };
+    // A replacement request may fail partway through updating resident KV.
+    if !image && !path.ends_with("/count_tokens") {
+        host.prefix.lock().unwrap().take();
+    }
     let endpoint = host.endpoints[&base_id].clone();
     let req_head = match build_upstream_head(
         &path,
@@ -795,7 +832,19 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     }
     let status = opened.status;
     let content_type = opened.content_type;
+    let prefix = (!image && (200..300).contains(&status))
+        .then(|| {
+            let mode = forwarded_headers
+                .iter()
+                .find(|(k, _)| *k == "X-Oxe-Mode")
+                .map_or("", |(_, v)| v.as_str());
+            let mut prefix = crate::fleet::Prefix::build(&body, &path, &model, mode)?;
+            prefix.bind(host.cache_epoch(&base_id, active.pid));
+            Some(prefix)
+        })
+        .flatten();
     let state = UpstreamStream {
+        prefix,
         stream: Some(opened.stream),
         decoder: opened.decoder,
         pending: opened.pending,
@@ -1286,6 +1335,7 @@ struct UpstreamOpen {
 }
 
 struct UpstreamStream {
+    prefix: Option<crate::fleet::Prefix>,
     stream: Option<tokio::net::TcpStream>,
     decoder: BodyDecoder,
     pending: Vec<u8>,
@@ -1308,6 +1358,12 @@ impl UpstreamStream {
             }
         } else {
             self.stream.take();
+        }
+        if let Some(p) = self.prefix.as_mut() {
+            p.observed = Instant::now();
+        }
+        if self.prefix.is_some() {
+            *self.host.prefix.lock().unwrap() = self.prefix.take();
         }
         self.host.record_healthy(self.pid, Instant::now());
         self.active.take();
@@ -1970,6 +2026,7 @@ impl Drop for AudioLease {
 }
 
 struct Host {
+    mesh_worker: std::sync::OnceLock<Arc<mesh_worker::Worker>>,
     jobs: Arc<Jobs>,
     image_active: Mutex<Option<String>>,
     audio_active: Mutex<Option<String>>,
@@ -1988,6 +2045,8 @@ struct Host {
     agent: ureq::Agent,
     pool: Arc<UpstreamPool>,
     sleeping: Mutex<Option<(u32, u64, u64)>>,
+    epoch_key: std::collections::hash_map::RandomState,
+    prefix: Mutex<Option<crate::fleet::Prefix>>,
     last_healthy: Mutex<Option<(u32, Instant)>>,
     turn: tokio::sync::Mutex<Weak<ChatGroup>>,
     waiters: Semaphore,
@@ -2157,6 +2216,9 @@ impl Host {
             pool: Arc::new(UpstreamPool::default()),
             sleeping: Mutex::new(None),
             audio_active: Mutex::new(None),
+            mesh_worker: Default::default(),
+            epoch_key: Default::default(),
+            prefix: Mutex::default(),
             last_healthy: Mutex::new(None),
             active_limit: AtomicUsize::new(1),
             active_requests: AtomicUsize::new(0),
@@ -2202,6 +2264,7 @@ impl Host {
     }
 
     fn clear_healthy(&self) {
+        *self.prefix.lock().unwrap() = None;
         *self
             .active_backend
             .lock()
@@ -2214,6 +2277,17 @@ impl Host {
         guard.is_some_and(|(last_pid, at)| {
             last_pid == pid && now.saturating_duration_since(at) < HEALTH_FRESHNESS
         })
+    }
+
+    // Scope fingerprints to one loaded child and configured weights, even for identical aliases.
+    fn cache_epoch(&self, base: &str, pid: u32) -> u64 {
+        use std::hash::BuildHasher;
+        self.epoch_key.hash_one((
+            base,
+            pid,
+            &self.cfg.models[base].model,
+            &self.cfg.models[base].arguments,
+        ))
     }
 
     fn health_body(&self) -> Value {
@@ -2289,7 +2363,23 @@ impl Host {
                 .and_then(|id| self.cfg.models.get(id))
                 .map_or(1, |m| m.max_concurrent)
         };
-        json!({"state":state,"model":model,"model_alias":model,"n_ctx":context,
+        let epoch = status
+            .as_ref()
+            .and_then(|s| Some(self.cache_epoch(s.model?, s.pid?)))
+            .filter(|_| sleeping.is_none() && active == 0);
+        let prefix = self
+            .prefix
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|p| p.live(epoch))
+            .map(|mut p| {
+                p.ttl_ms = p
+                    .ttl_ms
+                    .saturating_sub(p.observed.elapsed().as_millis() as u64);
+                p
+            });
+        json!({"mesh_decoding":self.mesh_worker.get().is_some_and(|w|w.decoding.load(Ordering::Acquire)),"mesh_gguf":self.mesh_worker.get().and_then(|w|w.capability()),"prefix":prefix,"cache_epoch":epoch,"state":state,"model":model,"model_alias":model,"n_ctx":context,
             "platform":std::env::consts::OS,"silicon":silicon(),"available_memory_bytes":server::cache::meminfo().1,
             "active_model":audio_active.as_deref().or_else(||resident.filter(|_|sleeping.is_none())),"audio_active":audio_active,"hibernated_models":hibernated,
             "active_requests":active,"max_concurrent":limit,
