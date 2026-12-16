@@ -131,9 +131,10 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_PF_PFG_MK` | model/src/engine/pfattn.rs | `ld1r` (default) or `elem` (`--pf-pfg-mk`) | pfg micro-kernel form; read once | experiment |
 | `OXE_MTP_TRACE` | model/src/mtp.rs | any value enables; unset: off; read once | one stderr line per speculative step | tuning |
 | `OXE_MTP_LOG` | model/src/mtp.rs | any value enables; unset: off | one stderr line per MTP prefill seeding | tuning |
+| `OXE_CLUSTER_GATE_URL` | oxe-cli/src/cluster_iroh.rs | https://gate.oxstack.eu | HTTPS enrollment base URL. Loopback IPs also accept HTTP for local mocks | option |
 | `OXE_CLUSTER_IROH_KEY` | oxe-cli/src/cluster_iroh.rs | XDG config directory under oxe/iroh.key | Private Ed25519 key path, overridden by --iroh-key | option |
 | `OXE_CLUSTER_IROH_LOCAL` | oxe-cli/src/cluster_iroh.rs | unset | Set to 1 for loopback-only tests with shared address hints and no relay or public lookup | option |
-| `OXE_CLUSTER_RELAY_URL` | oxe-cli/src/cluster_iroh.rs | iroh public relays | Custom HTTPS relay, overridden by --relay-url | option |
+| `OXE_CLUSTER_RELAY_URL` | oxe-cli/src/cluster_iroh.rs | Helsinki for listeners and oxe:// peers, public for plain iroh:// clients | HTTPS relay, overridden by --relay or --relay-url | option |
 | `OXE_CLUSTER_JOIN_KEY_FILE` | oxe-cli/src/cluster_cmd.rs | unset disables dynamic membership on serve | Bearer key file for cluster serve and join, overridden by --join-key-file | option |
 | `OXE_CLUSTER_STRIDE` | sched/src/placement.rs | `0` disables; `1` or unset: on | 3-cluster strided CPU pinning on 12-core Snapdragon X Elite so 4–8 thread pools span all 3 L2 clusters | tuning |
 | `OXE_DFLASH2_CONF_THRESH` | server/src/qwen4_engine.rs | float in `0..1`; unset: built-in adaptive default | confidence threshold for early-stopping Qwen4 DFlash2 speculative drafts | tuning |

@@ -53,12 +53,12 @@ oxe cluster id
 oxe cluster serve --iroh --api-key-file client.key --join-key-file join.key
 ```
 
-Copy the printed `iroh://` address over a trusted channel. On the laptop, run `oxe serve` on 127.0.0.1 port 8090 with its own `worker.key`. Replace MASTER_ID with the master's public key. The laptop needs the membership secret and its own worker credential.
+Copy the listener’s printed `oxe://` address over a trusted channel. On the laptop, run `oxe serve` on 127.0.0.1 port 8090 with its own `worker.key`. Replace MASTER_ID with the master's public key. The laptop needs the membership secret and its own worker credential.
 
 ```sh
 cd ~/.config/oxe
 oxe cluster id
-oxe cluster join --master iroh://MASTER_ID --iroh --name laptop \
+oxe cluster join --master oxe://MASTER_ID --iroh --name laptop \
   --local http://127.0.0.1:8090 --join-key-file join.key --worker-key-file worker.key
 ```
 
@@ -67,13 +67,22 @@ The agent defaults to this local URL and uses its public key as the name if omit
 Check the fleet from a client with the inference key.
 
 ```sh
-oxe cluster status --master iroh://MASTER_ID --api-key-file client.key --json
-oxe cluster plan qwen4 --master iroh://MASTER_ID --api-key-file client.key
+oxe cluster status --master oxe://MASTER_ID --api-key-file client.key --json
+oxe cluster plan qwen4 --master oxe://MASTER_ID --api-key-file client.key
 ```
 
-The status JSON includes `iroh_origin` for the mesh listener and each mesh worker. For static workers use `url = "iroh://WORKER_ID"` and optionally `host = "127.0.0.1:8090"` in a node table. Match the worker port if different. From the authorized master, `oxe cluster probe --nodes iroh://WORKER_ID` checks a keyless worker at the default port. Use the node table with `api_key_file` for protected workers. Avoid registering a static worker twice.
+The status JSON includes `iroh_origin` for the mesh listener and each mesh worker. For static workers use `url = "oxe://WORKER_ID"` and optionally `host = "127.0.0.1:8090"` in a node table. Match the worker port if different. From the authorized master, `oxe cluster probe --nodes oxe://WORKER_ID` checks a keyless worker at the default port. Use the node table with `api_key_file` for protected workers. Avoid registering a static worker twice.
 
-Each HTTP exchange uses one encrypted QUIC stream with ALPN `oxe/cluster/1`. iroh 1.7 prefers the hybrid key exchange `X25519MLKEM768`, which combines X25519 with a pure-Rust implementation of post-quantum ML-KEM-768. The peer's Ed25519 key authenticates the endpoint even through a relay. The default uses n0 discovery and public relays with direct UDP paths when possible. Add `--relay-url https://relay-hel1.oxstack.eu` on each machine to select a custom relay. Public discovery remains enabled. Relays can observe connection metadata. Keep the private 0600 key in `$XDG_CONFIG_HOME/oxe/iroh.key` (normally `~/.config/oxe/iroh.key`) private to one endpoint. Use `--iroh-key PATH` for separate identities. The adjacent 0600 `iroh-addrs.json` remembers direct and relay hints for reconnects.
+Each HTTP exchange uses one encrypted QUIC stream with ALPN `oxe/cluster/1`. iroh 1.7 prefers the hybrid key exchange `X25519MLKEM768`, which combines X25519 with a pure-Rust implementation of post-quantum ML-KEM-768. The peer's Ed25519 key authenticates the endpoint even through a relay. Public n0 discovery remains enabled. Relays bootstrap direct end-to-end encrypted P2P connections and can carry encrypted traffic when direct UDP is unavailable. They can observe connection metadata.
+
+Both `oxe://` and `iroh://` take the same 64 lowercase hexadecimal endpoint ID in `--master`, `--nodes`, node URLs and peer allowlists. Choose the relay independently of the key.
+
+- **Helsinki** is the default for `id`, `serve --iroh` and `join --iroh`. Both `--relay ox` and `--relay-url https://relay-hel1.oxstack.eu` select it explicitly. The advertised origin is `oxe://ID`. The `id` command only prints the configured identity and works offline.
+- **Public iroh** uses `--relay public` and advertises `iroh://ID`. Clients dialing only plain iroh origins default to public relays. For a self-hosted relay, set `--relay-url https://relay.example.org` or `OXE_CLUSTER_RELAY_URL` on each machine. Either command-line flag overrides the environment.
+- **Automatic enrollment** runs before using Helsinki and when dialing an `oxe://` peer. The client sends the app name, its own public ID, a millisecond timestamp and an Ed25519 signature to `https://gate.oxstack.eu/v1/enroll`. The 30-day admission is solely for relay access. Cluster authentication still applies. oxe caches the expiry per identity and gate under the oxe config directory and renews within the final 24 hours. If enrollment or the Helsinki connection fails at startup, the listener warns and advertises `iroh://ID` using public relays or direct UDP. After a gate failure, oxe retries enrollment in the background after 5, 10, then 30 seconds and once per minute thereafter. Once admitted, it can dial Helsinki peers without a restart. The listener keeps its advertised fallback address.
+- For offline tests, `OXE_CLUSTER_IROH_LOCAL=1` restricts transport to loopback and disables public discovery and enrollment. Set `OXE_CLUSTER_GATE_URL=http://127.0.0.1:PORT` explicitly to exercise a local mock gate. External gates require HTTPS.
+
+Keep the private 0600 key in `$XDG_CONFIG_HOME/oxe/iroh.key` (normally `~/.config/oxe/iroh.key`) private to one endpoint. Use `--iroh-key PATH` for separate identities. The adjacent 0600 `iroh-addrs.json` remembers direct and relay hints for reconnects.
 
 Use separate API and join credentials. A master requires an inference key or a peer allowlist for mesh access. Repeat `--allow-peer ID` or set top-level `allowed_peers = ["WORKER_ID", "CLIENT_ID"]` before any TOML tables. Include every connecting worker and client. The combined list restricts QUIC connections before HTTP authentication. Without an API key every allowed peer can use inference.
 

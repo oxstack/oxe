@@ -29,7 +29,7 @@ use tokio::{
 #[path = "cluster_iroh.rs"]
 mod mesh;
 const HELP: &str = "oxe cluster id [--iroh-key PATH]
-Use iroh://ID origins with [--iroh-key PATH] [--relay-url HTTPS_URL].
+Use oxe://ID (Helsinki) or iroh://ID with [--iroh-key PATH] [--relay ox|public | --relay-url HTTPS_URL].
 serve and join accept --iroh [--allow-peer ID].
 oxe cluster probe|status [--json]
 oxe cluster status [--master URL] [--master-host HOST] [--api-key-file PATH] [--json]
@@ -141,6 +141,10 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 impl Node {
+    fn branded(&self) -> bool {
+        self.uri.scheme_str() == Some("oxe")
+    }
+
     fn master(c: NodeConfig) -> Result<Self, String> {
         Self::origin("master".into(), c, None)
     }
@@ -159,25 +163,20 @@ impl Node {
             return Err("invalid node settings".into());
         }
         let uri = c.url.parse::<Uri>().map_err(|_| "invalid node URL")?;
-        if !matches!(uri.scheme_str(), Some("http" | "iroh"))
+        if !matches!(uri.scheme_str(), Some("http" | "iroh" | "oxe"))
             || uri.host().is_none()
             || uri.authority().unwrap().as_str().contains('@')
             || uri.path() != "/"
             || uri.query().is_some()
         {
             return Err(
-                "expected http://host[:port] or iroh://ID without credentials or path".into(),
+                "expected http://host[:port], oxe://ID or iroh://ID without credentials or path"
+                    .into(),
             );
         }
         worker_host(&uri, None)?;
-        let peer = if uri.scheme_str() == Some("iroh") {
-            Some(
-                uri.authority()
-                    .unwrap()
-                    .as_str()
-                    .parse()
-                    .map_err(|_| "invalid iroh endpoint ID")?,
-            )
+        let peer = if matches!(uri.scheme_str(), Some("iroh" | "oxe")) {
+            Some(mesh::peer(uri.authority().unwrap().as_str())?)
         } else {
             None
         };
@@ -235,7 +234,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err(HELP.into());
     }
     if cmd == "id" && rest.is_empty() {
-        println!("iroh://{}", opts.secret()?.public());
+        println!("{}", opts.origin(opts.secret()?.public()));
         return Ok(());
     }
     let mut join_file = std::env::var("OXE_CLUSTER_JOIN_KEY_FILE")
@@ -297,7 +296,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let (mut result, _) = runtime()?
             .block_on(async {
                 if node.peer.is_some() {
-                    mesh::mesh().await?;
+                    mesh::mesh(node.branded()).await?;
                 }
                 Ok::<_, String>(get(&node, "/_cluster/status").await)
             })?
@@ -407,7 +406,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     runtime()?.block_on(async {
         if nodes.iter().any(|n| n.peer.is_some()) {
-            mesh::mesh().await?;
+            mesh::mesh(nodes.iter().any(Node::branded)).await?;
         }
         if cmd == "serve" {
             let keys = oxe_supervisor::client_auth::load_keys(key_file, "oxe cluster serve")?;
@@ -432,7 +431,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                             .into(),
                     );
                 }
-                Some((mesh::mesh().await?, allowed))
+                Some((mesh::mesh(false).await?, allowed))
             } else {
                 None
             };
@@ -480,7 +479,7 @@ async fn send(
     req: Request<Full<Bytes>>,
 ) -> Result<(Response<Incoming>, Driver), Failure> {
     if let Some(id) = node.peer {
-        let stream = mesh::open(id).await?;
+        let stream = mesh::open(id, node.branded()).await?;
         return exchange(node, req, stream)
             .await
             .inspect_err(|_| mesh::forget(id));
@@ -617,7 +616,9 @@ async fn probe(node: &Node) -> Report {
     let string = |k| field(k).as_str().map(str::to_owned);
     let num = |k| field(k).as_u64();
     let mut r = Report {
-        iroh_origin: node.peer.map(|id| format!("iroh://{id}")),
+        iroh_origin: node
+            .peer
+            .map(|id| format!("{}://{id}", node.uri.scheme_str().unwrap())),
         name: node.name.clone(),
         reachable,
         healthy: healthy_response(&h),
@@ -1558,7 +1559,7 @@ async fn serve_http<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         if let (Some(addr), Some(origin)) = (mesh_addr, &router.iroh_origin) {
             let mut hosts = req.headers().get_all(header::HOST).iter();
             if let (Some(host), None) = (hosts.next(), hosts.next()) {
-                if origin.strip_prefix("iroh://").is_some_and(|id| host == id) {
+                if origin.split_once("://").is_some_and(|(_, id)| host == id) {
                     req.headers_mut()
                         .insert(header::HOST, addr.to_string().parse().unwrap());
                 }
