@@ -347,3 +347,41 @@ fn user_class_keeps_outputs_bitwise_on_the_mini_model() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn agent_edit_matches_cold_logits_and_serialized_state() {
+    use crate::tests_state_v013::{mini_dir, mini_worker, run_mini};
+    let dir = mini_dir("agent-edit");
+    let mut gp = greedy(6);
+    gp.first_user = Some(80);
+    gp.msg_starts = vec![0, 80];
+    gp.msg_starts.extend((640..810).step_by(16));
+    for depth in [0, 2] {
+        let mut warm = mini_worker(&dir, depth, None);
+        warm.msg_split = true;
+        let mut prompt: Vec<_> = (0..810).map(|i| (i * 13 + 7) % 64).collect();
+        run_mini(&mut warm, &prompt, &gp);
+        prompt[645] ^= 1;
+        let got = run_mini(&mut warm, &prompt, &gp);
+        assert_eq!(got.3, 640);
+        let mut cold = mini_worker(&dir, depth, None);
+        cold.msg_split = true;
+        let expected = run_mini(&mut cold, &prompt, &gp);
+        assert_eq!(got.0, expected.0);
+        assert!(got.1 == expected.1);
+        let logits = |w: &Worker<crate::oxe_engine::OxeEngine>| {
+            w.cache
+                .cached_prompt_logits(&prompt)
+                .unwrap()
+                .iter()
+                .map(|x| {
+                    assert!(x.is_finite());
+                    x.to_bits()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(logits(&warm), logits(&cold));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
