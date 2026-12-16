@@ -15,6 +15,9 @@ pub enum Arch {
     Gemma2,
     Gemma3,
     Phi3,
+    Glm4Moe,
+    DeepSeek2,
+    DeepSeek3,
     HuggingFace(&'static str),
 }
 
@@ -29,6 +32,9 @@ impl Arch {
             "gemma2" => Some(Self::Gemma2),
             "gemma3" => Some(Self::Gemma3),
             "phi3" => Some(Self::Phi3),
+            "glm4moe" => Some(Self::Glm4Moe),
+            "deepseek2" => Some(Self::DeepSeek2),
+            "deepseek3" => Some(Self::DeepSeek3),
 
             "qwen35moe" => Some(Arch::Qwen35Moe),
             "qwen35" => Some(Arch::Qwen35),
@@ -51,6 +57,9 @@ impl Arch {
             Self::Gemma2 => "gemma2",
             Self::Gemma3 => "gemma3",
             Self::Phi3 => "phi3",
+            Self::Glm4Moe => "glm4moe",
+            Self::DeepSeek2 => "deepseek2",
+            Self::DeepSeek3 => "deepseek3",
 
             Arch::Qwen35Moe => "qwen35moe",
             Arch::Qwen35 => "qwen35",
@@ -166,7 +175,10 @@ pub struct ModelDesc {
 }
 
 /// Accepted GGUF architecture names.
-pub const ARCHES: [&str; 12] = [
+pub const ARCHES: [&str; 15] = [
+    "glm4moe",
+    "deepseek2",
+    "deepseek3",
     "llama",
     "mixtral",
     "qwen2",
@@ -204,7 +216,7 @@ impl ModelDesc {
     }
     pub fn window(&self, l: usize) -> usize {
         let Some(t) = &self.transformer else { return 0 };
-        if t.local_layers[l] {
+        if t.local_layers.get(l).copied().unwrap_or(false) {
             t.window
         } else {
             0
@@ -348,7 +360,20 @@ impl ModelDesc {
             arch.as_str(),
             "nanbeige" | "minicpm5_moe" | "qwen35" | "qwen35moe"
         ) {
-            let n_layer = u("block_count")?;
+            let n_layer = h.nextn()?.map_or(u("block_count")?, |m| m.first);
+            let nextn_moe = matches!(arch.as_str(), "glm4moe" | "deepseek2" | "deepseek3");
+            if nextn_moe {
+                // Only expanded GQA projections use this backend. Never interpret
+                // a latent KV projection as independent K and V matrices.
+                if h.tensor("blk.0.attn_kv_a_mqa.weight").is_some()
+                    || u("attention.kv_lora_rank").is_ok_and(|v| v != 0)
+                {
+                    return Err(format!("{arch}: compressed MLA attention is unsupported"));
+                }
+                if u("expert_group_count").unwrap_or(1) > 1 {
+                    return Err(format!("{arch}: grouped expert selection is unsupported"));
+                }
+            }
             let n_embd = u("embedding_length")?;
             let n_head = u("attention.head_count")?;
             let n_head_kv = u("attention.head_count_kv").unwrap_or(n_head);
@@ -508,14 +533,23 @@ impl ModelDesc {
                         }
                     })
                     .collect(),
-                has_qk_norm: matches!(arch.as_str(), "qwen3" | "qwen3moe" | "gemma3"),
+                has_qk_norm: matches!(arch.as_str(), "qwen3" | "qwen3moe" | "gemma3")
+                    || nextn_moe && h.tensor("blk.0.attn_q_norm.weight").is_some(),
                 has_attn_gate: false,
                 attn_gate_separate: false,
                 rope_neox: !matches!(arch.as_str(), "llama" | "mixtral"),
                 n_blocks: n_layer,
                 num_loops: 1,
                 skip_loop_final_norm: true,
-                expert_gating: ExpertGating::Softmax,
+                expert_gating: if nextn_moe {
+                    match u("expert_gating_func").unwrap_or(2) {
+                        0 | 2 => ExpertGating::Sigmoid,
+                        1 => ExpertGating::Softmax,
+                        _ => return Err("unsupported NextN router".into()),
+                    }
+                } else {
+                    ExpertGating::Softmax
+                },
                 expert_weights_norm: get("expert_weights_norm")
                     .or_else(|| get("norm_top_k_prob"))
                     .and_then(|v| v.as_bool())
@@ -524,7 +558,9 @@ impl ModelDesc {
                 has_shexp_gate: ff_shexp > 0
                     && h.tensor(&format!("blk.{lead}.ffn_gate_inp_shexp.weight"))
                         .is_some(),
-                has_exp_probs_b: false,
+                has_exp_probs_b: nextn_moe
+                    && moe
+                    && h.tensor(&format!("blk.{lead}.exp_probs_b.bias")).is_some(),
                 arch,
             }
         } else if arch == "nanbeige" {
@@ -707,9 +743,14 @@ impl ModelDesc {
         } else {
             let dense = arch == "qwen35";
             let block_count = u("block_count")?;
-            let nextn = u("nextn_predict_layers").unwrap_or(0);
-            let n_layer = block_count - nextn;
+            let n_layer = h.nextn()?.map_or(block_count, |m| m.first);
+            if !(1..=1024).contains(&n_layer) {
+                return Err("invalid block_count".into());
+            }
             let interval = u("full_attention_interval")?;
+            if interval == 0 {
+                return Err("zero attention interval".into());
+            }
             let mut layers = Vec::with_capacity(n_layer);
             for il in 0..n_layer {
                 let rec = h.tensor(&format!("blk.{il}.ssm_a")).is_some();
@@ -887,6 +928,9 @@ impl ModelDesc {
             };
             let f = self.ff_exp;
             let n = self.n_expert;
+            if self.has_exp_probs_b {
+                vector(&p("exp_probs_b.bias"), n, true)?;
+            }
             matrix("ffn_gate_inp.weight", &[e, n])?;
             for name in ["ffn_gate_exps.weight", "ffn_up_exps.weight"] {
                 matrix(name, &[e, f, n])?;

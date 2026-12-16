@@ -2457,8 +2457,10 @@ impl<'a> Engine<'a> {
             })
             .collect();
         if let Some(m) = opt.mtp {
-            let mm = m.layer.moe();
-            downs.push((Some(mm.down_exps), mm.down_shexp));
+            downs.push(match &m.layer.ffn {
+                Ffn::Dense(f) => (None, f.down),
+                Ffn::Moe(mm) => (Some(mm.down_exps), mm.down_shexp),
+            });
         }
         let get = |id: Tid| -> &WeightRef {
             if id >= crate::mtp::MTP_TID_BASE {
@@ -7727,7 +7729,11 @@ impl<'a> Engine<'a> {
         let ne = d.n_embd;
         let (en, hn) = (self.w(m.w.enorm).f32_slice(), self.w(m.w.hnorm).f32_slice());
         for (ln, ts) in tss.iter_mut().enumerate() {
-            self.embed(ts, toks[ln]);
+            if m.w.embed(toks[ln], &mut ts.xin) {
+                d.scale_embedding(&mut ts.xin)
+            } else {
+                self.embed(ts, toks[ln]);
+            }
             ops::rms_norm_mul(&ts.xin, en, &mut ts.cat[..ne], d.rms_eps);
             // SAFETY: hin written before the run, read-only during it.
             let h = unsafe { self.scratch.hin.at(ln, 0..ne) };
@@ -8085,7 +8091,7 @@ impl<'a> Engine<'a> {
     /// ssm_out / attn_output rows of this thread, plus the residual: x1 = out + x.
     // A post-projection norm needs the entire row before adding the residual.
     fn finish_residual(&self, ctx: &mut Ctx, tss: &mut [ThreadState], l: usize, stage: usize) {
-        let Some(id) = self.plan.residual_norms[l][stage] else {
+        let Some(id) = self.plan.residual_norms.get(l).and_then(|r| r[stage]) else {
             return;
         };
         self.ibar(ctx);
@@ -12846,7 +12852,12 @@ impl<'a> Engine<'a> {
             };
             let x2 = unsafe { self.scratch.x2.at(ln, rows.clone()) };
             for i in 0..nr {
-                x2[i] = if self.plan.residual_norms[l][1].is_some() {
+                x2[i] = if self
+                    .plan
+                    .residual_norms
+                    .get(l)
+                    .is_some_and(|r| r[1].is_some())
+                {
                     ts.dtmp[i]
                 } else {
                     ts.dtmp[i] + x1[i]
@@ -13177,6 +13188,13 @@ impl<'a> Engine<'a> {
         };
         let w = match draft {
             Some(dh) => dh.w,
+            None if mtp => *self.w(self
+                .mtp
+                .as_ref()
+                .unwrap()
+                .w
+                .output
+                .unwrap_or(self.plan.output)),
             None => *self.w(self.plan.output),
         };
         // Thread zero still publishes the full normalized hidden state.
