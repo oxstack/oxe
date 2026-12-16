@@ -12,10 +12,10 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    sync::OnceLock,
+    sync::{LazyLock, OnceLock},
 };
 use tempfile::NamedTempFile;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, Semaphore};
 
 pub(crate) const ALPN: &[u8] = b"oxe/cluster/1";
 const CACHE_LIMIT: usize = 128;
@@ -154,10 +154,9 @@ fn gate_url(raw: &str, local: bool) -> Result<String, String> {
     Ok(format!("{}/v1/enroll", raw.trim_end_matches('/')))
 }
 
-fn enroll(key: &SecretKey, url: &str) -> Result<i64, String> {
+fn enroll(key: &SecretKey, url: &str, cache: &Path) -> Result<i64, String> {
     let now = now_ms();
-    let cache = directory()?.join(format!("iroh-admission-{}.json", key.public()));
-    if let Some(saved) = private_read(&cache, 4096)
+    if let Some(saved) = private_read(cache, 4096)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
     {
@@ -195,19 +194,12 @@ fn enroll(key: &SecretKey, url: &str) -> Result<i64, String> {
         .filter(|v| reply["status"] == "admitted" && *v > now_ms())
         .ok_or("missing or expired gate admission")?;
     let state = json!({"gate":url,"admittedUntil":until}).to_string();
-    if let Err(e) = temporary(&cache, state.as_bytes())
-        .and_then(|file| file.persist(cache).map_err(|e| e.error))
+    if let Err(e) =
+        temporary(cache, state.as_bytes()).and_then(|file| file.persist(cache).map_err(|e| e.error))
     {
         eprintln!("warning: could not cache Helsinki admission: {e}");
     }
     Ok(until)
-}
-
-async fn request_admission(key: &SecretKey, url: &str) -> Result<i64, String> {
-    let (key, url) = (key.clone(), url.to_owned());
-    tokio::task::spawn_blocking(move || enroll(&key, &url))
-        .await
-        .map_err(|e| e.to_string())?
 }
 
 async fn fallback(endpoint: &Endpoint) {
@@ -217,54 +209,106 @@ async fn fallback(endpoint: &Endpoint) {
     endpoint.remove_relay(&OX_RELAY.parse().unwrap()).await;
 }
 
-async fn renew(key: SecretKey, url: String, mut until: i64) {
-    loop {
-        let delay = (until - now_ms() - DAY_MS).clamp(60_000, DAY_MS);
-        tokio::time::sleep(Duration::from_millis(delay as u64)).await;
-        if until > now_ms() + DAY_MS {
-            continue;
+// All dials share one identity. Only the worker contacts the gate, even if
+// the dial that started it is cancelled while the blocking request runs.
+#[derive(Default)]
+struct Admission {
+    admitted_until: i64,
+    last_attempt: Option<tokio::time::Instant>,
+    consecutive_failures: u32,
+}
+
+impl Admission {
+    fn next_attempt(&self) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        let until_renewal = self.admitted_until - now_ms() - DAY_MS;
+        if self.consecutive_failures == 0 || until_renewal > 0 {
+            return now + Duration::from_millis(until_renewal.clamp(60_000, DAY_MS) as u64);
         }
-        match request_admission(&key, &url).await {
-            Ok(next) => until = next,
+        let seconds = match self.consecutive_failures {
+            1 => 5,
+            2 => 10,
+            3 => 30,
+            _ => 60,
+        };
+        self.last_attempt.unwrap_or(now) + Duration::from_secs(seconds)
+    }
+
+    async fn refresh(&mut self, key: SecretKey, url: String, cache: PathBuf) {
+        let result = tokio::task::spawn_blocking(move || enroll(&key, &url, &cache))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|result| result);
+        self.last_attempt = Some(tokio::time::Instant::now());
+        match result {
+            Ok(until) => {
+                self.admitted_until = until;
+                self.consecutive_failures = 0;
+            }
             Err(e) => {
-                eprintln!("warning: Helsinki renewal failed ({e})");
-                if now_ms() >= until {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                if self.admitted_until > now_ms() {
+                    eprintln!("warning: Helsinki renewal failed ({e})");
+                    return;
+                }
+                eprintln!("warning: Helsinki enrollment failed ({e}), falling back to public relays or direct UDP");
+                if self.admitted_until != 0 {
+                    self.admitted_until = 0;
                     if let Some(mesh) = MESH.get().filter(|m| m.ox && !m.local) {
-                        eprintln!(
-                            "warning: Helsinki admission expired, switching to public relays"
-                        );
                         fallback(&mesh.endpoint).await;
                     }
-                    return;
                 }
             }
         }
     }
 }
 
-// All dials share the same process identity, including concurrent fleet probes.
-static ADMISSION: OnceCell<bool> = OnceCell::const_new();
+static ADMISSION: LazyLock<AsyncMutex<Admission>> = LazyLock::new(AsyncMutex::default);
 
-async fn start_enrollment(key: &SecretKey, local: bool) -> Result<(), String> {
-    let raw = match std::env::var("OXE_CLUSTER_GATE_URL") {
-        Ok(url) => url,
-        Err(_) if local => return Ok(()),
-        Err(_) => OX_GATE.to_owned(),
-    };
-    let url = gate_url(&raw, local)?;
-    let until = request_admission(key, &url).await?;
-    tokio::spawn(renew(key.clone(), url, until));
-    Ok(())
+async fn ensure_admission(
+    state: &'static AsyncMutex<Admission>,
+    key: &SecretKey,
+    url: String,
+    cache: PathBuf,
+) -> bool {
+    let mut admission = state.lock().await;
+    if admission.last_attempt.is_some() {
+        return admission.admitted_until > now_ms();
+    }
+    // Hand off the lock so concurrent callers wait for the same first result.
+    let key = key.clone();
+    tokio::spawn(async move {
+        loop {
+            if admission.admitted_until <= now_ms() + DAY_MS {
+                admission
+                    .refresh(key.clone(), url.clone(), cache.clone())
+                    .await;
+            }
+            let next = admission.next_attempt();
+            drop(admission);
+            tokio::time::sleep_until(next).await;
+            admission = state.lock().await;
+        }
+    });
+    state.lock().await.admitted_until > now_ms()
 }
 
 async fn admitted(key: &SecretKey, local: bool) -> bool {
-    *ADMISSION.get_or_init(|| async {
-        if let Err(e) = start_enrollment(key, local).await {
-            eprintln!("warning: Helsinki enrollment failed ({e}), falling back to public relays or direct UDP");
-            return false;
+    let raw = match std::env::var("OXE_CLUSTER_GATE_URL") {
+        Ok(url) => url,
+        Err(_) if local => return true,
+        Err(_) => OX_GATE.to_owned(),
+    };
+    match gate_url(&raw, local).and_then(|url| directory().map(|dir| (url, dir))) {
+        Ok((url, dir)) => {
+            let cache = dir.join(format!("iroh-admission-{}.json", key.public()));
+            ensure_admission(&ADMISSION, key, url, cache).await
         }
-        true
-    }).await
+        Err(e) => {
+            eprintln!("warning: Helsinki enrollment failed ({e}), falling back to public relays or direct UDP");
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -694,6 +738,68 @@ impl IrohListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enrollment_backoff_is_bounded() {
+        let last = tokio::time::Instant::now();
+        for (failures, seconds) in [(1, 5), (2, 10), (3, 30), (4, 60), (u32::MAX, 60)] {
+            let state = Admission {
+                admitted_until: 0,
+                last_attempt: Some(last),
+                consecutive_failures: failures,
+            };
+            assert_eq!(state.next_attempt(), last + Duration::from_secs(seconds));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enrollment_retries_after_gate_failure() {
+        static STATE: LazyLock<AsyncMutex<Admission>> = LazyLock::new(AsyncMutex::default);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("admission.json");
+        let key = SecretKey::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = gate_url(&format!("http://{}", listener.local_addr().unwrap()), true).unwrap();
+        let until = now_ms() + 30 * DAY_MS;
+        let gate = tokio::spawn(async move {
+            for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    assert_eq!(req.uri().path(), "/v1/enroll");
+                    req.into_body().collect().await.unwrap();
+                    let body = json!({"status":"admitted","admittedUntil":until});
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(status)
+                            .body(Full::new(Bytes::from(body.to_string())))
+                            .unwrap(),
+                    )
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let check = || ensure_admission(&STATE, &key, url.clone(), cache.clone());
+        assert_eq!(tokio::join!(check(), check()), (false, false));
+        assert!(!cache.exists());
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(!check().await);
+        assert_eq!(STATE.lock().await.consecutive_failures, 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        timeout(Duration::from_secs(1), gate)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(check().await);
+        assert!(cache.exists());
+        let state = STATE.lock().await;
+        assert_eq!(state.admitted_until, until);
+        assert_eq!(state.consecutive_failures, 0);
+    }
 
     #[test]
     fn enrollment_signature_matches_gate_contract() {
