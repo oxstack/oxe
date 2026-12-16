@@ -1,0 +1,441 @@
+//! Login entries belong to the standalone app. Never overwrite a user's own unit.
+use crate::{Engine as OwnedChild, client::Result, terminal::resolve_sibling_oxe};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Item {
+    Engine,
+    Arcade,
+}
+use Item::*;
+
+const MARK: &str = "Managed by OXE Arcade";
+impl Item {
+    pub fn title(self) -> &'static str {
+        match self {
+            Engine => "Start AI engine at login",
+            Arcade => "Open OXE Arcade at login",
+        }
+    }
+    #[cfg(any(target_os = "macos", test))]
+    fn label(self) -> &'static str {
+        match self {
+            Engine => "eu.oxstack.oxe.serve",
+            Arcade => "eu.oxstack.oxe.arcade",
+        }
+    }
+    fn path(self) -> Result<PathBuf> {
+        let home = std::env::home_dir().ok_or("Home directory unavailable")?;
+        #[cfg(target_os = "macos")]
+        return Ok(home.join(format!("Library/LaunchAgents/{}.plist", self.label())));
+        #[cfg(not(target_os = "macos"))]
+        Ok(std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
+            .join(match self {
+                Engine => "systemd/user/oxe.service",
+                Arcade => "autostart/oxe-arcade.desktop",
+            }))
+    }
+    pub fn enabled(self) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        match self {
+            Engine => Command::new("systemctl")
+                .args(["--user", "is-enabled", "oxe.service"])
+                .output()
+                .is_ok_and(|out| out.status.success() && systemd_enabled(&out.stdout)),
+            Arcade => self.path().is_ok_and(|path| path.is_file()),
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(path) = self.path() else { return false };
+            let domain = format!("gui/{}", rustix::process::getuid().as_raw());
+            if self == Arcade {
+                // The GUI plist takes effect next login. Bootstrapping it now
+                // would open a second window.
+                return path.is_file()
+                    && Command::new("/bin/launchctl")
+                        .args(["print-disabled", &domain])
+                        .output()
+                        .is_ok_and(|out| {
+                            out.status.success()
+                                && !String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+                                    line.trim() == format!("\"{}\" => disabled", self.label())
+                                })
+                        });
+            }
+            let loaded = |label: &str| {
+                path.with_file_name(format!("{label}.plist")).is_file()
+                    && Command::new("/bin/launchctl")
+                        .args(["print", &format!("{domain}/{label}")])
+                        .output()
+                        .is_ok_and(|out| out.status.success())
+            };
+            loaded(self.label()) || loaded("eu.oxstack.oxe")
+        }
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn systemd_enabled(stdout: &[u8]) -> bool {
+    matches!(stdout.trim_ascii(), b"enabled" | b"static")
+}
+
+fn owned(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(meta)
+            if meta.is_file()
+                && meta.len() < 65536
+                && fs::read_to_string(path)?.lines().any(|s| {
+                    matches!(
+                        s,
+                        "<!-- Managed by OXE Arcade -->" | "# Managed by OXE Arcade"
+                    )
+                }) =>
+        {
+            Ok(true)
+        }
+        Err(e) => Err(e.into()),
+        _ => Err(format!("Existing {} is managed outside Arcade", path.display()).into()),
+    }
+}
+fn literal(path: &Path) -> Result<&str> {
+    let s = path.to_str().ok_or("Path must be UTF-8")?;
+    if !path.is_absolute() || s.chars().any(char::is_control) {
+        return Err("Invalid login path".into());
+    }
+    Ok(s)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plist(item: Item, exe: &Path, logs: &Path) -> Result<String> {
+    fn xml(p: &Path) -> Result<String> {
+        Ok(literal(p)?
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;"))
+    }
+    let (args, extra) = match item {
+        Engine => (
+            "<string>serve</string><string>--allow-empty</string>",
+            format!(
+                r#"
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>StandardOutPath</key><string>{}/serve.log</string>
+<key>StandardErrorPath</key><string>{}/serve.err.log</string>"#,
+                xml(logs)?,
+                xml(logs)?
+            ),
+        ),
+        Arcade => ("", String::new()),
+    };
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!-- {MARK} -->
+<plist version="1.0"><dict>
+<key>Label</key><string>{}</string>
+<key>ProgramArguments</key><array><string>{}</string>{args}</array>
+<key>RunAtLoad</key><true/>{extra}
+</dict></plist>
+"#,
+        item.label(),
+        xml(exe)?
+    ))
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn linux_entry(item: Item, exe: &Path) -> Result<String> {
+    let path = literal(exe)?.replace('%', "%%");
+    Ok(match item {
+        Engine => format!(
+            "# {MARK}\n[Unit]\nDescription=OXE local engine\n[Service]\nExecStart=:\"{}\" serve --allow-empty\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
+            path.replace('\\', "\\\\").replace('"', "\\\"")
+        ),
+        Arcade => {
+            let escaped = path
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('$', "\\$")
+                .replace('`', "\\`")
+                .replace('\\', "\\\\");
+            format!(
+                "# {MARK}\n[Desktop Entry]\nType=Application\nName=OXE Arcade\nExec=\"{escaped}\"\nTerminal=false\n"
+            )
+        }
+    })
+}
+
+fn run(cmd: &mut Command) -> Result<()> {
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+#[cfg(target_os = "macos")]
+fn unloaded(code: Option<i32>, stderr: &str) -> bool {
+    let msg = stderr.to_ascii_lowercase();
+    ![
+        "permission denied",
+        "operation not permitted",
+        "invalid domain",
+        "could not find domain",
+        "bad domain",
+        "domain does not exist",
+    ]
+    .iter()
+    .any(|error| msg.contains(error))
+        && (code == Some(3)
+            || msg.contains("no such process")
+            || msg.contains("could not find specified service")
+            || msg.contains("could not find service"))
+}
+
+#[cfg(target_os = "macos")]
+fn bootout(
+    code: Option<i32>,
+    stderr: &str,
+    absent: impl FnOnce() -> std::io::Result<bool>,
+) -> Result<()> {
+    if code == Some(0)
+        || unloaded(code, stderr)
+        || (code == Some(5)
+            && stderr.to_ascii_lowercase().contains("input/output error")
+            && absent()?)
+    {
+        return Ok(());
+    }
+    Err(format!("launchctl bootout ({code:?}): {stderr}").into())
+}
+
+#[cfg(target_os = "macos")]
+fn service(enable: bool, path: &Path) -> Result<()> {
+    let domain = format!("gui/{}", rustix::process::getuid().as_raw());
+    let mut cmd = Command::new("/bin/launchctl");
+    if enable {
+        run(cmd.args(["bootstrap", &domain]).arg(path))
+    } else {
+        let target = format!("{domain}/{}", Engine.label());
+        let out = cmd.args(["bootout", &target]).output()?;
+        bootout(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stderr),
+            || {
+                let status = Command::new("/bin/launchctl")
+                    .args(["print", &target])
+                    .output()?;
+                Ok(!status.status.success()
+                    && unloaded(
+                        status.status.code(),
+                        &String::from_utf8_lossy(&status.stderr),
+                    ))
+            },
+        )
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn service(enable: bool, _: &Path) -> Result<()> {
+    let systemctl = || {
+        let mut cmd = Command::new("systemctl");
+        cmd.arg("--user");
+        cmd
+    };
+    if enable {
+        run(systemctl().arg("daemon-reload"))?;
+    }
+    run(systemctl().args([
+        if enable { "enable" } else { "disable" },
+        "--now",
+        "oxe.service",
+    ]))
+}
+
+fn write_new(path: &Path, body: &str) -> Result<()> {
+    let dir = path.parent().ok_or("Missing login directory")?;
+    fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(body.as_bytes())?;
+    temp.persist_noclobber(path)?;
+    Ok(())
+}
+
+fn disable(path: &Path, stop: impl FnOnce() -> Result<()>) -> Result<()> {
+    stop()?;
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+pub fn start_background() -> Result<()> {
+    if !owned(&Engine.path()?)? {
+        return Err("The background engine is managed outside Arcade.".into());
+    }
+    #[cfg(target_os = "macos")]
+    return run(Command::new("/bin/launchctl").args([
+        "kickstart",
+        &format!(
+            "gui/{}/{}",
+            rustix::process::getuid().as_raw(),
+            Engine.label()
+        ),
+    ]));
+    #[cfg(not(target_os = "macos"))]
+    run(Command::new("systemctl").args(["--user", "start", "oxe.service"]))
+}
+
+pub fn change(item: Item, enable: bool, child: &mut Option<OwnedChild>) -> Result<()> {
+    let path = item.path()?;
+    if !enable && !owned(&path)? && item.enabled() {
+        return Err("This login service is managed outside Arcade.".into());
+    }
+    if owned(&path)? == enable {
+        if enable && item == Engine && !item.enabled() {
+            drop(child.take());
+            return service(true, &path);
+        }
+        return Ok(());
+    }
+    if !enable {
+        if item == Engine {
+            return disable(&path, || service(false, &path));
+        }
+        fs::remove_file(path)?;
+        return Ok(());
+    }
+    let exe = match item {
+        Engine => resolve_sibling_oxe(),
+        Arcade => std::env::current_exe()?,
+    };
+    #[cfg(target_os = "macos")]
+    let body = {
+        if !exe.ends_with(match item {
+            Engine => "OXE Arcade.app/Contents/MacOS/oxe",
+            Arcade => "OXE Arcade.app/Contents/MacOS/OXE Arcade",
+        }) || exe.starts_with("/Volumes")
+        {
+            return Err("Move OXE Arcade.app to Applications before enabling login.".into());
+        }
+        let logs = std::env::home_dir()
+            .ok_or("Missing home")?
+            .join("Library/Logs/oxe");
+        if item == Engine {
+            fs::create_dir_all(&logs)?;
+        }
+        plist(item, &exe, &logs)?
+    };
+    #[cfg(not(target_os = "macos"))]
+    let body = linux_entry(item, &exe)?;
+    write_new(&path, &body)?;
+    // RunAtLoad for the GUI takes effect at next login, avoiding a second window now.
+    if item == Engine {
+        drop(child.take());
+        if let Err(e) = service(true, &path) {
+            fs::remove_file(path)?;
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_enabled_and_static_units_are_enabled() {
+        assert!(systemd_enabled(b"enabled\n"));
+        assert!(systemd_enabled(b"static\n"));
+        for state in ["disabled", "masked", "enabled-runtime", "not-found", ""] {
+            assert!(!systemd_enabled(state.as_bytes()));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn disable_unloaded_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("agent.plist");
+        for (code, msg, absent, ok) in [
+            (3, "", false, true),
+            (1, "No such process", false, true),
+            (1, "Could not find specified service", false, true),
+            (
+                113,
+                "Could not find service in domain for user gui: 501",
+                false,
+                true,
+            ),
+            (5, "Input/output error", true, true),
+            (5, "Input/output error", false, false),
+            (3, "Invalid domain", true, false),
+            (1, "Permission denied", true, false),
+        ] {
+            fs::write(&path, "agent").unwrap();
+            let result = disable(&path, || bootout(Some(code), msg, || Ok(absent)));
+            assert_eq!(result.is_ok(), ok, "{msg}");
+            assert_eq!(path.exists(), !ok);
+        }
+        assert!(disable(tmp.path(), || Ok(())).is_err());
+    }
+
+    #[test]
+    fn login_files_roundtrip_without_touching_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        for item in [Engine, Arcade] {
+            let bin = tmp
+                .path()
+                .join("A & <B> 'test'/OXE Arcade.app/Contents/MacOS")
+                .join(if item == Engine { "oxe" } else { "OXE Arcade" });
+            let file = tmp.path().join(item.label());
+            write_new(&file, &plist(item, &bin, tmp.path()).unwrap()).unwrap();
+            assert!(owned(&file).unwrap());
+            assert!(write_new(&file, "overwrite").is_err());
+            #[cfg(target_os = "macos")]
+            run(Command::new("/usr/bin/plutil").arg("-lint").arg(&file)).unwrap();
+            let data = fs::read_to_string(file).unwrap();
+            let doc = roxmltree::Document::parse(&data).unwrap();
+            let args: Vec<_> = doc
+                .descendants()
+                .find(|n| n.has_tag_name("array"))
+                .unwrap()
+                .children()
+                .filter_map(|n| n.text())
+                .collect();
+            assert_eq!(args[0], bin.to_str().unwrap());
+            assert_eq!(
+                &args[1..],
+                if item == Engine {
+                    &["serve", "--allow-empty"][..]
+                } else {
+                    &[]
+                }
+            );
+            assert_eq!(
+                data.contains("<key>SuccessfulExit</key><false/>"),
+                item == Engine
+            );
+        }
+        let path = tmp.path().join("My 100% App");
+        let unit = linux_entry(Engine, &path).unwrap();
+        assert!(unit.contains("My 100%% App\" serve --allow-empty"));
+        assert!(unit.contains("WantedBy=default.target"));
+        let desktop = linux_entry(Arcade, &path).unwrap();
+        assert!(desktop.contains("Exec=\"/") && desktop.contains("My 100%% App\""));
+        assert!(linux_entry(Engine, Path::new("/bad\nExecStart=")).is_err());
+        let foreign = tmp.path().join("oxe.service");
+        fs::write(&foreign, "custom").unwrap();
+        assert!(owned(&foreign).is_err());
+    }
+}

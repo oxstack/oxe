@@ -112,6 +112,7 @@ def classify(event_name: str, paths: Iterable[str]) -> dict[str, bool]:
     # Non-PR events (push to main, merge_group, workflow_dispatch) always run full CI.
     if event_name != "pull_request":
         return {
+            "arcade": True,
             "code": True,
             "macos": True,
             "memlat": True,
@@ -123,6 +124,7 @@ def classify(event_name: str, paths: Iterable[str]) -> dict[str, bool]:
     # Fail-safe: if diff is empty/unavailable, run PR checks rather than silently skipping.
     if not cleaned:
         return {
+            "arcade": True,
             "code": True,
             "macos": True,
             "memlat": True,
@@ -136,6 +138,11 @@ def classify(event_name: str, paths: Iterable[str]) -> dict[str, bool]:
     qwen4exp = macos and any(needs_qwen4exp(p) for p in cleaned)
     full_macos = macos and any(needs_full_macos(p) for p in cleaned)
     return {
+        "arcade": any(
+            p.startswith("apps/oxe-arcade/")
+            or p in {"tools/ci/sign_notarize_macos_dmg.sh", ".github/workflows/release.yml"}
+            for p in cleaned
+        ),
         "code": code,
         "macos": macos,
         "memlat": memlat,
@@ -155,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     paths = args.paths if args.paths else sys.stdin.read().splitlines()
     result = classify(args.event, paths)
-    for key in ("code", "macos", "memlat", "qwen4exp", "full_macos"):
+    for key in ("arcade", "code", "macos", "memlat", "qwen4exp", "full_macos"):
         print(f"{key}={'true' if result[key] else 'false'}")
     return 0
 

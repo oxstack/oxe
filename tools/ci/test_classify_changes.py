@@ -8,10 +8,16 @@ from classify_changes import classify
 
 
 class ClassifyChangesTests(unittest.TestCase):
+    def test_arcade_paths(self) -> None:
+        for path in ("apps/oxe-arcade/README.md", "tools/ci/sign_notarize_macos_dmg.sh",
+                     ".github/workflows/release.yml"):
+            self.assertTrue(classify("pull_request", [path])["arcade"], path)
+
     def test_push_main_runs_everything_full(self) -> None:
         self.assertEqual(
             classify("push", ["docs/lab-notes/foo.md"]),
             {
+                "arcade": True,
                 "code": True,
                 "macos": True,
                 "memlat": True,
@@ -24,6 +30,7 @@ class ClassifyChangesTests(unittest.TestCase):
         self.assertEqual(
             classify("pull_request", ["README.md", "docs/lab-notes/V072.md"]),
             {
+                "arcade": False,
                 "code": False,
                 "macos": False,
                 "memlat": False,
@@ -36,6 +43,7 @@ class ClassifyChangesTests(unittest.TestCase):
         self.assertEqual(
             classify("pull_request", ["docs/ENVIRONMENT.md"]),
             {
+                "arcade": False,
                 "code": True,
                 "macos": False,
                 "memlat": False,
@@ -51,6 +59,7 @@ class ClassifyChangesTests(unittest.TestCase):
                 ["npu/oxn/dsp/oxn_skel.c", "tools/lab/snapdragon/models.py"],
             ),
             {
+                "arcade": False,
                 "code": True,
                 "macos": False,
                 "memlat": False,
@@ -63,6 +72,7 @@ class ClassifyChangesTests(unittest.TestCase):
         self.assertEqual(
             classify("pull_request", ["crates/memlat/src/lib.rs"]),
             {
+                "arcade": False,
                 "code": True,
                 "macos": False,
                 "memlat": True,
@@ -75,6 +85,7 @@ class ClassifyChangesTests(unittest.TestCase):
         self.assertEqual(
             classify("pull_request", ["crates/model/src/dflash.rs"]),
             {
+                "arcade": False,
                 "code": True,
                 "macos": True,
                 "memlat": False,
@@ -87,6 +98,7 @@ class ClassifyChangesTests(unittest.TestCase):
         self.assertEqual(
             classify("pull_request", ["crates/qwen4exp/src/lib.rs"]),
             {
+                "arcade": False,
                 "code": True,
                 "macos": True,
                 "memlat": False,
@@ -99,6 +111,7 @@ class ClassifyChangesTests(unittest.TestCase):
         self.assertEqual(
             classify("pull_request", ["patches/flash-demand-mapping.patch"]),
             {
+                "arcade": False,
                 "code": True,
                 "macos": True,
                 "memlat": False,
@@ -111,6 +124,7 @@ class ClassifyChangesTests(unittest.TestCase):
         self.assertEqual(
             classify("pull_request", []),
             {
+                "arcade": True,
                 "code": True,
                 "macos": True,
                 "memlat": True,
@@ -123,6 +137,7 @@ class ClassifyChangesTests(unittest.TestCase):
         self.assertEqual(
             classify("pull_request", [".github/workflows/ci.yml"]),
             {
+                "arcade": False,
                 "code": True,
                 "macos": True,
                 "memlat": True,
@@ -133,6 +148,7 @@ class ClassifyChangesTests(unittest.TestCase):
         self.assertEqual(
             classify("pull_request", ["./.gitignore", ".github/ISSUE_TEMPLATE/bug.md"]),
             {
+                "arcade": False,
                 "code": False,
                 "macos": False,
                 "memlat": False,

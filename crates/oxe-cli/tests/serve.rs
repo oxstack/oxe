@@ -386,6 +386,83 @@ fn wait_for(path: &Path, timeout: Duration) -> bool {
 }
 
 #[test]
+fn allow_empty_without_config() {
+    let f = Fixture::new(&[]);
+    std::fs::remove_file(&f.config).unwrap();
+    let mut cmd = f.command();
+    cmd.args([
+        "--allow-empty",
+        "--listen",
+        &format!("127.0.0.1:{}", f.listen),
+    ]);
+    let _serve = f.start_command(cmd);
+    for (path, key, expected) in [
+        ("_control/v1/status", "state", json!("Empty")),
+        ("v1/models", "data", json!([])),
+    ] {
+        let mut response = agent()
+            .get(format!("http://127.0.0.1:{}/{path}", f.listen))
+            .call()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value =
+            serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(body[key], expected);
+    }
+}
+
+#[test]
+fn reload_empty_catalog_in_place() {
+    let f = Fixture::new(&[("tiny", "")]);
+    let config = std::fs::read_to_string(&f.config).unwrap();
+    std::fs::write(&f.config, config.split("[models.tiny]").next().unwrap()).unwrap();
+    let mut cmd = f.command();
+    cmd.arg("--allow-empty");
+    let _serve = f.start_command(cmd);
+    let base = format!("http://127.0.0.1:{}", f.listen);
+    let reload = || {
+        agent()
+            .post(format!("{base}/_control/v1/reload"))
+            .send_empty()
+            .unwrap()
+    };
+    std::fs::write(&f.config, &config).unwrap();
+    for (host, extra) in [
+        ("example.org".to_owned(), ""),
+        (
+            format!("127.0.0.1:{}", f.listen),
+            "Origin: https://example.org\r\n",
+        ),
+    ] {
+        assert!(
+            headers_only(f.listen, "POST", "/_control/v1/reload", &host, extra)
+                .starts_with("HTTP/1.1 403")
+        );
+    }
+    let mut reply = reload();
+    assert_eq!(reply.status(), 200);
+    let summary: Value = serde_json::from_str(&reply.body_mut().read_to_string().unwrap()).unwrap();
+    assert_eq!(summary["installed"][0]["id"], "tiny");
+    std::fs::write(&f.config, "[").unwrap();
+    assert_eq!(reload().status(), 400);
+    for (path, key) in [("v1/models", "data"), ("_control/v1/models", "installed")] {
+        let mut response = agent().get(format!("{base}/{path}")).call().unwrap();
+        let body: Value =
+            serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(body[key][0]["id"], "tiny");
+    }
+    assert_eq!(chat(f.listen, "tiny").0, 200);
+    let pid = f.pid("tiny").unwrap();
+    std::fs::write(&f.config, &config).unwrap();
+    assert_eq!(reload().status(), 200);
+    assert_eq!(chat(f.listen, "tiny").0, 200);
+    assert_eq!(f.pid("tiny"), Some(pid));
+    std::fs::write(&f.config, "").unwrap();
+    assert_eq!(reload().status(), 200);
+    assert!(wait_exit_of(pid, Duration::from_secs(5)));
+}
+
+#[test]
 fn health_and_models_list_every_configured_model() {
     let fixture = Fixture::new(&[("tiny", ""), ("other", "")]);
     let _serve = fixture.start();
