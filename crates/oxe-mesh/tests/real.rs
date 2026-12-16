@@ -332,7 +332,20 @@ fn kv_handoff_atomic_validation_and_retry() -> Result<()> {
         assert!(stage.import_kv_range(1..3, p).is_err());
         assert!(stage.tokens(&[8]).is_err());
     }
-    stage.import_kv_range(1..3, helper.export_kv_range(5)?)?;
+    assert!(helper.export_kv_chunk(usize::MAX, 2).is_err());
+    assert!(stage
+        .import_kv_chunk(1..3, 0, helper.export_kv_chunk(1, 2)?)
+        .is_err());
+    assert!(stage
+        .import_kv_chunk(1..3, 1, helper.export_kv_chunk(1, 2)?)
+        .is_err());
+    stage.import_kv_chunk(1..3, 0, helper.export_kv_chunk(0, 2)?)?;
+    assert!(stage.tokens(&[8]).is_err());
+    assert!(stage
+        .import_kv_chunk(1..3, 0, helper.export_kv_chunk(0, 2)?)
+        .is_err());
+    assert!(stage.rewind(1).is_err());
+    stage.import_kv_chunk(1..3, 2, helper.export_kv_chunk(2, 3)?)?;
     assert!(stage
         .tokens(&[8])?
         .iter()
@@ -347,13 +360,13 @@ fn kv_handoff_atomic_validation_and_retry() -> Result<()> {
 async fn handoff_loopback_exact() -> Result<()> {
     use model::{engine::GgufWeights, mlx::LayerRange};
     use oxe_mesh::{
-        real::{serve_handoff, Handoff},
+        real::{serve_handoff_with_disconnect, Handoff},
         wire::KvCodec,
     };
     let path = std::env::temp_dir().join(format!("oxe-kv-loop-{}.gguf", std::process::id()));
     testkit::mini_minicpm5_model(&path);
-    let full = GgufWeights::open(&path, LayerRange::new(0, 3, 3), 128)?;
-    let ids = vec![7; 67];
+    let full = GgufWeights::open(&path, LayerRange::new(0, 3, 3), 256)?;
+    let ids: Vec<_> = (0..131).map(|i| i % 64).collect();
     let (expected, last) = {
         let mut s = full.stage()?;
         let mut y = vec![];
@@ -362,35 +375,58 @@ async fn handoff_loopback_exact() -> Result<()> {
         }
         (s.tokens(&[9])?, y.split_off(y.len() - 64))
     };
-    for codec in [KvCodec::Raw, KvCodec::ByteShuffleZstd] {
-        let a = wire::handoff_endpoint(&Network::Local).await?;
-        let b = wire::handoff_endpoint(&Network::Local).await?;
-        let id = a.id();
-        let addr = b.addr();
-        let p = path.clone();
-        let job = tokio::task::spawn_blocking(move || -> Result<()> {
-            let weights = GgufWeights::open(&p, LayerRange::new(1, 3, 3), 128)?;
-            let mut s = weights.stage()?;
-            tokio::runtime::Handle::current().block_on(serve_handoff(&b, id, &mut s, 1, 67))
-        });
-        let mut stage = full.stage()?;
-        let (y, _) = Handoff {
-            serial: false,
-            mid: 1,
-            chunk: 64,
-            link: Link::default(),
-            codec,
-        }
-        .prefill_handoff(&a, addr, &mut stage, &ids)
-        .await?;
-        job.await??;
-        a.close().await;
-        for (v, r) in [(y, &last), (stage.tokens(&[9])?, &expected)] {
-            assert_eq!(v.len(), r.len());
-            assert!(v
-                .iter()
-                .zip(r)
-                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+    for (mid, streaming_kv, drop_after) in [
+        (1, false, None),
+        (1, true, None),
+        (1, true, Some(2)),
+        (0, true, None),
+        (0, true, Some(2)),
+    ] {
+        for codec in [KvCodec::Raw, KvCodec::ByteShuffleZstd] {
+            let a = wire::handoff_endpoint(&Network::Local).await?;
+            let b = wire::handoff_endpoint(&Network::Local).await?;
+            let id = a.id();
+            let addr = b.addr();
+            let p = path.clone();
+            let job = tokio::task::spawn_blocking(move || -> Result<()> {
+                let weights = GgufWeights::open(&p, LayerRange::new(mid, 3, 3), 256)?;
+                let mut s = weights.stage()?;
+                tokio::runtime::Handle::current().block_on(serve_handoff_with_disconnect(
+                    &b, id, &mut s, mid, 131, drop_after,
+                ))
+            });
+            let mut stage = full.stage()?;
+            let (y, stats) = Handoff {
+                streaming_kv,
+                serial: false,
+                mid,
+                chunk: 64,
+                link: Link::default(),
+                codec,
+            }
+            .prefill_handoff(&a, addr, &mut stage, &ids)
+            .await?;
+            job.await??;
+            assert_eq!(
+                stats.fallback.is_some(),
+                drop_after.is_some(),
+                "{:?}",
+                stats.fallback
+            );
+            if drop_after.is_some() {
+                assert!(stats.returned_chunks >= 1);
+            } else {
+                assert_eq!(stats.returned_chunks, if streaming_kv { 3 } else { 1 });
+                assert_eq!(stats.tail_tokens, if streaming_kv { 3 } else { 131 });
+            }
+            a.close().await;
+            for (v, r) in [(y, &last), (stage.tokens(&[9])?, &expected)] {
+                assert_eq!(v.len(), r.len());
+                assert!(v
+                    .iter()
+                    .zip(r)
+                    .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+            }
         }
     }
     fs::remove_file(path)?;
