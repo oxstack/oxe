@@ -82,16 +82,33 @@ fn cpu(
     );
     Ok((ids, logits))
 }
+struct Embedding<'a> {
+    ty: kernels_sys::QType,
+    data: &'a [u8],
+}
+impl Embedding<'_> {
+    fn decode(&self, id: u32, out: &mut [f32]) -> std::result::Result<(), String> {
+        if id >= 166144 || out.len() != 3072 {
+            return Err("invalid embedding".into());
+        }
+        let bytes = self.ty.row_bytes(3072);
+        let start = id as usize * bytes;
+        kernels_sys::dequantize_row(
+            self.ty,
+            self.data
+                .get(start..start + bytes)
+                .ok_or("short embedding")?,
+            out,
+        );
+        Ok(())
+    }
+}
 fn load_draft<'a>(
     file: &'a gguf::Gguf,
     path: &Path,
     draft_path: &Path,
     ctx: usize,
-) -> Result<(
-    sched::Pool,
-    DFlash2Model,
-    impl Fn(u32, &mut [f32]) -> std::result::Result<(), String> + 'a,
-)> {
+) -> Result<(sched::Pool, DFlash2Model, Embedding<'a>)> {
     use kernels_sys::QType;
     let t = file
         .header
@@ -106,19 +123,9 @@ fn load_draft<'a>(
         12 => QType::Q4K,
         _ => return Err("unsupported embedding".into()),
     };
-    let data = file.tensor_data(t);
-    let embed = move |id: u32, out: &mut [f32]| -> std::result::Result<(), String> {
-        if id >= 166144 || out.len() != 3072 {
-            return Err("invalid embedding".into());
-        }
-        let bytes = ty.row_bytes(3072);
-        let start = id as usize * bytes;
-        kernels_sys::dequantize_row(
-            ty,
-            data.get(start..start + bytes).ok_or("short embedding")?,
-            out,
-        );
-        Ok(())
+    let embed = Embedding {
+        ty,
+        data: file.tensor_data(t),
     };
     let pool =
         sched::Pool::new(&[7, 6, 5, 4], Duration::from_micros(50)).map_err(|e| e.to_string())?;
@@ -131,7 +138,7 @@ fn load_draft<'a>(
         Some(ctx),
         4,
         false,
-        embed,
+        |id, out| embed.decode(id, out),
     )?;
     if !matches!(draft.vocab_mode,model::dflash::DFlash2Vocab::Static(n) if (1..166144).contains(&n))
     {
@@ -164,7 +171,7 @@ fn speculative(path: &Path, draft_path: &Path, prompt: &[u32], steps: usize) -> 
     let mut proposed = 0;
     let start = Instant::now();
     while ids.len() <= steps {
-        embed(anchor, &mut embedding)?;
+        embed.decode(anchor, &mut embedding)?;
         let proposal = draft.draft_block(&pool, anchor, &embedding, pos, 7, None);
         let mut block = vec![anchor];
         // Keep the eight-row cooperative kernel on the final partial
@@ -390,7 +397,7 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool, probe_only: b
                             if cap >= 2 && sam.try_draft(anchor, 6, 2, cap, &mut proposal) {
                                 copies += 1;
                             } else {
-                                embed(anchor, &mut embedding)?;
+                                embed.decode(anchor, &mut embedding)?;
                                 let d =
                                     draft.draft_block(&pool, anchor, &embedding, pos, cap, None);
                                 proposal.clear();
@@ -401,7 +408,7 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool, probe_only: b
                         block.extend(proposal.into_iter().take(cap));
                         let logits = gpu.greedy(&block)?;
                         let mut committed = 0;
-                        for row in logits.chunks_exact(166144) {
+                        for row in logits.as_chunks::<166144>().0 {
                             anchor = best(row);
                             record(&mut digest, row);
                             ids.push(anchor);

@@ -646,7 +646,7 @@ impl Shader {
         );
         let sums: Vec<_> = sums.into_iter().map(|v| self.reduce(v)).collect();
         self.leader(lane, || {
-            for (r, values) in sums.chunks_exact(4).enumerate() {
+            for (r, values) in sums.as_chunks::<4>().0.iter().enumerate() {
                 let base = self.times(self.plus(first, r as u32), n);
                 for j in 0..channels {
                     let x = values[j as usize];

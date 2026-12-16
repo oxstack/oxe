@@ -1752,6 +1752,101 @@ mod tests {
         check_one_hot(true)
     }
     #[test]
+    #[ignore = "requires SIMT32 Vulkan"]
+    fn half_kv_rewind_and_last_pair() -> Result<()> {
+        // One layer plus guard words. Adjacent channels have opposite signs
+        // so swapped halves and a missing upper half both fail.
+        const D: usize = 8 * 128;
+        let mut gpu = Gpu::new(256 << 20)?;
+        gpu.options.fp16_kv = true;
+        gpu.alloc(u64::from(LOGITS + 1) * 4, None)?;
+        let plane = CTX as usize * D;
+        let mut cache = vec![0u8; 4 * plane + 8];
+        cache[4 * plane..].fill(0xa5);
+        gpu.alloc(cache.len() as u64, Some(&cache))?;
+        let dummy = gpu.alloc(4, None)?;
+        let mut model = projection(gpu, dummy, dummy, 0, 32, 1)?;
+        let set = model.gpu.descriptor(dummy, dummy)?;
+        model.passes = vec![
+            Pass {
+                op: Op::Rope {
+                    heads: 8,
+                    kv: 8,
+                    base: 120e6f32.to_bits(),
+                    neox: false,
+                },
+                set,
+                kv: 0,
+            },
+            Pass {
+                op: Op::Attend {
+                    heads: 8,
+                    kv: 8,
+                    gated: false,
+                },
+                set,
+                kv: 0,
+            },
+        ];
+        // Four prompt rows use Flash. Overwrite the last two via Attend,
+        // then exercise the end of the physical cache with a zero prefix.
+        for (start, count, greedy) in [(0, 4, false), (2, 2, true), (CTX - 4, 4, false)] {
+            model.len = start;
+            // SAFETY: the dedicated coherent scratch is idle. Q/K/V each
+            // hold at least four rows of D floats. LOGITS has one sentinel.
+            unsafe {
+                let g = &model.gpu;
+                let b = &g.buffers[0];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<f32>();
+                p.add(Q as usize).write_bytes(0, 4 * D);
+                p.add(K as usize).write_bytes(0, 4 * D);
+                p.add(K as usize).write(1.);
+                for i in 0..4 * D {
+                    let v = (1 + i / D) as f32;
+                    p.add(V as usize + i).write(if i % 2 == 0 { v } else { -v });
+                }
+                p.add(LOGITS as usize).write(1.);
+                g.device.unmap_memory(b.mem);
+            }
+            model.run(&[0; 4][..count], false, greedy)?;
+            // SAFETY: the host barrier and fence completed. Read only the
+            // active A rows and the exact allocated KV arena including guards.
+            unsafe {
+                let g = &model.gpu;
+                let b = &g.buffers[0];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<f32>();
+                let last = p.add(A as usize + count * D - 1).read();
+                g.device.unmap_memory(b.mem);
+                // Zero queries yield the uniform causal mean. Rewind replaces
+                // 3,4 by 1,2. The final four rows add 10 to that retained 6.
+                let expected = match start {
+                    0 => -2.5,
+                    2 => -1.5,
+                    _ => -16. / CTX as f32,
+                };
+                assert!((last - expected).abs() < 1e-6);
+                let b = &g.buffers[1];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<u8>();
+                std::ptr::copy_nonoverlapping(p, cache.as_mut_ptr(), cache.len());
+                g.device.unmap_memory(b.mem);
+            }
+            assert_eq!(&cache[..4], &[0, 0x3c, 0, 0]);
+            assert_eq!(&cache[4 * plane..], &[0xa5; 8]);
+        }
+        assert_eq!(&cache[4 * plane - 4..4 * plane], &[0, 0x44, 0, 0xc4]);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires Vulkan"]
     fn packed_kv_and_causal_tiles() -> Result<()> {
         // Two heads with opposite signs catch head/plane swaps. Zero
