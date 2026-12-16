@@ -564,6 +564,13 @@ static void fg_compact_qsa_kv_path(fg_ctx * c, uint32_t p0, const int32_t * path
 
 static void fg_apply_pend_slot(fg_ctx * c, int m) {
     auto & p = c->pend;
+#ifdef __APPLE__
+    if(c->stepVerify) {
+        fg_step_accept(c->step,m);
+        c->toks.resize(p.p0+m);
+        return;
+    }
+#endif
     const int slot = p.n - m;
     const int ng = (int) p.gdn.size();
     const size_t ssm_elems = (size_t) c->m->shape.ssm_state();

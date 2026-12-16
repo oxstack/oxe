@@ -24,8 +24,10 @@ struct Chain {
     id<MTLLibrary> lib;
     std::map<std::string,id<MTLComputePipelineState>> pipes;
     Buffer scratch[25]={};
-    Chain() {
-        const char *source =
+    explicit Chain(bool step=false) {
+        const char *source = step ?
+#include "step_source.h"
+        :
 #include "chain_source.h"
         ;
         auto opt=[MTLCompileOptions new];
@@ -232,13 +234,14 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                     }
                     return Arg(buf,offset);
                 };
-                unsigned pools=rows/4;
+                unsigned pools=rows/4, base=0;
                 auto kc=cache(a.kc,rows*544,0),vc=cache(a.vc,rows*544,1);
                 auto pk=cache(a.pk,pools*256,2),tail=cache(a.tail,32*256,3);
                 auto rope=[&](Buffer x,ggml_tensor *gamma,Buffer dest,unsigned d,unsigned heads,unsigned stride,unsigned step) {
                     unsigned dims[]={d,heads,stride,step};
                     start("qsa_rope",{x,weight(gamma),dest});
                     [enc setBytes:dims length:16 atIndex:3];
+                    [enc setBytes:&base length:4 atIndex:4];
                     send(heads,rows/step);
                 };
                 dense(a.ik,mixed,low);
@@ -248,7 +251,8 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 start("qsa_pool_store",{low,pk});flat(pools*128);
                 dense(a.iq,mixed,low);
                 rope(low,a.iq_norm,up,128,4,128,1);
-                start("qsa_indices",{up,pk,proj});send(rows,1,256);
+                start("qsa_indices",{up,pk,proj});
+                send(rows,1,256);
                 if(preview) pair(a.key,a.value,low,v);
                 else dense(a.key,mixed,low);
                 rope(low,a.k_norm,up,256,2,256,1);
@@ -379,3 +383,5 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         return true;
     }
 }
+
+#include "step_encoder.inc"

@@ -4,12 +4,14 @@ inline float square_sum(float4 x) { return simd_sum(dot(x,x)); }
 kernel void hc_norm(device const float4 *x, device const float4 *gamma, device float4 *xn,
                     uint row [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     float ss=0;
+    float4 cached[16];
     for (uint j=lane;j<512;j+=32) {
         float4 v=x[row*512+j];
+        cached[j/32]=v;
         ss+=dot(v,v);
     }
     float s=rsqrt(simd_sum(ss)/2048.f+1.e-6f);
-    for (uint j=lane;j<512;j+=32) xn[row*512+j]=x[row*512+j]*s*gamma[row%4*512+j];
+    for (uint j=lane;j<512;j+=32) xn[row*512+j]=cached[j/32]*s*gamma[row%4*512+j];
 }
 
 // The recurrent output gate can run on the CPU matrix unit while Metal
@@ -54,6 +56,9 @@ kernel void recurrent_conv(device const float *x,device const float4 *w,device c
                            device float *q,device float *k,device float *v,constant uint &fresh,
                            uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     uint ch=p.x*128+lane*4;
+#ifdef QWEN_STEP
+    p.y+=3;
+#endif
     float4 out;
     for(uint j=0;j<4;++j) {
         float4 a;
@@ -62,6 +67,9 @@ kernel void recurrent_conv(device const float *x,device const float4 *w,device c
         float z=dot(a,w[ch+j]);
         out[j]=z*logistic(z);
     }
+#ifdef QWEN_STEP
+    p.y-=3;
+#endif
     if(p.x<32) {
         out*=rsqrt(square_sum(out)+1.e-6f);
         *(device float4 *)((p.x<16 ? q : k)+p.y*2048+ch%2048)=out;
@@ -186,7 +194,7 @@ kernel void tap_rows(device const float4 *res,device float4 *taps,constant uint4
 // All text coordinates have the same position. IMRoPE rotates the first
 // 64 channels as two 32-channel halves, leaving the rest unchanged.
 kernel void qsa_rope(device float *x,device const float *gamma,device float *y,
-                     constant uint4 &shape,uint2 p [[threadgroup_position_in_grid]],
+                     constant uint4 &shape,constant uint &base,uint2 p [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_simdgroup]]) {
     uint d=shape.x;
     x+=(p.y*shape.y+p.x)*shape.z;
@@ -194,16 +202,13 @@ kernel void qsa_rope(device float *x,device const float *gamma,device float *y,
     float s=0;
     for(uint j=lane;j<d;j+=32) s+=x[j]*x[j];
     s=rsqrt(simd_sum(s)/float(d)+1.e-6f);
-    float angle=float(p.y*shape.w)*pow(1.e7f,-float(lane)/32.f);
+    float angle=float(base+p.y*shape.w)*pow(1.e7f,-float(lane)/32.f);
     float a=x[lane]*s*gamma[lane],b=x[lane+32]*s*gamma[lane+32];
     y[lane]=a*cos(angle)-b*sin(angle);
     y[lane+32]=a*sin(angle)+b*cos(angle);
     for(uint j=64+lane;j<d;j+=32) y[j]=x[j]*s*gamma[j];
 }
-kernel void qsa_cache(device const float *x,device QsaBlock *cache,device half *prompt,
-                      uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
-    float v=x[row*32+lane];
-    prompt[row*32+lane]=half(v);
+inline void qsa_append(float v,device QsaBlock *cache,uint row,uint lane) {
     // Retain each block's length, and choose the direction with the
     // lowest squared reconstruction error after rounding the stored scale.
     float peak=simd_max(abs(v)), norm=simd_sum(v*v);
@@ -220,6 +225,12 @@ kernel void qsa_cache(device const float *x,device QsaBlock *cache,device half *
     }
     if(!lane) cache[row].d=half(scale);
     cache[row].x[lane]=char(code);
+}
+kernel void qsa_cache(device const float *x,device QsaBlock *cache,device half *prompt,
+                      uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    float v=x[row*32+lane];
+    prompt[row*32+lane]=half(v);
+    qsa_append(v,cache,row,lane);
 }
 kernel void qsa_gate(device float *y,device const float *full,uint i [[thread_position_in_grid]]) {
     y[i]*=logistic(full[i/256*512+256+i%256]);
