@@ -26,7 +26,15 @@ struct Buffer {
     mem: vk::DeviceMemory,
     size: u64,
 }
+/// Per-device immutable shader choices. Pipelines never cross device instances.
+#[derive(Default, Clone, Copy)]
+pub struct PackedOptions {
+    pub fp16_kv: bool,
+    pub fp16_prompt: bool,
+}
 struct Gpu {
+    options: PackedOptions,
+    supports_half: bool,
     _ctx: Context,
     device: Device,
     queue: vk::Queue,
@@ -46,7 +54,7 @@ struct Gpu {
     exportable: bool,
     cooperative: bool,
     buffers: Vec<Buffer>,
-    pipelines: HashMap<Op, vk::Pipeline>,
+    pipelines: HashMap<(Op, u32), vk::Pipeline>,
     emit_time: Duration,
     descriptors: HashMap<(usize, usize), vk::DescriptorSet>,
 }
@@ -191,11 +199,14 @@ impl Gpu {
             }
             let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
             let mut memory = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
+            let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+            let mut supports_half = false;
             let cooperative = width == 32 && supports(ash::khr::cooperative_matrix::NAME) && {
                 i.get_physical_device_features2(
                     p,
                     &mut vk::PhysicalDeviceFeatures2::default()
                         .push_next(&mut matrix)
+                        .push_next(&mut half)
                         .push_next(&mut memory),
                 );
                 let mut props = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
@@ -203,19 +214,27 @@ impl Gpu {
                     p,
                     &mut vk::PhysicalDeviceProperties2::default().push_next(&mut props),
                 );
+                let extension = ash::khr::cooperative_matrix::Instance::new(&ctx._loader, i);
+                let tuples = extension.get_physical_device_cooperative_matrix_properties(p)?;
+                let matches = |input| {
+                    tuples.iter().any(|m| {
+                        m.scope == vk::ScopeKHR::SUBGROUP
+                            && [m.m_size, m.n_size, m.k_size] == [8; 3]
+                            && [m.a_type, m.b_type, m.c_type, m.result_type]
+                                == [
+                                    input,
+                                    input,
+                                    vk::ComponentTypeKHR::FLOAT32,
+                                    vk::ComponentTypeKHR::FLOAT32,
+                                ]
+                            && m.saturating_accumulation == 0
+                    })
+                };
+                supports_half = half.shader_float16 != 0 && matches(vk::ComponentTypeKHR::FLOAT16);
                 matrix.cooperative_matrix != 0
                     && memory.vulkan_memory_model != 0
                     && props.cooperative_matrix_supported_stages.contains(STAGE)
-                    && ash::khr::cooperative_matrix::Instance::new(&ctx._loader, i)
-                        .get_physical_device_cooperative_matrix_properties(p)?
-                        .iter()
-                        .any(|m| {
-                            m.scope == vk::ScopeKHR::SUBGROUP
-                                && [m.m_size, m.n_size, m.k_size] == [8; 3]
-                                && [m.a_type, m.b_type, m.c_type, m.result_type]
-                                    == [vk::ComponentTypeKHR::FLOAT32; 4]
-                                && m.saturating_accumulation == 0
-                        })
+                    && matches(vk::ComponentTypeKHR::FLOAT32)
             };
             let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
             let mut matrix =
@@ -226,9 +245,16 @@ impl Gpu {
                 extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
                 info = info.push_next(&mut matrix).push_next(&mut memory);
             }
+            let mut fp16 =
+                vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
+            if cooperative && supports_half {
+                info = info.push_next(&mut fp16);
+            }
             let device = i.create_device(p, &info.enabled_extension_names(&extensions), None)?;
             let queue = device.get_device_queue(family, 0);
             let mut g = Self {
+                options: Default::default(),
+                supports_half: cooperative && supports_half,
                 queries: Default::default(),
                 period: f64::from(i.get_physical_device_properties(p).limits.timestamp_period),
                 timestamp_bits: i.get_physical_device_queue_family_properties(p)[family as usize]
@@ -387,12 +413,18 @@ impl Gpu {
         }
         Ok(index)
     }
-    fn pipeline(&mut self, op: Op) -> Result<vk::Pipeline> {
-        if let Some(&p) = self.pipelines.get(&op) {
+    fn pipeline(&mut self, op: Op, rows: u32) -> Result<vk::Pipeline> {
+        if let Some(&p) = self.pipelines.get(&(op, rows)) {
             return Ok(p);
         }
         let start = Instant::now();
-        let code = emit(op, self.width);
+        let code = emit(
+            op,
+            self.width,
+            self.options.fp16_kv,
+            self.options.fp16_prompt,
+            rows,
+        );
         self.emit_time += start.elapsed();
         // SAFETY: generated compute modules use this exact four-binding ABI.
         unsafe {
@@ -410,7 +442,7 @@ impl Gpu {
             let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
             d.destroy_shader_module(module, None);
             let p = result.map_err(|(_, e)| e)?[0];
-            self.pipelines.insert(op, p);
+            self.pipelines.insert((op, rows), p);
             Ok(p)
         }
     }
@@ -887,14 +919,17 @@ impl Resident {
     /// With compact enabled, routed MiniCPM5 Q4_K codes are rounded to
     /// three-bit midpoints. This changes weights and is only for diagnostics.
     pub fn open(file: &gguf::Gguf, budget: u64, compact: bool) -> Result<Self> {
-        Self::build(file, budget, compact, false, None)
+        Self::build(file, budget, compact, false, None, Default::default())
     }
     /// Lossless, word-aligned 212-byte Q6_K blocks for Nanbeige.
     pub fn packed(file: &gguf::Gguf, budget: u64) -> Result<Self> {
+        Self::packed_with(file, budget, Default::default())
+    }
+    pub fn packed_with(file: &gguf::Gguf, budget: u64, options: PackedOptions) -> Result<Self> {
         if file.header.architecture() != Some("nanbeige") {
             return Err("packed requires Nanbeige".into());
         }
-        Self::build(file, budget, false, true, None)
+        Self::build(file, budget, false, true, None, options)
     }
     pub fn streamed(file: gguf::Gguf, budget: u64) -> Result<Self> {
         if file.header.architecture() != Some("minicpm5_moe") {
@@ -907,6 +942,7 @@ impl Resident {
             false,
             false,
             Some(&mut stream),
+            Default::default(),
         )?;
         target.stream = Some((file, stream));
         Ok(target)
@@ -917,6 +953,7 @@ impl Resident {
         compact: bool,
         triples: bool,
         mut stream: Option<&mut Streaming>,
+        options: PackedOptions,
     ) -> Result<Self> {
         let mini = match file.header.architecture() {
             Some("minicpm5_moe") => true,
@@ -984,6 +1021,10 @@ impl Resident {
         }
 
         let mut gpu = Gpu::new(budget)?;
+        if options.fp16_prompt && !gpu.supports_half {
+            return Err("missing subgroup FP16 x FP16 -> FP32 8x8x8".into());
+        }
+        gpu.options = options;
         // Preflight before touching gigabytes of mapped pages. Actual Vulkan
         // allocation requirements (including alignment) are charged again
         // against the original budget as each buffer is created.
@@ -993,7 +1034,7 @@ impl Resident {
             vocab * VERIFY
         };
         let scratch = u64::from(LOGITS + tail) * 4;
-        let cache = u64::from(layers * kv * 256 * CTX) * 4;
+        let cache = u64::from(layers * kv * 256 * CTX) * if options.fp16_kv { 2 } else { 4 };
         let mut staged = HashMap::new();
         let needed = file
             .header
@@ -1116,7 +1157,8 @@ impl Resident {
     /// Optional numerical ablation on the empty Nanbeige target. Round
     /// activations and/or attention operands before the FP32 GPU dots.
     pub fn round_inputs(&mut self, activations: bool, attention: bool) -> Result<()> {
-        if self.vocab != 166144
+        if self.gpu.options.fp16_kv
+            || self.vocab != 166144
             || self.gpu.width != 32
             || self.submits != 0
             || self.profile
@@ -1176,6 +1218,17 @@ impl Resident {
     /// Append one causal batch. Score every row for verification, only the
     /// final row for prefill. Call truncate to discard a provisional suffix.
     pub fn forward(&mut self, tokens: &[u32], all: bool) -> Result<Vec<f32>> {
+        self.run(tokens, all, false)
+    }
+    /// Greedy step and verify use the very same row kernels, including the head.
+    /// Weights can be shared across independent folds. Prompt-only tiles can reassociate FP32 sums.
+    pub fn greedy(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if self.vocab != 166144 {
+            return Err("expected Nanbeige".into());
+        }
+        self.run(tokens, true, true)
+    }
+    fn run(&mut self, tokens: &[u32], all: bool, greedy: bool) -> Result<Vec<f32>> {
         if self.failed
             || tokens.is_empty()
             || tokens.len() > (CTX - self.len) as usize
@@ -1339,13 +1392,16 @@ impl Resident {
                             }
                             let batch = count - skip;
                             let packed = matches!(*fmt, VECTOR | TRIPLES | EIGHT);
-                            *cooperative = g.cooperative
+                            *cooperative = !greedy
+                                && g.cooperative
                                 && !routed
                                 && batch.is_multiple_of(8)
                                 && (packed || matches!(*fmt, 12 | 14));
                             // Paired gate/up has twice the live accumulators. A 64-row
                             // pair spills on G14G and exceeds the shared epilogue.
-                            *tile = if *cooperative && batch.is_multiple_of(64) && !*pair {
+                            *tile = if greedy {
+                                1
+                            } else if *cooperative && batch.is_multiple_of(64) && !*pair {
                                 64
                             } else if *cooperative && batch.is_multiple_of(32) {
                                 32
@@ -1387,7 +1443,7 @@ impl Resident {
                         }
                         Op::Rope { heads, .. } => (*heads * 64 / g.width, count, 1),
                         Op::Attend { heads, kv, gated }
-                            if g.width == 32 && count.is_multiple_of(4) =>
+                            if !greedy && g.width == 32 && count.is_multiple_of(4) =>
                         {
                             let grid = (*heads, count / 4, 1);
                             op = Op::Flash {
@@ -1400,7 +1456,22 @@ impl Resident {
                         Op::Flash { .. } => unreachable!(),
                         Op::Attend { heads, .. } => (*heads, count, 1),
                     };
-                    let pipe = g.pipeline(op)?;
+                    // Group independent row folds only for the packed decode shader.
+                    // A ragged width can always use the one-row oracle.
+                    let group = if greedy
+                        && matches!(
+                            op,
+                            Op::Mat {
+                                fmt: VECTOR | TRIPLES | EIGHT,
+                                ..
+                            }
+                        ) {
+                        1 << ny.trailing_zeros().min(2)
+                    } else {
+                        1
+                    };
+                    let ny = ny / group;
+                    let pipe = g.pipeline(op, group)?;
                     let args = [self.len + start, skip, pass.kv];
                     let bytes = std::slice::from_raw_parts(args.as_ptr().cast(), 12);
                     // Q, K, V and the optional attention gate consume the
@@ -1677,6 +1748,106 @@ mod tests {
 
     #[test]
     #[ignore = "requires SIMT32 Vulkan"]
+    fn half_cooperative() -> Result<()> {
+        check_one_hot(true)
+    }
+    #[test]
+    #[ignore = "requires SIMT32 Vulkan"]
+    fn half_kv_rewind_and_last_pair() -> Result<()> {
+        // One layer plus guard words. Adjacent channels have opposite signs
+        // so swapped halves and a missing upper half both fail.
+        const D: usize = 8 * 128;
+        let mut gpu = Gpu::new(256 << 20)?;
+        gpu.options.fp16_kv = true;
+        gpu.alloc(u64::from(LOGITS + 1) * 4, None)?;
+        let plane = CTX as usize * D;
+        let mut cache = vec![0u8; 4 * plane + 8];
+        cache[4 * plane..].fill(0xa5);
+        gpu.alloc(cache.len() as u64, Some(&cache))?;
+        let dummy = gpu.alloc(4, None)?;
+        let mut model = projection(gpu, dummy, dummy, 0, 32, 1)?;
+        let set = model.gpu.descriptor(dummy, dummy)?;
+        model.passes = vec![
+            Pass {
+                op: Op::Rope {
+                    heads: 8,
+                    kv: 8,
+                    base: 120e6f32.to_bits(),
+                    neox: false,
+                },
+                set,
+                kv: 0,
+            },
+            Pass {
+                op: Op::Attend {
+                    heads: 8,
+                    kv: 8,
+                    gated: false,
+                },
+                set,
+                kv: 0,
+            },
+        ];
+        // Four prompt rows use Flash. Overwrite the last two via Attend,
+        // then exercise the end of the physical cache with a zero prefix.
+        for (start, count, greedy) in [(0, 4, false), (2, 2, true), (CTX - 4, 4, false)] {
+            model.len = start;
+            // SAFETY: the dedicated coherent scratch is idle. Q/K/V each
+            // hold at least four rows of D floats. LOGITS has one sentinel.
+            unsafe {
+                let g = &model.gpu;
+                let b = &g.buffers[0];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<f32>();
+                p.add(Q as usize).write_bytes(0, 4 * D);
+                p.add(K as usize).write_bytes(0, 4 * D);
+                p.add(K as usize).write(1.);
+                for i in 0..4 * D {
+                    let v = (1 + i / D) as f32;
+                    p.add(V as usize + i).write(if i % 2 == 0 { v } else { -v });
+                }
+                p.add(LOGITS as usize).write(1.);
+                g.device.unmap_memory(b.mem);
+            }
+            model.run(&[0; 4][..count], false, greedy)?;
+            // SAFETY: the host barrier and fence completed. Read only the
+            // active A rows and the exact allocated KV arena including guards.
+            unsafe {
+                let g = &model.gpu;
+                let b = &g.buffers[0];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<f32>();
+                let last = p.add(A as usize + count * D - 1).read();
+                g.device.unmap_memory(b.mem);
+                // Zero queries yield the uniform causal mean. Rewind replaces
+                // 3,4 by 1,2. The final four rows add 10 to that retained 6.
+                let expected = match start {
+                    0 => -2.5,
+                    2 => -1.5,
+                    _ => -16. / CTX as f32,
+                };
+                assert!((last - expected).abs() < 1e-6);
+                let b = &g.buffers[1];
+                let p = g
+                    .device
+                    .map_memory(b.mem, 0, b.size, vk::MemoryMapFlags::empty())?
+                    .cast::<u8>();
+                std::ptr::copy_nonoverlapping(p, cache.as_mut_ptr(), cache.len());
+                g.device.unmap_memory(b.mem);
+            }
+            assert_eq!(&cache[..4], &[0, 0x3c, 0, 0]);
+            assert_eq!(&cache[4 * plane..], &[0xa5; 8]);
+        }
+        assert_eq!(&cache[4 * plane - 4..4 * plane], &[0, 0x44, 0, 0xc4]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan"]
     fn packed_kv_and_causal_tiles() -> Result<()> {
         // Two heads with opposite signs catch head/plane swaps. Zero
         // queries give a uniform causal distribution over the V ramp.
@@ -1895,12 +2066,19 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan subgroup FP32 8x8x8 cooperative matrices"]
     fn native_strips_match_one_hot_products() -> Result<()> {
+        check_one_hot(false)
+    }
+    fn check_one_hot(half: bool) -> Result<()> {
         // Two consecutive blocks exercise both alignments of 210-byte Q6_K.
         // Every output column carries a different code pattern.
         const D: usize = 512;
         for fmt in [12, 14] {
             let mut gpu = Gpu::new(512 << 20)?;
             assert!(gpu.cooperative);
+            if half {
+                assert!(gpu.supports_half);
+                gpu.options.fp16_prompt = true;
+            }
             gpu.alloc(4 * (LOGITS as u64 + D as u64 * BATCH as u64), None)?;
             gpu.alloc(4, None)?;
             let identity: Vec<_> = (0..D * D)
@@ -1944,7 +2122,17 @@ mod tests {
                 for (tokens, want) in ids.chunks(rows).zip(expected.chunks(rows * D)) {
                     let got = model.forward(tokens, true)?;
                     for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
-                        assert_eq!(a, b, "fmt={fmt} rows={rows} start={} index={i}", tokens[0]);
+                        // Half operands round larger Q6_K integers at the fragment boundary.
+                        let expected = if half && rows > 1 && b.abs() > 2048. {
+                            (b / 2.).round_ties_even() * 2.
+                        } else {
+                            b
+                        };
+                        assert_eq!(
+                            a, expected,
+                            "fmt={fmt} rows={rows} start={} index={i}",
+                            tokens[0]
+                        );
                     }
                 }
             }
