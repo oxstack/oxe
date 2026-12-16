@@ -1224,3 +1224,116 @@ async fn state_cache_status_survives_poisoned_worker_and_busy_gate() {
     let (c, _) = r.expect("GET /state-cache blocked on the persist gate");
     assert_eq!(c, 409);
 }
+
+#[test]
+fn agent_restart_prices_turn_against_live_and_public_anchor() {
+    let dir = tmp("agent-price");
+    let mut prompt = toks(1536, 15);
+    let mut p = params("workspace-a");
+    p.first_user = Some(BLOCK);
+    p.msg_starts = vec![BLOCK, 1024];
+    p.tool_starts = vec![1024];
+    let prefix = || {
+        crate::prefix_store::PrefixStore::open(&dir.join("public"), "test-id".into(), 1 << 24, 64)
+            .unwrap()
+    };
+    {
+        let mut w = worker(&dir);
+        w.engine.prefill(&prompt[..BLOCK]).unwrap();
+        let mut ps = prefix();
+        ps.save_stream(&prompt[..BLOCK], &mut |out| {
+            w.engine.save_state(out).map_err(|e| e.0)
+        })
+        .unwrap();
+        w.engine.prefill(&prompt[BLOCK..1024]).unwrap();
+        w.cache.adopt(&prompt[..1024], true);
+        w.cache
+            .checkpoint_with(&mut w.engine, crate::cache::PRIO_TURN, true)
+            .unwrap();
+        w.engine.prefill(&prompt[1024..]).unwrap();
+        w.cache.appended(&prompt[1024..]);
+        w.last_first_user = p.first_user;
+        assert_eq!(
+            w.persist(p.session.as_deref(), PersistMode::Reply, None)
+                .head,
+            Some(1536)
+        );
+    }
+    prompt[1024] ^= 7;
+    for (live, bps, want, src) in [
+        (0, 1.0, BLOCK, "store"),
+        (768, 1.0, 768, "live"),
+        (768, 1e12, 1024, "state"),
+    ] {
+        let mut w = worker(&dir);
+        w.store = Some(prefix());
+        w.restore_bps = (bps, 1e12);
+        if live > 0 {
+            w.engine.prefill(&prompt[..live]).unwrap();
+            w.cache.adopt(&prompt[..live], true);
+        }
+        let result = gen(&mut w, &prompt, &p);
+        assert_eq!((result.timings.cache_n, w.cache.last_src), (want, src));
+        assert_eq!(w.restores, u64::from(src != "live"));
+        assert!(w.engine.tokens.starts_with(&prompt));
+        let ps = w.store.as_mut().unwrap();
+        ps.flush();
+        assert_eq!(ps.n_entries(), 1);
+        assert_eq!(ps.best(&prompt, prompt.len()), Some(BLOCK));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn alternating_agent_branches_clamp_taint_in_ram_and_after_restart() {
+    let dir = tmp("agent-alternation");
+    let mut w = worker(&dir);
+    w.cache.park_budget = 1 << 24;
+    w.cache.park_min = 1;
+    w.park_write = false;
+    w.cache
+        .set_radix_identity(w.states.as_ref().unwrap().ident.hash.clone());
+    use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+    let store = Arc::new(WorkspaceSamStore::with_limits(true, 4, 4096));
+    let scope_a = WorkspaceSamScope::new(WorkspaceSamKey::new(1, "workspace-a"), store.clone());
+    let scope_b = WorkspaceSamScope::new(WorkspaceSamKey::new(2, "workspace-b"), store);
+    let mut a = toks(1300, 1);
+    a[500..508].copy_from_slice(&[253, 252, 251, 252, 253, 251, 252, 253]);
+    let b = toks(1300, 2);
+    let mut p = params("workspace-a");
+    p.sam_scope = Some(scope_a.clone());
+    p.msg_starts = vec![BLOCK, 768, 1024];
+    p.tool_starts = vec![768];
+    w.engine.prefill(&a[..768]).unwrap();
+    w.cache.adopt(&a[..768], true);
+    w.cache
+        .checkpoint_with(&mut w.engine, crate::cache::PRIO_TURN, true)
+        .unwrap();
+    w.engine.prefill(&a[768..1024]).unwrap();
+    w.cache.appended(&a[768..1024]);
+    w.cache.mark_fast_taint(800);
+    w.last_first_user = p.first_user;
+    assert_eq!(
+        w.persist(p.session.as_deref(), PersistMode::Reply, None)
+            .head,
+        Some(768)
+    );
+    let mut other = p.clone();
+    other.session = Some("workspace-b".into());
+    other.sam_scope = Some(scope_b.clone());
+    assert!(gen(&mut w, &b, &other).timings.cache_n <= BLOCK);
+    assert!(w.engine.tokens.starts_with(&b));
+    let r = gen(&mut w, &a, &p);
+    assert_eq!((r.timings.cache_n, r.timings.resume_src), (768, "ram"));
+    assert!(w.engine.tokens.starts_with(&a));
+    drop(w);
+    let mut restarted = worker(&dir);
+    let r = gen(&mut restarted, &a, &p);
+    assert_eq!((r.timings.cache_n, r.timings.resume_src), (768, "disk"));
+    assert!(restarted.engine.tokens.starts_with(&a));
+    let mut draft = vec![];
+    assert!(scope_a.try_draft_min_avail(&a[500..508], 8, 4, 15, &mut draft));
+    assert_eq!(draft, &a[508..523]);
+    assert!(!scope_b.try_draft_min_avail(&a[500..508], 8, 4, 15, &mut draft));
+    std::fs::remove_dir_all(dir).unwrap();
+}
