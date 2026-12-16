@@ -1,7 +1,7 @@
 //! Minimal protobuf writer for Core ML Model.proto and MIL.proto. All names,
 //! ranks and operations are fixed here. Only validated dimensions and weights
 //! come from callers. NCHW width is the independent token axis.
-use super::f16;
+use super::{f16, macos::Precision};
 
 type Bytes = Vec<u8>;
 fn var(mut n: usize) -> Bytes {
@@ -63,7 +63,13 @@ fn feature(name: &str, c: usize, m: usize) -> Bytes {
     [field(1, name), field(3, field(5, array))].concat()
 }
 
-pub(super) fn model(m: usize, k: usize, n: usize, weights: &[&[f16]], w8: bool) -> Bytes {
+pub(super) fn model(
+    m: usize,
+    k: usize,
+    n: usize,
+    weights: &[&[f16]],
+    precision: Precision,
+) -> Bytes {
     let mut block = field(2, "y");
     for (name, dtype, dims, data) in [
         ("groups", 23, &[][..], &[1][..]),
@@ -88,36 +94,73 @@ pub(super) fn model(m: usize, k: usize, n: usize, weights: &[&[f16]], w8: bool) 
         let (a, b) = if i == 2 { (n, k) } else { (k, n) };
         let dims = [b, a, 1, 1];
         let name = ["wg", "wu", "wd"][i];
-        let constant = if w8 {
-            let max = w.iter().map(|x| x.to_f32().abs()).fold(0f32, f32::max);
-            let scale = f16::from_f32((max / 127.).max(f16::MIN_POSITIVE.to_f32()));
-            let q: Vec<u8> = w
-                .iter()
-                .map(|x| (x.to_f32() / scale.to_f32()).round().clamp(-127., 127.) as i8 as u8)
-                .collect();
-            op(
-                "constexpr_affine_dequantize",
-                name,
-                &dims,
-                &[],
-                [
-                    entry(5, "quantized_data", val(21, &dims, &q)),
-                    entry(5, "zero_point", val(21, &[], &[0])),
-                    entry(5, "scale", val(10, &[], &scale.to_le_bytes())),
-                    entry(5, "axis", val(23, &[], &[0])),
-                ]
-                .concat(),
-            )
-        } else {
-            let data: Vec<_> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
-            op(
-                "const",
-                name,
-                &dims,
-                &[],
-                entry(5, "val", val(10, &dims, &data)),
-            )
-        };
+        let constant =
+            if precision == Precision::Palette4 {
+                // CoreML6 packs the first index into the low nibble.
+                let peak = w.iter().map(|v| v.to_f32().abs()).fold(0., f32::max);
+                let step = (peak / 7.5).max(f32::MIN_POSITIVE);
+                let lut: Vec<_> = (0..16)
+                    .flat_map(|i| {
+                        f16::from_f32(((i as f32 - 7.5) * step).clamp(-peak, peak)).to_le_bytes()
+                    })
+                    .collect();
+                let index = |x: f16| (x.to_f32() / step + 7.5).round().clamp(0., 15.) as u8;
+                let packed: Vec<_> = w
+                    .chunks(2)
+                    .map(|pair| index(pair[0]) | pair.get(1).copied().map_or(0, index) << 4)
+                    .collect();
+                let shape: Vec<_> = dims
+                    .into_iter()
+                    .flat_map(|d| (d as u32).to_le_bytes())
+                    .collect();
+                op(
+                    "constexpr_lut_to_dense",
+                    name,
+                    &dims,
+                    &[],
+                    [
+                        entry(5, "indices", val(31, &[packed.len()], &packed)),
+                        entry(5, "lut", val(10, &[16], &lut)),
+                        entry(5, "shape", val(33, &[4], &shape)),
+                    ]
+                    .concat(),
+                )
+            } else if matches!(precision, Precision::W8 | Precision::Channel8) {
+                let channel = precision == Precision::Channel8;
+                let mut scales = Vec::new();
+                let mut q = Vec::with_capacity(w.len());
+                for row in w.chunks(if channel { a } else { w.len() }) {
+                    let max = row.iter().map(|x| x.to_f32().abs()).fold(0f32, f32::max);
+                    let scale = f16::from_f32((max / 127.).max(f16::MIN_POSITIVE.to_f32()));
+                    scales.extend(scale.to_le_bytes());
+                    q.extend(row.iter().map(|x| {
+                        (x.to_f32() / scale.to_f32()).round().clamp(-127., 127.) as i8 as u8
+                    }));
+                }
+                let sd = if channel { &[b][..] } else { &[] };
+                op(
+                    "constexpr_affine_dequantize",
+                    name,
+                    &dims,
+                    &[],
+                    [
+                        entry(5, "quantized_data", val(21, &dims, &q)),
+                        entry(5, "zero_point", val(21, sd, &vec![0; scales.len() / 2])),
+                        entry(5, "scale", val(10, sd, &scales)),
+                        entry(5, "axis", val(23, &[], &[0])),
+                    ]
+                    .concat(),
+                )
+            } else {
+                let data: Vec<_> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+                op(
+                    "const",
+                    name,
+                    &dims,
+                    &[],
+                    entry(5, "val", val(10, &dims, &data)),
+                )
+            };
         block.extend(constant);
         let dst = if weights.len() == 1 {
             "y"
