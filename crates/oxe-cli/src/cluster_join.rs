@@ -144,6 +144,7 @@ pub(super) async fn run(
     let mut registered = false;
     let mut renew = false;
     let mut backoff = 1;
+    let mut last_status = "";
     loop {
         let healthy = get(&local, "/health")
             .await
@@ -181,6 +182,19 @@ pub(super) async fn run(
                 delay
             }
         };
+        // A live agent may still be retrying registration. Report transitions
+        // without printing credentials, request bodies or per-heartbeat logs.
+        let status = if !healthy {
+            "local unavailable"
+        } else if renew {
+            "connected"
+        } else {
+            "retrying"
+        };
+        if status != last_status {
+            eprintln!("oxe cluster membership: {status}");
+            last_status = status;
+        }
         tokio::select! {
             _ = term.recv() => break,
             _ = interrupt.recv() => break,

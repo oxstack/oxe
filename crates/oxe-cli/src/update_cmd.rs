@@ -22,7 +22,8 @@ A successful --channel switch is saved, even when switching to an older release.
 Provenance requires a release bundle and gh attestation verify by default.
 Only use a trusted mirror. SHA256SUMS is always required.";
 
-const CHANNEL_FILE: &str = "lib/oxe/update-channel";
+#[path = "update_path.rs"]
+mod update_path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channel {
@@ -40,7 +41,10 @@ impl Channel {
     }
 
     fn saved(prefix: &Path) -> Result<Self> {
-        match File::open(prefix.join(CHANNEL_FILE)) {
+        match File::open(update_path::read_path(
+            update_path::channel_file()?,
+            || Ok(prefix.to_owned()),
+        )?) {
             Ok(file) => {
                 let mut value = String::new();
                 file.take(32).read_to_string(&mut value)?;
@@ -533,22 +537,11 @@ fn install(
     restart: Option<&str>,
     save: Option<Channel>,
 ) -> Result<()> {
-    let mut names = if files.is_empty() {
+    let names = if files.is_empty() {
         Vec::new()
     } else {
         stage_layout(prefix, stage, files, tag)?
     };
-    if let Some(channel) = save {
-        fs::create_dir_all(stage.join("lib/oxe"))?;
-        fs::write(
-            stage.join(CHANNEL_FILE),
-            match channel {
-                Channel::Stable => "stable\n",
-                Channel::Dev => "dev\n",
-            },
-        )?;
-        names.push(CHANNEL_FILE.to_owned());
-    }
     let mut changed = Vec::new();
     let mut attempted = false;
     let result = (|| -> Result<()> {
@@ -591,6 +584,12 @@ fn install(
             service::restart()?;
             healthy(url)?;
         }
+        if let Some(channel) = save {
+            update_path::write_channel(
+                &update_path::channel_file()?,
+                matches!(channel, Channel::Dev),
+            )?;
+        }
         Ok(())
     })();
     if let Err(error) = result {
@@ -615,24 +614,6 @@ fn install(
         return Err(format!("{error}, rolled back").into());
     }
     Ok(())
-}
-
-fn default_prefix() -> Result<PathBuf> {
-    let exe = env::current_exe()?;
-    let dir = exe.parent().ok_or("no executable directory")?;
-    // install.sh resolves bin/oxe to lib/oxe/vX.Y.Z/oxe.
-    if dir.parent().is_some_and(|p| p.ends_with("lib/oxe"))
-        && dir
-            .file_name()
-            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"v"))
-    {
-        return Ok(dir
-            .ancestors()
-            .nth(3)
-            .ok_or("invalid install directory")?
-            .into());
-    }
-    Ok(dir.parent().ok_or("missing prefix")?.into())
 }
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -683,9 +664,11 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         eprintln!("Warning: trusting a custom release source for downloads and checksums");
     }
+    let exe = env::current_exe()?;
+    let bundled = prefix.is_none() && exe.ends_with("OXE Arcade.app/Contents/MacOS/oxe");
     let prefix = match prefix {
         Some(p) => p,
-        None => default_prefix()?,
+        None => update_path::prefix(&exe)?,
     };
     let platform = match env::consts::OS {
         "linux" => "linux",
@@ -748,6 +731,9 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     if check || (!force && equal && selection.is_none()) {
         return Ok(());
+    }
+    if bundled && (force || !equal) {
+        return Err("Update the bundled oxe in OXE Arcade Settings → Updates".into());
     }
     if !update && !equal && !force {
         return Err("downgrade requires --force".into());
