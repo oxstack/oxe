@@ -8,13 +8,12 @@ const BUCKETS: usize = 4096;
 const WIDTH: usize = 4;
 
 #[derive(Default)]
-pub(crate) struct Lexicon(Vec<u32>);
+pub(crate) struct Lexicon(Vec<u32>, Vec<slots::Piece>);
+mod slots;
 
 impl Lexicon {
     pub(crate) fn from_tokenizer(tok: &tokenizer::Tokenizer) -> Self {
-        if !super::workspace_sam_enabled_from_env()
-            || model::dflash::horizon::TreeMode::from_env() == model::dflash::horizon::TreeMode::Off
-        {
+        if !super::workspace_sam_enabled_from_env() {
             return Self::default();
         }
         Self::build(tok)
@@ -28,6 +27,7 @@ impl Lexicon {
             (0..tok.n_vocab())
                 .map(|i| fingerprint(&tok.piece(i as u32, false)))
                 .collect(),
+            slots::build(tok),
         )
     }
 
@@ -116,6 +116,12 @@ impl CompactSam {
     fn fusion(&mut self, lex: &Lexicon, tail: &[u32], depth: usize) -> Vec<(usize, Vec<u32>)> {
         let mut hints = self.query_tree_branches(tail, 4, 2, depth);
         if hints.len() == 2 || lex.0.is_empty() || tail.is_empty() || depth == 0 {
+            return hints;
+        }
+        if let Some(hint) = self.slot(lex, tail, depth.min(15)) {
+            if !hints.iter().any(|(_, h)| h == &hint.1) {
+                hints.push(hint);
+            }
             return hints;
         }
         self.context.update(lex, &self.tokens);
@@ -208,6 +214,7 @@ mod tests {
             ]
             .map(|p| fingerprint(p.as_bytes()))
             .to_vec(),
+            Vec::new(),
         );
         let mut s = CompactSam::new(16);
         s.observe_stream(&[0, 1, 2, 3], true);
@@ -234,6 +241,7 @@ mod tests {
             ["value", ")", ";", "\n", "next", "renamed"]
                 .map(|p| fingerprint(p.as_bytes()))
                 .to_vec(),
+            Vec::new(),
         );
         let mut s = CompactSam::new(32);
         s.observe_tokens(&[0, 1, 2, 3, 4]);

@@ -82,7 +82,10 @@ fn replay(tokenizer: Option<&tokenizer::Tokenizer>) {
         let prior = tokens(history);
         let prompt = tokens(prompt);
         let target = tokens(answer);
-        let fallback = Lexicon(pieces.iter().map(|s| fingerprint(s.as_bytes())).collect());
+        let fallback = Lexicon(
+            pieces.iter().map(|s| fingerprint(s.as_bytes())).collect(),
+            Vec::new(),
+        );
         let lex = vocab.as_ref().unwrap_or(&fallback);
         for v2 in [false, true] {
             let mut workspace = CompactSam::default();

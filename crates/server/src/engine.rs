@@ -336,6 +336,19 @@ pub trait Engine: Send + 'static {
         Ok(None)
     }
 
+    /// Engines with stochastic drafts need the request RNG before verification.
+    #[expect(clippy::type_complexity)]
+    fn sample_verified_tree(
+        &mut self,
+        token: u32,
+        retain: bool,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        self.decode_sampled_tree(token, retain, &mut |_, row, draft| {
+            sampler.tree_draw(row, draft)
+        })
+    }
+
     /// Exact Leviathan speculation for `temperature > 0`: append `token` and `k` drafted tokens
     /// `extra`, returning `(extra, rows, draft_probs)` where `rows.len() == extra.len() + 1` are
     /// target logit rows and `draft_probs[i]` is the normalized draft probability distribution
