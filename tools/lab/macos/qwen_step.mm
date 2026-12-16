@@ -8,7 +8,10 @@
 #include <cstdio>
 #include <cstring>
 
-int main() {
+int main(int argc,char **argv) {
+    // Compare the production four-column grid to a single register tile.
+    bool wide=argc==2 && !strcmp(argv[1],"--tile8");
+    if(argc!=1 && !wide) return 1;
     @autoreleasepool {
         const char *src=
 #include "step_source.h"
@@ -23,15 +26,13 @@ kernel void lab_four(device const uchar *w,device const float4 *x,device float *
     for(uint i=lane;i<512;i+=32) {
         uint k=i*4;
         float4 a;
-        if(Q==0 || Q==1) {
-            auto b=w+(row*64+k/32)*18;
-            float scale=*((device const half *)b);
-            constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
-            for(uint r=0;r<4;++r) {
-                int code=(b[2+k%16+r]>>(k%32/16*4))&15;
-                a[r]=float(half(scale*(Q==0 ? code-8 : int(lut[code]))));
-            }
-        } else a=float4(unpack4(w,Q,row,k,2048));
+        auto b=w+(row*64+k/32)*18;
+        float scale=*((device const half *)b);
+        constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+        for(uint r=0;r<4;++r) {
+            int code=(b[2+k%16+r]>>(k%32/16*4))&15;
+            a[r]=float(half(scale*(Q==0 ? code-8 : int(lut[code]))));
+        }
         for(uint t=0;t<dims.z;++t) sums[t]+=dot(a,x[t*512+i]);
     }
     for(uint t=0;t<dims.z;++t) {
@@ -40,7 +41,11 @@ kernel void lab_four(device const uchar *w,device const float4 *x,device float *
     }
 }
 #define LAB(Q) template [[host_name("lab" #Q)]] kernel void lab_four<Q>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint,uint);
-LAB(0) LAB(1) LAB(4) LAB(5) LAB(6)
+LAB(0) LAB(1)
+#define PROJECTION(W,Q) template [[host_name("lab" #Q "_" #W)]] kernel void step_mm<W,Q>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
+PROJECTION(1,4) PROJECTION(4,4) PROJECTION(8,4)
+PROJECTION(1,5) PROJECTION(4,5) PROJECTION(8,5)
+#undef PROJECTION
 #undef LAB
 
 // Comparison paths only. All three change step_mm arithmetic.
@@ -127,13 +132,17 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                 bool split=[kind isEqual:@"split_k"];
                 bool shared=[kind isEqual:@"shared"],small=split || [kind isEqual:@"small"],head=[kind isEqual:@"mm6"];
                 bool matrix=[kind isEqual:@"short_panel"],integer=[kind isEqual:@"integer8"];
+                unsigned tile=wide ? rows : std::min(rows,4u);
                 NSString *name=lab || matrix || integer || split ? kind : routed ? [@"step_" stringByAppendingString:kind] :
-                    [NSString stringWithFormat:@"step_%@_%u",kind,rows];
+                    [NSString stringWithFormat:@"step_%@_%u",kind,tile];
+                bool packed=lab && ![kind isEqual:@"lab0"] && ![kind isEqual:@"lab1"];
+                if(packed) name=[NSString stringWithFormat:@"%@_%u",[kind isEqual:@"lab6"] ? @"step_mm6" : kind,tile];
                 auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
                 if(!pipe) { NSLog(@"%@",err); return 1; }
                 unsigned n=head ? 248320 : small || shared ? 512 : 8192;
                 unsigned dims[]={2048,n,rows,0};
-                unsigned channels=head ? 2 : small || shared ? 1 : rows<=4 ? 4 : 2;
+                unsigned headChannels=tile<=2 ? 8 : tile==4 ? 4 : 2;
+                unsigned channels=head ? headChannels : small || shared ? 1 : tile==8 ? 2 : 4;
                 unsigned gate=4096*([kind isEqual:@"expert23"] ? 140 : 144);
                 unsigned stride=routed ? (down ? 4096*176 : gate*2) : 0;
                 // Eight experts, each selected once by every input row.
@@ -145,7 +154,7 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                 }
                 unsigned bytes=routed ? stride*8 : head ? n*8*210 : n*64*34*(shared ? 2 : 1);
                 if(lab) {
-                    channels=1;
+                    channels=packed ? ([kind isEqual:@"lab6"] ? headChannels : tile==8 ? 2 : 8) : 1;
                     unsigned block=[kind isEqual:@"lab6"] ? 210 : [kind isEqual:@"lab5"] ? 176 : 144;
                     bytes=n*8*block;
                 }
@@ -174,6 +183,8 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                         } else if(shared) [enc setBytes:&rows length:4 atIndex:j];
                         else [enc setBytes:dims length:16 atIndex:j];
                         MTLSize grid=routed ? MTLSizeMake(down ? 1024 : 256,8,1) : MTLSizeMake(n/channels,1,1);
+                        if(!routed && !split && (!lab || packed))
+                            grid=MTLSizeMake((rows+tile-1)/tile,n/channels,1);
                         if(matrix || integer) grid=MTLSizeMake(matrix ? n/64 : n,1,1);
                         [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(matrix || split ? 128 : 32,1,1)];
                     }

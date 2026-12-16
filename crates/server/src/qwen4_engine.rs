@@ -3461,7 +3461,8 @@ impl Qwen4Engine {
             let window = false;
             let mut tag = qwen4_metal_tag(kv_v_q4, profile, mtp.is_some(), window);
             if metal_step_enabled() {
-                tag.push_str(":step-v1");
+                // Paired K stripes change the FP32 lane reduction order.
+                tag.push_str(":step-v2");
             }
             tag
         } else {
