@@ -759,7 +759,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const fg_ctx *ctx = bar ? static_cast<const fg_ctx *>(bar->tap_ctx) : nullptr;
     if (ctx && ctx->m && bar->layer_idx >= 0 && bar->layer_idx < N_LAYER &&
         ctx->m->layers[bar->layer_idx].ffn_gate_inp == w && ctx->m->ordered[bar->layer_idx] &&
-        nt >= 1 && nt <= 16 && embd == 2048 && n_exp == 256 &&
+        nt >= 1 && nt <= 25 && embd == 2048 && n_exp == 256 &&
         cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur)) {
         if (ith == 0 && !oxe_router_run(ctx->m->ordered[bar->layer_idx].get(),
                                       static_cast<const float *>(cur->data), logit, nt))
