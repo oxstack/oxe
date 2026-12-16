@@ -705,7 +705,7 @@ impl PromptLookup {
             return None;
         }
         let mut out = Vec::new();
-        let min_match = if self.hit_ewma >= 0.35 { 4 } else { 5 };
+        let min_match = if self.cooldown == 0 { 4 } else { 5 };
         if let Some(len) = sam.try_draft_with_match_len(anchor, min_match, 4, cap, &mut out) {
             // Short code fragments often diverge. Only widen linear copies on
             // long suffixes, and reserve the largest graph for proven streaks.
@@ -3098,7 +3098,7 @@ impl Qwen4Engine {
                     let h_dim = ctx.h_dim();
                     let d = spec_depth.clamp(1, 4);
                     eprintln!(
-                        "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab=16384)"
+                        "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab={})", qwen4exp::mtp_graph::QWEN4_DRAFT_VOCAB
                     );
                     Some(Qwen4Mtp::new(h_dim, d, d))
                 }
@@ -5517,7 +5517,7 @@ impl Qwen4Engine {
                 }
                 if i > 0 {
                     // Upper-bound check before paying for another serial blk.40 draft call.
-                    if cur_cum_p < MTP_CUM_PROB_FLOOR || (i == 1 && cur_cum_p < MTP_PROB_FLOOR) {
+                    if cur_cum_p < MTP_CUM_PROB_FLOOR {
                         break;
                     }
                     // If only one verify slot remains and a zero-draft-cost sibling already beats
@@ -5583,11 +5583,9 @@ impl Qwen4Engine {
                 let next_cum = cur_cum_p * p0_step;
                 let m_depth_ms = self.spec_cost.marginal_verify_ms(n_nodes, cur_n_eff, false);
                 let cur_rate = exp_tokens / exp_ms.max(1e-3);
-                // The root draft has already been paid for. Charge only the
-                // extra verify lane there, retaining the chain confidence
-                // floors before extending with another serial draft.
-                if next_cum < cur_rate * m_depth_ms
-                    || (i > 0 && (p0_step < MTP_PROB_FLOOR || next_cum < MTP_CUM_PROB_FLOOR))
+                if p0_step < MTP_PROB_FLOOR
+                    || next_cum < MTP_CUM_PROB_FLOOR
+                    || (i > 0 && next_cum < cur_rate * m_depth_ms)
                 {
                     break;
                 }
@@ -7087,8 +7085,9 @@ mod tests {
         lookup.native_sam = Some(model::dflash::SuffixAutomaton::new());
         lookup.extend(&(1..=40).collect::<Vec<_>>());
         lookup.extend(&[1, 2, 3]);
+        lookup.observe(4, 0);
         assert!(lookup.native_copy(43, 4, 24, None).is_none());
-        lookup.observe(4, 4);
+        lookup.cooldown = 0;
         assert_eq!(lookup.native_copy(43, 4, 24, None).unwrap(), [5, 6, 7, 8]);
         lookup.extend(&[4, 5, 6, 7]);
         assert_eq!(lookup.native_copy(47, 8, 24, None).unwrap().len(), 15);
