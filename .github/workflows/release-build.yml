@@ -34,7 +34,7 @@ jobs:
     name: oxe tarball (linux-aarch64)
     runs-on: ubuntu-24.04-arm
     container:
-      image: fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e
+      image: quay.io/fedora/fedora:44@sha256:aba5a404af21d03be18af10a706d40aebfb16a3cc21694f65e1909352f473016
     timeout-minutes: 360
     env:
       OXF_GGML_PROD: ${{ github.workspace }}/target/ggml-prod
