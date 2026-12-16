@@ -650,7 +650,10 @@ struct fg_ctx {
         char * p = (char *) mem;
         const int64_t hv = m->shape.value_heads;
         if (GdnPending::eligible(std::getenv("OXE_GDN_DELTA_REPLAY"), n_rec, hv, gdn_delta_replay))
-            deferred.reserve();
+        {
+            const char *wide = std::getenv("OXE_GDN_WIDE");
+            deferred.reserve(wide && !std::strcmp(wide, "1"));
+        }
         for (int il = 0; il < m->shape.layers; ++il) {
             if (!s_l[il]) continue;
             s_alt_ptr[il] = (float *) p;
@@ -733,6 +736,10 @@ struct fg_ctx {
         uint32_t strict_toks[32] = {}; // special-token lock list (EOG/EOS/<|im_end|>/<think>/</think>/<tool_call>/</tool_call>)
         int     n_strict_toks = 0;
         std::vector<uint8_t> tok_tiers; // packed 2-bit token tier table (0=HARD_LOCK 0.0, 1=TIGHT 0.35, 2/3=NORMAL 1.0)
+        // Nonzero only inside fg_verify_topk. Each worker owns one partition.
+        int sample_k = 0;
+        int saved_k = 0;
+        std::vector<OxeHit> sample_hits[64];
         bool    witness = false;
         uint32_t live = 0;
         bool    has_surv = false;
@@ -4634,10 +4641,14 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         }
 
-        // Worker zero probes at most 32 exact rows per live parent. Children
+        static const bool v2 = [] {
+            const char *v = std::getenv("OXE_PLANE_V2");
+            return v && !std::strcmp(v, "1");
+        }();
+        // Probe child groups before looking for other witnesses. Children
         // are topologically ordered. A missing group never proves rejection.
         auto & am = am_ctx->fused_am;
-        const bool probe = am.witness && am.has_surv && !write_y && am.relax_delta == 0 &&
+        const bool probe = !am.sample_k && am.witness && (am.has_surv || v2) && !write_y && am.relax_delta == 0 &&
             T_eff > 1 && (wty == GGML_TYPE_Q6_K || wty == GGML_TYPE_Q4_K) && R % 8 == 0;
         int lane[FG_GRAPH_SLOTS];
         for (int j = 0; j < T_eff; ++j) lane[j] = j;
@@ -4647,10 +4658,11 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 if (qbuf.size() < act_rb) qbuf.resize(act_rb);
                 uint32_t live = (1u << T_eff) - 1;
                 for (int p = 0; p < T_eff; ++p) {
-                    int bases[4], n = 0, winner = -1;
-                    float scores[4][8], best = -INFINITY;
+                    const int limit = v2 ? FG_GRAPH_SLOTS : 4;
+                    int bases[FG_GRAPH_SLOTS], n = 0, winner = -1;
+                    float scores[FG_GRAPH_SLOTS][8], best = -INFINITY;
                     auto visit = [&](int id) {
-                        if (id < 0 || id >= R || n == 4) return;
+                        if (id < 0 || id >= R || n == limit) return;
                         const int base = id & ~7;
                         for (int j = 0; j < n; ++j) if (bases[j] == base) return;
                         if (!n) repack_quant_row(wty, xp + p * K, qbuf.data(), K);
@@ -4679,7 +4691,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         for (int j = 0; j < n; ++j) {
                             if (bases[j] != (id & ~7)) continue;
                             const float v = scores[j][id & 7];
-                            if (std::isfinite(v) && (best > v || (best == v && winner < id)))
+                            if (std::isfinite(v) && (best > v || (!v2 && best == v && winner < id)))
                                 live &= ~(1u << i);
                         }
                     }
@@ -4729,7 +4741,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             };
             CandWatch cwatch[FG_GRAPH_SLOTS];
             int n_cwatch = 0;
-            if (am_ctx->fused_am.relax_delta > 0.0f) {
+            if (!am.sample_k && am_ctx->fused_am.relax_delta > 0.0f) {
                 const int64_t t_end = t_beg + t_cnt;
                 for (int64_t ln = 1; ln < T_eff; ++ln) {
                     const int32_t par = am_ctx->fused_am.parents[ln];
@@ -4742,32 +4754,37 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             // Only the fused head consumes top two plus watched children. Keep
             // the original repack for full logits and lazy fg_verify_copy_row.
             auto *model = am_ctx->m;
-            const int64_t prefix = probe ? 0 : mixed_prefix(qbuf.data(), strip_buf, strip_sz, std::min(strip_sz, nc), t_cnt);
+            const int64_t prefix = (probe || am.sample_k) ? 0 : mixed_prefix(qbuf.data(), strip_buf, strip_sz, std::min(strip_sz, nc), t_cnt);
             if (!prefix && !write_y && model && w == model->output && wty == GGML_TYPE_Q6_K &&
-                K == 2048 && R == 248320 && t_cnt <= 16 && act_rb == 8 * 292 &&
+                K == 2048 && R == 248320 && t_cnt <= (v2 ? FG_GRAPH_SLOTS : 16) && act_rb == 8 * 292 &&
                 // Keep the shared weight unpack for multi-lane verification.
-                (t_cnt == 1 || !g_repack_ops.vl_gemv) &&
+                (v2 || t_cnt == 1 || !g_repack_ops.vl_gemv) &&
                 g_repack_ops.plane_open && g_repack_ops.plane_close && g_repack_ops.plane_topk) {
                 auto *head = model->planes.get();
-                const void *acts[16];
-                OxeHit hits[32], watch[FG_GRAPH_SLOTS];
+                const void *acts[FG_GRAPH_SLOTS];
+                OxeHit hits[2 * FG_GRAPH_SLOTS], watch[FG_GRAPH_SLOTS];
                 int parents[FG_GRAPH_SLOTS];
                 for (int j = 0; j < t_cnt; ++j) acts[j] = qbuf.data() + j * act_rb;
                 for (int j = 0; j < n_cwatch; ++j) {
                     watch[j].id = int(r0 + cwatch[j].tok_rel);
                     parents[j] = cwatch[j].par_rel;
                 }
+                const int rank = am.sample_k ? am.sample_k : 2;
+                auto &part = am.sample_hits[ith];
+                if (am.sample_k) part.resize(t_cnt * rank);
+                OxeHit *result = am.sample_k ? part.data() : hits;
                 if (head && g_repack_ops.plane_topk(head, r0, r0 + nc, acts,
-                                                            t_cnt, 2, hits, watch, parents, n_cwatch)) {
+                                                    t_cnt, rank, result, watch, parents, n_cwatch)) {
                     for (int j = 0; j < t_cnt; ++j) {
-                        am_ctx->fused_am.idx[ith][lane[t_beg + j]] = hits[2*j].id;
-                        am_ctx->fused_am.val[ith][lane[t_beg + j]] = hits[2*j].score;
-                        am_ctx->fused_am.val2[ith][lane[t_beg + j]] = hits[2*j+1].score;
+                        am_ctx->fused_am.idx[ith][lane[t_beg + j]] = result[rank*j].id;
+                        am_ctx->fused_am.val[ith][lane[t_beg + j]] = result[rank*j].score;
+                        am_ctx->fused_am.val2[ith][lane[t_beg + j]] = result[rank*j+1].score;
                     }
                     for (int j = 0; j < n_cwatch; ++j)
                         am_ctx->fused_am.cand_val[cwatch[j].ln] = watch[j].score;
                     return;
                 }
+                if (am.sample_k) part.clear();
             }
             for (int64_t s0 = 0; s0 < nc; s0 += strip_sz) {
                 const int64_t sc = std::min<int64_t>(strip_sz, nc - s0);
@@ -4837,7 +4854,8 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             run_wave(0, count_live, strip);
             if (ith == 0) {
                 am.nth = nth;
-                am.nt = lane[count_live - 1] + 1;
+                // Native MTP keeps the original width for commit and lazy rows.
+                am.nt = am.has_surv ? lane[count_live - 1] + 1 : (int) T_eff;
                 am_ctx->active_lanes.store(am.nt, std::memory_order_release);
                 am.done = true;
             }
@@ -4847,7 +4865,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const int64_t wave_a = (T_eff > 8) ? 8 : 4;
         const float entry_thresh = (T_eff > 8) ? 0.35f : 0.25f;
         bool use_two_wave = false;
-        if (T_eff >= 5 && am_ctx->fused_am.has_surv) {
+        if (!am.sample_k && T_eff >= 5 && am_ctx->fused_am.has_surv) {
             float entry_prob = 0.0f;
             for (int64_t ln = wave_a; ln < T_eff; ++ln) {
                 const int32_t par = am_ctx->fused_am.parents[ln];
@@ -9389,7 +9407,11 @@ static void fg_gdn_chunked_head_128(
 
     for (int64_t t0 = 0; t0 < T; ) {
         const int64_t rem = T - t0;
-        if (rem >= 64 && run_chunk(t0, 64)) {
+        static const bool cap32 = [] {
+            const char *v = std::getenv("OXE_GDN_WY_CHUNK");
+            return v && !std::strcmp(v, "32");
+        }();
+        if (!cap32 && rem >= 64 && run_chunk(t0, 64)) {
             t0 += 64;
             continue;
         }
@@ -17579,6 +17601,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     const bool plain_am = vmode == 0 && n_tokens == 1 && ext && ext->argmax_out && logits;
     c->fused_am.active = ((vmode == 1 || plain_am) && ext && ext->argmax_out != nullptr && !ext->logits_all && n_tokens <= FG_GRAPH_SLOTS);
     c->fused_am.done = false;
+    c->fused_am.saved_k = 0;
     c->fused_am.two_wave_skip_b = false;
     c->fused_am.need_all_logits = (ext && ext->logits_all != nullptr);
     c->fused_am.logits_skipped = false;

@@ -1,0 +1,466 @@
+{
+  "model": "Qwen4-35B-A3B-UD-Q4_K_S",
+  "device": "Snapdragon X Elite X1E-80-100, 12 cores, 32 GiB, Linux aarch64, v73 HMX",
+  "context": 17408,
+  "ubatch": 2048,
+  "build": "cargo build --release --locked -p server --bin oxe-server --features flash,flash-npu-device",
+  "baseline": "f8b0d76afd806019326984a8dac79c9167ec9e75",
+  "candidate": "4eb866d907ded156dabc1155193fc81823c8df52",
+  "final": "e4b475b620a567e0b3e2668eb4bb80882561b601",
+  "binary_sha256": {
+    "baseline": "779083d6fcc527d6f667f3e81dc68efd8dc669e559c52b1e4203f9e619efc94c",
+    "candidate": "d19dbc7259e8e9d5517357962f07ede60e91b8c4a3a35921496631a449c75318",
+    "final": "b9942a979ef722053633b5f9b0ffc996804a0b2cfde5a6234e135d4abbf970a4",
+    "gate": "5f7069737318428ad09a97a0cffe54d75c24cf7f32852501be53ade828826fc3"
+  },
+  "units": "Rates in tok/s. VmHWM, VmRSS, VmSwap in KiB. Cgroup swap_peak in bytes. Process idle_pct over ten seconds.",
+  "hash_format": "SHA-256 of Python json.dumps(token IDs) and UTF-8 response content. Zero-based indices.",
+  "runs": {
+    "plain": {
+      "hot_slots_per_layer": 12,
+      "warm_layers": 0,
+      "experts_per_layer": 253,
+      "resources": {
+        "idle_pct": 0.0,
+        "swap_peak": 0,
+        "VmHWM": 20768720,
+        "VmRSS": 20768720,
+        "VmSwap": 0
+      },
+      "cases": {
+        "4096": {
+          "tok_s": [261.5851581569262],
+          "median": 261.5851581569262,
+          "uncached": [4096],
+          "cached": [0],
+          "identical_to_plain": [true],
+          "hash_index": [0]
+        },
+        "16384": {
+          "tok_s": [359.0113395054867],
+          "median": 359.0113395054867,
+          "uncached": [16384],
+          "cached": [0],
+          "identical_to_plain": [true],
+          "hash_index": [1]
+        },
+        "prose": {
+          "tok_s": [24.649421990953584],
+          "median": 24.649421990953584,
+          "uncached": [12],
+          "cached": [0],
+          "identical_to_plain": [true],
+          "hash_index": [2]
+        },
+        "code": {
+          "tok_s": [20.83385144427219],
+          "median": 20.83385144427219,
+          "uncached": [15],
+          "cached": [0],
+          "identical_to_plain": [true],
+          "hash_index": [3]
+        },
+        "cold": {
+          "tok_s": [29.662422261395776],
+          "median": 29.662422261395776,
+          "uncached": [828],
+          "cached": [0],
+          "identical_to_plain": [true],
+          "hash_index": [4]
+        },
+        "warm": {
+          "tok_s": [30.911182339197612],
+          "median": 30.911182339197612,
+          "uncached": [0],
+          "cached": [828],
+          "identical_to_plain": [true],
+          "hash_index": [4]
+        },
+        "sample": {
+          "tok_s": [23.57743812779706],
+          "median": 23.57743812779706,
+          "uncached": [12],
+          "cached": [0],
+          "identical_to_plain": [true],
+          "hash_index": [5]
+        }
+      }
+    },
+    "base": {
+      "hot_slots_per_layer": 10,
+      "warm_layers": 40,
+      "experts_per_layer": 256,
+      "resources": {
+        "idle_pct": 0.0,
+        "swap_peak": 0,
+        "VmHWM": 22963824,
+        "VmRSS": 22271900,
+        "VmSwap": 0
+      },
+      "cases": {
+        "4096": {
+          "tok_s": [326.56839629165717, 270.9083134220733, 373.55262393807203],
+          "median": 326.56839629165717,
+          "uncached": [4096, 4096, 4096],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [0, 0, 0]
+        },
+        "16384": {
+          "tok_s": [339.34669862791117, 334.52940244372235, 328.7808669916132],
+          "median": 334.52940244372235,
+          "uncached": [16384, 16384, 16384],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [1, 1, 1]
+        },
+        "prose": {
+          "tok_s": [37.895086474139944, 71.77578062581999, 106.45058888504582],
+          "median": 71.77578062581999,
+          "uncached": [12, 12, 12],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [2, 2, 2]
+        },
+        "code": {
+          "tok_s": [46.065808480584536, 105.69947198676567, 105.16126631358509],
+          "median": 105.16126631358509,
+          "uncached": [15, 15, 15],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [3, 3, 3]
+        },
+        "cold": {
+          "tok_s": [26.34712694725656, 36.79962348526563, 39.896044273797315],
+          "median": 36.79962348526563,
+          "uncached": [828, 828, 828],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [4, 4, 4]
+        },
+        "warm": {
+          "tok_s": [37.38052409146528, 43.421526495768205, 37.40713076305845],
+          "median": 37.40713076305845,
+          "uncached": [0, 0, 0],
+          "cached": [828, 828, 828],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [4, 4, 4]
+        },
+        "sample": {
+          "tok_s": [39.03224830815909, 88.11517871315861, 93.3877709976559],
+          "median": 88.11517871315861,
+          "uncached": [12, 12, 12],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [5, 5, 5]
+        }
+      }
+    },
+    "wave": {
+      "hot_slots_per_layer": 9,
+      "warm_layers": 40,
+      "experts_per_layer": 256,
+      "resources": {
+        "idle_pct": 0.0,
+        "swap_peak": 0,
+        "VmHWM": 23160772,
+        "VmRSS": 22462812,
+        "VmSwap": 0
+      },
+      "cases": {
+        "4096": {
+          "tok_s": [279.0386038197075, 361.9365624381613, 355.5325815154159],
+          "median": 355.5325815154159,
+          "uncached": [4096, 4096, 4096],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [0, 0, 0]
+        },
+        "16384": {
+          "tok_s": [349.0275709411026, 322.1106705268292, 285.6848450749576],
+          "median": 322.1106705268292,
+          "uncached": [16384, 16384, 16384],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [1, 1, 1]
+        },
+        "prose": {
+          "tok_s": [35.26312334518909, 81.37365241957576, 78.44441816338535],
+          "median": 78.44441816338535,
+          "uncached": [12, 12, 12],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [2, 2, 2]
+        },
+        "code": {
+          "tok_s": [41.398259773696296, 81.88339652339013, 83.99359848038782],
+          "median": 81.88339652339013,
+          "uncached": [15, 15, 15],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [3, 3, 3]
+        },
+        "cold": {
+          "tok_s": [18.71661901234799, 34.47931284436227, 38.390542658734404],
+          "median": 34.47931284436227,
+          "uncached": [828, 828, 828],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [4, 4, 4]
+        },
+        "warm": {
+          "tok_s": [26.806902426986394, 37.33307424387215, 34.426740662403304],
+          "median": 34.426740662403304,
+          "uncached": [0, 0, 0],
+          "cached": [828, 828, 828],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [4, 4, 4]
+        },
+        "sample": {
+          "tok_s": [35.703243343990316, 71.24417887747984, 72.12180151614587],
+          "median": 71.24417887747984,
+          "uncached": [12, 12, 12],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [5, 5, 5]
+        }
+      }
+    },
+    "wy": {
+      "hot_slots_per_layer": 10,
+      "warm_layers": 40,
+      "experts_per_layer": 256,
+      "resources": {
+        "idle_pct": 0.1,
+        "swap_peak": 0,
+        "VmHWM": 22763532,
+        "VmRSS": 22121848,
+        "VmSwap": 0
+      },
+      "cases": {
+        "4096": {
+          "tok_s": [370.93845423444736, 377.21685822310786, 347.1406323967331],
+          "median": 370.93845423444736,
+          "uncached": [4096, 4096, 4096],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [0, 0, 0]
+        },
+        "16384": {
+          "tok_s": [326.83024815287166, 321.3886948140876, 326.5085565125169],
+          "median": 326.5085565125169,
+          "uncached": [16384, 16384, 16384],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [1, 1, 1]
+        }
+      }
+    },
+    "final": {
+      "hot_slots_per_layer": 10,
+      "warm_layers": 40,
+      "experts_per_layer": 256,
+      "resources": {
+        "idle_pct": 0.0,
+        "swap_peak": 0,
+        "VmHWM": 23087196,
+        "VmRSS": 22352476,
+        "VmSwap": 0
+      },
+      "cases": {
+        "4096": {
+          "tok_s": [359.094703711575, 277.93509508071054, 370.7996069586811],
+          "median": 359.094703711575,
+          "uncached": [4096, 4096, 4096],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [0, 0, 0]
+        },
+        "16384": {
+          "tok_s": [323.0866844325815, 341.11125650962225, 314.54860256212476],
+          "median": 323.0866844325815,
+          "uncached": [16384, 16384, 16384],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [1, 1, 1]
+        },
+        "prose": {
+          "tok_s": [35.278181895680234, 83.8294824915786, 81.30648869405792],
+          "median": 81.30648869405792,
+          "uncached": [12, 12, 12],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [2, 2, 2]
+        },
+        "code": {
+          "tok_s": [42.16650390176544, 62.73368239513047, 80.49502454551553],
+          "median": 62.73368239513047,
+          "uncached": [15, 15, 15],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [3, 3, 3]
+        },
+        "cold": {
+          "tok_s": [25.328658899783278, 24.36079474668962, 33.41157493534314],
+          "median": 25.328658899783278,
+          "uncached": [828, 828, 828],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [4, 4, 4]
+        },
+        "warm": {
+          "tok_s": [33.9287058281525, 30.286225950409527, 37.30268110063396],
+          "median": 33.9287058281525,
+          "uncached": [0, 0, 0],
+          "cached": [828, 828, 828],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [4, 4, 4]
+        },
+        "sample": {
+          "tok_s": [34.65992867255294, 70.42021426804075, 69.83011012141445],
+          "median": 69.83011012141445,
+          "uncached": [12, 12, 12],
+          "cached": [0, 0, 0],
+          "identical_to_plain": [true, true, true],
+          "hash_index": [5, 5, 5]
+        }
+      }
+    }
+  },
+  "prompt_sha256": {
+    "4096": "ba0bd7711819779cf15ee47a86deb93ccb6706aabdce31620bdfe723b635e686",
+    "16384": "0e24d84ce57afe1230dc4b2fc3a419d903a25f24a0d2fd2311623ad16cc79012",
+    "prose": "567ace097d34a9e9288499090e46be8d94b22d646267bd326b368c4687c68633",
+    "code": "7eddb4068239771fc2d2cdd06d1f6467643f5f7e5a2f8abe23d70bd64ef4bb11",
+    "cold": "81c792593a57defbb5b1ac298ed435a60cbd995ab3049b243f9e4348cfc5688d",
+    "warm": "81c792593a57defbb5b1ac298ed435a60cbd995ab3049b243f9e4348cfc5688d",
+    "sample": "567ace097d34a9e9288499090e46be8d94b22d646267bd326b368c4687c68633"
+  },
+  "hashes": [
+    [
+      "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+      "2ae82254408cffee6bd56dd1f86692d309d86b7dffafa5865309dd9ddd56f7eb"
+    ],
+    [
+      "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+      "78c66f4511ca09612d82a4e26667e13fe90c83c7589befb9268bbedb399511d4"
+    ],
+    [
+      "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+      "0c93f85c931cb56c8ee1368ba7e2b02f641a6810375dc76763357860810c5165"
+    ],
+    [
+      "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+      "a754d419596d5621ef485aa013ec5630a25f990501b528e7686873462d949851"
+    ],
+    [
+      "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+      "d7c017013130f0593c2d38f0cda5b350c6160efbe3e006e69833d5efe43608eb"
+    ],
+    [
+      "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+      "c9586e7b580ada5d6deb17832baea383c2f147249624d59ddbc2bc72ea73654f"
+    ]
+  ],
+  "settings": {
+    "plain": "baseline plain AR",
+    "base": "baseline MTP depth 3",
+    "wave": "candidate MTP depth 3, plane v2, singleton and wide GDN",
+    "wy": "candidate MTP depth 3, 32-token WY only",
+    "final": "final MTP depth 3, plane v2, singleton and wide GDN"
+  },
+  "plane_fixture": {
+    "cases": 10048,
+    "false_prunes": 0,
+    "id_or_score_mismatches": 0,
+    "ranks": [2, 8, 16, 32, 64],
+    "widths": [1, 8, 16, 2, 25],
+    "vocab_sizes": [130560, 248320]
+  },
+  "gdn_fixture": {
+    "max_depth": 24,
+    "max_ulp": 0,
+    "partial_commits": 1000,
+    "eager_bytes": 125829120,
+    "deferred_bytes": 62914560
+  },
+  "workload": {
+    "endpoint": "completion",
+    "seed": 42,
+    "top_k": 32,
+    "top_p": 0.9,
+    "ignore_eos": true,
+    "temperature": 0,
+    "sample_temperature": 0.6,
+    "return_tokens": true,
+    "cache_prompt": [
+      "cold",
+      "warm"
+    ],
+    "primer": "Describe the sky in five words.",
+    "primer_output": 8,
+    "prefill": "Tokenize the sentence without special tokens and cycle the IDs to each exact length.",
+    "sentence": "The observatory recorded the temperature at sunrise. ",
+    "prefill_output": 8,
+    "decode_output": 96,
+    "prose": "Write a detailed explanation of how ocean currents regulate climate.\n",
+    "code": "Write Python code for a stable merge sort with tests.\n\n```python\n",
+    "edit": "Rename every function from foo to bar and return only code.\ndef foo0(x): return x + 0\ndef foo1(x): return x + 1\ndef foo2(x): return x + 2\ndef foo3(x): return x + 3\ndef foo4(x): return x + 4\ndef foo5(x): return x + 5\ndef foo6(x): return x + 6\ndef foo7(x): return x + 7\ndef foo8(x): return x + 8\ndef foo9(x): return x + 9\ndef foo10(x): return x + 10\ndef foo11(x): return x + 11\ndef foo12(x): return x + 12\ndef foo13(x): return x + 13\ndef foo14(x): return x + 14\ndef foo15(x): return x + 15\ndef foo16(x): return x + 16\ndef foo17(x): return x + 17\ndef foo18(x): return x + 18\ndef foo19(x): return x + 19\ndef foo20(x): return x + 20\ndef foo21(x): return x + 21\ndef foo22(x): return x + 22\ndef foo23(x): return x + 23\ndef foo24(x): return x + 24\ndef foo25(x): return x + 25\ndef foo26(x): return x + 26\ndef foo27(x): return x + 27\ndef foo28(x): return x + 28\ndef foo29(x): return x + 29\ndef foo30(x): return x + 30\ndef foo31(x): return x + 31\ndef foo32(x): return x + 32\ndef foo33(x): return x + 33\ndef foo34(x): return x + 34\ndef foo35(x): return x + 35\ndef foo36(x): return x + 36\ndef foo37(x): return x + 37\ndef foo38(x): return x + 38\ndef foo39(x): return x + 39\ndef foo40(x): return x + 40\ndef foo41(x): return x + 41\ndef foo42(x): return x + 42\ndef foo43(x): return x + 43\ndef foo44(x): return x + 44\ndef foo45(x): return x + 45\ndef foo46(x): return x + 46\ndef foo47(x): return x + 47\ndef foo48(x): return x + 48\ndef foo49(x): return x + 49\ndef foo50(x): return x + 50\ndef foo51(x): return x + 51\ndef foo52(x): return x + 52\ndef foo53(x): return x + 53\ndef foo54(x): return x + 54\ndef foo55(x): return x + 55\ndef foo56(x): return x + 56\ndef foo57(x): return x + 57\ndef foo58(x): return x + 58\ndef foo59(x): return x + 59\ndef foo60(x): return x + 60\ndef foo61(x): return x + 61\ndef foo62(x): return x + 62\ndef foo63(x): return x + 63\n\nAnswer:\n",
+    "order": [
+      "4096",
+      "16384",
+      "prose",
+      "code",
+      "cold",
+      "warm",
+      "sample"
+    ],
+    "passes": 3,
+    "plain_passes": 1
+  },
+  "server": {
+    "npu_prefill": "auto",
+    "prewarm": true,
+    "max_seqs": 1,
+    "npu_strict": true,
+    "idle_reprefill": false,
+    "swap_max": 0
+  },
+  "gate_method": "wave2b_full_rows with plane v2. Reference uses WY 64 with singleton and wide replay disabled. Keys 32 and 64 use all switches. Each verify digest hashes concatenated SHA-256 hex strings of little-endian FP32 rows, indexed by rank.",
+  "wy32_matches_wy64": false,
+  "gate": {
+    "32": {
+      "within_config_passed": true,
+      "prefill_winner": 38039,
+      "prefill_sha256": "7d7dfb8db6eaacb0486f6d8f4cf4ebb0243a24a3338522aafcc4bf3f847e6ae8",
+      "verify_sha256": {
+        "8": "d2994e422108c4e8a8750054f553c0a776ceceb1b8f127e3d50a668a2afbc5f5",
+        "16": "9b6231573e3b3569ef69dfc5fa3169820aca1824f3a9fc0a6a36f458dc43ae09",
+        "32": "478395c0c6cd3c467222f3466d2344c3a84e6111cac7bd818e4fa2693ed9432f",
+        "64": "3a44d94870b2e9f87ec5653e4d3fadf158a9cadb382a904b9ef590d4c874bfff"
+      }
+    },
+    "64": {
+      "within_config_passed": true,
+      "prefill_winner": 42,
+      "prefill_sha256": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "verify_sha256": {
+        "8": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "16": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "32": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "64": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      }
+    },
+    "reference": {
+      "within_config_passed": true,
+      "prefill_winner": 42,
+      "prefill_sha256": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "verify_sha256": {
+        "8": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "16": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "32": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "64": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      }
+    }
+  }
+}

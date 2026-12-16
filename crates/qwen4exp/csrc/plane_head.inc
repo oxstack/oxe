@@ -67,7 +67,7 @@ template <bool Inverse> static void transpose(const uint8_t *src, High &hi, Low 
     }
 }
 
-constexpr int max_blocks = 48, max_lanes = 16;
+constexpr int max_blocks = 48, max_lanes = 25;
 struct Head {
     const High *high;
     const Low *low;
@@ -127,6 +127,8 @@ struct Scratch {
     };
     Bounds sums[max_lanes][max_blocks];
     int partial[max_lanes][max_blocks];
+    // Only used for rows with multiple surviving lanes.
+    Low shared_low[max_blocks];
 };
 struct Traffic {
     uint64_t high_blocks = 0, low_blocks = 0;
@@ -349,7 +351,7 @@ static bool select(const Head &w, int begin, int end, Lane *lanes, int nl, int k
                 for (int b = 0; b < w.blocks; ++b)
                     __builtin_prefetch(w.low + off + b, 0, 3);
                 ids[pending++] = id;
-                if (pending == max_lanes && !drain()) return false;
+                if (pending == 16 && !drain()) return false;
             }
             if (!drain()) return false;
             base = stop;
@@ -357,7 +359,7 @@ static bool select(const Head &w, int begin, int end, Lane *lanes, int nl, int k
         return true;
     }
     // Unshared multi-lane or watched partitions can use the assembly scan.
-    if (draft < 0 && recent < 0 &&
+    if (nl <= 16 && draft < 0 && recent < 0 &&
         std::none_of(lanes, lanes + nl, [](const Lane &l) { return l.shared; })) {
         ScanLane scan[max_lanes];
         for (int i = 0; i < nl; ++i) {
@@ -379,26 +381,36 @@ static bool select(const Head &w, int begin, int end, Lane *lanes, int nl, int k
         const size_t off = size_t(id) * w.blocks;
         const High *h = w.high + off;
         traffic.high_blocks += w.blocks;
-        bool fetch = seed;
+        uint32_t survivors = 0;
         for (int i = 0; i < nl; i++) {
             float upper;
             if (!interval(h, w.blocks, lanes[i], scratch.sums[i], scratch.partial[i], upper)) return false;
             const float local = lanes[i].best[k - 1].score;
-            fetch |= local == -INFINITY || upper >= std::max(local, floor[i]);
+            bool fetch = seed || local == -INFINITY || upper >= std::max(local, floor[i]);
             for (int j = 0; !fetch && j < lanes[i].count; j++)
                 fetch = id == lanes[i].requested[j].id;
+            if (fetch) survivors |= 1u << i;
         }
-        if (!fetch) return true;
+        if (!survivors) return true;
         traffic.low_blocks += w.blocks;
-        for (int i = 0; i < nl; i++) {
+        // Read shared residuals once from the mapped plane. Each refinement
+        // uses the same aligned, bounded L1 tile and its own high partials.
+        const Low *low = w.low + off;
+        if (survivors & (survivors - 1)) {
+            std::memcpy(scratch.shared_low, low, w.blocks * sizeof(Low));
+            low = scratch.shared_low;
+        }
+        while (survivors) {
+            const int i = __builtin_ctz(survivors);
+            survivors &= survivors - 1;
             auto &lane = lanes[i];
 #ifdef KERNELS_SYS_PLANE_ASM
-            float score = oxe_plane_refine(h, w.blocks, lane.x, scratch.partial[i], w.low + off);
+            float score = oxe_plane_refine(h, w.blocks, lane.x, scratch.partial[i], low);
 #else
             float score = 0;
             for (int b = 0; b < w.blocks; b++) {
                 const auto &x = lane.x[b];
-                int full = scratch.partial[i][b] + dot<true>(h[b], w.low + off + b, x);
+                int full = scratch.partial[i][b] + dot<true>(h[b], low + b, x);
                 score = step(score, full, multiplier(h[b].d, x.d));
             }
 #endif
