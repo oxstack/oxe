@@ -1,5 +1,7 @@
 # Qwen4 native MTP and SAM on Snapdragon X Elite
 
+> This early comparison predates widened SAM and the switch to built-in MTP by default. [See the v0.8.0 release measurements](V080-BENCH-X-ELITE.md).
+
 All 15 strict comparisons matched the local Plain AR response SHA-256, finish reason and token usage. Both Plain AR runs gave the same five hashes. One pass per configuration gives a snapshot of throughput. Small differences can be run-to-run noise.
 
 | Strict measurement | Plain AR | Native 2 | Native 3 | DFlash2 |
