@@ -438,7 +438,7 @@ fn cmd_npu_f32_check(_a: &Args) {
 fn usage_line() -> String {
     let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe compile --help\n       oxe update --help\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
+        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe compile --help\n       oxe update --help\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
         names.join("|")
     )
 }

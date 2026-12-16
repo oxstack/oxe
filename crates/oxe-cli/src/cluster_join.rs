@@ -3,7 +3,13 @@ use super::*;
 use tokio::signal::unix::{signal, SignalKind};
 
 async fn post(master: &Node, op: &str, data: &Bytes) -> Option<(StatusCode, Value)> {
-    timeout(Duration::from_secs(4), async {
+    // Registration includes the master's reverse discovery dial to the worker.
+    let budget = if op == "register" && mesh::active() {
+        12
+    } else {
+        4
+    };
+    timeout(Duration::from_secs(budget), async {
         let req = Request::post(format!("/_cluster/nodes/{op}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(data.clone()))
@@ -34,7 +40,11 @@ async fn leave(master: &Node, name: &Bytes, limit: u64) {
     let _ = timeout(Duration::from_secs(limit), poll).await;
     let _ = post(master, "leave", name).await;
 }
-pub(super) async fn run(args: &[String], mut join_file: Option<String>) -> Result<(), String> {
+pub(super) async fn run(
+    args: &[String],
+    mut join_file: Option<String>,
+    opts: &mesh::Options,
+) -> Result<(), String> {
     let mut master = NodeConfig::default();
     let mut local = NodeConfig::default();
     let mut worker = NodeConfig::default();
@@ -79,8 +89,44 @@ pub(super) async fn run(args: &[String], mut join_file: Option<String>) -> Resul
         &join_file.ok_or("join requires --join-key-file")?,
     )?);
     local.api_key = worker.api_key.clone();
-    let master = Node::new("master".into(), master)?;
+    let master = Node::master(master)?;
+    if master.peer.is_some() {
+        mesh::mesh().await?;
+    }
+    if opts.listen && local.url.is_empty() {
+        local.url = "http://127.0.0.1:8090".into();
+    }
     let local = Node::new("local".into(), local)?;
+    if opts.listen {
+        let id = match (master.peer, opts.allowed.as_slice()) {
+            (Some(id), []) => id,
+            (None, [id]) => *id,
+            _ => {
+                return Err(
+                    "use an iroh master or pin one --allow-peer ID for an HTTP master".into(),
+                )
+            }
+        };
+        if !worker.url.is_empty() || worker.host.is_some() || local.peer.is_some() {
+            return Err("--iroh derives --advertise and --host from loopback --local".into());
+        }
+        let addr = local
+            .uri
+            .authority()
+            .unwrap()
+            .as_str()
+            .parse::<SocketAddr>()
+            .ok()
+            .filter(|a| a.ip().is_loopback())
+            .ok_or("--iroh requires a loopback IP and port for --local")?;
+        let mesh = mesh::mesh().await?;
+        worker.url = mesh.origin();
+        worker.host = Some(addr.to_string());
+        if name.is_empty() {
+            name = mesh.id().to_string();
+        }
+        mesh::IrohListener::Worker(addr).start(mesh, vec![id]);
+    }
     let identity = Bytes::from(json!({"name":name}).to_string());
     let registration = Registration {
         name,
@@ -144,5 +190,6 @@ pub(super) async fn run(args: &[String], mut join_file: Option<String>) -> Resul
     if registered {
         leave(&master, &identity, drain).await;
     }
+    mesh::shutdown().await;
     Ok(())
 }
