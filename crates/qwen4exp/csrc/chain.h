@@ -27,4 +27,4 @@ struct PleView {
     bool (*gather)(void *,float *);
 };
 extern "C" bool fg_metal_chain(RecurrentLayer *, unsigned, unsigned, const PleView *,
-                                const float *, float *, float *, unsigned, unsigned, unsigned);
+                                const float *, float *, bool, float *, unsigned, unsigned, unsigned);
