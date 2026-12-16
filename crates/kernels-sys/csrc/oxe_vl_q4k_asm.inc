@@ -174,7 +174,15 @@ OXE_VL_INLINE void oxe_q4k_dot_narrow(const uint8_t *w, const int8_t *x, const i
         .macro pair i, lo, hi, next_lo, next_hi
         .if \i < %c[np]
         .if \i + 1 < %c[np]
+        // Four pairs (7-8 lanes) on Oryon benefit from two independent
+        // loads per 64 bytes. Advance x once, keeping SMMLA order intact.
+        .if %c[np] == 4
+        ldp q12, q13, [%[x]]
+        ldp q14, q15, [%[x], #32]
+        add %[x], %[x], #64
+        .else
         ld1 {v12.16b-v15.16b}, [%[x]], #64
+        .endif
         .else
         ldp q12, q13, [%[x]], #32
         .endif
