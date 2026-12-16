@@ -2,20 +2,20 @@
 
 ## Homepage
 ### Edit code on your own machine
-Run a local coding assistant on Snapdragon X Linux or Apple Silicon with macOS or Linux. On M4 Pro, a repeated Qwen4 edit took **1.18 s** with strict oxe versus **4.50 s** with llama.cpp Metal.
+Run MiniCPM5 locally on Snapdragon X Linux or Apple Silicon with macOS or Linux. On X Elite, a 192-token edit took **921 ms** with all 983 prompt tokens cached.
 
 [Compare results and install oxe](/oxe)
 
 ## Hero
 ### Run a local coding assistant
-Use the base model ID for strict, 0-ULP lossless decoding on Snapdragon X Linux or Apple Silicon with macOS or Linux. In the M4 Pro preview, Qwen4 finished a cached 192-token edit **3.82× faster** than llama.cpp Metal.
+On Snapdragon X Elite Linux, MiniCPM5 completed a repeated 192-token edit in **921 ms** with all 983 prompt tokens cached. Run the same strict workflow on X Plus Linux, Apple Silicon macOS or Apple M2 Linux.
 
 - [Install oxe](#quickstart)
 - [Compare hardware](#benchmarks)
 
 ## Benchmarks
 ### Find your chip
-Compare whole-prompt prefill and sustained decode in tokens per second. Higher is faster. Warm edits reuse the previous prompt. [How we measured](#methodology)
+Compare whole-prompt prefill and sustained decode in tokens per second. Higher is faster. Warm edits reuse the previous prompt. Snapdragon compares strict speculation with plain oxe. Apple compares oxe with llama.cpp. [How we measured](#methodology)
 
 ```oxe-benchmarks
 {
@@ -24,53 +24,53 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
     "tiers": [
       {
         "title": "16 GiB · Apple M2 on Linux",
-        "detail": "Start with a resident coding model. Leave room for your editor and OS.",
+        "detail": "Start with Nanbeige. MiniCPM5 repeatedly read weights from disk on this busy desktop.",
         "capacityGiB": 16,
         "models": [
           {
-            "name": "MiniCPM5-15B-A2.5B",
-            "ram": {
-              "minGiB": 10.55,
-              "maxGiB": 10.55,
-              "basis": "v0.7.0 peak process VmHWM · 16K context · serial summaries, prose and edits across draft modes. Excludes external driver allocations."
-            },
-            "detail": "Q4_K_M + DSpark · general coding",
-            "evidence": {
-              "label": "View memory measurements",
-              "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
-            }
-          },
-          {
             "name": "Nanbeige4.3-3B",
             "ram": {
-              "minGiB": 6.2,
-              "maxGiB": 6.2,
-              "basis": "v0.7.0 peak process VmHWM · 16K context · serial summaries, prose and edits across draft modes. Excludes external driver allocations."
+              "minGiB": 5.48,
+              "maxGiB": 5.48,
+              "basis": "v0.7.2 candidate · maximum strict process VmHWM across three 16K-context runs of summaries, prose, code and edits. Excludes separate DSP allocations."
             },
             "detail": "Q6_K + DFlash2 · smaller working set",
             "evidence": {
               "label": "View memory measurements",
-              "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
+              "url": "https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.json"
+            }
+          },
+          {
+            "name": "MiniCPM5-15B-A2.5B",
+            "ram": {
+              "minGiB": 8.07,
+              "maxGiB": 8.07,
+              "basis": "v0.7.2 candidate · maximum strict process VmHWM across three 16K-context runs of summaries, prose, code and edits. Excludes separate DSP allocations. Memory pressure limited residency."
+            },
+            "detail": "Q4_K_M + DSpark · general coding",
+            "evidence": {
+              "label": "View memory measurements",
+              "url": "https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.json"
             }
           }
         ]
       },
       {
         "title": "32 GiB · Snapdragon X Elite",
-        "detail": "Keep all 256 Qwen4 experts resident with 2 GiB CMA.",
+        "detail": "Allow extra room for the OS and separate Hexagon allocations.",
         "capacityGiB": 32,
         "models": [
           {
             "name": "Qwen4-35B-A3B",
             "ram": {
-              "minGiB": 22.1,
-              "maxGiB": 22.1,
-              "basis": "v0.7.0 peak process VmHWM · 16K context · serial summaries, prose and edits across draft modes. Excludes external driver allocations."
+              "minGiB": 21.93,
+              "maxGiB": 21.93,
+              "basis": "v0.7.2 candidate · maximum strict process VmHWM across three 16K-context runs of summaries, prose, code and edits. Excludes separate DSP allocations."
             },
             "detail": "UD-Q4_K_S + DFlash2 BF16 · device prefill",
             "evidence": {
               "label": "View memory measurements",
-              "url": "https://github.com/oxstack/oxe/blob/387bd95cdd323a591cbb3232c63aae3a41c4e44e/docs/lab-notes/V070-X-ELITE-SHOWCASE.md"
+              "url": "https://github.com/oxstack/oxe/blob/57b481d3edeaf567d01d32496eef28d75e0bb008/docs/lab-notes/V072-SNAPDRAGON-X-ELITE-FINAL.json"
             }
           }
         ]
@@ -78,34 +78,34 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
     ],
     "groups": [
       {
-        "id": "m4",
-        "title": "Apple M4 Pro · macOS",
-        "detail": "v0.7.2 preview · 48 GiB · automatic Metal. Strict oxe led llama.cpp Metal on 16/16 HTTP wall times, 16/16 decode rates and 6/13 whole-prompt prefills by three-pass median.",
-        "intent": "Compare long prompts and cached edits"
-      },
-      {
         "id": "elite",
-        "title": "Snapdragon X Elite 12c",
-        "detail": "Linux · Hexagon prefill · v0.7.1 preview 8bee144. Three-pass medians. All 30 strict responses matched plain. Measured on a live desktop. The llama.cpp CPU reference is archived.",
-        "intent": "Run a resident 35B model"
+        "title": "Snapdragon X Elite · Linux",
+        "detail": "12 cores · Hexagon v73. MiniCPM5 and Qwen4 each matched 18/18. Nanbeige matched 18/18 after the Q6_K fix.",
+        "intent": "Edit code with a 35B model"
       },
       {
         "id": "plus",
-        "title": "Snapdragon X Plus 8c",
-        "detail": "Linux · Preview build 329009e. Strict matched 194/194 controls including batch slots. On the Qwen4 summary follow-up, llama.cpp CPU led 16.7 to 12.4 tok/s.",
+        "title": "Snapdragon X Plus · Linux",
+        "detail": "8 cores · Hexagon v73. All 45 responses matched. Qwen4 kept 223–226 of 256 experts per layer resident in speculative runs.",
         "intent": "Compare coding workloads on eight cores"
+      },
+      {
+        "id": "m4",
+        "title": "Apple M4 Pro · macOS",
+        "detail": "Automatic Metal · 48/48 matches. Against fresh llama.cpp Metal runs, oxe won 16/16 HTTP wall times, 14/16 decode rates and 7/13 prefills. Defender was active.",
+        "intent": "Compare long prompts and cached edits"
       },
       {
         "id": "m2",
         "title": "Apple M2 · Linux",
-        "detail": "CPU · 14/14 strict matches. Archived llama.cpp Vulkan runs offloaded 16/29 MiniCPM5 layers and all 45 Nanbeige layers.",
+        "detail": "CPU · 30/30 matches. MiniCPM5 ran under memory pressure with 0 B of benchmark swap. The llama.cpp CPU bars show one fresh pass.",
         "intent": "Code within 16 GiB"
       }
     ]
   },
   "schemaVersion": 1,
-  "release": "v0.7.2-preview",
-  "releaseLabel": "oxe v0.7.2 preview · M4 Pro and Ideogram · earlier Snapdragon and M2 LLM runs",
+  "release": "v0.7.2",
+  "releaseLabel": "oxe v0.7.2 · release candidate measurements · strict LLMs",
   "sourceLabel": "View the data behind this page",
   "memoryComparison": {
     "title": "What fits in 32 GiB?",
@@ -157,23 +157,40 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 757.7,
+          "value": 426.2,
           "highlight": true
         },
         {
           "label": "oxe plain",
-          "value": 668.3,
-          "highlight": false
-        },
-        {
-          "label": "llama.cpp CPU¹",
-          "value": 122.7,
-          "highlight": false
+          "value": 449.4
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/57b481d3edeaf567d01d32496eef28d75e0bb008/docs/lab-notes/V072-SNAPDRAGON-X-ELITE-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "MiniCPM5 · cold edit",
+      "context": "983 fresh → 192 · Q4_K_M",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 67.66,
+          "highlight": true
+        },
+        {
+          "label": "oxe plain",
+          "value": 50.5
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/57b481d3edeaf567d01d32496eef28d75e0bb008/docs/lab-notes/V072-SNAPDRAGON-X-ELITE-FINAL.md"
       }
     },
     {
@@ -186,18 +203,40 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 197.0,
+          "value": 208.8,
           "highlight": true
         },
         {
           "label": "oxe plain",
-          "value": 50.2,
-          "highlight": false
+          "value": 48.0
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/57b481d3edeaf567d01d32496eef28d75e0bb008/docs/lab-notes/V072-SNAPDRAGON-X-ELITE-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "Qwen4 · prefill",
+      "context": "5,548 fresh → 64 · UD-Q4_K_S",
+      "metric": "prefill",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 302.9,
+          "highlight": true
+        },
+        {
+          "label": "oxe plain",
+          "value": 273.3
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/57b481d3edeaf567d01d32496eef28d75e0bb008/docs/lab-notes/V072-SNAPDRAGON-X-ELITE-FINAL.md"
       }
     },
     {
@@ -210,18 +249,17 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 102.6,
+          "value": 105.72,
           "highlight": true
         },
         {
           "label": "oxe plain",
-          "value": 30.4,
-          "highlight": false
+          "value": 29.5
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/57b481d3edeaf567d01d32496eef28d75e0bb008/docs/lab-notes/V072-SNAPDRAGON-X-ELITE-FINAL.md"
       }
     },
     {
@@ -234,23 +272,91 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 87.5,
+          "value": 133.6,
           "highlight": true
         },
         {
           "label": "oxe plain",
-          "value": 29.8,
-          "highlight": false
+          "value": 30.8
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/57b481d3edeaf567d01d32496eef28d75e0bb008/docs/lab-notes/V072-SNAPDRAGON-X-ELITE-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "Nanbeige · prefill",
+      "context": "2,414 fresh → 64 · Q6_K",
+      "metric": "prefill",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 339.7,
+          "highlight": true
+        },
+        {
+          "label": "oxe plain",
+          "value": 314.2
+        }
+      ],
+      "evidence": {
+        "label": "Post-fix measurements",
+        "url": "https://github.com/oxstack/oxe/blob/de59cf23bd07c0db64885d45f31297f968105865/docs/lab-notes/V072-NANBEIGE-YOGA-PARITY.md"
+      }
+    },
+    {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "Nanbeige · cold edit",
+      "context": "1,066 fresh → 192 · Q6_K",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 39.4,
+          "highlight": true
+        },
+        {
+          "label": "oxe plain",
+          "value": 14.9
+        }
+      ],
+      "evidence": {
+        "label": "Post-fix measurements",
+        "url": "https://github.com/oxstack/oxe/blob/de59cf23bd07c0db64885d45f31297f968105865/docs/lab-notes/V072-NANBEIGE-YOGA-PARITY.md"
+      }
+    },
+    {
+      "buyerGroup": "elite",
+      "ramBadge": "32 GiB · Linux",
+      "title": "Nanbeige · warm edit",
+      "context": "1,066 cached → 192 · Q6_K",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 90.61,
+          "highlight": true
+        },
+        {
+          "label": "oxe plain",
+          "value": 15.2
+        }
+      ],
+      "evidence": {
+        "label": "Post-fix measurements",
+        "url": "https://github.com/oxstack/oxe/blob/de59cf23bd07c0db64885d45f31297f968105865/docs/lab-notes/V072-NANBEIGE-YOGA-PARITY.md"
       }
     },
     {
       "buyerGroup": "plus",
-      "ramBadge": "32 GiB · Linux · preview",
+      "ramBadge": "32 GiB · Linux",
       "title": "MiniCPM5 · prefill",
       "context": "2,129 fresh → 64 · Q4_K_M",
       "metric": "prefill",
@@ -258,23 +364,45 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 576.1,
+          "value": 501.8,
           "highlight": true
         },
         {
-          "label": "llama.cpp CPU",
-          "value": 118.6,
-          "highlight": false
+          "label": "oxe plain",
+          "value": 521.0
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/0a9b320e069641c141bd150878b8067ce9dbc2ea/docs/lab-notes/V070-X-PLUS-SHOWCASE.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md"
       }
     },
     {
       "buyerGroup": "plus",
-      "ramBadge": "32 GiB · Linux · preview",
+      "ramBadge": "32 GiB · Linux",
+      "title": "MiniCPM5 · cold edit",
+      "context": "983 fresh → 192 · Q4_K_M",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 65.8,
+          "highlight": true
+        },
+        {
+          "label": "oxe plain",
+          "value": 52.1
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "plus",
+      "ramBadge": "32 GiB · Linux",
       "title": "MiniCPM5 · warm edit",
       "context": "983 cached → 192 · Q4_K_M",
       "metric": "decode",
@@ -282,23 +410,45 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 175.2,
+          "value": 170.4,
           "highlight": true
         },
         {
-          "label": "llama.cpp CPU",
-          "value": 24.6,
-          "highlight": false
+          "label": "oxe plain",
+          "value": 51.3
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/0a9b320e069641c141bd150878b8067ce9dbc2ea/docs/lab-notes/V070-X-PLUS-SHOWCASE.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md"
       }
     },
     {
       "buyerGroup": "plus",
-      "ramBadge": "32 GiB · Linux · preview",
+      "ramBadge": "32 GiB · Linux",
+      "title": "Qwen4 · prefill",
+      "context": "5,548 fresh → 64 · UD-Q4_K_S",
+      "metric": "prefill",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 199.7,
+          "highlight": true
+        },
+        {
+          "label": "oxe plain",
+          "value": 165.9
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "plus",
+      "ramBadge": "32 GiB · Linux",
       "title": "Qwen4 · cold edit",
       "context": "985 fresh → 192 · UD-Q4_K_S",
       "metric": "decode",
@@ -306,23 +456,22 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 92.1,
+          "value": 37.0,
           "highlight": true
         },
         {
-          "label": "llama.cpp CPU",
-          "value": 16.7,
-          "highlight": false
+          "label": "oxe plain",
+          "value": 23.5
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/0a9b320e069641c141bd150878b8067ce9dbc2ea/docs/lab-notes/V070-X-PLUS-SHOWCASE.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md"
       }
     },
     {
       "buyerGroup": "plus",
-      "ramBadge": "32 GiB · Linux · preview",
+      "ramBadge": "32 GiB · Linux",
       "title": "Qwen4 · warm edit",
       "context": "985 cached → 192 · UD-Q4_K_S",
       "metric": "decode",
@@ -330,18 +479,86 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 105.5,
+          "value": 100.4,
           "highlight": true
         },
         {
-          "label": "llama.cpp CPU",
-          "value": 11.1,
-          "highlight": false
+          "label": "oxe plain",
+          "value": 29.6
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/0a9b320e069641c141bd150878b8067ce9dbc2ea/docs/lab-notes/V070-X-PLUS-SHOWCASE.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "plus",
+      "ramBadge": "32 GiB · Linux",
+      "title": "Nanbeige · prefill",
+      "context": "2,414 fresh → 64 · Q6_K",
+      "metric": "prefill",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 346.5,
+          "highlight": true
+        },
+        {
+          "label": "oxe plain",
+          "value": 367.1
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "plus",
+      "ramBadge": "32 GiB · Linux",
+      "title": "Nanbeige · cold edit",
+      "context": "1,066 fresh → 192 · Q6_K",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 43.2,
+          "highlight": true
+        },
+        {
+          "label": "oxe plain",
+          "value": 15.3
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "plus",
+      "ramBadge": "32 GiB · Linux",
+      "title": "Nanbeige · warm edit",
+      "context": "1,066 cached → 192 · Q6_K",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 80.8,
+          "highlight": true
+        },
+        {
+          "label": "oxe plain",
+          "value": 11.4
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md"
       }
     },
     {
@@ -354,109 +571,17 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 993.6,
+          "value": 990.7,
           "highlight": true
         },
         {
           "label": "llama.cpp Metal",
-          "value": 895.8
+          "value": 899.4
         }
       ],
       "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
-      }
-    },
-    {
-      "buyerGroup": "m4",
-      "ramBadge": "48 GiB · macOS",
-      "title": "MiniCPM5 · 2K summary decode",
-      "context": "2,129 fresh → 64 · Q4_K_M",
-      "metric": "decode",
-      "unit": "tok/s",
-      "series": [
-        {
-          "label": "oxe strict",
-          "value": 95.3,
-          "highlight": true
-        },
-        {
-          "label": "llama.cpp Metal",
-          "value": 87.6
-        }
-      ],
-      "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
-      }
-    },
-    {
-      "buyerGroup": "m4",
-      "ramBadge": "48 GiB · macOS",
-      "title": "MiniCPM5 · 3,942 prefill",
-      "context": "3,942 fresh → 64 · Q4_K_M",
-      "metric": "prefill",
-      "unit": "tok/s",
-      "series": [
-        {
-          "label": "oxe strict",
-          "value": 912.8,
-          "highlight": true
-        },
-        {
-          "label": "llama.cpp Metal",
-          "value": 835.2
-        }
-      ],
-      "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
-      }
-    },
-    {
-      "buyerGroup": "m4",
-      "ramBadge": "48 GiB · macOS",
-      "title": "Qwen4 · prefill",
-      "context": "5,548 fresh → 64 · UD-Q4_K_S",
-      "metric": "prefill",
-      "unit": "tok/s",
-      "series": [
-        {
-          "label": "oxe strict",
-          "value": 668.8,
-          "highlight": true
-        },
-        {
-          "label": "llama.cpp Metal",
-          "value": 557.1
-        }
-      ],
-      "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
-      }
-    },
-    {
-      "buyerGroup": "m4",
-      "ramBadge": "48 GiB · macOS",
-      "title": "Nanbeige · prefill",
-      "context": "2,414 fresh → 64 · Q6_K",
-      "metric": "prefill",
-      "unit": "tok/s",
-      "series": [
-        {
-          "label": "oxe strict",
-          "value": 361.1,
-          "highlight": true
-        },
-        {
-          "label": "llama.cpp Metal",
-          "value": 350.1
-        }
-      ],
-      "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
       }
     },
     {
@@ -469,17 +594,17 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 140.3,
+          "value": 131.4,
           "highlight": true
         },
         {
           "label": "llama.cpp Metal",
-          "value": 92
+          "value": 93.0
         }
       ],
       "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
       }
     },
     {
@@ -492,17 +617,40 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 212.9,
+          "value": 219.0,
           "highlight": true
         },
         {
           "label": "llama.cpp Metal",
-          "value": 92.7
+          "value": 93.4
         }
       ],
       "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "m4",
+      "ramBadge": "48 GiB · macOS",
+      "title": "Qwen4 · prefill",
+      "context": "5,548 fresh → 64 · UD-Q4_K_S",
+      "metric": "prefill",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 615.8,
+          "highlight": true
+        },
+        {
+          "label": "llama.cpp Metal",
+          "value": 564.9
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
       }
     },
     {
@@ -515,17 +663,17 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 139,
+          "value": 131.5,
           "highlight": true
         },
         {
           "label": "llama.cpp Metal",
-          "value": 43.1
+          "value": 42.8
         }
       ],
       "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
       }
     },
     {
@@ -538,17 +686,40 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 163.8,
+          "value": 167.7,
           "highlight": true
         },
         {
           "label": "llama.cpp Metal",
-          "value": 42.9
+          "value": 42.5
         }
       ],
       "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "m4",
+      "ramBadge": "48 GiB · macOS",
+      "title": "Nanbeige · prefill",
+      "context": "2,414 fresh → 64 · Q6_K",
+      "metric": "prefill",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 375.3,
+          "highlight": true
+        },
+        {
+          "label": "llama.cpp Metal",
+          "value": 350.4
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
       }
     },
     {
@@ -561,7 +732,7 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 54.7,
+          "value": 53.7,
           "highlight": true
         },
         {
@@ -570,8 +741,8 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
         }
       ],
       "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
       }
     },
     {
@@ -584,40 +755,86 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 87,
+          "value": 85.5,
           "highlight": true
         },
         {
           "label": "llama.cpp Metal",
-          "value": 33.7
+          "value": 34.9
         }
       ],
       "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
       }
     },
     {
       "buyerGroup": "m4",
-      "ramBadge": "48 GiB · macOS · preview",
-      "title": "MiniCPM5 · code decode",
-      "context": "44 fresh → 160 · Q4_K_M · 3-pass medians",
+      "ramBadge": "48 GiB · macOS",
+      "title": "MiniCPM5 · 2K summary decode",
+      "context": "2,129 fresh → 64 · Q4_K_M",
       "metric": "decode",
       "unit": "tok/s",
       "series": [
         {
           "label": "oxe strict",
-          "value": 118.6,
+          "value": 98.2,
           "highlight": true
         },
         {
           "label": "llama.cpp Metal",
-          "value": 97.6
+          "value": 89.4
         }
       ],
       "evidence": {
-        "label": "M4 Pro preview · selected defaults",
-        "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "m4",
+      "ramBadge": "48 GiB · macOS",
+      "title": "MiniCPM5 · 3,942 prefill",
+      "context": "3,942 fresh → 64 · Q4_K_M",
+      "metric": "prefill",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 979.2,
+          "highlight": true
+        },
+        {
+          "label": "llama.cpp Metal",
+          "value": 834.1
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "m4",
+      "ramBadge": "48 GiB · macOS",
+      "title": "MiniCPM5 · code decode",
+      "context": "44 fresh → 160 · Q4_K_M",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 121.1,
+          "highlight": true
+        },
+        {
+          "label": "llama.cpp Metal",
+          "value": 97.8
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
       }
     },
     {
@@ -630,23 +847,40 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 156.03,
+          "value": 21.97,
           "highlight": true
         },
         {
           "label": "llama.cpp CPU",
-          "value": 55.6,
-          "highlight": false
-        },
-        {
-          "label": "llama.cpp Vulkan",
-          "value": 85.08,
-          "highlight": false
+          "value": 27.71
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "m2",
+      "ramBadge": "16 GiB · Linux",
+      "title": "MiniCPM5 · cold edit",
+      "context": "983 fresh → 192 · Q4_K_M",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 5.39,
+          "highlight": true
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 9.19
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.md"
       }
     },
     {
@@ -659,23 +893,17 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 85.38,
+          "value": 6.9,
           "highlight": true
         },
         {
           "label": "llama.cpp CPU",
-          "value": 18.64,
-          "highlight": false
-        },
-        {
-          "label": "llama.cpp Vulkan",
-          "value": 21.37,
-          "highlight": false
+          "value": 8.71
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.md"
       }
     },
     {
@@ -688,23 +916,40 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 65.56,
+          "value": 52.58,
           "highlight": true
         },
         {
           "label": "llama.cpp CPU",
-          "value": 24.22,
-          "highlight": false
-        },
-        {
-          "label": "llama.cpp Vulkan",
-          "value": 71.48,
-          "highlight": false
+          "value": 29.6
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.md"
+      }
+    },
+    {
+      "buyerGroup": "m2",
+      "ramBadge": "16 GiB · Linux",
+      "title": "Nanbeige · cold edit",
+      "context": "1,066 fresh → 192 · Q6_K",
+      "metric": "decode",
+      "unit": "tok/s",
+      "series": [
+        {
+          "label": "oxe strict",
+          "value": 19.285,
+          "highlight": true
+        },
+        {
+          "label": "llama.cpp CPU",
+          "value": 5.05
+        }
+      ],
+      "evidence": {
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.md"
       }
     },
     {
@@ -717,73 +962,53 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
       "series": [
         {
           "label": "oxe strict",
-          "value": 35.82,
+          "value": 32.12,
           "highlight": true
         },
         {
           "label": "llama.cpp CPU",
-          "value": 5.56,
-          "highlight": false
-        },
-        {
-          "label": "llama.cpp Vulkan",
-          "value": 8.87,
-          "highlight": false
+          "value": 5.06
         }
       ],
       "evidence": {
-        "label": "Run details and hashes",
-        "url": "https://github.com/oxstack/oxe/blob/c7e7a052e8bf6566fa31cfad291bd5730182a2db/docs/lab-notes/V070-APPLE-M2-VS-LLAMACPP.md"
+        "label": "Measurements and hashes",
+        "url": "https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.md"
       }
     }
   ],
   "highlights": [
     {
-      "value": "3.82",
-      "unit": "×",
-      "label": "Faster warm edit · wall time",
-      "context": "M4 Pro preview · Qwen4 · 1,176 vs 4,497 ms with llama.cpp Metal",
-      "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md"
-    },
-    {
-      "value": "757.7",
+      "value": "208.8",
       "unit": "tok/s",
-      "label": "Strict prefill",
-      "context": "X Elite preview · MiniCPM5 · 2,129 uncached tokens",
-      "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
+      "label": "X Elite · MiniCPM5",
+      "context": "Warm edit · 983 cached → 192 in 921 ms",
+      "url": "https://github.com/oxstack/oxe/blob/57b481d3edeaf567d01d32496eef28d75e0bb008/docs/lab-notes/V072-SNAPDRAGON-X-ELITE-FINAL.md"
     },
     {
-      "value": "197.0",
+      "value": "170.4",
       "unit": "tok/s",
-      "label": "Warm edit",
-      "context": "X Elite preview · MiniCPM5 · 983 cached, 192 out",
-      "url": "https://github.com/oxstack/oxe/blob/9f9df1e6b2c3f286869c9ccc9b0c254502c2d3e6/docs/lab-notes/V071-SNAPDRAGON-TIERS.md"
+      "label": "X Plus · MiniCPM5",
+      "context": "Warm edit · 983 cached → 192 in 1,128 ms",
+      "url": "https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md"
     },
     {
-      "value": "45.6",
-      "unit": "×",
-      "label": "Ideogram 4.6 · turbo",
-      "context": "X Elite preview · 47.06 s vs 2,144 s historical FP32 reference",
-      "url": "https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-IDEOGRAM-100X-HVX-ASM.md"
+      "value": "16/16",
+      "unit": "wins",
+      "label": "M4 Pro · HTTP wall time",
+      "context": "Qwen4 warm edit · 1,154 vs 4,558 ms with llama.cpp Metal",
+      "url": "https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md"
     },
     {
-      "value": "0.997",
-      "unit": "GiB",
-      "label": "Qwen4 asleep",
-      "context": "X Plus · 39 live positions retained",
-      "url": "https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/docs/lab-notes/WAVE-HMX-IMAGE-10X.md"
-    },
-    {
-      "value": "868.7",
-      "unit": "MiB",
-      "label": "1M-token context",
-      "context": "v0.5.18 · resident cache only",
-      "url": "https://github.com/oxstack/oxe/blob/b019b8c8db4b0bbfcad5f2d2afaafa4f710d8d26/README.md#L88-L96"
+      "value": "32.12",
+      "unit": "tok/s",
+      "label": "M2 · Nanbeige",
+      "context": "Warm edit · 1,066 cached → 192 in 5,980 ms",
+      "url": "https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.md"
     }
   ],
   "handoff": {
-    "title": "Make an image. Keep the conversation.",
-    "detail": "Snapdragon X Plus · 32 GiB · Linux. Four FLUX.2 Klein steps at 256×256 took 19.4799 s including sleep, down from 348.7998 s with compiler load and a different expert quota. A listening image server took 22.5335 s at 512×512 without switching.",
+    "title": "Earlier chat-to-image handoff",
+    "detail": "Historical X Plus test at 256×256. The v0.7.2 image measurements below use 512×512 and exclude chat handoff.",
     "steps": [
       [
         "Qwen4 active",
@@ -809,53 +1034,76 @@ Compare whole-prompt prefill and sustained decode in tokens per second. Higher i
     "url": "https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/docs/lab-notes/WAVE-HMX-IMAGE-10X.md"
   },
   "platforms": [
-    "Snapdragon X · Linux",
-    "Apple Silicon · macOS",
-    "Apple Silicon · Linux"
+    "Snapdragon X Elite · Linux",
+    "Snapdragon X Plus · Linux",
+    "Apple M4 Pro · macOS",
+    "Apple M2 · Linux"
   ],
-  "verification": "Strict greedy responses matched plain oxe · M4 Pro 48/48 · X Elite 30/30 · X Plus 194/194 including batch checks · M2 14/14"
+  "verification": "Greedy responses matched plain oxe · X Elite 36/36 plus 18/18 after the Nanbeige fix · X Plus 45/45 · M4 Pro 48/48 · M2 30/30"
 }
 ```
 
 ## Methodology
 ### How we measured
-#### Apple M4 Pro · macOS 27.2.1 · 48 GiB
+The v0.7.2 release candidate used [8f3a8b6](https://github.com/oxstack/oxe/commit/8f3a8b62027a07cf38b3f7e1625b935b73117cbd) with a separate DSP fix for X Elite Nanbeige. Base LLM IDs select strict, 0-ULP lossless verification. Greedy checks compare visible responses with plain oxe on the same backend. They do not measure logit ULP distances or test sampling.
 
-The [v0.7.2 preview](https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.md) led llama.cpp Metal on **16/16 HTTP wall times** and **16/16 decode rates**. It led on **6/13 whole-prompt prefills**. The MiniCPM5 2K summary decoded at **95.3 vs 87.6 tok/s**. The 4K lead was only 82.8 vs 82.5 tok/s. Small differences can reverse between runs.
+Each oxe rate and HTTP time is the independent median of three fresh speculative servers at temperature zero with 16,384 tokens of context. Prefill covers the entire uncached prompt. Decode covers generated tokens. Cold edits reuse nothing. Warm edits repeat the same prompt with full oxe cache reuse. Wall time covers the nonstreaming loopback request through the response.
 
-The [three-pass HTTP measurements](https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-M4-SME2-PRODUCTION.json) rotated the selected defaults (`de8d8c3`), the earlier main build (`bbdb118`) and llama.cpp Metal (`a4b2f3b`). Each started a fresh process per model and pass. We used independent medians, a 16,384-token context, temperature zero and automatic Metal. Wall time excludes startup. Summaries requested 64 tokens, prose 128, code 160 and edits 192. Warm edits immediately repeated the cold prompt.
+MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses a DFlash2 BF16 file and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M.
 
-| Warm edit | Selected defaults | Earlier main | llama.cpp Metal |
+#### Snapdragon X Elite · Linux · 32 GiB
+
+12 cores · Hexagon v73. MiniCPM5 and Qwen4 each matched 18/18. Nanbeige matched 18/18 after the Q6_K fix. [Original runs](https://github.com/oxstack/oxe/blob/57b481d3edeaf567d01d32496eef28d75e0bb008/docs/lab-notes/V072-SNAPDRAGON-X-ELITE-FINAL.md) used automatic NPU prefill. The [post-fix Nanbeige runs](https://github.com/oxstack/oxe/blob/de59cf23bd07c0db64885d45f31297f968105865/docs/lab-notes/V072-NANBEIGE-YOGA-PARITY.md) also passed 10/10 stress cases and 10,240/10,240 hardware replays. Only the three full post-fix passes contribute Nanbeige medians. The original suite recorded 1.33 ms median HTTP time beyond prompt and decode. The plain bars show one control pass per model.
+
+#### Snapdragon X Plus · Linux · 32 GiB
+
+8 cores · Hexagon v73. All 45 responses matched. Qwen4 kept 223–226 of 256 experts per layer resident in speculative runs. [Single-slot runs](https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md) used the installed v0.7.1 DSP and automatic W8 dense prefill. Both Snapdragon benchmark scopes recorded 0 B swap. The plain bars show one control pass per model.
+
+#### Apple M4 Pro · macOS · 48 GiB
+
+Automatic Metal · 48/48 matches. Against fresh llama.cpp Metal runs, oxe won 16/16 HTTP wall times, 14/16 decode rates and 7/13 prefills. [Three-pass medians](https://github.com/oxstack/oxe/blob/96b702bb6628fa682831957354f9542dd7a01611/docs/lab-notes/V072-APPLE-M4-PRO-FINAL.md) compare oxe with llama.cpp Metal `a4b2f3b` on macOS 27.2.1. Defender used CPU during all 48 strict requests. Its effect is unknown. Median HTTP time beyond server prefill and decode was 7.925 ms, including other request work. Peak process RSS was 20.94 GiB and sampled idle CPU was 0%.
+
+Each pair shows **oxe / llama.cpp Metal**. Warm cache reuse differs across engines.
+
+| Request | Tokens in / out | Prefill tok/s | Decode tok/s | HTTP ms |
+| --- | ---: | ---: | ---: | ---: |
+| MiniCPM5 summary 2k | 2129 / 64 | 990.7 / 899.4 | 98.2 / 89.4 | 2805 / 3079 |
+| MiniCPM5 prose | 32 / 128 | 235.3 / 303.6 | 119.3 / 96.8 | 1220 / 1418 |
+| MiniCPM5 code | 44 / 160 | 258.9 / 344.9 | 121.1 / 97.8 | 1499 / 1754 |
+| MiniCPM5 edit cold | 983 / 192 | 914.9 / 922.9 | 131.4 / 93.0 | 2564 / 3119 |
+| MiniCPM5 edit warm | 983 / 192 | — | 219.0 / 93.4 | 882 / 2073 |
+| MiniCPM5 summary 4k | 3942 / 64 | 979.2 / 834.1 | 80.3 / 82.5 | 4826 / 5499 |
+| Qwen4 summary 6k | 5548 / 64 | 615.8 / 564.9 | 57.4 / 42.0 | 10138 / 11332 |
+| Qwen4 prose | 44 / 128 | 144.0 / 131.4 | 56.4 / 42.8 | 2581 / 3305 |
+| Qwen4 code | 53 / 160 | 177.2 / 165.3 | 63.5 / 43.3 | 2815 / 3994 |
+| Qwen4 edit cold | 985 / 192 | 547.3 / 573.9 | 131.5 / 42.8 | 3341 / 6181 |
+| Qwen4 edit warm | 985 / 192 | — | 167.7 / 42.5 | 1154 / 4558 |
+| Nanbeige summary 2k | 2414 / 64 | 375.3 / 350.4 | 30.4 / 33.3 | 8533 / 8783 |
+| Nanbeige prose | 54 / 128 | 183.0 / 292.9 | 40.0 / 36.2 | 3512 / 3689 |
+| Nanbeige code | 65 / 160 | 204.3 / 248.2 | 38.6 / 36.3 | 4492 / 4648 |
+| Nanbeige edit cold | 1066 / 192 | 375.4 / 362.0 | 53.7 / 34.9 | 6437 / 8413 |
+| Nanbeige edit warm | 1066 / 192 | — | 85.5 / 34.9 | 2256 / 5513 |
+
+#### Apple M2 · Linux · 16 GiB
+
+CPU · 30/30 matches. MiniCPM5 ran under memory pressure with 0 B of benchmark swap. The llama.cpp CPU bars show one fresh pass. [Fresh comparisons](https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.md) used llama.cpp 1.1.1-dev with an unknown commit. MiniCPM5 incurred 3.94–5.42 million major faults per completed pass. Two incomplete attempts were excluded. Nanbeige is the better fit here.
+
+A [separate llama.cpp Vulkan probe](https://github.com/oxstack/oxe/blob/eeb3adf98cccc5ba6b207f645eec9890fdb67260/docs/lab-notes/V072-APPLE-M2-LINUX-FINAL.md#vulkan-probe) on Borealis (derived from Honeykrisp) offloaded all 45 Nanbeige layers. Prose (54 in → 128 out) reached 63.46 prefill and 9.48 decode tok/s versus 38.61 and 12.52 for oxe CPU. Vulkan was outside the parity checks.
+
+#### Generate images on Snapdragon X Linux
+
+| 512×512 · seed 7 | `:fast` (default) | `:turbo` | `:strict` |
 |---|---:|---:|---:|
-| Qwen4 · decode tok/s | 163.8 | 180.8 | 42.9 |
-| MiniCPM5 · decode tok/s | 212.9 | 226.6 | 92.7 |
-| Qwen4 · HTTP ms | 1,176 | 1,064 | 4,497 |
+| [Ideogram 4.6 · X Elite](https://github.com/oxstack/oxe/blob/57b481d3edeaf567d01d32496eef28d75e0bb008/docs/lab-notes/V072-SNAPDRAGON-X-ELITE-FINAL.md#ideogram-46) | 69.28 s | 48.56 s | Unmeasured |
+| [FLUX.2 Klein · X Plus](https://github.com/oxstack/oxe/blob/96d49e949adc1fd7ce597bd469cdf34b5ab696d7/docs/lab-notes/V072-SNAPDRAGON-X-PLUS-FINAL.md#flux2-klein-at-512--512) | 26.29 s | 22.09 s | Unmeasured |
 
-Both strict builds matched plain oxe on **48/48** greedy responses each. Checks covered request and response hashes, finish reason and usage. Strict speculation preserves the target’s greedy token choice. These checks establish visible-response parity only. They do not compare full logits across engines or test sampling.
-
-#### Snapdragon X and Apple M2 · Linux
-
-The X Elite preview reports three-pass medians in tok/s. X Plus and M2 Linux report one observation per cell. Prefill covers the whole uncached summary (MiniCPM5 2,129 or Nanbeige 2,414 input → 64 output). Edits measure decode over 192 output tokens. Cold reuses zero prompt tokens. The X Elite server stays resident between passes. Warm repeats the edit with all 983 MiniCPM5, 985 Qwen4 or 1,066 Nanbeige input tokens cached in oxe. llama.cpp reprocessed one token on MiniCPM5 and Nanbeige and four on Qwen4 where measured.
-
-MiniCPM5-15B-A2.5B Q4_K_M uses DSpark, Qwen4-35B-A3B UD-Q4_K_S uses DFlash2 and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. The M4 Pro Qwen4 draft file was BF16 and the server reported mixed Q4_K.
-
-¹ [Archived Snapdragon CPU reference](https://github.com/oxstack/oxe/blob/23cf397a257f3be137d6a7fd8fc401727914c9f6/README.md#L79-L94) from the v0.6.0 suite. No new llama.cpp run on X Elite. X Plus used a fresh local CPU baseline. Apple M2 reused archived CPU and Vulkan runs. All llama.cpp comparisons use a4b2f3b.
-
-#### Generate images with Ideogram 4.6 and FLUX.2 Klein
-
-Both `ideogram-46` and `flux2-klein` use `:fast` by default. Choose `:strict` for the unpacked FP32 reference or `:turbo` for maximum speed. The accelerated modes can change pixels.
-
-| Ideogram 4.6 · X Elite | Job time | Speedup |
-|---|---:|---:|
-| `:strict` · historical reference | 2,144 s | 1× |
-| `:fast` · default · 8 steps | 67.02 s | 32.0× |
-| `:turbo` · 6 steps | 47.06 s | 45.6× |
-
-The [Ideogram preview](https://github.com/oxstack/oxe/blob/a06d6c6ec480da406d23942beca15a7b5fbbfd4d/docs/lab-notes/V072-IDEOGRAM-100X-HVX-ASM.md) measured one 512×512 letterpress card per accelerated mode on Snapdragon X Elite Linux. Both ran with seed 7, a warm packed cache and a fresh process. The default image ID selects fast mode. These timings also require the W4A8 manifest option and a compatible Hexagon v73 build. Job time excludes export. Both accelerated images showed legible OXE lettering with different outlines. The FLUX.2 Klein handoff above is a separate X Plus test.
+Each cell represents one run. Ideogram used W4A8 with a warm packed cache and timed the job before export (8 then 6 steps). FLUX timed four steps over HTTP, fast first and turbo second on one server. The FLUX PNG hashes matched for this seed. Accelerated modes can change pixels. `:strict` selects the FP32 reference.
 
 ## Quickstart
 ### Install oxe and a model
-Install GitHub CLI with `gh attestation verify`. The installer verifies the latest stable archive and chooses a model and companion drafter for your RAM.
+Use `oxe pull auto` to register a model and its drafter, then `oxe run auto` to chat. Run `oxe start --check` to probe hardware and time a short reply. The `oxe serve` router handles concurrent requests and supports native Anthropic `/v1/messages` alongside OpenAI routes. Universal GGUF expands architecture support. Compatible Hugging Face safetensors and MLX-4bit checkpoints can also load from local directories.
+
+For v0.7.2, install GitHub CLI with `gh attestation verify`. The installer verifies the latest stable archive and chooses a model and companion drafter for your RAM.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto
