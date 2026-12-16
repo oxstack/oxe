@@ -26,6 +26,8 @@ pub struct Snapshot {
     pub jobs: Json,
     pub integrations: Json,
     pub launcher: Option<std::path::PathBuf>,
+    pub curated: Vec<Json>,
+    pub single_file_qwen4_mtp: bool,
     pub models: Vec<Json>,
 }
 pub fn endpoint(s: &str) -> Result<String> {
@@ -65,7 +67,8 @@ pub fn discover(base: &str) -> Result<Snapshot> {
     };
     let launcher = crate::terminal::use_launcher();
     if let Some(addr) = crate::control::address(&base)
-        && get("/_control/v1/capabilities").is_ok_and(|v| v["protocol"] == 1)
+        && let Ok(caps) = get("/_control/v1/capabilities")
+        && caps["protocol"] == 1
         && let Ok(status) = get("/_control/v1/status")
         && let Ok(mut catalog) = get("/_control/v1/models")
         && let Some(models) = catalog["installed"].as_array_mut()
@@ -74,6 +77,11 @@ pub fn discover(base: &str) -> Result<Snapshot> {
         return Ok(Snapshot {
             local: crate::control::status(&status),
             models: std::mem::take(models),
+            single_file_qwen4_mtp: caps["single_file_qwen4_mtp"] == true,
+            curated: catalog["curated"]
+                .as_array_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
             control: Some(addr),
             jobs: jobs.get_mut("jobs").map(Json::take).unwrap_or_default(),
             integrations: get("/_control/v1/integrations").unwrap_or_default(),
@@ -353,9 +361,9 @@ mod http_tests {
     #[test]
     fn protocol_one() {
         let (base, worker) = server(vec![
-            ("GET /_control/v1/capabilities", json!({"protocol":1}).to_string()),
+            ("GET /_control/v1/capabilities", json!({"protocol":1,"single_file_qwen4_mtp":true}).to_string()),
             ("GET /_control/v1/status", json!({"state":"Busy","model":"demo","hardware":{"silicon":"M4"}}).to_string()),
-            ("GET /_control/v1/models", json!({"installed":[{"id":"demo","mode":"fast"}]}).to_string()),
+            ("GET /_control/v1/models", json!({"installed":[{"id":"demo","mode":"fast"}],"curated":[{"id":"qwen4","kind":"text","draft":"single-file built-in blk.40 MTP + SAM"}]}).to_string()),
             ("GET /_control/v1/jobs", json!({"jobs":[{"id":1}]}).to_string()),
             ("GET /_control/v1/integrations", json!({"claude":{"available":true}}).to_string()),
             ("GET /_control/v1/events", "event: snapshot\ndata: {\"status\":{\"state\":\"Ready\"},\"jobs\":[]}\n\nevent: jobs\ndata: [{\"id\":2}]\n\nevent: status\ndata: {\"state\":\"Empty\"}\n\n".into()),
@@ -364,6 +372,8 @@ mod http_tests {
         assert_eq!(snap.local["active_model"], "demo");
         assert_eq!(snap.local["silicon"], "M4");
         assert_eq!(snap.models[0]["mode"], "fast");
+        assert!(snap.single_file_qwen4_mtp);
+        assert!(crate::layout(Some(&snap), "qwen4").contains("blk.40"));
         assert_eq!(snap.jobs[0]["id"], 1);
         assert_eq!(snap.integrations["claude"]["available"], true);
         use crate::control::{Update, subscribe};

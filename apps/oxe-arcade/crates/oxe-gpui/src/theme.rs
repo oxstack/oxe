@@ -57,6 +57,8 @@ pub struct Settings {
     pub terminal: usize,
     pub endpoint: String,
     pub dev: bool,
+    pub auto_check: bool,
+    pub login_hint_dismissed: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -65,6 +67,8 @@ impl Default for Settings {
             terminal: 0,
             endpoint: "http://127.0.0.1:8090".into(),
             dev: false,
+            auto_check: true,
+            login_hint_dismissed: false,
         }
     }
 }

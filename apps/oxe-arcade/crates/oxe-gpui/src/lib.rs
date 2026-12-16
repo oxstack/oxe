@@ -1,10 +1,14 @@
 //! Mount inside a gpui_component::Root after gpui_component::init.
+mod autostart;
 mod client;
 mod control;
 mod instruments;
 mod terminal;
 pub mod theme;
+mod updater;
 mod views;
+
+use autostart::Item;
 
 use client::{Event, Snapshot};
 use gpui::{AppContext, Context, Entity, Image, ImageFormat, ScrollHandle, Window};
@@ -51,11 +55,47 @@ fn kind(row: &Json) -> Mode {
         _ => Mode::Chat,
     }
 }
-fn image_base_id(id: &str) -> &str {
-    [":fast", ":turbo", ":strict"]
-        .into_iter()
-        .find_map(|s| id.strip_suffix(s))
-        .unwrap_or(id)
+fn image_route<'a>(rows: &'a [Json], base: &str, mode: &str) -> Option<&'a str> {
+    rows.iter().find_map(|row| {
+        (row["kind"] == "image" && row["base_id"] == base && row["mode"] == mode)
+            .then(|| row["id"].as_str())
+            .flatten()
+            .filter(|id| !id.is_empty())
+    })
+}
+
+fn choices(rows: &[Json]) -> impl Iterator<Item = (&str, Mode)> {
+    let mut images = std::collections::HashSet::new();
+    rows.iter().filter_map(move |row| {
+        let id = row["id"].as_str().filter(|id| !id.is_empty())?;
+        let mode = kind(row);
+        if mode != Mode::Create {
+            return Some((id, mode));
+        }
+        let base = row["base_id"].as_str()?;
+        (!base.is_empty() && QUALITY.contains(&row["mode"].as_str()?) && images.insert(base))
+            .then_some((base, mode))
+    })
+}
+
+fn layout(snapshot: Option<&Snapshot>, preset: &str) -> &'static str {
+    let draft = snapshot
+        .and_then(|s| {
+            s.curated
+                .iter()
+                .find(|r| r["id"] == preset && r["kind"] == "text")
+        })
+        .and_then(|r| r["draft"].as_str());
+    match draft {
+        Some("single-file built-in blk.40 MTP + SAM")
+            if preset == "qwen4" && snapshot.is_some_and(|s| s.single_file_qwen4_mtp) =>
+        {
+            "Single file · blk.40 MTP + SAM"
+        }
+        Some("DSpark") => "Companion · DSpark",
+        Some("DFlash2") => "Companion · DFlash2",
+        _ => "Layout unreported",
+    }
 }
 
 struct Engine(std::process::Child);
@@ -82,7 +122,16 @@ fn route_badge(row: &Json) -> &'static str {
     }
 }
 
+#[derive(Default)]
+struct Desktop {
+    background: bool,
+    login: bool,
+    checking: bool,
+    update: String,
+    offer: Option<updater::Offer>,
+}
 pub struct OxeArcadeView {
+    desktop: Option<Desktop>,
     engine: Option<Engine>,
     events: Option<gpui::Task<()>>,
     retry: Option<String>,
@@ -115,6 +164,138 @@ pub struct OxeArcadeView {
     chat_scroll: ScrollHandle,
 }
 impl OxeArcadeView {
+    pub fn standalone(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new(window, cx);
+        view.desktop = Some(Desktop {
+            background: Item::Engine.enabled(),
+            login: Item::Arcade.enabled(),
+            ..Default::default()
+        });
+        if view.settings.auto_check {
+            view.check_updates(cx);
+        }
+        view
+    }
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        if desktop.checking {
+            return;
+        }
+        desktop.checking = true;
+        desktop.offer = None;
+        desktop.update = "Checking for updates…".into();
+        let dev = self.settings.dev;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { updater::check(dev) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                let Some(d) = &mut v.desktop else { return };
+                d.checking = false;
+                match result {
+                    Ok(check) => {
+                        d.update = check.message;
+                        d.offer = check.offer;
+                    }
+                    Err(e) => d.update = format!("Update check failed: {e}"),
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            self.note = "Wait for the current job to finish.".into();
+            return;
+        }
+        let Some(d) = &mut self.desktop else { return };
+        let Some(offer) = d.offer.take() else { return };
+        d.checking = true;
+        d.update = "Installing update…".into();
+        self.busy = Some("Updating");
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { updater::install(offer) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = None;
+                let Some(d) = &mut v.desktop else { return };
+                d.checking = false;
+                d.update = match result {
+                    Ok(message) => {
+                        #[cfg(target_os = "macos")]
+                        cx.quit();
+                        message
+                    }
+                    Err(e) => format!("Update failed: {e}"),
+                };
+                v.note = d.update.clone();
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+    fn toggle_login(&mut self, item: Item, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            self.note = "Wait for the current job to finish.".into();
+            return;
+        }
+        let Some(d) = &self.desktop else { return };
+        let enable = match item {
+            Item::Engine => !d.background,
+            Item::Arcade => !d.login,
+        };
+        self.busy = Some("Changing login settings");
+        let mut child = if item == Item::Engine && enable {
+            self.engine.take()
+        } else {
+            None
+        };
+        cx.spawn(async move |this, cx| {
+            let (result, child) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = autostart::change(item, enable, &mut child);
+                    (result, child)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.busy = None;
+                if child.is_some() {
+                    v.engine = child;
+                }
+                let Some(d) = &mut v.desktop else { return };
+                match result {
+                    Ok(()) => {
+                        v.note.clear();
+                        match item {
+                            Item::Arcade => d.login = enable,
+                            Item::Engine => {
+                                d.background = enable;
+                                v.settings.login_hint_dismissed = true;
+                                v.save();
+                                if enable && let Some(addr) = control::address(&v.settings.endpoint)
+                                {
+                                    v.snapshot = None;
+                                    v.wait_for_engine(addr, cx);
+                                } else {
+                                    v.refresh(cx);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => v.note = format!("Login settings: {e}"),
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = Settings::load();
         let mut input = |hint: &'static str, value: String| {
@@ -125,6 +306,7 @@ impl OxeArcadeView {
             })
         };
         let mut view = Self {
+            desktop: None,
             endpoint: input("API origin", settings.endpoint.clone()),
             prompt: input("Type a message or prompt…", String::new()),
             mesh: input("oxe://…", String::new()),
@@ -192,14 +374,7 @@ impl OxeArcadeView {
         view
     }
     fn models(&self) -> impl Iterator<Item = (&str, Mode)> {
-        self.snapshot
-            .iter()
-            .flat_map(|s| &s.models)
-            .filter_map(|row| {
-                let id = row["id"].as_str()?;
-                (!id.is_empty() && (kind(row) != Mode::Create || image_base_id(id) == id))
-                    .then_some((id, kind(row)))
-            })
+        choices(self.snapshot.as_ref().map_or(&[], |s| s.models.as_slice()))
     }
     fn select_mode(&mut self, mode: Mode) {
         self.mode = mode;
@@ -219,6 +394,11 @@ impl OxeArcadeView {
         let Some(addr) = control::address(&self.settings.endpoint) else {
             return;
         };
+        if self.desktop.as_ref().is_some_and(|d| d.background) && addr.port() == 8090 {
+            self.note =
+                "Background service enabled. Check its logs or disable it in Settings.".into();
+            return;
+        }
         if let Some(engine) = &mut self.engine {
             match engine.0.try_wait() {
                 Ok(Some(_)) => self.engine = None,
@@ -241,6 +421,10 @@ impl OxeArcadeView {
                 return;
             }
         }
+        self.wait_for_engine(addr, cx);
+    }
+    fn wait_for_engine(&mut self, addr: std::net::SocketAddr, cx: &mut Context<Self>) {
+        self.events = None;
         let url = self.settings.endpoint.clone();
         self.work("Starting", cx, move |tx| {
             for _ in 0..50 {
@@ -512,18 +696,17 @@ impl OxeArcadeView {
             }
             Mode::Create => {
                 let side = RESOLUTIONS[self.resolution];
-                let route = format!("{model}:{}", QUALITY[self.quality]);
-                if !self
+                let Some(route) = self
                     .snapshot
-                    .iter()
-                    .flat_map(|s| &s.models)
-                    .any(|r| r["id"] == route)
-                {
+                    .as_ref()
+                    .and_then(|s| image_route(&s.models, model, QUALITY[self.quality]))
+                else {
                     self.note = format!(
-                        "{route} is unavailable. Check the image model aliases in oxe serve."
+                        "No {} image route advertised for {model}.",
+                        QUALITY[self.quality]
                     );
                     return;
-                }
+                };
                 let mut body = json!({
                     "model":route,"prompt":prompt,"size":format!("{side}x{side}"),
                     "response_format":"b64_json","output_format":"png"
@@ -572,9 +755,22 @@ impl OxeArcadeView {
 
 #[test]
 fn catalog_modalities_and_aliases() {
-    assert_eq!(image_base_id("qwen4:1m:turbo"), "qwen4:1m");
-    assert_eq!(image_base_id("qwen4:fast"), "qwen4");
-    assert_eq!(image_base_id("ideogram:strict"), "ideogram");
+    let rows = [
+        json!({"id":"draw:strict","kind":"text","base_id":"draw","mode":"strict"}),
+        json!({"id":"my:fast","kind":"image","base_id":"draw:fast","mode":"strict"}),
+        json!({"id":"other","kind":"image","base_id":"draw:fast","mode":"turbo"}),
+        json!({"id":"orphan","kind":"image","mode":"fast"}),
+    ];
+    assert_eq!(
+        choices(&rows)
+            .filter(|(_, m)| *m == Mode::Create)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>(),
+        ["draw:fast"]
+    );
+    assert_eq!(image_route(&rows, "draw:fast", "strict"), Some("my:fast"));
+    assert_eq!(image_route(&rows, "draw", "strict"), None);
+    assert_eq!(image_route(&rows, "draw:fast", "fast"), None);
     assert!(kind(&json!({"kind":"audio"})) == Mode::Talk);
     assert!(kind(&json!({"kind":"image"})) == Mode::Create);
     assert!(kind(&json!({"id":"qwen4"})) == Mode::Chat);
@@ -605,4 +801,20 @@ fn owned_listener_receives_term_on_drop() {
     assert_eq!(lines.next().unwrap().unwrap(), "started");
     drop(Engine(child));
     assert_eq!(lines.next().unwrap().unwrap(), "stopped");
+}
+
+#[test]
+fn layouts_need_catalog_evidence() {
+    let mut s = Snapshot {
+        curated: vec![
+            json!({"id":"qwen4","kind":"text","draft":"single-file built-in blk.40 MTP + SAM"}),
+            json!({"id":"minicpm5","kind":"text","draft":"DSpark"}),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(layout(Some(&s), "qwen4"), "Layout unreported");
+    s.single_file_qwen4_mtp = true;
+    assert!(layout(Some(&s), "qwen4").contains("blk.40"));
+    assert!(layout(Some(&s), "minicpm5").contains("DSpark"));
+    assert_eq!(layout(Some(&s), "custom"), "Layout unreported");
 }
