@@ -11,6 +11,7 @@ Use one endpoint for models hosted on different machines. Each generation runs o
 ```toml
 [nodes.mac]
 url = "http://127.0.0.1:18090"
+host = "127.0.0.1:8090"
 api_key_file = "mac.key"
 priority = 1
 role = "interactive"
@@ -18,11 +19,13 @@ tags = ["macos", "M4 Pro"]
 
 [nodes.asahi]
 url = "http://127.0.0.1:18091"
+host = "127.0.0.1:8090"
 api_key_file = "asahi.key"
 tags = ["linux", "M2"]
 
 [nodes.snapdragon]
 url = "http://127.0.0.1:18092"
+host = "127.0.0.1:8090"
 api_key_file = "snapdragon.key"
 tags = ["linux", "Snapdragon X Elite"]
 
@@ -31,6 +34,8 @@ tags = ["linux", "Snapdragon X Elite"]
 required_bytes = 42949672960
 layers = 64
 ```
+
+The router connects to `url` and sends `host` as the HTTP Host header on every request. Without `host`, it sends the authority from `url`. For SSH tunnels, use the worker’s listener port in `host`. Loopback workers accept `127.0.0.1`, `localhost` or `[::1]` with that port. Only port 80 can be omitted.
 
 The same setup works on Snapdragon X Plus. Choose each worker's backend locally. The router relies on measured load, residency and optional throughput, without assuming a speed from a chip name. Roles and tags are descriptive. Set `throughput` in a node table to a positive integer relative speed measured on the same workload (default 1). Larger `priority` wins ties (default 0).
 
@@ -43,6 +48,12 @@ oxe cluster serve --listen 127.0.0.1:8095 --api-key-file client.key
 ```
 
 All commands take `--config PATH`. For a quick check of keyless loopback nodes, run `oxe cluster probe --nodes http://127.0.0.1:8090,http://127.0.0.1:8091`. This bypasses the default file. With an explicit config, the URLs add `node-1`, `node-2`, etc. Use one entry per physical worker, up to 32. Point entries at worker HTTP origins, never at the router itself.
+
+For keyless tunnels, append `=HOST` to each URL that needs an override. This syntax works with all four commands.
+
+```sh
+oxe cluster probe --nodes http://127.0.0.1:18090=127.0.0.1:8090,http://127.0.0.1:18091=127.0.0.1:8090
+```
 
 ## Discovery and placement
 

@@ -19,14 +19,23 @@ name=sys.argv[1]
 class Node(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def reply(self,obj,code=200):
+        if self.path=="/health" and code==403:
+            pathlib.Path("forbidden").write_text(self.headers.get("Host",""))
         data=json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Length",str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+    def valid_host(self):
+        port = 8090 if name=="a" else self.server.server_port
+        if self.headers.get_all("Host") == [f"127.0.0.1:{port}"]: return True
+        self.reply({},403)
+        return False
     def authorized(self):
+        if pathlib.Path("keyless").exists(): return True
         return self.headers.get("Authorization")=="Bearer "+name and not self.headers.get("x-api-key")
     def do_GET(self):
+        if not self.valid_host(): return
         if not self.authorized(): return self.reply({},401)
         if self.path=="/health": return self.reply(dict(status="ok"))
         if self.path=="/props": return self.reply(dict(platform="linux",silicon="test"))
@@ -41,6 +50,7 @@ class Node(BaseHTTPRequestHandler):
             return self.reply(dict(data=models))
         self.reply({},404)
     def do_POST(self):
+        if not self.valid_host(): return
         if not self.authorized(): return self.reply({},401)
         body=json.loads(self.rfile.read(int(self.headers["content-length"])))
         if name=="a" and pathlib.Path("busy").exists():
@@ -82,6 +92,7 @@ impl Drop for Process {
 }
 struct Fleet {
     a: Process,
+    a_port: u16,
     _b: Process,
     dir: tempfile::TempDir,
 }
@@ -113,6 +124,7 @@ impl Fleet {
                 r#"
 [nodes.a]
 url = "http://127.0.0.1:{x}"
+host = "127.0.0.1:8090"
 api_key = "a"
 priority = 4
 tags = ["test"]
@@ -126,7 +138,12 @@ layers = 12
             ),
         )
         .unwrap();
-        Self { a, _b: b, dir }
+        Self {
+            a,
+            a_port: x,
+            _b: b,
+            dir,
+        }
     }
     fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(OXE);
@@ -187,6 +204,92 @@ fn wait(mut ready: impl FnMut() -> bool) {
     }
 }
 #[test]
+fn tunnel_requires_worker_host() {
+    let f = Fleet::new();
+    let path = f.dir.path().join("cluster.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    let authority = format!("127.0.0.1:{}", f.a_port);
+    fs::write(&path, config.replace("host = \"127.0.0.1:8090\"", "")).unwrap();
+    let failed = f.report(&["probe"]);
+    assert_eq!(failed["nodes"][0]["reachable"], true);
+    assert_eq!(failed["nodes"][0]["healthy"], false);
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("forbidden")).unwrap(),
+        authority
+    );
+
+    fs::write(&path, "").unwrap();
+    let keyless = f.dir.path().join("keyless");
+    fs::write(&keyless, "").unwrap();
+    let cli = f.report(&[
+        "probe",
+        "--nodes",
+        &format!("http://{authority}=127.0.0.1:8090"),
+    ]);
+    assert_eq!(cli["healthy"], 1);
+    fs::remove_file(keyless).unwrap();
+
+    fs::write(&path, config).unwrap();
+    for cmd in ["probe", "status"] {
+        assert_eq!(f.report(&[cmd])["nodes"][0]["healthy"], true);
+    }
+    let (_router, base, agent) = f.router();
+    let catalog = get_json(&agent, &base, "/v1/models");
+    assert!(catalog["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["nodes"] == json!(["a", "b"])));
+    for path in ["chat/completions", "messages"] {
+        let mut response = agent
+            .post(format!("{base}/v1/{path}"))
+            .header("authorization", "Bearer client")
+            .send(br#"{"model":"qwen4"}"#.as_slice())
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value =
+            serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(body["node"], "a");
+    }
+}
+
+#[test]
+fn invalid_worker_hosts_rejected_before_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("cluster.toml");
+    let url = "http://127.0.0.1:18090";
+    for host in [
+        "",
+        " ",
+        " localhost",
+        "localhost ",
+        "a\tb",
+        "a\r\nX: injected",
+    ] {
+        fs::write(
+            &config,
+            format!("[nodes.a]\nurl = {url:?}\nhost = {host:?}\n"),
+        )
+        .unwrap();
+        for args in [
+            ["--config", config.to_str().unwrap()],
+            ["--nodes", &format!("{url}={host}")],
+        ] {
+            let out = Command::new(OXE)
+                .args(["cluster", "probe"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("invalid node host"),
+                "{host:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn discovery_and_capacity() {
     let f = Fleet::new();
     let probe = f.report(&["probe"]);
@@ -220,17 +323,13 @@ fn discovery_and_capacity() {
 }
 
 fn get_json(agent: &ureq::Agent, url: &str, path: &str) -> Value {
-    serde_json::from_str(
-        &agent
-            .get(format!("{url}{path}"))
-            .header("authorization", "Bearer client")
-            .call()
-            .unwrap()
-            .body_mut()
-            .read_to_string()
-            .unwrap(),
-    )
-    .unwrap()
+    let mut response = agent
+        .get(format!("{url}{path}"))
+        .header("authorization", "Bearer client")
+        .call()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap()
 }
 
 #[test]

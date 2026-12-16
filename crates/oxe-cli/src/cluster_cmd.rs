@@ -29,7 +29,8 @@ use tokio::{
 const HELP: &str = "oxe cluster probe|status [--json]
 oxe cluster plan MODEL [--json]
 oxe cluster serve [--listen 127.0.0.1:8095] [--allow-remote] [--api-key-file PATH]
-All commands accept --config PATH (default ~/.config/oxe/cluster.toml) and --nodes http://host:port,...
+All commands accept --config PATH (default ~/.config/oxe/cluster.toml) and --nodes URL[=HOST],...
+For tunnels use --nodes http://127.0.0.1:18090=127.0.0.1:8090
 See docs/CLUSTER.md for node credentials and model sizing.";
 
 #[derive(Default, Deserialize)]
@@ -42,6 +43,7 @@ struct Config {
 #[serde(default, deny_unknown_fields)]
 struct NodeConfig {
     url: String,
+    host: Option<String>,
     api_key: Option<String>,
     api_key_file: Option<PathBuf>,
     priority: i32,
@@ -60,8 +62,45 @@ struct Node {
     name: String,
     cfg: NodeConfig,
     uri: Uri,
+    host: header::HeaderValue,
     auth: Option<header::HeaderValue>,
     pending: AtomicUsize,
+}
+
+fn worker_host(uri: &Uri, configured: Option<&str>) -> Result<header::HeaderValue, &'static str> {
+    const INVALID: &str = "invalid node host (expected host[:port])";
+    let raw = configured
+        .or_else(|| uri.authority().map(|a| a.as_str()))
+        .ok_or(INVALID)?;
+    let authority = raw
+        .parse::<hyper::http::uri::Authority>()
+        .map_err(|_| INVALID)?;
+    // HTTP authorities can include userinfo, but Host must not.
+    if raw.contains('@') {
+        return Err(INVALID);
+    }
+    let name = authority.host();
+    let valid_name = if let Some(ip) = name.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>().is_ok()
+    } else {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    };
+    if !valid_name {
+        return Err(INVALID);
+    }
+    if raw != name {
+        let port = raw
+            .strip_prefix(name)
+            .and_then(|s| s.strip_prefix(':'))
+            .ok_or(INVALID)?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) || authority.port_u16().unwrap_or(0) == 0 {
+            return Err(INVALID);
+        }
+    }
+    header::HeaderValue::from_str(raw).map_err(|_| INVALID)
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -95,7 +134,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--json" if cmd != "serve" => json = true,
             "--config" => config = Some(PathBuf::from(value()?)),
-            "--nodes" => urls.extend(value()?.split(',').map(str::trim)),
+            "--nodes" => urls.extend(value()?.split(',')),
             "--listen" if cmd == "serve" => {
                 address = value()?.parse().map_err(|_| "invalid listen address")?
             }
@@ -138,13 +177,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    for (i, url) in urls.into_iter().enumerate() {
+    for (i, entry) in urls.into_iter().enumerate() {
+        let (url, host) = match entry.split_once('=') {
+            Some((url, host)) => (url.trim(), Some(host.to_owned())),
+            None => (entry.trim(), None),
+        };
         if cfg
             .nodes
             .insert(
                 format!("node-{}", i + 1),
                 NodeConfig {
                     url: url.into(),
+                    host,
                     ..Default::default()
                 },
             )
@@ -167,6 +211,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         {
             return Err("expected http://host[:port] without credentials or path".into());
         }
+        let host = worker_host(&uri, c.host.as_deref())?;
         let auth = if let Some(key) = c.api_key.take() {
             if key.trim().is_empty() {
                 return Err("empty node key".into());
@@ -182,6 +227,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             name,
             cfg: c,
             uri,
+            host,
             auth,
             pending: AtomicUsize::new(0),
         });
@@ -243,15 +289,7 @@ async fn send(
     .map_err(|_| Failure::Connect)?
     .map_err(|_| Failure::Connect)?;
     stream.set_nodelay(true).map_err(|_| Failure::Connect)?;
-    req.headers_mut().insert(
-        header::HOST,
-        node.uri
-            .authority()
-            .ok_or(Failure::Connect)?
-            .as_str()
-            .parse()
-            .map_err(|_| Failure::Connect)?,
-    );
+    req.headers_mut().insert(header::HOST, node.host.clone());
     if let Some(auth) = &node.auth {
         req.headers_mut()
             .insert(header::AUTHORIZATION, auth.clone());
@@ -881,6 +919,37 @@ mod tests {
             throughput: speed,
             models: vec!["test".into()],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tunnel_host_matches_worker_listener() {
+        let uri = "http://127.0.0.1:18090".parse().unwrap();
+        let check = |configured| {
+            let host = worker_host(&uri, configured).unwrap();
+            oxe_supervisor::client_auth::check_host(std::iter::once(host.as_bytes()), 8090, &[])
+        };
+        assert_eq!(worker_host(&uri, None).unwrap(), "127.0.0.1:18090");
+        assert!(check(None).is_err());
+        for host in ["127.0.0.1:8090", "localhost:8090", "[::1]:8090"] {
+            assert!(check(Some(host)).is_ok());
+        }
+        for bad in [
+            "",
+            " ",
+            "a:b",
+            "a:",
+            "a:65536",
+            "a:0",
+            "a@b",
+            "a@",
+            "a/b",
+            "http://a",
+            "[::1]extra",
+            "a\r\nX: injected",
+            "a\tb",
+        ] {
+            assert!(worker_host(&uri, Some(bad)).is_err(), "{bad:?}");
         }
     }
 
