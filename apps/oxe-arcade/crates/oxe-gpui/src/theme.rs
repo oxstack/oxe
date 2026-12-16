@@ -1,0 +1,149 @@
+use serde::{Deserialize, Serialize};
+use std::{fs, path::PathBuf};
+
+pub const THEMES: [&str; 5] = [
+    "Cabinet Night",
+    "Daylight Arcade",
+    "Phosphor Amber",
+    "CRT Cyan",
+    "Follow Omarchy",
+];
+pub const GREEN: u32 = 0x65F6AD;
+pub const CYAN: u32 = 0x65DFFF;
+pub const AMBER: u32 = 0xFFC568;
+pub const MAGENTA: u32 = 0xF299E6;
+pub const RED: u32 = 0xFF777F;
+pub const WHITE: u32 = 0xFFF1D4;
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub canvas: u32,
+    pub nav: u32,
+    pub chassis: u32,
+    pub surface: u32,
+    pub raised: u32,
+    pub display: u32,
+    pub line: u32,
+    pub text: u32,
+    pub secondary: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub phosphor: u32,
+}
+pub const NIGHT: Palette = Palette {
+    canvas: 0x0B0D12,
+    nav: 0x0E1117,
+    chassis: 0x13171F,
+    surface: 0x191E28,
+    raised: 0x222936,
+    display: 0x080E11,
+    line: 0x2B3340,
+    text: 0xF1F4F7,
+    secondary: 0xB6C0CF,
+    muted: 0x929FB2,
+    accent: GREEN,
+    phosphor: GREEN,
+};
+
+pub fn config() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config"))
+        .join("oxe/arcade.json")
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: usize,
+    pub terminal: usize,
+    pub endpoint: String,
+    pub dev: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: 0,
+            terminal: 0,
+            endpoint: "http://127.0.0.1:8090".into(),
+            dev: false,
+        }
+    }
+}
+impl Settings {
+    pub fn load() -> Self {
+        fs::read(config())
+            .ok()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default()
+    }
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = config();
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, serde_json::to_vec_pretty(self)?)
+    }
+    pub fn palette(&self) -> Palette {
+        match self.theme {
+            1 => Palette {
+                canvas: 0xF3F0E8,
+                nav: 0xECE8DE,
+                chassis: 0xE5E0D4,
+                surface: 0xFFFEFA,
+                raised: 0xF3F0E8,
+                display: 0x142421,
+                line: 0xD3CEC1,
+                text: 0x202724,
+                secondary: 0x444B48,
+                muted: 0x60665F,
+                accent: 0x08734D,
+                phosphor: GREEN,
+            },
+            2 => Palette {
+                accent: AMBER,
+                phosphor: AMBER,
+                ..NIGHT
+            },
+            3 => Palette {
+                accent: CYAN,
+                phosphor: CYAN,
+                ..NIGHT
+            },
+            4 if cfg!(target_os = "linux") => std::env::home_dir()
+                .and_then(|dir| {
+                    fs::read_to_string(dir.join(".config/omarchy/current/theme/colors.toml")).ok()
+                })
+                .and_then(|s| omarchy(&s))
+                .unwrap_or(NIGHT),
+            _ => NIGHT,
+        }
+    }
+}
+fn omarchy(s: &str) -> Option<Palette> {
+    let t: toml::Table = toml::from_str(s).ok()?;
+    let color = |k: &str| {
+        let v = t.get(k)?.as_str()?.trim_start_matches('#');
+        if v.len() != 6 {
+            return None;
+        }
+        u32::from_str_radix(v, 16).ok()
+    };
+    Some(Palette {
+        canvas: color("background")?,
+        text: color("foreground")?,
+        accent: color("accent").or_else(|| color("color2")).unwrap_or(GREEN),
+        nav: color("color0").unwrap_or(NIGHT.nav),
+        ..NIGHT
+    })
+}
+#[test]
+fn daylight_and_omarchy_preserve_the_display() {
+    let p = Settings {
+        theme: 1,
+        ..Default::default()
+    }
+    .palette();
+    assert_eq!(
+        (p.display, p.accent, p.phosphor),
+        (0x142421, 0x08734D, GREEN)
+    );
+    let p = omarchy("background='#123456'\nforeground='#abcdef'\naccent='#667788'").unwrap();
+    assert_eq!((p.canvas, p.accent), (0x123456, 0x667788));
+}

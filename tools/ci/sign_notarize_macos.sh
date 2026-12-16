@@ -90,6 +90,9 @@ xcrun notarytool submit "$ZIP" "${auth[@]}" --wait --timeout 30m --output-format
     > "$result" 2>/dev/null || rc=$?
 if [[ $rc == 0 ]] && jq -e '.status == "Accepted"' "$result" >/dev/null 2>&1; then
     echo "Apple notarization accepted"
+    if [[ ${3:-} == --arcade ]]; then
+        source tools/ci/sign_notarize_macos_dmg.sh
+    fi
     exit 0
 fi
 
