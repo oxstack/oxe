@@ -39,6 +39,42 @@ pub const CATALOG: &[Cartridge] = &[
         },
     },
     Cartridge {
+        id: "qwen4-gsq-q3-k",
+        name: "Qwen4-35B-A3B-GSQ-RCO-Q3_K",
+        kind: "text",
+        draft: Some("built-in MTP + SAM, shared BF16 PLE"),
+        estimate: Estimate {
+            resident_mib: 15846,
+            draft_mib: 0,
+            kv_mib: 4096,
+            context: 65536,
+        },
+    },
+    Cartridge {
+        id: "qwen4-gsq-q3-k-xxs",
+        name: "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS",
+        kind: "text",
+        draft: Some("built-in MTP + SAM, shared BF16 PLE"),
+        estimate: Estimate {
+            resident_mib: 13791,
+            draft_mib: 0,
+            kv_mib: 4096,
+            context: 65536,
+        },
+    },
+    Cartridge {
+        id: "qwen4-gsq-q4-k-s",
+        name: "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S",
+        kind: "text",
+        draft: Some("built-in MTP + SAM, shared BF16 PLE"),
+        estimate: Estimate {
+            resident_mib: 19956,
+            draft_mib: 0,
+            kv_mib: 4096,
+            context: 65536,
+        },
+    },
+    Cartridge {
         id: "minicpm5",
         name: "MiniCPM5-15B",
         kind: "text",

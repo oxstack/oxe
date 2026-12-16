@@ -1075,9 +1075,25 @@ impl LayerPool {
     // Pin the whole single-wave union before the first miss. A late hit
     // must not become a second read just because of router iteration order.
     fn protect_verify(&mut self, stamp: u64, ids: impl Iterator<Item = usize>) {
+        // Deduplicate before changing stamps. Oversized unions must use wave pins.
+        let mut seen = [0u64; EXPERTS / 64];
+        let mut count = 0;
+        for e in ids.filter(|&e| e < EXPERTS) {
+            let bit = 1 << (e % 64);
+            if seen[e / 64] & bit == 0 {
+                seen[e / 64] |= bit;
+                count += 1;
+                if count > self.n {
+                    return;
+                }
+            }
+        }
         self.verify_stamp = Some(stamp);
-        for e in ids {
-            if let Some(&s) = self.map.get(e) {
+        for (word, mut bits) in seen.into_iter().enumerate() {
+            while bits != 0 {
+                let e = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let s = self.map[e];
                 if s >= 0 {
                     self.stamp[s as usize] = stamp;
                 }
@@ -2389,6 +2405,20 @@ struct ThreadScratch {
     sp: Vec<*mut f32>,
 }
 
+impl ThreadScratch {
+    fn ensure_rows(&mut self, np: usize, aq_rb: usize) {
+        if self.gate.len() < np * FF_EXP {
+            self.gate.resize(np * FF_EXP, 0.);
+            self.up.resize(np * FF_EXP, 0.);
+            self.act.resize(FF_EXP, 0.);
+        }
+        // A later layer may switch Q8_0 to Q8_K without adding any rows.
+        if self.aq.len() < np * aq_rb {
+            self.aq.resize(np * aq_rb, 0);
+        }
+    }
+}
+
 #[inline]
 unsafe fn touch_slot_pages(buf: *mut u8, len: usize) {
     let mut off = 0usize;
@@ -3092,11 +3122,12 @@ impl Qwen4Experts {
                 .ok_or_else(|| format!("unsupported gate expert quant type {}", tg.ty.0))?;
             let down_w = W::from_ggml(td.ty.0)
                 .ok_or_else(|| format!("unsupported down expert quant type {}", td.ty.0))?;
-            if gate_w.act() != Some(kernels_sys::ActType::Q8K)
-                || down_w.act() != Some(kernels_sys::ActType::Q8K)
+            if [gate_w, down_w]
+                .iter()
+                .any(|&w| w != W::Q2_0 && w.act() != Some(kernels_sys::ActType::Q8K))
             {
                 return Err(format!(
-                    "layer {l}: qwen4_experts requires Q8_K expert quant types (got {gate_w:?} / {down_w:?})"
+                    "layer {l}: unsupported routed experts {gate_w:?} / {down_w:?}"
                 ));
             }
             let gate_layout = ExpertLayout::for_weight(gate_w);
@@ -4663,6 +4694,21 @@ impl Qwen4Experts {
         expert_cb
     }
 
+    /// Limit extra cold reads to about one window of 16 UD-Q4 experts per
+    /// layer assuming uniform routing. A window wider than per_token_cap
+    /// goes through BATCH, which can split oversized unions into waves.
+    pub fn speculative_cap(&self) -> usize {
+        if self.is_fully_resident() || residency::WIDTH.is_some() {
+            return self.per_token_cap();
+        }
+        Self::streaming_cap(self.quota_per_layer, self.avg_expert_bytes())
+    }
+
+    fn streaming_cap(quota: usize, bytes: usize) -> usize {
+        let cold = bytes * TOP_K * (EXPERTS - quota) / EXPERTS;
+        (1 + (32 << 20) / cold.max(1)).min(MAX_DECODE_TOKENS)
+    }
+
     #[inline]
     pub fn per_token_cap(&self) -> usize {
         // Reserve room for T * TOP_K distinct experts in one layer without self-eviction.
@@ -4727,6 +4773,10 @@ impl Qwen4Experts {
         let ExpertLayout::Repack8x8(ty) = g.gate_layout else {
             return false;
         };
+        // The fused SwiGLU packer always emits Q8_K.
+        if g.down_w.act() != Some(kernels_sys::ActType::Q8K) {
+            return false;
+        }
         let m = acts.len();
         if !(1..=16).contains(&m) {
             return false;
@@ -4791,7 +4841,7 @@ impl Qwen4Experts {
                 );
                 fg_vec_swiglu(FF_EXP as c_int, act_ptr, gate_ptr, up_ptr);
             }
-            kernels_sys::quantize_row_raw(kernels_sys::ActType::Q8K, act_ptr, aq_ptr, FF_EXP);
+            kernels_sys::quantize_row_raw(g.down_w.act().unwrap(), act_ptr, aq_ptr, FF_EXP);
         }
         Self::matvec_r4_or_dot(
             g.down_w,
@@ -4802,6 +4852,39 @@ impl Qwen4Experts {
             N_EMBD,
             aq_ptr,
             out_ptr,
+        );
+    }
+
+    // SAFETY: caller provides complete native rows, one activation of the
+    // matching format per lane and disjoint outputs of at least rows floats.
+    unsafe fn q2_rows(
+        w: W,
+        k: usize,
+        weights: *const u8,
+        rows: usize,
+        acts: &[*const u8],
+        outs: &[*mut f32],
+    ) {
+        kernel_decls! {
+            fn fg_q2_rows(
+                ty: c_int,
+                k: usize,
+                weights: *const u8,
+                rows: usize,
+                acts: *const *const u8,
+                outs: *const *mut f32,
+                lanes: usize,
+            );
+        }
+        assert_eq!(acts.len(), outs.len());
+        fg_q2_rows(
+            w.ggml_type(),
+            k,
+            weights,
+            rows,
+            acts.as_ptr(),
+            outs.as_ptr(),
+            acts.len(),
         );
     }
 
@@ -4912,7 +4995,7 @@ impl Qwen4Experts {
                     t1_gate.add(slot * FF_EXP),
                     t1_up.add(slot * FF_EXP),
                 );
-                kernels_sys::quantize_row_raw(kernels_sys::ActType::Q8K, act_ptr, aq_ptr, FF_EXP);
+                kernels_sys::quantize_row_raw(g.down_w.act().unwrap(), act_ptr, aq_ptr, FF_EXP);
                 cached_slot = slot;
             }
             let ent_ptr = ent_ptr_for_slot(slot);
@@ -4945,6 +5028,9 @@ impl Qwen4Experts {
     ) {
         let rb = layout.row_bytes(w, k);
         match layout {
+            ExpertLayout::Raw if matches!(w, W::Q2K | W::Q2_0) => {
+                Self::q2_rows(w, k, w_ptr.add(r0 * rb), nrows, &[act], &[out]);
+            }
             ExpertLayout::Lut4(kind) => {
                 let acts = [act];
                 let outs = [out];
@@ -5017,6 +5103,10 @@ impl Qwen4Experts {
     ) {
         let rb = layout.row_bytes(w, k);
         match layout {
+            ExpertLayout::Raw if matches!(w, W::Q2K | W::Q2_0) => {
+                Self::q2_rows(w, k, w_ptr.add(r0 * rb), nrows, acts, outs);
+                return;
+            }
             ExpertLayout::Lut4(kind) if !acts.is_empty() => {
                 let wp = w_ptr.add(r0 * rb);
                 let mut i = 0usize;
@@ -5517,6 +5607,9 @@ impl Qwen4Experts {
             return;
         }
         match layout {
+            ExpertLayout::Raw if matches!(w, W::Q2K | W::Q2_0) => {
+                Self::q2_rows(w, k, w_ptr, rows, act_ptrs, out_ptrs);
+            }
             ExpertLayout::Lut4(kind) => {
                 if np >= 9 && rows % 4 == 0 {
                     let ng = np.div_ceil(8);
@@ -5898,12 +5991,7 @@ impl Qwen4Experts {
         if np == 0 {
             return;
         }
-        if ts.gate.len() < np * FF_EXP {
-            ts.gate.resize(np * FF_EXP, 0.0);
-            ts.up.resize(np * FF_EXP, 0.0);
-            ts.act.resize(FF_EXP, 0.0);
-            ts.aq.resize(np * aq_rb, 0);
-        }
+        ts.ensure_rows(np, aq_rb);
         ts.act_ptrs.clear();
         ts.gate_ptrs.clear();
         ts.up_ptrs.clear();
@@ -5941,12 +6029,7 @@ impl Qwen4Experts {
                 ts.up.as_ptr().add(i * FF_EXP),
             );
             let dst_q = ts.aq.as_mut_ptr().add(i * aq_rb);
-            kernels_sys::quantize_row_raw(
-                kernels_sys::ActType::Q8K,
-                ts.act.as_ptr(),
-                dst_q,
-                FF_EXP,
-            );
+            kernels_sys::quantize_row_raw(g.down_w.act().unwrap(), ts.act.as_ptr(), dst_q, FF_EXP);
             ts.act_ptrs.push(dst_q);
         }
         Self::matmul_expert(
@@ -6398,8 +6481,8 @@ impl Qwen4Experts {
                 eprintln!("qwen4-npu: recomputing MoE wave {idx} on CPU");
             }
             let entries = &sh.b_wave_entries[group % 2];
-            let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
-            let aq_rb = kernels_sys::ActType::Q8K.bytes(FF_EXP);
+            let xq_rb = g.gate_w.act().unwrap().bytes(N_EMBD);
+            let aq_rb = g.down_w.act().unwrap().bytes(FF_EXP);
             let xq_base = sh.b_xq.as_ptr();
             for wi in (ith..w.locals.len()).step_by(nth) {
                 let local = w.locals[wi];
@@ -6511,9 +6594,7 @@ impl Qwen4Experts {
                 }
                 sh.stamp += 1;
                 let stamp = sh.stamp;
-                if (2..=MAX_DECODE_TOKENS).contains(&nt_eff)
-                    && (MAX_DECODE_TOKENS * TOP_K..EXPERTS).contains(&pool.n)
-                {
+                if (2..=MAX_DECODE_TOKENS).contains(&nt_eff) && pool.n < EXPERTS {
                     pool.protect_verify(
                         stamp,
                         (0..nt_eff).flat_map(|t| {
@@ -6624,14 +6705,14 @@ impl Qwen4Experts {
                 sh.fetched_layer = l;
                 sh.fetched_nt = nt_eff;
                 sh.fetched_stamp = stamp;
-                let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
+                let xq_rb = g.gate_w.act().unwrap().bytes(N_EMBD);
                 if sh.dec_xq.len() < nt_eff * xq_rb {
                     sh.dec_xq.resize(nt_eff * xq_rb, 0);
                 }
                 for t in 0..nt_eff {
                     let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                     kernels_sys::quantize_row_raw(
-                        kernels_sys::ActType::Q8K,
+                        g.gate_w.act().unwrap(),
                         x,
                         sh.dec_xq[t * xq_rb..].as_mut_ptr(),
                         N_EMBD,
@@ -6640,7 +6721,7 @@ impl Qwen4Experts {
             }
             FG_EXP_GATE | FG_EXP_UP => {
                 let sh = &*self.sh.get();
-                let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
+                let xq_rb = g.gate_w.act().unwrap().bytes(N_EMBD);
                 let part_off = if c.kind == FG_EXP_GATE {
                     0
                 } else {
@@ -6706,7 +6787,7 @@ impl Qwen4Experts {
             FG_EXP_DOWN => {
                 let sh = &*self.sh.get();
                 let pairs = nt * TOP_K;
-                let aq_rb = kernels_sys::ActType::Q8K.bytes(FF_EXP);
+                let aq_rb = g.down_w.act().unwrap().bytes(FF_EXP);
                 let mut aq_local = [0u8; 2 * 292]; // FF_EXP = 512 => 2 blocks * 292 B
                 let mut cached_p = usize::MAX;
                 const CHUNK_R: usize = 64;
@@ -6726,7 +6807,7 @@ impl Qwen4Experts {
                         let a_in =
                             (c.src as *const u8).add(t * c.src_nb2 + s * c.src_nb1) as *const f32;
                         kernels_sys::quantize_row_raw(
-                            kernels_sys::ActType::Q8K,
+                            g.down_w.act().unwrap(),
                             a_in,
                             aq_local.as_mut_ptr(),
                             FF_EXP,
@@ -6748,7 +6829,7 @@ impl Qwen4Experts {
                         out,
                     );
                 }
-                debug_assert_eq!(aq_rb, 2 * 292);
+                debug_assert!(aq_rb <= 2 * 292);
             }
             FG_EXP_BATCH
             | FG_EXP_BATCH_LAUNCH
@@ -6761,8 +6842,8 @@ impl Qwen4Experts {
                 let is_hmx_collect = c.kind == FG_EXP_BATCH_HMX_COLLECT;
                 let is_tail_only = c.kind == FG_EXP_BATCH_TAIL;
                 let is_wait_only = c.kind == FG_EXP_BATCH_WAIT || is_hmx_collect || is_tail_only;
-                let xq_rb = kernels_sys::ActType::Q8K.bytes(N_EMBD);
-                let aq_rb = kernels_sys::ActType::Q8K.bytes(FF_EXP);
+                let xq_rb = g.gate_w.act().unwrap().bytes(N_EMBD);
+                let aq_rb = g.down_w.act().unwrap().bytes(FF_EXP);
 
                 // Ultra-fast paths for T == 1 decode:
                 // 1) L1-fused fast path when the layer is 100% resident (`all_warm`), for ANY `nth`:
@@ -6791,9 +6872,9 @@ impl Qwen4Experts {
                         }
                         let mut xq_local = std::mem::MaybeUninit::<[u8; 8 * 292]>::uninit();
                         let xq_ptr = xq_local.as_mut_ptr() as *mut u8;
-                        debug_assert_eq!(xq_rb, 8 * 292);
+                        debug_assert!(xq_rb <= 8 * 292);
                         kernels_sys::quantize_row_raw(
-                            kernels_sys::ActType::Q8K,
+                            g.gate_w.act().unwrap(),
                             c.src,
                             xq_ptr,
                             N_EMBD,
@@ -6926,7 +7007,7 @@ impl Qwen4Experts {
                         }
                         sh.b_next_idx.store(0, Relaxed);
                         kernels_sys::quantize_row_raw(
-                            kernels_sys::ActType::Q8K,
+                            g.gate_w.act().unwrap(),
                             c.src,
                             sh.b_xq.as_mut_ptr(),
                             N_EMBD,
@@ -7049,7 +7130,7 @@ impl Qwen4Experts {
                             t1_up.add(s * FF_EXP),
                         );
                         kernels_sys::quantize_row_raw(
-                            kernels_sys::ActType::Q8K,
+                            g.down_w.act().unwrap(),
                             act_buf.as_ptr(),
                             t1_aq.add(s * aq_rb),
                             FF_EXP,
@@ -7093,7 +7174,7 @@ impl Qwen4Experts {
                     && (2..=MAX_DECODE_TOKENS).contains(&nt)
                     && (&*self.pools.get())[l].all_warm
                 {
-                    debug_assert_eq!(xq_rb, 8 * 292);
+                    debug_assert!(xq_rb <= 8 * 292);
                     // Parallel input Q8_K quantization overlapped with Thread 0's expert bucket
                     // planning before the existing single barrier (0 extra barriers). When
                     // `nth > nt` (e.g. 12-core Yoga with `nt <= 11`), threads `1..=nt` quantize
@@ -7104,7 +7185,7 @@ impl Qwen4Experts {
                             let t = ith - 1;
                             let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                             kernels_sys::quantize_row_raw(
-                                kernels_sys::ActType::Q8K,
+                                g.gate_w.act().unwrap(),
                                 x,
                                 dec_xq_base.add(t * xq_rb),
                                 N_EMBD,
@@ -7115,7 +7196,7 @@ impl Qwen4Experts {
                         while t < nt {
                             let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                             kernels_sys::quantize_row_raw(
-                                kernels_sys::ActType::Q8K,
+                                g.gate_w.act().unwrap(),
                                 x,
                                 dec_xq_base.add(t * xq_rb),
                                 N_EMBD,
@@ -7178,7 +7259,7 @@ impl Qwen4Experts {
                             while t < nt_eff {
                                 let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                                 kernels_sys::quantize_row_raw(
-                                    kernels_sys::ActType::Q8K,
+                                    g.gate_w.act().unwrap(),
                                     x,
                                     dec_xq_base.add(t * xq_rb),
                                     N_EMBD,
@@ -7213,7 +7294,7 @@ impl Qwen4Experts {
                     let u_strip_base = u_strip_buf.as_mut_ptr() as *mut f32;
                     let act_base = act_buf.as_mut_ptr() as *mut f32;
                     let aq_base = aq_buf.as_mut_ptr() as *mut u8;
-                    debug_assert_eq!(aq_rb, 2 * 292);
+                    debug_assert!(aq_rb <= 2 * 292);
                     let mut e_idx = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
                     while e_idx < nd {
                         let e = (&(*self.sh.get()).b_experts)[e_idx] as usize;
@@ -7252,7 +7333,7 @@ impl Qwen4Experts {
                                     && Self::try_gate_up(&g, ent_ptr, acts[0], act_base)
                                 {
                                     kernels_sys::quantize_row_raw(
-                                        kernels_sys::ActType::Q8K,
+                                        g.down_w.act().unwrap(),
                                         act_base,
                                         aq_base,
                                         FF_EXP,
@@ -7309,7 +7390,7 @@ impl Qwen4Experts {
                                             u_outs[i],
                                         );
                                         kernels_sys::quantize_row_raw(
-                                            kernels_sys::ActType::Q8K,
+                                            g.down_w.act().unwrap(),
                                             act_base,
                                             aq_base.add(i * aq_rb),
                                             FF_EXP,
@@ -7460,7 +7541,7 @@ impl Qwen4Experts {
                                 if !packed {
                                     for i in 0..np {
                                         kernels_sys::quantize_row_raw(
-                                            kernels_sys::ActType::Q8K,
+                                            g.down_w.act().unwrap(),
                                             act_base.add(i * FF_EXP),
                                             aq_base.add(i * aq_rb),
                                             FF_EXP,
@@ -7565,14 +7646,14 @@ impl Qwen4Experts {
                 // Step 0: thread 0 sizes shared xq buffer & plans waves; barrier before parallel quantize
                 if !is_wait_only {
                     if nt <= MAX_DECODE_TOKENS {
-                        debug_assert_eq!(xq_rb, 8 * 292);
+                        debug_assert!(xq_rb <= 8 * 292);
                         let dec_xq_base = (*self.dec_verify_xq.get()).as_mut_ptr() as *mut u8;
                         if nth > nt {
                             if ith >= 1 && ith <= nt {
                                 let t = ith - 1;
                                 let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                                 kernels_sys::quantize_row_raw(
-                                    kernels_sys::ActType::Q8K,
+                                    g.gate_w.act().unwrap(),
                                     x,
                                     dec_xq_base.add(t * xq_rb),
                                     N_EMBD,
@@ -7583,7 +7664,7 @@ impl Qwen4Experts {
                             while t < nt {
                                 let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                                 kernels_sys::quantize_row_raw(
-                                    kernels_sys::ActType::Q8K,
+                                    g.gate_w.act().unwrap(),
                                     x,
                                     dec_xq_base.add(t * xq_rb),
                                     N_EMBD,
@@ -7875,7 +7956,7 @@ impl Qwen4Experts {
                                 sh.stamp
                             };
                             if (2..=MAX_DECODE_TOKENS).contains(&nt)
-                                && (MAX_DECODE_TOKENS * TOP_K..EXPERTS).contains(&pool.n)
+                                && pool.n < EXPERTS
                                 && n_waves == 1
                             {
                                 pool.protect_verify(s0, sh.b_experts.iter().map(|&e| e as usize));
@@ -8101,7 +8182,7 @@ impl Qwen4Experts {
                             while t < nt_eff {
                                 let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                                 kernels_sys::quantize_row_raw(
-                                    kernels_sys::ActType::Q8K,
+                                    g.gate_w.act().unwrap(),
                                     x,
                                     dec_xq_base.add(t * xq_rb),
                                     N_EMBD,
@@ -8185,7 +8266,7 @@ impl Qwen4Experts {
                             }
                             let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
                             kernels_sys::quantize_row_raw(
-                                kernels_sys::ActType::Q8K,
+                                g.gate_w.act().unwrap(),
                                 x,
                                 xq_base.add(t * xq_rb),
                                 N_EMBD,
@@ -8323,8 +8404,8 @@ impl Qwen4Experts {
                     // fused gate + up + SwiGLU + Q8_K quantize, resident-first work-stealing.
                     const GU_CHUNK: usize = 256;
                     const GU_PER_EXP: usize = FF_EXP / GU_CHUNK; // 2
-                    const Q8K_BLK_BYTES: usize = 292;
-                    debug_assert_eq!(aq_rb, GU_PER_EXP * Q8K_BLK_BYTES);
+                    let half_bytes = g.down_w.act().unwrap().bytes(GU_CHUNK);
+                    debug_assert_eq!(aq_rb, GU_PER_EXP * half_bytes);
                     let gu_total = nd * GU_PER_EXP;
                     let mut deferred = [0u16; EXPERTS * GU_PER_EXP];
                     let mut n_def = 0usize;
@@ -8346,11 +8427,13 @@ impl Qwen4Experts {
                                 g_outs[i] = g_base.add(i * GU_CHUNK);
                                 u_outs[i] = u_base.add(i * GU_CHUNK);
                             }
-                            if let ExpertLayout::Repack8x8(ty) = g.gate_layout {
+                            if let (ExpertLayout::Repack8x8(ty), Some(kernels_sys::ActType::Q8K)) =
+                                (g.gate_layout, g.down_w.act())
+                            {
                                 let mut dst = [std::ptr::null_mut(); 8];
                                 for (i, &(tok, slot)) in grp.iter().enumerate() {
                                     let idx = tok as usize * TOP_K + slot as usize;
-                                    dst[i] = t1_aq.add(idx * aq_rb + half_idx * Q8K_BLK_BYTES);
+                                    dst[i] = t1_aq.add(idx * aq_rb + half_idx * half_bytes);
                                 }
                                 // SAFETY: each stolen half owns disjoint output blocks.
                                 // Each panel begins on a 256-row boundary.
@@ -8391,9 +8474,9 @@ impl Qwen4Experts {
                                 let p_idx = tok as usize * TOP_K + slot as usize;
                                 fg_vec_swiglu(GU_CHUNK as c_int, act_ptr, g_outs[i], u_outs[i]);
                                 kernels_sys::quantize_row_raw(
-                                    kernels_sys::ActType::Q8K,
+                                    g.down_w.act().unwrap(),
                                     act_ptr,
-                                    t1_aq.add(p_idx * aq_rb + half_idx * Q8K_BLK_BYTES),
+                                    t1_aq.add(p_idx * aq_rb + half_idx * half_bytes),
                                     GU_CHUNK,
                                 );
                             }
@@ -8555,12 +8638,7 @@ impl Qwen4Experts {
                             &all_pairs[p_start..p_end]
                         };
                         let np = pairs.len();
-                        if ts.gate.len() < np * FF_EXP {
-                            ts.gate.resize(np * FF_EXP, 0.0);
-                            ts.up.resize(np * FF_EXP, 0.0);
-                            ts.act.resize(FF_EXP, 0.0);
-                            ts.aq.resize(np * aq_rb, 0);
-                        }
+                        ts.ensure_rows(np, aq_rb);
                         ts.act_ptrs.clear();
                         ts.gate_ptrs.clear();
                         ts.up_ptrs.clear();
@@ -8604,7 +8682,7 @@ impl Qwen4Experts {
                             );
                             let dst_q = ts.aq.as_mut_ptr().add(i * aq_rb);
                             kernels_sys::quantize_row_raw(
-                                kernels_sys::ActType::Q8K,
+                                g.down_w.act().unwrap(),
                                 ts.act.as_ptr(),
                                 dst_q,
                                 FF_EXP,
@@ -10559,8 +10637,130 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn prefill_scratch_tracks_activation_bytes_across_layers() {
+        let mut ts = ThreadScratch::default();
+        for (rows, w) in [(45, W::Q2_0), (44, W::Q2K), (46, W::Q2_0), (46, W::Q3K)] {
+            let stride = w.act().unwrap().bytes(FF_EXP);
+            ts.ensure_rows(rows, stride);
+            assert!(ts.aq.len() >= rows * stride);
+            assert!(ts.gate.len() >= rows * FF_EXP);
+        }
+    }
+
+    #[test]
+    fn ssd_width_tracks_cold_bytes() {
+        let cap = Qwen4Experts::streaming_cap;
+        assert!(cap(86, 900 << 10) > cap(86, 1800 << 10));
+        assert!(cap(170, 900 << 10) > cap(86, 900 << 10));
+        assert_eq!(cap(255, 900 << 10), MAX_DECODE_TOKENS);
+        assert!(cap(32, 900 << 10) > 32 / TOP_K);
+    }
+
+    fn unpack_activation(w: W, a: &[u8]) -> Vec<f32> {
+        if w == W::Q2_0 {
+            let mut out = vec![0.; a.len() / 34 * 32];
+            kernels_sys::dequantize_row(kernels_sys::QType::Q8_0, a, &mut out);
+            out
+        } else {
+            a.as_chunks::<292>()
+                .0
+                .iter()
+                .flat_map(|b| {
+                    let d = f32::from_le_bytes(b[..4].try_into().unwrap());
+                    b[4..260].iter().map(move |&x| d * x as i8 as f32)
+                })
+                .collect()
+        }
+    }
+
+    fn assert_fp32(w: W, x: &[f32], a: &[f32], actual: f32) {
+        let (dot, norm) = x.iter().zip(a).fold((0f32, 0f32), |(s, n), (x, y)| {
+            (s + x * y, n + (x * y).abs())
+        });
+        assert!(
+            (dot - actual).abs() <= 1e-5 * norm.max(1.),
+            "{w:?} expected {dot}, got {actual}, norm {norm}"
+        );
+    }
+
+    #[test]
+    fn two_bit_rows_match_fp32_and_singletons() {
+        for w in [W::Q2K, W::Q2_0] {
+            for k in [512, 2048] {
+                let (q, bb) = w.block();
+                let mut raw: Vec<_> = (0..3 * w.row_bytes(k))
+                    .map(|i| (i * 73 + i / 17 + 5) as u8)
+                    .collect();
+                let mut x = Vec::new();
+                for block in raw.chunks_exact_mut(bb) {
+                    if w == W::Q2K {
+                        block[80..].copy_from_slice(&[0, 0x34, 0, 0x30]);
+                        for i in 0..q {
+                            let sc = block[i / 16];
+                            let code = block[16 + i / 128 * 32 + i % 32] >> (2 * (i / 32 % 4)) & 3;
+                            x.push(
+                                0.25 * (sc & 15) as f32 * code as f32 - 0.125 * (sc >> 4) as f32,
+                            );
+                        }
+                    } else {
+                        block[..2].copy_from_slice(&[0, 0xb4]);
+                        for i in 0..q {
+                            x.push(-0.25 * (((block[2 + i / 4] >> (2 * (i % 4))) & 3) as f32 - 1.));
+                        }
+                    }
+                }
+                let at = w.act().unwrap();
+                let mut acts = vec![vec![0; at.bytes(k)]; 25];
+                let mut refs = [[0f32; 3]; 25];
+                for (t, a) in acts.iter_mut().enumerate() {
+                    let src: Vec<_> = (0..k)
+                        .map(|i| ((i * 37 + 11 * t + i / 31) % 257) as f32 - 123.)
+                        .collect();
+                    kernels_sys::quantize_act(at, &src, a);
+                    let y = unpack_activation(w, a);
+                    // SAFETY: three complete native rows and one matching activation.
+                    unsafe {
+                        Qwen4Experts::matvec_r4_or_dot(
+                            w,
+                            ExpertLayout::Raw,
+                            k,
+                            raw.as_ptr(),
+                            0,
+                            3,
+                            a.as_ptr(),
+                            refs[t].as_mut_ptr(),
+                        );
+                    }
+                    for (row, &v) in x.chunks_exact(k).zip(&refs[t]) {
+                        assert_fp32(w, row, &y, v);
+                    }
+                }
+                let inputs: Vec<_> = acts.iter().map(|a| a.as_ptr()).collect();
+                for width in 1..=25 {
+                    let mut actual = [[f32::NAN; 3]; 25];
+                    let outs: Vec<_> = actual[..width].iter_mut().map(|v| v.as_mut_ptr()).collect();
+                    // SAFETY: same full rows, disjoint three-float destinations.
+                    unsafe {
+                        Qwen4Experts::matvec_chunk_lanes(
+                            w,
+                            ExpertLayout::Raw,
+                            k,
+                            raw.as_ptr(),
+                            0,
+                            3,
+                            &inputs[..width],
+                            &outs,
+                        );
+                    }
+                    assert_eq!(refs[..width], actual[..width]);
+                }
+            }
+        }
+    }
+
     /// Model-free verification that `Repack8x8` (`Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) expert paths in
-    /// `Qwen4Experts` (`matvec_r4_or_dot` on row chunks and `matmul_expert` across `np = 1..=19`
+    /// `Qwen4Experts` (`matvec_r4_or_dot` on row chunks and `matmul_expert` across `np = 1..=25`
     /// covering `gemv_raw`, `gemv_lanes_raw`, and `mmid_tile_raw`) are bitwise identical to
     /// `kernels_sys::gemv_raw` on every output element.
     #[test]
@@ -10616,7 +10816,7 @@ mod tests {
                 kernels_sys::repack(qt, &raw, &mut repacked, rows, k);
 
                 let act_rb = kernels_sys::ActType::Q8K.bytes(k);
-                let max_np = 19usize;
+                let max_np = 25usize;
                 let mut acts = vec![0u8; max_np * act_rb];
                 let mut x_f32 = vec![0f32; k];
                 for t in 0..max_np {
@@ -10645,6 +10845,12 @@ mod tests {
                             acts[t * act_rb..].as_ptr(),
                             rows,
                         );
+                    }
+                    let a = unpack_activation(w, &acts[t * act_rb..(t + 1) * act_rb]);
+                    let mut x = vec![0f32; k];
+                    for (row, &v) in raw.chunks_exact(rb).zip(&refs[t]) {
+                        kernels_sys::dequantize_row(qt, row, &mut x);
+                        assert_fp32(w, &x, &a, v);
                     }
                     assert!(refs[t].iter().all(|v| v.is_finite()));
                 }
@@ -10676,7 +10882,7 @@ mod tests {
                 let mut xd = Vec::new();
                 let mut pf_scratch = Vec::new();
                 let mut sp = Vec::new();
-                for np in [1usize, 2, 3, 4, 5, 16, 19] {
+                for np in 1..=max_np {
                     let mut outs = vec![vec![0f32; rows]; np];
                     let act_ptrs: Vec<*const u8> =
                         (0..np).map(|t| acts[t * act_rb..].as_ptr()).collect();
@@ -10800,6 +11006,25 @@ mod tests {
             );
         }
         assert!(pool.map[200] as usize >= pool.main_n);
+
+        // 25 overlapping router rows fit even when 25 * TOP_K does not.
+        pool.protect_verify(stamp + 1, (0..25 * TOP_K).map(|i| i % 63));
+        pool.lookup(
+            201,
+            stamp + 1,
+            stamp + 1,
+            ReqClass::Demand,
+            false,
+            true,
+            -1,
+            &geom,
+            &io,
+        );
+        mark_all_ready(&pool);
+        assert!((0..48).all(|e| pool.is_resident(e)));
+        let pins = pool.stamp.clone();
+        pool.protect_verify(stamp + 2, 0..65);
+        assert_eq!(pool.stamp, pins);
 
         // A verify miss should displace an unused prewarmed expert before
         // recycling the window. Protect the other rows of the same wave.
@@ -12334,6 +12559,108 @@ mod tests {
 
     fn batch_outputs(exp: &Qwen4Experts, ids: &[i32], src: &[f32]) -> Vec<f32> {
         scheduled_outputs(exp, ids, src, &[FG_EXP_BATCH])
+    }
+
+    #[test]
+    fn gsq_mixed_verify_matches_single_token() {
+        use W::*;
+        fn matrix(w: W, rows: usize, k: usize, seed: usize) -> Vec<u8> {
+            let mut raw: Vec<_> = (0..rows * w.row_bytes(k))
+                .map(|i| ((i * 31 + seed + i / 13) % 251) as u8)
+                .collect();
+            for b in raw.chunks_exact_mut(w.block().1) {
+                let scale = match w {
+                    Q3K => 108,
+                    Q2K => 80,
+                    _ => 0,
+                };
+                b[scale..scale + 2].copy_from_slice(&[0, 0x10]);
+                if matches!(w, Q2K | Q4K | Q5K) {
+                    b[scale + 2..scale + 4].copy_from_slice(&[0, 0x0c]);
+                }
+            }
+            let layout = ExpertLayout::for_weight(w);
+            let mut out = vec![0; rows * layout.row_bytes(w, k)];
+            match layout {
+                ExpertLayout::Raw => return raw,
+                ExpertLayout::Repack8x8(q) => kernels_sys::repack(q, &raw, &mut out, rows, k),
+                ExpertLayout::Lut4(kind) => {
+                    // SAFETY: allocated the complete source and transcoded matrix above.
+                    assert_eq!(
+                        unsafe {
+                            ffi::pf_lut4_transcode_rows(
+                                kind,
+                                k as i64,
+                                rows as i64,
+                                raw.as_ptr(),
+                                out.as_mut_ptr(),
+                            )
+                        },
+                        0
+                    );
+                }
+                _ => unreachable!(),
+            }
+            out
+        }
+        // Union of gate/up and down pairs in the three pinned GGUF headers.
+        for (gate_w, down_w) in [
+            (Q2K, Q2K),
+            (Q2_0, Q2K),
+            (Q2K, Q3K),
+            (Q2_0, Q2_0),
+            (Q2_0, Q4K),
+            (Q3K, Q3K),
+            (Q3K, Q2K),
+            (Q2_0, Q3K),
+            (Q3K, Q2_0),
+            (Q5K, Q2K),
+            (Iq4Xs, Iq4Xs),
+            (Iq4Xs, Q4K),
+            (Q3K, Iq4Xs),
+            (Q4K, Q4K),
+            (Q2K, Iq4Xs),
+            (Q3K, Q4K),
+            (Q4K, Iq4Xs),
+        ] {
+            let mut data = matrix(gate_w, FF_EXP, N_EMBD, 11);
+            let gate_bytes = data.len();
+            data.extend(matrix(gate_w, FF_EXP, N_EMBD, 37));
+            let down = matrix(down_w, N_EMBD, FF_EXP, 83);
+            let down_bytes = down.len();
+            data.extend(down);
+            let g = LayerGeom {
+                gate_w,
+                down_w,
+                gate_layout: ExpertLayout::for_weight(gate_w),
+                down_layout: ExpertLayout::for_weight(down_w),
+                gate_bytes,
+                down_bytes,
+                slot: data.len(),
+                record: data.len(),
+                base_off: 0,
+            };
+            let mut exp = test_engine(g, &data.repeat(TOP_K));
+            let ids: Vec<_> = (0..TOP_K as i32).collect();
+            let src: Vec<_> = (0..N_EMBD * MAX_DECODE_TOKENS)
+                .map(|i| ((i * 97 % 251) as f32 - 128.) / 128.)
+                .collect();
+            let expected: Vec<_> = src
+                .as_chunks::<N_EMBD>()
+                .0
+                .iter()
+                .flat_map(|row| batch_outputs(&exp, &ids, row))
+                .collect();
+            assert!(expected.iter().any(|&v| v != 0.));
+            for width in 1..=MAX_DECODE_TOKENS {
+                exp.pools.get_mut()[0].all_warm = width % 2 == 1;
+                let actual = batch_outputs(&exp, &ids.repeat(width), &src[..width * N_EMBD]);
+                assert!(
+                    actual == expected[..actual.len()],
+                    "{gate_w:?}/{down_w:?} width {width}"
+                );
+            }
+        }
     }
 
     #[test]

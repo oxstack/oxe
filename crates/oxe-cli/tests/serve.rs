@@ -1224,7 +1224,16 @@ fn local_control_and_use_match_ready_text_model() {
     assert_eq!(get("capabilities")["protocol"], 1);
     assert_eq!(get("status")["state"], "Empty");
     let catalog = get("models");
-    assert_eq!(catalog["curated"].as_array().unwrap().len(), 5);
+    let curated = catalog["curated"].as_array().unwrap();
+    assert_eq!(curated.len(), oxe_control::catalog::CATALOG.len());
+    for id in [
+        "qwen4",
+        "qwen4-gsq-q3-k",
+        "qwen4-gsq-q3-k-xxs",
+        "qwen4-gsq-q4-k-s",
+    ] {
+        assert!(curated.iter().any(|c| c["id"] == id && c["kind"] == "text"));
+    }
     for (id, mode) in [
         ("tiny", "strict"),
         ("accelerated", "fast"),
