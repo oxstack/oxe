@@ -283,6 +283,12 @@ impl Qwen4SpecCost {
         if !wall_ms.is_finite() || wall_ms <= 0.0 {
             return;
         }
+        static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PROFILE.get_or_init(|| {
+            metal_step_enabled() && std::env::var("OXE_METAL_STEP_PROFILE").as_deref() == Ok("1")
+        }) {
+            eprintln!("metal_step_mtp_ms {wall_ms:.6}");
+        }
         self.inner.observe_draft(wall_ms);
         self.draft_calibrated = true;
     }
