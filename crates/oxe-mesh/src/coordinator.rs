@@ -1,0 +1,410 @@
+use crate::{
+    adaptive::{Planner, Sam},
+    codec::Codec,
+    stage::{winner, Stage, CTX, D, L, V},
+    wire::{self, Header, Op, Plan, DEADLINE},
+    Result,
+};
+use iroh::{
+    endpoint::{Connection, RecvStream, SendStream},
+    Endpoint, EndpointAddr,
+};
+use std::time::{Duration, Instant};
+use tokio::time::{sleep_until, timeout};
+
+#[derive(Clone, Copy, Default)]
+pub struct Link {
+    pub rtt_ms: u32,
+    pub mbps: u32,
+}
+struct Peer {
+    conn: Connection,
+    tx: SendStream,
+    rx: RecvStream,
+    seq: u64,
+    id: u64,
+    epoch: u64,
+    link: Link,
+    codec: Codec,
+    width: usize,
+    compute: f64,
+}
+impl Peer {
+    async fn rpc(&mut self, op: Op, b: &[u8]) -> Result<(Op, Vec<u8>)> {
+        timeout(DEADLINE, async {
+            let h = Header {
+                request_id: self.id,
+                epoch: self.epoch,
+                sequence: self.seq,
+                payload_bytes: b.len(),
+                op,
+            };
+            self.seq += 1;
+            let start = Instant::now();
+            let sent = wire::write(&mut self.tx, &h, b).await?;
+            let (r, y, overhead) = wire::read(&mut self.rx).await?;
+            if r.key() != h.key() {
+                return Err("wrong response identity".into());
+            }
+            let wire = if self.link.mbps == 0 {
+                0.
+            } else {
+                (sent + y.len() + overhead) as f64 * 8e-6 / self.link.mbps as f64
+            };
+            let compute = match r.op {
+                Op::Output { compute_ns, .. } => {
+                    Duration::from_nanos(compute_ns).min(start.elapsed())
+                }
+                _ => Duration::ZERO,
+            };
+            let delay =
+                Duration::from_millis(self.link.rtt_ms.into()) + Duration::from_secs_f64(wire);
+            if !delay.is_zero() {
+                sleep_until((start + delay + compute).into()).await
+            }
+            Ok((r.op, y))
+        })
+        .await?
+    }
+    async fn control(&mut self, op: Op, pos: usize) -> Result<()> {
+        if self.rpc(op, &[]).await?.0 != (Op::Ack { pos }) {
+            return Err("missing acknowledgment".into());
+        }
+        Ok(())
+    }
+    async fn step(
+        &mut self,
+        job: Option<(usize, Vec<f32>)>,
+        verify: bool,
+    ) -> Result<Option<(usize, Vec<f32>)>> {
+        let Some((base_pos, x)) = job else {
+            return Ok(None);
+        };
+        let tokens = x.len() / D;
+        let op = if verify {
+            Op::VerifyBurst {
+                tokens,
+                base_pos,
+                width: D,
+            }
+        } else {
+            Op::PrefillChunk {
+                tokens,
+                base_pos,
+                width: D,
+            }
+        };
+        let (op, b) = self.rpc(op, &self.codec.encode(&x, D)?).await?;
+        match op {
+            Op::Output {
+                tokens: n,
+                width,
+                compute_ns,
+            } if tokens == n && width == self.width => {
+                self.compute = compute_ns as f64 / 1e6 / n as f64;
+                Ok(Some((base_pos, self.codec.decode(&b, n * width, width)?)))
+            }
+            _ => Err("bad output".into()),
+        }
+    }
+}
+pub struct Mesh {
+    local: Stage,
+    peers: Vec<Peer>,
+    pub epoch: u64,
+    valid: bool,
+    pub planner: Planner,
+    sam: Sam,
+    pub rollback_acks: usize,
+}
+pub struct Burst {
+    pub logits: Vec<f32>,
+    pub emitted: Vec<u8>,
+    pub accepted: usize,
+}
+impl Mesh {
+    /// One local stage and one or two equally sized remote stages.
+    pub async fn connect(
+        ep: &Endpoint,
+        addrs: &[EndpointAddr],
+        codec: Codec,
+        link: Link,
+        id: u64,
+        epoch: u64,
+    ) -> Result<Self> {
+        if !codec.strict() || !(1..=2).contains(&addrs.len()) {
+            return Err("invalid mesh".into());
+        }
+        let stride = L / (addrs.len() + 1);
+        let mut peers = vec![];
+        for (i, addr) in addrs.iter().enumerate() {
+            let conn = timeout(DEADLINE, ep.connect(addr.clone(), wire::ALPN)).await??;
+            let (tx, rx) = timeout(DEADLINE, conn.open_bi()).await??;
+            let end = (i + 2) * stride;
+            let mut peer = Peer {
+                conn,
+                tx,
+                rx,
+                id,
+                epoch,
+                seq: 0,
+                codec,
+                link,
+                width: if end == L { V } else { D },
+                compute: 0.,
+            };
+            if peer
+                .rpc(Op::Prepare(Plan::new(end - stride..end, codec)), &[])
+                .await?
+                .0
+                != Op::Ready
+            {
+                return Err("prepare rejected".into());
+            }
+            peers.push(peer);
+        }
+        let planner = Planner {
+            rtt: link.rtt_ms as f64 * (peers.len() + 1) as f64,
+            stages: [0.01; 3],
+            alpha: 0.75,
+            draft: 0.001,
+            mbps: if link.mbps == 0 {
+                f64::INFINITY
+            } else {
+                link.mbps as f64
+            },
+            bytes_per_row: 4 * (D * (2 * peers.len() - 1) + V),
+        };
+        Ok(Self {
+            local: Stage::new(0..stride)?,
+            peers,
+            epoch,
+            valid: true,
+            planner,
+            sam: Sam::default(),
+            rollback_acks: 0,
+        })
+    }
+    pub fn pos(&self) -> usize {
+        self.local.pos()
+    }
+    pub fn drop_last(&self) {
+        self.peers
+            .last()
+            .unwrap()
+            .conn
+            .close(0u32.into(), b"fault injection")
+    }
+    async fn control(&mut self, op: Op) -> Result<()> {
+        let pos = if op == Op::Cancel { 0 } else { self.pos() };
+        let (a, b) = self.peers.split_at_mut(1);
+        tokio::try_join!(a[0].control(op.clone(), pos), async {
+            if let Some(p) = b.first_mut() {
+                p.control(op, pos).await?
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+    // A missing commit ACK invalidates the entire epoch even if a peer committed.
+    // Best effort rewind on healthy streams, then close every connection.
+    async fn abort(&mut self, base: usize) {
+        self.local.rewind(base);
+        for peer in &mut self.peers {
+            if peer.conn.close_reason().is_none()
+                && matches!(
+                    timeout(Duration::from_millis(500), peer.control(Op::Rollback, base)).await,
+                    Ok(Ok(()))
+                )
+            {
+                self.rollback_acks += 1;
+            }
+        }
+        self.invalidate()
+    }
+    fn invalidate(&mut self) {
+        self.local.rewind(0);
+        self.valid = false;
+        self.epoch = self.epoch.saturating_add(1);
+        for p in &self.peers {
+            p.conn.close(0u32.into(), b"epoch ended")
+        }
+    }
+    pub async fn cancel(&mut self) -> Result<()> {
+        let r = self.control(Op::Cancel).await;
+        self.invalidate();
+        r
+    }
+    pub async fn prefill(&mut self, ids: &[u8], chunk: usize) -> Result<Vec<f32>> {
+        if !self.valid || ids.is_empty() || chunk == 0 || ids.len() > CTX - self.pos() {
+            return Err("invalid prefill".into());
+        }
+        self.valid = false;
+        let base = self.pos();
+        let result = self.pipeline(ids, chunk).await;
+        if result.is_err() {
+            self.abort(base).await
+        } else {
+            self.valid = true;
+            for &c in ids {
+                self.sam.push(c)
+            }
+        }
+        result
+    }
+    /// Diagonal pipeline with one outstanding credit per stage and ordered outputs.
+    async fn pipeline(&mut self, ids: &[u8], chunk: usize) -> Result<Vec<f32>> {
+        let mut batches = ids.chunks(chunk);
+        let mut out = vec![];
+        let mut first = None;
+        let mut second = None;
+        let (a, b) = self.peers.split_at_mut(1);
+        while out.len() < ids.len() * V {
+            let (last, mid, start) = tokio::try_join!(
+                async {
+                    if let Some(p) = b.first_mut() {
+                        p.step(second.take(), false).await
+                    } else {
+                        Ok(None)
+                    }
+                },
+                a[0].step(first.take(), false),
+                async {
+                    batches
+                        .next()
+                        .map(|ids| Ok((self.local.pos(), self.local.tokens(ids)?)))
+                        .transpose()
+                }
+            )?;
+            first = start;
+            if b.is_empty() {
+                if let Some((_, y)) = mid {
+                    out.extend(y)
+                }
+            } else {
+                second = mid;
+                if let Some((_, y)) = last {
+                    out.extend(y)
+                }
+            }
+        }
+        self.control(Op::Commit {
+            accepted_count: ids.len(),
+        })
+        .await?;
+        Ok(out)
+    }
+    /// The seed is the previous target winner. K guesses require K+1 input rows.
+    pub async fn verify(&mut self, seed: u8, draft: &[u8]) -> Result<Burst> {
+        if !self.valid || draft.len() > 32 || draft.len() >= CTX - self.pos() {
+            return Err("invalid burst".into());
+        }
+        self.valid = false;
+        let base = self.pos();
+        let result = self.transaction(seed, draft).await;
+        match &result {
+            Err(_) => self.abort(base).await,
+            Ok(b) => {
+                self.valid = true;
+                self.sam.push(seed);
+                for &c in &draft[..b.accepted] {
+                    self.sam.push(c)
+                }
+            }
+        }
+        result
+    }
+    pub async fn adaptive(&mut self, seed: u8) -> Result<Burst> {
+        let t = Instant::now();
+        let mut sam = std::mem::take(&mut self.sam);
+        sam.push(seed);
+        let proposal = sam.draft(self.planner.width().min(CTX.saturating_sub(self.pos() + 1)));
+        let draft_ms = t.elapsed().as_secs_f64() * 1e3;
+        let b = self.verify(seed, &proposal).await?;
+        for &c in &proposal[..b.accepted] {
+            sam.push(c)
+        }
+        self.sam = sam;
+        if !proposal.is_empty() {
+            self.planner.draft = 0.75 * self.planner.draft + 0.25 * draft_ms / proposal.len() as f64
+        }
+        Ok(b)
+    }
+    async fn transaction(&mut self, seed: u8, draft: &[u8]) -> Result<Burst> {
+        let pos = self.pos();
+        let ids = [&[seed], draft].concat();
+        let t = Instant::now();
+        let mut x = self.local.tokens(&ids)?;
+        let mut times = [0.; 3];
+        times[0] = t.elapsed().as_secs_f64() * 1e3 / ids.len() as f64;
+        for (i, p) in self.peers.iter_mut().enumerate() {
+            x = p.step(Some((pos, x)), true).await?.unwrap().1;
+            times[i + 1] = p.compute;
+        }
+        let mut emitted = vec![];
+        for row in x.as_chunks::<V>().0 {
+            let c = winner(row);
+            let i = emitted.len();
+            emitted.push(c);
+            if draft.get(i) != Some(&c) {
+                break;
+            }
+        }
+        let n = emitted.len();
+        let accepted = n - 1;
+        self.local.rewind(pos + n);
+        self.control(Op::Commit { accepted_count: n }).await?;
+        let elapsed = t.elapsed().as_secs_f64() * 1e3;
+        let wire = self.planner.bytes_per_row as f64 * 0.008 / self.planner.mbps;
+        let rtt = (elapsed - (times.iter().sum::<f64>() + wire) * ids.len() as f64).max(0.);
+        self.planner.observe(
+            rtt,
+            times,
+            accepted,
+            draft.len().min(n),
+            self.planner.draft * draft.len().min(n) as f64,
+        );
+        x.truncate(n * V);
+        Ok(Burst {
+            logits: x,
+            emitted,
+            accepted,
+        })
+    }
+}
+
+/// In-process demo with independently authenticated endpoints and real QUIC streams.
+pub struct Lab {
+    pub endpoints: Vec<Endpoint>,
+    epoch: u64,
+}
+impl Lab {
+    pub async fn new(count: usize, mode: &wire::Network) -> Result<Self> {
+        if !(2..=3).contains(&count) {
+            return Err("expected two or three endpoints".into());
+        }
+        let mut endpoints = vec![];
+        for _ in 0..count {
+            endpoints.push(wire::endpoint(mode).await?)
+        }
+        Ok(Self {
+            endpoints,
+            epoch: 0,
+        })
+    }
+    pub async fn request(&mut self, codec: Codec, link: Link) -> Result<Mesh> {
+        self.epoch += 1;
+        let ep = &self.endpoints[0];
+        let stride = L / self.endpoints.len();
+        let mut addrs = vec![];
+        for (i, worker) in self.endpoints.iter().enumerate().skip(1) {
+            let peer = ep.id();
+            addrs.push(worker.addr());
+            let worker = worker.clone();
+            tokio::spawn(async move {
+                let _ = wire::serve(&worker, peer, i * stride..(i + 1) * stride).await;
+            });
+        }
+        Mesh::connect(ep, &addrs, codec, link, self.epoch, self.epoch).await
+    }
+}
