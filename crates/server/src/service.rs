@@ -693,6 +693,7 @@ impl<E: Engine> State<E> {
             return Rendered {
                 tokens,
                 asst: None,
+                tool_starts: Vec::new(),
                 msg_starts,
                 first_user,
                 last_user,
@@ -724,6 +725,13 @@ impl<E: Engine> State<E> {
             .filter(|&&b| is(b, "user"))
             .filter_map(|&b| tok_at(b))
             .collect();
+        // ChatML templates either use a tool role or wrap tool responses
+        // in a user turn. Only consider template marks, never content offsets.
+        let tool_starts = starts
+            .iter()
+            .filter(|&&b| is(b, "tool\n") || is(b, "user\n<tool_response>") || is(b, "function\n"))
+            .filter_map(|&b| tok_at(b))
+            .collect();
         let mut asst = Some(Vec::new());
         let n_starts = starts.len();
         for (k, &b) in starts
@@ -748,6 +756,7 @@ impl<E: Engine> State<E> {
         Rendered {
             tokens,
             asst,
+            tool_starts,
             msg_starts,
             first_user,
             last_user,
@@ -1697,6 +1706,7 @@ struct Rendered {
     asst: Option<Vec<(usize, usize)>>,
     /// every message start (template `<|im_start|>`)
     msg_starts: Vec<usize>,
+    tool_starts: Vec<usize>,
     first_user: Option<usize>,
     last_user: Option<usize>,
     /// every user-message start
@@ -2357,6 +2367,9 @@ async fn completion<E: Engine>(
     gp.ephemeral = ephemeral;
     gp.session = session.clone();
     gp.sam_scope = tenant.scope(&st, session.as_deref(), ephemeral);
+    if let Some(scope) = &mut gp.sam_scope {
+        scope.key.mode = fast_mode.as_str();
+    }
     let prompt_json = b
         .get("prompt")
         .cloned()
@@ -2589,6 +2602,9 @@ async fn v1_completion<E: Engine>(
     gp.ephemeral = ephemeral;
     gp.session = session.clone();
     gp.sam_scope = tenant.scope(&st, session.as_deref(), ephemeral);
+    if let Some(scope) = &mut gp.sam_scope {
+        scope.key.mode = fast_mode.as_str();
+    }
     let t_tok = std::time::Instant::now();
     let prompt = match st.tokenize_prompt(&prompt_json, true) {
         Ok(p) => p,
@@ -2815,6 +2831,14 @@ async fn chat_completion<E: Engine>(
     gp.tokenize_ms = crate::generate::ms_since(t_tok);
     gp.ephemeral = ephemeral;
     gp.sam_scope = tenant.scope(&st, session.as_deref(), ephemeral);
+    if let Some(scope) = &mut gp.sam_scope {
+        scope.key.mode = fast_mode.as_str();
+    }
+    if gp.cache_prompt && !fast_mode.is_fast() {
+        if let Some(scope) = &mut gp.sam_scope {
+            scope.match_prior(&prompt);
+        }
+    }
     let echo_json = (echo.blocks > 0).then(|| echo.to_json());
     // HISTORY-REWRITE: the history turns fed as rendered, kept after the request (EchoStore::adopt)
     let adopt = (!echo.unspliced.is_empty()).then(|| {
@@ -2834,6 +2858,11 @@ async fn chat_completion<E: Engine>(
     gp.first_user = rendered.first_user.map(|c| echo.map_pos(c));
     gp.msg_starts = rendered
         .msg_starts
+        .iter()
+        .map(|&c| echo.map_pos(c))
+        .collect();
+    gp.tool_starts = rendered
+        .tool_starts
         .iter()
         .map(|&c| echo.map_pos(c))
         .collect();

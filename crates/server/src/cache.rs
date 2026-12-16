@@ -1446,6 +1446,15 @@ impl<S> PrefixCache<S> {
         None
     }
 
+    pub(crate) fn touch_turns(&mut self, points: &[usize]) {
+        self.clock += 1;
+        for s in &mut self.snaps {
+            if s.prio == PRIO_TURN && points.contains(&s.pos) {
+                s.used = self.clock;
+            }
+        }
+    }
+
     /// Whether a live snapshot exists at exact position `pos`.
     pub fn has_snapshot_at(&self, pos: usize) -> bool {
         self.snaps.iter().any(|s| s.pos == pos)
@@ -2877,6 +2886,16 @@ impl<S> PrefixCache<S> {
             }
             return Ok(());
         }
+        // Bound live recurrent checkpoints separately from parked sessions.
+        // Use the largest measured point to make room before copying another
+        // GDN slab. Recheck actual size below (draft histories can grow).
+        const LIVE_LIMIT: usize = 512 << 20;
+        let estimate = eng
+            .snapshot_size_hint()
+            .max(self.snaps.iter().map(|s| s.bytes).max().unwrap_or(0));
+        if estimate > LIVE_LIMIT {
+            return Ok(());
+        }
         let mut spare: Option<S> = None;
         if let Some(cap) = cap {
             if self.snaps.iter().filter(|s| s.prio == prio).count() >= cap {
@@ -2903,11 +2922,26 @@ impl<S> PrefixCache<S> {
             }
             spare = Some(self.snaps.remove(i).s);
         }
+        while self.live_snap_bytes().saturating_add(estimate) > LIVE_LIMIT {
+            let Some((i, _)) = self
+                .snaps
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| rank(s.prio) <= rank(prio))
+                .min_by_key(|(_, s)| (rank(s.prio), s.used))
+            else {
+                return Ok(());
+            };
+            spare = Some(self.snaps.remove(i).s);
+        }
         let s = match spare {
             Some(old) => eng.snapshot_reuse(old)?,
             None => eng.snapshot()?,
         };
         let bytes = E::snapshot_bytes(&s);
+        if self.live_snap_bytes().saturating_add(bytes) > LIVE_LIMIT {
+            return Ok(());
+        }
         self.snaps.push(Snap {
             pos,
             s,
@@ -3196,6 +3230,9 @@ mod kv_truncate_tests {
             self.tokens.truncate(snap.pos);
             Ok(())
         }
+        fn snapshot_size_hint(&self) -> usize {
+            self.snap_bytes
+        }
         fn snapshot_bytes(s: &HeavySnap) -> usize {
             s.reported_bytes
         }
@@ -3246,6 +3283,24 @@ mod kv_truncate_tests {
             self.tokens.truncate(n_pos);
             Ok(())
         }
+    }
+
+    #[test]
+    fn agent_live_budget_evicts_oldest_turn_before_anchor() {
+        let mut e = HeavyRecurrentStub::new(200 << 20, 0);
+        let mut c = PrefixCache::new(12);
+        for prio in [PRIO_ANCHOR, PRIO_TURN, PRIO_TURN] {
+            e.prefill(&[1]).unwrap();
+            c.appended(&[1]);
+            c.checkpoint_with(&mut e, prio, true).unwrap();
+        }
+        assert_eq!(c.snapshot_positions(), [1, 3]);
+        assert_eq!(c.live_snap_bytes(), 400 << 20);
+        e.snap_bytes = 513 << 20;
+        e.prefill(&[1]).unwrap();
+        c.appended(&[1]);
+        c.checkpoint_with(&mut e, PRIO_ANCHOR, true).unwrap();
+        assert_eq!(c.snapshot_positions(), [1, 3]);
     }
 
     #[test]

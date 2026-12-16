@@ -3077,6 +3077,18 @@ impl Engine for OxeEngine {
         }
         Ok(())
     }
+    fn snapshot_size_hint(&self) -> usize {
+        let (conv, ssm) = self.eng.recurrent_lens();
+        let draft =
+            if self.dspark.is_some() || self.dflash2.is_some() || self.nanbeige_spec.is_some() {
+                self.eng.pos().saturating_mul(4).saturating_add(24)
+            } else {
+                0
+            };
+        conv.saturating_add(ssm)
+            .saturating_mul(4)
+            .saturating_add(draft)
+    }
     fn snapshot_bytes(s: &OxeSnapshot) -> usize {
         s.rec.bytes()
             + s.mtp.as_ref().map_or(0, MtpState::bytes)
