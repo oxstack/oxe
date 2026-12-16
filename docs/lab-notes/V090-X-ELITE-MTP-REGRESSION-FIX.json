@@ -1,0 +1,1973 @@
+{
+  "hardware": "Yoga X1E-80-100, 32 GiB, Linux aarch64, Hexagon v73",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_S",
+  "context": 17408,
+  "ubatch": 2048,
+  "mode": "strict",
+  "spec": "native MTP depth 3 except plain",
+  "memory_swap_max": 0,
+  "build": "cargo build --release --locked -p server --bin oxe-server --features flash,flash-npu-device",
+  "units": "4096 and 16384 whole-prompt tok/s, other rates decode tok/s. Vm values KiB, swap_peak bytes, idle_pct over 10 s.",
+  "prompt_sha256": {
+    "4096": "ba0bd7711819779cf15ee47a86deb93ccb6706aabdce31620bdfe723b635e686",
+    "16384": "0e24d84ce57afe1230dc4b2fc3a419d903a25f24a0d2fd2311623ad16cc79012",
+    "prose": "567ace097d34a9e9288499090e46be8d94b22d646267bd326b368c4687c68633",
+    "code": "7eddb4068239771fc2d2cdd06d1f6467643f5f7e5a2f8abe23d70bd64ef4bb11",
+    "cold": "81c792593a57defbb5b1ac298ed435a60cbd995ab3049b243f9e4348cfc5688d",
+    "warm": "81c792593a57defbb5b1ac298ed435a60cbd995ab3049b243f9e4348cfc5688d",
+    "sample": "567ace097d34a9e9288499090e46be8d94b22d646267bd326b368c4687c68633"
+  },
+  "full": {
+    "f8b0d76a": {
+      "hot": 10,
+      "resources": {
+        "idle_pct": 0.1,
+        "swap_peak": 0,
+        "VmHWM": 23021860,
+        "VmRSS": 22319236,
+        "VmSwap": 0
+      },
+      "4096": {
+        "rates": [
+          280.324,
+          368.055,
+          377.919
+        ],
+        "median": 368.055,
+        "tokens_sha256": [
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852"
+        ]
+      },
+      "16384": {
+        "rates": [
+          341.611,
+          321.396,
+          314.788
+        ],
+        "median": 321.396,
+        "tokens_sha256": [
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0"
+        ]
+      },
+      "prose": {
+        "rates": [
+          39.145,
+          103.65,
+          95.147
+        ],
+        "median": 95.147,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ]
+      },
+      "code": {
+        "rates": [
+          35.477,
+          99.907,
+          104.569
+        ],
+        "median": 99.907,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ]
+      },
+      "cold": {
+        "rates": [
+          29.691,
+          38.931,
+          39.659
+        ],
+        "median": 38.931,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ]
+      },
+      "warm": {
+        "rates": [
+          38.656,
+          40.39,
+          38.692
+        ],
+        "median": 38.692,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ]
+      },
+      "sample": {
+        "rates": [
+          39.725,
+          91.99,
+          91.254
+        ],
+        "median": 91.254,
+        "tokens_sha256": [
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4"
+        ]
+      },
+      "greedy_matches": 18,
+      "seeded_matches": 3
+    },
+    "6d053895": {
+      "hot": 9,
+      "resources": {
+        "idle_pct": 0.0,
+        "swap_peak": 0,
+        "VmHWM": 23002608,
+        "VmRSS": 22239396,
+        "VmSwap": 0
+      },
+      "4096": {
+        "rates": [
+          373.594,
+          334.964,
+          334.678
+        ],
+        "median": 334.964,
+        "tokens_sha256": [
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852"
+        ],
+        "accepted_drafted": [
+          [
+            8,
+            9
+          ],
+          [
+            7,
+            8
+          ],
+          [
+            7,
+            8
+          ]
+        ]
+      },
+      "16384": {
+        "rates": [
+          320.411,
+          315.46,
+          289.218
+        ],
+        "median": 315.46,
+        "tokens_sha256": [
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0"
+        ],
+        "accepted_drafted": [
+          [
+            8,
+            12
+          ],
+          [
+            8,
+            12
+          ],
+          [
+            8,
+            12
+          ]
+        ]
+      },
+      "prose": {
+        "rates": [
+          36.832,
+          116.698,
+          117.714
+        ],
+        "median": 116.698,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "accepted_drafted": [
+          [
+            44,
+            79
+          ],
+          [
+            87,
+            91
+          ],
+          [
+            87,
+            91
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          48.845,
+          92.837,
+          97.632
+        ],
+        "median": 92.837,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "accepted_drafted": [
+          [
+            59,
+            83
+          ],
+          [
+            82,
+            82
+          ],
+          [
+            82,
+            82
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          58.804,
+          121.224,
+          128.42
+        ],
+        "median": 121.224,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            73,
+            91
+          ],
+          [
+            88,
+            88
+          ],
+          [
+            88,
+            88
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          97.724,
+          94.955,
+          133.38
+        ],
+        "median": 97.724,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            89,
+            89
+          ],
+          [
+            89,
+            89
+          ],
+          [
+            89,
+            89
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          39.128,
+          38.575,
+          35.595
+        ],
+        "median": 38.575,
+        "tokens_sha256": [
+          "4905d3a9d2ca0f61f11bd7730d9f973d936873486217ad4ba487d89b1a431f9d",
+          "a064ac2e75116053ed6f197a569c97da622d614c3ba1f0511707e424d9a44778",
+          "1adea160327fadbb31f154f1e6283d0c253c9cf042d67fd8e075f4b0e46cfd90"
+        ],
+        "accepted_drafted": [
+          [
+            47,
+            99
+          ],
+          [
+            47,
+            105
+          ],
+          [
+            59,
+            110
+          ]
+        ]
+      },
+      "admission_bytes": {
+        "available": 22548471808,
+        "reserve": 2851334656,
+        "expert_limit": 19696451584
+      },
+      "greedy_matches": 18,
+      "seeded_matches": 0
+    },
+    "e71461ed": {
+      "hot": 10,
+      "resources": {
+        "idle_pct": 0.0,
+        "swap_peak": 0,
+        "VmHWM": 23049776,
+        "VmRSS": 22354572,
+        "VmSwap": 0
+      },
+      "4096": {
+        "rates": [
+          368.044,
+          374.739,
+          354.655
+        ],
+        "median": 368.044,
+        "tokens_sha256": [
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852"
+        ],
+        "accepted_drafted": [
+          [
+            8,
+            9
+          ],
+          [
+            7,
+            8
+          ],
+          [
+            5,
+            6
+          ]
+        ]
+      },
+      "16384": {
+        "rates": [
+          317.424,
+          310.273,
+          307.013
+        ],
+        "median": 310.273,
+        "tokens_sha256": [
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0"
+        ],
+        "accepted_drafted": [
+          [
+            8,
+            12
+          ],
+          [
+            8,
+            12
+          ],
+          [
+            5,
+            9
+          ]
+        ]
+      },
+      "prose": {
+        "rates": [
+          36.588,
+          96.833,
+          112.402
+        ],
+        "median": 96.833,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "accepted_drafted": [
+          [
+            48,
+            93
+          ],
+          [
+            88,
+            92
+          ],
+          [
+            88,
+            92
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          46.733,
+          94.959,
+          100.796
+        ],
+        "median": 94.959,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "accepted_drafted": [
+          [
+            56,
+            80
+          ],
+          [
+            82,
+            82
+          ],
+          [
+            82,
+            82
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          57.776,
+          99.424,
+          122.363
+        ],
+        "median": 99.424,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            73,
+            88
+          ],
+          [
+            88,
+            88
+          ],
+          [
+            88,
+            88
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          80.991,
+          136.229,
+          100.858
+        ],
+        "median": 100.858,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            76,
+            76
+          ],
+          [
+            89,
+            89
+          ],
+          [
+            89,
+            89
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          39.638,
+          39.879,
+          48.676
+        ],
+        "median": 39.879,
+        "tokens_sha256": [
+          "6e5bad160a392d41cc42bd2cc86138e94a8ef9e4094d217392a63287d3cef6f7",
+          "360d1f19658710ef98a90a03b1c41f56c1b1142476b769bd8fc8f568bc7c23b4",
+          "6ed5c689c990faca44e29c4c5f11dd2f9aa72684d2a5be259f8fa9af13eeb21b"
+        ],
+        "accepted_drafted": [
+          [
+            52,
+            108
+          ],
+          [
+            53,
+            110
+          ],
+          [
+            64,
+            106
+          ]
+        ]
+      },
+      "admission_bytes": {
+        "available": 22636146688,
+        "reserve": 2851334656,
+        "expert_limit": 19784531968
+      },
+      "greedy_matches": 18,
+      "seeded_matches": 0
+    },
+    "fixed": {
+      "hot": 9,
+      "resources": {
+        "idle_pct": 0.0,
+        "swap_peak": 0,
+        "VmHWM": 23105624,
+        "VmRSS": 22386232,
+        "VmSwap": 0
+      },
+      "4096": {
+        "rates": [
+          369.932,
+          338.516,
+          351.564
+        ],
+        "median": 351.564,
+        "tokens_sha256": [
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852"
+        ],
+        "accepted_drafted": [
+          [
+            8,
+            9
+          ],
+          [
+            7,
+            8
+          ],
+          [
+            7,
+            8
+          ]
+        ]
+      },
+      "16384": {
+        "rates": [
+          310.102,
+          317.452,
+          310.31
+        ],
+        "median": 310.31,
+        "tokens_sha256": [
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0"
+        ],
+        "accepted_drafted": [
+          [
+            8,
+            12
+          ],
+          [
+            8,
+            12
+          ],
+          [
+            8,
+            12
+          ]
+        ]
+      },
+      "prose": {
+        "rates": [
+          37.774,
+          91.759,
+          115.492
+        ],
+        "median": 91.759,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "accepted_drafted": [
+          [
+            46,
+            89
+          ],
+          [
+            88,
+            89
+          ],
+          [
+            88,
+            89
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          50.539,
+          80.654,
+          103.089
+        ],
+        "median": 80.654,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "accepted_drafted": [
+          [
+            61,
+            83
+          ],
+          [
+            78,
+            87
+          ],
+          [
+            82,
+            82
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          57.827,
+          105.481,
+          79.647
+        ],
+        "median": 79.647,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            73,
+            91
+          ],
+          [
+            88,
+            88
+          ],
+          [
+            88,
+            88
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          80.998,
+          98.987,
+          113.308
+        ],
+        "median": 98.987,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            82,
+            82
+          ],
+          [
+            89,
+            89
+          ],
+          [
+            89,
+            89
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          40.618,
+          94.123,
+          79.407
+        ],
+        "median": 79.407,
+        "tokens_sha256": [
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4"
+        ],
+        "accepted_drafted": [
+          [
+            52,
+            89
+          ],
+          [
+            82,
+            83
+          ],
+          [
+            84,
+            86
+          ]
+        ]
+      },
+      "admission_bytes": {
+        "available": 22426431488,
+        "reserve": 2851334656,
+        "expert_limit": 19574816768
+      },
+      "greedy_matches": 18,
+      "seeded_matches": 3
+    },
+    "confirm": {
+      "hot": 10,
+      "resources": {
+        "idle_pct": 0.0,
+        "swap_peak": 0,
+        "VmHWM": 23080136,
+        "VmRSS": 22338744,
+        "VmSwap": 0
+      },
+      "4096": {
+        "rates": [
+          320.256,
+          320.137,
+          368.398,
+          366.184
+        ],
+        "median": 320.256,
+        "tokens_sha256": [
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852",
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852"
+        ],
+        "repeat_median": 366.184,
+        "accepted_drafted": [
+          [
+            8,
+            9
+          ],
+          [
+            7,
+            8
+          ],
+          [
+            7,
+            8
+          ],
+          [
+            7,
+            8
+          ]
+        ]
+      },
+      "16384": {
+        "rates": [
+          328.704,
+          325.178,
+          311.637,
+          314.756
+        ],
+        "median": 325.178,
+        "tokens_sha256": [
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0",
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0"
+        ],
+        "repeat_median": 314.756,
+        "accepted_drafted": [
+          [
+            8,
+            12
+          ],
+          [
+            8,
+            12
+          ],
+          [
+            8,
+            12
+          ],
+          [
+            8,
+            12
+          ]
+        ]
+      },
+      "prose": {
+        "rates": [
+          37.268,
+          32.043,
+          113.98,
+          89.696
+        ],
+        "median": 37.268,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "repeat_median": 89.696,
+        "accepted_drafted": [
+          [
+            45,
+            89
+          ],
+          [
+            88,
+            89
+          ],
+          [
+            87,
+            88
+          ],
+          [
+            87,
+            88
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          50.784,
+          102.551,
+          84.955,
+          102.959
+        ],
+        "median": 84.955,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "repeat_median": 102.551,
+        "accepted_drafted": [
+          [
+            61,
+            85
+          ],
+          [
+            82,
+            82
+          ],
+          [
+            80,
+            80
+          ],
+          [
+            82,
+            82
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          60.143,
+          124.898,
+          120.832,
+          91.176
+        ],
+        "median": 120.832,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "repeat_median": 120.832,
+        "accepted_drafted": [
+          [
+            73,
+            88
+          ],
+          [
+            88,
+            88
+          ],
+          [
+            88,
+            88
+          ],
+          [
+            88,
+            88
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          58.32,
+          129.262,
+          137.676,
+          132.632
+        ],
+        "median": 129.262,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "repeat_median": 132.632,
+        "accepted_drafted": [
+          [
+            91,
+            92
+          ],
+          [
+            89,
+            89
+          ],
+          [
+            89,
+            89
+          ],
+          [
+            89,
+            89
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          39.168,
+          94.692,
+          89.96,
+          99.049
+        ],
+        "median": 89.96,
+        "tokens_sha256": [
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4"
+        ],
+        "repeat_median": 94.692,
+        "accepted_drafted": [
+          [
+            53,
+            93
+          ],
+          [
+            84,
+            85
+          ],
+          [
+            84,
+            85
+          ],
+          [
+            84,
+            85
+          ]
+        ]
+      },
+      "admission_bytes": {
+        "available": 22772842496,
+        "reserve": 2851334656,
+        "expert_limit": 19920846848
+      },
+      "greedy_matches": 24,
+      "seeded_matches": 4
+    },
+    "plain": {
+      "hot": 12,
+      "resources": {
+        "idle_pct": 0.1,
+        "swap_peak": 0,
+        "VmHWM": 21777744,
+        "VmRSS": 21390208,
+        "VmSwap": 0
+      },
+      "4096": {
+        "rates": [
+          371.6
+        ],
+        "median": 371.6,
+        "tokens_sha256": [
+          "af9ba9671ccd1df96019484ddd519bd52fd8d395e9d4dd5c5b5b9880e414e852"
+        ]
+      },
+      "16384": {
+        "rates": [
+          325.044
+        ],
+        "median": 325.044,
+        "tokens_sha256": [
+          "365ce7caa6a5096a0ae798f655c54274c10561f383da01bf3995ae551e8226e0"
+        ]
+      },
+      "prose": {
+        "rates": [
+          30.328
+        ],
+        "median": 30.328,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ]
+      },
+      "code": {
+        "rates": [
+          30.245
+        ],
+        "median": 30.245,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ]
+      },
+      "cold": {
+        "rates": [
+          29.163
+        ],
+        "median": 29.163,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ]
+      },
+      "warm": {
+        "rates": [
+          30.688
+        ],
+        "median": 30.688,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ]
+      },
+      "sample": {
+        "rates": [
+          29.131
+        ],
+        "median": 29.131,
+        "tokens_sha256": [
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4"
+        ]
+      },
+      "admission_bytes": {
+        "available": 23511891968,
+        "reserve": 2784233984,
+        "expert_limit": 20726153216
+      }
+    }
+  },
+  "short": {
+    "e61d1981": {
+      "hot": 10,
+      "resources": {},
+      "prose": {
+        "rates": [
+          39.068
+        ],
+        "median": 39.068,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "accepted_drafted": [
+          [
+            49,
+            106
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          48.429
+        ],
+        "median": 48.429,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "accepted_drafted": [
+          [
+            58,
+            87
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          32.496
+        ],
+        "median": 32.496,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            63,
+            248
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          18.249
+        ],
+        "median": 18.249,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            69,
+            258
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          34.423
+        ],
+        "median": 34.423,
+        "tokens_sha256": [
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4"
+        ],
+        "accepted_drafted": [
+          [
+            43,
+            78
+          ]
+        ]
+      }
+    },
+    "af3a1739": {
+      "hot": 10,
+      "resources": {},
+      "prose": {
+        "rates": [
+          38.528
+        ],
+        "median": 38.528,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "accepted_drafted": [
+          [
+            49,
+            99
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          46.944
+        ],
+        "median": 46.944,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "accepted_drafted": [
+          [
+            58,
+            84
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          35.658
+        ],
+        "median": 35.658,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            65,
+            247
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          30.532
+        ],
+        "median": 30.532,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            74,
+            265
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          30.639
+        ],
+        "median": 30.639,
+        "tokens_sha256": [
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4"
+        ],
+        "accepted_drafted": [
+          [
+            54,
+            112
+          ]
+        ]
+      }
+    },
+    "d6c30a50": {
+      "hot": 10,
+      "resources": {},
+      "prose": {
+        "rates": [
+          39.236
+        ],
+        "median": 39.236,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "accepted_drafted": [
+          [
+            49,
+            106
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          51.076
+        ],
+        "median": 51.076,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "accepted_drafted": [
+          [
+            59,
+            88
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          34.852
+        ],
+        "median": 34.852,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            64,
+            248
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          38.934
+        ],
+        "median": 38.934,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            74,
+            265
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          42.283
+        ],
+        "median": 42.283,
+        "tokens_sha256": [
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4"
+        ],
+        "accepted_drafted": [
+          [
+            55,
+            112
+          ]
+        ]
+      }
+    },
+    "2a5fbcc2": {
+      "hot": 10,
+      "resources": {},
+      "prose": {
+        "rates": [
+          39.8
+        ],
+        "median": 39.8,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "accepted_drafted": [
+          [
+            49,
+            106
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          47.475
+        ],
+        "median": 47.475,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "accepted_drafted": [
+          [
+            58,
+            78
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          31.286
+        ],
+        "median": 31.286,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            65,
+            243
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          44.355
+        ],
+        "median": 44.355,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            74,
+            265
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          41.388
+        ],
+        "median": 41.388,
+        "tokens_sha256": [
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4"
+        ],
+        "accepted_drafted": [
+          [
+            54,
+            111
+          ]
+        ]
+      },
+      "admission_bytes": {
+        "available": 22329847808,
+        "reserve": 2851334656,
+        "expert_limit": 19478347776
+      }
+    },
+    "66c8a151": {
+      "hot": 10,
+      "resources": {},
+      "prose": {
+        "rates": [
+          38.595
+        ],
+        "median": 38.595,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "accepted_drafted": [
+          [
+            47,
+            91
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          51.197
+        ],
+        "median": 51.197,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "accepted_drafted": [
+          [
+            60,
+            84
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          58.942
+        ],
+        "median": 58.942,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            73,
+            88
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          106.987
+        ],
+        "median": 106.987,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            88,
+            88
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          41.883
+        ],
+        "median": 41.883,
+        "tokens_sha256": [
+          "cbfe3688c9c866f593ff3ce054719f7bf9195c8c33df6d829331e5b1d58d0ffe"
+        ],
+        "accepted_drafted": [
+          [
+            52,
+            113
+          ]
+        ]
+      },
+      "admission_bytes": {
+        "available": 22778929152,
+        "reserve": 2851334656,
+        "expert_limit": 19927138304
+      }
+    },
+    "replayf8": {
+      "hot": 10,
+      "resources": {},
+      "prose": {
+        "rates": [
+          39.888,
+          102.093,
+          100.968
+        ],
+        "median": 100.968,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "accepted_drafted": [
+          [
+            49,
+            101
+          ],
+          [
+            84,
+            88
+          ],
+          [
+            84,
+            88
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          50.307,
+          99.769,
+          90.701
+        ],
+        "median": 90.701,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "accepted_drafted": [
+          [
+            59,
+            88
+          ],
+          [
+            83,
+            90
+          ],
+          [
+            83,
+            90
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          31.807,
+          27.758,
+          24.108
+        ],
+        "median": 27.758,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            62,
+            249
+          ],
+          [
+            74,
+            265
+          ],
+          [
+            74,
+            265
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          39.363,
+          18.836,
+          38.844
+        ],
+        "median": 38.844,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            74,
+            265
+          ],
+          [
+            74,
+            265
+          ],
+          [
+            73,
+            271
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          43.572,
+          87.062,
+          95.166
+        ],
+        "median": 87.062,
+        "tokens_sha256": [
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4"
+        ],
+        "accepted_drafted": [
+          [
+            55,
+            112
+          ],
+          [
+            82,
+            100
+          ],
+          [
+            83,
+            103
+          ]
+        ]
+      }
+    },
+    "rotatef8": {
+      "hot": 10,
+      "resources": {},
+      "prose": {
+        "rates": [
+          31.835,
+          31.213,
+          38.758
+        ],
+        "median": 31.835,
+        "tokens_sha256": [
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd",
+          "b07a51b0ef729e0d9c90c8aaa24a68df4efdeac8cc3fac74fa45e08dcce6acdd"
+        ],
+        "accepted_drafted": [
+          [
+            49,
+            96
+          ],
+          [
+            47,
+            92
+          ],
+          [
+            49,
+            106
+          ]
+        ]
+      },
+      "code": {
+        "rates": [
+          39.356,
+          49.997,
+          50.428
+        ],
+        "median": 49.997,
+        "tokens_sha256": [
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86",
+          "9ad7e149f32bf5f57dfdc98cde5d8b1a0c024a55a558c0ec5a671b4177893f86"
+        ],
+        "accepted_drafted": [
+          [
+            52,
+            79
+          ],
+          [
+            59,
+            88
+          ],
+          [
+            59,
+            88
+          ]
+        ]
+      },
+      "cold": {
+        "rates": [
+          31.619,
+          37.142,
+          37.141
+        ],
+        "median": 37.141,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            63,
+            249
+          ],
+          [
+            66,
+            243
+          ],
+          [
+            66,
+            243
+          ]
+        ]
+      },
+      "warm": {
+        "rates": [
+          27.238,
+          39.026,
+          38.211
+        ],
+        "median": 38.211,
+        "tokens_sha256": [
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159",
+          "4693600fdfb82561daa9bb3c3621060cdbdfae145f21fa0c28010496bdd5c159"
+        ],
+        "accepted_drafted": [
+          [
+            74,
+            265
+          ],
+          [
+            74,
+            265
+          ],
+          [
+            74,
+            265
+          ]
+        ]
+      },
+      "sample": {
+        "rates": [
+          37.945,
+          44.231,
+          42.573
+        ],
+        "median": 42.573,
+        "tokens_sha256": [
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4",
+          "cfba141c275ce1be29d64c687e3a277a505f9c90f09a53c14400198b6ae07af4"
+        ],
+        "accepted_drafted": [
+          [
+            56,
+            112
+          ],
+          [
+            56,
+            116
+          ],
+          [
+            55,
+            113
+          ]
+        ]
+      }
+    }
+  },
+  "binaries": {
+    "f8b0d76a": {
+      "revision": "f8b0d76afd806019326984a8dac79c9167ec9e75",
+      "sha256": "779083d6fcc527d6f667f3e81dc68efd8dc669e559c52b1e4203f9e619efc94c"
+    },
+    "e61d1981": {
+      "revision": "e61d1981609c7db7fa2c688b5a1851faf2997e09",
+      "sha256": "598a056428636dedd02d8b30bb753416df5dd37fbc57a2cdc42d39ece6a2cec9"
+    },
+    "af3a1739": {
+      "revision": "af3a1739e4dfa13396cac1bd931f125968d9e66c",
+      "sha256": "a65ad481af9b791370cd0ac11356a16093360db943c68f36cafaba151092f0a4"
+    },
+    "d6c30a50": {
+      "revision": "d6c30a50f6eb05aa8088ef134a68f2e8ade7c911",
+      "sha256": "1d70579eba9288eab7d3fcd35e20ad88c19f62ce384376e22255fffba2bf9399"
+    },
+    "2a5fbcc2": {
+      "revision": "2a5fbcc23aae039ee5cc80b8d3064e4e7859f1fb",
+      "sha256": "0d669b51ba464fa22a0cb89a84f7b16aced0a39083eab06dc8cd83ea62e00207"
+    },
+    "66c8a151": {
+      "revision": "66c8a15183ff0feeda9fd3d04740252938bd6f5c",
+      "sha256": "9d353ee23a56e1c99ca1a38861658280e08f4beffac095e92f1f5c3338543331"
+    },
+    "6d053895": {
+      "revision": "6d053895e13fc72e883b5446d39e1074f3c3a34c",
+      "sha256": "d9cd5ca71a6a2b8c9887a0cc2cb27863107dcd317972574079e1e7630818da7e"
+    },
+    "e71461ed": {
+      "revision": "e71461eda40000093c9227f09175dd5d035081d9",
+      "sha256": "830382208ad677c1d6a2f18f1473844cc15e0e1d07c6a13322803c9581418910"
+    },
+    "fixed": {
+      "revision": "b024ec4e54cd74ce9b01ece9065cebe9684be527",
+      "sha256": "2d26fcfcd6264e1fcaac737e295876f1d4806334a298348634dc111dac787540"
+    }
+  },
+  "replay_test": [
+    {
+      "hot": 10,
+      "binary_sha256": "37aeac3d566ed686fe003acd354883523254b57884ff9f8029de388eae78974b",
+      "revision": "e71461eda40000093c9227f09175dd5d035081d9",
+      "memory_max_gib": null,
+      "experts": 255,
+      "prefill": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "widths": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "pass_replay": true
+    },
+    {
+      "hot": 10,
+      "binary_sha256": "37aeac3d566ed686fe003acd354883523254b57884ff9f8029de388eae78974b",
+      "revision": "e71461eda40000093c9227f09175dd5d035081d9",
+      "memory_max_gib": null,
+      "experts": 256,
+      "prefill": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "widths": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "pass_replay": true
+    },
+    {
+      "hot": 10,
+      "binary_sha256": "37aeac3d566ed686fe003acd354883523254b57884ff9f8029de388eae78974b",
+      "revision": "e71461eda40000093c9227f09175dd5d035081d9",
+      "memory_max_gib": null,
+      "experts": 256,
+      "prefill": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "widths": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "pass_replay": true
+    },
+    {
+      "hot": 10,
+      "binary_sha256": "37aeac3d566ed686fe003acd354883523254b57884ff9f8029de388eae78974b",
+      "revision": "e71461eda40000093c9227f09175dd5d035081d9",
+      "memory_max_gib": null,
+      "experts": 256,
+      "prefill": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "widths": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "pass_replay": true
+    },
+    {
+      "hot": 10,
+      "binary_sha256": "37aeac3d566ed686fe003acd354883523254b57884ff9f8029de388eae78974b",
+      "revision": "e71461eda40000093c9227f09175dd5d035081d9",
+      "memory_max_gib": 24,
+      "experts": 254,
+      "prefill": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "widths": {
+        "2": "44c742b9f772a8dbd08abdafc24dbf62a31ee06f998f9ea62ebe8aaaa6d23980",
+        "4": "66f19ac61cb8637bfbd19de1b01d2c218d8a244612a4fb3c8dd957413c2ead6a",
+        "8": "99a23af97ee5cc383b108f7ea93e64efd733d46c816befed7fe6da023a6b6ad2",
+        "25": "ef6a18ee27b2d781f739c93f545dfa215f34105bb7de071be7e8a38645970a20"
+      },
+      "pass_replay": true
+    },
+    {
+      "hot": 10,
+      "binary_sha256": "37aeac3d566ed686fe003acd354883523254b57884ff9f8029de388eae78974b",
+      "revision": "e71461eda40000093c9227f09175dd5d035081d9",
+      "memory_max_gib": 24,
+      "experts": 253,
+      "prefill": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "widths": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "pass_replay": true
+    },
+    {
+      "hot": 9,
+      "binary_sha256": "37aeac3d566ed686fe003acd354883523254b57884ff9f8029de388eae78974b",
+      "revision": "e71461eda40000093c9227f09175dd5d035081d9",
+      "memory_max_gib": 24,
+      "experts": 254,
+      "prefill": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "widths": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "pass_replay": true
+    },
+    {
+      "hot": 10,
+      "binary_sha256": "7567aa038e10325590e41e333e15df1b14d475139e6cd32d99267bebd3a1e70d",
+      "revision": "b024ec4e54cd74ce9b01ece9065cebe9684be527",
+      "memory_max_gib": null,
+      "experts": 256,
+      "prefill": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "widths": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "pass_replay": true
+    }
+  ],
+  "protocol": {
+    "full": "One fresh process per revision, one prime, three passes sharing session w2. Plain has one pass. Confirm has four passes with median over 1-3 and repeat_median over 2-4.",
+    "short": "One fresh process per revision, one prime, one pass without prefill cases. replayf8 and rotatef8 use three short passes, sharing or rotating the session respectively.",
+    "cases": "4096 and 16384 input tokens with 8 generated. Prose, code, cold edit, warm edit and sampled have 96 generated tokens. Only warm reuses KV (828).",
+    "sample": "temperature 0.6, top_k 32, top_p 0.9, seed 42",
+    "gate": "emitted sampled law and full FP32 bits, dense vs argmax replay with the same prefix. Gate on e71461ed includes the new test only. Width hashes are SHA256 over concatenated per-row SHA256 hex digests."
+  },
+  "excluded_launches": [
+    {
+      "launch": "2a5fbcc2-1",
+      "available": 21812224000,
+      "reserve": 2851334656,
+      "expert_limit": 18960351232,
+      "quota": 250,
+      "hot": 10
+    },
+    {
+      "launch": "66c8a151-1",
+      "available": 22140641280,
+      "reserve": 2851334656,
+      "expert_limit": 19287506944,
+      "quota": 254,
+      "hot": 10
+    },
+    {
+      "launch": "confirm-1",
+      "available": 22661292032,
+      "reserve": 2851334656,
+      "expert_limit": 19809697792,
+      "quota": 256,
+      "hot": 9
+    },
+    {
+      "launch": "confirm-2",
+      "available": 23004798976,
+      "reserve": 2851334656,
+      "expert_limit": 20151533568,
+      "quota": 256,
+      "hot": 9
+    }
+  ],
+  "validation": {
+    "workspace_passed": 1913,
+    "workspace_ignored": 120,
+    "workspace_failed": 0,
+    "device_test_filters": {
+      "sampled": 14,
+      "native_sam": 6,
+      "sampling::": 11
+    },
+    "snapdragon_python_tests": 6
+  }
+}

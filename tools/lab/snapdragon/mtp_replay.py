@@ -94,7 +94,7 @@ def main():
     parser.add_argument(
         "--rotate", action="store_true", help="use a new session for each pass"
     )
-    parser.add_argument("--passes", type=int, choices=(1, 3), default=3)
+    parser.add_argument("--passes", type=int, choices=(1, 3, 4), default=3)
     parser.add_argument(
         "--check-replay", action="store_true", help="require identical tokens on repeats"
     )
