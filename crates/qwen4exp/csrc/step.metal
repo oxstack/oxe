@@ -4,22 +4,35 @@ kernel void step_mm(device const uchar *w,device const float4 *x,device float *y
                     constant uint3 &dims,uint2 p [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]]) {
     uint first=p.y*W, width=dims.x/4;
-    float sums[W]={};
+    // Adjacent quantized outputs reuse each activation. Keep the lane's K
+    // sequence and the half rounding of unpack4 identical at every width.
+    constexpr uint N=Q==8 ? (W<=4 ? 4 : 2) : Q==6 && W<=8 ? 2 : 1;
+    float sums[N][W]={};
     for(uint j=lane;j<width;j+=32) {
-        float4 a=float4(unpack4(w,Q,p.x,j*4,dims.x));
-        for(uint t=0;t<W;++t)
-            if(first+t<dims.z) sums[t]+=dot(a,x[(first+t)*width+j]);
+        float4 a[N];
+        for(uint r=0;r<N;++r) a[r]=float4(unpack4(w,Q,p.x*N+r,j*4,dims.x));
+        #pragma unroll
+        for(uint t=0;t<W;++t) {
+            if(first+t>=dims.z) continue;
+            float4 v=x[(first+t)*width+j];
+            for(uint r=0;r<N;++r) sums[r][t]+=dot(a[r],v);
+        }
     }
+    #pragma unroll
     for(uint t=0;t<W;++t) {
-        float s=simd_sum(sums[t]);
-        if(!lane && first+t<dims.z) y[(first+t)*dims.y+p.x]=s;
+        if(first+t>=dims.z) continue;
+        for(uint r=0;r<N;++r) {
+            float s=simd_sum(sums[r][t]);
+            if(!lane) y[(first+t)*dims.y+p.x*N+r]=s;
+        }
     }
 }
 #define MM(W,Q) template [[host_name("step_mm" #Q "_" #W)]] kernel void step_mm<W,Q>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
-#define WIDTHS(Q) MM(1,Q) MM(4,Q) MM(8,Q) MM(13,Q)
+#define WIDTHS(Q) MM(1,Q) MM(2,Q) MM(4,Q) MM(8,Q) MM(13,Q)
 WIDTHS(8)
 WIDTHS(17)
 WIDTHS(6)
+MM(25,6)
 #undef WIDTHS
 #undef MM
 
@@ -42,14 +55,25 @@ kernel void step_post_norm(device float4 *res, device const float4 *out,
 // contiguous. A token visits an expert at most once, hence <=25 entries.
 struct StepTile { uint offset, count, route[25]; };
 kernel void step_tiles(device Pick *picks,device const uint *counts,
-                       device StepTile *tiles,constant uint *map,constant uint &routes,
+                       device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
                        uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint start[256];
-    uint n=0;
-    for(uint i=0;i<tid;++i) n+=counts[i]!=0;
+    threadgroup uint sizes[8];
+    uint live=counts[tid]!=0;
+    uint size=simd_sum(live);
+    if(tid%32==0) sizes[tid/32]=size;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint n=simd_prefix_exclusive_sum(live);
+    for(uint i=0;i<tid/32;++i) n+=sizes[i];
     start[tid]=n;
-    if(tid<routes) tiles[tid].count=0;
-    threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
+    // MTLDispatchThreadgroupsIndirectArguments is three tightly packed
+    // uints. The last prefix plus its own flag counts all live experts.
+    if(tid==255) {
+        grid[0]=256; grid[3]=1024;
+        grid[1]=grid[4]=n+(counts[tid]!=0);
+        grid[2]=grid[5]=1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if(counts[tid]) {
         tiles[n].offset=map[tid];
         tiles[n].count=counts[tid];
@@ -71,24 +95,36 @@ kernel void step_expert(device const uchar *arena, device const float4 *x,device
     uint count=tile->count;
     if(!count) return;
     auto w=arena+tile->offset+(down ? 2*bytes : 0);
-    for(uint first=0;first<count;first+=8) {
-        uint n=min(8u,count-first);
-        float g[8]={}, u[8]={};
+    // Two adjacent output channels share each activation. The first
+    // route is always present. Resolve route IDs before the K loop.
+    for(uint first=0;first<count;first+=4) {
+        uint n=min(4u,count-first);
+        float g[4][2]={}, u[4][2]={};
+        uint routes[4];
+        for(uint i=0;i<4;++i) routes[i]=tile->route[first+min(i,n-1)];
         for(uint j=lane;j<width/4;j+=32) {
-            float4 a=float4(unpack4(w,Q,p.x,j*4,width));
-            float4 b=0;
-            if(!down) b=float4(unpack4(w+bytes,Q,p.x,j*4,width));
-            for(uint i=0;i<n;++i) {
-                uint r=tile->route[first+i];
-                float4 v=x[(down ? r : r/8)*(width/4)+j];
-                g[i]+=dot(a,v);
-                if(!down) u[i]+=dot(b,v);
+            float4 a[2],b[2];
+            for(uint r=0;r<2;++r) {
+                a[r]=float4(unpack4(w,Q,2*p.x+r,j*4,width));
+                if(!down) b[r]=float4(unpack4(w+bytes,Q,2*p.x+r,j*4,width));
+            }
+            #pragma unroll
+            for(uint i=0;i<4;++i) if(i<n) {
+                uint route=routes[i];
+                float4 v=x[(down ? route : route/8)*(width/4)+j];
+                for(uint r=0;r<2;++r) {
+                    g[i][r]+=dot(a[r],v);
+                    if(!down) u[i][r]+=dot(b[r],v);
+                }
             }
         }
-        for(uint i=0;i<n;++i) {
-            float v=simd_sum(g[i]);
-            if(!down) v=v*logistic(v)*simd_sum(u[i]);
-            if(!lane) out[tile->route[first+i]*(down ? 2048 : 512)+p.x]=v;
+        #pragma unroll
+        for(uint i=0;i<4;++i) if(i<n) {
+            for(uint r=0;r<2;++r) {
+                float v=simd_sum(g[i][r]);
+                if(!down) v=v*logistic(v)*simd_sum(u[i][r]);
+                if(!lane) out[routes[i]*(down ? 2048 : 512)+2*p.x+r]=v;
+            }
         }
     }
 }
