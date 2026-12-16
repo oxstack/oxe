@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <random>
@@ -129,7 +131,7 @@ int main() {
             }
         }
         // Compare the fused path to the old gate + up + activation
-        // sequence, including partial tiles and the second 13-row tile.
+        // sequence, including partial tiles and seven consecutive tiles.
         auto gate=buffer(512*64*34/4),raise=buffer(512*64*34/4);
         for(auto b:{gate,raise}) {
             auto data=static_cast<unsigned char *>(b.contents);
@@ -137,8 +139,16 @@ int main() {
                 data[i]=i%136<8 ? (i%2 ? 0x20 : 0) : rng();
         }
         auto product=buffer(25*512),tmp=buffer(25*512),fused=buffer(25*512);
+        auto hc=buffer(256*256*34/4),streams=buffer(25*8192);
+        auto inject=buffer(25*4),injRef=buffer(25*4);
+        auto packed=static_cast<unsigned char *>(hc.contents);
+        for(unsigned i=0;i<hc.length;++i)
+            packed[i]=i%136<8 ? (i%2 ? 0x20 : 0) : rng();
+        auto input=static_cast<float *>(streams.contents);
+        for(unsigned i=0;i<25*8192;++i) input[i]=(int(rng()%2001)-1000)*.0001f;
+        memcpy(q.contents,input,q.length);
         for(unsigned rows:{1,2,3,4,5,8,9,13,14,25}) {
-            unsigned width=rows<=2 ? rows : rows<=4 ? 4 : rows<=8 ? 8 : 13;
+            unsigned width=rows<=2 ? rows : 4;
             unsigned tilesY=(rows+width-1)/width;
             unsigned dims[]={2048,512,rows,0};
             auto cmd=[queue commandBuffer];
@@ -154,21 +164,83 @@ int main() {
             for(auto b:{gate,raise}) {
                 bind([NSString stringWithFormat:@"step_mm8_%u",width],{b,q,b==gate ? product : tmp});
                 [enc setBytes:dims length:16 atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(width<=4 ? 128 : 256,tilesY,1)
+                [enc dispatchThreadgroups:MTLSizeMake(tilesY,128,1)
                      threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             }
             bind(@"shared_act",{product,tmp});
             [enc dispatchThreadgroups:MTLSizeMake(rows*4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
             bind([NSString stringWithFormat:@"step_shared_%u",width],{gate,raise,q,fused});
             [enc setBytes:&rows length:4 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(512,tilesY,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc dispatchThreadgroups:MTLSizeMake(tilesY,512,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            unsigned shape[]={8192,256,rows,0};
+            bind([NSString stringWithFormat:@"step_small_%u",width],{hc,streams,y});
+            [enc setBytes:shape length:16 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(tilesY,256,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            bind(@"hc_silu",{y});
+            [enc dispatchThreadgroups:MTLSizeMake(2*rows,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            bind(@"hc_inject",{gate,streams,injRef});
+            [enc dispatchThreadgroups:MTLSizeMake(4,rows,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            bind([NSString stringWithFormat:@"step_hc_%u",width],{hc,gate,streams,expected,inject});
+            [enc setBytes:&rows length:4 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(260,tilesY,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
+            assert(!memcmp(y.contents,expected.contents,rows*256*4));
+            assert(!memcmp(inject.contents,injRef.contents,rows*4*4));
             assert(!memcmp(product.contents,fused.contents,rows*512*4));
         }
-        puts("10 shared expert widths matched the unfused path");
+        // Compare contiguous tiles to 25 singleton experts sharing one
+        // matrix. Sparse route IDs exercise both activation strides.
+        auto arena=buffer(2*144*1024+176*1024),selected=buffer(200*512);
+        auto one=buffer(200*2048),many=buffer(200*2048);
+        auto values=static_cast<float *>(selected.contents);
+        for(unsigned i=0;i<200*512;++i) values[i]=(int(rng()%2001)-1000)*.0001f;
+        for(unsigned format:{4,23,5}) {
+            bool down=format==5;
+            unsigned bytes=down ? 0 : (format==23 ? 140 : 144)*4096;
+            unsigned stride=down ? 2048 : 512;
+            auto data=static_cast<unsigned char *>(arena.contents);
+            unsigned block=down ? 1408 : format==23 ? 560 : 1152;
+            for(unsigned i=0;i<arena.length;++i)
+                data[i]=i%block<(format==23 ? 16 : 32) ? 0x21 : rng();
+            auto name=[NSString stringWithFormat:@"step_expert%u",format];
+            auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:nil];
+            assert(pipe);
+            auto project=[&](unsigned width,Buffer result) {
+                auto desc=static_cast<unsigned *>(tiles.contents);
+                unsigned count=0;
+                for(unsigned i=0;i<25;) {
+                    auto tile=desc+27*count++;
+                    tile[0]=0;
+                    tile[1]=std::min(width,25-i);
+                    for(unsigned j=0;j<tile[1];++j,++i) tile[2+j]=8*i+i%8;
+                }
+                memset(result.contents,0xff,result.length);
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                [enc setComputePipelineState:pipe];
+                unsigned index=0;
+                for(auto b:{arena,down ? selected : q,result,tiles})
+                    [enc setBuffer:b offset:0 atIndex:index++];
+                [enc setBytes:&bytes length:4 atIndex:index];
+                [enc dispatchThreadgroups:MTLSizeMake(stride/2,count,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+            };
+            project(1,one);
+            for(unsigned width:{2,3,4,5,7,8,9,25}) {
+                project(width,many);
+                assert(!memcmp(one.contents,many.contents,one.length));
+                for(unsigned i=0;i<25;++i)
+                    assert(std::isfinite(static_cast<float *>(many.contents)[(8*i+i%8)*stride]));
+            }
+        }
+        puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");
+        puts("10 hyperconnection and shared expert widths matched the unfused path");
         puts("25 GDN replay widths, 7 QSA contexts and 3 indirect grids passed");
     }
 }
