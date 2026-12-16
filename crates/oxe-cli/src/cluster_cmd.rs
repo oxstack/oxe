@@ -288,6 +288,8 @@ async fn get(node: &Node, path: &str) -> Option<(Value, u64)> {
     .flatten()
 }
 
+const MODEL_LIMITS: [&str; 3] = ["context_window", "context_length", "max_output"];
+
 #[derive(Serialize, Default)]
 struct Report {
     name: String,
@@ -309,6 +311,8 @@ struct Report {
     tags: Vec<String>,
     #[serde(skip)]
     sizes: BTreeMap<String, Size>,
+    #[serde(skip)]
+    limits: BTreeMap<String, BTreeMap<&'static str, u64>>,
 }
 async fn probe(node: &Node) -> Report {
     let (health, props, status, catalog) = tokio::join!(
@@ -371,6 +375,16 @@ async fn probe(node: &Node) -> Report {
         if let Some(m) = id(row) {
             if let Ok(size) = serde_json::from_value(row.clone()) {
                 r.sizes.insert(m.clone(), size);
+            }
+            for key in MODEL_LIMITS {
+                if let Some(value) = row[key].as_u64() {
+                    r.limits
+                        .entry(m.clone())
+                        .or_default()
+                        .entry(key)
+                        .and_modify(|v| *v = (*v).min(value))
+                        .or_insert(value);
+                }
             }
             r.models.push(m);
         }
@@ -604,10 +618,28 @@ fn catalog(reports: &[Report]) -> Value {
     let mut models = BTreeMap::<_, Vec<_>>::new();
     for r in reports.iter().filter(|r| r.healthy) {
         for m in &r.models {
-            models.entry(m).or_default().push(&r.name);
+            models.entry(m).or_default().push(r);
         }
     }
-    json!({"object":"list","data":models.into_iter().map(|(id,nodes)|json!({"id":id,"object":"model","owned_by":"oxe","created":0,"nodes":nodes})).collect::<Vec<_>>()})
+    let data = models
+        .into_iter()
+        .map(|(id, replicas)| {
+            let nodes: Vec<_> = replicas.iter().map(|r| &r.name).collect();
+            let mut row =
+                json!({"id":id,"object":"model","owned_by":"oxe","created":0,"nodes":nodes});
+            for key in MODEL_LIMITS {
+                if let Some(limit) = replicas
+                    .iter()
+                    .filter_map(|r| r.limits.get(id)?.get(key))
+                    .min()
+                {
+                    row[key] = json!(limit);
+                }
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    json!({"object":"list","data":data})
 }
 
 // Borrow prompt fields so a large array of token IDs never becomes a JSON DOM.
