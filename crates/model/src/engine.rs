@@ -6962,6 +6962,23 @@ impl<'a> Engine<'a> {
                 prof_take(&PROF_SUB0);
                 self.prof_phase_bytes(phase.kind, w, l, run.pos0, tss.len());
             }
+            // Head-split and row-split QKV must consume the same boundary.
+            let enter_attention = |tss: &mut [ThreadState], prev: Option<usize>| {
+                if let Some(prev_l) = prev {
+                    self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
+                } else if SHARD && !input.is_empty() && run.start_at_layer == Some(l) {
+                    for (ts, row) in tss
+                        .iter_mut()
+                        .zip(input.chunks_exact(self.plan.desc.n_embd))
+                    {
+                        ts.xin.copy_from_slice(row);
+                    }
+                } else {
+                    for (ln, ts) in tss.iter_mut().enumerate() {
+                        self.layer_entry(ts, l, run.toks[ln], ln);
+                    }
+                }
+            };
             match (phase.kind, w) {
                 (PhaseKind::RecMix, Work::RecMix { kheads }) => {
                     if let Some(prev_l) = pending_moe_reduce.take() {
@@ -6984,20 +7001,7 @@ impl<'a> Engine<'a> {
                         v_rows,
                     },
                 ) => {
-                    if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
-                    } else if SHARD && !input.is_empty() && run.start_at_layer == Some(l) {
-                        for (ts, row) in tss
-                            .iter_mut()
-                            .zip(input.chunks_exact(self.plan.desc.n_embd))
-                        {
-                            ts.xin.copy_from_slice(row);
-                        }
-                    } else {
-                        for (ln, ts) in tss.iter_mut().enumerate() {
-                            self.layer_entry(ts, l, run.toks[ln], ln);
-                        }
-                    }
+                    enter_attention(tss, pending_moe_reduce.take());
                     #[cfg(feature = "npu-prefill")]
                     if npu_dense_verify
                         && self.attn_qkv_npu_verify(
@@ -7050,13 +7054,7 @@ impl<'a> Engine<'a> {
                         ..
                     },
                 ) => {
-                    if let Some(prev_l) = pending_moe_reduce.take() {
-                        self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
-                    } else {
-                        for (ln, ts) in tss.iter_mut().enumerate() {
-                            self.layer_entry(ts, l, run.toks[ln], ln);
-                        }
-                    }
+                    enter_attention(tss, pending_moe_reduce.take());
                     self.attn_qkv_row_split(
                         tss,
                         l,
