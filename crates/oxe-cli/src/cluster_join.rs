@@ -91,7 +91,7 @@ pub(super) async fn run(
     local.api_key = worker.api_key.clone();
     let master = Node::master(master)?;
     if master.peer.is_some() {
-        mesh::mesh().await?;
+        mesh::mesh(master.branded()).await?;
     }
     if opts.listen && local.url.is_empty() {
         local.url = "http://127.0.0.1:8090".into();
@@ -119,7 +119,7 @@ pub(super) async fn run(
             .ok()
             .filter(|a| a.ip().is_loopback())
             .ok_or("--iroh requires a loopback IP and port for --local")?;
-        let mesh = mesh::mesh().await?;
+        let mesh = mesh::mesh(master.branded()).await?;
         worker.url = mesh.origin();
         worker.host = Some(addr.to_string());
         if name.is_empty() {

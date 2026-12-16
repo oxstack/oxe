@@ -98,11 +98,219 @@ fn remember(path: &Path, addr: EndpointAddr) -> io::Result<()> {
     Ok(())
 }
 
+const OX_RELAY: &str = "https://relay-hel1.oxstack.eu";
+const OX_GATE: &str = "https://gate.oxstack.eu";
+const ENROLLMENT_CONTEXT: &str = "ox-relay-gate/enroll/1";
+const DAY_MS: i64 = 86_400_000;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+// RFC 4648 URL_SAFE_NO_PAD for a fixed-size Ed25519 signature.
+fn signature_text(signature: [u8; 64]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut result = String::with_capacity(86);
+    let mut bits = 0u16;
+    let mut pending = 0;
+    for byte in signature {
+        bits = (bits << 8) | u16::from(byte);
+        pending += 8;
+        while pending >= 6 {
+            pending -= 6;
+            result.push(ALPHABET[usize::from((bits >> pending) & 63)] as char);
+        }
+    }
+    result.push(ALPHABET[usize::from((bits << 4) & 63)] as char);
+    result
+}
+
+fn enrollment(key: &SecretKey, issued_at: i64) -> Value {
+    let id = key.public().to_string();
+    let message = format!("{ENROLLMENT_CONTEXT}\noxe\n{id}\n{issued_at}");
+    let signature = signature_text(key.sign(message.as_bytes()).to_bytes());
+    json!({"app":"oxe","endpointId":id,"issuedAt":issued_at,"signature":signature})
+}
+
+fn gate_url(raw: &str, local: bool) -> Result<String, String> {
+    let url = raw.parse::<Uri>().map_err(|_| "invalid gate URL")?;
+    let authority = url.authority().ok_or("missing gate host")?;
+    let loopback = authority
+        .host()
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    if authority.as_str().contains('@')
+        || url.query().is_some()
+        || raw.contains('#')
+        || (local && !loopback)
+        || !(url.scheme_str() == Some("https") || (loopback && url.scheme_str() == Some("http")))
+    {
+        return Err("expected HTTPS gate or loopback mock URL".into());
+    }
+    Ok(format!("{}/v1/enroll", raw.trim_end_matches('/')))
+}
+
+fn enroll(key: &SecretKey, url: &str) -> Result<i64, String> {
+    let now = now_ms();
+    let cache = directory()?.join(format!("iroh-admission-{}.json", key.public()));
+    if let Some(saved) = private_read(&cache, 4096)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    {
+        if saved["gate"] == url {
+            if let Some(until) = saved["admittedUntil"]
+                .as_i64()
+                .filter(|v| *v > now + DAY_MS)
+            {
+                return Ok(until);
+            }
+        }
+    }
+    let mut response = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent()
+        .post(url)
+        .header("Content-Type", "application/json")
+        .send(enrollment(key, now).to_string())
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("gate returned {}", response.status()));
+    }
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(4096)
+        .read_to_vec()
+        .map_err(|e| e.to_string())?;
+    let reply: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid gate response")?;
+    let until = reply["admittedUntil"]
+        .as_i64()
+        .filter(|v| reply["status"] == "admitted" && *v > now_ms())
+        .ok_or("missing or expired gate admission")?;
+    let state = json!({"gate":url,"admittedUntil":until}).to_string();
+    if let Err(e) = temporary(&cache, state.as_bytes())
+        .and_then(|file| file.persist(cache).map_err(|e| e.error))
+    {
+        eprintln!("warning: could not cache Helsinki admission: {e}");
+    }
+    Ok(until)
+}
+
+async fn request_admission(key: &SecretKey, url: &str) -> Result<i64, String> {
+    let (key, url) = (key.clone(), url.to_owned());
+    tokio::task::spawn_blocking(move || enroll(&key, &url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+async fn fallback(endpoint: &Endpoint) {
+    for config in RelayMode::Default.relay_map().relays::<Vec<_>>() {
+        endpoint.insert_relay(config.url.clone(), config).await;
+    }
+    endpoint.remove_relay(&OX_RELAY.parse().unwrap()).await;
+}
+
+async fn renew(key: SecretKey, url: String, mut until: i64) {
+    loop {
+        let delay = (until - now_ms() - DAY_MS).clamp(60_000, DAY_MS);
+        tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        if until > now_ms() + DAY_MS {
+            continue;
+        }
+        match request_admission(&key, &url).await {
+            Ok(next) => until = next,
+            Err(e) => {
+                eprintln!("warning: Helsinki renewal failed ({e})");
+                if now_ms() >= until {
+                    if let Some(mesh) = MESH.get().filter(|m| m.ox && !m.local) {
+                        eprintln!(
+                            "warning: Helsinki admission expired, switching to public relays"
+                        );
+                        fallback(&mesh.endpoint).await;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// All dials share the same process identity, including concurrent fleet probes.
+static ADMISSION: OnceCell<bool> = OnceCell::const_new();
+
+async fn start_enrollment(key: &SecretKey, local: bool) -> Result<(), String> {
+    let raw = match std::env::var("OXE_CLUSTER_GATE_URL") {
+        Ok(url) => url,
+        Err(_) if local => return Ok(()),
+        Err(_) => OX_GATE.to_owned(),
+    };
+    let url = gate_url(&raw, local)?;
+    let until = request_admission(key, &url).await?;
+    tokio::spawn(renew(key.clone(), url, until));
+    Ok(())
+}
+
+async fn admitted(key: &SecretKey, local: bool) -> bool {
+    *ADMISSION.get_or_init(|| async {
+        if let Err(e) = start_enrollment(key, local).await {
+            eprintln!("warning: Helsinki enrollment failed ({e}), falling back to public relays or direct UDP");
+            return false;
+        }
+        true
+    }).await
+}
+
+#[derive(Default)]
+enum Relay {
+    #[default]
+    Auto,
+    Ox,
+    Public,
+    Custom(iroh::RelayUrl),
+}
+
+impl Relay {
+    fn url(raw: &str) -> Result<Self, String> {
+        let url = raw
+            .parse::<iroh::RelayUrl>()
+            .map_err(|_| "invalid relay URL")?;
+        if url.scheme() != "https"
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("expected HTTPS relay URL".into());
+        }
+        if url.signature_canonical() == Some(format!("{OX_RELAY}/")) {
+            Ok(Self::Ox)
+        } else {
+            Ok(Self::Custom(url))
+        }
+    }
+}
+
 pub(super) fn peer(raw: &str) -> Result<EndpointId, String> {
-    raw.strip_prefix("iroh://")
-        .unwrap_or(raw)
-        .parse()
-        .map_err(|_| "invalid iroh endpoint ID".into())
+    let id = raw
+        .strip_prefix("iroh://")
+        .or_else(|| raw.strip_prefix("oxe://"))
+        .unwrap_or(raw);
+    if id.len() != 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("expected 64 lowercase hex characters for iroh endpoint ID".into());
+    }
+    id.parse().map_err(|_| "invalid iroh endpoint ID".into())
 }
 
 #[derive(Default)]
@@ -110,7 +318,7 @@ pub(super) struct Options {
     pub listen: bool,
     pub allowed: Vec<EndpointId>,
     key: Option<PathBuf>,
-    relay: Option<String>,
+    relay: Relay,
 }
 static OPTIONS: OnceLock<Options> = OnceLock::new();
 static MESH: OnceCell<Mesh> = OnceCell::const_new();
@@ -118,7 +326,6 @@ static MESH: OnceCell<Mesh> = OnceCell::const_new();
 pub(super) fn parse(args: &[String]) -> Result<(&'static Options, Vec<String>), String> {
     let mut opt = Options {
         key: std::env::var_os("OXE_CLUSTER_IROH_KEY").map(PathBuf::from),
-        relay: std::env::var("OXE_CLUSTER_RELAY_URL").ok(),
         ..Default::default()
     };
     let mut rest = Vec::new();
@@ -128,9 +335,27 @@ pub(super) fn parse(args: &[String]) -> Result<(&'static Options, Vec<String>), 
         match flag.as_str() {
             "--iroh" => opt.listen = true,
             "--iroh-key" => opt.key = Some(value()?.into()),
-            "--relay-url" => opt.relay = Some(value()?.clone()),
+            "--relay" | "--relay-url" => {
+                if !matches!(opt.relay, Relay::Auto) {
+                    return Err("choose one of --relay or --relay-url".into());
+                }
+                opt.relay = if flag == "--relay-url" {
+                    Relay::url(value()?)?
+                } else {
+                    match value()?.as_str() {
+                        "ox" => Relay::Ox,
+                        "public" => Relay::Public,
+                        _ => return Err("expected --relay ox|public".into()),
+                    }
+                };
+            }
             "--allow-peer" => opt.allowed.push(peer(value()?)?),
             _ => rest.push(flag.clone()),
+        }
+    }
+    if matches!(opt.relay, Relay::Auto) {
+        if let Ok(url) = std::env::var("OXE_CLUSTER_RELAY_URL") {
+            opt.relay = Relay::url(&url)?;
         }
     }
     Ok((OPTIONS.get_or_init(|| opt), rest))
@@ -145,6 +370,10 @@ fn directory() -> Result<PathBuf, String> {
         .ok_or("missing config directory".into())
 }
 impl Options {
+    pub fn origin(&self, id: EndpointId) -> String {
+        origin(id, matches!(self.relay, Relay::Auto | Relay::Ox))
+    }
+
     pub fn secret(&self) -> Result<SecretKey, String> {
         let path = match &self.key {
             Some(p) => p.clone(),
@@ -152,6 +381,11 @@ impl Options {
         };
         load_or_create_key(&path).map_err(|e| format!("iroh key: {e}"))
     }
+}
+
+fn origin(id: EndpointId, ox: bool) -> String {
+    let scheme = if ox { "oxe" } else { "iroh" };
+    format!("{scheme}://{id}")
 }
 
 struct Cached {
@@ -165,12 +399,20 @@ pub(super) struct Mesh {
     lookup: MemoryLookup,
     cache: PathBuf,
     local: bool,
+    ox: bool,
     pool: Mutex<HashMap<EndpointId, Slot>>,
 }
-pub(super) async fn mesh() -> Result<&'static Mesh, String> {
-    MESH.get_or_try_init(|| async {
+pub(super) async fn mesh(branded: bool) -> Result<&'static Mesh, String> {
+    let mesh = MESH.get_or_try_init(|| async {
         let opt = OPTIONS.get().unwrap();
         let local = cfg!(test) || std::env::var("OXE_CLUSTER_IROH_LOCAL").as_deref() == Ok("1");
+        let key = opt.secret()?;
+        let wants_ox = match opt.relay {
+            Relay::Auto => opt.listen || branded,
+            Relay::Ox => true,
+            Relay::Public | Relay::Custom(_) => false,
+        };
+        let mut ox = wants_ox && admitted(&key, local).await;
         let cache = directory()?.join("iroh-addrs.json");
         let lookup = MemoryLookup::new();
         let builder = if local {
@@ -193,13 +435,10 @@ pub(super) async fn mesh() -> Result<&'static Mesh, String> {
                     .address_lookup(PkarrResolver::n0_dns())
                     .address_lookup(DnsAddressLookup::n0_dns());
             }
-            if let Some(url) = &opt.relay {
-                if !url.starts_with("https://") {
-                    return Err("expected HTTPS relay URL".into());
-                }
-                builder.relay_mode(RelayMode::custom([url
-                    .parse()
-                    .map_err(|_| "invalid relay URL")?]))
+            if ox {
+                builder.relay_mode(RelayMode::custom([OX_RELAY.parse().unwrap()]))
+            } else if let Relay::Custom(url) = &opt.relay {
+                builder.relay_mode(RelayMode::custom([url.clone()]))
             } else {
                 builder
             }
@@ -212,7 +451,7 @@ pub(super) async fn mesh() -> Result<&'static Mesh, String> {
             .max_concurrent_bidi_streams((CONNECTION_LIMIT as u32).into())
             .build();
         let mut builder = builder
-            .secret_key(opt.secret()?)
+            .secret_key(key)
             .transport_config(transport)
             .address_lookup(lookup.clone());
         if opt.listen {
@@ -222,6 +461,11 @@ pub(super) async fn mesh() -> Result<&'static Mesh, String> {
             .bind()
             .await
             .map_err(|e| format!("iroh bind: {e}"))?;
+        if ox && !local && timeout(Duration::from_secs(3), endpoint.online()).await.is_err() {
+            eprintln!("warning: Helsinki relay unavailable, falling back to public relays or direct UDP");
+            fallback(&endpoint).await;
+            ox = false;
+        }
         if local && opt.listen {
             let bound = endpoint
                 .bound_sockets()
@@ -231,15 +475,21 @@ pub(super) async fn mesh() -> Result<&'static Mesh, String> {
             let addr = EndpointAddr::new(endpoint.id()).with_ip_addr(bound);
             remember(&cache, addr).map_err(|e| e.to_string())?;
         }
-        Ok(Mesh {
+        Ok::<_, String>(Mesh {
             endpoint,
             lookup,
             cache,
             local,
+            ox,
             pool: Mutex::default(),
         })
     })
-    .await
+    .await?;
+    // A dynamically registered branded worker may arrive after a plain peer.
+    if branded && !mesh.ox {
+        admitted(mesh.endpoint.secret_key(), mesh.local).await;
+    }
+    Ok(mesh)
 }
 
 impl Mesh {
@@ -247,7 +497,7 @@ impl Mesh {
         self.endpoint.id()
     }
     pub fn origin(&self) -> String {
-        format!("iroh://{}", self.endpoint.id())
+        origin(self.id(), self.ox)
     }
 
     async fn learn(&self, id: EndpointId) {
@@ -343,9 +593,9 @@ pub(super) async fn shutdown() {
     }
 }
 
-pub(super) async fn open(id: EndpointId) -> Result<Stream, Failure> {
+pub(super) async fn open(id: EndpointId, branded: bool) -> Result<Stream, Failure> {
     timeout(Duration::from_secs(5), async {
-        mesh().await.ok()?.open(id).await
+        mesh(branded).await.ok()?.open(id).await
     })
     .await
     .ok()
@@ -437,6 +687,62 @@ impl IrohListener {
                     _=&mut download=>{}
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_signature_matches_gate_contract() {
+        let key = SecretKey::from_bytes(&[42; 32]);
+        let id = key.public().to_string();
+        let issued_at = 1_789_123_456_789;
+        let payload = enrollment(&key, issued_at);
+        assert_eq!(payload.as_object().unwrap().len(), 4);
+        assert_eq!(payload["app"], "oxe");
+        assert_eq!(payload["endpointId"], id);
+        assert_eq!(payload["issuedAt"], issued_at);
+        let encoded = payload["signature"].as_str().unwrap();
+        assert_eq!(encoded.len(), 86);
+        let mut decoded = Vec::new();
+        for group in encoded.as_bytes().chunks(4) {
+            let mut word = 0u32;
+            for (i, byte) in group.iter().enumerate() {
+                let digit = match byte {
+                    b'A'..=b'Z' => byte - b'A',
+                    b'a'..=b'z' => byte - b'a' + 26,
+                    b'0'..=b'9' => byte - b'0' + 52,
+                    b'-' => 62,
+                    b'_' => 63,
+                    _ => panic!("invalid base64url"),
+                };
+                word |= u32::from(digit) << (18 - 6 * i);
+            }
+            decoded.extend_from_slice(&word.to_be_bytes()[1..group.len()]);
+        }
+        let signature = iroh::Signature::from_bytes(&decoded.try_into().unwrap());
+        let message = format!("ox-relay-gate/enroll/1\noxe\n{id}\n{issued_at}");
+        key.public().verify(message.as_bytes(), &signature).unwrap();
+    }
+
+    #[test]
+    fn gate_and_peer_validation() {
+        assert!(gate_url("http://example.org", false).is_err());
+        assert!(gate_url(OX_GATE, true).is_err());
+        assert!(gate_url("http://127.0.0.1@example.org", true).is_err());
+        assert!(gate_url("http://[::1]:1234/", true).is_ok());
+        assert_eq!(
+            gate_url(OX_GATE, false).unwrap(),
+            "https://gate.oxstack.eu/v1/enroll"
+        );
+        let id = SecretKey::generate().public();
+        for scheme in ["oxe", "iroh"] {
+            assert_eq!(peer(&format!("{scheme}://{id}")).unwrap(), id);
+            assert!(peer(&format!("{scheme}://{}", id.to_string().to_uppercase())).is_err());
+            assert!(peer(&format!("{scheme}://abcd")).is_err());
         }
     }
 }

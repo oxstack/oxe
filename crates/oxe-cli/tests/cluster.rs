@@ -810,6 +810,8 @@ fn mesh_command(dir: &std::path::Path, key: &str) -> Command {
     cmd.current_dir(dir)
         .env("XDG_CONFIG_HOME", dir)
         .env("OXE_CLUSTER_IROH_LOCAL", "1")
+        .env_remove("OXE_CLUSTER_GATE_URL")
+        .env_remove("OXE_CLUSTER_RELAY_URL")
         .env_remove("OXE_CLUSTER_JOIN_KEY_FILE")
         .arg("cluster")
         .env("OXE_CLUSTER_IROH_KEY", key);
@@ -846,8 +848,45 @@ fn iroh_identity_is_private_and_stable() {
         0o600
     );
     let key = iroh::SecretKey::from_bytes(&fs::read(&path).unwrap().try_into().unwrap());
-    assert!(ids.iter().all(|s| *s == format!("iroh://{}", key.public())));
+    assert!(ids.iter().all(|s| *s == format!("oxe://{}", key.public())));
     assert_eq!(mesh_id(dir, "identity"), ids[0]);
+    for (flags, scheme) in [
+        (["--relay", "ox"], "oxe"),
+        (["--relay", "public"], "iroh"),
+        (["--relay-url", "https://relay-hel1.oxstack.eu/"], "oxe"),
+        (["--relay-url", "https://relay.example.org"], "iroh"),
+    ] {
+        let result = mesh_command(dir, "identity")
+            .arg("id")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap().trim(),
+            format!("{scheme}://{}", key.public())
+        );
+    }
+    for flags in [
+        ["--relay", "unknown"],
+        ["--relay-url", "http://relay.example.org"],
+    ] {
+        assert!(!mesh_command(dir, "identity")
+            .arg("id")
+            .args(flags)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    let from_env = mesh_command(dir, "identity")
+        .env("OXE_CLUSTER_RELAY_URL", "https://custom.example.org")
+        .arg("id")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(from_env.stdout).unwrap().trim(),
+        format!("iroh://{}", key.public())
+    );
     symlink(&path, dir.join("link")).unwrap();
     assert!(!mesh_command(dir, "link")
         .arg("id")
@@ -951,6 +990,21 @@ fn iroh_membership_routing_and_drain() {
     assert!(report["nodes"][1]["models"]
         .to_string()
         .contains("minicpm5"));
+    let legacy = master.replace("oxe://", "iroh://");
+    assert!(mesh_command(dir, "client.id")
+        .args([
+            "status",
+            "--master",
+            &legacy,
+            "--relay",
+            "public",
+            "--api-key-file",
+            "client.key"
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
     let file = dir.join("oxe/iroh-addrs.json");
     assert_eq!(
         fs::metadata(&file).unwrap().permissions().mode() & 0o777,
@@ -1036,14 +1090,14 @@ fn iroh_worker_with_http_registration_and_static_probe() {
     assert!(!join.output().unwrap().status.success());
     join.args(["--allow-peer", &master]);
     let mut agent = Process(join.spawn().unwrap());
-    let online = || {
+    let online = |expected: &str| {
         get_json(&a, &url, STATUS)["nodes"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|r| r["iroh_origin"] == worker && r["healthy"] == true)
+            .any(|r| r["iroh_origin"] == expected && r["healthy"] == true)
     };
-    wait(online);
+    wait(|| online(&worker));
     let report = |args: &[&str]| {
         let out = mesh_command(dir, "router.id")
             .args(args)
@@ -1070,10 +1124,21 @@ fn iroh_worker_with_http_registration_and_static_probe() {
         report(&["plan", "minicpm5", "--config", "static.toml"])["plan"]["primary"],
         "roamer"
     );
+    let legacy = worker.replace("oxe://", "iroh://");
+    assert_eq!(
+        report(&["probe", "--nodes", &format!("{legacy}={host}")])["healthy"],
+        1
+    );
     agent.stop();
-    assert!(!online());
+    assert!(!online(&worker));
+    // Rejoin with the same key while the gate is down.
+    let offline = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    join.env("OXE_CLUSTER_GATE_URL", format!("http://{offline}"));
     let _agent = Process(join.spawn().unwrap());
-    wait(online);
+    wait(|| online(&legacy));
 }
 
 async fn check_quic_peers(
@@ -1093,7 +1158,7 @@ async fn check_quic_peers(
     let hint = |origin: &str| {
         hints
             .iter()
-            .find(|a| format!("iroh://{}", a.id) == origin)
+            .find(|a| origin.split_once("://").unwrap().1 == a.id.to_string())
             .unwrap()
             .clone()
     };
@@ -1137,4 +1202,162 @@ async fn check_quic_peers(
             );
         }
     }
+}
+
+#[test]
+fn helsinki_gate_enrollment_cache_renewal_and_fallback() {
+    const GATE: &str = r#"
+from http.server import HTTPServer, BaseHTTPRequestHandler
+import base64, json, pathlib, time
+class Gate(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def do_POST(self):
+        assert self.path == "/v1/enroll"
+        assert self.headers.get_content_type() == "application/json"
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert set(body) == {"app","endpointId","issuedAt","signature"}
+        assert body["app"] == "oxe"
+        assert abs(body["issuedAt"] - time.time_ns() // 1000000) < 10000
+        sig = base64.urlsafe_b64decode(body["signature"] + "==")
+        assert base64.urlsafe_b64encode(sig).decode().rstrip("=") == body["signature"]
+        body["decoded"] = list(sig)
+        with open("requests", "a") as log: print(json.dumps(body), file=log)
+        code = int(pathlib.Path("code").read_text())
+        self.send_response(code)
+        self.end_headers()
+        self.wfile.write(json.dumps(dict(status="admitted", admittedUntil=body["issuedAt"]+2592000000)).encode())
+server = HTTPServer(("127.0.0.1",0), Gate)
+print(server.server_port,flush=True)
+server.serve_forever()
+"#;
+    let f = Fleet::new();
+    let dir = f.dir.path();
+    let mut gate = Process(
+        Command::new("python3")
+            .args(["-I", "-c", GATE])
+            .current_dir(dir)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut port = String::new();
+    BufReader::new(gate.0.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let gate_url = format!("http://127.0.0.1:{}", port.trim());
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(1)))
+        .build()
+        .new_agent();
+    let start = |key: &str, flags: &[&str]| {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let router = Process(
+            mesh_command(dir, key)
+                .env("OXE_CLUSTER_GATE_URL", &gate_url)
+                .args([
+                    "serve",
+                    "--iroh",
+                    "--listen",
+                    &addr.to_string(),
+                    "--api-key-file",
+                    "client.key",
+                    "--config",
+                    "cluster.toml",
+                ])
+                .args(flags)
+                .spawn()
+                .unwrap(),
+        );
+        let url = format!("http://{addr}");
+        wait(|| {
+            agent
+                .get(format!("{url}/health"))
+                .header("authorization", "Bearer client")
+                .call()
+                .is_ok()
+        });
+        (
+            router,
+            get_json(&agent, &url, STATUS)["iroh_origin"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+    };
+    let requests = || {
+        fs::read_to_string(dir.join("requests"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    fs::write(dir.join("code"), "200").unwrap();
+    let origin = mesh_id(dir, "listener");
+    let (router, advertised) = start("listener", &[]);
+    assert_eq!(advertised, origin);
+    let req = &requests()[0];
+    let id = origin.strip_prefix("oxe://").unwrap();
+    assert_eq!(req["endpointId"], id);
+    let issued = req["issuedAt"].as_i64().unwrap();
+    let signature: Vec<u8> = serde_json::from_value(req["decoded"].clone()).unwrap();
+    id.parse::<iroh::EndpointId>()
+        .unwrap()
+        .verify(
+            format!("ox-relay-gate/enroll/1\noxe\n{id}\n{issued}").as_bytes(),
+            &iroh::Signature::from_bytes(&signature.try_into().unwrap()),
+        )
+        .unwrap();
+    let cache = dir.join(format!("oxe/iroh-admission-{id}.json"));
+    let mut state: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    assert_eq!(state["admittedUntil"], issued + 2_592_000_000);
+    let status = |master: &str| {
+        assert!(mesh_command(dir, "client")
+            .env("OXE_CLUSTER_GATE_URL", &gate_url)
+            .args([
+                "status",
+                "--master",
+                master,
+                "--api-key-file",
+                "client.key",
+                "--json"
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+    };
+    status(&origin.replace("oxe://", "iroh://"));
+    assert_eq!(requests().len(), 1);
+    status(&origin);
+    status(&origin);
+    assert_eq!(requests().len(), 2);
+    drop(router);
+    assert_eq!(start("listener", &["--relay", "ox"]).1, origin);
+    assert_eq!(requests().len(), 2);
+    state["admittedUntil"] = json!(issued + 3_600_000);
+    fs::write(cache, state.to_string()).unwrap();
+    assert_eq!(
+        start(
+            "listener",
+            &["--relay-url", "https://relay-hel1.oxstack.eu"]
+        )
+        .1,
+        origin
+    );
+    assert_eq!(requests().len(), 3);
+    assert!(start("public", &["--relay", "public"])
+        .1
+        .starts_with("iroh://"));
+    assert_eq!(requests().len(), 3);
+    for code in ["429", "500"] {
+        fs::write(dir.join("code"), code).unwrap();
+        assert!(start(code, &[]).1.starts_with("iroh://"));
+    }
+    assert_eq!(requests().len(), 5);
+    gate.stop();
+    assert!(start("offline", &[]).1.starts_with("iroh://"));
 }
