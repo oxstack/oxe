@@ -83,14 +83,24 @@ fn sha(data: &[u8]) -> String {
 fn dry_run_lists_pinned_urls_without_writes() {
     let home = Home::new();
     for args in [vec!["pull", "--list"], vec!["pull", "qwen4", "--dry-run"]] {
-        let out = home.cli().args(args).output().unwrap();
+        let out = home.cli().args(&args).output().unwrap();
         assert!(out.status.success());
         let plan = String::from_utf8(out.stdout).unwrap();
         assert!(
             plan.contains("00002-of-00002.gguf")
-                && plan.contains("DFlash2-BF16.gguf")
+                && plan.contains("00001-of-00002.gguf")
+                && plan.contains("built-in blk.40 MTP + SAM")
+                && plan.contains("~32 GiB")
+                && !plan.contains("DFlash2-BF16.gguf")
                 && plan.contains("30 GiB")
         );
+        if args.contains(&"qwen4") {
+            assert_eq!(plan.matches("https://").count(), 2);
+            assert!(!plan.contains("DFlash"));
+        } else {
+            assert!(plan.contains("DSpark.gguf"));
+            assert!(plan.contains("Dflash2-Q4_K_M.gguf"));
+        }
         assert_eq!(fs::read_dir(&home.0).unwrap().count(), 0);
     }
 }

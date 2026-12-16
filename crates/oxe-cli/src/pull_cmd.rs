@@ -11,9 +11,14 @@ auto picks the largest preset for detected RAM. Rerun interrupted pulls to resum
 const HUB: &str = "https://huggingface.co";
 const WEIGHTS: &[(&str, &str, &str, u64)] = include!(concat!(env!("OUT_DIR"), "/weights.rs"));
 const PRESETS: [(&str, u64, u32, &str); 3] = [
-    ("qwen4", 30, 33, "DFlash2 BF16"),
-    ("minicpm5", 15, 10, "DSpark"),
-    ("nanbeige", 8, 4, "DFlash2 Q4_K_M"),
+    (
+        "qwen4",
+        30,
+        32,
+        "built-in blk.40 MTP + SAM (no companion required)",
+    ),
+    ("minicpm5", 15, 10, "companion DSpark"),
+    ("nanbeige", 8, 4, "companion DFlash2 Q4_K_M"),
 ];
 
 pub fn alias(spec: &str) -> Result<&str, String> {
@@ -49,7 +54,7 @@ fn preset(base: &str, id: &str) -> Vec<Weight> {
 
 fn describe(id: &str, files: &[Weight]) {
     if let Some((_, ram, disk, draft)) = PRESETS.iter().find(|p| p.0 == id) {
-        println!("{id}  RAM >= {ram} GiB  allow ~{disk} GiB disk  companion {draft}");
+        println!("{id}  RAM >= {ram} GiB  allow ~{disk} GiB disk  {draft}");
     } else {
         println!("{id}")
     }
@@ -148,8 +153,9 @@ fn pull(
     if checkpoint {
         hf::prepare_checkpoint(&agent, &dir, &mut files)?;
     }
-    let (target, draft) = crate::download::fetch_set(&agent, &dir, &files, curated(&id))
-        .map_err(|e| e.to_string())?;
+    let paired = matches!(spec, "minicpm5" | "nanbeige");
+    let (target, draft) =
+        crate::download::fetch_set(&agent, &dir, &files, paired).map_err(|e| e.to_string())?;
     let (id, target) = if checkpoint {
         (spec, dir)
     } else {

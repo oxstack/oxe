@@ -115,7 +115,7 @@ fn split_projection(t: TensorInfo, first: String, second: String, rows: u64) -> 
     [left, right]
 }
 
-fn has_mtp_head(h: &Header) -> Result<bool, String> {
+pub fn has_mtp_head(h: &Header) -> Result<bool, String> {
     let mtp = h
         .get("qwen4exp.nextn_predict_layers")
         .and_then(Value::as_u64)

@@ -50,7 +50,7 @@ fn catalog() {
         .unwrap()
         .0;
     let mut entries = String::from("&[\n");
-    for (id, count) in [("qwen4", 3), ("minicpm5", 2), ("nanbeige", 2)] {
+    for (id, count) in [("qwen4", 2), ("minicpm5", 2), ("nanbeige", 2)] {
         let block = weights
             .split_once(&format!("{id})"))
             .unwrap()
