@@ -75,6 +75,7 @@ pub(super) enum Op {
         dst: u32,
         moe: bool,
         grouped: bool,
+        tap: Option<(u32, u32)>,
     },
     Rope {
         heads: u32,
@@ -1047,6 +1048,7 @@ impl Shader {
                 dst,
                 moe,
                 grouped,
+                tap,
             } => {
                 // Four M2 subgroups share one RMS denominator. Subgroup
                 // IDs and lane IDs are independent of local index ordering.
@@ -1087,6 +1089,14 @@ impl Shader {
                             x = self.sum(x, mix[0]);
                         }
                         self.put(X, i, x);
+                        // Capture the exact residual before inter-loop or final normalization.
+                        if let Some((slot, stride)) = tap {
+                            self.put(
+                                MIX + slot * d,
+                                self.add(self.times(row, stride), self.rem(i, d)),
+                                x,
+                            );
+                        }
                     }
                     vec![self.sum(a[0], self.mul(x, x))]
                 });
@@ -1873,6 +1883,15 @@ mod tests {
                     cooperative: false,
                 },
                 Op::Tap(2, 9216),
+                Op::Norm {
+                    d: 3072,
+                    eps: 1e-5f32.to_bits(),
+                    add: true,
+                    dst: X,
+                    moe: false,
+                    grouped: false,
+                    tap: Some((2, 9216)),
+                },
                 Op::Embed(2048, 12),
                 Op::Norm {
                     d: 2048,
@@ -1881,6 +1900,7 @@ mod tests {
                     dst: Y,
                     moe: true,
                     grouped: true,
+                    tap: None,
                 },
                 Op::Rope {
                     heads: 32,
@@ -1951,7 +1971,21 @@ mod tests {
                     } else {
                         op
                     };
-                    let rows = if half { 4 } else { 1 };
+                    let rows = match op {
+                        Op::Mat {
+                            fmt: TRIPLES,
+                            tile: 1,
+                            ..
+                        } => {
+                            if half {
+                                8
+                            } else {
+                                7
+                            }
+                        }
+                        _ if half => 4,
+                        _ => 1,
+                    };
                     let words = emit(op, width, half, half, rows);
                     assert_eq!(words, emit(op, width, half, half, rows));
                     if validator {
