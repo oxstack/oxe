@@ -1618,3 +1618,121 @@ fn minicpm_xml_history() {
         assert!(applied.prompt.ends_with(&format!("<|im_start|>assistant\n<think>\nplan\n</think>\n\n{expected}{separator}<function name=\"ping\"></function><|im_end|>\n<|im_start|>user\n<tool_response>\nok\n</tool_response>\n<tool_response>\npong\n</tool_response><|im_end|>\n{gp}")), "{}", applied.prompt);
     }
 }
+
+#[test]
+fn parallel_recovery_only_crosses_known_gaps() {
+    let gp = "<|im_start|>assistant\n";
+    let mut cfg = cfg_with(vec![agent_edit_tool()], true);
+    let a = g0prime_text("false");
+    let b = a[a.find("<tool_call>").unwrap()..].replace("parse_port.py", "λ.rs");
+    for gap in [
+        "</think>",
+        "\n</tool_calls>\n```\n<tool_calls>",
+        " </function> \n",
+    ] {
+        let text = format!("{a}{gap}{b}{gap}{b}");
+        let (stream, m) = stream_all(&cfg, gp, &text);
+        assert_eq!(stream, msg_view(&m));
+        assert_eq!(m.tool_calls.len(), 2);
+        assert_eq!(m.tool_calls[1].id, "id2");
+        assert!(m.tool_calls[1].arguments.contains("λ.rs"));
+    }
+    for suffix in [
+        format!("ordinary prose {b}"),
+        format!("<sample>{b}"),
+        format!("{}{b}", "</think>".repeat(40)),
+        format!(
+            "</think>{}",
+            b.replace("function=edit", "function=invented")
+        ),
+        format!("</think>{}", b.trim_end_matches("</tool_call>")),
+        format!("</think>{}", &b[..b.find("</parameter>").unwrap()]),
+    ] {
+        let (_, m) = stream_all(&cfg, gp, &format!("{a}{suffix}"));
+        assert_eq!(m.tool_calls.len(), 1);
+        assert!(m.content.ends_with(&suffix));
+    }
+    cfg.parallel_tool_calls = false;
+    assert_eq!(
+        stream_all(&cfg, gp, &format!("{a}</think>{b}"))
+            .1
+            .tool_calls
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn recovered_edit_survives_byte_and_random_splits() {
+    let cfg = cfg_with(vec![agent_edit_tool()], true);
+    let gp = "<|im_start|>assistant\n";
+    let a = g0prime_text("false");
+    let src = "let s = \"<tool_call><function=fake>🦊</function></tool_call>\";\n".repeat(300);
+    let b = a[a.find("<tool_call>").unwrap()..].replace("parse_port.py", &src);
+    let text = format!("{a}</think>\n{b}");
+    for width in [1, 37, 255] {
+        let mut n = 0;
+        let mut session = Session::new(
+            cfg.clone(),
+            gp.into(),
+            Box::new(move || {
+                n += 1;
+                format!("id{n}")
+            }),
+        );
+        let mut decoder = tokenizer::StreamDecoder::default();
+        let mut emitted = Vec::new();
+        let mut seed = 1u32;
+        let mut rest = text.as_bytes();
+        while !rest.is_empty() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let (part, next) = rest.split_at(rest.len().min(1 + seed as usize % width));
+            rest = next;
+            emitted.extend(session.feed(&decoder.push(part), false).unwrap());
+        }
+        emitted.extend(session.feed("", true).unwrap());
+        let ids: Vec<_> = emitted
+            .iter()
+            .filter_map(|d| {
+                d.tool_call_index
+                    .map(|i| (i, d.tool_call_delta.id.as_str()))
+            })
+            .filter(|(_, id)| !id.is_empty())
+            .collect();
+        assert_eq!(ids, [(0, "id1"), (1, "id2")]);
+        let args: Json = serde_json::from_str(&session.msg().tool_calls[1].arguments).unwrap();
+        assert_eq!(args["path"], format!("/work/project/{src}"));
+    }
+}
+
+#[test]
+fn recovered_calls_match_at_every_two_chunk_boundary() {
+    let gp = "<|im_start|>assistant\n";
+    let cfg = cfg_with(vec![agent_edit_tool()], false);
+    let call = |value: &str| {
+        format!("<tool_call>\n<function=edit>\n<parameter=path>\n{value}\n</parameter>\n<parameter=oldString>\nx\n</parameter>\n<parameter=newString>\ny\n</parameter>\n</function>\n</tool_call>")
+    };
+    let text = format!("{}\n</think>\n{}\nFinal prose.", call("a"), call("🦀"));
+    let expected = stream_all(&cfg, gp, &text).1;
+    assert_eq!(expected.content, "Final prose.");
+    assert_eq!(expected.tool_calls.len(), 2);
+    for split in 0..=text.len() {
+        let mut n = 0;
+        let mut session = Session::new(
+            cfg.clone(),
+            gp.into(),
+            Box::new(move || {
+                n += 1;
+                format!("id{n}")
+            }),
+        );
+        let mut decoder = tokenizer::StreamDecoder::default();
+        let (a, b) = text.as_bytes().split_at(split);
+        let mut diffs = session.feed(&decoder.push(a), false).unwrap();
+        diffs.extend(session.feed(&decoder.push(b), false).unwrap());
+        diffs.extend(session.feed("", true).unwrap());
+        assert_eq!(session.msg(), &expected, "split {split}");
+        let calls: Vec<_> = diffs.iter().filter_map(|d| d.tool_call_index).collect();
+        assert_eq!(calls, [0, 1], "split {split}");
+    }
+}
