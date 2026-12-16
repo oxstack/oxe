@@ -17,7 +17,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
 };
@@ -27,24 +27,31 @@ use tokio::{
 };
 
 const HELP: &str = "oxe cluster probe|status [--json]
-oxe cluster plan MODEL [--json]
+oxe cluster status [--master URL] [--master-host HOST] [--api-key-file PATH] [--json]
+oxe cluster plan MODEL [--master URL] [--master-host HOST] [--api-key-file PATH] [--json]
+oxe cluster join --master URL --name NAME --advertise URL --local URL [--join-key-file PATH]
+  [--host HOST] [--master-host HOST] [--worker-key-file PATH] [--role worker] [--tags a,b]
+  [--priority N] [--throughput N] [--lease-secs 30] [--heartbeat-secs 10] [--drain-timeout-secs 30]
 oxe cluster serve [--listen 127.0.0.1:8095] [--allow-remote] [--api-key-file PATH]
-All commands accept --config PATH (default ~/.config/oxe/cluster.toml) and --nodes URL[=HOST],...
+  [--join-key-file PATH] [--local URL]
+Static commands accept --config PATH (default ~/.config/oxe/cluster.toml) and --nodes URL[=HOST],...
 For tunnels use --nodes http://127.0.0.1:18090=127.0.0.1:8090
 See docs/CLUSTER.md for node credentials and model sizing.";
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    fallbacks: BTreeMap<String, Fallback>,
     nodes: BTreeMap<String, NodeConfig>,
     models: BTreeMap<String, Size>,
 }
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct NodeConfig {
     url: String,
     host: Option<String>,
     api_key: Option<String>,
+    #[serde(skip_serializing)]
     api_key_file: Option<PathBuf>,
     priority: i32,
     role: Option<String>,
@@ -57,6 +64,20 @@ struct Size {
     required_bytes: u64,
     #[serde(default)]
     layers: u32,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Fallback {
+    One(String),
+    Many(Vec<String>),
+}
+impl Fallback {
+    fn models(&self) -> &[String] {
+        match self {
+            Self::One(m) => std::slice::from_ref(m),
+            Self::Many(v) => v,
+        }
+    }
 }
 struct Node {
     name: String,
@@ -103,12 +124,92 @@ fn worker_host(uri: &Uri, configured: Option<&str>) -> Result<header::HeaderValu
     header::HeaderValue::from_str(raw).map_err(|_| INVALID)
 }
 
+fn valid_key(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic())
+}
+fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+impl Node {
+    fn new(name: String, mut c: NodeConfig) -> Result<Self, String> {
+        if !valid_name(&name)
+            || c.url.contains('#')
+            || c.throughput == Some(0)
+            || c.tags
+                .iter()
+                .chain(c.role.iter())
+                .any(|v| v.chars().any(char::is_control))
+        {
+            return Err("invalid node settings".into());
+        }
+        let uri = c.url.parse::<Uri>().map_err(|_| "invalid node URL")?;
+        if uri.scheme_str() != Some("http")
+            || uri.host().is_none()
+            || uri.authority().unwrap().as_str().contains('@')
+            || uri.path() != "/"
+            || uri.query().is_some()
+        {
+            return Err("expected http://host[:port] without credentials or path".into());
+        }
+        worker_host(&uri, None)?;
+        let host = worker_host(&uri, c.host.as_deref())?;
+        let auth = if let Some(key) = c.api_key.take() {
+            if !valid_key(&key) {
+                return Err("empty node key".into());
+            }
+            let mut h = header::HeaderValue::from_str(&format!("Bearer {}", key.trim()))
+                .map_err(|_| "invalid node key")?;
+            h.set_sensitive(true);
+            Some(h)
+        } else {
+            None
+        };
+        Ok(Node {
+            name,
+            cfg: c,
+            uri,
+            host,
+            auth,
+            pending: AtomicUsize::new(0),
+        })
+    }
+}
+#[path = "cluster_join.rs"]
+mod agent;
+fn read_key(path: &str) -> Result<String, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("key file: {e}"))?;
+    text.lines()
+        .map(str::trim)
+        .find(|k| !k.is_empty())
+        .filter(|k| valid_key(k))
+        .map(String::from)
+        .ok_or("invalid key file".into())
+}
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
 pub fn run(args: &[String]) -> Result<(), String> {
     if args.is_empty() || args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
         println!("{HELP}");
         return Ok(());
     }
     let cmd = args[0].as_str();
+    let mut join_file = std::env::var("OXE_CLUSTER_JOIN_KEY_FILE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if cmd == "join" {
+        return runtime()?.block_on(agent::run(&args[1..], join_file));
+    }
+    let mut master = None;
+    let mut master_host = None;
+    let mut local = None;
     let mut args = args[1..].iter();
     let model = match cmd {
         "plan" => Some(
@@ -138,13 +239,48 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--listen" if cmd == "serve" => {
                 address = value()?.parse().map_err(|_| "invalid listen address")?
             }
-            "--api-key-file" if cmd == "serve" => key_file = Some(value()?.clone()),
+            "--local" if cmd == "serve" => local = Some(value()?.clone()),
+            "--join-key-file" if cmd == "serve" => join_file = Some(value()?.clone()),
+            "--master" if matches!(cmd, "status" | "plan") => master = Some(value()?.clone()),
+            "--master-host" if matches!(cmd, "status" | "plan") => {
+                master_host = Some(value()?.clone())
+            }
+            "--api-key-file" if cmd != "probe" => key_file = Some(value()?.clone()),
             "--allow-remote" if cmd == "serve" => remote = true,
             _ => return Err(HELP.into()),
         }
     }
+    if let Some(url) = master {
+        let node = Node::new(
+            "master".into(),
+            NodeConfig {
+                url,
+                host: master_host,
+                api_key: key_file.as_deref().map(read_key).transpose()?,
+                ..Default::default()
+            },
+        )?;
+        let (mut result, _) = runtime()?
+            .block_on(get(&node, "/_cluster/status"))
+            .filter(|(v, _)| v["nodes"].is_array())
+            .ok_or("master status unavailable, check address and client key")?;
+        let reports: Vec<Report> =
+            serde_json::from_value(result["nodes"].clone()).map_err(|_| "invalid master status")?;
+        if let Some(m) = model {
+            let size = result["model_sizes"]
+                .get(m)
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            result["plan"] = plan(&reports, m, size);
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&result).unwrap())
+        } else {
+            display(&reports, &result)
+        }
+        return Ok(());
+    }
     let path = config.or_else(|| {
-        urls.is_empty().then(|| {
+        (urls.is_empty() && local.is_none()).then(|| {
             std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
@@ -197,66 +333,67 @@ pub fn run(args: &[String]) -> Result<(), String> {
             return Err("duplicate node name".into());
         }
     }
+    if let Some(url) = local {
+        if cfg
+            .nodes
+            .insert(
+                "master".into(),
+                NodeConfig {
+                    url,
+                    role: Some("master".into()),
+                    ..Default::default()
+                },
+            )
+            .is_some()
+        {
+            return Err("duplicate master".into());
+        }
+    }
+    for (from, f) in &cfg.fallbacks {
+        if f.models().is_empty()
+            || std::iter::once(from)
+                .chain(f.models())
+                .any(|v| !valid_key(v) || v.len() > 512)
+        {
+            return Err("invalid fallback model".into());
+        }
+    }
     if !(1..=32).contains(&cfg.nodes.len()) {
         return Err("configure 1 to 32 nodes".into());
     }
     let mut nodes = Vec::new();
-    for (name, mut c) in cfg.nodes {
-        let uri = c.url.parse::<Uri>().map_err(|_| "invalid node URL")?;
-        if uri.scheme_str() != Some("http")
-            || uri.host().is_none()
-            || uri.authority().unwrap().as_str().contains('@')
-            || uri.path() != "/"
-            || uri.query().is_some()
-        {
-            return Err("expected http://host[:port] without credentials or path".into());
-        }
-        let host = worker_host(&uri, c.host.as_deref())?;
-        let auth = if let Some(key) = c.api_key.take() {
-            if key.trim().is_empty() {
-                return Err("empty node key".into());
-            }
-            let mut h = header::HeaderValue::from_str(&format!("Bearer {}", key.trim()))
-                .map_err(|_| "invalid node key")?;
-            h.set_sensitive(true);
-            Some(h)
-        } else {
-            None
-        };
-        nodes.push(Node {
-            name,
-            cfg: c,
-            uri,
-            host,
-            auth,
-            pending: AtomicUsize::new(0),
-        });
+    for (name, c) in cfg.nodes {
+        nodes.push(Node::new(name, c)?);
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?
-        .block_on(async {
-            if cmd == "serve" {
-                let keys = oxe_supervisor::client_auth::load_keys(key_file, "oxe cluster serve")?;
-                if !address.ip().is_loopback() && (!remote || keys.is_empty()) {
-                    return Err("non-loopback requires --allow-remote and --api-key-file".into());
-                }
-                return serve(address, keys, nodes).await.map_err(|e| e.to_string());
+    runtime()?.block_on(async {
+        if cmd == "serve" {
+            let keys = oxe_supervisor::client_auth::load_keys(key_file, "oxe cluster serve")?;
+            if !address.ip().is_loopback() && (!remote || keys.is_empty()) {
+                return Err("non-loopback requires --allow-remote and --api-key-file".into());
             }
-            let reports = discover(&nodes).await;
-            let mut result = summary(&reports);
-            if let Some(m) = model {
-                result["plan"] = plan(&reports, m, cfg.models.get(m).copied());
+            let join = join_file.as_deref().map(read_key).transpose()?;
+            if join.as_ref().is_some_and(|j| {
+                keys.iter()
+                    .any(|k| oxe_supervisor::client_auth::ct_eq(j.as_bytes(), k))
+            }) {
+                return Err("use separate join and inference keys".into());
             }
-            if json {
-                println!("{}", serde_json::to_string_pretty(&result).unwrap())
-            } else {
-                display(&reports, &result)
-            }
-            Ok(())
-        })
+            return serve(address, keys, nodes, join, cfg.fallbacks, cfg.models)
+                .await
+                .map_err(|e| e.to_string());
+        }
+        let reports = discover(&nodes).await;
+        let mut result = summary(&reports);
+        if let Some(m) = model {
+            result["plan"] = plan(&reports, m, cfg.models.get(m).copied());
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&result).unwrap())
+        } else {
+            display(&reports, &result)
+        }
+        Ok(())
+    })
 }
 
 // One connection per request. Dropping a pending request or response stream
@@ -313,7 +450,12 @@ async fn get(node: &Node, path: &str) -> Option<(Value, u64)> {
         if !r.status().is_success() {
             return Some((Value::Null, start.elapsed().as_micros() as u64));
         }
-        let b = Limited::new(r.into_body(), 256 * 1024)
+        let limit = if path == "/_cluster/status" {
+            8 * 1024 * 1024
+        } else {
+            256 * 1024
+        };
+        let b = Limited::new(r.into_body(), limit)
             .collect()
             .await
             .ok()?
@@ -328,8 +470,14 @@ async fn get(node: &Node, path: &str) -> Option<(Value, u64)> {
 
 const MODEL_LIMITS: [&str; 3] = ["context_window", "context_length", "max_output"];
 
-#[derive(Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default)]
 struct Report {
+    origin: String,
+    state: String,
+    lease_ttl_secs: Option<u64>,
+    lease_remaining_secs: Option<u64>,
+    last_seen_ago_secs: Option<u64>,
+    in_flight: usize,
     name: String,
     healthy: bool,
     reachable: bool,
@@ -347,10 +495,17 @@ struct Report {
     throughput: u32,
     role: Option<String>,
     tags: Vec<String>,
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sizes: BTreeMap<String, Size>,
     #[serde(skip)]
     limits: BTreeMap<String, BTreeMap<&'static str, u64>>,
+}
+fn healthy_response(h: &Value) -> bool {
+    h.is_object()
+        && matches!(
+            h["status"].as_str(),
+            None | Some("ok" | "healthy" | "ready")
+        )
 }
 async fn probe(node: &Node) -> Report {
     let (health, props, status, catalog) = tokio::join!(
@@ -380,11 +535,7 @@ async fn probe(node: &Node) -> Report {
     let mut r = Report {
         name: node.name.clone(),
         reachable,
-        healthy: h.is_object()
-            && matches!(
-                h["status"].as_str(),
-                None | Some("ok" | "healthy" | "ready")
-            ),
+        healthy: healthy_response(&h),
         platform: string("platform").or_else(|| string("os")),
         silicon: string("silicon").or_else(|| string("chip")),
         active_model: string("active_model"),
@@ -398,7 +549,7 @@ async fn probe(node: &Node) -> Report {
             .or_else(|| num("mem_available_bytes")),
         rtt_ms,
         priority: node.cfg.priority,
-        role: node.cfg.role.clone(),
+        role: Some(node.cfg.role.clone().unwrap_or_else(|| "worker".into())),
         tags: node.cfg.tags.clone(),
         throughput: node
             .cfg
@@ -427,6 +578,9 @@ async fn probe(node: &Node) -> Report {
             r.models.push(m);
         }
     }
+    r.origin = "static".into();
+    r.state = if r.healthy { "online" } else { "offline" }.into();
+    r.last_seen_ago_secs = r.healthy.then_some(0);
     r.models.sort();
     r.models.dedup();
     r.loaded_models = field("loaded_models")
@@ -489,7 +643,15 @@ fn display(reports: &[Report], result: &Value) {
                 .unwrap_or("-".into()),
             r.rtt_ms.map(|ms| format!("{ms:.2}")).unwrap_or("-".into()),
             r.loaded_models.join(","),
-            r.models.join(",")
+            format_args!(
+                "{}  {} {} lease={}s",
+                r.models.join(","),
+                r.origin,
+                r.state,
+                r.lease_remaining_secs
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "-".into())
+            )
         );
     }
     if let Some(p) = result.get("plan") {
@@ -499,6 +661,12 @@ fn display(reports: &[Report], result: &Value) {
             p["primary"].as_str().unwrap_or("-"),
             p["replicas"]
         );
+        for row in p["when_awake"].as_array().into_iter().flatten() {
+            println!(
+                "Additional capacity when awake: {} ({})",
+                row["name"], row["state"]
+            );
+        }
         for range in p["split"].as_array().into_iter().flatten() {
             println!(
                 "{} layers [{}, {})",
@@ -523,11 +691,16 @@ impl Report {
     fn hosts(&self, m: &str) -> bool {
         self.healthy && self.models.iter().any(|id| id == m)
     }
+    fn busy(&self, pending: u64) -> bool {
+        self.queued_requests > 0
+            || self
+                .max_concurrent
+                .is_some_and(|limit| self.active_streams.max(pending) >= limit)
+    }
     fn rank(&self, m: &str, pending: u64, sticky: bool) -> impl Ord {
         use std::cmp::Reverse;
         let load = self.active_streams.max(pending);
-        let busy =
-            self.queued_requests > 0 || self.max_concurrent.is_some_and(|limit| load >= limit);
+        let busy = self.busy(pending);
         (
             busy,
             !sticky || busy,
@@ -601,11 +774,16 @@ fn plan(reports: &[Report], m: &str, size: Option<Size>) -> Value {
         .copied()
         .filter(|r| r.hosts(m) && (r.resident(m) || fits(r)))
         .collect();
+    let elastic = reports
+        .iter()
+        .any(|r| r.origin == "dynamic" || r.role.as_deref() == Some("master"));
     hosts.sort_by_key(|r| {
         (
+            elastic && r.busy(r.in_flight as u64),
+            std::cmp::Reverse(if elastic { r.priority } else { 0 }),
             !r.resident(m),
             r.available_memory_bytes.is_none(),
-            r.rank(m, 0, false),
+            r.rank(m, r.in_flight as u64, false),
         )
     });
     let mut ranges = None;
@@ -630,15 +808,22 @@ fn plan(reports: &[Report], m: &str, size: Option<Size>) -> Value {
         "No healthy catalog host with sufficient memory. Check model registration and sizing."
     };
     json!({"model":m,"primary":hosts.first().map(|r|&r.name),"replicas":hosts.iter().skip(1).map(|r|&r.name).collect::<Vec<_>>(),
+       "when_awake":reports.iter().filter(|r|!r.healthy && (r.models.is_empty()||r.models.iter().any(|id|id==m))).map(|r|json!({"name":r.name,"state":r.state})).collect::<Vec<_>>(),
        "diagnostic":diagnostic,"size":size,"split":ranges})
 }
 
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 type Key = [u8; 32];
+const INFERENCE_LIMIT: usize = 32;
+const CONNECTION_LIMIT: usize = INFERENCE_LIMIT + 16;
+
 struct Router {
-    nodes: Vec<Node>,
-    reports: RwLock<Vec<Report>>,
-    affinity: Mutex<HashMap<Key, usize>>,
+    inference: Arc<tokio::sync::Semaphore>,
+    fleet: Mutex<BTreeMap<String, Entry>>,
+    join: Option<String>,
+    fallbacks: BTreeMap<String, Fallback>,
+    model_sizes: BTreeMap<String, Size>,
+    affinity: Mutex<HashMap<Key, Weak<Node>>>,
     access: ClientAccess,
 }
 fn reply(status: StatusCode, value: Value) -> Response<Body> {
@@ -716,30 +901,316 @@ impl Input<'_> {
         Some(hash.finalize().into())
     }
 }
-struct Pending(Arc<Router>, usize);
+struct Pending(Arc<Node>);
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.0.nodes[self.1].pending.fetch_sub(1, Ordering::Relaxed);
+        self.0.pending.fetch_sub(1, Ordering::Relaxed);
     }
 }
+struct Entry {
+    node: Arc<Node>,
+    report: Report,
+    ttl: Option<u64>,
+    seen: Option<Instant>,
+    draining: bool,
+}
+impl Entry {
+    fn new(node: Node, ttl: Option<u64>) -> Self {
+        let report = Report {
+            name: node.name.clone(),
+            ..Default::default()
+        };
+        Self {
+            node: Arc::new(node),
+            ttl,
+            seen: ttl.map(|_| Instant::now()),
+            draining: false,
+            report,
+        }
+    }
+    fn remaining(&self) -> Option<u64> {
+        Some(self.ttl?.saturating_sub(self.seen?.elapsed().as_secs()))
+    }
+    fn state(&self) -> &'static str {
+        if self.remaining() == Some(0) {
+            "expired"
+        } else if self.draining {
+            "draining"
+        } else if self.report.healthy {
+            "online"
+        } else {
+            "offline"
+        }
+    }
+    fn pending(&self) -> usize {
+        self.node.pending.load(Ordering::Relaxed)
+    }
+    fn hosts(&self, m: &str) -> bool {
+        self.state() == "online" && self.report.hosts(m)
+    }
+    fn status(&self) -> Report {
+        let mut r = self.report.clone();
+        r.state = self.state().into();
+        r.healthy = r.state == "online";
+        r.in_flight = self.pending();
+        r.origin = if self.ttl.is_some() {
+            "dynamic"
+        } else {
+            "static"
+        }
+        .into();
+        r.lease_ttl_secs = self.ttl;
+        r.lease_remaining_secs = self.remaining();
+        r.last_seen_ago_secs = self.seen.map(|t| t.elapsed().as_secs());
+        r
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Membership {
+    name: String,
+    lease_ttl_secs: Option<u64>,
+}
+#[derive(Deserialize, Serialize)]
+struct Registration {
+    name: String,
+    lease_ttl_secs: Option<u64>,
+    #[serde(flatten)]
+    cfg: NodeConfig,
+}
+const CONTROL_LIMIT: usize = 16 * 1024;
 impl Router {
-    fn candidates(&self, m: &str, key: Option<Key>) -> Vec<usize> {
-        let pin = key.and_then(|k| self.affinity.lock().unwrap().get(&k).copied());
-        let reports = self.reports.read().unwrap();
-        let mut ids: Vec<_> = (0..reports.len())
-            .filter(|&i| reports[i].hosts(m))
+    fn snapshot(&self) -> Vec<Report> {
+        self.fleet
+            .lock()
+            .unwrap()
+            .values()
+            .map(Entry::status)
+            .collect()
+    }
+    async fn refresh(&self) {
+        let nodes: Vec<_> = self
+            .fleet
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|e| !e.draining && e.remaining() != Some(0))
+            .map(|e| e.node.clone())
             .collect();
-        ids.sort_by_cached_key(|&i| {
-            reports[i].rank(
-                m,
-                self.nodes[i].pending.load(Ordering::Relaxed) as u64,
-                pin == Some(i),
+        futures_util::future::join_all(nodes.into_iter().map(|node| async move {
+            let mut report = probe(&node).await;
+            let mut fleet = self.fleet.lock().unwrap();
+            if let Some(e) = fleet
+                .get_mut(&node.name)
+                .filter(|e| Arc::ptr_eq(&node, &e.node))
+            {
+                if !report.healthy && report.models.is_empty() {
+                    report.models = std::mem::take(&mut e.report.models);
+                }
+                if report.healthy && e.ttl.is_none() {
+                    e.seen = Some(Instant::now());
+                }
+                e.report = report;
+            }
+        }))
+        .await;
+    }
+    fn candidates(&self, m: &str, key: Option<Key>) -> Vec<Arc<Node>> {
+        let pin = key.and_then(|k| self.affinity.lock().unwrap().get(&k)?.upgrade());
+        let fleet = self.fleet.lock().unwrap();
+        let elastic = fleet
+            .values()
+            .any(|e| e.ttl.is_some() || e.node.cfg.role.as_deref() == Some("master"));
+        let mut entries: Vec<_> = fleet.values().filter(|e| e.hosts(m)).collect();
+        entries.sort_by_cached_key(|e| {
+            let pending = e.pending() as u64;
+            let r = &e.report;
+            (
+                r.busy(pending),
+                std::cmp::Reverse(if elastic { r.priority } else { 0 }),
+                r.rank(
+                    m,
+                    pending,
+                    pin.as_ref().is_some_and(|p| Arc::ptr_eq(p, &e.node)),
+                ),
             )
         });
-        ids
+        entries.into_iter().map(|e| e.node.clone()).collect()
+    }
+    // Serialize admission with drain, including retries after a failed connection.
+    fn reserve(&self, node: &Arc<Node>, model: &str) -> Option<Pending> {
+        let fleet = self.fleet.lock().unwrap();
+        let e = fleet.get(&node.name)?;
+        if !Arc::ptr_eq(node, &e.node) || !e.hosts(model) {
+            return None;
+        }
+        node.pending.fetch_add(1, Ordering::Relaxed);
+        Some(Pending(node.clone()))
+    }
+    async fn control(&self, req: Request<Incoming>) -> Response<Body> {
+        let fail = |code: StatusCode| reply(code, json!({"error":code.canonical_reason()}));
+        let Some(secret) = &self.join else {
+            return fail(StatusCode::NOT_FOUND);
+        };
+        let headers = req.headers();
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        if headers.get_all(header::HOST).iter().count() != 1
+            || host.is_none_or(|v| worker_host(req.uri(), Some(v)).is_err())
+            || self.access.loopback_port.is_some_and(|port| {
+                oxe_supervisor::client_auth::check_host(
+                    host.into_iter().map(str::as_bytes),
+                    port,
+                    &[],
+                )
+                .is_err()
+            })
+        {
+            return fail(StatusCode::FORBIDDEN);
+        }
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
+        if headers.get_all(header::AUTHORIZATION).iter().count() != 1
+            || !token.is_some_and(|t| oxe_supervisor::client_auth::ct_eq(t, secret.as_bytes()))
+        {
+            return fail(StatusCode::UNAUTHORIZED);
+        }
+        if req.method() != Method::POST || req.uri().query().is_some() {
+            return fail(StatusCode::NOT_FOUND);
+        }
+        let (parts, body) = req.into_parts();
+        let body = match timeout(
+            Duration::from_secs(5),
+            Limited::new(body, CONTROL_LIMIT).collect(),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b.to_bytes(),
+            Ok(Err(_)) => return fail(StatusCode::PAYLOAD_TOO_LARGE),
+            Err(_) => return fail(StatusCode::REQUEST_TIMEOUT),
+        };
+        let bad = || fail(StatusCode::BAD_REQUEST);
+        if body.trim_ascii_start().first() != Some(&b'{') {
+            return bad();
+        }
+        let op = parts.uri.path().strip_prefix("/_cluster/nodes/").unwrap();
+        if op == "register" {
+            let Ok(Registration {
+                name,
+                cfg,
+                lease_ttl_secs,
+            }) = serde_json::from_slice(&body)
+            else {
+                return bad();
+            };
+            let ttl = lease_ttl_secs.unwrap_or(30);
+            if !(10..=300).contains(&ttl)
+                || cfg.api_key_file.is_some()
+                || cfg.role.as_deref() == Some("master")
+            {
+                return bad();
+            }
+            let Ok(node) = Node::new(name.clone(), cfg) else {
+                return bad();
+            };
+            // Never hold the registry lock during network I/O. Check identity again on commit.
+            let conflicts = |e: &Entry| {
+                e.ttl.is_none()
+                    || e.node.uri != node.uri
+                    || e.node.host != node.host
+                    || e.node.auth != node.auth
+                    || e.draining && e.remaining() != Some(0)
+            };
+            let previous = {
+                let fleet = self.fleet.lock().unwrap();
+                if fleet.get(&name).is_some_and(conflicts) {
+                    return fail(StatusCode::CONFLICT);
+                }
+                fleet.get(&name).map(|e| e.node.clone())
+            };
+            let report = probe(&node).await;
+            let mut fleet = self.fleet.lock().unwrap();
+            // A concurrent leave or replacement invalidates an outstanding refresh.
+            if previous
+                .as_ref()
+                .is_some_and(|old| fleet.get(&name).is_none_or(|e| !Arc::ptr_eq(&e.node, old)))
+            {
+                return fail(StatusCode::CONFLICT);
+            }
+            if let Some(e) = fleet.get_mut(&name) {
+                if conflicts(e) {
+                    return fail(StatusCode::CONFLICT);
+                }
+                if e.pending() > 0 {
+                    e.ttl = Some(ttl);
+                    e.seen = Some(Instant::now());
+                    e.draining = false;
+                    e.report = report;
+                    return reply(StatusCode::OK, json!({"state":e.state()}));
+                }
+            } else if fleet.len() >= 32 {
+                let expired = fleet
+                    .iter()
+                    .find(|(_, e)| e.remaining() == Some(0) && e.pending() == 0)
+                    .map(|(n, _)| n.clone());
+                let Some(old) = expired else {
+                    return fail(StatusCode::CONFLICT);
+                };
+                fleet.remove(&old);
+            }
+            let mut entry = Entry::new(node, Some(ttl));
+            entry.report = report;
+            let state = entry.state();
+            fleet.insert(name, entry);
+            return reply(StatusCode::OK, json!({"state":state,"lease_ttl_secs":ttl}));
+        }
+        let Ok(Membership {
+            name,
+            lease_ttl_secs,
+        }) = serde_json::from_slice(&body)
+        else {
+            return bad();
+        };
+        if !valid_name(&name)
+            || lease_ttl_secs.is_some_and(|v| op != "heartbeat" || !(10..=300).contains(&v))
+        {
+            return bad();
+        }
+        let mut fleet = self.fleet.lock().unwrap();
+        let Some(e) = fleet.get_mut(&name) else {
+            return fail(StatusCode::NOT_FOUND);
+        };
+        if e.ttl.is_none() {
+            return fail(StatusCode::CONFLICT);
+        }
+        match op {
+            "heartbeat" => {
+                if e.remaining() == Some(0) || e.draining {
+                    return fail(StatusCode::NOT_FOUND);
+                }
+                e.ttl = lease_ttl_secs.or(e.ttl);
+                e.seen = Some(Instant::now());
+            }
+            "drain" => {
+                e.draining = true;
+                e.seen = Some(Instant::now());
+            }
+            "leave" => {
+                fleet.remove(&name);
+                return reply(StatusCode::OK, json!({"state":"offline"}));
+            }
+            _ => return fail(StatusCode::NOT_FOUND),
+        }
+        reply(
+            StatusCode::OK,
+            json!({"state":e.state(),"in_flight":e.pending()}),
+        )
     }
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Response<Body> {
         let path = req.uri().path();
+        if path.starts_with("/_cluster/nodes/") {
+            return self.control(req).await;
+        }
         let messages = server::anthropic::is_messages(path);
         if let Some(r) = self.access.rejection(req.headers(), messages) {
             return r.map(|body| body.map_err(|e| match e {}).boxed_unsync());
@@ -752,7 +1223,12 @@ impl Router {
         };
         match (req.method(), path) {
             (&Method::GET, "/health") => {
-                let ok = self.reports.read().unwrap().iter().any(|r| r.healthy);
+                let ok = self
+                    .fleet
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|e| e.state() == "online");
                 return if ok {
                     reply(StatusCode::OK, json!({"status":"ok"}))
                 } else {
@@ -760,10 +1236,12 @@ impl Router {
                 };
             }
             (&Method::GET, "/_cluster/status") => {
-                return reply(StatusCode::OK, summary(&self.reports.read().unwrap()))
+                let mut result = summary(&self.snapshot());
+                result["model_sizes"] = json!(self.model_sizes);
+                return reply(StatusCode::OK, result);
             }
             (&Method::GET, "/v1/models") => {
-                return reply(StatusCode::OK, catalog(&self.reports.read().unwrap()))
+                return reply(StatusCode::OK, catalog(&self.snapshot()))
             }
             (
                 &Method::POST,
@@ -776,6 +1254,10 @@ impl Router {
             ) => {}
             _ => return error(StatusCode::NOT_FOUND, "unknown endpoint"),
         }
+        // Never queue inference on sockets needed for heartbeats and drain.
+        let Ok(permit) = self.inference.clone().try_acquire_owned() else {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "inference capacity full");
+        };
         let (parts, body) = req.into_parts();
         let body = match timeout(
             Duration::from_secs(30),
@@ -791,18 +1273,69 @@ impl Router {
             return error(StatusCode::BAD_REQUEST, "expected JSON with model");
         };
         let key = input.key(&parts.headers);
-        let ids = self.candidates(&input.model, key);
+        let requested = input.model;
+        let mut actual = &requested;
+        let mut ids = self.candidates(actual, key);
         if ids.is_empty() {
-            return if self.reports.read().unwrap().iter().any(|r| !r.healthy) {
-                error(StatusCode::SERVICE_UNAVAILABLE, "model unavailable")
+            if let Some(f) = self.fallbacks.get(actual) {
+                for m in f.models() {
+                    ids = self.candidates(m, key);
+                    if !ids.is_empty() {
+                        actual = m;
+                        break;
+                    }
+                }
+            }
+        }
+        if ids.is_empty() {
+            let reports = self.snapshot();
+            let missing = reports
+                .iter()
+                .filter(|r| !r.healthy && (r.models.is_empty() || r.models.contains(actual)))
+                .map(|r| format!("{} ({})", r.name, r.state))
+                .collect::<Vec<_>>();
+            return if !missing.is_empty() {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!(
+                        "model unavailable: {actual}; offline or sleeping hosts: {}",
+                        missing.join(", ")
+                    ),
+                )
+            } else if self.fallbacks.contains_key(actual) || self.join.is_some() {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "no online replica for this model or configured fallback",
+                )
             } else {
                 error(StatusCode::NOT_FOUND, "unknown model")
             };
         }
-        for i in ids {
-            let node = &self.nodes[i];
-            node.pending.fetch_add(1, Ordering::Relaxed);
-            let pending = Pending(self.clone(), i);
+        let fallback = actual != &requested;
+        let body = if fallback {
+            // Replace only the top-level value, preserving large prompts and number precision.
+            #[derive(Deserialize)]
+            struct Target<'a> {
+                #[serde(borrow)]
+                model: &'a serde_json::value::RawValue,
+            }
+            let Ok(target) = serde_json::from_slice::<Target>(&body) else {
+                return error(StatusCode::BAD_REQUEST, "expected a JSON object");
+            };
+            let raw = target.model.get();
+            let start = raw.as_ptr() as usize - body.as_ptr() as usize;
+            let mut buf = Vec::with_capacity(body.len() + actual.len() * 2);
+            buf.extend_from_slice(&body[..start]);
+            serde_json::to_writer(&mut buf, actual).unwrap();
+            buf.extend_from_slice(&body[start + raw.len()..]);
+            Bytes::from(buf)
+        } else {
+            body
+        };
+        for node in ids {
+            let Some(pending) = self.reserve(&node, actual) else {
+                continue;
+            };
             let mut request = Request::post(parts.uri.path_and_query().unwrap().as_str())
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Full::new(body.clone()))
@@ -816,7 +1349,7 @@ impl Router {
                     request.headers_mut().append(name, value.clone());
                 }
             }
-            let (r, driver) = match timeout(Duration::from_secs(600), send(node, request)).await {
+            let (r, driver) = match timeout(Duration::from_secs(600), send(&node, request)).await {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(Failure::Connect)) => continue,
                 Ok(Err(Failure::Submitted)) => {
@@ -832,10 +1365,15 @@ impl Router {
                 if pins.len() >= 4096 {
                     pins.clear()
                 }
-                pins.insert(k, i);
+                pins.insert(k, Arc::downgrade(&node));
             }
             let (head, body) = r.into_parts();
             let mut out = Response::builder().status(head.status);
+            if fallback {
+                out = out
+                    .header("X-Oxe-Fallback-From", &requested)
+                    .header("X-Oxe-Fallback-Model", actual);
+            }
             for name in [
                 "content-type",
                 "cache-control",
@@ -850,10 +1388,10 @@ impl Router {
                 }
             }
             let stream = futures_util::stream::unfold(
-                (body, driver, pending),
-                |(mut body, driver, pending)| async move {
+                (body, driver, pending, permit),
+                |(mut body, driver, pending, permit)| async move {
                     let frame = body.frame().await?;
-                    Some((frame, (body, driver, pending)))
+                    Some((frame, (body, driver, pending, permit)))
                 },
             );
             return out.body(StreamBody::new(stream).boxed_unsync()).unwrap();
@@ -865,28 +1403,43 @@ impl Router {
     }
 }
 
-async fn serve(address: SocketAddr, keys: Vec<Vec<u8>>, nodes: Vec<Node>) -> std::io::Result<()> {
+async fn serve(
+    address: SocketAddr,
+    keys: Vec<Vec<u8>>,
+    nodes: Vec<Node>,
+    join: Option<String>,
+    fallbacks: BTreeMap<String, Fallback>,
+    model_sizes: BTreeMap<String, Size>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     let router = Arc::new(Router {
-        reports: RwLock::new(discover(&nodes).await),
-        nodes,
+        inference: Arc::new(tokio::sync::Semaphore::new(INFERENCE_LIMIT)),
+        fleet: Mutex::new(
+            nodes
+                .into_iter()
+                .map(|n| (n.name.clone(), Entry::new(n, None)))
+                .collect(),
+        ),
+        join,
+        fallbacks,
+        model_sizes,
         affinity: Mutex::default(),
         access: ClientAccess {
             keys,
             loopback_port: address.ip().is_loopback().then_some(address.port()),
         },
     });
+    router.refresh().await;
     let poll = router.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let reports = discover(&poll.nodes).await;
-            *poll.reports.write().unwrap() = reports;
+            poll.refresh().await;
         }
     });
     eprintln!("oxe cluster listening on http://{address}");
-    let slots = Arc::new(tokio::sync::Semaphore::new(32));
+    let slots = Arc::new(tokio::sync::Semaphore::new(CONNECTION_LIMIT));
     loop {
         let permit = slots.clone().acquire_owned().await.unwrap();
         let (socket, _) = listener.accept().await?;
@@ -900,7 +1453,7 @@ async fn serve(address: SocketAddr, keys: Vec<Vec<u8>>, nodes: Vec<Node>) -> std
             let _ = hyper::server::conn::http1::Builder::new()
                 .keep_alive(false)
                 .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(10))
+                .header_read_timeout(Duration::from_secs(5))
                 .serve_connection(TokioIo::new(socket), service)
                 .await;
         });

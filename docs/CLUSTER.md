@@ -2,6 +2,116 @@
 
 Use one endpoint for models hosted on different machines. Each generation runs on one node. The router can recommend a future layer split for a model too large for any one machine.
 
+## Home Master + Elastic Laptops
+
+Keep `oxe serve` and `oxe cluster serve` running on one always-on machine. Point clients at the second service. Install the everyday model on the master so it works with every laptop asleep. Each laptop runs its own `oxe serve` plus a small foreground `oxe cluster join` agent. The agent can start before the worker or network is ready.
+
+### Always-on master
+
+Use separate private files for client access, cluster membership and each worker. Put them under `~/.config/oxe` with mode 600. Share the first nonblank line of `join.key` only with trusted fleet administrators. **Any holder can manage all dynamic nodes and direct requests to a worker.** The router rejects reuse of an inference client key as its join key. Without a join key, membership endpoints return 404. The flag overrides `OXE_CLUSTER_JOIN_KEY_FILE`.
+
+Follow [standalone setup](SERVE.md) for the local `oxe.service` listening on loopback port 8090 with `master.key`. Save this as `~/.config/oxe/cluster.toml`. Add other fixed nodes as needed. A keyless local worker can also be added with `--local http://127.0.0.1:8090` on the router, which skips implicit config discovery.
+
+```toml
+[nodes.home]
+role = "master"
+url = "http://127.0.0.1:8090"
+api_key_file = "master.key"
+
+# Optional. Omit this table for exact model selection.
+[fallbacks]
+qwen4-large = ["qwen4", "minicpm5"]
+qwen4-preview = "qwen4"
+```
+
+Install `~/.config/systemd/user/oxe-cluster.service`. Adjust the binary location for your installation. Enable user lingering for startup without login.
+
+```ini
+[Unit]
+Description=Home inference router
+Wants=oxe.service
+After=oxe.service
+
+[Service]
+ExecStart=%h/.local/bin/oxe cluster serve --listen 127.0.0.1:8095 --config %h/.config/oxe/cluster.toml --api-key-file %h/.config/oxe/client.key --join-key-file %h/.config/oxe/join.key
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+Run `systemctl --user daemon-reload` then `systemctl --user enable --now oxe-cluster.service`.
+
+### Laptop connectivity
+
+Run the laptop worker on loopback port 8090 with `worker.key`. On the laptop, use an SSH alias for the master and keep this connection running under a service manager.
+
+```sh
+ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -L 127.0.0.1:18095:127.0.0.1:8095 \
+  -R 127.0.0.1:18090:127.0.0.1:8090 home-master
+```
+
+The agent connects to port 18095 and sends the master's real listener in `--master-host`. The master reaches the laptop on port 18090 and sends the worker's real listener in `--host`. Give each laptop a unique reverse port and name.
+
+For Tailscale or WireGuard, bind both listeners to their private VPN addresses with `--allow-remote` and their respective API key files. Restrict access to the fleet. Use the master's VPN URL for `--master`, the worker's VPN URL for both `--advertise` and `--local`, and omit both Host overrides. HTTP carries the join and worker credentials in cleartext inside the protected link.
+
+### Linux laptop
+
+Save as `~/.config/systemd/user/oxe-join.service`. Start the tunnel before this unit and keep it alive through shutdown. Ordering the agent after the worker lets it drain first when both services stop.
+
+```ini
+[Unit]
+Description=Join home inference cluster
+Wants=oxe.service
+After=oxe.service
+
+[Service]
+ExecStart=%h/.local/bin/oxe cluster join --master http://127.0.0.1:18095 --master-host 127.0.0.1:8095 --join-key-file %h/.config/oxe/join.key --name laptop-a --advertise http://127.0.0.1:18090 --host 127.0.0.1:8090 --local http://127.0.0.1:8090 --worker-key-file %h/.config/oxe/worker.key --priority 10 --throughput 3 --role worker --tags linux,snapdragon --lease-secs 30 --heartbeat-secs 10 --drain-timeout-secs 30
+Restart=always
+RestartSec=3
+TimeoutStopSec=50
+
+[Install]
+WantedBy=default.target
+```
+
+Run `systemctl --user daemon-reload` and `systemctl --user enable --now oxe-join.service`. Stop the agent with `systemctl --user stop oxe-join.service` before planned sleep.
+
+### macOS laptop
+
+Save as `~/Library/LaunchAgents/eu.oxstack.oxe-join.plist`. This example uses reverse port 18091 for a second laptop. Change the tunnel accordingly. Adjust the executable location if necessary.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>Label</key><string>eu.oxstack.oxe-join</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>exec "$HOME/.local/bin/oxe" cluster join --master http://127.0.0.1:18095 --master-host 127.0.0.1:8095 --join-key-file "$HOME/.config/oxe/join.key" --name laptop-b --advertise http://127.0.0.1:18091 --host 127.0.0.1:8090 --local http://127.0.0.1:8090 --worker-key-file "$HOME/.config/oxe/worker.key" --priority 10 --tags macos</string>
+  </array>
+  <key>KeepAlive</key><true/>
+  <key>ExitTimeOut</key><integer>50</integer>
+</dict></plist>
+```
+
+Run `launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/eu.oxstack.oxe-join.plist`. Use `launchctl bootout "gui/$(id -u)/eu.oxstack.oxe-join"` before planned shutdown.
+
+### Check the live fleet
+
+```sh
+oxe cluster status --master http://127.0.0.1:8095 --api-key-file client.key --json
+oxe cluster plan qwen4 --master http://127.0.0.1:8095 --api-key-file client.key
+```
+
+Through SSH use port 18095 and add `--master-host 127.0.0.1:8095`. Live queries use the master's inventory. Plain probes only see configured nodes. Status shows origin, state, role, priority, throughput, tags, in-flight count, lease TTL, seconds remaining and seconds since the last renewal or static health success. Plans show online placement and potential capacity when unavailable nodes return.
+
+- Send bearer-authenticated JSON POSTs up to 16 KiB to `/_cluster/nodes/{register,heartbeat,drain,leave}`. Register takes `name`, `url`, optional `host`, `api_key`, `priority`, `throughput`, `role`, `tags` and `lease_ttl_secs` (10–300, default 30). Use letters, digits, dots, underscores and hyphens in names (1–64 ASCII characters). Other operations take `name`. Heartbeat can also change the TTL. Static names are reserved. Leave before changing an advertised address or key.
+- The fleet holds up to 32 nodes. Expired entries stay visible until re-registration or reuse of a freeable slot. A health probe alone cannot renew a lease. Agents check local health before joining and renewing, drain and leave on local failure, and retry registration after network loss or a master restart.
+- SIGINT and SIGTERM stop new admissions via drain. The agent polls `in_flight` until zero or the drain timeout, then leaves. Keep the worker and tunnel running until current streams finish. Abrupt power or link loss can interrupt a stream already in progress. New requests can use surviving replicas.
+- In an elastic fleet, higher priority wins among workers with spare capacity, ahead of affinity and residency. Draining, offline and expired replicas disappear from the catalog. A known unavailable model returns 503. Only an explicit fallback entry allows substitution, in listed order, when no replica is online. The router rewrites the top-level model and returns `X-Oxe-Fallback-From` and `X-Oxe-Fallback-Model`. A busy online replica never triggers a model substitution.
+
 ## Connect two or more hosts
 
 1. Follow [standalone setup](SERVE.md) on each machine. Register the same model ID on multiple hosts for failover. Keep weights, tokenizer, context and mode semantics consistent for that ID. A model available only on one host has no failover.
@@ -37,7 +147,7 @@ layers = 64
 
 The router connects to `url` and sends `host` as the HTTP Host header on every request. Without `host`, it sends the authority from `url`. For SSH tunnels, use the worker’s listener port in `host`. Loopback workers accept `127.0.0.1`, `localhost` or `[::1]` with that port. Only port 80 can be omitted.
 
-The same setup works on Snapdragon X Plus. Choose each worker's backend locally. The router relies on measured load, residency and optional throughput, without assuming a speed from a chip name. Roles and tags are descriptive. Set `throughput` in a node table to a positive integer relative speed measured on the same workload (default 1). Larger `priority` wins ties (default 0).
+The same setup works on Snapdragon X Plus. Choose each worker's backend locally. The router relies on measured load, residency and optional throughput, without assuming a speed from a chip name. Tags and non-master roles are descriptive. Set `throughput` in a node table to a positive integer relative speed measured on the same workload (default 1). In static fleets without a master role, larger `priority` wins ties (default 0).
 
 ```sh
 oxe cluster probe
@@ -47,7 +157,7 @@ oxe cluster plan large --json
 oxe cluster serve --listen 127.0.0.1:8095 --api-key-file client.key
 ```
 
-All commands take `--config PATH`. For a quick check of keyless loopback nodes, run `oxe cluster probe --nodes http://127.0.0.1:8090,http://127.0.0.1:8091`. This bypasses the default file. With an explicit config, the URLs add `node-1`, `node-2`, etc. Use one entry per physical worker, up to 32. Point entries at worker HTTP origins, never at the router itself.
+Static commands take `--config PATH`. For a quick check of keyless loopback nodes, run `oxe cluster probe --nodes http://127.0.0.1:8090,http://127.0.0.1:8091`. This bypasses the default file. With an explicit config, the URLs add `node-1`, `node-2`, etc. Use one entry per physical worker, up to 32. Point entries at worker HTTP origins, never at the router itself.
 
 For keyless tunnels, append `=HOST` to each URL that needs an override. This syntax works with all four commands.
 
@@ -66,13 +176,13 @@ oxe cluster probe --nodes http://127.0.0.1:18090=127.0.0.1:8090,http://127.0.0.1
 Use `http://127.0.0.1:8095/v1` as the OpenAI base URL or `http://127.0.0.1:8095` as the Anthropic base URL.
 
 - `GET /health` succeeds when at least one worker is healthy. `GET /_cluster/status` returns the latest snapshot. `GET /v1/models` lists each healthy catalog ID once with its source node names in `nodes`.
-- POST JSON with an explicit `model` to `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/images/generations`, `/v1/messages` or `/v1/messages/count_tokens`. The router accepts 32 simultaneous connections and up to 8 MiB per request. It forwards the original request bytes and mode headers. It never changes decoding mode.
+- POST JSON with an explicit `model` to `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/images/generations`, `/v1/messages` or `/v1/messages/count_tokens`. The router accepts 32 simultaneous connections and up to 8 MiB per request. Except for configured model substitutions, it forwards the original request bytes and mode headers. It never changes decoding mode.
 - Only healthy hosts listing that exact ID qualify. A queued or saturated worker yields to one with spare capacity. Send a stable `x-oxe-session` to prefer the last successful host for this model. Otherwise the router hashes up to 512 bytes of the first message or prompt/input prefix. It stores up to 4096 hash mappings in memory. No KV moves between hosts. A failover can require a fresh prefill.
 - Next come resident copies, lower queue and stream counts (including local in-flight requests), higher priority, lower RTT rounded to milliseconds, higher throughput and more free memory. A refused connection or HTTP 503 before forwarding headers tries the next candidate. An ambiguous failure after submission ends the request. SSE events and comments stream directly with backpressure. Disconnecting closes the worker connection. A stream already started is never replayed.
 
 ## Credentials
 
-Both hops use plain HTTP. Protect remote links with encrypted tunnels or a private VPN. The router defaults to loopback and checks the Host header there. Remote binds require both `--allow-remote` and `--api-key-file PATH` (or `OXE_API_KEY_FILE`). With keys configured, every endpoint requires a bearer token. Anthropic endpoints also accept `x-api-key`. Use one client key per line.
+Both hops use plain HTTP. Protect remote links with encrypted tunnels or a private VPN. The router defaults to loopback and checks the Host header there. Remote binds require both `--allow-remote` and `--api-key-file PATH` (or `OXE_API_KEY_FILE`). With client keys configured, inference and status require a client bearer token. Anthropic endpoints also accept `x-api-key`. Use one client key per line.
 
 Worker authentication is separate. The router sends the first nonblank line of each `api_key_file` as a bearer token. Relative paths resolve beside the TOML file. Inline `api_key` is also accepted. Keep files private with `chmod 600`, outside version control. Client credentials never go to workers. All authorized clients share the fleet catalog and can see node labels and status.
 
