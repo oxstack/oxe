@@ -7260,7 +7260,7 @@ impl Qwen4Experts {
                     let xq_base = (*self.dec_verify_xq.get()).as_ptr() as *const u8;
                     static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                     let direct = *DIRECT
-                        .get_or_init(|| std::env::var("OXE_SINGLETON_GEMV").as_deref() == Ok("1"));
+                        .get_or_init(|| std::env::var("OXE_SINGLETON_GEMV").as_deref() != Ok("0"));
                     let nd = (*self.sh.get()).b_experts.len();
                     const GU_STRIP: usize = 64;
                     const DN_STRIP: usize = 256;
