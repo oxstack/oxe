@@ -296,6 +296,46 @@ int fg_verify_tree_argmax(fg_ctx * c, const int32_t * tokens, const int32_t * pa
     return r;
 }
 
+// Keep the exact union of partition winners. A failed partition invalidates
+// the entire union, so the sampler then reads exhaustive rows lazily.
+int fg_verify_topk(fg_ctx *c, const int32_t *tokens, const int32_t *parents, int n,
+                   int nth, int k, int32_t *winners, float *hidden) {
+    if (!c || !tokens || !winners || n < 1 || n > FG_GRAPH_SLOTS ||
+        !(k == 8 || k == 16 || k == 32 || k == 64)) return -6;
+    auto &am = c->fused_am;
+    for (auto &part : am.sample_hits) part.clear();
+    am.sample_k = k;
+    // No greedy reachability proof applies to a sampled tree.
+    c->lane_drop_armed = 0;
+    const int rc = parents ? fg_verify_tree_argmax(c, tokens, parents, n, nth, winners, hidden)
+                           : fg_verify_argmax(c, tokens, n, nth, winners, hidden);
+    am.sample_k = 0;
+    am.saved_k = 0;
+    if (!rc && am.done && am.nt == n && am.nth > 0 && am.nth <= 64) {
+        for (int i = 0; i < am.nth; ++i)
+            if (am.sample_hits[i].size() != size_t(n * k)) return 0;
+        am.saved_k = k;
+    }
+    return rc;
+}
+
+int fg_verify_candidate_row(const fg_ctx *c, int row, float *dst) {
+    if (!c || !dst || row < 0 || row >= c->last_verify_n) return -1;
+    const auto &am = c->fused_am;
+    const int k = am.saved_k;
+    if (!k) return fg_verify_copy_row(c, row, dst);
+    std::fill_n(dst, N_VOCAB, -INFINITY);
+    for (int i = 0; i < am.nth; ++i) {
+        for (int j = 0; j < k; ++j) {
+            const auto hit = am.sample_hits[i][row * k + j];
+            // total_cmp distinguishes signed zeros at the sampling cutoff.
+            if (hit.score == 0 && j == k - 1) return fg_verify_copy_row(c, row, dst);
+            dst[hit.id] = hit.score;
+        }
+    }
+    return 0;
+}
+
 int fg_verify_copy_row(const fg_ctx * c, int row_idx, float * dst) {
     if (!c || !dst || row_idx < 0 || row_idx >= c->last_verify_n) return -1;
     if (c->fused_am.logits_skipped) {
