@@ -43,7 +43,43 @@ WantedBy=default.target
 
 Run `systemctl --user daemon-reload` then `systemctl --user enable --now oxe-cluster.service`.
 
-### Laptop connectivity
+### Connect across networks with iroh
+
+Keep both HTTP services on loopback. The laptop can roam between networks without a VPN, SSH tunnel, forwarded port or advertised IP. Run the following on the master with the files above, or add `--iroh` to the master service's existing command.
+
+```sh
+cd ~/.config/oxe
+oxe cluster id
+oxe cluster serve --iroh --api-key-file client.key --join-key-file join.key
+```
+
+Copy the printed `iroh://` address over a trusted channel. On the laptop, run `oxe serve` on 127.0.0.1 port 8090 with its own `worker.key`. Replace MASTER_ID with the master's public key. The laptop needs the membership secret and its own worker credential.
+
+```sh
+cd ~/.config/oxe
+oxe cluster id
+oxe cluster join --master iroh://MASTER_ID --iroh --name laptop \
+  --local http://127.0.0.1:8090 --join-key-file join.key --worker-key-file worker.key
+```
+
+The agent defaults to this local URL and uses its public key as the name if omitted. It advertises its own iroh origin and the local HTTP Host. Only the pinned master key can open streams to that loopback service. Keep the worker agent running during generation. SIGTERM drains active requests before leaving, subject to the configured drain timeout.
+
+Check the fleet from a client with the inference key.
+
+```sh
+oxe cluster status --master iroh://MASTER_ID --api-key-file client.key --json
+oxe cluster plan qwen4 --master iroh://MASTER_ID --api-key-file client.key
+```
+
+The status JSON includes `iroh_origin` for the mesh listener and each mesh worker. For static workers use `url = "iroh://WORKER_ID"` and optionally `host = "127.0.0.1:8090"` in a node table. Match the worker port if different. From the authorized master, `oxe cluster probe --nodes iroh://WORKER_ID` checks a keyless worker at the default port. Use the node table with `api_key_file` for protected workers. Avoid registering a static worker twice.
+
+Each HTTP exchange uses one encrypted QUIC stream with ALPN `oxe/cluster/1`. The peer's Ed25519 key authenticates the endpoint even through a relay. The default uses n0 discovery and public relays with direct UDP paths when possible. Add `--relay-url https://relay-hel1.oxstack.eu` on each machine to select a custom relay. Public discovery remains enabled. Relays can observe connection metadata. Keep the private 0600 key in `$XDG_CONFIG_HOME/oxe/iroh.key` (normally `~/.config/oxe/iroh.key`) private to one endpoint. Use `--iroh-key PATH` for separate identities. The adjacent 0600 `iroh-addrs.json` remembers direct and relay hints for reconnects.
+
+Use separate API and join credentials. A master requires an inference key or a peer allowlist for mesh access. Repeat `--allow-peer ID` or set top-level `allowed_peers = ["WORKER_ID", "CLIENT_ID"]` before any TOML tables. Include every connecting worker and client. The combined list restricts QUIC connections before HTTP authentication. Without an API key every allowed peer can use inference.
+
+For HTTP registration with an iroh worker, pass `--master http://127.0.0.1:8095 --iroh --allow-peer MASTER_ID` to join over a protected link. The pin must match the router's dialing identity. For iroh registration with an HTTP worker, omit `--iroh` on join and provide `--local`, `--advertise` and `--name` as below. Protect any HTTP leg carrying credentials.
+
+### Laptop connectivity with SSH or VPN
 
 Run the laptop worker on loopback port 8090 with `worker.key`. On the laptop, use an SSH alias for the master and keep this connection running under a service manager.
 

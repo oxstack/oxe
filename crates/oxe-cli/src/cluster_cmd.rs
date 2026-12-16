@@ -26,10 +26,15 @@ use tokio::{
     time::timeout,
 };
 
-const HELP: &str = "oxe cluster probe|status [--json]
+#[path = "cluster_iroh.rs"]
+mod mesh;
+const HELP: &str = "oxe cluster id [--iroh-key PATH]
+Use iroh://ID origins with [--iroh-key PATH] [--relay-url HTTPS_URL].
+serve and join accept --iroh [--allow-peer ID].
+oxe cluster probe|status [--json]
 oxe cluster status [--master URL] [--master-host HOST] [--api-key-file PATH] [--json]
 oxe cluster plan MODEL [--master URL] [--master-host HOST] [--api-key-file PATH] [--json]
-oxe cluster join --master URL --name NAME --advertise URL --local URL [--join-key-file PATH]
+oxe cluster join --master URL [--name NAME] (--advertise URL | --iroh) [--local URL] [--join-key-file PATH]
   [--host HOST] [--master-host HOST] [--worker-key-file PATH] [--role worker] [--tags a,b]
   [--priority N] [--throughput N] [--lease-secs 30] [--heartbeat-secs 10] [--drain-timeout-secs 30]
 oxe cluster serve [--listen 127.0.0.1:8095] [--allow-remote] [--api-key-file PATH]
@@ -41,6 +46,7 @@ See docs/CLUSTER.md for node credentials and model sizing.";
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
+    allowed_peers: Vec<String>,
     fallbacks: BTreeMap<String, Fallback>,
     nodes: BTreeMap<String, NodeConfig>,
     models: BTreeMap<String, Size>,
@@ -83,6 +89,7 @@ struct Node {
     name: String,
     cfg: NodeConfig,
     uri: Uri,
+    peer: Option<iroh::EndpointId>,
     host: header::HeaderValue,
     auth: Option<header::HeaderValue>,
     pending: AtomicUsize,
@@ -134,7 +141,13 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 impl Node {
-    fn new(name: String, mut c: NodeConfig) -> Result<Self, String> {
+    fn master(c: NodeConfig) -> Result<Self, String> {
+        Self::origin("master".into(), c, None)
+    }
+    fn new(name: String, c: NodeConfig) -> Result<Self, String> {
+        Self::origin(name, c, Some("127.0.0.1:8090"))
+    }
+    fn origin(name: String, mut c: NodeConfig, mesh_host: Option<&str>) -> Result<Self, String> {
         if !valid_name(&name)
             || c.url.contains('#')
             || c.throughput == Some(0)
@@ -146,16 +159,29 @@ impl Node {
             return Err("invalid node settings".into());
         }
         let uri = c.url.parse::<Uri>().map_err(|_| "invalid node URL")?;
-        if uri.scheme_str() != Some("http")
+        if !matches!(uri.scheme_str(), Some("http" | "iroh"))
             || uri.host().is_none()
             || uri.authority().unwrap().as_str().contains('@')
             || uri.path() != "/"
             || uri.query().is_some()
         {
-            return Err("expected http://host[:port] without credentials or path".into());
+            return Err(
+                "expected http://host[:port] or iroh://ID without credentials or path".into(),
+            );
         }
         worker_host(&uri, None)?;
-        let host = worker_host(&uri, c.host.as_deref())?;
+        let peer = if uri.scheme_str() == Some("iroh") {
+            Some(
+                uri.authority()
+                    .unwrap()
+                    .as_str()
+                    .parse()
+                    .map_err(|_| "invalid iroh endpoint ID")?,
+            )
+        } else {
+            None
+        };
+        let host = worker_host(&uri, c.host.as_deref().or(peer.and(mesh_host)))?;
         let auth = if let Some(key) = c.api_key.take() {
             if !valid_key(&key) {
                 return Err("empty node key".into());
@@ -171,6 +197,7 @@ impl Node {
             name,
             cfg: c,
             uri,
+            peer,
             host,
             auth,
             pending: AtomicUsize::new(0),
@@ -201,16 +228,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let cmd = args[0].as_str();
+    let (opts, rest) = mesh::parse(&args[1..])?;
+    if (opts.listen && !matches!(cmd, "join" | "serve"))
+        || (!opts.allowed.is_empty() && !opts.listen)
+    {
+        return Err(HELP.into());
+    }
+    if cmd == "id" && rest.is_empty() {
+        println!("iroh://{}", opts.secret()?.public());
+        return Ok(());
+    }
     let mut join_file = std::env::var("OXE_CLUSTER_JOIN_KEY_FILE")
         .ok()
         .filter(|s| !s.is_empty());
     if cmd == "join" {
-        return runtime()?.block_on(agent::run(&args[1..], join_file));
+        return runtime()?.block_on(agent::run(&rest, join_file, opts));
     }
     let mut master = None;
     let mut master_host = None;
     let mut local = None;
-    let mut args = args[1..].iter();
+    let mut args = rest.iter();
     let model = match cmd {
         "plan" => Some(
             args.next()
@@ -251,17 +288,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     if let Some(url) = master {
-        let node = Node::new(
-            "master".into(),
-            NodeConfig {
-                url,
-                host: master_host,
-                api_key: key_file.as_deref().map(read_key).transpose()?,
-                ..Default::default()
-            },
-        )?;
+        let node = Node::master(NodeConfig {
+            url,
+            host: master_host,
+            api_key: key_file.as_deref().map(read_key).transpose()?,
+            ..Default::default()
+        })?;
         let (mut result, _) = runtime()?
-            .block_on(get(&node, "/_cluster/status"))
+            .block_on(async {
+                if node.peer.is_some() {
+                    mesh::mesh().await?;
+                }
+                Ok::<_, String>(get(&node, "/_cluster/status").await)
+            })?
             .filter(|(v, _)| v["nodes"].is_array())
             .ok_or("master status unavailable, check address and client key")?;
         let reports: Vec<Report> =
@@ -279,6 +318,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
+    let implicit = config.is_none();
     let path = config.or_else(|| {
         (urls.is_empty() && local.is_none()).then(|| {
             std::env::var_os("XDG_CONFIG_HOME")
@@ -290,7 +330,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         })
     });
     let mut cfg = Config::default();
-    if let Some(path) = path {
+    if let Some(path) = path.filter(|p| !implicit || !opts.listen || p.exists()) {
         // Parser errors may contain lines with inline credentials.
         cfg = toml_edit::de::from_str(
             &fs::read_to_string(&path).map_err(|e| format!("cluster config: {e}"))?,
@@ -358,7 +398,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             return Err("invalid fallback model".into());
         }
     }
-    if !(1..=32).contains(&cfg.nodes.len()) {
+    if cfg.nodes.len() > 32 || (cfg.nodes.is_empty() && !(opts.listen && join_file.is_some())) {
         return Err("configure 1 to 32 nodes".into());
     }
     let mut nodes = Vec::new();
@@ -366,6 +406,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         nodes.push(Node::new(name, c)?);
     }
     runtime()?.block_on(async {
+        if nodes.iter().any(|n| n.peer.is_some()) {
+            mesh::mesh().await?;
+        }
         if cmd == "serve" {
             let keys = oxe_supervisor::client_auth::load_keys(key_file, "oxe cluster serve")?;
             if !address.ip().is_loopback() && (!remote || keys.is_empty()) {
@@ -378,9 +421,32 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }) {
                 return Err("use separate join and inference keys".into());
             }
-            return serve(address, keys, nodes, join, cfg.fallbacks, cfg.models)
-                .await
-                .map_err(|e| e.to_string());
+            let listen = if opts.listen {
+                let mut allowed = opts.allowed.clone();
+                for p in cfg.allowed_peers {
+                    allowed.push(mesh::peer(&p)?);
+                }
+                if allowed.is_empty() && keys.is_empty() {
+                    return Err(
+                        "--iroh requires --api-key-file or --allow-peer to protect inference"
+                            .into(),
+                    );
+                }
+                Some((mesh::mesh().await?, allowed))
+            } else {
+                None
+            };
+            return serve(
+                address,
+                keys,
+                nodes,
+                join,
+                cfg.fallbacks,
+                cfg.models,
+                listen,
+            )
+            .await
+            .map_err(|e| e.to_string());
         }
         let reports = discover(&nodes).await;
         let mut result = summary(&reports);
@@ -411,8 +477,14 @@ enum Failure {
 
 async fn send(
     node: &Node,
-    mut req: Request<Full<Bytes>>,
+    req: Request<Full<Bytes>>,
 ) -> Result<(Response<Incoming>, Driver), Failure> {
+    if let Some(id) = node.peer {
+        let stream = mesh::open(id).await?;
+        return exchange(node, req, stream)
+            .await
+            .inspect_err(|_| mesh::forget(id));
+    }
     let host = node
         .uri
         .host()
@@ -426,6 +498,13 @@ async fn send(
     .map_err(|_| Failure::Connect)?
     .map_err(|_| Failure::Connect)?;
     stream.set_nodelay(true).map_err(|_| Failure::Connect)?;
+    exchange(node, req, stream).await
+}
+async fn exchange<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    node: &Node,
+    mut req: Request<Full<Bytes>>,
+    stream: T,
+) -> Result<(Response<Incoming>, Driver), Failure> {
     req.headers_mut().insert(header::HOST, node.host.clone());
     if let Some(auth) = &node.auth {
         req.headers_mut()
@@ -443,26 +522,29 @@ async fn send(
 
 async fn get(node: &Node, path: &str) -> Option<(Value, u64)> {
     let start = Instant::now();
-    timeout(Duration::from_secs(2), async {
-        let (r, _driver) = send(node, Request::get(path).body(Full::default()).ok()?)
-            .await
-            .ok()?;
-        if !r.status().is_success() {
-            return Some((Value::Null, start.elapsed().as_micros() as u64));
-        }
-        let limit = if path == "/_cluster/status" {
-            8 * 1024 * 1024
-        } else {
-            256 * 1024
-        };
-        let b = Limited::new(r.into_body(), limit)
-            .collect()
-            .await
-            .ok()?
-            .to_bytes();
-        let v: Value = serde_json::from_slice(&b).ok()?;
-        Some((v, start.elapsed().as_micros() as u64))
-    })
+    timeout(
+        Duration::from_secs(if node.peer.is_some() { 6 } else { 2 }),
+        async {
+            let (r, _driver) = send(node, Request::get(path).body(Full::default()).ok()?)
+                .await
+                .ok()?;
+            if !r.status().is_success() {
+                return Some((Value::Null, start.elapsed().as_micros() as u64));
+            }
+            let limit = if path == "/_cluster/status" {
+                8 * 1024 * 1024
+            } else {
+                256 * 1024
+            };
+            let b = Limited::new(r.into_body(), limit)
+                .collect()
+                .await
+                .ok()?
+                .to_bytes();
+            let v: Value = serde_json::from_slice(&b).ok()?;
+            Some((v, start.elapsed().as_micros() as u64))
+        },
+    )
     .await
     .ok()
     .flatten()
@@ -472,6 +554,8 @@ const MODEL_LIMITS: [&str; 3] = ["context_window", "context_length", "max_output
 
 #[derive(Clone, Deserialize, Serialize, Default)]
 struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    iroh_origin: Option<String>,
     origin: String,
     state: String,
     lease_ttl_secs: Option<u64>,
@@ -533,6 +617,7 @@ async fn probe(node: &Node) -> Report {
     let string = |k| field(k).as_str().map(str::to_owned);
     let num = |k| field(k).as_u64();
     let mut r = Report {
+        iroh_origin: node.peer.map(|id| format!("iroh://{id}")),
         name: node.name.clone(),
         reachable,
         healthy: healthy_response(&h),
@@ -818,6 +903,7 @@ const INFERENCE_LIMIT: usize = 32;
 const CONNECTION_LIMIT: usize = INFERENCE_LIMIT + 16;
 
 struct Router {
+    iroh_origin: Option<String>,
     inference: Arc<tokio::sync::Semaphore>,
     fleet: Mutex<BTreeMap<String, Entry>>,
     join: Option<String>,
@@ -1196,6 +1282,9 @@ impl Router {
                 e.seen = Some(Instant::now());
             }
             "leave" => {
+                if let Some(id) = e.node.peer {
+                    mesh::forget(id);
+                }
                 fleet.remove(&name);
                 return reply(StatusCode::OK, json!({"state":"offline"}));
             }
@@ -1237,6 +1326,9 @@ impl Router {
             }
             (&Method::GET, "/_cluster/status") => {
                 let mut result = summary(&self.snapshot());
+                if let Some(origin) = &self.iroh_origin {
+                    result["iroh_origin"] = json!(origin);
+                }
                 result["model_sizes"] = json!(self.model_sizes);
                 return reply(StatusCode::OK, result);
             }
@@ -1410,10 +1502,12 @@ async fn serve(
     join: Option<String>,
     fallbacks: BTreeMap<String, Fallback>,
     model_sizes: BTreeMap<String, Size>,
+    listen: Option<(&'static mesh::Mesh, Vec<iroh::EndpointId>)>,
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     let router = Arc::new(Router {
+        iroh_origin: listen.as_ref().map(|(m, _)| m.origin()),
         inference: Arc::new(tokio::sync::Semaphore::new(INFERENCE_LIMIT)),
         fleet: Mutex::new(
             nodes
@@ -1430,6 +1524,9 @@ async fn serve(
             loopback_port: address.ip().is_loopback().then_some(address.port()),
         },
     });
+    if let Some((mesh, peers)) = listen {
+        mesh::IrohListener::Master(router.clone(), address).start(mesh, peers);
+    }
     router.refresh().await;
     let poll = router.clone();
     tokio::spawn(async move {
@@ -1446,18 +1543,37 @@ async fn serve(
         let router = router.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let service = service_fn(move |req| {
-                let router = router.clone();
-                async move { Ok::<_, Infallible>(router.handle(req).await) }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .keep_alive(false)
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(5))
-                .serve_connection(TokioIo::new(socket), service)
-                .await;
+            serve_http(socket, router, None).await;
         });
     }
+}
+
+async fn serve_http<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: T,
+    router: Arc<Router>,
+    mesh_addr: Option<SocketAddr>,
+) {
+    let service = service_fn(move |mut req: Request<Incoming>| {
+        // The endpoint key denotes this listener even on an ephemeral port.
+        if let (Some(addr), Some(origin)) = (mesh_addr, &router.iroh_origin) {
+            let mut hosts = req.headers().get_all(header::HOST).iter();
+            if let (Some(host), None) = (hosts.next(), hosts.next()) {
+                if origin.strip_prefix("iroh://").is_some_and(|id| host == id) {
+                    req.headers_mut()
+                        .insert(header::HOST, addr.to_string().parse().unwrap());
+                }
+            }
+        }
+        let router = router.clone();
+        async move { Ok::<_, Infallible>(router.handle(req).await) }
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .half_close(mesh_addr.is_some())
+        .keep_alive(false)
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5))
+        .serve_connection(TokioIo::new(socket), service)
+        .await;
 }
 
 #[cfg(test)]

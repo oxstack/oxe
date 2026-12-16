@@ -804,3 +804,337 @@ fn master_restart_and_static_wake() {
     assert!(agent.0.wait().unwrap().success());
     assert_eq!(get_json(&a, &url, STATUS)["total"], 1);
 }
+
+fn mesh_command(dir: &std::path::Path, key: &str) -> Command {
+    let mut cmd = Command::new(OXE);
+    cmd.current_dir(dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .env("OXE_CLUSTER_IROH_LOCAL", "1")
+        .env_remove("OXE_CLUSTER_JOIN_KEY_FILE")
+        .arg("cluster")
+        .env("OXE_CLUSTER_IROH_KEY", key);
+    cmd
+}
+
+fn mesh_id(dir: &std::path::Path, key: &str) -> String {
+    let out = mesh_command(dir, key).arg("id").output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn iroh_identity_is_private_and_stable() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let ids = std::thread::scope(|scope| {
+        let children: Vec<_> = (0..6)
+            .map(|_| scope.spawn(|| mesh_id(dir, "identity")))
+            .collect();
+        children
+            .into_iter()
+            .map(|c| c.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let path = dir.join("identity");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let key = iroh::SecretKey::from_bytes(&fs::read(&path).unwrap().try_into().unwrap());
+    assert!(ids.iter().all(|s| *s == format!("iroh://{}", key.public())));
+    assert_eq!(mesh_id(dir, "identity"), ids[0]);
+    symlink(&path, dir.join("link")).unwrap();
+    assert!(!mesh_command(dir, "link")
+        .arg("id")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!mesh_command(dir, "identity")
+        .arg("id")
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+#[test]
+fn iroh_membership_routing_and_drain() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fleet::new();
+    f.elastic("");
+    let dir = f.dir.path();
+    let master = mesh_id(dir, "master.id");
+    let worker = mesh_id(dir, "worker.id");
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let _router = Process(
+        mesh_command(dir, "master.id")
+            .args([
+                "serve",
+                "--iroh",
+                "--listen",
+                &addr.to_string(),
+                "--api-key-file",
+                "client.key",
+                "--join-key-file",
+                "join.key",
+                "--config",
+                "cluster.toml",
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    let url = format!("http://{addr}");
+    let a = ureq::Agent::config_builder()
+        .proxy(None)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .new_agent();
+    wait(|| {
+        a.get(format!("{url}/health"))
+            .header("authorization", "Bearer client")
+            .call()
+            .is_ok_and(|r| r.status() == 200)
+    });
+    let status = || get_json(&a, &url, STATUS);
+    assert_eq!(status()["iroh_origin"], master);
+    let mut agent = Process(
+        mesh_command(dir, "worker.id")
+            .args([
+                "join",
+                "--iroh",
+                "--master",
+                &master,
+                "--local",
+                &format!("http://127.0.0.1:{}", f.b_port),
+                "--worker-key-file",
+                "node.key",
+                "--join-key-file",
+                "join.key",
+                "--name",
+                "laptop",
+                "--heartbeat-secs",
+                "1",
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    wait(|| status()["nodes"][1]["state"] == "online");
+    let out = mesh_command(dir, "client.id")
+        .args([
+            "status",
+            "--master",
+            &master,
+            "--api-key-file",
+            "client.key",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+    assert_eq!(report["nodes"][1]["iroh_origin"], worker);
+    assert!(report["nodes"][1]["models"]
+        .to_string()
+        .contains("minicpm5"));
+    let file = dir.join("oxe/iroh-addrs.json");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let hints: Vec<iroh::EndpointAddr> = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(check_quic_peers(&hints, &worker, &master, addr));
+    let chat = |v| {
+        post_json(&a, &url, CHAT, "client", v)
+            .into_body()
+            .into_reader()
+    };
+    let mut stream = chat(json!({"model":"minicpm5","stream":true,"hold":true}));
+    let mut ready = [0; 9];
+    stream.read_exact(&mut ready).unwrap();
+    drop(stream);
+    wait(|| dir.join("closed").exists());
+    let mut stream = chat(json!({"model":"minicpm5","stream":true,"pause":true}));
+    stream.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b": ready\n\n");
+    kill(Pid::from_raw(agent.0.id() as i32), Signal::SIGTERM).unwrap();
+    wait(|| status()["nodes"][1]["state"] == "draining");
+    assert_eq!(status()["nodes"][1]["in_flight"], 1);
+    fs::write(dir.join("finish"), "").unwrap();
+    let mut rest = String::new();
+    stream.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "data: second\n\ndata: [DONE]\n\n");
+    wait(|| agent.0.try_wait().unwrap().is_some());
+    assert!(agent.0.wait().unwrap().success());
+    assert_eq!(status()["total"], 1);
+}
+
+#[test]
+fn iroh_worker_with_http_registration_and_static_probe() {
+    let f = Fleet::new();
+    f.elastic("");
+    let dir = f.dir.path();
+    fs::write(dir.join("keyless"), "").unwrap();
+    let master = mesh_id(dir, "router.id");
+    let worker = mesh_id(dir, "worker.id");
+    let http = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let _router = Process(
+        mesh_command(dir, "router.id")
+            .args([
+                "serve",
+                "--listen",
+                &http.to_string(),
+                "--config",
+                "cluster.toml",
+                "--join-key-file",
+                "join.key",
+            ])
+            .env_remove("OXE_API_KEY_FILE")
+            .spawn()
+            .unwrap(),
+    );
+    let url = format!("http://{http}");
+    let a = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+    wait(|| a.get(format!("{url}/health")).call().is_ok());
+    let host = format!("127.0.0.1:{}", f.b_port);
+    let mut join = mesh_command(dir, "worker.id");
+    join.args([
+        "join",
+        "--master",
+        &url,
+        "--iroh",
+        "--join-key-file",
+        "join.key",
+        "--local",
+        &format!("http://{host}"),
+    ]);
+    assert!(!join.output().unwrap().status.success());
+    join.args(["--allow-peer", &master]);
+    let mut agent = Process(join.spawn().unwrap());
+    let online = || {
+        get_json(&a, &url, STATUS)["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["iroh_origin"] == worker && r["healthy"] == true)
+    };
+    wait(online);
+    let report = |args: &[&str]| {
+        let out = mesh_command(dir, "router.id")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(
+        report(&["probe", "--nodes", &format!("{worker}={host}")])["healthy"],
+        1
+    );
+    fs::write(
+        dir.join("static.toml"),
+        format!("[nodes.roamer]\nurl='{worker}'\nhost='{host}'\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        report(&["plan", "minicpm5", "--config", "static.toml"])["plan"]["primary"],
+        "roamer"
+    );
+    agent.stop();
+    assert!(!online());
+    let _agent = Process(join.spawn().unwrap());
+    wait(online);
+}
+
+async fn check_quic_peers(
+    hints: &[iroh::EndpointAddr],
+    worker: &str,
+    master: &str,
+    addr: std::net::SocketAddr,
+) {
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let hint = |origin: &str| {
+        hints
+            .iter()
+            .find(|a| format!("iroh://{}", a.id) == origin)
+            .unwrap()
+            .clone()
+    };
+    let conn = ep.connect(hint(worker), b"oxe/cluster/1").await.unwrap();
+    let reason = tokio::time::timeout(Duration::from_secs(2), conn.closed())
+        .await
+        .unwrap();
+    assert!(reason.to_string().contains("UNPAIRED"), "{reason}");
+
+    let conn = ep.connect(hint(master), b"oxe/cluster/1").await.unwrap();
+    for (path, stream) in [
+        (CHAT, false),
+        ("/v1/messages", false),
+        (CHAT, true),
+        ("/v1/messages", true),
+    ] {
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let body = json!({"model":"minicpm5","stream":stream}).to_string();
+        let size = body.len();
+        let request = format!(
+                "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer client\r\nContent-Length: {size}\r\n\r\n{body}"
+            );
+        send.write_all(request.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(4), recv.read_to_end(16384))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = String::from_utf8(reply).unwrap();
+        if stream {
+            let end = if path == CHAT {
+                "data: [DONE]"
+            } else {
+                "event: message_stop"
+            };
+            assert!(reply.contains(": ready") && reply.contains(end), "{reply}");
+        } else {
+            assert!(
+                reply.contains(r#""node": "b""#) && reply.contains(path),
+                "{reply}"
+            );
+        }
+    }
+}
