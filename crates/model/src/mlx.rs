@@ -1,5 +1,7 @@
 //! HF text decoder with native mapped dense and MLX affine projections.
+pub mod mtp;
 use crate::desc::{ExpertGating, FfnKind, LayerKind, ModelDesc};
+pub use mtp::MlxMtpHead;
 use oxe_safetensors::{affine::Matrix, json, Checkpoint};
 use serde_json::Value;
 use std::path::Path;
@@ -120,7 +122,7 @@ impl ModelDesc {
 }
 pub struct Model {
     workers: std::sync::OnceLock<Option<sched::DetachedPool>>,
-    #[cfg(feature = "testkit")]
+    #[cfg(any(test, feature = "testkit"))]
     scalar: bool,
     identity: std::sync::Arc<()>,
     weights: Checkpoint,
@@ -230,7 +232,7 @@ impl Model {
             .recip();
         let model = Self {
             workers: Default::default(),
-            #[cfg(feature = "testkit")]
+            #[cfg(any(test, feature = "testkit"))]
             scalar: false,
             identity: std::sync::Arc::new(()),
             weights,
@@ -282,7 +284,7 @@ impl Model {
             pos: 0,
         })
     }
-    #[cfg(feature = "testkit")]
+    #[cfg(any(test, feature = "testkit"))]
     pub fn with_scalar_reference(mut self) -> Self {
         self.scalar = true;
         self
@@ -290,7 +292,7 @@ impl Model {
 
     fn mul(&self, matrix: Matrix<'_>, x: &[f32]) -> Vec<f32> {
         use sched::Team;
-        #[cfg(feature = "testkit")]
+        #[cfg(any(test, feature = "testkit"))]
         if self.scalar {
             return matrix.portable(x);
         }
@@ -411,41 +413,48 @@ impl Model {
     fn validate(&self) -> Result<()> {
         let d = &self.desc;
         let h = d.n_embd;
-        let q = d.n_head * d.head_dim;
-        let k = d.n_head_kv * d.head_dim;
         self.matrix("model.embed_tokens", d.n_vocab, h)?;
         self.matrix(self.head(), d.n_vocab, h)?;
         self.vector("model.norm.weight", h)?;
         for l in 0..d.n_layer {
-            let p = format!("model.layers.{l}");
-            for n in [
-                "input",
-                "post_attention",
-                "pre_feedforward",
-                "post_feedforward",
-            ] {
-                if self.gemma() || !n.ends_with("feedforward") {
-                    self.vector(&format!("{p}.{n}_layernorm.weight"), h)?;
-                }
+            self.validate_layer(&format!("model.layers.{l}"))?;
+        }
+        Ok(())
+    }
+    fn validate_layer(&self, p: &str) -> Result<()> {
+        let d = &self.desc;
+        let h = d.n_embd;
+        let q = d.n_head * d.head_dim;
+        let k = d.n_head_kv * d.head_dim;
+        for n in [
+            "input",
+            "post_attention",
+            "pre_feedforward",
+            "post_feedforward",
+        ] {
+            if self.gemma() || !n.ends_with("feedforward") {
+                self.vector(&format!("{p}.{n}_layernorm.weight"), h)?;
             }
-            for (n, r, c) in [("q", q, h), ("k", k, h), ("v", k, h), ("o", h, q)] {
-                let a = format!("{p}.self_attn.{n}_proj");
-                self.matrix(&a, r, c)?;
-                let bias = format!("{a}.bias");
-                if self.weights.get(&bias).is_some() || d.arch == "qwen2" && n != "o" {
-                    self.vector(&bias, r)?;
-                }
-                if d.has_qk_norm && matches!(n, "q" | "k") {
-                    self.vector(&format!("{p}.self_attn.{n}_norm.weight"), d.head_dim)?;
-                }
+        }
+        for (n, r, c) in [("q", q, h), ("k", k, h), ("v", k, h), ("o", h, q)] {
+            let a = format!("{p}.self_attn.{n}_proj");
+            self.matrix(&a, r, c)?;
+            let bias = format!("{a}.bias");
+            if self.weights.get(&bias).is_some()
+                || p.starts_with("model.") && d.arch == "qwen2" && n != "o"
+            {
+                self.vector(&bias, r)?;
             }
-            if d.n_expert > 0 {
-                self.matrix(&format!("{p}.mlp.gate"), d.n_expert, h)?;
+            if d.has_qk_norm && matches!(n, "q" | "k") {
+                self.vector(&format!("{p}.self_attn.{n}_norm.weight"), d.head_dim)?;
             }
-            for i in 0..d.n_expert.max(1) {
-                for n in ["gate", "up", "down"] {
-                    self.ff_matrix(&format!("{p}.mlp"), n, i)?;
-                }
+        }
+        if d.n_expert > 0 {
+            self.matrix(&format!("{p}.mlp.gate"), d.n_expert, h)?;
+        }
+        for i in 0..d.n_expert.max(1) {
+            for n in ["gate", "up", "down"] {
+                self.ff_matrix(&format!("{p}.mlp"), n, i)?;
             }
         }
         Ok(())
@@ -564,13 +573,20 @@ impl Model {
         }
         Ok(y)
     }
-    fn attention(&self, l: usize, x: &[f32], kv: &mut Kv, pos: usize) -> Result<Vec<f32>> {
+    fn attention(
+        &self,
+        prefix: &str,
+        l: usize,
+        x: &[f32],
+        kv: &mut Kv,
+        pos: usize,
+    ) -> Result<Vec<f32>> {
         let d = &self.desc;
         let h = d.n_embd;
         let dim = d.head_dim;
         let qn = d.n_head * dim;
         let kn = d.n_head_kv * dim;
-        let p = format!("model.layers.{l}.self_attn");
+        let p = format!("{prefix}.self_attn");
         let project = |name: &str, x: &[f32], r, c| -> Result<Vec<f32>> {
             let path = format!("{p}.{name}_proj");
             let mut out = self.mul(self.matrix(&path, r, c)?, x);
@@ -649,6 +665,33 @@ impl Model {
         }
         project("o", &q, h, qn)
     }
+    fn layer(&self, p: &str, l: usize, x: &mut [f32], kv: &mut Kv, pos: usize) -> Result<()> {
+        let h = self.desc.n_embd;
+        let mut z = x.to_vec();
+        self.norm(&mut z, &format!("{p}.input_layernorm"), h)?;
+        let mut a = self.attention(p, l, &z, kv, pos)?;
+        if self.gemma() {
+            self.norm(&mut a, &format!("{p}.post_attention_layernorm"), h)?;
+        }
+        for (y, v) in x.iter_mut().zip(a) {
+            *y += v;
+        }
+        z.copy_from_slice(x);
+        let name = if self.gemma() {
+            "pre_feedforward"
+        } else {
+            "post_attention"
+        };
+        self.norm(&mut z, &format!("{p}.{name}_layernorm"), h)?;
+        let mut f = self.mlp(&format!("{p}.mlp"), &z)?;
+        if self.gemma() {
+            self.norm(&mut f, &format!("{p}.post_feedforward_layernorm"), h)?;
+        }
+        for (y, v) in x.iter_mut().zip(f) {
+            *y += v;
+        }
+        Ok(())
+    }
     pub fn forward(&self, cache: &mut Cache, tokens: &[u32]) -> Result<Vec<f32>> {
         self.run(cache, tokens, false)
     }
@@ -664,13 +707,19 @@ impl Model {
             return Err("foreign checkpoint KV".into());
         }
         let old = cache.pos;
-        let result = self.evaluate(cache, tokens, all);
+        let result = self.evaluate(cache, tokens, all, None);
         if result.is_err() {
             cache.pos = old;
         }
         result
     }
-    fn evaluate(&self, cache: &mut Cache, tokens: &[u32], all: bool) -> Result<Vec<f32>> {
+    fn evaluate(
+        &self,
+        cache: &mut Cache,
+        tokens: &[u32],
+        all: bool,
+        mut hidden: Option<&mut Vec<f32>>,
+    ) -> Result<Vec<f32>> {
         let d = &self.desc;
         let h = d.n_embd;
         if tokens.is_empty()
@@ -694,29 +743,10 @@ impl Model {
             }
             for (l, kv) in cache.layers.iter_mut().enumerate() {
                 let p = format!("model.layers.{l}");
-                let mut z = x.clone();
-                self.norm(&mut z, &format!("{p}.input_layernorm"), h)?;
-                let mut a = self.attention(l, &z, kv, cache.pos)?;
-                if self.gemma() {
-                    self.norm(&mut a, &format!("{p}.post_attention_layernorm"), h)?;
-                }
-                for (y, v) in x.iter_mut().zip(a) {
-                    *y += v;
-                }
-                z.copy_from_slice(&x);
-                let name = if self.gemma() {
-                    "pre_feedforward"
-                } else {
-                    "post_attention"
-                };
-                self.norm(&mut z, &format!("{p}.{name}_layernorm"), h)?;
-                let mut f = self.mlp(&format!("{p}.mlp"), &z)?;
-                if self.gemma() {
-                    self.norm(&mut f, &format!("{p}.post_feedforward_layernorm"), h)?;
-                }
-                for (y, v) in x.iter_mut().zip(f) {
-                    *y += v;
-                }
+                self.layer(&p, l, &mut x, kv, cache.pos)?;
+            }
+            if let Some(rows) = hidden.as_mut() {
+                rows.extend_from_slice(&x);
             }
             cache.pos += batch.len();
         }
