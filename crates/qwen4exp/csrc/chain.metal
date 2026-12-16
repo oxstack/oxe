@@ -53,23 +53,26 @@ kernel void hc_post(device float4 *res,device const float4 *y,device const float
 
 // Input history is stored as three consecutive values per channel.
 kernel void recurrent_conv(device const float *x,device const float4 *w,device const float *history,
-                           device float *q,device float *k,device float *v,constant uint &fresh,
+                           device float *q,device float *k,device float *v,
+#ifdef QWEN_STEP
+                           device const StepPath *paths,
+#else
+                           constant uint &fresh,
+#endif
                            uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     uint ch=p.x*128+lane*4;
-#ifdef QWEN_STEP
-    p.y+=3;
-#endif
     float4 out;
     for(uint j=0;j<4;++j) {
         float4 a;
         for(uint h=0;h<4;++h)
+#ifdef QWEN_STEP
+            a[h]=x[paths[p.y].tap(3,3-h)*8192+ch+j];
+#else
             a[h]=p.y+h<3 ? (fresh ? 0.f : history[(ch+j)*3+p.y+h]) : x[(p.y+h-3)*8192+ch+j];
+#endif
         float z=dot(a,w[ch+j]);
         out[j]=z*logistic(z);
     }
-#ifdef QWEN_STEP
-    p.y-=3;
-#endif
     if(p.x<32) {
         out*=rsqrt(square_sum(out)+1.e-6f);
         *(device float4 *)((p.x<16 ? q : k)+p.y*2048+ch%2048)=out;
@@ -194,6 +197,9 @@ kernel void tap_rows(device const float4 *res,device float4 *taps,constant uint4
 // All text coordinates have the same position. IMRoPE rotates the first
 // 64 channels as two 32-channel halves, leaving the rest unchanged.
 kernel void qsa_rope(device float *x,device const float *gamma,device float *y,
+#ifdef QWEN_STEP
+                     device const StepPath *paths,
+#endif
                      constant uint4 &shape,constant uint &base,uint2 p [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_simdgroup]]) {
     uint d=shape.x;
@@ -202,7 +208,12 @@ kernel void qsa_rope(device float *x,device const float *gamma,device float *y,
     float s=0;
     for(uint j=lane;j<d;j+=32) s+=x[j]*x[j];
     s=rsqrt(simd_sum(s)/float(d)+1.e-6f);
-    float angle=float(base+p.y*shape.w)*pow(1.e7f,-float(lane)/32.f);
+    uint pos=base+p.y*shape.w;
+#ifdef QWEN_STEP
+    if(shape.w==1) pos=base+paths[p.y].depth;
+    if(shape.w==0) pos=(base+paths[p.y].depth)&~3u;
+#endif
+    float angle=float(pos)*pow(1.e7f,-float(lane)/32.f);
     float a=x[lane]*s*gamma[lane],b=x[lane+32]*s*gamma[lane+32];
     y[lane]=a*cos(angle)-b*sin(angle);
     y[lane+32]=a*sin(angle)+b*cos(angle);

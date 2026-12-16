@@ -166,7 +166,8 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     PleView ple={a.ple_key,a.ple_value,a.ple_norm_key,a.ple_norm_query,a.ple_norm_conv,
                  a.ple_conv1d,c->p_l,nullptr,nullptr};
     StepIn in={base,rows,tokens,input.data(),input.data()+rows*2048,
-               m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.};
+               m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
+               ext ? ext->tree_parent : nullptr};
     StepOut out{};
     if(!fg_metal_step(c->step,layers.data(),ple,in,out)) return -3;
     if(!(c->stepWidths&(1u<<rows))) {
@@ -195,7 +196,8 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
         if(ext->logits_all) memcpy(ext->logits_all,out.logits,rows*N_VOCAB*4);
         auto &p=c->pend;
         p.gdn.clear(); p.gdn_layers.clear(); p.conv.clear();
-        p.two_bank=p.tree_mode=false;
+        p.two_bank=false;
+        p.tree_mode=in.parents!=nullptr;
         p.n=p.active_n=rows;
         p.p0=base;
         p.active=p.rewind_ok=c->stepVerify=true;
