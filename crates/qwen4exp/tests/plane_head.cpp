@@ -528,15 +528,15 @@ static void production() {
     for (auto &b : f.raw) b = rng();
     for (size_t j = 0; j < f.hi.size(); ++j) f.raw[j * 210 + 209] = 0x14;
     f.prepare();
-    vector<Activation> x(16 * nb);
-    const void *acts[16];
-    vector<float> scores(16 * n);
+    vector<Activation> x(25 * nb);
+    const void *acts[25];
+    vector<float> scores(25 * n);
     for (auto &a : x) {
         for (auto &v : a.qs) v = int8_t(rng());
         sums(a);
         a.d = -0.003f;
     }
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < 25; ++i) {
         acts[i] = &x[i * nb];
         f.exhaustive(&x[i * nb], scores.data() + i * n, 0, n);
     }
@@ -593,35 +593,35 @@ static void production() {
         for (int i = 0; i < n; ++i) insert(full, 2, {scores[i], first+i});
         for (int i = 0; i < 2; ++i)
             CHECK(best[i].id == full[i].id && same(best[i].score, full[i].score));
-        CHECK(!oxe_plane_topk(head, 0, rows, acts, 17, 1, best, nullptr, nullptr, 0));
+        CHECK(!oxe_plane_topk(head, 0, rows, acts, 26, 1, best, nullptr, nullptr, 0));
         // Exercise real concurrent partitions, including ties in the
         // zero prefix and watched rows below a published cutoff. Alternate
         // the query order to catch stale floors between batches.
-        for (int nl : {1, 8, 16, 2, 1}) {
-            const void *queries[16];
-            std::copy_n(acts, 16, queries);
-            if (nl != 2) std::reverse(queries, queries + 16);
-            vector<OxeHit> parts(8 * nl * 2);
+        for (auto [nl, rank] : {std::pair{1,2}, {8,8}, {16,16}, {2,32}, {25,64}, {1,2}}) {
+            const void *queries[25];
+            std::copy_n(acts, 25, queries);
+            if (nl != 2) std::reverse(queries, queries + 25);
+            vector<OxeHit> parts(8 * nl * rank);
             parallel(8, [&](int i) {
                 int begin = rows / 8 * i, end = begin + rows / 8;
                 OxeHit watched{NAN, begin};
                 int parent = nl - 1;
                 int count = i == 0 ? 1 : 0;
-                CHECK(oxe_plane_topk_global(head, begin, end, queries, nl, 2,
-                                             parts.data() + i * nl * 2, &watched, &parent, count));
+                CHECK(oxe_plane_topk_global(head, begin, end, queries, nl, rank,
+                                             parts.data() + i * nl * rank, &watched, &parent, count));
                 if (count) CHECK(watched.score == 0);
             });
             for (int j = 0; j < nl; ++j) {
-                Hit expected[2] = {{0, 0}, {0, 1}};
-                Hit merged[2] = {{-INFINITY, -1}, {-INFINITY, -1}};
+                vector<Hit> expected(rank), merged(rank, Hit{-INFINITY, -1});
+                for (int k = 0; k < rank; ++k) expected[k] = {0, k};
                 int lane = (static_cast<const Activation *>(queries[j]) - x.data()) / nb;
-                for (int i = 0; i < n; ++i) insert(expected, 2, {scores[lane * n + i], first + i});
+                for (int i = 0; i < n; ++i) insert(expected.data(), rank, {scores[lane * n + i], first + i});
                 for (int i = 0; i < 8; ++i)
-                    for (int k = 0; k < 2; ++k) {
-                        auto h = parts[(i * nl + j) * 2 + k];
-                        insert(merged, 2, {h.score, h.id});
+                    for (int k = 0; k < rank; ++k) {
+                        auto h = parts[(i * nl + j) * rank + k];
+                        insert(merged.data(), rank, {h.score, h.id});
                     }
-                CHECK(!std::memcmp(merged, expected, sizeof(merged)));
+                CHECK(!std::memcmp(merged.data(), expected.data(), rank * sizeof(Hit)));
             }
         }
         plane.finish();

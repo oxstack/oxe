@@ -21,6 +21,11 @@ pub trait Target {
     /// Evaluate `toks` at the current position; return one logit row per token (N_VOCAB each) and the pre-head
     /// residual `h` of every row (the head's input). Positions stay provisional until `commit`.
     fn verify(&mut self, toks: &[i32]) -> Result<Rows, String>;
+    /// Greedy drivers only consume the winning IDs and hidden states.
+    fn verify_greedy(&mut self, toks: &[i32]) -> Result<(Vec<i32>, Vec<Vec<f32>>), String> {
+        let rows = self.verify(toks)?;
+        Ok((rows.logits.iter().map(|r| argmax(r)).collect(), rows.h))
+    }
     /// Keep the first `m` (1..=n) positions of the last verify; roll back the rest.
     fn commit(&mut self, m: usize) -> Result<(), String>;
 }
@@ -173,18 +178,19 @@ impl MtpDriver {
         e.rewind()?;
         let mut toks = vec![t];
         toks.extend_from_slice(&drafts);
-        let rows = e.verify(&toks)?;
-        if rows.logits.len() != toks.len() || rows.h.len() != toks.len() {
+        let (ids, hidden) = e.verify_greedy(&toks)?;
+        if ids.len() != toks.len() || hidden.len() != toks.len() {
             return Err(format!(
                 "verify returned {} rows for {} tokens",
-                rows.logits.len(),
+                ids.len(),
                 toks.len()
             ));
         }
-        let (n_acc, bonus) = accept(&drafts, &rows.logits);
+        let n_acc = drafts.iter().zip(&ids).take_while(|(d, a)| d == a).count();
+        let bonus = ids[n_acc];
         e.commit(n_acc + 1)?;
         // the head catches up on the committed positions: inputs t, d_1..d_nacc with their trunk residuals
-        e.catch_up(&toks[..n_acc + 1], &rows.h[..n_acc + 1])?;
+        e.catch_up(&toks[..n_acc + 1], &hidden[..n_acc + 1])?;
         // stats + survival estimates
         let s = &mut self.stats;
         s.cycles += 1;

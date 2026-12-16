@@ -18,7 +18,7 @@ struct OxePlane {
     // One active batch per immutable mapping. A concurrent different
     // batch simply uses local thresholds. No keys survive the last user.
     mutable std::mutex lock;
-    mutable int users = 0, lanes = 0;
+    mutable int users = 0, lanes = 0, rank = 0;
     mutable Activation keys[max_lanes][8];
     mutable Threshold floors[max_lanes];
 };
@@ -28,14 +28,15 @@ class Batch {
     const OxePlane *owner = nullptr;
 
   public:
-    void join(const OxePlane *head, const Activation (*x)[8], Lane *lanes, int n) {
+    void join(const OxePlane *head, const Activation (*x)[8], Lane *lanes, int n, int k) {
         std::lock_guard<std::mutex> guard(head->lock);
         const size_t bytes = sizeof(*x) * n;
         if (!head->users) {
             head->lanes = n;
+            head->rank = k;
             std::memcpy(head->keys, x, bytes);
             for (int i = 0; i < n; ++i) head->floors[i].reset();
-        } else if (head->lanes != n || std::memcmp(head->keys, x, bytes)) {
+        } else if (head->rank != k || head->lanes != n || std::memcmp(head->keys, x, bytes)) {
             return;
         }
         ++head->users;
@@ -140,8 +141,13 @@ static bool topk(bool global, const OxePlane *head, int begin, int end, const vo
     if (next != nw) return false;
     Batch batch;
     Traffic traffic;
-    if (global && k == 2) {
-        batch.join(head, work->x, work->lanes, nl);
+    static const bool v2 = [] {
+        const char *v = std::getenv("OXE_PLANE_V2");
+        return v && !std::strcmp(v, "1");
+    }();
+    if (global && (k == 2 || (v2 && (k == 8 || k == 16 || k == 32 || k == 64))))
+        batch.join(head, work->x, work->lanes, nl, k);
+    if (global && k == 2 && !v2) {
         // Each lane refines its own survivors. Taking the union across
         // lanes would load and score many unrelated residuals.
         for (int i = 0; i < nl; ++i)

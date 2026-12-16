@@ -40,6 +40,8 @@ kernel_decls! {
         argmax_out: *mut i32,
         h_all: *mut f32,
     ) -> c_int;
+    fn fg_verify_topk(c:*mut FgCtx,tokens:*const i32,parents:*const i32,n:c_int,nth:c_int,k:c_int,winners:*mut i32,hidden:*mut f32)->c_int;
+    fn fg_verify_candidate_row(c:*const FgCtx,row:c_int,dst:*mut f32)->c_int;
     fn fg_verify_copy_row(c: *const FgCtx, row_idx: c_int, dst: *mut f32) -> c_int;
     fn fg_verify_tree(
         c: *mut FgCtx,
@@ -535,6 +537,53 @@ impl GraphCtx {
         } {
             0 => Ok(()),
             r => Err(format!("fg_verify_argmax: {r}")),
+        }
+    }
+    /// Provisional verification for unadjusted top-k sampling. Never use
+    /// candidate rows for full-vocabulary scoring or history-dependent penalties.
+    pub fn verify_topk(
+        &mut self,
+        tokens: &[i32],
+        parents: Option<&[i32]>,
+        threads: usize,
+        k: i32,
+        hidden: &mut [f32],
+    ) -> Result<[i32; MAX_VERIFY], String> {
+        let n = tokens.len();
+        if !(1..=MAX_VERIFY).contains(&n)
+            || parents.is_some_and(|p| p.len() != n)
+            || hidden.len() < n * self.h_dim()
+        {
+            return Err("invalid sampled verification shape".into());
+        }
+        let mut ids = [0; MAX_VERIFY];
+        // SAFETY: all buffers cover n rows, borrowed only for the synchronous graph call.
+        let rc = unsafe {
+            fg_verify_topk(
+                self.c,
+                tokens.as_ptr(),
+                parents.map_or(std::ptr::null(), <[i32]>::as_ptr),
+                n as c_int,
+                threads as c_int,
+                k,
+                ids.as_mut_ptr(),
+                hidden.as_mut_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!("fg_verify_topk: {rc}"));
+        }
+        Ok(ids)
+    }
+    /// Includes at least the exact top k, with omitted scores set to negative infinity.
+    pub fn verify_candidate_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
+        if row >= MAX_VERIFY || dst.len() < N_VOCAB {
+            return Err("invalid candidate buffer".into());
+        }
+        // SAFETY: C checks the last verify width and writes at most N_VOCAB floats.
+        match unsafe { fg_verify_candidate_row(self.c, row as c_int, dst.as_mut_ptr()) } {
+            0 => Ok(()),
+            rc => Err(format!("fg_verify_candidate_row: {rc}")),
         }
     }
     /// Copy one logit row (`0 <= row_idx < n`) from the last `verify` / `verify_argmax` output buffer.
