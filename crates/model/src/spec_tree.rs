@@ -159,6 +159,62 @@ impl Path {
     }
 }
 
+/// Only use Sparse or Dense for a genuine draw from the supplied normalized
+/// conditional law (unique IDs). Greedy drafts are always point masses.
+#[derive(Clone, Copy, Debug)]
+pub enum Proposal<'a> {
+    None,
+    Point { token: u32 },
+    Sparse { token: u32, probs: &'a [(u32, f64)] },
+    Dense { token: u32, probs: &'a [f64] },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub token: u32,
+    pub accepted: bool,
+}
+
+/// Verify against unique, nonnegative target weights with finite positive sum.
+/// Uniforms must be independent of the draft and in [0, 1).
+pub fn leviathan_verify(
+    target: impl Iterator<Item = (u32, f64)> + Clone,
+    proposal: Proposal<'_>,
+    mut uniform: impl FnMut() -> f64,
+) -> Decision {
+    match proposal {
+        Proposal::None | Proposal::Point { .. } => {
+            // Couple the acceptance and residual draws using the ordinary target
+            // CDF. The draft interval has length p_d. Conditional on missing it,
+            // every other interval has probability p_i / (1 - p_d). This keeps
+            // even seeded speculative runs aligned with serial target draws.
+            let total = target.clone().map(|(_, w)| w).sum();
+            let token = categorical(target, total, uniform());
+            Decision {
+                token,
+                accepted: matches!(proposal, Proposal::Point {token: d} if d == token),
+            }
+        }
+        Proposal::Sparse { token, probs } => verify_draw(
+            target,
+            Some(token),
+            |id| {
+                probs
+                    .iter()
+                    .find(|&&(t, _)| t == id)
+                    .map_or(0., |&(_, p)| p)
+            },
+            uniform,
+        ),
+        Proposal::Dense { token, probs } => verify_draw(
+            target,
+            Some(token),
+            |id| probs.get(id as usize).copied().unwrap_or_default(),
+            uniform,
+        ),
+    }
+}
+
 /// One Leviathan draw. Target entries must have unique token IDs and finite
 /// nonnegative weights with positive finite sum. For a stochastic proposal,
 /// supply a genuine draw and its normalized conditional PMF (zero off support).
@@ -172,6 +228,15 @@ pub fn leviathan(
     q: impl Fn(u32) -> f64,
     mut uniform: impl FnMut() -> f64,
 ) -> u32 {
+    verify_draw(target, draft, q, &mut uniform).token
+}
+
+fn verify_draw(
+    target: impl Iterator<Item = (u32, f64)> + Clone,
+    draft: Option<u32>,
+    q: impl Fn(u32) -> f64,
+    mut uniform: impl FnMut() -> f64,
+) -> Decision {
     let mut total = 0.0;
     let mut hit = 0.0;
     for (id, w) in target.clone() {
@@ -181,35 +246,39 @@ pub fn leviathan(
         }
     }
     assert!(total > 0.0 && total.is_finite());
-    let residual = |(id, w): (u32, f64)| {
-        let mass = if draft.is_some() {
-            (w - total * q(id)).max(0.0)
-        } else {
-            w
-        };
-        (id, mass)
-    };
-    let norm = if let Some(x) = draft {
-        let qx = q(x);
-        assert!(qx > 0.0 && qx <= 1.0);
-        if uniform() < (hit / total / qx).min(1.0) {
-            return x;
+    if let Some(token) = draft {
+        let qx = q(token);
+        if qx > 0.0 && qx <= 1.0 {
+            if uniform() < (hit / total / qx).min(1.0) {
+                return Decision {
+                    token,
+                    accepted: true,
+                };
+            }
+            // Sum positive differences directly, including for near-equal laws.
+            let residual = target
+                .clone()
+                .map(|(id, w)| (id, (w - total * q(id)).max(0.)));
+            let mass = residual.clone().map(|(_, w)| w).sum::<f64>();
+            if mass.is_finite() && mass > 0. {
+                return Decision {
+                    token: categorical(residual, mass, uniform()),
+                    accepted: false,
+                };
+            }
         }
-        // Sum positive differences directly, even for near-certain proposals.
-        let mass: f64 = target.clone().map(residual).map(|(_, w)| w).sum();
-        // With normalized q, zero residual means p == q. A rounded total
-        // can still put the ratio just below one for the last RNG bin.
-        if mass == 0.0 {
-            return x;
-        }
-        mass
-    } else {
-        total
-    };
-    let mut r = uniform() * norm;
+    }
+    Decision {
+        token: categorical(target, total, uniform()),
+        accepted: false,
+    }
+}
+
+fn categorical(weights: impl Iterator<Item = (u32, f64)>, total: f64, uniform: f64) -> u32 {
+    let mut r = uniform * total;
     let mut last = None;
-    for (id, w) in target.map(residual) {
-        if w > 0.0 {
+    for (id, w) in weights {
+        if w > 0. {
             if r < w {
                 return id;
             }
@@ -217,8 +286,7 @@ pub fn leviathan(
             r -= w;
         }
     }
-    // Rounding at the right endpoint must never select a zero-mass token.
-    last.expect("empty residual after rejection")
+    last.expect("empty categorical distribution")
 }
 
 #[cfg(test)]
@@ -302,14 +370,98 @@ mod tests {
 
     #[test]
     fn identical_laws_at_the_last_uniform_bin() {
-        let mut rng = [1.0 - f64::EPSILON / 2.0].into_iter();
+        let mut rng = [1.0 - f64::EPSILON / 2.0, 0.0].into_iter();
         let t = leviathan(
             (0..20).map(|id| (id, 0.05)),
             Some(7),
             |_| 0.05,
             || rng.next().unwrap(),
         );
-        assert_eq!(t, 7);
+        assert_eq!(t, 0); // rounded rejection with no residual falls back to p
+    }
+
+    #[test]
+    fn stochastic_laws_match_target_and_expected_acceptance() {
+        // Independent uniforms for proposal, acceptance and residual.
+        let mut state = 47_u64;
+        let mut uniform = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let p = [(0, 0.65), (1, 0.25), (2, 0.1), (3, 0.)];
+        for q in [
+            [0.1, 0., 0.4, 0.5],
+            [0.65 - 1e-9, 0.25 + 1e-9, 0.1, 0.],
+            [0., 0., 0., 1.],
+            [0.05, 0.85, 0.1, 0.],
+        ] {
+            let sparse: Vec<_> = q
+                .iter()
+                .enumerate()
+                .filter(|&(_, &x)| x > 0.)
+                .map(|(i, &x)| (i as u32, x))
+                .collect();
+            let overlap: f64 = p.iter().zip(q).map(|(&(_, pi), qi)| f64::min(pi, qi)).sum();
+            let mut counts = [[0_u32; 4]; 3];
+            let mut accepts = [0_u32; 3];
+            const N: u32 = 50_000;
+            for _ in 0..N {
+                let token = categorical(sparse.iter().copied(), 1., uniform());
+                for (i, proposal) in [
+                    Proposal::None,
+                    Proposal::Sparse {
+                        token,
+                        probs: &sparse,
+                    },
+                    Proposal::Dense { token, probs: &q },
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let d = leviathan_verify(p.into_iter(), proposal, &mut uniform);
+                    counts[i][d.token as usize] += 1;
+                    accepts[i] += u32::from(d.accepted);
+                    if d.accepted {
+                        assert_eq!(d.token, token);
+                    }
+                }
+            }
+            for (i, hist) in counts.iter().enumerate() {
+                let tv = hist
+                    .iter()
+                    .zip(p)
+                    .map(|(&n, (_, pi))| (f64::from(n) / f64::from(N) - pi).abs())
+                    .sum::<f64>()
+                    / 2.;
+                assert!(tv < 0.011, "q={q:?}, arm={i}, TV={tv}");
+                assert_eq!(hist[3], 0);
+                let expected = if i == 0 { 0. } else { overlap };
+                assert!((f64::from(accepts[i]) / f64::from(N) - expected).abs() < 0.011);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_draft_mass_falls_back_to_target() {
+        for q in [0., -1., f64::NAN] {
+            let d = leviathan_verify(
+                [(0, 1.), (1, 3.)].into_iter(),
+                Proposal::Dense {
+                    token: 0,
+                    probs: &[q, 1.],
+                },
+                || 0.5,
+            );
+            assert_eq!(
+                d,
+                Decision {
+                    token: 1,
+                    accepted: false
+                }
+            );
+        }
     }
 
     #[test]

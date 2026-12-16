@@ -82,6 +82,8 @@ pub fn batch_max_seqs_from_env() -> usize {
 fn eligible(gp: &GenParams) -> bool {
     (gp.fast_mode == FastMode::Strict
         || (model::engine::batch_npu_enabled() && gp.sampling.temperature == 0.0))
+        // Worker initializes prompt history for repetition penalties.
+        && gp.sampling.repetition_penalty == 1.0
         && !gp.ephemeral
         && !gp.snap_keep
         && gp.snap_at.is_none()
@@ -2385,7 +2387,7 @@ fn step_single_slot_fast<E: Engine>(
         }
     }
 
-    // A solo HTTP slot can use the same DSpark walk as Worker::gen_steps.
+    // A solo HTTP slot can use the same sampled walk as Worker::gen_steps.
     // Drain one burst before checking for joining peers so a new slot never
     // captures speculative KV or borrows the previous slot's sampler history.
     if slot.gp.sampling.temperature > 0.0
@@ -2394,7 +2396,7 @@ fn step_single_slot_fast<E: Engine>(
         && slot.gp.json_schema.is_none()
         && slot.thinking_budget.is_none()
         && !w.mtp_max_ctx.is_some_and(|m| pos0 >= m)
-        && downcast_oxe_mut(&mut w.engine).has_dspark_drafter()
+        && w.engine.spec_max_depth() > 0
     {
         let max = w.engine.spec_max_depth();
         let depth = slot

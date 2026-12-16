@@ -112,9 +112,19 @@ pub(crate) fn translate(b: &Json, count: bool) -> Result<Json, String> {
             .filter(|n| *n > 0)
             .ok_or("max_tokens must be a positive integer")?
             .into();
-        for key in ["temperature", "top_p", "top_k", "stream", "stop_sequences"] {
+        for key in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "repetition_penalty",
+            "stream",
+            "stop_sequences",
+        ] {
             if let Some(v) = b.get(key) {
                 let valid = match key {
+                    "repetition_penalty" => v
+                        .as_f64()
+                        .is_some_and(|x| (x as f32).is_finite() && (x as f32) > 0.),
                     "stream" => v.is_boolean(),
                     "top_k" => v.as_u64().is_some_and(|n| n <= i32::MAX as u64),
                     "stop_sequences" => v.as_array().is_some_and(|a| {
