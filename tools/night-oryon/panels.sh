@@ -7,10 +7,15 @@ src=crates/kernels-sys/csrc
 base="$d/base-archive"
 test -f "$base/liboxe_ggml_cpp.a"
 arch=-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme
-if [[ ${1:-} == sweep ]]; then
+if [[ ${1:-} == sweep || ${1:-} == elite ]]; then
 mkdir -p "$d/alt"
 cp "$src"/{oxe_shim.cpp,oxe_vl*.inc} "$d/alt/"
-git show e71461eda40000093c9227f09175dd5d035081d9:"$src/oxe_vl_q4k_asm.inc" > "$d/alt/oxe_vl_q4k_asm.inc"
+if [[ $1 == sweep ]]; then
+    git show e71461eda40000093c9227f09175dd5d035081d9:"$src/oxe_vl_q4k_asm.inc" > "$d/alt/oxe_vl_q4k_asm.inc"
+else
+    # Double the four-panel Q8 lookahead. Keep the same hint and line offsets.
+    sed -i 's/#536]/#1080]/g;s/#664]/#1208]/g;s/#544]/#1088]/g;s/#672]/#1216]/g' "$d/alt/oxe_vl_q80_asm.inc"
+fi
 sed -i 's/prfm pldl1strm/prfm pldl2keep/g' "$d/alt"/oxe_vl_q{3,5}k_asm.inc
 python3 -I - "$d"/alt/oxe_vl_q{4,6}k_asm.inc <<'PY'
 import re
