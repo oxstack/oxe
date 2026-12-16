@@ -1,0 +1,191 @@
+// Compile with -iquote pointing to the Flash build's generated step_source.h.
+// Report effective packed-weight throughput, including dispatch and reduction.
+// No claim about physical DRAM traffic or cache hit rates.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+
+int main() {
+    @autoreleasepool {
+        const char *src=
+#include "step_source.h"
+        R"metal(
+// Match the reference's 2048 -> 8192 shapes. Q4_0 and IQ4_NL are
+// comparison-only GGUF layouts. The other formats use resident unpack4.
+template<uint Q>
+kernel void lab_four(device const uchar *w,device const float4 *x,device float *out,
+                     constant uint3 &dims,uint row [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    float sums[8]={};
+    for(uint i=lane;i<512;i+=32) {
+        uint k=i*4;
+        float4 a;
+        if(Q==0 || Q==1) {
+            auto b=w+(row*64+k/32)*18;
+            float scale=*((device const half *)b);
+            constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+            for(uint r=0;r<4;++r) {
+                int code=(b[2+k%16+r]>>(k%32/16*4))&15;
+                a[r]=float(half(scale*(Q==0 ? code-8 : int(lut[code]))));
+            }
+        } else a=float4(unpack4(w,Q,row,k,2048));
+        for(uint t=0;t<dims.z;++t) sums[t]+=dot(a,x[t*512+i]);
+    }
+    for(uint t=0;t<dims.z;++t) {
+        float v=simd_sum(sums[t]);
+        if(!lane) out[t*8192+row]=v;
+    }
+}
+#define LAB(Q) template [[host_name("lab" #Q)]] kernel void lab_four<Q>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint,uint);
+LAB(0) LAB(1) LAB(4) LAB(5) LAB(6)
+#undef LAB
+
+// Comparison paths only. All three change step_mm arithmetic.
+// Four SIMD groups partition K and merge partial sums in local memory.
+kernel void split_k(device const uchar *w,device const float4 *x,device float *out,
+                    constant uint3 &dims,uint row [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float partial[4][8];
+    float sums[8]={};
+    for(uint i=tid;i<512;i+=128) {
+        float4 a=float4(unpack4(w,8,row,i*4,2048));
+        for(uint t=0;t<dims.z;++t) sums[t]+=dot(a,x[t*512+i]);
+    }
+    for(uint t=0;t<dims.z;++t) {
+        float v=simd_sum(sums[t]);
+        if(tid%32==0) partial[tid/32][t]=v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid<dims.z) out[tid*512+row]=partial[0][tid]+partial[1][tid]+partial[2][tid]+partial[3][tid];
+}
+// A single 16-row panel uses 8x8 SIMD matrices with half activations.
+kernel void short_panel(device const uchar *w,device const float *x,device float *y,
+                    constant uint3 &dims,uint2 p [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half a[2048],b[2048];
+    matrix_tile<1>(w,x,y,uint4(8,dims),p,tid,tid/2,a,b);
+}
+// Symmetric Q8 activation scaling per block of 32. Q8_0 weights
+// have no bias term, so the Q8_1 scaled sum is unnecessary.
+struct Activation { float scale; char4 codes[8]; };
+kernel void quantize(device const float *x,device Activation *out,
+                     uint block [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    float v=x[block*32+lane];
+    float d=simd_max(abs(v))/127.f;
+    if(!lane) out[block].scale=d;
+    ((device char *)out[block].codes)[lane]=d>0 ? char(rint(v/d)) : 0;
+}
+kernel void integer8(device const uchar *w,device const Activation *x,device float *out,
+                     constant uint3 &dims,uint row [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    float sums[8]={};
+    for(uint k=lane;k<64;k+=32) {
+        auto b=w+(row/4*64+k)*136;
+        float d=((device const half *)b)[row%4];
+        char4 codes[8];
+        for(uint i=0;i<8;++i) codes[i]=*(device const char4 *)(b+8+(i/2*4+row%4)*8+i%2*4);
+        for(uint t=0;t<dims.z;++t) {
+            auto a=x+t*64+k;
+            int4 dot4=0;
+            for(uint i=0;i<8;++i) dot4+=int4(codes[i])*int4(a->codes[i]);
+            sums[t]+=(d*a->scale)*float(dot4.x+dot4.y+dot4.z+dot4.w);
+        }
+    }
+    for(uint t=0;t<dims.z;++t) {
+        float v=simd_sum(sums[t]);
+        if(!lane) out[t*8192+row]=v;
+    }
+}
+)metal";
+        auto dev=MTLCreateSystemDefaultDevice();
+        auto queue=[dev newCommandQueue];
+        auto opt=[MTLCompileOptions new];
+        opt.mathMode=MTLMathModeSafe;
+        opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+        NSError *err=nil;
+        auto lib=[dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opt error:&err];
+        if(!lib) { NSLog(@"%@",err); return 1; }
+        auto alloc=[&](size_t n) {
+            auto b=[dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+            if(!b) abort();
+            memset(b.contents,0x21,n);
+            return b;
+        };
+        auto weights=alloc(420u<<20),x=alloc(2<<20),out=alloc(8<<20),tiles=alloc(27*8*4);
+        auto quant=alloc(8*64*36);
+        auto pack=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"quantize"] error:&err];
+        if(!pack) return 1;
+        for(unsigned i=0;i<8*2048;++i) static_cast<float *>(x.contents)[i]=float(int(i%127)-63)/64;
+        for(unsigned rows:{1,4,8}) {
+            for(NSString *kind in @[@"mm8",@"lab0",@"lab1",@"lab4",@"lab5",@"lab6",
+                                  @"short_panel",@"integer8",@"small",@"split_k",@"shared",@"mm6",@"expert4",@"expert23",@"expert5"]) {
+                bool routed=[kind hasPrefix:@"expert"],down=[kind isEqual:@"expert5"];
+                bool lab=[kind hasPrefix:@"lab"];
+                bool split=[kind isEqual:@"split_k"];
+                bool shared=[kind isEqual:@"shared"],small=split || [kind isEqual:@"small"],head=[kind isEqual:@"mm6"];
+                bool matrix=[kind isEqual:@"short_panel"],integer=[kind isEqual:@"integer8"];
+                NSString *name=lab || matrix || integer || split ? kind : routed ? [@"step_" stringByAppendingString:kind] :
+                    [NSString stringWithFormat:@"step_%@_%u",kind,rows];
+                auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
+                if(!pipe) { NSLog(@"%@",err); return 1; }
+                unsigned n=head ? 248320 : small || shared ? 512 : 8192;
+                unsigned dims[]={2048,n,rows,0};
+                unsigned channels=head ? 2 : small || shared ? 1 : rows<=4 ? 4 : 2;
+                unsigned gate=4096*([kind isEqual:@"expert23"] ? 140 : 144);
+                unsigned stride=routed ? (down ? 4096*176 : gate*2) : 0;
+                // Eight experts, each selected once by every input row.
+                for(unsigned i=0;i<8;++i) {
+                    auto tile=static_cast<unsigned *>(tiles.contents)+27*i;
+                    tile[0]=i*stride;
+                    tile[1]=rows;
+                    for(unsigned t=0;t<rows;++t) tile[2+t]=8*t+i;
+                }
+                unsigned bytes=routed ? stride*8 : head ? n*8*210 : n*64*34*(shared ? 2 : 1);
+                if(lab) {
+                    channels=1;
+                    unsigned block=[kind isEqual:@"lab6"] ? 210 : [kind isEqual:@"lab5"] ? 176 : 144;
+                    bytes=n*8*block;
+                }
+                unsigned copies=(420u<<20)/bytes;
+                std::array<double,7> ms;
+                for(int sample=-2;sample<7;++sample) {
+                    auto cmd=[queue commandBuffer];
+                    auto enc=[cmd computeCommandEncoder];
+                    [enc setComputePipelineState:pipe];
+                    for(unsigned i=0;i<copies;++i) {
+                        unsigned offset=i*bytes,j=0;
+                        if(integer) {
+                            [enc setComputePipelineState:pack];
+                            [enc setBuffer:x offset:0 atIndex:0];
+                            [enc setBuffer:quant offset:0 atIndex:1];
+                            [enc dispatchThreadgroups:MTLSizeMake(rows*64,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                            [enc setComputePipelineState:pipe];
+                        }
+                        [enc setBuffer:weights offset:offset atIndex:j++];
+                        if(shared) [enc setBuffer:weights offset:offset+bytes/2 atIndex:j++];
+                        [enc setBuffer:integer ? quant : x offset:0 atIndex:j++];
+                        [enc setBuffer:out offset:0 atIndex:j++];
+                        if(routed) {
+                            [enc setBuffer:tiles offset:0 atIndex:j++];
+                            [enc setBytes:&gate length:4 atIndex:j];
+                        } else if(shared) [enc setBytes:&rows length:4 atIndex:j];
+                        else [enc setBytes:dims length:16 atIndex:j];
+                        MTLSize grid=routed ? MTLSizeMake(down ? 1024 : 256,8,1) : MTLSizeMake(n/channels,1,1);
+                        if(matrix || integer) grid=MTLSizeMake(matrix ? n/64 : n,1,1);
+                        [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(matrix || split ? 128 : 32,1,1)];
+                    }
+                    [enc endEncoding];
+                    [cmd commit];
+                    [cmd waitUntilCompleted];
+                    if(cmd.status!=MTLCommandBufferStatusCompleted) return 2;
+                    if(sample>=0) ms[sample]=(cmd.GPUEndTime-cmd.GPUStartTime)*1000/copies;
+                }
+                std::sort(ms.begin(),ms.end());
+                printf("%u %s %u %.6f %.2f\n",rows,kind.UTF8String,bytes,ms[3],bytes/ms[3]/1e6);
+            }
+        }
+    }
+}
