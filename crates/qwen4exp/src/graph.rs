@@ -820,17 +820,8 @@ impl GraphModel {
                 let f = weights.files[*shard].file();
                 f.read_exact_at(dst, off)
                     .map_err(|e| format!("{}: {e}", t.name))?;
-                // Release the source file pages so dense weights aren't double-cached in RAM.
-                // SAFETY: advisory syscall on our fd.
                 #[cfg(target_os = "linux")]
-                unsafe {
-                    libc::posix_fadvise(
-                        f.as_raw_fd(),
-                        off as i64,
-                        n as i64,
-                        libc::POSIX_FADV_DONTNEED,
-                    );
-                }
+                gguf::advise_copied_range(f, off, n as u64);
                 if cfg!(target_arch = "aarch64") && t.shape.len() == 2 {
                     let k = ne[0] as usize;
                     let r = ne[1] as usize;

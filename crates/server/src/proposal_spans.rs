@@ -307,6 +307,31 @@ impl Trie {
     }
 }
 
+/// Shared prefix nodes already exist in the native backbone. Offer only
+/// the first novel edge, with its probability of being reached from root.
+pub(super) fn first_disagreement(
+    backbone: &[i32],
+    reach: &[f32],
+    parent: usize,
+    chain: &[u32],
+    conditional: f32,
+) -> Option<(i32, usize, f32)> {
+    for (parent, &id) in (parent..).zip(chain) {
+        if backbone.get(parent + 1).copied() != Some(id as i32) {
+            return Some((id as i32, parent, reach[parent] * conditional));
+        }
+    }
+    None
+}
+
+#[test]
+fn diverging_prefix_uses_parent_reach() {
+    assert_eq!(
+        first_disagreement(&[9, 2, 3, 4], &[1., 0.8, 0.5, 0.3], 1, &[3, 5], 0.5),
+        Some((5, 2, 0.25))
+    );
+    assert_eq!(first_disagreement(&[9, 2], &[1., 0.8], 0, &[2], 0.5), None);
+}
 #[cfg(test)]
 mod tests {
     use super::*;

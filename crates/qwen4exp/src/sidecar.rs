@@ -188,17 +188,8 @@ pub fn build(s: &Shards, lay: &Layout, out: &Path) -> Result<serde_json::Value, 
                 files[t.shard]
                     .read_exact_at(&mut src[i], off)
                     .map_err(|e| format!("{}: {e}", t.name))?;
-                // drop the source pages again (cgroup page cache)
-                // SAFETY: advisory syscall on our fd.
                 #[cfg(target_os = "linux")]
-                unsafe {
-                    libc::posix_fadvise(
-                        files[t.shard].as_raw_fd(),
-                        off as i64,
-                        src[i].len() as i64,
-                        libc::POSIX_FADV_DONTNEED,
-                    )
-                };
+                gguf::advise_copied_range(&files[t.shard], off, src[i].len() as u64);
             }
             // SAFETY: wbuf holds CHUNK * max_slot bytes.
             let dst = unsafe { std::slice::from_raw_parts_mut(wbuf.ptr, n * g.slot) };

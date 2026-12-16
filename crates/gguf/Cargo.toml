@@ -10,6 +10,9 @@ description = "Narrow GGUF reader (mmap, header, metadata, tensor table); port o
 memmap2.workspace = true
 sha2.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs", "param"] }
+
 [dev-dependencies]
 serde_json.workspace = true
 

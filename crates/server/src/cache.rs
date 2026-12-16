@@ -320,6 +320,20 @@ struct RadixMatch {
     pos: usize,
 }
 
+/// A non-mutating choice. Consume before changing the radix tree or engine.
+pub(crate) struct RamPlan {
+    live: usize,
+    live_snap: usize,
+    parked: Option<RadixMatch>,
+    pub(crate) restore_ms: f64,
+}
+
+impl RamPlan {
+    pub(crate) fn pos(&self) -> usize {
+        self.parked.map_or(self.live, |m| m.pos)
+    }
+}
+
 /// Unified 256-token-block radix tree for parked sessions with zero-copy `Arc<Vec<u8>>` CoW KV
 /// sharing, pinned anchors, LRU leaf eviction, and RAM<->NVMe `disk_ref` tiering.
 pub struct RadixPrefixCache<S> {
@@ -1572,6 +1586,23 @@ impl<S> PrefixCache<S> {
         self.radix.stats()
     }
 
+    /// Estimate CoW savings without cloning block hashes or formatting checksums.
+    pub(crate) fn shared_strict_rows(&self, blocks: &[(String, String)]) -> usize {
+        let cap = self
+            .strict_taint_pos()
+            .unwrap_or(self.tokens.len())
+            .min(self.tokens.len());
+        self.live_blocks
+            .iter()
+            .take(cap / RADIX_BLOCK)
+            .zip(blocks)
+            .take_while(|(live, (hash, check))| {
+                live.block_hash == *hash && u64::from_str_radix(check, 16).ok() == Some(live.check)
+            })
+            .count()
+            * RADIX_BLOCK
+    }
+
     /// Verified `(block_hash, checksum_16hex)` of currently live strict-clean blocks in the engine
     /// (`<= eng_n_past / 256` and `<= min(fast_taint_pos, prefill_taint_pos) / 256`), for `StateStore` delta-block CoW.
     pub fn live_blocks_hex(&self, eng_n_past: usize) -> Vec<(String, String)> {
@@ -1836,21 +1867,37 @@ impl<S> PrefixCache<S> {
         reuse: TaintReuse,
         align: impl FnOnce(usize) -> usize,
     ) -> Result<usize> {
-        self.clock += 1;
-        self.last_src = "none";
-        let skip_park = std::mem::take(&mut self.skip_park_once);
         if !use_cache || prompt.is_empty() {
+            self.clock += 1;
+            self.last_src = "none";
+            self.skip_park_once = false;
             self.reset(eng);
             return Ok(0);
         }
+        let plan = self.ram_plan(eng, prompt, reuse, align, None);
+        self.prepare_planned(eng, plan)
+    }
+
+    pub(crate) fn ram_plan<E: Engine<Snapshot = S>>(
+        &self,
+        eng: &E,
+        prompt: &[u32],
+        reuse: TaintReuse,
+        align: impl FnOnce(usize) -> usize,
+        pricing: Option<(f64, &[usize])>,
+    ) -> RamPlan {
         debug_assert_eq!(eng.n_past(), self.tokens.len());
         let lim = prompt.len() - 1;
         let lcp = common_prefix(&self.tokens, prompt);
         let taint_cap = taint_cap_for(self.fast_taint_pos, self.prefill_taint_pos, reuse);
         let limit = lcp.min(lim).min(taint_cap);
-        if limit > 0 && limit == self.tokens.len() {
-            self.last_src = "live";
-            return Ok(limit);
+        if limit > 0 && limit == self.tokens.len() && pricing.is_none() {
+            return RamPlan {
+                live: limit,
+                live_snap: limit,
+                parked: None,
+                restore_ms: 0.0,
+            };
         }
         let raw_live_snap = deepest(&self.snaps, limit);
         // Never restore a tiny `< 64`-token live checkpoint (e.g. a 1-token BOS overlap) after a
@@ -1863,7 +1910,9 @@ impl<S> PrefixCache<S> {
         // Never KV-truncate down to a tiny `< 64`-token shared chat header (e.g. 4 tokens after a
         // 2K+ prompt), which would drop sliding-window drafter BOS KV rows (`kv.start > limit`)
         // to save <0.1 ms; re-prefilling <64 tokens fresh keeps drafters 100% clean.
-        let live = if limit > live_snap && limit >= 64 && supports_exact_kv_truncate(eng) {
+        let live = if limit == self.tokens.len() {
+            limit
+        } else if limit > live_snap && limit >= 64 && supports_exact_kv_truncate(eng) {
             let pos = if limit < self.prompt_len {
                 align(limit).min(limit)
             } else {
@@ -1878,9 +1927,50 @@ impl<S> PrefixCache<S> {
             live_snap
         };
         let best_parked = self.radix.longest_match(prompt, lim, reuse);
+        let mut restore_ms = 0.0;
+        let parked = best_parked.filter(|m| m.pos > live).filter(|m| {
+            if let Some((ms_per_token, boundaries)) = pricing {
+                // Approximate a RAM copy at 20 GB/s. Decoded continuations keep
+                // depth priority because replaying them can change rounding.
+                let cost = m.pos as f64 * eng.kv_row_bytes() as f64 / 20e6;
+                if boundaries.binary_search(&m.pos).is_ok()
+                    && cost >= (m.pos - live) as f64 * ms_per_token
+                {
+                    return false;
+                }
+                restore_ms = cost;
+            }
+            true
+        });
+        RamPlan {
+            live,
+            live_snap,
+            parked,
+            restore_ms,
+        }
+    }
+
+    pub(crate) fn prepare_planned<E: Engine<Snapshot = S>>(
+        &mut self,
+        eng: &mut E,
+        plan: RamPlan,
+    ) -> Result<usize> {
+        self.clock += 1;
+        self.last_src = "none";
+        let skip_park = std::mem::take(&mut self.skip_park_once);
+        let RamPlan {
+            live,
+            live_snap,
+            parked,
+            ..
+        } = plan;
+        if live > 0 && live == self.tokens.len() && parked.is_none() {
+            self.last_src = "live";
+            return Ok(live);
+        }
         // Take the parked session (and zero-copy Arcs to its KV blocks) out first: parking the
         // live session may evict other sessions.
-        let from_parked = best_parked.filter(|m| m.pos > live).and_then(|m| {
+        let from_parked = parked.and_then(|m| {
             self.radix
                 .take_session(m.node_id, m.session_id)
                 .map(|t| (t, m.pos))

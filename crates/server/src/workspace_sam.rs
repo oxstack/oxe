@@ -36,7 +36,7 @@ pub const DEFAULT_MAX_SCOPES: usize = 8;
 pub const DEFAULT_SCOPE_KEY: &str = "__default__";
 
 /// Maximum trailing context window walked during a suffix query.
-pub const SAM_QUERY_WINDOW: usize = 64;
+pub const SAM_QUERY_WINDOW: usize = 128;
 
 /// Sentinel index for empty overflow chain / unset end position.
 const NONE_U32: u32 = u32::MAX;
@@ -113,6 +113,11 @@ impl WorkspaceSamScope {
             local_loopback: false,
             prior: None,
         }
+    }
+
+    #[cfg(feature = "flash")]
+    pub(crate) fn has_prior(&self) -> bool {
+        self.prior.is_some()
     }
 
     // A request can read only a named strict session's previous answer.
