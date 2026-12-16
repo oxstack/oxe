@@ -1,0 +1,884 @@
+{
+  "base": "828ec8e84fa1963107aeef551005ebb14af3c665",
+  "device": "Snapdragon X Plus, 8 cores, 32 GiB",
+  "platform": "Linux AArch64",
+  "compiler": "GCC 16.1.1",
+  "method": "CPU 7, user cycles via perf_event_open, CLOCK_MONOTONIC_RAW, 3 runs of 15 rotating trials after warmup. Each pair is median cycles/unit and logical GB/s.",
+  "benchmarks": {
+    "q2k": {
+      "main": {
+        "median": [
+          26.6129,
+          41.5635
+        ],
+        "runs": [
+          [
+            26.5744,
+            41.5836
+          ],
+          [
+            26.6129,
+            41.5635
+          ],
+          [
+            26.613,
+            41.5453
+          ]
+        ]
+      },
+      "lab": {
+        "median": [
+          25.165,
+          43.9404
+        ],
+        "runs": [
+          [
+            25.164,
+            43.9404
+          ],
+          [
+            25.165,
+            43.9537
+          ],
+          [
+            25.1856,
+            43.8193
+          ]
+        ]
+      }
+    },
+    "routed1": {
+      "main": {
+        "median": [
+          12.3219,
+          20.5027
+        ],
+        "runs": [
+          [
+            12.3219,
+            20.5027
+          ],
+          [
+            12.3205,
+            20.5464
+          ],
+          [
+            12.3316,
+            20.4978
+          ]
+        ]
+      },
+      "branch": {
+        "median": [
+          8.3065,
+          30.4247
+        ],
+        "runs": [
+          [
+            8.3065,
+            30.4204
+          ],
+          [
+            8.3033,
+            30.4247
+          ],
+          [
+            8.3133,
+            30.429
+          ]
+        ]
+      }
+    },
+    "routed2": {
+      "main": {
+        "median": [
+          15.6179,
+          28.9825
+        ],
+        "runs": [
+          [
+            15.6179,
+            28.9836
+          ],
+          [
+            15.6185,
+            28.9749
+          ],
+          [
+            15.6179,
+            28.9825
+          ]
+        ]
+      },
+      "branch": {
+        "median": [
+          12.3249,
+          36.7785
+        ],
+        "runs": [
+          [
+            12.3249,
+            36.728
+          ],
+          [
+            12.325,
+            36.7785
+          ],
+          [
+            12.3241,
+            36.7855
+          ]
+        ]
+      }
+    },
+    "routed3": {
+      "main": {
+        "median": [
+          19.6655,
+          33.2074
+        ],
+        "runs": [
+          [
+            19.6626,
+            33.1719
+          ],
+          [
+            19.6664,
+            33.2074
+          ],
+          [
+            19.6655,
+            33.2183
+          ]
+        ]
+      },
+      "branch": {
+        "median": [
+          16.3606,
+          39.8987
+        ],
+        "runs": [
+          [
+            16.3608,
+            39.8845
+          ],
+          [
+            16.3606,
+            39.9415
+          ],
+          [
+            16.3605,
+            39.8987
+          ]
+        ]
+      }
+    },
+    "routed4": {
+      "main": {
+        "median": [
+          22.8268,
+          37.3935
+        ],
+        "runs": [
+          [
+            22.8222,
+            37.3983
+          ],
+          [
+            22.8268,
+            37.3935
+          ],
+          [
+            22.8311,
+            37.381
+          ]
+        ]
+      },
+      "branch": {
+        "median": [
+          20.3912,
+          41.8457
+        ],
+        "runs": [
+          [
+            20.3912,
+            41.8457
+          ],
+          [
+            20.3915,
+            41.8372
+          ],
+          [
+            20.3899,
+            41.8492
+          ]
+        ]
+      }
+    },
+    "routed5": {
+      "main": {
+        "median": [
+          27.012,
+          38.9805
+        ],
+        "runs": [
+          [
+            27.012,
+            38.9906
+          ],
+          [
+            27.0157,
+            38.9805
+          ],
+          [
+            27.0103,
+            38.9712
+          ]
+        ]
+      },
+      "branch": {
+        "median": [
+          24.4095,
+          43.1814
+        ],
+        "runs": [
+          [
+            24.4095,
+            43.1814
+          ],
+          [
+            24.4097,
+            43.1886
+          ],
+          [
+            24.4093,
+            43.1008
+          ]
+        ]
+      }
+    },
+    "routed6": {
+      "main": {
+        "median": [
+          30.5737,
+          40.9951
+        ],
+        "runs": [
+          [
+            30.5737,
+            41.0281
+          ],
+          [
+            30.5632,
+            40.9951
+          ],
+          [
+            30.6051,
+            40.9552
+          ]
+        ]
+      },
+      "branch": {
+        "median": [
+          28.4347,
+          44.0698
+        ],
+        "runs": [
+          [
+            28.4368,
+            44.0698
+          ],
+          [
+            28.4335,
+            44.0825
+          ],
+          [
+            28.4347,
+            44.0417
+          ]
+        ]
+      }
+    },
+    "routed7": {
+      "main": {
+        "median": [
+          34.586,
+          41.9969
+        ],
+        "runs": [
+          [
+            34.5407,
+            42.1064
+          ],
+          [
+            34.586,
+            41.9969
+          ],
+          [
+            34.6054,
+            41.9855
+          ]
+        ]
+      },
+      "branch": {
+        "median": [
+          32.4837,
+          44.7634
+        ],
+        "runs": [
+          [
+            32.4882,
+            44.7578
+          ],
+          [
+            32.4814,
+            44.7674
+          ],
+          [
+            32.4837,
+            44.7634
+          ]
+        ]
+      }
+    },
+    "routed8": {
+      "main": {
+        "median": [
+          38.3696,
+          43.0906
+        ],
+        "runs": [
+          [
+            38.4471,
+            43.0159
+          ],
+          [
+            38.3213,
+            43.1425
+          ],
+          [
+            38.3696,
+            43.0906
+          ]
+        ]
+      },
+      "branch": {
+        "median": [
+          36.5268,
+          45.2894
+        ],
+        "runs": [
+          [
+            36.5294,
+            45.2894
+          ],
+          [
+            36.5253,
+            45.2741
+          ],
+          [
+            36.5268,
+            45.3061
+          ]
+        ]
+      }
+    },
+    "wy": {
+      "graph_flags": {
+        "median": [
+          30046.7266,
+          10.4431
+        ],
+        "runs": [
+          [
+            30025.625,
+            10.4394
+          ],
+          [
+            30048.9766,
+            10.4431
+          ],
+          [
+            30046.7266,
+            10.4531
+          ]
+        ]
+      },
+      "lab": {
+        "median": [
+          23185.0078,
+          13.5344
+        ],
+        "runs": [
+          [
+            23185.0078,
+            13.5344
+          ],
+          [
+            23177.9141,
+            13.5351
+          ],
+          [
+            23284.5547,
+            13.4724
+          ]
+        ]
+      },
+      "fused_experiment": {
+        "median": [
+          23065.375,
+          13.599
+        ],
+        "runs": [
+          [
+            23041.3516,
+            13.6174
+          ],
+          [
+            23113.5703,
+            13.5603
+          ],
+          [
+            23065.375,
+            13.599
+          ]
+        ]
+      }
+    }
+  },
+  "gdn_probe": {
+    "head1_calls": 30,
+    "layers": 30,
+    "head_cycles": 660232.5,
+    "wy_cycles_per_head": 101531.0,
+    "head0_full_solves": 50,
+    "strides_bytes": [
+      32768
+    ],
+    "lab_differences": 25,
+    "fused_differences": 0,
+    "verify_calls": 600,
+    "verify_widths": [
+      1,
+      2,
+      3,
+      4
+    ]
+  },
+  "controls": {
+    "mini": {
+      "main": {
+        "idle_ticks": 1,
+        "VmHWM": 976396,
+        "VmRSS": 871036,
+        "VmSwap": 0,
+        "prompt_n": 144,
+        "prompt_per_second": 1181.0096502348886,
+        "predicted_n": 32,
+        "predicted_per_second": 301.3733091968473,
+        "mode": "strict",
+        "cache_n": 0,
+        "draft_n": 18,
+        "draft_n_accepted": 18,
+        "runs": [
+          {
+            "idle_ticks": 0,
+            "VmHWM": 898768,
+            "VmRSS": 870336,
+            "VmSwap": 0,
+            "prompt_n": 144,
+            "prompt_per_second": 1181.0096502348886,
+            "predicted_n": 32,
+            "predicted_per_second": 301.3733091968473,
+            "mode": "strict",
+            "cache_n": 0,
+            "draft_n": 18,
+            "draft_n_accepted": 18
+          },
+          {
+            "idle_ticks": 0,
+            "VmHWM": 923368,
+            "VmRSS": 869292,
+            "VmSwap": 0,
+            "prompt_n": 144,
+            "prompt_per_second": 1176.5660208125378,
+            "predicted_n": 32,
+            "predicted_per_second": 269.40187244740673,
+            "mode": "strict",
+            "cache_n": 0,
+            "draft_n": 18,
+            "draft_n_accepted": 18
+          },
+          {
+            "idle_ticks": 1,
+            "VmHWM": 976396,
+            "VmRSS": 871036,
+            "VmSwap": 0,
+            "prompt_n": 144,
+            "prompt_per_second": 1197.1941659630866,
+            "predicted_n": 32,
+            "predicted_per_second": 301.37823941933755,
+            "mode": "strict",
+            "cache_n": 0,
+            "draft_n": 18,
+            "draft_n_accepted": 18
+          }
+        ]
+      },
+      "branch": {
+        "idle_ticks": 0,
+        "VmHWM": 992308,
+        "VmRSS": 870400,
+        "VmSwap": 0,
+        "prompt_n": 144,
+        "prompt_per_second": 1183.1787088568913,
+        "predicted_n": 32,
+        "predicted_per_second": 217.71141852099475,
+        "mode": "strict",
+        "cache_n": 0,
+        "draft_n": 18,
+        "draft_n_accepted": 18,
+        "runs": [
+          {
+            "idle_ticks": 0,
+            "VmHWM": 992308,
+            "VmRSS": 870400,
+            "VmSwap": 0,
+            "prompt_n": 144,
+            "prompt_per_second": 1183.1787088568913,
+            "predicted_n": 32,
+            "predicted_per_second": 209.3774452177655,
+            "mode": "strict",
+            "cache_n": 0,
+            "draft_n": 18,
+            "draft_n_accepted": 18
+          },
+          {
+            "idle_ticks": 0,
+            "VmHWM": 893556,
+            "VmRSS": 869768,
+            "VmSwap": 0,
+            "prompt_n": 144,
+            "prompt_per_second": 1180.7501902893728,
+            "predicted_n": 32,
+            "predicted_per_second": 301.5704535820355,
+            "mode": "strict",
+            "cache_n": 0,
+            "draft_n": 18,
+            "draft_n_accepted": 18
+          },
+          {
+            "idle_ticks": 0,
+            "VmHWM": 890548,
+            "VmRSS": 869940,
+            "VmSwap": 0,
+            "prompt_n": 144,
+            "prompt_per_second": 1195.417546149468,
+            "predicted_n": 32,
+            "predicted_per_second": 217.71141852099475,
+            "mode": "strict",
+            "cache_n": 0,
+            "draft_n": 18,
+            "draft_n_accepted": 18
+          }
+        ]
+      },
+      "token_ids": [
+        29486,
+        16903,
+        28571,
+        37514,
+        27604,
+        45987,
+        6782,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947
+      ],
+      "model": "MiniCPM5-1B Q4_K_M"
+    },
+    "qwen": {
+      "main": {
+        "idle_ticks": 0,
+        "VmHWM": 8566076,
+        "VmRSS": 8566076,
+        "VmSwap": 0,
+        "prompt_n": 145,
+        "prompt_per_second": 28.19789883430734,
+        "predicted_n": 32,
+        "predicted_per_second": 11.355882453377067,
+        "mode": "strict",
+        "cache_n": 0,
+        "draft_n": 25,
+        "draft_n_accepted": 15
+      },
+      "branch": {
+        "idle_ticks": 0,
+        "VmHWM": 8550984,
+        "VmRSS": 8550960,
+        "VmSwap": 0,
+        "prompt_n": 145,
+        "prompt_per_second": 26.389551080326953,
+        "predicted_n": 32,
+        "predicted_per_second": 11.100793470910688,
+        "mode": "strict",
+        "cache_n": 0,
+        "draft_n": 23,
+        "draft_n_accepted": 13
+      },
+      "probe": {
+        "idle_ticks": 0,
+        "VmHWM": 8577096,
+        "VmRSS": 8576268,
+        "VmSwap": 0,
+        "prompt_n": 145,
+        "prompt_per_second": 19.063278083759084,
+        "predicted_n": 32,
+        "predicted_per_second": 8.611917092881455,
+        "mode": "strict",
+        "cache_n": 0,
+        "draft_n": 26,
+        "draft_n_accepted": 12
+      },
+      "token_ids": [
+        60163,
+        35442,
+        56091,
+        78592,
+        59942,
+        90600,
+        16570,
+        198,
+        9771,
+        1002,
+        28279,
+        58614,
+        60163,
+        35442,
+        56091,
+        78592,
+        59942,
+        90600,
+        16570,
+        198,
+        9771,
+        1002,
+        28279,
+        58614,
+        60163,
+        35442,
+        56091,
+        78592,
+        59942,
+        90600,
+        16570,
+        198
+      ],
+      "model": "Qwen4-35B-A3B UD-IQ2_M MTP depth 2"
+    },
+    "mini_plain": {
+      "model": "MiniCPM5-1B Q4_K_M",
+      "idle_seconds": 10,
+      "speculative": false,
+      "token_ids": [
+        29486,
+        16903,
+        28571,
+        37514,
+        27604,
+        45987,
+        6782,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423,
+        220,
+        665,
+        947,
+        1688,
+        2421,
+        3772,
+        4069,
+        7723,
+        5812,
+        11103,
+        4423
+      ],
+      "main": {
+        "idle_ticks": 0,
+        "VmHWM": 922104,
+        "VmRSS": 868176,
+        "VmSwap": 0,
+        "mode": "strict",
+        "prompt_n": 144,
+        "predicted_n": 128,
+        "prompt_per_second": 1183.409953375127,
+        "predicted_per_second": 159.22135344638698,
+        "draft_n": 0
+      },
+      "branch": {
+        "idle_ticks": 0,
+        "VmHWM": 930896,
+        "VmRSS": 869280,
+        "VmSwap": 0,
+        "mode": "strict",
+        "prompt_n": 144,
+        "predicted_n": 128,
+        "prompt_per_second": 1178.2079154871462,
+        "predicted_per_second": 160.22455391118376,
+        "draft_n": 0
+      }
+    }
+  },
+  "decisions": {
+    "routed1_to_8": "promoted, zero mismatches in 512 eight-row calls per lane count",
+    "q2k": "retain C++, 0 of 16384 rows differed, savings below 10%",
+    "wy": "retain C++, lab differed on 1024 of 1024 contiguous solves, fused matched but no eligible real layout"
+  },
+  "control_settings": {
+    "temperature": 0,
+    "context": 2048,
+    "ubatch": 256,
+    "cpu_only": true,
+    "prewarm": false,
+    "swap_limit_bytes": 0,
+    "memory_limit_GiB": 12,
+    "idle_seconds": 5,
+    "settle_seconds": 5,
+    "memory_units": "KiB",
+    "mini_order": [
+      "main,branch",
+      "branch,main",
+      "main,branch"
+    ],
+    "mini_summary": "median rates and maximum memory, swap and idle ticks"
+  }
+}

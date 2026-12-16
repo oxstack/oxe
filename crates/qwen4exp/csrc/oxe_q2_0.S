@@ -1,4 +1,4 @@
-// Lab only, same parameters as fg_q2_rows. Fixed positive rows and k,
+// Same parameters as fg_q2_rows. Fixed positive rows and k,
 // Q2_0 only, exactly T lanes. Each lane consumes two consecutive Q8_0
 // blocks. Preserve the two scalar FMADDs in order, including their rounding.
 .text
@@ -46,9 +46,10 @@
 .endm
 .macro routed n
 .p2align 5
-.global routed_\n
-.type routed_\n,%function
-routed_\n:
+.global fg_q2_0_\n
+.hidden fg_q2_0_\n
+.type fg_q2_0_\n,%function
+fg_q2_0_\n:
     fmov x8,d8
     fmov x9,d9
     adr x0,.Lindices
@@ -97,9 +98,9 @@ routed_\n:
     fmov d9,x9
     fmov d8,x8
     ret
-.size routed_\n,.-routed_\n
+.size fg_q2_0_\n,.-fg_q2_0_\n
 .endm
-.irp count,1,2,3,4,8
+.irp count,1,2,3,4,5,6,7,8
 routed \count
 .endr
 .p2align 4
