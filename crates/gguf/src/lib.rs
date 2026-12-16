@@ -573,13 +573,23 @@ impl Gguf {
     /// process (the page cache keeps them until [`Gguf::drop_cache`]); page-aligned inward.
     pub fn release_range(&self, t: &TensorInfo, off: usize, len: usize) {
         #[cfg(target_os = "macos")]
-        const PAGE: usize = 16384;
+        let page = 16384;
         #[cfg(not(target_os = "macos"))]
-        const PAGE: usize = 4096;
-        let start =
-            self.mmap.as_ptr() as usize + (self.header.data_offset + t.offset) as usize + off;
-        let a = start.div_ceil(PAGE) * PAGE;
-        let b = (start + len) / PAGE * PAGE;
+        let page = rustix::param::page_size();
+        let Some(start) = self
+            .header
+            .data_offset
+            .checked_add(t.offset)
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_add(off))
+        else {
+            return;
+        };
+        let Some(end) = start.checked_add(len).filter(|&n| n <= self.mmap.len()) else {
+            return;
+        };
+        let a = self.mmap.as_ptr() as usize + start.div_ceil(page) * page;
+        let b = self.mmap.as_ptr() as usize + end / page * page;
         if b > a {
             // SAFETY: advisory on pages of our own read-only mapping; nothing keeps references
             // into them across this call (the caller has finished reading the range).
@@ -596,24 +606,53 @@ impl Gguf {
     }
     #[cfg(target_os = "linux")]
     pub fn drop_cache(&self, t: &TensorInfo) {
-        use std::os::unix::io::AsRawFd;
-        let start = (self.header.data_offset + t.offset) as i64;
-        // SAFETY: plain advisory syscall on our own fd.
-        unsafe {
-            libc_fadvise(self.file.as_raw_fd(), start, t.bytes() as i64);
+        if let Some(start) = self.header.data_offset.checked_add(t.offset) {
+            advise_copied_range(&self.file, start, t.bytes());
         }
     }
 }
 
 extern "C" {
-    #[cfg(target_os = "linux")]
-    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
     fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
 }
+
 #[cfg(target_os = "linux")]
-unsafe fn libc_fadvise(fd: i32, off: i64, len: i64) {
-    const POSIX_FADV_DONTNEED: i32 = 4;
-    posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED);
+fn whole_pages(off: u64, len: u64, page: u64) -> Option<std::ops::Range<u64>> {
+    let end = off.checked_add(len).filter(|&n| n <= i64::MAX as u64)? / page * page;
+    let start = off.div_ceil(page) * page;
+    (start < end).then_some(start..end)
+}
+
+/// Best effort for completed, read-only copies only. Keep boundary pages
+/// shared with adjacent tensors and never pass a zero (through EOF) length.
+#[cfg(target_os = "linux")]
+pub fn advise_copied_range(file: &File, off: u64, len: u64) {
+    use rustix::fs::{fadvise, Advice};
+    let Some(mut range) = whole_pages(off, len, rustix::param::page_size() as u64) else {
+        return;
+    };
+    while range.start < range.end {
+        let n = (range.end - range.start).min(64 << 20);
+        let _ = fadvise(
+            file,
+            range.start,
+            std::num::NonZeroU64::new(n),
+            Advice::DontNeed,
+        );
+        range.start += n;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn copied_pages_keep_neighbours() {
+    for p in [4096, 16384, 65536] {
+        assert_eq!(whole_pages(1, 3 * p, p), Some(p..3 * p));
+        assert_eq!(whole_pages(p, p, p), Some(p..2 * p));
+        assert_eq!(whole_pages(1, p, p), None);
+        assert_eq!(whole_pages(p, 0, p), None);
+        assert_eq!(whole_pages(u64::MAX, p, p), None);
+    }
 }
 
 #[cfg(test)]

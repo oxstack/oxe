@@ -16,6 +16,7 @@
 //!        groups for hybrid HMX/CPU. Per-expert work stealing uses 8x4 SMMLA
 //!        tiles (`pf_expert_{iq2s,iq3,iq3s}_rows`) for gate, up, AND down.
 
+mod admission;
 mod residency;
 mod vault;
 
@@ -422,7 +423,7 @@ fn plan_w4a8_pre_arena_budgets(
     let min_budget = (2u64 << 30).min(total_sidecar_bytes);
     let min_cpu_arena = ((32usize * sum_slot) as u64).max(min_budget);
     if !any_layer_w4a8 || n_w4a8_layers == 0 {
-        let budget = free_for_experts.clamp(min_budget, total_sidecar_bytes);
+        let budget = free_for_experts.min(total_sidecar_bytes);
         let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
         return (0, quota, quota * sum_slot);
     }
@@ -437,7 +438,7 @@ fn plan_w4a8_pre_arena_budgets(
     } else {
         free_for_experts.saturating_sub(w4a8_alloc_bytes)
     };
-    let budget = cpu_pool.clamp(min_budget, total_sidecar_bytes);
+    let budget = cpu_pool.min(total_sidecar_bytes);
     let quota = ((budget as usize) / sum_slot).clamp(32, EXPERTS);
     (bank_budget, quota, quota * sum_slot)
 }
@@ -998,11 +999,38 @@ struct LayerPool {
     warm_cursor: usize,
     all_warm: bool,
     predict: bool,
+    staging_limit: usize,
+    // Track partial-residency lookahead by expert, so hot-tier slot swaps
+    // preserve attribution. Only the pool owner touches these counters.
+    speculative: [bool; EXPERTS],
+    traffic: PrefetchBytes,
     verify_stamp: Option<u64>,
     vault: Option<Box<vault::Vault>>,
 }
 
+#[derive(Default)]
+struct PrefetchBytes {
+    demand: u64,
+    issued: u64,
+    useful: u64,
+    late: u64,
+    wasted: u64,
+}
+
 impl LayerPool {
+    // A promoted in-flight read still stalls demand. Count it separately
+    // from ready hits, including when the same expert is reused repeatedly.
+    fn resolve_prediction(&mut self, e: usize, state: u8) {
+        if std::mem::take(&mut self.speculative[e]) {
+            let counter = match state {
+                READY => &mut self.traffic.useful,
+                PENDING => &mut self.traffic.late,
+                _ => &mut self.traffic.wasted,
+            };
+            *counter += self.slot as u64;
+        }
+    }
+
     #[cfg(test)]
     fn new(slot: usize, n: usize, base: *mut u8) -> Self {
         Self::new_tiered(slot, n, base, 0, None)
@@ -1067,6 +1095,9 @@ impl LayerPool {
             warm_cursor: 0,
             all_warm: false,
             predict: true,
+            staging_limit: admission::staging(n),
+            speculative: [false; EXPERTS],
+            traffic: PrefetchBytes::default(),
             verify_stamp: None,
             vault: None,
         }
@@ -1306,6 +1337,7 @@ impl LayerPool {
                 if old >= 0 {
                     let ou = old as usize;
                     if self.map[ou] == s as i32 {
+                        self.resolve_prediction(ou, EMPTY);
                         self.map[ou] = -1;
                     }
                     self.cnt[ou] = 0;
@@ -1460,10 +1492,20 @@ impl LayerPool {
         let Some(s) = target else {
             return false;
         };
+        if self.n < EXPERTS {
+            let outstanding =
+                self.traffic.issued - self.traffic.useful - self.traffic.late - self.traffic.wasted;
+            if outstanding >= (self.staging_limit * self.slot) as u64 {
+                return false;
+            }
+            self.speculative[e] = true;
+            self.traffic.issued += self.slot as u64;
+        }
         let old = self.owner[s];
         if old >= 0 {
             let ou = old as usize;
             if self.map[ou] == s as i32 {
+                self.resolve_prediction(ou, EMPTY);
                 self.map[ou] = -1;
             }
         }
@@ -1679,6 +1721,11 @@ impl LayerPool {
         } else if is_demand && bypass {
             self.tick += 1;
         }
+        // Both scheduled waves contain known routed experts, even when
+        // wave two uses the lower-priority Prefetch queue.
+        if self.n < EXPERTS {
+            self.traffic.demand += self.slot as u64;
+        }
         let s_cur = self.map[e];
         if s_cur >= 0 {
             let s = s_cur as usize;
@@ -1687,6 +1734,7 @@ impl LayerPool {
                 self.last[s] = self.tick;
             }
             let st = self.state[s].load(Acquire);
+            self.resolve_prediction(e, st);
             if st == READY {
                 return self.make_entry(s);
             }
@@ -1905,6 +1953,7 @@ impl LayerPool {
                     });
                 }
             }
+            self.resolve_prediction(old as usize, EMPTY);
             self.map[old as usize] = -1;
         }
         self.owner[victim] = e as i32;
@@ -2165,7 +2214,9 @@ impl SpecPrefetcher {
             return 0;
         }
         let in_backoff = self.backoff_countdown > 0;
-        let budget = self.budget_for_layer(nt_eff, cur_misses, np);
+        let budget = self
+            .budget_for_layer(nt_eff, cur_misses, np)
+            .min(np.staging_limit);
         if budget == 0 {
             return 0;
         }
@@ -2584,93 +2635,26 @@ impl Drop for Qwen4Experts {
         if let Some(h) = self.io_thread.take() {
             let _ = h.join();
         }
+        let mut total = PrefetchBytes::default();
+        for p in self.pools.get_mut() {
+            let t = &p.traffic;
+            total.demand += t.demand;
+            total.issued += t.issued;
+            total.useful += t.useful;
+            total.late += t.late;
+            // Unclaimed predictions are discarded on shutdown.
+            total.wasted +=
+                t.wasted + p.speculative.iter().filter(|&&b| b).count() as u64 * p.slot as u64;
+        }
+        if total.demand > 0 {
+            eprintln!(
+                "qwen4-r4: streaming bytes demand={} speculative={} useful={} late={} wasted={}",
+                total.demand, total.issued, total.useful, total.late, total.wasted
+            );
+        }
         // SAFETY: owned fd opened by open_direct / File::open.
         unsafe { libc::close(self.sidecar_fd) };
     }
-}
-
-struct MemInfo {
-    total: u64,
-    avail: u64,
-    swap_free: u64,
-    anon_total: u64,
-}
-
-#[cfg(target_os = "macos")]
-fn read_meminfo() -> MemInfo {
-    MemInfo {
-        total: sched::physical_memory().unwrap_or(0),
-        avail: sched::available_memory().unwrap_or(0),
-        swap_free: 0,
-        anon_total: 0,
-    }
-}
-#[cfg(target_os = "linux")]
-fn read_meminfo() -> MemInfo {
-    let mut info = MemInfo {
-        total: 16u64 << 30,
-        avail: 8u64 << 30,
-        swap_free: 0,
-        anon_total: 0,
-    };
-    let Ok(s) = std::fs::read_to_string("/proc/meminfo") else {
-        return info;
-    };
-    for line in s.lines() {
-        let parse_kb = |prefix: &str| -> Option<u64> {
-            line.strip_prefix(prefix)?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-                .map(|kb| kb * 1024)
-        };
-        if let Some(v) = parse_kb("MemTotal:") {
-            info.total = v;
-        } else if let Some(v) = parse_kb("MemAvailable:") {
-            info.avail = v;
-        } else if let Some(v) = parse_kb("SwapFree:") {
-            info.swap_free = v;
-        } else if let Some(v) = parse_kb("Active(anon):") {
-            info.anon_total = info.anon_total.saturating_add(v);
-        } else if let Some(v) = parse_kb("Inactive(anon):") {
-            info.anon_total = info.anon_total.saturating_add(v);
-        }
-    }
-    info
-}
-
-#[cfg(target_os = "macos")]
-fn self_rss_and_anon_bytes() -> (u64, u64) {
-    (sched::process_rss_bytes(std::process::id()).unwrap_or(0), 0)
-}
-#[cfg(target_os = "linux")]
-fn self_rss_and_anon_bytes() -> (u64, u64) {
-    let Ok(s) = std::fs::read_to_string("/proc/self/status") else {
-        return (0, 0);
-    };
-    let mut rss = 0u64;
-    let mut anon = 0u64;
-    for line in s.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(kb) = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                rss = kb * 1024;
-            }
-        } else if let Some(rest) = line.strip_prefix("RssAnon:") {
-            if let Some(kb) = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                anon = kb * 1024;
-            }
-        }
-    }
-    (rss, anon)
 }
 
 fn sidecar_path_for(
@@ -2886,29 +2870,16 @@ fn build_sidecar(
                 .map_err(|e| format!("{un}: {e}"))?;
             fd.read_exact_at(&mut src_d, od)
                 .map_err(|e| format!("{dn}: {e}"))?;
-            // Drop source shard pages so building the sidecar doesn't pollute page cache
             #[cfg(target_os = "linux")]
-            unsafe {
-                libc::posix_fadvise(
-                    fg.as_raw_fd(),
-                    og as i64,
-                    src_g.len() as i64,
-                    libc::POSIX_FADV_DONTNEED,
-                );
-                libc::posix_fadvise(
-                    fu.as_raw_fd(),
-                    ou as i64,
-                    src_u.len() as i64,
-                    libc::POSIX_FADV_DONTNEED,
-                );
-                libc::posix_fadvise(
-                    fd.as_raw_fd(),
-                    od as i64,
-                    src_d.len() as i64,
-                    libc::POSIX_FADV_DONTNEED,
-                );
+            {
+                for (file, off, len) in [
+                    (fg, og, src_g.len()),
+                    (fu, ou, src_u.len()),
+                    (fd, od, src_d.len()),
+                ] {
+                    gguf::advise_copied_range(file, off, len as u64);
+                }
             }
-
             // Copy & R4-transform all `n` experts in parallel across CPU cores
             let dst_base = wbuf.ptr as usize;
             let next = AtomicUsize::new(0);
@@ -3157,45 +3128,20 @@ impl Qwen4Experts {
             build_sidecar(weights, &geom, total_sidecar_bytes, &path)?;
         }
 
-        let sidecar_fd = crate::uring::open_direct(&path)
-            .or_else(|_| {
-                use std::os::unix::io::IntoRawFd;
-                File::open(&path).map(|f| f.into_raw_fd())
-            })
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-
-        // Auto-size bounded LFU cache from current MemAvailable + bounded reclaimable desktop swap.
-        // Because `oxe.service` runs with `MemorySwapMax=0`, the engine itself never swaps, while
-        // idle background desktop apps (browsers, editors) can safely page out to NVMe swap when
-        // SwapFree is plentiful. Cap strictly below `MemTotal - os_floor - self_rss` so the engine
-        // never exceeds physical RAM.
-        let mi = read_meminfo();
-        let (self_rss, self_anon) = self_rss_and_anon_bytes();
-        let avail = mi.avail;
-        let has_swap = mi.swap_free >= (2u64 << 30);
-        // Reserve headroom for `ub=2048` prefill scratch, DFlash2 KV/scratch, and kernel DMA-BUF
-        // allocations that happen after expert arena sizing under `MemorySwapMax=0`.
-        let os_floor = if has_swap {
-            2048u64 << 20
-        } else if mi.avail >= (16u64 << 30) {
+        let memory = admission::Memory::read()?;
+        let avail = memory.available;
+        let effective_avail = memory.headroom();
+        let os_floor = if effective_avail >= (16u64 << 30) {
             2304u64 << 20
         } else {
             2816u64 << 20
         };
-        // Only anonymous pages held by *other* processes can actually be paged out to swap;
-        // unswappable kernel/DMA/slab memory cannot be reclaimed even when SwapFree is large.
-        let swappable_other = mi.anon_total.saturating_sub(self_anon);
-        let reclaimable_desktop = if has_swap {
-            (mi.swap_free / 2).min(swappable_other / 3).min(2u64 << 30)
-        } else {
-            0
-        };
-        let phys_cap = mi.total.saturating_sub(os_floor).saturating_sub(self_rss);
-        let effective_avail = mi.avail.saturating_add(reclaimable_desktop).min(phys_cap);
         let reserve = os_floor
             .saturating_add(kv_budget_bytes)
             .saturating_add(residency::RESERVE);
-        let free_for_experts = effective_avail.saturating_sub(reserve);
+        let sum_slot: usize = geom.iter().map(|g| g.slot).sum();
+        let free_for_experts = memory.experts(reserve, sum_slot as u64)?;
+        eprintln!("qwen4-r4: admission resident={} available={avail} cgroup_free={} reserve={reserve} expert_limit={free_for_experts}",memory.resident,memory.cgroup_free);
         let lowrank = crate::lowrank_experts::Bank::open(
             model_path,
             weights,
@@ -3204,7 +3150,9 @@ impl Qwen4Experts {
         );
         let free_for_experts =
             free_for_experts.saturating_sub(lowrank.as_ref().map_or(0, |b| b.bytes()));
-        let sum_slot: usize = geom.iter().map(|g| g.slot).sum();
+        if free_for_experts < (32 * sum_slot) as u64 {
+            return Err("qwen4: insufficient RAM for mandatory slots after low-rank bank".into());
+        }
 
         #[cfg(feature = "npu-prefill")]
         let layer_w4a8: Vec<bool> = {
@@ -3302,7 +3250,7 @@ impl Qwen4Experts {
                 bank_budget,
             )
         } else {
-            let budget = free_for_experts.clamp(2u64 << 30, total_sidecar_bytes);
+            let budget = free_for_experts.min(total_sidecar_bytes);
             let quota =
                 residency::benchmark_limit(((budget as usize) / sum_slot).clamp(32, EXPERTS));
             let cache_bytes = quota * sum_slot;
@@ -3333,7 +3281,7 @@ impl Qwen4Experts {
         };
         #[cfg(not(feature = "npu-prefill"))]
         let (quota, cache_bytes) = {
-            let budget = free_for_experts.clamp(2u64 << 30, total_sidecar_bytes);
+            let budget = free_for_experts.min(total_sidecar_bytes);
             let quota =
                 residency::benchmark_limit(((budget as usize) / sum_slot).clamp(32, EXPERTS));
             (quota, quota * sum_slot)
@@ -3433,8 +3381,7 @@ impl Qwen4Experts {
             && !residency::ENABLED
             && residency::WIDTH.is_none()
         {
-            let ceiling = vault::cgroup_free().unwrap_or(0).saturating_sub(reserve);
-            vault::layer_budget(free_for_experts.min(ceiling) as usize, cache_bytes, LAYERS)
+            vault::layer_budget(free_for_experts as usize, cache_bytes, LAYERS)
         } else {
             0
         };
@@ -3496,11 +3443,18 @@ impl Qwen4Experts {
                 cpu_base,
                 hot_slots_vec,
             ));
-            pools[l].predict = plan.predict[l];
+            pools[l].predict = plan.predict[l] && pools[l].staging_limit > 0;
             pools[l].vault = vault::Vault::new(vault_budget, mode == "auto");
             aoff += cpu_slots * g.slot;
         }
         debug_assert_eq!(aoff, arena_bytes);
+
+        let sidecar_fd = crate::uring::open_direct(&path)
+            .or_else(|_| {
+                use std::os::unix::io::IntoRawFd;
+                File::open(&path).map(|f| f.into_raw_fd())
+            })
+            .map_err(|e| format!("{}: {e}", path.display()))?;
 
         let io = Arc::new(IoQueue::new());
         let io_tuning = match std::env::var("OXF_IO") {
@@ -14636,6 +14590,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn staging_caps_outstanding_and_counts_first_use_only() {
+        let mut backing = vec![0u8; 51 * 64];
+        let mut pool = LayerPool::new(64, 51, backing.as_mut_ptr());
+        assert_eq!(pool.staging_limit, 3);
+        let geom = LayerGeom {
+            gate_w: W::Iq3S,
+            down_w: W::Iq3S,
+            gate_layout: ExpertLayout::Raw,
+            down_layout: ExpertLayout::Raw,
+            gate_bytes: 16,
+            down_bytes: 16,
+            record: 48,
+            slot: 64,
+            base_off: 4096,
+        };
+        let mut reqs = Vec::new();
+        let io = IoQueue::new();
+        for e in 0..3 {
+            assert!(pool.try_speculative_prefetch(e, -1, &geom, &mut reqs));
+        }
+        assert!(!pool.try_speculative_prefetch(3, -1, &geom, &mut reqs));
+        pool.state[pool.map[0] as usize].store(READY, Release);
+        for e in [0, 0, 1] {
+            pool.lookup(e, 1, 1, ReqClass::Demand, false, false, -1, &geom, &io);
+        }
+        for st in &pool.state {
+            st.store(READY, Release);
+        }
+        pool.release_cpu_pages();
+        let t = &pool.traffic;
+        assert_eq!(
+            (t.demand, t.issued, t.useful, t.late, t.wasted),
+            (192, 192, 64, 64, 64)
+        );
+    }
+
     /// Speculative Layer `l+1` `ReqClass::Prefetch` for 16 GiB partial-residency decode/verify:
     /// verifies (a) high hit rate on correlated cross-layer & recent-history cold experts,
     /// (b) 100% LFU-safety (never evicts Main `[0..main_n)` hotset or mutates `cnt[e]`),
@@ -14785,6 +14776,20 @@ mod tests {
             }
         }
 
+        let mut useful = 0;
+        for p in &pools {
+            let t = &p.traffic;
+            assert!(t.demand > 0);
+            useful += t.useful;
+            assert_eq!(
+                t.issued,
+                t.useful
+                    + t.late
+                    + t.wasted
+                    + p.speculative.iter().filter(|&&b| b).count() as u64 * SLOT as u64
+            );
+        }
+        assert!(useful > 0);
         // 1. High hit rate on correlated cold experts.
         assert!(
             spec.issued >= 60,

@@ -2785,16 +2785,7 @@ impl Qwen4Engine {
         has_mtp: bool,
         #[cfg(feature = "flash-npu")] npu: Option<&qwen4exp::npu_prefill::Qwen4NpuPrefill>,
     ) -> std::result::Result<Box<qwen4exp::qwen4_experts::Qwen4Experts>, String> {
-        // 256K Context & Lower RAM Pack:
-        // - Collapsed redundant `dcs` gallocr arenas (-150..220 MiB)
-        // - Shrunk `ThreadScratch` 64 -> num_cpus (-40..80 MiB)
-        // - Skipped `blk.40` MTP when DFlash2 is active (-593..810 MiB)
-        // - `MADV_DONTNEED` on `token_embd` + cold PLE shard mmap pages (-150..300 MiB)
-        // Keep `kv_reserve` soft window at 768 MiB (lazily faulted KV/indexer pages) so
-        // 256K contexts cleanly retain 256/256 resident experts on 32 GiB RAM (~22.3 GiB RSS).
-        let base_scratch = if has_mtp { 224u64 << 20 } else { 160u64 << 20 };
-        let kv_reserve = (ctx.state_bytes() as u64).saturating_sub(768u64 << 20);
-        let extra_buf = base_scratch.saturating_add(kv_reserve);
+        let extra_buf = qwen4exp::qwen4_experts::Qwen4Experts::graph_reserve(ctx, has_mtp);
         #[cfg(feature = "flash-npu")]
         let exp_res =
             qwen4exp::qwen4_experts::Qwen4Experts::open_with_npu(weights, path, extra_buf, npu);

@@ -1187,6 +1187,7 @@ name = "gguf"
 version = "0.8.0"
 dependencies = [
  "memmap2",
+ "rustix",
  "serde_json",
  "sha2 0.10.9",
 ]
