@@ -1,0 +1,440 @@
+{
+  "source": "7be8cfd8f81142b78a17917d07839f99d76a9854",
+  "test_binary_sha256": "02dfbcbdad1341dd0c9907f2e77c3625578bb4ef9d8576102940d4aca4d1a542",
+  "model": "Qwen4-35B-A3B-UD-Q4_K_S",
+  "device": "Yoga X1E-80-100",
+  "vocab": 248320,
+  "checkpoint_sha256": "7f9f5e270d2951c3ed286c73c0750c5c1845db062313090798013facd1e9ec2c",
+  "all_runs_match_width_hashes": {
+    "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+    "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+    "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+    "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+  },
+  "runs": [
+    {
+      "name": "128-r01",
+      "quota": 128,
+      "hot": 10,
+      "seconds": 59.58,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "12.7G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "128-r02",
+      "quota": 128,
+      "hot": 10,
+      "seconds": 48.05,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "12.7G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "128-r03",
+      "quota": 128,
+      "hot": 9,
+      "seconds": 52.81,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "12.8G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "128-r04",
+      "quota": 128,
+      "hot": 10,
+      "seconds": 59.08,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "12.7G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "128-r05",
+      "quota": 128,
+      "hot": 10,
+      "seconds": 53.73,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "12.6G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "128-r06",
+      "quota": 128,
+      "hot": 9,
+      "seconds": 56.26,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "12.7G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "128-r07",
+      "quota": 128,
+      "hot": 9,
+      "seconds": 51.78,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "12.8G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "128-r08",
+      "quota": 128,
+      "hot": 10,
+      "seconds": 48.94,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "12.7G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "128-r09",
+      "quota": 128,
+      "hot": 10,
+      "seconds": 48.36,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "12.7G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "128-r10",
+      "quota": 128,
+      "hot": 10,
+      "seconds": 48.58,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "12.7G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "256-ref",
+      "quota": 250,
+      "hot": 9,
+      "seconds": 43.11,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "19.3G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "256-full-t1",
+      "quota": 250,
+      "hot": 10,
+      "seconds": 40.69,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "19.5G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "256-full-t2",
+      "quota": 256,
+      "hot": 9,
+      "seconds": 37.47,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "21.4G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "254-r01-t1",
+      "quota": 254,
+      "hot": 10,
+      "seconds": 40.69,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "19.8G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "254-r02-t1",
+      "quota": 254,
+      "hot": 10,
+      "seconds": 45.77,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "17.9G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "254-r03-t1",
+      "quota": 254,
+      "hot": 10,
+      "seconds": 43.01,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "18.2G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "254-r04-t1",
+      "quota": 254,
+      "hot": 10,
+      "seconds": 47.93,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "19.7G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "254-r05-t1",
+      "quota": 254,
+      "hot": 10,
+      "seconds": 50.27,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "19.7G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "254-r06-t1",
+      "quota": 254,
+      "hot": 10,
+      "seconds": 40.18,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "19.6G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "254-r07-t1",
+      "quota": 254,
+      "hot": 9,
+      "seconds": 48.48,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "18.7G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "254-r08-t1",
+      "quota": 254,
+      "hot": 10,
+      "seconds": 39.94,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "19.4G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "254-r09-t1",
+      "quota": 254,
+      "hot": 10,
+      "seconds": 36.31,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "19.6G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "254-r10-t1",
+      "quota": 254,
+      "hot": 10,
+      "seconds": 39.38,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "19.8G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    },
+    {
+      "name": "245-ref-t1",
+      "quota": 245,
+      "hot": 9,
+      "seconds": 40.29,
+      "peak_swap_bytes": 0,
+      "peak_systemd": "19.2G",
+      "width_25_sha256": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+    }
+  ],
+  "server_binary_sha256": "6d052d2f9f0e53c4917b13b80218ec512056d8c08f5ed2c48afa24692d70f1a0",
+  "baseline_binary_sha256": "830382208ad677c1d6a2f18f1473844cc15e0e1d07c6a13322803c9581418910",
+  "original_test_binary_sha256": "37aeac3d566ed686fe003acd354883523254b57884ff9f8029de388eae78974b",
+  "original_254": [
+    {
+      "name": "before2",
+      "quota": 254,
+      "hot": 10,
+      "checkpoint": null,
+      "hashes": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "seconds": 44.22
+    },
+    {
+      "name": "legacy2",
+      "quota": 254,
+      "hot": 8,
+      "checkpoint": null,
+      "hashes": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "seconds": 34.0
+    },
+    {
+      "name": "legacy3",
+      "quota": 254,
+      "hot": 10,
+      "checkpoint": null,
+      "hashes": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "seconds": 39.15
+    },
+    {
+      "name": "legacy4",
+      "quota": 254,
+      "hot": 10,
+      "checkpoint": null,
+      "hashes": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "seconds": 35.27
+    },
+    {
+      "name": "legacy5",
+      "quota": 254,
+      "hot": 10,
+      "checkpoint": null,
+      "hashes": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "seconds": 38.02
+    }
+  ],
+  "original_245_failure": [
+    "prefill (42, Some(\"2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185\")) experts Some((245, 256))",
+    "width 2 fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+    "width 4 57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+    "width 8 dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+    "width 25 row 18 token 0 dense 5.158071 replay 5.0905867",
+    "qwen4-r4: streaming bytes demand=94956814336 speculative=0 useful=0 late=0 wasted=0"
+  ],
+  "baseline": {
+    "resources": {
+      "idle_pct": 0.1,
+      "swap_peak": 0,
+      "VmHWM": 23003116,
+      "VmRSS": 22322620,
+      "VmSwap": 0
+    },
+    "decode_tps": {
+      "prose": [
+        36.98,
+        101.92,
+        38.55,
+        46.27
+      ],
+      "code": [
+        46.06,
+        78.92,
+        101.2,
+        90.23
+      ],
+      "cold": [
+        56.1,
+        98.21,
+        69.62,
+        129.61
+      ],
+      "warm": [
+        71.71,
+        133.8,
+        116.66,
+        123.47
+      ],
+      "sample": [
+        39.74,
+        25.21,
+        36.57,
+        54.69
+      ]
+    },
+    "greedy_matches": 24,
+    "sample_matches": 0,
+    "warm_only_tps": [
+      52.46,
+      98.28,
+      128.33,
+      51.94,
+      97.15,
+      94.49,
+      117.14,
+      129.48,
+      131.19,
+      118.93,
+      132.22,
+      93.04,
+      128.63,
+      126.65,
+      123.51,
+      127.66,
+      117.82,
+      90.88,
+      127.62,
+      128.66
+    ]
+  },
+  "server": {
+    "resources": {
+      "idle_pct": 0.0,
+      "swap_peak": 0,
+      "VmHWM": 23061580,
+      "VmRSS": 22368844,
+      "VmSwap": 0
+    },
+    "decode_tps": {
+      "prose": [
+        38.06,
+        66.24,
+        121.47,
+        112.65
+      ],
+      "code": [
+        46.82,
+        102.24,
+        93.68,
+        81.65
+      ],
+      "cold": [
+        60.88,
+        128.4,
+        118.0,
+        129.12
+      ],
+      "warm": [
+        114.3,
+        96.71,
+        117.81,
+        131.66
+      ],
+      "sample": [
+        36.11,
+        42.73,
+        49.09,
+        29.53
+      ]
+    },
+    "greedy_matches": 24,
+    "sample_matches": 0,
+    "warm_only_tps": [
+      87.13,
+      140.34,
+      102.69,
+      118.92,
+      133.26,
+      90.93,
+      88.49,
+      143.98,
+      146.42,
+      145.9,
+      142.78,
+      67.3,
+      135.26,
+      145.8,
+      130.78,
+      142.93,
+      143.32,
+      35.31,
+      117.87,
+      142.19
+    ]
+  }
+}
