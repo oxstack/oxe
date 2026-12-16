@@ -975,7 +975,30 @@ struct HotSlot {
 unsafe impl Send for HotSlot {}
 unsafe impl Sync for HotSlot {}
 
+// Worker zero owns this slot during synchronous dispatch. Layer pools
+// drop before the backing arena and release their view on idle eviction.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Default)]
+struct MetalExpertView(UnsafeCell<*mut c_void>);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Drop for MetalExpertView {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn fg_metal_expert_release(view: *mut c_void);
+        }
+        let view = *self.0.get_mut();
+        if !view.is_null() {
+            // SAFETY: fg_metal_grouped transfers one retained buffer into
+            // this initially null slot. No submission outlives its callback.
+            unsafe { fg_metal_expert_release(view) };
+        }
+    }
+}
+
 struct LayerPool {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal_view: MetalExpertView,
     slot: usize,
     n: usize,
     hot_n: usize,  // [0..hot_n) = zero-copy rpcmem tier (0 when disabled)
@@ -1054,6 +1077,8 @@ impl LayerPool {
             main_n,
             hot_slots,
             cpu_base,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_view: MetalExpertView::default(),
             map: vec![-1; EXPERTS],
             owner: vec![-1; n],
             stamp: vec![0; n],
@@ -1274,6 +1299,10 @@ impl LayerPool {
     /// preserving already-resident `READY` zero-copy `rpcmem` hot slots `[0..hot_n)` intact
     /// (since `MADV_DONTNEED` only releases `self._arena` backing `[hot_n..n)`).
     fn release_cpu_pages(&mut self) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.metal_view = MetalExpertView::default();
+        }
         for st in &self.state {
             let mut spins = 0u32;
             while st.load(Acquire) == PENDING {
@@ -9899,9 +9928,19 @@ pub fn metal_qwen_enabled() -> bool {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn metal_window_enabled() -> bool {
+    // All workers must take the same barriers, including after a failed dispatch.
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        metal_qwen_enabled() && std::env::var("OXE_METAL_QWEN_WINDOW").as_deref() == Ok("1")
+    })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 unsafe fn metal_grouped(engine: &Qwen4Experts, c: &FgExpertCall, publish: bool) -> bool {
     unsafe extern "C" {
         fn fg_metal_grouped(
+            view: *mut *mut c_void,
             base: *mut u8,
             slot: u32,
             map: *const i32,
@@ -9946,6 +9985,11 @@ unsafe fn metal_grouped(engine: &Qwen4Experts, c: &FgExpertCall, publish: bool) 
     // between the two worker barriers, and the native call is synchronous.
     unsafe {
         fg_metal_grouped(
+            if metal_window_enabled() {
+                pool.metal_view.0.get()
+            } else {
+                std::ptr::null_mut()
+            },
             pool.cpu_base,
             g.slot as u32,
             pool.map.as_ptr(),
@@ -9968,6 +10012,7 @@ struct ExpertView {
     slot: u32,
     gate: u32,
     offsets: [u32; 256],
+    window_preview: u32,
 }
 
 unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
@@ -10013,10 +10058,14 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
                 slot: g.slot as u32,
                 gate: gate as u32,
                 offsets: std::array::from_fn(|i| pool.map[i] as u32 * g.slot as u32),
+                window_preview: u32::from(metal_window_enabled()),
             });
             return;
         }
-        if c.kind == FG_EXP_BATCH && (128..=6144).contains(&c.n_tokens) && metal_qwen_enabled() {
+        if c.kind == FG_EXP_BATCH
+            && ((matches!(c.n_tokens, 1..=25) && metal_window_enabled())
+                || ((128..=6144).contains(&c.n_tokens) && metal_qwen_enabled()))
+        {
             // Worker zero owns the frozen pool during dispatch. All workers
             // must agree on fallback before entering CPU batch barriers.
             if c.ith == 0 {
@@ -10034,9 +10083,10 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let c = &*call;
+        static AUDIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if c.kind == FG_EXP_BATCH
-            && (128..=6144).contains(&c.n_tokens)
-            && std::env::var("OXE_METAL_GROUPED_AUDIT").as_deref() == Ok("1")
+            && matches!(c.n_tokens, 1..=25 | 128..=6144)
+            && *AUDIT.get_or_init(|| std::env::var("OXE_METAL_GROUPED_AUDIT").as_deref() == Ok("1"))
         {
             // Take a read-only snapshot after all CPU columns are complete.
             // No worker may reuse the pool or output until GPU completion.

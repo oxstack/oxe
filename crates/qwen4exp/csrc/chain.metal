@@ -329,3 +329,29 @@ kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint
     for(uint i=tid;i<2048;i+=256) mask[i]=scores[i/4]*4+i%4;
     if(tid<ntail) mask[2048+tid]=n*4+tid;
 }
+
+// Two independent Q8_0 projections with the same 2048-wide input.
+// Fold the second set of 512 output channels into the dispatch X axis.
+kernel void expand_pair8(device const uchar *left, device const uchar *right,
+                         device Panel4 *packed, uint2 p [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    auto w = p.x < 8 ? left : right;
+    uint n = p.x%8*64, k = p.y*32;
+    for (uint h=0; h<4; ++h)
+        packed[(p.x*64*2048+k*64)/4+tid*4+h] =
+            unpack4(w,8,n+tid/2,k+tid%2*16+h*4,2048);
+}
+template<uint Q>
+kernel void panel_pair(device const uchar *left, device const uchar *right,
+                       device const float *x, device float *aout, device float *bout,
+                       constant uint &rows, uint2 p [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup PanelScalar a[2048], b[2048];
+    auto w = p.x<8 ? left : right;
+    matrix_tile(w,x,p.x<8 ? aout : bout,uint4(Q,2048,512,rows),
+                uint2(p.x%8,p.y),tid,p.y*64+tid/2,a,b);
+}
+#define PAIR_PANEL(Q) template [[host_name("panel_pair" #Q)]] kernel void panel_pair<Q>(device const uchar *, device const uchar *, device const float *, device float *, device float *, constant uint &, uint2, uint);
+PAIR_PANEL(8)
+PAIR_PANEL(16)
+#undef PAIR_PANEL

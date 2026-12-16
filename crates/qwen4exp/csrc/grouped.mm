@@ -7,8 +7,14 @@
 
 struct RoutedTile { uint32_t offset, route[64]; };
 
+extern "C" void fg_metal_expert_release(void *view) {
+    @autoreleasepool {
+        (void)CFBridgingRelease(view);
+    }
+}
+
 // Bind only a completely resident layer. Publish only after successful completion.
-extern "C" bool fg_metal_grouped(void *base, uint32_t slot, const int32_t *map,
+extern "C" bool fg_metal_grouped(void **view, void *base, uint32_t slot, const int32_t *map,
                                   const float *x, const int32_t *ids, size_t id_stride,
                                   float *ref, unsigned rows, unsigned layer, bool iq4, bool publish) {
     @autoreleasepool {
@@ -18,17 +24,29 @@ extern "C" bool fg_metal_grouped(void *base, uint32_t slot, const int32_t *map,
             !base || (uintptr_t(base)&(getpagesize()-1)) || !rows || rows>6144 ||
             slot != 2*bytes+176*4096 || id_stride < 32 || id_stride > 4096 || id_stride%4)
             return false;
-        auto w = [dev newBufferWithBytesNoCopy:base length:size_t(slot)*256
-                        options:MTLResourceStorageModeShared deallocator:nil];
+        // Register the layer once. Re-registering 18 GiB for every
+        // decode token costs more than the expert math itself.
+        const size_t span = size_t(slot)*256;
+        id<MTLBuffer> w = view ? (__bridge id<MTLBuffer>)*view : nil;
+        if (!w) {
+            w = [dev newBufferWithBytesNoCopy:base length:span
+                         options:MTLResourceStorageModeShared deallocator:nil];
+            if (!w) return false;
+            if (view) *view = (__bridge_retained void *)w;
+        }
+        if (w.device!=dev || w.contents!=base || w.length!=span) return false;
         auto &pool = qwen_scratch();
         std::lock_guard guard(pool.lock);
         unsigned slot_index=0;
         auto alloc = [&](size_t bytes) {
             return pool.get(dev,slot_index++,bytes);
         };
-        auto desc = pool.get(dev,7,((rows*8+63)/64+256)*sizeof(RoutedTile));
+        const bool window = rows<=25;
+        const unsigned tileRows = window ? 8 : 64;
+        const size_t descBytes = ((rows*8+tileRows-1)/tileRows+256)*sizeof(RoutedTile);
+        auto desc = pool.get(dev,7,descBytes);
         if (!desc || !w) return false;
-        memset(desc.contents, 0xff, desc.length);
+        memset(desc.contents, 0xff, descBytes);
         auto tiles = static_cast<RoutedTile *>(desc.contents);
         unsigned count[256]={}, start[256], groups=0;
         for (unsigned t=0; t<rows; ++t)
@@ -39,15 +57,17 @@ extern "C" bool fg_metal_grouped(void *base, uint32_t slot, const int32_t *map,
             }
         for (unsigned e=0; e<256; ++e) {
             if (map[e]<0 || map[e]>=256) return false;
-            start[e] = groups*64;
-            for (unsigned i=0; i<count[e]; i+=64) tiles[groups++].offset = slot*map[e];
+            start[e] = groups*tileRows;
+            for (unsigned i=0; i<count[e]; i+=tileRows) tiles[groups++].offset = slot*map[e];
         }
         for (unsigned t=0; t<rows; ++t)
             for (unsigned j=0; j<8; ++j) {
                 unsigned r = start[ids[t*(id_stride/4)+j]]++;
-                tiles[r/64].route[r%64] = t*8+j;
+                tiles[r/tileRows].route[r%tileRows] = t*8+j;
             }
-        auto output = alloc(groups*64*2048*4), gate = alloc(groups*64*512*4), input = pool.input(dev,2,x,size_t(rows)*2048*4);
+        unsigned slots = window ? rows*8 : groups*64;
+        auto output = alloc(slots*2048*4), gate = alloc(slots*512*4);
+        auto input = pool.input(dev,2,x,size_t(rows)*2048*4);
         if (!input || !gate || !output) return false;
         const char *source =
 #include "grouped_source.h"
@@ -61,9 +81,10 @@ extern "C" bool fg_metal_grouped(void *base, uint32_t slot, const int32_t *map,
         auto enc = [cmd computeCommandEncoder];
         if (!enc) return false;
         NSArray *names = @[iq4 ? @"qwen_pair_iq4" : @"qwen_pair4", @"qwen_swish", @"qwen_down", @"qwen_scatter"];
-        static id<MTLComputePipelineState> cache[2][4];
-        auto &pipeline=cache[iq4];
-        for (unsigned i=0; i<4; ++i) {
+        if (window) names = @[iq4 ? @"qwen_window23" : @"qwen_window4", @"qwen_window5"];
+        static id<MTLComputePipelineState> cache[4][4];
+        auto &pipeline=cache[iq4+2*window];
+        for (unsigned i=0; i<names.count; ++i) {
             if (pipeline[i]) continue;
             auto fn = [lib newFunctionWithName:names[i]];
             if (!fn) return false;
@@ -74,12 +95,17 @@ extern "C" bool fg_metal_grouped(void *base, uint32_t slot, const int32_t *map,
         auto send = [&](unsigned i, NSArray *buffers, unsigned width, unsigned arg) {
             [enc setComputePipelineState:pipeline[i]];
             for (unsigned j=0; j<buffers.count; ++j) [enc setBuffer:buffers[j] offset:0 atIndex:j];
-            if (i!=1) [enc setBytes:&arg length:4 atIndex:buffers.count];
-            [enc dispatchThreadgroups:MTLSizeMake(width,groups,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            if (window || i!=1) [enc setBytes:&arg length:4 atIndex:buffers.count];
+            [enc dispatchThreadgroups:MTLSizeMake(width,groups,1) threadsPerThreadgroup:MTLSizeMake(window ? 32 : 128,1,1)];
         };
-        send(0,@[w,input,gate,output,desc],16,rows);
-        send(1,@[gate,output],256,0);
-        send(2,@[w,gate,output,desc],32,bytes);
+        if (window) {
+            send(0,@[w,input,gate,desc],64,bytes);
+            send(1,@[w,gate,output,desc],256,bytes);
+        } else {
+            send(0,@[w,input,gate,output,desc],16,rows);
+            send(1,@[gate,output],256,0);
+            send(2,@[w,gate,output,desc],32,bytes);
+        }
         // ggml typically aligns tensors to a cache line, not a VM page.
         // Bind only pages fully contained in the result. Two routes on
         // each side span 16 KiB, a full Apple Silicon page.
@@ -87,7 +113,7 @@ extern "C" bool fg_metal_grouped(void *base, uint32_t slot, const int32_t *map,
         const size_t edge = 2*2048*sizeof(float);
         const size_t total = size_t(rows)*8*2048*sizeof(float);
         const size_t skip = -uintptr_t(ref) & (page-1);
-        auto dest = publish && edge>=page && total>2*edge ?
+        auto dest = !window && publish && edge>=page && total>2*edge ?
             pool.borrow(dev,reinterpret_cast<char *>(ref)+skip,(total-skip)&~(page-1)) : nil;
         if (dest) {
             [enc setComputePipelineState:pipeline[3]];
@@ -108,8 +134,8 @@ extern "C" bool fg_metal_grouped(void *base, uint32_t slot, const int32_t *map,
                     layer,rows,groups,dest!=nil,(cmd.GPUEndTime-cmd.GPUStartTime)*1000);
         double xx=0, xy=0, yy=0;
         auto y = static_cast<const float *>(output.contents);
-        for (unsigned r=0; r<groups*64; ++r) {
-            unsigned route = tiles[r/64].route[r%64];
+        for (unsigned r=0; r<slots; ++r) {
+            unsigned route = window ? r : tiles[r/64].route[r%64];
             if (route==UINT32_MAX || (dest && route>=2 && route<rows*8-2)) continue;
             if (publish) {
                 memcpy(ref + route*2048, y + r*2048, 2048*sizeof(float));
