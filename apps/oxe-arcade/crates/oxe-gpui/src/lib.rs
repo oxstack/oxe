@@ -1,5 +1,6 @@
 //! Mount inside a gpui_component::Root after gpui_component::init.
 mod client;
+mod control;
 mod instruments;
 mod terminal;
 pub mod theme;
@@ -50,14 +51,41 @@ fn kind(row: &Json) -> Mode {
         _ => Mode::Chat,
     }
 }
-fn base_id(id: &str) -> &str {
+fn image_base_id(id: &str) -> &str {
     [":fast", ":turbo", ":strict"]
         .into_iter()
         .find_map(|s| id.strip_suffix(s))
         .unwrap_or(id)
 }
 
+struct Engine(std::process::Child);
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let result = std::process::Command::new("/bin/kill")
+                .arg("-TERM")
+                .arg(self.0.id().to_string())
+                .status();
+            if result.is_ok_and(|s| s.success()) {
+                let _ = self.0.wait();
+            }
+        }
+    }
+}
+
+fn route_badge(row: &Json) -> &'static str {
+    match row["mode"].as_str() {
+        Some("strict") => "STRICT ✓",
+        Some("fast") => "FAST",
+        Some("turbo") => "TURBO",
+        _ => "CUSTOM ROUTE",
+    }
+}
+
 pub struct OxeArcadeView {
+    engine: Option<Engine>,
+    events: Option<gpui::Task<()>>,
+    retry: Option<String>,
     settings: Settings,
     p: Palette,
     page: Page,
@@ -107,6 +135,9 @@ impl OxeArcadeView {
             page: Page::Home,
             overlay: None,
             mode: Mode::Chat,
+            engine: None,
+            events: None,
+            retry: None,
             snapshot: None,
             model: String::new(),
             node: 0,
@@ -151,6 +182,12 @@ impl OxeArcadeView {
             }
         })
         .detach();
+        cx.on_app_quit(|v, _| {
+            v.events = None;
+            v.engine = None;
+            async {}
+        })
+        .detach();
         view.refresh(cx);
         view
     }
@@ -160,7 +197,8 @@ impl OxeArcadeView {
             .flat_map(|s| &s.models)
             .filter_map(|row| {
                 let id = row["id"].as_str()?;
-                (!id.is_empty() && base_id(id) == id).then_some((id, kind(row)))
+                (!id.is_empty() && (kind(row) != Mode::Create || image_base_id(id) == id))
+                    .then_some((id, kind(row)))
             })
     }
     fn select_mode(&mut self, mode: Mode) {
@@ -174,7 +212,92 @@ impl OxeArcadeView {
             self.model = id;
         }
     }
+    fn start_engine(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.snapshot.is_some() {
+            return;
+        }
+        let Some(addr) = control::address(&self.settings.endpoint) else {
+            return;
+        };
+        if let Some(engine) = &mut self.engine {
+            match engine.0.try_wait() {
+                Ok(Some(_)) => self.engine = None,
+                _ => {
+                    self.note =
+                        "Arcade already started an engine. Check the endpoint and refresh.".into();
+                    return;
+                }
+            }
+        }
+        match std::process::Command::new(terminal::resolve_sibling_oxe())
+            .arg("serve")
+            .arg("--listen")
+            .arg(addr.to_string())
+            .spawn()
+        {
+            Ok(child) => self.engine = Some(Engine(child)),
+            Err(e) => {
+                self.note = format!("Cannot start oxe serve: {e}");
+                return;
+            }
+        }
+        let url = self.settings.endpoint.clone();
+        self.work("Starting", cx, move |tx| {
+            for _ in 0..50 {
+                if std::net::TcpStream::connect_timeout(
+                    &addr,
+                    std::time::Duration::from_millis(100),
+                )
+                .is_ok()
+                {
+                    tx.send_blocking(Event::Snapshot(Box::new(client::discover(&url)?)))?;
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err("Engine unavailable. Pull a model in Models, then start again or refresh.".into())
+        });
+    }
+
+    fn listen(&mut self, addr: std::net::SocketAddr, cx: &mut Context<Self>) {
+        let sub = control::subscribe(addr);
+        self.events = Some(cx.spawn(async move |this, cx| {
+            while let Ok(update) = sub.updates.recv().await {
+                if this
+                    .update(cx, |v, cx| {
+                        let Some(s) = &mut v.snapshot else {
+                            return;
+                        };
+                        match update {
+                            control::Update::Snapshot(local, jobs) => {
+                                s.local = local;
+                                s.jobs = jobs;
+                            }
+                            control::Update::Status(local) => s.local = local,
+                            control::Update::Jobs(jobs) => s.jobs = jobs,
+                            control::Update::Disconnected(e) => {
+                                v.snapshot = None;
+                                v.model.clear();
+                                v.note = format!(
+                                    "Control stream disconnected ({e}). Refresh to reconnect."
+                                );
+                            }
+                        }
+                        cx.notify()
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            drop(sub);
+        }));
+    }
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.events = None;
         let url = self.settings.endpoint.clone();
         self.work("Connecting", cx, move |tx| {
             tx.send_blocking(Event::Snapshot(Box::new(client::discover(&url)?)))?;
@@ -202,7 +325,7 @@ impl OxeArcadeView {
             while let Ok(event) = rx.recv().await {
                 if this
                     .update(cx, |view, cx| {
-                        view.receive(event);
+                        view.receive(event, cx);
                         cx.notify()
                     })
                     .is_err()
@@ -218,14 +341,16 @@ impl OxeArcadeView {
         })
         .detach();
     }
-    fn receive(&mut self, event: Event) {
+    fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Snapshot(data) => {
+                if let Some(addr) = data.control {
+                    self.listen(addr, cx);
+                }
                 self.snapshot = Some(*data);
                 if self.model.is_empty() && self.page != Page::Playground {
                     self.model = self.local()["active_model"]
                         .as_str()
-                        .map(base_id)
                         .unwrap_or_default()
                         .to_owned();
                     let mode = self
@@ -249,6 +374,13 @@ impl OxeArcadeView {
                 }
             }
             Event::Failed(msg) => {
+                if self.busy == Some("Generating") {
+                    self.turns.pop();
+                    self.retry = self
+                        .turns
+                        .pop()
+                        .and_then(|t| t["content"].as_str().map(str::to_owned));
+                }
                 if self.busy == Some("Connecting") {
                     self.snapshot = None;
                     self.model.clear()
@@ -256,7 +388,7 @@ impl OxeArcadeView {
                 self.note = if self.busy == Some("Connecting") && msg.contains("Connection refused")
                 {
                     format!(
-                        "Start oxe serve at {} and choose Refresh.",
+                        "Cannot reach {}. Start the engine or choose Refresh.",
                         self.settings.endpoint
                     )
                 } else {
@@ -328,6 +460,14 @@ impl OxeArcadeView {
             return;
         }
         let prompt = self.prompt.read(cx).value().trim().to_owned();
+        self.submit_prompt(prompt, Some(window), cx);
+    }
+    fn submit_prompt(
+        &mut self,
+        prompt: String,
+        composer: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         if prompt.is_empty() || prompt.len() > 16384 {
             self.note = "Enter a prompt of 1–16384 bytes.".into();
             return;
@@ -345,13 +485,19 @@ impl OxeArcadeView {
                     self.note = "Start a new chat after 32 turns.".into();
                     return;
                 }
+                self.retry = None;
                 self.turns.push(json!({"role":"user","content":prompt}));
-                let body = json!({
+                let mut body = json!({
                     "model":model,"messages":self.turns,"temperature":self.temperature as f32/10.,
-                    "oxe_mode":"strict","stream":true,"stream_options":{"include_usage":true}
+                    "stream":true,"stream_options":{"include_usage":true}
                 });
+                if self.selected()["mode"] == "strict" {
+                    body["oxe_mode"] = json!("strict");
+                }
                 self.turns.push(json!({"role":"assistant","content":""}));
-                self.prompt.update(cx, |s, cx| s.set_value("", window, cx));
+                if let Some(window) = composer {
+                    self.prompt.update(cx, |s, cx| s.set_value("", window, cx));
+                }
                 ("chat/completions", body, "Generating")
             }
             Mode::Talk => {
@@ -426,10 +572,37 @@ impl OxeArcadeView {
 
 #[test]
 fn catalog_modalities_and_aliases() {
-    assert_eq!(base_id("qwen4:1m:turbo"), "qwen4:1m");
-    assert_eq!(base_id("qwen4:fast"), "qwen4");
-    assert_eq!(base_id("ideogram:strict"), "ideogram");
+    assert_eq!(image_base_id("qwen4:1m:turbo"), "qwen4:1m");
+    assert_eq!(image_base_id("qwen4:fast"), "qwen4");
+    assert_eq!(image_base_id("ideogram:strict"), "ideogram");
     assert!(kind(&json!({"kind":"audio"})) == Mode::Talk);
     assert!(kind(&json!({"kind":"image"})) == Mode::Create);
     assert!(kind(&json!({"id":"qwen4"})) == Mode::Chat);
+}
+
+#[test]
+fn mode_is_never_inferred_from_id() {
+    assert_eq!(route_badge(&json!({"id":"qwen4:strict"})), "CUSTOM ROUTE");
+    assert_eq!(route_badge(&json!({"id":"qwen4","mode":"turbo"})), "TURBO");
+    assert_eq!(
+        route_badge(&json!({"id":"alias","mode":"strict"})),
+        "STRICT ✓"
+    );
+}
+
+#[test]
+fn owned_listener_receives_term_on_drop() {
+    use std::io::BufRead;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "trap 'echo stopped; exit 0' TERM; echo started; while :; do sleep 0.1; done",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "started");
+    drop(Engine(child));
+    assert_eq!(lines.next().unwrap().unwrap(), "stopped");
 }

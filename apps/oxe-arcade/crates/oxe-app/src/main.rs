@@ -3,6 +3,13 @@ use gpui_component::{Root, Theme, input::CursorBlink};
 use oxe_gpui::OxeArcadeView;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!(
+            "OXE Arcade {}",
+            option_env!("OX_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+        );
+        return;
+    }
     gpui_platform::application()
         .with_assets(gpui_kit_assets::Assets)
         .run(|cx| {

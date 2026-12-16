@@ -10,9 +10,12 @@ version=${version#v}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]
 mode=both
 case ${1:-} in --app-only|--image-only) mode=$1; shift;; esac
-[[ $# == 0 || $# == 2 ]] || exit 2
+if [[ $mode != --image-only && $# != 2 ]]; then
+    echo "Pass paths to both oxe and oxe-server" >&2
+    exit 2
+fi
 if [[ $mode != --image-only ]]; then
-    (cd "$root" && cargo build --release --locked -p oxe-app)
+    (cd "$root" && OX_BUILD_VERSION="$version" cargo build --release --locked -p oxe-app)
     mkdir -p "$out"
     python3 "$here/assets.py" "$out"
     rm -rf "$app"
@@ -24,13 +27,12 @@ if [[ $mode != --image-only ]]; then
     for field in CFBundleShortVersionString CFBundleVersion; do
         plutil -replace "$field" -string "${version%%-*}" "$plist"
     done
+    plutil -insert OXEVersion -string "$version" "$plist"
     cp "${CARGO_TARGET_DIR:-$root/target}/release/oxe-app" "$bin/OXE Arcade"
-    if [[ $# == 2 ]]; then
-        cp "$1" "$bin/oxe"
-        cp "$2" "$bin/oxe-server"
-    fi
+    cp "$1" "$bin/oxe"
+    cp "$2" "$bin/oxe-server"
     for exe in "$bin"/*; do
-        lipo -verify_arch arm64 "$exe"
+        lipo "$exe" -verify_arch arm64
         if otool -L "$exe" | tail -n +2 | grep -Ev '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
             echo "Unexpected dylib dependency in $exe" >&2
             exit 1
@@ -41,7 +43,7 @@ if [[ $mode != --image-only ]]; then
 fi
 codesign --verify --deep --strict "$app"
 if [[ $mode != --app-only ]]; then
-    dmg="$out/OXE-Arcade-$version-darwin-aarch64.dmg"
+    dmg="$out/OXE-Arcade-v$version-darwin-aarch64.dmg"
     rm -f "$dmg"
     dmgbuild -s "$here/dmg-settings.py" -D "app=$app" "OXE Arcade" "$dmg"
     hdiutil verify "$dmg"
