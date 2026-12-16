@@ -14,6 +14,7 @@ npu-device = ["npu-prefill", "model/npu-device", "oxn/device"]
 
 [dependencies]
 oxe-control = { path = "../oxe-control" }
+oxe-mesh = { path = "../oxe-mesh" }
 tempfile = "3"
 base64 = "0.22"
 iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem"] }

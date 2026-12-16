@@ -1208,6 +1208,10 @@ mod tests {
     /// Functional: every supported kernel runs, does work and counts ops; the tile self-tests
     /// pass; unsupported kernels are never called. Tiny durations (CI).
     #[test]
+    #[cfg_attr(
+        not(target_arch = "aarch64"),
+        ignore = "requires native aarch64 ISA kernels"
+    )]
     fn every_supported_kernel_runs_and_tiles_match_f64() {
         let cfg = Cfg {
             samples: 5,
