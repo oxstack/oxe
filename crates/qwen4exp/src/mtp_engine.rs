@@ -154,8 +154,12 @@ impl Target for MtpEngine<'_> {
         self.hbuf.resize(n * H_DIM, 0.0);
         let mut ids = vec![0; n];
         let t = Instant::now();
-        self.g
-            .verify_argmax(toks, self.threads, &mut ids, &mut self.hbuf)?;
+        self.g.arm_verify(&[], true);
+        let result = self
+            .g
+            .verify_argmax(toks, self.threads, &mut ids, &mut self.hbuf);
+        self.g.set_verify_survival(&[]);
+        result?;
         self.times.verify_s += t.elapsed().as_secs_f64();
         Ok((ids, self.hbuf.chunks(H_DIM).map(<[f32]>::to_vec).collect()))
     }
