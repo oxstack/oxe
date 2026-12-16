@@ -40,7 +40,25 @@ class Node(BaseHTTPRequestHandler):
         if self.path=="/health" and name=="b" and pathlib.Path("sick").exists(): return self.reply({},503)
         if self.path=="/health": return self.reply(dict(status="ok"))
         if self.path=="/props": return self.reply(dict(platform="linux",silicon="test"))
+        if self.path=="/_local/mesh/probe":
+            if pathlib.Path("slow").exists(): time.sleep(.2)
+            return self.reply("0"*65536)
         if self.path=="/_local/status":
+            if pathlib.Path("prefix").exists():
+                import hashlib,struct
+                h=hashlib.sha256()
+                for field in [b"oxe-prefix-v1",b"/v1/messages",b"qwen4",b"",b"",b"",b""]:
+                    h.update(struct.pack("<Q",len(field)))
+                    h.update(field)
+                blocks=[]
+                raw=b'[{"content":"'+b"x"*18000
+                for i in range(1 if name=="a" else 4):
+                    h.update(raw[i*4096:i*4096+4096])
+                    blocks.append(hashlib.sha256(struct.pack("<Q",1)+h.hexdigest()[:32].encode()).hexdigest()[:32])
+                return self.reply(dict(active_model="qwen4",cache_epoch=1,queued_requests=int(name=="b" and pathlib.Path("queue").exists()),prefix=dict(model="qwen4",epoch=2 if name=="b" and pathlib.Path("evict").exists() else 1,blocks=blocks,ttl_ms=60000)))
+            if pathlib.Path("mesh").exists():
+                cap=dict(model="qwen4",driver=name,identity="a"*64,layers=32,kv_bytes_per_token=32768,activation_bytes_per_token=4096,prefill_tps=200,p95_factor=1.05,context=8192)
+                return self.reply(dict(active_model="qwen4" if name=="a" else None,mesh_gguf=cap,available_memory_bytes=2**32))
             warm = (name=="a") != pathlib.Path("flip").exists()
             return self.reply(dict(active_model="qwen4" if warm else None,active_requests=0,queued_requests=0,available_memory_bytes=800))
         if self.path=="/v1/models":
@@ -54,6 +72,18 @@ class Node(BaseHTTPRequestHandler):
         if not self.valid_host(): return
         if not self.authorized(): return self.reply({},401)
         body=json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if self.path=="/_local/mesh/help":
+            assert name=="b" and 0<body["mid"]<32
+            if pathlib.Path("drop").exists():
+                self.close_connection=True
+                return
+            return self.reply(dict(id="d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",addr="127.0.0.1:5555"))
+        if self.path=="/_local/mesh/decode":
+            if body[1]:
+                for i in range(400):
+                    if pathlib.Path("release").exists(): break
+                    time.sleep(.01)
+            return self.reply(dict(shared=bool(body[1]),response=dict(node=name,token=42)))
         if name=="a" and pathlib.Path("busy").exists():
             pathlib.Path("retried").touch()
             return self.reply({},503)
@@ -189,6 +219,9 @@ layers = 12
             "--api-key-file",
             "client.key",
         ]);
+        if self.dir.path().join("off").exists() {
+            cmd.args(["--shared-prefill", "off"]);
+        }
         if self.dir.path().join("join.key").exists() {
             cmd.args(["--join-key-file", "join.key"]);
         }
@@ -1360,4 +1393,111 @@ server.serve_forever()
     assert_eq!(requests().len(), 5);
     gate.stop();
     assert!(start("offline", &[]).1.starts_with("iroh://"));
+}
+
+fn fleet_post(agent: &ureq::Agent, url: &str, path: &str, body: Value) -> Value {
+    serde_json::from_str(
+        &agent
+            .post(format!("{url}/v1/{path}"))
+            .header("authorization", "Bearer client")
+            .send(body.to_string().as_bytes())
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn longer_prefix_beats_priority_until_busy_or_evicted() {
+    let f = Fleet::new();
+    let touch = |file: &str| fs::write(f.dir.path().join(file), "").unwrap();
+    touch("prefix");
+    let (_router, url, agent) = f.router();
+    let status = || get_json(&agent, &url, "/_cluster/status");
+    let route = || {
+        fleet_post(
+            &agent,
+            &url,
+            "messages",
+            json!({"model":"qwen4","messages":[{"content":"x".repeat(18000)}]}),
+        )["node"]
+            .clone()
+    };
+    assert_eq!(route(), "b");
+    assert!(!status().to_string().contains("xxxxxxxxxx"));
+    touch("queue");
+    wait(|| status()["nodes"][1]["queued_requests"] == 1);
+    assert_eq!(route(), "a");
+    touch("evict");
+    fs::remove_file(f.dir.path().join("queue")).unwrap();
+    wait(|| {
+        status()["nodes"][1]["prefix"].is_null() && status()["nodes"][1]["queued_requests"] == 0
+    });
+    assert_eq!(route(), "a");
+}
+
+#[test]
+fn measured_mesh_status_and_helper_failure() {
+    let f = Fleet::new();
+    let touch = |file: &str| fs::write(f.dir.path().join(file), "").unwrap();
+    touch("mesh");
+    let (_router, url, agent) = f.router();
+    let status = || get_json(&agent, &url, "/_cluster/status")["shared_prefill"].clone();
+    let run = |n: usize| {
+        fleet_post(
+            &agent,
+            &url,
+            "completions",
+            json!({"model":"qwen4","prompt":vec![1;n],"temperature":0,"max_tokens":1}),
+        )
+    };
+    assert_eq!(run(32)["token"], 42);
+    assert_eq!(status()["last_decision"], "local");
+    std::thread::scope(|s| {
+        let request = s.spawn(|| run(4096));
+        wait(|| status()["last_decision"] == "streaming");
+        let live = status();
+        assert_eq!(live["active_transfers"], 1);
+        assert_eq!(live["helper_node"], "b");
+        assert_eq!(live["decode_node"], "a");
+        assert!(live["predicted_ttft_saving_ms"].as_f64().unwrap() > 0.);
+        touch("release");
+        assert_eq!(request.join().unwrap()["token"], 42);
+    });
+    assert_eq!(status()["last_decision"], "shared");
+    touch("drop");
+    assert_eq!(run(4096), json!({"node":"a","token":42}));
+    assert_eq!(status()["last_decision"], "fallback");
+    assert_eq!(status()["active_transfers"], 0);
+    touch("slow");
+    wait(|| {
+        get_json(&agent, &url, "/_cluster/status")["nodes"][1]["link_mbps"]
+            .as_f64()
+            .is_some_and(|v| v < 3.)
+    });
+    assert_eq!(run(4096)["token"], 42);
+    assert_eq!(status()["last_decision"], "local");
+}
+
+#[test]
+fn off_skips_probes_and_transfer() {
+    let f = Fleet::new();
+    for file in ["mesh", "off"] {
+        fs::write(f.dir.path().join(file), "").unwrap();
+    }
+    let (_router, url, agent) = f.router();
+    let result = fleet_post(
+        &agent,
+        &url,
+        "completions",
+        json!({"model":"qwen4","prompt":vec![1;4096],"temperature":0,"max_tokens":1}),
+    );
+    assert_eq!(result["token"], 42);
+    let status = get_json(&agent, &url, "/_cluster/status");
+    assert_eq!(status["shared_prefill"]["policy"], "off");
+    assert_eq!(status["shared_prefill"]["enabled"], false);
+    assert_eq!(status["shared_prefill"]["last_decision"], "local");
+    assert!(status["nodes"][1]["link_mbps"].is_null());
 }

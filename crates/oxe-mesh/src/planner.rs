@@ -206,6 +206,16 @@ impl PrefillPlanController {
 }
 
 impl Decision {
+    /// Savings against the cold remainder on the owner, using the admitted p95 estimate.
+    pub fn predicted_ttft_saving_ms(&self) -> Option<f64> {
+        let selected = match self.plan {
+            Plan::Local => return None,
+            Plan::RemoteDisaggregated => self.best_remote.as_ref()?,
+            Plan::DiagonalStreamingPipeline { .. } => self.best_diagonal.as_ref()?,
+        };
+        Some(self.local_expected_ms? - selected.p95_ttft_ms)
+    }
+
     /// Resolve the selected peer only after admission. The transport still
     /// independently validates the model, strict backend and context.
     pub fn handoff(&self, codec: crate::wire::KvCodec) -> Option<(&str, crate::real::Handoff)> {

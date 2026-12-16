@@ -741,7 +741,9 @@ async fn serve_epoch(
         return Err("wrong worker range".into());
     }
     let width = if mid == 0 { 1 } else { stage.desc().n_embd };
-    let conn = timeout(DEADLINE, ep.accept().await.ok_or("closed")?).await??;
+    // Bound the wait even when the owner vanishes before opening QUIC.
+    let incoming = timeout(DEADLINE, ep.accept()).await?.ok_or("closed")?;
+    let conn = timeout(DEADLINE, incoming).await??;
     if conn.remote_id() != id || conn.alpn() != wire::ALPN {
         return Err("unauthorized".into());
     }

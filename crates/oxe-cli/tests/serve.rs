@@ -510,6 +510,14 @@ fn router_discovery_before_and_after_chat() {
         status["model_limits"]["tiny"]["capabilities"]["snapshot_hint"],
         props["oxe_hints"]["snapshot_keep"]
     );
+    let secret = "private-turn".repeat(1024);
+    assert_eq!(chat_message(fixture.listen, "tiny", &secret).0, 200);
+    let warm = get("/_local/status");
+    assert_eq!(warm["prefix"]["blocks"].as_array().unwrap().len(), 3);
+    assert_eq!(warm["prefix"]["epoch"], warm["cache_epoch"]);
+    assert!(!warm.to_string().contains("private-turn"));
+    assert_eq!(chat(fixture.listen, "tiny").0, 200);
+    assert!(get("/_local/status")["prefix"].is_null());
 }
 
 #[test]
