@@ -34,7 +34,11 @@ class Node(BaseHTTPRequestHandler):
             warm = (name=="a") != pathlib.Path("flip").exists()
             return self.reply(dict(active_model="qwen4" if warm else None,active_requests=0,queued_requests=0,available_memory_bytes=800))
         if self.path=="/v1/models":
-            return self.reply(dict(data=[dict(id="qwen4")]+([dict(id="minicpm5")] if name=="b" else [])))
+            window, output = (8192, 2048) if name=="a" else (32768, 1024)
+            models = [dict(id="qwen4", context_window=window, context_length=window, max_output=output)]
+            models.append("partial" if name=="a" else dict(id="partial", context_length=4096))
+            if name=="b": models.append(dict(id="minicpm5"))
+            return self.reply(dict(data=models))
         self.reply({},404)
     def do_POST(self):
         if not self.authorized(): return self.reply({},401)
@@ -214,6 +218,40 @@ fn discovery_and_capacity() {
         .status
         .success());
 }
+
+fn get_json(agent: &ureq::Agent, url: &str, path: &str) -> Value {
+    serde_json::from_str(
+        &agent
+            .get(format!("{url}{path}"))
+            .header("authorization", "Bearer client")
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn catalog_uses_smallest_advertised_limits() {
+    let f = Fleet::new();
+    let (_router, url, agent) = f.router();
+    let models = get_json(&agent, &url, "/v1/models");
+    let data = models["data"].as_array().unwrap();
+    assert_eq!(data.len(), 3);
+    let shared = data.iter().find(|m| m["id"] == "qwen4").unwrap();
+    assert_eq!(shared["nodes"], json!(["a", "b"]));
+    assert_eq!(shared["context_window"], 8192);
+    assert_eq!(shared["context_length"], 8192);
+    assert_eq!(shared["max_output"], 1024);
+    let partial = data.iter().find(|m| m["id"] == "partial").unwrap();
+    assert_eq!(partial["nodes"], json!(["a", "b"]));
+    assert_eq!(partial["context_length"], 4096);
+    assert!(partial.get("context_window").is_none());
+    assert!(partial.get("max_output").is_none());
+}
+
 #[test]
 fn aggregation_affinity_and_failover() {
     let mut f = Fleet::new();
@@ -222,22 +260,7 @@ fn aggregation_affinity_and_failover() {
         agent.get(format!("{url}/health")).call().unwrap().status(),
         401
     );
-    let get = |path: &str| -> Value {
-        serde_json::from_str(
-            &agent
-                .get(format!("{url}{path}"))
-                .header("authorization", "Bearer client")
-                .call()
-                .unwrap()
-                .body_mut()
-                .read_to_string()
-                .unwrap(),
-        )
-        .unwrap()
-    };
-    let models = get("/v1/models");
-    assert_eq!(models["data"].as_array().unwrap().len(), 2);
-    assert_eq!(models["data"][1]["nodes"], json!(["a", "b"]));
+    let get = |path: &str| get_json(&agent, &url, path);
     let post = |path: &str, session: &str, model: &str| -> Value {
         serde_json::from_str(
             &agent
