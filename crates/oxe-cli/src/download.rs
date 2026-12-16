@@ -1,8 +1,33 @@
-//! Stream one GGUF at a time. A final filename always denotes a complete file.
+//! Stream one checkpoint file at a time. A final filename always denotes a complete file.
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+/// A dual-stack Hub can return an unreachable IPv6 address first. Retry
+/// connect timeouts over IPv4 with the same TLS policy and Range header.
+pub fn get(
+    agent: &ureq::Agent,
+    url: &str,
+    offset: u64,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    let request = || {
+        let req = agent.get(url);
+        if offset == 0 {
+            req
+        } else {
+            req.header("Range", format!("bytes={offset}-"))
+        }
+    };
+    match request().call() {
+        Err(ureq::Error::Timeout(ureq::Timeout::Connect)) => request()
+            .config()
+            .ip_family(ureq::config::IpFamily::Ipv4Only)
+            .build()
+            .call(),
+        other => other,
+    }
+}
 
 pub struct Weight {
     pub url: String,
@@ -92,11 +117,7 @@ impl Weight {
         count: &mut u64,
         hash: &mut Sha256,
     ) -> io::Result<()> {
-        let mut req = agent.get(&self.url);
-        if *count > 0 {
-            req = req.header("Range", format!("bytes={count}-"));
-        }
-        let mut response = req.call().map_err(io::Error::other)?;
+        let mut response = get(agent, &self.url, *count).map_err(io::Error::other)?;
         let header = |key: &str| response.headers().get(key)?.to_str().ok();
         let total = match response.status().as_u16() {
             200 => {

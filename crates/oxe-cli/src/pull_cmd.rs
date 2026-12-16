@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const HELP: &str =
-    "usage: oxe pull <auto|qwen4|minicpm5|nanbeige|hf:owner/repo[:quant_or_file]> [--dry-run]
+    "usage: oxe pull <auto|qwen4|minicpm5|nanbeige|hf:owner/repo[:quant_or_file_or_mlx]> [--dry-run]
        oxe pull --list
 Options: --dir DIR (model root), --config PATH (models.toml), --base-url URL (Hub mirror)
+Use hf:owner/repo:mlx to select a checkpoint even when a GGUF matches.
 auto picks the largest preset for detected RAM. Rerun interrupted pulls to resume.";
 const HUB: &str = "https://huggingface.co";
 const WEIGHTS: &[(&str, &str, &str, u64)] = include!(concat!(env!("OUT_DIR"), "/weights.rs"));
@@ -31,7 +32,7 @@ pub fn alias(spec: &str) -> Result<&str, String> {
 }
 
 pub fn curated(id: &str) -> bool {
-    PRESETS.iter().any(|p| p.0 == id)
+    id.starts_with("hf:") || PRESETS.iter().any(|p| p.0 == id)
 }
 
 fn preset(base: &str, id: &str) -> Vec<Weight> {
@@ -107,14 +108,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let spec = alias(spec.ok_or(HELP)?)?;
-    pull(spec, base, dir, &config, dry)
+    pull(spec, base, dir, &config, dry, None)
 }
 
 pub fn install(id: &str, config: &Path) -> Result<(), String> {
-    pull(id, HUB, root(), config, false)
+    pull(id, HUB, root(), config, false, Some(id))
 }
 
-fn pull(spec: &str, base: &str, dir: PathBuf, config: &Path, dry: bool) -> Result<(), String> {
+fn pull(
+    spec: &str,
+    base: &str,
+    dir: PathBuf,
+    config: &Path,
+    dry: bool,
+    run_id: Option<&str>,
+) -> Result<(), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(base.starts_with("https://"))
         .timeout_connect(Some(Duration::from_secs(15)))
@@ -122,7 +130,7 @@ fn pull(spec: &str, base: &str, dir: PathBuf, config: &Path, dry: bool) -> Resul
         .http_status_as_error(false)
         .build()
         .into();
-    let (id, files) = if let Some(repo) = spec.strip_prefix("hf:") {
+    let (id, mut files) = if let Some(repo) = spec.strip_prefix("hf:") {
         hf::resolve(&agent, base, repo)?
     } else if curated(spec) {
         (spec.to_owned(), preset(base, spec))
@@ -136,19 +144,28 @@ fn pull(spec: &str, base: &str, dir: PathBuf, config: &Path, dry: bool) -> Resul
         return Ok(());
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let checkpoint = files.iter().any(|w| w.name() == "config.json");
+    if checkpoint {
+        hf::prepare_checkpoint(&agent, &dir, &mut files)?;
+    }
     let (target, draft) = crate::download::fetch_set(&agent, &dir, &files, curated(&id))
         .map_err(|e| e.to_string())?;
+    let (id, target) = if checkpoint {
+        (spec, dir)
+    } else {
+        (run_id.unwrap_or(&id), target)
+    };
     let draft = draft
         .as_ref()
         .map(|p| p.to_str().ok_or("invalid draft path"))
         .transpose()?;
-    let ctx = match id.as_str() {
+    let ctx = match id {
         "qwen4" => Some(65536),
         "minicpm5" => Some(16384),
         "nanbeige" => Some(4096),
         _ => None,
     };
-    models_cmd::register(config, &id, &target, ctx, Some("auto"), draft, None)?;
+    models_cmd::register(config, id, &target, ctx, Some("auto"), draft, None)?;
     eprintln!(
         "Registered {id} in {}. Chat with: oxe run {id}",
         config.display()

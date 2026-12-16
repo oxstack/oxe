@@ -119,6 +119,9 @@ impl ModelDesc {
     }
 }
 pub struct Model {
+    workers: std::sync::OnceLock<Option<sched::DetachedPool>>,
+    #[cfg(feature = "testkit")]
+    scalar: bool,
     identity: std::sync::Arc<()>,
     weights: Checkpoint,
     pub desc: ModelDesc,
@@ -226,6 +229,9 @@ impl Model {
             .sqrt()
             .recip();
         let model = Self {
+            workers: Default::default(),
+            #[cfg(feature = "testkit")]
+            scalar: false,
             identity: std::sync::Arc::new(()),
             weights,
             desc,
@@ -276,6 +282,66 @@ impl Model {
             pos: 0,
         })
     }
+    #[cfg(feature = "testkit")]
+    pub fn with_scalar_reference(mut self) -> Self {
+        self.scalar = true;
+        self
+    }
+
+    fn mul(&self, matrix: Matrix<'_>, x: &[f32]) -> Vec<f32> {
+        use sched::Team;
+        #[cfg(feature = "testkit")]
+        if self.scalar {
+            return matrix.portable(x);
+        }
+        let (rows, cols) = matrix.dimensions();
+        // Avoid waking the team for routers and small projections.
+        if rows < 64 || rows.saturating_mul(x.len()) < 256 * 1024 {
+            return matrix.mul(x);
+        }
+        let Some(team) = self.workers.get_or_init(|| {
+            let mut cpus = sched::online_allowed_cpus();
+            #[cfg(target_os = "macos")]
+            cpus.truncate(sched::performance_cpus());
+            cpus.truncate(8);
+            if cpus.len() < 2 {
+                return None;
+            }
+            sched::DetachedPool::new(&cpus, std::time::Duration::from_micros(100)).ok()
+        }) else {
+            return matrix.mul(x);
+        };
+        // Workers publish private row tiles once, without locking the hot loop.
+        // Dynamic row tiles balance performance and efficiency cores. There
+        // is no cross-worker accumulation, so scheduling cannot affect bits.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let n = (team.nthreads() * 8).min(rows / 16);
+        let next = AtomicUsize::new(0);
+        let tiles: Vec<std::sync::OnceLock<Vec<f32>>> =
+            (0..n).map(|_| Default::default()).collect();
+        team.run_job(&|_| loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            let range = i * rows / n..(i + 1) * rows / n;
+            tiles[i].get_or_init(|| matrix.mul_rows(x, range));
+        });
+        let mut out = vec![0.; rows * (x.len() / cols)];
+        for (i, tile) in tiles.into_iter().enumerate() {
+            let begin = i * rows / n;
+            let end = (i + 1) * rows / n;
+            let tile = tile.into_inner().unwrap();
+            for (dst, src) in out
+                .chunks_exact_mut(rows)
+                .zip(tile.chunks_exact(end - begin))
+            {
+                dst[begin..end].copy_from_slice(src);
+            }
+        }
+        out
+    }
+
     fn matrix(&self, name: &str, r: usize, c: usize) -> Result<Matrix<'_>> {
         self.projection(name, r, c, None)
     }
@@ -456,8 +522,8 @@ impl Model {
         Ok(())
     }
     fn ff(&self, m: &str, i: usize, x: &[f32]) -> Result<Vec<f32>> {
-        let mut g = self.ff_matrix(m, "gate", i)?.mul(x);
-        let u = self.ff_matrix(m, "up", i)?.mul(x);
+        let mut g = self.mul(self.ff_matrix(m, "gate", i)?, x);
+        let u = self.mul(self.ff_matrix(m, "up", i)?, x);
         for (a, b) in g.iter_mut().zip(u) {
             let z = *a;
             *a = b * if self.gemma() {
@@ -466,7 +532,7 @@ impl Model {
                 z / (1. + (-z).exp())
             };
         }
-        Ok(self.ff_matrix(m, "down", i)?.mul(&g))
+        Ok(self.mul(self.ff_matrix(m, "down", i)?, &g))
     }
     fn mlp(&self, m: &str, x: &[f32]) -> Result<Vec<f32>> {
         let d = &self.desc;
@@ -476,7 +542,7 @@ impl Model {
         let mut y = vec![0.; x.len()];
         let gate = self.matrix(&format!("{m}.gate"), d.n_expert, d.n_embd)?;
         for (row, out) in x.chunks_exact(d.n_embd).zip(y.chunks_exact_mut(d.n_embd)) {
-            let mut probs = gate.mul(row);
+            let mut probs = self.mul(gate, row);
             softmax(&mut probs);
             let mut ids: Vec<_> = (0..d.n_expert).collect();
             ids.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
@@ -507,7 +573,7 @@ impl Model {
         let p = format!("model.layers.{l}.self_attn");
         let project = |name: &str, x: &[f32], r, c| -> Result<Vec<f32>> {
             let path = format!("{p}.{name}_proj");
-            let mut out = self.matrix(&path, r, c)?.mul(x);
+            let mut out = self.mul(self.matrix(&path, r, c)?, x);
             let bias = format!("{path}.bias");
             if self.weights.get(&bias).is_some() {
                 let b = self.vector(&bias, r)?;
@@ -657,7 +723,7 @@ impl Model {
         let offset = if all { 0 } else { x.len() - h };
         let last = &mut x[offset..];
         self.norm(last, "model.norm", h)?;
-        let mut logits = self.matrix(self.head(), d.n_vocab, h)?.mul(last);
+        let mut logits = self.mul(self.matrix(self.head(), d.n_vocab, h)?, last);
         for a in &mut logits {
             *a = cap(*a, self.cap);
             if !a.is_finite() {
@@ -679,5 +745,41 @@ fn rejects_configured_and_undeclared_mlp_bias() {
     assert!(Model::open(&dir).err().unwrap().contains("mlp_bias"));
     crate::testkit::mlx_fixture_with_bias(&dir, "llama", 4, false, true);
     assert!(Model::open(&dir).err().unwrap().contains("gate_proj.bias"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn parallel_affine_tiles_keep_reference_order() {
+    use oxe_safetensors::{affine::mlx_affine_matmul_ref, Dtype, Tensor};
+    let dir = std::env::temp_dir().join(format!("oxe-mlx-tiles-{}", std::process::id()));
+    crate::testkit::mlx_fixture(&dir, "qwen2", 4, false);
+    let model = Model::open(&dir).unwrap();
+    // Odd row count exercises the last partial tile in decode and prefill.
+    let (rows, cols) = (257, 1024);
+    for bits in [4, 8] {
+        let packed: Vec<_> = (0..rows * cols * bits / 8)
+            .map(|i| (i * 37 + i / 131) as u8)
+            .collect();
+        let weight = Tensor {
+            dtype: Dtype::U32,
+            shape: &[rows, cols * bits / 32],
+            data: &packed,
+        };
+        let data = 0x2813u16.to_le_bytes().repeat(rows * cols / 64);
+        let param = Tensor {
+            dtype: Dtype::F16,
+            shape: &[rows, cols / 64],
+            data: &data,
+        };
+        let matrix = Matrix::new(weight, Some((param, param)), rows, cols, bits, 64).unwrap();
+        for m in [1, 5, 16] {
+            let x: Vec<_> = (0..cols * m).map(|i| (i as f32 * 0.17).sin()).collect();
+            let expected = mlx_affine_matmul_ref(&matrix, &x);
+            for _ in 0..2 {
+                assert_eq!(model.mul(matrix, &x), expected);
+            }
+        }
+    }
+    drop(model);
     std::fs::remove_dir_all(dir).unwrap();
 }

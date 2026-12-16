@@ -304,3 +304,119 @@ fn stream_errors_and_early_eof_fail_the_command() {
     }
     task.join().unwrap();
 }
+
+#[test]
+fn hf_checkpoint_plans_and_registers_exact_files() {
+    for split in [false, true] {
+        let home = Home::new();
+        let source = home.0.join("source");
+        model::testkit::mlx_fixture(&source, "qwen2", 4, split);
+        fs::write(source.join("tokenizer_config.json"), "{}").unwrap();
+        let files: std::collections::HashMap<_, _> = fs::read_dir(&source)
+            .unwrap()
+            .map(|item| {
+                let path = item.unwrap().path();
+                (
+                    path.file_name().unwrap().to_str().unwrap().to_string(),
+                    fs::read(path).unwrap(),
+                )
+            })
+            .collect();
+        let mut siblings: Vec<_> = files.iter().map(|(name,data)| {
+            json!({"rfilename":name,"size":data.len(),"lfs":{"sha256":sha(data)}})
+        }).collect();
+        siblings.push(json!({"rfilename":"unrelated.safetensors","size":3}));
+        let rev = "a".repeat(40);
+        let manifest = json!({"sha":rev,"siblings":siblings}).to_string();
+        let spec = if split {
+            "hf:acme/test:mlx"
+        } else {
+            "hf:acme/test"
+        };
+        let expected = files.clone();
+        let (base, task) = mock(4 + files.len(), move |_, head, _, s| {
+            let path = head.split_whitespace().nth(1).unwrap();
+            match path {
+                "/api/models/acme/test/tree/main?recursive=true" => {
+                    reply(s, br#"[{"path":"model.safetensors"}]"#)
+                }
+                "/api/models/acme/test?blobs=true" => reply(s, manifest.as_bytes()),
+                _ => {
+                    let name = path
+                        .strip_prefix(&format!("/acme/test/resolve/{rev}/"))
+                        .unwrap();
+                    reply(s, &files[name])
+                }
+            }
+        });
+        for dry in [true, false] {
+            let mut cmd = home.cli();
+            cmd.args(["pull", spec, "--base-url", &base]);
+            if dry {
+                cmd.arg("--dry-run");
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let dir = home.0.join("models/acme--test");
+            if dry {
+                assert!(!dir.exists());
+                let plan = String::from_utf8(out.stdout).unwrap();
+                for (name, data) in &expected {
+                    assert!(plan.contains(&format!("{name} ({} bytes)", data.len())));
+                }
+                assert!(!plan.contains("unrelated"));
+            } else {
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), expected.len());
+                for (name, data) in &expected {
+                    assert_eq!(&fs::read(dir.join(name)).unwrap(), data);
+                }
+                let cfg = fs::read_to_string(home.0.join(".config/oxe/models.toml")).unwrap();
+                assert!(cfg.contains(spec) && cfg.contains("acme--test\""), "{cfg}");
+            }
+        }
+        task.join().unwrap();
+    }
+}
+
+#[test]
+fn mixed_repo_prefers_gguf_and_explicit_mlx_rejects_incomplete_index() {
+    let home = Home::new();
+    let (base, task) = mock(3, |i, head, _, s| match i {
+        0 => reply(
+            s,
+            br#"[{"path":"model.safetensors.index.json"},{"path":"m-Q4_K_M.gguf","size":99}]"#,
+        ),
+        1 => {
+            assert!(head.contains("/api/models/a/b?blobs=true"));
+            reply(
+                s,
+                json!({"sha":"b".repeat(40),"siblings":[
+                    {"rfilename":"config.json"},{"rfilename":"tokenizer.json"},
+                    {"rfilename":"model.safetensors.index.json"},
+                    {"rfilename":"unrelated.safetensors"}
+                ]})
+                .to_string()
+                .as_bytes(),
+            );
+        }
+        _ => reply(s, br#"{"weight_map":{"norm":"missing.safetensors"}}"#),
+    });
+    let dry = |id: &str| {
+        home.cli()
+            .args(["pull", id, "--dry-run", "--base-url", &base])
+            .output()
+            .unwrap()
+    };
+    let out = dry("hf:a/b");
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("m-Q4_K_M.gguf (99 bytes)"));
+    let out = dry("hf:a/b:mlx");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing shard missing.safetensors"));
+    assert!(!home.0.join("models").exists());
+    task.join().unwrap();
+}

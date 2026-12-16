@@ -65,6 +65,83 @@ impl<'a> Matrix<'a> {
     pub fn row(&self, r: usize) -> Vec<f32> {
         (0..self.cols).map(|c| self.value(r, c)).collect()
     }
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
+    /// Each worker owns complete output rows. The packed input and both
+    /// parameter arrays use the same row boundaries, including stacked MoE.
+    pub fn mul_rows(&self, x: &[f32], rows: std::ops::Range<usize>) -> Vec<f32> {
+        assert!(rows.start < rows.end && rows.end <= self.rows);
+        let slice = |mut t: Tensor<'a>| {
+            let stride = t.data.len() / self.rows;
+            t.data = &t.data[rows.start * stride..rows.end * stride];
+            t
+        };
+        Self {
+            w: slice(self.w),
+            params: self.params.map(|(s, b)| (slice(s), slice(b))),
+            rows: rows.len(),
+            ..*self
+        }
+        .mul(x)
+    }
+
+    /// Portable scalar implementation. Decode each group once per tile and
+    /// keep the exact four-lane reduction used by the simple reference.
+    pub fn portable(&self, x: &[f32]) -> Vec<f32> {
+        let Some((scale, bias)) = self.params else {
+            return mlx_affine_matmul_ref(self, x);
+        };
+        assert!(x.len().is_multiple_of(self.cols));
+        let mut y = vec![
+            0.;
+            self.rows
+                .checked_mul(x.len() / self.cols)
+                .expect("output size")
+        ];
+        let bytes = self.group * self.bits / 8;
+        let groups = self.cols / self.group;
+        let mut w = [0.; 128];
+        for (tile, output) in x.chunks(16 * self.cols).zip(y.chunks_mut(16 * self.rows)) {
+            for row in 0..self.rows {
+                let mut sums = [[0.; 4]; 16];
+                for g in 0..groups {
+                    let i = row * groups + g;
+                    let (s, b) = (scale.value(i), bias.value(i));
+                    let packed = &self.w.data[i * bytes..(i + 1) * bytes];
+                    let values = &mut w[..self.group];
+                    if self.bits == 4 {
+                        for (pair, &q) in values.as_chunks_mut::<2>().0.iter_mut().zip(packed) {
+                            pair[0] = (q & 15) as f32 * s + b;
+                            pair[1] = (q >> 4) as f32 * s + b;
+                        }
+                    } else {
+                        for (v, &q) in values.iter_mut().zip(packed) {
+                            *v = q as f32 * s + b;
+                        }
+                    }
+                    for (sum, input) in sums.iter_mut().zip(tile.chunks_exact(self.cols)) {
+                        let input = &input[g * self.group..(g + 1) * self.group];
+                        for (a, v) in input
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(values.as_chunks::<4>().0)
+                        {
+                            for k in 0..4 {
+                                sum[k] += a[k] * v[k];
+                            }
+                        }
+                    }
+                }
+                for (out, a) in output.chunks_exact_mut(self.rows).zip(sums) {
+                    out[row] = (a[0] + a[1]) + (a[2] + a[3]);
+                }
+            }
+        }
+        y
+    }
     pub fn mul(&self, x: &[f32]) -> Vec<f32> {
         self.dispatch::<false>(x)
     }
@@ -83,6 +160,8 @@ impl<'a> Matrix<'a> {
                 match (self.bits, x.len() / self.cols) {
                     (4, 1) => self.neon::<GROUPED, 4, 1>(x),
                     (8, 1) => self.neon::<GROUPED, 8, 1>(x),
+                    (4, 16) => self.neon::<GROUPED, 4, 16>(x),
+                    (8, 16) => self.neon::<GROUPED, 8, 16>(x),
                     (4, m) if m.is_multiple_of(8) => self.neon::<GROUPED, 4, 8>(x),
                     (8, m) if m.is_multiple_of(8) => self.neon::<GROUPED, 8, 8>(x),
                     (4, 4) => self.neon::<GROUPED, 4, 4>(x),
@@ -92,7 +171,7 @@ impl<'a> Matrix<'a> {
                 }
             };
         }
-        mlx_affine_matmul_ref(self, x)
+        self.portable(x)
     }
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon")]
@@ -128,10 +207,10 @@ impl<'a> Matrix<'a> {
         for base in (0..m).step_by(if ROWS == 0 { 8 } else { ROWS }) {
             let count = if ROWS == 0 { (m - base).min(8) } else { ROWS };
             for r in 0..self.rows {
-                let mut acc = [vdupq_n_f32(0.); 8];
+                let mut acc = [vdupq_n_f32(0.); 16];
                 for c in (0..self.cols).step_by(self.group) {
                     let i = (r * self.cols + c) / self.group;
-                    let mut dot = [vdupq_n_f32(0.); 8];
+                    let mut dot = [vdupq_n_f32(0.); 16];
                     let scale = vdupq_n_f32(s.value(i));
                     let bias = vdupq_n_f32(b.value(i));
                     for j in (c..c + self.group).step_by(4) {
@@ -146,6 +225,11 @@ impl<'a> Matrix<'a> {
                             vcvtq_f32_u32(vandq_u32(mask, vshlq_u32(vdupq_n_u32(packed), shifts)));
                         let w = if GROUPED {
                             q
+                        } else if s.dtype == Dtype::F16 {
+                            // F16 times an unsigned byte needs at most 19
+                            // significand bits and fits the FP32 exponent range.
+                            // Only this product is exact. Keep the dot unfused.
+                            vfmaq_f32(bias, q, scale)
                         } else {
                             vaddq_f32(vmulq_f32(q, scale), bias)
                         };
