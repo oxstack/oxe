@@ -244,18 +244,34 @@ impl Drop for Resident {
 }
 
 impl Resident {
-    fn load(file: File, aurora: bool, p: &Program) -> io::Result<Self> {
-        Self::build(file, aurora, p, false)
+    fn mapped_bytes(&self) -> usize {
+        self.input.map.len()
+            + self.output.map.len()
+            + self._resources.iter().map(|bo| bo.map.len()).sum::<usize>()
     }
-    fn build(file: File, aurora: bool, p: &Program, dynamic: bool) -> io::Result<Self> {
+    fn load(file: File, aurora: bool, p: &Program) -> io::Result<Self> {
+        Self::build(file, aurora, p, false, None)
+    }
+    fn build(
+        file: File,
+        aurora: bool,
+        p: &Program,
+        dynamic: bool,
+        graph: Option<&super::graph::Graph>,
+    ) -> io::Result<Self> {
         let size = p.surface_size();
-        let input_size = size + if dynamic { p.packed().len() * 2 } else { 0 };
+        let prefix = if dynamic { p.input_span() } else { size };
+        let input_size = prefix + if dynamic { p.input_weights() * 2 } else { 0 };
         let guard = if p.chip == Chip::H14 { 16384 } else { 0 };
         // Published Aurora buffers are pooled by page count until a
         // firmware restart. On ENOMEM try the next larger draft input
         // allocation (including its activation prefix and guard). The
         // descriptor still exposes only the exact input span.
-        let input_bytes = input_size + guard;
+        let input_bytes = if graph.is_some() && p.k >= 2048 {
+            input_size.max(2048 * 3072 * 2 + 49152) + guard
+        } else {
+            input_size + guard
+        };
         let mut input = match Bo::new(&file, input_bytes) {
             Err(e) if dynamic && e.kind() == io::ErrorKind::OutOfMemory => {
                 let pooled = [
@@ -277,7 +293,7 @@ impl Resident {
             other => other?,
         };
         if dynamic {
-            for (dst, w) in input.map[size..input_size]
+            for (dst, w) in input.map[prefix..input_size]
                 .as_chunks_mut::<2>()
                 .0
                 .iter_mut()
@@ -286,9 +302,27 @@ impl Resident {
                 *dst = w.to_le_bytes();
             }
         }
-        let output = Bo::new(&file, size + guard)?;
+        let output_size = if dynamic { p.output_span() } else { size };
+        let mut output = Bo::new(
+            &file,
+            if output_size > size {
+                output_size.max(2048 * 2048 * 2 + 32768) + guard
+            } else {
+                size + guard
+            },
+        )?;
+        if dynamic {
+            for (dst, w) in output.map[size..output_size]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(&p.packed()[p.input_weights()..])
+            {
+                *dst = w.to_le_bytes();
+            }
+        }
         let mut resources = Vec::new();
-        let command = if let Some(records) = hwx::records(p, dynamic) {
+        let command = if let Some(records) = hwx::load_records(p, dynamic, graph) {
             let mut sections = Vec::with_capacity(6);
             for (id, data) in records {
                 let mut bo = Bo::new(&file, data.len() + guard)?;
@@ -307,7 +341,7 @@ impl Resident {
                     handle,
                     dir,
                     pad: 0,
-                    size: if id == 5 { input_size } else { size } as u64,
+                    size: if id == 5 { input_size } else { output_size } as u64,
                 });
             let mut load = Load {
                 sections: sections.as_ptr() as u64,
@@ -538,7 +572,7 @@ impl Projection {
             && k * n <= 12288 * 12288
     }
     /// Weights are output-major, as in GGUF. Limit each program to the
-    /// validated 2048 input channels and eight output panels.
+    /// validated 2048 input channels and bounded output panels.
     pub fn load(device: &Device, rows: usize, k: usize, n: usize, w: &[f16]) -> io::Result<Self> {
         if device.chip != Chip::H14
             || !matches!(rows, 8 | 32 | 64 | 256)
@@ -587,22 +621,23 @@ impl Projection {
                 // Reuse staged inputs across output panels on draft blocks.
                 let left = n - n0;
                 // Q, K and V share one activation stage and write separate
-                // 1024-column ranges (two panels per range at 256 rows).
-                let cols = if k == 1024 && n == 3072 {
-                    n
-                } else if uniform && left.is_multiple_of(1536) {
-                    left.min(3072)
-                } else if rows == 8 && width >= 1024 && left >= 3072 {
-                    // Prefer 3072 for 1536-aligned projections. This avoids
-                    // 16 MiB weight BOs and extra narrow tail programs.
-                    if left.is_multiple_of(1536) || left < 4096 {
-                        3072
+                // ranges. Wide QKV uses three 1536-channel panels.
+                let cols =
+                    if (k == 1024 && n == 3072) || (rows, k, n, step) == (8, 2048, 4608, 2048) {
+                        n
+                    } else if uniform && left.is_multiple_of(1536) {
+                        left.min(3072)
+                    } else if rows == 8 && width >= 1024 && left >= 3072 {
+                        // Prefer 3072 for 1536-aligned projections. This avoids
+                        // 16 MiB weight BOs and extra narrow tail programs.
+                        if left.is_multiple_of(1536) || left < 4096 {
+                            3072
+                        } else {
+                            4096
+                        }
                     } else {
-                        4096
-                    }
-                } else {
-                    left.min(width)
-                };
+                        left.min(width)
+                    };
                 let p = pack_tile(rows, width, count, cols, k, &w[n0 * k + k0..]);
                 let outputs = p.n;
                 let file = File::options().read(true).write(true).open(&device.path)?;
@@ -610,7 +645,7 @@ impl Projection {
                 if chip != Chip::H14 {
                     return Err(invalid());
                 }
-                let mut resident = Resident::build(file, aurora, &p, aurora)?;
+                let mut resident = Resident::build(file, aurora, &p, aurora, None)?;
                 // Only Device's replaceable slot needs the host identity.
                 resident.weights = Arc::from([]);
                 tiles.push(Tile {
@@ -623,25 +658,26 @@ impl Projection {
                 n0 += cols;
             }
         }
+        let scratch = tiles
+            .iter()
+            .map(|t| t.width.max(t.outputs))
+            .max()
+            .filter(|&v| v <= 4608)
+            .ok_or_else(invalid)?;
         Ok(Self {
             k,
             n,
             rows,
             tiles,
-            half_row: vec![f16::ZERO; 4096],
-            partial: vec![0.; 4096],
+            half_row: vec![f16::ZERO; scratch],
+            partial: vec![0.; scratch],
         })
     }
     /// Mapped buffers including the guard pages and firmware sections.
     pub fn mapped_bytes(&self) -> usize {
         self.tiles
             .iter()
-            .map(|tile| {
-                let r = &tile.resident;
-                r.input.map.len()
-                    + r.output.map.len()
-                    + r._resources.iter().map(|bo| bo.map.len()).sum::<usize>()
-            })
+            .map(|tile| tile.resident.mapped_bytes())
             .sum()
     }
     /// Discard the result on error. Inputs and outputs are token-major.
@@ -817,6 +853,8 @@ mod tests {
         let device = Device::open(Chip::H14)?;
         // Equal heads and a grouped-query layout (Q=1024, K=V=512).
         for (rows, k, n) in [
+            (8, 2048, 3072),
+            (8, 2048, 4608),
             (8, 1024, 3072),
             (64, 1024, 3072),
             (256, 1024, 3072),
@@ -1010,4 +1048,60 @@ mod tests {
             );
         }
     }
+}
+
+/// Resident eight-row graph. No activation is mapped between tasks.
+pub struct ResidentGraph {
+    resident: Resident,
+    k: usize,
+    n: usize,
+}
+impl ResidentGraph {
+    pub fn mapped_bytes(&self) -> usize {
+        self.resident.mapped_bytes()
+    }
+    pub fn load(device: &Device, g: &super::graph::Graph) -> io::Result<Self> {
+        let file = File::options().read(true).write(true).open(&device.path)?;
+        if identify(&file)? != (Chip::H14, true) {
+            return Err(invalid());
+        }
+        let p = &g.program;
+        let mut resident = Resident::build(file, true, p, true, Some(g))?;
+        resident.weights = Arc::from([]);
+        Ok(Self {
+            resident,
+            k: p.k,
+            n: p.n,
+        })
+    }
+    pub fn run(&mut self, x: &[f16], y: &mut [f16]) -> io::Result<()> {
+        if x.len() != 8 * self.k || y.len() != 8 * self.n {
+            return Err(invalid());
+        }
+        let r = &mut self.resident;
+        for (a, b) in x.iter().zip(r.input.map.as_chunks_mut::<2>().0) {
+            *b = a.to_le_bytes();
+        }
+        r.submit(1)?;
+        for (a, &b) in y.iter_mut().zip(r.output.map.as_chunks::<2>().0) {
+            *a = f16::from_le_bytes(b);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Aurora, probes allocation only"]
+fn full_graph_capacity() -> io::Result<()> {
+    let dev = Device::open(Chip::H14)?;
+    for (d, h) in [(2048, 8192), (3072, 10752)] {
+        let file = File::options().read(true).write(true).open(&dev.path)?;
+        let size = 16 * d + 3 * 2 * d * h + 2048 + 16384;
+        eprintln!(
+            "full {d} {h} bytes={size} {:?}",
+            Bo::new(&file, size).map(|_| ())
+        );
+    }
+    Ok(())
 }
