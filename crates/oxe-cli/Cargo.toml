@@ -14,7 +14,7 @@ npu-device = ["npu-prefill", "model/npu-device", "oxn/device"]
 
 [dependencies]
 tempfile = "3"
-iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
+iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem"] }
 nix = { version = "0.30", features = ["user"] }
 oxe-ane = { path = "../oxe-ane" }
 server = {path="../server"}
