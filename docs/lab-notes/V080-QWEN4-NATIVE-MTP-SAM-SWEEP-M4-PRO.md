@@ -1,35 +1,68 @@
 # Qwen4 built-in MTP and widened SAM on Apple M4 Pro
 
-**v0.8.0 preview · 16 December 2026 · [cfcef05](https://github.com/oxstack/oxe/commit/cfcef05bf7899aaec4708e7749239259e8d64bf0) · PR #228**
+**v0.8.0 preview · 16 December 2026 · [Metal capture build](https://github.com/oxstack/oxe/commit/2c16e033c430dd7656fbe71a9cb655d444b3931e) · [earlier sweep](https://github.com/oxstack/oxe/blob/b7482879b4befe8bdd0f712aabaf62a7deae3905/docs/lab-notes/V080-QWEN4-NATIVE-MTP-SAM-SWEEP-M4-PRO.json)**
 
-Keep DFlash2 available on Apple Silicon. Native avoids the companion download and led on two of five greedy decode medians and means. Its median advantage was 14.6% on prose and 9.0% on code. It trailed by 5.9% after prefill, 10.2% on Cold Edit and 12.3% on Warm Edit. Native also measured 36.3% lower whole-prompt prefill throughput and about 1 GiB higher median peak RSS. Three passes on one Mac give limited support for a universal default.
+Native MTP now runs the 40-layer Metal chain. Median whole-prompt prefill rose **52.3%**, from 399.92 to 609.16 tok/s. DFlash2 reached 630.44 tok/s on this run, leaving a 3.4% gap. Median peak RSS was effectively tied. Native led on prose, code and one sampled workload without a separate draft model. DFlash2 retained the lead on decode after prefill and both edits.
 
-## 16K comparison
+## 16K medians before and after
 
-Plain AR ran once. N uses Native MTP with depth cap 3 and widened SAM. D uses DFlash2 with depth cap 7 and SAM. Rates are tokens per second. The first row measures prompt processing. Other rates measure decode. Medians and arithmetic means use unrounded values.
+Rates are tokens per second except peak RSS. The first row measures the complete prompt. The other speed rows measure decode. Both sweeps used the same files and workload on this 48 GiB Mac.
+
+| Measurement | Native before | Native now | DFlash2 before | DFlash2 now |
+|---|---:|---:|---:|---:|
+| Prefill (5,548 tokens) | 399.92 | 609.16 | 627.91 | 630.44 |
+| Decode after prefill | 55.98 | 56.84 | 59.49 | 60.78 |
+| Prose | 66.17 | 67.16 | 57.74 | 45.68 |
+| Code | 71.95 | 70.07 | 66.01 | 64.52 |
+| Cold Edit | 127.14 | 140.17 | 141.53 | 141.64 |
+| Warm Edit | 154.06 | 160.88 | 175.60 | 175.28 |
+| Sampled prose | 113.79 | 105.64 | 113.46 | 102.50 |
+| Peak RSS (GiB) | 22.08 | 21.01 | 21.05 | 21.03 |
+
+## All passes on the Metal capture build
+
+Plain AR ran once. N uses built-in MTP with depth cap 3 and widened SAM. D uses DFlash2 with depth cap 7 and SAM. Medians and means use unrounded observations.
 
 | Measurement | Plain | N1 | N2 | N3 | N median | N mean | D1 | D2 | D3 | D median | D mean |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Prefill (5,548 tokens) | 629.55 | 399.92 | 407.39 | 395.02 | 399.92 | 400.78 | 627.91 | 629.40 | 625.87 | 627.91 | 627.73 |
-| Decode after prefill | 28.93 | 55.98 | 57.78 | 51.55 | 55.98 | 55.11 | 59.49 | 60.61 | 46.64 | 59.49 | 55.58 |
-| Prose | 31.80 | 66.17 | 67.14 | 51.95 | 66.17 | 61.75 | 61.64 | 57.74 | 54.13 | 57.74 | 57.84 |
-| Code | 32.57 | 71.95 | 76.03 | 51.15 | 71.95 | 66.38 | 66.01 | 54.08 | 69.88 | 66.01 | 63.32 |
-| Cold Edit | 27.48 | 126.09 | 129.78 | 127.14 | 127.14 | 127.67 | 141.53 | 140.82 | 143.43 | 141.53 | 141.93 |
-| Warm Edit | 33.77 | 137.21 | 154.06 | 154.17 | 154.06 | 148.48 | 174.03 | 177.63 | 175.60 | 175.60 | 175.75 |
-| Sampled prose | 33.54 | 110.35 | 113.79 | 114.56 | 113.79 | 112.90 | 113.46 | 124.66 | 98.99 | 113.46 | 112.37 |
-| Peak RSS (GiB) | 20.10 | 22.08 | 22.47 | 22.06 | 22.08 | 22.20 | 21.05 | 20.21 | 21.25 | 21.05 | 20.84 |
+| Prefill (5,548 tokens) | 634.06 | 609.16 | 611.55 | 607.80 | 609.16 | 609.50 | 630.44 | 630.07 | 631.35 | 630.44 | 630.62 |
+| Decode after prefill | 28.67 | 56.60 | 57.37 | 56.84 | 56.84 | 56.94 | 57.94 | 61.04 | 60.78 | 60.78 | 59.92 |
+| Prose | 31.37 | 66.73 | 67.16 | 67.18 | 67.16 | 67.03 | 52.35 | 45.68 | 45.40 | 45.68 | 47.81 |
+| Code | 32.01 | 71.98 | 64.85 | 70.07 | 70.07 | 68.97 | 64.52 | 66.42 | 62.62 | 64.52 | 64.52 |
+| Cold Edit | 31.89 | 94.48 | 144.08 | 140.17 | 140.17 | 126.24 | 133.72 | 148.14 | 141.64 | 141.64 | 141.16 |
+| Warm Edit | 33.52 | 160.88 | 166.30 | 151.10 | 160.88 | 159.43 | 175.28 | 175.92 | 162.47 | 175.28 | 171.23 |
+| Sampled prose | 34.04 | 111.05 | 105.64 | 104.08 | 105.64 | 106.92 | 111.08 | 102.50 | 92.84 | 102.50 | 102.14 |
+| Peak RSS (GiB) | 20.20 | 20.73 | 21.22 | 21.01 | 21.01 | 20.99 | 21.03 | 21.06 | 20.56 | 21.03 | 20.88 |
 
-All **30/30 strict comparisons** matched local Plain AR (15 per method). All five requests finished by length with 64, 128, 160, 192 and 192 output tokens. All seven sampled runs produced the same 48-token content hash, `c97091ef1a57ff5650088838a3161b7ec9b23f9909e48480823f08528cd899b6`. This differs from Yoga. One seed cannot establish distributional equality. Output parity cannot establish full-logit accuracy.
+**30/30 strict comparisons matched** Plain AR on request hash, output hash, usage and finish reason. All servers logged the 5,548 and 985 row chains in each tier. No measured server interval showed an increase in system swapouts. All seven sampled outputs shared the earlier 48-token content hash `c97091ef1a57ff5650088838a3161b7ec9b23f9909e48480823f08528cd899b6`. One seed cannot establish distributional equivalence. DFlash2 prose varied substantially between sweeps, so the relative lead on this run should not be generalized.
 
-Automatic Metal selection was enabled throughout. Plain AR and DFlash2 logged 40-layer Metal chains for 5,548 and 985 rows in each tier. Native logged no such chains. These measurements compare the paths selected by the server. They do not establish that Native ran the same resident graph or that all Native work ran on CPU. No timed process interval showed an increase in system swapouts. All passes are included, including N3's lower prose and code rates and D3's lower decode after prefill.
+## Edit timing and verification
 
-## Cold-start replay
+Native Cold Edit median prompt time fell from 2,724 to 2,279 ms and wall time from 4,235 to 3,650 ms. DFlash2 took 2,093 and 3,505 ms respectively on this build. Native's median Cold Edit decode rate trailed by 1.0%. Its mean trailed by 10.6% including the 94.48 tok/s first pass. Three passes do not isolate the cause of that variation.
 
-The [original M4 Pro experiment](V080-NATIVE-MTP-M4-PRO.md) reported five mismatches in 28 comparisons. On this build **28/28 matched**. All seven speculative configurations reproduced Plain AR on prose, code and both edits. Both 154-token edits reused zero tokens. The last changed a digit from 0 to 1 despite its historical label `warm_edit`. Plain AR and DFlash2 recorded a 40-layer Metal chain on both edits. Native recorded none.
+Warm Edit reused all 985 prompt tokens. Native median wall time fell from 1,249 to 1,199 ms versus 1,098 ms for DFlash2. Median native draft and acceptance counts fell from 203 and 193 to 190 and 180. DFlash2 accepted 181 of 181 in each pass. Both paths can verify linear copies with the same target argmax graph. Extra proposals and native catch-up work remain even with prompt reuse. The timings do not isolate their individual costs. On the long prompt, median checkpoint time was 232 ms for Native and 6 ms for DFlash2. Checkpointing can flush deferred draft KV.
 
-For a direct test of the race, three additional fresh 16K servers received the digit-change edit as their **first** request. Dispatch began 7.046 ms after health for Plain AR, 3.418 ms for Native 3 + SAM and 3.952 ms for DFlash2 + SAM. All preceded the background completion log. Both speculative results matched Plain AR. The three 48-token sequences hashed to `d8d909a10f24a48451f242747c6cccdf20514a7eb22e3ee604035fb72e920c1a`. Plain AR and DFlash2 again logged the 154-row Metal chain.
+## Why the paths differed
 
-To reproduce the original schedule, use context 1,024 and send the [prior receipt](V080-NATIVE-MTP-M4-PRO.json) `preliminary.prompts` in file order to `/completion` with its top-level `request` options. Start immediately after the first successful `/health` response (3.8–7.2 ms in this run). Use separate servers for Plain AR, native depths 1–3 each with SAM off and on, and DFlash2 with SAM. Set SAM off for this Plain AR. Hash generated token IDs as little-endian u32. For the direct test use only the last prompt. Cold refers to process startup with the system file cache left intact. The v9 guard can finish loading experts inside the request before dispatch. Absence of the background completion line does not establish partial residency during computation.
+The Metal guard required mode 0. Native calls `decode_h` or `decode_h_quiet` in mode 2. Each prompt token needs its parent's four residual streams for the deferred `blk.40` KV and index update. The last residual seeds the next draft. Saving only that row would leave earlier draft KV incomplete.
+
+The fresh 128–6,144 row path now copies the chain's completed residuals into the graph's contiguous FP32 output after checking tensor identity and shape. The head still selects the last row. Mode 1 verification stays outside the chain. Native Metal has a distinct cache tag so older native state cannot alias the new path. Native greedy verification also respects the remaining output budget on Apple, avoiding work on a SAM suffix that would be discarded.
+
+At 16K, two Q8_0 tensors of 512 elements per position cost 17 MiB together. The compact index adds about 1 MiB. The GGUF spans for `blk.40` total 566.37 MiB including 528 MiB for its three expert tensors. The old 593 MiB comment describes skipping the head at 64K. It cannot predict the RSS difference between two complete servers with different drafters. Mapped bytes need not all be resident.
+
+A 5,548-row FP32 capture at 8,192 floats per row occupies 173.375 MiB. The server now writes fresh prompt rows directly into the deferred catch-up allocation, with one extra seed row, instead of keeping a second prompt-sized verification vector. It also applies the existing cold mapping release after native prefill. The Metal change allocates no additional GPU buffer. Peak RSS includes the graph, caches, and CPU scratch. These runs cannot attribute its entire change to one allocation.
+
+For a separate retention check, a fresh native server ran ten uncached 985-token Cold Edit requests with eight output tokens each. All ten logged the Metal chain and matched one another. After each response, `vmmap -summary` showed 115 IOAccelerator graphics regions and 422.9 MiB of virtual space. Resident graphics memory rose from 387.1 to 390.8 MiB on request two and stayed there through request ten. No continuing growth was observed over this interval. This finite check cannot exclude every leak.
+
+## Strict checks and cold start
+
+The live `native_metal_prompt_matches_plain_and_quiet_replay` test compared finite full-vocabulary prefill logits bit for bit against Plain AR on IDs 42 through 195. All matched. Native quiet replay reproduced every parent row and the final seed bit for bit. All three calls logged a 154-row chain. Run with `OXE_MODEL_QWEN4="$MODEL" OXE_METAL=auto OXE_PREWARM=1 cargo test -p server --features flash native_metal_prompt_matches_plain_and_quiet_replay -- --ignored --nocapture`. This checks one same-backend numerical case. The HTTP comparisons below check generated outputs.
+
+**28/28 cold comparisons matched** at context 1,024. All eight servers ran the 40-layer chain on both 154-token edits. Both edits used zero cached tokens. The historical `warm_edit` label here denotes a digit change. The first request followed health by 2.526–47.750 ms and always preceded the prewarm completion log. The package tests overlapped the early cold replay, so these startup timings serve only to describe request order.
+
+Three fresh 16K servers also received the digit change as their first request, 6.703 ms after health for Plain AR, 6.993 ms for Native and 7.053 ms for DFlash2. All three ran the Metal chain. None had logged background completion at dispatch. **3/3** produced the same 48-token hash, `d8d909a10f24a48451f242747c6cccdf20514a7eb22e3ee604035fb72e920c1a`. The resident guard can finish loading experts inside the request.
+
+To reproduce the original schedule, use context 1,024 and send the [prior receipt](V080-NATIVE-MTP-M4-PRO.json) `preliminary.prompts` in file order to `/completion` with its top-level `request` options. Start immediately after the first successful `/health` response. Use separate servers for Plain AR, native depths 1–3 each with SAM off and on, and DFlash2 with SAM. Set SAM off for this Plain AR. Hash generated token IDs as little-endian u32. For the direct test use only the last prompt. Cold refers to process startup with the system file cache left intact.
 
 ## Reproduction and measurement
 
