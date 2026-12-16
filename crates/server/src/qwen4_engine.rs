@@ -7599,25 +7599,21 @@ mod tests {
         let mut hidden = vec![f32::NAN; engine.ctx.h_dim() * ids.len()];
         let mut reference = Vec::with_capacity(logits.len());
         engine.prefill(&prompt).unwrap();
+        // Graph tracing changes Qwen4 fusion selection. Both arms must
+        // run the normal executor with identical graph and prompt settings.
         let (prefix, checkpoint) = engine.ctx.save_compact();
-        engine.ctx.set_trace(true);
         for &id in &ids {
             reference.extend_from_slice(engine.prefill(&[id as u32]).unwrap());
         }
-        eprintln!("width=1\n{}", engine.ctx.trace_text());
-        engine.ctx.set_trace(false);
         assert!(reference.iter().all(|v| v.is_finite()));
         let _pause = engine._experts.as_ref().map(|e| e.pause_prewarm());
         let mut failures = Vec::new();
         for width in [2, 4, 8, 16, 25] {
             engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
-            engine.ctx.set_trace(true);
             engine
                 .ctx
                 .verify(&ids[..width], 8, &mut logits, &mut hidden)
                 .unwrap();
-            eprintln!("width={width}\n{}", engine.ctx.trace_text());
-            engine.ctx.set_trace(false);
             let winner = |row: &[f32]| {
                 assert!(row.iter().all(|v| v.is_finite()));
                 row.iter()
