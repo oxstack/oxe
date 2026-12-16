@@ -197,6 +197,9 @@ pub trait LayerShardBackend {
 pub(crate) trait Worker: LayerShardBackend {
     fn plan(&self, range: Range<usize>, codec: Codec) -> Plan;
     fn widths(&self, end: usize) -> (usize, usize);
+    fn passes(&self) -> usize {
+        1
+    }
     fn max_rows(&self) -> usize;
 }
 impl LayerShardBackend for Stage {
@@ -255,6 +258,8 @@ pub(crate) async fn session(
     let context = plan.context;
     let mut committed = 0;
     let mut pending = false;
+    let mut pass = 0;
+    let mut first = None;
     h.op = Ready;
     write(&mut tx, &h, &[]).await?;
     loop {
@@ -277,7 +282,11 @@ pub(crate) async fn session(
                 width,
             } => {
                 let burst = matches!(h.op, VerifyBurst { .. });
-                if pending
+                if pass == 0 {
+                    first = Some((tokens, burst));
+                }
+                if first != Some((tokens, burst))
+                    || pending
                     || width != input
                     || tokens > rows
                     || base_pos != stage.pos()
@@ -291,7 +300,11 @@ pub(crate) async fn session(
                 let t = Instant::now();
                 let y = stage.hidden(x)?;
                 let compute_ns = t.elapsed().as_nanos() as u64;
-                let width = output;
+                pass = (pass + 1) % stage.passes();
+                let width = if pass == 0 { output } else { input };
+                if y.len() != tokens * width {
+                    return Err("invalid stage shape".into());
+                }
                 // A vocabulary row fits the existing 1 MiB frame. Split large outputs
                 // at row boundaries, retaining the identity of the originating RPC.
                 let per_frame = frame_rows(width);
@@ -315,27 +328,30 @@ pub(crate) async fn session(
                 };
                 let tokens = last.len() / width;
                 reply = codec.encode(last, width)?;
-                pending = burst;
+                pending = burst && pass == 0;
                 Output {
                     tokens,
                     width,
                     compute_ns,
                 }
             }
-            Commit { accepted_count } if accepted_count <= stage.pos() - committed => {
+            Commit { accepted_count } if pass == 0 && accepted_count <= stage.pos() - committed => {
                 committed += accepted_count;
                 stage.rewind(committed)?;
+                pass = 0;
                 pending = false;
                 Ack { pos: stage.pos() }
             }
             Rewind { valid_len } if valid_len <= committed && plan.version >= 2 => {
                 stage.rewind(valid_len)?;
                 committed = valid_len;
+                pass = 0;
                 pending = false;
                 Ack { pos: valid_len }
             }
             Rollback => {
                 stage.rewind(committed)?;
+                pass = 0;
                 pending = false;
                 Ack { pos: stage.pos() }
             }

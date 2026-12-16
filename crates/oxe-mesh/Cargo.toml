@@ -13,7 +13,7 @@ sha2.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 zstd = { version = "0.13", default-features = false }
 model = { path = "../model" }
+tokenizer = { path = "../tokenizer" }
 
 [dev-dependencies]
-tokenizer = { path = "../tokenizer" }
 model = { path = "../model", features = ["testkit"] }
