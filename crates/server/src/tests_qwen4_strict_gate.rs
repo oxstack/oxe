@@ -243,6 +243,7 @@ fn native_mtp_full_row_replay() {
     engine.reset();
     assert_eq!(first, fingerprint(engine.prefill(&prompt).unwrap()));
     println!("prefill {first:?} experts {:?}", engine.expert_residency());
+    assert_eq!(engine.n_vocab(), 248_320);
     let vocab = engine.n_vocab();
     let mut row = vec![0.0; vocab];
     let params = SamplingParams {
@@ -288,11 +289,13 @@ fn native_mtp_full_row_replay() {
                 sample_distribution(&row, &params)
             );
         }
+        if width == 2 {
+            println!("state {}", sha256_hex(&checkpoint));
+        }
         println!("width {width} {}", sha256_hex(hashes.as_bytes()));
         engine.ctx.commit(width - 1).unwrap();
     }
 }
-
 /// Run each chunk cap in a fresh process. Compare the reported prefill and
 /// exhaustive verify hashes across processes as well as checking replay here.
 #[test]

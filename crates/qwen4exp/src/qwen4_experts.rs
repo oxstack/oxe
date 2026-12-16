@@ -1130,7 +1130,7 @@ impl LayerPool {
 
     // Pin the whole single-wave union before the first miss. A late hit
     // must not become a second read just because of router iteration order.
-    fn protect_verify(&mut self, stamp: u64, ids: impl Iterator<Item = usize>) {
+    fn protect_verify(&mut self, stamp: u64, ids: impl Iterator<Item = usize>) -> bool {
         // Deduplicate before changing stamps. Oversized unions must use wave pins.
         let mut seen = [0u64; EXPERTS / 64];
         let mut count = 0;
@@ -1140,7 +1140,7 @@ impl LayerPool {
                 seen[e / 64] |= bit;
                 count += 1;
                 if count > self.n {
-                    return;
+                    return false;
                 }
             }
         }
@@ -1155,6 +1155,7 @@ impl LayerPool {
                 }
             }
         }
+        true
     }
 
     #[inline]
@@ -2515,14 +2516,14 @@ pub enum WarmStepStatus {
     Issued(usize),
     /// All target slots are already mapped; waiting for in-flight `io_uring` completions.
     WaitingIo,
-    /// Yielded immediately because an inference call set `busy = true` or teardown began.
+    /// Yielded immediately because an inference call set a pause or teardown began.
     Yielded,
     /// Every layer reached full resident warmth (`pool.all_warm` or full Main LFU residency).
     Complete,
 }
 
-struct PrewarmCtl {
-    busy: AtomicBool,
+pub(crate) struct PrewarmCtl {
+    pauses: AtomicUsize,
     stop: AtomicBool,
     in_step: AtomicBool,
     done: AtomicBool,
@@ -2538,7 +2539,7 @@ struct PrewarmCtl {
 impl PrewarmCtl {
     fn new() -> Self {
         Self {
-            busy: AtomicBool::new(false),
+            pauses: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             in_step: AtomicBool::new(false),
             done: AtomicBool::new(false),
@@ -2549,6 +2550,26 @@ impl PrewarmCtl {
             priority: Mutex::new(VecDeque::new()),
             layer_cursor: AtomicUsize::new(0),
         }
+    }
+
+    // Raw graph verification and the server request can nest. Only the
+    // outermost guard may let the background thread mutate the pools again.
+    fn pause(self: &Arc<Self>) -> PrewarmPauseGuard {
+        self.pauses.fetch_add(1, SeqCst);
+        if self.in_step.load(SeqCst) || !self.done.load(Acquire) {
+            let _g = self.lock.lock().unwrap();
+        }
+        PrewarmPauseGuard {
+            ctl: Arc::clone(self),
+        }
+    }
+
+    fn pause_for_verify(self: &Arc<Self>) -> Option<PrewarmPauseGuard> {
+        // A completed worker stays parked until the engine explicitly restarts it.
+        if self.done.load(Acquire) && !self.in_step.load(SeqCst) {
+            return None;
+        }
+        Some(self.pause())
     }
 
     fn wake(&self) {
@@ -2566,7 +2587,9 @@ pub struct PrewarmPauseGuard {
 
 impl Drop for PrewarmPauseGuard {
     fn drop(&mut self) {
-        self.ctl.busy.store(false, SeqCst);
+        if self.ctl.pauses.fetch_sub(1, SeqCst) != 1 {
+            return;
+        }
         if !self.ctl.done.load(Acquire) && !self.ctl.stop.load(Acquire) {
             self.ctl.wake();
         }
@@ -3170,6 +3193,17 @@ impl Qwen4Experts {
             .saturating_add(residency::RESERVE);
         let sum_slot: usize = geom.iter().map(|g| g.slot).sum();
         let free_for_experts = memory.experts(reserve, sum_slot as u64)?;
+        // A lab ceiling can only reduce the admitted arena, never borrow reserve.
+        let free_for_experts = match std::env::var("OXE_QWEN4_EXPERT_LIMIT_MIB") {
+            Ok(value) => free_for_experts.min(
+                value
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|mib| mib.checked_mul(1 << 20))
+                    .ok_or("invalid OXE_QWEN4_EXPERT_LIMIT_MIB")?,
+            ),
+            Err(_) => free_for_experts,
+        };
         eprintln!("qwen4-r4: admission resident={} available={avail} cgroup_free={} reserve={reserve} expert_limit={free_for_experts}",memory.resident,memory.cgroup_free);
         let lowrank = crate::lowrank_experts::Bank::open(
             model_path,
@@ -3776,19 +3810,17 @@ impl Qwen4Experts {
     /// Zero-lock fast path (~2 ns) once pre-warm completes; `<0.1 ms` preemption while active.
     #[inline]
     pub fn pause_prewarm(&self) -> PrewarmPauseGuard {
-        self.prewarm.busy.store(true, SeqCst);
-        if self.prewarm.in_step.load(SeqCst) || !self.prewarm.done.load(Acquire) {
-            let _g = self.prewarm.lock.lock().unwrap();
-        }
-        PrewarmPauseGuard {
-            ctl: Arc::clone(&self.prewarm),
-        }
+        self.prewarm.pause()
+    }
+
+    /// Bind the background worker to verification calls that bypass the server request loop.
+    pub fn bind_verify_prewarm(&self, ctx: &mut crate::graph::GraphCtx) {
+        ctx.verify_prewarm = Some(Arc::clone(&self.prewarm));
     }
 
     /// Stop and join the background pre-warm thread (idempotent; also called on `Drop`).
     pub fn stop_prewarm(&mut self) {
         self.prewarm.stop.store(true, SeqCst);
-        self.prewarm.busy.store(true, SeqCst);
         self.prewarm.wake();
         if let Some(h) = self.prewarm_thread.take() {
             let _ = h.join();
@@ -3820,7 +3852,7 @@ impl Qwen4Experts {
     }
 
     /// Preemptible background pre-warm loop: lowers thread priority, yields immediately whenever
-    /// `busy == true`, paces in-flight prefetch reads against `io_uring`, and advances every
+    /// paused, paces in-flight prefetch reads against `io_uring`, and advances every
     /// layer through hot-hint experts first and then remaining resident experts until `all_warm`.
     pub fn background_prewarm(&self) {
         #[cfg(target_os = "linux")]
@@ -3834,10 +3866,10 @@ impl Qwen4Experts {
             if self.prewarm.stop.load(SeqCst) {
                 break;
             }
-            if self.prewarm.busy.load(SeqCst) || self.prewarm.done.load(Acquire) {
+            if self.prewarm.pauses.load(SeqCst) != 0 || self.prewarm.done.load(Acquire) {
                 let mut flag = self.prewarm.wake_mu.lock().unwrap();
                 while !self.prewarm.stop.load(SeqCst)
-                    && (self.prewarm.busy.load(SeqCst) || self.prewarm.done.load(Acquire))
+                    && (self.prewarm.pauses.load(SeqCst) != 0 || self.prewarm.done.load(Acquire))
                 {
                     flag = if self.prewarm.done.load(Acquire) {
                         self.prewarm.wake_cv.wait(flag).unwrap()
@@ -3882,7 +3914,7 @@ impl Qwen4Experts {
         }
     }
 
-    /// Execute ONE preemptible pre-warm micro-step: acquires `prewarm.lock`, checks `busy`/`stop`,
+    /// Execute ONE preemptible pre-warm micro-step: acquires `prewarm.lock`, checks pauses and `stop`,
     /// pre-touches anonymous CPU-arena pages and queues up to `max_reqs` low-priority `io_uring`
     /// `Prefetch` reads (priority hot-hint experts first, then ascending `warm_cursor` experts),
     /// and advances `pool.warm_cursor` / `pool.all_warm`.
@@ -3892,7 +3924,7 @@ impl Qwen4Experts {
 
     fn warm_step_bounded(&self, max_reqs: usize, max_inflight: usize) -> WarmStepStatus {
         let _lock = self.prewarm.lock.lock().unwrap();
-        if self.prewarm.busy.load(SeqCst) || self.prewarm.stop.load(SeqCst) {
+        if self.prewarm.pauses.load(SeqCst) != 0 || self.prewarm.stop.load(SeqCst) {
             return WarmStepStatus::Yielded;
         }
         self.warm_locked(max_reqs, max_inflight)
@@ -6601,13 +6633,19 @@ impl Qwen4Experts {
                 sh.stamp += 1;
                 let stamp = sh.stamp;
                 if (2..=MAX_DECODE_TOKENS).contains(&nt_eff) && pool.n < EXPERTS {
-                    pool.protect_verify(
+                    let fits = pool.protect_verify(
                         stamp,
                         (0..nt_eff).flat_map(|t| {
                             let row = (c.ids as *const u8).add(t * c.ids_nb1) as *const i32;
                             (0..TOP_K).map(move |s| *row.add(s) as usize)
                         }),
                     );
+                    // FETCH has no wave boundary. If the union cannot be pinned,
+                    // leave all reads to BATCH, which bounds the two live waves.
+                    if !fits {
+                        sh.fetched_layer = usize::MAX;
+                        return;
+                    }
                 }
                 let pairs = nt_eff * TOP_K;
                 sh.dec_entries.clear();
@@ -10126,6 +10164,10 @@ kernel_decls! {
 }
 
 impl crate::graph::GraphCtx {
+    pub(crate) fn pause_verify_prewarm(&self) -> Option<PrewarmPauseGuard> {
+        self.verify_prewarm.as_ref()?.pause_for_verify()
+    }
+
     /// Configure Lever A relaxed speculative acceptance (`delta = 0.0` disables; 100% strict bit-exact)
     /// and the special-token lock list (EOG/EOS/`<|im_end|>`/`<think>`/`</think>`/`<tool_call>`/`</tool_call>`).
     pub fn set_verify_relax(&mut self, delta: f32, strict_toks: &[u32]) {
@@ -10613,6 +10655,8 @@ mod mid_verify_tests {
         // 1. Preemption check: holding `pause_prewarm()` forces immediate Yielded.
         {
             let _busy = exp.pause_prewarm();
+            // Returning from an inner graph call cannot release the request.
+            drop(exp.prewarm.pause());
             assert_eq!(exp.warm_step(16), WarmStepStatus::Yielded);
         }
 
@@ -12746,6 +12790,47 @@ mod tests {
         check_sidecar_logits(false, 64, 32, 101);
     }
 
+    #[test]
+    fn partial_verify_excludes_warm_writes_until_last_guard_drops() {
+        let g = LayerGeom {
+            gate_w: W::Iq3S,
+            down_w: W::Iq3S,
+            gate_layout: ExpertLayout::Raw,
+            down_layout: ExpertLayout::Raw,
+            gate_bytes: 16,
+            down_bytes: 16,
+            record: 48,
+            slot: 4096,
+            base_off: 0,
+        };
+        for quota in [128, 254] {
+            let mut exp = test_engine(g, &vec![0; quota * g.slot]);
+            // Leave the first Main slot free. Both warm fill and a demand
+            // miss would choose it before either publishes its new owner.
+            let pool = &mut exp.pools.get_mut()[0];
+            pool.owner[0] = -1;
+            pool.map[0] = -1;
+            pool.state[0].store(EMPTY, Release);
+            assert_eq!(pool.warm_alloc_slot(0, false), Some(0));
+            for width in 1..=MAX_DECODE_TOKENS {
+                let verify = exp.prewarm.pause_for_verify().unwrap();
+                drop(exp.pause_prewarm());
+                assert_eq!(exp.warm_step(1), WarmStepStatus::Yielded, "width {width}");
+                let pool = &mut exp.pools.get_mut()[0];
+                assert!(pool.protect_verify(width as u64, (0..width * TOP_K).map(|i| i % 100)));
+                assert_eq!(pool.owner[0], -1);
+                drop(verify);
+            }
+            assert_eq!(exp.warm_step(1), WarmStepStatus::Issued(1));
+            assert_eq!(exp.pools.get_mut()[0].owner[0], 0);
+        }
+    }
+
+    #[test]
+    fn width_25_fetch_defers_oversized_union_to_batch() {
+        check_sidecar_logits(false, 34, 32, 25);
+    }
+
     #[cfg(feature = "npu-prefill")]
     #[test]
     fn q4_sidecar_hybrid_logits() {
@@ -12825,7 +12910,11 @@ mod tests {
             cold.npu = Some(cold_npu.as_deref().unwrap());
         }
         let reference = batch_outputs(&warm, &ids, &src);
-        let streamed = batch_outputs(&cold, &ids, &src);
+        let streamed = if nt <= MAX_DECODE_TOKENS {
+            scheduled_outputs(&cold, &ids, &src, &[FG_EXP_FETCH, FG_EXP_BATCH])
+        } else {
+            batch_outputs(&cold, &ids, &src)
+        };
         assert!(cold.sh.get_mut().b_n_waves >= 3);
         // Fixed router weights and an eight-row Q4_K output projection.
         let logits = |rows: &[f32]| {
