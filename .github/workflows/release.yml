@@ -1,7 +1,7 @@
 name: release
 # Tagged release: builds Linux and macOS tarballs (release-build.yml), writes SHA256SUMS,
 # generates build provenance (actions/attest-build-provenance) and creates the GitHub Release.
-# No secrets: the job token only. Only the release job holds write permissions and the "release"
+# Only the release job holds write permissions and the "release"
 # environment, which must be protected in the repository settings (required reviewer, deployment
 # tag v*), together with a tag ruleset that limits who may create v* tags.
 on:
@@ -43,6 +43,14 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
       file_version: ${{ needs.version.outputs.file_version }}
+      require_macos_signing: true
+    secrets:
+      APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+      APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
 
   release:
     needs: [version, build]
@@ -111,9 +119,9 @@ jobs:
             echo "| File | Contents |"
             echo "|---|---|"
             echo "| \`oxe-$TAG-linux-aarch64.tar.gz\` | Linux aarch64: \`usr/bin/oxe\`, \`usr/bin/oxe-server\`, \`usr/bin/local-ai-memlat-boot\`, Zero-SDK open-LLVM \`liboxn_skel_v73.so\`, licences and README.txt |"
-            echo "| \`oxe-$TAG-darwin-aarch64.tar.gz\` | Apple Silicon M1–M4 (macOS 15+ arm64, M1 NEON DotProd + Metal V3, runtime I8MM/BF16/SME2 where available): \`usr/bin/oxe\`, \`usr/bin/oxe-server\`, licences and README.txt |"
+            echo "| \`oxe-$TAG-darwin-aarch64.tar.gz\` | Apple Developer ID signed and notarized for Apple Silicon M1–M4 (macOS 15+ arm64, M1 NEON DotProd + Metal V3, runtime I8MM/BF16/SME2 where available): \`usr/bin/oxe\`, \`usr/bin/oxe-server\`, licences and README.txt |"
             echo "| \`SHA256SUMS\` | SHA-256 sums for both tarballs |"
-            echo "| \`oxe-$FILE_VERSION.provenance.jsonl\` | Sigstore build provenance attestation bundle |"
+            echo "| \`oxe-$FILE_VERSION.provenance.jsonl\` | Sigstore SLSA build provenance attestation bundle |"
             echo
             echo "Includes native Qwen4-35B-A3B text inference on Snapdragon. See [model registration](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/SERVE.md#qwen4-35b-a3b-on-snapdragon)."
             echo
@@ -123,6 +131,19 @@ jobs:
             echo "sha256sum -c SHA256SUMS"
             echo "gh attestation verify oxe-$TAG-linux-aarch64.tar.gz --repo $GITHUB_REPOSITORY \\"
             echo "  --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml"
+            echo '```'
+            echo
+            echo 'On macOS, check both extracted executables in the archive directory. Gatekeeper may need network access for the notarization ticket.'
+            echo
+            echo '```sh'
+            # shellcheck disable=SC2016
+            {
+              echo 'for bin in usr/bin/oxe usr/bin/oxe-server; do'
+              echo '  codesign -dvv "$bin"'
+              echo '  codesign --verify --strict "$bin"'
+              echo '  spctl --assess --type execute --verbose=4 "$bin"'
+              echo 'done'
+            }
             echo '```'
             echo
             echo "No model weights are included."
