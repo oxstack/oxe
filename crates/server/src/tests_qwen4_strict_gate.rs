@@ -216,3 +216,62 @@ fn detects_single_ulp_before_greedy_divergence() {
     assert_eq!(first_difference(&baseline, &changed, true), Some(51));
     assert_eq!(first_difference(&baseline, &baseline, true), None);
 }
+
+/// Run each chunk cap in a fresh process. Compare the reported prefill and
+/// exhaustive verify hashes across processes as well as checking replay here.
+#[test]
+#[ignore = "requires the live Qwen4 target, device prefill and OXE_PLANE_V2=1"]
+fn wave2b_full_rows() {
+    use crate::sampling::{sample_distribution, SamplingParams};
+    let model = std::env::var("OXE_MODEL_QWEN4").unwrap();
+    let mut engine = Qwen4Engine::open_with_dflash(
+        Path::new(&model),
+        4608,
+        12,
+        12,
+        3,
+        &[],
+        Some("device"),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let prompt: Vec<u32> = (42..298).cycle().take(4096).collect();
+    let first = fingerprint(engine.prefill(&prompt).unwrap());
+    assert!(engine._npu.as_ref().unwrap().calls() > 0);
+    engine.reset();
+    assert_eq!(first, fingerprint(engine.prefill(&prompt).unwrap()));
+    println!("prefill {first:?} experts {:?}", engine.expert_residency());
+    let mut row = vec![0.0; engine.n_vocab()];
+    let mut sparse = row.clone();
+    for (k, n) in [(8, 2), (16, 4), (32, 8), (64, 25)] {
+        let ids: Vec<_> = (300..).take(n).collect();
+        let mut hidden = vec![0.0; n * engine.ctx.h_dim()];
+        let winners = engine
+            .ctx
+            .verify_topk(&ids, None, 12, k, &mut hidden)
+            .unwrap();
+        let mut hashes = String::new();
+        let params = SamplingParams {
+            temperature: 0.6,
+            top_k: k,
+            top_p: 0.9,
+            ..Default::default()
+        };
+        for (i, &winner) in winners[..n].iter().enumerate() {
+            engine.ctx.verify_copy_logits_row(i, &mut row).unwrap();
+            engine.ctx.verify_candidate_row(i, &mut sparse).unwrap();
+            let (id, hash) = fingerprint(&row);
+            hashes.push_str(&hash.unwrap());
+            assert_eq!(id, winner as u32);
+            assert!(sparse.iter().filter(|v| v.is_finite()).count() <= 64 * k as usize);
+            assert_eq!(
+                sample_distribution(&row, &params),
+                sample_distribution(&sparse, &params)
+            );
+        }
+        println!("rank {k} width {n} {}", sha256_hex(hashes.as_bytes()));
+        engine.ctx.commit(n - 1).unwrap();
+    }
+}
