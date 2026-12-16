@@ -29,7 +29,7 @@ const QWEN4_SNAP_NO_MTP: u8 = 0;
 const QWEN4_SNAP_MTP_UNSYNCED: u8 = 1;
 const QWEN4_SNAP_MTP_COMPACT: u8 = 2;
 const QWEN4_WARM_MAGIC: &[u8; 4] = b"QW4H";
-const PL_MAX_DEPTH: usize = 7; // T = 8 (matches 8-slot verify graph & DFlash2 block_size = 8)
+const PL_MAX_DEPTH: usize = 7; // n-grams and short SAM matches
 /// Runtime verify-graph slot cap supported by `qwen4exp::GraphCtx` (`FG_GRAPH_SLOTS = 16`).
 const DEFAULT_GRAPH_VERIFY_SLOTS: usize = qwen4exp::mtp_graph::MAX_VERIFY;
 const PL_HISTORY_CAP: usize = 32_768;
@@ -704,21 +704,26 @@ impl PromptLookup {
         if sam.len() != pos || cap < 4 {
             return None;
         }
-        let mut tail = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
-        let len = build_workspace_sam_tail(&self.toks, anchor, &mut tail);
         let mut out = Vec::new();
-        let (hit, _) = try_sam_bypass_with_min_match(
-            sam,
-            true,
-            scope,
-            &tail[..len],
-            anchor,
-            5,
-            6,
-            cap,
-            &mut out,
-        );
-        hit.then(|| out.into_iter().map(|t| t as i32).collect())
+        if let Some(len) = sam.try_draft_with_match_len(anchor, 4, 4, cap, &mut out) {
+            // Short code fragments often diverge. Only widen linear copies on
+            // long suffixes, and reserve the largest graph for proven streaks.
+            let limit = match len {
+                4 => 4,
+                5..=7 => PL_MAX_DEPTH,
+                _ if self.hit_ewma < 0.8 => 15,
+                _ => 24,
+            };
+            out.truncate(limit);
+        } else {
+            let scope = scope?;
+            let mut tail = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
+            let len = build_workspace_sam_tail(&self.toks, anchor, &mut tail);
+            if !scope.try_draft_min_avail(&tail[..len], 6, 4, cap.min(PL_MAX_DEPTH), &mut out) {
+                return None;
+            }
+        }
+        Some(out.into_iter().map(|t| t as i32).collect())
     }
 
     fn propose(&mut self, cur_tok: u32, max_k: usize) -> Vec<i32> {
@@ -885,6 +890,7 @@ impl PromptLookup {
     }
 }
 
+const MTP_CATCHUP_CHUNK: usize = 1024;
 const MTP_TREE_MAX_NODES: usize = 8;
 const MTP_TREE_TOPK: usize = 3;
 
@@ -3672,7 +3678,6 @@ impl Qwen4Engine {
         }
         // Bound each catch-up call to 1024 tokens so blk.40.nextn.eh_proj (4*n rows x 4096)
         // stays <= 32 MiB in oxn's 64 MiB activation buffer and peak scratch remains bounded.
-        const MTP_CATCHUP_CHUNK: usize = 1024;
         let mut off = 0usize;
         while off < ids.len() {
             let chunk = (ids.len() - off).min(MTP_CATCHUP_CHUNK);
@@ -3768,9 +3773,9 @@ impl Qwen4Engine {
         // Keep deferred blk.40 catch-up bounded (~32 MiB) across multi-chunk quiet prefills,
         // and flush if any non-contiguous catch-up exists.
         let need_flush = self.mtp.as_ref().is_some_and(|m| {
-            m.pending_catchup
-                .as_ref()
-                .is_some_and(|(p0, ids, _)| *p0 + ids.len() != cur_pos || ids.len() >= 1024)
+            m.pending_catchup.as_ref().is_some_and(|(p0, ids, _)| {
+                *p0 + ids.len() != cur_pos || ids.len() >= MTP_CATCHUP_CHUNK
+            })
         });
         if need_flush {
             self.flush_mtp_catchup()?;
@@ -5270,18 +5275,28 @@ impl Qwen4Engine {
             }
         });
 
-        // SAM and n-grams share the copy budget and the same verify cost model.
+        // Sampled branch reuse uses a u16 lane mask, even on linear copies.
+        let copy_cap = if choose.is_some() {
+            max_draft.min(model::spec_tree::LANES - 1)
+        } else {
+            max_draft
+        };
         let pl_max = max_draft.min(PL_MAX_DEPTH);
         let copy = self
             .lookup
-            .native_copy(pos, token, pl_max, self.sam_scope.as_ref());
+            .native_copy(pos, token, copy_cap, self.sam_scope.as_ref());
         let hit = if copy.is_some() {
             self.lookup.hit_ewma.max(0.80)
         } else {
             self.lookup.hit_ewma
         };
         let pl_drafts = copy.unwrap_or_else(|| self.lookup.propose(token, pl_max));
-        let pl_chosen = self.spec_cost.best_pl(pl_drafts.len(), hit);
+        let pl_chosen = if pl_drafts.len() > PL_MAX_DEPTH {
+            // A long SAM match is a linear verify, independent of neural tree slots.
+            Some(pl_drafts.len())
+        } else {
+            self.spec_cost.best_pl(pl_drafts.len(), hit)
+        };
 
         let mut vtoks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
         let mut parents = [-1i32; qwen4exp::mtp_graph::MAX_VERIFY];
@@ -5844,7 +5859,7 @@ impl Qwen4Engine {
 
             if m.pending_catchup
                 .as_ref()
-                .is_some_and(|(_, ids, _)| ids.len() >= 256)
+                .is_some_and(|(_, ids, _)| ids.len() >= MTP_CATCHUP_CHUNK)
             {
                 self.flush_mtp_catchup()?;
                 self.ctx.release_prefill_scratch();
@@ -7054,6 +7069,25 @@ mod tests {
         assert!(lookup.native_copy(4, 5, 7, None).is_none());
         lookup.clear();
         assert_eq!(lookup.native_sam.as_ref().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn native_sam_widens_only_long_matches_within_verify_budget() {
+        let mut lookup = PromptLookup::new();
+        lookup.native_sam = Some(model::dflash::SuffixAutomaton::new());
+        lookup.extend(&(1..=40).collect::<Vec<_>>());
+        lookup.extend(&[1, 2, 3]);
+        assert_eq!(lookup.native_copy(43, 4, 24, None).unwrap(), [5, 6, 7, 8]);
+        lookup.extend(&[4, 5, 6, 7]);
+        assert_eq!(lookup.native_copy(47, 8, 24, None).unwrap().len(), 15);
+        for _ in 0..4 {
+            lookup.observe(15, 15);
+        }
+        assert_eq!(
+            lookup.native_copy(47, 8, 24, None).unwrap(),
+            (9..=32).collect::<Vec<_>>()
+        );
+        assert_eq!(lookup.native_copy(47, 8, 9, None).unwrap().len(), 9);
     }
 
     #[test]
