@@ -27,7 +27,14 @@ pub enum Network {
     Relay(String),
 }
 pub async fn endpoint(mode: &Network) -> Result<Endpoint> {
-    let b = match mode {
+    build_endpoint(mode, false).await
+}
+/// The preview requires the hybrid group on both ends, without classical fallback.
+pub async fn handoff_endpoint(mode: &Network) -> Result<Endpoint> {
+    build_endpoint(mode, true).await
+}
+async fn build_endpoint(mode: &Network, hybrid: bool) -> Result<Endpoint> {
+    let mut b = match mode {
         Network::Local => Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
             .clear_ip_transports()
@@ -42,6 +49,17 @@ pub async fn endpoint(mode: &Network) -> Result<Endpoint> {
         }
         _ => return Err("expected HTTPS relay".into()),
     };
+    if hybrid {
+        const X25519_ML_KEM_768: u16 = 0x11ec;
+        let mut provider = iroh::tls::default_provider();
+        std::sync::Arc::make_mut(&mut provider)
+            .kx_groups
+            .retain(|g| u16::from(g.name()) == X25519_ML_KEM_768);
+        if provider.kx_groups.is_empty() {
+            return Err("missing X25519MLKEM768".into());
+        }
+        b = b.crypto_provider(provider);
+    }
     Ok(b.alpns(vec![ALPN.to_vec()]).bind().await?)
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,6 +100,26 @@ impl Plan {
 pub(crate) enum Op {
     Prepare(Plan),
     Ready,
+    FetchKv {
+        codec: KvCodec,
+    },
+    KvHandoff {
+        offset: usize,
+        codec: KvCodec,
+        shape: [usize; 5],
+        dtype: String,
+        checksum: u64,
+        encode_ns: u64,
+    },
+    Diagonal {
+        base: usize,
+        rows: usize,
+        width: usize,
+    },
+    TileDone {
+        pos: usize,
+        compute_ns: u64,
+    },
     Reject,
     PrefillChunk {
         base_pos: usize,
@@ -152,6 +190,19 @@ pub(crate) async fn read_for(
     rx.read_exact(&mut j).await?;
     let h: Header = serde_json::from_slice(&j)?;
     let cap = match h.op {
+        KvHandoff { .. } => LIMIT,
+        Diagonal { rows, width, .. }
+            if shape.is_some_and(|(m, w)| {
+                w == width
+                    && rows > 0
+                    && rows <= m
+                    && rows <= 256
+                    && (1..=LIMIT / 4).contains(&width)
+            }) =>
+        {
+            (rows * width * 4).min(LIMIT)
+        }
+        TileDone { .. } if shape.is_some() => LIMIT,
         PrefillChunk { tokens, width, .. }
         | VerifyBurst { tokens, width, .. }
         | Output { tokens, width, .. }
@@ -442,5 +493,107 @@ mod tests {
         client?;
         assert_eq!(worker.unwrap_err().to_string(), "stale or unordered step");
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum KvCodec {
+    Raw,
+    ByteShuffleZstd,
+}
+pub(crate) const KV_FRAME: usize = LIMIT - 8192;
+
+impl KvCodec {
+    pub(crate) fn encode(self, x: &[u8]) -> Result<Vec<u8>> {
+        if x.len() > KV_FRAME || !x.len().is_multiple_of(2) {
+            return Err("invalid KV block".into());
+        }
+        if self == Self::Raw {
+            return Ok(x.to_vec());
+        }
+        let mut bytes = vec![0; x.len()];
+        let (lo, hi) = bytes.split_at_mut(x.len() / 2);
+        for (i, pair) in x.as_chunks::<2>().0.iter().enumerate() {
+            lo[i] = pair[0];
+            hi[i] = pair[1];
+        }
+        Ok(zstd::bulk::compress(&bytes, 1)?)
+    }
+    pub(crate) fn decode(self, x: &[u8], dst: &mut [u8]) -> Result<()> {
+        if dst.len() > KV_FRAME || !dst.len().is_multiple_of(2) {
+            return Err("invalid KV block".into());
+        }
+        if self == Self::Raw {
+            if dst.len() != x.len() {
+                return Err("short raw KV".into());
+            }
+            dst.copy_from_slice(x);
+        } else {
+            let mut decoder = zstd::bulk::Decompressor::new()?;
+            decoder.window_log_max(20)?;
+            let bytes = decoder.decompress(x, dst.len())?;
+            if bytes.len() != dst.len() {
+                return Err("short compressed KV".into());
+            }
+            let (lo, hi) = bytes.split_at(dst.len() / 2);
+            for (i, pair) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                pair[0] = lo[i];
+                pair[1] = hi[i];
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn send_kv(
+    tx: &mut SendStream,
+    h: &Header,
+    p: model::engine::KvSlicePayload,
+    codec: KvCodec,
+) -> Result<()> {
+    let shape = [p.layers.start, p.layers.end, p.positions, p.heads, p.dim];
+    for (i, x) in p.bytes.chunks(KV_FRAME).enumerate() {
+        let t = Instant::now();
+        let b = codec.encode(x)?;
+        let op = KvHandoff {
+            offset: i * KV_FRAME,
+            codec,
+            shape,
+            dtype: p.dtype.clone(),
+            checksum: p.checksum,
+            encode_ns: t.elapsed().as_nanos() as u64,
+        };
+        timeout(
+            DEADLINE,
+            write(
+                tx,
+                &Header {
+                    op,
+                    payload_bytes: b.len(),
+                    ..*h
+                },
+                &b,
+            ),
+        )
+        .await??;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn kv_blocks_preserve_all_half_patterns() {
+    let bytes: Vec<_> = (0..=u16::MAX)
+        .flat_map(u16::to_le_bytes)
+        .cycle()
+        .take(KV_FRAME)
+        .collect();
+    for codec in [KvCodec::Raw, KvCodec::ByteShuffleZstd] {
+        let b = codec.encode(&bytes).unwrap();
+        assert!(b.len() <= LIMIT);
+        let mut dst = vec![0; bytes.len()];
+        assert!(codec.decode(&b[..b.len() - 1], &mut dst).is_err());
+        codec.decode(&b, &mut dst).unwrap();
+        assert_eq!(dst, bytes);
     }
 }

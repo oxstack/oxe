@@ -298,3 +298,101 @@ async fn gguf_iroh_greedy_after_partial_commit() -> Result<()> {
     fs::remove_file(path)?;
     Ok(())
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn kv_handoff_atomic_validation_and_retry() -> Result<()> {
+    use model::{engine::GgufWeights, mlx::LayerRange};
+    let path = std::env::temp_dir().join(format!("oxe-kv-import-{}.gguf", std::process::id()));
+    testkit::mini_minicpm5_model(&path);
+    let full = GgufWeights::open(&path, LayerRange::new(0, 3, 3), 128)?;
+    let suffix = GgufWeights::open(&path, LayerRange::new(1, 3, 3), 128)?;
+    let ids = [5, 4, 6, 2, 1];
+    let mut stage = full.stage()?;
+    stage.tokens(&ids)?;
+    let expected = stage.tokens(&[8])?;
+    stage.rewind(0)?;
+    let hidden = stage.prefix(&ids, 1)?;
+    let mut helper = suffix.stage()?;
+    helper.hidden(&hidden)?;
+    assert!(helper.export_kv_range(6).is_err());
+    for fault in 0..7 {
+        let mut p = helper.export_kv_range(5)?;
+        match fault {
+            0 => p.layers.start = 0,
+            1 => p.dim += 1,
+            2 => p.heads += 1,
+            3 => p.dtype = "BF16".into(),
+            4 => p.positions -= 1,
+            5 => p.bytes[1] ^= 1,
+            _ => {
+                p.bytes.pop();
+            }
+        }
+        assert!(stage.import_kv_range(1..3, p).is_err());
+        assert!(stage.tokens(&[8]).is_err());
+    }
+    stage.import_kv_range(1..3, helper.export_kv_range(5)?)?;
+    assert!(stage
+        .tokens(&[8])?
+        .iter()
+        .zip(expected)
+        .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn handoff_loopback_exact() -> Result<()> {
+    use model::{engine::GgufWeights, mlx::LayerRange};
+    use oxe_mesh::{
+        real::{serve_handoff, Handoff},
+        wire::KvCodec,
+    };
+    let path = std::env::temp_dir().join(format!("oxe-kv-loop-{}.gguf", std::process::id()));
+    testkit::mini_minicpm5_model(&path);
+    let full = GgufWeights::open(&path, LayerRange::new(0, 3, 3), 128)?;
+    let ids = vec![7; 67];
+    let (expected, last) = {
+        let mut s = full.stage()?;
+        let mut y = vec![];
+        for part in ids.chunks(16) {
+            y = s.tokens(part)?
+        }
+        (s.tokens(&[9])?, y.split_off(y.len() - 64))
+    };
+    for codec in [KvCodec::Raw, KvCodec::ByteShuffleZstd] {
+        let a = wire::handoff_endpoint(&Network::Local).await?;
+        let b = wire::handoff_endpoint(&Network::Local).await?;
+        let id = a.id();
+        let addr = b.addr();
+        let p = path.clone();
+        let job = tokio::task::spawn_blocking(move || -> Result<()> {
+            let weights = GgufWeights::open(&p, LayerRange::new(1, 3, 3), 128)?;
+            let mut s = weights.stage()?;
+            tokio::runtime::Handle::current().block_on(serve_handoff(&b, id, &mut s, 1, 67))
+        });
+        let mut stage = full.stage()?;
+        let (y, _) = Handoff {
+            serial: false,
+            mid: 1,
+            chunk: 64,
+            link: Link::default(),
+            codec,
+        }
+        .prefill_handoff(&a, addr, &mut stage, &ids)
+        .await?;
+        job.await??;
+        a.close().await;
+        for (v, r) in [(y, &last), (stage.tokens(&[9])?, &expected)] {
+            assert_eq!(v.len(), r.len());
+            assert!(v
+                .iter()
+                .zip(r)
+                .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()));
+        }
+    }
+    fs::remove_file(path)?;
+    Ok(())
+}
