@@ -705,14 +705,13 @@ impl PromptLookup {
             return None;
         }
         let mut out = Vec::new();
-        let min_match = if self.cooldown == 0 { 4 } else { 5 };
-        if let Some(len) = sam.try_draft_with_match_len(anchor, min_match, 4, cap, &mut out) {
+        if let Some(len) = sam.try_draft_with_match_len(anchor, 4, 4, cap, &mut out) {
             // Short code fragments often diverge. Only widen linear copies on
             // long suffixes, and reserve the largest graph for proven streaks.
             let limit = match len {
                 4 => 4,
                 5..=7 => PL_MAX_DEPTH,
-                _ if self.hit_ewma < 0.8 => 15,
+                _ if self.hit_ewma < 0.55 => 15,
                 _ => 24,
             };
             out.truncate(limit);
@@ -3098,7 +3097,7 @@ impl Qwen4Engine {
                     let h_dim = ctx.h_dim();
                     let d = spec_depth.clamp(1, 4);
                     eprintln!(
-                        "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab={})", qwen4exp::mtp_graph::QWEN4_DRAFT_VOCAB
+                        "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab=16384)"
                     );
                     Some(Qwen4Mtp::new(h_dim, d, d))
                 }
@@ -7085,15 +7084,12 @@ mod tests {
         lookup.native_sam = Some(model::dflash::SuffixAutomaton::new());
         lookup.extend(&(1..=40).collect::<Vec<_>>());
         lookup.extend(&[1, 2, 3]);
-        lookup.observe(4, 0);
-        assert!(lookup.native_copy(43, 4, 24, None).is_none());
-        lookup.cooldown = 0;
         assert_eq!(lookup.native_copy(43, 4, 24, None).unwrap(), [5, 6, 7, 8]);
         lookup.extend(&[4, 5, 6, 7]);
         assert_eq!(lookup.native_copy(47, 8, 24, None).unwrap().len(), 15);
-        for _ in 0..4 {
-            lookup.observe(15, 15);
-        }
+        lookup.observe(15, 15);
+        assert_eq!(lookup.native_copy(47, 8, 24, None).unwrap().len(), 15);
+        lookup.observe(15, 15);
         assert_eq!(
             lookup.native_copy(47, 8, 24, None).unwrap(),
             (9..=32).collect::<Vec<_>>()

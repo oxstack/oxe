@@ -23,9 +23,6 @@ pub const H_DIM: usize = crate::model::N_EMBD * crate::model::N_HC;
 /// Largest verify width (Burst-24 `k = 24` draft tokens + anchor = 25, matching `FG_GRAPH_SLOTS`).
 pub const MAX_VERIFY: usize = 25;
 
-/// Bound the native proposal head while covering more code and prompt tokens.
-pub const QWEN4_DRAFT_VOCAB: usize = 32_768;
-
 kernel_decls! {
     fn fg_verify(
         c: *mut FgCtx,
@@ -354,30 +351,28 @@ impl GraphModel {
         self._mtp_arena = Some(arena);
         self._mtp_names = names;
 
-        // Build a restricted draft output table directly from the shard's output.weight
-        // (BPE merge-order IDs 0.. + EOS / extra special IDs), repacked when supported.
+        // Build a restricted 16,384-token draft output table directly from the shard's output.weight
+        // (BPE merge-order IDs 0.. + EOS / extra special IDs), repacked to Q5_K_8x8 for ~0.3 ms drafts.
         if let Some((out_shard, out_t)) = weights
             .tensors
             .iter()
             .find(|(_, t)| t.name == "output.weight")
         {
+            const DRAFT_VOCAB: usize = 16_384;
             let n_vocab = out_t.shape[1] as usize;
             #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
             let k = out_t.shape[0] as usize;
             let rb = (out_t.bytes() as usize) / n_vocab;
-            let mut ids = Vec::<i32>::with_capacity(QWEN4_DRAFT_VOCAB);
-            let mut seen = std::collections::HashSet::<i32>::with_capacity(QWEN4_DRAFT_VOCAB);
+            let mut ids = Vec::<i32>::with_capacity(DRAFT_VOCAB);
+            let mut seen = std::collections::HashSet::<i32>::with_capacity(DRAFT_VOCAB);
             for &id in std::iter::once(&weights.eos).chain(extra_vocab_ids.iter()) {
-                if id >= 0
-                    && (id as usize) < n_vocab
-                    && seen.insert(id)
-                    && ids.len() < QWEN4_DRAFT_VOCAB
+                if id >= 0 && (id as usize) < n_vocab && seen.insert(id) && ids.len() < DRAFT_VOCAB
                 {
                     ids.push(id);
                 }
             }
             for id in 0..n_vocab as i32 {
-                if ids.len() >= QWEN4_DRAFT_VOCAB {
+                if ids.len() >= DRAFT_VOCAB {
                     break;
                 }
                 if seen.insert(id) {
