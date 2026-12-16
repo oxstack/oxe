@@ -48,6 +48,7 @@ async fn sampled_tree_http_and_partial_rewind() {
             top_p: 0.82,
             min_p: 0.1,
             seed: 17,
+            repetition_penalty: 1.0,
             frequency_penalty: 0.5,
             presence_penalty: 0.4,
             logit_bias: vec![(39, 1.25)],

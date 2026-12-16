@@ -3915,7 +3915,9 @@ impl Qwen4Engine {
                 .is_some_and(|df| df.tree_enabled && df.conf_thresh == 0.);
         let verify_max_nodes = self
             .verify_cap()
-            .min(if fusion {
+            // The sampled walker imports linear SAM bursts too. Its child
+            // masks fit 16 lanes, while greedy copy graphs can use 25.
+            .min(if fusion || choose.is_some() {
                 model::dflash::SPEC_TREE_MAX_VERIFY
             } else {
                 qwen4exp::mtp_graph::MAX_VERIFY
@@ -6151,10 +6153,7 @@ impl Engine for Qwen4Engine {
         retain_logits: bool,
         choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        if (self.extent.is_none() && !self.is_fast_mode_active())
-            || !self.spec_enabled
-            || self.dflash2.is_none()
-        {
+        if !self.spec_enabled || self.dflash2.is_none() {
             return Ok(None);
         }
         let _pause = self._experts.as_ref().map(|e| e.pause_prewarm());
