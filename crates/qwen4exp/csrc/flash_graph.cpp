@@ -17456,7 +17456,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     ggml_backend_cpu_set_n_threads(c->backend, n_threads);
     bool metal_chain=false;
 #if defined(__APPLE__)
-    metal_chain=p0==0 && c->fresh && !vmode && !dump && n_tokens>=128 && n_tokens<=6144 &&
+    metal_chain=p0==0 && c->fresh && (vmode==0 || vmode==2) && !dump && n_tokens>=128 && n_tokens<=6144 &&
                 c->expert_fn && m.shape.layers==40 && fg_metal_qwen_enabled();
 #endif
     if (c->opts.profile) {
@@ -17548,7 +17548,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         const ggml_status st =
 #if defined(__APPLE__)
             metal_chain ?
-            chain_compute(c,gf,n_tokens) :
+            chain_compute(c,gf,n_tokens,g.h_src) :
 #endif
             ggml_backend_graph_compute(c->backend,gf);
         if (st != GGML_STATUS_SUCCESS) {

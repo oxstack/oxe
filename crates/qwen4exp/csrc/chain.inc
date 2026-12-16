@@ -50,7 +50,7 @@ static bool chain_layer(fg_ctx *c,int il,RecurrentLayer &r) {
     return r.experts.base!=nullptr;
 }
 
-static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows) {
+static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows,ggml_tensor *hidden) {
     auto &t=c->dflash_taps;
     if (t.active && (t.embd!=2048 || t.n_taps<1 || t.n_taps>8 ||
         t.last_skip<0 || t.last_skip>=rows || t.last_n_tokens!=rows-t.last_skip ||
@@ -69,13 +69,14 @@ static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows) {
     auto embedding=ggml_graph_node(gf,1);
     auto features=ggml_graph_node(gf,gather);
     auto result=ggml_graph_node(gf,limit-1);
-    auto check=[](ggml_tensor *t,ggml_type ty,int k,int n=1) {
+    auto check=[](ggml_tensor *t,ggml_type ty,int k,int n=1,int depth=1) {
         return t && t->data && t->type==ty && t->ne[0]==k && t->ne[1]==n &&
-               t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t);
+               t->ne[2]==depth && t->ne[3]==1 && ggml_is_contiguous(t);
     };
     auto &a=c->m->layers[1];
     if(strcmp(embedding->name,"model.input_embed") || !check(embedding,GGML_TYPE_F32,2048,rows) ||
-       !check(features,GGML_TYPE_F32,128,rows*16) || !check(result,GGML_TYPE_F32,2048,4) ||
+       !check(features,GGML_TYPE_F32,128,rows*16) || (hidden && hidden!=result) ||
+       !check(result,GGML_TYPE_F32,2048,4,hidden ? rows : 1) ||
        !check(a.ple_key,GGML_TYPE_BF16,2048,8192) || !check(a.ple_value,GGML_TYPE_BF16,2048,2048) ||
        !check(a.ple_norm_key,GGML_TYPE_F32,2048,4) || !check(a.ple_norm_query,GGML_TYPE_F32,2048,4) ||
        !check(a.ple_norm_conv,GGML_TYPE_F32,2048,4) || !check(a.ple_conv1d,GGML_TYPE_F16,4,8192) ||
@@ -107,7 +108,7 @@ static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows) {
                      return (*static_cast<decltype(gather_to) *>(ctx))(dst);
                  }};
     // Fresh retries reset recurrent state and overwrite every live KV row.
-    if(!fg_metal_chain(layers.data(),40,rows,&ple,input,static_cast<float *>(result->data),
+    if(!fg_metal_chain(layers.data(),40,rows,&ple,input,static_cast<float *>(result->data),hidden!=nullptr,
                        t.buf.data(),t.active ? t.n_taps : 0,t.active ? t.last_skip : 0,t.tap_mode))
         return status==GGML_STATUS_SUCCESS ? full() : status;
     return run(limit,nn);

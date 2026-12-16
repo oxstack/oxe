@@ -76,7 +76,7 @@ extern "C" void fg_metal_chain_release() {
 // draft taps and recurrent banks are published. Failure leaves the caller
 // responsible for retrying from a fresh context.
 extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned rows,const PleView *ple,
-                               const float *input,float *output,float *tapData,unsigned ntaps,
+                               const float *input,float *output,bool allRows,float *tapData,unsigned ntaps,
                                unsigned skip,unsigned tapMode) {
     @autoreleasepool {
         auto &chain=native_chain();
@@ -336,7 +336,11 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         }
         [cmd waitUntilCompleted];
         if(cmd.status!=MTLCommandBufferStatusCompleted) return false;
-        memcpy(output,static_cast<float *>(res.contents)+size_t(rows-1)*8192,8192*4);
+        // Native MTP pairs each token with its parent's four residual streams.
+        // The graph selects the final row for the target head after this copy.
+        const size_t outputRows=allRows ? rows : 1;
+        memcpy(output,static_cast<const float *>(res.contents)+(rows-outputRows)*8192,
+               outputRows*8192*sizeof(float));
         memcpy(ple->hist->data,pstate.contents,9*8192*4);
         for(unsigned l=0;l<count;++l) {
             auto &a=layers[l];

@@ -2573,9 +2573,11 @@ fn format_qwen4_arith_id(
     )
 }
 
-fn qwen4_metal_tag(kv_v_q4: bool, profile: bool) -> String {
+fn qwen4_metal_tag(kv_v_q4: bool, profile: bool, native: bool) -> String {
     let layout = if kv_v_q4 { "q80k_q40v" } else { "q80k_q80v" };
-    format!(" prefill=metal-qsa-wy-grouped-v9:{layout}:profile={profile}")
+    // Earlier native servers tagged CPU prefill as Metal despite bypassing the chain.
+    let capture = if native { ":mtp-all-rows" } else { "" };
+    format!(" prefill=metal-qsa-wy-grouped-v9:{layout}:profile={profile}{capture}")
 }
 
 fn greedy_verify_end(context: usize, prompt: usize, predict: i64) -> usize {
@@ -2596,10 +2598,11 @@ fn greedy_verify_budget_accounts_for_prefill_and_context() {
 
 #[test]
 fn qwen4_metal_identity_separates_layout_and_profile() {
-    let tag = qwen4_metal_tag(false, false);
+    let tag = qwen4_metal_tag(false, false, false);
     assert!(!tag.is_empty());
-    assert_ne!(tag, qwen4_metal_tag(true, false));
-    assert_ne!(tag, qwen4_metal_tag(false, true));
+    assert_ne!(tag, qwen4_metal_tag(false, false, true));
+    assert_ne!(tag, qwen4_metal_tag(true, false, false));
+    assert_ne!(tag, qwen4_metal_tag(false, true, false));
 }
 
 fn format_qwen4_state_id_prefix(
@@ -3331,7 +3334,7 @@ impl Qwen4Engine {
         let metal = false;
         let tag = if metal {
             let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
-            qwen4_metal_tag(kv_v_q4, profile)
+            qwen4_metal_tag(kv_v_q4, profile, mtp.is_some())
         } else {
             String::new()
         };
@@ -3806,10 +3809,21 @@ impl Qwen4Engine {
                 let pos0 = self.ctx.pos();
                 let n = ids.len();
                 let h_dim = m.h_dim;
-                self.spec_hbuf.resize(n * h_dim, 0.0);
+                // Write a fresh prompt directly into the deferred catch-up allocation.
+                // Row zero holds the previous parent. The last row seeds the next draft.
+                let mut prompt = Vec::new();
+                let prompt_is_new = n > 1 && m.pending_catchup.is_none();
+                let hidden = if prompt_is_new {
+                    prompt.resize((n + 1) * h_dim, 0.0);
+                    prompt[..h_dim].copy_from_slice(&m.pending_h);
+                    &mut prompt[h_dim..]
+                } else {
+                    self.spec_hbuf.resize(n * h_dim, 0.0);
+                    &mut self.spec_hbuf[..]
+                };
                 if quiet {
                     self.ctx
-                        .decode_h_quiet(&ids, n_threads, &mut self.spec_hbuf)
+                        .decode_h_quiet(&ids, n_threads, hidden)
                         .map_err(EngineError)?;
                 } else if n == 1 {
                     // Width-1 verify is graph-cached and runs via ex_run (unlike uncached decode_h).
@@ -3819,13 +3833,13 @@ impl Qwen4Engine {
                     if let Some(out) = winner {
                         let mut am = [-1];
                         self.ctx
-                            .verify_argmax(&ids, n_threads, &mut am, &mut self.spec_hbuf)
+                            .verify_argmax(&ids, n_threads, &mut am, hidden)
                             .map_err(EngineError)?;
                         *out = am[0] as u32;
                         self.logits_dirty_row = Some(0);
                     } else {
                         self.ctx
-                            .verify(&ids, n_threads, &mut self.spec_lbuf, &mut self.spec_hbuf)
+                            .verify(&ids, n_threads, &mut self.spec_lbuf, hidden)
                             .map_err(EngineError)?;
                     }
                     self.spec_cost
@@ -3836,34 +3850,29 @@ impl Qwen4Engine {
                     }
                 } else {
                     self.ctx
-                        .decode_h(&ids, n_threads, &mut self.logits, &mut self.spec_hbuf)
+                        .decode_h(&ids, n_threads, &mut self.logits, hidden)
                         .map_err(EngineError)?;
                 }
                 self.lookup.extend(tokens);
-                let append_existing = matches!(
-                    &m.pending_catchup,
-                    Some((p0, old_ids, _)) if *p0 + old_ids.len() == pos0
-                );
-                if append_existing {
-                    let (_, old_ids, old_hh) = m.pending_catchup.as_mut().unwrap();
-                    old_ids.extend_from_slice(&ids);
-                    old_hh.reserve(n * h_dim);
-                    old_hh.extend_from_slice(&m.pending_h);
-                    if n > 1 {
-                        old_hh.extend_from_slice(&self.spec_hbuf[..(n - 1) * h_dim]);
-                    }
+                let (parents, last) = hidden.split_at((n - 1) * h_dim);
+                if prompt_is_new {
+                    m.pending_h.copy_from_slice(last);
+                    prompt.truncate(n * h_dim);
+                    m.pending_catchup = Some((pos0, ids, prompt));
                 } else {
-                    let mut hh = Vec::with_capacity(n * h_dim);
+                    let (start, old_ids, hh) = m
+                        .pending_catchup
+                        .get_or_insert_with(|| (pos0, Vec::new(), Vec::new()));
+                    debug_assert_eq!(*start + old_ids.len(), pos0);
+                    old_ids.extend_from_slice(&ids);
+                    hh.reserve(n * h_dim);
                     hh.extend_from_slice(&m.pending_h);
-                    if n > 1 {
-                        hh.extend_from_slice(&self.spec_hbuf[..(n - 1) * h_dim]);
-                    }
-                    m.pending_catchup = Some((pos0, ids, hh));
+                    hh.extend_from_slice(parents);
+                    m.pending_h.copy_from_slice(last);
                 }
-                m.pending_h
-                    .copy_from_slice(&self.spec_hbuf[(n - 1) * h_dim..n * h_dim]);
                 if !quiet {
                     self.ctx.release_prefill_scratch();
+                    self._model.release_cold_mmap_pages();
                 }
                 #[cfg(feature = "flash-npu")]
                 drop(_npu_lease);
@@ -5251,7 +5260,14 @@ impl Qwen4Engine {
             return self.run_dflash2_cycle(triple, token, need_all_logits, choose);
         }
         let pos = self.ctx.pos();
-        let avail = self.context.saturating_sub(pos + 1);
+        // As in DFlash2, avoid verifying and rewinding an unused greedy SAM suffix.
+        let end =
+            if !need_all_logits && choose.is_none() && triple.is_none() && self.extent.is_none() {
+                self.verify_end
+            } else {
+                self.context
+            };
+        let avail = end.saturating_sub(pos + 1);
         let max_draft = self.verify_cap().saturating_sub(1).min(avail);
         if max_draft == 0 {
             return Ok(None);
@@ -7526,6 +7542,41 @@ mod tests {
             r2.timings.cache_n > 0,
             "session state must survive spec_rewind + plain decode without being dropped"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires resident Qwen4-35B, OXE_MODEL_QWEN4 and Metal"]
+    fn native_metal_prompt_matches_plain_and_quiet_replay() {
+        let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let path = Path::new(&path);
+        let prompt: Vec<u32> = (42..196).collect();
+        let bits = |row: &[f32]| {
+            assert!(row.iter().all(|v| v.is_finite()));
+            row.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        let mut plain = Qwen4Engine::open(path, 512, 8, 8).unwrap();
+        assert!(qwen4exp::qwen4_experts::metal_qwen_enabled());
+        let expected = bits(plain.prefill(&prompt).unwrap());
+        drop(plain);
+
+        let mut native = Qwen4Engine::open_with_mtp(path, 512, 8, 8, 3, &[]).unwrap();
+        assert_eq!(bits(native.prefill(&prompt).unwrap()), expected);
+        let capture = |engine: &Qwen4Engine| {
+            let m = engine.mtp.as_ref().unwrap();
+            let (start, ids, parents) = m.pending_catchup.as_ref().unwrap();
+            assert_eq!((*start, ids.len()), (0, prompt.len()));
+            assert_eq!(parents.len(), prompt.len() * m.h_dim);
+            assert!(parents
+                .chunks_exact(m.h_dim)
+                .skip(1)
+                .all(|row| row.iter().any(|&v| v != 0.0)));
+            (bits(parents), bits(&m.pending_h))
+        };
+        let rows = capture(&native);
+        native.reset();
+        native.prefill_quiet(&prompt).unwrap();
+        assert!(capture(&native) == rows);
     }
 
     #[test]
