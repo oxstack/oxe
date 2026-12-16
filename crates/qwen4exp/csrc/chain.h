@@ -8,6 +8,7 @@ struct ExpertView {
     void *base;
     uint32_t slot, gate;
     uint32_t offsets[256];
+    uint32_t window_preview;
 };
 struct RecurrentLayer {
     ggml_tensor *norm[2], *down[2], *up[2], *inject[2];
