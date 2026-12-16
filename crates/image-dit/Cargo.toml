@@ -17,3 +17,6 @@ serde_json.workspace = true
 [[bin]]
 name = "oxi-block"
 path = "src/bin/oxi-block.rs"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+oxe-ane = { path = "../oxe-ane" }

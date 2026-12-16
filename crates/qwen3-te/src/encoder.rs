@@ -15,6 +15,9 @@ use std::time::Instant;
 /// share an input (q/k/v, gate/up) so an accelerator writes the activation once.
 pub trait Linears: Sync {
     fn name(&self) -> String;
+    fn fused_ffn(&self, _layer: usize, _x: &[f32], _n: usize) -> Option<Vec<f32>> {
+        None
+    }
     fn project(
         &self,
         layer: usize,
@@ -197,17 +200,25 @@ impl<'w, 'a> Encoder<'w, 'a> {
             rms_norm_rows(&mut h, &lw.ffn_norm, c.eps);
             tm.norm_rope_s += t.elapsed().as_secs_f64();
             let t = Instant::now();
-            lin.project(l, &[Kind::Gate, Kind::Up], &h, n, &mut gu)?;
-            tm.linear_s += t.elapsed().as_secs_f64();
-            {
-                let (g, u) = gu.split_at_mut(1);
-                g[0].iter_mut()
-                    .zip(&u[0])
-                    .for_each(|(a, b)| *a = silu(*a) * b);
+            if let Some(y) = lin.fused_ffn(l, &h, n) {
+                if y.len() != x.len() {
+                    return Err("encoder FFN shape mismatch".into());
+                }
+                one[0] = y;
+                tm.linear_s += t.elapsed().as_secs_f64();
+            } else {
+                lin.project(l, &[Kind::Gate, Kind::Up], &h, n, &mut gu)?;
+                tm.linear_s += t.elapsed().as_secs_f64();
+                {
+                    let (g, u) = gu.split_at_mut(1);
+                    g[0].iter_mut()
+                        .zip(&u[0])
+                        .for_each(|(a, b)| *a = silu(*a) * b);
+                }
+                let t = Instant::now();
+                lin.project(l, &[Kind::Down], &gu[0], n, &mut one)?;
+                tm.linear_s += t.elapsed().as_secs_f64();
             }
-            let t = Instant::now();
-            lin.project(l, &[Kind::Down], &gu[0], n, &mut one)?;
-            tm.linear_s += t.elapsed().as_secs_f64();
             x.iter_mut().zip(&one[0]).for_each(|(a, b)| *a += b);
             if let Some(slot) = self.spec.out_layers.iter().position(|&o| o == l + 1) {
                 for t in 0..n {
