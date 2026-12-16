@@ -443,12 +443,12 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
                 .is_some_and(|x| !matches!(x, "auto" | "none"))
             || p.engine.as_deref() == Some("qwen4")
         {
-            return Err("checkpoint directories use CPU with automatic SAM".into());
+            return Err("checkpoint directories use automatic SAM".into());
         }
         let weights = model::mlx::Model::open(&model)?;
         tokenizer::Tokenizer::from_hf(&model).map_err(|e| e.to_string())?;
         let ctx = p.ctx.unwrap_or_else(|| weights.default_context());
-        weights.cache(ctx)?;
+        weights.validate_context(ctx)?;
         return Ok(json!({
             "schema": SCHEMA,
             "engine": "oxe",
