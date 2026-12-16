@@ -7,7 +7,7 @@ u=$g/upstream
 sed -n '/^static inline .*void fg_gdn_slab4_step(/,/^}/p' crates/qwen4exp/csrc/flash_graph.cpp > "$d/body"
 grep -q 'void fg_gdn_slab4_step(' "$d/body"
 { echo 'template <bool UseStnp = false>'; cat "$d/body"; } > "$d/slab.inc"
-sed -n '/^void fg_q2_rows(/,/^}/p' crates/qwen4exp/csrc/flash_graph.cpp > "$d/rows.inc"
+sed -n '/^\/\/ Native GGUF rows/,/^int32_t fg_vec_dot_type(/{ /^int32_t fg_vec_dot_type(/!p; }' crates/qwen4exp/csrc/flash_graph.cpp > "$d/rows.inc"
 sed -n '/3. Register-blocked triangular WY solve/,/4. Intra-chunk 4x16/p' crates/qwen4exp/csrc/flash_graph.cpp | sed '/const float .* vp =/c            const float * vp = values + t * 128;' > "$d/wy.inc"
 grep -q vfmsq_n_f32 "$d/wy.inc"
 flags=(-O3 -mcpu=native -ffp-contract=off)
@@ -19,7 +19,7 @@ for cc in gcc clang; do
     "$cc" -O3 -mcpu=native -ffp-contract=fast -std=c++17 -I"$d" -Dfg_q2_rows="${cc}_rows" -c "$lab/rows.cpp" -o "$d/$cc-rows.o"
 done
 source "$lab/plane.sh"
-g++ "${flags[@]}" -std=c++17 -Wl,--gc-sections "$lab/bench.cpp" "$lab"/{gdn,q2,routed,wy,q2k}.S \
+g++ "${flags[@]}" -std=c++17 -Wl,--gc-sections "$lab/bench.cpp" "$lab"/{gdn,q2,wy,q2k}.S crates/qwen4exp/csrc/oxe_q2_0.S \
     -I"$src" "$src/oxe_plane_head_asm.S" "$d"/pldl*.S \
     "$d"/{clang,gcc}{,-slab,-rows}.o -o "$d/lab"
 objdump -d "$d/lab" > "$d/lab.dis"

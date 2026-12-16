@@ -10770,6 +10770,79 @@ mod tests {
         );
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn routed_q2_0_matches_ordered_scalar_fold() {
+        let mut seed = 904u32;
+        let mut byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        // Normal binary16 scales with varied mantissas so splitting an
+        // FMADD into two roundings is observable.
+        let scale = |b: &[u8]| {
+            let bits = u16::from_le_bytes([b[0], b[1]]);
+            let magnitude = f32::from(1024 + (bits & 1023)) / 8192.0;
+            if bits & 0x8000 == 0 {
+                magnitude
+            } else {
+                -magnitude
+            }
+        };
+        const ROWS: usize = 11;
+        for k in [64, 192, 512, 640, 2048] {
+            let stride = W::Q2_0.row_bytes(k);
+            let mut blocks = |count, size| {
+                let mut bytes: Vec<_> = (0..count * size).map(|_| byte()).collect();
+                for b in bytes.chunks_exact_mut(size) {
+                    b[1] = (b[1] & 0x83) | 0x30;
+                }
+                bytes
+            };
+            let raw = blocks(ROWS * (k / 64), 18);
+            let acts: Vec<_> = (0..9).map(|_| blocks(k / 32, 34)).collect();
+            let inputs: Vec<_> = acts.iter().map(|a| a.as_ptr()).collect();
+            let mut expected = [[0f32; ROWS]; 9];
+            for (lane, act) in acts.iter().enumerate() {
+                for (row, weights) in raw.chunks_exact(stride).enumerate() {
+                    let mut sum = 0f32;
+                    for (w, a) in weights
+                        .as_chunks::<18>()
+                        .0
+                        .iter()
+                        .zip(act.as_chunks::<68>().0)
+                    {
+                        for (h, y) in a.as_chunks::<34>().0.iter().enumerate() {
+                            let mut dot = 0i32;
+                            for i in 0..32 {
+                                let code = (w[2 + h * 8 + i / 4] >> (2 * (i % 4))) & 3;
+                                dot += (i32::from(code) - 1) * i32::from(y[2 + i] as i8);
+                            }
+                            sum = (scale(w) * scale(y)).mul_add(dot as f32, sum);
+                        }
+                    }
+                    expected[lane][row] = sum;
+                }
+            }
+            for lanes in 1..=9 {
+                let mut actual = [[f32::NAN; ROWS]; 9];
+                let outs: Vec<_> = actual[..lanes].iter_mut().map(|a| a.as_mut_ptr()).collect();
+                // SAFETY: complete native rows, one full Q8_0 activation
+                // per lane and disjoint ROWS-element output buffers.
+                unsafe {
+                    Qwen4Experts::q2_rows(W::Q2_0, k, raw.as_ptr(), ROWS, &inputs[..lanes], &outs);
+                }
+                for lane in 0..lanes {
+                    assert_eq!(
+                        actual[lane].map(f32::to_bits),
+                        expected[lane].map(f32::to_bits),
+                        "k={k} lanes={lanes} lane={lane}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn two_bit_rows_match_fp32_and_singletons() {
         for w in [W::Q2K, W::Q2_0] {

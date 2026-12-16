@@ -255,6 +255,11 @@ fn graph_object(
         graph_cc.define("FG_HYPERDRIVE", None);
     }
     if use_asm {
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+            graph_cc
+                .define("FG_Q2_0_ASM", None)
+                .file(csrc.join("oxe_q2_0.S"));
+        }
         let wave6 = csrc.join("../../kernels-sys/csrc/oxe_wave6_qwen.S");
         println!("cargo:rerun-if-changed={}", wave6.display());
         graph_cc.define("FG_WAVE6", None).file(wave6);
