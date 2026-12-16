@@ -41,6 +41,10 @@ impl Default for SamplingParams {
 }
 
 impl SamplingParams {
+    pub(crate) fn has_fixed_seed(&self) -> bool {
+        !matches!(self.seed, 0xFFFF_FFFF | u64::MAX)
+    }
+
     /// Penalties or a logit bias change the logits the sampler sees. Without them the sampler reads
     /// the engine's row as it is (bit-identical output, the greedy fast path stays on).
     pub fn adjusts_logits(&self) -> bool {
@@ -459,7 +463,7 @@ pub(crate) fn next_f64(rng: &mut u64) -> f64 {
 
 impl Sampler {
     pub fn new(p: SamplingParams) -> Sampler {
-        let seed = if p.seed == 0xFFFF_FFFF || p.seed == u64::MAX {
+        let seed = if !p.has_fixed_seed() {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -726,6 +730,23 @@ mod tests {
             assert_eq!(hist, [0; 4]);
             assert!(tv < 0.011, "TV={tv}");
         }
+    }
+
+    #[test]
+    fn fixed_seed_excludes_both_random_sentinels() {
+        for seed in [0, 42, u64::from(u32::MAX) + 1, u64::MAX - 1] {
+            assert!(SamplingParams {
+                seed,
+                ..Default::default()
+            }
+            .has_fixed_seed());
+        }
+        assert!(!SamplingParams::default().has_fixed_seed());
+        assert!(!SamplingParams {
+            seed: u64::MAX,
+            ..Default::default()
+        }
+        .has_fixed_seed());
     }
 
     #[test]

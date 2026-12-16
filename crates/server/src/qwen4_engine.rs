@@ -6562,7 +6562,11 @@ impl Engine for Qwen4Engine {
         retain_logits: bool,
         sampler: &mut crate::sampling::Sampler,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        if self.dflash2.is_some() || self.mtp.is_none() {
+        // Sparse MTP consumes proposal and rejection uniforms according to
+        // the selected tree. With a fixed seed, keep the serial target RNG
+        // stream independent of timing and session history. Point proposals
+        // use the target CDF for both acceptance and residual sampling.
+        if self.dflash2.is_some() || self.mtp.is_none() || sampler.p.has_fixed_seed() {
             return self.decode_sampled_tree(token, retain_logits, &mut |_, row, draft| {
                 sampler.tree_draw(row, draft)
             });
