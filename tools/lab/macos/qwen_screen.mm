@@ -23,7 +23,7 @@ kernel void envelope(device const uchar *w,device const float4 *x,device float2 
                      uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     uint r=p.x%8;
     float lower=0,upper=0,mag=0;
-    for(uint i=lane;i<512;i+=32) {
+    for(uint stripe=lane*2;stripe<512;stripe+=64) for(uint i=stripe;i<stripe+2;++i) {
         uint k=i*4,j=k%256/8;
         auto b=w+(p.x/8*8+k/256)*1680;
         uint a=*(device const uint *)(b+k%8+144+(j/16*8+j%8)*64+r*8);
@@ -44,7 +44,8 @@ kernel void envelope(device const uchar *w,device const float4 *x,device float2 
 }
 inline float exact_row(device const uchar *w,device const float4 *x,uint row,uint lane) {
     float sum=0;
-    for(uint j=lane;j<512;j+=32) sum+=dot(float4(unpack4(w,6,row,j*4,2048)),x[j]);
+    for(uint j=lane*2;j<512;j+=64) for(uint h=0;h<2;++h)
+        sum+=dot(float4(unpack4(w,6,row,(j+h)*4,2048)),x[j+h]);
     return simd_sum(sum);
 }
 // The midpoint is a heuristic only. Recompute its winner exactly to

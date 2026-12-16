@@ -3,19 +3,29 @@ template<uint W, uint Q, uint Outputs=0>
 kernel void step_mm(device const uchar *w,device const float4 *x,device float *y,
                     constant uint3 &dims,uint2 p [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]]) {
+    p=p.yx;
     uint first=p.y*W, width=dims.x/4;
     // Adjacent quantized outputs reuse each activation. Keep the lane's K
     // sequence and the half rounding of unpack4 identical at every width.
-    constexpr uint N=Outputs ? Outputs : Q==8 ? (W<=4 ? 4 : 2) : Q==6 && W<=8 ? 2 : 1;
+    constexpr uint N=Outputs ? Outputs : Q==8 ? (W<=4 ? 4 : 2) : Q==17 ? 1 :
+                     W<=2 ? 8 : W==4 ? (Q==6 ? 4 : 8) : W==8 ? 2 : 1;
     float sums[N][W]={};
-    for(uint j=lane;j<width;j+=32) {
-        float4 a[N];
-        for(uint r=0;r<N;++r) a[r]=float4(unpack4(w,Q,p.x*N+r,j*4,dims.x));
+    // One 256-code K block per SIMD group iteration. Two adjacent
+    // float4s per lane share scale, minimum and high-bit addressing.
+    constexpr uint V=Q==8 || Q==17 ? 1 : 2;
+    constexpr bool skipTail=W>8 || (Q==8 && W==8);
+    for(uint j=lane*V;j<width;j+=32*V) {
         #pragma unroll
-        for(uint t=0;t<W;++t) {
-            if(first+t>=dims.z) continue;
-            float4 v=x[(first+t)*width+j];
-            for(uint r=0;r<N;++r) sums[r][t]+=dot(a[r],v);
+        for(uint h=0;h<V;++h) {
+            float4 a[N];
+            for(uint r=0;r<N;++r) a[r]=float4(unpack4(w,Q,p.x*N+r,(j+h)*4,dims.x));
+            #pragma unroll
+            for(uint t=0;t<W;++t) {
+                if(skipTail && first+t>=dims.z) continue;
+                uint col=skipTail ? first+t : min(first+t,dims.z-1);
+                float4 v=x[col*width+j+h];
+                for(uint r=0;r<N;++r) sums[r][t]+=dot(a[r],v);
+            }
         }
     }
     #pragma unroll
@@ -41,20 +51,50 @@ SMALL(1) SMALL(2) SMALL(4) SMALL(8) SMALL(13)
 #undef WIDTHS
 #undef MM
 
+// Down and injection both consume the four normalized streams. Append
+// four groups for injection and apply the pointwise functions at writeback.
+template<uint W>
+kernel void step_hc(device const uchar *down,device const uchar *inject,
+                    device const float4 *x,device float *low,device float *inj,
+                    constant uint &rows,uint2 p [[threadgroup_position_in_grid]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    uint first=p.y*W;
+    bool scale=p.x>=256;
+    auto w=scale ? inject : down;
+    float sum[W]={};
+    for(uint j=lane;j<2048;j+=32) {
+        float4 a=float4(unpack4(w,8,p.x%256,j*4,8192));
+        #pragma unroll
+        for(uint t=0;t<W;++t)
+            sum[t]+=dot(a,x[min(first+t,rows-1)*2048+j]);
+    }
+    for(uint t=0;t<W;++t) if(first+t<rows) {
+        float v=simd_sum(sum[t])*.25f;
+        if(!lane) {
+            if(scale) inj[(first+t)*4+p.x-256]=2.f*logistic(v);
+            else low[(first+t)*256+p.x]=v*logistic(v);
+        }
+    }
+}
+#define HC(W) template [[host_name("step_hc_" #W)]] kernel void step_hc<W>(device const uchar *,device const uchar *,device const float4 *,device float *,device float *,constant uint &,uint2,uint);
+HC(1) HC(2) HC(4)
+#undef HC
+
 // One SIMD group per shared channel. Both projections consume the same
 // FP32 input, and only the activated product goes to device memory.
 template<uint W>
 kernel void step_shared(device const uchar *gate,device const uchar *up,
                         device const float4 *x,device float *out,constant uint &rows,
                         uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    p=p.yx;
     uint first=p.y*W;
     float g[W]={},u[W]={};
     for(uint j=lane;j<512;j+=32) {
         float4 a=float4(unpack4(gate,8,p.x,j*4,2048));
         float4 b=float4(unpack4(up,8,p.x,j*4,2048));
         #pragma unroll
-        for(uint t=0;t<W;++t) if(first+t<rows) {
-            float4 v=x[(first+t)*512+j];
+        for(uint t=0;t<W;++t) {
+            float4 v=x[min(first+t,rows-1)*512+j];
             g[t]+=dot(a,v);
             u[t]+=dot(b,v);
         }
@@ -117,66 +157,59 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
     }
 }
 
+// Specialize common route counts so the K loop has no per-token
+// condition. A partial final tile repeats the last valid input only.
+template<uint Q,uint W>
+inline void step_routes(device const uchar *w,device const float4 *x,device float *out,
+                        device const uint *ids,uint n,uint bytes,uint row,uint lane) {
+    constexpr bool down=Q==5;
+    constexpr uint width=down ? 512 : 2048;
+    uint routes[W];
+    float2 g[W]={},u[W]={};
+    for(uint t=0;t<W;++t) routes[t]=ids[min(t,n-1)];
+    for(uint j=lane*2;j<width/4;j+=64) {
+        #pragma unroll
+        for(uint h=0;h<2;++h) {
+            float4 a[2],b[2];
+            for(uint r=0;r<2;++r) {
+                a[r]=float4(unpack4(w,Q,row+r,(j+h)*4,width));
+                if(!down) b[r]=float4(unpack4(w+bytes,Q,row+r,(j+h)*4,width));
+            }
+            #pragma unroll
+            for(uint t=0;t<W;++t) {
+                uint route=routes[t];
+                float4 v=x[(down ? route : route/8)*(width/4)+j+h];
+                g[t]+=float2(dot(a[0],v),dot(a[1],v));
+                if(!down) u[t]+=float2(dot(b[0],v),dot(b[1],v));
+            }
+        }
+    }
+    for(uint t=0;t<W;++t) if(t<n) {
+        float2 v=simd_sum(g[t]);
+        if(!down) {
+            float2 z=simd_sum(u[t]);
+            for(uint r=0;r<2;++r) v[r]=v[r]*logistic(v[r])*z[r];
+        }
+        if(!lane) *(device float2 *)(out+routes[t]*(down ? 2048 : 512)+row)=v;
+    }
+}
+
 template<uint Q>
 kernel void step_expert(device const uchar *arena, device const float4 *x,device float *out,
                         device const StepTile *tiles,constant uint &bytes,
                         uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     constexpr bool down=Q==5;
-    constexpr uint width=down ? 512 : 2048;
     auto tile=tiles+p.y;
     uint count=tile->count;
     if(!count) return;
     auto w=arena+tile->offset+(down ? 2*bytes : 0);
-    // A singleton needs neither the route loop nor a four-route register tile.
-    if(count==1) {
-        uint route=tile->route[0];
-        float2 g=0,u=0;
-        for(uint j=lane;j<width/4;j+=32) {
-            float4 v=x[(down ? route : route/8)*(width/4)+j];
-            for(uint r=0;r<2;++r) {
-                g[r]+=dot(float4(unpack4(w,Q,2*p.x+r,j*4,width)),v);
-                if(!down) u[r]+=dot(float4(unpack4(w+bytes,Q,2*p.x+r,j*4,width)),v);
-            }
-        }
-        g=simd_sum(g);
-        if(!down) {
-            u=simd_sum(u);
-            for(uint r=0;r<2;++r) g[r]=g[r]*logistic(g[r])*u[r];
-        }
-        if(!lane) *(device float2 *)(out+route*(down ? 2048 : 512)+2*p.x)=g;
-        return;
-    }
-    // Two adjacent output channels share each activation. The first
-    // route is always present. Resolve route IDs before the K loop.
-    for(uint first=0;first<count;first+=4) {
-        uint n=min(4u,count-first);
-        float g[4][2]={}, u[4][2]={};
-        uint routes[4];
-        for(uint i=0;i<4;++i) routes[i]=tile->route[first+min(i,n-1)];
-        for(uint j=lane;j<width/4;j+=32) {
-            float4 a[2],b[2];
-            for(uint r=0;r<2;++r) {
-                a[r]=float4(unpack4(w,Q,2*p.x+r,j*4,width));
-                if(!down) b[r]=float4(unpack4(w+bytes,Q,2*p.x+r,j*4,width));
-            }
-            #pragma unroll
-            for(uint i=0;i<4;++i) if(i<n) {
-                uint route=routes[i];
-                float4 v=x[(down ? route : route/8)*(width/4)+j];
-                for(uint r=0;r<2;++r) {
-                    g[i][r]+=dot(a[r],v);
-                    if(!down) u[i][r]+=dot(b[r],v);
-                }
-            }
-        }
-        #pragma unroll
-        for(uint i=0;i<4;++i) if(i<n) {
-            for(uint r=0;r<2;++r) {
-                float v=simd_sum(g[i][r]);
-                if(!down) v=v*logistic(v)*simd_sum(u[i][r]);
-                if(!lane) out[routes[i]*(down ? 2048 : 512)+2*p.x+r]=v;
-            }
-        }
+    for(uint first=0;first<count;first+=8) {
+        uint n=min(8u,count-first);
+        auto ids=tile->route+first;
+        if(n==1) step_routes<Q,1>(w,x,out,ids,n,bytes,2*p.x,lane);
+        else if(n==2) step_routes<Q,2>(w,x,out,ids,n,bytes,2*p.x,lane);
+        else if(n<=4) step_routes<Q,4>(w,x,out,ids,n,bytes,2*p.x,lane);
+        else step_routes<Q,8>(w,x,out,ids,n,bytes,2*p.x,lane);
     }
 }
 #define EXPERT(Q) template [[host_name("step_expert" #Q)]] kernel void step_expert<Q>(device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
@@ -297,8 +330,8 @@ kernel void step_down_one(device const uchar *arena,device const float4 *x,
     threadgroup float values[8];
     auto w=arena+map[picks[group].expert]+2*bytes;
     float s=0;
-    for(uint j=lane;j<128;j+=32)
-        s+=dot(float4(unpack4(w,5,row,j*4,512)),x[group*128+j]);
+    for(uint j=lane*2;j<128;j+=64) for(uint h=0;h<2;++h)
+        s+=dot(float4(unpack4(w,5,row,(j+h)*4,512)),x[group*128+j+h]);
     s=simd_sum(s);
     if(!lane) values[group]=s;
     threadgroup_barrier(mem_flags::mem_threadgroup);

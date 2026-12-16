@@ -63,14 +63,18 @@ struct LayerBuffers {
 };
 float *fp(Buffer b) { return static_cast<float *>(b.contents); }
 void import_history(Buffer b,ggml_tensor *hist,unsigned n) {
+    // MTLBuffer.contents is an Objective-C message. Resolve it once
+    // per buffer, including the recurrent replay below.
+    auto dst=fp(b);
     auto src=static_cast<const float *>(hist->data);
     for(unsigned j=0;j<Channels;++j)
-        for(unsigned t=0;t<n;++t) fp(b)[t*Channels+j]=src[j*n+t];
+        for(unsigned t=0;t<n;++t) dst[t*Channels+j]=src[j*n+t];
 }
 void export_history(ggml_tensor *hist,Buffer b,unsigned n,unsigned accepted) {
+    auto src=fp(b);
     auto dst=static_cast<float *>(hist->data);
     for(unsigned j=0;j<Channels;++j)
-        for(unsigned t=0;t<n;++t) dst[j*n+t]=fp(b)[(accepted+t)*Channels+j];
+        for(unsigned t=0;t<n;++t) dst[j*n+t]=src[(accepted+t)*Channels+j];
 }
 }
 struct MetalStep {
@@ -111,14 +115,15 @@ void fg_step_finish(MetalStep *s,ggml_tensor *const *bank0) {
         // checkpoint and rewind. Always write the currently active one.
         auto dst=bank0 ? static_cast<float *>(bank0[i]->data) : a.state;
         export_history(a.history,b.conv,3,n);
+        auto state=fp(l.state),key=fp(b.key),gate=fp(b.gate),delta=fp(b.delta);
         for(unsigned h=0;h<32;++h) for(unsigned r=0;r<128;++r) {
             unsigned row=(h*128+r)*128;
             for(unsigned j=0;j<128;j+=4) {
-                auto v=vld1q_f32(fp(l.state)+row+j);
+                auto v=vld1q_f32(state+row+j);
                 for(unsigned t=0;t<n;++t) {
-                    auto k=vld1q_f32(fp(b.key)+(t*16+h%16)*128+j);
-                    v=vfmaq_n_f32(vmulq_n_f32(v,fp(b.gate)[(t*32+h)*2]),k,
-                                  fp(b.delta)[(t*32+h)*128+r]);
+                    auto k=vld1q_f32(key+(t*16+h%16)*128+j);
+                    v=vfmaq_n_f32(vmulq_n_f32(v,gate[(t*32+h)*2]),k,
+                                  delta[(t*32+h)*128+r]);
                 }
                 vst1q_f32(dst+row+j,v);
             }
@@ -133,6 +138,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         bool profile=in.gather_ms>=0;
         using Clock=std::chrono::steady_clock;
         auto before=profile ? Clock::now() : Clock::time_point{};
+        auto elapsed=[](Clock::time_point start) {
+            return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        };
+        double history_ms=0,state_ms=0,cache_ms=0;
         static Chain chain(true);
         std::lock_guard guard(chain.lock);
         auto dev=chain.dev;
@@ -162,7 +171,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         auto current=alloc(s.ple[next],34*8192);
         s.pleHist=ple.hist;
         if(!ok) return false;
+        auto stamp=profile ? Clock::now() : before;
         if(!s.live) import_history(current,ple.hist,9);
+        if(profile) history_ms+=elapsed(stamp);
         memcpy(mixed.contents,in.embedding,rows*2048*4);
         memcpy(emb.contents,in.features,rows*2048*4);
         memcpy(tokens.contents,in.tokens,rows*4);
@@ -224,15 +235,17 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         auto dense=[&](ggml_tensor *t,Buffer x,Arg y,bool independent=false) {
             unsigned dims[]={unsigned(t->ne[0]),unsigned(t->ne[1]),rows,0};
             auto fmt=t->type==GGML_TYPE_BF16 ? "17" : t->type==GGML_TYPE_Q6_K ? "6" : "8";
-            unsigned tile=t->type==GGML_TYPE_Q6_K && rows>13 ? 25 : group;
+            // Keep adjacent four-token tiles on the same output so they
+            // can reuse packed cache lines without spilling accumulators.
+            unsigned tile=t->type==GGML_TYPE_BF16 ? group : std::min(group,4u);
             bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512;
             auto name=small ? "step_small_"+std::to_string(tile) : std::string("step_mm")+fmt+"_"+std::to_string(tile);
             start(name.c_str(),{weight(t),x,y},independent);
             // Match the output channels per SIMD group in step_mm.
             unsigned channels=small ? 1 : t->type==GGML_TYPE_Q8_0 ? (tile<=4 ? 4 : 2)
-                              : t->type==GGML_TYPE_Q6_K && tile<=8 ? 2 : 1;
+                              : t->type==GGML_TYPE_Q6_K ? (tile<=2 ? 8 : tile==4 ? 4 : tile==8 ? 2 : 1) : 1;
             bytes(3,dims,16);
-            send(dims[1]/channels,(rows+tile-1)/tile);
+            send((rows+tile-1)/tile,dims[1]/channels);
         };
         auto history=[&](Buffer old,Buffer dst,unsigned n) {
             if(!s.live) return;
@@ -243,9 +256,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(post) start("step_post_norm",{res,out,inj,weight(gamma),norm});
             else start("hc_norm",{res,weight(gamma),norm});
             send(rows*4);
-            if(inject) { start("hc_inject",{weight(inject),norm,inj}); send(4,rows); }
-            dense(down,norm,low);
-            start("hc_silu",{low}); flat(rows*256);
+            // Cap the narrow projection at four columns for occupancy.
+            unsigned cols=std::min(group,4u);
+            auto hc="step_hc_"+std::to_string(cols);
+            start(hc.c_str(),{weight(down),weight(inject ? inject : down),norm,low,inj});
+            bytes(5,&rows,4); send(inject ? 260 : 256,(rows+cols-1)/cols);
             dense(raise,low,wide);
             start("hc_mix",{norm,wide,mixed}); flat(rows*2048);
         };
@@ -275,8 +290,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 alloc(b.gate,25*64); alloc(l.state,524288);
                 if(!ok) break;
                 if(!s.live) {
+                    if(profile) stamp=Clock::now();
                     import_history(b.conv,a.history,3);
+                    if(profile) { history_ms+=elapsed(stamp); stamp=Clock::now(); }
                     memcpy(l.state.contents,a.state,524288*4);
+                    if(profile) state_ms+=elapsed(stamp);
                 }
                 if(s.live) stage(Gdn);
                 history(old.conv,b.conv,3);
@@ -312,6 +330,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                         memcpy(view.b.contents,t->data,(j==2 ? base/4 : base)*t->nb[1]);
                     return view;
                 };
+                if(profile) stamp=Clock::now();
                 auto kc=cache(a.kc,0),vc=cache(a.vc,1),pk=cache(a.pk,2);
                 auto tail=alloc(b.conv,57*128/2);
                 if(!ok) break;
@@ -320,6 +339,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     for(unsigned t=0;t<32;++t)
                         memcpy(static_cast<uint16_t *>(tail.contents)+t*128,src+((base+t)%32)*128,256);
                 }
+                if(profile) cache_ms+=elapsed(stamp);
                 auto rope=[&](Buffer x,ggml_tensor *gamma,Buffer dst,unsigned d,unsigned heads,
                               unsigned stride,unsigned step,unsigned pos,unsigned n) {
                     unsigned shape[]={d,heads,stride,step};
@@ -373,9 +393,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             // Routed gate/up writes norm, while shared gate/up writes up.
             // Both branches read mixed. Join before consuming either result.
             stage(Shared);
-            auto shared="step_shared_"+std::to_string(group);
+            unsigned cols=std::min(group,4u);
+            auto shared="step_shared_"+std::to_string(cols);
             start(shared.c_str(),{weight(a.shared_gate),weight(a.shared_up),mixed,up},true);
-            bytes(4,&rows,4); send(512,(rows+group-1)/group);
+            bytes(4,&rows,4); send((rows+cols-1)/cols,512);
             start("shared_scale",{mixed,weight(a.shared_scale),scale},true); send(rows);
             dense(a.shared_down,up,out);
             if(rows>1) {
@@ -410,6 +431,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         start("step_argmax",{logits,ids,tokens,watch}); bytes(4,dims,8); send(rows,1,256);
         [enc endEncoding];
         if(!ok) return false;
+        double encoded=profile ? elapsed(before) : 0;
         [cmd commit];
         [cmd waitUntilCompleted];
         if(cmd.status!=MTLCommandBufferStatusCompleted) {
@@ -417,9 +439,13 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             s.live=false;
             return false;
         }
-        if(profile && !probe.report(rows,std::chrono::duration<double,std::milli>(Clock::now()-before).count(),
-                                    (cmd.GPUEndTime-cmd.GPUStartTime)*1000,in.gather_ms))
-            fprintf(stderr,"Metal step invalid timestamp samples\n");
+        if(profile) {
+            double wall=elapsed(before),gpu=(cmd.GPUEndTime-cmd.GPUStartTime)*1000;
+            fprintf(stderr,"metal_step_host_ms rows=%u live=%u history=%.6f state=%.6f cache=%.6f encode_other=%.6f submit_wait_less_gpu=%.6f\n",
+                    rows,unsigned(s.live),history_ms,state_ms,cache_ms,encoded-history_ms-state_ms-cache_ms,wall-encoded-gpu);
+            if(!probe.report(rows,wall,gpu,in.gather_ms))
+                fprintf(stderr,"Metal step invalid timestamp samples\n");
+        }
         s.bank=next; s.pos=base; s.live=false;
         result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents)};
         return true;
