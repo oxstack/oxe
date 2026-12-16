@@ -129,10 +129,38 @@ async fn reload(live: Arc<LiveHost>) -> Response<ServeBody> {
     .unwrap_or_else(|_| error_body(StatusCode::INTERNAL_SERVER_ERROR, "reload failed"))
 }
 
-fn events(live: Arc<LiveHost>, jobs: &Jobs) -> Response<ServeBody> {
+impl LiveHost {
+    async fn event_status(&self) -> Value {
+        let snapshot = Host::empty_status();
+        let mut delay = Duration::from_millis(2);
+        loop {
+            // Neither the catalog guard nor a strong host reference may survive
+            // a retry: reload needs the writer lock and exclusive Arc ownership.
+            {
+                let host = self.current.read().await;
+                if let Some(lifecycle) = host.try_lifecycle() {
+                    return host.refresh_status(&lifecycle, snapshot);
+                }
+                // An unchanged Ready probe publishes no event.
+                let cache = host.last_status.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.state == ModelState::Ready
+                    && host.active_requests.load(Ordering::Acquire) == 0
+                {
+                    return json!(*cache);
+                }
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(100));
+        }
+    }
+}
+
+fn events(live: Arc<LiveHost>, jobs: &Arc<Jobs>) -> Response<ServeBody> {
     let rx = jobs.subscribe();
-    let stream =
-        futures_util::stream::unfold((live, rx, true), |(live, mut rx, initial)| async move {
+    let jobs = jobs.clone();
+    let stream = futures_util::stream::unfold(
+        (live, jobs, rx, true),
+        |(live, jobs, mut rx, initial)| async move {
             let event = if initial {
                 None
             } else {
@@ -142,18 +170,18 @@ fn events(live: Arc<LiveHost>, jobs: &Jobs) -> Response<ServeBody> {
                     Err(_) => return None,
                 }
             };
-            let host = live.current.read().await;
             let (name, value) = match event {
                 None => (
                     "snapshot",
-                    json!({"status":host.event_status().await,"jobs":host.jobs.list()}),
+                    json!({"status":live.event_status().await,"jobs":jobs.list()}),
                 ),
-                Some(Event::Status) => ("status", host.event_status().await),
-                Some(Event::Jobs) => ("jobs", json!(host.jobs.list())),
+                Some(Event::Status) => ("status", live.event_status().await),
+                Some(Event::Jobs) => ("jobs", json!(jobs.list())),
             };
             let frame = Frame::data(Bytes::from(format!("event: {name}\ndata: {value}\n\n")));
-            Some((Ok::<_, Infallible>(frame), (live.clone(), rx, false)))
-        });
+            Some((Ok::<_, Infallible>(frame), (live, jobs, rx, false)))
+        },
+    );
     Response::builder()
         .header("Content-Type", "text/event-stream")
         .header("Cache-Control", "no-store")
@@ -355,29 +383,6 @@ impl Host {
         }
     }
 
-    async fn event_status(&self) -> Value {
-        // A Ready-to-Ready probe publishes no event. Reuse a known idle
-        // resident, but refresh transient or missing state after contention.
-        // Dropping the stream cancels the retry. Idle streams have no timer.
-        let snapshot = Self::empty_status();
-        let mut delay = Duration::from_millis(2);
-        loop {
-            if let Some(lifecycle) = self.try_lifecycle() {
-                return self.refresh_status(&lifecycle, snapshot);
-            }
-            {
-                let cache = self.last_status.lock().unwrap_or_else(|e| e.into_inner());
-                if cache.state == ModelState::Ready
-                    && self.active_requests.load(Ordering::Acquire) == 0
-                {
-                    return json!(*cache);
-                }
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_millis(100));
-        }
-    }
-
     fn update_status(&self, snapshot: &mut ControlStatus, status: &Status<'_>) {
         let active_requests = self.active_requests.load(Ordering::Acquire);
         let audio = self
@@ -434,6 +439,27 @@ impl Host {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn reload_succeeds_while_subscriber_waits_for_status() {
+        use futures_util::FutureExt;
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(config.path(), "[models]\n").unwrap();
+        let host = Arc::new(Host::new(Config::load(config.path()).unwrap()).unwrap());
+        let live = LiveHost::new(host.clone());
+        let mut body = events(live.clone(), &host.jobs).into_body();
+        {
+            let _busy = host.lifecycle.lock().unwrap();
+            assert!(body.frame().now_or_never().is_none());
+        }
+        drop(host);
+        // Leave the stream parked in its retry until reload completes.
+        let response = tokio::time::timeout(Duration::from_secs(2), reload(live))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body.frame().await.unwrap().is_ok());
+    }
 
     #[tokio::test]
     async fn snapshot_recovers_after_unchanged_ready_probe() {
@@ -497,7 +523,10 @@ margin_bytes = 1
         assert_eq!(host.control_status(), snapshot["status"]);
         assert_eq!(host.recommended().as_deref(), Some("demo"));
         assert_eq!(
-            host.event_status().now_or_never().unwrap(),
+            LiveHost::new(host.clone())
+                .event_status()
+                .now_or_never()
+                .unwrap(),
             snapshot["status"]
         );
     }

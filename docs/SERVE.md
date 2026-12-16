@@ -146,9 +146,10 @@ oxe update                         # follow the saved channel
 oxe update --channel stable        # return to stable even if older
 ```
 
-The installer and successful explicit selections save the channel in
-`<prefix>/lib/oxe/update-channel`. Both schedulers use this file. An absent
-file means stable. `OXE_UPDATE_CHANNEL` overrides the file for one invocation,
+Successful explicit selections in `oxe update` and Arcade share
+`$XDG_CONFIG_HOME/oxe/update-channel` (default `~/.config/oxe/update-channel`).
+Until that file exists, both use the installer’s `<prefix>/lib/oxe/update-channel`.
+If neither exists, the default is stable. `OXE_UPDATE_CHANNEL` overrides the file for one invocation,
 and `--channel` takes precedence. Busy skips and failed updates preserve the
 previous selection. A one-off `--version vX.Y.Z` pins a stable release.
 Reinstalls and downgrades outside an explicit channel switch require `--force`.

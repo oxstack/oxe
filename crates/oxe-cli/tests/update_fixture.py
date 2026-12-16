@@ -99,9 +99,10 @@ def exercise(server, prefix, case, *args, error=None):
             live = prefix / "bin" / name
             live.rename(versioned / name)
             live.symlink_to(versioned / name)
-    channel = prefix / "lib/oxe/update-channel"
+    channel = prefix / "oxe/update-channel"
+    legacy = prefix / "lib/oxe/update-channel"
     if case in DEV:
-        channel.write_text("dev\n" if case == "dev-saved" else "stable\n")
+        legacy.write_text("dev\n" if case == "dev-saved" else "stable\n")
     if case == "stable-equal":
         channel.write_text("dev\n")
         server.routes["/latest"] = json.dumps({"tag_name": f"v{VERSION}"}).encode()
@@ -136,7 +137,11 @@ def exercise(server, prefix, case, *args, error=None):
     if case == "verified":
         assert len((prefix / "executed").read_text().splitlines()) == 2
     if case in DEV:
-        assert channel.read_text() == ("dev\n" if installed else "stable\n")
+        assert legacy.read_text() == ("dev\n" if case == "dev-saved" else "stable\n")
+        if case == "dev":
+            assert channel.read_text() == "dev\n"
+        else:
+            assert not channel.exists()
     if case == "stable-equal":
         assert channel.read_text() == "stable\n"
     dest = prefix / "lib/oxe" / ("v" + version.replace("+", "."))

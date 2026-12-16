@@ -24,7 +24,6 @@ Only use a trusted mirror. SHA256SUMS is always required.";
 
 #[path = "update_path.rs"]
 mod update_path;
-use update_path::CHANNEL_FILE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channel {
@@ -42,7 +41,10 @@ impl Channel {
     }
 
     fn saved(prefix: &Path) -> Result<Self> {
-        match File::open(prefix.join(CHANNEL_FILE)) {
+        match File::open(update_path::read_path(
+            update_path::channel_file()?,
+            || Ok(prefix.to_owned()),
+        )?) {
             Ok(file) => {
                 let mut value = String::new();
                 file.take(32).read_to_string(&mut value)?;
@@ -535,22 +537,11 @@ fn install(
     restart: Option<&str>,
     save: Option<Channel>,
 ) -> Result<()> {
-    let mut names = if files.is_empty() {
+    let names = if files.is_empty() {
         Vec::new()
     } else {
         stage_layout(prefix, stage, files, tag)?
     };
-    if let Some(channel) = save {
-        fs::create_dir_all(stage.join("lib/oxe"))?;
-        fs::write(
-            stage.join(CHANNEL_FILE),
-            match channel {
-                Channel::Stable => "stable\n",
-                Channel::Dev => "dev\n",
-            },
-        )?;
-        names.push(CHANNEL_FILE.to_owned());
-    }
     let mut changed = Vec::new();
     let mut attempted = false;
     let result = (|| -> Result<()> {
@@ -592,6 +583,12 @@ fn install(
             attempted = true;
             service::restart()?;
             healthy(url)?;
+        }
+        if let Some(channel) = save {
+            update_path::write_channel(
+                &update_path::channel_file()?,
+                matches!(channel, Channel::Dev),
+            )?;
         }
         Ok(())
     })();

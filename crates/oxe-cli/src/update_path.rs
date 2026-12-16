@@ -4,14 +4,62 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const CHANNEL_FILE: &str = "lib/oxe/update-channel";
+pub fn channel_file() -> io::Result<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+        .map(|dir| dir.join("oxe/update-channel"))
+        .ok_or_else(|| io::Error::other("missing configuration directory"))
+}
+
+pub fn read_path(
+    user: PathBuf,
+    prefix: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
+    if user.try_exists()? {
+        Ok(user)
+    } else {
+        Ok(prefix()?.join("lib/oxe/update-channel"))
+    }
+}
+
+pub fn write_channel(path: &Path, dev: bool) -> io::Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing update directory"))?;
+    if path.is_symlink() || dir.is_symlink() || dir.parent().is_some_and(|d| d.is_symlink()) {
+        return Err(io::Error::other(
+            "Cannot save the release channel through a symbolic link.",
+        ));
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(file, "{}", if dev { "dev" } else { "stable" })?;
+    file.persist(path)?;
+    Ok(())
+}
+
+#[test]
+fn user_choice_supersedes_legacy_channel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy = tmp.path().join("lib/oxe/update-channel");
+    let user = tmp.path().join(".config/oxe/update-channel");
+    write_channel(&legacy, true).unwrap();
+    let saved = || read_path(user.clone(), || Ok(tmp.path().to_owned())).unwrap();
+    assert_eq!(saved(), legacy);
+    write_channel(&user, false).unwrap();
+    assert_eq!(saved(), user);
+    assert_eq!(std::fs::read_to_string(saved()).unwrap(), "stable\n");
+    assert_eq!(std::fs::read_to_string(legacy).unwrap(), "dev\n");
+}
 
 pub fn prefix(exe: &Path) -> io::Result<PathBuf> {
     let dir = exe
         .parent()
         .ok_or_else(|| io::Error::other("no executable directory"))?;
-    // A signed bundle is replaced as a whole. Keep its channel in the
-    // per-user install prefix, also used by install.sh and ~/.local/bin/oxe.
+    // The legacy bundle preference lived under the per-user install prefix.
     if dir.ends_with("OXE Arcade.app/Contents/MacOS") {
         return std::env::home_dir()
             .map(|home| home.join(".local"))

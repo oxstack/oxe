@@ -23,11 +23,14 @@ fn home() -> Result<PathBuf> {
 }
 
 pub fn installed() -> bool {
-    home().is_ok_and(|dir| managed(&dir.join(".local/bin/oxe")))
+    home().is_ok_and(|dir| {
+        std::env::current_exe()
+            .is_ok_and(|exe| managed(&dir.join(".local/bin/oxe"), &exe.with_file_name("oxe")))
+    })
 }
 
-fn managed(link: &Path) -> bool {
-    fs::read_link(link).is_ok_and(|target| target.is_absolute() && target.ends_with(BUNDLE))
+fn managed(link: &Path, exe: &Path) -> bool {
+    fs::read_link(link).is_ok_and(|target| target == exe)
 }
 
 pub fn change(enable: bool) -> Result<()> {
@@ -45,7 +48,7 @@ fn configure(home: &Path, exe: &Path, enable: bool, on_path: bool) -> Result<()>
         return Err("Move OXE Arcade.app to Applications first.".into());
     }
     let exists = match link.symlink_metadata() {
-        Ok(_) if managed(&link) => true,
+        Ok(_) if managed(&link, exe) => true,
         Ok(_) if enable => {
             return Err("An existing ~/.local/bin/oxe belongs to another installation.".into());
         }
@@ -123,7 +126,7 @@ fn configure(home: &Path, exe: &Path, enable: bool, on_path: bool) -> Result<()>
             tmp.persist_noclobber(path)?;
         }
     }
-    if !enable && exists && managed(&link) {
+    if !enable && exists && managed(&link, exe) {
         fs::remove_file(link)?;
     }
     Ok(())
@@ -132,6 +135,18 @@ fn configure(home: &Path, exe: &Path, enable: bool, on_path: bool) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uninstall_preserves_another_arcade_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let link = home.join(".local/bin/oxe");
+        let other = home.join("Other").join(BUNDLE);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&other, &link).unwrap();
+        configure(home, &home.join(BUNDLE), false, true).unwrap();
+        assert_eq!(fs::read_link(link).unwrap(), other);
+    }
+
     #[test]
     fn terminal_round_trip() {
         let tmp = tempfile::tempdir().unwrap();

@@ -455,15 +455,19 @@ mod mac {
 mod update_path;
 
 fn channel_file() -> Result<std::path::PathBuf> {
-    let exe = crate::terminal::resolve_sibling_oxe();
-    let prefix = if exe.is_absolute() {
-        update_path::prefix(&exe.canonicalize()?)?
-    } else {
-        std::env::home_dir()
-            .ok_or("Home directory unavailable")?
-            .join(".local")
-    };
-    Ok(prefix.join(update_path::CHANNEL_FILE))
+    Ok(update_path::read_path(
+        update_path::channel_file()?,
+        || {
+            let exe = crate::terminal::resolve_sibling_oxe();
+            if exe.is_absolute() {
+                update_path::prefix(&exe.canonicalize()?)
+            } else {
+                std::env::home_dir()
+                    .map(|home| home.join(".local"))
+                    .ok_or_else(|| std::io::Error::other("Home directory unavailable"))
+            }
+        },
+    )?)
 }
 
 pub fn channel() -> Result<bool> {
@@ -504,29 +508,19 @@ pub fn save_channel(dev: bool) -> Result<()> {
     if std::env::var_os("OXE_UPDATE_CHANNEL").is_some() {
         return Err("The release channel is set by OXE_UPDATE_CHANNEL.".into());
     }
-    write_channel(&channel_file()?, dev)
-}
-
-fn write_channel(path: &std::path::Path, dev: bool) -> Result<()> {
-    use std::io::Write;
-    let dir = path.parent().ok_or("Missing update directory")?;
-    if path.is_symlink() || dir.is_symlink() || dir.parent().is_some_and(|d| d.is_symlink()) {
-        return Err("Cannot save the release channel through a symbolic link.".into());
-    }
-    std::fs::create_dir_all(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    writeln!(file, "{}", if dev { "dev" } else { "stable" })?;
-    file.persist(path)?;
-    Ok(())
+    Ok(update_path::write_channel(
+        &update_path::channel_file()?,
+        dev,
+    )?)
 }
 
 #[test]
 fn channel_follows_cli_changes() {
     let home = tempfile::tempdir().unwrap();
-    let path = home.path().join(".local/lib/oxe/update-channel");
+    let path = home.path().join(".config/oxe/update-channel");
     let saved = || read_channel(Err(std::env::VarError::NotPresent), || Ok(path.clone())).unwrap();
     assert!(!saved());
-    write_channel(&path, true).unwrap();
+    update_path::write_channel(&path, true).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "dev\n");
     std::fs::write(&path, "stable\n").unwrap();
     assert!(!saved());

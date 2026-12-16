@@ -44,18 +44,47 @@ impl Item {
             }))
     }
     pub fn enabled(self) -> bool {
-        self.path().is_ok_and(|path| {
-            if path.is_file() {
-                return true;
+        #[cfg(not(target_os = "macos"))]
+        match self {
+            Engine => Command::new("systemctl")
+                .args(["--user", "is-enabled", "oxe.service"])
+                .output()
+                .is_ok_and(|out| out.status.success() && systemd_enabled(&out.stdout)),
+            Arcade => self.path().is_ok_and(|path| path.is_file()),
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(path) = self.path() else { return false };
+            let domain = format!("gui/{}", rustix::process::getuid().as_raw());
+            if self == Arcade {
+                // The GUI plist takes effect next login. Bootstrapping it now
+                // would open a second window.
+                return path.is_file()
+                    && Command::new("/bin/launchctl")
+                        .args(["print-disabled", &domain])
+                        .output()
+                        .is_ok_and(|out| {
+                            out.status.success()
+                                && !String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+                                    line.trim() == format!("\"{}\" => disabled", self.label())
+                                })
+                        });
             }
-            // install.sh uses a separate LaunchAgent for the standalone server.
-            #[cfg(target_os = "macos")]
-            if self == Engine {
-                return path.with_file_name("eu.oxstack.oxe.plist").is_file();
-            }
-            false
-        })
+            let loaded = |label: &str| {
+                path.with_file_name(format!("{label}.plist")).is_file()
+                    && Command::new("/bin/launchctl")
+                        .args(["print", &format!("{domain}/{label}")])
+                        .output()
+                        .is_ok_and(|out| out.status.success())
+            };
+            loaded(self.label()) || loaded("eu.oxstack.oxe")
+        }
     }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn systemd_enabled(stdout: &[u8]) -> bool {
+    matches!(stdout.trim_ascii(), b"enabled" | b"static")
 }
 
 fn owned(path: &Path) -> Result<bool> {
@@ -273,6 +302,10 @@ pub fn change(item: Item, enable: bool, child: &mut Option<OwnedChild>) -> Resul
         return Err("This login service is managed outside Arcade.".into());
     }
     if owned(&path)? == enable {
+        if enable && item == Engine && !item.enabled() {
+            drop(child.take());
+            return service(true, &path);
+        }
         return Ok(());
     }
     if !enable {
@@ -320,6 +353,15 @@ pub fn change(item: Item, enable: bool, child: &mut Option<OwnedChild>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_enabled_and_static_units_are_enabled() {
+        assert!(systemd_enabled(b"enabled\n"));
+        assert!(systemd_enabled(b"static\n"));
+        for state in ["disabled", "masked", "enabled-runtime", "not-found", ""] {
+            assert!(!systemd_enabled(state.as_bytes()));
+        }
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn disable_unloaded_agent() {
