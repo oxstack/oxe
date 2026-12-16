@@ -204,7 +204,7 @@ impl Config {
                 .get("model")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| format!("{}: models.{id}.model is required", path.display()))?;
-            let arguments = match table.get("arguments") {
+            let mut arguments = match table.get("arguments") {
                 None => Vec::new(),
                 Some(value) => value
                     .as_array()
@@ -219,6 +219,17 @@ impl Config {
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             };
+            if let Some(draft) = table.get("draft_model") {
+                let path = draft
+                    .as_str()
+                    .ok_or_else(|| format!("models.{id}.draft_model must be a string"))?;
+                if !arguments
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "--draft-model" | "-md" | "--oxe-dspark"))
+                {
+                    arguments.extend(["--draft-model".into(), path.into()]);
+                }
+            }
             let kind = match table.get("kind").map(|v| v.as_str()) {
                 None | Some(Some("chat" | "llm" | "text")) => "chat",
                 Some(Some(k @ ("image" | "audio" | "realtime"))) => k,
@@ -1304,6 +1315,33 @@ mod fast_alias_tests {
         assert!(!saved.contains("context_window"));
         assert_eq!(Config::parse(path, &saved).unwrap(), cfg);
     }
+    #[test]
+    fn explicit_draft_model_survives_catalog_round_trip() {
+        let path = Path::new("models.toml");
+        let cfg = Config::parse(
+            path,
+            r#"
+[models.qwen4]
+model = "/models/qwen4.gguf"
+draft_model = "/models/dflash2.gguf"
+arguments = ["--engine", "qwen4"]
+context_window = 16384
+max_output = 4096
+[models.qwen4.allocation_budget]
+kv_bytes_per_position = 11520
+scratch_bytes = 2147483648
+mtp_state_bytes = 0
+margin_bytes = 1073741824
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.models["qwen4"].arguments,
+            ["--engine", "qwen4", "--draft-model", "/models/dflash2.gguf"]
+        );
+        assert_eq!(Config::parse(path, &cfg.to_toml()).unwrap(), cfg);
+    }
+
     #[test]
     fn fast_mode_auto_derives_alias_explicit_overrides_and_collisions_fail() {
         let toml = r#"

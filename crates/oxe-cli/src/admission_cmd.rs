@@ -26,7 +26,7 @@ Print JSON allocation bounds from the model header without loading model weights
   --oxe-cpus LIST                  Set the decode CPU list
   --oxe-prefill-cpus LIST          Set the prefill CPU list
   --engine oxe|qwen4              Select a native CPU engine (default: detect from GGUF)
-  --spec-type TYPE                 Select draft-mtp, draft-dspark, draft-dflash2, or none
+  --spec-type TYPE                 Select mtp, draft-mtp, draft-dspark, draft-dflash2, or none
   --spec-draft-n-max N             Set the draft depth
   --draft, --draft-max, --draft-n N  Enable speculation and set its draft depth
   --draft-model, -md PATH|none     Select a companion DFlash/DSpark draft GGUF (or none to disable auto-discovery)
@@ -163,13 +163,17 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--spec-type" => {
                 for t in v.split(',') {
                     match t {
+                        "mtp" => {
+                            p.spec_mtp = Some(true);
+                            p.draft_model.get_or_insert_with(|| "none".into());
+                        }
                         "draft-mtp" | "draft-dspark" | "draft-dflash" | "draft-dflash2" => {
                             p.spec_mtp = Some(true)
                         }
                         "none" => p.spec_mtp = Some(false),
                         x => {
                             return Err(format!(
-                                "--spec-type {x}: draft-mtp, draft-dspark, draft-dflash2, or none"
+                                "--spec-type {x}: mtp, draft-mtp, draft-dspark, draft-dflash2, or none"
                             ))
                         }
                     }
@@ -241,16 +245,12 @@ fn cpu_count(flag: &str, list: &str) -> Result<usize, String> {
 
 /// Native, mmap-backed Qwen4 text profile. Account for every backbone
 /// tensor across shards. The n-gram table is faulted by row on demand.
-fn qwen4_report(
-    model: &Path,
-    args: &[String],
-    ctx: Option<usize>,
-    margin: Option<u64>,
-) -> Result<Value, String> {
+fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value, String> {
     let mut kv_quant = None;
     let mut ubatch_opt: Option<usize> = None;
-    let mut draft_model: Option<String> = None;
-    let mut spec_disabled = false;
+    let mut depth = parsed.draft_n_max;
+    let draft_model = parsed.draft_model.as_deref();
+    let spec_disabled = parsed.spec_mtp == Some(false);
     let mut npu_prefill: Option<String> = None;
     let mut options = args.iter();
     while let Some(flag) = options.next() {
@@ -261,7 +261,8 @@ fn qwen4_report(
                 _ => return Err("Qwen4 KV requires q8_0 or q4_0".into()),
             },
             "--model" | "-m" | "--ctx" | "--ctx-size" | "-c" | "--engine" | "--margin-bytes"
-            | "--oxe-npu-go-file" => {
+            | "--oxe-npu-go-file" | "--draft-model" | "-md" | "--oxe-dspark" | "--spec-type"
+            | "--spec-draft-n-max" | "--draft" | "--draft-max" | "--draft-n" => {
                 options.next();
             }
             "--ubatch-size" | "-ub" => {
@@ -273,36 +274,6 @@ fn qwen4_report(
                     return Err("Qwen4 --ubatch-size must be in 1..=4096".into());
                 }
                 ubatch_opt = Some(u);
-            }
-            "--draft-model" | "-md" | "--oxe-dspark" => {
-                let raw = options
-                    .next()
-                    .ok_or_else(|| format!("{flag} needs a value"))?;
-                draft_model = Some(raw.clone());
-            }
-            "--spec-type" => {
-                let raw = options
-                    .next()
-                    .ok_or_else(|| format!("{flag} needs a value"))?;
-                for t in raw.split(',') {
-                    match t {
-                        "none" => spec_disabled = true,
-                        "draft-mtp" | "draft-dspark" | "draft-dflash" | "draft-dflash2" => {
-                            spec_disabled = false
-                        }
-                        x => {
-                            return Err(format!(
-                                "--spec-type {x}: draft-mtp, draft-dspark, draft-dflash2, or none"
-                            ))
-                        }
-                    }
-                }
-            }
-            "--spec-draft-n-max" | "--draft" | "--draft-max" | "--draft-n" => {
-                let raw = options
-                    .next()
-                    .ok_or_else(|| format!("{flag} needs a value"))?;
-                let _: usize = number(flag, raw)?;
             }
             "--oxe-npu-prefill" => {
                 let raw = options
@@ -324,16 +295,15 @@ fn qwen4_report(
         }
     }
     let weights = gguf::qwen4::Weights::open(model)?;
-    let ctx = ctx.unwrap_or(16_384);
+    let ctx = parsed.ctx.unwrap_or(16_384);
     if !(1..=1_048_576).contains(&ctx) {
         return Err("Qwen4 context must be in 1..=1048576".into());
     }
-    let margin = margin.unwrap_or(1 << 30);
+    let margin = parsed.margin.unwrap_or(1 << 30);
     if margin == 0 {
         return Err("Qwen4 margin must be positive".into());
     }
-    let companion_draft =
-        model::dflash::resolve_companion_draft(model, draft_model.as_deref(), spec_disabled);
+    let companion_draft = model::dflash::resolve_companion_draft(model, draft_model, spec_disabled);
     let has_dflash2 = companion_draft
         .as_deref()
         .is_some_and(model::dflash::is_dflash2_gguf);
@@ -387,8 +357,21 @@ fn qwen4_report(
     }
     if spec_disabled {
         arguments.extend(["--spec-type".into(), "none".into()]);
-    } else if let Some(ref draft) = companion_draft {
-        arguments.extend(["--draft-model".into(), draft.display().to_string()]);
+    } else {
+        if let Some(ref draft) = companion_draft {
+            if has_dflash2 {
+                arguments.extend(["--spec-type".into(), "draft-dflash2".into()]);
+            }
+            arguments.extend(["--draft-model".into(), draft.display().to_string()]);
+        } else if has_mtp {
+            arguments.extend(["--spec-type".into(), "mtp".into()]);
+            depth.get_or_insert(3);
+        } else if draft_model.is_some() {
+            arguments.extend(["--draft-model".into(), "none".into()]);
+        }
+        if let Some(n) = depth {
+            arguments.extend(["--draft".into(), n.to_string()]);
+        }
     }
     if let Some(ref npu_arg) = resolved_npu {
         arguments.extend(["--oxe-npu-prefill".into(), npu_arg.clone()]);
@@ -434,7 +417,7 @@ fn qwen4_workspace_bytes(ctx: usize, has_dflash2: bool, has_mtp: bool) -> u64 {
 /// The whole command on an argument list (after `admission`): the report as JSON, or why not.
 pub fn report_json(args: &[String]) -> Result<Value, String> {
     let p = parse(args)?;
-    let model = PathBuf::from(p.model.ok_or("--model is required")?);
+    let model = PathBuf::from(p.model.as_deref().ok_or("--model is required")?);
     if model.is_dir() {
         if p.draft_model.is_some()
             || p.spec_mtp == Some(true)
@@ -479,7 +462,7 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
         .len();
     let g = gguf::Gguf::open(&model).map_err(|e| format!("{}: {e}", model.display()))?;
     if gguf::qwen4::is_35b(&g.header) {
-        return qwen4_report(&model, args, p.ctx, p.margin);
+        return qwen4_report(&model, args, &p);
     }
     if p.engine.as_deref() == Some("qwen4") {
         return Err("--engine qwen4 requires Qwen4-35B-A3B GGUF".into());

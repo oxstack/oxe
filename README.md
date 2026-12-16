@@ -8,7 +8,7 @@ Run a coding assistant on Snapdragon X Linux or Apple Silicon with macOS or Linu
 
 The installer selects the [latest stable release](https://github.com/oxstack/oxe/releases). Install GitHub CLI (`gh` with `attestation verify`) first. The installer checks the archive with `sha256sum` or `shasum -a 256` and verifies its build provenance before extraction. Use v0.7.2 or later for the commands below.
 
-**One-command install (engine + recommended model + drafter)**
+**One-command install (engine + recommended model)**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto
@@ -33,9 +33,9 @@ Starting with v0.7.1, run `oxe update --check` to check for releases or `oxe upd
 
 ### Pull and chat in v0.7.2
 
-Use `oxe pull auto` to register a model and its drafter, then `oxe run auto` to chat. Run `oxe start --check` to probe hardware and time a short reply. The `oxe serve` router handles concurrent requests and supports native Anthropic `/v1/messages` alongside OpenAI routes. Universal GGUF expands architecture support. Compatible Hugging Face safetensors and MLX-4bit checkpoints can also load from local directories.
+Use `oxe pull auto` to register a model and any required drafter, then `oxe run auto` to chat. Run `oxe start --check` to probe hardware and time a short reply. The `oxe serve` router handles concurrent requests and supports native Anthropic `/v1/messages` alongside OpenAI routes. Universal GGUF expands architecture support. Compatible Hugging Face safetensors and MLX-4bit checkpoints can also load from local directories.
 
-On a fresh install, `oxe run auto` picks a model for your RAM, downloads its companion drafter and opens a strict chat. Keep `oxe-server` beside `oxe` for local inference.
+On a fresh install, `oxe run auto` picks a model for your RAM, downloads the required files and opens a strict chat. Keep `oxe-server` beside `oxe` for local inference.
 
 ```sh
 oxe pull --list                         # RAM, disk space, companions and URLs
@@ -54,11 +54,11 @@ For another public repo, use `oxe pull hf:owner/repo[:quant_or_file]`. For examp
 
 ## Models & Companion Drafters
 
-`auto` uses detected RAM. Choose a specific pair with `--with-model qwen4`, `minicpm5` or `nanbeige`. Allow about 33, 10 or 4 GiB of disk space respectively. [Preview paths, resume downloads or change directories](docs/SERVE.md#install-a-model).
+`auto` uses detected RAM. Choose a preset with `--with-model qwen4`, `minicpm5` or `nanbeige`. Allow about 32, 10 or 4 GiB of disk space respectively. [Preview paths, resume downloads or change directories](docs/SERVE.md#install-a-model).
 
 | Preset | Detected RAM | Model | Companion |
 |---|---|---|---|
-| `qwen4` | ≥30 GiB | Qwen4-35B-A3B UD-Q4_K_S [1/2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf) · [2/2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf) | [DFlash2 BF16](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-BF16.gguf) |
+| `qwen4` | ≥30 GiB | Qwen4-35B-A3B UD-Q4_K_S [1/2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf) · [2/2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf) | Built-in `blk.40` MTP + SAM, no companion required |
 | `minicpm5` | 15 to <30 GiB | [MiniCPM5-15B-A2.5B Q4_K_M](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf) | [DSpark](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/main/MiniCPM5-15B-A2.5B-DSpark.gguf) |
 | `nanbeige` | 8 to <15 GiB | [Nanbeige4.3-3B Q6_K](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q6_K.gguf) | [DFlash2 Q4_K_M](https://huggingface.co/Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF/resolve/main/Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf) |
 | Manual image | — | [FLUX.2-klein 4B Q8_0](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q8_0.gguf) | [Qwen3 encoder](https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q8_0.gguf) · [VAE](https://huggingface.co/unsloth/FLUX.2-VAE/resolve/main/split_files/vae/flux2-vae.safetensors) |
@@ -68,12 +68,11 @@ For another public repo, use `oxe pull hf:owner/repo[:quant_or_file]`. For examp
 <details>
 <summary>Manual downloads with the optional Hugging Face CLI</summary>
 
-Run the block for your model. Keep the chat drafter beside the target so `oxe models add` auto-pairs it without draft flags. Pass shard 1 for Qwen4. Run `oxe doctor` (v0.7.1) to check that the configured drafter file exists and is nonempty.
+Run the block for your model. For MiniCPM5 and Nanbeige, keep the chat drafter beside the target so `oxe models add` auto-pairs it without draft flags. Pass shard 1 for Qwen4. Run `oxe doctor` (v0.7.1) to check that the configured drafter file exists and is nonempty.
 
 ```sh
 hf download unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf --local-dir qwen4
 hf download unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf --local-dir qwen4
-hf download gufo-org/Qwen4-35B-A3B-DFlash2-GGUF Qwen4-35B-A3B-DFlash2-BF16.gguf --local-dir qwen4/UD-Q4_K_S
 oxe models add qwen4/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf --id qwen4
 ```
 
@@ -268,15 +267,15 @@ cargo build --locked --release --bin oxe-server
 target/release/oxe-server --model /path/to/model.gguf --ctx-size 16384 --ubatch-size 1024 --host 127.0.0.1 --port 8090
 ```
 
-Keep a matching DFlash2 or DSpark draft beside the model for automatic discovery.
+For Nanbeige or MiniCPM5, keep a matching DFlash2 or DSpark draft beside the model for automatic discovery.
 The server uses performance cores for decode and verification and all allowed
 cores for prompt segments of at least 64 tokens. Use
 `--oxe-cpus 4,5,6,7` on the tested M2 to pin a single team or add
 `--oxe-prefill-cpus 0,1,2,3,4,5,6,7` for a separate prompt team. CPU attention
 is the Apple Linux default because forced Vulkan attention changed greedy output.
 
-> **Recommended companion draft GGUFs (auto-discovered when placed beside your model, or pass `--draft-model`):**
-> - **`Qwen4-35B-A3B` (`UD-Q4_K_S`)**: pair with `Qwen4-35B-A3B-DFlash2-BF16.gguf` (`Tree-DFlash2 + SAM-15 + WorkspaceSam + TokenRecycler/Ouroboros`, auto-discovered, skips `blk.40` MTP to save ~593 MiB RAM) + `--oxe-npu-prefill device --ubatch-size 2048`.
+> **Recommended drafting setup:**
+> - **`Qwen4-35B-A3B` (`UD-Q4_K_S`)**: use built-in `blk.40` MTP + widened SAM. To reuse an existing DFlash2 file, pass `--draft-model /path/to/Qwen4-35B-A3B-DFlash2-BF16.gguf`.
 > - **`MiniCPM5-15B-A2.5B` (`Q4_K_M`)**: pair with `MiniCPM5-15B-A2.5B-DSpark.gguf` (`Tree-DSpark + SAM-15 + WorkspaceSam + TokenRecycler/Ouroboros`, auto-discovered) + `--oxe-npu-prefill device --ubatch-size 4096` *(Adreno Vulkan `vk_attn` auto-enabled by default!)*.
 > - **`Nanbeige4.3-3B` (`Q6_K`)**: pair with `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` (native `DFlash2 + SAM + WorkspaceSam + TokenRecycler/Ouroboros`, auto-discovered) + `--oxe-npu-prefill device --ubatch-size 4096` *(Adreno `vk_attn` Wave 3 `Q8 GQA=6` + Hybrid GPU/CPU KV-head split auto-enabled!)*.
 >
@@ -603,8 +602,8 @@ Linux aarch64:
    cargo build --release --locked -p server --bin oxe-server --features flash,flash-npu-device
    ```
 
-   `oxe models add` automatically wires `--oxe-npu-prefill auto`, `--ubatch-size 2048`, and any
-   companion lossless drafter (`--draft-model`), and `oxe serve` automatically injects
+   `oxe models add` automatically wires `--oxe-npu-prefill auto`, `--ubatch-size 2048`, and the
+   default drafter for the selected model, and `oxe serve` automatically injects
    `OXN_ATTENDED=1`, `FASTRPC_LIB`, and `DSP_LIBRARY_PATH` plus enables Wave 10 HMX
    FlashAttention-2 (`OXE_NPU_ATTN=auto`) and Adreno Vulkan prefill (`OXE_VK_ATTN=auto`) out of
    the box while keeping strict speculative verify 100% on CPU for bit-exact parity. To pin
@@ -620,7 +619,7 @@ Linux aarch64:
    model = "/path/to/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
    arguments = [
      "--engine", "qwen4",
-     "--draft-model", "/path/to/Qwen4-35B-A3B-DFlash2-BF16.gguf",
+     "--spec-type", "mtp", "--draft", "3",
      "--ctx-size", "65536",
      "--ubatch-size", "2048",
      "--oxe-npu-prefill", "device",
