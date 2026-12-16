@@ -16107,7 +16107,8 @@ int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
 
 // Native GGUF rows. Decode each weight group once per tile of up to eight
 // routed tokens. Both singleton and grouped calls use the same FP reduction.
-void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
+static inline __attribute__((always_inline))
+void fg_q2_tile(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
                 float * const * outs, size_t lanes) {
     const bool block_k = type == GGML_TYPE_Q2_K;
     const size_t blocks = k / (block_k ? 256 : 64);
@@ -16178,6 +16179,27 @@ void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const 
                 outs[start + i][r] = sum[i];
         }
     }
+}
+
+#if defined(__linux__) && defined(__aarch64__)
+// Isolate the variable-width loop from the singleton register allocation.
+static __attribute__((noinline))
+void fg_q2_grouped(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
+                   float * const * outs, size_t lanes) {
+    fg_q2_tile(type, k, weights, rows, acts, outs, lanes);
+}
+#endif
+
+void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
+                float * const * outs, size_t lanes) {
+#if defined(__linux__) && defined(__aarch64__)
+    // Constant lane count keeps the singleton Q2_K accumulator in registers.
+    // Share the block loop so the FP fold stays identical to grouped verify.
+    if (lanes == 1 && type == GGML_TYPE_Q2_K) return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 1);
+    fg_q2_grouped(type, k, weights, rows, acts, outs, lanes);
+#else
+    fg_q2_tile(type, k, weights, rows, acts, outs, lanes);
+#endif
 }
 
 int32_t fg_vec_dot_type(int32_t type) { return (int32_t) ggml_get_type_traits_cpu((ggml_type) type)->vec_dot_type; }
