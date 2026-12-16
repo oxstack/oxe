@@ -2560,6 +2560,41 @@ fn walk_sampled(
     Ok(selected.lanes().len())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn walk_candidates(
+    ctx: &qwen4exp::graph::GraphCtx,
+    tokens: &[i32],
+    parents: &[i32],
+    scratch: &mut Vec<f32>,
+    vocab: usize,
+    draw: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
+    path: &mut [i32],
+    output: &mut Vec<u32>,
+) -> Result<usize> {
+    let tree = model::spec_tree::Tree::from_graph(tokens, parents)
+        .ok_or_else(|| EngineError("invalid sampled topology".into()))?;
+    scratch.resize(vocab, 0.0);
+    let mut error = None;
+    let selected = tree.walk_active(tokens.len(), |lane, point| {
+        if error.is_some() {
+            return 0;
+        }
+        if let Err(e) = ctx.verify_candidate_row(lane, scratch) {
+            error = Some(e);
+            return 0;
+        }
+        draw(lane, scratch, point)
+    });
+    if let Some(e) = error {
+        return Err(EngineError(e));
+    }
+    for (dst, &idx) in path.iter_mut().zip(selected.lanes()) {
+        *dst = idx as i32;
+    }
+    output.extend_from_slice(selected.output());
+    Ok(selected.lanes().len())
+}
+
 /// Strict greedy wrapper around [`walk_verified_tree_path_relaxed`] (`relax_delta = 0.0`).
 fn walk_verified_tree_path(
     vtoks: &[i32],
@@ -4132,7 +4167,8 @@ impl Qwen4Engine {
         triple: Option<&[u32; 16]>,
         token: u32,
         need_all_logits: bool,
-        choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
+        mut choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
+        rank: i32,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         let pos = self.ctx.pos();
         // The first output is supplied by prefill. Avoid building a wide
@@ -5062,7 +5098,33 @@ impl Qwen4Engine {
             .map(|e| e.begin_routes());
         let mut argmaxes = Vec::<u32>::with_capacity(n);
         let tv = std::time::Instant::now();
-        let (n_active, commit_m) = if need_all_logits {
+        let (n_active, commit_m) = if let Some(draw) = choose.as_deref_mut().filter(|_| rank > 0) {
+            let ids = self
+                .ctx
+                .verify_topk(
+                    vslice,
+                    is_tree.then_some(pslice),
+                    v_threads,
+                    rank,
+                    &mut self.spec_hbuf,
+                )
+                .map_err(EngineError)?;
+            for i in 0..n {
+                all_am[i] = ids[i] as u32;
+            }
+            let cm = walk_candidates(
+                &self.ctx,
+                vslice,
+                pslice,
+                &mut self.spec_lbuf,
+                n_vocab,
+                draw,
+                &mut path,
+                &mut argmaxes,
+            )?;
+            self.logits_dirty_row = Some(path[cm - 1] as usize);
+            (n, cm)
+        } else if need_all_logits {
             self.spec_lbuf.resize(n * n_vocab, 0.0);
             if is_tree {
                 self.ctx
@@ -5237,7 +5299,7 @@ impl Qwen4Engine {
             self.lookup.push(tok_r);
         }
         self.spec_win.record_commit(commit_m, &path);
-        self.spec_win.full_rows = need_all_logits;
+        self.spec_win.full_rows = need_all_logits && rank == 0;
         if let (Some(guard), Some(repair)) = (capture, &mut self.repair) {
             repair.record_commit(
                 pos,
@@ -5404,6 +5466,34 @@ impl Qwen4Engine {
             .collect()
     }
 
+    #[expect(clippy::type_complexity)]
+    fn decode_ranked_tree(
+        &mut self,
+        token: u32,
+        retain_logits: bool,
+        rank: i32,
+        choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        if self.dflash2.is_none() && self.mtp.is_none() {
+            return Ok(None);
+        }
+        let rank = if !retain_logits
+            && matches!(rank, 8 | 16 | 32 | 64)
+            && !self.is_fast_mode_active()
+            && std::env::var("OXE_PLANE_V2").as_deref() == Ok("1")
+        {
+            rank
+        } else {
+            0
+        };
+        let Some((_, m, out)) = self.run_spec_cycle(None, token, true, Some(choose), rank, None)?
+        else {
+            return Ok(None);
+        };
+        let rows = self.sampled_rows(m, retain_logits);
+        Ok(Some((out, rows)))
+    }
+
     /// Arbitrate between live or workspace SAM, prompt lookup,
     /// hybrid PromptLookup + MTP trees, and EAGLE-2 dynamic best-first `blk.40` MTP trees
     /// (with batched sibling `blk.40` calls and exact GDN+QSA tree verification).
@@ -5413,7 +5503,8 @@ impl Qwen4Engine {
         triple: Option<&[u32; 16]>,
         token: u32,
         need_all_logits: bool,
-        choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
+        mut choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
+        rank: i32,
         mut sampler: Option<&mut crate::sampling::Sampler>,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         self.bind_lookup();
@@ -5435,7 +5526,7 @@ impl Qwen4Engine {
             self.pending_history = false;
         }
         if self.dflash2.is_some() {
-            return self.run_dflash2_cycle(triple, token, need_all_logits, choose);
+            return self.run_dflash2_cycle(triple, token, need_all_logits, choose, rank);
         }
         let pos = self.ctx.pos();
         // As in DFlash2, avoid verifying and rewinding an unused greedy SAM suffix.
@@ -5941,7 +6032,30 @@ impl Qwen4Engine {
             exp.reset_verify_expert_stats();
         }
         let tv = std::time::Instant::now();
-        if need_all_logits {
+        if let Some(draw) = choose.as_deref_mut().filter(|_| rank > 0) {
+            self.ctx
+                .verify_topk(
+                    vslice,
+                    is_tree.then_some(&parents[..n]),
+                    v_threads,
+                    rank,
+                    &mut self.spec_hbuf,
+                )
+                .map_err(EngineError)?;
+            self.spec_cost
+                .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
+            path_len = walk_candidates(
+                &self.ctx,
+                vslice,
+                &parents[..n],
+                &mut self.spec_lbuf,
+                n_vocab,
+                draw,
+                &mut path,
+                &mut argmaxes,
+            )?;
+            self.logits_dirty_row = Some(path[path_len - 1] as usize);
+        } else if need_all_logits {
             self.spec_lbuf.resize(n * n_vocab, 0.0);
             if is_tree {
                 self.ctx
@@ -6097,7 +6211,7 @@ impl Qwen4Engine {
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
         self.spec_win.record_commit(commit_m, &path);
-        self.spec_win.full_rows = need_all_logits;
+        self.spec_win.full_rows = need_all_logits && rank == 0;
 
         if used_pl {
             let pl_acc = if commit_m > 1 && path[1] == 1 {
@@ -6567,11 +6681,17 @@ impl Engine for Qwen4Engine {
         // stream independent of timing and session history. Point proposals
         // use the target CDF for both acceptance and residual sampling.
         if self.dflash2.is_some() || self.mtp.is_none() || sampler.p.has_fixed_seed() {
-            return self.decode_sampled_tree(token, retain_logits, &mut |_, row, draft| {
+            let rank = if !sampler.p.adjusts_logits() && sampler.p.temperature > 0.0 {
+                sampler.p.top_k
+            } else {
+                0
+            };
+            return self.decode_ranked_tree(token, retain_logits, rank, &mut |_, row, draft| {
                 sampler.tree_draw(row, draft)
             });
         }
-        let Some((_, m, out)) = self.run_spec_cycle(None, token, true, None, Some(sampler))? else {
+        let Some((_, m, out)) = self.run_spec_cycle(None, token, true, None, 0, Some(sampler))?
+        else {
             return Ok(None);
         };
         let rows = self.sampled_rows(m, retain_logits);
@@ -6587,15 +6707,12 @@ impl Engine for Qwen4Engine {
         if self.dflash2.is_none() && self.mtp.is_none() {
             return Ok(None);
         }
-        let Some((_, m, out)) = self.run_spec_cycle(None, token, true, Some(choose), None)? else {
-            return Ok(None);
-        };
-        let rows = self.sampled_rows(m, retain_logits);
-        Ok(Some((out, rows)))
+        self.decode_ranked_tree(token, retain_logits, 0, choose)
     }
 
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let Some((extra, commit_m, _)) = self.run_spec_cycle(None, token, true, None, None)? else {
+        let Some((extra, commit_m, _)) = self.run_spec_cycle(None, token, true, None, 0, None)?
+        else {
             return Ok(None);
         };
         let n_vocab = self.logits.len();
@@ -6625,7 +6742,7 @@ impl Engine for Qwen4Engine {
             return Ok(None);
         }
         Ok(self
-            .run_spec_cycle(Some(block), block[0], retain, None, None)?
+            .run_spec_cycle(Some(block), block[0], retain, None, 0, None)?
             .map(|(e, m, g)| {
                 let width = self.logits.len();
                 let rows = if retain {
@@ -6643,7 +6760,7 @@ impl Engine for Qwen4Engine {
             }))
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        let Some((extra, _commit_m, g)) = self.run_spec_cycle(None, token, false, None, None)?
+        let Some((extra, _commit_m, g)) = self.run_spec_cycle(None, token, false, None, 0, None)?
         else {
             return Ok(None);
         };

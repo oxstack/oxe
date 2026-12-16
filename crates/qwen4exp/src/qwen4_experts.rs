@@ -7258,6 +7258,9 @@ impl Qwen4Experts {
 
                     let pool = &(&*self.pools.get())[l];
                     let xq_base = (*self.dec_verify_xq.get()).as_ptr() as *const u8;
+                    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let direct = *DIRECT
+                        .get_or_init(|| std::env::var("OXE_SINGLETON_GEMV").as_deref() == Ok("1"));
                     let nd = (*self.sh.get()).b_experts.len();
                     const GU_STRIP: usize = 64;
                     const DN_STRIP: usize = 256;
@@ -7288,7 +7291,19 @@ impl Qwen4Experts {
                         let mut next_e_idx = usize::MAX;
                         for (ci, grp) in pairs.chunks(MAX_DECODE_TOKENS).enumerate() {
                             let np = grp.len();
-                            if np <= 8 {
+                            if direct && np == 1 {
+                                // Same quantized token and destination slot as the grouped path.
+                                // The combine still reads slots in the original router order.
+                                let (tok, slot) = grp[0];
+                                let out = (c.dst as *mut u8)
+                                    .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1);
+                                Self::run_whole_expert_l1(
+                                    &g,
+                                    ent_ptr,
+                                    xq_base.add(tok as usize * xq_rb),
+                                    out.cast(),
+                                );
+                            } else if np <= if direct { 4 } else { 8 } {
                                 let mut acts = [std::ptr::null::<u8>(); 8];
                                 let mut g_outs = [std::ptr::null_mut::<f32>(); 8];
                                 let mut u_outs = [std::ptr::null_mut::<f32>(); 8];
@@ -7415,7 +7430,7 @@ impl Qwen4Experts {
                                     );
                                 }
                             } else {
-                                // Single-pass L2-tiled 9..=16 lane pass: strip-mines `gate+up` (64 rows,
+                                // L2-tiled pass (5+ with direct dispatch): strip-mines `gate+up` (64 rows,
                                 // ~68 KiB) with fused L1-hot SwiGLU and `down` (256 rows, ~68 KiB) so
                                 // all 1.57 MiB of expert weights stream from DRAM ONCE instead of twice!
                                 let mut acts = [std::ptr::null::<u8>(); MAX_DECODE_TOKENS];
@@ -7452,8 +7467,8 @@ impl Qwen4Experts {
                                         ent_ptr,
                                         r0,
                                         nr,
-                                        &acts[..8],
-                                        &g_souts[..8],
+                                        &acts[..np.min(8)],
+                                        &g_souts[..np.min(8)],
                                     );
                                     if np == 9 {
                                         Self::matvec_r4_or_dot(
@@ -7466,7 +7481,7 @@ impl Qwen4Experts {
                                             acts[8],
                                             g_souts[8],
                                         );
-                                    } else {
+                                    } else if np > 9 {
                                         Self::matvec_chunk_lanes(
                                             g.gate_w,
                                             g.gate_layout,
@@ -7485,8 +7500,8 @@ impl Qwen4Experts {
                                         up_ptr,
                                         r0,
                                         nr,
-                                        &acts[..8],
-                                        &u_souts[..8],
+                                        &acts[..np.min(8)],
+                                        &u_souts[..np.min(8)],
                                     );
                                     if np == 9 {
                                         Self::matvec_r4_or_dot(
@@ -7499,7 +7514,7 @@ impl Qwen4Experts {
                                             acts[8],
                                             u_souts[8],
                                         );
-                                    } else {
+                                    } else if np > 9 {
                                         Self::matvec_chunk_lanes(
                                             g.gate_w,
                                             g.gate_layout,
@@ -7553,8 +7568,8 @@ impl Qwen4Experts {
                                         dn_ptr,
                                         dr0,
                                         nr,
-                                        &d_acts[..8],
-                                        &d_souts[..8],
+                                        &d_acts[..np.min(8)],
+                                        &d_souts[..np.min(8)],
                                     );
                                     if np == 9 {
                                         Self::matvec_r4_or_dot(
@@ -7567,7 +7582,7 @@ impl Qwen4Experts {
                                             d_acts[8],
                                             d_souts[8],
                                         );
-                                    } else {
+                                    } else if np > 9 {
                                         Self::matvec_chunk_lanes(
                                             g.down_w,
                                             g.down_layout,

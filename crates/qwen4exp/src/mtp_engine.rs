@@ -139,6 +139,26 @@ impl Target for MtpEngine<'_> {
                 .collect(),
         })
     }
+    fn verify_greedy(&mut self, toks: &[i32]) -> Result<(Vec<i32>, Vec<Vec<f32>>), String> {
+        if std::env::var("OXE_PLANE_V2").as_deref() != Ok("1") {
+            let rows = self.verify(toks)?;
+            return Ok((
+                rows.logits.iter().map(|r| crate::mtp::argmax(r)).collect(),
+                rows.h,
+            ));
+        }
+        let n = toks.len();
+        if !(1..=crate::mtp_graph::MAX_VERIFY).contains(&n) {
+            return Err(format!("invalid Flash verify width {n}"));
+        }
+        self.hbuf.resize(n * H_DIM, 0.0);
+        let mut ids = vec![0; n];
+        let t = Instant::now();
+        self.g
+            .verify_argmax(toks, self.threads, &mut ids, &mut self.hbuf)?;
+        self.times.verify_s += t.elapsed().as_secs_f64();
+        Ok((ids, self.hbuf.chunks(H_DIM).map(<[f32]>::to_vec).collect()))
+    }
     fn commit(&mut self, m: usize) -> Result<(), String> {
         let t = Instant::now();
         let r = self.g.commit(m);
