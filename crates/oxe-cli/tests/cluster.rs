@@ -1,0 +1,317 @@
+//! Exercise the installed command surface against independent loopback nodes.
+use nix::{
+    sys::signal::{kill, Signal},
+    unistd::Pid,
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read},
+    net::TcpListener,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+const OXE: &str = env!("CARGO_BIN_EXE_oxe");
+const MOCK: &str = r#"
+from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
+import json,sys,pathlib
+name=sys.argv[1]
+class Node(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def reply(self,obj,code=200):
+        data=json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length",str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def authorized(self):
+        return self.headers.get("Authorization")=="Bearer "+name and not self.headers.get("x-api-key")
+    def do_GET(self):
+        if not self.authorized(): return self.reply({},401)
+        if self.path=="/health": return self.reply(dict(status="ok"))
+        if self.path=="/props": return self.reply(dict(platform="linux",silicon="test"))
+        if self.path=="/_local/status":
+            warm = (name=="a") != pathlib.Path("flip").exists()
+            return self.reply(dict(active_model="qwen4" if warm else None,active_requests=0,queued_requests=0,available_memory_bytes=800))
+        if self.path=="/v1/models":
+            return self.reply(dict(data=[dict(id="qwen4")]+([dict(id="minicpm5")] if name=="b" else [])))
+        self.reply({},404)
+    def do_POST(self):
+        if not self.authorized(): return self.reply({},401)
+        body=json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if name=="a" and pathlib.Path("busy").exists():
+            pathlib.Path("retried").touch()
+            return self.reply({},503)
+        if not body.get("stream"): return self.reply(dict(node=name,path=self.path))
+        self.send_response(200)
+        self.send_header("Content-Type","text/event-stream")
+        self.end_headers()
+        self.wfile.write(b": ready\n\n")
+        self.wfile.flush()
+        if body.get("hold"):
+            self.connection.settimeout(6)
+            try:
+                if self.connection.recv(1)==b"": pathlib.Path("closed").touch()
+            except ConnectionResetError: pathlib.Path("closed").touch()
+            return
+        if self.path=="/v1/messages":
+            self.wfile.write(b"event: message_stop\ndata: {}\n\n")
+        else: self.wfile.write(b"data: [DONE]\n\n")
+server=ThreadingHTTPServer(("127.0.0.1",0),Node)
+print(server.server_port,flush=True)
+server.serve_forever()
+"#;
+
+struct Process(Child);
+impl Process {
+    fn stop(&mut self) {
+        if self.0.try_wait().unwrap().is_none() {
+            let _ = kill(Pid::from_raw(self.0.id() as i32), Signal::SIGTERM);
+            self.0.wait().unwrap();
+        }
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.stop()
+    }
+}
+struct Fleet {
+    a: Process,
+    _b: Process,
+    dir: tempfile::TempDir,
+}
+impl Fleet {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let node = |name: &str| {
+            let mut p = Process(
+                Command::new("python3")
+                    .args(["-I", "-c", MOCK, name])
+                    .current_dir(dir.path())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut port = String::new();
+            BufReader::new(p.0.stdout.take().unwrap())
+                .read_line(&mut port)
+                .unwrap();
+            (p, port.trim().parse::<u16>().unwrap())
+        };
+        let (a, x) = node("a");
+        let (b, y) = node("b");
+        fs::write(dir.path().join("node.key"), "b\n").unwrap();
+        fs::write(dir.path().join("client.key"), "client\n").unwrap();
+        fs::write(
+            dir.path().join("cluster.toml"),
+            format!(
+                r#"
+[nodes.a]
+url = "http://127.0.0.1:{x}"
+api_key = "a"
+priority = 4
+tags = ["test"]
+[nodes.b]
+url = "http://127.0.0.1:{y}"
+api_key_file = "node.key"
+[models.large]
+required_bytes = 1200
+layers = 12
+"#
+            ),
+        )
+        .unwrap();
+        Self { a, _b: b, dir }
+    }
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(OXE);
+        c.current_dir(self.dir.path())
+            .arg("cluster")
+            .args(args)
+            .args(["--config", "cluster.toml"])
+            .env_remove("OXE_API_KEY_FILE");
+        c
+    }
+    fn report(&self, args: &[&str]) -> Value {
+        let out = self.cmd(args).arg("--json").output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+    fn router(&self) -> (Process, String, ureq::Agent) {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let p = Process(
+            self.cmd(&[
+                "serve",
+                "--listen",
+                &addr.to_string(),
+                "--api-key-file",
+                "client.key",
+            ])
+            .spawn()
+            .unwrap(),
+        );
+        let url = format!("http://{addr}");
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(3)))
+            .build()
+            .new_agent();
+        wait(|| {
+            agent
+                .get(format!("{url}/health"))
+                .header("authorization", "Bearer client")
+                .call()
+                .is_ok_and(|r| r.status() == 200)
+        });
+        (p, url, agent)
+    }
+}
+fn wait(mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+#[test]
+fn discovery_and_capacity() {
+    let f = Fleet::new();
+    let probe = f.report(&["probe"]);
+    assert_eq!(probe["nodes"][0]["silicon"], "test");
+    assert_eq!(probe["nodes"][0]["loaded_models"], json!(["qwen4"]));
+    assert!(probe["nodes"][0]["rtt_ms"].is_number());
+    assert_eq!(probe["available_memory_bytes"], 1600);
+    let plan = f.report(&["plan", "qwen4"]);
+    assert_eq!(plan["plan"]["primary"], "a");
+    assert_eq!(plan["plan"]["replicas"], json!(["b"]));
+    let split = f.report(&["plan", "large"]);
+    assert_eq!(split["plan"]["split"][0]["end"], 6);
+    assert_eq!(split["plan"]["split"][1]["end"], 12);
+    let dead = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let status = f.report(&["status", "--nodes", &format!("http://{dead}")]);
+    assert_eq!(status["healthy"], 2);
+    assert_eq!(status["nodes"][2]["reachable"], false);
+    let table = f.cmd(&["probe"]).output().unwrap();
+    assert!(String::from_utf8(table.stdout)
+        .unwrap()
+        .contains("minicpm5"));
+    assert!(!f
+        .cmd(&["serve", "--listen", "0.0.0.0:8095"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+#[test]
+fn aggregation_affinity_and_failover() {
+    let mut f = Fleet::new();
+    let (_router, url, agent) = f.router();
+    assert_eq!(
+        agent.get(format!("{url}/health")).call().unwrap().status(),
+        401
+    );
+    let get = |path: &str| -> Value {
+        serde_json::from_str(
+            &agent
+                .get(format!("{url}{path}"))
+                .header("authorization", "Bearer client")
+                .call()
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let models = get("/v1/models");
+    assert_eq!(models["data"].as_array().unwrap().len(), 2);
+    assert_eq!(models["data"][1]["nodes"], json!(["a", "b"]));
+    let post = |path: &str, session: &str, model: &str| -> Value {
+        serde_json::from_str(
+            &agent
+                .post(format!("{url}/v1/{path}"))
+                .header("authorization", "Bearer client")
+                .header("x-oxe-session", session)
+                .send(json!({"model":model}).to_string().as_bytes())
+                .unwrap()
+                .body_mut()
+                .read_to_string()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let chat = |s: &str| post("chat/completions", s, "qwen4")["node"].clone();
+    assert_eq!(chat("first"), "a");
+    fs::write(f.dir.path().join("flip"), "").unwrap();
+    wait(|| get("/_cluster/status")["nodes"][1]["active_model"] == "qwen4");
+    assert_eq!(chat("new"), "b");
+    assert_eq!(chat("first"), "a");
+    fs::write(f.dir.path().join("busy"), "").unwrap();
+    assert_eq!(chat("first"), "b");
+    assert!(f.dir.path().join("retried").exists());
+    fs::remove_file(f.dir.path().join("busy")).unwrap();
+    fs::remove_file(f.dir.path().join("flip")).unwrap();
+    wait(|| get("/_cluster/status")["nodes"][0]["active_model"] == "qwen4");
+    assert_eq!(chat("another"), "a");
+    f.a.stop();
+    assert_eq!(chat("another"), "b");
+    for path in [
+        "completions",
+        "responses",
+        "images/generations",
+        "messages/count_tokens",
+    ] {
+        let v = post(path, "unique", "minicpm5");
+        assert_eq!(v["node"], "b");
+        assert_eq!(v["path"], format!("/v1/{path}"));
+    }
+}
+#[test]
+fn stream_events_and_cancel_on_disconnect() {
+    let f = Fleet::new();
+    let (_router, url, agent) = f.router();
+    let stream = |path: &str, hold: bool| {
+        let r = agent.post(format!("{url}/v1/{path}"));
+        let r = if path == "messages" {
+            r.header("x-api-key", "client")
+        } else {
+            r.header("authorization", "Bearer client")
+        };
+        let r = r
+            .send(
+                json!({"model":"qwen4","stream":true,"hold":hold})
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(r.headers()["content-type"], "text/event-stream");
+        r.into_body()
+    };
+    assert_eq!(
+        stream("messages", false).read_to_string().unwrap(),
+        ": ready\n\nevent: message_stop\ndata: {}\n\n"
+    );
+    assert_eq!(
+        stream("chat/completions", false).read_to_string().unwrap(),
+        ": ready\n\ndata: [DONE]\n\n"
+    );
+    let mut ready = [0; 9];
+    stream("chat/completions", true)
+        .into_reader()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(&ready, b": ready\n\n");
+    wait(|| f.dir.path().join("closed").exists());
+}

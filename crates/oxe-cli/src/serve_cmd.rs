@@ -39,7 +39,7 @@ const POOL_MAX_IDLE: usize = 4;
 const HEALTH_FRESHNESS: Duration = Duration::from_millis(1000);
 const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(1000);
 const TRANSITION_TICK_INTERVAL: Duration = Duration::from_millis(100);
-const FORWARD_HEADERS: &[(&str, &str)] = &[
+pub(crate) const FORWARD_HEADERS: &[(&str, &str)] = &[
     ("x-oxe-mode", "X-Oxe-Mode"),
     ("x-oxe-session", "X-Oxe-Session"),
     ("x-session-id", "X-Session-Id"),
@@ -342,13 +342,17 @@ async fn serve_listener(
     result
 }
 
-struct ClientAccess {
-    loopback_port: Option<u16>,
-    keys: Vec<Vec<u8>>,
+pub(crate) struct ClientAccess {
+    pub(crate) loopback_port: Option<u16>,
+    pub(crate) keys: Vec<Vec<u8>>,
 }
 
 impl ClientAccess {
-    fn rejection(&self, headers: &hyper::HeaderMap, messages: bool) -> Option<Response<ServeBody>> {
+    pub(crate) fn rejection(
+        &self,
+        headers: &hyper::HeaderMap,
+        messages: bool,
+    ) -> Option<Response<ServeBody>> {
         if let Some(port) = self.loopback_port {
             let hosts = headers.get_all("host").iter().map(|v| v.as_bytes());
             if let Err(message) = client_auth::check_host(hosts, port, &[]) {
@@ -2204,6 +2208,7 @@ impl Host {
                 .map_or(1, |m| m.max_concurrent)
         };
         json!({"state":state,"model":model,"model_alias":model,"n_ctx":context,
+            "platform":std::env::consts::OS,"silicon":silicon(),"available_memory_bytes":server::cache::meminfo().1,
             "active_model":audio_active.as_deref().or_else(||resident.filter(|_|sleeping.is_none())),"audio_active":audio_active,"hibernated_models":hibernated,
             "active_requests":active,"max_concurrent":limit,
             "busy":active>0 || self.gate.active()>0 || server::http::admissions()>0,
@@ -2996,6 +3001,27 @@ fn inject_npu_env_if_needed(
             .entry(OsString::from("DSP_LIBRARY_PATH"))
             .or_insert_with(|| OsString::from(info.dsp_library_path));
     }
+}
+
+// Cache the hardware description across status polls. Never publish the hostname.
+fn silicon() -> &'static str {
+    static CHIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CHIP.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let name = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok());
+        #[cfg(not(target_os = "macos"))]
+        let name = std::fs::read_to_string("/proc/device-tree/compatible")
+            .ok()
+            .and_then(|s| s.split_terminator('\0').next_back().map(str::to_owned));
+        name.map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::env::consts::ARCH.into())
+    })
 }
 
 #[cfg(test)]
