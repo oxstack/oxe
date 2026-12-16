@@ -2757,7 +2757,27 @@ fn prepare_model(
             .map_err(|e| format!("models.{id}: {e}"))?
             .admission_resident_bytes()
     } else if weights.is_dir() {
-        model::mlx::Model::open(&model.model)?.bytes()
+        let weights = model::mlx::Model::open(&model.model)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let upload = if weights.metal_eligible()
+            && environment
+                .get("OXE_METAL")
+                .cloned()
+                .or_else(|| std::env::var("OXE_METAL").ok())
+                .as_deref()
+                == Some("on")
+        {
+            // The shared upload overlaps the file-backed mapping at startup.
+            weights.bytes()
+        } else {
+            0
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let upload = 0;
+        weights
+            .bytes()
+            .checked_add(upload)
+            .ok_or("MLX weight budget overflow")?
     } else {
         weights.len()
     };

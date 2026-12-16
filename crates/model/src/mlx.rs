@@ -120,7 +120,7 @@ impl ModelDesc {
 }
 pub struct Model {
     workers: std::sync::OnceLock<Option<sched::DetachedPool>>,
-    #[cfg(feature = "testkit")]
+    #[cfg(any(test, feature = "testkit"))]
     scalar: bool,
     identity: std::sync::Arc<()>,
     weights: Checkpoint,
@@ -141,13 +141,43 @@ struct Kv {
     keys: Vec<f32>,
     values: Vec<f32>,
 }
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod metal;
 pub struct Cache {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    gpu: Option<metal::Graph>,
     layers: Vec<Kv>,
     identity: std::sync::Arc<()>,
     capacity: usize,
     pos: usize,
 }
 impl Cache {
+    pub fn uses_metal(&self) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.gpu.is_some()
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+    /// Greedy-only readout avoids copying the vocabulary to the host.
+    pub fn metal_argmax(&mut self, token: u32) -> Result<Option<u32>> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(g) = &mut self.gpu {
+            let mut id = 0;
+            g.run(self.pos, &[token], false, Some(&mut id))?;
+            if id as usize >= g.vocab {
+                return Err("nonfinite logits".into());
+            }
+            self.pos += 1;
+            return Ok(Some(id));
+        }
+        let _ = token;
+        Ok(None)
+    }
+
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -230,7 +260,7 @@ impl Model {
             .recip();
         let model = Self {
             workers: Default::default(),
-            #[cfg(feature = "testkit")]
+            #[cfg(any(test, feature = "testkit"))]
             scalar: false,
             identity: std::sync::Arc::new(()),
             weights,
@@ -261,7 +291,8 @@ impl Model {
             .min(16384)
             .min((4usize << 30) / self.kv_bytes())
     }
-    pub fn cache(&self, capacity: usize) -> Result<Cache> {
+    /// Validate an admission request without allocating a device graph.
+    pub fn validate_context(&self, capacity: usize) -> Result<()> {
         if capacity == 0
             || capacity > self.desc.n_ctx_train
             || capacity > 131072
@@ -269,7 +300,14 @@ impl Model {
         {
             return Err("context exceeds training length or 4 GiB KV budget".into());
         }
+        Ok(())
+    }
+
+    pub fn cache(&self, capacity: usize) -> Result<Cache> {
+        self.validate_context(capacity)?;
         Ok(Cache {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            gpu: metal::Graph::select(self, capacity)?,
             identity: self.identity.clone(),
             layers: (0..self.desc.n_layer)
                 .map(|_| Kv {
@@ -282,7 +320,7 @@ impl Model {
             pos: 0,
         })
     }
-    #[cfg(feature = "testkit")]
+    #[cfg(any(test, feature = "testkit"))]
     pub fn with_scalar_reference(mut self) -> Self {
         self.scalar = true;
         self
@@ -290,7 +328,7 @@ impl Model {
 
     fn mul(&self, matrix: Matrix<'_>, x: &[f32]) -> Vec<f32> {
         use sched::Team;
-        #[cfg(feature = "testkit")]
+        #[cfg(any(test, feature = "testkit"))]
         if self.scalar {
             return matrix.portable(x);
         }
@@ -679,6 +717,12 @@ impl Model {
             || cache.layers.len() != d.n_layer
         {
             return Err("invalid tokens or context".into());
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(g) = &mut cache.gpu {
+            let out = g.run(cache.pos, tokens, all, None)?;
+            cache.pos += tokens.len();
+            return Ok(out);
         }
         let emb = self.matrix("model.embed_tokens", d.n_vocab, h)?;
         let mut x = Vec::new();
