@@ -128,6 +128,47 @@ int main() {
                 for(unsigned j=0;j<freq[e];++j) assert(tile[2+j]==255-e+j*distinct);
             }
         }
+        // Compare the fused path to the old gate + up + activation
+        // sequence, including partial tiles and the second 13-row tile.
+        auto gate=buffer(512*64*34/4),raise=buffer(512*64*34/4);
+        for(auto b:{gate,raise}) {
+            auto data=static_cast<unsigned char *>(b.contents);
+            for(unsigned i=0;i<b.length;++i)
+                data[i]=i%136<8 ? (i%2 ? 0x20 : 0) : rng();
+        }
+        auto product=buffer(25*512),tmp=buffer(25*512),fused=buffer(25*512);
+        for(unsigned rows:{1,2,3,4,5,8,9,13,14,25}) {
+            unsigned width=rows<=2 ? rows : rows<=4 ? 4 : rows<=8 ? 8 : 13;
+            unsigned tilesY=(rows+width-1)/width;
+            unsigned dims[]={2048,512,rows,0};
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            auto bind=[&](NSString *name,std::initializer_list<Buffer> args) {
+                auto fn=[lib newFunctionWithName:name];
+                auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
+                assert(pipeline);
+                [enc setComputePipelineState:pipeline];
+                unsigned i=0;
+                for(auto b:args) [enc setBuffer:b offset:0 atIndex:i++];
+            };
+            for(auto b:{gate,raise}) {
+                bind([NSString stringWithFormat:@"step_mm8_%u",width],{b,q,b==gate ? product : tmp});
+                [enc setBytes:dims length:16 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(width<=4 ? 128 : 256,tilesY,1)
+                     threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            }
+            bind(@"shared_act",{product,tmp});
+            [enc dispatchThreadgroups:MTLSizeMake(rows*4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            bind([NSString stringWithFormat:@"step_shared_%u",width],{gate,raise,q,fused});
+            [enc setBytes:&rows length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(512,tilesY,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            assert(!memcmp(product.contents,fused.contents,rows*512*4));
+        }
+        puts("10 shared expert widths matched the unfused path");
         puts("25 GDN replay widths, 7 QSA contexts and 3 indirect grids passed");
     }
 }
