@@ -5,8 +5,8 @@ use oxe_mesh::{
     adaptive::{Planner, Sam},
     codec::Codec,
     coordinator::Link,
-    real::{layer_count, winner, Assignment, Memory, ModelMesh, ModelStage, CONTEXT},
-    wire::{self, Network},
+    real::{is_gguf, layer_count, winner, Assignment, Memory, ModelMesh, ModelStage, CONTEXT},
+    wire::{self, LayerShardBackend, Network},
     Result,
 };
 use serde_json::{json, Value};
@@ -32,8 +32,8 @@ impl Local {
         greedy: bool,
     ) -> Result<Self> {
         let total = layer_count(path)?;
-        if !(2..=3).contains(&count) || count > total {
-            return Err("expected two or three stages".into());
+        if count < 2 || count > total {
+            return Err("expected 2..=block_count stages".into());
         }
         let ep = wire::endpoint(&Network::Local).await?;
         let local = ModelStage::open(path, 0..total / count, greedy)?;
@@ -69,6 +69,13 @@ impl Local {
     }
 }
 
+fn encode(path: &Path, t: &Tokenizer, text: &str) -> Vec<u32> {
+    if is_gguf(path) {
+        t.encode(text, true, true)
+    } else {
+        chat(t, text)
+    }
+}
 fn chat(t: &Tokenizer, text: &str) -> Vec<u32> {
     t.encode(
         &format!("<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n"),
@@ -109,36 +116,38 @@ fn exact(a: &[f32], b: &[f32]) -> Result<()> {
     }
     Ok(())
 }
-fn reference(model: &Model, prompt: Vec<u32>) -> Result<Trace> {
+fn reference(
+    prompt: Vec<u32>,
+    v: usize,
+    copy: bool,
+    mut run: impl FnMut(usize, &[u32], bool) -> Result<Vec<f32>>,
+) -> Result<Trace> {
     if prompt.is_empty() || prompt.len() > 128 {
         return Err("unexpected suite prompt length".into());
     }
-    let mut cache = model.cache(CONTEXT)?;
-    if cache.uses_metal() {
-        return Err("use CPU reference with OXE_METAL=off".into());
-    }
+    let mut pos = 0;
     let mut prefill = vec![];
-    let v = model.desc.n_vocab;
     let mut sam = Sam::default();
     for &id in &prompt {
         sam.push(id)
     }
     for ids in prompt.chunks(16) {
-        prefill.push(model.verify(&mut cache, ids)?)
+        prefill.push(run(pos, ids, false)?);
+        pos += ids.len();
     }
     let mut seed = winner(prefill.last().unwrap().rchunks_exact(v).next().unwrap());
     let mut generated = vec![seed];
     let mut steps = vec![];
-    for k in 1..=8 {
+    while steps.len() < 8 || (copy && generated.len() < 33) {
+        let k = (steps.len() + 1).min(8);
         sam.push(seed);
         let mut ids = vec![seed];
         ids.extend(sam.draft(k));
-        let base = cache.len();
-        let logits = model.verify(&mut cache, &ids)?;
-        cache.rewind(base)?;
+        let logits = run(pos, &ids, false)?;
         let mut commit = 0;
         for (i, row) in logits.chunks_exact(v).enumerate() {
-            let plain = model.forward(&mut cache, &ids[i..=i])?;
+            let plain = run(pos, &ids[i..=i], true)?;
+            pos += 1;
             exact(row, &plain)?;
             seed = winner(&plain);
             generated.push(seed);
@@ -207,7 +216,7 @@ async fn parity(path: &Path, traces: &[Trace], count: usize, codec: Codec) -> Re
         tokens += generated.len();
     }
     let encoded = m.activation_bytes();
-    let raw = rows * m.width() * 4;
+    let raw = rows * m.width() * 4 * m.passes();
     let memory = lab.finish().await?;
     Ok(json!({
         "stages":count, "codec":codec, "logits_compared":rows*v,
@@ -316,20 +325,52 @@ async fn decode(
         "adaptive":adaptive, "rtt_ms":link.rtt_ms, "mbps":link.mbps,
         "seconds":seconds, "tok_s":ids.len() as f64/seconds,
         "bursts":bursts, "first_token":first_token, "ids":ids,
-        "raw_bytes":rows*m.width()*4, "activation_bytes":m.activation_bytes()-before
+        "raw_bytes":rows*m.width()*4*m.passes(), "activation_bytes":m.activation_bytes()-before
     }))
 }
 async fn suite(path: &Path, t: &Tokenizer) -> Result<Value> {
-    let model = Model::open(path)?;
-    if model.desc.n_vocab > 200_000 || model.desc.n_layer != 36 {
-        return Err("suite expects the 36-layer Qwen checkpoint".into());
-    }
     let mut traces = vec![];
-    for p in PROMPTS {
-        traces.push(reference(&model, chat(t, p))?);
-        eprintln!("reference {}", traces.len());
+    if is_gguf(path) {
+        let mut model = ModelStage::open(path, 0..layer_count(path)?, false)?;
+        for p in PROMPTS {
+            let prompt = encode(path, t, p);
+            traces.push(reference(
+                prompt,
+                model.vocab(),
+                p == COPY,
+                |pos, ids, _| {
+                    model.rewind(pos)?;
+                    model.tokens(ids)
+                },
+            )?);
+            eprintln!("reference {}", traces.len());
+        }
+    } else {
+        let model = Model::open(path)?;
+        if model.desc.n_vocab > 200_000 || model.desc.n_layer != 36 {
+            return Err("suite expects the 36-layer Qwen checkpoint".into());
+        }
+        for p in PROMPTS {
+            let mut cache = model.cache(CONTEXT)?;
+            if cache.uses_metal() {
+                return Err("use CPU reference with OXE_METAL=off".into());
+            }
+            traces.push(reference(
+                chat(t, p),
+                model.desc.n_vocab,
+                p == COPY,
+                |pos, ids, plain| {
+                    cache.rewind(pos)?;
+                    Ok(if plain {
+                        model.forward(&mut cache, ids)?
+                    } else {
+                        model.verify(&mut cache, ids)?
+                    })
+                },
+            )?);
+            eprintln!("reference {}", traces.len());
+        }
     }
-    drop(model);
     let mut checks = vec![];
     for count in [2, 3] {
         for codec in [Codec::Fp32Raw, Codec::Fp32ByteShuffleZstd] {
@@ -387,13 +428,23 @@ async fn main() -> Result<()> {
     let path = Path::new(opt("--model").ok_or("missing --model")?);
     let mode = args
         .first()
-        .ok_or("expected local, suite, bench, fingerprint, driver or worker")?
+        .ok_or("expected local, suite, bench, memory, fingerprint, driver or worker")?
         .as_str();
     let codec = match opt("--codec").unwrap_or("zstd") {
         "raw" => Codec::Fp32Raw,
         "zstd" => Codec::Fp32ByteShuffleZstd,
         _ => return Err("unknown codec".into()),
     };
+    if mode == "memory" {
+        let layers = range(opt("--layers").ok_or("missing --layers")?)?;
+        let mut stage = ModelStage::open(path, layers, false)?;
+        stage.probe()?;
+        println!(
+            "{}",
+            json!({"memory":stage.memory(),"rss_kib":model::load::memory_report(),"fingerprint":stage.fingerprint()})
+        );
+        return Ok(());
+    }
     if mode == "fingerprint" {
         let stage = ModelStage::open(
             path,
@@ -415,11 +466,11 @@ async fn main() -> Result<()> {
         return Err("choose --naive or --draft-model".into());
     }
     if matches!(mode, "suite" | "local" | "bench") {
-        let t = Tokenizer::from_hf(path)?;
+        let t = Tokenizer::from_gguf(path)?;
         let result = if mode == "suite" {
             suite(path, &t).await?
         } else if mode == "bench" {
-            json!(benchmark(path, &chat(&t, COPY)).await?)
+            json!(benchmark(path, &encode(path, &t, COPY)).await?)
         } else {
             let mut lab = Local::new(
                 path,
@@ -431,7 +482,7 @@ async fn main() -> Result<()> {
             .await?;
             let mut result = decode(
                 &mut lab.mesh,
-                &chat(&t, prompt),
+                &encode(path, &t, prompt),
                 n,
                 adaptive,
                 link,
@@ -464,25 +515,60 @@ async fn main() -> Result<()> {
                 .await?;
         }
         "driver" => {
-            let t = Tokenizer::from_hf(path)?;
-            eprintln!("Enter trusted worker ID");
-            let mut id = String::new();
-            std::io::stdin().read_line(&mut id)?;
-            let mut addr = EndpointAddr::new(id.trim().parse()?);
-            if matches!(net, Network::Direct(_)) {
-                addr = addr.with_ip_addr(opt("--peer-addr").ok_or("missing --peer-addr")?.parse()?);
-            }
-            let worker = Assignment {
-                addr,
-                layers: layers.end..layer_count(path)?,
-                fingerprint: opt("--fingerprint")
-                    .ok_or("missing worker fingerprint")?
-                    .into(),
+            let t = Tokenizer::from_gguf(path)?;
+            // Repeated fingerprints, boundaries and direct addresses follow
+            // physical layer order. Keep the single-worker invocation unchanged.
+            let values = |flag: &str| {
+                args.windows(2)
+                    .filter(|a| a[0] == flag)
+                    .map(|a| a[1].as_str())
+                    .collect::<Vec<_>>()
             };
-            let mut m = ModelMesh::connect(&ep, stage, vec![worker], codec, link).await?;
+            let fingerprints = values("--fingerprint");
+            let addresses = values("--peer-addr");
+            let mut ends = values("--split")
+                .into_iter()
+                .map(str::parse)
+                .collect::<std::result::Result<Vec<usize>, _>>()?;
+            let total = layer_count(path)?;
+            ends.push(total);
+            let direct = matches!(net, Network::Direct(_));
+            if fingerprints.len() != ends.len()
+                || (direct && addresses.len() != ends.len())
+                || ends[0] <= layers.end
+                || ends.windows(2).any(|w| w[0] >= w[1])
+            {
+                return Err("expected ordered --split boundaries and one --fingerprint (and direct --peer-addr) per worker".into());
+            }
+            let mut workers = vec![];
+            let mut start = layers.end;
+            for (i, end) in ends.into_iter().enumerate() {
+                eprintln!("Enter trusted worker ID for {start}..{end}");
+                let mut id = String::new();
+                std::io::stdin().read_line(&mut id)?;
+                let mut addr = EndpointAddr::new(id.trim().parse()?);
+                if direct {
+                    addr = addr.with_ip_addr(addresses[i].parse()?);
+                }
+                workers.push(Assignment {
+                    addr,
+                    layers: start..end,
+                    fingerprint: fingerprints[i].into(),
+                });
+                start = end;
+            }
+            let mut m = ModelMesh::connect(&ep, stage, workers, codec, link).await?;
             println!(
                 "{}",
-                decode(&mut m, &chat(&t, prompt), n, adaptive, link, draft_path).await?
+                decode(
+                    &mut m,
+                    &encode(path, &t, prompt),
+                    n,
+                    adaptive,
+                    link,
+                    draft_path
+                )
+                .await?
             );
             m.cancel().await?;
         }
