@@ -4611,6 +4611,16 @@ impl<'a> Engine<'a> {
         b: usize,
         r: &mut dyn std::io::Read,
     ) -> std::io::Result<()> {
+        self.read_kv_layers(a, b, 0..self.n_att, r)
+    }
+
+    fn read_kv_layers(
+        &self,
+        a: usize,
+        b: usize,
+        layers: Range<usize>,
+        r: &mut dyn std::io::Read,
+    ) -> std::io::Result<()> {
         fn bytes<T>(s: &mut [T]) -> &mut [u8] {
             // SAFETY: plain-old-data slices (u16 / f32) viewed as bytes.
             unsafe {
@@ -4631,7 +4641,7 @@ impl<'a> Engine<'a> {
         let rb = kv8::row_bytes(hd);
         // SAFETY: called between runs by the owner thread.
         unsafe {
-            for ai in 0..self.n_att {
+            for ai in layers {
                 for h in 0..d.n_head_kv {
                     if self.kv.k8() {
                         let at = self.k8row(ai, h, a);
@@ -14874,6 +14884,14 @@ impl GgufWeights {
         range: crate::mlx::LayerRange,
         context: usize,
     ) -> Result<Self, String> {
+        Self::open_for_pipeline(path, range, context, false)
+    }
+    pub fn open_for_pipeline(
+        path: &std::path::Path,
+        range: crate::mlx::LayerRange,
+        context: usize,
+        local_helper: bool,
+    ) -> Result<Self, String> {
         if !cfg!(target_arch = "aarch64") {
             return Err("GGUF CPU shards require aarch64".into());
         }
@@ -14883,8 +14901,12 @@ impl GgufWeights {
         let total = d.n_blocks;
         let capacity = validate_n_ctx(context, d.n_ctx_train)?;
         let mut cpus = sched::online_allowed_cpus();
-        cpus.reverse();
-        cpus.truncate(8);
+        if local_helper {
+            cpus.truncate(cpus.len().saturating_sub(8).clamp(1, 8));
+        } else {
+            cpus.reverse();
+            cpus.truncate(8);
+        }
         if cpus.is_empty() || !(1..=262144).contains(&d.n_vocab) {
             return Err("unsupported shard geometry or CPU set".into());
         }
@@ -14967,6 +14989,7 @@ impl GgufWeights {
         )?;
         Ok(GgufStage {
             owner: self,
+            split: None,
             pool,
             engine,
             pass: 0,
@@ -14975,8 +14998,62 @@ impl GgufWeights {
     }
 }
 
+/// Canonical little-endian, layer-major K[head,pos,dim], V[head,dim,pos].
+pub struct KvSlicePayload {
+    pub layers: Range<usize>,
+    pub positions: usize,
+    pub heads: usize,
+    pub dim: usize,
+    pub dtype: String,
+    pub checksum: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl Engine<'_> {
+    pub fn import_kv_range(
+        &mut self,
+        layers: Range<usize>,
+        payload: KvSlicePayload,
+    ) -> Result<(), String> {
+        let d = &self.plan.desc;
+        let n = self.pos();
+        if !cfg!(target_endian = "little")
+            || self.kv_type() != KvType::F16
+            || d.num_loops != 1
+            || self.n_att != d.n_layer
+            || layers.start >= layers.end
+            || layers.end > self.n_att
+            || layers != payload.layers
+            || payload.dtype != "F16"
+            || payload.heads != d.n_head_kv
+            || payload.dim != d.head_dim
+            || n == 0
+            || n != payload.positions
+            || n > self.n_ctx
+            || kv_size(layers.len(), n, d)? != payload.bytes.len()
+            || crate::weights::hash_bytes(&payload.bytes) != payload.checksum
+        {
+            return Err("invalid KV handoff".into());
+        }
+        // All fallible validation precedes writes. The exact-size slice cannot
+        // short-read and the F16 layout consumes precisely kv_size bytes.
+        self.read_kv_layers(0, n, layers, &mut payload.bytes.as_slice())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn kv_size(layers: usize, n: usize, d: &ModelDesc) -> Result<usize, String> {
+    let bytes = [layers, n, d.n_head_kv, d.head_dim, 4]
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .filter(|&b| b > 0 && b <= 1 << 30)
+        .ok_or("invalid or oversized KV slice")?;
+    Ok(bytes)
+}
+
 pub struct GgufStage<'a> {
     owner: &'a GgufWeights,
+    split: Option<usize>,
     pool: sched::Pool,
     engine: Engine<'a>,
     pass: usize,
@@ -14984,6 +15061,66 @@ pub struct GgufStage<'a> {
 }
 
 impl GgufStage<'_> {
+    pub fn layers(&self) -> Range<usize> {
+        self.owner.range.start..self.owner.range.end
+    }
+    pub fn export_kv_range(&self, valid_len: usize) -> Result<KvSlicePayload, String> {
+        let r = self.owner.range;
+        let d = self.desc();
+        if !cfg!(target_endian = "little")
+            || self.split.is_some()
+            || valid_len > self.pos()
+            || d.num_loops != 1
+            || self.engine.kv_type() != KvType::F16
+        {
+            return Err("invalid stage KV export".into());
+        }
+        let size = kv_size(r.end - r.start, valid_len, d)?;
+        if crate::weights::mem_available_bytes().is_some_and(|n| n < size as u64 + (1 << 30)) {
+            return Err("insufficient memory for KV export".into());
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|e| e.to_string())?;
+        self.engine
+            .write_kv_rows(0, valid_len, &mut bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(KvSlicePayload {
+            layers: r.start..r.end,
+            positions: valid_len,
+            heads: d.n_head_kv,
+            dim: d.head_dim,
+            dtype: "F16".into(),
+            checksum: crate::weights::hash_bytes(&bytes),
+            bytes,
+        })
+    }
+    pub fn import_kv_range(
+        &mut self,
+        layers: Range<usize>,
+        payload: KvSlicePayload,
+    ) -> Result<(), String> {
+        if self.split != Some(layers.start) || layers.end != self.total() {
+            return Err("wrong pending suffix".into());
+        }
+        self.engine.import_kv_range(layers, payload)?;
+        self.split = None;
+        Ok(())
+    }
+    /// While only prefix layers are populated, decode is forbidden.
+    pub fn prefix(&mut self, ids: &[u32], mid: usize) -> Result<Vec<f32>, String> {
+        if !self.owner.range.has_embed
+            || !self.owner.range.has_head
+            || self.desc().num_loops != 1
+            || !(1..self.total()).contains(&mid)
+            || self.split.is_some_and(|m| m != mid)
+            || (self.split.is_none() && self.pos() != 0)
+            || ids.iter().any(|&id| id as usize >= self.desc().n_vocab)
+        {
+            return Err("invalid pipeline prefix".into());
+        }
+        self.split = Some(mid);
+        self.run(ids, &[], false)
+    }
     pub fn desc(&self) -> &ModelDesc {
         &self.owner.plan.desc
     }
@@ -15000,6 +15137,9 @@ impl GgufStage<'_> {
         self.engine.pos()
     }
     pub fn rewind(&mut self, keep: usize) -> Result<(), String> {
+        if keep == 0 {
+            self.split = None;
+        }
         if keep > self.pos() {
             return Err("forward rewind".into());
         }
@@ -15015,13 +15155,14 @@ impl GgufStage<'_> {
         Ok(())
     }
     pub fn tokens(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
-        if !self.owner.range.has_embed
+        if self.split.is_some()
+            || !self.owner.range.has_embed
             || self.pass != 0
             || tokens.iter().any(|&id| id as usize >= self.desc().n_vocab)
         {
             return Err("invalid GGUF token input".into());
         }
-        self.run(tokens, &[])
+        self.run(tokens, &[], true)
     }
     pub fn hidden(&mut self, input: &[f32]) -> Result<Vec<f32>, String> {
         let ne = self.desc().n_embd;
@@ -15033,9 +15174,31 @@ impl GgufStage<'_> {
         {
             return Err("invalid GGUF hidden input".into());
         }
-        self.run(&[0; 16][..n], input)
+        self.run(&[0; 16][..n], input, true)
     }
-    fn run(&mut self, tokens: &[u32], input: &[f32]) -> Result<Vec<f32>, String> {
+    /// Strict prompt tiles with no readout before the final tile.
+    pub fn prompt_tile(
+        &mut self,
+        ids: &[u32],
+        hidden: &[f32],
+        last: bool,
+    ) -> Result<Vec<f32>, String> {
+        let r = self.owner.range;
+        if self.split.is_some()
+            || !r.has_head
+            || self.desc().num_loops != 1
+            || (r.has_embed
+                && (!hidden.is_empty() || ids.iter().any(|&id| id as usize >= self.desc().n_vocab)))
+            || (!r.has_embed
+                && (ids.len() > 16
+                    || hidden.len() != ids.len() * self.desc().n_embd
+                    || hidden.iter().any(|v| !v.is_finite())))
+        {
+            return Err("invalid prompt tile".into());
+        }
+        self.run(ids, hidden, last)
+    }
+    fn run(&mut self, tokens: &[u32], input: &[f32], readout: bool) -> Result<Vec<f32>, String> {
         let n = tokens.len();
         if !(1..=16).contains(&n)
             || n > self.owner.context - self.pos()
@@ -15044,16 +15207,21 @@ impl GgufStage<'_> {
             return Err("invalid GGUF batch".into());
         }
         let r = self.owner.range;
-        let full = r.has_embed && r.has_head;
+        let full = r.has_embed && r.has_head && self.split.is_none();
         let d = &self.owner.plan.desc;
         let last = full || self.pass + 1 == d.num_loops;
-        let head = last && r.has_head;
-        let end = (self.pass + 1) * d.n_blocks;
+        let head = readout && last && r.has_head && self.split.is_none();
+        let start = self.pass * d.n_blocks;
+        let end = self.split.unwrap_or(start + d.n_blocks);
         let e = &mut self.engine;
-        if full {
+        if full && head {
             e.verify(&self.pool, tokens);
         } else {
-            e.verify_rows::<true, _>(&self.pool, tokens, input, Some(end - d.n_blocks..end), head);
+            e.verify_rows::<true, _>(&self.pool, tokens, input, Some(start..end), head);
+        }
+        if !readout && r.has_head && self.split.is_none() {
+            e.commit(n);
+            return Ok(Vec::new());
         }
         let mut out = Vec::with_capacity(n * if head { d.n_vocab } else { d.n_embd });
         if head {
