@@ -1090,9 +1090,7 @@ pub(crate) fn sample_tree<E: Engine>(
     anchor: Token,
     retain_logits: bool,
 ) -> crate::engine::Result<Option<(Vec<Token>, Vec<Vec<f32>>)>> {
-    let tree = engine.decode_sampled_tree(anchor, retain_logits, &mut |_, row, draft| {
-        sampler.tree_draw(row, draft)
-    })?;
+    let tree = engine.sample_verified_tree(anchor, retain_logits, sampler)?;
     if let Some((out, rows)) = &tree {
         debug_assert!(!out.is_empty() && out.len() == rows.len());
         sampler.undo_tree_counts(out);

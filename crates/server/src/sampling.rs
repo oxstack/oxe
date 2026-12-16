@@ -499,7 +499,26 @@ impl Sampler {
         self.verify(logits, Proposal::None).token
     }
 
-    /// Tree children are deterministic, regardless of draft confidence.
+    /// Draw from the same normalized law later passed to verification.
+    #[cfg(feature = "flash")]
+    pub(crate) fn sample_sparse(&mut self, q: &[(u32, f64)]) -> u32 {
+        let mut u = next_f64(&mut self.rng);
+        for &(id, mass) in q {
+            u -= mass;
+            if u < 0. {
+                return id;
+            }
+        }
+        q.last().unwrap().0
+    }
+
+    #[cfg(feature = "flash")]
+    pub(crate) fn verify_sparse(&mut self, row: &[f32], token: u32, probs: &[(u32, f64)]) -> u32 {
+        let out = self.verify(row, Proposal::Sparse { token, probs }).token;
+        self.accept(out);
+        out
+    }
+
     pub(crate) fn tree_draw(&mut self, logits: &[f32], proposal: Option<u32>) -> u32 {
         let draft = proposal.map_or(Proposal::None, |token| Proposal::Point { token });
         let token = self.verify(logits, draft).token;
