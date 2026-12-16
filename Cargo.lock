@@ -235,7 +235,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio-realtime"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "fancy-regex",
  "int8-gemm",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "libc",
  "minijinja",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "gguf"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "memmap2",
  "serde_json",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "image-dit"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "gguf",
  "int8-gemm",
@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "image-flow"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "gguf",
@@ -1570,7 +1570,7 @@ dependencies = [
 
 [[package]]
 name = "image-npu"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "image-dit",
  "image-flow",
@@ -1580,7 +1580,7 @@ dependencies = [
 
 [[package]]
 name = "image-vae"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "int8-gemm",
@@ -1611,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "int8-gemm"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
 ]
@@ -1921,7 +1921,7 @@ dependencies = [
 
 [[package]]
 name = "kernels-sys"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "gguf",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "gguf",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "oxc-memlat"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "libc",
  "regex",
@@ -2601,7 +2601,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-ane"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "half",
@@ -2614,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-cli"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-gpu"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "ash",
  "cc",
@@ -2672,7 +2672,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-metal"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "gguf",
@@ -2685,7 +2685,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-safetensors"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "half",
  "memmap2",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-supervisor"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "async-io",
  "cc",
@@ -2711,7 +2711,7 @@ dependencies = [
 
 [[package]]
 name = "oxe2"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "gguf",
  "sha2 0.10.9",
@@ -2719,7 +2719,7 @@ dependencies = [
 
 [[package]]
 name = "oxn"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "gguf",
@@ -2976,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "qwen3-te"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "gguf",
  "int8-gemm",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "qwen4exp"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "gguf",
@@ -3298,7 +3298,7 @@ dependencies = [
 
 [[package]]
 name = "sched"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "libc",
 ]
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "audio-realtime",
  "base64 0.22.1",
@@ -3893,7 +3893,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokenizer"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "serde_json",
 ]
