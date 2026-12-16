@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2048 2048" width="512" height="512">
+  <title>OXE Arcade</title>
+  <defs>
+    <rect id="face" x="88" y="88" width="1872" height="1872" rx="424"/>
+    <clipPath id="mask"><use href="#face"/></clipPath>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="91"/>
+    </filter>
+    <g id="signal">
+      <path d="M1500 796V508H508V1500H780" stroke="currentColor" stroke-width="148" stroke-linejoin="round" fill="none"/>
+      <path d="M910 1574V1260h148v314z M1172 1574V1086h148v488z M1434 1574V912h148v662z" fill="currentColor"/>
+    </g>
+  </defs>
+  <use href="#face" fill="#0B0D12"/>
+  <g clip-path="url(#mask)">
+    <use href="#signal" color="#154634" filter="url(#glow)"/>
+    <use href="#signal" color="#65F6AD"/>
+  </g>
+</svg>
