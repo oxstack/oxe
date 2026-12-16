@@ -14,6 +14,8 @@ npu-device = ["npu-prefill", "model/npu-device", "oxn/device"]
 
 [dependencies]
 tempfile = "3"
+iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem"] }
+nix = { version = "0.30", features = ["user"] }
 oxe-ane = { path = "../oxe-ane" }
 server = {path="../server"}
 image-flow = {path="../image-flow"}
@@ -29,7 +31,7 @@ flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 oxn = { path = "../oxn", optional = true }
 oxe-supervisor = { path = "../supervisor" }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "macros", "time", "signal"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "macros", "time", "signal", "io-util"] }
 hyper = { version = "1.12.0", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 http-body-util = "0.1"
