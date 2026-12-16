@@ -301,7 +301,7 @@ foreground() {
 }
 
 examples() {
-    echo 'One resident LLM | strict, 0-ULP lossless decoding'
+    echo 'One resident LLM | strict lossless decoding'
     printf "curl -fsS http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' -d '{\"model\":\"%s\",\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":64}'\n" "$alias"
 }
 

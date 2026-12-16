@@ -1,5 +1,7 @@
 # Qwen4 built-in MTP and SAM on Yoga
 
+> This development sweep predates the switch to built-in MTP and widened SAM by default. [See the v0.8.0 release measurements](V080-BENCH-X-ELITE.md).
+
 **v0.8.0 development preview · 16 December 2026 · Snapdragon X Elite**
 
 Native depth three led DFlash2 on all five arithmetic mean decode rates and four of five medians. The median gap after prefill was −0.09 tok/s. Code was essentially tied at +0.07 tok/s. The 5,548-token prefill itself was 1.5% slower on the median. Keep automatic companion selection unchanged until the advantage is repeatable.

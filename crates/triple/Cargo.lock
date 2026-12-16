@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "gguf"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "memmap2",
  "sha2",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "int8-gemm"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
 ]
@@ -154,7 +154,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kernels-sys"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "gguf",
@@ -206,8 +206,9 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
+ "cc",
  "gguf",
  "kernels-sys",
  "libc",
@@ -226,7 +227,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "oxe-ane"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "half",
@@ -236,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-gpu"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "ash",
  "cc",
@@ -246,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-safetensors"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "half",
  "memmap2",
@@ -256,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "oxe2"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "gguf",
  "sha2",
@@ -264,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "oxn"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "sched",
@@ -292,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "qwen4exp"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "cc",
  "gguf",
@@ -328,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "sched"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "libc",
 ]
@@ -440,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "tokenizer"
-version = "0.7.2"
+version = "0.8.0"
 dependencies = [
  "serde_json",
 ]
