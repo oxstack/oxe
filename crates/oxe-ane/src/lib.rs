@@ -2,6 +2,7 @@
 #[cfg(target_os = "linux")]
 pub mod drm;
 pub mod emu;
+pub mod graph;
 pub mod hwx;
 pub use half::f16;
 use std::{io, sync::Arc};
@@ -82,6 +83,27 @@ impl Program {
             .map(|i| i * 256)
             .find(|&v| n.is_multiple_of(v))
             .unwrap_or(256)
+    }
+
+    // Keep the wide QKV input BO below 16 MiB by putting the final
+    // complete panel after the output in BAR4. The first two panels
+    // use the pooled 3072-output geometry in BAR5.
+    fn output_span(&self) -> usize {
+        self.surface_size() + 2 * (self.weights.len() - self.input_weights())
+    }
+    fn input_span(&self) -> usize {
+        if self.input_weights() < self.weights.len() {
+            8 * 3072 * 2
+        } else {
+            self.surface_size()
+        }
+    }
+    fn input_weights(&self) -> usize {
+        if (self.rows, self.width, self.n) == (8, 2048, 4608) {
+            self.width * (self.n - self.panel())
+        } else {
+            self.weights.len()
+        }
     }
 
     pub fn surface_size(&self) -> usize {

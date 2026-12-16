@@ -54,3 +54,55 @@ impl Emu {
         Ok(())
     }
 }
+
+impl Emu {
+    /// Mathematical SiLU reference, with FP16 materialization between tasks.
+    pub fn graph(&mut self, g: &graph::Graph, x: &[f16], y: &mut [f16]) -> io::Result<()> {
+        use graph::Op;
+        let p = &g.program;
+        if x.len() != 8 * p.k || y.len() != 8 * p.n {
+            return Err(invalid());
+        }
+        let mut values = Vec::<Vec<f16>>::new();
+        for node in &g.nodes {
+            let n = node.channels;
+            let result = match node.op {
+                Op::Stage => x.to_vec(),
+                Op::Mul(a, b) => values[a]
+                    .iter()
+                    .zip(&values[b])
+                    .map(|(a, b)| f16::from_f32(a.to_f32() * b.to_f32()))
+                    .collect(),
+                Op::Dot {
+                    input,
+                    silu,
+                    offset,
+                } => {
+                    let k = g.nodes[input].channels;
+                    let mut weights = Vec::with_capacity(k * n);
+                    let skip = if silu { 64 } else { 0 };
+                    let lane = k * n / 16 + skip;
+                    for bytes in p.weights[offset / 2..].chunks_exact(lane).take(16) {
+                        weights.extend_from_slice(&bytes[skip..]);
+                    }
+                    let mut out = vec![f16::ZERO; 8 * n];
+                    for (src, dst) in values[input].chunks_exact(k).zip(out.chunks_exact_mut(n)) {
+                        let mut sums = vec![0f32; n];
+                        for (r, a) in src.iter().enumerate() {
+                            for (c, s) in sums.iter_mut().enumerate() {
+                                *s += a.to_f32() * weights[index(n, k, r, c)].to_f32();
+                            }
+                        }
+                        for (v, s) in dst.iter_mut().zip(sums) {
+                            *v = f16::from_f32(if silu { s / (1. + (-s).exp()) } else { s });
+                        }
+                    }
+                    out
+                }
+            };
+            values.push(result);
+        }
+        y.copy_from_slice(values.last().unwrap());
+        Ok(())
+    }
+}
