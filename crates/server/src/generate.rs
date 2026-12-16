@@ -586,9 +586,8 @@ pub struct Worker<E: Engine> {
     pub mtp_guard: Option<crate::mtp_guard::MtpGuard>,
     /// guard trips over all generations (tests, the ledger)
     pub mtp_guard_trips: u64,
-    /// #462 (`--mtp-sampled`): MTP speculation also for sampled
-    /// requests (temperature > 0). A draft is used only when the seeded sampler draws that same
-    /// token from the verified row, so the output at a fixed seed equals speculation off.
+    /// Allow sampled speculation. Point proposals preserve the serial seed stream.
+    /// Stochastic proposals use independent rejection and residual draws.
     pub mtp_sampled: bool,
     /// diagnostic env knobs, read once when the worker is built
     pub diag: DiagKnobs,
@@ -1075,19 +1074,9 @@ enum NextRow {
     Sampled(u32, Vec<f32>),
 }
 
-/// SplitMix64 uniform `[0.0, 1.0)` draw for exact Leviathan rejection sampling.
-#[inline]
-fn splitmix64_next_f64(state: &mut u64) -> f64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    (z >> 11) as f64 / (1u64 << 53) as f64
-}
-
 /// Compute the exact target token probability distribution `p_target` matching
 /// `crate::sampling::Sampler::sample_row` for `temperature > 0.0` (top_k -> top_p -> min_p -> T).
+#[cfg(test)]
 pub(crate) fn target_distribution(
     logits: &[f32],
     p: &crate::sampling::SamplingParams,
@@ -1148,71 +1137,6 @@ pub(crate) fn target_distribution(
         .collect()
 }
 
-fn sample_from_dist(dist: &[(u32, f64)], rng: &mut u64) -> u32 {
-    let tot: f64 = dist.iter().map(|&(_, p)| p).sum();
-    if !(tot.is_finite() && tot > 0.0) {
-        return dist.first().map_or(0, |&(id, _)| id);
-    }
-    let mut r = splitmix64_next_f64(rng) * tot;
-    for &(id, p) in dist {
-        r -= p;
-        if r <= 0.0 {
-            return id;
-        }
-    }
-    dist.last().map_or(0, |&(id, _)| id)
-}
-
-/// Exact Leviathan et al. (2023) Theorem 1 rejection step:
-/// - Accept `draft_tok` with probability `min(1, p_target(x) / q_draft(x))`.
-/// - On rejection, draw from exact residual distribution `norm(max(0, p_target - q_draft))`.
-///
-/// Returns `(accepted, chosen_token)`.
-pub(crate) fn leviathan_accept_or_resample(
-    p_target: &[(u32, f64)],
-    draft_tok: u32,
-    q_draft: &[f32],
-    rng: &mut u64,
-) -> (bool, u32) {
-    let p_x = p_target
-        .iter()
-        .find(|&&(id, _)| id == draft_tok)
-        .map_or(0.0, |&(_, p)| p);
-    let q_x = q_draft.get(draft_tok as usize).copied().unwrap_or(0.0) as f64;
-    if !(q_x.is_finite() && q_x > 0.0) {
-        let tok = sample_from_dist(p_target, rng);
-        return (tok == draft_tok, tok);
-    }
-    let u = splitmix64_next_f64(rng);
-    if p_x >= q_x || u * q_x < p_x {
-        return (true, draft_tok);
-    }
-    // Rejected: sample from residual distribution norm(max(0, p_target - q_draft)).
-    // Tokens outside `p_target` have p_target = 0 so max(0, 0 - q) = 0; only `p_target` contributes.
-    let mut residual = Vec::with_capacity(p_target.len());
-    let mut tot = 0.0f64;
-    for &(id, pi) in p_target {
-        let qi = q_draft.get(id as usize).copied().unwrap_or(0.0) as f64;
-        let diff = (pi - qi).max(0.0);
-        if diff > 0.0 {
-            residual.push((id, diff));
-            tot += diff;
-        }
-    }
-    if tot.is_finite() && tot > 0.0 {
-        let mut r = splitmix64_next_f64(rng) * tot;
-        for &(id, w) in &residual {
-            r -= w;
-            if r <= 0.0 {
-                return (false, id);
-            }
-        }
-        return (false, residual.last().unwrap().0);
-    }
-    let tok = sample_from_dist(p_target, rng);
-    (tok == draft_tok, tok)
-}
-
 /// Evaluate a speculative batch `(extra, rows, draft_probs)` using exact Leviathan rejection
 /// sampling. Returns `(first_row, first_tok, spec_q)` with `spec_q.len() == extra.len()` so
 /// `engine.n_past() - spec_q.len()` and `spec_rewind(1 + spec_used)` stay exact on early stop,
@@ -1221,8 +1145,7 @@ fn leviathan_verify_batch(
     extra: Vec<u32>,
     rows: Vec<Vec<f32>>,
     draft_probs: Vec<Vec<f32>>,
-    p: &crate::sampling::SamplingParams,
-    rng: &mut u64,
+    sampler: &mut Sampler,
 ) -> (
     Vec<f32>,
     Option<u32>,
@@ -1241,14 +1164,17 @@ fn leviathan_verify_batch(
     let mut chosen = Vec::with_capacity(k);
     let mut all_accepted = true;
     for i in 0..k {
-        let p_target = target_distribution(&rows[i], p);
-        let (acc, tok) = leviathan_accept_or_resample(&p_target, extra[i], &draft_probs[i], rng);
+        let tok = sampler
+            .verify_dense(&rows[i], extra[i], &draft_probs[i])
+            .token;
+        sampler.accept(tok);
         chosen.push(tok);
-        if !acc && tok != extra[i] {
+        if tok != extra[i] {
             all_accepted = false;
             break;
         }
     }
+    sampler.undo_tree_counts(&chosen);
     let mut row_iter = rows.into_iter();
     let first_row = row_iter.next().unwrap();
     let first_tok = Some(chosen[0]);
@@ -3877,7 +3803,7 @@ impl<E: Engine> Worker<E> {
         // and scanning it again
         // OXE_SERVER_LEGACY=1 (A/B diagnostic only): the pre-fast-path loop (row copy + host argmax)
         let legacy = self.diag.legacy;
-        // penalties / logit_bias / json_schema read an adjusted row: the sampler path (no engine argmax, no MTP)
+        // Adjusted rows require the sampler, even for greedy decoding.
         let fast =
             greedy && p.n_probs == 0 && !legacy && !p.sampling.adjusts_logits() && !has_json_schema;
         // speculation depth for this request (MTP auto-tune): see [`GenRun::depth_at`]
@@ -3965,18 +3891,7 @@ impl<E: Engine> Worker<E> {
             logits,
             spec_q: Default::default(),
             spec_used: 0,
-            sampler: Sampler::new(p.sampling.clone()),
-            leviathan_rng: {
-                let s = if p.sampling.seed == 0xFFFF_FFFF || p.sampling.seed == u64::MAX {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos() as u64)
-                        .unwrap_or(1)
-                } else {
-                    p.sampling.seed
-                };
-                s ^ 0xD1B5_4A32_D192_ED03
-            },
+            sampler: Sampler::with_prompt(p.sampling.clone(), prompt),
             dec: StreamDecoder::default(),
             generated: String::new(),
             n_sent: 0,
@@ -4343,7 +4258,15 @@ impl<E: Engine> Worker<E> {
                             picked
                         }
                     } else {
-                        run.sampler.sample(&run.logits)
+                        // Linear decode_spec returns committed deterministic drafts.
+                        // Verify lazily so forced tokens and penalties see only consumed history.
+                        if let Some(&(token, _)) = run.spec_q.front() {
+                            run.sampler
+                                .verify(&run.logits, model::spec_tree::Proposal::Point { token })
+                                .token
+                        } else {
+                            run.sampler.sample(&run.logits)
+                        }
                     }
                 }
             };
@@ -4574,10 +4497,14 @@ impl<E: Engine> Worker<E> {
                         run.cur_depth = depth;
                     }
                     let drafted0 = self.engine.spec_counters().0;
-                    let sampled = !run.greedy && run.spec_ok && popped.is_none() && depth > 0;
-                    // A forced thinking delimiter can override a future draw. Leave
-                    // those requests on the ordinary token-at-a-time sampler.
-                    let tree = if sampled && run.thinking_budget.is_none() {
+                    // A forced thinking delimiter can override a future draw.
+                    // Keep those requests on lazy, row-by-row verification.
+                    let sampled = !run.greedy
+                        && run.spec_ok
+                        && popped.is_none()
+                        && depth > 0
+                        && run.thinking_budget.is_none();
+                    let tree = if sampled {
                         sample_tree(
                             &mut self.engine,
                             &mut run.sampler,
@@ -4598,17 +4525,11 @@ impl<E: Engine> Worker<E> {
                             .map(|(pair, row)| (pair[0], NextRow::Sampled(pair[1], row)))
                             .collect();
                         Some((first, Some(out[0]), queue))
-                    } else if sampled && !p.sampling.adjusts_logits() {
+                    } else if sampled {
                         self.engine
                             .decode_spec_probs(t)?
                             .map(|(extra, rows, draft_probs)| {
-                                leviathan_verify_batch(
-                                    extra,
-                                    rows,
-                                    draft_probs,
-                                    &p.sampling,
-                                    &mut run.leviathan_rng,
-                                )
+                                leviathan_verify_batch(extra, rows, draft_probs, &mut run.sampler)
                             })
                     } else {
                         None
@@ -5003,7 +4924,6 @@ pub struct GenRun {
     spec_q: std::collections::VecDeque<(u32, NextRow)>,
     spec_used: usize,
     sampler: Sampler,
-    leviathan_rng: u64,
     dec: StreamDecoder,
     generated: String,
     n_sent: usize,
@@ -5475,11 +5395,9 @@ mod v055_ttft_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// v0.5.11: rigorous 50,000-trial statistical verification that exact Leviathan rejection
-    /// sampling (`decode_spec_probs`) preserves the exact target distribution at `T = 0.7` and
-    /// `T = 1.0` even when the draft model distribution `q_draft` is heavily biased/mismatched!
+    /// Check 50,000 draws per temperature against a mismatched draft law.
     #[test]
-    fn leviathan_rejection_sampling_preserves_exact_target_distribution_t07_and_t10() {
+    fn leviathan_preserves_target_and_rewinds_rejected_suffix() {
         use crate::engine::Engine;
         use crate::sampling::SamplingParams;
         use crate::tests_hotfix::synthetic_tokenizer;
@@ -5499,7 +5417,7 @@ mod v055_ttft_tests {
 
         impl LeviathanStub {
             fn draw_q(&mut self) -> u32 {
-                let mut r = splitmix64_next_f64(&mut self.rng);
+                let mut r = crate::sampling::next_f64(&mut self.rng);
                 for (id, &q) in self.q_draft.iter().enumerate() {
                     r -= q as f64;
                     if r <= 0.0 {
@@ -5588,7 +5506,7 @@ mod v055_ttft_tests {
             q_draft[10 + i] = qw;
         }
 
-        for &temp in &[0.7f32, 1.0f32] {
+        for &temp in &[0.6f32, 0.7, 1.0] {
             let sp = SamplingParams {
                 temperature: temp,
                 top_k: 6,
@@ -5615,6 +5533,31 @@ mod v055_ttft_tests {
             let mut w = Worker::new(eng, 4);
             w.mtp_sampled = true;
 
+            if temp == 0.6 {
+                // Anchor 10 makes 11 the winner. Accept 11, then its penalty
+                // promotes 12, rejecting the second proposed 11. The next
+                // serial decode must see exactly the anchor and first draft.
+                w.engine.q_draft.fill(0.);
+                w.engine.q_draft[11] = 1.;
+                let gp = GenParams {
+                    n_predict: 4,
+                    ignore_eos: true,
+                    cache_prompt: false,
+                    sampling: SamplingParams {
+                        top_k: 1,
+                        repetition_penalty: 2.,
+                        ..sp.clone()
+                    },
+                    ..Default::default()
+                };
+                let r = w.generate(&tok, &[20, 21, 22], &gp, &mut |_| true).unwrap();
+                assert_eq!(r.tokens, [10, 11, 12, 10]);
+                assert_eq!(w.engine.tokens, [20, 21, 22, 10, 11, 12]);
+                assert_eq!(w.engine.tokens, w.cache.tokens);
+                assert_eq!((w.engine.spec_calls, w.engine.rewinds), (1, 1));
+                w.engine.q_draft.clone_from(&q_draft);
+            }
+
             let mut counts = [0u64; 6];
             let total_trials = 50_000usize;
             let per_gen = 250usize;
@@ -5634,7 +5577,7 @@ mod v055_ttft_tests {
                 };
                 let r = w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
                 assert_eq!(r.tokens.len(), per_gen);
-                assert_eq!(w.engine.n_past(), w.cache.tokens.len());
+                assert_eq!(w.engine.tokens, w.cache.tokens);
                 for &t in &r.tokens {
                     let idx = (t as usize)
                         .checked_sub(10)

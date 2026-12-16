@@ -3,6 +3,8 @@
 //! chain order (top_k -> top_p -> min_p -> temperature -> dist) but is not bit-compatible with
 //! llama.cpp's RNG.
 
+use model::spec_tree::{leviathan_verify, Decision, Proposal};
+
 #[derive(Clone, Debug)]
 pub struct SamplingParams {
     pub temperature: f32,
@@ -10,6 +12,8 @@ pub struct SamplingParams {
     pub top_p: f32,
     pub min_p: f32,
     pub seed: u64,
+    /// Sign-aware penalty applied once per distinct prompt or generated token.
+    pub repetition_penalty: f32,
     /// OpenAI `presence_penalty` (-2..=2): subtracted once from the logit of every token already
     /// generated in this reply. 0 = off.
     pub presence_penalty: f32,
@@ -28,6 +32,7 @@ impl Default for SamplingParams {
             top_p: 0.95,
             min_p: 0.05,
             seed: 0xFFFF_FFFF,
+            repetition_penalty: 1.0,
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             logit_bias: Vec::new(),
@@ -39,7 +44,13 @@ impl SamplingParams {
     /// Penalties or a logit bias change the logits the sampler sees. Without them the sampler reads
     /// the engine's row as it is (bit-identical output, the greedy fast path stays on).
     pub fn adjusts_logits(&self) -> bool {
-        self.presence_penalty != 0.0 || self.frequency_penalty != 0.0 || !self.logit_bias.is_empty()
+        self.has_penalties() || !self.logit_bias.is_empty()
+    }
+
+    fn has_penalties(&self) -> bool {
+        self.repetition_penalty != 1.0
+            || self.presence_penalty != 0.0
+            || self.frequency_penalty != 0.0
     }
 }
 
@@ -344,7 +355,12 @@ fn build_filtered_candidates(logits: &[f32], p: &SamplingParams, cand: &mut Vec<
     }
 
     // Full fallback (degenerate NaN/inf rows or ultra-flat distributions across the full vocab).
-    *cand = top_probs(logits, n);
+    select_top_k_logits(logits, n, cand);
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum: f64 = logits.iter().map(|&l| ((l - max) as f64).exp()).sum();
+    for c in cand.iter_mut() {
+        c.1 = (((c.1 - max) as f64).exp() / sum) as f32;
+    }
     if cand.is_empty() {
         return;
     }
@@ -381,43 +397,64 @@ pub fn sample_distribution(logits: &[f32], p: &SamplingParams) -> Vec<(u32, f64)
         return vec![(argmax(logits), 1.0)];
     }
     let mut cand = Vec::new();
-    build_filtered_candidates(logits, p, &mut cand);
-    if cand.is_empty() {
-        return vec![(argmax(logits), 1.0)];
-    }
-    let mut m = f64::NEG_INFINITY;
-    for &(id, _) in &cand {
-        let v = (logits[id as usize] / p.temperature) as f64;
-        if v > m {
-            m = v;
-        }
-    }
-    let mut w = Vec::with_capacity(cand.len());
-    let mut tot = 0.0f64;
-    for &(id, _) in &cand {
-        let v = (((logits[id as usize] / p.temperature) as f64) - m).exp();
-        tot += v;
-        w.push(v);
-    }
-    if !(tot.is_finite() && tot > 0.0) {
-        return vec![(cand[0].0, 1.0)];
-    }
-    cand.iter()
-        .zip(w.iter())
-        .map(|(&(id, _), &wi)| (id, wi / tot))
+    let mut weights = Vec::new();
+    let total = filtered_weights(logits, p, &mut cand, &mut weights);
+    cand.into_iter()
+        .zip(weights)
+        .map(|((id, _), w)| (id, w / total))
         .collect()
+}
+
+fn filtered_weights(
+    logits: &[f32],
+    p: &SamplingParams,
+    cand: &mut Vec<(u32, f32)>,
+    weights: &mut Vec<f64>,
+) -> f64 {
+    build_filtered_candidates(logits, p, cand);
+    weights.clear();
+    let m = cand
+        .iter()
+        .map(|&(id, _)| (logits[id as usize] / p.temperature) as f64)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut total = 0.;
+    for &(id, _) in cand.iter() {
+        let w = ((logits[id as usize] / p.temperature) as f64 - m).exp();
+        total += w;
+        weights.push(w);
+    }
+    if total > 0. && total.is_finite() {
+        return total;
+    }
+    let token = cand.first().map_or_else(|| argmax(logits), |c| c.0);
+    cand.clear();
+    cand.push((token, 0.));
+    weights.clear();
+    weights.push(1.);
+    1.
 }
 
 pub struct Sampler {
     pub p: SamplingParams,
     rng: u64,
-    /// occurrences of each generated token (penalties only)
-    counts: std::collections::HashMap<u32, u32>,
+    /// (reply occurrences, present in prompt). Only repetition uses prompt history.
+    counts: std::collections::HashMap<u32, (u32, bool)>,
     adjusted: Vec<f32>,
     /// Reusable candidate scratch buffer to avoid per-token heap allocations in `sample_row`.
     cand_buf: Vec<(u32, f32)>,
     /// Reusable temperature-scaled weights buffer.
     weight_buf: Vec<f64>,
+    draft_buf: Vec<f64>,
+}
+
+pub(crate) fn next_f64(rng: &mut u64) -> f64 {
+    // splitmix64
+    *rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *rng;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
 }
 
 impl Sampler {
@@ -437,53 +474,70 @@ impl Sampler {
             adjusted: Vec::new(),
             cand_buf: Vec::new(),
             weight_buf: Vec::new(),
+            draft_buf: Vec::new(),
         }
     }
 
-    fn next_f64(&mut self) -> f64 {
-        // splitmix64
-        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        (z >> 11) as f64 / (1u64 << 53) as f64
+    pub(crate) fn with_prompt(p: SamplingParams, prompt: &[u32]) -> Self {
+        let mut sampler = Self::new(p);
+        if sampler.p.repetition_penalty != 1.0 {
+            for &id in prompt {
+                sampler.counts.insert(id, (0, true));
+            }
+        }
+        sampler
     }
 
     /// Record a generated token (the penalties count them). Cheap no-op without penalties.
     pub fn accept(&mut self, t: u32) {
-        if self.p.presence_penalty != 0.0 || self.p.frequency_penalty != 0.0 {
-            *self.counts.entry(t).or_insert(0) += 1;
+        if self.p.has_penalties() {
+            self.counts.entry(t).or_default().0 += 1;
         }
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        self.draw(logits, None)
+        self.verify(logits, Proposal::None).token
     }
 
-    /// Explicit seeds promise the ordinary sampler's exact stream. Otherwise
-    /// use a point proposal and the same filtered weights and RNG as sample().
+    /// Tree children are deterministic, regardless of draft confidence.
     pub(crate) fn tree_draw(&mut self, logits: &[f32], proposal: Option<u32>) -> u32 {
-        let draft = proposal.filter(|_| matches!(self.p.seed, 0xFFFF_FFFF | u64::MAX));
-        let token = self.draw(logits, draft);
+        let draft = proposal.map_or(Proposal::None, |token| Proposal::Point { token });
+        let token = self.verify(logits, draft).token;
         self.accept(token);
         token
     }
 
     /// Counts advance again, one at a time, when the verified queue drains.
     pub(crate) fn undo_tree_counts(&mut self, tokens: &[u32]) {
-        if self.p.presence_penalty != 0.0 || self.p.frequency_penalty != 0.0 {
+        if self.p.has_penalties() {
             for t in tokens {
-                let n = self.counts.get_mut(t).expect("tree draw recorded");
+                let (n, prompt) = self.counts.get_mut(t).expect("tree draw recorded");
                 *n -= 1;
-                if *n == 0 {
+                if *n == 0 && !*prompt {
                     self.counts.remove(t);
                 }
             }
         }
     }
 
-    fn draw(&mut self, logits: &[f32], draft: Option<u32>) -> u32 {
+    /// Engine::decode_spec_probs supplies normalized f32 laws, never argmax scores.
+    pub(crate) fn verify_dense(&mut self, logits: &[f32], token: u32, q: &[f32]) -> Decision {
+        let mut probs = std::mem::take(&mut self.draft_buf);
+        probs.clear();
+        probs.extend(q.iter().copied().map(f64::from));
+        let decision = self.verify(
+            logits,
+            Proposal::Dense {
+                token,
+                probs: &probs,
+            },
+        );
+        self.draft_buf = probs;
+        decision
+    }
+
+    /// Draw without advancing penalty history. Call accept only on consumption.
+    pub fn verify(&mut self, logits: &[f32], draft: Proposal<'_>) -> Decision {
         if !self.p.adjusts_logits() {
             return self.sample_row(logits, draft);
         }
@@ -498,9 +552,18 @@ impl Sampler {
         let row = &mut self.adjusted;
         row.clear();
         row.extend_from_slice(logits);
-        for (&t, &n) in &self.counts {
+        for (&t, &(n, _)) in &self.counts {
             if let Some(l) = row.get_mut(t as usize) {
-                *l -= self.p.presence_penalty + self.p.frequency_penalty * n as f32;
+                if self.p.repetition_penalty != 1.0 {
+                    if *l > 0.0 {
+                        *l /= self.p.repetition_penalty;
+                    } else {
+                        *l *= self.p.repetition_penalty;
+                    }
+                }
+                if n > 0 {
+                    *l -= self.p.presence_penalty + self.p.frequency_penalty * n as f32;
+                }
             }
         }
         for &(t, b) in &self.p.logit_bias {
@@ -521,65 +584,131 @@ impl Sampler {
         }
     }
 
-    fn sample_row(&mut self, logits: &[f32], draft: Option<u32>) -> u32 {
+    fn sample_row(&mut self, logits: &[f32], draft: Proposal<'_>) -> Decision {
         if self.p.temperature <= 0.0 {
-            return argmax(logits);
+            let token = argmax(logits);
+            return Decision {
+                token,
+                accepted: match draft {
+                    Proposal::None => false,
+                    Proposal::Point { token: d }
+                    | Proposal::Dense { token: d, .. }
+                    | Proposal::Sparse { token: d, .. } => d == token,
+                },
+            };
         }
-        let mut cand = std::mem::take(&mut self.cand_buf);
-        build_filtered_candidates(logits, &self.p, &mut cand);
-        // total: the request checks keep min_p <= 1, but NaN probabilities or a direct caller can
-        // still empty the list (REVIEW-v0.1.1 B2: this was an unwrap panic = abort in release)
-        if cand.is_empty() {
-            self.cand_buf = cand;
-            return argmax(logits);
-        }
-        // temperature on the remaining logits
-        let mut m = f64::NEG_INFINITY;
-        for &(id, _) in &cand {
-            let v = (logits[id as usize] / self.p.temperature) as f64;
-            if v > m {
-                m = v;
-            }
-        }
-        let mut w = std::mem::take(&mut self.weight_buf);
-        w.clear();
-        w.reserve(cand.len().saturating_sub(w.capacity()));
-        let mut tot = 0.0f64;
-        for &(id, _) in &cand {
-            let wi = (((logits[id as usize] / self.p.temperature) as f64) - m).exp();
-            tot += wi;
-            w.push(wi);
-        }
-        let chosen = if !(tot.is_finite() && tot > 0.0) {
-            cand[0].0 // degenerate weights (temperature ~1e-38 gives NaN): most probable
-        } else if let Some(x) = draft {
-            model::spec_tree::leviathan(
-                cand.iter().zip(&w).map(|(&(id, _), &weight)| (id, weight)),
-                Some(x),
-                |id| f64::from(id == x),
-                || self.next_f64(),
-            )
-        } else {
-            let mut r = self.next_f64() * tot;
-            let mut pick = cand[cand.len() - 1].0;
-            for (i, &x) in w.iter().enumerate() {
-                r -= x;
-                if r <= 0.0 {
-                    pick = cand[i].0;
-                    break;
-                }
-            }
-            pick
-        };
-        self.cand_buf = cand;
-        self.weight_buf = w;
-        chosen
+        filtered_weights(logits, &self.p, &mut self.cand_buf, &mut self.weight_buf);
+        let target = self
+            .cand_buf
+            .iter()
+            .zip(&self.weight_buf)
+            .map(|(&(id, _), &weight)| (id, weight));
+        leviathan_verify(target, draft, || next_f64(&mut self.rng))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repetition_sign_order_history_and_http_validation() {
+        use serde_json::json;
+        for chat in [false, true] {
+            let parse = |v| crate::api::gen_params(&json!({"repetition_penalty":v}), chat);
+            for bad in [json!(0), json!(-1), json!(1e-60), json!(1e60), json!("2")] {
+                assert!(parse(bad).is_err());
+            }
+            assert_eq!(parse(json!(2)).unwrap().sampling.repetition_penalty, 2.);
+            assert_eq!(
+                crate::api::gen_params(&json!({}), chat)
+                    .unwrap()
+                    .sampling
+                    .repetition_penalty,
+                1.
+            );
+        }
+        let request = json!({"model":"test","messages":[{"role":"user","content":"hi"}],"max_tokens":5,"repetition_penalty":1.25});
+        assert_eq!(
+            crate::anthropic::translate(&request, false).unwrap()["repetition_penalty"],
+            1.25
+        );
+        let mut s = Sampler::with_prompt(
+            SamplingParams {
+                repetition_penalty: 2.,
+                presence_penalty: 0.5,
+                frequency_penalty: 0.25,
+                logit_bias: vec![(0, 1.)],
+                ..Default::default()
+            },
+            &[1, 1],
+        );
+        let row = [4., -2., 1.];
+        s.accept(0);
+        s.accept(0);
+        s.accept(1);
+        s.undo_tree_counts(&[1]);
+        s.adjust(&row);
+        assert_eq!(s.effective_row(&row), [2., -4., 1.]);
+        for temperature in [0., -1.] {
+            let mut greedy = Sampler::with_prompt(
+                SamplingParams {
+                    temperature,
+                    seed: 42,
+                    ..Default::default()
+                },
+                &[1],
+            );
+            let state = greedy.rng;
+            greedy.accept(1);
+            assert_eq!(greedy.sample(&[0., 2., 2.]), 1);
+            assert_eq!(greedy.rng, state);
+            assert!(greedy.adjusted.is_empty() && greedy.counts.is_empty());
+        }
+    }
+
+    #[test]
+    fn point_verification_matches_seeded_filtered_target() {
+        for (row, k, top_p, min_p, penalty) in [
+            ([0., 0., 0., 0.], 4, 1., 0., 1.),
+            ([5., 1., 0., -1.], 4, 1., 0., 1.),
+            ([1., 0.9, 0.8, -3.], 3, 0.75, 0.1, 1.),
+            ([2., 1., 0., -1.], 4, 1., 0.2, 2.),
+            ([1., 2., 3., 4.], 1, 1., 0., 1.),
+        ] {
+            let params = SamplingParams {
+                temperature: 0.6,
+                seed: 914,
+                top_k: k,
+                top_p,
+                min_p,
+                repetition_penalty: penalty,
+                ..Default::default()
+            };
+            let mut plain = Sampler::new(params.clone());
+            let mut spec = Sampler::new(params.clone());
+            plain.accept(0);
+            spec.accept(0);
+            let mut adjusted = row;
+            adjusted[0] /= penalty;
+            let expected = crate::generate::target_distribution(&adjusted, &params);
+            let mut hist = [0_u32; 4];
+            for i in 0..50_000 {
+                let token = i % 4;
+                let d = spec.verify(&row, Proposal::Point { token });
+                assert_eq!(d.token, plain.sample(&row));
+                assert_eq!(d.accepted, d.token == token);
+                hist[d.token as usize] += 1;
+            }
+            let mut tv = 0.;
+            for (id, p) in expected {
+                let count = std::mem::take(&mut hist[id as usize]);
+                tv += (f64::from(count) / 50_000. - p).abs() / 2.;
+            }
+            assert_eq!(hist, [0; 4]);
+            assert!(tv < 0.011, "TV={tv}");
+        }
+    }
+
     #[test]
     fn seed_minus_one_is_random() {
         let p = crate::api::gen_params(&serde_json::json!({"prompt":"x","seed":-1}), false)
@@ -945,10 +1074,10 @@ mod tests {
         let ref_p = crate::generate::target_distribution(&logits, &params);
 
         // Synthetic draft distribution over the same vocab.
-        let mut q = vec![0.0f32; logits.len()];
-        let mut q_sum = 0.0f32;
+        let mut q = vec![0.0f64; logits.len()];
+        let mut q_sum = 0.0f64;
         for &(id, p) in &fast_p {
-            let v = (p as f32 * 0.85) + 0.002;
+            let v = (p * 0.85) + 0.002;
             q[id as usize] = v;
             q_sum += v;
         }
@@ -960,14 +1089,12 @@ mod tests {
         let mut rng_fast = 0x1234_5678_9ABC_DEF0u64;
         let mut rng_ref = rng_fast;
         for &(draft_tok, _) in fast_p.iter().take(16) {
-            let a = crate::generate::leviathan_accept_or_resample(
-                &fast_p,
-                draft_tok,
-                &q,
-                &mut rng_fast,
-            );
-            let b =
-                crate::generate::leviathan_accept_or_resample(&ref_p, draft_tok, &q, &mut rng_ref);
+            let draft = Proposal::Dense {
+                token: draft_tok,
+                probs: &q,
+            };
+            let a = leviathan_verify(fast_p.iter().copied(), draft, || next_f64(&mut rng_fast));
+            let b = leviathan_verify(ref_p.iter().copied(), draft, || next_f64(&mut rng_ref));
             assert_eq!(a, b, "Leviathan decision diverged on draft_tok={draft_tok}");
             assert_eq!(rng_fast, rng_ref);
         }

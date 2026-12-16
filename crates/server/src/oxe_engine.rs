@@ -3370,7 +3370,28 @@ impl Engine for OxeEngine {
         choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
         let Some(d) = &mut self.dspark else {
-            return Ok(None);
+            // Native MTP, DFlash2 and workspace SAM expose a committed linear
+            // path. Only visit its accepted prefix and the first bonus row.
+            let Some((drafts, mut rows)) = self.decode_spec(token)? else {
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(rows.len());
+            for (i, row) in rows.iter_mut().enumerate() {
+                let point = drafts.get(i).copied();
+                let chosen = choose(i, row, point);
+                out.push(chosen);
+                if !retain_logits {
+                    *row = Vec::new();
+                }
+                if Some(chosen) != point {
+                    break;
+                }
+            }
+            if out.len() < rows.len() {
+                self.spec_rewind(out.len())?;
+                rows.truncate(out.len());
+            }
+            return Ok(Some((out, rows)));
         };
         if token as usize >= self.n_vocab {
             return Err(EngineError(format!("token {token} out of vocab")));
@@ -3878,6 +3899,76 @@ pub fn format_npu_fallback_warning(mode: &str, err: &str, cma: Option<CmaMemInfo
              falling back to CPU prefill (cause: {err}; set OXE_NPU_STRICT=1 to fail instead)"
         ),
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn sampled_native_mtp_rewinds_to_the_first_accepted_draft() {
+    use crate::sampling::{argmax, Sampler, SamplingParams};
+    let dir = std::env::temp_dir().join(format!("oxe-sampled-mtp-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    let path = dir.join("mini.gguf");
+    model::testkit::mini_model_ext(&path, true);
+    let open = || {
+        OxeEngine::open_cache(&path, None, &[0], None, 8, 256, 3, Some(dir.join("cache"))).unwrap()
+    };
+    let (mut plain, mut spec) = (open(), open());
+    let prompt = [1, 7, 13, 19, 23, 31, 41, 11];
+    plain.prefill(&prompt).unwrap();
+    spec.prefill(&prompt).unwrap();
+    let anchor = 42;
+    let root = plain.decode(anchor).unwrap().to_vec();
+    let first = argmax(&root);
+    let child = plain.decode(first).unwrap().to_vec();
+    let second = argmax(&child);
+    let third = argmax(plain.decode(second).unwrap());
+    let mut drafts = [first, second, third].into_iter();
+    spec.mtp.as_mut().unwrap().draft_override = Some(Box::new(move |_, _| drafts.next().unwrap()));
+    let mut sampler = Sampler::new(SamplingParams {
+        temperature: 0.6,
+        top_k: 1,
+        seed: 17,
+        ..Default::default()
+    });
+    let replacement = (second + 1) % 64;
+    let (out, rows) = spec
+        .decode_sampled_tree(anchor, true, &mut |i, row, draft| {
+            // Make the second point impossible after the first has been accepted.
+            if i == 1 {
+                sampler.p.logit_bias.push((replacement, 100.));
+            }
+            sampler.tree_draw(row, draft)
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(out, [first, replacement]);
+    assert_eq!(rows, [root, child]);
+    assert_eq!(spec.n_past(), prompt.len() + 2);
+    plain.reset();
+    plain.prefill(&prompt).unwrap();
+    for t in [anchor, first] {
+        plain.decode(t).unwrap();
+    }
+    // write_state includes the draft layer. Serial and speculative steps
+    // leave different numbers of pending MTP pairs, so materialize both
+    // prefixes before comparing every byte of target and draft state.
+    let state = |e: &OxeEngine| {
+        let (q, pending, hidden, prev) = e.mtp.as_ref().unwrap().export_state();
+        assert_eq!(q + pending.len(), e.n_past());
+        if !pending.is_empty() {
+            let rows: Vec<_> = hidden.chunks_exact(prev.len()).collect();
+            e.eng.mtp_seed(&e.pool, &pending, q, &rows);
+        }
+        let mut buf = Vec::new();
+        e.eng.write_state(&mut buf).unwrap();
+        (buf, prev)
+    };
+    assert!(state(&spec) == state(&plain));
+    assert_eq!(
+        spec.decode(replacement).unwrap(),
+        plain.decode(replacement).unwrap()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

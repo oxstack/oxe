@@ -104,6 +104,7 @@ pub fn check_sampling(body: &Json) -> Result<(), String> {
     float("typical_p", 0.0, 1.0)?;
     float("presence_penalty", -2.0, 2.0)?;
     float("frequency_penalty", -2.0, 2.0)?;
+    float("repetition_penalty", f32::from_bits(1) as f64, big)?;
     float("repeat_penalty", 0.0, big)?;
     if let Some(v) = get("top_k") {
         match v.as_i64() {
@@ -225,6 +226,12 @@ pub fn gen_params(body: &Json, chat: bool) -> Result<GenParams, String> {
         top_p: num(body, &["top_p"], |v| v.as_f64().map(|x| x as f32), d.top_p),
         min_p: num(body, &["min_p"], |v| v.as_f64().map(|x| x as f32), d.min_p),
         seed: num(body, &["seed"], |v| v.as_i64().map(|x| x as u64), d.seed),
+        repetition_penalty: num(
+            body,
+            &["repetition_penalty"],
+            |v| v.as_f64().map(|x| x as f32),
+            d.repetition_penalty,
+        ),
         presence_penalty: num(
             body,
             &["presence_penalty"],

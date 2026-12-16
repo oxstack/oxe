@@ -1073,6 +1073,7 @@ mod tests {
             top_p: 0.85,
             min_p: 0.05,
             presence_penalty: 0.3,
+            repetition_penalty: 1.0,
             frequency_penalty: 0.7,
             logit_bias: vec![(13, 1.)],
         };
@@ -1478,6 +1479,7 @@ mod tests {
                 top_k: 3,
                 min_p: 0.01,
                 presence_penalty: 0.2,
+                repetition_penalty: 1.0,
                 frequency_penalty: 0.4,
                 logit_bias: vec![(2, 0.2)],
             };
