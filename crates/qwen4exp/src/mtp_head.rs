@@ -1,4 +1,4 @@
-//! Loader for the MTP head GGUF of Qwen3.8-Flash-Next: one non-split file holding block 48 (`blk.48.*`,
+//! Loader for a Qwen3.8-Flash-Next sidecar or trunk shard holding block 48 (`blk.48.*`,
 //! including the nextn tensors). The file is mapped read-only (plain MAP_SHARED, no MADV_RANDOM) and its
 //! `blk.48.*` tensors are handed to `GraphModel::mtp_attach` (see `mtp_graph.rs`).
 
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 const ARCH: &str = "qwen4exp";
 const HEAD_PREFIX: &str = "blk.48.";
-const HEAD_MARKER: &str = "blk.48.nextn.eh_proj.weight";
+pub(crate) const HEAD_MARKER: &str = "blk.48.nextn.eh_proj.weight";
 const EXPERTS: [&str; 3] = [
     "blk.48.ffn_gate_exps.weight",
     "blk.48.ffn_up_exps.weight",
@@ -63,7 +63,7 @@ impl Drop for HeadFile {
 
 impl HeadFile {
     /// Parse the header and map the file. Checks: architecture is "qwen4exp", the nextn marker tensor
-    /// exists, every tensor's data lies inside the file, and no tensor has more than 4 dims.
+    /// exists, every head tensor's data lies inside the file, and no tensor has more than 4 dims.
     pub fn open(path: &Path) -> Result<HeadFile, String> {
         let disp = path.display();
         let f = File::open(path).map_err(|e| format!("{disp}: {e}"))?;
@@ -104,8 +104,20 @@ impl HeadFile {
             ));
         }
         for t in &header.tensors {
+            if !is_head_tensor(&t.name) {
+                continue;
+            }
+            // The mapped head also accepts ggml-only projection types
+            // (e.g. F16), independent of the trunk's streaming kernel set.
+            let (_, block, bytes) =
+                t.ty.info()
+                    .ok_or_else(|| format!("{}: unsupported head type {}", t.name, t.ty.0))?;
+            crate::model::validate_layout(t, (block as usize, bytes as usize))?;
             let bytes = t.bytes();
-            let abs = header.data_offset + t.offset;
+            let abs = header
+                .data_offset
+                .checked_add(t.offset)
+                .ok_or("head offset overflow")?;
             if abs.checked_add(bytes).is_none_or(|end| end > len as u64) {
                 return Err(format!("{disp}: {}: data beyond end of file", t.name));
             }
