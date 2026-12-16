@@ -681,7 +681,7 @@ use wire::KvCodec;
 fn handoff_plan(stage: &GgufStage<'_>, mid: usize, n: usize) -> Result<Plan> {
     let d = stage.desc();
     if !(1..=8192).contains(&n)
-        || !(1..stage.total()).contains(&mid)
+        || mid >= stage.total()
         || d.num_loops != 1
         || stage.pos() != 0
         || d.n_vocab > wire::LIMIT / 4
@@ -707,11 +707,40 @@ pub async fn serve_handoff(
     mid: usize,
     n: usize,
 ) -> Result<()> {
+    serve_handoff_with_disconnect(ep, id, stage, mid, n, None).await
+}
+
+/// Test harness hook. Close the actual helper connection after a completed
+/// chunk, when the driver sends the next activation.
+pub async fn serve_handoff_with_disconnect(
+    ep: &Endpoint,
+    id: EndpointId,
+    stage: &mut GgufStage<'_>,
+    mid: usize,
+    n: usize,
+    disconnect_after: Option<usize>,
+) -> Result<()> {
+    let result = serve_epoch(ep, id, stage, mid, n, disconnect_after).await;
+    if result.is_err() {
+        stage.rewind(0)?;
+    }
+    result
+}
+
+async fn serve_epoch(
+    ep: &Endpoint,
+    id: EndpointId,
+    stage: &mut GgufStage<'_>,
+    mid: usize,
+    n: usize,
+    disconnect_after: Option<usize>,
+) -> Result<()> {
+    let mut chunks = 0;
     let plan = handoff_plan(stage, mid, n)?;
     if stage.layers() != plan.layers {
         return Err("wrong worker range".into());
     }
-    let width = stage.desc().n_embd;
+    let width = if mid == 0 { 1 } else { stage.desc().n_embd };
     let conn = timeout(DEADLINE, ep.accept().await.ok_or("closed")?).await??;
     if conn.remote_id() != id || conn.alpn() != wire::ALPN {
         return Err("unauthorized".into());
@@ -723,6 +752,8 @@ pub async fn serve_handoff(
     }
     h.op = Op::Ready;
     wire::write(&mut tx, &h, &[]).await?;
+    let mut stream = None;
+    let mut sender: Option<tokio::task::JoinHandle<Result<()>>> = None;
     let mut fetched = false;
     let mut x = vec![];
     let mut pending = None;
@@ -733,12 +764,25 @@ pub async fn serve_handoff(
         }
         h = next;
         let mut reply = vec![];
+        let completed;
         match h.op {
+            Op::StreamKv { codec } if h.sequence == 1 => {
+                stream = Some(codec);
+                continue;
+            }
             Op::Diagonal {
                 base,
                 rows,
                 width: w,
             } if !fetched && base == stage.pos() && rows <= n - base && width == w => {
+                if disconnect_after == Some(chunks) {
+                    eprintln!(
+                        "Injecting QUIC helper disconnect after {chunks} chunks at position {base}"
+                    );
+                    conn.close(1u32.into(), b"injected helper disconnect");
+                    stage.rewind(0)?;
+                    return Ok(());
+                }
                 if pending.replace(rows).is_some_and(|prev| prev != rows) {
                     return Err("changed tile".into());
                 }
@@ -751,12 +795,27 @@ pub async fn serve_handoff(
                 for tile in x.chunks(16 * width) {
                     let len = tile.len() / width;
                     let last = stage.pos() + len == n;
-                    let y = stage.prompt_tile(&[0; 16][..len], tile, last)?;
+                    let y = if mid == 0 {
+                        // The vocabulary cap (2^18) makes every ID exactly
+                        // representable in a single FP32 wire lane.
+                        let mut tokens = [0; 16];
+                        for (id, &v) in tokens.iter_mut().zip(tile) {
+                            if v.fract() != 0. || v < 0. || v >= stage.desc().n_vocab as f32 {
+                                return Err("invalid remote token".into());
+                            }
+                            *id = v as u32;
+                        }
+                        stage.prompt_tile(&tokens[..len], &[], last)?
+                    } else {
+                        stage.prompt_tile(&[0; 16][..len], tile, last)?
+                    };
                     if last {
                         let v = stage.desc().n_vocab;
                         reply = Codec::Fp32Raw.encode(&y[y.len() - v..], v)?;
                     }
                 }
+                chunks += 1;
+                completed = stream.map(|codec| (base, rows, codec));
                 x.clear();
                 pending = None;
                 h.op = Op::TileDone {
@@ -764,12 +823,17 @@ pub async fn serve_handoff(
                     compute_ns: t.elapsed().as_nanos() as u64,
                 };
             }
-            Op::FetchKv { codec } if !fetched && stage.pos() == n && pending.is_none() => {
+            Op::FetchKv { codec }
+                if stream.is_none() && !fetched && stage.pos() == n && pending.is_none() =>
+            {
                 wire::send_kv(&mut tx, &h, stage.export_kv_range(n)?, codec).await?;
                 fetched = true;
                 continue;
             }
             Op::Cancel => {
+                if let Some(task) = sender.take() {
+                    task.await??;
+                }
                 stage.rewind(0)?;
                 h.op = Op::Ack { pos: 0 };
                 wire::write(&mut tx, &h, &[]).await?;
@@ -781,11 +845,35 @@ pub async fn serve_handoff(
         }
         h.payload_bytes = reply.len();
         timeout(DEADLINE, wire::write(&mut tx, &h, &reply)).await??;
+        if let Some((base, rows, codec)) = completed {
+            // At most one background export. Backpressure before copying more KV.
+            if let Some(task) = sender.take() {
+                task.await??;
+            }
+            let payload = stage.export_kv_chunk(base, rows)?;
+            let conn = conn.clone();
+            let header = wire::Header {
+                request_id: h.request_id,
+                epoch: h.epoch,
+                sequence: payload.start_pos as u64,
+                op: Op::Ready,
+                payload_bytes: 0,
+            };
+            sender = Some(tokio::spawn(async move {
+                let mut kv = timeout(DEADLINE, conn.open_uni()).await??;
+                wire::send_kv(&mut kv, &header, payload, codec).await?;
+                kv.finish()?;
+                Ok(())
+            }));
+        }
     }
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct HandoffStats {
+    pub fallback: Option<String>,
+    pub returned_chunks: usize,
+    pub tail_tokens: usize,
     pub tiles: Vec<(f64, f64, usize)>,
     pub pipeline_ms: f64,
     pub transfer: crate::coordinator::Transfer,
@@ -795,6 +883,7 @@ pub struct HandoffStats {
 pub struct Handoff {
     /// Calibration only. Run the same tiles sequentially to isolate each stage.
     pub serial: bool,
+    pub streaming_kv: bool,
     pub mid: usize,
     pub chunk: usize,
     pub link: Link,
@@ -811,9 +900,39 @@ impl Handoff {
         if stage.pos() != 0 {
             return Err("fresh decode stage required".into());
         }
-        let result = self.run(ep, addr, stage, ids).await;
-        if result.is_err() {
+        let plan = handoff_plan(stage, self.mid, ids.len())?;
+        if stage.layers() != (0..stage.total())
+            || !matches!(self.chunk, 64 | 128 | 256)
+            || ids.iter().any(|&i| i as usize >= stage.desc().n_vocab)
+        {
+            return Err("invalid local stage, chunk or token".into());
+        }
+        let start = Instant::now();
+        let mut returned_chunks = 0;
+        let result = self
+            .run(ep, addr, stage, ids, plan, &mut returned_chunks)
+            .await;
+        if let Err(ref error) = result {
             stage.rewind(0)?;
+            if self.streaming_kv {
+                let mut logits = Vec::new();
+                for tile in ids.chunks(16) {
+                    let last = stage.pos() + tile.len() == ids.len();
+                    let y = stage.prompt_tile(tile, &[], last)?;
+                    if last {
+                        logits = y[y.len() - stage.desc().n_vocab..].to_vec();
+                    }
+                }
+                return Ok((
+                    logits,
+                    HandoffStats {
+                        fallback: Some(error.to_string()),
+                        returned_chunks,
+                        total_ms: start.elapsed().as_secs_f64() * 1000.,
+                        ..Default::default()
+                    },
+                ));
+            }
         }
         result
     }
@@ -823,23 +942,38 @@ impl Handoff {
         addr: EndpointAddr,
         stage: &mut GgufStage<'_>,
         ids: &[u32],
+        plan: Plan,
+        returned_chunks: &mut usize,
     ) -> Result<(Vec<f32>, HandoffStats)> {
-        let plan = handoff_plan(stage, self.mid, ids.len())?;
-        if stage.layers() != (0..stage.total()) {
-            return Err("full decode host required".into());
-        }
-        if !matches!(self.chunk, 64 | 128 | 256) {
-            return Err("expected chunk 64, 128 or 256".into());
-        }
         let d = stage.desc();
         let shape = [self.mid, stage.total(), ids.len(), d.n_head_kv, d.head_dim];
-        let mut peer =
-            Peer::prepare(ep, addr, plan, self.link, d.n_embd, d.n_vocab, (1, 1)).await?;
+        let mut peer = Peer::prepare(
+            ep,
+            addr,
+            plan,
+            self.link,
+            if self.mid == 0 { 1 } else { d.n_embd },
+            d.n_vocab,
+            (1, 1),
+        )
+        .await?;
         let start = Instant::now();
+        let mut transfer = crate::coordinator::Transfer::default();
+        let mut import_ms = 0.;
+        let mut pending: Option<crate::coordinator::ChunkJob> = None;
+        if self.streaming_kv {
+            peer.stream_kv(self.codec).await?;
+        }
         let mut tiles = vec![];
+        if self.mid == 0 {
+            stage.begin_remote_prefill(ids.len())?;
+        }
         let mut parts = ids.chunks(self.chunk);
         let prefix = |stage: &mut GgufStage<'_>, part: &[u32]| -> Result<_> {
             let t = Instant::now();
+            if self.mid == 0 {
+                return Ok((part.iter().map(|&id| id as f32).collect::<Vec<_>>(), 0.));
+            }
             let mut x = vec![];
             for tile in part.chunks(16) {
                 x.extend(stage.prefix(tile, self.mid)?)
@@ -861,6 +995,16 @@ impl Handoff {
             } else {
                 None
             };
+            // The suffix of c-1 is disjoint from the local prefix. Only
+            // the owning thread mutates the engine, between tile calls.
+            if let Some(task) = pending.take() {
+                let (payload, stats) = task.await??;
+                let t = Instant::now();
+                stage.import_kv_chunk(self.mid..stage.total(), base - self.chunk, payload)?;
+                import_ms += t.elapsed().as_secs_f64() * 1000.;
+                transfer.accumulate(stats);
+                *returned_chunks += 1;
+            }
             let (p, result) = job.await?;
             let next = if self.serial {
                 part.map(|p| prefix(stage, p)).transpose()?
@@ -871,6 +1015,11 @@ impl Handoff {
             let (y, remote, bytes) = result?;
             tiles.push((ms, remote, bytes));
             if let Some(tile) = next {
+                if self.streaming_kv {
+                    let mut chunk_shape = shape;
+                    chunk_shape[2] = self.chunk;
+                    pending = Some(peer.receive_chunk(chunk_shape, base, self.codec));
+                }
                 current = tile;
                 base += self.chunk
             } else {
@@ -881,14 +1030,34 @@ impl Handoff {
             return Err("nonfinite handoff logits".into());
         }
         let pipeline_ms = start.elapsed().as_secs_f64() * 1000.;
-        let (payload, transfer) = peer.fetch(shape, self.codec).await?;
+        let (payload, stats) = if self.streaming_kv {
+            let mut tail = shape;
+            tail[2] = ids.len() - base;
+            peer.receive_chunk(tail, base, self.codec).await??
+        } else {
+            peer.fetch(shape, self.codec).await?
+        };
+        transfer.accumulate(stats);
+        transfer.fetch_ms = start.elapsed().as_secs_f64() * 1000. - pipeline_ms;
         let t = Instant::now();
-        stage.import_kv_range(self.mid..stage.total(), payload)?;
-        let import_ms = t.elapsed().as_secs_f64() * 1000.;
+        stage.import_kv_chunk(
+            self.mid..stage.total(),
+            if self.streaming_kv { base } else { 0 },
+            payload,
+        )?;
+        import_ms += t.elapsed().as_secs_f64() * 1000.;
+        *returned_chunks += 1;
         peer.control(Op::Cancel, 0).await?;
         Ok((
             logits,
             HandoffStats {
+                fallback: None,
+                returned_chunks: *returned_chunks,
+                tail_tokens: if self.streaming_kv {
+                    ids.len() - base
+                } else {
+                    ids.len()
+                },
                 tiles,
                 pipeline_ms,
                 transfer,
