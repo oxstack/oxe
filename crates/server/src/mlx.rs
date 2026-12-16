@@ -1,4 +1,4 @@
-//! Strict CPU execution. Snapshots only refer to KV in this engine.
+//! Strict CPU or resident MLX execution. Snapshots only refer to KV in this engine.
 use crate::{
     engine::{Engine, EngineError, Result},
     sampling::argmax,
@@ -51,6 +51,14 @@ impl Engine for MlxEngine {
         self.sam.extend_slice(tokens);
         Ok(&self.logits)
     }
+    fn decode_argmax(&mut self, token: u32) -> Result<u32> {
+        if let Some(id) = self.kv.metal_argmax(token).map_err(EngineError)? {
+            self.sam.extend_slice(&[token]);
+            self.logits.clear();
+            return Ok(id);
+        }
+        Ok(argmax(self.decode(token)?))
+    }
     fn snapshot(&mut self) -> Result<usize> {
         Ok(self.n_past())
     }
@@ -95,6 +103,9 @@ impl Engine for MlxEngine {
         self.restore(&self.start.saturating_add(keep))
     }
     fn arith_id(&self) -> String {
+        if self.kv.uses_metal() {
+            return "safetensors-metal-affine-f32-kv-v1".into();
+        }
         "safetensors-affine-f32-kv-v1".into()
     }
 }

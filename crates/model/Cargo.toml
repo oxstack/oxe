@@ -39,3 +39,6 @@ required-features = ["llm-vulkan"]
 [[example]]
 name = "resident"
 required-features = ["resident"]
+
+[build-dependencies]
+cc.workspace = true
