@@ -2573,11 +2573,11 @@ fn format_qwen4_arith_id(
     )
 }
 
-fn qwen4_metal_tag(kv_v_q4: bool, profile: bool, native: bool) -> String {
+fn qwen4_metal_tag(kv_v_q4: bool, profile: bool, native: bool, window: bool) -> String {
     let layout = if kv_v_q4 { "q80k_q40v" } else { "q80k_q80v" };
     // Earlier native servers tagged CPU prefill as Metal despite bypassing the chain.
     let capture = if native { ":mtp-all-rows" } else { "" };
-    format!(" prefill=metal-qsa-wy-grouped-v9:{layout}:profile={profile}{capture}")
+    format!(" prefill=metal-qsa-wy-grouped-v10:{layout}:profile={profile}:window={window}{capture}")
 }
 
 fn greedy_verify_end(context: usize, prompt: usize, predict: i64) -> usize {
@@ -2598,11 +2598,12 @@ fn greedy_verify_budget_accounts_for_prefill_and_context() {
 
 #[test]
 fn qwen4_metal_identity_separates_layout_and_profile() {
-    let tag = qwen4_metal_tag(false, false, false);
-    assert!(!tag.is_empty());
-    assert_ne!(tag, qwen4_metal_tag(false, false, true));
-    assert_ne!(tag, qwen4_metal_tag(true, false, false));
-    assert_ne!(tag, qwen4_metal_tag(false, true, false));
+    let tag = qwen4_metal_tag(false, false, false, false);
+    assert!(tag.contains("grouped-v10:"));
+    assert_ne!(tag, qwen4_metal_tag(false, false, false, true));
+    assert_ne!(tag, qwen4_metal_tag(false, false, true, false));
+    assert_ne!(tag, qwen4_metal_tag(true, false, false, false));
+    assert_ne!(tag, qwen4_metal_tag(false, true, false, false));
 }
 
 fn format_qwen4_state_id_prefix(
@@ -3334,7 +3335,11 @@ impl Qwen4Engine {
         let metal = false;
         let tag = if metal {
             let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
-            qwen4_metal_tag(kv_v_q4, profile, mtp.is_some())
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let window = qwen4exp::qwen4_experts::metal_window_enabled();
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            let window = false;
+            qwen4_metal_tag(kv_v_q4, profile, mtp.is_some(), window)
         } else {
             String::new()
         };
@@ -3722,7 +3727,9 @@ impl Qwen4Engine {
             ._experts
             .as_ref()
             .map(|exp| {
-                if tokens.len() >= 128 && qwen4exp::qwen4_experts::metal_qwen_enabled() {
+                if (tokens.len() >= 128 && qwen4exp::qwen4_experts::metal_qwen_enabled())
+                    || qwen4exp::qwen4_experts::metal_window_enabled()
+                {
                     exp.pause_for_resident_prefill().map_err(EngineError)
                 } else {
                     Ok(exp.pause_prewarm())
@@ -7577,6 +7584,90 @@ mod tests {
         native.reset();
         native.prefill_quiet(&prompt).unwrap();
         assert!(capture(&native) == rows);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires resident Qwen4-35B, OXE_MODEL_QWEN4 and Metal"]
+    fn native_metal_window_rejection_replays_full_logits() {
+        let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let mut engine = Qwen4Engine::open_with_mtp(Path::new(&path), 512, 8, 8, 3, &[]).unwrap();
+        let prompt: Vec<u32> = (42..196).collect();
+        let ids: Vec<i32> = (196..221).collect();
+        let vocab = engine.logits.len();
+        let mut logits = vec![f32::NAN; vocab * ids.len()];
+        let mut hidden = vec![f32::NAN; engine.ctx.h_dim() * ids.len()];
+        let mut reference = Vec::with_capacity(logits.len());
+        engine.prefill(&prompt).unwrap();
+        engine.ctx.set_trace(true);
+        for &id in &ids {
+            reference.extend_from_slice(engine.prefill(&[id as u32]).unwrap());
+        }
+        eprintln!("width=1\n{}", engine.ctx.trace_text());
+        engine.ctx.set_trace(false);
+        assert!(reference.iter().all(|v| v.is_finite()));
+        for width in [2, 4, 8, 16, 25] {
+            engine.reset();
+            engine.prefill(&prompt).unwrap();
+            let _pause = engine._experts.as_ref().map(|e| e.pause_prewarm());
+            engine.ctx.set_trace(true);
+            engine
+                .ctx
+                .verify(&ids[..width], 8, &mut logits, &mut hidden)
+                .unwrap();
+            eprintln!("width={width}\n{}", engine.ctx.trace_text());
+            engine.ctx.set_trace(false);
+            let winner = |row: &[f32]| {
+                assert!(row.iter().all(|v| v.is_finite()));
+                row.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0
+            };
+            for (actual, plain) in logits[..width * vocab]
+                .chunks_exact(vocab)
+                .zip(reference.chunks_exact(vocab))
+            {
+                assert_eq!(winner(actual), winner(plain), "width {width}");
+            }
+            engine.ctx.commit(width).unwrap();
+            let keep = width / 2;
+            engine.ctx.rewind(keep).unwrap();
+            let state = engine.ctx.save_recurrent();
+            engine
+                .ctx
+                .verify(&ids[keep..keep + 1], 8, &mut logits, &mut hidden)
+                .unwrap();
+            let replay = logits[..vocab].to_vec();
+            engine.ctx.commit(1).unwrap();
+            drop(_pause);
+
+            // Re-evaluate the identical window and commit only its accepted prefix.
+            // This exercises both recurrent banks and the convolution histories.
+            engine.reset();
+            engine.prefill(&prompt).unwrap();
+            let _pause = engine._experts.as_ref().map(|e| e.pause_prewarm());
+            engine
+                .ctx
+                .verify(&ids[..width], 8, &mut logits, &mut hidden)
+                .unwrap();
+            engine.ctx.commit(keep).unwrap();
+            assert!(
+                state == engine.ctx.save_recurrent(),
+                "recurrent state at width {width}"
+            );
+            engine
+                .ctx
+                .verify(&ids[keep..keep + 1], 8, &mut logits, &mut hidden)
+                .unwrap();
+            assert!(replay.iter().all(|v| v.is_finite()));
+            assert!(replay
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(logits[..vocab].iter().map(|x| x.to_bits())));
+            engine.ctx.commit(1).unwrap();
+        }
     }
 
     #[test]

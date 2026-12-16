@@ -30,7 +30,9 @@ template [[host_name("qwen_pair_iq4")]] kernel void qwen_pair<23>(
     device const uchar *, device const float *, device float *, device float *,
     device const RoutedTile *, constant uint &, uint2, uint);
 
-kernel void qwen_swish(device float *gate, device const float *up, uint2 pos [[thread_position_in_grid]]) {
+kernel void qwen_swish(device float *gate, device const float *up,
+                       device const RoutedTile *tiles, uint2 pos [[thread_position_in_grid]]) {
+    if (tiles[pos.y].offset == UINT_MAX || tiles[pos.y].route[pos.x/512] == UINT_MAX) return;
     uint i = pos.y*32768+pos.x;
     float g = gate[i];
     gate[i] = (g/(1.f+exp(-g)))*up[i];
@@ -59,3 +61,57 @@ kernel void qwen_scatter(device const float4 *src, device float4 *dest,
     if (route >= span.x && route < span.y)
         dest[(route-span.x)*512+p.x] = src[p.y*512+p.x];
 }
+
+// Short windows share a weight fragment across up to eight routes. Each
+// SIMD group owns eight output channels. Keep gate and up in registers
+// and scatter the result directly, without 64-row padding or a swish pass.
+template<uint Q>
+kernel void qwen_window(device const uchar *arena, device const float *input,
+                        device float *output, device const RoutedTile *tiles,
+                        constant uint &gate_bytes, uint2 tile [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr bool down = Q == 5;
+    constexpr uint width = down ? 512 : 2048;
+    constexpr uint channels = down ? 2048 : 512;
+    // Same Apple 8x8 fragment layout as the resident QSA kernel.
+    uint r = lane/16*4 + lane/2%4, c = lane/8%2*4 + lane%2*2;
+    uint route = tiles[tile.y].route[r];
+    uint row = down ? route : route/8;
+    auto w = arena + tiles[tile.y].offset + (down ? 2*gate_bytes : 0);
+    auto gate = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    auto up = make_filled_simdgroup_matrix<float,8,8>(0.f);
+    // Dequantize each weight once per eight routes. Two consecutive
+    // K fragments use all four codes loaded by each SIMD lane.
+    uint src = (c%4)*2 + (c/4)*16 + r/4;
+    for (uint k=0; k<width; k+=16) {
+        uint n = tile.x*8+r;
+        half4 wa = unpack4(w,Q,n,k+c*2,width);
+        half4 wb = 0;
+        if (!down) wb = unpack4(w+gate_bytes,Q,n,k+c*2,width);
+        for (uint h=0; h<2; ++h) {
+            simdgroup_half8x8 x, a, b;
+            float2 v = 0;
+            if (route != UINT_MAX)
+                v = *(device const float2 *)(input + row*width + k+8*h+c);
+            for (uint j=0; j<2; ++j) {
+                x.thread_elements()[j] = half(v[j]);
+                a.thread_elements()[j] = simd_shuffle(wa,ushort(src+2*j+8*h))[r%4];
+                if (!down)
+                    b.thread_elements()[j] = simd_shuffle(wb,ushort(src+2*j+8*h))[r%4];
+            }
+            simdgroup_multiply_accumulate(gate,x,a,gate);
+            if (!down) simdgroup_multiply_accumulate(up,x,b,up);
+        }
+    }
+    if (route == UINT_MAX) return;
+    for (uint j=0; j<2; ++j) {
+        float g = gate.thread_elements()[j];
+        output[route*channels+tile.x*8+c+j] =
+            down ? g : (g/(1.f+exp(-g)))*up.thread_elements()[j];
+    }
+}
+#define WINDOW(Q) template [[host_name("qwen_window" #Q)]] kernel void qwen_window<Q>(device const uchar *, device const float *, device float *, device const RoutedTile *, constant uint &, uint2, uint);
+WINDOW(4)
+WINDOW(23)
+WINDOW(5)
+#undef WINDOW
