@@ -1,6 +1,7 @@
 //! Isolated GPU benchmark. Never attaches approximate state to a strict Engine.
 use model::dflash::DFlash2Model;
 use model::engine::{Engine, EngineConfig, EngineOptions};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     path::Path,
@@ -267,10 +268,10 @@ fn proof(path: &Path, prompt: &[u32]) -> Result<()> {
 
 /// Replay the single-user, thinking-disabled Wave 5 requests with Nanbeige's
 /// native chat framing. Supply workspace_sam.rs from v0.5.18 as the source.
-fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()> {
+fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool, probe_only: bool) -> Result<()> {
     use model::dflash::SuffixAutomaton;
     use oxe_gpu::resident::{PackedOptions, Resident};
-    use serde_json::json;
+
     // All slices end before 7200 characters. Bound input even for an unrelated file.
     use std::io::Read;
     let mut source_text = String::new();
@@ -328,22 +329,36 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()>
     gpu.tap_layers(&draft.cfg.tap_layers)?;
     let mut embedding = vec![0.; 3072];
     probe_widths(&mut gpu, half)?;
-    if half {
+    if probe_only {
         return Ok(());
     }
+
+    let mut references = std::collections::HashMap::new();
     for pass in 1..=3 {
         for &(case, ref prompt, limit) in &cases {
-            let mut reference = None;
             for spec in [false, true] {
                 gpu.truncate(0);
                 draft.reset();
                 let now = Instant::now();
                 let mut first = vec![];
-                for (i, chunk) in prompt.chunks(512).enumerate() {
+                // Keep full cooperative tiles when a ragged prompt tail
+                // would otherwise force hundreds of independent row dots.
+                let mut offset = 0;
+                while offset < prompt.len() {
+                    let left = (prompt.len() - offset).min(512);
+                    let count = if left >= 64 {
+                        left / 64 * 64
+                    } else if left >= 8 {
+                        left / 8 * 8
+                    } else {
+                        left
+                    };
+                    let chunk = &prompt[offset..offset + count];
                     first = gpu.forward(chunk, false)?;
                     if spec {
-                        draft.push_target_features(&pool, gpu.taps(), i * 512, chunk.len());
+                        draft.push_target_features(&pool, gpu.taps(), offset, count);
                     }
+                    offset += count;
                 }
                 let pp = prompt.len() as f64 / now.elapsed().as_secs_f64();
                 for warm in [false, true] {
@@ -423,12 +438,12 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()>
                         "{}",
                         json!({"pass":pass,"case":name,"spec":spec,"n":prompt.len(),"out":ids.len(),"pp":(!warm).then_some(pp),"tg":tg,"ids":hashes.0,"logits":hashes.1,"hist":hist,"sam":copies})
                     );
-                    if let Some(expected) = &reference {
+                    if let Some(expected) = references.get(case) {
                         if expected != &hashes {
                             return Err(format!("parity failure: {name}").into());
                         }
                     } else {
-                        reference = Some(hashes);
+                        references.insert(case, hashes);
                     }
                 }
             }
@@ -440,14 +455,17 @@ fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()>
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let path = Path::new(args.get(1).ok_or(
-        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-spec|packed-half DRAFT SOURCE",
+        "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT or GGUF packed-spec|packed-half DRAFT SOURCE [probe-only]",
     )?);
-    if args.len() == 5 && matches!(args[2].as_str(), "packed-spec" | "packed-half") {
+    if (args.len() == 5 || args.len() == 6 && args[5] == "probe-only")
+        && matches!(args[2].as_str(), "packed-spec" | "packed-half")
+    {
         return wave(
             path,
             Path::new(&args[3]),
             Path::new(&args[4]),
             args[2] == "packed-half",
+            args.len() == 6,
         );
     }
     let n = args.get(2).map_or(Ok(64), |v| v.parse::<usize>())?;

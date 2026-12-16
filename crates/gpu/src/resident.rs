@@ -54,7 +54,7 @@ struct Gpu {
     exportable: bool,
     cooperative: bool,
     buffers: Vec<Buffer>,
-    pipelines: HashMap<Op, vk::Pipeline>,
+    pipelines: HashMap<(Op, u32), vk::Pipeline>,
     emit_time: Duration,
     descriptors: HashMap<(usize, usize), vk::DescriptorSet>,
 }
@@ -413,8 +413,8 @@ impl Gpu {
         }
         Ok(index)
     }
-    fn pipeline(&mut self, op: Op) -> Result<vk::Pipeline> {
-        if let Some(&p) = self.pipelines.get(&op) {
+    fn pipeline(&mut self, op: Op, rows: u32) -> Result<vk::Pipeline> {
+        if let Some(&p) = self.pipelines.get(&(op, rows)) {
             return Ok(p);
         }
         let start = Instant::now();
@@ -423,6 +423,7 @@ impl Gpu {
             self.width,
             self.options.fp16_kv,
             self.options.fp16_prompt,
+            rows,
         );
         self.emit_time += start.elapsed();
         // SAFETY: generated compute modules use this exact four-binding ABI.
@@ -441,7 +442,7 @@ impl Gpu {
             let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
             d.destroy_shader_module(module, None);
             let p = result.map_err(|(_, e)| e)?[0];
-            self.pipelines.insert(op, p);
+            self.pipelines.insert((op, rows), p);
             Ok(p)
         }
     }
@@ -1220,7 +1221,7 @@ impl Resident {
         self.run(tokens, all, false)
     }
     /// Greedy step and verify use the very same row kernels, including the head.
-    /// Only the dispatch grid grows. Prompt-only tiles can reassociate FP32 sums.
+    /// Weights can be shared across independent folds. Prompt-only tiles can reassociate FP32 sums.
     pub fn greedy(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         if self.vocab != 166144 {
             return Err("expected Nanbeige".into());
@@ -1455,7 +1456,22 @@ impl Resident {
                         Op::Flash { .. } => unreachable!(),
                         Op::Attend { heads, .. } => (*heads, count, 1),
                     };
-                    let pipe = g.pipeline(op)?;
+                    // Group independent row folds only for the packed decode shader.
+                    // A ragged width can always use the one-row oracle.
+                    let group = if greedy
+                        && matches!(
+                            op,
+                            Op::Mat {
+                                fmt: VECTOR | TRIPLES | EIGHT,
+                                ..
+                            }
+                        ) {
+                        1 << ny.trailing_zeros().min(2)
+                    } else {
+                        1
+                    };
+                    let ny = ny / group;
+                    let pipe = g.pipeline(op, group)?;
                     let args = [self.len + start, skip, pass.kv];
                     let bytes = std::slice::from_raw_parts(args.as_ptr().cast(), 12);
                     // Q, K, V and the optional attention gate consume the
@@ -1733,9 +1749,7 @@ mod tests {
     #[test]
     #[ignore = "requires SIMT32 Vulkan"]
     fn half_cooperative() -> Result<()> {
-        let gpu = Gpu::new(128 << 20)?;
-        assert!(gpu.supports_half);
-        Ok(())
+        check_one_hot(true)
     }
     #[test]
     #[ignore = "requires Vulkan"]
@@ -1957,12 +1971,19 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan subgroup FP32 8x8x8 cooperative matrices"]
     fn native_strips_match_one_hot_products() -> Result<()> {
+        check_one_hot(false)
+    }
+    fn check_one_hot(half: bool) -> Result<()> {
         // Two consecutive blocks exercise both alignments of 210-byte Q6_K.
         // Every output column carries a different code pattern.
         const D: usize = 512;
         for fmt in [12, 14] {
             let mut gpu = Gpu::new(512 << 20)?;
             assert!(gpu.cooperative);
+            if half {
+                assert!(gpu.supports_half);
+                gpu.options.fp16_prompt = true;
+            }
             gpu.alloc(4 * (LOGITS as u64 + D as u64 * BATCH as u64), None)?;
             gpu.alloc(4, None)?;
             let identity: Vec<_> = (0..D * D)
@@ -2006,7 +2027,17 @@ mod tests {
                 for (tokens, want) in ids.chunks(rows).zip(expected.chunks(rows * D)) {
                     let got = model.forward(tokens, true)?;
                     for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
-                        assert_eq!(a, b, "fmt={fmt} rows={rows} start={} index={i}", tokens[0]);
+                        // Half operands round larger Q6_K integers at the fragment boundary.
+                        let expected = if half && rows > 1 && b.abs() > 2048. {
+                            (b / 2.).round_ties_even() * 2.
+                        } else {
+                            b
+                        };
+                        assert_eq!(
+                            a, expected,
+                            "fmt={fmt} rows={rows} start={} index={i}",
+                            tokens[0]
+                        );
                     }
                 }
             }

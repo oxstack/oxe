@@ -182,6 +182,7 @@ fn inst(dst: &mut Vec<u32>, op: Spv, args: &[u32]) {
     dst.extend_from_slice(args);
 }
 struct Shader {
+    decode_rows: u32,
     fp16_kv: bool,
     fp16_prompt: bool,
     width: u32,
@@ -607,38 +608,55 @@ impl Shader {
         } else {
             col
         };
+        let rows = self.decode_rows;
+        let first = self.times(row, rows);
         let input = if dst == LOGITS {
-            self.add(row, self.push(1))
+            self.add(first, self.push(1))
         } else {
-            row
+            first
         };
         let stride = self.width * 16;
-        let sums = self.fold(self.u(k / stride), &[self.f(0.); 4], |block, acc| {
-            let c = self.add(self.times(block, stride), self.times(lane, 16));
-            let base = self.add(self.times(input, k), c);
-            let x: [_; 16] = std::array::from_fn(|j| self.get(src, self.plus(base, j as u32)));
-            (0..4)
-                .map(|j| {
+        // The strip index, scale placement, dot order and reduction are
+        // invariant in M. Load exactly four strips once per K iteration.
+        let sums = self.fold(
+            self.u(k / stride),
+            &vec![self.f(0.); 4 * rows as usize],
+            |block, acc| {
+                let c = self.add(self.times(block, stride), self.times(lane, 16));
+                let weights: [_; 4] = std::array::from_fn(|j| {
+                    let j = j as u32;
                     let wi = self.add(self.times(self.plus(col, j % channels), k), c);
-                    let (scale, w) = self.vector_codes(37 + j / channels, wi, fmt);
-                    let dot = w
-                        .into_iter()
-                        .zip(x)
-                        .fold(self.f(0.), |sum, (v, a)| self.sum(sum, self.mul(v, a)));
-                    self.sum(acc[j as usize], self.mul(dot, scale))
-                })
-                .collect()
-        });
+                    self.vector_codes(37 + j / channels, wi, fmt)
+                });
+                let mut next = Vec::with_capacity(acc.len());
+                for r in 0..rows {
+                    let base = self.add(self.times(self.plus(input, r), k), c);
+                    let x: [_; 16] =
+                        std::array::from_fn(|j| self.get(src, self.plus(base, j as u32)));
+                    for (scale, w) in &weights {
+                        let dot = w
+                            .iter()
+                            .zip(x)
+                            .fold(self.f(0.), |sum, (&v, a)| self.sum(sum, self.mul(v, a)));
+                        next.push(self.sum(acc[next.len()], self.mul(dot, *scale)));
+                    }
+                }
+                next
+            },
+        );
         let sums: Vec<_> = sums.into_iter().map(|v| self.reduce(v)).collect();
         self.leader(lane, || {
-            for j in 0..channels {
-                let x = sums[j as usize];
-                let y = if pair {
-                    self.mul(self.mul(x, self.sigmoid(x)), sums[j as usize + 2])
-                } else {
-                    x
-                };
-                self.put(dst, self.add(self.times(row, n), self.plus(col, j)), y);
+            for (r, values) in sums.chunks_exact(4).enumerate() {
+                let base = self.times(self.plus(first, r as u32), n);
+                for j in 0..channels {
+                    let x = values[j as usize];
+                    let y = if pair {
+                        self.mul(self.mul(x, self.sigmoid(x)), values[j as usize + 2])
+                    } else {
+                        x
+                    };
+                    self.put(dst, self.add(base, self.plus(col, j)), y);
+                }
             }
         });
     }
@@ -1569,8 +1587,15 @@ impl Shader {
     }
 }
 
-pub(super) fn emit(op: Op, width: u32, fp16_kv: bool, fp16_prompt: bool) -> Vec<u32> {
+pub(super) fn emit(
+    op: Op,
+    width: u32,
+    fp16_kv: bool,
+    fp16_prompt: bool,
+    decode_rows: u32,
+) -> Vec<u32> {
     let s = Shader {
+        decode_rows,
         fp16_kv,
         fp16_prompt,
         width,
@@ -1926,8 +1951,9 @@ mod tests {
                     } else {
                         op
                     };
-                    let words = emit(op, width, half, half);
-                    assert_eq!(words, emit(op, width, half, half));
+                    let rows = if half { 4 } else { 1 };
+                    let words = emit(op, width, half, half, rows);
+                    assert_eq!(words, emit(op, width, half, half, rows));
                     if validator {
                         let mut child = Command::new("spirv-val")
                             .args(["--target-env", "vulkan1.3", "-"])
