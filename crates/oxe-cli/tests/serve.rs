@@ -50,7 +50,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200, b'{"status":"ok"}')
+            self.reply(200, b'{"status":"ok","active_backend":"fixture-backend"}')
         elif self.path == "/props":
             self.reply(200, json.dumps({"build_info": "oxe-test"}).encode())
         else:
@@ -1113,4 +1113,114 @@ fn anthropic_routes_preserve_body_and_worker_events() {
     assert!(std::fs::read_to_string(fixture.marker("tiny", ".log"))
         .unwrap()
         .contains(&body.to_string()));
+}
+
+#[test]
+fn local_control_and_use_match_ready_text_model() {
+    let fixture = Fixture::new(&[("aaa", ""), ("tiny", "")]);
+    let catalog = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        catalog.replace(
+            "[models.tiny]",
+            "[models.tiny]\nfast_alias = \"accelerated\"\nturbo_alias = \"sprint\"",
+        ),
+    )
+    .unwrap();
+    let _serve = fixture.start();
+    let base = format!("http://127.0.0.1:{}", fixture.listen);
+    let get = |route: &str| -> Value {
+        let mut r = agent()
+            .get(format!("{base}/_control/v1/{route}"))
+            .call()
+            .unwrap();
+        serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap()
+    };
+    assert_eq!(get("capabilities")["protocol"], 1);
+    assert_eq!(get("status")["state"], "Empty");
+    let catalog = get("models");
+    assert_eq!(catalog["curated"].as_array().unwrap().len(), 5);
+    for (id, mode) in [
+        ("tiny", "strict"),
+        ("accelerated", "fast"),
+        ("sprint", "turbo"),
+    ] {
+        let row = catalog["installed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        assert_eq!(row["mode"], mode);
+        assert_eq!(row["base_id"], "tiny");
+        assert_eq!(row["kind"], "text");
+    }
+    assert_eq!(chat(fixture.listen, "tiny").0, 200);
+    let status = get("status");
+    assert_eq!(status["model"], "tiny");
+    assert_eq!(status["hardware"]["active_backend"], "fixture-backend");
+    let integrations = get("integrations");
+    let launch = |tool: &str| {
+        let mut cmd = Command::new(OXE);
+        cmd.env_clear()
+            .env("PATH", &fixture.root)
+            .env("HOME", &fixture.root)
+            .env("ANTHROPIC_AUTH_TOKEN", "secret")
+            .env("ANTHROPIC_API_KEY", "secret")
+            .args(["use", tool, "--endpoint", &format!("{base}/v1")]);
+        cmd
+    };
+    for name in ["claude", "codex"] {
+        let out = launch(name).arg("--print-command").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let command = String::from_utf8(out.stdout).unwrap();
+        assert!(!command.contains("secret"));
+        assert!(command.trim().ends_with(" tiny"));
+        assert_eq!(command.trim(), integrations[name]["command"]);
+        for alias in ["accelerated", "sprint", "missing"] {
+            assert!(!launch(name)
+                .args(["--model", alias, "--print-command"])
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+    }
+    let fake = fixture.root.join("claude");
+    std::fs::write(&fake,"#!/bin/sh\necho \"$ANTHROPIC_BASE_URL $ANTHROPIC_API_KEY ${ANTHROPIC_AUTH_TOKEN-unset} $*\"\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = launch("claude").args(["--model", "aaa"]).output().unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        format!("{base} oxe-local unset --model aaa")
+    );
+    let fake = fixture.root.join("codex");
+    std::fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = launch("codex").output().unwrap();
+    let argv = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        serde_json::json!(argv.lines().collect::<Vec<_>>()),
+        integrations["codex"]["argv"]
+    );
+    assert!(!fixture.root.join(".claude").exists());
+    assert!(!fixture.root.join(".codex").exists());
+}
+
+#[test]
+fn use_fails_closed_without_local_server() {
+    let out = Command::new(OXE)
+        .env_clear()
+        .args([
+            "use",
+            "codex",
+            "--endpoint",
+            &format!("http://127.0.0.1:{}", free_port()),
+            "--print-command",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("oxe serve"));
+    assert!(out.stdout.is_empty());
 }

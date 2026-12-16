@@ -28,6 +28,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+#[path = "control.rs"]
+mod control;
+use oxe_control::jobs::{Event, Jobs};
+
 type ServeBody = BoxBody<Bytes, Infallible>;
 
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
@@ -310,7 +314,7 @@ async fn serve_listener(
         }
     };
     let result = loop {
-        let (stream, _) = tokio::select! {
+        let (stream, peer) = tokio::select! {
             result = &mut verification => break result,
             accepted = listener.accept() => match accepted { Ok(v)=>v, Err(e)=>break Err(e) },
             _ = terminate.recv() => break interrupted(),
@@ -325,7 +329,7 @@ async fn serve_listener(
             let service = service_fn(move |request| {
                 let host = host.clone();
                 let access = access.clone();
-                async move { Ok::<_, Infallible>(handle(request, host, &access).await) }
+                async move { Ok::<_, Infallible>(handle(request, host, &access, address, peer).await) }
             });
             let _ = hyper::server::conn::http1::Builder::new()
                 .serve_connection(io, service)
@@ -409,10 +413,15 @@ async fn handle(
     request: Request<Incoming>,
     host: Arc<Host>,
     access: &ClientAccess,
+    address: SocketAddr,
+    peer: SocketAddr,
 ) -> Response<ServeBody> {
     let messages = server::anthropic::is_messages(request.uri().path());
     if let Some(reply) = access.rejection(request.headers(), messages) {
         return reply;
+    }
+    if request.uri().path().starts_with("/_control/") {
+        return control::route(request, host, address, peer, !access.keys.is_empty());
     }
     match (request.method(), request.uri().path()) {
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
@@ -429,7 +438,9 @@ async fn handle(
             audio(request, host).await
         }
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
-            json_response(StatusCode::OK, host.models_body())
+            let mut catalog = host.models_body();
+            catalog["recommended"] = json!(host.recommended());
+            json_response(StatusCode::OK, catalog)
         }
         (&Method::POST, "/v1/images/generations" | "/v1/images/edits")
         | (&Method::POST, "/v1/chat/completions" | "/v1/messages" | "/v1/messages/count_tokens")
@@ -521,7 +532,7 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
             256 << 20
         };
         let mut resident = host.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        if resident.status().pid.is_some() {
+        if host.observe_lifecycle(&resident).pid.is_some() {
             host.pool.clear();
             host.clear_healthy();
             let released = host.hibernate(&resident);
@@ -540,8 +551,10 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
         {
             return Err(io::Error::other("insufficient audio headroom"));
         }
+        host.observe_lifecycle(&resident);
         drop(resident);
         *host.audio_active.lock().unwrap_or_else(|e| e.into_inner()) = Some(audio_id);
+        host.jobs.notify(Event::Status);
         server::realtime::Worker::start(
             needs_model,
             real,
@@ -1801,6 +1814,7 @@ impl Activity {
     fn new(host: &Arc<Host>, limit: usize) -> Self {
         host.active_limit.store(limit, Ordering::Release);
         host.active_requests.fetch_add(1, Ordering::AcqRel);
+        host.jobs.notify(Event::Status);
         Self(host.clone())
     }
 }
@@ -1808,6 +1822,7 @@ impl Activity {
 impl Drop for Activity {
     fn drop(&mut self) {
         self.0.active_requests.fetch_sub(1, Ordering::AcqRel);
+        self.0.jobs.notify(Event::Status);
     }
 }
 
@@ -1844,6 +1859,11 @@ impl Drop for Active {
                 if let Err(e) = image.finish_transient() {
                     eprintln!("oxe serve: image shutdown: {e}");
                 }
+                *activity
+                    .0
+                    .image_active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 drop(activity);
                 drop(lease);
             });
@@ -1922,6 +1942,8 @@ impl Drop for AudioLease {
 }
 
 struct Host {
+    jobs: Jobs,
+    image_active: Mutex<Option<String>>,
     audio_active: Mutex<Option<String>>,
     cfg: Config,
     binary: PathBuf,
@@ -1931,6 +1953,8 @@ struct Host {
     endpoints: BTreeMap<String, Endpoint>,
     _auths: Vec<ChildAuth>,
     lifecycle: Mutex<Lifecycle>,
+    last_status: Mutex<oxe_control::status::ControlStatus>,
+    active_backend: Mutex<Option<(u32, String)>>,
     gate: oxe_supervisor::lifecycle::RequestGate,
     probe: Box<dyn Probe>,
     agent: ureq::Agent,
@@ -2086,6 +2110,8 @@ impl Host {
             auths.push(auth);
         }
         Ok(Host {
+            jobs: Jobs::default(),
+            image_active: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
             waiters: Semaphore::new(cfg.max_waiters),
             cfg,
@@ -2095,6 +2121,8 @@ impl Host {
             endpoints,
             _auths: auths,
             lifecycle: Mutex::new(lifecycle),
+            last_status: Mutex::new(Self::empty_status()),
+            active_backend: Mutex::default(),
             gate,
             probe,
             agent,
@@ -2124,6 +2152,10 @@ impl Host {
     }
 
     fn clear_healthy(&self) {
+        *self
+            .active_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         *self.last_healthy.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -2136,7 +2168,7 @@ impl Host {
 
     fn health_body(&self) -> Value {
         let lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        let status = lifecycle.status();
+        let status = self.observe_lifecycle(&lifecycle);
         json!({
             "status": "ok",
             "models": self.cfg.models.len(),
@@ -2171,7 +2203,7 @@ impl Host {
         }
         // Never block a Tokio worker behind synchronous spawn or sleep.
         let guard = self.lifecycle.try_lock().ok();
-        let status = guard.as_ref().map(|l| l.status());
+        let status = guard.as_ref().map(|l| self.observe_lifecycle(l));
         let resident = status.as_ref().and_then(|s| s.model);
         let sleeping = self
             .sleeping
@@ -2240,8 +2272,15 @@ impl Host {
             })
         };
         for (id, model) in &self.cfg.models {
-            for (alias, _) in model.routes(id) {
-                data.push(row(&alias, model));
+            for (alias, mode) in model.routes(id) {
+                let mut entry = row(&alias, model);
+                let route = model.route_metadata(id, mode);
+                entry["base_id"] = json!(route.base_id);
+                entry["mode"] = json!(route.mode);
+                if route.kind != "audio" {
+                    entry["kind"] = json!(route.kind);
+                }
+                data.push(entry);
             }
         }
         json!({"object": "list", "data": data})
@@ -2249,7 +2288,7 @@ impl Host {
 
     fn hibernate(&self, lifecycle: &Lifecycle) -> Option<(u64, u64, MemorySample)> {
         use oxe_supervisor::memory::process_rss_bytes;
-        let status = lifecycle.status();
+        let status = self.observe_lifecycle(lifecycle);
         let pid = status.pid?;
         let endpoint = self.endpoints.get(status.model?)?;
         let before = process_rss_bytes(pid)?;
@@ -2313,7 +2352,7 @@ impl Host {
                 .probe
                 .host()
                 .map_err(|e| ServeError::Engine(e.to_string()))?;
-            if let Some(pid) = resident.status().pid {
+            if let Some(pid) = host.observe_lifecycle(&resident).pid {
                 projected.available_bytes = projected.available_bytes.saturating_add(
                     oxe_supervisor::memory::process_rss_bytes(pid).unwrap_or_default(),
                 );
@@ -2335,6 +2374,8 @@ impl Host {
                 .map_err(|e| ServeError::Engine(e.to_string()))?;
             let pid = host.wait_ready(&mut image, &id)?;
             let mut active = Active::new(lease, pid, activity);
+            *host.image_active.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+            host.jobs.notify(Event::Status);
             active.image = Some(image);
             Ok(active)
         })
@@ -2353,7 +2394,17 @@ impl Host {
         if let Some(result) = future.as_mut().now_or_never() {
             return result;
         }
+        // Drop the permit before publishing the new queue depth, including on disconnect.
+        struct QueueChange<'a>(&'a Jobs);
+        impl Drop for QueueChange<'_> {
+            fn drop(&mut self) {
+                self.0.notify(Event::Status);
+            }
+        }
+        let changed;
         let _ticket = self.waiters.try_acquire().map_err(|_| ServeError::Busy)?;
+        changed = QueueChange(&self.jobs);
+        changed.0.notify(Event::Status);
         future.await
     }
 
@@ -2437,7 +2488,7 @@ impl Host {
         // within HEALTH_FRESHNESS (1000 ms), skip spawn_blocking, /proc reads, and GET /health.
         {
             let lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-            let status = lifecycle.status();
+            let status = self.observe_lifecycle(&lifecycle);
             if status.state == oxe_supervisor::State::Ready && status.model == Some(id) {
                 if let Some(pid) = status.pid {
                     if self.is_freshly_healthy(pid, Instant::now()) {
@@ -2461,7 +2512,7 @@ impl Host {
         let model = self.models.get(id).cloned().ok_or(ServeError::Unknown)?;
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let already_ready = {
-            let status = lifecycle.status();
+            let status = self.observe_lifecycle(&lifecycle);
             status.state == oxe_supervisor::State::Ready && status.model == Some(id)
         };
         let host_sample = if already_ready {
@@ -2481,15 +2532,18 @@ impl Host {
         let lease = lifecycle
             .take_ready_request()
             .ok_or_else(|| ServeError::Engine("engine ready without its load lease".into()))?;
+        drop(lifecycle);
+        self.jobs.notify(Event::Status);
         self.start_ticker();
         Ok((lease, pid))
     }
 
     fn wait_ready(&self, lifecycle: &mut Lifecycle, id: &str) -> Result<u32, ServeError> {
         let pid = loop {
-            let pid = lifecycle.status().pid;
-            let current = lifecycle.status().model.map(str::to_owned);
-            let healthy = || self.health(current.as_deref());
+            let status = self.observe_lifecycle(lifecycle);
+            let pid = status.pid;
+            let current = status.model.map(str::to_owned);
+            let healthy = || self.health(current.as_deref(), pid);
             let sample = match pid {
                 Some(pid) => self.probe.child(pid),
                 None => self.probe.host(),
@@ -2497,7 +2551,7 @@ impl Host {
             // A transient memory or health read is not an engine death: keep polling and let
             // Stopped/Failed below decide. The poll still records the latest state.
             let _ = lifecycle.poll(Instant::now(), sample, healthy);
-            let status = lifecycle.status();
+            let status = self.observe_lifecycle(lifecycle);
             if status.state == oxe_supervisor::State::Ready && status.model == Some(id) {
                 break status.pid.unwrap_or(0);
             }
@@ -2548,7 +2602,7 @@ impl Host {
     /// worker thread. Clears `ticker` under the lifecycle lock before returning `Stop`.
     fn tick(&self) -> TickOutcome {
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        let status = lifecycle.status();
+        let status = self.observe_lifecycle(&lifecycle);
         if status.state == oxe_supervisor::State::Ready && self.gate.active() > 0 {
             return TickOutcome::Ready;
         }
@@ -2563,11 +2617,17 @@ impl Host {
             self.ticker.store(false, Ordering::SeqCst);
             return TickOutcome::Stop;
         }
+        let before = status.state;
+        let backend = self
+            .active_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let current = status.model.map(str::to_owned);
         let pid = status.pid;
         let mut probed_ok = false;
         let healthy = || {
-            let res = self.health(current.as_deref());
+            let res = self.health(current.as_deref(), pid);
             if matches!(res, Ok(true)) {
                 probed_ok = true;
             }
@@ -2579,8 +2639,14 @@ impl Host {
         };
         let now = Instant::now();
         let _ = lifecycle.poll(now, sample, healthy);
-        let after = lifecycle.status();
-        if after.state == oxe_supervisor::State::Ready {
+        let after = self.observe_lifecycle(&lifecycle);
+        let changed = before != after.state
+            || backend
+                != *self
+                    .active_backend
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+        let outcome = if after.state == oxe_supervisor::State::Ready {
             if probed_ok {
                 if let Some(pid) = after.pid {
                     self.record_healthy(pid, now);
@@ -2601,10 +2667,20 @@ impl Host {
             self.pool.clear();
             self.clear_healthy();
             TickOutcome::Transitioning
+        };
+        drop(lifecycle);
+        if changed {
+            self.jobs.notify(Event::Status);
         }
+        outcome
     }
 
-    fn health(&self, id: Option<&str>) -> io::Result<bool> {
+    fn health(&self, id: Option<&str>, pid: Option<u32>) -> io::Result<bool> {
+        // A failed probe cannot confirm the previously reported backend.
+        *self
+            .active_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let Some(id) = id else {
             return Ok(false);
         };
@@ -2623,7 +2699,16 @@ impl Host {
             .limit(4096)
             .read_to_string()
             .map_err(|_| io::Error::other("invalid local health reply"))?;
-        Ok(serde_json::from_str::<Value>(&text).is_ok_and(|v| v["status"] == "ok"))
+        let reply = serde_json::from_str::<Value>(&text).unwrap_or_default();
+        let ok = reply["status"] == "ok";
+        let backend = reply["active_backend"]
+            .as_str()
+            .filter(|s| ok && !s.is_empty());
+        *self
+            .active_backend
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = pid.zip(backend.map(str::to_owned));
+        Ok(ok)
     }
 
     /// SIGTERM/SIGINT teardown: stop admitting engine work, then drive the supervisor's normal
@@ -2636,7 +2721,7 @@ impl Host {
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         lifecycle.shutdown(Instant::now())?;
         loop {
-            let status = lifecycle.status();
+            let status = self.observe_lifecycle(&lifecycle);
             if status.pid.is_none()
                 && matches!(
                     status.state,
@@ -2651,8 +2736,9 @@ impl Host {
                 ));
             }
             let current = status.model.map(str::to_owned);
-            let healthy = || self.health(current.as_deref());
-            let sample = match status.pid {
+            let pid = status.pid;
+            let healthy = || self.health(current.as_deref(), pid);
+            let sample = match pid {
                 Some(pid) => self.probe.child(pid),
                 None => self.probe.host(),
             };
