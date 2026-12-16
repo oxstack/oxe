@@ -22,6 +22,7 @@ const BUDGET: usize = 8 * LIMIT;
 pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 pub enum Network {
     Local,
+    Direct(std::net::SocketAddr),
     N0,
     Relay(String),
 }
@@ -31,6 +32,10 @@ pub async fn endpoint(mode: &Network) -> Result<Endpoint> {
             .relay_mode(RelayMode::Disabled)
             .clear_ip_transports()
             .bind_addr("127.0.0.1:0")?,
+        Network::Direct(addr) => Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr(*addr)?,
         Network::N0 => Endpoint::builder(presets::N0),
         Network::Relay(url) if url.starts_with("https://") => {
             Endpoint::builder(presets::N0).relay_mode(RelayMode::custom([url.parse()?]))
@@ -41,18 +46,18 @@ pub async fn endpoint(mode: &Network) -> Result<Endpoint> {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Plan {
-    version: u8,
-    model: String,
-    tokenizer: String,
-    layers: Range<usize>,
-    context: usize,
-    strict: bool,
-    backend: String,
-    kv_layout: String,
-    dtype: String,
+    pub version: u8,
+    pub model: String,
+    pub tokenizer: String,
+    pub layers: Range<usize>,
+    pub context: usize,
+    pub strict: bool,
+    pub backend: String,
+    pub kv_layout: String,
+    pub dtype: String,
     pub codec: Codec,
-    memory_budget: usize,
-    payload_limit: usize,
+    pub memory_budget: usize,
+    pub payload_limit: usize,
 }
 impl Plan {
     pub fn new(layers: Range<usize>, codec: Codec) -> Self {
@@ -97,6 +102,9 @@ pub(crate) enum Op {
         accepted_count: usize,
     },
     Rollback,
+    Rewind {
+        valid_len: usize,
+    },
     Cancel,
     Ack {
         pos: usize,
@@ -128,6 +136,12 @@ pub(crate) async fn write(tx: &mut SendStream, h: &Header, b: &[u8]) -> Result<u
     Ok(4 + j.len() + b.len())
 }
 pub(crate) async fn read(rx: &mut RecvStream) -> Result<(Header, Vec<u8>, usize)> {
+    read_for(rx, None).await
+}
+pub(crate) async fn read_for(
+    rx: &mut RecvStream,
+    shape: Option<(usize, usize)>,
+) -> Result<(Header, Vec<u8>, usize)> {
     let mut len = [0; 4];
     rx.read_exact(&mut len).await?;
     let n = u32::from_le_bytes(len) as usize;
@@ -141,7 +155,12 @@ pub(crate) async fn read(rx: &mut RecvStream) -> Result<(Header, Vec<u8>, usize)
         PrefillChunk { tokens, width, .. }
         | VerifyBurst { tokens, width, .. }
         | Output { tokens, width, .. }
-            if (1..=CTX).contains(&tokens) && [D, V].contains(&width) =>
+            if match shape {
+                None => (1..=CTX).contains(&tokens) && [D, V].contains(&width),
+                Some((max, w)) => {
+                    (1..=max.min(CTX)).contains(&tokens) && width == w && w <= LIMIT / 4
+                }
+            } =>
         {
             zstd::zstd_safe::compress_bound(tokens * width * 4).min(LIMIT)
         }
@@ -161,9 +180,56 @@ pub async fn serve(ep: &Endpoint, peer: EndpointId, range: Range<usize>) -> Resu
     if conn.remote_id() != peer || conn.alpn() != ALPN {
         return Err("unauthorized".into());
     }
-    session(conn, range).await
+    if range.start == 0 || range.start >= range.end || range.end > L {
+        return Err("invalid range".into());
+    }
+    session(conn, &mut Stage::new(range.clone())?, range).await
 }
-async fn session(conn: Connection, range: Range<usize>) -> Result<()> {
+
+pub(crate) fn frame_rows(width: usize) -> usize {
+    (LIMIT - 8192) / (4 * width)
+}
+pub trait LayerShardBackend {
+    fn pos(&self) -> usize;
+    fn rewind(&mut self, pos: usize) -> Result<()>;
+    fn hidden(&mut self, x: Vec<f32>) -> Result<Vec<f32>>;
+}
+pub(crate) trait Worker: LayerShardBackend {
+    fn plan(&self, range: Range<usize>, codec: Codec) -> Plan;
+    fn widths(&self, end: usize) -> (usize, usize);
+    fn max_rows(&self) -> usize;
+}
+impl LayerShardBackend for Stage {
+    fn pos(&self) -> usize {
+        Stage::pos(self)
+    }
+    fn rewind(&mut self, pos: usize) -> Result<()> {
+        Stage::rewind(self, pos);
+        Ok(())
+    }
+    fn hidden(&mut self, x: Vec<f32>) -> Result<Vec<f32>> {
+        self.run(&x)
+    }
+}
+impl Worker for Stage {
+    fn plan(&self, r: Range<usize>, c: Codec) -> Plan {
+        Plan::new(r, c)
+    }
+    fn widths(&self, end: usize) -> (usize, usize) {
+        (D, if end == L { V } else { D })
+    }
+    fn max_rows(&self) -> usize {
+        CTX
+    }
+}
+pub(crate) async fn session(
+    conn: Connection,
+    stage: &mut impl Worker,
+    range: Range<usize>,
+) -> Result<()> {
+    let (input, output) = stage.widths(range.end);
+    let rows = stage.max_rows();
+    let shape = Some((rows, input));
     let (mut tx, mut rx) = timeout(DEADLINE, conn.accept_bi()).await??;
     let (mut h, _, _) = timeout(DEADLINE, read(&mut rx)).await??;
     let codec = match &h.op {
@@ -172,8 +238,7 @@ async fn session(conn: Connection, range: Range<usize>) -> Result<()> {
                 && p.codec.strict()
                 && range.start > 0
                 && range.start < range.end
-                && range.end <= L
-                && *p == Plan::new(range.clone(), p.codec) =>
+                && *p == stage.plan(range.clone(), p.codec) =>
         {
             p.codec
         }
@@ -186,13 +251,14 @@ async fn session(conn: Connection, range: Range<usize>) -> Result<()> {
             return Err("incompatible plan".into());
         }
     };
-    let mut stage = Stage::new(range.clone())?;
+    let plan = stage.plan(range.clone(), codec);
+    let context = plan.context;
     let mut committed = 0;
     let mut pending = false;
     h.op = Ready;
     write(&mut tx, &h, &[]).await?;
     loop {
-        let (next, b, _) = timeout(DEADLINE, read(&mut rx)).await??;
+        let (next, b, _) = timeout(DEADLINE, read_for(&mut rx, shape)).await??;
         if next.key() != (h.request_id, h.epoch, h.sequence + 1) {
             return Err("stale or unordered step".into());
         }
@@ -212,20 +278,43 @@ async fn session(conn: Connection, range: Range<usize>) -> Result<()> {
             } => {
                 let burst = matches!(h.op, VerifyBurst { .. });
                 if pending
-                    || width != D
+                    || width != input
+                    || tokens > rows
                     || base_pos != stage.pos()
                     || tokens == 0
-                    || tokens > CTX - base_pos
+                    || tokens > context - base_pos
                     || (burst && (tokens > 33 || committed != base_pos))
                 {
                     return Err("invalid step".into());
                 }
-                let x = codec.decode(&b, tokens * D, D)?;
+                let x = codec.decode(&b, tokens * input, input)?;
                 let t = Instant::now();
-                let y = stage.run(&x)?;
+                let y = stage.hidden(x)?;
                 let compute_ns = t.elapsed().as_nanos() as u64;
-                let width = if range.end == L { V } else { D };
-                reply = codec.encode(&y, width)?;
+                let width = output;
+                // A vocabulary row fits the existing 1 MiB frame. Split large outputs
+                // at row boundaries, retaining the identity of the originating RPC.
+                let per_frame = frame_rows(width);
+                let mut chunks = y.chunks(per_frame * width).peekable();
+                let last = loop {
+                    let chunk = chunks.next().ok_or("empty output")?;
+                    if chunks.peek().is_none() {
+                        break chunk;
+                    }
+                    let bytes = codec.encode(chunk, width)?;
+                    let part = Header {
+                        op: Output {
+                            tokens: per_frame,
+                            width,
+                            compute_ns,
+                        },
+                        payload_bytes: bytes.len(),
+                        ..h
+                    };
+                    timeout(DEADLINE, write(&mut tx, &part, &bytes)).await??;
+                };
+                let tokens = last.len() / width;
+                reply = codec.encode(last, width)?;
                 pending = burst;
                 Output {
                     tokens,
@@ -235,17 +324,23 @@ async fn session(conn: Connection, range: Range<usize>) -> Result<()> {
             }
             Commit { accepted_count } if accepted_count <= stage.pos() - committed => {
                 committed += accepted_count;
-                stage.rewind(committed);
+                stage.rewind(committed)?;
                 pending = false;
                 Ack { pos: stage.pos() }
             }
+            Rewind { valid_len } if valid_len <= committed && plan.version >= 2 => {
+                stage.rewind(valid_len)?;
+                committed = valid_len;
+                pending = false;
+                Ack { pos: valid_len }
+            }
             Rollback => {
-                stage.rewind(committed);
+                stage.rewind(committed)?;
                 pending = false;
                 Ack { pos: stage.pos() }
             }
             Cancel => {
-                stage.rewind(0);
+                stage.rewind(0)?;
                 Ack { pos: stage.pos() }
             }
             _ => return Err("unexpected opcode".into()),

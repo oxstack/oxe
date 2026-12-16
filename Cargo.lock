@@ -2661,9 +2661,11 @@ name = "oxe-mesh"
 version = "0.8.0"
 dependencies = [
  "iroh",
+ "model",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokenizer",
  "tokio",
  "zstd",
 ]

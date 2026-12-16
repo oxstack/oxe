@@ -17,7 +17,9 @@ pub struct Link {
     pub rtt_ms: u32,
     pub mbps: u32,
 }
-struct Peer {
+pub(crate) struct Peer {
+    input: usize,
+    pub activation_bytes: usize,
     conn: Connection,
     tx: SendStream,
     rx: RecvStream,
@@ -27,10 +29,40 @@ struct Peer {
     link: Link,
     codec: Codec,
     width: usize,
-    compute: f64,
+    pub compute: f64,
 }
 impl Peer {
-    async fn rpc(&mut self, op: Op, b: &[u8]) -> Result<(Op, Vec<u8>)> {
+    pub async fn prepare(
+        ep: &Endpoint,
+        addr: EndpointAddr,
+        plan: Plan,
+        link: Link,
+        input: usize,
+        width: usize,
+        identity: (u64, u64),
+    ) -> Result<Self> {
+        let conn = timeout(DEADLINE, ep.connect(addr, wire::ALPN)).await??;
+        let (tx, rx) = timeout(DEADLINE, conn.open_bi()).await??;
+        let mut peer = Peer {
+            conn,
+            tx,
+            rx,
+            id: identity.0,
+            epoch: identity.1,
+            seq: 0,
+            codec: plan.codec,
+            link,
+            width,
+            compute: 0.,
+            input,
+            activation_bytes: 0,
+        };
+        if peer.rpc(Op::Prepare(plan), &[]).await?.0 != Op::Ready {
+            return Err("prepare rejected".into());
+        }
+        Ok(peer)
+    }
+    async fn rpc(&mut self, op: Op, b: &[u8]) -> Result<(Op, Vec<f32>)> {
         timeout(DEADLINE, async {
             let h = Header {
                 request_id: self.id,
@@ -42,16 +74,49 @@ impl Peer {
             self.seq += 1;
             let start = Instant::now();
             let sent = wire::write(&mut self.tx, &h, b).await?;
-            let (r, y, overhead) = wire::read(&mut self.rx).await?;
-            if r.key() != h.key() {
-                return Err("wrong response identity".into());
-            }
+            let rows = match h.op {
+                Op::VerifyBurst { tokens, .. } | Op::PrefillChunk { tokens, .. } => tokens,
+                _ => 0,
+            };
+            let mut bytes = sent;
+            let mut y = Vec::new();
+            let mut remaining = rows;
+            let response = loop {
+                let count = remaining.min(wire::frame_rows(self.width));
+                let (r, payload, overhead) =
+                    wire::read_for(&mut self.rx, Some((count, self.width))).await?;
+                bytes += payload.len() + overhead;
+                if r.key() != h.key() {
+                    return Err("wrong response identity".into());
+                }
+                if rows == 0 {
+                    break r.op;
+                }
+                match r.op {
+                    Op::Output {
+                        tokens,
+                        width,
+                        compute_ns,
+                    } if tokens == count && width == self.width => {
+                        y.extend(self.codec.decode(&payload, count * width, width)?);
+                        remaining -= count;
+                        if remaining == 0 {
+                            break Op::Output {
+                                tokens: rows,
+                                width,
+                                compute_ns,
+                            };
+                        }
+                    }
+                    _ => return Err("bad output".into()),
+                }
+            };
             let wire = if self.link.mbps == 0 {
                 0.
             } else {
-                (sent + y.len() + overhead) as f64 * 8e-6 / self.link.mbps as f64
+                bytes as f64 * 8e-6 / self.link.mbps as f64
             };
-            let compute = match r.op {
+            let compute = match response {
                 Op::Output { compute_ns, .. } => {
                     Duration::from_nanos(compute_ns).min(start.elapsed())
                 }
@@ -62,17 +127,17 @@ impl Peer {
             if !delay.is_zero() {
                 sleep_until((start + delay + compute).into()).await
             }
-            Ok((r.op, y))
+            Ok((response, y))
         })
         .await?
     }
-    async fn control(&mut self, op: Op, pos: usize) -> Result<()> {
+    pub async fn control(&mut self, op: Op, pos: usize) -> Result<()> {
         if self.rpc(op, &[]).await?.0 != (Op::Ack { pos }) {
             return Err("missing acknowledgment".into());
         }
         Ok(())
     }
-    async fn step(
+    pub async fn step(
         &mut self,
         job: Option<(usize, Vec<f32>)>,
         verify: bool,
@@ -80,21 +145,23 @@ impl Peer {
         let Some((base_pos, x)) = job else {
             return Ok(None);
         };
-        let tokens = x.len() / D;
+        let tokens = x.len() / self.input;
         let op = if verify {
             Op::VerifyBurst {
                 tokens,
                 base_pos,
-                width: D,
+                width: self.input,
             }
         } else {
             Op::PrefillChunk {
                 tokens,
                 base_pos,
-                width: D,
+                width: self.input,
             }
         };
-        let (op, b) = self.rpc(op, &self.codec.encode(&x, D)?).await?;
+        let bytes = self.codec.encode(&x, self.input)?;
+        self.activation_bytes += bytes.len();
+        let (op, b) = self.rpc(op, &bytes).await?;
         match op {
             Op::Output {
                 tokens: n,
@@ -102,7 +169,7 @@ impl Peer {
                 compute_ns,
             } if tokens == n && width == self.width => {
                 self.compute = compute_ns as f64 / 1e6 / n as f64;
-                Ok(Some((base_pos, self.codec.decode(&b, n * width, width)?)))
+                Ok(Some((base_pos, b)))
             }
             _ => Err("bad output".into()),
         }
@@ -138,29 +205,17 @@ impl Mesh {
         let stride = L / (addrs.len() + 1);
         let mut peers = vec![];
         for (i, addr) in addrs.iter().enumerate() {
-            let conn = timeout(DEADLINE, ep.connect(addr.clone(), wire::ALPN)).await??;
-            let (tx, rx) = timeout(DEADLINE, conn.open_bi()).await??;
             let end = (i + 2) * stride;
-            let mut peer = Peer {
-                conn,
-                tx,
-                rx,
-                id,
-                epoch,
-                seq: 0,
-                codec,
+            let peer = Peer::prepare(
+                ep,
+                addr.clone(),
+                Plan::new(end - stride..end, codec),
                 link,
-                width: if end == L { V } else { D },
-                compute: 0.,
-            };
-            if peer
-                .rpc(Op::Prepare(Plan::new(end - stride..end, codec)), &[])
-                .await?
-                .0
-                != Op::Ready
-            {
-                return Err("prepare rejected".into());
-            }
+                D,
+                if end == L { V } else { D },
+                (id, epoch),
+            )
+            .await?;
             peers.push(peer);
         }
         let planner = Planner {
