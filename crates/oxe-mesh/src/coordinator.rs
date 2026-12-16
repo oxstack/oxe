@@ -28,7 +28,7 @@ pub(crate) struct Peer {
     epoch: u64,
     link: Link,
     codec: Codec,
-    width: usize,
+    pub(crate) width: usize,
     pub compute: f64,
 }
 impl Peer {

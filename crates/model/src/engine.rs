@@ -6092,13 +6092,24 @@ impl<'a> Engine<'a> {
     /// Run `tokens` at positions pos..pos+n as one batch-invariant run (every lane computes
     /// exactly what a one-token `step` at its position would). Returns the argmax per lane.
     /// The position does not move until [`Engine::commit`].
-    #[expect(clippy::needless_range_loop)]
     pub fn verify<P: Team + ?Sized>(&self, pool: &P, tokens: &[u32]) -> [u32; MAX_LANES] {
         #[cfg(feature = "f32-reference")]
         assert!(
             self.f32_reference.is_none(),
             "f32 reference uses sequential prefill/step, not quantized verify"
         );
+        self.verify_rows::<false, _>(pool, tokens, &[], None, true)
+    }
+
+    #[expect(clippy::needless_range_loop)]
+    fn verify_rows<const SHARD: bool, P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        input: &[f32],
+        blocks: Option<Range<usize>>,
+        head: bool,
+    ) -> [u32; MAX_LANES] {
         let phases = self.phases_for_pool(pool);
         let n = tokens.len();
         assert!(
@@ -6129,7 +6140,7 @@ impl<'a> Engine<'a> {
             phases,
             toks: tokens,
             pos0: pos,
-            head_mask: lanes_mask(n),
+            head_mask: if head { lanes_mask(n) } else { 0 },
             head_norm: self.plan.out_norm,
             mtp: false,
             seed: false,
@@ -6137,12 +6148,17 @@ impl<'a> Engine<'a> {
             active_lanes: AtomicUsize::new(n),
             drop_layer: AtomicUsize::new(self.plan.desc.n_layer),
             survivals: None,
-            start_at_layer: None,
-            stop_after_layer: None,
+            start_at_layer: blocks.as_ref().map(|b| b.start),
+            stop_after_layer: blocks.map(|b| b.end - 1),
             lane_offset: 0,
             exact_copy: false,
             multi_slot: None,
         };
+        if SHARD {
+            self.last_run_nthreads.store(pool.nthreads(), Relaxed);
+            pool.run_job(&|ctx| self.thread_run::<true>(ctx, &run, input));
+            return [u32::MAX; MAX_LANES];
+        }
         self.dispatch_run(pool, &run);
         self.last_verify_drop_layer
             .store(run.drop_layer.load(Relaxed), Relaxed);
@@ -6847,10 +6863,10 @@ impl<'a> Engine<'a> {
             );
         }
         self.last_run_nthreads.store(pool.nthreads(), Relaxed);
-        pool.run_job(&|ctx: &mut Ctx| self.thread_run(ctx, run));
+        pool.run_job(&|ctx: &mut Ctx| self.thread_run::<false>(ctx, run, &[]));
     }
 
-    fn thread_run(&self, ctx: &mut Ctx, run: &Run) {
+    fn thread_run<const SHARD: bool>(&self, ctx: &mut Ctx, run: &Run, input: &[f32]) {
         let tid = ctx.tid;
         // SAFETY: ThreadStates of `tid` are used only by this worker.
         let all = unsafe { &mut *self.threads[tid].get() };
@@ -6970,6 +6986,13 @@ impl<'a> Engine<'a> {
                 ) => {
                     if let Some(prev_l) = pending_moe_reduce.take() {
                         self.moe_reduce_into_xin(tss, prev_l, tid, run.lane_offset);
+                    } else if SHARD && !input.is_empty() && run.start_at_layer == Some(l) {
+                        for (ts, row) in tss
+                            .iter_mut()
+                            .zip(input.chunks_exact(self.plan.desc.n_embd))
+                        {
+                            ts.xin.copy_from_slice(row);
+                        }
                     } else {
                         for (ln, ts) in tss.iter_mut().enumerate() {
                             self.layer_entry(ts, l, run.toks[ln], ln);
@@ -14794,6 +14817,287 @@ mod w4c_oryon_tests {
                 }
             }
         }
+    }
+}
+
+/// A stage owns its packed arena. The borrowed engine cannot outlive the mapping.
+pub struct GgufWeights {
+    plan: Plan,
+    ws: WeightStore,
+    cpus: Vec<usize>,
+    range: crate::mlx::LayerRange,
+    total: usize,
+    context: usize,
+    pub header_bytes: u64,
+    pub layer_bytes: usize,
+}
+
+impl GgufWeights {
+    fn descriptor(h: &gguf::Header) -> Result<ModelDesc, String> {
+        // Bound unrolled vectors before descriptor construction, including
+        // malicious counts that do not fit the checkpoint's tensor table.
+        let arch = h.architecture().ok_or("missing GGUF architecture")?;
+        let get = |key: &str| {
+            h.get(&format!("{arch}.{key}"))
+                .and_then(gguf::Value::as_u64)
+        };
+        let blocks = get("block_count").ok_or("missing block count")?;
+        let loops = get("num_loops").unwrap_or(1);
+        if !(1..=512).contains(&blocks)
+            || !(1..=16).contains(&loops)
+            || blocks * loops > 1024
+            || !(1..=16384).contains(&get("embedding_length").unwrap_or(0))
+            || !(1..=512).contains(&get("attention.head_count").unwrap_or(0))
+            || !(1..=512).contains(&get("attention.head_count_kv").unwrap_or(1))
+        {
+            return Err("unsupported GGUF shard dimensions".into());
+        }
+        let d = ModelDesc::from_header(h)?;
+        if d.n_recurrent() != 0
+            || d.n_layer > 1024
+            || d.head_dim > 512
+            || d.n_expert > 1024
+            || d.ff_dense > 131072
+            || d.ff_exp > 131072
+            || d.ff_shexp > 131072
+        {
+            return Err("unsupported GGUF attention or FFN layout".into());
+        }
+        Ok(d)
+    }
+
+    pub fn blocks(path: &std::path::Path) -> Result<usize, String> {
+        let g = gguf::Gguf::open(path).map_err(|e| e.to_string())?;
+        Ok(Self::descriptor(&g.header)?.n_blocks)
+    }
+
+    pub fn open(
+        path: &std::path::Path,
+        range: crate::mlx::LayerRange,
+        context: usize,
+    ) -> Result<Self, String> {
+        if !cfg!(target_arch = "aarch64") {
+            return Err("GGUF CPU shards require aarch64".into());
+        }
+        let g = gguf::Gguf::open(path).map_err(|e| e.to_string())?;
+        let header_bytes = g.header.header_bytes_read;
+        let d = Self::descriptor(&g.header)?;
+        let total = d.n_blocks;
+        let capacity = validate_n_ctx(context, d.n_ctx_train)?;
+        let mut cpus = sched::online_allowed_cpus();
+        cpus.reverse();
+        cpus.truncate(8);
+        if cpus.is_empty() || !(1..=262144).contains(&d.n_vocab) {
+            return Err("unsupported shard geometry or CPU set".into());
+        }
+        let mut plan = Plan::build(&g.header, &d, cpus.len(), capacity)?;
+        let ids = range.gguf_plan(&mut plan)?;
+        WeightStore::check_supported(&plan, &g.header.tensors)?;
+        plan.check_coverage()?;
+        let mut bytes = 0usize;
+        let mut layer_bytes = 0;
+        for &id in &ids {
+            let t = &g.header.tensors[id];
+            let size = usize::try_from(t.bytes()).map_err(|_| "tensor too large")?;
+            bytes = bytes.checked_add(size).ok_or("shard size overflow")?;
+            if t.name.starts_with("blk.") {
+                layer_bytes += size;
+            }
+        }
+        let mem = ctx_mem(
+            &plan.desc,
+            capacity,
+            KvType::F16,
+            plan.desc.n_attention(),
+            16,
+            16,
+        );
+        let required = bytes
+            .checked_add(mem.total(cpus.len(), 0))
+            .ok_or("stage size overflow")?;
+        if crate::weights::mem_available_bytes()
+            .is_some_and(|n| required as u64 > n.saturating_sub(1 << 30))
+        {
+            return Err("insufficient memory for GGUF stage".into());
+        }
+        let opt = crate::weights::LoadOptions {
+            sha_from_env: false,
+            progress: false,
+            verify: crate::weights::Verify::Full,
+            ..Default::default()
+        };
+        let ws = if range.has_embed && range.has_head {
+            WeightStore::load(g, &plan, &opt)?
+        } else {
+            WeightStore::load_ids(
+                g,
+                ids,
+                range.has_embed.then_some(plan.embd),
+                &opt,
+                &format!("-mesh-{}-{}", range.start, range.end),
+            )?
+        };
+        Ok(Self {
+            plan,
+            ws,
+            cpus,
+            range,
+            context,
+            total,
+            header_bytes,
+            layer_bytes,
+        })
+    }
+
+    pub fn stage(&self) -> Result<GgufStage<'_>, String> {
+        let pool = sched::Pool::new(&self.cpus, std::time::Duration::from_micros(50))
+            .map_err(|e| e.to_string())?;
+        let engine = Engine::with_options(
+            &self.plan,
+            &self.ws,
+            EngineConfig {
+                n_ctx: self.context,
+                logits: self.range.has_head,
+                trace: false,
+                profile: false,
+            },
+            EngineOptions {
+                verify_lanes: 16,
+                kv_type: Some(KvType::F16),
+                mtp: None,
+            },
+        )?;
+        Ok(GgufStage {
+            owner: self,
+            pool,
+            engine,
+            pass: 0,
+            rows: 0,
+        })
+    }
+}
+
+pub struct GgufStage<'a> {
+    owner: &'a GgufWeights,
+    pool: sched::Pool,
+    engine: Engine<'a>,
+    pass: usize,
+    rows: usize,
+}
+
+impl GgufStage<'_> {
+    pub fn desc(&self) -> &ModelDesc {
+        &self.owner.plan.desc
+    }
+    pub fn total(&self) -> usize {
+        self.owner.total
+    }
+    pub fn weights(&self) -> &WeightStore {
+        &self.owner.ws
+    }
+    pub fn memory(&self) -> CtxMem {
+        self.engine.ctx_mem()
+    }
+    pub fn pos(&self) -> usize {
+        self.engine.pos()
+    }
+    pub fn rewind(&mut self, keep: usize) -> Result<(), String> {
+        if keep > self.pos() {
+            return Err("forward rewind".into());
+        }
+        // K is overwritten before use. Clear V through the last speculative
+        // position because tiled attention may read masked padding.
+        self.engine.zero_v(keep, self.pos() + self.rows);
+        self.engine.pos.store(keep, Relaxed);
+        self.engine.pend[2].store(0, Relaxed);
+        self.engine.kv_gen.fetch_add(1, Release);
+        self.engine.invalidate_quest_from(keep);
+        self.pass = 0;
+        self.rows = 0;
+        Ok(())
+    }
+    pub fn tokens(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        if !self.owner.range.has_embed
+            || self.pass != 0
+            || tokens.iter().any(|&id| id as usize >= self.desc().n_vocab)
+        {
+            return Err("invalid GGUF token input".into());
+        }
+        self.run(tokens, &[])
+    }
+    pub fn hidden(&mut self, input: &[f32]) -> Result<Vec<f32>, String> {
+        let ne = self.desc().n_embd;
+        let n = input.len() / ne;
+        if (self.owner.range.has_embed && self.pass == 0)
+            || n > 16
+            || n * ne != input.len()
+            || !input.iter().all(|x| x.is_finite())
+        {
+            return Err("invalid GGUF hidden input".into());
+        }
+        self.run(&[0; 16][..n], input)
+    }
+    fn run(&mut self, tokens: &[u32], input: &[f32]) -> Result<Vec<f32>, String> {
+        let n = tokens.len();
+        if !(1..=16).contains(&n)
+            || n > self.owner.context - self.pos()
+            || (self.rows != 0 && n != self.rows)
+        {
+            return Err("invalid GGUF batch".into());
+        }
+        let r = self.owner.range;
+        let full = r.has_embed && r.has_head;
+        let d = &self.owner.plan.desc;
+        let last = full || self.pass + 1 == d.num_loops;
+        let head = last && r.has_head;
+        let end = (self.pass + 1) * d.n_blocks;
+        let e = &mut self.engine;
+        if full {
+            e.verify(&self.pool, tokens);
+        } else {
+            e.verify_rows::<true, _>(&self.pool, tokens, input, Some(end - d.n_blocks..end), head);
+        }
+        let mut out = Vec::with_capacity(n * if head { d.n_vocab } else { d.n_embd });
+        if head {
+            for i in 0..n {
+                out.extend_from_slice(e.logits_lane(i));
+            }
+        } else if e.moe_fused && d.ff_shexp > 0 && !d.layer_is_dense(end - 1) {
+            // The next QKV or Head normally performs this deferred reduction.
+            // The team has joined, so only its leader needs to finish it.
+            let mut leader = std::mem::take(e.threads[0].get_mut());
+            e.moe_reduce_into_xin(&mut leader[..n], end - 1, 0, 0);
+            for lane in &leader[..n] {
+                out.extend_from_slice(&lane.xin);
+            }
+            *e.threads[0].get_mut() = leader;
+        } else {
+            for i in 0..n {
+                // SAFETY: dispatch joined, n <= verify lanes, x2 has n_embd elements per lane.
+                let row = unsafe { e.scratch.x2.at(i, 0..d.n_embd) };
+                if r.has_head && d.inter_loop_norm_after(end - 1) {
+                    let start = out.len();
+                    out.resize(start + d.n_embd, 0.);
+                    ops::rms_norm_mul(
+                        row,
+                        e.w(e.plan.out_norm).f32_slice(),
+                        &mut out[start..],
+                        d.rms_eps,
+                    );
+                } else {
+                    out.extend_from_slice(row);
+                }
+            }
+        }
+        if last {
+            e.commit(n);
+            self.pass = 0;
+            self.rows = 0;
+        } else {
+            self.pass += 1;
+            self.rows = n;
+        }
+        Ok(out)
     }
 }
 
