@@ -3498,6 +3498,11 @@ impl Qwen4Engine {
         };
         // Admission compares the tail of the identity with the live shard
         // metadata on wake, so the backend tag belongs before all shards.
+        let prefix = if std::env::var("OXE_GDN_WY_CHUNK").as_deref() == Ok("32") {
+            format!("{prefix} wy=32")
+        } else {
+            prefix
+        };
         let state_id = weights
             .files
             .iter()
