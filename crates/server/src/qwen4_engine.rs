@@ -7001,6 +7001,35 @@ mod tests {
     }
 
     #[test]
+    fn sampled_copy_reuses_only_live_target_rows() {
+        let mut path = [-1; 4];
+        let mut draws = Vec::new();
+        let len = walk_sampled(
+            &[10, 11, 12, 13],
+            &[-1, 0, 0, 2],
+            3,
+            &[0., 1., 2., 3.],
+            1,
+            &mut |lane, row, point| {
+                assert_eq!(row, &[lane as f32]);
+                if lane == 0 {
+                    assert_eq!(point, Some(11));
+                    12 // residual draw matches a sibling
+                } else {
+                    assert_eq!(lane, 2);
+                    assert_eq!(point, None); // lane 3 was dropped
+                    13
+                }
+            },
+            &mut path,
+            &mut draws,
+        )
+        .unwrap();
+        assert_eq!(&path[..len], &[0, 2]);
+        assert_eq!(draws, [12, 13]);
+    }
+
+    #[test]
     fn native_sam_follows_committed_history() {
         let mut lookup = PromptLookup::new();
         let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3];

@@ -10511,11 +10511,6 @@ mod mid_verify_tests {
         assert_eq!(exp.warm_progress(), (n_layers, n_layers));
         assert_eq!(exp.warm_step(16), WarmStepStatus::Yielded);
         drop(request);
-        exp.release_pages();
-        assert_eq!(exp.warm_progress(), (0, n_layers));
-        let request = exp.pause_for_resident_prefill().unwrap();
-        assert_eq!(exp.warm_progress(), (n_layers, n_layers));
-
         // 3. Verify warm_hint_list() reports seeded hot LFU experts and loaded bytes match sidecar!
         let hints = exp.warm_hint_list();
         assert!(hints.contains(&(0, 42)));
@@ -10533,6 +10528,13 @@ mod mid_verify_tests {
                 }
             }
         }
+
+        // Idle eviction parks the worker with done=true, but a new request
+        // must still reestablish residency without waiting on that worker.
+        exp.release_pages();
+        assert_eq!(exp.warm_progress(), (0, n_layers));
+        let request = exp.pause_for_resident_prefill().unwrap();
+        assert_eq!(exp.warm_progress(), (n_layers, n_layers));
 
         drop(request);
         drop(exp);
