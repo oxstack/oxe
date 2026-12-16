@@ -2646,6 +2646,85 @@ mod attn_device_tests {
         raw
     }
 
+    // The second Nanbeige edit microbatch has 524 live rows padded to 17 HMX
+    // tiles. Keep the three gate/up and three down projections in one RPC,
+    // as in NpuCtx::swiglu_down_inner. A stale weight group can be finite.
+    #[test]
+    #[ignore = "requires an attended v73 CDSP and the candidate skeleton"]
+    fn nanbeige_q6k_replay_is_bit_exact() {
+        use crate::{BatchArgs, BatchCmd, GemmArgs, GF_Q6K, GF_SWIGLU, GF_YCOL};
+
+        const T: usize = 544;
+        const K: usize = 3072;
+        const FF: usize = 3584;
+        let mut dev = Device::open(1).unwrap();
+        let mut seed = 0x7212;
+        let x = dev.alloc(0, T * K * 2).unwrap();
+        let y = dev.alloc(0, 3 * T * (K + FF) * 2).unwrap();
+        let cmd = dev.alloc(0, 4096).unwrap();
+        let input: Vec<_> = (0..T * K)
+            .map(|_| f32_to_f16(rand_f(&mut seed, 0.01)))
+            .collect();
+        write_u16_buf(&x, 0, &input);
+        let mut commands = Vec::new();
+        for (k, o, flags) in [(K, 2 * FF, GF_SWIGLU), (FF, K, GF_YCOL)] {
+            let raw = build_q6k_8x8_bytes_only(o, k, &mut seed);
+            let weights: Vec<_> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect();
+            let w = dev.alloc(0, round_4k(raw.len())).unwrap();
+            write_u16_buf(&w, 0, &weights);
+            for chunk in 0..3 {
+                let mid = ((3 * K + chunk * FF) * T * 2) as u32;
+                let gate = flags == GF_SWIGLU;
+                let g = BatchCmd::gemm(&GemmArgs {
+                    x_slot: if gate { x.slot } else { y.slot },
+                    x_off: if gate { 0 } else { mid },
+                    w_slot: w.slot,
+                    y_slot: y.slot,
+                    y_off: if gate {
+                        mid
+                    } else {
+                        (chunk * K * T * 2) as u32
+                    },
+                    t: T as u32,
+                    k: k as u32,
+                    o: o as u32,
+                    flags: GF_Q6K | flags,
+                    c: 4,
+                    ..Default::default()
+                });
+                for word in [g.op, g.ver].into_iter().chain(g.a) {
+                    commands.extend([word as u16, (word >> 16) as u16]);
+                }
+            }
+        }
+        write_u16_buf(&cmd, 0, &commands);
+        let args = BatchArgs {
+            cmd_slot: cmd.slot,
+            cmd_off: 0,
+            count: 6,
+            flags: 0,
+        };
+        dev.batch(0, &args).unwrap();
+        let expected = read_u16_buf(&y, 0, 3 * T * (K + FF));
+        assert!(expected.iter().all(|v| v & 0x7c00 != 0x7c00));
+        for pass in 1..=2048 {
+            dev.batch(0, &args).unwrap();
+            let got = read_u16_buf(&y, 0, expected.len());
+            if let Some(i) = got.iter().zip(&expected).position(|(a, b)| a != b) {
+                panic!(
+                    "Q6_K replay {pass} changed word {i} from {} to {}",
+                    expected[i], got[i]
+                );
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     #[expect(clippy::chunks_exact_to_as_chunks)]
