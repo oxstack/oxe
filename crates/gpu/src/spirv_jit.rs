@@ -1,4 +1,4 @@
-//! Direct SPIR-V 1.6 compute emitter. IDs below 49 are the fixed module ABI.
+//! Direct SPIR-V 1.6 compute emitter. IDs below 52 are the fixed module ABI.
 //! All offsets inside the scratch arena count binary32 elements.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -146,6 +146,7 @@ enum Spv {
     ConvertFToU = 109,
     ConvertSToF = 111,
     ConvertUToF = 112,
+    FConvert = 115,
     Bitcast = 124,
     QuantizeToF16 = 116,
     FNegate = 127,
@@ -181,6 +182,8 @@ fn inst(dst: &mut Vec<u32>, op: Spv, args: &[u32]) {
     dst.extend_from_slice(args);
 }
 struct Shader {
+    fp16_kv: bool,
+    fp16_prompt: bool,
     width: u32,
     next: Cell<Id>,
     constants: RefCell<HashMap<(Id, u32), Id>>,
@@ -358,6 +361,15 @@ impl Shader {
             self.float(self.val(Spv::BitwiseXor, U, &[x, self.u(128)])),
             self.f(128.),
         )
+    }
+    // Logical addresses stay in scalar units even when a word holds two halves.
+    fn cache(&self, i: Id) -> Id {
+        let x = self.read(KV, if self.fp16_kv { self.div(i, 2) } else { i });
+        if !self.fp16_kv {
+            return x;
+        }
+        let h = self.val(Spv::ExtInst, 6, &[1, 62, self.val(Spv::Bitcast, U, &[x])]);
+        self.val(Spv::VectorExtractDynamic, F, &[h, self.rem(i, 2)])
     }
     fn half(&self, b: Id, p: Id) -> Id {
         let h = self.val(Spv::ExtInst, 6, &[1, 62, self.read(b, self.div(p, 4))]);
@@ -705,6 +717,14 @@ impl Shader {
                     }
                     barrier();
                     for h in [0, 8, 16, 24] {
+                        // Convert loaded register fragments, preserving the driver-defined lane mapping.
+                        let convert = |id, x| {
+                            if self.fp16_prompt {
+                                self.val(Spv::FConvert, id, &[x])
+                            } else {
+                                x
+                            }
+                        };
                         let a: Vec<_> = (0..tile / 8)
                             .map(|m| {
                                 let base = self.add(self.times(self.plus(first, m * 8), k), c);
@@ -718,6 +738,7 @@ impl Shader {
                                     ],
                                 )
                             })
+                            .map(|x| convert(50, x))
                             .collect();
                         for j in 0..2 {
                             let b = self.val(
@@ -725,6 +746,7 @@ impl Shader {
                                 41,
                                 &[shared(self.u(j * 288 + h)), self.u(1), self.u(36)],
                             );
+                            let b = convert(51, b);
                             for (m, &x) in a.iter().enumerate() {
                                 let slot = &mut acc[(g * count + j) as usize + m * 2];
                                 *slot = self.val(Spv::MatrixMulAdd, 42, &[x, b, *slot]);
@@ -1111,19 +1133,45 @@ impl Shader {
                 self.emit(Spv::BranchConditional, &[test, yes, end]);
                 self.label(yes);
                 let ki = pair(head, kv);
-                for (i, v) in ki.into_iter().zip(rotate(K, ki)) {
-                    let offset = self.add(
-                        self.push(2),
-                        self.add(self.times(pos, kv * 128), self.rem(i, kv * 128)),
+                let rotated = rotate(K, ki);
+                if self.fp16_kv {
+                    // Packed Nanbeige uses adjacent RoPE pairs. One invocation owns both halves.
+                    assert!(!neox);
+                    let offset = self.div(
+                        self.add(
+                            self.push(2),
+                            self.add(self.times(pos, kv * 128), self.rem(ki[0], kv * 128)),
+                        ),
+                        2,
                     );
-                    self.emit(Spv::Store, &[self.ptr(KV, offset), v]);
-                    self.emit(
-                        Spv::Store,
-                        &[
-                            self.ptr(KV, self.plus(offset, CTX * kv * 128)),
-                            self.get(V, i),
-                        ],
-                    );
+                    for (plane, values) in
+                        [(0, rotated), (CTX * kv * 64, ki.map(|i| self.get(V, i)))]
+                    {
+                        let pair = self.val(Spv::CompositeConstruct, 6, &values);
+                        let word = self.val(Spv::ExtInst, U, &[1, 58, pair]);
+                        self.emit(
+                            Spv::Store,
+                            &[
+                                self.ptr(KV, self.plus(offset, plane)),
+                                self.val(Spv::Bitcast, F, &[word]),
+                            ],
+                        );
+                    }
+                } else {
+                    for (i, v) in ki.into_iter().zip(rotated) {
+                        let offset = self.add(
+                            self.push(2),
+                            self.add(self.times(pos, kv * 128), self.rem(i, kv * 128)),
+                        );
+                        self.emit(Spv::Store, &[self.ptr(KV, offset), v]);
+                        self.emit(
+                            Spv::Store,
+                            &[
+                                self.ptr(KV, self.plus(offset, CTX * kv * 128)),
+                                self.get(V, i),
+                            ],
+                        );
+                    }
                 }
                 self.emit(Spv::Branch, &[end]);
                 self.label(end);
@@ -1177,7 +1225,7 @@ impl Shader {
                         Spv::Store,
                         &[self.ptr(W, ki), {
                             let a = self.read(KV, k);
-                            let b = self.read(KV, self.plus(k, 1));
+                            let b = self.cache(self.plus(k, 1));
                             if j == 0 {
                                 pack(a, b)
                             } else {
@@ -1200,7 +1248,7 @@ impl Shader {
                         Spv::Store,
                         &[
                             self.ptr(W, vi),
-                            pack(self.read(KV, v), second(self.read(KV, self.plus(v, 256)))),
+                            pack(self.read(KV, v), second(self.cache(self.plus(v, 256)))),
                         ],
                     );
                 }
@@ -1316,7 +1364,7 @@ impl Shader {
                     });
                     let load = |offset| {
                         bases.map(|base| {
-                            [0, 32, 64, 96].map(|j| self.read(KV, self.plus(base, offset + j)))
+                            [0, 32, 64, 96].map(|j| self.cache(self.plus(base, offset + j)))
                         })
                     };
                     let keys = load(0);
@@ -1382,7 +1430,7 @@ impl Shader {
                     let base = self.add(kv0, self.times(p, kv * 128));
                     let mut dot = self.f(0.);
                     for (&j, &x) in indices.iter().zip(&q) {
-                        dot = self.sum(dot, self.mul(x, self.read(KV, self.plus(base, j))));
+                        dot = self.sum(dot, self.mul(x, self.cache(self.plus(base, j))));
                     }
                     let score = self.mul(self.reduce(dot), self.f(1. / 128f32.sqrt()));
                     let m = self.val(Spv::ExtInst, F, &[1, 40, score, acc[0]]);
@@ -1392,7 +1440,7 @@ impl Shader {
                     for (&j, &prev) in indices.iter().zip(&acc[2..]) {
                         a.push(self.sum(
                             self.mul(prev, scale),
-                            self.mul(prob, self.read(KV, self.plus(base, CTX * kv * 128 + j))),
+                            self.mul(prob, self.cache(self.plus(base, CTX * kv * 128 + j))),
                         ));
                     }
                     a
@@ -1521,10 +1569,12 @@ impl Shader {
     }
 }
 
-pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
+pub(super) fn emit(op: Op, width: u32, fp16_kv: bool, fp16_prompt: bool) -> Vec<u32> {
     let s = Shader {
+        fp16_kv,
+        fp16_prompt,
         width,
-        next: Cell::new(49),
+        next: Cell::new(52),
         constants: RefCell::default(),
         body: RefCell::default(),
         block: Cell::new(31),
@@ -1558,6 +1608,9 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
         e(Spv::Capability, &[capability]);
     }
     if coop {
+        if fp16_prompt {
+            e(Spv::Capability, &[9]);
+        }
         e(Spv::Capability, &[6022]);
         e(Spv::Capability, &[5345]);
         let name: Vec<_> = b"SPV_KHR_cooperative_matrix\0\0"
@@ -1673,6 +1726,12 @@ pub(super) fn emit(op: Op, width: u32) -> Vec<u32> {
         e(Spv::Constant, &[ty, id, value]);
     }
     if coop {
+        if fp16_prompt {
+            e(Spv::TypeFloat, &[49, 16]);
+            for (id, usage) in [(50, zero), (51, one)] {
+                e(Spv::TypeMatrix, &[id, 49, scope, eight, eight, usage]);
+            }
+        }
         for (id, usage) in [(40, zero), (41, one), (42, two)] {
             e(Spv::TypeMatrix, &[id, F, scope, eight, eight, usage]);
         }
@@ -1856,26 +1915,38 @@ mod tests {
                     cooperative: false,
                 }))
             {
-                let words = emit(op, width);
-                assert_eq!(words, emit(op, width));
-                if validator {
-                    let mut child = Command::new("spirv-val")
-                        .args(["--target-env", "vulkan1.3", "-"])
-                        .stdin(Stdio::piped())
-                        .spawn()
-                        .unwrap();
-                    child
-                        .stdin
-                        .take()
-                        .unwrap()
-                        .write_all(
-                            &words
-                                .into_iter()
-                                .flat_map(u32::to_le_bytes)
-                                .collect::<Vec<_>>(),
-                        )
-                        .unwrap();
-                    assert!(child.wait().unwrap().success(), "{op:?}");
+                for half in [false, true] {
+                    let op = if half && matches!(op, Op::Rope { .. }) {
+                        Op::Rope {
+                            heads: 48,
+                            kv: 8,
+                            base: 120e6f32.to_bits(),
+                            neox: false,
+                        }
+                    } else {
+                        op
+                    };
+                    let words = emit(op, width, half, half);
+                    assert_eq!(words, emit(op, width, half, half));
+                    if validator {
+                        let mut child = Command::new("spirv-val")
+                            .args(["--target-env", "vulkan1.3", "-"])
+                            .stdin(Stdio::piped())
+                            .spawn()
+                            .unwrap();
+                        child
+                            .stdin
+                            .take()
+                            .unwrap()
+                            .write_all(
+                                &words
+                                    .into_iter()
+                                    .flat_map(u32::to_le_bytes)
+                                    .collect::<Vec<_>>(),
+                            )
+                            .unwrap();
+                        assert!(child.wait().unwrap().success(), "{op:?}");
+                    }
                 }
             }
         }

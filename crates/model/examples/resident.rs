@@ -245,11 +245,271 @@ fn proof(path: &Path, prompt: &[u32]) -> Result<()> {
     Ok(())
 }
 
+/// Replay the single-user, thinking-disabled Wave 5 requests with Nanbeige's
+/// native chat framing. Supply workspace_sam.rs from v0.5.18 as the source.
+fn wave(path: &Path, draft_path: &Path, source: &Path, half: bool) -> Result<()> {
+    use model::dflash::SuffixAutomaton;
+    use oxe_gpu::resident::{PackedOptions, Resident};
+    use serde_json::json;
+    let source = std::fs::read_to_string(source)?;
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.json"
+    ))?;
+    let tok = tokenizer::Tokenizer::from_gguf(path)?;
+    let mut cases = vec![];
+    for (case, n) in [
+        ("prefill2k", 2414),
+        ("prose", 54),
+        ("code", 65),
+        ("edit", 1066),
+    ] {
+        let t = &manifest["prompts"][case];
+        let slice = source
+            .chars()
+            .take(t["slice_chars"].as_u64().unwrap() as usize)
+            .collect::<String>();
+        let content = t["template"].as_str().unwrap().replace("{slice}", &slice);
+        if format!("{:x}", Sha256::digest(content.as_bytes())) != t["sha256"] {
+            return Err("Wave 5 prompt digest mismatch".into());
+        }
+        let text=format!("<|im_start|>system\n你是南北阁，一款由BOSS直聘自主研发并训练的专业大语言模型。<|im_end|>\n<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let ids = tok.encode(&text, false, true);
+        let limit = t["max_tokens"].as_u64().unwrap() as usize;
+        if ids.len() != n || !(2..=2560 - n).contains(&limit) {
+            return Err(format!("{case}: {} prompt IDs, expected {n}", ids.len()).into());
+        }
+        cases.push((case, ids, limit));
+    }
+    use kernels_sys::QType;
+    use model::dflash::DFlash2Model;
+    let eog = tok.eog_tokens().to_vec();
+    drop(tok);
+    let file = gguf::Gguf::open(path)?;
+    let t = file
+        .header
+        .tensor("token_embd.weight")
+        .ok_or("missing embedding")?;
+    if file.header.architecture() != Some("nanbeige") || t.shape != [3072, 166144] {
+        return Err("expected Nanbeige".into());
+    }
+    let ty = match t.ty.0 {
+        8 => QType::Q8_0,
+        14 => QType::Q6K,
+        12 => QType::Q4K,
+        _ => return Err("unsupported embedding".into()),
+    };
+    let data = file.tensor_data(t);
+    let embed = |id: u32, out: &mut [f32]| -> std::result::Result<(), String> {
+        if id >= 166144 || out.len() != 3072 {
+            return Err("invalid embedding".into());
+        }
+        let bytes = ty.row_bytes(3072);
+        let start = id as usize * bytes;
+        kernels_sys::dequantize_row(
+            ty,
+            data.get(start..start + bytes).ok_or("short embedding")?,
+            out,
+        );
+        Ok(())
+    };
+    let pool =
+        sched::Pool::new(&[7, 6, 5, 4], Duration::from_micros(50)).map_err(|e| e.to_string())?;
+    let mut draft = DFlash2Model::load_with_ctx(
+        draft_path,
+        path,
+        44,
+        3072,
+        166144,
+        Some(2560),
+        4,
+        false,
+        embed,
+    )?;
+    if !matches!(draft.vocab_mode,model::dflash::DFlash2Vocab::Static(n) if n<166144) {
+        return Err("the resident experiment requires the hot vocabulary draft head".into());
+    }
+    if draft.cfg.tap_hc_mixed || draft.tap_dim() != draft.cfg.tap_layers.len() * 3072 {
+        return Err("unsupported draft taps".into());
+    }
+    let budget = model::weights::mem_available_bytes()
+        .ok_or("memory budget unavailable")?
+        .saturating_sub(1536 << 20);
+    let mut gpu = Resident::packed_with(
+        &file,
+        budget,
+        PackedOptions {
+            fp16_kv: true,
+            fp16_prompt: half,
+        },
+    )?;
+    gpu.tap_layers(&draft.cfg.tap_layers)?;
+    let mut embedding = vec![0.; 3072];
+    // Exercise every width with identical forced histories, including a
+    // changed future suffix. Truncation must mask all earlier surplus writes.
+    let probe: Vec<_> = (1024..1280).collect();
+    gpu.forward(&probe, false)?;
+    let forced = &probe[..8];
+    let mut oracle = vec![];
+    for &id in forced {
+        oracle.extend(gpu.greedy(&[id])?);
+    }
+    for width in 2..=8 {
+        gpu.truncate(256);
+        let rows = gpu.greedy(&forced[..width])?;
+        if !rows
+            .iter()
+            .zip(&oracle)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+        {
+            return Err(format!("forced history mismatch at {width}").into());
+        }
+        gpu.truncate(256);
+        let mut changed = forced[..width].to_vec();
+        changed[width - 1] += 1;
+        if !gpu.greedy(&changed)?[..(width - 1) * 166144]
+            .iter()
+            .zip(&oracle)
+            .all(|(x, y)| x.to_bits() == y.to_bits())
+        {
+            return Err("future input changed causal prefix".into());
+        }
+    }
+    for pass in 1..=3 {
+        gpu.truncate(0);
+        let start = Instant::now();
+        let row = gpu.forward(&probe, false)?;
+        println!(
+            "{}",
+            json!({"probe":256,"pass":pass,"fp16_prompt":half,"pp":256./start.elapsed().as_secs_f64(),"first":best(&row),"forced_widths":7,"gpu_bytes":gpu.stats().4})
+        );
+    }
+    if half {
+        return Ok(());
+    }
+    for pass in 1..=3 {
+        for &(case, ref prompt, limit) in &cases {
+            let mut reference = None;
+            for spec in [false, true] {
+                gpu.truncate(0);
+                draft.reset();
+                let now = Instant::now();
+                let mut first = vec![];
+                for (i, chunk) in prompt.chunks(512).enumerate() {
+                    first = gpu.forward(chunk, false)?;
+                    if spec {
+                        draft.push_target_features(&pool, gpu.taps(), i * 512, chunk.len());
+                    }
+                }
+                let pp = prompt.len() as f64 / now.elapsed().as_secs_f64();
+                for warm in [false, true] {
+                    if warm && case != "edit" {
+                        break;
+                    }
+                    let mut pos = prompt.len();
+                    gpu.truncate(pos as u32);
+                    if warm && spec {
+                        draft.rewind(pos);
+                    }
+                    let mut anchor = best(&first);
+                    let mut ids = vec![anchor];
+                    let mut digest = Sha256::new();
+                    let mut record = |row: &[f32]| {
+                        for x in row {
+                            digest.update(x.to_le_bytes());
+                        }
+                    };
+                    record(&first);
+                    let mut sam = SuffixAutomaton::new();
+                    if spec {
+                        sam.extend_slice(prompt);
+                        draft.observe_tokens(prompt);
+                        draft.observe_tokens(&ids);
+                    }
+                    let mut hist = [0usize; 8];
+                    let mut copies = 0;
+                    let start = Instant::now();
+                    while ids.len() < limit && !eog.contains(&anchor) {
+                        let cap = 7.min(2560 - pos - 1).min(limit - ids.len() - 1);
+                        let mut proposal = vec![];
+                        if spec && cap > 0 {
+                            if cap >= 2 && sam.try_draft(anchor, 6, 2, cap, &mut proposal) {
+                                copies += 1;
+                            } else {
+                                embed(anchor, &mut embedding)?;
+                                let d =
+                                    draft.draft_block(&pool, anchor, &embedding, pos, cap, None);
+                                proposal.clear();
+                                proposal.extend_from_slice(&d.tokens[..d.len.min(cap)]);
+                            }
+                        }
+                        let mut block = vec![anchor];
+                        block.extend(proposal.into_iter().take(cap));
+                        let logits = gpu.greedy(&block)?;
+                        let mut committed = 0;
+                        for row in logits.chunks_exact(166144) {
+                            anchor = best(row);
+                            record(row);
+                            ids.push(anchor);
+                            committed += 1;
+                            if eog.contains(&anchor) || block.get(committed) != Some(&anchor) {
+                                break;
+                            }
+                        }
+                        // Only consumed inputs enter the histories. The last winner is pending.
+                        gpu.truncate((pos + committed) as u32);
+                        if spec {
+                            draft.push_target_features(
+                                &pool,
+                                &gpu.taps()[..committed * draft.tap_dim()],
+                                pos,
+                                committed,
+                            );
+                            sam.extend_slice(&block[..committed]);
+                            draft.observe_tokens(&ids[ids.len() - committed..]);
+                        }
+                        pos += committed;
+                        hist[committed - 1] += 1;
+                    }
+                    let tg = (ids.len() - 1) as f64 / start.elapsed().as_secs_f64();
+                    let hashes = (hash(&ids), format!("{:x}", digest.finalize()));
+                    let name = if warm {
+                        "edit_warm"
+                    } else if case == "edit" {
+                        "edit_cold"
+                    } else {
+                        case
+                    };
+                    println!(
+                        "{}",
+                        json!({"pass":pass,"case":name,"spec":spec,"n":prompt.len(),"out":ids.len(),"pp":(!warm).then_some(pp),"tg":tg,"ids":hashes.0,"logits":hashes.1,"hist":hist,"sam":copies})
+                    );
+                    if let Some(expected) = &reference {
+                        if expected != &hashes {
+                            return Err(format!("parity failure: {name}").into());
+                        }
+                    } else {
+                        reference = Some(hashes);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let path = Path::new(args.get(1).ok_or(
         "expected GGUF [prompt length] [decode steps] [gpu|warm-cpu] [packed|compact|stream] [profile] [q8-act] [q8-attn] or GGUF N STEPS dflash2 DRAFT",
     )?);
+    if args.len() == 5 && matches!(args[2].as_str(), "packed-spec" | "packed-half") {
+        return wave(
+            path,
+            Path::new(&args[3]),
+            Path::new(&args[4]),
+            args[2] == "packed-half",
+        );
+    }
     let n = args.get(2).map_or(Ok(64), |v| v.parse::<usize>())?;
     let steps = args.get(3).map_or(Ok(64), |v| v.parse::<usize>())?;
     if !(1..=2560).contains(&n) || steps > 256 || steps + n > 2560 {
