@@ -2,6 +2,7 @@
 pub mod adaptive;
 pub mod codec;
 pub mod coordinator;
+pub mod planner;
 pub mod real;
 pub mod stage;
 pub mod wire;
