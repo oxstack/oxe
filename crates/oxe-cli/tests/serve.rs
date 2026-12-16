@@ -50,7 +50,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200, b'{"status":"ok"}')
+            self.reply(200, b'{"status":"ok","active_backend":"fixture-backend"}')
         elif self.path == "/props":
             self.reply(200, json.dumps({"build_info": "oxe-test"}).encode())
         else:
@@ -1118,6 +1118,15 @@ fn anthropic_routes_preserve_body_and_worker_events() {
 #[test]
 fn local_control_and_use_match_ready_text_model() {
     let fixture = Fixture::new(&[("aaa", ""), ("tiny", "")]);
+    let catalog = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        catalog.replace(
+            "[models.tiny]",
+            "[models.tiny]\nfast_alias = \"accelerated\"\nturbo_alias = \"sprint\"",
+        ),
+    )
+    .unwrap();
     let _serve = fixture.start();
     let base = format!("http://127.0.0.1:{}", fixture.listen);
     let get = |route: &str| -> Value {
@@ -1129,11 +1138,27 @@ fn local_control_and_use_match_ready_text_model() {
     };
     assert_eq!(get("capabilities")["protocol"], 1);
     assert_eq!(get("status")["state"], "Empty");
-    assert_eq!(get("models")["curated"].as_array().unwrap().len(), 5);
+    let catalog = get("models");
+    assert_eq!(catalog["curated"].as_array().unwrap().len(), 5);
+    for (id, mode) in [
+        ("tiny", "strict"),
+        ("accelerated", "fast"),
+        ("sprint", "turbo"),
+    ] {
+        let row = catalog["installed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap();
+        assert_eq!(row["mode"], mode);
+        assert_eq!(row["base_id"], "tiny");
+        assert_eq!(row["kind"], "text");
+    }
     assert_eq!(chat(fixture.listen, "tiny").0, 200);
     let status = get("status");
     assert_eq!(status["model"], "tiny");
-    assert_eq!(status["hardware"]["active_backend"], "stub");
+    assert_eq!(status["hardware"]["active_backend"], "fixture-backend");
     let integrations = get("integrations");
     let launch = |tool: &str| {
         let mut cmd = Command::new(OXE);
@@ -1152,12 +1177,14 @@ fn local_control_and_use_match_ready_text_model() {
         assert!(!command.contains("secret"));
         assert!(command.trim().ends_with(" tiny"));
         assert_eq!(command.trim(), integrations[name]["command"]);
-        assert!(!launch(name)
-            .args(["--model", "missing"])
-            .output()
-            .unwrap()
-            .status
-            .success());
+        for alias in ["accelerated", "sprint", "missing"] {
+            assert!(!launch(name)
+                .args(["--model", alias, "--print-command"])
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
     }
     let fake = fixture.root.join("claude");
     std::fs::write(&fake,"#!/bin/sh\necho \"$ANTHROPIC_BASE_URL $ANTHROPIC_API_KEY ${ANTHROPIC_AUTH_TOKEN-unset} $*\"\n").unwrap();

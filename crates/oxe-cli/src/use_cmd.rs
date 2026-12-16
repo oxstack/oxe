@@ -1,4 +1,6 @@
+use oxe_control::catalog::ModelRoute;
 use oxe_control::launch::{endpoint, select, Integration};
+use serde::Deserialize;
 use serde_json::Value;
 use std::os::unix::process::CommandExt;
 use std::time::Duration;
@@ -59,7 +61,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let text: Vec<_> = rows
         .iter()
         .filter(|r| {
-            matches!(r["kind"].as_str(), None | Some("text"))
+            ModelRoute::deserialize(*r).is_ok_and(|route| route.strict_text())
                 && r.get("oxe_hints").is_none()
                 && r["owned_by"].as_str().is_none_or(|v| v == "local")
         })

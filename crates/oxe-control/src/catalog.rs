@@ -1,5 +1,19 @@
 use crate::admission::Estimate;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// Metadata for an installed public route. Aliases are arbitrary user IDs.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ModelRoute<'a> {
+    pub base_id: &'a str,
+    pub mode: &'a str,
+    pub kind: &'a str,
+}
+
+impl ModelRoute<'_> {
+    pub fn strict_text(&self) -> bool {
+        !self.base_id.is_empty() && self.mode == "strict" && self.kind == "text"
+    }
+}
 
 #[derive(Debug, Serialize)]
 pub struct Cartridge {

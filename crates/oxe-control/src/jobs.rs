@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     io::{self, Read, Write},
     sync::{Mutex, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
 
@@ -44,7 +44,21 @@ pub enum Event {
 #[derive(Default)]
 struct Registry {
     next: u64,
+    last_progress: Option<Instant>,
     jobs: VecDeque<DownloadJob>,
+}
+
+impl Registry {
+    fn progress_due(&mut self, now: Instant) -> bool {
+        if self
+            .last_progress
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(125))
+        {
+            return false;
+        }
+        self.last_progress = Some(now);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -97,12 +111,21 @@ impl Jobs {
     }
     fn update(&self, id: u64, change: impl FnOnce(&mut DownloadJob) -> bool) -> bool {
         let mut r = self.registry.lock().unwrap();
-        let changed = r.jobs.iter_mut().find(|j| j.id == id).is_some_and(change);
-        drop(r);
-        if changed {
-            self.notify(Event::Jobs);
+        let Some(job) = r.jobs.iter_mut().find(|j| j.id == id) else {
+            return false;
+        };
+        let before = job.state;
+        if !change(job) {
+            return false;
         }
-        changed
+        // Every Jobs event carries the whole registry. Coalesce byte updates
+        // across concurrent pulls, but never delay a state transition.
+        if before == job.state && job.state == Running && !r.progress_due(Instant::now()) {
+            return true;
+        }
+        drop(r);
+        self.notify(Event::Jobs);
+        true
     }
     pub fn cancel(&self, id: u64) -> bool {
         self.stop(id, Cancelled)
@@ -236,6 +259,53 @@ mod tests {
         assert!(jobs.enqueue("new", None).is_some());
         assert_eq!(jobs.events.get().unwrap().len(), 0);
     }
+    #[test]
+    fn progress_is_coalesced_but_transitions_are_immediate() {
+        let jobs = Jobs::default();
+        let mut events = jobs.subscribe();
+        let id = jobs.enqueue("demo", None).unwrap();
+        let next = |events: &mut broadcast::Receiver<Event>| {
+            assert_eq!(events.try_recv().unwrap(), Event::Jobs);
+            assert!(events.is_empty());
+        };
+        next(&mut events);
+        // Advance the clock explicitly so even slow CI exercises a single burst.
+        {
+            let mut registry = jobs.registry.lock().unwrap();
+            let start = Instant::now();
+            assert!(registry.progress_due(start));
+            assert!(!registry.progress_due(start + Duration::from_millis(124)));
+            assert!(registry.progress_due(start + Duration::from_millis(125)));
+        }
+        jobs.pull(
+            id,
+            |_| {
+                next(&mut events); // Running
+                Ok(io::repeat(0).take(64 * 1024 * 64))
+            },
+            io::sink(),
+        )
+        .unwrap();
+        next(&mut events); // Completed
+        assert_eq!(jobs.list()[0].downloaded, 64 * 1024 * 64);
+        let id = jobs.enqueue("second", Some(2)).unwrap();
+        next(&mut events);
+        assert!(jobs.pull(id, |_| Ok(&b"x"[..]), io::sink()).is_err());
+        assert_eq!(events.len(), 2); // Running, Failed
+        assert!(jobs
+            .pull(
+                id,
+                |_| {
+                    assert!(jobs.pause(id));
+                    Ok(io::empty())
+                },
+                io::sink()
+            )
+            .is_err());
+        assert!(jobs.cancel(id));
+        assert_eq!(events.len(), 5); // Running, Paused, Cancelled
+    }
+
     #[test]
     fn resume_and_cancel() {
         let jobs = Jobs::default();

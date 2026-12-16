@@ -40,9 +40,11 @@ oxe use codex --print-command
 ```
 
 Both commands query `/v1/models` on a keyless HTTP loopback endpoint. They prefer the
-resident text model, then the first configured text model. An explicit ID must be
-advertised. Discovery disables proxies and redirects. If discovery fails the client
-doesn't start. Use `--print-command` to inspect the invocation without launching it.
+resident strict text route, then the first configured strict text route. Explicit
+IDs must also advertise a nonempty `base_id`, `kind: "text"` and `mode: "strict"`.
+Older servers without route metadata cannot confirm a selection. Discovery disables
+proxies and redirects. If discovery fails the client doesn't start. Use `--print-command`
+to inspect the invocation without launching it.
 
 Claude Code gets the listener root, a dummy API key and no inherited Anthropic auth
 token. Codex gets a process-local Responses provider at `/v1` with WebSockets disabled.
@@ -65,6 +67,17 @@ still applies to protected listeners, where launch commands are withheld.
 | POST | `jobs/{id}/cancel` | Cancel a queued, running or paused job. |
 | GET | `integrations` | Executable availability and launch plans for the recommended text model. |
 | GET | `events` | SSE snapshot followed by status and jobs updates. Slow readers receive a fresh snapshot after lagging. |
+
+Each installed model row includes its configured `base_id`, route `mode` (strict,
+fast or turbo) and `kind` (text, image or audio). Custom aliases need no suffix.
+Curated estimates describe potential downloads and do not advertise routes.
+
+Status reports `hardware.active_backend` from the current child's health reply.
+It is null when the child supplies no backend telemetry. Available accelerators
+describe the host separately. During a health probe, status and recommendations
+can use the last known snapshot. SSE waits asynchronously for a fresh snapshot
+when it cannot confirm an idle resident. Download progress updates share an
+eight-per-second limit across jobs. State changes are broadcast immediately.
 
 The curated estimates include scratch space, separate draft weights and KV at the
 listed context, plus a 1 GiB host reserve in the fit check. Actual admission uses

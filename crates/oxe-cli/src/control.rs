@@ -3,11 +3,11 @@ use super::*;
 use oxe_control::{
     admission::Fit,
     capabilities::ControlCapabilities,
-    catalog::CATALOG,
+    catalog::{ModelRoute, CATALOG},
     launch::Integration,
     status::{ControlStatus, HardwareSnapshot, ModelState},
 };
-use oxe_supervisor::State;
+use oxe_supervisor::{lifecycle::Status, State};
 
 fn allowed(headers: &hyper::HeaderMap, address: SocketAddr, peer: SocketAddr) -> bool {
     if !address.ip().is_loopback() || !peer.ip().is_loopback() {
@@ -44,7 +44,7 @@ pub(super) fn route(
     };
     let value = match (req.method(), path) {
         (&Method::GET, "capabilities") => json!(ControlCapabilities::default()),
-        (&Method::GET, "status") => json!(host.control_status()),
+        (&Method::GET, "status") => host.control_status(),
         (&Method::GET, "models") => host.catalog(),
         (&Method::GET, "integrations") => host.integrations(address, keyed),
         (&Method::GET, "jobs") => json!({"jobs":host.jobs.list()}),
@@ -80,9 +80,9 @@ fn events(host: Arc<Host>) -> Response<ServeBody> {
             let (name, value) = match event {
                 None => (
                     "snapshot",
-                    json!({"status":host.control_status(),"jobs":host.jobs.list()}),
+                    json!({"status":host.event_status().await,"jobs":host.jobs.list()}),
                 ),
-                Some(Event::Status) => ("status", json!(host.control_status())),
+                Some(Event::Status) => ("status", host.event_status().await),
                 Some(Event::Jobs) => ("jobs", json!(host.jobs.list())),
             };
             let frame = Frame::data(Bytes::from(format!("event: {name}\ndata: {value}\n\n")));
@@ -95,36 +95,52 @@ fn events(host: Arc<Host>) -> Response<ServeBody> {
         .unwrap()
 }
 
-impl Host {
-    pub(super) fn recommended(&self) -> Option<String> {
-        let text = |m: &ModelConfig| !m.image() && m.audio_kind().is_none();
-        if let Ok(lifecycle) = self.lifecycle.try_lock() {
-            let s = lifecycle.status();
-            if s.state == State::Ready {
-                if let Some(id) = s
-                    .model
-                    .filter(|id| self.cfg.models.get(*id).is_some_and(text))
-                {
-                    return Some(id.into());
-                }
-            }
+impl ModelConfig {
+    pub(super) fn route_metadata<'a>(&self, base_id: &'a str, mode: &'a str) -> ModelRoute<'a> {
+        let kind = if self.image() {
+            "image"
+        } else if self.audio_kind().is_some() {
+            "audio"
+        } else {
+            "text"
+        };
+        ModelRoute {
+            base_id,
+            mode,
+            kind,
         }
-        self.cfg
-            .models
-            .iter()
-            .find(|(_, m)| text(m))
-            .map(|(id, _)| id.clone())
+    }
+}
+
+impl Host {
+    fn strict_text_routes(&self) -> impl Iterator<Item = &str> {
+        self.routes.iter().filter_map(|(id, (base, mode))| {
+            self.cfg
+                .models
+                .get(base)?
+                .route_metadata(base, mode)
+                .strict_text()
+                .then_some(id.as_str())
+        })
+    }
+
+    pub(super) fn recommended(&self) -> Option<String> {
+        if let Some(lifecycle) = self.try_lifecycle() {
+            self.observe_lifecycle(&lifecycle);
+        }
+        let cache = self.last_status.lock().unwrap_or_else(|e| e.into_inner());
+        let preferred = matches!(cache.state, ModelState::Ready | ModelState::Busy)
+            .then_some(cache.model.as_deref())
+            .flatten();
+        self.strict_text_routes()
+            .find(|id| Some(*id) == preferred)
+            .or_else(|| self.strict_text_routes().next())
+            .map(str::to_owned)
     }
 
     fn integrations(&self, address: SocketAddr, keyed: bool) -> Value {
         let model = self.recommended();
-        let text: Vec<_> = self
-            .cfg
-            .models
-            .iter()
-            .filter(|(_, m)| !m.image() && m.audio_kind().is_none())
-            .map(|(id, _)| id.as_str())
-            .collect();
+        let text: Vec<_> = self.strict_text_routes().collect();
         let plan = |tool: Integration| {
             if !keyed {
                 if let Some(p) = model
@@ -142,11 +158,9 @@ impl Host {
     fn catalog(&self) -> Value {
         let available = server::cache::meminfo().1;
         let (pid, active) = self
-            .lifecycle
-            .try_lock()
-            .ok()
+            .try_lifecycle()
             .map(|l| {
-                let s = l.status();
+                let s = self.observe_lifecycle(&l);
                 (s.pid, s.model.map(str::to_owned))
             })
             .unwrap_or_default();
@@ -171,6 +185,10 @@ impl Host {
             .unwrap_or(0);
         let mut installed = self.models_body();
         for row in installed["data"].as_array_mut().unwrap() {
+            if row.get("oxe_hints").is_some() {
+                // /v1/models distinguishes realtime from transcription.
+                row["kind"] = json!("audio");
+            }
             let Some(base) = row["id"].as_str().and_then(|id| self.resolve_base(id)) else {
                 continue;
             };
@@ -202,7 +220,23 @@ impl Host {
         json!({"installed":installed["data"],"curated":curated})
     }
 
-    fn control_status(&self) -> ControlStatus {
+    fn try_lifecycle(&self) -> Option<std::sync::MutexGuard<'_, Lifecycle>> {
+        match self.lifecycle.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    pub(super) fn observe_lifecycle<'a>(&self, lifecycle: &'a Lifecycle) -> Status<'a> {
+        let status = lifecycle.status();
+        // Keep the last hardware sample. Never probe the host on the chat path.
+        let mut cache = self.last_status.lock().unwrap_or_else(|e| e.into_inner());
+        self.update_status(&mut cache, &status);
+        status
+    }
+
+    pub(super) fn empty_status() -> ControlStatus {
         let (total_bytes, available_bytes) = server::cache::meminfo();
         let mut available_accelerators = vec![];
         for (node, name) in [
@@ -220,6 +254,65 @@ impl Host {
                 available_accelerators.push("Apple Neural Engine".into());
             }
         }
+        ControlStatus {
+            hardware: HardwareSnapshot {
+                silicon: silicon().into(),
+                os: std::env::consts::OS.into(),
+                total_bytes,
+                available_bytes,
+                used_bytes: total_bytes
+                    .zip(available_bytes)
+                    .map(|(t, a)| t.saturating_sub(a)),
+                available_accelerators,
+                active_backend: None,
+            },
+            model: None,
+            state: ModelState::Empty,
+            warm_kv_tokens: None,
+            active_requests: 0,
+            queued_requests: 0,
+        }
+    }
+
+    fn refresh_status(&self, lifecycle: &Lifecycle, mut snapshot: ControlStatus) -> Value {
+        self.update_status(&mut snapshot, &lifecycle.status());
+        let mut cache = self.last_status.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = snapshot;
+        json!(*cache)
+    }
+
+    fn control_status(&self) -> Value {
+        let snapshot = Self::empty_status();
+        match self.try_lifecycle() {
+            Some(lifecycle) => self.refresh_status(&lifecycle, snapshot),
+            None => json!(*self.last_status.lock().unwrap_or_else(|e| e.into_inner())),
+        }
+    }
+
+    async fn event_status(&self) -> Value {
+        // A Ready-to-Ready probe publishes no event. Reuse a known idle
+        // resident, but refresh transient or missing state after contention.
+        // Dropping the stream cancels the retry. Idle streams have no timer.
+        let snapshot = Self::empty_status();
+        let mut delay = Duration::from_millis(2);
+        loop {
+            if let Some(lifecycle) = self.try_lifecycle() {
+                return self.refresh_status(&lifecycle, snapshot);
+            }
+            {
+                let cache = self.last_status.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.state == ModelState::Ready
+                    && self.active_requests.load(Ordering::Acquire) == 0
+                {
+                    return json!(*cache);
+                }
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(100));
+        }
+    }
+
+    fn update_status(&self, snapshot: &mut ControlStatus, status: &Status<'_>) {
         let active_requests = self.active_requests.load(Ordering::Acquire);
         let audio = self
             .audio_active
@@ -231,67 +324,43 @@ impl Host {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let lifecycle = self.lifecycle.try_lock().ok();
-        let status = lifecycle.as_ref().map(|l| l.status());
         let sleeping = self
             .sleeping
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .filter(|(pid, _, _)| Some(*pid) == status.as_ref().and_then(|s| s.pid));
-        let state = match status.as_ref().map(|s| s.state) {
+            .filter(|(pid, _, _)| Some(*pid) == status.pid);
+        let state = match status.state {
             _ if audio.is_some() || image.is_some() => ModelState::Busy,
             _ if sleeping.is_some() => ModelState::Hibernated,
-            Some(State::Ready) if active_requests > 0 => ModelState::Busy,
-            Some(State::Ready) => ModelState::Ready,
-            Some(State::Stopped) if active_requests == 0 => ModelState::Empty,
-            Some(State::Backoff | State::Failed) => ModelState::Offline,
+            State::Ready if active_requests > 0 => ModelState::Busy,
+            State::Ready => ModelState::Ready,
+            State::Stopped if active_requests == 0 => ModelState::Empty,
+            State::Backoff | State::Failed => ModelState::Offline,
             _ => ModelState::Loading,
         };
         let model = audio
             .or(image)
-            .or_else(|| status.as_ref()?.model.map(str::to_owned))
+            .or_else(|| status.model.map(str::to_owned))
             .filter(|_| state != ModelState::Empty);
-        let active_backend = if matches!(state, ModelState::Ready | ModelState::Busy) {
-            model
+        // Only the current child can attest its backend. Accelerator discovery
+        // and launch flags say nothing about runtime fallback.
+        snapshot.hardware.active_backend = if matches!(state, ModelState::Ready | ModelState::Busy)
+            && model.as_deref() == status.model
+        {
+            self.active_backend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .and_then(|id| self.cfg.models.get(id))
-                .map(|m| {
-                    {
-                        if m.image() {
-                            "image"
-                        } else if m.audio_kind().is_some() {
-                            "audio"
-                        } else if m.arguments.windows(2).any(|a| a == ["--engine", "stub"]) {
-                            "stub"
-                        } else if cfg!(target_os = "macos") {
-                            "native"
-                        } else {
-                            "CPU"
-                        }
-                    }
-                    .to_owned()
-                })
+                .filter(|(pid, _)| Some(*pid) == status.pid)
+                .map(|(_, backend)| backend.clone())
         } else {
             None
         };
-        ControlStatus {
-            hardware: HardwareSnapshot {
-                silicon: silicon().into(),
-                os: std::env::consts::OS.into(),
-                total_bytes,
-                available_bytes,
-                used_bytes: total_bytes
-                    .zip(available_bytes)
-                    .map(|(t, a)| t.saturating_sub(a)),
-                available_accelerators,
-                active_backend,
-            },
-            model,
-            state,
-            warm_kv_tokens: sleeping.map(|(_, n, _)| n),
-            active_requests,
-            queued_requests: self.cfg.max_waiters - self.waiters.available_permits(),
-        }
+        snapshot.model = model;
+        snapshot.state = state;
+        snapshot.warm_kv_tokens = sleeping.map(|(_, n, _)| n);
+        snapshot.active_requests = active_requests;
+        snapshot.queued_requests = self.cfg.max_waiters - self.waiters.available_permits();
     }
 }
 
@@ -299,6 +368,73 @@ impl Host {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn snapshot_recovers_after_unchanged_ready_probe() {
+        use futures_util::FutureExt;
+
+        let mut cfg = Config::parse(
+            Path::new("models.toml"),
+            r#"
+binary = "/bin/sleep"
+[models.demo]
+model = "/bin/sleep"
+arguments = ["--engine", "stub"]
+context_window = 4096
+max_output = 64
+[models.demo.allocation_budget]
+kv_bytes_per_position = 1
+scratch_bytes = 0
+mtp_state_bytes = 0
+margin_bytes = 1
+"#,
+        )
+        .unwrap();
+        cfg.models.insert("aaa".into(), cfg.models["demo"].clone());
+        let mut host = Host::new(cfg).unwrap();
+        let lifecycle = Lifecycle::new(host.cfg.max_waiters, Policy { idle_timeout: None });
+        host.gate = lifecycle.requests();
+        host.lifecycle = Mutex::new(lifecycle);
+        let host = Arc::new(host);
+        let mut model = host.models["demo"].clone();
+        model.config.arguments = vec!["2".into()];
+        assert_eq!(host.recommended().as_deref(), Some("aaa"));
+        let mut body = {
+            let mut lifecycle = host.lifecycle.lock().unwrap();
+            lifecycle.load(model, Instant::now(), Ok(sample())).unwrap();
+            lifecycle
+                .poll(Instant::now(), Ok(sample()), || Ok(true))
+                .unwrap();
+            assert_eq!(lifecycle.status().state, State::Ready);
+            assert_eq!(host.control_status()["state"], "Empty");
+            let mut body = events(host.clone()).into_body();
+            assert!(body.frame().now_or_never().is_none());
+            body
+        };
+        // No Event::Status follows the unlock.
+        let frame = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let payload = std::str::from_utf8(&frame)
+            .unwrap()
+            .strip_prefix("event: snapshot\ndata: ")
+            .unwrap();
+        let snapshot: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(snapshot["status"]["state"], "Ready");
+        assert_eq!(snapshot["status"]["model"], "demo");
+        assert!(snapshot["status"]["hardware"]["active_backend"].is_null());
+        let _guard = host.lifecycle.lock().unwrap();
+        assert_eq!(host.control_status(), snapshot["status"]);
+        assert_eq!(host.recommended().as_deref(), Some("demo"));
+        assert_eq!(
+            host.event_status().now_or_never().unwrap(),
+            snapshot["status"]
+        );
+    }
 
     #[tokio::test]
     async fn loopback_policy_events_and_cancellation() {
