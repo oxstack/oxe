@@ -4634,7 +4634,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         // Probe child groups before looking for other witnesses. Children
         // are topologically ordered. A missing group never proves rejection.
         auto & am = am_ctx->fused_am;
-        const bool probe = !am.sample_k && am.witness && am.has_surv && !write_y && am.relax_delta == 0 &&
+        const bool probe = !am.sample_k && am.witness && (am.has_surv || v2) && !write_y && am.relax_delta == 0 &&
             T_eff > 1 && (wty == GGML_TYPE_Q6_K || wty == GGML_TYPE_Q4_K) && R % 8 == 0;
         int lane[FG_GRAPH_SLOTS];
         for (int j = 0; j < T_eff; ++j) lane[j] = j;
@@ -4840,7 +4840,8 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             run_wave(0, count_live, strip);
             if (ith == 0) {
                 am.nth = nth;
-                am.nt = lane[count_live - 1] + 1;
+                // Native MTP keeps the original width for commit and lazy rows.
+                am.nt = am.has_surv ? lane[count_live - 1] + 1 : (int) T_eff;
                 am_ctx->active_lanes.store(am.nt, std::memory_order_release);
                 am.done = true;
             }

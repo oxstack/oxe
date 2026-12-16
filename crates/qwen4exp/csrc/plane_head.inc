@@ -127,6 +127,8 @@ struct Scratch {
     };
     Bounds sums[max_lanes][max_blocks];
     int partial[max_lanes][max_blocks];
+    // Only used for rows with multiple surviving lanes.
+    Low shared_low[max_blocks];
 };
 struct Traffic {
     uint64_t high_blocks = 0, low_blocks = 0;
@@ -391,18 +393,24 @@ static bool select(const Head &w, int begin, int end, Lane *lanes, int nl, int k
         }
         if (!survivors) return true;
         traffic.low_blocks += w.blocks;
-        // Visit the residual stream in row order, only scoring set lanes.
+        // Read shared residuals once from the mapped plane. Each refinement
+        // uses the same aligned, bounded L1 tile and its own high partials.
+        const Low *low = w.low + off;
+        if (survivors & (survivors - 1)) {
+            std::memcpy(scratch.shared_low, low, w.blocks * sizeof(Low));
+            low = scratch.shared_low;
+        }
         while (survivors) {
             const int i = __builtin_ctz(survivors);
             survivors &= survivors - 1;
             auto &lane = lanes[i];
 #ifdef KERNELS_SYS_PLANE_ASM
-            float score = oxe_plane_refine(h, w.blocks, lane.x, scratch.partial[i], w.low + off);
+            float score = oxe_plane_refine(h, w.blocks, lane.x, scratch.partial[i], low);
 #else
             float score = 0;
             for (int b = 0; b < w.blocks; b++) {
                 const auto &x = lane.x[b];
-                int full = scratch.partial[i][b] + dot<true>(h[b], w.low + off + b, x);
+                int full = scratch.partial[i][b] + dot<true>(h[b], low + b, x);
                 score = step(score, full, multiplier(h[b].d, x.d));
             }
 #endif
