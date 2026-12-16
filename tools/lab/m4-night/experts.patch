@@ -1,0 +1,47 @@
+diff --git a/crates/kernels-sys/csrc/oxe_vl_q4k_asm.inc b/crates/kernels-sys/csrc/oxe_vl_q4k_asm.inc
+index 9435dff..c1c9131 100644
+--- a/crates/kernels-sys/csrc/oxe_vl_q4k_asm.inc
++++ b/crates/kernels-sys/csrc/oxe_vl_q4k_asm.inc
+@@ -43,3 +43,5 @@ OXE_VL_INLINE void oxe_q4k_dot_wide(const uint8_t *w, const int8_t *x, const int
+         .macro high weight
+-        ld1 {v28.16b-v31.16b}, [%[x]], #64
++        ldp q28, q29, [%[x]]
++        ldp q30, q31, [%[x], #32]
++        add %[x], %[x], #64
+         smmla v16.4s, \weight, v28.16b
+@@ -55,3 +57,5 @@ OXE_VL_INLINE void oxe_q4k_dot_wide(const uint8_t *w, const int8_t *x, const int
+         .else
+-        ld1 {v28.16b-v31.16b}, [%[x]], #64
++        ldp q28, q29, [%[x]]
++        ldp q30, q31, [%[x], #32]
++        add %[x], %[x], #64
+         .endif
+@@ -176,3 +180,5 @@ OXE_VL_INLINE void oxe_q4k_dot_narrow(const uint8_t *w, const int8_t *x, const i
+         .if \i + 1 < %c[np]
+-        ld1 {v12.16b-v15.16b}, [%[x]], #64
++        ldp q12, q13, [%[x]]
++        ldp q14, q15, [%[x], #32]
++        add %[x], %[x], #64
+         .else
+diff --git a/crates/kernels-sys/csrc/oxe_vl_q5k_asm.inc b/crates/kernels-sys/csrc/oxe_vl_q5k_asm.inc
+index e0bc201..f892e21 100644
+--- a/crates/kernels-sys/csrc/oxe_vl_q5k_asm.inc
++++ b/crates/kernels-sys/csrc/oxe_vl_q5k_asm.inc
+@@ -76,4 +76,4 @@ struct OxeQ5 {
+             smmla v18.4s, v7.16b, v21.16b
+-            smmla v19.4s, v11.16b, v23.16b
+             ldr d20, [%[bs], #(8*\p)]
++            smmla v19.4s, v11.16b, v23.16b
+             mul v18.4s, v18.4s, v14.4s
+diff --git a/crates/kernels-sys/csrc/oxe_wave9.S b/crates/kernels-sys/csrc/oxe_wave9.S
+index 20210ad..d696613 100644
+--- a/crates/kernels-sys/csrc/oxe_wave9.S
++++ b/crates/kernels-sys/csrc/oxe_wave9.S
+@@ -130,4 +130,5 @@
+ .macro gu4_step ptr,lo,hi
+-    ldp q16,q17,[\ptr],32
+-    ldp q18,q19,[\ptr],32
++    ldp q16,q17,[\ptr]
++    ldp q18,q19,[\ptr,32]
++    add \ptr,\ptr,64
+     and v20.16b,v16.16b,v23.16b
