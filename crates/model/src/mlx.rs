@@ -120,12 +120,17 @@ impl ModelDesc {
         })
     }
 }
+#[path = "shard.rs"]
+mod shard;
+use shard::Weights;
+pub use shard::{LayerRange, LayerShard};
+
 pub struct Model {
     workers: std::sync::OnceLock<Option<sched::DetachedPool>>,
     #[cfg(any(test, feature = "testkit"))]
     scalar: bool,
     identity: std::sync::Arc<()>,
-    weights: Checkpoint,
+    weights: Weights,
     pub desc: ModelDesc,
     bits: usize,
     group: usize,
@@ -199,6 +204,9 @@ impl Cache {
 }
 impl Model {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::load(path, None)
+    }
+    fn load(path: &Path, range: Option<LayerRange>) -> Result<Self> {
         let config = json(&path.join("config.json"), 1 << 20)?;
         let v = if config["text_config"].is_object() {
             &config["text_config"]
@@ -260,12 +268,12 @@ impl Model {
         let scale = float(v, "query_pre_attn_scalar", desc.head_dim as f32)?
             .sqrt()
             .recip();
-        let model = Self {
+        let mut model = Self {
             workers: Default::default(),
             #[cfg(any(test, feature = "testkit"))]
             scalar: false,
             identity: std::sync::Arc::new(()),
-            weights,
+            weights: Weights::Mapped(weights),
             desc,
             bits,
             group,
@@ -278,7 +286,14 @@ impl Model {
             attn_cap: float(v, "attn_logit_softcapping", 0.)?,
             cap: float(v, "final_logit_softcapping", 0.)?,
         };
-        model.validate()?;
+        if let Some(r) = range {
+            r.validate(model.desc.n_layer)?;
+            let head = model.head().to_owned();
+            model.weights = model.weights.select(path, r, &head)?;
+            model.validate_range(r)?;
+        } else {
+            model.validate()?;
+        }
         Ok(model)
     }
     pub fn bytes(&self) -> u64 {
@@ -307,11 +322,18 @@ impl Model {
 
     pub fn cache(&self, capacity: usize) -> Result<Cache> {
         self.validate_context(capacity)?;
+        self.make_cache(capacity, self.desc.n_layer, true)
+    }
+    fn make_cache(&self, capacity: usize, count: usize, _allow_gpu: bool) -> Result<Cache> {
         Ok(Cache {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            gpu: metal::Graph::select(self, capacity)?,
+            gpu: if _allow_gpu {
+                metal::Graph::select(self, capacity)?
+            } else {
+                None
+            },
             identity: self.identity.clone(),
-            layers: (0..self.desc.n_layer)
+            layers: (0..count)
                 .map(|_| Kv {
                     max_elements: capacity * self.desc.n_head_kv * self.desc.head_dim,
                     keys: vec![],
@@ -449,12 +471,19 @@ impl Model {
         }
     }
     fn validate(&self) -> Result<()> {
+        self.validate_range(LayerRange::new(0, self.desc.n_layer, self.desc.n_layer))
+    }
+    fn validate_range(&self, range: LayerRange) -> Result<()> {
         let d = &self.desc;
         let h = d.n_embd;
-        self.matrix("model.embed_tokens", d.n_vocab, h)?;
-        self.matrix(self.head(), d.n_vocab, h)?;
-        self.vector("model.norm.weight", h)?;
-        for l in 0..d.n_layer {
+        if range.has_embed {
+            self.matrix("model.embed_tokens", d.n_vocab, h)?;
+        }
+        if range.has_head {
+            self.matrix(self.head(), d.n_vocab, h)?;
+            self.vector("model.norm.weight", h)?;
+        }
+        for l in range.start..range.end {
             self.validate_layer(&format!("model.layers.{l}"))?;
         }
         Ok(())
@@ -776,22 +805,10 @@ impl Model {
             cache.pos += tokens.len();
             return Ok(out);
         }
-        let emb = self.matrix("model.embed_tokens", d.n_vocab, h)?;
         let mut x = Vec::new();
         for batch in tokens.chunks(16) {
-            x.clear();
-            for &t in batch {
-                x.extend(emb.row(t as usize));
-            }
-            if self.gemma() {
-                for a in &mut x {
-                    *a *= (h as f32).sqrt();
-                }
-            }
-            for (l, kv) in cache.layers.iter_mut().enumerate() {
-                let p = format!("model.layers.{l}");
-                self.layer(&p, l, &mut x, kv, cache.pos)?;
-            }
+            x = self.embed(batch)?;
+            self.layers(cache, 0, &mut x)?;
             if let Some(rows) = hidden.as_mut() {
                 rows.extend_from_slice(&x);
             }
@@ -799,6 +816,31 @@ impl Model {
         }
         let offset = if all { 0 } else { x.len() - h };
         let last = &mut x[offset..];
+        self.readout(last)
+    }
+    fn embed(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let d = &self.desc;
+        let emb = self.matrix("model.embed_tokens", d.n_vocab, d.n_embd)?;
+        let mut x = Vec::with_capacity(tokens.len() * d.n_embd);
+        for &t in tokens {
+            x.extend(emb.row(t as usize));
+        }
+        if self.gemma() {
+            for a in &mut x {
+                *a *= (d.n_embd as f32).sqrt();
+            }
+        }
+        Ok(x)
+    }
+    fn layers(&self, cache: &mut Cache, start: usize, x: &mut [f32]) -> Result<()> {
+        for (l, kv) in (start..).zip(&mut cache.layers) {
+            self.layer(&format!("model.layers.{l}"), l, x, kv, cache.pos)?;
+        }
+        Ok(())
+    }
+    fn readout(&self, last: &mut [f32]) -> Result<Vec<f32>> {
+        let d = &self.desc;
+        let h = d.n_embd;
         self.norm(last, "model.norm", h)?;
         let mut logits = self.mul(self.matrix(self.head(), d.n_vocab, h)?, last);
         for a in &mut logits {

@@ -1,5 +1,5 @@
 //! All timing inputs are milliseconds except bandwidth (decimal megabits/s).
-use crate::stage::{CTX, V};
+use crate::stage::CTX;
 use std::collections::BTreeMap;
 #[derive(Clone, Debug)]
 pub struct Planner {
@@ -53,19 +53,19 @@ impl Planner {
 }
 
 #[derive(Default, Clone)]
-struct State {
+struct State<T> {
     len: usize,
     link: Option<usize>,
     end: usize,
-    next: BTreeMap<u8, usize>,
+    next: BTreeMap<T, usize>,
 }
 /// Suffix automaton with an earlier occurrence for each state.
-pub struct Sam {
-    states: Vec<State>,
-    text: Vec<u8>,
+pub struct Sam<T = u8> {
+    states: Vec<State<T>>,
+    text: Vec<T>,
     last: usize,
 }
-impl Default for Sam {
+impl<T: Default> Default for Sam<T> {
     fn default() -> Self {
         Self {
             states: vec![State::default()],
@@ -74,8 +74,8 @@ impl Default for Sam {
         }
     }
 }
-impl Sam {
-    pub fn push(&mut self, c: u8) {
+impl<T: Copy + Default + Ord> Sam<T> {
+    pub fn push(&mut self, c: T) {
         if self.text.len() == CTX {
             return;
         }
@@ -115,21 +115,21 @@ impl Sam {
         }
     }
     /// Fall back to the local bigram proxy when no longer suffix matches.
-    pub fn draft(&self, k: usize) -> Vec<u8> {
+    pub fn draft(&self, k: usize) -> Vec<T> {
         let mut pos = self.states[self.last].link.unwrap_or(0);
         let mut out = vec![];
         while out.len() < k.min(32) {
             if pos == 0 {
-                let last = out.last().or(self.text.last()).copied().unwrap_or(0);
-                pos = self.states[0].next.get(&last).copied().unwrap_or(0);
+                let last = out.last().or(self.text.last()).copied().unwrap_or_default();
+                pos = self.states[0].next.get(&last).copied().unwrap_or_default();
             }
             let start = self.states[pos].end + 1;
             if pos == 0 || start >= self.text.len() {
-                out.push(0);
+                out.push(T::default());
                 pos = 0;
                 continue;
             }
-            let c = self.text[start] % V as u8;
+            let c = self.text[start];
             out.push(c);
             pos = self.states[pos].next.get(&c).copied().unwrap_or(0)
         }
