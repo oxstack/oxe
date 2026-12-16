@@ -29,3 +29,19 @@ struct PleView {
 };
 extern "C" bool fg_metal_chain(RecurrentLayer *, unsigned, unsigned, const PleView *,
                                 const float *, float *, bool, float *, unsigned, unsigned, unsigned);
+
+struct MetalStep;
+struct StepIn {
+    unsigned pos, rows;
+    const int32_t *tokens;
+    const float *embedding, *features;
+    ggml_tensor *norm,*down,*up,*head;
+};
+struct StepOut {
+    const float *logits, *hidden, *watched;
+    const int32_t *winners;
+};
+bool fg_metal_step(MetalStep *&,RecurrentLayer *,const PleView &,const StepIn &,StepOut &);
+void fg_step_free(MetalStep *);
+void fg_step_accept(MetalStep *,unsigned);
+void fg_step_finish(MetalStep *,ggml_tensor *const *bank0);

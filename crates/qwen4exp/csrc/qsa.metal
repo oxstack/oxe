@@ -6,7 +6,7 @@ using namespace metal;
 struct QsaBlock { half d; char x[32]; };
 // During cold prefill the whole causal context is still available.
 // Read the original projected operands before the Q8 cache conversion.
-#ifdef QWEN_GROUPED
+#if defined(QWEN_GROUPED) && !defined(QWEN_STEP)
 struct QsaInput { half x[32]; };
 inline half qsa_read(device const QsaInput *a,uint i,uint d) { return a[i].x[d]; }
 #else

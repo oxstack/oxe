@@ -288,6 +288,9 @@ struct fg_model {
 constexpr int FG_GRAPH_SLOTS = 25;
 constexpr float GDN_DELTA_TAG = -1.0f;
 #include "pending_gdn.inc"
+#ifdef __APPLE__
+#include "chain.h"
+#endif
 using GdnPending = PendingGdn<>;
 
 struct fg_ctx;
@@ -371,6 +374,17 @@ static_assert(sizeof(FgQsaEnvelope) == 1028);
 extern "C" bool fg_qsa_exact_enabled();
 
 struct fg_ctx {
+#ifdef __APPLE__
+    MetalStep *step=nullptr;
+    bool stepVerify=false;
+    unsigned stepWidths=0;
+#endif
+    void finish_recurrent() const {
+        deferred.finish();
+#ifdef __APPLE__
+        fg_step_finish(step,gdn_bank ? nullptr : s_l);
+#endif
+    }
     std::vector<std::vector<uint32_t>> head_rows;
     std::unique_ptr<FgQsaEnvelope[]> bounds[N_LAYER];
     size_t bound_count = 0;
@@ -15098,6 +15112,9 @@ fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg
 
 void fg_ctx_free(fg_ctx * c) {
     if (!c) return;
+#ifdef __APPLE__
+    fg_step_free(c->step);
+#endif
     delete c->qwen4_attn;
     c->qwen4_attn = nullptr;
     fg_mtp_ctx_free(c);
@@ -15150,7 +15167,7 @@ size_t fg_ctx_indexer_k_bytes(const fg_ctx * c) {
 }
 
 void fg_ctx_clear(fg_ctx * c) {
-    c->deferred.finish();
+    c->finish_recurrent();
     c->invalidate_bounds();
     char * base = (char *) ggml_backend_buffer_get_base(c->sbuf);
     const size_t total = ggml_backend_buffer_get_size(c->sbuf);
@@ -15224,9 +15241,12 @@ int fg_selftest_abort(void) {
 }
 
 void fg_ctx_set_options(fg_ctx * c, const fg_options * o) {
-    c->deferred.finish();
+    c->finish_recurrent();
     c->opts = *o;
 }
+#ifdef __APPLE__
+uint32_t fg_ctx_metal_step_widths(const fg_ctx *c) { return c->stepWidths; }
+#endif
 void fg_ctx_profile_reset(fg_ctx * c) { c->prof.clear(); }
 void fg_ctx_timing(fg_ctx * c, double * out5, int reset) {
     for (int i = 0; i < 5; ++i) out5[i] = c->tim[i];
@@ -15250,6 +15270,17 @@ size_t fg_ctx_profile_text(const fg_ctx * c, char * buf, size_t cap) {
 void fg_vec_swiglu(int n, float * y, const float * g, const float * u) { ggml_vec_swiglu_f32(n, y, g, u); }
 
 void fg_ctx_set_expert_fn(fg_ctx * c, fg_expert_fn fn, void * ud) {
+#ifdef __APPLE__
+    if(c->step) {
+        fg_step_finish(c->step,c->gdn_bank ? nullptr : c->s_l);
+        fg_step_free(c->step);
+        c->step=nullptr;
+        if(c->stepVerify) c->pend.rewind_ok=false;
+        c->stepVerify=false;
+        c->last_verify_logits=nullptr;
+        c->last_verify_n=0;
+    }
+#endif
     c->expert_fn = fn;
     c->expert_ud = ud;
     if (!fn) c->expert_async = false;
@@ -15261,7 +15292,7 @@ void fg_ctx_set_expert_async(fg_ctx * c, int on) {
 
 void fg_ctx_set_gdn_delta_replay(fg_ctx * c, int on) {
     if (!c) return;
-    c->deferred.finish();
+    c->finish_recurrent();
     c->gdn_delta_replay = (on != 0);
 }
 
@@ -15277,8 +15308,8 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
     if (!dst->kv_paged && !src->kv_paged &&
         ggml_backend_buffer_get_size(dst->sbuf) != ggml_backend_buffer_get_size(src->sbuf)) return -2;
     if (dst->kv_sbuf_off != src->kv_sbuf_off) return -2;
-    src->deferred.finish();
-    dst->deferred.finish();
+    src->finish_recurrent();
+    dst->finish_recurrent();
     dst->pend.rewind_ok = false;
     const uint32_t pos = (uint32_t) src->toks.size();
     // Copy recurrent state in full, and only active [0..pos) rows of each KV/indexer tensor so
@@ -15384,14 +15415,14 @@ void fg_head_rows(fg_ctx * c, int lane, const uint32_t * ids, size_t n) {
 
 uint32_t fg_ctx_pos(const fg_ctx * c) { return (uint32_t) c->toks.size(); }
 void * fg_ctx_state_data(fg_ctx * c) {
-    c->deferred.finish();
+    c->finish_recurrent();
     c->invalidate_bounds();
     c->normalize_gdn_bank0();
     return ggml_backend_buffer_get_base(c->sbuf);
 }
 void fg_ctx_get_tokens(const fg_ctx * c, int32_t * out) { std::copy(c->toks.begin(), c->toks.end(), out); }
 void fg_ctx_set_tokens(fg_ctx * c, const int32_t * toks, uint32_t n) {
-    c->deferred.finish();
+    c->finish_recurrent();
     c->pend.rewind_ok = false;
     c->invalidate_bounds();
     c->toks.assign(toks, toks + n);
@@ -15417,7 +15448,7 @@ size_t fg_ctx_recurrent_bytes(const fg_ctx * c) {
     return n;
 }
 void fg_ctx_save_recurrent(const fg_ctx * c, void * buf) {
-    c->deferred.finish();
+    c->finish_recurrent();
     const auto v = recurrent_slices(c);
     std::vector<size_t> offs(v.size());
     size_t off = 0;
@@ -15430,7 +15461,7 @@ void fg_ctx_save_recurrent(const fg_ctx * c, void * buf) {
     for (int i = 0; i < nv; ++i) std::memcpy((char *) buf + offs[i], v[i].first, v[i].second);
 }
 int fg_ctx_restore_recurrent(fg_ctx * c, const void * buf, uint32_t pos) {
-    c->deferred.finish();
+    c->finish_recurrent();
     if (pos > c->toks.size()) return -1;
     c->gdn_bank = 0;
     const char * p = (const char *) buf;
@@ -15931,7 +15962,7 @@ size_t fg_ctx_compact_bytes(fg_ctx * c, uint32_t pos) {
     return n;
 }
 void fg_ctx_save_compact(fg_ctx * c, void * buf) {
-    c->deferred.finish();
+    c->finish_recurrent();
     char * p = (char *) buf;
     if (c->kv_paged) {
         auto cb = [](void * user, const char * data, size_t n) -> int {
@@ -15950,7 +15981,7 @@ void fg_ctx_save_compact(fg_ctx * c, void * buf) {
 // FP-2 (v0.1.3): the bytes of fg_ctx_save_compact region by region through `cb` (no buffer of the whole state);
 // stops at the first non-zero return of `cb` and returns it.
 int fg_ctx_save_compact_cb(fg_ctx * c, int (*cb)(void * user, const char * data, size_t n), void * user) {
-    c->deferred.finish();
+    c->finish_recurrent();
     int rc = 0;
     if (c->kv_paged) {
         const uint32_t pos = (uint32_t) c->toks.size();
@@ -16005,7 +16036,7 @@ int fg_ctx_save_compact_cb(fg_ctx * c, int (*cb)(void * user, const char * data,
     return rc;
 }
 int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
-    c->deferred.finish();
+    c->finish_recurrent();
     c->invalidate_bounds();
     if (pos > c->n_ctx) return -1;
     c->pend.rewind_ok = false;
@@ -17078,6 +17109,20 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         ple_pre_rows = ple_heap.data();
     }
     fg_compute_ple_rows(m, *c, tokens, n_tokens, p0, is_tree, ple_pre_rows);
+#ifdef __APPLE__
+    c->stepVerify=false;
+    if(step_enabled() && !c->fresh && !dump && !is_tree && !c->opts.profile &&
+       !c->dflash_taps.active && c->head_rows.empty() && c->expert_fn &&
+       !c->kv_paged && m.shape.layers==40 && c->n_ctx<=65536 &&
+       (vmode==1 || (vmode==0 && n_tokens==1)) && c->fused_am.relax_delta<=0) {
+        int rc=run_step(c,tokens,n_tokens,p0,ple_pre_rows,ext,logits);
+        if(rc<=0) {
+            if(rc<0) { c->toks.resize(p0); c->rs_dirty=true; }
+            return rc;
+        }
+    }
+    fg_step_finish(c->step,c->gdn_bank ? nullptr : c->s_l);
+#endif
     if (!c->opts.profile && m.ple_fn && m.per_layer_tok_embd &&
         (m.per_layer_tok_embd->type == GGML_TYPE_F32 ||
          ggml_get_type_traits(m.per_layer_tok_embd->type)->to_float != nullptr)) {
@@ -20922,7 +20967,7 @@ void fg_ctx_set_verify_relax(fg_ctx * c, float delta, const uint32_t * strict_to
 void fg_ctx_set_verify_relax_v2(fg_ctx * c, float delta, float gap_lock, const uint32_t * strict_toks, int n_strict_toks) {
     if (!c) return;
     // The server configures this at each fast/strict mode boundary.
-    c->deferred.finish();
+    c->finish_recurrent();
     c->fused_am.relax_delta = (std::isfinite(delta) && delta > 0.0f) ? delta : 0.0f;
     c->fused_am.gap_lock = (std::isfinite(gap_lock) && gap_lock > 0.0f) ? gap_lock : 0.0f;
     if (strict_toks && n_strict_toks > 0) {

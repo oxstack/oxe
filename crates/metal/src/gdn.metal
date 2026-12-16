@@ -166,3 +166,43 @@ kernel void gdn_wy(device const float *q, device const float *k, device const fl
     }
     for (uint i=0; i<16; ++i) simdgroup_store(s[i],state+i*8,128,ulong2(0),true);
 }
+
+#ifdef QWEN_STEP
+// Each record contains the rounded delta actually used by the update.
+// Keep the state immediately BEFORE this window for arbitrary rejection.
+kernel void step_gdn(device const float *q, device const float *k,
+                     device const float *v, device const float2 *gate,
+                     device float *state, device float *out, device float *delta,
+                     device const float *oldK, device const float *oldDelta,
+                     device const float2 *oldGate, constant uint2 &span,
+                     uint2 tile [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    uint h=tile.y, row=2*tile.x+lane/16, col=lane%16;
+    state+=(h*128+row)*128+col;
+    float s[8];
+    for(uint i=0;i<8;++i) s[i]=state[i*16];
+    for(uint t=0;t<span.x;++t) {
+        float d=oldDelta[(t*32+h)*128+row], decay=oldGate[t*32+h].x;
+        uint j=(t*16+h%16)*128+col;
+        for(uint i=0;i<8;++i) s[i]=fma(oldK[j+i*16],d,s[i]*decay);
+    }
+    if(span.x) for(uint i=0;i<8;++i) state[i*16]=s[i];
+    for(uint t=0;t<span.y;++t) {
+        uint j=(t*16+h%16)*128+col, r=(t*32+h)*128+row;
+        float2 g=gate[t*32+h];
+        float sum=0;
+        for(uint i=0;i<8;++i) {
+            s[i]*=g.x;
+            sum=fma(s[i],k[j+i*16],sum);
+        }
+        float d=(v[r]-gdn_reduce(sum))*g.y;
+        float y=0;
+        for(uint i=0;i<8;++i) {
+            s[i]=fma(k[j+i*16],d,s[i]);
+            y=fma(s[i],q[j+i*16],y);
+        }
+        y=gdn_reduce(y);
+        if(!col) { delta[r]=d; out[r]=y*0.08838834764831845f; }
+    }
+}
+#endif
