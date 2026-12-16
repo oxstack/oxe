@@ -1,9 +1,9 @@
 name: release
-# Tagged release: builds Linux and macOS tarballs (release-build.yml), writes SHA256SUMS,
-# generates build provenance (actions/attest-build-provenance) and creates the GitHub Release.
-# Only the release job holds write permissions and the "release"
-# environment, which must be protected in the repository settings (required reviewer, deployment
-# tag v*), together with a tag ruleset that limits who may create v* tags.
+# Tagged releases sign and notarize the macOS archive before checksums and provenance.
+# Both sign-darwin-aarch64 and release use the protected release environment.
+# Require reviewer approval, allow only deployment tags matching v*, and keep all six
+# Apple secrets exclusively in that environment. Restrict v* creation with a tag ruleset.
+# Only the release job has write permissions.
 on:
   push:
     tags: ["v*"]
@@ -43,17 +43,66 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
       file_version: ${{ needs.version.outputs.file_version }}
-      require_macos_signing: true
-    secrets:
-      APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
-      APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
-      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-      APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
-      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+
+  sign-darwin-aarch64:
+    needs: [version, build]
+    if: github.ref_type == 'tag' && !github.event.repository.private
+    runs-on: macos-15
+    timeout-minutes: 45
+    environment: release
+    env:
+      FILE_VERSION: ${{ needs.version.outputs.file_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oxe-darwin-aarch64
+          path: unsigned/
+      - name: Extract unsigned macOS archive
+        run: |
+          set -euo pipefail
+          stage_root=$(mktemp -d "$RUNNER_TEMP/oxe-stage.XXXXXX")
+          stem="oxe-$FILE_VERSION-darwin-aarch64"
+          tar -C "$stage_root" -xzf "unsigned/$stem.tar.gz"
+          for bin in oxe oxe-server; do
+            test -f "$stage_root/$stem/usr/bin/$bin"
+            test -x "$stage_root/$stem/usr/bin/$bin"
+          done
+          echo "stage_root=$stage_root" >> "$GITHUB_ENV"
+      - name: Sign and notarize macOS binaries
+        env:
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: tools/ci/sign_notarize_macos.sh true "$stage_root/oxe-$FILE_VERSION-darwin-aarch64/usr/bin"
+      - name: Remove temporary signing files and keychain
+        if: always()
+        run: tools/ci/sign_notarize_macos.sh --cleanup
+      - name: Verify signed versions and repack macOS archive
+        run: |
+          set -euo pipefail
+          STAMP=${FILE_VERSION#v}
+          stem="oxe-$FILE_VERSION-darwin-aarch64"
+          bin_dir="$stage_root/$stem/usr/bin"
+          test "$("$bin_dir/oxe" --version)" = "oxe $STAMP"
+          test "$("$bin_dir/oxe-server" --version)" = "oxe-server $STAMP"
+          mkdir -p dist
+          COPYFILE_DISABLE=1 tar -C "$stage_root" -czf "dist/$stem.tar.gz" "$stem"
+          tar -tzf "dist/$stem.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oxe-darwin-aarch64-signed
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
 
   release:
-    needs: [version, build]
+    needs: [version, build, sign-darwin-aarch64]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -80,7 +129,7 @@ jobs:
           path: dist
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: oxe-darwin-aarch64
+          name: oxe-darwin-aarch64-signed
           path: dist
       - name: Combined SHA256SUMS
         working-directory: dist

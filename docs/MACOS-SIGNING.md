@@ -28,13 +28,32 @@ to verify the ticket independently of that app assessment.
 
 ## Release checks
 
-Run **dev-build** manually on the candidate branch before tagging. This
-builds artifacts without publishing. Check the macOS signing step for both
-version strings and **Apple notarization accepted**. Missing credentials skip
-signing on manual builds, so a green run alone is insufficient. Ordinary
-development pushes omit Apple credentials. Tagged releases require all six
-secrets declared in [release-build.yml](../.github/workflows/release-build.yml)
-and fail before packaging if signing, execution or notarization fails.
+Configure the GitHub `release` environment with a required reviewer and
+allow deployments only from tags matching `v*`. Restrict who can create
+those tags with a tag ruleset. Store these six secrets **only** in that
+environment and remove any repository or organization copies available
+to this repository.
+
+- `APPLE_DEVELOPER_ID_P12_BASE64`
+- `APPLE_DEVELOPER_ID_P12_PASSWORD`
+- `APPLE_SIGNING_IDENTITY`
+- `APPLE_NOTARY_KEY_BASE64`
+- `APPLE_NOTARY_KEY_ID`
+- `APPLE_NOTARY_ISSUER_ID`
+
+[release-build.yml](../.github/workflows/release-build.yml) produces unsigned
+archives. PRs, `dev-build.yml` and manual branch dispatches have no access
+to the environment secrets. Only the `sign-darwin-aarch64` job in
+[release.yml](../.github/workflows/release.yml) signs and notarizes the
+macOS binaries on public repository `v*` tags. Both signing and publication
+use `environment: release`. Missing credentials, signing failures, rejected
+notarization or incorrect versions block publication. Checksums and
+provenance cover the repacked signed archive.
+
+To test signing before a stable release, push a release candidate tag such
+as `v0.8.0-rc.1`. Have the required reviewer approve signing, then check
+both version strings and **Apple notarization accepted** before approving
+publication. This rehearsal publishes a GitHub prerelease.
 
 Both binaries use hardened runtime without entitlements. Metal compiles
 shader source for the GPU. The resident Vulkan JIT emits SPIR-V, and the

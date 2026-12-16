@@ -1,6 +1,6 @@
 name: release-build
-# Builds and packages both release tarballs. Artifact only: no tags and no
-# publication here; release.yml and dev-build.yml call it and publish its artifact.
+# Build unsigned Linux and macOS artifacts without signing credentials.
+# release.yml and dev-build.yml handle publication.
 #
 # The tarball holds oxe, oxe-server and local-ai-memlat-boot under usr/bin/, built by the pinned
 # Rust toolchain and the Fedora 44 GCC 16 container the vendored kernels were bit-matched with
@@ -16,23 +16,6 @@ on:
         description: Version used in file names ('+' written as '.'); defaults to version
         type: string
         default: ''
-      require_macos_signing:
-        description: Fail if Apple signing credentials are incomplete
-        type: boolean
-        default: false
-    secrets:
-      APPLE_DEVELOPER_ID_P12_BASE64:
-        required: false
-      APPLE_DEVELOPER_ID_P12_PASSWORD:
-        required: false
-      APPLE_SIGNING_IDENTITY:
-        required: false
-      APPLE_NOTARY_KEY_BASE64:
-        required: false
-      APPLE_NOTARY_KEY_ID:
-        required: false
-      APPLE_NOTARY_ISSUER_ID:
-        required: false
 
 permissions:
   contents: read
@@ -240,18 +223,6 @@ jobs:
               exit 1
             fi
           done
-      - name: Sign and notarize macOS binaries
-        env:
-          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
-          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: tools/ci/sign_notarize_macos.sh "${{ inputs.require_macos_signing }}"
-      - name: Remove temporary signing files and keychain
-        if: always()
-        run: tools/ci/sign_notarize_macos.sh --cleanup
       - name: Binaries report the packaged version
         env:
           STAMP: ${{ steps.v.outputs.stamp }}

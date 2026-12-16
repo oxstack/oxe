@@ -64,7 +64,8 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN
 rm -f "$WORK/signing.p12"
 
 mkdir "$WORK/bin"
-for bin in ./target/release/oxe ./target/release/oxe-server; do
+BIN_DIR=${2:-./target/release}
+for bin in "$BIN_DIR/oxe" "$BIN_DIR/oxe-server"; do
     echo "Signing $bin"
     codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" \
         --keychain "$KEYCHAIN" "$bin" >/dev/null 2>&1

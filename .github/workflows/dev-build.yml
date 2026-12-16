@@ -47,15 +47,6 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
       file_version: ${{ needs.version.outputs.file_version }}
-      require_macos_signing: false
-    # Manual runs test signing without publishing or moving the dev tag.
-    secrets:
-      APPLE_DEVELOPER_ID_P12_BASE64: ${{ github.event_name == 'workflow_dispatch' && secrets.APPLE_DEVELOPER_ID_P12_BASE64 || '' }}
-      APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ github.event_name == 'workflow_dispatch' && secrets.APPLE_DEVELOPER_ID_P12_PASSWORD || '' }}
-      APPLE_SIGNING_IDENTITY: ${{ github.event_name == 'workflow_dispatch' && secrets.APPLE_SIGNING_IDENTITY || '' }}
-      APPLE_NOTARY_KEY_BASE64: ${{ github.event_name == 'workflow_dispatch' && secrets.APPLE_NOTARY_KEY_BASE64 || '' }}
-      APPLE_NOTARY_KEY_ID: ${{ github.event_name == 'workflow_dispatch' && secrets.APPLE_NOTARY_KEY_ID || '' }}
-      APPLE_NOTARY_ISSUER_ID: ${{ github.event_name == 'workflow_dispatch' && secrets.APPLE_NOTARY_ISSUER_ID || '' }}
 
   publish:
     needs: [version, build]
