@@ -1,0 +1,244 @@
+//! Request-local calibration. No history tokens survive a round here.
+use super::Qwen4SpecCost;
+
+#[derive(Default)]
+pub(super) struct Race {
+    evidence: [(u32, u32); 2],
+    last: Option<usize>,
+    streak: usize,
+}
+
+pub(super) struct Copy {
+    pub tokens: Vec<u32>,
+    pub confidence: f32,
+}
+
+impl Race {
+    pub fn candidate(&self, source: usize, matched: usize, mut tokens: Vec<u32>) -> Copy {
+        let (h, m) = self.evidence[source];
+        let boost = matched.saturating_sub(8) as f32;
+        let confidence =
+            ((h as f32 + 1. + boost) / ((h + m) as f32 + 5. + boost)).clamp(0.01, 0.97);
+        if source == 1 {
+            let stage = if self.last == Some(source) {
+                self.streak
+            } else {
+                0
+            };
+            let limit = if matched < 8 {
+                7
+            } else if matched < 32 {
+                15
+            } else {
+                24
+            };
+            tokens.truncate(limit.min([4, 8, 16, 24][stage]));
+        }
+        Copy { tokens, confidence }
+    }
+
+    pub fn select(
+        copies: &[Option<Copy>; 2],
+        cost: &Qwen4SpecCost,
+        mtp: Option<(usize, f32)>,
+    ) -> Option<(usize, usize)> {
+        let mut best = mtp.map_or(0., |(_, rate)| rate);
+        let mut choice = None;
+        for (source, copy) in copies.iter().enumerate() {
+            let Some(copy) = copy else { continue };
+            let mut expected = 1.;
+            let mut reach = 1.;
+            for k in 1..=copy.tokens.len() {
+                reach *= copy.confidence;
+                expected += reach;
+                if k < 2 {
+                    continue;
+                }
+                let deferred = if mtp.is_some() {
+                    expected * cost.catchup_ms()
+                } else {
+                    0.
+                };
+                let rate = expected / (cost.predict_verify_ms(1 + k) as f32 + deferred).max(0.001);
+                if rate > best {
+                    choice = Some((source, k));
+                    best = rate;
+                }
+            }
+        }
+        choice
+    }
+
+    pub fn observe(
+        &mut self,
+        copies: &[Option<Copy>; 2],
+        selected: Option<(usize, usize)>,
+        output: &[u32],
+    ) {
+        // A short verified path censors the remaining suffix. Only count
+        // the first disagreement, never the unobserved tail.
+        for (i, c) in copies.iter().enumerate() {
+            let Some(c) = c else { continue };
+            let (h, m) = &mut self.evidence[i];
+            for (a, b) in c.tokens.iter().zip(output) {
+                if *h + *m >= 256 {
+                    *h /= 2;
+                    *m /= 2;
+                }
+                if a != b {
+                    *m += 1;
+                    break;
+                }
+                *h += 1;
+            }
+        }
+        let full =
+            selected.filter(|&(s, k)| output.starts_with(&copies[s].as_ref().unwrap().tokens[..k]));
+        let source = full.map(|(s, _)| s);
+        self.streak = if source.is_none() {
+            0
+        } else if source == self.last {
+            (self.streak + 1).min(3)
+        } else {
+            1
+        };
+        self.last = source;
+    }
+}
+
+#[test]
+fn workspace_wins_shadow_and_confirmation_resets() {
+    let mut race = Race::default();
+    let copies = |r: &Race| {
+        [
+            Some(r.candidate(0, 5, vec![0; 7])),
+            Some(r.candidate(1, 96, vec![1; 24])),
+        ]
+    };
+    let cost = Qwen4SpecCost::new();
+    assert!(Race::select(&copies(&race), &cost, Some((1, 1e6))).is_none());
+    race.observe(&copies(&race), None, &[1, 1, 1]);
+    assert_eq!(race.evidence, [(0, 1), (3, 0)]);
+    assert_eq!(
+        Race::select(&copies(&race), &cost, Some((1, 0.001)))
+            .unwrap()
+            .0,
+        1
+    );
+    for k in [4, 8, 16, 24] {
+        let c = copies(&race);
+        assert_eq!(c[1].as_ref().unwrap().tokens.len(), k);
+        race.observe(&c, Some((1, k)), &[1; 24]);
+    }
+    race.observe(&copies(&race), Some((1, 24)), &[1, 0]);
+    assert_eq!(copies(&race)[1].as_ref().unwrap().tokens.len(), 4);
+    race.observe(&copies(&race), Some((1, 4)), &[1; 4]);
+    race.observe(&copies(&race), Some((0, 4)), &[0; 4]);
+    assert_eq!(copies(&race)[1].as_ref().unwrap().tokens.len(), 4);
+}
+
+#[test]
+fn sampled_overlap_and_causal_width() {
+    use super::{collision_reach, draft_law};
+    use crate::sampling::{sample_distribution, Sampler, SamplingParams};
+    use model::spec_tree::Proposal;
+    for (row, weights) in [
+        (vec![0., 1., -2.], [0.85, 0.14, 0.01]),
+        (vec![0.; 41], [0.5, 0.5, 0.]),
+        (vec![-100., -100., 1.], [1., 0., 0.]),
+    ] {
+        let params = SamplingParams {
+            temperature: 0.6,
+            top_k: 0,
+            top_p: 1.,
+            min_p: 0.,
+            ..Default::default()
+        };
+        let q = draft_law(&[0, 1, 2], &weights, 0.6).unwrap();
+        let p = sample_distribution(&row, &params);
+        let overlap: f64 = q
+            .iter()
+            .map(|&(id, w)| w.min(p.iter().find(|x| x.0 == id).map_or(0., |x| x.1)))
+            .sum();
+        let mut counts = vec![0; row.len()];
+        let mut hits = 0;
+        let width = collision_reach(0.8, &q) >= super::MTP_CUM_PROB_FLOOR;
+        for seed in 0..60000 {
+            let mut rng = Sampler::new(SamplingParams {
+                seed,
+                ..params.clone()
+            });
+            let draft = super::draw_if_reachable(&mut rng, 1, 0.8, &q);
+            assert_eq!(width, draft.is_some());
+            let token = draft.unwrap_or_else(|| rng.sample_sparse(&q));
+            let d = rng.verify(&row, Proposal::Sparse { token, probs: &q });
+            counts[d.token as usize] += 1;
+            hits += u32::from(d.accepted);
+        }
+        let tv: f64 = p
+            .iter()
+            .map(|&(id, w)| (counts[id as usize] as f64 / 60000. - w).abs())
+            .sum::<f64>()
+            / 2.;
+        assert!(tv < 0.024, "{tv}");
+        assert!((hits as f64 / 60000. - overlap).abs() < 0.01);
+    }
+}
+
+// Enumerate every draw, acceptance and residual interval for dyadic laws.
+// Here q=(1/2,1/4,1/4,0), p=(1/4,1/4,0,1/2). The last token is
+// unreachable by the draft. Conditioning on a high-mass draw would bias p.
+#[test]
+fn exact_zero_tv_with_disjoint_tail() {
+    use model::spec_tree::{leviathan_verify, Proposal};
+    let q = [(0, 0.5), (1, 0.25), (2, 0.25)];
+    let target = [(0, 1.), (1, 1.), (2, 0.), (3, 2.)];
+    let mut hist = [0; 4];
+    let mut hits = 0;
+    for token in [0, 0, 1, 2] {
+        for a in [0.25, 0.75] {
+            let mut draws = [a, 0.5].into_iter();
+            let d = leviathan_verify(
+                target.into_iter(),
+                Proposal::Sparse { token, probs: &q },
+                || draws.next().unwrap(),
+            );
+            hist[d.token as usize] += 1;
+            hits += usize::from(d.accepted);
+        }
+    }
+    assert_eq!(hist, [2, 2, 0, 4]);
+    assert_eq!(hits, 4);
+}
+
+#[test]
+fn simultaneous_scoped_copies_and_prefix_probe() {
+    use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+    let mut lookup = super::PromptLookup::new();
+    lookup.native_sam = Some(model::dflash::SuffixAutomaton::new());
+    let scope = WorkspaceSamScope::new(
+        WorkspaceSamKey::new(7, "edit"),
+        std::sync::Arc::new(WorkspaceSamStore::new()),
+    );
+    let history: Vec<_> = (1..=100).collect();
+    scope.observe_tokens(&history);
+    lookup.extend(&[60, 61, 62, 63, 64, 90, 91, 92, 93]);
+    lookup.extend(&history[..63]);
+    let get = |scope| lookup.native_copies(lookup.toks.len(), 64, 24, scope, &Default::default());
+    let both = get(Some(&scope));
+    assert_eq!(both[0].as_ref().unwrap().tokens[0], 90);
+    assert_eq!(both[1].as_ref().unwrap().tokens, [65, 66, 67, 68]);
+    assert!(get(None)[1].is_none());
+    assert_eq!(
+        Race::select(&both, &Qwen4SpecCost::new(), None).unwrap().0,
+        1
+    );
+    // No anchor hit. Two neural tokens expose a suffix from the earlier turn.
+    let mut tail = vec![500, 501, 50, 51];
+    assert!(scope.query_tree_branches(&tail, 4, 2, 4).is_empty());
+    tail.extend([52, 53]);
+    assert_eq!(
+        scope.query_tree_branches(&tail, 4, 2, 4)[0].1,
+        [54, 55, 56, 57]
+    );
+}
