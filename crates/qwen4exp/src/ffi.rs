@@ -1659,8 +1659,8 @@ mod tests {
                 let vy: Vec<*const u8> = (0..nl).map(|t| acts[t * act_rb..].as_ptr()).collect();
                 let mut ref_g = vec![0f32; nl * rows];
                 let mut ref_u = vec![0f32; nl * rows];
-                let mut got_g = vec![0f32; nl * rows];
-                let mut got_u = vec![0f32; nl * rows];
+                let mut got_g = vec![f32::INFINITY; nl * (rows + 2)];
+                let mut got_u = vec![f32::INFINITY; nl * (rows + 2)];
                 let rg_p: Vec<*mut f32> = (0..nl)
                     .map(|t| unsafe { ref_g.as_mut_ptr().add(t * rows) })
                     .collect();
@@ -1668,10 +1668,10 @@ mod tests {
                     .map(|t| unsafe { ref_u.as_mut_ptr().add(t * rows) })
                     .collect();
                 let gg_p: Vec<*mut f32> = (0..nl)
-                    .map(|t| unsafe { got_g.as_mut_ptr().add(t * rows) })
+                    .map(|t| unsafe { got_g.as_mut_ptr().add(t * (rows + 2) + 1) })
                     .collect();
                 let gu_p: Vec<*mut f32> = (0..nl)
-                    .map(|t| unsafe { got_u.as_mut_ptr().add(t * rows) })
+                    .map(|t| unsafe { got_u.as_mut_ptr().add(t * (rows + 2) + 1) })
                     .collect();
                 unsafe {
                     pf_expert_lut4_vl(
@@ -1704,19 +1704,21 @@ mod tests {
                         nl as c_int,
                     );
                 }
-                assert_eq!(
-                    got_g.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    ref_g.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "{label} nl={nl}: gate output must be bitwise identical"
-                );
-                assert_eq!(
-                    got_u.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    ref_u.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                    "{label} nl={nl}: up output must be bitwise identical"
-                );
+                for (name, got, expected) in [("gate", &got_g, &ref_g), ("up", &got_u, &ref_u)] {
+                    for (lane, chunk) in got.chunks_exact(rows + 2).enumerate() {
+                        assert_eq!((chunk[0], chunk[rows + 1]), (f32::INFINITY, f32::INFINITY));
+                        for (row, value) in chunk[1..=rows].iter().enumerate() {
+                            assert_eq!(
+                                value.to_bits(),
+                                expected[lane * rows + row].to_bits(),
+                                "{label} {name} nl={nl} lane={lane} row={row}"
+                            );
+                        }
+                    }
+                }
 
-                // Microbenchmark at nl=4 and nl=8 on IQ4_XS (per-thread rows=64 and full rows=512)
-                if kind == 0 && (nl == 4 || nl == 8) {
+                // Microbenchmark across narrow widths on IQ4_XS (per-thread rows=64 and full rows=512)
+                if kind == 0 && nl >= 2 {
                     for &bench_rows in &[64usize, rows] {
                         let reps = 80usize;
                         let warm = 10usize;
@@ -1758,8 +1760,8 @@ mod tests {
                                     lut4_u.as_ptr(),
                                     bench_rows as i64,
                                     vy.as_ptr(),
-                                    gg_p.as_ptr(),
-                                    gu_p.as_ptr(),
+                                    rg_p.as_ptr(),
+                                    ru_p.as_ptr(),
                                     nl as c_int,
                                 );
                             }

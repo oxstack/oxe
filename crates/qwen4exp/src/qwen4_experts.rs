@@ -5429,6 +5429,29 @@ impl Qwen4Experts {
             }
             return;
         } else if let ExpertLayout::Lut4(kind) = layout {
+            // The narrow R4 kernel shares one Q8_K interleave for up to eight blocks.
+            static PAIRED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if (2..=8).contains(&np)
+                && (256..=2048).contains(&k)
+                && k.is_multiple_of(256)
+                && rows.is_multiple_of(4)
+                && *PAIRED.get_or_init(|| std::env::var("OXE_LUT4_PAIRED").as_deref() == Ok("1"))
+            {
+                // SAFETY: both matrices span the same row slice. The caller supplies
+                // np disjoint destinations per projection. C pads odd inputs internally.
+                ffi::pf_expert_lut4_vl_gate_up(
+                    kind,
+                    k as i64,
+                    w_gate,
+                    w_up,
+                    rows as i64,
+                    act_ptrs.as_ptr(),
+                    gate_outs.as_ptr(),
+                    up_outs.as_ptr(),
+                    np as c_int,
+                );
+                return;
+            }
             if np >= 9 && rows % 4 == 0 {
                 let ng = np.div_ceil(8);
                 let nb = k / 256;
@@ -8637,7 +8660,7 @@ impl Qwen4Experts {
                             );
                         }
 
-                        // Gate + Up (shares packed activations across gate & up for np >= 5)
+                        // Gate and up share packed activations where supported by the layout.
                         Self::matmul_expert_gate_up(
                             g.gate_w,
                             g.gate_layout,
