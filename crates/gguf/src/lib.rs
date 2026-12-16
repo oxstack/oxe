@@ -618,3 +618,97 @@ unsafe fn libc_fadvise(fd: i32, off: i64, len: i64) {
 
 #[cfg(test)]
 mod tests;
+
+/// NextN blocks are separate from the autoregressive backbone. Some exporters
+/// count them in block_count, others append them after the advertised depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NextN {
+    pub first: usize,
+    pub count: usize,
+}
+
+impl Header {
+    /// Architecture-independent discovery (including deepseek2/3 and glm4moe).
+    /// This does not imply the target backend implements the attention variant.
+    pub fn nextn(&self) -> std::result::Result<Option<NextN>, String> {
+        let Some(arch) = self.architecture() else {
+            return Ok(None);
+        };
+        let read = |key: &str| {
+            self.get(&format!("{arch}.{key}"))
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| format!("invalid {arch}.{key}"))
+                })
+                .transpose()
+        };
+        let Some(blocks) = read("block_count")? else {
+            return Ok(None);
+        };
+        let mut declared = None;
+        for key in [
+            "nextn_predict_layers",
+            "num_nextn_predict_layers",
+            "mtp_num_hidden_layers",
+        ] {
+            if let Some(n) = read(key)? {
+                if declared.replace(n).is_some_and(|old| old != n) {
+                    return Err("conflicting NextN counts".into());
+                }
+            }
+        }
+        let first = self
+            .tensors
+            .iter()
+            .filter_map(|t| {
+                let (i, name) = t
+                    .name
+                    .strip_prefix("blk.")
+                    .or_else(|| t.name.strip_prefix("model.layers."))?
+                    .split_once('.')?;
+                matches!(name, "nextn.eh_proj.weight" | "eh_proj.weight")
+                    .then(|| i.parse::<usize>().ok())
+                    .flatten()
+            })
+            .min();
+        if first.is_none() && declared.unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        let count = declared.unwrap_or_else(|| blocks.saturating_sub(first.unwrap()).max(1));
+        let first = first
+            .or_else(|| blocks.checked_sub(count))
+            .ok_or("invalid NextN count")?;
+        if count == 0
+            || count > 1024
+            || first == 0
+            || first > 1024
+            || (first != blocks && first + count != blocks)
+        {
+            return Err("NextN blocks disagree with block_count".into());
+        }
+        Ok(Some(NextN { first, count }))
+    }
+}
+
+#[test]
+fn nextn_architecture_metadata() {
+    for arch in ["deepseek2", "deepseek3", "glm4moe", "qwen35", "qwen35moe"] {
+        let mut h = Header::default();
+        h.metadata
+            .push(("general.architecture".into(), Value::Str(arch.into())));
+        h.metadata
+            .push((format!("{arch}.block_count"), Value::U32(62)));
+        h.metadata
+            .push((format!("{arch}.nextn_predict_layers"), Value::U32(1)));
+        assert_eq!(
+            h.nextn().unwrap(),
+            Some(NextN {
+                first: 61,
+                count: 1
+            })
+        );
+        h.metadata[2].1 = Value::U32(63);
+        assert!(h.nextn().is_err());
+    }
+}
