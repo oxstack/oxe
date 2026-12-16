@@ -2416,6 +2416,8 @@ struct PrewarmCtl {
     stop: AtomicBool,
     in_step: AtomicBool,
     done: AtomicBool,
+    // Unlike done (also set when parked after idle eviction), all slots are READY.
+    resident_ready: AtomicBool,
     lock: Mutex<()>,
     wake_mu: Mutex<bool>,
     wake_cv: Condvar,
@@ -2430,6 +2432,7 @@ impl PrewarmCtl {
             stop: AtomicBool::new(false),
             in_step: AtomicBool::new(false),
             done: AtomicBool::new(false),
+            resident_ready: AtomicBool::new(false),
             lock: Mutex::new(()),
             wake_mu: Mutex::new(false),
             wake_cv: Condvar::new(),
@@ -3850,7 +3853,9 @@ impl Qwen4Experts {
                 }
                 WarmStepStatus::Complete => {
                     if !logged_done {
-                        let (warm_l, total_l) = self.warm_progress();
+                        // Inference may already own the pools after completion.
+                        let total_l = self.geom.len();
+                        let warm_l = if self.is_fully_resident() { total_l } else { 0 };
                         eprintln!(
                             "qwen4-prewarm: complete ({warm_l}/{total_l} layers all_warm, quota={}/{EXPERTS}, {:.2}s)",
                             self.quota_per_layer,
@@ -3876,6 +3881,39 @@ impl Qwen4Experts {
         if self.prewarm.busy.load(SeqCst) || self.prewarm.stop.load(SeqCst) {
             return WarmStepStatus::Yielded;
         }
+        self.warm_locked(max_reqs, max_inflight)
+    }
+
+    /// A cold layer makes the resident graph fall back, while already warm
+    /// layers may still dispatch grouped Metal. Finish publication before
+    /// dispatch so request timing cannot select a different arithmetic path.
+    /// Drive I/O ourselves even if the worker is disabled or parked after idle.
+    pub fn pause_for_resident_prefill(&self) -> Result<PrewarmPauseGuard, String> {
+        let pause = self.pause_prewarm();
+        if !self.is_fully_resident() || self.prewarm.resident_ready.load(Acquire) {
+            return Ok(pause);
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if self.prewarm.stop.load(SeqCst) || Instant::now() >= deadline {
+                return Err("Qwen4 resident expert prefill interrupted or timed out".into());
+            }
+            let status = {
+                let _lock = self.prewarm.lock.lock().unwrap();
+                self.warm_locked(16, 64)
+            };
+            match status {
+                WarmStepStatus::Complete => return Ok(pause),
+                WarmStepStatus::WaitingIo => std::thread::sleep(Duration::from_millis(1)),
+                WarmStepStatus::Issued(_) => continue,
+                WarmStepStatus::Yielded => unreachable!(),
+            }
+        }
+    }
+
+    // Caller holds prewarm.lock and owns the pools, either as the background
+    // worker with no inference active or on the paused engine thread.
+    fn warm_locked(&self, max_reqs: usize, max_inflight: usize) -> WarmStepStatus {
         struct ClearInStep<'a>(&'a AtomicBool);
         impl Drop for ClearInStep<'_> {
             fn drop(&mut self) {
@@ -3885,7 +3923,7 @@ impl Qwen4Experts {
         self.prewarm.in_step.store(true, SeqCst);
         let _clear = ClearInStep(&self.prewarm.in_step);
 
-        // SAFETY: `prewarm.lock` + `busy == false` guarantees exclusive access to `self.pools`.
+        // SAFETY: exclusive access per the caller contract above.
         let pools = unsafe { &mut *self.pools.get() };
 
         // Exact in-flight cap: never queue more than `max_inflight` PENDING slots across all layers
@@ -3993,6 +4031,9 @@ impl Qwen4Experts {
 
         let all_complete = pools.iter_mut().all(|p| p.is_warm_complete());
         if all_complete {
+            self.prewarm
+                .resident_ready
+                .store(self.is_fully_resident(), Release);
             self.prewarm.done.store(true, Release);
             WarmStepStatus::Complete
         } else if issued > 0 {
@@ -4587,6 +4628,7 @@ impl Qwen4Experts {
     /// Must only be called when no inference callback is active on this engine.
     pub fn release_pages(&self) {
         let _pause = self.pause_prewarm();
+        self.prewarm.resident_ready.store(false, Release);
         // Keep background pre-warm parked after explicit idle memory release so pages stay freed
         // until a new request or warm-hint restore runs.
         self.prewarm.done.store(true, Release);
@@ -10355,7 +10397,7 @@ mod mid_verify_tests {
                 cpu: None,
             },
         );
-        let exp = Box::new(Qwen4Experts {
+        let mut exp = Box::new(Qwen4Experts {
             lowrank: None,
             geom,
             pools: UnsafeCell::new(pools),
@@ -10457,17 +10499,21 @@ mod mid_verify_tests {
         // 2. Apply hot-set warm hint, then drive warm_step() until all layers reach all_warm.
         let queued = exp.apply_warm_hint_list(&[(0, 42), (1, 7), (0, 13)]);
         assert_eq!(queued, 3);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            match exp.warm_step(32) {
-                WarmStepStatus::Complete => break,
-                WarmStepStatus::Issued(_) | WarmStepStatus::WaitingIo => {
-                    assert!(Instant::now() < deadline, "prewarm timed out");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                WarmStepStatus::Yielded => panic!("unexpected Yielded while idle"),
-            }
-        }
+        // Force arrival between the first publication and full readiness.
+        // Start the real worker under the request pause so it cannot win the race.
+        assert!(matches!(exp.warm_step(16), WarmStepStatus::Issued(16)));
+        assert_eq!(exp.warm_progress(), (0, n_layers));
+        let paused = exp.pause_prewarm();
+        Qwen4Experts::start_background_prewarm(&mut exp);
+        assert!(exp.prewarm_thread.is_some());
+        drop(paused);
+        let request = exp.pause_for_resident_prefill().unwrap();
+        assert_eq!(exp.warm_progress(), (n_layers, n_layers));
+        assert_eq!(exp.warm_step(16), WarmStepStatus::Yielded);
+        drop(request);
+        exp.release_pages();
+        assert_eq!(exp.warm_progress(), (0, n_layers));
+        let request = exp.pause_for_resident_prefill().unwrap();
         assert_eq!(exp.warm_progress(), (n_layers, n_layers));
 
         // 3. Verify warm_hint_list() reports seeded hot LFU experts and loaded bytes match sidecar!
@@ -10488,6 +10534,7 @@ mod mid_verify_tests {
             }
         }
 
+        drop(request);
         drop(exp);
         let _ = std::fs::remove_file(&tmp);
     }

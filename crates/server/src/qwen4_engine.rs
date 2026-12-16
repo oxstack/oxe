@@ -443,6 +443,7 @@ impl Qwen4SpecCost {
 /// persistent 32K-token cross-turn 5-gram history ring that survives `reset()`.
 /// Proposes up to `PL_MAX_DEPTH` (5) tokens in ~5 us with zero neural draft cost.
 struct PromptLookup {
+    native_sam: Option<model::dflash::SuffixAutomaton>,
     toks: Vec<u32>,
     idx5: HashMap<u64, [u32; 4]>,
     idx4: HashMap<u64, [u32; 4]>,
@@ -456,6 +457,7 @@ struct PromptLookup {
 impl PromptLookup {
     fn new() -> Self {
         Self {
+            native_sam: None,
             toks: Vec::new(),
             idx5: HashMap::new(),
             idx4: HashMap::new(),
@@ -615,6 +617,9 @@ impl PromptLookup {
 
     fn clear(&mut self) {
         self.archive_to_history();
+        if let Some(sam) = &mut self.native_sam {
+            sam.reset();
+        }
         self.toks.clear();
         self.idx5.clear();
         self.idx4.clear();
@@ -624,6 +629,9 @@ impl PromptLookup {
     }
 
     fn push(&mut self, t: u32) {
+        if let Some(sam) = &mut self.native_sam {
+            sam.extend(t);
+        }
         self.toks.push(t);
         let n = self.toks.len();
         // Delay indexing by 2 tokens so every indexed end position has >= 2 continuation tokens.
@@ -674,12 +682,43 @@ impl PromptLookup {
             self.clear();
         } else if len < self.toks.len() {
             self.toks.truncate(len);
+            if let Some(sam) = &mut self.native_sam {
+                sam.rewind(len);
+            }
         }
     }
 
     fn rebuild(&mut self, tokens: &[u32]) {
         self.clear();
         self.extend(tokens);
+    }
+
+    fn native_copy(
+        &self,
+        pos: usize,
+        anchor: u32,
+        cap: usize,
+        scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
+    ) -> Option<Vec<i32>> {
+        let sam = self.native_sam.as_ref()?;
+        if sam.len() != pos || cap < 4 {
+            return None;
+        }
+        let mut tail = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
+        let len = build_workspace_sam_tail(&self.toks, anchor, &mut tail);
+        let mut out = Vec::new();
+        let (hit, _) = try_sam_bypass_with_min_match(
+            sam,
+            true,
+            scope,
+            &tail[..len],
+            anchor,
+            5,
+            6,
+            cap,
+            &mut out,
+        );
+        hit.then(|| out.into_iter().map(|t| t as i32).collect())
     }
 
     fn propose(&mut self, cur_tok: u32, max_k: usize) -> Vec<i32> {
@@ -2373,6 +2412,35 @@ fn walk_verified_tree_path_relaxed(
     )
 }
 
+/// Each proposed child is a point mass. The sampler draws the target residual
+/// on rejection and the tree can reuse any matching verified sibling.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn walk_sampled(
+    vslice: &[i32],
+    pslice: &[i32],
+    na: usize,
+    spec_lbuf: &[f32],
+    n_vocab: usize,
+    draw: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
+    path: &mut [i32],
+    argmaxes: &mut Vec<u32>,
+) -> Result<usize> {
+    let tree = model::spec_tree::Tree::from_graph(vslice, pslice)
+        .ok_or_else(|| EngineError("invalid sampled verify topology".into()))?;
+    let selected = tree.walk_active(na, |lane, point| {
+        draw(
+            lane,
+            &spec_lbuf[lane * n_vocab..(lane + 1) * n_vocab],
+            point,
+        )
+    });
+    for (dst, &idx) in path.iter_mut().zip(selected.lanes()) {
+        *dst = idx as i32;
+    }
+    argmaxes.extend_from_slice(selected.output());
+    Ok(selected.lanes().len())
+}
+
 /// Strict greedy wrapper around [`walk_verified_tree_path_relaxed`] (`relax_delta = 0.0`).
 fn walk_verified_tree_path(
     vtoks: &[i32],
@@ -2501,7 +2569,7 @@ fn format_qwen4_arith_id(
 
 fn qwen4_metal_tag(kv_v_q4: bool, profile: bool) -> String {
     let layout = if kv_v_q4 { "q80k_q40v" } else { "q80k_q80v" };
-    format!(" prefill=metal-qsa-wy-grouped-v8:{layout}:profile={profile}")
+    format!(" prefill=metal-qsa-wy-grouped-v9:{layout}:profile={profile}")
 }
 
 fn greedy_verify_end(context: usize, prompt: usize, predict: i64) -> usize {
@@ -3352,9 +3420,13 @@ impl Qwen4Engine {
             state_id: if profile_graph { None } else { state_id },
             arith_id,
             spec_enabled: spec_depth > 0,
+            lookup: PromptLookup {
+                native_sam: (mtp.is_some() && model::dflash::sam_enabled_from_env())
+                    .then(model::dflash::SuffixAutomaton::new),
+                ..PromptLookup::new()
+            },
             mtp,
             dflash2,
-            lookup: PromptLookup::new(),
             spec_lbuf: Vec::new(),
             spec_hbuf: Vec::new(),
             spec_win: SpecRewindWindow::new(),
@@ -3637,7 +3709,18 @@ impl Qwen4Engine {
         {
             return Err(EngineError("invalid Qwen4 token or context extent".into()));
         }
-        let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
+        let _prewarm_pause = if let Some(exp) = &self._experts {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if tokens.len() >= 128 && qwen4exp::qwen4_experts::metal_qwen_enabled() {
+                Some(exp.pause_for_resident_prefill().map_err(EngineError)?)
+            } else {
+                Some(exp.pause_prewarm())
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            Some(exp.pause_prewarm())
+        } else {
+            None
+        };
         // Profiling disables graph caching, including the rewind state
         // required by speculative verification. Restore the executor on
         // every exit from a profiled prompt, including failed passes.
@@ -4835,20 +4918,16 @@ impl Qwen4Engine {
                 all_am[i] = crate::sampling::argmax(&spec_lbuf[i * n_vocab..(i + 1) * n_vocab]);
             }
             let cm = if let Some(draw) = choose {
-                let tree = model::spec_tree::Tree::from_graph(vslice, pslice)
-                    .ok_or_else(|| EngineError("invalid sampled verify topology".into()))?;
-                let selected = tree.walk_active(na, |lane, point| {
-                    draw(
-                        lane,
-                        &spec_lbuf[lane * n_vocab..(lane + 1) * n_vocab],
-                        point,
-                    )
-                });
-                for (dst, &idx) in path.iter_mut().zip(selected.lanes()) {
-                    *dst = idx as i32;
-                }
-                argmaxes.extend_from_slice(selected.output());
-                selected.lanes().len()
+                walk_sampled(
+                    vslice,
+                    pslice,
+                    na,
+                    spec_lbuf,
+                    n_vocab,
+                    draw,
+                    &mut path,
+                    &mut argmaxes,
+                )?
             } else {
                 walk_verified_tree_path(
                     vslice,
@@ -5154,6 +5233,7 @@ impl Qwen4Engine {
         triple: Option<&[u32; 16]>,
         token: u32,
         need_all_logits: bool,
+        choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         self.spec_win.invalidate();
@@ -5161,7 +5241,7 @@ impl Qwen4Engine {
             return Ok(None);
         }
         if self.dflash2.is_some() {
-            return self.run_dflash2_cycle(triple, token, need_all_logits, None);
+            return self.run_dflash2_cycle(triple, token, need_all_logits, choose);
         }
         let pos = self.ctx.pos();
         let avail = self.context.saturating_sub(pos + 1);
@@ -5188,12 +5268,18 @@ impl Qwen4Engine {
             }
         });
 
-        // O(1) prompt-lookup N-gram draft (up to PL_MAX_DEPTH=5 tokens, ~5 us).
+        // SAM and n-grams share the copy budget and the same verify cost model.
         let pl_max = max_draft.min(PL_MAX_DEPTH);
-        let pl_drafts = self.lookup.propose(token, pl_max);
-        let pl_chosen = self
-            .spec_cost
-            .best_pl(pl_drafts.len(), self.lookup.hit_ewma);
+        let copy = self
+            .lookup
+            .native_copy(pos, token, pl_max, self.sam_scope.as_ref());
+        let hit = if copy.is_some() {
+            self.lookup.hit_ewma.max(0.80)
+        } else {
+            self.lookup.hit_ewma
+        };
+        let pl_drafts = copy.unwrap_or_else(|| self.lookup.propose(token, pl_max));
+        let pl_chosen = self.spec_cost.best_pl(pl_drafts.len(), hit);
 
         let mut vtoks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
         let mut parents = [-1i32; qwen4exp::mtp_graph::MAX_VERIFY];
@@ -5274,7 +5360,7 @@ impl Qwen4Engine {
             n_nodes = 16;
         } else if let Some(pl_n) = pl_chosen {
             // Fast path: high-confidence verbatim copy streak -> pure zero-cost PromptLookup chain.
-            if mtp_best.is_none() || self.lookup.hit_ewma >= 0.80 || max_nodes < 4 {
+            if mtp_best.is_none() || hit >= 0.80 || max_nodes < 4 {
                 used_pl = true;
                 pl_branch_len = pl_n;
                 for i in 0..pl_n {
@@ -5546,7 +5632,7 @@ impl Qwen4Engine {
 
         let mut path = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
         path[0] = 0;
-        let mut path_len = 1usize;
+        let path_len;
         let mut argmaxes = Vec::<u32>::with_capacity(n);
 
         let v_threads = select_qwen4_verify_threads(n, self.threads, self.threads_verify);
@@ -5588,26 +5674,30 @@ impl Qwen4Engine {
             }
             self.spec_cost
                 .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
-            let mut cur = 0usize;
-            loop {
-                let row = &self.spec_lbuf[cur * n_vocab..(cur + 1) * n_vocab];
-                let g = crate::sampling::argmax(row);
-                argmaxes.push(g);
-                let mut next_node = None;
-                for v in (cur + 1)..n {
-                    if parents[v] == cur as i32 && vtoks[v] == g as i32 {
-                        next_node = Some(v);
-                        break;
-                    }
-                }
-                if let Some(v) = next_node {
-                    path[path_len] = v as i32;
-                    path_len += 1;
-                    cur = v;
-                } else {
-                    break;
-                }
-            }
+            let active = self.ctx.active_lanes().clamp(1, n);
+            path_len = if let Some(draw) = choose {
+                walk_sampled(
+                    vslice,
+                    &parents[..n],
+                    active,
+                    &self.spec_lbuf,
+                    n_vocab,
+                    draw,
+                    &mut path,
+                    &mut argmaxes,
+                )?
+            } else {
+                walk_verified_tree_path(
+                    vslice,
+                    &parents[..n],
+                    active,
+                    |cur| {
+                        crate::sampling::argmax(&self.spec_lbuf[cur * n_vocab..(cur + 1) * n_vocab])
+                    },
+                    &mut path,
+                    &mut argmaxes,
+                )
+            };
             let last_node = path[path_len - 1] as usize;
             self.logits
                 .copy_from_slice(&self.spec_lbuf[last_node * n_vocab..(last_node + 1) * n_vocab]);
@@ -6093,6 +6183,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn verify_constrained(&mut self, tree: &mut crate::json_ff::DecisionTree) -> Result<()> {
+        let _pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         self.spec_win.invalidate();
         self.logits_dirty_row = None;
         let tokens: Vec<_> = tree.tokens.iter().map(|&t| t as i32).collect();
@@ -6153,12 +6244,10 @@ impl Engine for Qwen4Engine {
         retain_logits: bool,
         choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        if !self.spec_enabled || self.dflash2.is_none() {
+        if self.dflash2.is_none() && self.mtp.is_none() {
             return Ok(None);
         }
-        let _pause = self._experts.as_ref().map(|e| e.pause_prewarm());
-        self.spec_win.invalidate();
-        let Some((_, m, out)) = self.run_dflash2_cycle(None, token, true, Some(choose))? else {
+        let Some((_, m, out)) = self.run_spec_cycle(None, token, true, Some(choose))? else {
             return Ok(None);
         };
         let vocab = self.logits.len();
@@ -6175,7 +6264,7 @@ impl Engine for Qwen4Engine {
     }
 
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let Some((extra, commit_m, _)) = self.run_spec_cycle(None, token, true)? else {
+        let Some((extra, commit_m, _)) = self.run_spec_cycle(None, token, true, None)? else {
             return Ok(None);
         };
         let n_vocab = self.logits.len();
@@ -6205,7 +6294,7 @@ impl Engine for Qwen4Engine {
             return Ok(None);
         }
         Ok(self
-            .run_spec_cycle(Some(block), block[0], retain)?
+            .run_spec_cycle(Some(block), block[0], retain, None)?
             .map(|(e, m, g)| {
                 let width = self.logits.len();
                 let rows = if retain {
@@ -6223,7 +6312,7 @@ impl Engine for Qwen4Engine {
             }))
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        let Some((extra, _commit_m, g)) = self.run_spec_cycle(None, token, false)? else {
+        let Some((extra, _commit_m, g)) = self.run_spec_cycle(None, token, false, None)? else {
             return Ok(None);
         };
         Ok(Some((extra, g)))
@@ -6909,6 +6998,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn native_sam_follows_committed_history() {
+        let mut lookup = PromptLookup::new();
+        let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3];
+        lookup.extend(&prompt);
+        lookup.push(4);
+        assert!(lookup.native_copy(14, 5, 4, None).is_none());
+        lookup.native_sam = Some(model::dflash::SuffixAutomaton::new());
+        lookup.rebuild(&prompt);
+        lookup.push(4);
+        assert_eq!(lookup.native_copy(14, 5, 4, None), Some(vec![6, 7, 8, 9]));
+        assert!(lookup.native_copy(14, 5, 3, None).is_none());
+        assert!(lookup.native_copy(13, 5, 4, None).is_none());
+        lookup.push(99);
+        lookup.truncate(14);
+        assert_eq!(
+            lookup.native_copy(14, 5, 7, None),
+            Some(vec![6, 7, 8, 9, 10, 1, 2])
+        );
+        lookup.rebuild(&[1, 2, 3, 4]);
+        assert!(lookup.native_copy(4, 5, 7, None).is_none());
+        lookup.clear();
+        assert_eq!(lookup.native_sam.as_ref().unwrap().len(), 0);
     }
 
     #[test]
