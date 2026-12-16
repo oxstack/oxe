@@ -42,29 +42,46 @@ kernel void envelope(device const uchar *w,device const float4 *x,device float2 
     float2 interval=float2(simd_sum(lower)-slack,simd_sum(upper)+slack);
     if(!lane) bounds[p.y*248320+p.x]=all(isfinite(interval)) ? interval : float2(-INFINITY,INFINITY);
 }
-kernel void threshold(device const float2 *bounds,device float *cut,
+inline float exact_row(device const uchar *w,device const float4 *x,uint row,uint lane) {
+    float sum=0;
+    for(uint j=lane;j<512;j+=32) sum+=dot(float4(unpack4(w,6,row,j*4,2048)),x[j]);
+    return simd_sum(sum);
+}
+// The midpoint is a heuristic only. Recompute its winner exactly to
+// obtain a much tighter lower bound on the true maximum. A weak pivot
+// simply costs more refinement work. Recheck the actual draft as well.
+kernel void threshold(device const float2 *bounds,device float2 *cut,
+                      device const uchar *w,device const float4 *x,device const uint *draft,
                       uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float groups[8];
+    threadgroup float best[8];
+    threadgroup uint index[8];
     float v=-INFINITY;
-    for(uint i=tid;i<248320;i+=256) v=max(v,bounds[t*248320+i].x);
-    v=simd_max(v);
-    if(tid%32==0) groups[tid/32]=v;
+    uint id=0;
+    for(uint i=tid;i<248320;i+=256) {
+        float2 b=bounds[t*248320+i];
+        float score=b.x+b.y;
+        if(score>v) { v=score; id=i; }
+    }
+    float peak=simd_max(v);
+    uint winner=simd_min(v==peak ? id : UINT_MAX);
+    if(tid%32==0) { best[tid/32]=peak; index[tid/32]=winner; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(tid==0) {
-        for(uint j=1;j<8;++j) v=max(v,groups[j]);
-        cut[t]=v;
+    if(tid<32) {
+        uint group=0;
+        for(uint j=1;j<8;++j) if(best[j]>best[group]) group=j;
+        float pivot=exact_row(w,x+t*512,index[group],tid);
+        float watched=exact_row(w,x+t*512,draft[t+1],tid);
+        if(!tid) cut[t]=float2(isfinite(pivot) ? pivot : -INFINITY,watched);
     }
 }
-// A draft token is impossible if its upper bound falls strictly
-// below some other token's lower bound. Beyond that edge, no row
-// can affect a greedy linear walk. Never prune an unresolved tie.
-kernel void reachable(device const float2 *bounds,device const float *cut,
-                      device const uint *draft,device uint *limit,
+// Drop a suffix only when another exact logit strictly beats the draft.
+// Equal scores are unresolved and must stay reachable.
+kernel void reachable(device const float2 *cut,device uint *limit,
                       constant uint &rows,uint tid [[thread_position_in_grid]]) {
     if(tid) return;
     uint n=rows;
     for(uint t=0;t+1<rows;++t) {
-        if(bounds[t*248320+draft[t+1]].y<cut[t]) {
+        if(cut[t].y<cut[t].x) {
             n=t+1;
             break;
         }
@@ -72,17 +89,15 @@ kernel void reachable(device const float2 *bounds,device const float *cut,
     limit[0]=n;
 }
 kernel void refine(device const uchar *w,device const float4 *x,device const float2 *bounds,
-                   device const float *cut,device float *y,device const uint *limit,
+                   device const float2 *cut,device float *y,device const uint *limit,
                    uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     if(p.y>=limit[0]) return;
     uint index=p.y*248320+p.x;
-    if(bounds[index].y<cut[p.y]) {
+    if(bounds[index].y<cut[p.y].x) {
         if(!lane) y[index]=-INFINITY;
         return;
     }
-    float sum=0;
-    for(uint j=lane;j<512;j+=32) sum+=dot(float4(unpack4(w,6,p.x,j*4,2048)),x[p.y*512+j]);
-    sum=simd_sum(sum);
+    float sum=exact_row(w,x+p.y*512,p.x,lane);
     if(!lane) y[index]=sum;
 }
 )metal";
@@ -101,7 +116,7 @@ kernel void refine(device const uchar *w,device const float4 *x,device const flo
         };
         constexpr unsigned vocab=248320;
         auto w=alloc(417177600),x=alloc(8*2048*4),ref=alloc(8*vocab*4);
-        auto bounds=alloc(8*vocab*8),cut=alloc(32),y=alloc(8*vocab*4);
+        auto bounds=alloc(8*vocab*8),cut=alloc(64),y=alloc(8*vocab*4);
         FILE *f=fopen(argv[1],"rb");
         if(!f) return 2;
         for(auto b:{w,x,ref}) if(fread(b.contents,1,b.length,f)!=b.length) return 2;
@@ -113,9 +128,9 @@ kernel void refine(device const uchar *w,device const float4 *x,device const flo
         };
         auto screen=pipeline(@"envelope"),reduce=pipeline(@"threshold"),exact=pipeline(@"refine");
         auto prune=pipeline(@"reachable");
-        auto draft=alloc(8*4),limit=alloc(4);
+        auto draft=alloc(9*4),limit=alloc(4);
         // The fixed checkpoint test feeds IDs 196 through 203.
-        for(unsigned i=0;i<8;++i) static_cast<unsigned *>(draft.contents)[i]=196+i;
+        for(unsigned i=0;i<9;++i) static_cast<unsigned *>(draft.contents)[i]=i<8 ? 196+i : 0;
         for(unsigned rows:{1,4,8}) for(bool linear:{false,true}) {
             *static_cast<unsigned *>(limit.contents)=rows;
             std::array<double,7> ms;
@@ -130,12 +145,12 @@ kernel void refine(device const uchar *w,device const float4 *x,device const flo
                         threadsPerThreadgroup:MTLSizeMake(p==reduce ? 256 : 32,1,1)];
                 };
                 run(screen,{w,x,bounds});
-                run(reduce,{bounds,cut});
+                run(reduce,{bounds,cut,w,x,draft});
                 if(linear) {
                     [enc setComputePipelineState:prune];
                     unsigned j=0;
-                    for(auto b:{bounds,cut,draft,limit}) [enc setBuffer:b offset:0 atIndex:j++];
-                    [enc setBytes:&rows length:4 atIndex:4];
+                    for(auto b:{cut,limit}) [enc setBuffer:b offset:0 atIndex:j++];
+                    [enc setBytes:&rows length:4 atIndex:2];
                     [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
                 }
                 run(exact,{w,x,bounds,cut,y,limit});
