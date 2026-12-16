@@ -39,6 +39,8 @@ pub struct GenParams {
     pub query_start: bool,
     /// chat requests: token position of every message start (turn checkpoints, WP-P1)
     pub msg_starts: Vec<usize>,
+    /// Sorted rendered tool result boundaries, mapped through echo splices.
+    pub tool_starts: Vec<usize>,
     /// set when the client went away (service: drop guard / closed stream); checked between
     /// prefill chunks and per decoded token
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -252,6 +254,7 @@ impl Default for GenParams {
             query_start: false,
             spec_depth: None,
             msg_starts: Vec::new(),
+            tool_starts: Vec::new(),
             cancel: None,
             echo: None,
             session: None,
@@ -926,6 +929,38 @@ pub fn repeat_loop(toks: &[u32], window: usize) -> Option<usize> {
     None
 }
 
+/// Spend up to a quarter of the turn slots on expensive-to-replay boundaries.
+/// A long tool result or source file followed by short messages would otherwise
+/// fall out of the recency window. Never introduce a new prefill split.
+fn agent_points(
+    starts: &[usize],
+    tools: &[usize],
+    slots: usize,
+    anchor: Option<usize>,
+    query: Option<usize>,
+) -> Vec<usize> {
+    let mut points = Vec::new();
+    let limit = (slots / 4).min(2);
+    if limit > 0 {
+        for (i, pair) in starts.windows(2).enumerate() {
+            // A short tool call often sits between the expensive input and
+            // the mutable result. Count both spans at a result boundary.
+            let before = if tools.binary_search(&pair[1]).is_ok() {
+                starts[i.saturating_sub(1)]
+            } else {
+                pair[0]
+            };
+            let gap = pair[1] - before;
+            if gap >= 512 && Some(pair[1]) != anchor && Some(pair[1]) != query {
+                points.push((gap, pair[1]));
+                points.sort_unstable_by(|a, b| b.cmp(a));
+                points.truncate(limit);
+            }
+        }
+    }
+    points.into_iter().map(|(_, pos)| pos).collect()
+}
+
 /// Deepest grid position `base + k*step` that is `<= bound` and `> lo`.
 fn grid_floor(base: usize, step: usize, lo: usize, bound: usize) -> Option<usize> {
     if bound <= lo || bound < base {
@@ -1380,35 +1415,46 @@ impl<E: Engine> Worker<E> {
     /// (each message in ubatch-sized chunks from its start), so they compute the same bits.
     /// The anchor is exactly the first user message (not its ubatch-grid floor, which with
     /// Flash's 4096-token ubatch would be 0 for most system prompts), the query checkpoint is
-    /// the generation prompt's message start, turn checkpoints are the newest
-    /// `turn_checkpoints` other message starts. Returns (canonical, splits): `canonical` =
+    /// the generation prompt's message start, turn checkpoints favor recent starts and
+    /// boundaries after expensive messages. Returns (canonical, splits): `canonical` =
     /// the state at `n_cached` is itself on this schedule (position 0 or a message start of
     /// a clean state), so everything computed from it is too.
     fn plan_messages(
-        &self,
+        &mut self,
         p: &GenParams,
         n_cached: usize,
-        n: usize,
+        end: usize,
+        query_start: bool,
     ) -> (bool, Vec<(usize, Option<u8>)>) {
         let mut b: Vec<usize> = p
             .msg_starts
             .iter()
             .copied()
             .chain(p.first_user)
-            .filter(|&x| x > 0 && x < n - 1)
+            .filter(|&x| x > 0 && x < end)
             .collect();
         b.sort_unstable();
         b.dedup();
         let canonical = self.cache.clean && (n_cached == 0 || b.binary_search(&n_cached).is_ok());
-        let query = if p.query_start {
-            b.last().copied()
-        } else {
-            None
-        };
+        let query = if query_start { b.last().copied() } else { None };
+        let valuable = agent_points(
+            &b,
+            &p.tool_starts,
+            self.turn_checkpoints,
+            p.first_user,
+            query,
+        );
+        self.cache.touch_turns(&valuable);
         let new: Vec<usize> = b.into_iter().filter(|&x| x > n_cached).collect();
-        let is_turn = |x: usize| Some(x) != p.first_user && Some(x) != query;
-        let n_turn = new.iter().filter(|&&x| is_turn(x)).count();
-        let mut skip = n_turn.saturating_sub(self.turn_checkpoints);
+        let ordinary = new
+            .iter()
+            .filter(|&&x| Some(x) != p.first_user && Some(x) != query && !valuable.contains(&x))
+            .count();
+        let reserved = valuable
+            .iter()
+            .filter(|&&x| x > n_cached || self.cache.has_snapshot_at(x))
+            .count();
+        let mut skip = ordinary.saturating_sub(self.turn_checkpoints - reserved);
         let splits = new
             .into_iter()
             .map(|x| {
@@ -1416,7 +1462,7 @@ impl<E: Engine> Worker<E> {
                     Some(crate::cache::PRIO_ANCHOR)
                 } else if Some(x) == query {
                     Some(crate::cache::PRIO_QUERY)
-                } else if skip > 0 {
+                } else if skip > 0 && !valuable.contains(&x) {
                     skip -= 1;
                     None
                 } else {
@@ -3018,7 +3064,7 @@ impl<E: Engine> Worker<E> {
         let n = prompt.len();
         // checkpoint plan for the head prompt[n_cached..n-1] (see cache.rs)
         let (aligned, mut splits) = if self.msg_split {
-            self.plan_messages(p, n_cached, n)
+            self.plan_messages(p, n_cached, n - 1, p.query_start)
         } else {
             self.plan_grid(p, n_cached, n)
         };
@@ -3303,35 +3349,14 @@ impl<E: Engine> Worker<E> {
             // Prefill `hist[n0..hist.len()]` along the exact message-boundary schedule so the next
             // turn continues from `hist.len()` (its next message start) with zero recompute and
             // bit-identical ubatch boundaries.
-            let mut b: Vec<usize> = p
-                .msg_starts
-                .iter()
-                .copied()
-                .chain(p.first_user)
-                .filter(|&x| x > 0 && x < hist.len())
-                .collect();
-            b.sort_unstable();
-            b.dedup();
-            let canonical = self.cache.clean && (n0 == 0 || b.binary_search(&n0).is_ok());
-            let new: Vec<usize> = b.into_iter().filter(|&x| x > n0).collect();
-            let is_turn = |x: usize| Some(x) != p.first_user;
-            let n_turn = new.iter().filter(|&&x| is_turn(x)).count();
-            let mut skip = n_turn.saturating_sub(self.turn_checkpoints);
-            for x in new {
+            let (canonical, splits) = self.plan_messages(p, n0, hist.len(), false);
+            for (x, prio) in splits {
                 let start = self.cache.tokens.len();
                 let seg = &hist[start..x];
                 if !seg.is_empty() {
                     self.prefill_chunks(seg, start, u, 0, p)?;
                 }
                 self.cache.clean = canonical;
-                let prio = if Some(x) == p.first_user {
-                    Some(crate::cache::PRIO_ANCHOR)
-                } else if skip > 0 {
-                    skip -= 1;
-                    None
-                } else {
-                    Some(crate::cache::PRIO_TURN)
-                };
                 if let Some(prio) = prio {
                     self.timed_checkpoint(prio, canonical)?;
                 }
@@ -4751,6 +4776,16 @@ impl<E: Engine> Worker<E> {
         // the state now holds prompt + all decoded tokens: checkpoint for the next turn
         let tc = Instant::now();
         self.cache.checkpoint(&mut self.engine)?;
+        if !p.ephemeral
+            && p.cache_prompt
+            && !p.fast_mode.is_fast()
+            && !p.msg_starts.is_empty()
+            && self.cache.strict_taint_pos().is_none()
+        {
+            if let Some(scope) = &p.sam_scope {
+                scope.save_prior(prompt, &run.tokens);
+            }
+        }
         let checkpoint_ms = tc.elapsed().as_secs_f64() * 1e3;
         let ckpt_ms = run.ckpt_ms + checkpoint_ms;
         let predicted_ms = run.t1.elapsed().as_secs_f64() * 1e3 - run.fair_wait_ms;
@@ -5113,6 +5148,36 @@ mod v055_ttft_tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn agent_boundary_survives_short_tool_hops_and_repeated_edits() {
+        assert_eq!(
+            agent_points(&[80, 1100, 1120, 1160], &[1120], 8, Some(80), None),
+            [1120, 1100]
+        );
+        let tok = synth_tokenizer();
+        let mut w = Worker::new(
+            StubEngine::new(4096, tok.n_vocab(), tok.eos.unwrap(), vec![10, 11, 12]),
+            12,
+        );
+        w.msg_split = true;
+        let mut gp = greedy();
+        gp.first_user = Some(80);
+        gp.msg_starts = vec![0, 80];
+        gp.msg_starts.extend((1100..1400).step_by(20));
+        let mut prompt = vec![20; 1400];
+        w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+        assert!(w.cache.has_snapshot_at(1100));
+        gp.msg_starts.extend((1400..1500).step_by(20));
+        prompt.resize(1500, 21);
+        w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+        for edit in [22, 23] {
+            prompt[1105] = edit;
+            let r = w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+            assert_eq!(r.timings.cache_n, 1100);
+            assert!(w.cache.snapshot_info().len() <= 12);
         }
     }
 

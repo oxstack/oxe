@@ -75,6 +75,7 @@ pub struct WorkspaceSamKey {
     pub api_key_hash: u64,
     /// Session/workspace scope identifier (from `X-Oxe-Session`, or [`DEFAULT_SCOPE_KEY`]).
     pub scope_key: String,
+    pub(crate) mode: &'static str,
 }
 
 impl WorkspaceSamKey {
@@ -87,6 +88,7 @@ impl WorkspaceSamKey {
         };
         Self {
             api_key_hash,
+            mode: "strict",
             scope_key,
         }
     }
@@ -100,6 +102,7 @@ pub struct WorkspaceSamScope {
     pub(crate) local_loopback: bool,
     pub key: WorkspaceSamKey,
     pub store: Arc<WorkspaceSamStore>,
+    prior: Option<Arc<[u32]>>,
 }
 
 impl WorkspaceSamScope {
@@ -108,6 +111,45 @@ impl WorkspaceSamScope {
             key,
             store,
             local_loopback: false,
+            prior: None,
+        }
+    }
+
+    // A request can read only a named strict session's previous answer.
+    // The checked suffix includes the generation opener. No KV or logits
+    // are taken from the old suffix, even for a perfect token match.
+    pub(crate) fn match_prior(&mut self, prompt: &[u32]) {
+        self.prior = None;
+        if self.key.mode != "strict"
+            || self.key.scope_key == DEFAULT_SCOPE_KEY
+            || prompt.len() < SUFFIX
+        {
+            return;
+        }
+        let inner = self.store.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.prior = inner
+            .entries
+            .iter()
+            .find(|e| e.key == self.key)
+            .and_then(|e| e.prior.as_ref())
+            .filter(|seed| prompt.ends_with(&seed[..SUFFIX]))
+            .cloned();
+    }
+
+    pub(crate) fn save_prior(&self, prompt: &[u32], answer: &[u32]) {
+        if self.key.mode != "strict"
+            || self.key.scope_key == DEFAULT_SCOPE_KEY
+            || prompt.len() < SUFFIX
+            || answer.is_empty()
+        {
+            return;
+        }
+        let mut inner = self.store.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = inner.entries.iter_mut().find(|e| e.key == self.key) {
+            let answer = &answer[..answer.len().min(256)];
+            entry.prior = Some(Arc::from(
+                [&prompt[prompt.len() - SUFFIX..], answer].concat(),
+            ));
         }
     }
 
@@ -139,8 +181,7 @@ impl WorkspaceSamScope {
         max_len: usize,
         out: &mut Vec<u32>,
     ) -> bool {
-        self.store
-            .try_draft(&self.key, anchor, min_match, max_len, out)
+        self.try_draft_min_avail(anchor, min_match, 1, max_len, out)
     }
 
     #[inline]
@@ -152,6 +193,23 @@ impl WorkspaceSamScope {
         max_len: usize,
         out: &mut Vec<u32>,
     ) -> bool {
+        if let Some(seed) = &self.prior {
+            let width = anchor.len().min(SUFFIX);
+            if width >= min_match.max(1) && max_len >= min_avail.max(1) {
+                for end in SUFFIX..seed.len() {
+                    if seed.len() - end < min_avail {
+                        break;
+                    }
+                    if anchor.ends_with(&seed[end - width..end]) {
+                        out.clear();
+                        out.extend_from_slice(
+                            &seed[end..end.saturating_add(max_len).min(seed.len())],
+                        );
+                        return true;
+                    }
+                }
+            }
+        }
         self.store
             .try_draft_min_avail(&self.key, anchor, min_match, min_avail, max_len, out)
     }
@@ -732,7 +790,10 @@ impl CompactSam {
     }
 }
 
+const SUFFIX: usize = 64;
+
 struct ScopeEntry {
+    prior: Option<Arc<[u32]>>,
     key: WorkspaceSamKey,
     /// `crate::state_store::hint_hash(&key.scope_key)` for `/state-cache/clear` purging.
     hint_hash: String,
@@ -832,6 +893,7 @@ impl WorkspaceSamStore {
         sam.observe_stream(tokens, new_turn);
         let hint_hash = crate::state_store::hint_hash(&key.scope_key);
         inner.entries.push(ScopeEntry {
+            prior: None,
             key: key.clone(),
             hint_hash,
             last_used: tick,
@@ -945,7 +1007,7 @@ impl WorkspaceSamStore {
             .unwrap_or_else(|p| p.into_inner())
             .entries
             .iter()
-            .map(|e| e.sam.estimated_bytes())
+            .map(|e| e.sam.estimated_bytes() + e.prior.as_ref().map_or(0, |s| s.len() * 4))
             .sum()
     }
 }
@@ -953,6 +1015,41 @@ impl WorkspaceSamStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_seed_requires_exact_suffix_tenant_session_and_mode() {
+        let store = Arc::new(WorkspaceSamStore::with_limits(true, 2, 1024));
+        let scope = |tenant, name| {
+            WorkspaceSamScope::new(WorkspaceSamKey::new(tenant, name), store.clone())
+        };
+        let mut a = scope(1, "a");
+        let mut prompt: Vec<_> = (0..128).collect();
+        a.observe_tokens(&prompt);
+        a.save_prior(&prompt, &[128, 129, 130, 131, 132]);
+        prompt[20] = 9;
+        a.match_prior(&prompt);
+        let mut out = Vec::new();
+        assert!(a.try_draft_min_avail(&[126, 127, 128], 3, 4, 4, &mut out));
+        assert_eq!(out, [129, 130, 131, 132]);
+        let mut fast = scope(1, "a");
+        fast.key.mode = "fast";
+        for mut other in [
+            scope(2, "a"),
+            scope(1, "b"),
+            fast,
+            scope(1, DEFAULT_SCOPE_KEY),
+        ] {
+            other.match_prior(&prompt);
+            assert!(other.prior.is_none());
+        }
+        prompt[100] = 2;
+        a.match_prior(&prompt);
+        assert!(a.prior.is_none());
+        store.clear_all();
+        prompt[100] = 100;
+        a.match_prior(&prompt);
+        assert!(a.prior.is_none());
+    }
 
     #[test]
     fn multi_turn_rejection_filters_only_failed_edges() {

@@ -299,6 +299,11 @@ pub trait Engine: Send + 'static {
     fn state_size_hint(&self) -> usize {
         0
     }
+    /// Known checkpoint payload before allocation. Optional draft state can
+    /// increase this estimate, so the cache also checks actual bytes.
+    fn snapshot_size_hint(&self) -> usize {
+        0
+    }
     /// Memory held by a snapshot (parked-session budget).
     fn snapshot_bytes(_snap: &Self::Snapshot) -> usize {
         0

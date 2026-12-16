@@ -448,6 +448,7 @@ struct PromptLookup {
     idx5: HashMap<u64, [u32; 4]>,
     idx4: HashMap<u64, [u32; 4]>,
     idx3: HashMap<u64, [u32; 4]>,
+    history_owner: Option<crate::workspace_sam::WorkspaceSamKey>,
     hist_toks: Vec<u32>,
     hist_idx5: HashMap<u64, [u32; 4]>,
     hit_ewma: f32,
@@ -462,6 +463,7 @@ impl PromptLookup {
             idx5: HashMap::new(),
             idx4: HashMap::new(),
             idx3: HashMap::new(),
+            history_owner: None,
             hist_toks: Vec::new(),
             hist_idx5: HashMap::new(),
             hit_ewma: 0.0,
@@ -569,6 +571,27 @@ impl PromptLookup {
         h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         h = h.rotate_left(29).wrapping_mul(0x94D0_49BB_1331_11EB);
         h ^ (c as u64)
+    }
+
+    /// The fallback 5-gram archive must obey the same scope as WorkspaceSam.
+    /// On a switch, forget both the archive and its possible source. The engine
+    /// reconstructs live indexes from the matched context before verification.
+    fn bind_history(&mut self, scope: Option<&crate::workspace_sam::WorkspaceSamScope>) -> bool {
+        let key = scope
+            .map(|s| &s.key)
+            .filter(|k| k.scope_key != crate::workspace_sam::DEFAULT_SCOPE_KEY);
+        if self.history_owner.as_ref() == key {
+            if key.is_none() && !self.hist_toks.is_empty() {
+                self.hist_toks.clear();
+                self.hist_idx5.clear();
+            }
+            return false;
+        }
+        self.history_owner = key.cloned();
+        self.hist_toks.clear();
+        self.hist_idx5.clear();
+        self.toks.clear();
+        true
     }
 
     fn archive_to_history(&mut self) {
@@ -2660,6 +2683,9 @@ pub struct Qwen4Engine {
     spec_enabled: bool,
     mtp: Option<Qwen4Mtp>,
     dflash2: Option<Qwen4DFlash2>,
+    // After a RAM rewind the context owns the authoritative token rows.
+    // Index them only on the first verifier call, after prompt logits.
+    pending_history: bool,
     lookup: PromptLookup,
     spec_lbuf: Vec<f32>,
     spec_hbuf: Vec<f32>,
@@ -3429,6 +3455,7 @@ impl Qwen4Engine {
             state_id: if profile_graph { None } else { state_id },
             arith_id,
             spec_enabled: spec_depth > 0,
+            pending_history: false,
             lookup: PromptLookup {
                 native_sam: (mtp.is_some() && model::dflash::sam_enabled_from_env())
                     .then(model::dflash::SuffixAutomaton::new),
@@ -3704,12 +3731,22 @@ impl Qwen4Engine {
         Ok(())
     }
 
+    fn bind_lookup(&mut self) {
+        if self.lookup.bind_history(self.sam_scope.as_ref()) {
+            self.pending_history = self.ctx.pos() != 0;
+            if !self.pending_history {
+                self.lookup.clear();
+            }
+        }
+    }
+
     fn prefill_inner(
         &mut self,
         tokens: &[u32],
         quiet: bool,
         mut winner: Option<&mut u32>,
     ) -> Result<()> {
+        self.bind_lookup();
         debug_assert!(winner.is_none() || (!quiet && tokens.len() == 1));
         if tokens.is_empty()
             || tokens.len() > self.context.saturating_sub(self.n_past())
@@ -3853,7 +3890,9 @@ impl Qwen4Engine {
                         .decode_h(&ids, n_threads, &mut self.logits, hidden)
                         .map_err(EngineError)?;
                 }
-                self.lookup.extend(tokens);
+                if !self.pending_history {
+                    self.lookup.extend(tokens);
+                }
                 let (parents, last) = hidden.split_at((n - 1) * h_dim);
                 if prompt_is_new {
                     m.pending_h.copy_from_slice(last);
@@ -3935,11 +3974,13 @@ impl Qwen4Engine {
                     df.model.queue_target_features(eff_taps, eff_start, eff_n);
                 }
             }
-            df.sam.extend_slice(tokens);
-            df.episodic.observe_prefill(cur_pos, tokens);
-            df.model.observe_tokens(tokens);
-            df.hot_vocab.observe(tokens);
-            if !quiet {
+            if !self.pending_history {
+                df.sam.extend_slice(tokens);
+                df.episodic.observe_prefill(cur_pos, tokens);
+                df.model.observe_tokens(tokens);
+                df.hot_vocab.observe(tokens);
+            }
+            if !quiet && !self.pending_history {
                 let g = winner.map_or_else(|| crate::sampling::argmax(&self.logits), |id| *id);
                 df.model.observe_tokens(&[g]);
                 df.hot_vocab.observe(&[g]);
@@ -3949,7 +3990,9 @@ impl Qwen4Engine {
             self.ctx.release_prefill_scratch();
             self._model.release_cold_mmap_pages();
         }
-        self.lookup.extend(tokens);
+        if !self.pending_history {
+            self.lookup.extend(tokens);
+        }
         #[cfg(feature = "flash-npu")]
         drop(_npu_lease);
         self.observe_workspace_sam(tokens);
@@ -5251,10 +5294,23 @@ impl Qwen4Engine {
         need_all_logits: bool,
         choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
+        self.bind_lookup();
         let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         self.spec_win.invalidate();
         if !self.spec_enabled {
             return Ok(None);
+        }
+        if self.pending_history {
+            let tokens = self.ctx.tokens_u32();
+            self.lookup.rebuild(&tokens);
+            self.lookup.bind_history(self.sam_scope.as_ref());
+            if let Some(df) = &mut self.dflash2 {
+                df.sam.rebuild_from(&tokens);
+                df.episodic.observe_prefill(0, &tokens);
+                df.model.observe_tokens(&tokens);
+                df.hot_vocab.observe(&tokens);
+            }
+            self.pending_history = false;
         }
         if self.dflash2.is_some() {
             return self.run_dflash2_cycle(triple, token, need_all_logits, choose);
@@ -6125,6 +6181,7 @@ impl Engine for Qwen4Engine {
         self.extent = None;
         self.ctx.clear();
         self.ctx.release_prefill_scratch();
+        self.pending_history = false;
         self.lookup.clear();
         self.spec_win.invalidate();
         self.spec_cost.reset();
@@ -6230,7 +6287,9 @@ impl Engine for Qwen4Engine {
         let path: Vec<_> = tree.path.iter().map(|&i| i as i32).collect();
         self.ctx.commit_tree(&path).map_err(EngineError)?;
         let tokens: Vec<_> = tree.path.iter().map(|&i| tree.tokens[i]).collect();
-        self.lookup.extend(&tokens);
+        if !self.pending_history {
+            self.lookup.extend(&tokens);
+        }
         self.observe_workspace_sam(&tokens);
         Ok(())
     }
@@ -6474,7 +6533,7 @@ impl Engine for Qwen4Engine {
         if prev_pos > s.pos.saturating_add(256) || s.pos < 64 {
             self.spec_cost.reset();
         }
-        self.lookup.rebuild(&s.toks);
+        self.pending_history = true;
         if let Some(df) = &mut self.dflash2 {
             if std::env::var_os("OXE_DSPARK_LOG").is_some() && s.pos < 64 && df.steps > 0 {
                 let es = df.episodic.stats();
@@ -6493,17 +6552,13 @@ impl Engine for Qwen4Engine {
                 );
             }
             df.model.invalidate_kv_keep_pos(s.pos);
-            df.sam.rebuild_from(&s.toks);
             df.recycler.reset();
             df.ouroboros.reset();
             df.episodic.clear();
-            df.episodic.observe_prefill(0, &s.toks);
             df.copyro_bandit.reset();
             df.guard.reset();
             df.copy_survivals.reset();
-            df.model.observe_tokens(&s.toks);
             df.hot_vocab.reset();
-            df.hot_vocab.observe(&s.toks);
         }
         if let (Some(m), Some((synced, h))) = (&mut self.mtp, &s.mtp) {
             m.pending_catchup = None;
@@ -6513,6 +6568,12 @@ impl Engine for Qwen4Engine {
             }
         }
         Ok(())
+    }
+    fn snapshot_size_hint(&self) -> usize {
+        let hidden = self.mtp.as_ref().map_or(0, |m| m.pending_h.len());
+        self.ctx
+            .recurrent_bytes()
+            .saturating_add(self.ctx.pos().saturating_add(hidden).saturating_mul(4))
     }
     fn snapshot_bytes(s: &Self::Snapshot) -> usize {
         s.rec.len() + s.toks.len() * 4 + s.mtp.as_ref().map_or(0, |(_, h)| h.len() * 4)
@@ -6605,6 +6666,8 @@ impl Engine for Qwen4Engine {
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
         }
+        self.lookup.bind_history(self.sam_scope.as_ref());
+        self.pending_history = false;
         self.lookup.rebuild(&toks);
         if let Some(df) = &mut self.dflash2 {
             df.model.invalidate_kv_keep_pos(n_pos);
@@ -6725,6 +6788,8 @@ impl Engine for Qwen4Engine {
             self.sam_scope_new_turn = true;
         }
         let u32_toks: Vec<u32> = tokens.iter().map(|&t| t as u32).collect();
+        self.lookup.bind_history(self.sam_scope.as_ref());
+        self.pending_history = false;
         self.lookup.rebuild(&u32_toks);
         if let Some(df) = &mut self.dflash2 {
             df.model.invalidate_kv_keep_pos(n_pos);
@@ -7126,6 +7191,23 @@ mod tests {
         // Rebuild restores fresh 5-gram matching.
         pl.rebuild(&[1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4]);
         assert_eq!(pl.propose(5, 5), vec![6, 7, 8, 1]);
+    }
+
+    #[test]
+    fn agent_lookup_drops_archive_on_scope_change() {
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+        let store = std::sync::Arc::new(WorkspaceSamStore::new());
+        let a = WorkspaceSamScope::new(WorkspaceSamKey::new(1, "a"), store.clone());
+        let b = WorkspaceSamScope::new(WorkspaceSamKey::new(1, "b"), store);
+        let mut pl = PromptLookup::new();
+        assert!(pl.bind_history(Some(&a)));
+        pl.extend(&[100, 101, 102, 103, 104, 105, 106, 107, 108, 109]);
+        pl.rebuild(&[100, 101, 102, 103]);
+        assert!(!pl.bind_history(Some(&a)));
+        assert_eq!(pl.propose(104, 5), [105, 106, 107, 108]);
+        assert!(pl.bind_history(Some(&b)));
+        pl.rebuild(&[100, 101, 102, 103]);
+        assert!(pl.propose(104, 5).is_empty());
     }
 
     #[test]
@@ -7600,6 +7682,7 @@ mod tests {
         drop(fresh);
         let next = engine.prefill(&[126]).unwrap().to_vec();
         engine.restore(&reused).unwrap();
+        assert!(engine.pending_history);
         assert!(engine
             .prefill(&[126])
             .unwrap()
