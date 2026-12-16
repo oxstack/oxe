@@ -458,6 +458,9 @@ async fn main() -> Result<()> {
         rtt_ms: opt("--rtt-ms").unwrap_or("0").parse()?,
         mbps: opt("--mbps").unwrap_or("0").parse()?,
     };
+    if mode == "prefill-handoff" {
+        return handoff_cli(path, &args, link).await;
+    }
     let prompt = opt("--prompt").unwrap_or(COPY);
     let n = opt("--tokens").unwrap_or("32").parse()?;
     let adaptive = !args.iter().any(|s| s == "--naive");
@@ -575,5 +578,144 @@ async fn main() -> Result<()> {
         _ => return Err("unknown mode".into()),
     }
     ep.close().await;
+    Ok(())
+}
+
+use model::{
+    engine::{GgufStage, GgufWeights},
+    mlx::LayerRange,
+};
+use oxe_mesh::{
+    real::{serve_handoff, Handoff},
+    wire::KvCodec,
+};
+
+fn local_trace(stage: &mut GgufStage<'_>, first: Vec<f32>) -> Result<(Vec<Vec<f32>>, f64)> {
+    let mut trace = vec![first];
+    let t = Instant::now();
+    for _ in 0..32 {
+        let token = winner(trace.last().unwrap());
+        trace.push(stage.tokens(&[token])?);
+    }
+    Ok((trace, 32. / t.elapsed().as_secs_f64()))
+}
+
+async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
+    let opt = |key: &str| args.windows(2).find(|a| a[0] == key).map(|a| a[1].as_str());
+    let n: usize = opt("--prompt-tokens").unwrap_or("2048").parse()?;
+    let chunk: usize = opt("--chunk").unwrap_or("128").parse()?;
+    let total = layer_count(path)?;
+    let mid = opt("--mid")
+        .map(str::parse)
+        .transpose()?
+        .unwrap_or(total / 2);
+    if !(1..=8192).contains(&n) || !matches!(chunk, 64 | 128 | 256) || !(1..total).contains(&mid) {
+        return Err("invalid prompt length, split or chunk".into());
+    }
+    let codec = match opt("--kv-codec").unwrap_or("raw") {
+        "raw" => KvCodec::Raw,
+        "zstd" => KvCodec::ByteShuffleZstd,
+        _ => return Err("expected raw or zstd".into()),
+    };
+    let serial = args.iter().any(|s| s == "--serial");
+    let role = opt("--role").unwrap_or("local");
+    let net = match role {
+        "local" => Network::Local,
+        "driver" | "worker" => Network::Direct(opt("--bind").ok_or("missing --bind")?.parse()?),
+        _ => return Err("invalid role".into()),
+    };
+    let worker_range = LayerRange::new(mid, total, total);
+    if role == "worker" {
+        let weights = GgufWeights::open(path, worker_range, n + 32)?;
+        let mut stage = weights.stage()?;
+        let ep = wire::handoff_endpoint(&net).await?;
+        eprintln!("Worker ID {}", ep.id());
+        return serve_handoff(
+            &ep,
+            opt("--driver").ok_or("missing --driver")?.parse()?,
+            &mut stage,
+            mid,
+            n,
+        )
+        .await;
+    }
+    let weights = GgufWeights::open(path, LayerRange::new(0, total, total), n + 32)?;
+    let (ids, reference, baseline_ms, baseline_tps, sha) = {
+        let mut stage = weights.stage()?;
+        let ids: Vec<u32> = (0..n)
+            .map(|i| ((i * 7919 + 37) % stage.desc().n_vocab) as u32)
+            .collect();
+        let start = Instant::now();
+        let mut first = vec![];
+        for part in ids.chunks(16) {
+            let last = stage.pos() + part.len() == n;
+            let y = stage.prompt_tile(part, &[], last)?;
+            if last {
+                first = y[y.len() - stage.desc().n_vocab..].to_vec()
+            }
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        eprintln!("Baseline {n} tokens in {ms:.1} ms");
+        let (trace, tps) = local_trace(&mut stage, first)?;
+        (
+            ids,
+            trace,
+            ms,
+            tps,
+            stage.weights().info.model_sha256.clone(),
+        )
+    };
+    let ep = wire::handoff_endpoint(&net).await?;
+    let mut job = None;
+    let addr = if role == "local" {
+        let worker = wire::handoff_endpoint(&Network::Local).await?;
+        let addr = worker.addr();
+        let id = ep.id();
+        let path = path.to_owned();
+        let (ready, rx) = tokio::sync::oneshot::channel();
+        job = Some(tokio::task::spawn_blocking(move || -> Result<()> {
+            let weights = GgufWeights::open_for_pipeline(&path, worker_range, n + 32, !serial)?;
+            let mut stage = weights.stage()?;
+            ready.send(()).map_err(|_| "driver dropped")?;
+            tokio::runtime::Handle::current()
+                .block_on(serve_handoff(&worker, id, &mut stage, mid, n))
+        }));
+        if rx.await.is_err() {
+            job.take().unwrap().await??;
+            return Err("worker failed".into());
+        }
+        addr
+    } else {
+        eprintln!("Driver ID {}. Enter trusted worker ID", ep.id());
+        let mut id = String::new();
+        std::io::stdin().read_line(&mut id)?;
+        EndpointAddr::new(id.trim().parse()?)
+            .with_ip_addr(opt("--peer-addr").ok_or("missing peer address")?.parse()?)
+    };
+    let mut stage = weights.stage()?;
+    let (first, stats) = Handoff {
+        serial,
+        mid,
+        chunk,
+        link,
+        codec,
+    }
+    .prefill_handoff(&ep, addr, &mut stage, &ids)
+    .await?;
+    if let Some(job) = job {
+        job.await??
+    }
+    ep.close().await;
+    let (trace, tps) = local_trace(&mut stage, first)?;
+    for (i, (a, b)) in reference.iter().zip(&trace).enumerate() {
+        exact(a, b).map_err(|e| format!("row {i}: {e}"))?;
+        if winner(a) != winner(b) {
+            return Err("different token".into());
+        }
+    }
+    println!(
+        "{}",
+        json!({"serial":serial,"model_sha256":sha,"role":role,"n":n,"chunk":chunk,"mid":mid,"codec":codec,"mbps":link.mbps,"rtt_ms":link.rtt_ms,"baseline_ms":baseline_ms,"baseline_tps":baseline_tps,"decode_tps":tps,"trace_ids":trace.iter().map(|r|winner(r)).collect::<Vec<_>>(),"exact_logits":trace.len()*stage.desc().n_vocab,"max_ulp":0,"handoff":stats,"memory_kib":model::load::memory_report()})
+    );
     Ok(())
 }

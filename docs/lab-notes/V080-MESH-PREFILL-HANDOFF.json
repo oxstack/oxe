@@ -1,0 +1,6394 @@
+{
+  "preview_commit": "1201dfa798aaad0e6a3fe39bdf7a476699dc3474",
+  "hardware": "Snapdragon X Elite X1E-80-100, 12 cores, 32 GiB",
+  "model": "MiniCPM5-15B-A2.5B Q4_K_M",
+  "prompt": "(7919*i + 37) % 130560 for i in 0..n",
+  "tile_fields": [
+    "driver_ms",
+    "worker_ms",
+    "framed_bytes"
+  ],
+  "method": "See V080-MESH-PREFILL-HANDOFF.md",
+  "summary": [
+    {
+      "n": 128,
+      "mbps": 150,
+      "codec": "Raw",
+      "baseline_median_ms": 593.0251675,
+      "measured_pipeline_ms": 859.3471609999999,
+      "measured_handoff_ms": 100.95405500000004,
+      "measured_total_ms": 960.301216,
+      "projected_compute_ms": 589.703545,
+      "projected_pipeline_ms": 673.492985,
+      "projected_total_ms": 774.44704,
+      "measured_speedup": 0.6175407857652864,
+      "projected_speedup": 0.7657401176199213,
+      "ratio": 1.0,
+      "decode_tps": 58.54032177328147
+    },
+    {
+      "n": 128,
+      "mbps": 300,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 593.0251675,
+      "measured_pipeline_ms": 1729.154524,
+      "measured_handoff_ms": 46.118105000000014,
+      "measured_total_ms": 1775.272629,
+      "projected_compute_ms": 589.703545,
+      "projected_pipeline_ms": 631.598265,
+      "projected_total_ms": 677.7163700000001,
+      "measured_speedup": 0.33404737830833753,
+      "projected_speedup": 0.8750344447191085,
+      "ratio": 1.160717934120847,
+      "decode_tps": 57.64041496891027
+    },
+    {
+      "n": 128,
+      "mbps": 1000,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 593.0251675,
+      "measured_pipeline_ms": 770.9251,
+      "measured_handoff_ms": 13.929510999999934,
+      "measured_total_ms": 784.854611,
+      "projected_compute_ms": 589.703545,
+      "projected_pipeline_ms": 602.2719609999999,
+      "projected_total_ms": 616.2014719999999,
+      "measured_speedup": 0.7555860145160056,
+      "projected_speedup": 0.9623884304839831,
+      "ratio": 1.160717934120847,
+      "decode_tps": 54.45342086965778
+    },
+    {
+      "n": 256,
+      "mbps": 150,
+      "codec": "Raw",
+      "baseline_median_ms": 1238.580339,
+      "measured_pipeline_ms": 1513.432521,
+      "measured_handoff_ms": 199.97069299999998,
+      "measured_total_ms": 1713.403214,
+      "projected_compute_ms": 938.1401,
+      "projected_pipeline_ms": 1040.523573,
+      "projected_total_ms": 1240.494266,
+      "measured_speedup": 0.7228773290955203,
+      "projected_speedup": 0.9984571254761448,
+      "ratio": 1.0,
+      "decode_tps": 55.26746411192537
+    },
+    {
+      "n": 256,
+      "mbps": 300,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 1238.580339,
+      "measured_pipeline_ms": 1393.1585360000001,
+      "measured_handoff_ms": 88.75622699999985,
+      "measured_total_ms": 1481.914763,
+      "projected_compute_ms": 938.1401,
+      "projected_pipeline_ms": 980.0348733333333,
+      "projected_total_ms": 1068.7911003333331,
+      "measured_speedup": 0.8357972873504602,
+      "projected_speedup": 1.1588610146676122,
+      "ratio": 1.1674226251880353,
+      "decode_tps": 55.19970062304368
+    },
+    {
+      "n": 256,
+      "mbps": 1000,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 1238.580339,
+      "measured_pipeline_ms": 1328.2839960000001,
+      "measured_handoff_ms": 30.202273000000105,
+      "measured_total_ms": 1358.4862690000002,
+      "projected_compute_ms": 938.1401,
+      "projected_pipeline_ms": 950.708532,
+      "projected_total_ms": 980.910805,
+      "measured_speedup": 0.9117356334501161,
+      "projected_speedup": 1.2626839593228867,
+      "ratio": 1.1674226251880353,
+      "decode_tps": 57.880237518934386
+    },
+    {
+      "n": 384,
+      "mbps": 150,
+      "codec": "Raw",
+      "baseline_median_ms": 1910.724824,
+      "measured_pipeline_ms": 3813.909996,
+      "measured_handoff_ms": 296.0817810000003,
+      "measured_total_ms": 4109.991777,
+      "projected_compute_ms": 1325.597025,
+      "projected_pipeline_ms": 1439.854625,
+      "projected_total_ms": 1735.9364060000003,
+      "measured_speedup": 0.4648974809858847,
+      "projected_speedup": 1.1006882610422075,
+      "ratio": 1.0,
+      "decode_tps": 53.68153115925268
+    },
+    {
+      "n": 384,
+      "mbps": 300,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 1910.724824,
+      "measured_pipeline_ms": 2640.661514,
+      "measured_handoff_ms": 129.6722490000002,
+      "measured_total_ms": 2770.333763,
+      "projected_compute_ms": 1325.597025,
+      "projected_pipeline_ms": 1367.4917983333332,
+      "projected_total_ms": 1497.1640473333332,
+      "measured_speedup": 0.6897092507477771,
+      "projected_speedup": 1.2762294335101612,
+      "ratio": 1.1772332423556624,
+      "decode_tps": 55.96129143481131
+    },
+    {
+      "n": 384,
+      "mbps": 1000,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 1910.724824,
+      "measured_pipeline_ms": 2147.222448,
+      "measured_handoff_ms": 39.98767999999973,
+      "measured_total_ms": 2187.2101279999997,
+      "projected_compute_ms": 1325.597025,
+      "projected_pipeline_ms": 1338.1654569999998,
+      "projected_total_ms": 1378.1531369999998,
+      "measured_speedup": 0.8735899672095886,
+      "projected_speedup": 1.3864386857322084,
+      "ratio": 1.1772332423556624,
+      "decode_tps": 53.719653295707865
+    },
+    {
+      "n": 512,
+      "mbps": 150,
+      "codec": "Raw",
+      "baseline_median_ms": 2760.3117585,
+      "measured_pipeline_ms": 3229.703402,
+      "measured_handoff_ms": 394.22496799999954,
+      "measured_total_ms": 3623.9283699999996,
+      "projected_compute_ms": 1780.2645929999999,
+      "projected_pipeline_ms": 1944.793149,
+      "projected_total_ms": 2339.0181169999996,
+      "measured_speedup": 0.7616904852068034,
+      "projected_speedup": 1.1801155957014764,
+      "ratio": 1.0,
+      "decode_tps": 53.70067044246597
+    },
+    {
+      "n": 512,
+      "mbps": 300,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 2760.3117585,
+      "measured_pipeline_ms": 2623.9717379999997,
+      "measured_handoff_ms": 168.8630430000003,
+      "measured_total_ms": 2792.834781,
+      "projected_compute_ms": 1780.2645929999999,
+      "projected_pipeline_ms": 1849.53687,
+      "projected_total_ms": 2018.3999129999997,
+      "measured_speedup": 0.9883548347645703,
+      "projected_speedup": 1.36757425558807,
+      "ratio": 1.1859718560734098,
+      "decode_tps": 53.88792277666669
+    },
+    {
+      "n": 512,
+      "mbps": 1000,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 2760.3117585,
+      "measured_pipeline_ms": 2527.529963,
+      "measured_handoff_ms": 51.7653449999998,
+      "measured_total_ms": 2579.2953079999997,
+      "projected_compute_ms": 1780.2645929999999,
+      "projected_pipeline_ms": 1800.632798,
+      "projected_total_ms": 1852.3981429999994,
+      "measured_speedup": 1.0701805837968827,
+      "projected_speedup": 1.490128765746663,
+      "ratio": 1.1859718560734098,
+      "decode_tps": 51.816609444640285
+    },
+    {
+      "n": 1024,
+      "mbps": 150,
+      "codec": "Raw",
+      "baseline_median_ms": 5505.6964665,
+      "measured_pipeline_ms": 5448.117585,
+      "measured_handoff_ms": 788.7041669999999,
+      "measured_total_ms": 6236.821752,
+      "projected_compute_ms": 3301.317308,
+      "projected_pipeline_ms": 3542.6365643333334,
+      "projected_total_ms": 4331.340731333334,
+      "measured_speedup": 0.8827727784162589,
+      "projected_speedup": 1.2711298436235376,
+      "ratio": 1.0,
+      "decode_tps": 52.171573517009534
+    },
+    {
+      "n": 1024,
+      "mbps": 300,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 5505.6964665,
+      "measured_pipeline_ms": 5124.068548,
+      "measured_handoff_ms": 334.29531700000007,
+      "measured_total_ms": 5458.363865,
+      "projected_compute_ms": 3301.317308,
+      "projected_pipeline_ms": 3374.698844,
+      "projected_total_ms": 3708.9941609999996,
+      "measured_speedup": 1.0086715731436493,
+      "projected_speedup": 1.4844176689174358,
+      "ratio": 1.1906884996457554,
+      "decode_tps": 50.74160368099509
+    },
+    {
+      "n": 1024,
+      "mbps": 1000,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 5505.6964665,
+      "measured_pipeline_ms": 5909.044838,
+      "measured_handoff_ms": 102.45173900000009,
+      "measured_total_ms": 6011.496577,
+      "projected_compute_ms": 3301.317308,
+      "projected_pipeline_ms": 3322.2762199999997,
+      "projected_total_ms": 3424.727959,
+      "measured_speedup": 0.9158611996162166,
+      "projected_speedup": 1.6076303088633148,
+      "ratio": 1.1906884996457554,
+      "decode_tps": 52.14917081270229
+    },
+    {
+      "n": 2048,
+      "mbps": 150,
+      "codec": "Raw",
+      "baseline_median_ms": 11915.7455965,
+      "measured_pipeline_ms": 11638.015791000002,
+      "measured_handoff_ms": 1571.8119219999971,
+      "measured_total_ms": 13209.827712999999,
+      "projected_compute_ms": 6568.711477999999,
+      "projected_pipeline_ms": 7036.057039333333,
+      "projected_total_ms": 8607.86896133333,
+      "measured_speedup": 0.9020364122367416,
+      "projected_speedup": 1.3842851988135159,
+      "ratio": 1.0,
+      "decode_tps": 46.46163242170185
+    },
+    {
+      "n": 2048,
+      "mbps": 300,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 11915.7455965,
+      "measured_pipeline_ms": 12562.54753,
+      "measured_handoff_ms": 661.3997830000008,
+      "measured_total_ms": 13223.947313,
+      "projected_compute_ms": 6568.711477999999,
+      "projected_pipeline_ms": 6673.770293,
+      "projected_total_ms": 7335.1700759999985,
+      "measured_speedup": 0.9010732812574085,
+      "projected_speedup": 1.6244675274111535,
+      "ratio": 1.196310815189365,
+      "decode_tps": 43.81562192955611
+    },
+    {
+      "n": 2048,
+      "mbps": 1000,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 11915.7455965,
+      "measured_pipeline_ms": 26976.831138,
+      "measured_handoff_ms": 204.39878099999987,
+      "measured_total_ms": 27181.229919,
+      "projected_compute_ms": 6568.711477999999,
+      "projected_pipeline_ms": 6598.060885999999,
+      "projected_total_ms": 6802.4596669999955,
+      "measured_speedup": 0.4383813989289261,
+      "projected_speedup": 1.751681917984095,
+      "ratio": 1.196310815189365,
+      "decode_tps": 47.43491558255625
+    },
+    {
+      "n": 4096,
+      "mbps": 150,
+      "codec": "Raw",
+      "baseline_median_ms": 28770.7128365,
+      "measured_pipeline_ms": 28451.644608,
+      "measured_handoff_ms": 3141.5791180000015,
+      "measured_total_ms": 31593.223726,
+      "projected_compute_ms": 15540.529801,
+      "projected_pipeline_ms": 16310.287284333333,
+      "projected_total_ms": 19451.866402333337,
+      "measured_speedup": 0.9106608773457586,
+      "projected_speedup": 1.4790720973206368,
+      "ratio": 1.0,
+      "decode_tps": 48.46330089354953
+    },
+    {
+      "n": 4096,
+      "mbps": 300,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 28770.7128365,
+      "measured_pipeline_ms": 27657.255127,
+      "measured_handoff_ms": 1311.8005250000024,
+      "measured_total_ms": 28969.055652000003,
+      "projected_compute_ms": 15540.529801,
+      "projected_pipeline_ms": 15660.068759,
+      "projected_total_ms": 16971.869284000004,
+      "measured_speedup": 0.9931532868077351,
+      "projected_speedup": 1.6952000015474542,
+      "ratio": 1.20237454012497,
+      "decode_tps": 49.23114853783366
+    },
+    {
+      "n": 4096,
+      "mbps": 1000,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 28770.7128365,
+      "measured_pipeline_ms": 25782.235758,
+      "measured_handoff_ms": 401.0456690000028,
+      "measured_total_ms": 26183.281427,
+      "projected_compute_ms": 15540.529801,
+      "projected_pipeline_ms": 15571.555615,
+      "projected_total_ms": 15972.601284,
+      "measured_speedup": 1.0988199823889093,
+      "projected_speedup": 1.8012540553003138,
+      "ratio": 1.20237454012497,
+      "decode_tps": 45.36170087779994
+    },
+    {
+      "n": 8192,
+      "mbps": 150,
+      "codec": "Raw",
+      "baseline_median_ms": 74361.760314,
+      "measured_pipeline_ms": 66589.321626,
+      "measured_handoff_ms": 6281.225273999982,
+      "measured_total_ms": 72870.54689999999,
+      "projected_compute_ms": 39426.103795999996,
+      "projected_pipeline_ms": 40873.146639666666,
+      "projected_total_ms": 47154.37191366665,
+      "measured_speedup": 1.0204638702114641,
+      "projected_speedup": 1.5769854903410958,
+      "ratio": 1.0,
+      "decode_tps": 41.05602279832735
+    },
+    {
+      "n": 8192,
+      "mbps": 300,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 74361.760314,
+      "measured_pipeline_ms": 65085.927009,
+      "measured_handoff_ms": 2611.3243040000016,
+      "measured_total_ms": 67697.251313,
+      "projected_compute_ms": 39426.103795999996,
+      "projected_pipeline_ms": 39530.82211033333,
+      "projected_total_ms": 42142.14641433332,
+      "measured_speedup": 1.0984457843079398,
+      "projected_speedup": 1.7645461050533533,
+      "ratio": 1.206987444312351,
+      "decode_tps": 36.082346752894814
+    },
+    {
+      "n": 8192,
+      "mbps": 1000,
+      "codec": "ByteShuffleZstd",
+      "baseline_median_ms": 74361.760314,
+      "measured_pipeline_ms": 65352.215632,
+      "measured_handoff_ms": 794.3647629999978,
+      "measured_total_ms": 66146.580395,
+      "projected_compute_ms": 39426.103795999996,
+      "projected_pipeline_ms": 39455.453235999994,
+      "projected_total_ms": 40249.817999,
+      "measured_speedup": 1.1241965929295565,
+      "projected_speedup": 1.84750550464222,
+      "ratio": 1.206987444312351,
+      "decode_tps": 37.77768962983531
+    }
+  ],
+  "measurements": [
+    {
+      "baseline_ms": 588.011759,
+      "baseline_tps": 56.88544420977658,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 58.00355637930273,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.286513,
+        "pipeline_ms": 595.769542,
+        "tiles": [
+          [
+            295.73407299999997,
+            293.969472,
+            1571052
+          ]
+        ],
+        "total_ms": 599.360306,
+        "transfer": {
+          "decode_ms": 0.049844,
+          "encode_ms": 0.071302,
+          "encoded": 1835008,
+          "fetch_ms": 3.095395,
+          "framed": 1835508,
+          "raw": 1835008
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 0,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13781272
+        ],
+        [
+          "VmRSS",
+          9102404
+        ],
+        [
+          "RssAnon",
+          186268
+        ],
+        [
+          "RssFile",
+          8916136
+        ],
+        [
+          "smaps.Rss",
+          9102404
+        ],
+        [
+          "smaps.AnonHugePages",
+          129024
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 128,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": true,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        84,
+        1723,
+        297,
+        27789,
+        29,
+        3719,
+        101,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 667910144
+    },
+    {
+      "baseline_ms": 606.8242889999999,
+      "baseline_tps": 52.76746967547922,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 58.54032177328147,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.28286799999999995,
+        "pipeline_ms": 859.3471609999999,
+        "tiles": [
+          [
+            300.179482,
+            472.947413,
+            1571052
+          ]
+        ],
+        "total_ms": 960.301216,
+        "transfer": {
+          "decode_ms": 0.12359600000000001,
+          "encode_ms": 0.050782,
+          "encoded": 1835008,
+          "fetch_ms": 99.37784099999999,
+          "framed": 1835508,
+          "raw": 1835008
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 150,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13751736
+        ],
+        [
+          "VmRSS",
+          9077588
+        ],
+        [
+          "RssAnon",
+          161436
+        ],
+        [
+          "RssFile",
+          8916152
+        ],
+        [
+          "smaps.Rss",
+          9077588
+        ],
+        [
+          "smaps.AnonHugePages",
+          124928
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 128,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        84,
+        1723,
+        297,
+        27789,
+        29,
+        3719,
+        101,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 637566976
+    },
+    {
+      "baseline_ms": 596.572208,
+      "baseline_tps": 57.90170656956744,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 57.64041496891027,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 1.03152,
+        "pipeline_ms": 1729.154524,
+        "tiles": [
+          [
+            302.86357000000004,
+            1382.696155,
+            1571053
+          ]
+        ],
+        "total_ms": 1775.272629,
+        "transfer": {
+          "decode_ms": 0.8143830000000001,
+          "encode_ms": 4.405824,
+          "encoded": 1580925,
+          "fetch_ms": 43.680581000000004,
+          "framed": 1581464,
+          "raw": 1835008
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 300,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13755132
+        ],
+        [
+          "VmRSS",
+          9078320
+        ],
+        [
+          "RssAnon",
+          161848
+        ],
+        [
+          "RssFile",
+          8916472
+        ],
+        [
+          "smaps.Rss",
+          9078320
+        ],
+        [
+          "smaps.AnonHugePages",
+          124928
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 128,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        84,
+        1723,
+        297,
+        27789,
+        29,
+        3719,
+        101,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 640884736
+    },
+    {
+      "baseline_ms": 589.478127,
+      "baseline_tps": 57.76495632423243,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 54.45342086965778,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.27083599999999997,
+        "pipeline_ms": 770.9251,
+        "tiles": [
+          [
+            293.146652,
+            463.186899,
+            1571052
+          ]
+        ],
+        "total_ms": 784.854611,
+        "transfer": {
+          "decode_ms": 0.738704,
+          "encode_ms": 1.352722,
+          "encoded": 1580925,
+          "fetch_ms": 13.238931000000001,
+          "framed": 1581462,
+          "raw": 1835008
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 1000,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13752452
+        ],
+        [
+          "VmRSS",
+          9074048
+        ],
+        [
+          "RssAnon",
+          157576
+        ],
+        [
+          "RssFile",
+          8916472
+        ],
+        [
+          "smaps.Rss",
+          9074048
+        ],
+        [
+          "smaps.AnonHugePages",
+          120832
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 128,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        84,
+        1723,
+        297,
+        27789,
+        29,
+        3719,
+        101,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 640884736
+    },
+    {
+      "baseline_ms": 1236.448885,
+      "baseline_tps": 57.310630739453714,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 55.057032478804146,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.592349,
+        "pipeline_ms": 1237.391548,
+        "tiles": [
+          [
+            297.83070499999997,
+            289.847189,
+            1048807
+          ],
+          [
+            327.189636,
+            313.119759,
+            1571054
+          ]
+        ],
+        "total_ms": 1245.802984,
+        "transfer": {
+          "decode_ms": 0.094011,
+          "encode_ms": 0.10239799999999999,
+          "encoded": 3670016,
+          "fetch_ms": 7.454499,
+          "framed": 3670930,
+          "raw": 3670016
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 0,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13799400
+        ],
+        [
+          "VmRSS",
+          9116932
+        ],
+        [
+          "RssAnon",
+          200796
+        ],
+        [
+          "RssFile",
+          8916136
+        ],
+        [
+          "smaps.Rss",
+          9116932
+        ],
+        [
+          "smaps.AnonHugePages",
+          143360
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 256,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": true,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130063,
+        13656,
+        21128,
+        10199,
+        24335,
+        19870,
+        1709,
+        58203,
+        42105,
+        609,
+        28918,
+        100832,
+        856,
+        51867,
+        47063,
+        19325,
+        9171,
+        8585,
+        11127,
+        1528,
+        58270,
+        2086,
+        4290,
+        11940,
+        9439
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 687370240
+    },
+    {
+      "baseline_ms": 1471.6749300000001,
+      "baseline_tps": 57.307941571752636,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 55.26746411192537,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.724851,
+        "pipeline_ms": 1513.432521,
+        "tiles": [
+          [
+            301.12850000000003,
+            563.022555,
+            1048807
+          ],
+          [
+            448.706496,
+            505.47100599999993,
+            1571054
+          ]
+        ],
+        "total_ms": 1713.403214,
+        "transfer": {
+          "decode_ms": 0.12364599999999999,
+          "encode_ms": 0.139481,
+          "encoded": 3670016,
+          "fetch_ms": 197.081291,
+          "framed": 3670930,
+          "raw": 3670016
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 150,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13764536
+        ],
+        [
+          "VmRSS",
+          9082408
+        ],
+        [
+          "RssAnon",
+          166256
+        ],
+        [
+          "RssFile",
+          8916152
+        ],
+        [
+          "smaps.Rss",
+          9082408
+        ],
+        [
+          "smaps.AnonHugePages",
+          129024
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 256,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130063,
+        13656,
+        21128,
+        10199,
+        24335,
+        19870,
+        1709,
+        58203,
+        42105,
+        609,
+        28918,
+        100832,
+        856,
+        51867,
+        47063,
+        19325,
+        9171,
+        8585,
+        11127,
+        1528,
+        58270,
+        2086,
+        4290,
+        11940,
+        9439
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 667910144
+    },
+    {
+      "baseline_ms": 1234.198399,
+      "baseline_tps": 56.98436002980795,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 55.19970062304368,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.845581,
+        "pipeline_ms": 1393.1585360000001,
+        "tiles": [
+          [
+            315.487596,
+            507.927123,
+            1048807
+          ],
+          [
+            360.798714,
+            496.22383199999996,
+            1571054
+          ]
+        ],
+        "total_ms": 1481.914763,
+        "transfer": {
+          "decode_ms": 1.5789209999999998,
+          "encode_ms": 2.786017,
+          "encoded": 3143691,
+          "fetch_ms": 85.47958,
+          "framed": 3144666,
+          "raw": 3670016
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 300,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13765392
+        ],
+        [
+          "VmRSS",
+          9081588
+        ],
+        [
+          "RssAnon",
+          165128
+        ],
+        [
+          "RssFile",
+          8916460
+        ],
+        [
+          "smaps.Rss",
+          9081588
+        ],
+        [
+          "smaps.AnonHugePages",
+          129024
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 256,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130063,
+        13656,
+        21128,
+        10199,
+        24335,
+        19870,
+        1709,
+        58203,
+        42105,
+        609,
+        28918,
+        100832,
+        856,
+        51867,
+        47063,
+        19325,
+        9171,
+        8585,
+        11127,
+        1528,
+        58270,
+        2086,
+        4290,
+        11940,
+        9439
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 667910144
+    },
+    {
+      "baseline_ms": 1240.711793,
+      "baseline_tps": 55.48643044491055,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 57.880237518934386,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.623131,
+        "pipeline_ms": 1328.2839960000001,
+        "tiles": [
+          [
+            304.131131,
+            507.97181,
+            1048807
+          ],
+          [
+            365.046359,
+            491.945143,
+            1571054
+          ]
+        ],
+        "total_ms": 1358.4862690000002,
+        "transfer": {
+          "decode_ms": 1.5049100000000002,
+          "encode_ms": 2.8224229999999997,
+          "encoded": 3143691,
+          "fetch_ms": 27.511205,
+          "framed": 3144666,
+          "raw": 3670016
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 1000,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13765400
+        ],
+        [
+          "VmRSS",
+          9081456
+        ],
+        [
+          "RssAnon",
+          164984
+        ],
+        [
+          "RssFile",
+          8916472
+        ],
+        [
+          "smaps.Rss",
+          9081456
+        ],
+        [
+          "smaps.AnonHugePages",
+          129024
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 256,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130063,
+        13656,
+        21128,
+        10199,
+        24335,
+        19870,
+        1709,
+        58203,
+        42105,
+        609,
+        28918,
+        100832,
+        856,
+        51867,
+        47063,
+        19325,
+        9171,
+        8585,
+        11127,
+        1528,
+        58270,
+        2086,
+        4290,
+        11940,
+        9439
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 667910144
+    },
+    {
+      "baseline_ms": 1930.5505520000002,
+      "baseline_tps": 52.34261371418517,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 56.62372606989987,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.5981829999999999,
+        "pipeline_ms": 1937.8337970000002,
+        "tiles": [
+          [
+            300.03087899999997,
+            294.400199,
+            1048807
+          ],
+          [
+            323.849339,
+            304.682331,
+            1048809
+          ],
+          [
+            356.637991,
+            345.078816,
+            1571054
+          ]
+        ],
+        "total_ms": 1948.089522,
+        "transfer": {
+          "decode_ms": 0.128127,
+          "encode_ms": 0.17593999999999999,
+          "encoded": 5505024,
+          "fetch_ms": 9.383112,
+          "framed": 5506352,
+          "raw": 5505024
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 0,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13805364
+        ],
+        [
+          "VmRSS",
+          9118924
+        ],
+        [
+          "RssAnon",
+          202796
+        ],
+        [
+          "RssFile",
+          8916128
+        ],
+        [
+          "smaps.Rss",
+          9118924
+        ],
+        [
+          "smaps.AnonHugePages",
+          143360
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 384,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": true,
+      "trace_ids": [
+        29,
+        573,
+        29,
+        573,
+        30,
+        14712,
+        220,
+        29,
+        763,
+        54606,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 692736000
+    },
+    {
+      "baseline_ms": 1914.272078,
+      "baseline_tps": 55.61605742569271,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 53.68153115925268,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.6901630000000001,
+        "pipeline_ms": 3813.909996,
+        "tiles": [
+          [
+            303.07138,
+            1358.7395980000001,
+            1048808
+          ],
+          [
+            335.069972,
+            1437.750677,
+            1048810
+          ],
+          [
+            345.95976499999995,
+            514.113637,
+            1571054
+          ]
+        ],
+        "total_ms": 4109.991777,
+        "transfer": {
+          "decode_ms": 0.299223,
+          "encode_ms": 0.252815,
+          "encoded": 5505024,
+          "fetch_ms": 294.63286100000005,
+          "framed": 5506352,
+          "raw": 5505024
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 150,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13775252
+        ],
+        [
+          "VmRSS",
+          9090612
+        ],
+        [
+          "RssAnon",
+          174460
+        ],
+        [
+          "RssFile",
+          8916152
+        ],
+        [
+          "smaps.Rss",
+          9090612
+        ],
+        [
+          "smaps.AnonHugePages",
+          137216
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 384,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        573,
+        29,
+        573,
+        30,
+        14712,
+        220,
+        29,
+        763,
+        54606,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 687370240
+    },
+    {
+      "baseline_ms": 1883.9081310000001,
+      "baseline_tps": 45.95633688719575,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 55.96129143481131,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.888446,
+        "pipeline_ms": 2640.661514,
+        "tiles": [
+          [
+            403.31469500000003,
+            781.696857,
+            1048807
+          ],
+          [
+            877.69805,
+            755.704521,
+            1048809
+          ],
+          [
+            435.94079400000004,
+            531.158592,
+            1571054
+          ]
+        ],
+        "total_ms": 2770.333763,
+        "transfer": {
+          "decode_ms": 2.3170530000000005,
+          "encode_ms": 5.169997,
+          "encoded": 4676239,
+          "fetch_ms": 126.554978,
+          "framed": 4677654,
+          "raw": 5505024
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 300,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13777108
+        ],
+        [
+          "VmRSS",
+          9090508
+        ],
+        [
+          "RssAnon",
+          174048
+        ],
+        [
+          "RssFile",
+          8916460
+        ],
+        [
+          "smaps.Rss",
+          9090508
+        ],
+        [
+          "smaps.AnonHugePages",
+          137216
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 384,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        573,
+        29,
+        573,
+        30,
+        14712,
+        220,
+        29,
+        763,
+        54606,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 687370240
+    },
+    {
+      "baseline_ms": 1907.17757,
+      "baseline_tps": 56.32136319326331,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 53.719653295707865,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 1.0613650000000001,
+        "pipeline_ms": 2147.222448,
+        "tiles": [
+          [
+            339.560482,
+            631.854724,
+            1048807
+          ],
+          [
+            380.138376,
+            587.3078849999999,
+            1048809
+          ],
+          [
+            382.302095,
+            531.625783,
+            1571054
+          ]
+        ],
+        "total_ms": 2187.2101279999997,
+        "transfer": {
+          "decode_ms": 2.2127809999999997,
+          "encode_ms": 4.305146,
+          "encoded": 4676239,
+          "fetch_ms": 37.496353000000006,
+          "framed": 4677653,
+          "raw": 5505024
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 1000,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13776680
+        ],
+        [
+          "VmRSS",
+          9090272
+        ],
+        [
+          "RssAnon",
+          173800
+        ],
+        [
+          "RssFile",
+          8916472
+        ],
+        [
+          "smaps.Rss",
+          9090272
+        ],
+        [
+          "smaps.AnonHugePages",
+          133120
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 384,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        573,
+        29,
+        573,
+        30,
+        14712,
+        220,
+        29,
+        763,
+        54606,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723,
+        297,
+        84,
+        1723
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 687370240
+    },
+    {
+      "baseline_ms": 2760.4551850000003,
+      "baseline_tps": 54.0711886839965,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 54.319608766141236,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.924072,
+        "pipeline_ms": 2780.986318,
+        "tiles": [
+          [
+            343.873072,
+            329.941217,
+            1048807
+          ],
+          [
+            330.5319,
+            309.059869,
+            1048809
+          ],
+          [
+            362.52044,
+            342.797123,
+            1048809
+          ],
+          [
+            375.816193,
+            367.522988,
+            1571054
+          ]
+        ],
+        "total_ms": 2794.7789510000002,
+        "transfer": {
+          "decode_ms": 0.216668,
+          "encode_ms": 0.222293,
+          "encoded": 7340032,
+          "fetch_ms": 12.471163,
+          "framed": 7341772,
+          "raw": 7340032
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 0,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13807908
+        ],
+        [
+          "VmRSS",
+          9118036
+        ],
+        [
+          "RssAnon",
+          201908
+        ],
+        [
+          "RssFile",
+          8916128
+        ],
+        [
+          "smaps.Rss",
+          9118036
+        ],
+        [
+          "smaps.AnonHugePages",
+          145408
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 512,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": true,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 695390208
+    },
+    {
+      "baseline_ms": 2760.168332,
+      "baseline_tps": 54.58588441814593,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 53.70067044246597,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 0.9678220000000001,
+        "pipeline_ms": 3229.703402,
+        "tiles": [
+          [
+            305.23249200000004,
+            969.90878,
+            1048807
+          ],
+          [
+            1012.5113809999999,
+            567.08503,
+            1048809
+          ],
+          [
+            524.90509,
+            570.044434,
+            1048809
+          ],
+          [
+            402.29103599999996,
+            557.841242,
+            1571054
+          ]
+        ],
+        "total_ms": 3623.9283699999996,
+        "transfer": {
+          "decode_ms": 0.296512,
+          "encode_ms": 0.38016099999999997,
+          "encoded": 7340032,
+          "fetch_ms": 391.82359,
+          "framed": 7341772,
+          "raw": 7340032
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 150,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13784536
+        ],
+        [
+          "VmRSS",
+          9094820
+        ],
+        [
+          "RssAnon",
+          178688
+        ],
+        [
+          "RssFile",
+          8916132
+        ],
+        [
+          "smaps.Rss",
+          9094820
+        ],
+        [
+          "smaps.AnonHugePages",
+          141312
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 512,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 692736000
+    },
+    {
+      "baseline_ms": 2779.11934,
+      "baseline_tps": 54.863165171108506,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 53.88792277666669,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 1.297669,
+        "pipeline_ms": 2623.9717379999997,
+        "tiles": [
+          [
+            301.850426,
+            515.929533,
+            1048807
+          ],
+          [
+            365.922454,
+            535.668265,
+            1048809
+          ],
+          [
+            445.263848,
+            573.4750899999999,
+            1048809
+          ],
+          [
+            396.233893,
+            564.2231250000001,
+            1571054
+          ]
+        ],
+        "total_ms": 2792.834781,
+        "transfer": {
+          "decode_ms": 2.905652,
+          "encode_ms": 5.842087,
+          "encoded": 6189044,
+          "fetch_ms": 165.944734,
+          "framed": 6190894,
+          "raw": 7340032
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 300,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13781328
+        ],
+        [
+          "VmRSS",
+          9089568
+        ],
+        [
+          "RssAnon",
+          173120
+        ],
+        [
+          "RssFile",
+          8916448
+        ],
+        [
+          "smaps.Rss",
+          9089568
+        ],
+        [
+          "smaps.AnonHugePages",
+          137216
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 512,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 692736000
+    },
+    {
+      "baseline_ms": 2682.505999,
+      "baseline_tps": 54.72901441596446,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 51.816609444640285,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 1.050636,
+        "pipeline_ms": 2527.529963,
+        "tiles": [
+          [
+            303.526067,
+            508.742899,
+            1048807
+          ],
+          [
+            364.389417,
+            528.059649,
+            1048809
+          ],
+          [
+            382.096047,
+            580.2452059999999,
+            1048809
+          ],
+          [
+            456.94125099999997,
+            563.986247,
+            1571054
+          ]
+        ],
+        "total_ms": 2579.2953079999997,
+        "transfer": {
+          "decode_ms": 3.7705050000000004,
+          "encode_ms": 6.884701999999999,
+          "encoded": 6189044,
+          "fetch_ms": 50.073766,
+          "framed": 6190895,
+          "raw": 7340032
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 1000,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13788472
+        ],
+        [
+          "VmRSS",
+          9098468
+        ],
+        [
+          "RssAnon",
+          181996
+        ],
+        [
+          "RssFile",
+          8916472
+        ],
+        [
+          "smaps.Rss",
+          9098468
+        ],
+        [
+          "smaps.AnonHugePages",
+          143360
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 512,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 692736000
+    },
+    {
+      "baseline_ms": 5709.586978,
+      "baseline_tps": 50.26445006808697,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 50.59271212045146,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 1.513714,
+        "pipeline_ms": 5683.159439,
+        "tiles": [
+          [
+            315.34826599999997,
+            292.910886,
+            1048807
+          ],
+          [
+            328.138247,
+            308.003967,
+            1048809
+          ],
+          [
+            360.66828699999996,
+            339.10024,
+            1048809
+          ],
+          [
+            372.928836,
+            350.38458099999997,
+            1048809
+          ],
+          [
+            408.516721,
+            383.859683,
+            1048809
+          ],
+          [
+            415.778779,
+            400.876638,
+            1048809
+          ],
+          [
+            347.071888,
+            331.382341,
+            1048809
+          ],
+          [
+            355.832085,
+            343.22944900000005,
+            1571055
+          ]
+        ],
+        "total_ms": 5710.908073,
+        "transfer": {
+          "decode_ms": 0.38323299999999993,
+          "encode_ms": 0.42036700000000005,
+          "encoded": 14680064,
+          "fetch_ms": 25.793613,
+          "framed": 14683289,
+          "raw": 14680064
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 0,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13854352
+        ],
+        [
+          "VmRSS",
+          9144612
+        ],
+        [
+          "RssAnon",
+          228472
+        ],
+        [
+          "RssFile",
+          8916140
+        ],
+        [
+          "smaps.Rss",
+          9144612
+        ],
+        [
+          "smaps.AnonHugePages",
+          165888
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 1024,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": true,
+      "trace_ids": [
+        4185,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130073,
+        130073,
+        130063,
+        2839,
+        4290,
+        1603,
+        2340,
+        82833,
+        367,
+        18704,
+        396,
+        36761,
+        5889,
+        15343,
+        3862,
+        541,
+        220,
+        3862,
+        1039,
+        114188,
+        1603,
+        8340,
+        833,
+        72993
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 743243776
+    },
+    {
+      "baseline_ms": 5201.879998,
+      "baseline_tps": 41.046157421195225,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 52.171573517009534,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 2.2523690000000003,
+        "pipeline_ms": 5448.117585,
+        "tiles": [
+          [
+            286.663459,
+            512.939432,
+            1048807
+          ],
+          [
+            401.848682,
+            516.210144,
+            1048809
+          ],
+          [
+            371.96892599999995,
+            552.1206950000001,
+            1048809
+          ],
+          [
+            381.70220900000004,
+            802.8866220000001,
+            1048809
+          ],
+          [
+            557.261114,
+            606.833845,
+            1048809
+          ],
+          [
+            412.309366,
+            636.314948,
+            1048809
+          ],
+          [
+            345.599416,
+            541.7398460000001,
+            1048809
+          ],
+          [
+            414.66762,
+            501.025285,
+            1571055
+          ]
+        ],
+        "total_ms": 6236.821752,
+        "transfer": {
+          "decode_ms": 0.783081,
+          "encode_ms": 0.811309,
+          "encoded": 14680064,
+          "fetch_ms": 784.45636,
+          "framed": 14683289,
+          "raw": 14680064
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 150,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13821072
+        ],
+        [
+          "VmRSS",
+          9109640
+        ],
+        [
+          "RssAnon",
+          193488
+        ],
+        [
+          "RssFile",
+          8916152
+        ],
+        [
+          "smaps.Rss",
+          9109640
+        ],
+        [
+          "smaps.AnonHugePages",
+          153600
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 1024,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        4185,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130073,
+        130073,
+        130063,
+        2839,
+        4290,
+        1603,
+        2340,
+        82833,
+        367,
+        18704,
+        396,
+        36761,
+        5889,
+        15343,
+        3862,
+        541,
+        220,
+        3862,
+        1039,
+        114188,
+        1603,
+        8340,
+        833,
+        72993
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 708775936
+    },
+    {
+      "baseline_ms": 5435.855766,
+      "baseline_tps": 52.062047209460935,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 50.74160368099509,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 2.505027,
+        "pipeline_ms": 5124.068548,
+        "tiles": [
+          [
+            291.72793,
+            505.98579200000006,
+            1048807
+          ],
+          [
+            354.389917,
+            518.405355,
+            1048809
+          ],
+          [
+            383.68982,
+            670.721237,
+            1048809
+          ],
+          [
+            622.936965,
+            564.600076,
+            1048809
+          ],
+          [
+            420.632097,
+            621.3989779999999,
+            1048809
+          ],
+          [
+            455.185443,
+            644.1636520000001,
+            1048809
+          ],
+          [
+            359.431218,
+            537.9525950000001,
+            1048809
+          ],
+          [
+            369.18460600000003,
+            520.302766,
+            1571055
+          ]
+        ],
+        "total_ms": 5458.363865,
+        "transfer": {
+          "decode_ms": 6.662833999999999,
+          "encode_ms": 12.906493999999999,
+          "encoded": 12329055,
+          "fetch_ms": 330.573871,
+          "framed": 12332477,
+          "raw": 14680064
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 300,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13821136
+        ],
+        [
+          "VmRSS",
+          9112724
+        ],
+        [
+          "RssAnon",
+          196260
+        ],
+        [
+          "RssFile",
+          8916464
+        ],
+        [
+          "smaps.Rss",
+          9112724
+        ],
+        [
+          "smaps.AnonHugePages",
+          153600
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 1024,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        4185,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130073,
+        130073,
+        130063,
+        2839,
+        4290,
+        1603,
+        2340,
+        82833,
+        367,
+        18704,
+        396,
+        36761,
+        5889,
+        15343,
+        3862,
+        541,
+        220,
+        3862,
+        1039,
+        114188,
+        1603,
+        8340,
+        833,
+        72993
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 708775936
+    },
+    {
+      "baseline_ms": 5575.537167,
+      "baseline_tps": 51.72801181842818,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 52.14917081270229,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 1.7112690000000002,
+        "pipeline_ms": 5909.044838,
+        "tiles": [
+          [
+            295.024203,
+            506.441921,
+            1048807
+          ],
+          [
+            358.42546600000003,
+            596.366807,
+            1048809
+          ],
+          [
+            493.106255,
+            558.5843619999999,
+            1048809
+          ],
+          [
+            391.557335,
+            573.219418,
+            1048809
+          ],
+          [
+            415.462648,
+            686.171531,
+            1048809
+          ],
+          [
+            423.51002700000004,
+            898.758061,
+            1048809
+          ],
+          [
+            898.231806,
+            1051.007007,
+            1048810
+          ],
+          [
+            1192.172554,
+            528.783772,
+            1571055
+          ]
+        ],
+        "total_ms": 6011.496577,
+        "transfer": {
+          "decode_ms": 5.549905000000001,
+          "encode_ms": 11.60424,
+          "encoded": 12329055,
+          "fetch_ms": 99.35732999999999,
+          "framed": 12332476,
+          "raw": 14680064
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 1000,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13827712
+        ],
+        [
+          "VmRSS",
+          9115936
+        ],
+        [
+          "RssAnon",
+          199468
+        ],
+        [
+          "RssFile",
+          8916468
+        ],
+        [
+          "smaps.Rss",
+          9115936
+        ],
+        [
+          "smaps.AnonHugePages",
+          157696
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 1024,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        4185,
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130073,
+        130073,
+        130063,
+        2839,
+        4290,
+        1603,
+        2340,
+        82833,
+        367,
+        18704,
+        396,
+        36761,
+        5889,
+        15343,
+        3862,
+        541,
+        220,
+        3862,
+        1039,
+        114188,
+        1603,
+        8340,
+        833,
+        72993
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 714821632
+    },
+    {
+      "baseline_ms": 11665.263635000001,
+      "baseline_tps": 45.34853751512113,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 45.28715422596131,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 3.131595,
+        "pipeline_ms": 11964.533491999999,
+        "tiles": [
+          [
+            301.91267,
+            293.889721,
+            1048807
+          ],
+          [
+            326.707984,
+            321.737305,
+            1048809
+          ],
+          [
+            380.400738,
+            386.884609,
+            1048809
+          ],
+          [
+            376.37626800000004,
+            353.066802,
+            1048809
+          ],
+          [
+            410.799443,
+            384.04838,
+            1048809
+          ],
+          [
+            419.264845,
+            399.318539,
+            1048809
+          ],
+          [
+            349.43869,
+            334.97785899999997,
+            1048809
+          ],
+          [
+            357.48945199999997,
+            334.597908,
+            1048810
+          ],
+          [
+            367.74435100000005,
+            353.04013299999997,
+            1048811
+          ],
+          [
+            379.26468,
+            354.249103,
+            1048813
+          ],
+          [
+            382.190388,
+            355.81563,
+            1048813
+          ],
+          [
+            388.096543,
+            369.710619,
+            1048813
+          ],
+          [
+            401.53736200000003,
+            376.89741399999997,
+            1048813
+          ],
+          [
+            408.11941,
+            383.27560500000004,
+            1048813
+          ],
+          [
+            417.699718,
+            393.5029,
+            1048813
+          ],
+          [
+            429.510311,
+            411.77043499999996,
+            1571058
+          ]
+        ],
+        "total_ms": 12016.936076,
+        "transfer": {
+          "decode_ms": 0.817198,
+          "encode_ms": 0.861623,
+          "encoded": 29360128,
+          "fetch_ms": 48.252071,
+          "framed": 29366295,
+          "raw": 29360128
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 0,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13915660
+        ],
+        [
+          "VmRSS",
+          9177568
+        ],
+        [
+          "RssAnon",
+          261416
+        ],
+        [
+          "RssFile",
+          8916152
+        ],
+        [
+          "smaps.Rss",
+          9177568
+        ],
+        [
+          "smaps.AnonHugePages",
+          192512
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 2048,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": true,
+      "trace_ids": [
+        130073,
+        130073,
+        130073,
+        130073,
+        130063,
+        8,
+        220,
+        1741,
+        1178,
+        4219,
+        5390,
+        35,
+        27404,
+        12337,
+        5374,
+        52,
+        16957,
+        4312,
+        9629,
+        2705,
+        52,
+        34048,
+        9694,
+        47,
+        5390,
+        47,
+        458,
+        2311,
+        457,
+        305,
+        9637,
+        21417,
+        13690
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 806535168
+    },
+    {
+      "baseline_ms": 11862.792378,
+      "baseline_tps": 43.64048577779412,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 46.46163242170185,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 3.157013,
+        "pipeline_ms": 11638.015791000002,
+        "tiles": [
+          [
+            302.596339,
+            510.268009,
+            1048807
+          ],
+          [
+            370.992287,
+            532.405746,
+            1048809
+          ],
+          [
+            443.269368,
+            566.9953380000001,
+            1048809
+          ],
+          [
+            402.697784,
+            579.342189,
+            1048809
+          ],
+          [
+            434.200467,
+            745.665492,
+            1048809
+          ],
+          [
+            685.813492,
+            899.68335,
+            1048809
+          ],
+          [
+            1002.1761220000001,
+            714.917397,
+            1048809
+          ],
+          [
+            398.90414499999997,
+            655.2567,
+            1048810
+          ],
+          [
+            854.869374,
+            567.978675,
+            1048811
+          ],
+          [
+            403.73956100000004,
+            592.845921,
+            1048813
+          ],
+          [
+            464.618341,
+            599.624483,
+            1048813
+          ],
+          [
+            418.051693,
+            685.72942,
+            1048813
+          ],
+          [
+            548.883571,
+            633.797454,
+            1048813
+          ],
+          [
+            490.602317,
+            634.7933999999999,
+            1048813
+          ],
+          [
+            441.49548500000003,
+            646.671392,
+            1048813
+          ],
+          [
+            437.446639,
+            632.784315,
+            1571058
+          ]
+        ],
+        "total_ms": 13209.827712999999,
+        "transfer": {
+          "decode_ms": 1.191579,
+          "encode_ms": 2.528782000000001,
+          "encoded": 29360128,
+          "fetch_ms": 1566.7730660000002,
+          "framed": 29366299,
+          "raw": 29360128
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 150,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13891896
+        ],
+        [
+          "VmRSS",
+          9150656
+        ],
+        [
+          "RssAnon",
+          234504
+        ],
+        [
+          "RssFile",
+          8916152
+        ],
+        [
+          "smaps.Rss",
+          9150656
+        ],
+        [
+          "smaps.AnonHugePages",
+          186368
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 2048,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        130073,
+        130073,
+        130073,
+        130073,
+        130063,
+        8,
+        220,
+        1741,
+        1178,
+        4219,
+        5390,
+        35,
+        27404,
+        12337,
+        5374,
+        52,
+        16957,
+        4312,
+        9629,
+        2705,
+        52,
+        34048,
+        9694,
+        47,
+        5390,
+        47,
+        458,
+        2311,
+        457,
+        305,
+        9637,
+        21417,
+        13690
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 782475264
+    },
+    {
+      "baseline_ms": 11968.698815,
+      "baseline_tps": 44.45928903055767,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 43.81562192955611,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 4.850833,
+        "pipeline_ms": 12562.54753,
+        "tiles": [
+          [
+            315.135151,
+            708.4154609999999,
+            1048807
+          ],
+          [
+            894.527197,
+            1000.455935,
+            1048810
+          ],
+          [
+            1182.201425,
+            569.877723,
+            1048809
+          ],
+          [
+            405.450857,
+            586.945198,
+            1048809
+          ],
+          [
+            427.10520299999996,
+            785.00909,
+            1048809
+          ],
+          [
+            670.696771,
+            663.2912210000001,
+            1048809
+          ],
+          [
+            366.04829700000005,
+            758.28703,
+            1048809
+          ],
+          [
+            1047.648567,
+            595.223771,
+            1048810
+          ],
+          [
+            430.599768,
+            573.672811,
+            1048811
+          ],
+          [
+            397.908272,
+            651.505518,
+            1048813
+          ],
+          [
+            398.772395,
+            598.6341170000001,
+            1048813
+          ],
+          [
+            407.375352,
+            759.870166,
+            1048813
+          ],
+          [
+            495.043893,
+            840.002532,
+            1048813
+          ],
+          [
+            617.875676,
+            818.226724,
+            1048813
+          ],
+          [
+            565.83793,
+            654.1134050000001,
+            1048813
+          ],
+          [
+            460.944307,
+            632.0631679999999,
+            1571058
+          ]
+        ],
+        "total_ms": 13223.947313,
+        "transfer": {
+          "decode_ms": 12.452008999999999,
+          "encode_ms": 27.075601999999993,
+          "encoded": 24542224,
+          "fetch_ms": 655.321697,
+          "framed": 24548762,
+          "raw": 29360128
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 300,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13892128
+        ],
+        [
+          "VmRSS",
+          9148980
+        ],
+        [
+          "RssAnon",
+          232520
+        ],
+        [
+          "RssFile",
+          8916460
+        ],
+        [
+          "smaps.Rss",
+          9148980
+        ],
+        [
+          "smaps.AnonHugePages",
+          184320
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 2048,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        130073,
+        130073,
+        130073,
+        130073,
+        130063,
+        8,
+        220,
+        1741,
+        1178,
+        4219,
+        5390,
+        35,
+        27404,
+        12337,
+        5374,
+        52,
+        16957,
+        4312,
+        9629,
+        2705,
+        52,
+        34048,
+        9694,
+        47,
+        5390,
+        47,
+        458,
+        2311,
+        457,
+        305,
+        9637,
+        21417,
+        13690
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 782475264
+    },
+    {
+      "baseline_ms": 12071.814210999999,
+      "baseline_tps": 41.63447194385125,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 47.43491558255625,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 3.9503539999999995,
+        "pipeline_ms": 26976.831138,
+        "tiles": [
+          [
+            316.812283,
+            1372.265197,
+            1048808
+          ],
+          [
+            354.193567,
+            1429.997578,
+            1048810
+          ],
+          [
+            353.37564,
+            1575.548343,
+            1048810
+          ],
+          [
+            363.521945,
+            1623.884425,
+            1048810
+          ],
+          [
+            396.398127,
+            1788.670965,
+            1048810
+          ],
+          [
+            395.01108,
+            1921.085126,
+            1048810
+          ],
+          [
+            327.225722,
+            1726.9925339999998,
+            1048810
+          ],
+          [
+            465.72505800000005,
+            1515.224182,
+            1048811
+          ],
+          [
+            417.540638,
+            1539.811835,
+            1048812
+          ],
+          [
+            356.66754099999997,
+            1581.003517,
+            1048814
+          ],
+          [
+            359.07365899999996,
+            1605.109184,
+            1048814
+          ],
+          [
+            363.12057599999997,
+            1661.046075,
+            1048814
+          ],
+          [
+            426.721407,
+            1861.20788,
+            1048814
+          ],
+          [
+            379.388559,
+            1719.2868369999999,
+            1048814
+          ],
+          [
+            386.65426,
+            1765.739511,
+            1048814
+          ],
+          [
+            386.230348,
+            1816.237748,
+            1571059
+          ]
+        ],
+        "total_ms": 27181.229919,
+        "transfer": {
+          "decode_ms": 13.405771000000001,
+          "encode_ms": 51.261795000000006,
+          "encoded": 24542224,
+          "fetch_ms": 198.05762,
+          "framed": 24548773,
+          "raw": 29360128
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 1000,
+      "memory_kib": [
+        [
+          "VmHWM",
+          13890116
+        ],
+        [
+          "VmRSS",
+          9148532
+        ],
+        [
+          "RssAnon",
+          232060
+        ],
+        [
+          "RssFile",
+          8916472
+        ],
+        [
+          "smaps.Rss",
+          9148532
+        ],
+        [
+          "smaps.AnonHugePages",
+          184320
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 2048,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        130073,
+        130073,
+        130073,
+        130073,
+        130063,
+        8,
+        220,
+        1741,
+        1178,
+        4219,
+        5390,
+        35,
+        27404,
+        12337,
+        5374,
+        52,
+        16957,
+        4312,
+        9629,
+        2705,
+        52,
+        34048,
+        9694,
+        47,
+        5390,
+        47,
+        458,
+        2311,
+        457,
+        305,
+        9637,
+        21417,
+        13690
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 782475264
+    },
+    {
+      "baseline_ms": 29197.097459999997,
+      "baseline_tps": 47.64096026304575,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 47.61119106402219,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 5.84756,
+        "pipeline_ms": 29055.722859999998,
+        "tiles": [
+          [
+            311.549739,
+            309.220912,
+            1048807
+          ],
+          [
+            339.92075700000004,
+            320.46654800000005,
+            1048809
+          ],
+          [
+            374.144126,
+            352.852919,
+            1048809
+          ],
+          [
+            387.97129800000005,
+            364.988876,
+            1048809
+          ],
+          [
+            423.312387,
+            401.945658,
+            1048809
+          ],
+          [
+            435.645793,
+            417.31956399999996,
+            1048809
+          ],
+          [
+            362.053063,
+            340.858993,
+            1048809
+          ],
+          [
+            371.004456,
+            350.90529300000003,
+            1048810
+          ],
+          [
+            383.60271,
+            363.526203,
+            1048811
+          ],
+          [
+            402.08065799999997,
+            370.766693,
+            1048813
+          ],
+          [
+            399.174378,
+            370.86825699999997,
+            1048813
+          ],
+          [
+            410.869236,
+            391.042732,
+            1048813
+          ],
+          [
+            418.557804,
+            393.64801900000003,
+            1048813
+          ],
+          [
+            425.73657399999996,
+            412.75003599999997,
+            1048813
+          ],
+          [
+            441.839863,
+            411.27616500000005,
+            1048813
+          ],
+          [
+            447.78101599999997,
+            421.330069,
+            1048813
+          ],
+          [
+            455.582971,
+            429.852187,
+            1048813
+          ],
+          [
+            466.19563000000005,
+            432.01299,
+            1048813
+          ],
+          [
+            472.33808700000003,
+            448.820192,
+            1048813
+          ],
+          [
+            487.42402200000004,
+            456.639595,
+            1048813
+          ],
+          [
+            488.38757300000003,
+            460.43833,
+            1048813
+          ],
+          [
+            501.68828099999996,
+            490.866712,
+            1048813
+          ],
+          [
+            618.896086,
+            609.5490639999999,
+            1048813
+          ],
+          [
+            533.220891,
+            493.74674000000005,
+            1048813
+          ],
+          [
+            536.874417,
+            505.955457,
+            1048813
+          ],
+          [
+            538.2540660000001,
+            509.415804,
+            1048813
+          ],
+          [
+            542.8668210000001,
+            519.672418,
+            1048813
+          ],
+          [
+            549.8424640000001,
+            520.7483659999999,
+            1048813
+          ],
+          [
+            560.125067,
+            538.1625,
+            1048813
+          ],
+          [
+            567.801447,
+            543.4169800000001,
+            1048813
+          ],
+          [
+            594.111141,
+            579.978757,
+            1048813
+          ],
+          [
+            586.692887,
+            573.389418,
+            1571058
+          ]
+        ],
+        "total_ms": 29155.077932,
+        "transfer": {
+          "decode_ms": 1.6840250000000003,
+          "encode_ms": 1.867147,
+          "encoded": 58720256,
+          "fetch_ms": 92.61755500000001,
+          "framed": 58732361,
+          "raw": 58720256
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 0,
+      "memory_kib": [
+        [
+          "VmHWM",
+          14047532
+        ],
+        [
+          "VmRSS",
+          9242240
+        ],
+        [
+          "RssAnon",
+          326088
+        ],
+        [
+          "RssFile",
+          8916152
+        ],
+        [
+          "smaps.Rss",
+          9242240
+        ],
+        [
+          "smaps.AnonHugePages",
+          249856
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 4096,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": true,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130073,
+        130073,
+        130063,
+        8,
+        220,
+        1741,
+        1178,
+        4219,
+        5390,
+        52,
+        1773,
+        4312,
+        9629,
+        2705,
+        4016,
+        512,
+        868,
+        25490,
+        52,
+        27404,
+        12337,
+        5374,
+        35,
+        1773,
+        1230
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 941694976
+    },
+    {
+      "baseline_ms": 28025.123714999998,
+      "baseline_tps": 47.82050223007251,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 48.46330089354953,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 6.785123,
+        "pipeline_ms": 28451.644608,
+        "tiles": [
+          [
+            309.696111,
+            545.534,
+            1048807
+          ],
+          [
+            396.172955,
+            542.688032,
+            1048809
+          ],
+          [
+            630.129885,
+            717.148401,
+            1048809
+          ],
+          [
+            640.8415600000001,
+            601.759117,
+            1048809
+          ],
+          [
+            433.66954400000003,
+            646.629067,
+            1048809
+          ],
+          [
+            443.199018,
+            664.77462,
+            1048809
+          ],
+          [
+            365.32502500000004,
+            561.169992,
+            1048809
+          ],
+          [
+            451.486708,
+            572.618914,
+            1048810
+          ],
+          [
+            403.82641800000005,
+            574.874093,
+            1048811
+          ],
+          [
+            396.984261,
+            598.36288,
+            1048813
+          ],
+          [
+            405.823729,
+            604.630758,
+            1048813
+          ],
+          [
+            418.971991,
+            619.833468,
+            1048813
+          ],
+          [
+            434.435589,
+            633.7201220000001,
+            1048813
+          ],
+          [
+            430.00726099999997,
+            644.295597,
+            1048813
+          ],
+          [
+            440.455704,
+            724.432738,
+            1048813
+          ],
+          [
+            521.811867,
+            1230.2019340000002,
+            1048814
+          ],
+          [
+            446.33013900000003,
+            2161.012291,
+            1048814
+          ],
+          [
+            1565.69544,
+            1276.168969,
+            1048814
+          ],
+          [
+            513.827718,
+            699.156476,
+            1048813
+          ],
+          [
+            474.023914,
+            1207.0099599999999,
+            1048814
+          ],
+          [
+            844.8529980000001,
+            755.4371140000001,
+            1048813
+          ],
+          [
+            514.594493,
+            924.6220050000001,
+            1048813
+          ],
+          [
+            767.396457,
+            762.9090120000001,
+            1048813
+          ],
+          [
+            507.417125,
+            778.865272,
+            1048813
+          ],
+          [
+            532.412645,
+            1263.389913,
+            1048814
+          ],
+          [
+            839.711115,
+            800.0633029999999,
+            1048813
+          ],
+          [
+            548.1936929999999,
+            819.570849,
+            1048813
+          ],
+          [
+            538.371038,
+            824.278918,
+            1048813
+          ],
+          [
+            553.0756180000001,
+            846.684827,
+            1048813
+          ],
+          [
+            624.405893,
+            843.125986,
+            1048813
+          ],
+          [
+            562.615247,
+            935.424449,
+            1048813
+          ],
+          [
+            839.3325080000001,
+            857.98442,
+            1571058
+          ]
+        ],
+        "total_ms": 31593.223726,
+        "transfer": {
+          "decode_ms": 2.4078409999999995,
+          "encode_ms": 3.3052930000000003,
+          "encoded": 58720256,
+          "fetch_ms": 3132.866006,
+          "framed": 58732363,
+          "raw": 58720256
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 150,
+      "memory_kib": [
+        [
+          "VmHWM",
+          14018964
+        ],
+        [
+          "VmRSS",
+          9213604
+        ],
+        [
+          "RssAnon",
+          297452
+        ],
+        [
+          "RssFile",
+          8916152
+        ],
+        [
+          "smaps.Rss",
+          9213604
+        ],
+        [
+          "smaps.AnonHugePages",
+          245760
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 4096,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130073,
+        130073,
+        130063,
+        8,
+        220,
+        1741,
+        1178,
+        4219,
+        5390,
+        52,
+        1773,
+        4312,
+        9629,
+        2705,
+        4016,
+        512,
+        868,
+        25490,
+        52,
+        27404,
+        12337,
+        5374,
+        35,
+        1773,
+        1230
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 912125952
+    },
+    {
+      "baseline_ms": 28598.836769999998,
+      "baseline_tps": 47.02044813640383,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 49.23114853783366,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 6.414598,
+        "pipeline_ms": 27657.255127,
+        "tiles": [
+          [
+            374.174974,
+            753.073278,
+            1048807
+          ],
+          [
+            554.040068,
+            535.845191,
+            1048809
+          ],
+          [
+            391.101868,
+            686.169458,
+            1048809
+          ],
+          [
+            394.29049399999997,
+            698.610367,
+            1048809
+          ],
+          [
+            438.802362,
+            766.0676279999999,
+            1048809
+          ],
+          [
+            434.00059200000004,
+            721.378466,
+            1048809
+          ],
+          [
+            370.68602899999996,
+            553.4924540000001,
+            1048809
+          ],
+          [
+            381.900311,
+            568.609017,
+            1048810
+          ],
+          [
+            392.69917399999997,
+            628.923547,
+            1048811
+          ],
+          [
+            397.353336,
+            595.14851,
+            1048813
+          ],
+          [
+            408.909601,
+            722.431338,
+            1048813
+          ],
+          [
+            667.180558,
+            623.721929,
+            1048813
+          ],
+          [
+            487.89005299999997,
+            633.33609,
+            1048813
+          ],
+          [
+            431.658846,
+            647.387485,
+            1048813
+          ],
+          [
+            440.441696,
+            669.496255,
+            1048813
+          ],
+          [
+            515.5489319999999,
+            675.14251,
+            1048813
+          ],
+          [
+            473.473339,
+            952.082044,
+            1048813
+          ],
+          [
+            1382.2490480000001,
+            943.61987,
+            1048813
+          ],
+          [
+            513.3007819999999,
+            834.265352,
+            1048813
+          ],
+          [
+            785.322033,
+            736.6330909999999,
+            1048813
+          ],
+          [
+            502.80457700000005,
+            748.658996,
+            1048813
+          ],
+          [
+            519.780118,
+            879.680506,
+            1048813
+          ],
+          [
+            1039.858881,
+            2301.67047,
+            1048814
+          ],
+          [
+            863.2686160000001,
+            767.356111,
+            1048813
+          ],
+          [
+            529.818604,
+            1179.60485,
+            1048814
+          ],
+          [
+            867.539177,
+            812.738557,
+            1048813
+          ],
+          [
+            671.817569,
+            829.875973,
+            1048813
+          ],
+          [
+            681.3814169999999,
+            828.352778,
+            1048813
+          ],
+          [
+            556.652679,
+            867.190054,
+            1048813
+          ],
+          [
+            653.090602,
+            845.778581,
+            1048813
+          ],
+          [
+            573.217953,
+            926.575404,
+            1048813
+          ],
+          [
+            607.3418459999999,
+            860.586284,
+            1571058
+          ]
+        ],
+        "total_ms": 28969.055652000003,
+        "transfer": {
+          "decode_ms": 23.675770999999997,
+          "encode_ms": 53.050026,
+          "encoded": 48836909,
+          "fetch_ms": 1303.605909,
+          "framed": 48849729,
+          "raw": 58720256
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 300,
+      "memory_kib": [
+        [
+          "VmHWM",
+          14021020
+        ],
+        [
+          "VmRSS",
+          9213716
+        ],
+        [
+          "RssAnon",
+          297244
+        ],
+        [
+          "RssFile",
+          8916472
+        ],
+        [
+          "smaps.Rss",
+          9213716
+        ],
+        [
+          "smaps.AnonHugePages",
+          243712
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 4096,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130073,
+        130073,
+        130063,
+        8,
+        220,
+        1741,
+        1178,
+        4219,
+        5390,
+        52,
+        1773,
+        4312,
+        9629,
+        2705,
+        4016,
+        512,
+        868,
+        25490,
+        52,
+        27404,
+        12337,
+        5374,
+        35,
+        1773,
+        1230
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 914030592
+    },
+    {
+      "baseline_ms": 28942.588903,
+      "baseline_tps": 46.18502333164184,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 45.36170087779994,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 7.090489,
+        "pipeline_ms": 25782.235758,
+        "tiles": [
+          [
+            323.27587400000004,
+            521.280304,
+            1048807
+          ],
+          [
+            374.694006,
+            551.971087,
+            1048809
+          ],
+          [
+            587.558432,
+            583.525682,
+            1048809
+          ],
+          [
+            416.705063,
+            704.07317,
+            1048809
+          ],
+          [
+            984.614854,
+            681.1248079999999,
+            1048809
+          ],
+          [
+            487.610008,
+            684.524894,
+            1048809
+          ],
+          [
+            381.44548,
+            569.273554,
+            1048809
+          ],
+          [
+            387.205434,
+            682.173671,
+            1048810
+          ],
+          [
+            616.987585,
+            594.505687,
+            1048811
+          ],
+          [
+            414.39816099999996,
+            603.519425,
+            1048813
+          ],
+          [
+            410.40239,
+            614.897614,
+            1048813
+          ],
+          [
+            421.775736,
+            629.009946,
+            1048813
+          ],
+          [
+            428.41351199999997,
+            637.9483710000001,
+            1048813
+          ],
+          [
+            445.85905599999995,
+            652.472841,
+            1048813
+          ],
+          [
+            448.128974,
+            663.015294,
+            1048813
+          ],
+          [
+            454.246224,
+            747.9987169999999,
+            1048813
+          ],
+          [
+            593.9675530000001,
+            727.582986,
+            1048813
+          ],
+          [
+            494.335958,
+            865.8616949999999,
+            1048813
+          ],
+          [
+            680.396043,
+            737.171051,
+            1048813
+          ],
+          [
+            503.29953800000004,
+            1224.2009409999998,
+            1048814
+          ],
+          [
+            1414.747582,
+            933.495457,
+            1048813
+          ],
+          [
+            917.173988,
+            768.073865,
+            1048813
+          ],
+          [
+            592.20576,
+            785.246019,
+            1048813
+          ],
+          [
+            533.82891,
+            801.233995,
+            1048813
+          ],
+          [
+            547.7398340000001,
+            891.059862,
+            1048813
+          ],
+          [
+            1101.470769,
+            813.149219,
+            1048813
+          ],
+          [
+            569.553962,
+            917.532683,
+            1048813
+          ],
+          [
+            830.491635,
+            844.0341169999999,
+            1048813
+          ],
+          [
+            577.5854489999999,
+            877.286696,
+            1048813
+          ],
+          [
+            658.150388,
+            853.73213,
+            1048813
+          ],
+          [
+            1392.456242,
+            883.106231,
+            1048813
+          ],
+          [
+            683.3448629999999,
+            880.619643,
+            1571058
+          ]
+        ],
+        "total_ms": 26183.281427,
+        "transfer": {
+          "decode_ms": 21.960796999999996,
+          "encode_ms": 53.371067000000004,
+          "encoded": 48836909,
+          "fetch_ms": 391.90771,
+          "framed": 48849727,
+          "raw": 58720256
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 1000,
+      "memory_kib": [
+        [
+          "VmHWM",
+          14021352
+        ],
+        [
+          "VmRSS",
+          9214016
+        ],
+        [
+          "RssAnon",
+          297544
+        ],
+        [
+          "RssFile",
+          8916472
+        ],
+        [
+          "smaps.Rss",
+          9214016
+        ],
+        [
+          "smaps.AnonHugePages",
+          243712
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 4096,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        29,
+        3719,
+        101,
+        29,
+        3719,
+        101,
+        30,
+        130073,
+        130073,
+        130073,
+        130063,
+        8,
+        220,
+        1741,
+        1178,
+        4219,
+        5390,
+        52,
+        1773,
+        4312,
+        9629,
+        2705,
+        4016,
+        512,
+        868,
+        25490,
+        52,
+        27404,
+        12337,
+        5374,
+        35,
+        1773,
+        1230
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 914677760
+    },
+    {
+      "baseline_ms": 74906.676593,
+      "baseline_tps": 39.899401240657916,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 39.39776124167009,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 13.474923,
+        "pipeline_ms": 75219.151885,
+        "tiles": [
+          [
+            377.119618,
+            316.98424,
+            1048807
+          ],
+          [
+            346.298849,
+            320.406721,
+            1048809
+          ],
+          [
+            372.12519399999996,
+            351.89437200000003,
+            1048809
+          ],
+          [
+            385.411938,
+            363.66209100000003,
+            1048809
+          ],
+          [
+            419.780034,
+            400.33036599999997,
+            1048809
+          ],
+          [
+            440.161639,
+            416.461928,
+            1048809
+          ],
+          [
+            364.611162,
+            352.251406,
+            1048809
+          ],
+          [
+            390.7085,
+            350.727954,
+            1048810
+          ],
+          [
+            382.853371,
+            354.961224,
+            1048811
+          ],
+          [
+            388.758534,
+            366.974519,
+            1048813
+          ],
+          [
+            397.25122,
+            372.316757,
+            1048813
+          ],
+          [
+            406.65277,
+            387.7842,
+            1048813
+          ],
+          [
+            417.702929,
+            391.373193,
+            1048813
+          ],
+          [
+            426.59874599999995,
+            402.570073,
+            1048813
+          ],
+          [
+            440.08773099999996,
+            413.330126,
+            1048813
+          ],
+          [
+            442.960519,
+            417.629543,
+            1048813
+          ],
+          [
+            453.463798,
+            426.845101,
+            1048813
+          ],
+          [
+            461.52491899999995,
+            433.50131200000004,
+            1048813
+          ],
+          [
+            519.2371489999999,
+            450.908148,
+            1048813
+          ],
+          [
+            480.072808,
+            453.064471,
+            1048813
+          ],
+          [
+            487.56866199999996,
+            474.956299,
+            1048813
+          ],
+          [
+            501.94364599999994,
+            477.44174,
+            1048813
+          ],
+          [
+            510.28278900000004,
+            487.76007,
+            1048813
+          ],
+          [
+            516.6286319999999,
+            491.097862,
+            1048813
+          ],
+          [
+            525.976223,
+            501.62020399999994,
+            1048813
+          ],
+          [
+            528.131244,
+            504.60382699999997,
+            1048813
+          ],
+          [
+            537.8188379999999,
+            515.440652,
+            1048813
+          ],
+          [
+            549.732443,
+            528.7810939999999,
+            1048813
+          ],
+          [
+            555.9449,
+            531.44138,
+            1048813
+          ],
+          [
+            563.6884650000001,
+            543.360037,
+            1048813
+          ],
+          [
+            572.925013,
+            545.1474509999999,
+            1048813
+          ],
+          [
+            582.9801100000001,
+            559.075607,
+            1048813
+          ],
+          [
+            594.254387,
+            568.742576,
+            1048813
+          ],
+          [
+            597.026861,
+            570.910617,
+            1048813
+          ],
+          [
+            606.7004459999999,
+            589.538403,
+            1048813
+          ],
+          [
+            617.226693,
+            598.536146,
+            1048813
+          ],
+          [
+            645.37004,
+            604.991991,
+            1048813
+          ],
+          [
+            660.062423,
+            633.1293999999999,
+            1048813
+          ],
+          [
+            666.930927,
+            634.493371,
+            1048813
+          ],
+          [
+            666.280399,
+            768.83468,
+            1048813
+          ],
+          [
+            675.8014810000001,
+            650.940874,
+            1048813
+          ],
+          [
+            683.003687,
+            651.103844,
+            1048813
+          ],
+          [
+            690.41329,
+            666.715402,
+            1048813
+          ],
+          [
+            1065.8178839999998,
+            668.2394270000001,
+            1048813
+          ],
+          [
+            704.977285,
+            681.0428320000001,
+            1048813
+          ],
+          [
+            722.3435999999999,
+            688.737387,
+            1048813
+          ],
+          [
+            725.393785,
+            699.730254,
+            1048813
+          ],
+          [
+            737.565309,
+            713.797994,
+            1048813
+          ],
+          [
+            754.493078,
+            719.7691980000001,
+            1048813
+          ],
+          [
+            767.876437,
+            730.132059,
+            1048813
+          ],
+          [
+            755.98955,
+            716.331195,
+            1048813
+          ],
+          [
+            758.80114,
+            724.931278,
+            1048813
+          ],
+          [
+            758.918276,
+            732.962397,
+            1048813
+          ],
+          [
+            762.1766399999999,
+            740.391271,
+            1048813
+          ],
+          [
+            768.680088,
+            753.697234,
+            1048813
+          ],
+          [
+            781.4463579999999,
+            758.2605590000001,
+            1048813
+          ],
+          [
+            787.0310470000001,
+            767.3710120000001,
+            1048813
+          ],
+          [
+            797.028019,
+            771.098288,
+            1048813
+          ],
+          [
+            803.085838,
+            780.1249369999999,
+            1048813
+          ],
+          [
+            813.487657,
+            800.891024,
+            1048813
+          ],
+          [
+            827.8255049999999,
+            793.447409,
+            1048813
+          ],
+          [
+            831.186318,
+            800.159871,
+            1048813
+          ],
+          [
+            835.2401600000001,
+            804.253295,
+            1048813
+          ],
+          [
+            844.71197,
+            827.0708599999999,
+            1571058
+          ]
+        ],
+        "total_ms": 75419.354666,
+        "transfer": {
+          "decode_ms": 4.704892000000002,
+          "encode_ms": 4.224313000000001,
+          "encoded": 117440512,
+          "fetch_ms": 184.654036,
+          "framed": 117464336,
+          "raw": 117440512
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 0,
+      "memory_kib": [
+        [
+          "VmHWM",
+          14302744
+        ],
+        [
+          "VmRSS",
+          9372984
+        ],
+        [
+          "RssAnon",
+          456832
+        ],
+        [
+          "RssFile",
+          8916152
+        ],
+        [
+          "smaps.Rss",
+          9372984
+        ],
+        [
+          "smaps.AnonHugePages",
+          366592
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 8192,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": true,
+      "trace_ids": [
+        27789,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 1204002816
+    },
+    {
+      "baseline_ms": 73808.87268799999,
+      "baseline_tps": 39.506384613237024,
+      "chunk": 128,
+      "codec": "Raw",
+      "decode_tps": 41.05602279832735,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 12.669658,
+        "pipeline_ms": 66589.321626,
+        "tiles": [
+          [
+            308.616597,
+            518.6602230000001,
+            1048807
+          ],
+          [
+            371.451918,
+            959.7823199999999,
+            1048809
+          ],
+          [
+            906.8896,
+            622.537726,
+            1048809
+          ],
+          [
+            426.585961,
+            594.152127,
+            1048809
+          ],
+          [
+            432.79675299999997,
+            654.0943970000001,
+            1048809
+          ],
+          [
+            470.998179,
+            676.221025,
+            1048809
+          ],
+          [
+            379.218505,
+            566.3869510000001,
+            1048809
+          ],
+          [
+            389.166261,
+            570.049122,
+            1048810
+          ],
+          [
+            394.85553699999997,
+            578.094308,
+            1048811
+          ],
+          [
+            400.266372,
+            598.1785189999999,
+            1048813
+          ],
+          [
+            409.09114800000003,
+            605.091557,
+            1048813
+          ],
+          [
+            412.908426,
+            629.996078,
+            1048813
+          ],
+          [
+            677.521817,
+            640.246389,
+            1048813
+          ],
+          [
+            444.226813,
+            648.027613,
+            1048813
+          ],
+          [
+            447.147155,
+            657.4227070000001,
+            1048813
+          ],
+          [
+            458.98008600000003,
+            679.2351140000001,
+            1048813
+          ],
+          [
+            524.288242,
+            683.076558,
+            1048813
+          ],
+          [
+            465.59728700000005,
+            985.877519,
+            1048813
+          ],
+          [
+            1269.549018,
+            716.586528,
+            1048813
+          ],
+          [
+            500.919725,
+            738.720553,
+            1048813
+          ],
+          [
+            989.057184,
+            740.9587,
+            1048813
+          ],
+          [
+            524.631525,
+            746.271409,
+            1048813
+          ],
+          [
+            518.6872460000001,
+            778.965643,
+            1048813
+          ],
+          [
+            579.867391,
+            1018.325757,
+            1048814
+          ],
+          [
+            663.991831,
+            859.024883,
+            1048813
+          ],
+          [
+            525.702627,
+            806.5341470000001,
+            1048813
+          ],
+          [
+            547.1748739999999,
+            834.64271,
+            1048813
+          ],
+          [
+            544.892142,
+            1105.135062,
+            1048814
+          ],
+          [
+            553.717543,
+            1154.917332,
+            1048814
+          ],
+          [
+            831.602782,
+            1125.234428,
+            1048814
+          ],
+          [
+            594.883528,
+            864.275869,
+            1048813
+          ],
+          [
+            649.5931919999999,
+            881.689949,
+            1048813
+          ],
+          [
+            589.750871,
+            968.838375,
+            1048813
+          ],
+          [
+            612.6988610000001,
+            951.285802,
+            1048813
+          ],
+          [
+            1012.9442340000002,
+            982.65346,
+            1048813
+          ],
+          [
+            652.838013,
+            949.5105219999999,
+            1048813
+          ],
+          [
+            637.877654,
+            1012.9054799999999,
+            1048814
+          ],
+          [
+            645.9477340000001,
+            966.581786,
+            1048813
+          ],
+          [
+            653.683905,
+            1240.6535970000002,
+            1048814
+          ],
+          [
+            665.623399,
+            1763.5836339999998,
+            1048814
+          ],
+          [
+            1402.2058419999998,
+            1003.823822,
+            1048814
+          ],
+          [
+            667.820972,
+            1018.745845,
+            1048814
+          ],
+          [
+            675.618341,
+            1056.420337,
+            1048814
+          ],
+          [
+            726.8296869999999,
+            1229.990045,
+            1048814
+          ],
+          [
+            1244.838111,
+            1077.554036,
+            1048814
+          ],
+          [
+            785.699755,
+            1081.860952,
+            1048814
+          ],
+          [
+            722.116668,
+            1162.131132,
+            1048814
+          ],
+          [
+            1018.768028,
+            1113.812834,
+            1048814
+          ],
+          [
+            736.336914,
+            1122.13104,
+            1048814
+          ],
+          [
+            794.851718,
+            1136.4969119999998,
+            1048814
+          ],
+          [
+            843.164076,
+            1696.3242919999998,
+            1048814
+          ],
+          [
+            1768.4789730000002,
+            1168.0531110000002,
+            1048814
+          ],
+          [
+            795.4433359999999,
+            1257.964271,
+            1048814
+          ],
+          [
+            814.024458,
+            1185.998444,
+            1048814
+          ],
+          [
+            794.720462,
+            1200.777028,
+            1048814
+          ],
+          [
+            812.65314,
+            1270.94648,
+            1048814
+          ],
+          [
+            866.9454020000001,
+            1236.3419119999999,
+            1048814
+          ],
+          [
+            822.177817,
+            1244.666265,
+            1048814
+          ],
+          [
+            854.9438729999999,
+            1333.854292,
+            1048814
+          ],
+          [
+            830.178781,
+            1259.4546389999998,
+            1048814
+          ],
+          [
+            830.8813379999999,
+            1278.08295,
+            1048814
+          ],
+          [
+            870.478713,
+            1316.9091179999998,
+            1048814
+          ],
+          [
+            1119.304067,
+            1301.4988569999998,
+            1048814
+          ],
+          [
+            866.667788,
+            1301.01833,
+            1571059
+          ]
+        ],
+        "total_ms": 72870.54689999999,
+        "transfer": {
+          "decode_ms": 5.979332999999999,
+          "encode_ms": 6.375794999999999,
+          "encoded": 117440512,
+          "fetch_ms": 6265.990121,
+          "framed": 117464341,
+          "raw": 117440512
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 150,
+      "memory_kib": [
+        [
+          "VmHWM",
+          14271444
+        ],
+        [
+          "VmRSS",
+          9339600
+        ],
+        [
+          "RssAnon",
+          423468
+        ],
+        [
+          "RssFile",
+          8916132
+        ],
+        [
+          "smaps.Rss",
+          9339600
+        ],
+        [
+          "smaps.AnonHugePages",
+          356352
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 8192,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        27789,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 1171615744
+    },
+    {
+      "baseline_ms": 73816.844035,
+      "baseline_tps": 39.966601509782336,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 36.082346752894814,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 12.179808,
+        "pipeline_ms": 65085.927009,
+        "tiles": [
+          [
+            312.76342,
+            524.755368,
+            1048807
+          ],
+          [
+            373.39745899999997,
+            542.511222,
+            1048809
+          ],
+          [
+            391.895612,
+            583.6921000000001,
+            1048809
+          ],
+          [
+            406.393672,
+            704.044597,
+            1048809
+          ],
+          [
+            477.86584,
+            648.023623,
+            1048809
+          ],
+          [
+            442.614187,
+            679.470185,
+            1048809
+          ],
+          [
+            370.98071500000003,
+            581.224782,
+            1048809
+          ],
+          [
+            414.705264,
+            597.454526,
+            1048810
+          ],
+          [
+            696.1356629999999,
+            581.929216,
+            1048811
+          ],
+          [
+            415.611887,
+            603.799693,
+            1048813
+          ],
+          [
+            417.51424999999995,
+            847.019868,
+            1048813
+          ],
+          [
+            535.3980240000001,
+            678.536476,
+            1048813
+          ],
+          [
+            426.348452,
+            637.734143,
+            1048813
+          ],
+          [
+            442.648769,
+            652.074806,
+            1048813
+          ],
+          [
+            445.59161,
+            718.8698430000001,
+            1048813
+          ],
+          [
+            451.41817899999995,
+            669.8895660000001,
+            1048813
+          ],
+          [
+            457.948608,
+            1151.150956,
+            1048814
+          ],
+          [
+            686.8732239999999,
+            739.6344750000001,
+            1048813
+          ],
+          [
+            989.6955509999999,
+            718.2382210000001,
+            1048813
+          ],
+          [
+            514.130623,
+            732.144973,
+            1048813
+          ],
+          [
+            496.23159,
+            745.7198470000001,
+            1048813
+          ],
+          [
+            509.60114999999996,
+            931.160176,
+            1048813
+          ],
+          [
+            687.50104,
+            960.366403,
+            1048813
+          ],
+          [
+            1081.1282259999998,
+            794.383713,
+            1048813
+          ],
+          [
+            616.385334,
+            805.9401819999999,
+            1048813
+          ],
+          [
+            534.288581,
+            814.583236,
+            1048813
+          ],
+          [
+            549.2955010000001,
+            833.5937359999999,
+            1048813
+          ],
+          [
+            572.521147,
+            837.760131,
+            1048813
+          ],
+          [
+            562.9329789999999,
+            1094.224445,
+            1048814
+          ],
+          [
+            762.003911,
+            878.660275,
+            1048813
+          ],
+          [
+            570.8449840000001,
+            958.774142,
+            1048813
+          ],
+          [
+            611.5359070000001,
+            1328.864946,
+            1048814
+          ],
+          [
+            1282.4252139999999,
+            921.730701,
+            1048813
+          ],
+          [
+            638.1808580000001,
+            928.169982,
+            1048813
+          ],
+          [
+            627.926381,
+            956.6008879999999,
+            1048813
+          ],
+          [
+            643.462628,
+            957.743711,
+            1048813
+          ],
+          [
+            628.426072,
+            965.182118,
+            1048813
+          ],
+          [
+            639.944936,
+            977.679064,
+            1048813
+          ],
+          [
+            647.185372,
+            1010.9479859999999,
+            1048814
+          ],
+          [
+            712.4334140000001,
+            1007.368419,
+            1048814
+          ],
+          [
+            671.961138,
+            1015.931941,
+            1048814
+          ],
+          [
+            670.410132,
+            1025.031249,
+            1048814
+          ],
+          [
+            681.567846,
+            1057.510424,
+            1048814
+          ],
+          [
+            935.4809859999999,
+            1119.825624,
+            1048814
+          ],
+          [
+            712.451745,
+            1076.4479019999999,
+            1048814
+          ],
+          [
+            708.0372729999999,
+            1149.697637,
+            1048814
+          ],
+          [
+            720.611669,
+            1097.986498,
+            1048814
+          ],
+          [
+            729.098939,
+            2083.482193,
+            1048814
+          ],
+          [
+            1213.364307,
+            1125.577706,
+            1048814
+          ],
+          [
+            726.846311,
+            1135.5093140000001,
+            1048814
+          ],
+          [
+            748.58137,
+            1162.524841,
+            1048814
+          ],
+          [
+            1025.819373,
+            1229.0695620000001,
+            1048814
+          ],
+          [
+            783.649006,
+            1183.555776,
+            1048814
+          ],
+          [
+            776.028618,
+            1190.322561,
+            1048814
+          ],
+          [
+            794.964169,
+            1227.078706,
+            1048814
+          ],
+          [
+            1087.4298760000001,
+            1347.0769229999999,
+            1048814
+          ],
+          [
+            823.249239,
+            1300.7959950000002,
+            1048814
+          ],
+          [
+            1267.655666,
+            1778.025871,
+            1048814
+          ],
+          [
+            1243.655741,
+            1284.967242,
+            1048814
+          ],
+          [
+            1113.094813,
+            1275.899286,
+            1048814
+          ],
+          [
+            879.200519,
+            1298.470654,
+            1048814
+          ],
+          [
+            934.239343,
+            1316.453592,
+            1048814
+          ],
+          [
+            874.94735,
+            1394.585248,
+            1048814
+          ],
+          [
+            1410.080193,
+            1317.22568,
+            1571059
+          ]
+        ],
+        "total_ms": 67697.251313,
+        "transfer": {
+          "decode_ms": 46.291608999999994,
+          "encode_ms": 105.176035,
+          "encoded": 97300525,
+          "fetch_ms": 2596.880776,
+          "framed": 97325746,
+          "raw": 117440512
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 300,
+      "memory_kib": [
+        [
+          "VmHWM",
+          14276220
+        ],
+        [
+          "VmRSS",
+          9342112
+        ],
+        [
+          "RssAnon",
+          425640
+        ],
+        [
+          "RssFile",
+          8916472
+        ],
+        [
+          "smaps.Rss",
+          9342112
+        ],
+        [
+          "smaps.AnonHugePages",
+          358400
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 8192,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        27789,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 1176002560
+    },
+    {
+      "baseline_ms": 75197.861218,
+      "baseline_tps": 39.438321690191785,
+      "chunk": 128,
+      "codec": "ByteShuffleZstd",
+      "decode_tps": 37.77768962983531,
+      "exact_logits": 4308480,
+      "handoff": {
+        "import_ms": 11.822614999999999,
+        "pipeline_ms": 65352.215632,
+        "tiles": [
+          [
+            313.199174,
+            584.4727790000001,
+            1048807
+          ],
+          [
+            381.859224,
+            537.1004379999999,
+            1048809
+          ],
+          [
+            397.73672300000004,
+            583.229902,
+            1048809
+          ],
+          [
+            404.80257400000005,
+            650.36327,
+            1048809
+          ],
+          [
+            431.555233,
+            653.560801,
+            1048809
+          ],
+          [
+            466.06270700000005,
+            676.364203,
+            1048809
+          ],
+          [
+            369.355767,
+            804.661609,
+            1048809
+          ],
+          [
+            561.55875,
+            585.2334099999999,
+            1048810
+          ],
+          [
+            399.70090899999997,
+            677.027698,
+            1048811
+          ],
+          [
+            958.3910890000001,
+            605.1335009999999,
+            1048813
+          ],
+          [
+            421.648208,
+            611.634137,
+            1048813
+          ],
+          [
+            425.334546,
+            626.6681910000001,
+            1048813
+          ],
+          [
+            429.423909,
+            648.093089,
+            1048813
+          ],
+          [
+            537.780182,
+            779.395682,
+            1048813
+          ],
+          [
+            690.454079,
+            671.643424,
+            1048813
+          ],
+          [
+            459.92717700000003,
+            676.613733,
+            1048813
+          ],
+          [
+            464.209563,
+            688.08671,
+            1048813
+          ],
+          [
+            466.17598799999996,
+            707.165439,
+            1048813
+          ],
+          [
+            480.887903,
+            728.761432,
+            1048813
+          ],
+          [
+            500.4077300000001,
+            737.761,
+            1048813
+          ],
+          [
+            502.718534,
+            988.3294510000001,
+            1048813
+          ],
+          [
+            657.22302,
+            755.741593,
+            1048813
+          ],
+          [
+            518.31228,
+            782.3453430000001,
+            1048813
+          ],
+          [
+            524.8316149999999,
+            795.302709,
+            1048813
+          ],
+          [
+            529.657704,
+            812.995487,
+            1048813
+          ],
+          [
+            538.763418,
+            876.8929890000001,
+            1048813
+          ],
+          [
+            550.881662,
+            855.9574709999999,
+            1048813
+          ],
+          [
+            805.641403,
+            912.140783,
+            1048813
+          ],
+          [
+            578.207242,
+            862.328001,
+            1048813
+          ],
+          [
+            574.3484540000001,
+            873.4809230000001,
+            1048813
+          ],
+          [
+            579.620016,
+            921.9013980000001,
+            1048813
+          ],
+          [
+            1376.8139910000002,
+            977.9856980000001,
+            1048813
+          ],
+          [
+            888.105441,
+            948.371344,
+            1048813
+          ],
+          [
+            710.2376,
+            976.81303,
+            1048813
+          ],
+          [
+            882.012567,
+            947.543523,
+            1048813
+          ],
+          [
+            642.591049,
+            973.3870049999999,
+            1048813
+          ],
+          [
+            704.413687,
+            995.598629,
+            1048813
+          ],
+          [
+            907.392242,
+            1046.3113660000001,
+            1048814
+          ],
+          [
+            674.309068,
+            1002.9367209999999,
+            1048814
+          ],
+          [
+            661.637641,
+            1079.8715379999999,
+            1048814
+          ],
+          [
+            672.85697,
+            1620.1144439999998,
+            1048814
+          ],
+          [
+            1905.648392,
+            1025.798193,
+            1048814
+          ],
+          [
+            709.8656129999999,
+            1061.105987,
+            1048814
+          ],
+          [
+            761.033719,
+            1073.251417,
+            1048814
+          ],
+          [
+            710.180563,
+            1149.724094,
+            1048814
+          ],
+          [
+            724.8716969999999,
+            1199.5859369999998,
+            1048814
+          ],
+          [
+            946.599965,
+            1113.900929,
+            1048814
+          ],
+          [
+            746.344875,
+            1191.5054400000001,
+            1048814
+          ],
+          [
+            753.723854,
+            1144.189037,
+            1048814
+          ],
+          [
+            739.519442,
+            1231.5683310000002,
+            1048814
+          ],
+          [
+            1034.542805,
+            1167.575463,
+            1048814
+          ],
+          [
+            779.717596,
+            1183.521348,
+            1048814
+          ],
+          [
+            785.455725,
+            1258.697658,
+            1048814
+          ],
+          [
+            773.409617,
+            1815.333584,
+            1048814
+          ],
+          [
+            1160.153357,
+            1218.0922050000001,
+            1048814
+          ],
+          [
+            793.7207010000001,
+            1285.981099,
+            1048814
+          ],
+          [
+            827.704522,
+            1250.15783,
+            1048814
+          ],
+          [
+            835.528505,
+            1258.976458,
+            1048814
+          ],
+          [
+            860.133641,
+            2062.018235,
+            1048814
+          ],
+          [
+            1196.887671,
+            1274.708745,
+            1048814
+          ],
+          [
+            895.728468,
+            1309.140697,
+            1048814
+          ],
+          [
+            1132.0710439999998,
+            2269.494431,
+            1048814
+          ],
+          [
+            1545.020768,
+            1305.805401,
+            1048814
+          ],
+          [
+            850.680212,
+            1300.1058130000001,
+            1571059
+          ]
+        ],
+        "total_ms": 66146.580395,
+        "transfer": {
+          "decode_ms": 45.32039000000001,
+          "encode_ms": 101.46405999999996,
+          "encoded": 97300525,
+          "fetch_ms": 780.002695,
+          "framed": 97325745,
+          "raw": 117440512
+        }
+      },
+      "max_ulp": 0,
+      "mbps": 1000,
+      "memory_kib": [
+        [
+          "VmHWM",
+          14275444
+        ],
+        [
+          "VmRSS",
+          9341176
+        ],
+        [
+          "RssAnon",
+          424704
+        ],
+        [
+          "RssFile",
+          8916472
+        ],
+        [
+          "smaps.Rss",
+          9341176
+        ],
+        [
+          "smaps.AnonHugePages",
+          356352
+        ],
+        [
+          "smaps.ShmemPmdMapped",
+          0
+        ],
+        [
+          "smaps.FilePmdMapped",
+          0
+        ]
+      ],
+      "mid": 14,
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "n": 8192,
+      "role": "local",
+      "rtt_ms": 0,
+      "serial": false,
+      "trace_ids": [
+        27789,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260,
+        105,
+        150,
+        260
+      ],
+      "scope_swap_bytes": 0,
+      "scope_peak_bytes_to_date": 1176002560
+    }
+  ],
+  "two_process_smoke": {
+    "baseline_ms": 1386.151807,
+    "baseline_tps": 53.752701969852254,
+    "chunk": 256,
+    "codec": "ByteShuffleZstd",
+    "decode_tps": 27.992486809542196,
+    "exact_logits": 4308480,
+    "handoff": {
+      "import_ms": 0.6596949999999999,
+      "pipeline_ms": 1329.8264149999998,
+      "tiles": [
+        [
+          635.580767,
+          610.680798,
+          2097501
+        ],
+        [
+          13.002438,
+          10.215636,
+          530664
+        ]
+      ],
+      "total_ms": 1417.672302,
+      "transfer": {
+        "decode_ms": 1.780332,
+        "encode_ms": 2.7848750000000004,
+        "encoded": 3159426,
+        "fetch_ms": 85.845344,
+        "framed": 3160401,
+        "raw": 3684352
+      }
+    },
+    "max_ulp": 0,
+    "mbps": 300,
+    "memory_kib": [
+      [
+        "VmHWM",
+        9048324
+      ],
+      [
+        "VmRSS",
+        9048324
+      ],
+      [
+        "RssAnon",
+        132004
+      ],
+      [
+        "RssFile",
+        8916320
+      ],
+      [
+        "smaps.Rss",
+        9048324
+      ],
+      [
+        "smaps.AnonHugePages",
+        110592
+      ],
+      [
+        "smaps.ShmemPmdMapped",
+        0
+      ],
+      [
+        "smaps.FilePmdMapped",
+        0
+      ]
+    ],
+    "mid": 14,
+    "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+    "n": 257,
+    "role": "driver",
+    "rtt_ms": 0,
+    "serial": false,
+    "trace_ids": [
+      29,
+      3719,
+      101,
+      29,
+      3719,
+      101,
+      84,
+      1723,
+      297,
+      84,
+      1723,
+      297,
+      84,
+      1723,
+      297,
+      84,
+      1723,
+      297,
+      84,
+      1723,
+      297,
+      84,
+      1723,
+      297,
+      84,
+      1723,
+      297,
+      84,
+      1723,
+      297,
+      84,
+      1723,
+      297
+    ]
+  },
+  "first_win_tokens": [
+    {
+      "mbps": 150,
+      "codec": "Raw",
+      "measured": 8192,
+      "projected": 384
+    },
+    {
+      "mbps": 300,
+      "codec": "ByteShuffleZstd",
+      "measured": 1024,
+      "projected": 256
+    },
+    {
+      "mbps": 1000,
+      "codec": "ByteShuffleZstd",
+      "measured": 512,
+      "projected": 256
+    }
+  ]
+}

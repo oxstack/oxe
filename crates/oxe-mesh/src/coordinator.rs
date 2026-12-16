@@ -463,3 +463,149 @@ impl Lab {
         Mesh::connect(ep, &addrs, codec, link, self.epoch, self.epoch).await
     }
 }
+
+#[derive(Default, serde::Serialize)]
+pub struct Transfer {
+    pub raw: usize,
+    pub encoded: usize,
+    pub framed: usize,
+    pub encode_ms: f64,
+    pub decode_ms: f64,
+    pub fetch_ms: f64,
+}
+impl Peer {
+    async fn send_op(&mut self, op: Op, b: &[u8]) -> Result<(Header, usize)> {
+        let h = Header {
+            op,
+            request_id: self.id,
+            epoch: self.epoch,
+            sequence: self.seq,
+            payload_bytes: b.len(),
+        };
+        self.seq += 1;
+        let n = timeout(DEADLINE, wire::write(&mut self.tx, &h, b)).await??;
+        Ok((h, n))
+    }
+    async fn pace(&self, t: Instant, n: usize) {
+        let mut delay = Duration::from_millis(self.link.rtt_ms.into());
+        if self.link.mbps > 0 {
+            delay += Duration::from_secs_f64(n as f64 * 8e-6 / self.link.mbps as f64)
+        }
+        if delay > t.elapsed() {
+            sleep_until((t + delay).into()).await
+        }
+    }
+    pub(crate) async fn diagonal(
+        &mut self,
+        base: usize,
+        x: Vec<f32>,
+        last: bool,
+    ) -> Result<(Vec<f32>, f64, usize)> {
+        let width = self.input;
+        let rows = x.len() / width;
+        let mut sent = 0;
+        let start = Instant::now();
+        let mut key = None;
+        for part in x.chunks(wire::LIMIT / 4 / width * width) {
+            let b = self.codec.encode(part, width)?;
+            let (h, n) = self.send_op(Op::Diagonal { base, rows, width }, &b).await?;
+            key = Some(h.key());
+            sent += n;
+        }
+        let (r, b, n) = timeout(
+            DEADLINE,
+            wire::read_for(&mut self.rx, Some((1, self.width))),
+        )
+        .await??;
+        let Op::TileDone { pos, compute_ns } = r.op else {
+            return Err("missing diagonal response".into());
+        };
+        if key != Some(r.key())
+            || pos != base + rows
+            || b.len() != if last { self.width * 4 } else { 0 }
+        {
+            return Err("invalid diagonal result".into());
+        }
+        let compute = Duration::from_nanos(compute_ns).min(start.elapsed());
+        let bytes = sent + n + b.len();
+        self.pace(start + compute, bytes).await;
+        let y = if last {
+            self.codec.decode(&b, self.width, self.width)?
+        } else {
+            vec![]
+        };
+        Ok((y, compute.as_secs_f64() * 1000., bytes))
+    }
+
+    pub(crate) async fn fetch(
+        &mut self,
+        shape: [usize; 5],
+        codec: wire::KvCodec,
+    ) -> Result<(model::engine::KvSlicePayload, Transfer)> {
+        let [start, end, positions, heads, dim] = shape;
+        let raw = [end - start, positions, heads, dim, 4]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)
+            .filter(|&n| n > 0 && n <= 1 << 30)
+            .ok_or("invalid KV size")?;
+        if model::weights::mem_available_bytes().is_some_and(|n| n < 2 * raw as u64 + (1 << 30)) {
+            return Err("insufficient handoff memory".into());
+        }
+        let t = Instant::now();
+        let (h, framed) = self.send_op(Op::FetchKv { codec }, &[]).await?;
+        let mut stats = Transfer {
+            raw,
+            framed,
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(raw)?;
+        bytes.resize(raw, 0);
+        let mut check = None;
+        for (i, dst) in bytes.chunks_mut(wire::KV_FRAME).enumerate() {
+            let (r, b, n) = timeout(DEADLINE, wire::read(&mut self.rx)).await??;
+            if r.key() != h.key() {
+                return Err("wrong KV identity".into());
+            }
+            let Op::KvHandoff {
+                offset,
+                shape: s,
+                codec: c,
+                dtype,
+                checksum,
+                encode_ns,
+            } = r.op
+            else {
+                return Err("missing KV".into());
+            };
+            if offset != i * wire::KV_FRAME
+                || s != shape
+                || c != codec
+                || dtype != "F16"
+                || check.replace(checksum).is_some_and(|old| old != checksum)
+            {
+                return Err("wrong KV metadata".into());
+            }
+            stats.encode_ms += encode_ns as f64 / 1e6;
+            stats.encoded += b.len();
+            stats.framed += b.len() + n;
+            let d = Instant::now();
+            codec.decode(&b, dst)?;
+            stats.decode_ms += d.elapsed().as_secs_f64() * 1000.;
+            self.pace(t, stats.framed).await;
+        }
+        stats.fetch_ms = t.elapsed().as_secs_f64() * 1000.;
+        Ok((
+            model::engine::KvSlicePayload {
+                layers: start..end,
+                positions,
+                heads,
+                dim,
+                dtype: "F16".into(),
+                checksum: check.ok_or("empty KV")?,
+                bytes,
+            },
+            stats,
+        ))
+    }
+}
