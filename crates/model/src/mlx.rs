@@ -769,6 +769,9 @@ impl Model {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(g) = &mut cache.gpu {
+            if hidden.is_some() {
+                return Err("resident Metal does not support MTP hidden-state capture".into());
+            }
             let out = g.run(cache.pos, tokens, all, None)?;
             cache.pos += tokens.len();
             return Ok(out);

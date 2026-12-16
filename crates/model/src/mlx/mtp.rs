@@ -162,6 +162,7 @@ impl<'a> MlxMtpDriver<'a> {
     }
 
     /// Consume prompt tokens, returning the first greedy anchor.
+    /// Resident Metal cannot capture pre-norm states and returns an error before evaluation.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
         if tokens.is_empty() || tokens.len() > self.target.capacity - self.target.pos {
             return Err("invalid MTP prompt".into());
@@ -215,6 +216,14 @@ impl<'a> MlxMtpDriver<'a> {
         let mut rows = Vec::new();
         let result = (|| {
             let logits = m.evaluate(&mut self.target, tokens, verify, Some(&mut rows))?;
+            let h = m.desc.n_embd;
+            if h == 0 || tokens.len().checked_mul(h) != Some(rows.len()) {
+                return Err("invalid MTP target hidden-state rows".into());
+            }
+            let expected = if verify { tokens.len() } else { 1 };
+            if expected.checked_mul(m.desc.n_vocab) != Some(logits.len()) {
+                return Err("invalid MTP target logits".into());
+            }
             let mut out = Vec::new();
             for row in logits.chunks_exact(m.desc.n_vocab) {
                 let t = winner(row);
@@ -224,7 +233,6 @@ impl<'a> MlxMtpDriver<'a> {
                 }
             }
             let keep = if verify { out.len() } else { tokens.len() };
-            let h = m.desc.n_embd;
             self.target.rewind(start + keep)?;
             for (i, &token) in tokens[..keep].iter().enumerate() {
                 let prev = if i == 0 {
@@ -362,6 +370,34 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires a physical Apple Silicon GPU and OXE_METAL=on"]
+    fn resident_metal_rejects_mtp_prefill_without_advancing() {
+        let dir = std::env::temp_dir().join(format!("oxe-mlx-mtp-metal-{}", std::process::id()));
+        fixture(&dir, 4, false, None);
+        let model = Model::open(&dir).unwrap();
+        let mut driver = MlxMtpDriver::new(&model, 32, true).unwrap();
+        assert!(driver.target.uses_metal());
+        for prompt in [&[1][..], &[1, 2, 3]] {
+            assert_eq!(
+                driver.prefill(prompt).unwrap_err(),
+                "resident Metal does not support MTP hidden-state capture"
+            );
+            assert!(driver.target.uses_metal());
+            assert!(driver.target.is_empty());
+            assert_eq!(driver.head.pos, 0);
+            assert!(driver.sam.as_ref().unwrap().is_empty());
+        }
+        let mut plain = model.cache(32).unwrap();
+        assert!(plain.uses_metal());
+        assert_eq!(
+            model.forward(&mut driver.target, &[1]).unwrap(),
+            model.forward(&mut plain, &[1]).unwrap()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn affine_mtp_scalar_rewind_and_verified_greedy() {
         for (bits, split) in [(4, false), (8, true)] {
@@ -382,6 +418,13 @@ mod tests {
             }
             let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9];
             let mut plain = m.cache(64).unwrap();
+            if plain.uses_metal() {
+                let mut driver = MlxMtpDriver::new(&m, 64, false).unwrap();
+                assert!(driver.prefill(&prompt).is_err());
+                assert!(driver.target.is_empty());
+                fs::remove_dir_all(dir).unwrap();
+                continue;
+            }
             let mut want = vec![winner(&m.forward(&mut plain, &prompt).unwrap())];
             while want.len() < 21 {
                 want.push(winner(
