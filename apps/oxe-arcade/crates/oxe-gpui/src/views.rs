@@ -92,6 +92,12 @@ fn copy(p: Palette, name: &'static str, value: String, cx: &Cx) -> Stateful<Div>
         v.note = "Copied".into()
     })
 }
+fn backend(local: &Json) -> &str {
+    local["hardware"]["active_backend"]
+        .as_str()
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or("Backend unreported")
+}
 fn memory(node: &Json) -> (String, f32) {
     let Some(free) = node["available_memory_bytes"].as_u64() else {
         return ("Memory unavailable".into(), 0.);
@@ -123,6 +129,80 @@ fn link(node: &Json) -> Link {
     }
 }
 impl OxeArcadeView {
+    fn titlebar(&self, window: &Window) -> Div {
+        let p = self.p;
+        let (state, color) = self.status();
+        let chip = match self.local()["silicon"].as_str() {
+            Some(name) => format!("{name}   ·   {state}"),
+            None => state.to_owned(),
+        };
+        let drag = row()
+            .id("arcade-drag")
+            .flex_1()
+            .h_full()
+            .justify_end()
+            .px_3()
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |e, w, _| {
+                if e.click_count == 2 {
+                    if cfg!(target_os = "macos") {
+                        w.titlebar_double_click()
+                    } else {
+                        w.zoom_window()
+                    }
+                } else {
+                    w.start_window_move()
+                }
+            })
+            .child(
+                row()
+                    .rounded_full()
+                    .bg(rgb(p.raised))
+                    .px_3()
+                    .py_1()
+                    .child(led(color))
+                    .child(label(chip, p.secondary)),
+            );
+        let mut bar = row()
+            .h(px(38.))
+            .flex_shrink_0()
+            .bg(rgb(p.nav))
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .child(drag);
+        if cfg!(target_os = "linux")
+            && !window.is_fullscreen()
+            && let Decorations::Client { tiling } = window.window_decorations()
+            && (window.is_maximized()
+                || !(tiling.top && tiling.bottom && tiling.left && tiling.right))
+        {
+            let controls = window.window_controls();
+            for (show, glyph) in [
+                (controls.minimize, "−"),
+                (controls.maximize, "□"),
+                (true, "×"),
+            ] {
+                if show {
+                    bar = bar.child(
+                        div()
+                            .id(glyph)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(34.))
+                            .text_color(rgb(p.text))
+                            .hover(move |s| s.bg(rgb(if glyph == "×" { RED } else { p.raised })))
+                            .on_click(move |_, w, _| match glyph {
+                                "−" => w.minimize_window(),
+                                "□" => w.zoom_window(),
+                                _ => w.remove_window(),
+                            }),
+                    )
+                }
+            }
+        }
+        bar
+    }
     fn status(&self) -> (&'static str, u32) {
         if matches!(self.busy, Some("Connecting" | "Starting")) {
             return ("LOADING", AMBER);
@@ -248,12 +328,7 @@ impl OxeArcadeView {
                 .unwrap_or(&self.model)
         };
         let silicon = local["silicon"].as_str().unwrap_or("Silicon unavailable");
-        let backend = local["backend"]
-            .as_str()
-            .or_else(|| self.selected()["oxe_hints"]["backend"].as_str())
-            .or_else(|| self.timings["backend"].as_str())
-            .or_else(|| local["platform"].as_str())
-            .unwrap_or("Backend unreported");
+        let backend = backend(local);
         let active = local["active_model"].as_str().unwrap_or("None");
         let mut keys = row().items_stretch();
         for (claude, name, tint, copy_name) in [
@@ -328,6 +403,32 @@ impl OxeArcadeView {
                 .child(label("Chat    /    Talk    /    Create", p.muted)),
         );
         let mut home = col().gap_4();
+        if let Some(d) = &self.desktop {
+            if d.offer.is_some() {
+                home = home.child(
+                    row()
+                        .justify_between()
+                        .child(label(d.update.clone(), p.accent))
+                        .child(self.install_key(cx)),
+                );
+            }
+            if !d.background && !self.settings.login_hint_dismissed {
+                home = home.child(
+                    row()
+                        .child(label(
+                            "Keep the local engine running after Arcade quits",
+                            p.secondary,
+                        ))
+                        .child(key(p, "Enable at login", true, cx, |v, _, cx| {
+                            v.toggle_login(Item::Engine, cx)
+                        }))
+                        .child(key(p, "Dismiss", false, cx, |v, _, _| {
+                            v.settings.login_hint_dismissed = true;
+                            v.save()
+                        })),
+                );
+            }
+        }
         if self.snapshot.is_none()
             && self.busy.is_none()
             && control::address(&self.settings.endpoint).is_some()
@@ -446,6 +547,14 @@ impl OxeArcadeView {
             .child(row().child(led(fit.1)).child(label(fit.0, p.secondary)));
         if ram > 0 {
             cart = cart
+                .child(
+                    row()
+                        .rounded_md()
+                        .bg(rgb(p.raised))
+                        .px_2()
+                        .py_1()
+                        .child(label(layout(self.snapshot.as_ref(), id), p.secondary)),
+                )
                 .child(meter(available.unwrap_or_default() / ram as f32, color))
                 .child(label(format!("{ram} GiB recommended minimum"), p.muted))
         }
@@ -633,15 +742,25 @@ impl OxeArcadeView {
             .child(preview)
             .child(
                 row()
-                    .children(QUALITY.iter().enumerate().map(|(i, mode)| {
-                        key(
-                            p,
-                            format!(":{mode}"),
-                            self.quality == i,
-                            cx,
-                            move |v, _, _| v.quality = i,
-                        )
-                    }))
+                    .children(
+                        QUALITY
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, mode)| {
+                                self.snapshot.as_ref().is_some_and(|s| {
+                                    image_route(&s.models, &self.model, mode).is_some()
+                                })
+                            })
+                            .map(|(i, mode)| {
+                                key(
+                                    p,
+                                    mode.to_uppercase(),
+                                    self.quality == i,
+                                    cx,
+                                    move |v, _, _| v.quality = i,
+                                )
+                            }),
+                    )
                     .child(div().flex_1())
                     .children(RESOLUTIONS.iter().enumerate().map(|(i, s)| {
                         key(
@@ -828,10 +947,77 @@ impl OxeArcadeView {
                 ),
         )
     }
+    fn install_key(&self, cx: &Cx) -> Stateful<Div> {
+        key(
+            self.p,
+            if cfg!(target_os = "macos") {
+                "Install & Restart"
+            } else {
+                "Update engine"
+            },
+            true,
+            cx,
+            |v, _, cx| v.install_update(cx),
+        )
+    }
+    fn desktop_settings(&self, d: &Desktop, cx: &Cx) -> Div {
+        let p = self.p;
+        let toggle = |name: &str, on: bool| format!("{}   {name}", if on { "✓" } else { "○" });
+        let mut section = col()
+            .child(label("LOGIN   /   THIS COMPUTER", p.muted))
+            .children(
+                [(Item::Engine, d.background), (Item::Arcade, d.login)].map(|(item, on)| {
+                    key(p, toggle(item.title(), on), on, cx, move |v, _, cx| {
+                        v.toggle_login(item, cx)
+                    })
+                }),
+            )
+            .child(label("UPDATES", p.muted))
+            .child(key(
+                p,
+                toggle("Auto-check for updates", self.settings.auto_check),
+                self.settings.auto_check,
+                cx,
+                |v, _, _| {
+                    v.settings.auto_check = !v.settings.auto_check;
+                    v.save()
+                },
+            ))
+            .child(
+                row()
+                    .child(label("Channel", p.secondary))
+                    .children([("Stable", false), ("Dev", true)].map(|(name, dev)| {
+                        key(p, name, self.settings.dev == dev, cx, move |v, _, cx| {
+                            if v.desktop.as_ref().is_some_and(|d| !d.checking) {
+                                v.settings.dev = dev;
+                                v.save();
+                                v.check_updates(cx)
+                            }
+                        })
+                    }))
+                    .child(key(p, "Check now", false, cx, |v, _, cx| {
+                        v.check_updates(cx)
+                    })),
+            )
+            .child(label(
+                if cfg!(target_os = "macos") {
+                    "Signed DMGs come from Stable. Dev checks the engine only."
+                } else {
+                    "Engine updates use oxe update."
+                },
+                p.muted,
+            ))
+            .child(label(d.update.clone(), p.secondary));
+        if d.offer.is_some() {
+            section = section.child(self.install_key(cx))
+        }
+        section
+    }
     fn settings(&self, cx: &Cx) -> Div {
         let p = self.p;
         col()
             .child(title("Settings"))
+            .children(self.desktop.as_ref().map(|d| self.desktop_settings(d, cx)))
             .child(label("APPEARANCE", p.muted))
             .children(THEMES.iter().enumerate().map(|(i, name)| {
                 key(p, *name, i == self.settings.theme, cx, move |v, _, _| {
@@ -883,26 +1069,8 @@ impl OxeArcadeView {
                         }),
                 ),
             )
-            .child(label("UPDATE CHANNEL", p.muted))
-            .child(
-                row().children([("stable", false), ("dev", true)].map(|(s, dev)| {
-                    key(p, s, self.settings.dev == dev, cx, move |v, _, _| {
-                        v.settings.dev = dev;
-                        v.save()
-                    })
-                })),
-            )
-            .child(copy(
-                p,
-                "Copy update check",
-                format!(
-                    "oxe update --check --channel {}",
-                    if self.settings.dev { "dev" } else { "stable" }
-                ),
-                cx,
-            ))
     }
-    fn save(&mut self) {
+    pub(super) fn save(&mut self) {
         if let Err(e) = self.settings.save() {
             self.note = e.to_string()
         }
@@ -1013,7 +1181,7 @@ impl OxeArcadeView {
     }
 }
 impl Render for OxeArcadeView {
-    fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Cx) -> impl IntoElement {
         let p = self.p;
         let (name, page) = match self.page {
             Page::Home => ("Ready  /  Start", self.home(cx)),
@@ -1057,7 +1225,15 @@ impl Render for OxeArcadeView {
         if let Some(which) = self.overlay {
             root = root.child(self.overlay(which, cx))
         }
-        root
+        if self.desktop.is_none() {
+            return root;
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.titlebar(window))
+            .child(root.flex_1().min_h_0())
     }
 }
 
@@ -1082,6 +1258,19 @@ mod tests {
         assert_eq!(
             memory(&json!({"available_memory_bytes":12,"total_memory_bytes":16})).1,
             0.75
+        );
+    }
+    #[test]
+    fn backend_requires_authoritative_telemetry() {
+        assert_eq!(
+            backend(
+                &json!({"platform":"macOS","backend":"old","hardware":{"active_backend":null}})
+            ),
+            "Backend unreported"
+        );
+        assert_eq!(
+            backend(&json!({"hardware":{"active_backend":"Metal"}})),
+            "Metal"
         );
     }
 }

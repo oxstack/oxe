@@ -1,0 +1,375 @@
+//! One-shot checks. Dev builds never replace a signed macOS bundle.
+use crate::client::Result;
+use std::process::Command;
+
+#[derive(Clone)]
+pub enum Offer {
+    #[cfg(target_os = "macos")]
+    Desktop(stable::Release),
+    #[cfg(not(target_os = "macos"))]
+    Engine(bool),
+}
+pub struct Check {
+    pub message: String,
+    pub offer: Option<Offer>,
+}
+
+fn cli(dev: bool, check: bool) -> Result<String> {
+    let mut cmd = Command::new(crate::terminal::resolve_sibling_oxe());
+    cmd.args(["update", "--channel", if dev { "dev" } else { "stable" }]);
+    if check {
+        cmd.arg("--check");
+    }
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+pub fn check(dev: bool) -> Result<Check> {
+    #[cfg(target_os = "macos")]
+    if !dev {
+        return mac::check();
+    }
+    let message = cli(dev, true)?;
+    #[cfg(target_os = "macos")]
+    return Ok(Check {
+        message: format!("Engine · {message}. Signed Arcade DMGs are available on Stable only."),
+        offer: None,
+    });
+    #[cfg(not(target_os = "macos"))]
+    Ok(Check {
+        offer: message
+            .contains("update available")
+            .then_some(Offer::Engine(dev)),
+        message,
+    })
+}
+
+pub fn install(offer: Offer) -> Result<String> {
+    match offer {
+        #[cfg(target_os = "macos")]
+        Offer::Desktop(release) => mac::install(release),
+        #[cfg(not(target_os = "macos"))]
+        Offer::Engine(dev) => cli(dev, false),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+mod stable {
+    use super::*;
+    use semver::Version;
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    #[derive(Clone)]
+    pub struct Release {
+        pub version: Version,
+    }
+    impl Release {
+        pub fn image(&self) -> String {
+            format!("OXE-Arcade-v{}-darwin-aarch64.dmg", self.version)
+        }
+        pub fn url(&self, name: &str) -> String {
+            format!(
+                "https://github.com/oxstack/oxe/releases/download/v{}/{name}",
+                self.version
+            )
+        }
+    }
+    fn release(row: &Value) -> Option<Release> {
+        if row["draft"] != false || row["prerelease"] != false {
+            return None;
+        }
+        let version = Version::parse(row["tag_name"].as_str()?.strip_prefix('v')?).ok()?;
+        if !version.pre.is_empty() || !version.build.is_empty() {
+            return None;
+        }
+        let release = Release { version };
+        let assets = row["assets"].as_array()?;
+        for name in [&release.image()[..], "SHA256SUMS"] {
+            let mut matches = assets.iter().filter(|a| a["name"] == name);
+            if matches.next()?["browser_download_url"] != release.url(name)
+                || matches.next().is_some()
+            {
+                return None;
+            }
+        }
+        Some(release)
+    }
+    pub fn latest(rows: &[Value]) -> Option<Release> {
+        rows.iter()
+            .filter_map(release)
+            .max_by(|a, b| a.version.cmp_precedence(&b.version))
+    }
+    pub fn verify(mut input: impl Read, manifest: &str, name: &str) -> Result<()> {
+        let mut hashes = manifest.lines().filter_map(|line| {
+            let (hash, file) = line.split_once("  ").or_else(|| line.split_once(" *"))?;
+            (file == name).then_some(hash)
+        });
+        let expected = hashes.next().ok_or("Missing image digest")?;
+        if hashes.next().is_some()
+            || expected.len() != 64
+            || !expected.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("Invalid or ambiguous image digest".into());
+        }
+        let mut sha = Sha256::new();
+        std::io::copy(&mut input, &mut sha)?;
+        if !format!("{:x}", sha.finalize()).eq_ignore_ascii_case(expected) {
+            return Err("DMG SHA-256 mismatch".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+        #[test]
+        fn precedence() {
+            let versions = [
+                "0.8.0-dev.5",
+                "0.8.0-dev.10",
+                "0.8.0",
+                "0.8.1-dev.1",
+                "0.8.1",
+            ]
+            .map(|s| Version::parse(s).unwrap());
+            assert!(
+                versions
+                    .windows(2)
+                    .all(|w| w[0].cmp_precedence(&w[1]).is_lt())
+            );
+        }
+        #[test]
+        fn exact_assets_only() {
+            let release = Release {
+                version: Version::new(0, 8, 1),
+            };
+            let assets = [release.image(), "SHA256SUMS".into()]
+                .map(|name| json!({"name":name,"browser_download_url":release.url(&name)}));
+            let good =
+                json!({"tag_name":"v0.8.1","draft":false,"prerelease":false,"assets":assets});
+            assert_eq!(
+                latest(std::slice::from_ref(&good)).unwrap().version,
+                release.version
+            );
+            for url in [
+                "http://github.com/oxstack/oxe/releases/download/v0.8.1/SHA256SUMS",
+                "https://github.com.evil/oxstack/oxe/releases/download/v0.8.1/SHA256SUMS",
+                "https://github.com/oxstack/oxe/releases/download/v0.8.1/SHA256SUMS?redirect",
+            ] {
+                let mut bad = good.clone();
+                bad["assets"][1]["browser_download_url"] = json!(url);
+                assert!(latest(&[bad]).is_none());
+            }
+            let mut bad = good.clone();
+            bad["prerelease"] = json!(true);
+            let mut missing = good;
+            missing["assets"][0] = Value::Null;
+            assert!(latest(&[bad, missing]).is_none());
+        }
+        #[test]
+        fn exact_digest() {
+            let line =
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  image.dmg";
+            assert!(verify(&b"abc"[..], line, "image.dmg").is_ok());
+            assert!(verify(&b"abcd"[..], line, "image.dmg").is_err());
+            for bad in [
+                format!("{line}.bak"),
+                format!("{line}\n{line}"),
+                "abc  image.dmg".into(),
+            ] {
+                assert!(verify(&b"abc"[..], &bad, "image.dmg").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{stable::*, *};
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use semver::Version;
+    use std::{
+        fs::{self, File},
+        io::Read,
+        path::Path,
+        time::Duration,
+    };
+
+    const APP: &str = "OXE Arcade.app";
+    fn download(url: &str, mut dest: impl std::io::Write, limit: u64) -> Result<()> {
+        let http: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(180)))
+            .build()
+            .into();
+        let get = |url: &str| http.get(url).header("User-Agent", "oxe-arcade").call();
+        let mut response = get(url)?;
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get("location")
+                .ok_or("Missing download location")?
+                .to_str()?;
+            if !location.starts_with("https://release-assets.githubusercontent.com/") {
+                return Err("Untrusted release redirect".into());
+            }
+            response = get(location)?;
+        }
+        if response.status() != 200 {
+            return Err("Unexpected release response".into());
+        }
+        let mut reader = response.body_mut().as_reader().take(limit + 1);
+        if std::io::copy(&mut reader, &mut dest)? > limit {
+            return Err("Release download too large".into());
+        }
+        Ok(())
+    }
+    pub fn check() -> Result<Check> {
+        let mut buf = Vec::new();
+        download(
+            "https://api.github.com/repos/oxstack/oxe/releases?per_page=100",
+            &mut buf,
+            8 << 20,
+        )?;
+        let releases: Vec<_> = serde_json::from_slice(&buf)?;
+        let current =
+            Version::parse(option_env!("OX_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))?;
+        if let Some(r) = latest(&releases)
+            && r.version.cmp_precedence(&current).is_gt()
+        {
+            return Ok(Check {
+                message: format!("OXE Arcade {} available", r.version),
+                offer: Some(Offer::Desktop(r)),
+            });
+        }
+        Ok(Check {
+            message: format!("No newer stable DMG found · Arcade {current}"),
+            offer: None,
+        })
+    }
+
+    fn run(cmd: &mut Command) -> Result<std::process::Output> {
+        let out = cmd.output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "{} failed: {}",
+                cmd.get_program().to_string_lossy(),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        Ok(out)
+    }
+    fn identity(app: &Path) -> Result<String> {
+        if !app.symlink_metadata()?.is_dir() {
+            return Err("Expected a real application directory".into());
+        }
+        run(Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", "--check-notarization"])
+            .arg(app))?;
+        let info = String::from_utf8(
+            run(Command::new("/usr/bin/codesign").arg("-dvvv").arg(app))?.stderr,
+        )?;
+        if !info
+            .lines()
+            .any(|l| l == "Identifier=eu.oxstack.oxe.arcade")
+            || !info
+                .lines()
+                .any(|l| l.starts_with("Authority=Developer ID Application: "))
+        {
+            return Err("Expected Developer ID Application signature for OXE Arcade".into());
+        }
+        Ok(info
+            .lines()
+            .find_map(|l| l.strip_prefix("TeamIdentifier="))
+            .filter(|s| s.len() == 10 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+            .ok_or("Missing Apple team")?
+            .to_owned())
+    }
+    fn verify_bundle(path: &Path, team: &str, r: &Release) -> Result<()> {
+        if identity(path)? != team {
+            return Err("Signing team changed".into());
+        }
+        let version = run(Command::new("/usr/bin/plutil")
+            .args(["-extract", "OXEVersion", "raw"])
+            .arg(path.join("Contents/Info.plist")))?;
+        if String::from_utf8(version.stdout)?.trim() != r.version.to_string() {
+            return Err("Bundle version mismatch".into());
+        }
+        Ok(())
+    }
+    fn exchange(a: &Path, b: &Path) -> Result<()> {
+        renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?;
+        Ok(())
+    }
+    pub fn install(r: Release) -> Result<String> {
+        let exe = std::env::current_exe()?;
+        if !exe.ends_with("OXE Arcade.app/Contents/MacOS/OXE Arcade") || exe.starts_with("/Volumes")
+        {
+            return Err("Install OXE Arcade in Applications first".into());
+        }
+        let app = exe.ancestors().nth(3).ok_or("Missing app bundle")?;
+        let team = identity(app)?;
+        let work = tempfile::tempdir()?;
+        let image = r.image();
+        let dmg = work.path().join(&image);
+        let sums = work.path().join("SHA256SUMS");
+        download(&r.url("SHA256SUMS"), File::create(&sums)?, 1 << 20)?;
+        download(&r.url(&image), File::create(&dmg)?, 512 << 20)?;
+        verify(File::open(&dmg)?, &fs::read_to_string(sums)?, &image)?;
+
+        let stage = tempfile::Builder::new()
+            .prefix(".oxe-")
+            .tempdir_in(app.parent().ok_or("Missing install directory")?)?;
+        let new = stage.path().join("OXE Arcade.new.app");
+        let mount = tempfile::tempdir()?;
+        run(Command::new("/usr/bin/hdiutil")
+            .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
+            .arg(mount.path())
+            .arg(&dmg))?;
+        let source = mount.path().join(APP);
+        let copied = verify_bundle(&source, &team, &r)
+            .and_then(|_| run(Command::new("/usr/bin/ditto").arg(&source).arg(&new)));
+        if let Err(e) = run(Command::new("/usr/bin/hdiutil")
+            .arg("detach")
+            .arg(mount.path()))
+        {
+            let _ = mount.keep();
+            return Err(e);
+        }
+        copied?;
+        verify_bundle(&new, &team, &r)?;
+        exchange(app, &new)?;
+        if let Err(err) = run(Command::new("/usr/bin/open").arg("-n").arg(app)) {
+            if exchange(app, &new).is_err() {
+                return Err(format!(
+                    "Relaunch and rollback failed. Previous app saved in {}",
+                    stage.keep().display()
+                )
+                .into());
+            }
+            return Err(err);
+        }
+        Ok("Restarting Arcade…".into())
+    }
+    #[test]
+    fn swap_and_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join(APP);
+        let b = dir.path().join("new.app");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("original"), "old").unwrap();
+        assert!(identity(&b).is_err());
+        exchange(&a, &b).unwrap();
+        assert!(b.join("original").exists());
+        exchange(&a, &b).unwrap();
+        assert!(a.join("original").exists());
+    }
+}

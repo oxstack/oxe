@@ -18,13 +18,20 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1120.), px(790.)), cx);
             cx.open_window(
                 WindowOptions {
+                    titlebar: Some(TitlebarOptions {
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(14.), px(14.))),
+                        title: Some("OXE Arcade".into()),
+                    }),
+                    app_owns_titlebar_drag: true,
+                    window_decorations: Some(WindowDecorations::Client),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(940.), px(630.))),
                     ..Default::default()
                 },
                 |window, cx| {
                     window.set_window_title("OXE Arcade");
-                    let view = cx.new(|cx| OxeArcadeView::new(window, cx));
+                    let view = cx.new(|cx| OxeArcadeView::standalone(window, cx));
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )
