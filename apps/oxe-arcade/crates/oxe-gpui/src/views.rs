@@ -112,12 +112,6 @@ fn memory(node: &Json) -> (String, f32) {
         gib / capacity,
     )
 }
-fn mesh_address(value: &str) -> bool {
-    value
-        .strip_prefix("oxe://")
-        .or_else(|| value.strip_prefix("iroh://"))
-        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-}
 fn link(node: &Json) -> Link {
     if node["streaming_kv"] == true {
         return Link::Streaming;
@@ -888,6 +882,8 @@ impl OxeArcadeView {
                 "OFFLINE"
             } else if cluster {
                 link(n).label()
+            } else if self.fleet.agent.is_some() {
+                "Local engine"
             } else {
                 "Standalone"
             };
@@ -904,48 +900,67 @@ impl OxeArcadeView {
         } else {
             &self.settings.endpoint
         });
-        col().child(
-            row()
-                .items_stretch()
-                .child(
-                    screen(p)
-                        .flex_1()
-                        .child(label(
-                            if nodes.is_empty() {
-                                "NO NODES"
-                            } else if cluster {
-                                "MESH   /   TOPOLOGY"
-                            } else {
-                                "LOCAL   /   STANDALONE"
-                            },
-                            p.phosphor,
-                        ))
-                        .child(radar(links, self.node)),
-                )
-                .child(
-                    panel(p)
-                        .w(px(315.))
-                        .child(title("Selected Node").text_size(px(18.)))
-                        .child(list)
-                        .child(label(addr.to_owned(), p.secondary))
-                        .child(label(
-                            format!(
-                                "Resident   {}",
-                                selected["active_model"].as_str().unwrap_or("None")
-                            ),
-                            p.muted,
-                        ))
-                        .child(label(
-                            selected["silicon"].as_str().unwrap_or("—").to_owned(),
-                            p.secondary,
-                        ))
-                        .child(meter(value, p.accent))
-                        .child(label(ram, p.muted))
-                        .child(key(p, "+ Pair Node", true, cx, |v, _, _| {
-                            v.overlay = Some(Overlay::Pair)
-                        })),
-                ),
-        )
+        let pairing = if self.fleet.address.is_some() {
+            "Copy Pairing Details"
+        } else {
+            "+ Pair Computer"
+        };
+        let mut actions = row().child(key(p, pairing, true, cx, |v, _, _| {
+            v.fleet.show_qr = false;
+            v.overlay = Some(Overlay::Pair)
+        }));
+        if self.fleet.agent.is_some() {
+            actions = actions.child(key(p, "Disconnect", false, cx, |v, _, cx| v.disconnect(cx)));
+        } else if !self.fleet.stopping {
+            actions = actions.child(key(p, "Start as Fleet Master", false, cx, |v, w, cx| {
+                v.start_fleet(false, w, cx)
+            }));
+        }
+        col()
+            .child(actions.child(label(self.fleet.status, p.secondary)))
+            .child(
+                row()
+                    .items_stretch()
+                    .child(
+                        screen(p)
+                            .flex_1()
+                            .child(label(
+                                if self.fleet.address.is_some() {
+                                    "LOCAL   /   FLEET MASTER"
+                                } else if self.fleet.agent.is_some() && self.fleet.joining {
+                                    "LOCAL   /   FLEET WORKER"
+                                } else if nodes.is_empty() {
+                                    "NO NODES"
+                                } else if cluster {
+                                    "MESH   /   TOPOLOGY"
+                                } else {
+                                    "LOCAL   /   STANDALONE"
+                                },
+                                p.phosphor,
+                            ))
+                            .child(radar(links, self.node)),
+                    )
+                    .child(
+                        panel(p)
+                            .w(px(315.))
+                            .child(title("Selected Node").text_size(px(18.)))
+                            .child(list)
+                            .child(label(addr.to_owned(), p.secondary))
+                            .child(label(
+                                format!(
+                                    "Resident   {}",
+                                    selected["active_model"].as_str().unwrap_or("None")
+                                ),
+                                p.muted,
+                            ))
+                            .child(label(
+                                selected["silicon"].as_str().unwrap_or("—").to_owned(),
+                                p.secondary,
+                            ))
+                            .child(meter(value, p.accent))
+                            .child(label(ram, p.muted)),
+                    ),
+            )
     }
     fn install_key(&self, cx: &Cx) -> Stateful<Div> {
         key(
@@ -1077,23 +1092,95 @@ impl OxeArcadeView {
     }
     fn pair(&self, cx: &Cx) -> Div {
         let p = self.p;
-        let mut modal = col().items_center().child(title("Pair Node"));
-        let typed = self.mesh.read(cx).value();
-        let origin = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.cluster["iroh_origin"].as_str())
-            .filter(|s| mesh_address(s));
-        if origin.is_none() {
-            modal=modal.child("Paste the public address printed by oxe cluster serve --iroh. A standalone listener cannot enroll peers.")
-                .child(row().w_full().child(field(p,&self.mesh)));
+        let f = &self.fleet;
+        let mut modal = col().child(title("Pair Computer"));
+        if f.agent.is_none() && !f.stopping {
+            modal = modal.child(
+                row()
+                    .child(key(p, "Host a Fleet", !f.joining, cx, |v, _, _| {
+                        v.fleet.joining = false;
+                        v.fleet.status = "";
+                    }))
+                    .child(key(p, "Join a Fleet", f.joining, cx, |v, _, _| {
+                        v.fleet.joining = true;
+                        v.fleet.status = "";
+                    })),
+            );
+            if f.joining {
+                modal = modal
+                    .child(label("MASTER ADDRESS", p.secondary))
+                    .child(row().child(field(p, &self.mesh)));
+                if self.mesh.read(cx).value().trim().starts_with("http://") {
+                    modal = modal
+                        .child(label(
+                            "HTTP sends the key in clear text. Use a trusted network.",
+                            p.secondary,
+                        ))
+                        .child(label("MASTER MESH ID", p.secondary))
+                        .child(row().child(field(p, &self.peer)));
+                }
+                modal = modal
+                    .child(label("JOIN KEY", p.secondary))
+                    .child(row().child(field(p, &self.join_key)))
+                    .child(key(p, "▶ Connect to Fleet", true, cx, |v, w, cx| {
+                        v.start_fleet(true, w, cx)
+                    }));
+            } else {
+                modal = modal
+                    .child("Share this computer’s address and Join Key privately with your other computer.")
+                    .child(key(p, "Start as Fleet Master", true, cx, |v,w,cx| {
+                        v.start_fleet(false,w,cx)
+                    }));
+            }
+        } else if let Some(addr) = &f.address {
+            modal = modal
+                .child(title("Copy Pairing Details").text_size(px(18.)))
+                .child(label("1   MASTER ADDRESS", p.secondary))
+                .child(label(addr.clone(), p.text))
+                .child(key(p, "Copy Address", false, cx, |v, _, cx| {
+                    if let Some(addr) = &v.fleet.address {
+                        cx.write_to_clipboard(ClipboardItem::new_string(addr.clone()));
+                        v.fleet.status = "Address copied";
+                    }
+                }))
+                .child(label("2   JOIN KEY", p.secondary))
+                .child(row().child("•••• •••• •••• ••••").child(key(
+                    p,
+                    "Copy Join Key",
+                    false,
+                    cx,
+                    |v, _, cx| {
+                        v.fleet.status = match fleet::copy_key() {
+                            Ok(secret) => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(secret));
+                                "Join Key copied · Share privately"
+                            }
+                            Err(e) => e,
+                        };
+                    },
+                )))
+                .child(
+                    key(
+                        p,
+                        if f.show_qr {
+                            "Hide QR"
+                        } else {
+                            "Show QR for OX Mobile (address only)"
+                        },
+                        false,
+                        cx,
+                        |v, _, _| v.fleet.show_qr = !v.fleet.show_qr,
+                    )
+                    .text_size(px(12.)),
+                );
+            if f.show_qr {
+                modal = modal.child(qr(addr));
+            }
         }
-        if let Some(addr) = origin.or_else(|| mesh_address(typed.trim()).then_some(typed.trim())) {
-            modal=modal.child(qr(addr)).child(label(addr.to_owned(),p.secondary))
-                .child(copy(p,"Copy address",addr.into(),cx))
-                .child("Scan the public master address on the worker. Use oxe cluster join with your separate membership secret.");
+        if f.agent.is_some() {
+            modal = modal.child(key(p, "Disconnect", false, cx, |v, _, cx| v.disconnect(cx)));
         }
-        modal
+        modal.child(label(f.status, p.secondary))
     }
     fn model_list(&self, cx: &Cx) -> Div {
         let mut list = col().child(title("Select model"));
@@ -1174,7 +1261,12 @@ impl OxeArcadeView {
                 .child(
                     row()
                         .justify_end()
-                        .child(key(p, "Close  ×", false, cx, |v, _, _| v.overlay = None)),
+                        .child(key(p, "Close  ×", false, cx, |v, w, cx| {
+                            if v.overlay == Some(Overlay::Pair) {
+                                v.join_key.update(cx, |s, cx| s.set_value("", w, cx));
+                            }
+                            v.overlay = None;
+                        })),
                 )
                 .child(content),
         )
@@ -1242,6 +1334,7 @@ mod tests {
     use super::*;
     #[test]
     fn pairing_only_encodes_public_origins() {
+        use crate::fleet::mesh_address;
         let id = "f".repeat(64);
         assert!(mesh_address(&format!("oxe://{id}")));
         assert!(mesh_address(&format!("iroh://{id}")));

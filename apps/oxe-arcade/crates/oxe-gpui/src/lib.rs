@@ -2,6 +2,7 @@
 mod autostart;
 mod client;
 mod control;
+mod fleet;
 mod instruments;
 mod terminal;
 pub mod theme;
@@ -130,7 +131,21 @@ struct Desktop {
     update: String,
     offer: Option<updater::Offer>,
 }
+#[derive(Default)]
+struct Fleet {
+    agent: Option<Engine>,
+    events: Option<gpui::Task<()>>,
+    address: Option<String>,
+    status: &'static str,
+    joining: bool,
+    show_qr: bool,
+    stopping: bool,
+}
+
 pub struct OxeArcadeView {
+    fleet: Fleet,
+    join_key: Entity<InputState>,
+    peer: Entity<InputState>,
     desktop: Option<Desktop>,
     engine: Option<Engine>,
     events: Option<gpui::Task<()>>,
@@ -309,9 +324,16 @@ impl OxeArcadeView {
             desktop: None,
             endpoint: input("API origin", settings.endpoint.clone()),
             prompt: input("Type a message or prompt…", String::new()),
-            mesh: input("oxe://…", String::new()),
+            fleet: Fleet::default(),
+            mesh: input("oxe://… or http://IP:port", String::new()),
+            peer: input("Master oxe:// ID", String::new()),
             hub: input("https://huggingface.co/owner/repository", String::new()),
             source: input("Optional edit source · local PNG path", String::new()),
+            join_key: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("Paste Join Key")
+            }),
             p: settings.palette(),
             settings,
             page: Page::Home,
@@ -366,6 +388,7 @@ impl OxeArcadeView {
         .detach();
         cx.on_app_quit(|v, _| {
             v.events = None;
+            v.fleet = Fleet::default();
             v.engine = None;
             async {}
         })
@@ -387,6 +410,82 @@ impl OxeArcadeView {
             self.model = id;
         }
     }
+    fn start_fleet(&mut self, join: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fleet.agent.is_some() || self.fleet.stopping {
+            return;
+        }
+        self.fleet.joining = join;
+        self.fleet.show_qr = false;
+        self.overlay = Some(Overlay::Pair);
+        let addr = self.mesh.read(cx).value();
+        let pin = self.peer.read(cx).value();
+        let secret = self.join_key.read(cx).value();
+        let result = fleet::start(
+            &self.settings.endpoint,
+            join.then_some((addr.trim(), pin.trim(), secret.trim())),
+        );
+        let (agent, rx) = match result {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.fleet.status = e;
+                return;
+            }
+        };
+        self.join_key
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.fleet.agent = Some(agent);
+        self.fleet.status = if join {
+            "Joining…"
+        } else {
+            "Starting master…"
+        };
+        self.fleet.events = Some(cx.spawn(async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                if this
+                    .update(cx, |v, cx| {
+                        match event {
+                            fleet::Event::Address(addr) => {
+                                v.fleet.address = Some(addr);
+                                v.fleet.status = "Hosting · Fleet Master";
+                            }
+                            fleet::Event::Status(status) => v.fleet.status = status,
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |v, cx| {
+                v.fleet.agent = None;
+                v.fleet.address = None;
+                v.fleet.status =
+                    "Error · Fleet agent stopped. Check the local engine, address and port.";
+                cx.notify();
+            });
+        }));
+    }
+
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.fleet.events = None;
+        self.fleet.address = None;
+        self.fleet.stopping = true;
+        self.fleet.status = "Disconnecting…";
+        let agent = self.fleet.agent.take();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move { drop(agent) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.fleet.stopping = false;
+                v.fleet.status = "Disconnected";
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_engine(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() || self.snapshot.is_some() {
             return;
