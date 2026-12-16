@@ -172,6 +172,52 @@ impl Plan {
         }
     }
 
+    // Keep a common floor for verification and native hot slabs. Equalize
+    // resident bytes above it, charging extra slot metadata to the same budget.
+    fn weighted(geom: &[LayerGeom], hot: &[usize], n: usize, budget: usize) -> Self {
+        let uniform = Self::uniform(n, budget);
+        if n == super::EXPERTS
+            || !geom.iter().any(|g| {
+                [g.gate_w, g.down_w]
+                    .iter()
+                    .any(|w| matches!(w, super::W::Q2K | super::W::Q2_0))
+            })
+        {
+            return uniform;
+        }
+        let mut result = Self::uniform(0, 0);
+        let floor = (n - n / 8).max(32);
+        let mut count = 0usize;
+        for (l, g) in geom.iter().enumerate() {
+            let slots = (floor..=n).find(|&v| main_slots(v) >= hot[l]).unwrap_or(n);
+            result.slots[l] = slots;
+            count += slots;
+            result.bytes += slots * g.slot;
+        }
+        loop {
+            let overhead = (count + 1).saturating_sub(n * LAYERS) * 4096;
+            let next = geom
+                .iter()
+                .enumerate()
+                .filter(|(l, g)| {
+                    // A window opens at 48 slots, shrinking Main from 47 to 32.
+                    result.slots[*l] < super::EXPERTS
+                        && main_slots(result.slots[*l] + 1) >= hot[*l]
+                        && result.bytes + g.slot + overhead <= budget
+                })
+                .min_by_key(|(l, g)| (result.slots[*l] + 1) * g.slot);
+            let Some((l, g)) = next else { break };
+            count += 1;
+            result.slots[l] += 1;
+            result.bytes += g.slot;
+        }
+        if count > n * LAYERS {
+            result
+        } else {
+            uniform
+        }
+    }
+
     fn checked(
         rows: &str,
         geom: &[LayerGeom],
@@ -222,7 +268,7 @@ pub(super) fn plan(
 ) -> Plan {
     let uniform = Plan::uniform(n, bytes);
     let Some(profile) = option_env!("T2B_PROFILE") else {
-        return uniform;
+        return Plan::weighted(geom, hot, n, bytes);
     };
     if n != BASE || profile.len() > 4096 {
         return uniform;
@@ -284,6 +330,38 @@ mod replay_tests {
             slot,
             base_off: 0,
         }
+    }
+
+    #[test]
+    fn compact_layers_get_more_slots_within_budget() {
+        let mut sizes: Vec<_> = (0..LAYERS)
+            .map(|i| geom(if i % 2 == 0 { 900 * 1024 } else { 1500 * 1024 }))
+            .collect();
+        sizes[0].gate_w = W::Q2K;
+        let budget = BASE * sizes.iter().map(|g| g.slot).sum::<usize>();
+        let mut hot = [0; LAYERS];
+        hot[1] = main_slots(BASE);
+        let p = Plan::weighted(&sizes, &hot, BASE, budget);
+        let edge = Plan::weighted(
+            &sizes,
+            &[40; LAYERS],
+            47,
+            47 * sizes.iter().map(|g| g.slot).sum::<usize>(),
+        );
+        assert!(edge.slots.iter().all(|&n| main_slots(n) >= 40));
+        assert!(p.slots[0] > p.slots[3]);
+        assert!(main_slots(p.slots[1]) >= hot[1]);
+        let count = p.slots.iter().sum::<usize>();
+        assert!(count > BASE * LAYERS);
+        assert!(p.bytes + (count - BASE * LAYERS) * 4096 <= budget);
+        assert_eq!(
+            p.bytes,
+            sizes
+                .iter()
+                .zip(p.slots)
+                .map(|(g, n)| n * g.slot)
+                .sum::<usize>()
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::time::Duration;
 const HELP: &str =
     "usage: oxe pull <auto|qwen4|minicpm5|nanbeige|hf:owner/repo[:quant_or_file_or_mlx]> [--dry-run]
        oxe pull --list
+Preview presets include qwen4-gsq-q3-k, qwen4-gsq-q3-k-xxs and qwen4-gsq-q4-k-s.
 Options: --dir DIR (model root), --config PATH (models.toml), --base-url URL (Hub mirror)
 Use hf:owner/repo:mlx to select a checkpoint even when a GGUF matches.
 auto picks the largest preset for detected RAM. Rerun interrupted pulls to resume.";
@@ -21,7 +22,72 @@ const PRESETS: [(&str, u64, u32, &str); 3] = [
     ("nanbeige", 8, 4, "companion DFlash2 Q4_K_M"),
 ];
 
+// Opt-in only. Never add these to the RAM-based automatic selection.
+const GSQ_REPO: &str = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF";
+const GSQ_REV: &str = "38e9fe264223145a2c0b52e77d569da0a1161e9f";
+const GSQ: &[(&str, &str, &str, u64)] = &[
+    (
+        "qwen4-gsq-q3-k",
+        "Q3_K",
+        "9dfb9b4696d471f16497e8053fd209550858f3dd64ebee7e2572a6e76cfc54f5",
+        16614736160,
+    ),
+    (
+        "qwen4-gsq-q3-k-xxs",
+        "Q3_K_XXS",
+        "34b840dd43e0fe8a261718571c7e0d114a201cdf2369e2bdbe492ee292d1a6fe",
+        14460526880,
+    ),
+    (
+        "qwen4-gsq-q4-k-s",
+        "Q4_K_S",
+        "1176f80cdc04a581ce8490405217ee98112fd96fec488d02d8bd6d4f4390f374",
+        20924383520,
+    ),
+];
+
+fn gsq_id(spec: &str) -> Option<&'static str> {
+    let quant = spec
+        .strip_prefix("hf:")
+        .and_then(|s| s.strip_prefix(GSQ_REPO))
+        .and_then(|s| s.strip_prefix(':'));
+    GSQ.iter()
+        .find(|(id, q, ..)| spec == *id || quant.is_some_and(|s| s.eq_ignore_ascii_case(q)))
+        .map(|v| v.0)
+}
+
+fn link_ple(table: &Path, target: &Path) -> Result<(), String> {
+    let first = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_suffix("-00001-of-00002.gguf"))
+        .ok_or("invalid GSQ shard")?;
+    let second = target.with_file_name(format!("{first}-00002-of-00002.gguf"));
+    // Never overwrite an existing second shard, even if the name matches.
+    match std::fs::hard_link(table, &second) {
+        Ok(()) => Ok(()),
+        #[cfg(unix)]
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            use std::os::unix::fs::MetadataExt;
+            let identity = |p: &Path| {
+                p.symlink_metadata()
+                    .map(|m| (m.dev(), m.ino()))
+                    .map_err(|e| e.to_string())
+            };
+            if identity(table)? == identity(&second)? {
+                Ok(())
+            } else {
+                Err(format!("conflicting PLE shard {}", second.display()))
+            }
+        }
+        Err(e) => Err(format!("linking BF16 PLE {}: {e}", second.display())),
+    }
+}
+
 pub fn alias(spec: &str) -> Result<&str, String> {
+    if let Some(id) = gsq_id(spec) {
+        return Ok(id);
+    }
     if spec != "auto" {
         return Ok(spec);
     }
@@ -37,10 +103,27 @@ pub fn alias(spec: &str) -> Result<&str, String> {
 }
 
 pub fn curated(id: &str) -> bool {
-    id.starts_with("hf:") || PRESETS.iter().any(|p| p.0 == id)
+    gsq_id(id).is_some() || id.starts_with("hf:") || PRESETS.iter().any(|p| p.0 == id)
 }
 
 fn preset(base: &str, id: &str) -> Vec<Weight> {
+    if let Some((_, q, sha, size)) = GSQ.iter().find(|p| p.0 == id) {
+        let root = format!("{base}/{GSQ_REPO}/resolve/{GSQ_REV}");
+        return vec![
+            Weight {
+                url: format!("{root}/Qwen4-35B-A3B-GSQ-RCO-{q}-00001-of-00002.gguf"),
+                sha: Some(sha.to_string()),
+                size: Some(*size),
+            },
+            Weight {
+                url: format!("{root}/ngram/Qwen4-35B-A3B-ngram-BF16.gguf"),
+                sha: Some(
+                    "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49".into(),
+                ),
+                size: Some(40960917696),
+            },
+        ];
+    }
     WEIGHTS
         .iter()
         .filter(|w| w.0 == id)
@@ -107,6 +190,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     if list || dry && spec.is_none() {
+        for &(id, ..) in GSQ {
+            describe(id, &preset(base, id));
+        }
         for (id, ..) in PRESETS {
             describe(id, &preset(base, id))
         }
@@ -135,6 +221,7 @@ fn pull(
         .http_status_as_error(false)
         .build()
         .into();
+    let spec = gsq_id(spec).unwrap_or(spec);
     let (id, mut files) = if let Some(repo) = spec.strip_prefix("hf:") {
         hf::resolve(&agent, base, repo)?
     } else if curated(spec) {
@@ -154,8 +241,16 @@ fn pull(
         hf::prepare_checkpoint(&agent, &dir, &mut files)?;
     }
     let paired = matches!(spec, "minicpm5" | "nanbeige");
-    let (target, draft) =
-        crate::download::fetch_set(&agent, &dir, &files, paired).map_err(|e| e.to_string())?;
+    let (target, draft) = if gsq_id(spec).is_some() {
+        let shared = dir.parent().unwrap().join("qwen4-gsq-ple");
+        std::fs::create_dir_all(&shared).map_err(|e| e.to_string())?;
+        let target = files[0].fetch(&agent, &dir).map_err(|e| e.to_string())?;
+        let table = files[1].fetch(&agent, &shared).map_err(|e| e.to_string())?;
+        link_ple(&table, &target)?;
+        (target, None)
+    } else {
+        crate::download::fetch_set(&agent, &dir, &files, paired).map_err(|e| e.to_string())?
+    };
     let (id, target) = if checkpoint {
         (spec, dir)
     } else {
@@ -167,6 +262,7 @@ fn pull(
         .transpose()?;
     let ctx = match id {
         "qwen4" => Some(65536),
+        _ if gsq_id(spec).is_some() => Some(65536),
         "minicpm5" => Some(16384),
         "nanbeige" => Some(4096),
         _ => None,
@@ -177,4 +273,25 @@ fn pull(
         config.display()
     );
     Ok(())
+}
+
+#[test]
+fn gsq_verified_shared_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("table");
+    std::fs::write(&table, b"one").unwrap();
+    for &(id, q, ..) in GSQ {
+        assert!(oxe_control::catalog::CATALOG.iter().any(|c| c.id == id));
+        assert_eq!(alias(&format!("hf:{GSQ_REPO}:{q}")).unwrap(), id);
+        let files = preset(HUB, id);
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().all(|w| w.sha.as_ref().unwrap().len() == 64));
+        let first = dir.path().join(files[0].name());
+        link_ple(&table, &first).unwrap();
+        link_ple(&table, &first).unwrap();
+        let conflict = dir.path().join("other");
+        std::fs::write(&conflict, b"two").unwrap();
+        assert!(link_ple(&conflict, &first).is_err());
+    }
+    assert_eq!(alias("qwen4").unwrap(), "qwen4");
 }

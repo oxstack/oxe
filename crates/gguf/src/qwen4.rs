@@ -94,7 +94,8 @@ fn take_tensor(
     } else if name.ends_with(".ple_conv1d.weight") {
         matches!(t.ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
     } else {
-        matches!(t.ty.0,0..=3|6..=8|10..=14|16..=23|29|30)
+        (t.ty.0 == 42 && name.ends_with("_exps.weight"))
+            || matches!(t.ty.0,0..=3|6..=8|10..=14|16..=23|29|30)
     };
     if t.shape != dims || !supported || !dims[0].is_multiple_of(t.ty.info().unwrap().1) {
         return Err(format!("unsupported {name}: {:?} {}", t.shape, t.ty.name()));
@@ -451,7 +452,7 @@ impl Weights {
 }
 
 fn is_streamed_expert_type(ty: u32) -> bool {
-    matches!(ty, 11 | 12 | 13 | 14 | 18 | 21 | 22 | 23)
+    matches!(ty, 10..=14 | 18 | 21..=23 | 42)
 }
 
 fn streamed_expert_bytes(tensors: &[(usize, TensorInfo)]) -> Option<u64> {
@@ -566,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn streamed_expert_detection_matches_q8k_types() {
+    fn streamed_expert_detection_matches_mixed_types() {
         let mut tensors = Vec::new();
         for l in 0..40 {
             let g_ty = if l < 8 { GgmlType(23) } else { GgmlType(12) };
@@ -590,6 +591,15 @@ mod tests {
         let exp = streamed_expert_bytes(&tensors).expect("Q4_K/Q5_K/IQ4_XS experts stream");
         assert!(exp > (16u64 << 30), "expected ~18 GiB, got {exp}");
 
+        for gate in [10, 11, 12, 13, 23, 42] {
+            for down in [10, 11, 12, 13, 23, 42] {
+                tensors[0].1.ty = GgmlType(gate);
+                tensors[1].1.ty = GgmlType(gate);
+                tensors[2].1.ty = GgmlType(down);
+                assert!(streamed_expert_bytes(&tensors).is_some());
+            }
+        }
+        tensors[0].1.ty = GgmlType(23);
         // Gate/up type mismatch disables streaming detection.
         tensors[1].1.ty = GgmlType(14);
         assert!(streamed_expert_bytes(&tensors).is_none());

@@ -16074,6 +16074,81 @@ int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
     return 0;
 }
 
+// Native GGUF rows. Decode each weight group once per tile of up to eight
+// routed tokens. Both singleton and grouped calls use the same FP reduction.
+void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
+                float * const * outs, size_t lanes) {
+    const bool block_k = type == GGML_TYPE_Q2_K;
+    const size_t blocks = k / (block_k ? 256 : 64);
+    const auto half = [](const uint8_t * p) {
+        __fp16 value;
+        memcpy(&value, p, sizeof(value));
+        return float(value);
+    };
+    for (size_t start = 0; start < lanes; start += 8) {
+        const size_t n = std::min(size_t(8), lanes - start);
+        const uint8_t * w = weights;
+        for (size_t r = 0; r < rows; ++r) {
+            float sum[8] = {};
+            for (size_t b = 0; b < blocks; ++b) {
+                if (block_k) {
+                    int32x4_t dot[8] = {};
+                    const float d = half(w + 80), dm = half(w + 82);
+                    for (int j = 0; j < 16; ++j) {
+                        const auto packed = vld1q_u8(w + 16 + 32 * (j / 8) + 16 * (j % 2));
+                        const auto q = vandq_u8(vshlq_u8(packed, vdupq_n_s8(-(j & 6))), vdupq_n_u8(3));
+                        // Scale fits exactly in the unpacked byte (3 * 15).
+                        const auto x = vmulq_u8(q, vdupq_n_u8(w[j] & 15));
+                        for (size_t i = 0; i < n; ++i) {
+                            const auto y = acts[start + i] + b * 292 + 4 + j * 16;
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+                            dot[i] = vusdotq_s32(dot[i], x, vreinterpretq_s8_u8(vld1q_u8(y)));
+#else
+                            dot[i] = vdotq_s32(dot[i], vreinterpretq_s8_u8(x), vreinterpretq_s8_u8(vld1q_u8(y)));
+#endif
+                        }
+                    }
+                    const auto mins = vshrq_n_u8(vld1q_u8(w), 4);
+                    for (size_t i = 0; i < n; ++i) {
+                        const auto y = acts[start + i] + b * 292;
+                        float scale;
+                        memcpy(&scale, y, sizeof(scale));
+                        const auto sums = vreinterpretq_s16_u8(vld1q_u8(y + 260));
+                        const auto sums_hi = vreinterpretq_s16_u8(vld1q_u8(y + 276));
+                        auto m = vmulq_s16(sums, vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(mins))));
+                        auto mh = vmulq_s16(sums_hi, vreinterpretq_s16_u16(vmovl_high_u8(mins)));
+                        sum[i] += scale * (d * vaddvq_s32(dot[i]) - dm * (vaddlvq_s16(m) + vaddlvq_s16(mh)));
+                    }
+                    w += 84;
+                } else {
+                    const float d = half(w);
+                    for (int h = 0; h < 2; ++h) {
+                        const auto p = vld1_u8(w + 2 + h * 8);
+                        const auto a = vzip_u8(p, vshr_n_u8(p, 2));
+                        const auto c = vzip_u8(vshr_n_u8(p, 4), vshr_n_u8(p, 6));
+                        const auto q = vzipq_u16(vreinterpretq_u16_u8(vcombine_u8(a.val[0], a.val[1])),
+                                                 vreinterpretq_u16_u8(vcombine_u8(c.val[0], c.val[1])));
+                        const auto unpack = [](uint16x8_t u) {
+                            return vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vreinterpretq_u8_u16(u), vdupq_n_u8(3))),
+                                            vdupq_n_s8(1));
+                        };
+                        const auto lo = unpack(q.val[0]), hi = unpack(q.val[1]);
+                        for (size_t i = 0; i < n; ++i) {
+                            const auto y = acts[start + i] + b * 68 + h * 34;
+                            auto dot = vdotq_s32(vdupq_n_s32(0), lo, vreinterpretq_s8_u8(vld1q_u8(y + 2)));
+                            dot = vdotq_s32(dot, hi, vreinterpretq_s8_u8(vld1q_u8(y + 18)));
+                            sum[i] += (d * half(y)) * vaddvq_s32(dot);
+                        }
+                    }
+                    w += 18;
+                }
+            }
+            for (size_t i = 0; i < n; ++i)
+                outs[start + i][r] = sum[i];
+        }
+    }
+}
+
 int32_t fg_vec_dot_type(int32_t type) { return (int32_t) ggml_get_type_traits_cpu((ggml_type) type)->vec_dot_type; }
 size_t fg_row_size(int32_t type, int64_t n) { return ggml_row_size((ggml_type) type, n); }
 void fg_from_float(int32_t vdt, const float * x, void * y, int64_t n) { ggml_get_type_traits_cpu((ggml_type) vdt)->from_float(x, y, n); }
