@@ -441,7 +441,7 @@ impl Qwen4SpecCost {
 /// O(1) multi-occurrence prompt-lookup N-gram drafter (stores up to 4 recent positions per key and
 /// picks the candidate with the longest exact left-context match up to 12 tokens back), plus a
 /// persistent 32K-token cross-turn 5-gram history ring that survives `reset()`.
-/// Proposes up to `PL_MAX_DEPTH` (5) tokens in ~5 us with zero neural draft cost.
+/// Proposes up to `PL_MAX_DEPTH` tokens without a neural draft call.
 struct PromptLookup {
     native_sam: Option<model::dflash::SuffixAutomaton>,
     toks: Vec<u32>,
@@ -3709,18 +3709,20 @@ impl Qwen4Engine {
         {
             return Err(EngineError("invalid Qwen4 token or context extent".into()));
         }
-        let _prewarm_pause = if let Some(exp) = &self._experts {
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            if tokens.len() >= 128 && qwen4exp::qwen4_experts::metal_qwen_enabled() {
-                Some(exp.pause_for_resident_prefill().map_err(EngineError)?)
-            } else {
-                Some(exp.pause_prewarm())
-            }
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            Some(exp.pause_prewarm())
-        } else {
-            None
-        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _prewarm_pause = self
+            ._experts
+            .as_ref()
+            .map(|exp| {
+                if tokens.len() >= 128 && qwen4exp::qwen4_experts::metal_qwen_enabled() {
+                    exp.pause_for_resident_prefill().map_err(EngineError)
+                } else {
+                    Ok(exp.pause_prewarm())
+                }
+            })
+            .transpose()?;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         // Profiling disables graph caching, including the rewind state
         // required by speculative verification. Restore the executor on
         // every exit from a profiled prompt, including failed passes.
@@ -5224,7 +5226,7 @@ impl Qwen4Engine {
         Ok(Some((extra, commit_m, argmaxes)))
     }
 
-    /// Run one speculative cycle: arbitrates between O(1) prompt-lookup N-gram drafting,
+    /// Arbitrate between live or workspace SAM, prompt lookup,
     /// hybrid PromptLookup + MTP trees, and EAGLE-2 dynamic best-first `blk.40` MTP trees
     /// (with batched sibling `blk.40` calls and exact GDN+QSA tree verification).
     #[expect(clippy::type_complexity)]
