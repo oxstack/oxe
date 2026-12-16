@@ -232,7 +232,7 @@ prompt, tools and thinking settings to `/v1/messages/count_tokens`. You can omit
 ### Choosing a model ID
 
 For text, use the base ID from `GET /v1/models`, for example `"model": "lab"`.
-The default is **strict, 0-ULP lossless decoding**. Greedy speculation keeps
+The default is **strict lossless decoding**. Greedy speculation keeps
 the target model’s choice at each step. Prompt prefill always runs in strict mode.
 Omit `kind` or use `"text"`, `"chat"` or `"llm"`.
 
