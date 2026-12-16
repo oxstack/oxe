@@ -625,7 +625,7 @@ static void production() {
             }
         }
         plane.finish();
-        printf("%d x 2048 production mapping, top-1/2/32, lanes 1..16 passed\n", rows);
+        printf("%d x 2048 production mapping, local and partitioned top-k through rank 64, lanes 1..25 passed\n", rows);
     }
 }
 

@@ -6124,21 +6124,22 @@ impl Qwen4Engine {
             self.logits_dirty_row = None;
         } else {
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
-            if is_tree {
-                self.ctx
-                    .verify_tree_argmax(
-                        vslice,
-                        &parents[..n],
-                        v_threads,
-                        &mut am[..n],
-                        &mut self.spec_hbuf,
-                    )
-                    .map_err(EngineError)?;
+            // Arm only head witnesses. Hidden and recurrent rows stay complete.
+            self.ctx.arm_verify(&[], !self.is_fast_mode_active());
+            let verified = if is_tree {
+                self.ctx.verify_tree_argmax(
+                    vslice,
+                    &parents[..n],
+                    v_threads,
+                    &mut am[..n],
+                    &mut self.spec_hbuf,
+                )
             } else {
                 self.ctx
                     .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
-                    .map_err(EngineError)?;
-            }
+            };
+            self.ctx.set_verify_survival(&[]);
+            verified.map_err(EngineError)?;
             if let Some(mean_unique) = self
                 ._experts
                 .as_deref()
@@ -6694,9 +6695,6 @@ impl Engine for Qwen4Engine {
         retain_logits: bool,
         choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        if self.dflash2.is_none() && self.mtp.is_none() {
-            return Ok(None);
-        }
         self.decode_ranked_tree(token, retain_logits, 0, choose)
     }
 
