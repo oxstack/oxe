@@ -280,6 +280,7 @@ pub enum W {
     Q5_1,
     Iq2Xxs,
     Q8_0,
+    Q2K,
     Q3K,
     Q4K,
     Q5K,
@@ -301,6 +302,7 @@ impl W {
             7 => W::Q5_1,
             16 => W::Iq2Xxs,
             8 => W::Q8_0,
+            10 => W::Q2K,
             11 => W::Q3K,
             12 => W::Q4K,
             13 => W::Q5K,
@@ -322,6 +324,7 @@ impl W {
             W::Q5_1 => 7,
             W::Iq2Xxs => 16,
             W::Q8_0 => 8,
+            W::Q2K => 10,
             W::Q3K => 11,
             W::Q4K => 12,
             W::Q5K => 13,
@@ -343,6 +346,7 @@ impl W {
             W::Q5_1 => (32, 24),
             W::Iq2Xxs => (256, 66),
             W::Q8_0 => (32, 34),
+            W::Q2K => (256, 84),
             W::Q3K => (256, 110),
             W::Q4K => (256, 144),
             W::Q5K => (256, 176),
@@ -367,6 +371,7 @@ impl W {
         use kernels_sys::ActType::*;
         match self {
             W::Iq2Xxs
+            | W::Q2K
             | W::Q3K
             | W::Q4K
             | W::Q5K
@@ -393,6 +398,7 @@ impl W {
             | W::Q5_0
             | W::Q5_1
             | W::Iq2Xxs
+            | W::Q2K
             | W::Q3K
             | W::Q4K
             | W::Q5K

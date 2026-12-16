@@ -3650,8 +3650,7 @@ impl Qwen4Engine {
         }
     }
 
-    /// Clamp runtime verify width `T` to both the graph slot cap (`FG_GRAPH_SLOTS` -> `16` after
-    /// Track 2 lands), `qwen4exp::mtp_graph::MAX_VERIFY` (16), and the expert pool's `per_token_cap`.
+    /// Clamp verification to graph capacity and the streaming expert read budget.
     #[inline]
     fn verify_cap_with_graph_slots(expert_cap: Option<usize>, graph_max_verify: usize) -> usize {
         let hw_cap = graph_max_verify.min(qwen4exp::mtp_graph::MAX_VERIFY);
@@ -3662,7 +3661,7 @@ impl Qwen4Engine {
     /// Maximum total verify tokens `T` supported by the graph & expert pool without cache thrashing.
     #[inline]
     fn verify_cap(&self) -> usize {
-        let expert_cap = self._experts.as_ref().map(|e| e.per_token_cap());
+        let expert_cap = self._experts.as_ref().map(|e| e.speculative_cap());
         Self::verify_cap_with_graph_slots(expert_cap, DEFAULT_GRAPH_VERIFY_SLOTS)
     }
 
