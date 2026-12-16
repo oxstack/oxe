@@ -28,7 +28,7 @@ The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
 | `OXE_MODEL_DIR` | install.sh, oxe pull | directory | Legacy fallback when `OXE_MODELS_DIR` is unset. | option |
 | `OXE_MODELS_DIR` | install.sh, oxe pull, oxe run | directory, default `${XDG_DATA_HOME:-$HOME/.local/share}/oxe/models` | Store each model in its own subdirectory. CLI `--dir` and installer `--model-dir` take priority. | option |
 | `OXE_CHANNEL` | install.sh | `stable` (default) or `dev` | Install and save this channel for the prefix. The installer's `--channel` takes priority. | option |
-| `OXE_UPDATE_CHANNEL` | oxe-cli/src/update_cmd.rs | `stable` or `dev`, defaults to the saved channel or `stable` | Override the channel for this invocation only. `--channel` or a pinned `--version` takes priority. | option |
+| `OXE_UPDATE_CHANNEL` | oxe-cli/src/update_cmd.rs, oxe-gpui/src/updater.rs | `stable` or `dev`, defaults to the saved channel or `stable` | Override the channel for this invocation only. `--channel` or a pinned `--version` takes priority. | option |
 | `OXE_UPDATE_BASE_URL` | oxe-cli/src/update_cmd.rs | Trusted HTTPS release root or loopback HTTP, default GitHub Releases | Override the update source. `--base-url` takes priority. | option |
 | `OXE_FISH_Q4` | audio-realtime/src/fish.rs | `1` enables, default off | Set on [`oxe serve`](SERVE.md#audio-preview-in-v071) before opening an S2-Pro model. Experimental mixed Q4 Fish speech requires ARM64 dotprod and I8MM. Uses reduced residual depth, INT8 DAC and overlap on spare cores. Changes speech. | experiment |
 | `OXE_NPU_CAL_DYN` | qwen4exp/csrc/flash_graph.cpp | `1` enables, default off | Adjust the projection split toward HMX when CPU work consistently outlasts accelerator execution. | experiment |

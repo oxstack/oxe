@@ -1,4 +1,4 @@
-//! Foreground fleet agents. Only public addresses and state transitions reach the UI.
+//! Foreground fleet agents. Keep inference credentials separate from pairing details.
 use crate::{Engine, control, theme};
 use std::{
     fs::{self, File},
@@ -120,11 +120,7 @@ fn command(dir: &Path, local: &str, worker: Option<(&str, &str)>) -> Result<Comm
     let local = control::address(local)
         .filter(|a| a.port() != 8095)
         .ok_or("Choose a loopback engine address, e.g. http://127.0.0.1:8090.")?;
-    let mut cmd = Command::new(
-        std::env::current_exe()
-            .map_err(|_| "Cannot locate the bundled oxe.")?
-            .with_file_name("oxe"),
-    );
+    let mut cmd = Command::new(crate::terminal::resolve_sibling_oxe());
     cmd.arg("cluster");
     if let Some((master, pin)) = worker {
         cmd.arg("join");
@@ -158,7 +154,15 @@ fn command(dir: &Path, local: &str, worker: Option<(&str, &str)>) -> Result<Comm
     Ok(cmd)
 }
 
+// Never derive the credential destination from settings or agent output.
+pub const MASTER_URL: &str = "http://127.0.0.1:8095";
+pub struct Master {
+    pub origin: String,
+    pub key: String,
+}
+
 pub enum Event {
+    Ready(Master),
     Address(String),
     Status(&'static str),
 }
@@ -192,13 +196,18 @@ pub fn start(
         .ok_or(FILE_ERROR)?
         .to_owned();
     let mut cmd = command(&dir, local, worker.map(|(addr, pin, _)| (addr, pin)))?;
-    if !Path::new(cmd.get_program()).is_file() {
-        return Err("Install the bundled oxe beside Arcade to pair computers.");
-    }
     keys(&dir, worker.map(|(_, _, key)| key))?;
+    let mut master = if worker.is_none() {
+        Some(Master {
+            origin: MASTER_URL.into(),
+            key: read(&dir.join(API))?.ok_or(FILE_ERROR)?,
+        })
+    } else {
+        None
+    };
     let mut child = Engine(
         cmd.spawn()
-            .map_err(|_| "Could not start the bundled oxe.")?,
+            .map_err(|_| "Could not start oxe. Check the app bundle or PATH.")?,
     );
     let stderr = child.0.stderr.take().ok_or("No agent status stream.")?;
     let (tx, rx) = async_channel::bounded(8);
@@ -208,7 +217,12 @@ pub fn start(
             .lines()
             .map_while(std::result::Result::ok)
         {
-            if let Some(update) = event(&line, host)
+            let update = if line == format!("oxe cluster listening on {MASTER_URL}") {
+                master.take().map(Event::Ready)
+            } else {
+                event(&line, host)
+            };
+            if let Some(update) = update
                 && tx.send_blocking(update).is_err()
             {
                 break;

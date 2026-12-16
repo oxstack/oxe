@@ -18,8 +18,8 @@ const MARK: &str = "Managed by OXE Arcade";
 impl Item {
     pub fn title(self) -> &'static str {
         match self {
-            Engine => "Start local engine at login (background)",
-            Arcade => "Launch OXE Arcade at login",
+            Engine => "Start AI engine at login",
+            Arcade => "Open OXE Arcade at login",
         }
     }
     #[cfg(any(target_os = "macos", test))]
@@ -44,7 +44,17 @@ impl Item {
             }))
     }
     pub fn enabled(self) -> bool {
-        self.path().and_then(|path| owned(&path)).unwrap_or(false)
+        self.path().is_ok_and(|path| {
+            if path.is_file() {
+                return true;
+            }
+            // install.sh uses a separate LaunchAgent for the standalone server.
+            #[cfg(target_os = "macos")]
+            if self == Engine {
+                return path.with_file_name("eu.oxstack.oxe.plist").is_file();
+            }
+            false
+        })
     }
 }
 
@@ -87,7 +97,7 @@ fn plist(item: Item, exe: &Path, logs: &Path) -> Result<String> {
     }
     let (args, extra) = match item {
         Engine => (
-            "<string>serve</string>",
+            "<string>serve</string><string>--allow-empty</string>",
             format!(
                 r#"
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -118,7 +128,7 @@ fn linux_entry(item: Item, exe: &Path) -> Result<String> {
     let path = literal(exe)?.replace('%', "%%");
     Ok(match item {
         Engine => format!(
-            "# {MARK}\n[Unit]\nDescription=OXE local engine\n[Service]\nExecStart=:\"{}\" serve\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
+            "# {MARK}\n[Unit]\nDescription=OXE local engine\n[Service]\nExecStart=:\"{}\" serve --allow-empty\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
             path.replace('\\', "\\\\").replace('"', "\\\"")
         ),
         Arcade => {
@@ -240,8 +250,28 @@ fn disable(path: &Path, stop: impl FnOnce() -> Result<()>) -> Result<()> {
     Ok(())
 }
 
+pub fn start_background() -> Result<()> {
+    if !owned(&Engine.path()?)? {
+        return Err("The background engine is managed outside Arcade.".into());
+    }
+    #[cfg(target_os = "macos")]
+    return run(Command::new("/bin/launchctl").args([
+        "kickstart",
+        &format!(
+            "gui/{}/{}",
+            rustix::process::getuid().as_raw(),
+            Engine.label()
+        ),
+    ]));
+    #[cfg(not(target_os = "macos"))]
+    run(Command::new("systemctl").args(["--user", "start", "oxe.service"]))
+}
+
 pub fn change(item: Item, enable: bool, child: &mut Option<OwnedChild>) -> Result<()> {
     let path = item.path()?;
+    if !enable && !owned(&path)? && item.enabled() {
+        return Err("This login service is managed outside Arcade.".into());
+    }
     if owned(&path)? == enable {
         return Ok(());
     }
@@ -344,7 +374,11 @@ mod tests {
             assert_eq!(args[0], bin.to_str().unwrap());
             assert_eq!(
                 &args[1..],
-                if item == Engine { &["serve"][..] } else { &[] }
+                if item == Engine {
+                    &["serve", "--allow-empty"][..]
+                } else {
+                    &[]
+                }
             );
             assert_eq!(
                 data.contains("<key>SuccessfulExit</key><false/>"),
@@ -353,7 +387,7 @@ mod tests {
         }
         let path = tmp.path().join("My 100% App");
         let unit = linux_entry(Engine, &path).unwrap();
-        assert!(unit.contains("My 100%% App\" serve"));
+        assert!(unit.contains("My 100%% App\" serve --allow-empty"));
         assert!(unit.contains("WantedBy=default.target"));
         let desktop = linux_entry(Arcade, &path).unwrap();
         assert!(desktop.contains("Exec=\"/") && desktop.contains("My 100%% App\""));

@@ -47,6 +47,7 @@ pub const NIGHT: Palette = Palette {
 pub fn config() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config"))
         .join("oxe/arcade.json")
 }
@@ -56,6 +57,7 @@ pub struct Settings {
     pub theme: usize,
     pub terminal: usize,
     pub endpoint: String,
+    #[serde(skip)]
     pub dev: bool,
     pub auto_check: bool,
     pub login_hint_dismissed: bool,

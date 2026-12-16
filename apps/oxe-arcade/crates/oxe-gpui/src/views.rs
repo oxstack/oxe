@@ -285,7 +285,10 @@ impl OxeArcadeView {
                 "Settings",
                 self.overlay == Some(Overlay::Settings),
                 cx,
-                |v, _, _| v.overlay = Some(Overlay::Settings),
+                |v, _, _| {
+                    v.sync_desktop();
+                    v.overlay = Some(Overlay::Settings)
+                },
             ))
             .child(row().p_2().child(led(color)).child(label(state, p.muted)))
     }
@@ -375,6 +378,20 @@ impl OxeArcadeView {
                 .border_b_4()
                 .border_color(rgb(tint)),
             );
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.integrations[integration]["available"] == false)
+            {
+                card = card.child(label(
+                    if claude {
+                        "claude missing from PATH · Install Claude Code at claude.com/code"
+                    } else {
+                        "codex missing from PATH · npm install -g @openai/codex"
+                    },
+                    p.secondary,
+                ));
+            }
             if let Some(line) = line {
                 card = card.child(copy(p, copy_name, line, cx).text_size(px(12.)))
             } else {
@@ -555,7 +572,7 @@ impl OxeArcadeView {
         if let Some((model, mode)) = found {
             cart.child(key(p, format!("Open {id}"), true, cx, move |v, _, cx| {
                 v.model = model.clone();
-                v.mode = mode;
+                v.select_mode(mode);
                 v.open(Page::Playground, cx)
             }))
         } else if ram > 0 {
@@ -823,6 +840,26 @@ impl OxeArcadeView {
                     }),
                 )
                 .child(div().flex_1())
+                .children(
+                    (self.mode == Mode::Chat && self.fleet.master.is_some()).then(|| {
+                        key(
+                            p,
+                            if self.fleet.route_chat {
+                                "Chat via Fleet"
+                            } else {
+                                "Chat via Local"
+                            },
+                            self.fleet.route_chat,
+                            cx,
+                            |v, _, _| {
+                                if v.busy.is_none() {
+                                    v.clear_chat();
+                                    v.fleet.route_chat = !v.fleet.route_chat;
+                                }
+                            },
+                        )
+                    }),
+                )
                 .child(self.selector(cx)),
         );
         if self.model.is_empty() {
@@ -866,10 +903,11 @@ impl OxeArcadeView {
         let nodes = self.nodes();
         let selected = nodes.get(self.node).unwrap_or(&Json::Null);
         let (ram, value) = memory(selected);
-        let cluster = self
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.cluster["nodes"].is_array());
+        let cluster = self.fleet.topology["nodes"].is_array()
+            || self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.cluster["nodes"].is_array());
         let links = if cluster {
             nodes.iter().map(link).collect()
         } else {
@@ -975,65 +1013,88 @@ impl OxeArcadeView {
             |v, _, cx| v.install_update(cx),
         )
     }
-    fn desktop_settings(&self, d: &Desktop, cx: &Cx) -> Div {
+    fn tools(&self, cx: &Cx) -> Div {
         let p = self.p;
-        let toggle = |name: &str, on: bool| format!("{}   {name}", if on { "✓" } else { "○" });
-        let mut section = col()
-            .child(label("LOGIN   /   THIS COMPUTER", p.muted))
-            .children(
-                [(Item::Engine, d.background), (Item::Arcade, d.login)].map(|(item, on)| {
-                    key(p, toggle(item.title(), on), on, cx, move |v, _, cx| {
-                        v.toggle_login(item, cx)
-                    })
-                }),
-            )
-            .child(label("UPDATES", p.muted))
-            .child(key(
-                p,
-                toggle("Auto-check for updates", self.settings.auto_check),
-                self.settings.auto_check,
-                cx,
-                |v, _, _| {
-                    v.settings.auto_check = !v.settings.auto_check;
-                    v.save()
-                },
+        let tools = col().child(title("Command Line & Tools").text_size(px(18.)));
+        #[cfg(target_os = "macos")]
+        let tools = tools.children(self.desktop.as_ref().map(|d| {
+            let installed = d.terminal_installed;
+            col()
+                .child(key(
+                    p,
+                    if installed {
+                        "Remove from Terminal"
+                    } else {
+                        "Install 'oxe' in Terminal"
+                    },
+                    false,
+                    cx,
+                    |v, _, cx| v.toggle_terminal(cx),
+                ))
+                .child(label(
+                    if installed {
+                        "Installed · open a new terminal to run oxe"
+                    } else {
+                        "Not installed"
+                    },
+                    p.secondary,
+                ))
+        }));
+        tools
+            .child(label(
+                "Default terminal app for Claude Code and Codex",
+                p.secondary,
             ))
             .child(
-                row()
-                    .child(label("Channel", p.secondary))
-                    .children([("Stable", false), ("Dev", true)].map(|(name, dev)| {
-                        key(p, name, self.settings.dev == dev, cx, move |v, _, cx| {
-                            if v.desktop.as_ref().is_some_and(|d| !d.checking) {
-                                v.settings.dev = dev;
-                                v.save();
-                                v.check_updates(cx)
-                            }
-                        })
-                    }))
-                    .child(key(p, "Check now", false, cx, |v, _, cx| {
-                        v.check_updates(cx)
-                    })),
+                row().flex_wrap().children(
+                    terminal::TERMINALS
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != 1 || cfg!(target_os = "macos"))
+                        .map(|(i, name)| {
+                            key(p, *name, self.settings.terminal == i, cx, move |v, _, _| {
+                                v.settings.terminal = i;
+                                v.save()
+                            })
+                        }),
+                ),
             )
-            .child(label(
-                if cfg!(target_os = "macos") {
-                    "Signed DMGs come from Stable. Dev checks the engine only."
-                } else {
-                    "Engine updates use oxe update."
-                },
-                p.muted,
-            ))
-            .child(label(d.update.clone(), p.secondary));
-        if d.offer.is_some() {
-            section = section.child(self.install_key(cx))
-        }
-        section
     }
     fn settings(&self, cx: &Cx) -> Div {
         let p = self.p;
-        col()
-            .child(title("Settings"))
-            .children(self.desktop.as_ref().map(|d| self.desktop_settings(d, cx)))
-            .child(label("APPEARANCE", p.muted))
+        let toggle = |name: &str, on: bool| format!("{}   {name}", if on { "✓" } else { "○" });
+        col().child(title("Settings"))
+            .children(self.desktop.as_ref().map(|d| {
+                col().child(title("Startup & Background").text_size(px(18.)))
+                    .child(key(p, toggle(Item::Engine.title(), d.background), d.background, cx, |v, _, cx| v.toggle_login(Item::Engine, cx)))
+                    .child(label("Keeps local AI ready in the background at 0% idle CPU when you close this window.", p.secondary))
+                    .child(key(p, toggle(Item::Arcade.title(), d.login), d.login, cx, |v, _, cx| v.toggle_login(Item::Arcade, cx)))
+            }))
+            .child(self.tools(cx))
+            .children(self.desktop.as_ref().map(|d| {
+                col().child(title("Updates").text_size(px(18.)))
+                    .child(key(p, toggle("Automatic update checks", self.settings.auto_check), self.settings.auto_check, cx, |v, _, _| {
+                        v.settings.auto_check = !v.settings.auto_check;
+                        v.save()
+                    }))
+                    .child(label("Release channel", p.secondary))
+                    .child(row().children([("Stable (Recommended)", false), ("Dev", true)].map(|(name, dev)| {
+                        key(p, name, self.settings.dev == dev, cx, move |v, _, cx| {
+                            if v.desktop.as_ref().is_some_and(|d| !d.checking) {
+                                match updater::save_channel(dev) {
+                                    Ok(()) => { v.sync_desktop(); v.check_updates(cx); }
+                                    Err(e) => v.note = e.to_string(),
+                                }
+                            }
+                        })
+                    })))
+                    .child(key(p, "Check for updates", false, cx, |v, _, cx| { v.sync_desktop(); v.check_updates(cx) }))
+                    .child(label(if cfg!(target_os = "macos") { "Stable updates the app. Dev checks the engine only." } else { "Updates apply to the engine." }, p.muted))
+                    .child(label(d.update.clone(), p.secondary))
+                    .children(d.offer.as_ref().map(|_| self.install_key(cx)))
+            }))
+            .child(title("Appearance & Connection").text_size(px(18.)))
+            .child(label("Theme", p.secondary))
             .children(THEMES.iter().enumerate().map(|(i, name)| {
                 key(p, *name, i == self.settings.theme, cx, move |v, _, _| {
                     v.settings.theme = i;
@@ -1041,7 +1102,7 @@ impl OxeArcadeView {
                     v.save()
                 })
             }))
-            .child(label("API ENDPOINT", p.muted))
+            .child(label("Engine address", p.secondary)).child(label("Local only (127.0.0.1:8090) by default", p.muted))
             .child(row().child(field(p, &self.endpoint)).child(key(
                 p,
                 "Apply",
@@ -1069,21 +1130,6 @@ impl OxeArcadeView {
                     }
                 },
             )))
-            .child(label("PREFERRED TERMINAL", p.muted))
-            .child(
-                row().flex_wrap().children(
-                    terminal::TERMINALS
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| *i != 1 || cfg!(target_os = "macos"))
-                        .map(|(i, name)| {
-                            key(p, *name, self.settings.terminal == i, cx, move |v, _, _| {
-                                v.settings.terminal = i;
-                                v.save()
-                            })
-                        }),
-                ),
-            )
     }
     pub(super) fn save(&mut self) {
         if let Err(e) = self.settings.save() {
@@ -1208,7 +1254,7 @@ impl OxeArcadeView {
                 cx,
                 move |v, _, _| {
                     v.model = name.clone();
-                    v.mode = mode;
+                    v.select_mode(mode);
                     v.overlay = None;
                 },
             ))
@@ -1285,6 +1331,15 @@ impl Render for OxeArcadeView {
             row().justify_between().child(title(name)).child(
                 row()
                     .child(label(self.busy.unwrap_or("OXE   /   ARCADE"), p.muted))
+                    .children(
+                        (matches!(self.page, Page::Home | Page::Models)
+                            && control::address(&self.settings.endpoint).is_some())
+                        .then(|| {
+                            key(p, "Reload catalog", false, cx, |v, _, cx| {
+                                v.reload_catalog(cx)
+                            })
+                        }),
+                    )
                     .child(key(p, "↻   Refresh", false, cx, |v, _, cx| v.refresh(cx))),
             ),
         );

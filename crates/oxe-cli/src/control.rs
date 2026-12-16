@@ -29,9 +29,9 @@ fn allowed(headers: &hyper::HeaderMap, address: SocketAddr, peer: SocketAddr) ->
         && origins.next().is_none()
 }
 
-pub(super) fn route(
+pub(super) async fn route(
     req: Request<Incoming>,
-    host: Arc<Host>,
+    live: Arc<LiveHost>,
     address: SocketAddr,
     peer: SocketAddr,
     keyed: bool,
@@ -42,6 +42,10 @@ pub(super) fn route(
     let Some(path) = req.uri().path().strip_prefix("/_control/v1/") else {
         return error_body(StatusCode::NOT_FOUND, "unknown protocol");
     };
+    if req.method() == Method::POST && path == "reload" {
+        return reload(live).await;
+    }
+    let host = live.current.read().await;
     let value = match (req.method(), path) {
         (&Method::GET, "capabilities") => json!(ControlCapabilities::default()),
         (&Method::GET, "status") => host.control_status(),
@@ -58,16 +62,77 @@ pub(super) fn route(
             }
             json!({"id":id,"state":"Cancelled"})
         }
-        (&Method::GET, "events") => return events(host),
+        (&Method::GET, "events") => return events(live.clone(), &host.jobs),
         _ => return error_body(StatusCode::NOT_FOUND, "unknown control route"),
     };
     json_response(StatusCode::OK, value)
 }
 
-fn events(host: Arc<Host>) -> Response<ServeBody> {
-    let rx = host.jobs.subscribe();
+async fn reload(live: Arc<LiveHost>) -> Response<ServeBody> {
+    let Ok(permit) = live.reload.clone().try_acquire_owned() else {
+        return error_body(StatusCode::CONFLICT, "reload already in progress");
+    };
+    // Prepare the entire replacement off the HTTP executor. A failed parse or
+    // model check leaves both the current catalog and its child untouched.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let path = live.current.blocking_read().cfg.path.clone();
+        let mut next = match Config::load(&path).and_then(Host::new) {
+            Ok(host) => host,
+            Err(e) => return error_body(StatusCode::BAD_REQUEST, &e),
+        };
+        let mut current = live.current.blocking_write();
+        // Requests pin their generation through admission and streaming. Never
+        // launch a second supervisor alongside an active or queued turn.
+        next.jobs = current.jobs.clone();
+        let previous = std::mem::replace(&mut *current, Arc::new(next));
+        let mut old = match Arc::try_unwrap(previous) {
+            Ok(host) => host,
+            Err(busy) => {
+                *current = busy;
+                return error_body(StatusCode::CONFLICT, "engine busy, retry reload when idle");
+            }
+        };
+        let resident = old
+            .lifecycle
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .status()
+            .model
+            .map(str::to_owned);
+        if let Some(id) = resident.filter(|id| old.can_retain(&current, id)) {
+            let next = Arc::get_mut(&mut current).expect("unpublished catalog");
+            next.models
+                .insert(id.clone(), old.models.remove(&id).unwrap());
+            next.endpoints
+                .insert(id.clone(), old.endpoints.remove(&id).unwrap());
+            next.auths
+                .insert(id.clone(), old.auths.remove(&id).unwrap());
+            std::mem::swap(&mut old.cfg, &mut next.cfg);
+            std::mem::swap(&mut old.models, &mut next.models);
+            std::mem::swap(&mut old.routes, &mut next.routes);
+            std::mem::swap(&mut old.endpoints, &mut next.endpoints);
+            std::mem::swap(&mut old.auths, &mut next.auths);
+            std::mem::swap(&mut old, next);
+            // The old ticker held a Weak to the retired Arc.
+            current.ticker.store(false, Ordering::Release);
+            current.start_ticker();
+        } else if let Err(e) = old.shutdown() {
+            *current = Arc::new(old);
+            return error_body(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+        let catalog = current.catalog();
+        current.jobs.notify(Event::Status);
+        json_response(StatusCode::OK, catalog)
+    })
+    .await
+    .unwrap_or_else(|_| error_body(StatusCode::INTERNAL_SERVER_ERROR, "reload failed"))
+}
+
+fn events(live: Arc<LiveHost>, jobs: &Jobs) -> Response<ServeBody> {
+    let rx = jobs.subscribe();
     let stream =
-        futures_util::stream::unfold((host, rx, true), |(host, mut rx, initial)| async move {
+        futures_util::stream::unfold((live, rx, true), |(live, mut rx, initial)| async move {
             let event = if initial {
                 None
             } else {
@@ -77,6 +142,7 @@ fn events(host: Arc<Host>) -> Response<ServeBody> {
                     Err(_) => return None,
                 }
             };
+            let host = live.current.read().await;
             let (name, value) = match event {
                 None => (
                     "snapshot",
@@ -86,7 +152,7 @@ fn events(host: Arc<Host>) -> Response<ServeBody> {
                 Some(Event::Jobs) => ("jobs", json!(host.jobs.list())),
             };
             let frame = Frame::data(Bytes::from(format!("event: {name}\ndata: {value}\n\n")));
-            Some((Ok::<_, Infallible>(frame), (host, rx, false)))
+            Some((Ok::<_, Infallible>(frame), (live.clone(), rx, false)))
         });
     Response::builder()
         .header("Content-Type", "text/event-stream")
@@ -407,7 +473,7 @@ margin_bytes = 1
                 .unwrap();
             assert_eq!(lifecycle.status().state, State::Ready);
             assert_eq!(host.control_status()["state"], "Empty");
-            let mut body = events(host.clone()).into_body();
+            let mut body = events(LiveHost::new(host.clone()), &host.jobs).into_body();
             assert!(body.frame().now_or_never().is_none());
             body
         };
@@ -442,7 +508,7 @@ margin_bytes = 1
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let id = host.jobs.enqueue("qwen4", Some(42)).unwrap();
-        let server = host.clone();
+        let server = LiveHost::new(host.clone());
         let task = tokio::spawn(async move {
             for i in 0..5 {
                 let (stream, peer) = listener.accept().await.unwrap();
@@ -454,7 +520,7 @@ margin_bytes = 1
                 tokio::spawn(async move {
                     let service = service_fn(move |req| {
                         let host = host.clone();
-                        async move { Ok::<_, Infallible>(route(req, host, address, peer, false)) }
+                        async move { Ok::<_, Infallible>(route(req, host, address, peer, false).await) }
                     });
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)

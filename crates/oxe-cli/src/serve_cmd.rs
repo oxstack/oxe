@@ -55,9 +55,10 @@ pub(crate) const FORWARD_HEADERS: &[(&str, &str)] = &[
 ];
 
 const USAGE: &str = "\
-usage: oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
+usage: oxe serve [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
+Use --allow-empty to start before installing models. POST /_control/v1/reload refreshes the local catalog.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
 LLMs default to strict. Images default to fast. Use MODEL:strict for reference images.
@@ -139,6 +140,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
 pub fn run(args: &[String]) -> ! {
     let mut config = models_cmd::default_config_path();
     let mut listen: Option<String> = None;
+    let mut allow_empty = false;
     let mut allow_remote = false;
     let mut api_key_file = None;
     let mut i = 0;
@@ -156,6 +158,7 @@ pub fn run(args: &[String]) -> ! {
                 i += 1;
                 api_key_file = Some(value(args, i, "--api-key-file").to_owned());
             }
+            "--allow-empty" => allow_empty = true,
             "--allow-remote" => allow_remote = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -165,7 +168,12 @@ pub fn run(args: &[String]) -> ! {
         }
         i += 1;
     }
-    let mut cfg = Config::load(&config).unwrap_or_else(|e| {
+    let load = if allow_empty {
+        models_cmd::load_or_empty
+    } else {
+        Config::load
+    };
+    let mut cfg = load(&config).unwrap_or_else(|e| {
         if config.exists() {
             fail(&e)
         } else {
@@ -179,7 +187,7 @@ pub fn run(args: &[String]) -> ! {
         cfg.listen = listen;
     }
     cfg.allow_remote |= allow_remote;
-    if cfg.models.is_empty() {
+    if !allow_empty && cfg.models.is_empty() {
         fail(&format!(
             "no models configured in {}; run `oxe models add <model.gguf>` first",
             config.display()
@@ -292,6 +300,7 @@ async fn serve_listener(
         host.cfg.models.len(),
         host.binary.display()
     );
+    let host = LiveHost::new(host);
     let checking = matches!(mode, RunMode::Check(_));
     let client = access.clone();
     let verification = async move {
@@ -339,10 +348,14 @@ async fn serve_listener(
     };
     drop(listener);
     eprintln!("oxe serve: stopping the engine");
-    let stopping = host.clone();
-    tokio::task::spawn_blocking(move || stopping.shutdown())
-        .await
-        .unwrap_or_else(|error| Err(io::Error::other(format!("shutdown task: {error}"))))?;
+    let permit = host.reload.clone().acquire_owned().await.unwrap();
+    host.reload.close();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        host.current.blocking_read().shutdown()
+    })
+    .await
+    .unwrap_or_else(|error| Err(io::Error::other(format!("shutdown task: {error}"))))?;
     result
 }
 
@@ -409,9 +422,23 @@ impl ClientAccess {
     }
 }
 
+struct LiveHost {
+    current: tokio::sync::RwLock<Arc<Host>>,
+    reload: Arc<Semaphore>,
+}
+
+impl LiveHost {
+    fn new(host: Arc<Host>) -> Arc<Self> {
+        Arc::new(Self {
+            current: tokio::sync::RwLock::new(host),
+            reload: Arc::new(Semaphore::new(1)),
+        })
+    }
+}
+
 async fn handle(
     request: Request<Incoming>,
-    host: Arc<Host>,
+    host: Arc<LiveHost>,
     access: &ClientAccess,
     address: SocketAddr,
     peer: SocketAddr,
@@ -421,8 +448,9 @@ async fn handle(
         return reply;
     }
     if request.uri().path().starts_with("/_control/") {
-        return control::route(request, host, address, peer, !access.keys.is_empty());
+        return control::route(request, host, address, peer, !access.keys.is_empty()).await;
     }
+    let host = host.current.read().await.clone();
     match (request.method(), request.uri().path()) {
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())
@@ -1942,7 +1970,7 @@ impl Drop for AudioLease {
 }
 
 struct Host {
-    jobs: Jobs,
+    jobs: Arc<Jobs>,
     image_active: Mutex<Option<String>>,
     audio_active: Mutex<Option<String>>,
     cfg: Config,
@@ -1951,7 +1979,7 @@ struct Host {
     /// Each public ID selects one child configuration and request mode.
     routes: BTreeMap<String, (String, &'static str)>,
     endpoints: BTreeMap<String, Endpoint>,
-    _auths: Vec<ChildAuth>,
+    auths: BTreeMap<String, ChildAuth>,
     lifecycle: Mutex<Lifecycle>,
     last_status: Mutex<oxe_control::status::ControlStatus>,
     active_backend: Mutex<Option<(u32, String)>>,
@@ -2053,7 +2081,7 @@ impl Host {
         let mut models = BTreeMap::new();
         let mut routes = BTreeMap::new();
         let mut endpoints = BTreeMap::new();
-        let mut auths = Vec::new();
+        let mut auths = BTreeMap::new();
         // The child runs with a cleared environment. Forward only the harmless base it needs
         // to resolve its own caches; credentials and arbitrary ambient variables stay out.
         let mut base_environment = BTreeMap::new();
@@ -2107,10 +2135,10 @@ impl Host {
             )?;
             models.insert(id.clone(), model);
             endpoints.insert(id.clone(), endpoint);
-            auths.push(auth);
+            auths.insert(id.clone(), auth);
         }
         Ok(Host {
-            jobs: Jobs::default(),
+            jobs: Arc::default(),
             image_active: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
             waiters: Semaphore::new(cfg.max_waiters),
@@ -2119,7 +2147,7 @@ impl Host {
             models,
             routes,
             endpoints,
-            _auths: auths,
+            auths,
             lifecycle: Mutex::new(lifecycle),
             last_status: Mutex::new(Self::empty_status()),
             active_backend: Mutex::default(),
@@ -2134,6 +2162,28 @@ impl Host {
             active_requests: AtomicUsize::new(0),
             ticker: AtomicBool::new(false),
         })
+    }
+
+    // An additive reload should not evict a warm child. Keep its launch
+    // identity, private endpoint and key together, including during hibernation.
+    fn can_retain(&self, next: &Host, id: &str) -> bool {
+        self.binary == next.binary
+            && self.cfg.environment == next.cfg.environment
+            && self.cfg.max_waiters == next.cfg.max_waiters
+            && self.cfg.idle_unload_seconds == next.cfg.idle_unload_seconds
+            && self.cfg.startup_timeout_seconds == next.cfg.startup_timeout_seconds
+            && self.cfg.models.get(id) == next.cfg.models.get(id)
+            && self.models.contains_key(id)
+            && next.models.contains_key(id)
+            && self.models[id].required_available_bytes == next.models[id].required_available_bytes
+            && self.models[id]
+                .config
+                .environment
+                .get(std::ffi::OsStr::new("OXE_QWEN4_NVME_KV"))
+                == next.models[id]
+                    .config
+                    .environment
+                    .get(std::ffi::OsStr::new("OXE_QWEN4_NVME_KV"))
     }
 
     fn resolve_base(&self, requested: &str) -> Option<&str> {

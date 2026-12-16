@@ -22,7 +22,9 @@ A successful --channel switch is saved, even when switching to an older release.
 Provenance requires a release bundle and gh attestation verify by default.
 Only use a trusted mirror. SHA256SUMS is always required.";
 
-const CHANNEL_FILE: &str = "lib/oxe/update-channel";
+#[path = "update_path.rs"]
+mod update_path;
+use update_path::CHANNEL_FILE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channel {
@@ -617,24 +619,6 @@ fn install(
     Ok(())
 }
 
-fn default_prefix() -> Result<PathBuf> {
-    let exe = env::current_exe()?;
-    let dir = exe.parent().ok_or("no executable directory")?;
-    // install.sh resolves bin/oxe to lib/oxe/vX.Y.Z/oxe.
-    if dir.parent().is_some_and(|p| p.ends_with("lib/oxe"))
-        && dir
-            .file_name()
-            .is_some_and(|n| n.as_encoded_bytes().starts_with(b"v"))
-    {
-        return Ok(dir
-            .ancestors()
-            .nth(3)
-            .ok_or("invalid install directory")?
-            .into());
-    }
-    Ok(dir.parent().ok_or("missing prefix")?.into())
-}
-
 pub fn run(args: &[String]) -> Result<()> {
     let (mut check, mut force, mut if_idle, mut no_restart, mut require) =
         (false, false, false, false, false);
@@ -683,9 +667,11 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         eprintln!("Warning: trusting a custom release source for downloads and checksums");
     }
+    let exe = env::current_exe()?;
+    let bundled = prefix.is_none() && exe.ends_with("OXE Arcade.app/Contents/MacOS/oxe");
     let prefix = match prefix {
         Some(p) => p,
-        None => default_prefix()?,
+        None => update_path::prefix(&exe)?,
     };
     let platform = match env::consts::OS {
         "linux" => "linux",
@@ -748,6 +734,9 @@ pub fn run(args: &[String]) -> Result<()> {
     );
     if check || (!force && equal && selection.is_none()) {
         return Ok(());
+    }
+    if bundled && (force || !equal) {
+        return Err("Update the bundled oxe in OXE Arcade Settings → Updates".into());
     }
     if !update && !equal && !force {
         return Err("downgrade requires --force".into());

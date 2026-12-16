@@ -1,4 +1,5 @@
 //! Blocking I/O runs on a worker. Bounded messages wake GPUI only on activity.
+use crate::fleet::Master;
 use async_channel::Sender;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value as Json, json};
@@ -9,6 +10,8 @@ use std::{
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub enum Event {
+    Registered,
+    Offline,
     Snapshot(Box<Snapshot>),
     Delta(String, u128),
     Timings(Json),
@@ -52,6 +55,36 @@ fn agent(timeout: u64) -> ureq::Agent {
         .build()
         .into()
 }
+pub fn reload(addr: std::net::SocketAddr) -> Result<()> {
+    if !addr.ip().is_loopback() {
+        return Err("Reload requires a local engine".into());
+    }
+    let http = agent(15);
+    for _ in 0..10 {
+        match http
+            .post(format!("http://{addr}/_control/v1/reload"))
+            .send_empty()
+        {
+            Ok(_) => return Ok(()),
+            Err(ureq::Error::StatusCode(409)) => std::thread::sleep(Duration::from_millis(300)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err("Engine busy. Choose Reload catalog when the current request finishes.".into())
+}
+
+pub fn topology(master: &Master) -> Result<Json> {
+    let data = agent(5)
+        .get(format!("{}/_cluster/status", master.origin))
+        .header("Authorization", format!("Bearer {}", master.key))
+        .call()?
+        .body_mut()
+        .with_config()
+        .limit(4 << 20)
+        .read_to_vec()?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
 pub fn discover(base: &str) -> Result<Snapshot> {
     let base = endpoint(base)?;
     let http = agent(5);
@@ -139,7 +172,13 @@ fn stream(reader: impl Read, start: Instant, tx: &Sender<Event>) -> Result<()> {
     }
     Err("Chat stream interrupted before [DONE]".into())
 }
-pub fn submit(base: &str, path: &str, mut payload: Json, tx: &Sender<Event>) -> Result<()> {
+pub fn submit(
+    base: &str,
+    master: Option<&Master>,
+    path: &str,
+    mut payload: Json,
+    tx: &Sender<Event>,
+) -> Result<()> {
     if let Some(path) = payload["source_path"].as_str() {
         let mut bytes = vec![];
         std::fs::File::open(path)?
@@ -152,8 +191,14 @@ pub fn submit(base: &str, path: &str, mut payload: Json, tx: &Sender<Event>) -> 
         payload["image"] = json!([STANDARD.encode(bytes)]);
     }
     let start = Instant::now();
-    let mut response = agent(7200)
-        .post(format!("{}/v1/{path}", endpoint(base)?))
+    let http = agent(7200);
+    let request = if let Some(master) = master {
+        http.post(format!("{}/v1/{path}", master.origin))
+            .header("Authorization", format!("Bearer {}", master.key))
+    } else {
+        http.post(format!("{}/v1/{path}", endpoint(base)?))
+    };
+    let mut response = request
         .header("Content-Type", "application/json")
         .send(payload.to_string())?;
     let body = response.body_mut();
@@ -275,9 +320,8 @@ pub fn pull(spec: &str, dry: bool, tx: &Sender<Event>) -> Result<()> {
     if !child.wait()?.success() {
         return Err(format!("Pull failed · {last}").into());
     }
-    tx.send_blocking(Event::Note(
-        "Registered. Restart oxe serve to reload its catalog.".into(),
-    ))?;
+
+    tx.send_blocking(Event::Registered)?;
     Ok(())
 }
 
@@ -329,6 +373,7 @@ mod http_tests {
                 assert_eq!(line.trim(), format!("{route} HTTP/1.1"));
                 let mut len = 0;
                 let mut json_type = false;
+                let mut authorized = false;
                 loop {
                     line.clear();
                     assert_ne!(reader.read_line(&mut line).unwrap(), 0);
@@ -339,8 +384,10 @@ mod http_tests {
                     if let Some(n) = header.strip_prefix("content-length: ") {
                         len = n.parse().unwrap()
                     }
+                    authorized |= header == "authorization: bearer test-master";
                     json_type |= header == "content-type: application/json";
                 }
+                assert_eq!(authorized, reply.contains("managed-test"));
                 if len > 0 {
                     assert!(json_type);
                     let mut body = vec![0; len];
@@ -358,6 +405,38 @@ mod http_tests {
         });
         (base, worker)
     }
+    #[test]
+    fn managed_master_auth_and_local_reload() {
+        let (local, engine) = server(vec![("POST /_control/v1/reload", "{}".into())]);
+        let (origin, fleet) = server(vec![
+            (
+                "GET /_cluster/status",
+                r#"{"nodes":[{"name":"managed-test","role":"worker"}]}"#.into(),
+            ),
+            (
+                "POST /v1/chat/completions",
+                ": managed-test\n\ndata: [DONE]\n\n".into(),
+            ),
+        ]);
+        let master = Master {
+            origin,
+            key: "test-master".into(),
+        };
+        reload(crate::control::address(&local).unwrap()).unwrap();
+        assert_eq!(topology(&master).unwrap()["nodes"][0]["role"], "worker");
+        let (tx, _rx) = async_channel::bounded(1);
+        submit(
+            &local,
+            Some(&master),
+            "chat/completions",
+            json!({"model":"demo"}),
+            &tx,
+        )
+        .unwrap();
+        assert_eq!(fleet.join().unwrap()[0]["model"], "demo");
+        engine.join().unwrap();
+    }
+
     #[test]
     fn protocol_one() {
         let (base, worker) = server(vec![
@@ -409,6 +488,7 @@ mod http_tests {
         let (tx, rx) = async_channel::bounded(4);
         submit(
             &base,
+            None,
             "chat/completions",
             json!({"model":snap.models[0]["id"],"stream":true}),
             &tx,
@@ -428,9 +508,17 @@ mod http_tests {
         let (tx, rx) = async_channel::bounded(4);
         let mut source = tempfile::NamedTempFile::new().unwrap();
         source.write_all(&png).unwrap();
-        submit(&base, "images/generations", json!({"prompt":"blue"}), &tx).unwrap();
         submit(
             &base,
+            None,
+            "images/generations",
+            json!({"prompt":"blue"}),
+            &tx,
+        )
+        .unwrap();
+        submit(
+            &base,
+            None,
             "images/edits",
             json!({"source_path":source.path(),"prompt":"green"}),
             &tx,

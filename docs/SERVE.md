@@ -6,7 +6,7 @@ child and optional in-process audio workers. Any client that speaks the OpenAI c
 
 ```
 oxe start [--check] [--model ID] [--config PATH] [--listen 127.0.0.1:8090]
-oxe serve [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
+oxe serve [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 ```
 
 `oxe start` runs the router in the foreground. Use `oxe start --check` to probe CPU and RAM,
@@ -53,6 +53,12 @@ endpoint. They do not sandbox the client's tools or other network activity.
 
 ## Local control protocol v1
 
+Use `oxe serve --allow-empty` before the first model is installed. A missing or empty
+catalog starts in the Empty state. Invalid configurations still fail. After adding
+models, run `curl -X POST http://127.0.0.1:8090/_control/v1/reload`. The listener
+keeps its address and authentication settings. A rejected catalog leaves the
+previous one in service. If a request is in progress, retry after it finishes.
+
 Only a loopback-bound listener accepts `/_control/v1/` requests. The peer must also be
 loopback. Send the exact listener address or `localhost` with the bound port as Host.
 An Origin, if present, must match `http://` plus that Host. Normal bearer authentication
@@ -64,6 +70,7 @@ still applies to protected listeners, where launch commands are withheld.
 | GET | `status` | Model state, active and queued counts, hardware and memory in bytes. Unknown counters are null. Warm KV is reported when the child supplies a hibernation count. |
 | GET | `models` | Installed models with supervisor budgets where available, plus five curated estimates in MiB. |
 | GET | `jobs` | Bounded history of engine-owned pulls. |
+| POST | `reload` | Reload the configured file, emit a status event and return the updated model catalog. A busy engine returns HTTP 409. |
 | POST | `jobs/{id}/cancel` | Cancel a queued, running or paused job. |
 | GET | `integrations` | Executable availability and launch plans for the recommended text model. |
 | GET | `events` | SSE snapshot followed by status and jobs updates. Slow readers receive a fresh snapshot after lagging. |

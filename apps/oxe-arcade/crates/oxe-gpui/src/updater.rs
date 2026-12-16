@@ -450,3 +450,85 @@ mod mac {
         assert!(a.join("original").exists());
     }
 }
+
+#[path = "../../../../../crates/oxe-cli/src/update_path.rs"]
+mod update_path;
+
+fn channel_file() -> Result<std::path::PathBuf> {
+    let exe = crate::terminal::resolve_sibling_oxe();
+    let prefix = if exe.is_absolute() {
+        update_path::prefix(&exe.canonicalize()?)?
+    } else {
+        std::env::home_dir()
+            .ok_or("Home directory unavailable")?
+            .join(".local")
+    };
+    Ok(prefix.join(update_path::CHANNEL_FILE))
+}
+
+pub fn channel() -> Result<bool> {
+    read_channel(std::env::var("OXE_UPDATE_CHANNEL"), channel_file)
+}
+
+fn read_channel(
+    override_value: std::result::Result<String, std::env::VarError>,
+    path: impl FnOnce() -> Result<std::path::PathBuf>,
+) -> Result<bool> {
+    let value = match override_value {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => {
+            use std::io::Read;
+            let mut value = String::new();
+            match std::fs::File::open(path()?) {
+                Ok(file) => {
+                    file.take(32).read_to_string(&mut value)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+            if value.len() == 32 {
+                return Err("Invalid saved release channel".into());
+            }
+            value.trim().to_owned()
+        }
+        Err(e) => return Err(e.into()),
+    };
+    match value.as_str() {
+        "stable" => Ok(false),
+        "dev" => Ok(true),
+        _ => Err("Expected stable or dev as the release channel".into()),
+    }
+}
+
+pub fn save_channel(dev: bool) -> Result<()> {
+    if std::env::var_os("OXE_UPDATE_CHANNEL").is_some() {
+        return Err("The release channel is set by OXE_UPDATE_CHANNEL.".into());
+    }
+    write_channel(&channel_file()?, dev)
+}
+
+fn write_channel(path: &std::path::Path, dev: bool) -> Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or("Missing update directory")?;
+    if path.is_symlink() || dir.is_symlink() || dir.parent().is_some_and(|d| d.is_symlink()) {
+        return Err("Cannot save the release channel through a symbolic link.".into());
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(file, "{}", if dev { "dev" } else { "stable" })?;
+    file.persist(path)?;
+    Ok(())
+}
+
+#[test]
+fn channel_follows_cli_changes() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".local/lib/oxe/update-channel");
+    let saved = || read_channel(Err(std::env::VarError::NotPresent), || Ok(path.clone())).unwrap();
+    assert!(!saved());
+    write_channel(&path, true).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "dev\n");
+    std::fs::write(&path, "stable\n").unwrap();
+    assert!(!saved());
+    assert!(read_channel(Ok("dev".into()), || unreachable!()).unwrap());
+}
